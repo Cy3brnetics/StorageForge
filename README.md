@@ -6,15 +6,13 @@ Think of it as an SSH client with extras. What it sets up on a host belongs to t
 
 ![Topology view](docs/images/topology.jpg)
 
-## Before you point it at real machines
+## What it is, and what it isn't
 
-StorageForge logs in as root to partition disks, make filesystems, move data and change firewall, SSH and router settings. It reports before it changes anything and asks you at each step, but you know your machines and it doesn't. So:
+StorageForge brings no storage stack of its own. It logs in over SSH and drives the tools your machines already have: `rsync`, `zfs`, `btrfs`, LVM, mdadm, NFS, Samba, systemd, `nft` and the rest. A share it makes is an ordinary NFS or Samba share, a schedule is an ordinary systemd timer, and a copy is an ordinary `rsync` or snapshot send. What it adds is the automation: it knows what every host holds, checks a plan against that before anything runs, and writes the script for you, so you don't have to remember the commands or the order.
 
-- Have backups you have restored from, and a way into each machine that doesn't go through StorageForge (a console, IPMI, physical access).
-- Try it on something disposable first, and read the dry run before you apply anything.
-- Run it on your LAN behind its TLS proxy, not on the internet.
+So it is about as safe as running those commands yourself, and the same care applies. Every script shows what it would do before it does anything, so read that before you apply. Keep backups, and a way into each machine besides SSH, as you would anyway. Run it on your LAN behind its TLS proxy rather than on the internet.
 
-It is released under the [WTFPL](LICENSE), version 2, with no warranty: you use it at your own risk, and nobody who wrote it is liable for what it does. A good part of the code was written with AI assistance, and some features haven't been tested in the lab yet (see [How it is tested](#how-it-is-tested)).
+It is released under the [WTFPL](LICENSE), version 2, with no warranty. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
 
 ## Why it exists
 
