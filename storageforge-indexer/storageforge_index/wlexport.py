@@ -13,14 +13,10 @@ Apply inside StorageForge always goes through the signed runner; these files are
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import re
-import secrets
-import time
 
-from . import changes
+from . import changes, cloudinit
 from .steps_workloads import compose_model, incus_ports, labels_of, parse_publish
 from .when import now_text
 
@@ -160,7 +156,7 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
     """conn: the controller's database, which holds the key of a VM login's hash of nothing (export_key). Without one the key is
     empty: the hash is still of no password, but the same plan gives the same one on every controller."""
     items = model(plan)
-    key = export_key(conn) if conn is not None and any(i['kind'] == 'vm-create' for i in items) else b''
+    key = cloudinit.export_key(conn) if conn is not None and any(i['kind'] == 'vm-create' for i in items) else b''
     used = {i['kind'] for i in items}
     providers = []
     if used & {'container', 'stack'}:
@@ -211,44 +207,8 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
         elif i['kind'] == 'lxc':
             out.append(f'# LXC container {i["name"]} on {i["host"]}: plain LXC has no provider. Use the Bash export, or Incus')
         else:
-            out += _libvirt(rid, i, randhash(key, plan.get('id'), i['step_id'], i['user']) if i['kind'] == 'vm-create' else '')
+            out += _libvirt(rid, i, cloudinit.export_randhash(key, plan.get('id'), i['step_id'], i['user']) if i['kind'] == 'vm-create' else '')
     return _refs('\n\n'.join(out)) + '\n'
-
-
-EXPORT_KEY = 'cloudinit.export_key'
-CRYPT = './ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-
-
-def export_key(conn) -> bytes:
-    """The controller's key for the export's hashes of nothing, made the first time it is asked for."""
-    conn.execute('INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (:k, :v, :t, :a) ON CONFLICT (key) DO NOTHING',
-                 {'k': EXPORT_KEY, 'v': json.dumps(secrets.token_hex(32)), 't': int(time.time()), 'a': 'system'})
-    return bytes.fromhex(json.loads(conn.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': EXPORT_KEY})))
-
-
-def randhash(key: bytes, plan_id, step_id: str, user: str) -> str:
-    """A string in the shape of a SHA-512 crypt hash ($6$, 16 then 86 characters) that is the hash of no password: the login is not
-    locked, so OpenSSH without PAM (Alpine) takes its key, and no password opens it. vm-create makes its own from /dev/urandom on the
-    host; an export is made again on every download, and libvirt_cloudinit_disk.user_data is ForceNew, so here it is the same for the
-    same plan, step and user: HMAC-SHA512 under the controller's key, mapped to the crypt alphabet (256 is a multiple of 64)."""
-    msg = f'{plan_id if plan_id is not None else ""}\0{step_id}\0{user}'.encode()
-    raw = b''.join(hmac.new(key, msg + bytes([n]), hashlib.sha512).digest() for n in (0, 1))
-    c = ''.join(CRYPT[b & 63] for b in raw[:102])
-    return f'$6${c[:16]}${c[16:]}'
-
-
-def _vm_create_user_data(i: dict, hashed: str) -> str:
-    """The user-data t_vm_create writes on the host (steps_vm.py), byte for byte, with hashed in place of its random hash: sudo only
-    for sudo=nopasswd, Alpine's sudo package for it, and the guest agent's package and its start. The packages are joined with ','
-    alone, as the script's IFS=, join does."""
-    sudo = ', "sudo": "ALL=(ALL) NOPASSWD:ALL"' if i['sudo'] == 'nopasswd' else ''
-    want = (['"sudo"'] if i['sudo'] == 'nopasswd' and i['image'].startswith('alpine') else []) + (['"qemu-guest-agent"'] if i['agent'] else [])
-    pkgs = f', "packages": [{",".join(want)}]' if want else ''
-    if i['agent']:
-        pkgs += ', "runcmd": [["sh", "-c", "systemctl start qemu-guest-agent 2>/dev/null || { rc-update add qemu-guest-agent default; rc-service qemu-guest-agent start; }"]]'
-    q = lambda s: json.dumps(s)[1:-1]     # noqa: E731  the same text for what the field checks let through: no quote, backslash or non-ASCII
-    return (f'#cloud-config\n{{"hostname": "{q(i["name"])}", "manage_etc_hosts": true, "ssh_pwauth": false, "disable_root": true, "users": [{{"name": "{q(i["user"])}", '
-            f'"lock_passwd": false, "hashed_passwd": "{hashed}", "ssh_authorized_keys": ["{q(i["ssh_key"])}"]{sudo}}}]{pkgs}}}\n')
 
 
 def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
@@ -258,7 +218,9 @@ def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
         out.append(_block(f'resource "libvirt_volume" "{rid}_base"', [('attr', 'name', f'{i["name"]}-base.qcow2'), ('attr', 'pool', i['pool']), ('attr', 'source', i['source'])]))
         out.append(_block(f'resource "libvirt_volume" "{rid}_root"', [('attr', 'name', f'{i["name"]}-root.qcow2'), ('attr', 'pool', i['pool']),
                                                                         ('attr', 'base_volume_id', f'{REF}libvirt_volume.{rid}_base.id'), ('attr', 'size', i['disk_gb'] * 2**30)]))
-        user = _vm_create_user_data(i, hashed)
+        # vm-create's own document (Login only), with the export's hash of nothing in its slot
+        ud = cloudinit.render(None, {'name': i['name'], 'user': i['user'], 'ssh_key': i['ssh_key'], 'sudo': i['sudo'], 'image': i['image'], 'guest_agent': i['agent']}, 'tf-libvirt')
+        user = cloudinit.fill(ud.files['user-data'], {f'randhash:{i["user"]}': hashed}).decode()
         out.append(_block(f'resource "libvirt_cloudinit_disk" "{rid}_seed"', [('attr', 'name', f'{i["name"]}-seed.iso'), ('attr', 'pool', i['pool']), ('attr', 'user_data', user)]))
         disks.append([('attr', 'volume_id', f'{REF}libvirt_volume.{rid}_root.id')])
     elif i['kind'] == 'vm-iso':

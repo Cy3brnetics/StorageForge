@@ -195,8 +195,11 @@ case "$*" in *SHA512SUMS*) echo "$SUM  debian-13-genericcloud-amd64.qcow2" ;; *)
         (self.d / 'fake').mkdir()
 
     def run_fn(self, apply, **p):
-        params = changes.normalize(plan(task(**p)))['tasks'][0]['params']
+        t = changes.normalize(plan(task(**p)))['tasks'][0]
+        params = t['params']
+        # the words of ARGS, then the cloud-init the controller renders (args_of): user-data and network-config, as base64
         call = ' '.join(__import__('shlex').quote(str(params[a]) if not isinstance(params[a], bool) else ('1' if params[a] else '')) for a in steps_vm.ARGS)
+        call += ' ' + ' '.join(__import__('shlex').quote(w) for w in changes.EXTRA['vm-create']['args_of'](None, t))
         script = HARNESS + f'APPLY={int(apply)}\n' + steps_vm.bash() + f'\nt_vm_create {call}\nexit $((PROBLEMS > 0))\n'
         return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=120,
                               env={**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'LOG': str(self.d / 'log'), 'FAKE': str(self.d / 'fake'), 'SUM': self.sum})

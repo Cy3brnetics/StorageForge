@@ -9,6 +9,7 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 
 ### Internal
 - Golden files of the cloud-init each writer makes before templates: the seed of vm-create (by sudo, image and guest agent) and of os-install (by host keys, carried mounts and network), made by running their own Bash with fixed inputs, pve-vm's qm options, and the Terraform export's user_data. A plan saved before templates, with one step of every kind, keeps each step's plan_hash and, for every step but vm-create and os-install, its line in the plan script (CT-01a).
+- One cloud-init renderer, `cloudinit.py`, writes what each writer wrote before templates (the built-in *Login only*): vm-create's and os-install's user-data reach their script as base64 words and are decoded and filled on the host (the login's random hash, and os-install's host keys, mounts and network, which never leave the host), pve-vm's `qm set` options come from it, and the Terraform export takes vm-create's document from it. The seed bytes match the golden files; the script text of vm-create and os-install steps changes, pve-vm's and every other step's does not (CT-01b).
 
 ## 0.6.9 — 2026-11-27
 

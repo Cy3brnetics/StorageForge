@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import shlex
 
-from . import changes, pvenode
+from . import changes, cloudinit, pvenode
 from .changes import F
 
 KINDS = ['qemu', 'lxc']
@@ -209,15 +209,10 @@ pve_vm_make() { local url sums cos base keyf help unused
       try qm set "$vmid" --scsi0 "$unused" >/dev/null || return 1
     fi
     try qm resize "$vmid" scsi0 "${disk}G" >/dev/null || return 1
-    try qm set "$vmid" --ide2 "$store:cloudinit" --ciuser "$user" --ipconfig0 ip=dhcp --serial0 socket --vga serial0 >/dev/null || return 1
-    if [[ -n $key ]]; then
-      keyf=$tmp/key.pub; printf "%s\n" "$key" >"$keyf"
-      try qm set "$vmid" --sshkeys "$keyf" >/dev/null || return 1
-    fi
-  fi
+@PVE_CLOUDINIT@  fi
   return 0
 }
-"""
+""".replace('@PVE_CLOUDINIT@', cloudinit.pve_native_bash())      # Login only's qm set options, from the renderer (cloudinit.PVE_NATIVE)
 
 ANSIBLE_HEAD = ('APPLY=1; ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { :; }; skip() { echo "skip: $*"; }\n'
                 'doing() { echo "changed: $*"; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n')
@@ -229,11 +224,11 @@ def _vm_helpers() -> str:
     return changes.bash_fn(steps_vm.bash(), 'sf_vm_image', 'sf_vm_fetch')
 
 
-def ansible_of(fn: str, args: tuple, destructive=False):
-    def render(t):
+def ansible_of(fn: str, args: tuple, destructive=False, args_of=None):
+    def render(t, conn=None):
         q = shlex.quote
         p = t['params']
-        words = changes.words_of(p, args)
+        words = changes.words_of(p, args) + (args_of(conn, t) if args_of else [])
         task = changes.shell_task(t, ANSIBLE_HEAD + (_vm_helpers() if fn == 't_pve_vm' else '') + BASH + f'\n{fn} ' + ' '.join(q(w) for w in words) + '\n')
         if destructive:
             task.update(tags=['destructive'], when='storageforge_destructive | default(false) | bool')
@@ -478,12 +473,17 @@ def _vm_fields():
             F('onboot', 'bool', 'Start with the node'), F('start', 'bool', 'Start it now')]
 
 
+def _vm_args_of(conn, t) -> list[str]:
+    """More words for t_pve_vm: none for Login only, which Proxmox's own qm set options carry (an empty word would add '' to its line)."""
+    return []
+
+
 changes.CHECKS['pveiso'] = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:iso/[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}')
 changes.PREPARE.append(validate_vm)
 changes.LONG_RUN['pve-vm'] = lambda p: p.get('source') == 'image'     # a cloud image is downloaded and imported
 changes.register('pve-vm', {'group': 'Proxmox VE', 'label': 'Create a Proxmox VM', 'fields': _vm_fields(),
     'help': 'Created with qm on the node, so Proxmox shows it. From an ISO on the node it boots the installer. From a cloud image it downloads the image to a temporary folder, '
             'checks it against the publisher checksum, imports it as the disk and sets a cloud-init login for your key. An existing VMID is left alone.'},
-    VM_ARGS, _vm_title, check_vm, ansible_of('t_pve_vm', VM_ARGS))
+    VM_ARGS, _vm_title, check_vm, ansible_of('t_pve_vm', VM_ARGS, args_of=_vm_args_of), args_of=_vm_args_of)
 
 changes.EXTRA_BASH.append(BASH)

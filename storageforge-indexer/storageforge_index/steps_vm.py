@@ -10,15 +10,15 @@ A spec is a set of field values with a name: "server" or "desktop", or one of yo
 fields are filled from it when the plan is saved, so a saved plan says everything it does, and changing a spec later
 changes no plan that was saved with it.
 
-Every value reaches the script through the field checks in changes.CHECKS and as a shlex-quoted word. The cloud-init file
-is written by the script from those values, which the checks keep free of quotes, backslashes and line breaks.
+Every value reaches the script through the field checks in changes.CHECKS and as a shlex-quoted word. The cloud-init files
+are rendered in the controller (cloudinit.py) and reach the script as base64 words, which it decodes and fills the slots of.
 """
 from __future__ import annotations
 
 import re
 import shlex
 
-from . import changes, pvenode
+from . import changes, cloudinit, pvenode
 from .changes import F
 
 NS = 'https://storageforge.invalid/vm'      # the libvirt metadata namespace that marks a VM StorageForge made
@@ -138,9 +138,9 @@ vm_undo() { # the disks a failed t_vm_create made in this run (its made array), 
   local f; for f in "${made[@]}"; do [[ -e $f ]] && rm -f -- "$f"; done
   info "removed what this run had made: ${made[*]##*/}"
 }
-t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram=${7:-2048} disk=${8:-20} data=$9 pool=${10:-default} network=${11:-default} bridge=${12} firmware=${13:-bios} cpu=${14:-host-model} console=${15:-serial} user=${16:-admin} key=${17} sudo=${18:-nopasswd} autostart=${19} agent=${20}
+t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram=${7:-2048} disk=${8:-20} data=$9 pool=${10:-default} network=${11:-default} bridge=${12} firmware=${13:-bios} cpu=${14:-host-model} console=${15:-serial} user=${16:-admin} key=${17} sudo=${18:-nopasswd} autostart=${19} agent=${20} userdata=${21:-} netconf=${22:-}
   not_on_pve || return 0
-  local V="virsh -c qemu:///system" c sums='' dir net root f i=0 d files=() need base want have fmt seed tool
+  local V="virsh -c qemu:///system" c sums='' dir net root f i=0 d files=() need base have fmt seed tool
   for c in virsh virt-install qemu-img curl sha256sum sha512sum; do
     command -v "$c" >/dev/null || { later "$c is not installed: the VM needs the libvirt client tools (virt-install, qemu-img) and curl"; return 0; }
   done
@@ -150,6 +150,7 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
     return 0
   fi
   [[ -n $key ]] || { conflict "no SSH key for $user: nothing could log in to $name"; return 0; }
+  [[ -n $userdata ]] || { conflict "the cloud-init StorageForge renders for $name is not in this script: generate the script again"; return 0; }
   if [[ $image == custom ]]; then
     [[ -n $url && -n $sum ]] || { conflict "a custom image needs its URL and its checksum"; return 0; }
   else
@@ -195,28 +196,22 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
     i=$((i + 1)); made+=("$dir/$name-data$i.qcow2"); try qemu-img create -q -f qcow2 "$dir/$name-data$i.qcow2" "${d}G" || { vm_undo; return 0; }
     diskargs+=(--disk "path=$dir/$name-data$i.qcow2,format=qcow2,bus=virtio,serial=sf-data$i")
   done
-  # cloud-init: JSON is YAML too, and every value here passed the field checks of the plan, which allow no quote or backslash
-  local cd; cd=$(mktemp -d); local sudoline=''
-  [[ $sudo == nopasswd ]] && sudoline=', "sudo": "ALL=(ALL) NOPASSWD:ALL"'
-  # Alpine cloud images have no sudo: cloud-init installs it on first boot, or the sudo rule is for nothing
-  local pkgs='' want=()
-  [[ $sudo == nopasswd && $image == alpine* ]] && want+=('"sudo"')
-  # the guest agent: systemd starts it when its channel is there, OpenRC once it is added to a runlevel
-  [[ -n $agent ]] && want+=('"qemu-guest-agent"')
-  ((${#want[@]})) && pkgs=", \"packages\": [$(IFS=,; echo "${want[*]}")]"
-  [[ -n $agent ]] && pkgs+=', "runcmd": [["sh", "-c", "systemctl start qemu-guest-agent 2>/dev/null || { rc-update add qemu-guest-agent default; rc-service qemu-guest-agent start; }"]]'
-  # not a locked account: OpenSSH without PAM (Alpine) refuses a key for one. Its password is a hash of nothing anyone
-  # knows, made here for this VM, so the key is the only way in
-  local rnd; rnd=$(LC_ALL=C tr -dc A-Za-z0-9./ < <(head -c 4000 /dev/urandom))
-  ((${#rnd} >= 102)) || { rm -rf "$cd"; vm_undo; conflict "could not read enough from /dev/urandom"; return 0; }
-  printf '#cloud-config\n{"hostname": "%s", "manage_etc_hosts": true, "ssh_pwauth": false, "disable_root": true, "users": [{"name": "%s", "lock_passwd": false, "hashed_passwd": "%s", "ssh_authorized_keys": ["%s"]%s}]%s}\n' \
-    "$name" "$user" "\$6\$${rnd:0:16}\$${rnd:16:86}" "$key" "$sudoline" "$pkgs" >"$cd/user-data"
+  # cloud-init, as the controller rendered it (cloudinit.py): each file comes as a base64 word and is decoded into a 0600 file, never
+  # written by Bash. The login's password is a hash of nothing anyone knows, made here for this VM (its slot), so the key is the only
+  # way in: not a locked account, which OpenSSH without PAM (Alpine) refuses a key for
+  local cd; cd=$(mktemp -d)
+  sf_ci_put "$cd/user-data" "$userdata" && sf_ci_fill "$cd/user-data" || { rm -rf "$cd"; vm_undo; return 0; }
   printf 'instance-id: sf-%s-%s\nlocal-hostname: %s\n' "$name" "$STAMP" "$name" >"$cd/meta-data"
+  local cfiles=("$cd/user-data" "$cd/meta-data")
+  if [[ -n $netconf ]]; then
+    sf_ci_put "$cd/network-config" "$netconf" || { rm -rf "$cd"; vm_undo; return 0; }
+    cfiles+=("$cd/network-config")
+  fi
   made+=("$seed")
   for tool in xorriso genisoimage mkisofs; do command -v $tool >/dev/null && break; tool=; done
   case $tool in
-    xorriso) try xorriso -as mkisofs -quiet -volid cidata -joliet -rock -o "$seed" "$cd/user-data" "$cd/meta-data" 2>/dev/null || { rm -rf "$cd"; vm_undo; return 0; } ;;
-    genisoimage|mkisofs) try $tool -quiet -volid cidata -joliet -rock -o "$seed" "$cd/user-data" "$cd/meta-data" || { rm -rf "$cd"; vm_undo; return 0; } ;;
+    xorriso) try xorriso -as mkisofs -quiet -volid cidata -joliet -rock -o "$seed" "${cfiles[@]}" 2>/dev/null || { rm -rf "$cd"; vm_undo; return 0; } ;;
+    genisoimage|mkisofs) try $tool -quiet -volid cidata -joliet -rock -o "$seed" "${cfiles[@]}" || { rm -rf "$cd"; vm_undo; return 0; } ;;
     *) rm -rf "$cd"; vm_undo; conflict "no xorriso, genisoimage or mkisofs here, to write the cloud-init seed: install one (xorriso is in every distro)"; return 0 ;;
   esac
   rm -rf "$cd"
@@ -265,8 +260,9 @@ def _catalog_case() -> str:
 
 
 def bash() -> str:
+    """vm-create's functions, with the cloud-init kit t_vm_create calls: a script or an export that holds them holds the kit too."""
     return (BASH.replace('@CATALOG@', _catalog_case()).replace('@ISOLATED@', ISOLATED)
-            .replace('"$SF_VM_NS"', shlex.quote(NS)))
+            .replace('"$SF_VM_NS"', shlex.quote(NS))) + cloudinit.BASH
 
 
 # ── specs ───────────────────────────────────────────────────────────
@@ -425,10 +421,16 @@ def _check(conn, c, h, p, say):
     say('note', 'nothing already there is written over: an existing disk or VM of that name is a conflict')
 
 
-def _ansible(t):
+def _args_of(conn, t) -> list[str]:
+    """The cloud-init of the VM, rendered here, as two base64 words after the 20 of ARGS: user-data, and network-config or an empty word."""
+    r = cloudinit.render(None, t['params'], 'vm-create')
+    return [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
+
+
+def _ansible(t, conn=None):
     q = shlex.quote
     p = t['params']
-    call = ' '.join(q(w) for w in changes.words_of(p, ARGS))
+    call = ' '.join(q(w) for w in changes.words_of(p, ARGS) + _args_of(conn, t))
     head = (pvenode.NOT_ON_PVE_BASH + '\n' + 'APPLY=1; STAMP=$(date +%Y%m%d-%H%M%S); ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { :; }\n'
             'doing() { :; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n')
     return changes.shell_task(t, head + bash() + f'\nt_vm_create {call}\n')
@@ -442,6 +444,6 @@ def _title(p):
 changes.register('vm-create', {'group': 'Workloads', 'label': 'Create a VM from a cloud image', 'fields': FIELDS,
     'help': 'A cloud image checked against its checksum, copied to a new disk, with a cloud-init login for your SSH key. A spec fills the empty fields. '
             'Nothing already there is written over.'},
-    ARGS, _title, _check, _ansible)
+    ARGS, _title, _check, _ansible, args_of=_args_of)
 changes.EXTRA_BASH.append(bash())
 changes.PREPARE.append(expand)

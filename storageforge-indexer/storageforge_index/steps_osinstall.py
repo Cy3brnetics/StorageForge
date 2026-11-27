@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import shlex
 
-from . import changes, steps_vm
+from . import changes, cloudinit, steps_vm
 from .changes import F
 
 # Alpine's image starts from a BIOS boot sector and has no EFI partition
@@ -201,7 +201,7 @@ sf_os_mounts() { # the data filesystems of this system as cloud-init mounts: wha
   awk '$1 !~ /^#/ && NF >= 4 && $2 ~ /^\// && $2 != "/" && $2 !~ /^\/(boot|efi|proc|sys|dev|run|tmp|var\/tmp)(\/|$)/ && $1 ~ /^(UUID|LABEL|PARTUUID|PARTLABEL)=|^\/dev\/disk\/by-/ && $3 ~ /^(ext[234]|xfs|btrfs|vfat|exfat|ntfs|ntfs3|f2fs)$/ { o = $4; if (o !~ /(^|,)nofail(,|$)/) o = o ",nofail"; gsub(/["\\]/, "", $0); printf "%s[\"%s\", \"%s\", \"%s\", \"%s\", \"0\", \"2\"]", (n++ ? ", " : ""), $1, $2, $3, o }' "${SF_FSTAB:-/etc/fstab}" 2>/dev/null
 }
 
-t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 key=$8 sudo=${9:-nopasswd} hostkeys=${10:-same} network=${11:-same} carry=${12:-mount} scratch=${13:-/var/tmp}
+t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 key=$8 sudo=${9:-nopasswd} hostkeys=${10:-same} network=${11:-same} carry=${12:-mount} scratch=${13:-/var/tmp} userdata=${14:-} netconf=${15:-}
   local c='' sums='' base='' raw='' have='' dump='' root='' big=0 p='' n='' s='' z='' t='' u='' esp='' num='' made=() m='' free=0 need=0 loader='' order='' new='' seed='' fs='' var='' line=''
   local BIOS=21686148-6449-6E6F-744E-656564454649 ESP=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
   local sb='' trust=''
@@ -216,6 +216,7 @@ t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 ke
     return 0
   fi
   [[ -z $(sf_os_entry "$name") ]] || { conflict "a boot entry @LABEL@$name is here with no partitions of its own: remove it first (os-remove)"; return 0; }
+  [[ -n $userdata ]] || { conflict "the cloud-init StorageForge renders for $name is not in this script: generate the script again"; return 0; }
   if [[ $image == custom ]]; then
     [[ -n $url && -n $sum ]] || { conflict "a custom image needs its URL and its checksum"; return 0; }
   else
@@ -324,21 +325,27 @@ t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 ke
   fi
   install -d -m 0700 "$seed"
   printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$name" "$(date +%s)" "$name" >"$seed/meta-data"
-  { printf '#cloud-config\n{"hostname": "%s", "preserve_hostname": false, "growpart": {"mode": "off"}, "users": [{"name": "%s", "shell": "/bin/bash", "lock_passwd": true, "ssh_authorized_keys": ["%s"]' "$name" "$user" "$key"
-    [[ $sudo == nopasswd ]] && printf ', "sudo": "ALL=(ALL) NOPASSWD:ALL"'
-    printf '}]'
-    if [[ $hostkeys == same ]]; then
-      printf ', "ssh_deletekeys": false, "ssh_keys": {'; c=''
-      for line in /etc/ssh/ssh_host_*_key; do [[ -r $line && -r $line.pub ]] || continue; t=${line##*/ssh_host_}; t=${t%_key}
-        printf '%s"%s_private": %s, "%s_public": %s' "$c" "$t" "$(sf_os_json "$line")" "$t" "$(sf_os_json "$line.pub")"; c=', '; done
-      printf '}'
-    fi
-    if [[ $carry == mount ]]; then line=$(sf_os_mounts); [[ -n $line ]] && printf ', "mounts": [%s]' "$line"; fi
-    printf '}\n'; } >"$seed/user-data"
+  # the user-data the controller rendered (cloudinit.py), decoded from its base64 word into a 0600 file, with this host's own facts in
+  # its slots: the SSH host keys and the data mounts are read and written here, and never leave it
+  local hostkeys_json='' mounts_json=''
+  if [[ $hostkeys == same ]]; then
+    hostkeys_json=', "ssh_deletekeys": false, "ssh_keys": {'; c=''
+    for line in /etc/ssh/ssh_host_*_key; do [[ -r $line && -r $line.pub ]] || continue; t=${line##*/ssh_host_}; t=${t%_key}
+      hostkeys_json+=$(printf '%s"%s_private": %s, "%s_public": %s' "$c" "$t" "$(sf_os_json "$line")" "$t" "$(sf_os_json "$line.pub")"); c=', '; done
+    hostkeys_json+='}'
+  fi
+  if [[ $carry == mount ]]; then line=$(sf_os_mounts); if [[ -n $line ]]; then mounts_json=", \"mounts\": [$line]"; fi; fi
+  if ! { sf_ci_put "$seed/user-data" "$userdata" && sf_ci_fill "$seed/user-data" "os-hostkeys=$hostkeys_json" "os-mounts=$mounts_json"; }; then
+    rm -f -- "$seed/user-data"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; return 0
+  fi
   chmod 0600 "$seed/user-data"
-  if [[ $network != dhcp ]]; then
+  # network same or fixed: the network this host has now, read here (network dhcp renders none, and the image asks DHCP itself)
+  if [[ -n $netconf ]]; then
     if line=$(sf_os_network "$network"); then
-      printf '%s\n' "$line" >"$seed/network-config"; info "network: $(sed 's/.*"lan": //; s/}}$//' <<<"$line")"
+      if ! { sf_ci_put "$seed/network-config" "$netconf" "$(umask)" && sf_ci_fill "$seed/network-config" "os-network=$line"; }; then
+        rm -f -- "$seed/network-config"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; return 0
+      fi
+      info "network: $(sed 's/.*"lan": //; s/}}$//' <<<"$line")"
       # a DHCP server knows a machine by what its client says it is, and two systems say it differently
       [[ $line == *dhcp4* ]] && info "its address comes from DHCP, and the DHCP server may give the new system another one than this system has: 'fixed' keeps this one"
       [[ $line == *dhcp4* || $line == *nameservers* ]] || info "no name server could be read here (this system asks a resolver of its own): the new system has none until one is set in it"
@@ -426,7 +433,8 @@ t_os_remove() { local name=$1 e='' parts='' p='' disk='' n='' root=''
 
 
 def bash() -> str:
-    return BASH.replace('@LABEL@', LABEL).replace('@NAMEMAX@', str(NAME_MAX)).replace('@SCRATCH@', str(SCRATCH_GIB))
+    """os-install's functions, with the cloud-init kit t_os_install calls (steps_vm.bash() carries it too: one body, defined twice)."""
+    return BASH.replace('@LABEL@', LABEL).replace('@NAMEMAX@', str(NAME_MAX)).replace('@SCRATCH@', str(SCRATCH_GIB)) + cloudinit.BASH
 
 
 def _check_install(conn, c, h, p, say):
@@ -463,11 +471,18 @@ def _check_running(conn, c, h, p, say):
     say('note', f'the steps after this one run only where {p["name"]} is the system that was started: in any other, the plan stops here and changes nothing')
 
 
-def _ansible(fn: str, args: tuple):
-    def render(t):
+def _install_args_of(conn, t) -> list[str]:
+    """The first boot of the new system, rendered here, as two base64 words after the 13 of INSTALL_ARGS: user-data, and
+    network-config (its slot for this host's network) or an empty word for network dhcp."""
+    r = cloudinit.render(None, t['params'], 'os-install')
+    return [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
+
+
+def _ansible(fn: str, args: tuple, args_of=None):
+    def render(t, conn=None):
         q = shlex.quote
         p = t['params']
-        call = ' '.join(q(w) for w in changes.words_of(p, args))
+        call = ' '.join(q(w) for w in changes.words_of(p, args) + (args_of(conn, t) if args_of else []))
         head = changes.ansible_head('doing() { :; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n')
         return changes.shell_task(t, head + steps_vm.bash() + bash() + f'\n{fn} {call}\n')
     return render
@@ -480,7 +495,7 @@ def _image(p):
 changes.register('os-install', {'group': 'Systems', 'label': 'Install a second system beside this one', 'destructive': True, 'fields': INSTALL_FIELDS,
     'help': 'A distribution\'s cloud image, checked against its checksum, on unpartitioned space or a blank disk, with an EFI partition of its own. '
             'The running system is not written to. UEFI only. Start it with an os-boot step.'},
-    INSTALL_ARGS, lambda p: f'Install {p["name"]} ({_image(p)}) on {p["disk"]}', _check_install, _ansible('t_os_install', INSTALL_ARGS))
+    INSTALL_ARGS, lambda p: f'Install {p["name"]} ({_image(p)}) on {p["disk"]}', _check_install, _ansible('t_os_install', INSTALL_ARGS, _install_args_of), args_of=_install_args_of)
 
 changes.register('os-boot', {'group': 'Systems', 'label': 'Choose which system starts', 'fields': [
     F('name', 'vmname', 'System', required=True), F('when', 'choice', 'Start it', options=['once', 'always', 'never'], default='once'),
