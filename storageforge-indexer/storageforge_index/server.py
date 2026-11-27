@@ -385,7 +385,7 @@ class App:
 
     def _security(self):
         """Timelocks that have waited long enough, and hosts due for a reading. Each run on a host can take a while, so not on the alerts thread."""
-        def body():
+        def security_pass():
             done = security.tick(self.db)
             done['infra'] = inframeasure.tick(self.db)
             done['devices'] = netdevice.tick(self.db)
@@ -395,7 +395,7 @@ class App:
             done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
             if any(done.values()):
                 self.alerts_wake.set()
-        _repeat(body, lambda: time.sleep(60), first=lambda: time.sleep(60))
+        _repeat(security_pass, lambda: time.sleep(60), first=lambda: time.sleep(60))
 
     @staticmethod
     def canonical(conn, host: str) -> str:
@@ -583,10 +583,10 @@ class App:
         _repeat(self.nightly_once, until_the_hour, first)
 
     def _schedule(self, interval: int | None):
-        def body():
+        def schedule_pass():
             for h in self.due_hosts(interval):
                 self.enqueue(h, 'scheduler')
-        _repeat(body, lambda: time.sleep(min(interval or SCHEDULE_TICK, SCHEDULE_TICK)))
+        _repeat(schedule_pass, lambda: time.sleep(min(interval or SCHEDULE_TICK, SCHEDULE_TICK)))
 
 
 class _FromProxy:
