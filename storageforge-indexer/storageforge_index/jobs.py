@@ -606,11 +606,7 @@ def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
         raise ValueError('this job has no extent dedup')
     res = deploy.run(db, j['runner'], ACTIONS[verb](jid), kind='job-action', ref=f'{jid}:{verb}', mode='apply',
                      actor=actor, timeout=600)
-    if verb in ('pause', 'resume') and res['status'] == 'ok':
-        conn.execute('UPDATE jobs SET paused = :p WHERE job_id = :j', {'p': 1 if verb == 'pause' else 0, 'j': jid})
-    if verb == 'snapshots' and res['status'] == 'ok':
-        res['snapshots'] = sorted((json.loads(l) for l in res['output'].splitlines() if l.startswith('{')),
-                                  key=lambda s: -s['time'])
+    snapjobs.after_action(conn, jid, verb, res)
     return res
 
 
@@ -621,12 +617,7 @@ def browse(db, conn: Conn, jid: str, snapshot: str, rel: str, actor: str) -> dic
     _snap_args(snapshot, rel)
     res = deploy.run(db, j['runner'], f'exec {deploy.JOBBIN} ls {jid} {shlex.quote(snapshot)} {shlex.quote(rel)}',
                      kind='job-action', ref=f'{jid}:ls', mode='apply', actor=actor, timeout=120)
-    entries = []
-    for line in res['output'].splitlines():
-        parts = line.split('\t')
-        if len(parts) == 4 and parts[0] in ('d', 'f', 'l'):
-            entries.append({'type': parts[0], 'size': int(parts[1] or 0), 'mtime': int(float(parts[2] or 0)), 'name': parts[3]})
-    return {'job': jid, 'snapshot': snapshot, 'path': rel, 'entries': entries,
+    return {'job': jid, 'snapshot': snapshot, 'path': rel, 'entries': snapjobs.parse_entries(res['output']),
             'error': None if res['status'] == 'ok' else res['output'][-500:]}
 
 

@@ -38,6 +38,34 @@ def is_imported(j: dict) -> bool:
     return bool((j.get('spec') or {}).get('imported'))
 
 
+# ── shared with deployed jobs (jobs.py) ─────────────────────────────
+def parse_entries(output: str) -> list[dict]:
+    """The folder listing a browse printed, one 'type<TAB>size<TAB>mtime<TAB>name' line per entry (what find -printf '%y %s %T@ %f' prints, tab-separated).
+    A line that is not one of those, or whose size or time is not a number, is left out."""
+    entries = []
+    for line in output.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 4 and parts[0] in ('d', 'f', 'l'):
+            try:
+                entries.append({'type': parts[0], 'size': int(parts[1] or 0), 'mtime': int(float(parts[2] or 0)), 'name': parts[3]})
+            except (ValueError, OverflowError):
+                continue
+    return entries
+
+
+def after_action(conn: Conn, jid: str, verb: str, res: dict) -> list[dict] | None:
+    """What a job action leaves behind once the host answered ok: pause and resume set the job's paused flag, snapshots puts the list it
+    printed, newest first, in res['snapshots'] and returns it. None when there is no list."""
+    if res['status'] != 'ok':
+        return None
+    if verb in ('pause', 'resume'):
+        conn.execute('UPDATE jobs SET paused = :p WHERE job_id = :j', {'p': 1 if verb == 'pause' else 0, 'j': jid})
+    if verb == 'snapshots':
+        res['snapshots'] = sorted((json.loads(l) for l in res['output'].splitlines() if l.startswith('{')), key=lambda s: -s['time'])
+        return res['snapshots']
+    return None
+
+
 def job_key(host: str, tool: str, config: str) -> str:
     return f'x-{"rs" if tool == "rsnapshot" else "sn"}-{uuid.uuid5(RUN_NS, f"{host_slug(host)}|{tool}|{config}").hex[:12]}'
 
@@ -408,11 +436,8 @@ def script(j: dict, verb: str) -> str:
 
 def action(db, conn: Conn, j: dict, verb: str, actor: str) -> dict:
     res = deploy.run(db, j['runner'], script(j, verb), kind='job-action', ref=f'{j["id"]}:{verb}', mode='apply', actor=actor, timeout=600)
-    if verb in ('pause', 'resume') and res['status'] == 'ok':
-        conn.execute('UPDATE jobs SET paused = :p WHERE job_id = :j', {'p': 1 if verb == 'pause' else 0, 'j': j['id']})
-    if verb == 'snapshots' and res['status'] == 'ok':
-        snaps = sorted((json.loads(l) for l in res['output'].splitlines() if l.startswith('{')), key=lambda s: -s['time'])
-        res['snapshots'] = snaps
+    snaps = after_action(conn, j['id'], verb, res)
+    if snaps is not None:
         _note_runs(conn, j['id'], {'snapshots': snaps})
     return res
 
@@ -441,12 +466,8 @@ def browse(db, conn: Conn, j: dict, snapshot: str, rel: str, actor: str) -> dict
     res = deploy.run(db, j['runner'], HEAD + f'BASE={q(base)} REL={q(rel or "")}\n' + _INSIDE +
                      r"""find "$t" -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) -printf '%y\t%s\t%T@\t%f\n' | sort -t$'\t' -k4 | head -n 3000""" + '\n',
                      kind='job-action', ref=f'{j["id"]}:ls', mode='apply', actor=actor, timeout=120)
-    entries = []
-    for line in res['output'].splitlines():
-        parts = line.split('\t')
-        if len(parts) == 4 and parts[0] in ('d', 'f', 'l'):
-            entries.append({'type': parts[0], 'size': int(parts[1] or 0), 'mtime': int(float(parts[2] or 0)), 'name': parts[3]})
-    return {'job': j['id'], 'snapshot': snapshot, 'path': rel, 'entries': entries, 'error': None if res['status'] == 'ok' else res['output'][-500:]}
+    return {'job': j['id'], 'snapshot': snapshot, 'path': rel, 'entries': parse_entries(res['output']),
+            'error': None if res['status'] == 'ok' else res['output'][-500:]}
 
 
 def original_of(spec: dict, rel: str) -> str:

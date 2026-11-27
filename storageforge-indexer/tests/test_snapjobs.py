@@ -581,5 +581,33 @@ class Scripts(unittest.TestCase):
         self.assertEqual(conf.read_text(), before_fail)
 
 
+class SharedWithDeployedJobs(unittest.TestCase):
+    """A deployed job and an imported one read a folder listing and finish an action through the same two helpers."""
+    def test_a_listing_keeps_each_entry_and_leaves_out_lines_it_cannot_read(self):
+        out = 'd\t4096\t1700000000.5\tetc\nf\t12\t1700000001\ta b.txt\nl\t\t\tlink\nx\t1\t1\tbad\nf\t1\t1\nf\tbig\t1\tnot-a-size\nf\t1\tinf\tnot-a-time\n'
+        self.assertEqual(snapjobs.parse_entries(out), [{'type': 'd', 'size': 4096, 'mtime': 1700000000, 'name': 'etc'},
+                                                       {'type': 'f', 'size': 12, 'mtime': 1700000001, 'name': 'a b.txt'},
+                                                       {'type': 'l', 'size': 0, 'mtime': 0, 'name': 'link'}])
+
+    def test_pause_sets_the_flag_and_snapshots_come_back_newest_first_for_both_kinds(self):
+        out = '{"name": "daily.1", "time": 5}\nnoise\n{"name": "daily.0", "time": 9}\n'
+        deployed = {'id': 'p1-s1', 'runner': 'r', 'method': 'rsnapshot', 'spec': {}}
+        imported = {'id': 'imp1', 'runner': 'pi', 'method': 'rsnapshot', 'spec': {'imported': True}}
+        for j in (deployed, imported):
+            conn = mock.Mock()
+            with mock.patch.object(jobs, 'get', return_value=j), mock.patch.object(snapjobs, 'script', return_value='true'), \
+                    mock.patch.object(snapjobs, '_note_runs') as noted, mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': out}):
+                jobs.action(None, conn, j['id'], 'pause', 'me')
+                conn.execute.assert_called_once_with('UPDATE jobs SET paused = :p WHERE job_id = :j', {'p': 1, 'j': j['id']})
+                res = jobs.action(None, conn, j['id'], 'snapshots', 'me')
+            self.assertEqual([s['name'] for s in res['snapshots']], ['daily.0', 'daily.1'])
+            self.assertEqual(noted.call_count, 1 if j is imported else 0)      # only an imported job learns its runs from the list
+            conn = mock.Mock()
+            with mock.patch.object(jobs, 'get', return_value=j), mock.patch.object(snapjobs, 'script', return_value='true'), \
+                    mock.patch.object(deploy, 'run', return_value={'status': 'failed', 'output': 'no'}):
+                res = jobs.action(None, conn, j['id'], 'resume', 'me')
+            conn.execute.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

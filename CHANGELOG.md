@@ -6,11 +6,13 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 
 ### Changed
 - Saving a move plan, a change plan or a storage task checks that no other one has its name while it holds the database's write lock, so two saves of one new name at the same moment can no longer both be stored; the second is refused as a name clash, as a later save always was (BE-67).
+- Browsing a snapshot of a deployed or imported job leaves out a line of the host's listing whose size or time is not a number, where before such a line failed the whole browse with Python's own error text. `find -printf` always prints numbers, so this only matters for a broken or odd host (BE-70).
 
 ### Internal
 - Move plans, change plans and storage tasks are saved through one `planstore.save` (the name clash check, the update or insert, in one transaction). Each kind keeps its own normalising, its own reads and its own error texts ("a plan named", "a task named", "no move plan #", "no change plan #", "no task #") (BE-67).
 - The deploy routes read one table of deployable kinds (`server.DEPLOYABLES`: how each loads, its fingerprint, whether it holds raw commands, its second hops and its send receivers) in place of four if-chains and the tuple of kinds a retry accepts. Each reader keeps the errors it caught before, and building a deploy's runs stays per kind. The scheduler's script builder finds a change or move plan by name through `_plan_id`, keeping "change plan" and "move plan" in its errors (BE-68).
 - The route modules take two helpers from the shared route context: `ctx.audited`, the audit-and-answer of the security actions that `routes_security.py` and `routes_secplus.py` each defined (no row for a preview, 200 when it went well, else 409), and `ctx.download`, the attachment response of the eleven script and plan downloads. Every route keeps its path, its status codes, its file name and its media type (BE-69).
+- Deployed jobs and imported snapshot jobs read a browse's folder listing through one `snapjobs.parse_entries` and finish an action through one `snapjobs.after_action` (the paused flag after pause or resume, the snapshot list newest first after snapshots). An imported job still records its runs from that list; a deployed job still checks cutover and dedupe first. The snapshot name and path checks stay apart, since each follows its own host side (BE-70).
 
 ## 0.6.6 — 2026-11-27
 
