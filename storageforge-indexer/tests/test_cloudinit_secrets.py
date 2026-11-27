@@ -218,7 +218,7 @@ class SlotsInBash(unittest.TestCase):
         self.assertEqual(secretstore.sha512_crypt('a password', setting=f'$6${crypt_salt(h)}'), h)
         argv = self.log.read_text()
         self.assertIn('openssl passwd -6 -stdin', argv)
-        self.assertNotIn('a password', argv, 'through a file and a pipe, never the command line')
+        self.assertNotIn('a password', argv, 'from the file on its stdin, never the command line')
 
     def test_the_controller_hash_comes_first(self):
         h = secretstore.sha512_crypt('pw')

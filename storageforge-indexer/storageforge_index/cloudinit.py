@@ -25,7 +25,7 @@ Slots. A value that exists only where the step runs is written as a marker, @@SF
     os-network      os-install: this host's network, as network-config
     pwhash:NAME     a template user's password: the sha512-crypt hash of vault secret NAME. An apply hashes it in the controller and sends
                     only the hash (NAME.crypt, secretstore.stream); a script run on its own finds the cleartext vault send-secret left
-                    and hashes it on the host with openssl, through a file and a pipe. A cleartext newer than NAME.crypt wins: the
+                    and hashes it on the host with openssl, from the file on its stdin. A cleartext newer than NAME.crypt wins: the
                     hash an apply left stays in /run until reboot, and must not outlive a value sent or rotated after it
     b64:NAME        a template file's contents: vault secret NAME as it is stored (the delivery's newline taken off), in base64
 
