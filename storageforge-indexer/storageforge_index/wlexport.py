@@ -96,7 +96,7 @@ def model(plan: dict) -> list[dict]:
                 img = steps_vm.IMAGES.get(p['image'])
                 vm.update(source=p['image_url'] if p['image'] == 'custom' else (img[1] if img else ''), disk_gb=int(p['disk_gb'] or 20),
                           user=p['user'] or 'admin', ssh_key=p['ssh_key'], firmware=p['firmware'] or 'bios', image=p['image'] or '',
-                          sudo=p['sudo'] or 'nopasswd', agent=bool(p.get('guest_agent')))
+                          sudo=p['sudo'] or 'nopasswd', agent=bool(p.get('guest_agent')), cloudinit=(p.get('cloudinit') or '').split(':')[0])
             elif k == 'vm-iso':
                 iso = steps_vmiso.ISOS.get(p['iso'])
                 vm.update(iso=p['iso_url'] if p['iso'] == 'custom' else '', iso_list=iso[1] if iso else '', disk_gb=int(p['disk_gb'] or 32), firmware=p['firmware'] or 'bios')
@@ -221,7 +221,12 @@ def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
         # vm-create's own document (Login only), with the export's hash of nothing in its slot
         ud = cloudinit.render(None, {'name': i['name'], 'user': i['user'], 'ssh_key': i['ssh_key'], 'sudo': i['sudo'], 'image': i['image'], 'guest_agent': i['agent']}, 'tf-libvirt')
         user = cloudinit.fill(ud.files['user-data'], {f'randhash:{i["user"]}': hashed}).decode()
-        out.append(_block(f'resource "libvirt_cloudinit_disk" "{rid}_seed"', [('attr', 'name', f'{i["name"]}-seed.iso'), ('attr', 'pool', i['pool']), ('attr', 'user_data', user)]))
+        seed = [('attr', 'name', f'{i["name"]}-seed.iso'), ('attr', 'pool', i['pool']), ('attr', 'user_data', user)]
+        if i['cloudinit'] and i['cloudinit'].lower() != 'login-only':
+            # the step's template is delivered by its script; the export carries it from CT-10b, until then only the login
+            seed.insert(0, ('comment', f'the step\'s cloud-init template {i["cloudinit"]} is not exported yet: this seed holds only the login, '
+                                       'and the VM the plan\'s script makes also gets what the template says'))
+        out.append(_block(f'resource "libvirt_cloudinit_disk" "{rid}_seed"', seed))
         disks.append([('attr', 'volume_id', f'{REF}libvirt_volume.{rid}_root.id')])
     elif i['kind'] == 'vm-iso':
         out.append(_block(f'resource "libvirt_volume" "{rid}_root"', [('attr', 'name', f'{i["name"]}-root.qcow2'), ('attr', 'pool', i['pool']), ('attr', 'size', i['disk_gb'] * 2**30)]))

@@ -333,6 +333,19 @@ class Seed(Base):
         self.assertNotIn('the VM may not read its seed', r.stdout)
 
 
+class Export(Base):
+    """The Terraform export carries a step's template from CT-10b. Until then its seed holds the login only, and says so."""
+
+    def test_the_export_says_the_template_is_left_out(self):
+        from storageforge_index import wlexport
+        saved = self.saved(vm())
+        hcl = wlexport.terraform(saved, conn=self.conn)
+        self.assertIn("# the step's cloud-init template web-base@1 is not exported yet: this seed holds only the login", hcl)
+        self.assertNotIn('nginx', hcl)
+        plain = wlexport.terraform({**saved, 'tasks': [{**saved['tasks'][0], 'params': {**saved['tasks'][0]['params'], 'cloudinit': '', 'cloudinit_values': ''}}]}, conn=self.conn)
+        self.assertNotIn('cloud-init template', plain)
+
+
 class Clone(test_vm.Clone):
     """vm clone --set cloudinit=NAME: host migration's first boot is a vm-create step, so it takes a template from here."""
 
