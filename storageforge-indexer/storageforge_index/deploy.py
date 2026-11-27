@@ -240,7 +240,7 @@ if id "$U" >/dev/null 2>&1; then
   userdel -r "$U" 2>/dev/null || userdel "$U"
 fi
 rm -rf /var/lib/storageforge/deploy
-echo "deploy access removed (installed jobs keep running on their timers; remove them first to stop them)"
+echo "deploy access removed. Jobs installed on this host keep running on their timers (remove them first to stop them), but a job or snapshot send that logs in to this host from another one used this account and stops: move or remove those first"
 """
 
 

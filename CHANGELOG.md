@@ -11,8 +11,13 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 - The agent reads compressed journal fields with ruzstd 0.9.1 in place of 0.8.2, which limits the memory a crafted zstd frame can make it allocate (RUSTSEC-2026-0344). Only root on the host can write the journal files the agent reads, so no one below root could reach this.
 
 ### Changed
+- Removing deploy access, in its dialog and in the message the removal script prints, says that a job or snapshot send that logs in to the host from another one stops with it, since it used the account being removed. Jobs installed on the host itself keep running on their timers, as before.
 - Saving a move plan, a change plan or a storage task checks that no other one has its name while it holds the database's write lock, so two saves of one new name at the same moment can no longer both be stored; the second is refused as a name clash, as a later save always was (BE-67).
 - Browsing a snapshot of a deployed or imported job leaves out a line of the host's listing whose size or time is not a number, where before such a line failed the whole browse with Python's own error text. `find -printf` always prints numbers, so this only matters for a broken or odd host (BE-70).
+
+### Docs
+- The README is rewritten, each claim checked against the code: StorageForge drives the tools a host already has over SSH and its own part is the automation; what it takes over from a host as it is; what it leaves on a host and what still needs the controller (LUKS and rclone crypt keys, certificate renewal, retention releases, a private network the controller is hub of); what it can open on a host and what it can't; and how it is tested now. Stale lines are gone: that the PostgreSQL migrations were never run in release checks, and a superseded lab result.
+- "Nothing is deleted" (Concepts rule 9 and the code README) names the steps that do delete: secure delete and wipe, a mirror with delete, snapshot pruning and a lower retention. The scheduler says it installs systemd timers on the host (cron without systemd), not cron jobs.
 
 ### Internal
 - Move plans, change plans and storage tasks are saved through one `planstore.save` (the name clash check, the update or insert, in one transaction). Each kind keeps its own normalising, its own reads and its own error texts ("a plan named", "a task named", "no move plan #", "no change plan #", "no task #") (BE-67).
