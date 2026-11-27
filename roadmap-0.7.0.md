@@ -133,7 +133,7 @@ The order goes from what is wrong today, to the small shared pieces everything e
 
 | Item | What is combined | Found as | Status |
 | :--- | :--- | :--- | :--- |
-| **BE-67** | One named-plan store behind move plans, change plans and storage tasks, each keeping its own errors | Duplicate | |
+| **BE-67** | One named-plan store behind move plans, change plans and storage tasks, each keeping its own errors | Duplicate | `ef62a7d` |
 | **BE-68** | One table of deployable kinds replaces the if-chains over deploy kind in the server and over task type in the scheduler | Duplicate | `e9d2e04` |
 | **BE-69** | The route modules take *audit and answer* and the script download from the shared route context | Duplicate | `764c504` |
 | **BE-70** | Deployed jobs and imported snapshot jobs share their listing parser and their after-action update | Duplicate | `6afd48d` |
