@@ -154,6 +154,23 @@ class Template(unittest.TestCase):
         self.assertIn('the password of deploy is vault secret web-admin-pw', said)
         self.assertIn('/etc/app/token', said)
 
+    def test_every_export_leaves_them_out_and_says_so(self):
+        """Incus and Proxmox refuse a secret in a step; their Terraform exports leave it out with a note, as libvirt's does (CT-10b)."""
+        for target, login in (('tf-incus', None), ('tf-pve', 'admin')):
+            with self.subTest(target):
+                r = ci.render(ci.check(BOTH)[0], VM, target)
+                doc = ud(r)
+                self.assertEqual([u if isinstance(u, str) else u['name'] for u in doc['users']], ['default', 'deploy'] if login else ['deploy'])
+                self.assertEqual(doc['users'][-1]['hashed_passwd'], '@@SF:randhash:deploy@@', 'a password nobody knows')
+                self.assertNotIn('write_files', doc)
+                self.assertEqual(r.secrets, [])
+                said = ' '.join(t for _, t in r.notes)
+                self.assertIn("the password of deploy is vault secret web-admin-pw: StorageForge's own run sets it, and this export leaves "
+                              'the account with a password nobody knows', said)
+                self.assertIn('the file /etc/app/token is vault secret app-token', said)
+                self.assertNotIn('web-admin-pw', r.files['user-data'].decode())
+        self.assertNotIn('tf-incus', ci.TARGETS, 'an export target is not offered as a preview of its own')
+
     def test_the_python_filler_takes_only_a_hash_in_its_form(self):
         h = secretstore.sha512_crypt('pw')
         self.assertEqual(ci.fill(b'x @@SF:pwhash:p@@', {'pwhash:p': h}), f'x {h}'.encode())
@@ -455,6 +472,24 @@ class NowhereElse(Base):
                     self.assertNotIn(base64.b64encode(value.encode()).decode(), text)
         for name, value in (('password', self.pw), ('file', self.tok), ('hash', h)):
             self.assertEqual(self.everywhere(value), [], name)
+
+    def test_each_export_names_the_secrets_it_leaves_out(self):
+        """The Terraform export of a libvirt, an Incus and a Proxmox step with this template: each says what it leaves out, by name."""
+        from storageforge_index import wlexport
+        plan = self.saved(test_vm.task(cloudinit='web-base'),
+                          {'type': 'incus', 'host': 'kvm', 'params': {'name': 'c1', 'image': 'images:debian/13/cloud', 'cloudinit': 'web-base'}},
+                          {'type': 'pve-vm', 'host': 'kvm', 'params': {'vmid': '106', 'name': 'app-01', 'source': 'image', 'image': 'debian13',
+                                                                       'storage': 'local-lvm', 'ssh_key': KEY, 'cloudinit': 'web-base'}})
+        text = wlexport.terraform(plan, conn=self.conn)
+        note = ("# the password of deploy is vault secret web-admin-pw: StorageForge's own run sets it, and this export leaves the account with a "
+                'password nobody knows')
+        self.assertEqual(text.count(note), 3, text)
+        self.assertEqual(text.count("# the file /etc/app/token is vault secret app-token: StorageForge's own run writes it, and this export leaves "
+                                    'the file out'), 3)
+        for value in (self.pw, self.tok):
+            self.assertNotIn(value, text)
+            self.assertNotIn(base64.b64encode(value.encode()).decode(), text)
+        self.assertNotIn('@@SF:', text)
 
 
 if __name__ == '__main__':

@@ -1,13 +1,16 @@
 """Workload exports (roadmap section 6; infrastructure-platform-roadmap.md 7.5): a change plan's workload steps as Terraform or OpenTofu
 (main.tf) and as a Puppet manifest, for the operator's own pipeline. Read straight from the plan, never from the Bash or from each other.
 
-Terraform and OpenTofu take the same HCL: the providers are kreuzwerker/docker for containers and stacks, lxc/incus for Incus instances and
-dmacvicar/libvirt for VMs. Puppet uses puppetlabs-docker (docker::run, docker_compose) where it has a type, and exec with an unless guard
+Terraform and OpenTofu take the same HCL: the providers are kreuzwerker/docker for containers and stacks, lxc/incus for Incus instances,
+dmacvicar/libvirt for VMs and telmate/proxmox for Proxmox VE VMs. A VM's or an instance's cloud-init template comes from the renderer the
+step uses (cloudinit.py, its export targets), so the export gives it the document the step's script gives it. Puppet uses puppetlabs-docker (docker::run, docker_compose) where it has a type, and exec with an unless guard
 where there is none (Incus, LXC, libvirt), so a second run changes nothing.
 
 What has no counterpart is said in a comment where it would be, never dropped silently: a firewall rule (allow_from) goes through
 storageforge-fwrules, which neither tool drives. No export holds a secret: the steps that are exported carry none (a compose file with a
-secret written into it is refused by its check), a VM's login key is a public key, and its password is a hash of nothing (randhash).
+secret written into it is refused by its check), a VM's login key is a public key, and its password is a hash of nothing (randhash). A
+template's password or file secret is left out, and a comment names the vault secret. Puppet never carries cloud-init text: its exec
+commands are shell lines, so a comment says where the template is.
 
 Apply inside StorageForge always goes through the signed runner; these files are for running elsewhere.
 """
@@ -20,7 +23,7 @@ from . import changes, cloudinit
 from .steps_workloads import compose_model, incus_ports, labels_of, parse_publish
 from .when import now_text
 
-KINDS = ('container', 'stack', 'incus', 'lxc', 'vm-create', 'vm-iso', 'vm')
+KINDS = ('container', 'stack', 'incus', 'lxc', 'vm-create', 'vm-iso', 'vm', 'pve-vm')
 TARGETS = ('terraform', 'opentofu', 'puppet')
 
 
@@ -84,11 +87,12 @@ def model(plan: dict) -> list[dict]:
             out.append({**base, 'image': p['image'] or 'images:debian/13', 'type': 'virtual-machine' if p['type'] == 'vm' else 'container',
                         'profiles': [x for x in (p['profiles'] or 'default').split(',') if x], 'pool': p['pool'], 'network': p['network'], 'config': config,
                         'proxies': [{'name': f'sf-port-{x["proto"]}-{x["published"]}', 'listen': f'{x["proto"]}:{x["bind"]}:{x["published"]}',
-                                     'connect': f'{x["proto"]}:127.0.0.1:{x["target"]}'} for x in ports], 'allow_from': p['allow_from'],
-                        'cloudinit': (p.get('cloudinit') or '').split(':')[0]})
+                                     'connect': f'{x["proto"]}:127.0.0.1:{x["target"]}'} for x in ports], 'allow_from': p['allow_from'], 'params': p})
         elif k == 'lxc':
             out.append({**base, 'distro': p['distro'], 'release': p['release'], 'arch': p['arch'] or 'amd64', 'network': p['network'], 'bridge': p['bridge'],
                         'autostart': bool(p['autostart'])})
+        elif k == 'pve-vm':     # Puppet has no counterpart, and lists it as it lists a skipped step
+            out.append({**base, 'params': p, 'step': k, 'title': changes.title(t)})
         else:
             from . import steps_vm, steps_vmiso
             vm = {**base, 'vcpus': int(p.get('vcpus') or 2), 'memory_mb': int(p.get('ram_mb') or (4096 if k == 'vm-iso' else 2048)),
@@ -97,7 +101,7 @@ def model(plan: dict) -> list[dict]:
                 img = steps_vm.IMAGES.get(p['image'])
                 vm.update(source=p['image_url'] if p['image'] == 'custom' else (img[1] if img else ''), disk_gb=int(p['disk_gb'] or 20),
                           user=p['user'] or 'admin', ssh_key=p['ssh_key'], firmware=p['firmware'] or 'bios', image=p['image'] or '',
-                          sudo=p['sudo'] or 'nopasswd', agent=bool(p.get('guest_agent')), cloudinit=(p.get('cloudinit') or '').split(':')[0])
+                          sudo=p['sudo'] or 'nopasswd', agent=bool(p.get('guest_agent')), params=p)
             elif k == 'vm-iso':
                 iso = steps_vmiso.ISOS.get(p['iso'])
                 vm.update(iso=p['iso_url'] if p['iso'] == 'custom' else '', iso_list=iso[1] if iso else '', disk_gb=int(p['disk_gb'] or 32), firmware=p['firmware'] or 'bios')
@@ -153,11 +157,55 @@ def _docker_container(rid: str, name: str, image: str, ports, volumes, labels: d
     return [_block(f'resource "docker_image" "{rid}"', [('attr', 'name', image), ('attr', 'keep_locally', True)]), _block(f'resource "docker_container" "{rid}"', body)]
 
 
+def _label(field) -> str:
+    """A step's pinned template as the exports name it: web-base v3."""
+    m = cloudinit.FIELD_RE.fullmatch(str(field or '').strip())
+    return f'{m["name"]} v{m["version"]}' if m and m['version'] else str(field or '').strip()
+
+
+def _templated(i: dict) -> bool:
+    v = str(i['params'].get('cloudinit') or '').strip()
+    return bool(v) and v.lower() != 'login-only'
+
+
+def _line(text) -> str:
+    return ' '.join(str(text).split())
+
+
+def _rendered(conn, i: dict, target: str, hashed) -> dict:
+    """A step's pinned template rendered for an export target, as the step renders it (cloudinit_store.render_step): {'files': its
+    user-data and network-config as text, each slot a hash of nothing for its account (hashed(user)), 'notes': what is left out}, or
+    {'error': why} when it cannot be rendered here (no database, a vault key changed since the plan was saved)."""
+    from . import cloudinit_store
+    try:
+        r, _ = cloudinit_store.render_step(conn, i['params'], target)
+        values, wanted = {}, ('user-data', 'network-config')       # meta-data is the provider's own
+        for s in sorted({m.decode() for f in wanted for m in re.findall(rb'@@SF:([^@]*)@@', r.files[f] or b'')}):
+            kind, _, user = s.partition(':')
+            if kind != 'randhash':
+                raise ValueError(f'its slot {s} is filled on the host only')
+            values[s] = hashed(user)
+        files = {f: cloudinit.fill(r.files[f], values).decode() if r.files[f] is not None else None for f in wanted}
+    except (LookupError, ValueError) as e:
+        return {'error': _line(cloudinit_store._problems(e))}
+    return {'files': files, 'notes': [('comment', f'the cloud-init template {_label(i["params"]["cloudinit"])}, rendered as the step renders it')]
+            + [('comment', _line(t)) for _, t in r.notes]}
+
+
+def _cannot(i: dict, t: dict, then: str) -> list:
+    return [('comment', f'the cloud-init template {_label(i["params"]["cloudinit"])} cannot be exported here: {t["error"]}. {then}')]
+
+
 def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
     """conn: the controller's database, which holds the key of a VM login's hash of nothing (export_key). Without one the key is
     empty: the hash is still of no password, but the same plan gives the same one on every controller."""
     items = model(plan)
-    key = cloudinit.export_key(conn) if conn is not None and any(i['kind'] == 'vm-create' for i in items) else b''
+    keys = []
+
+    def hashed(step_id: str, user: str) -> str:
+        if not keys:        # made the first time an account needs it
+            keys.append(cloudinit.export_key(conn) if conn is not None else b'')
+        return cloudinit.export_randhash(keys[0], plan.get('id'), step_id, user)
     used = {i['kind'] for i in items}
     providers = []
     if used & {'container', 'stack'}:
@@ -166,6 +214,8 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
         providers.append(('incus', 'lxc/incus', '~> 0.3'))
     if used & {'vm-create', 'vm-iso', 'vm'}:
         providers.append(('libvirt', 'dmacvicar/libvirt', '~> 0.8'))
+    if 'pve-vm' in used:
+        providers.append(('proxmox', 'telmate/proxmox', PROXMOX_VERSION))
     tool = 'OpenTofu' if target == 'opentofu' else 'Terraform'
     cmd = 'tofu' if target == 'opentofu' else 'terraform'
     out = [f'# {tool} for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
@@ -173,11 +223,14 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
            '# One provider block per kind: each points at the host its steps are on (docker over ssh://, an incus remote, qemu+ssh:// for libvirt).']
     if providers:
         out.append(_block('terraform', [('block', 'required_providers', [('attr', n, {'source': s, 'version': v}) for n, s, v in providers])]))
-        of = {'docker': {'container', 'stack'}, 'incus': {'incus'}, 'libvirt': {'vm-create', 'vm-iso', 'vm'}}
+        of = {'docker': {'container', 'stack'}, 'incus': {'incus'}, 'libvirt': {'vm-create', 'vm-iso', 'vm'}, 'proxmox': {'pve-vm'}}
         for n, _, _ in providers:
             hosts = sorted({i['host'] for i in items if i['kind'] in of[n]})
             conf = {'docker': [('attr', 'host', f'ssh://root@{hosts[0]}')], 'libvirt': [('attr', 'uri', f'qemu+ssh://root@{hosts[0]}/system')],
-                    'incus': [('comment', f'the default remote must be {hosts[0]} (incus remote add, then incus remote switch)')]}[n]
+                    'incus': [('comment', f'the default remote must be {hosts[0]} (incus remote add, then incus remote switch)')],
+                    'proxmox': [('attr', 'pm_api_url', f'https://{hosts[0]}:8006/api2/json'),
+                                ('comment', f'its API token comes from PM_API_TOKEN_ID and PM_API_TOKEN_SECRET in the environment; written for '
+                                            f'telmate/proxmox {PROXMOX_VERSION}, whose attributes later releases rename')]}[n]
             if len(hosts) > 1:
                 conf.append(('comment', f'its steps are on {", ".join(hosts)}: add an aliased provider for each host after the first, and a provider line to its resources'))
             out.append(_block(f'provider "{n}"', conf))
@@ -195,7 +248,17 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
             for s in i['services']:
                 out += _docker_container(_id(f'{rid}_{s["service"]}'), s['name'], s['image'], s['ports'], s['volumes'], {**i['labels'], 'com.docker.compose.service': s['service']})
         elif i['kind'] == 'incus':
-            body = [('attr', 'name', i['name']), ('attr', 'image', i['image']), ('attr', 'type', i['type']), ('attr', 'profiles', i['profiles']), ('attr', 'config', i['config'])]
+            config, said = i['config'], []
+            if _templated(i):       # in this block only: model()'s config is also Puppet's, whose -c words are a shell line
+                t = _rendered(conn, i, 'tf-incus', lambda u, sid=i['step_id']: hashed(sid, u))
+                if 'files' in t:
+                    config = {**config, 'cloud-init.user-data': t['files']['user-data'],
+                              **({'cloud-init.network-config': t['files']['network-config']} if t['files']['network-config'] is not None else {})}
+                    said = t['notes']
+                else:
+                    said = _cannot(i, t, 'This instance gets no cloud-init from it')
+            body = said + [('attr', 'name', i['name']), ('attr', 'image', i['image']), ('attr', 'type', i['type']), ('attr', 'profiles', i['profiles']),
+                           ('attr', 'config', config)]
             if i['pool']:
                 body.append(('block', 'device', [('attr', 'name', 'root'), ('attr', 'type', 'disk'), ('attr', 'properties', {'path': '/', 'pool': i['pool']})]))
             if i['network']:
@@ -204,35 +267,39 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
                 body.append(('block', 'device', [('attr', 'name', x['name']), ('attr', 'type', 'proxy'), ('attr', 'properties', {'listen': x['listen'], 'connect': x['connect']})]))
             if i['allow_from']:
                 body.append(('comment', f'only {i["allow_from"]} may reach its proxy ports: a fence storageforge-fwrules writes, not this'))
-            if i['cloudinit'] and i['cloudinit'].lower() != 'login-only':      # the step's script delivers it; the export carries it from CT-10b
-                body.insert(0, ('comment', f'the step\'s cloud-init template {i["cloudinit"]} is not exported yet: the instance the plan\'s script '
-                                           'makes gets it, this one does not'))
             out.append(_block(f'resource "incus_instance" "{rid}"', body))
         elif i['kind'] == 'lxc':
             out.append(f'# LXC container {i["name"]} on {i["host"]}: plain LXC has no provider. Use the Bash export, or Incus')
+        elif i['kind'] == 'pve-vm':
+            out += _proxmox(rid, i, conn, lambda u, sid=i['step_id']: hashed(sid, u))
         else:
-            out += _libvirt(rid, i, cloudinit.export_randhash(key, plan.get('id'), i['step_id'], i['user']) if i['kind'] == 'vm-create' else '')
+            out += _libvirt(rid, i, conn, lambda u, sid=i['step_id']: hashed(sid, u))
     return _refs('\n\n'.join(out)) + '\n'
 
 
-def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
+def _libvirt(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
     out = []
     disks = []
     if i['kind'] == 'vm-create':
         out.append(_block(f'resource "libvirt_volume" "{rid}_base"', [('attr', 'name', f'{i["name"]}-base.qcow2'), ('attr', 'pool', i['pool']), ('attr', 'source', i['source'])]))
         out.append(_block(f'resource "libvirt_volume" "{rid}_root"', [('attr', 'name', f'{i["name"]}-root.qcow2'), ('attr', 'pool', i['pool']),
                                                                         ('attr', 'base_volume_id', f'{REF}libvirt_volume.{rid}_base.id'), ('attr', 'size', i['disk_gb'] * 2**30)]))
-        # vm-create's own document (Login only), with the export's hash of nothing in its slot
-        ud = cloudinit.render(None, {'name': i['name'], 'user': i['user'], 'ssh_key': i['ssh_key'], 'sudo': i['sudo'], 'image': i['image'], 'guest_agent': i['agent']}, 'tf-libvirt')
-        user = cloudinit.fill(ud.files['user-data'], {f'randhash:{i["user"]}': hashed}).decode()
-        seed = [('attr', 'name', f'{i["name"]}-seed.iso'), ('attr', 'pool', i['pool']), ('attr', 'user_data', user)]
-        if i['cloudinit'] and i['cloudinit'].lower() != 'login-only':
-            # the step's template is delivered by its script; the export carries it from CT-10b, until then only the login
-            seed.insert(0, ('comment', f'the step\'s cloud-init template {i["cloudinit"]} is not exported yet: this seed holds only the login, '
-                                       'and the VM the plan\'s script makes also gets what the template says'))
+        seed = [('attr', 'name', f'{i["name"]}-seed.iso'), ('attr', 'pool', i['pool'])]
+        t = _rendered(conn, i, 'tf-libvirt', hashed) if _templated(i) else None
+        if t and 'files' in t:      # the step's template, as its script writes it, with the export's hashes of nothing in its slots
+            seed = t['notes'] + seed + [('attr', 'user_data', t['files']['user-data'])]
+            if t['files']['network-config'] is not None:
+                seed.append(('attr', 'network_config', t['files']['network-config']))
+            ignore = [f'{REF}user_data', f'{REF}network_config']
+        else:
+            # vm-create's own document (Login only), with the export's hash of nothing in its slot
+            ud = cloudinit.render(None, {'name': i['name'], 'user': i['user'], 'ssh_key': i['ssh_key'], 'sudo': i['sudo'], 'image': i['image'], 'guest_agent': i['agent']}, 'tf-libvirt')
+            seed.append(('attr', 'user_data', cloudinit.fill(ud.files['user-data'], {f'randhash:{i["user"]}': hashed(i['user'])}).decode()))
+            seed = (_cannot(i, t, 'This seed holds only the login') if t else []) + seed
+            ignore = [f'{REF}user_data']
         # cloud-init reads its seed once, at first boot: a changed seed (a new template version, or this export's own fixes) must
         # not replace a running VM, so the seed and the domain ignore it. To give a VM a new seed, rebuild it on purpose.
-        seed.append(('block', 'lifecycle', [('attr', 'ignore_changes', [f'{REF}user_data'])]))
+        seed.append(('block', 'lifecycle', [('attr', 'ignore_changes', ignore)]))
         out.append(_block(f'resource "libvirt_cloudinit_disk" "{rid}_seed"', seed))
         disks.append([('attr', 'volume_id', f'{REF}libvirt_volume.{rid}_root.id')])
     elif i['kind'] == 'vm-iso':
@@ -261,6 +328,67 @@ def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
     return out
 
 
+PROXMOX_VERSION = '3.0.1-rc4'       # telmate/proxmox: its 3.0 releases are all prereleases, which Terraform takes only by exact version
+PVE_ATTRS = {'--ciuser': 'ciuser', '--ipconfig0': 'ipconfig0', '--nameserver': 'nameserver', '--searchdomain': 'searchdomain'}
+
+
+def _proxmox(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
+    """A pve-vm step as a proxmox_vm_qemu: what qm create makes, and for a cloud image the qm set options the step's script sets
+    (cloudinit's pve-native flavour). A template is the snippets the script writes, set as cicustom: their text is in locals, rendered as
+    the step renders it, and they must be on the node before apply. The VM ignores changes to cicustom, as a libvirt VM ignores its seed."""
+    from . import steps_vm
+    p, out, said = i['params'], [], []
+    image = p.get('source') != 'iso'
+    attrs = [('attr', 'name', i['name']), ('attr', 'target_node', i['host'])]
+    if str(p.get('vmid') or '').isdigit():
+        attrs.append(('attr', 'vmid', int(p['vmid'])))
+    attrs += [('attr', 'memory', int(p.get('memory_mb') or 2048)), ('attr', 'cores', int(p.get('cores') or 2)), ('attr', 'scsihw', 'virtio-scsi-single'),
+              ('attr', 'qemu_os', p.get('ostype') or 'l26'), ('attr', 'agent', 1)]
+    if p.get('onboot'):
+        attrs.append(('attr', 'onboot', True))
+    attrs += [('attr', 'vm_state', 'running' if p.get('start') else 'stopped'), ('attr', 'boot', 'order=scsi0' if image else 'order=scsi0;ide2')]
+    disks = [('block', 'scsi', [('block', 'scsi0', [('block', 'disk', [('attr', 'storage', p.get('storage') or ''), ('attr', 'size', f'{int(p.get("disk_gb") or 32)}G')])])])]
+    blocks = [('block', 'network', [('attr', 'model', 'virtio'), ('attr', 'bridge', p.get('bridge') or 'vmbr0')])]
+    if not image:
+        disks.append(('block', 'ide', [('block', 'ide2', [('block', 'cdrom', [('attr', 'iso', p.get('iso') or '')])])]))
+    else:
+        img = steps_vm.IMAGES.get(p.get('image') or '')
+        said.append(('comment', f'the plan\'s script imports the cloud image {img[0] if img else p.get("image")} ({img[1] if img else "not in the catalog"}) as '
+                                f'scsi0: this provider cannot import from a URL, so make a template VM from it on {i["host"]} and name it here with clone'))
+        qm = cloudinit.render(None, p, 'pve-native').qm      # Login only's qm set options: Proxmox makes the seed from them
+        attrs.append(('attr', 'os_type', 'cloud-init'))
+        for o, v in zip(qm['set'][::2], qm['set'][1::2]):
+            if o == '--ide2':
+                disks.append(('block', 'ide', [('block', 'ide2', [('block', 'cloudinit', [('attr', 'storage', v.split(':')[0])])])]))
+            elif o == '--serial0':
+                blocks.append(('block', 'serial', [('attr', 'id', 0), ('attr', 'type', v)]))
+            elif o == '--vga':
+                blocks.append(('block', 'vga', [('attr', 'type', v)]))
+            else:
+                attrs.append(('attr', PVE_ATTRS[o], v))
+        if qm['sshkeys']:
+            attrs.append(('attr', 'sshkeys', qm['sshkeys']))
+        if _templated(i):
+            t = _rendered(conn, i, 'tf-pve', hashed)
+            if 'files' in t:
+                store = p.get('snippet_storage') or 'local'
+                stem = f'sf-{p["vmid"]}-{i["name"]}' if str(p.get('vmid') or '').isdigit() else f'sf-{i["name"]}'
+                net = t['files']['network-config'] is not None
+                snippets = [('attr', f'{rid}_user_data', t['files']['user-data'])] + ([('attr', f'{rid}_network_config', t['files']['network-config'])] if net else [])
+                out.append(_block('locals', snippets))
+                attrs.append(('attr', 'cicustom', f'user={store}:snippets/{stem}-user.yaml' + (f',network={store}:snippets/{stem}-net.yaml' if net else '')))
+                said += t['notes'] + [('comment', f'cicustom names snippets that must be on {i["host"]} before apply: local.{rid}_user_data goes to {store}:snippets/{stem}-user.yaml'
+                                                  + (f' and local.{rid}_network_config to {store}:snippets/{stem}-net.yaml' if net else '')
+                                                  + ", root's alone. The plan's script writes them itself"
+                                                  + ('' if p.get('snippet_storage') else ', on the first storage of the node that holds snippets'))]
+                blocks.append(('block', 'lifecycle', [('attr', 'ignore_changes', [f'{REF}cicustom'])]))
+            else:
+                said += _cannot(i, t, 'This VM gets only the login')
+    body = said + attrs + [('block', 'disks', disks)] + blocks
+    out.append(_block(f'resource "proxmox_vm_qemu" "{rid}"', body))
+    return out
+
+
 # ── Puppet ──────────────────────────────────────────────────────────
 def _pq(s) -> str:
     return "'" + str(s).replace('\\', '\\\\').replace("'", "\\'") + "'"
@@ -283,7 +411,7 @@ def _resource(rtype: str, title: str, attrs: dict) -> str:
 
 
 def puppet(plan: dict) -> str:
-    items = model(plan)
+    items = [{'kind': 'skipped', 'step': i['step'], 'host': i['host'], 'title': i['title']} if i['kind'] == 'pve-vm' else i for i in model(plan)]
     out = [f'# Puppet manifest for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
            '# Needs the puppetlabs-docker module for containers and stacks. Incus, LXC and libvirt use exec with an unless guard: a second run changes nothing.\n'
            '#   puppet apply --noop this.pp        # read it first; StorageForge itself applies through its signed runner, not this']
@@ -309,9 +437,8 @@ def puppet(plan: dict) -> str:
             elif i['kind'] == 'incus':
                 args = ' '.join([f'-p {p}' for p in i['profiles']] + ([f'-s {i["pool"]}'] if i['pool'] else []) + ([f'-n {i["network"]}'] if i['network'] else [])
                                 + (['--vm'] if i['type'] == 'virtual-machine' else []) + [f'-c {k}={v}' for k, v in i['config'].items()])
-                if i['cloudinit'] and i['cloudinit'].lower() != 'login-only':
-                    body.append(f'# the cloud-init template {i["cloudinit"]} of incus {i["name"]} is not exported yet: the instance the plan\'s script makes gets it, '
-                                'this one does not')
+                if _templated(i):       # never in the exec: its command is a shell line on the node
+                    body.append(f'# {_label(i["params"]["cloudinit"])} is the cloud-init of incus {i["name"]}: the Bash or Terraform export carries it')
                 body.append(_resource('exec', f'incus {i["name"]}', {'command': f'incus launch {i["image"]} {i["name"]} {args}', 'unless': f'incus info {i["name"]}',
                                                                      'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
                 for x in i['proxies']:

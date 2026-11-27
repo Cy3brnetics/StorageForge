@@ -1,6 +1,7 @@
 """A cloud-init template's text is data (cloudinit.py, CT-03): any note, full name, file, command word or extra block is refused with a
 ValueError that says why, or rendered into user-data that YAML reads back to exactly what was written, with no marker of StorageForge's
 in it that the template did not get from the renderer."""
+import re
 import unittest
 
 import yaml
@@ -56,6 +57,47 @@ class TextIsData(unittest.TestCase):
         for k, v in doc.items():
             self.assertEqual(d[k], v)
         self.assertEqual(r.slots, ['randhash:admin', 'stamp'])
+
+    @given(hostile, st.lists(hostile, min_size=1, max_size=4))
+    @example('${HOME} %{if x} "@@ref libvirt_volume.x.id" `id`\n', ['sh', '-c', '$(id); echo ${HOME} %{x}'])
+    def test_the_exports_keep_template_text_as_data(self, content, words):
+        """CT-10b: in the Terraform export a template's text reads back from its HCL string as rendered, ${ and %{ stay escaped, and
+        nothing is a reference; Puppet carries none of it (it would land in an exec command)."""
+        from unittest import mock
+        import test_workload_export as te
+        from storageforge_index import cloudinit_store, wlexport
+        body = {'packages': ['sf-marker-pkg'], 'write_files': [{'path': '/etc/sf-x', 'content': content}], 'runcmd': [words]}
+        try:
+            b, _ = ci.check(body)
+            ci.render(b, VM, 'vm-create')
+        except ValueError:
+            return
+        pin = 'web-base@1:' + 'a' * 64
+        vm = {k: v for k, v in VM.items() if k != 'guest_agent'}
+        steps = [{'type': 'vm-create', 'host': 'kvm', 'params': {**vm, 'cloudinit': pin}},
+                 {'type': 'incus', 'host': 'nas', 'params': {'name': 'c1', 'image': 'images:debian/13/cloud', 'cloudinit': pin}},
+                 {'type': 'pve-vm', 'host': 'pve', 'params': {'vmid': '106', 'name': 'app-01', 'source': 'image', 'image': 'debian13',
+                                                             'storage': 'local-lvm', 'ssh_key': VM['ssh_key'], 'cloudinit': pin}}]
+        plan = {'id': 1, 'name': 'p', 'tasks': steps}
+        plain = {**plan, 'tasks': [{**t, 'params': {**t['params'], 'cloudinit': ''}} for t in steps]}
+        with mock.patch.object(cloudinit_store, 'resolve', return_value={'name': 'web-base', 'version': 1, 'body': b, 'keys': {}}), \
+                mock.patch.object(ci, 'export_key', return_value=b'k'):
+            hcl = wlexport.terraform(plan, conn=object())
+            pp, pp_plain = wlexport.puppet(plan), wlexport.puppet(plain)
+        self.assertNotIn('cannot be exported', hcl)
+        self.assertIsNone(re.search(r'(?<!\$)\$\{|(?<!%)%\{', hcl.replace('$${', '').replace('%%{', '')), 'every ${ and %{ is escaped')
+        docs = []
+        for _, _, body_ in te.hcl_read(hcl):
+            attrs = body_['attrs']
+            docs += [(attrs[k], n) for k, n in (('user_data', 'web-01'), ('kvm_web_01_user_data', 'web-01'), ('pve_app_01_user_data', 'app-01')) if k in attrs]
+            docs += [(v, 'c1') for k, v in attrs.get('config', {}).items() if k == 'cloud-init.user-data']
+        self.assertEqual(len(docs), 3, hcl)
+        for d, name in docs:
+            got = yaml.safe_load(d)
+            self.assertEqual(got['write_files'][0]['content'], content.replace('{name}', name))
+            self.assertEqual(got['runcmd'][-1], words)
+        mine = [line for line in pp.split('\n') if line != '# web-base v1 is the cloud-init of incus c1: the Bash or Terraform export carries it']
+        self.assertEqual(re.sub(r', generated [^\n]*', '', '\n'.join(mine)), re.sub(r', generated [^\n]*', '', pp_plain), 'Puppet carries none of it')
 
     @given(st.dictionaries(st.from_regex(r'[a-z][a-z0-9_]{0,31}', fullmatch=True), hostile, max_size=20))
     @example({'motd': 'a&b=c%20/d'})

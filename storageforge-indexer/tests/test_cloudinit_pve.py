@@ -333,6 +333,83 @@ class Check(Base):
         self.assertFalse([t for _, t in self.items(pve()) if 'snippet' in t])
 
 
+class Export(Base):
+    """pve-vm in the Terraform and OpenTofu export (CT-10b): a proxmox_vm_qemu of the telmate/proxmox provider with the qm set options the
+    step's script sets, from the renderer, and with a template its snippets as cicustom. The snippets must be on the node before apply:
+    the export holds their text, rendered as the step renders it, and the VM ignores changes to cicustom. Puppet still leaves it out."""
+
+    def export(self, plan, conn='self'):
+        from storageforge_index import wlexport
+        try:
+            import test_workload_export as te
+        except ImportError:
+            from tests import test_workload_export as te
+        text = wlexport.terraform(plan, conn=self.conn if conn == 'self' else conn)
+        return te.hcl_read(text), text
+
+    @staticmethod
+    def block(body, *path):
+        for name in path:
+            body = next(b for k, _, b in body['blocks'] if k == name)
+        return body['attrs']
+
+    def test_login_only_is_the_qm_set_options_of_the_script(self):
+        blocks, text = self.export(self.saved(pve(onboot=True, start=True)))
+        providers = next(b for kind, _, b in blocks if kind == 'terraform')['blocks'][0][2]['attrs']
+        self.assertEqual(providers['proxmox']['source'], 'telmate/proxmox')
+        self.assertEqual(next(b for kind, lab, b in blocks if kind == 'provider' and lab == ['proxmox'])['attrs'], {'pm_api_url': 'https://nas:8006/api2/json'})
+        vm = next(b for kind, lab, b in blocks if kind == 'resource' and lab == ['proxmox_vm_qemu', 'nas_app_01'])
+        a = vm['attrs']
+        self.assertEqual((a['name'], a['target_node'], a['vmid'], a['memory'], a['cores'], a['agent'], a['onboot'], a['vm_state']),
+                         ('app-01', 'nas', 106, 2048, 2, 1, True, 'running'))
+        self.assertEqual((a['os_type'], a['ciuser'], a['sshkeys'], a['ipconfig0']), ('cloud-init', 'admin', KEY, 'ip=dhcp'))
+        self.assertNotIn('cicustom', a)
+        self.assertEqual(self.block(vm, 'disks', 'ide', 'ide2', 'cloudinit'), {'storage': 'local-lvm'})
+        self.assertEqual(self.block(vm, 'disks', 'scsi', 'scsi0', 'disk'), {'storage': 'local-lvm', 'size': '32G'})
+        self.assertEqual(self.block(vm, 'serial'), {'id': 0, 'type': 'socket'})
+        self.assertEqual(self.block(vm, 'vga'), {'type': 'serial0'})
+        self.assertEqual(self.block(vm, 'network'), {'model': 'virtio', 'bridge': 'vmbr0'})
+        self.assertIn('debian-13-genericcloud-amd64.qcow2', text, 'the image it imports is named')
+        self.assertNotIn('has no counterpart here', text)
+        self.assertNotIn('locals', [kind for kind, _, _ in blocks])
+
+    def test_an_iso_vm_boots_its_iso(self):
+        blocks, _ = self.export(self.saved(pve(source='iso', iso='local:iso/debian-13.iso', image='', ssh_key='')))
+        vm = next(b for kind, lab, b in blocks if kind == 'resource' and lab[0] == 'proxmox_vm_qemu')
+        self.assertEqual(self.block(vm, 'disks', 'ide', 'ide2', 'cdrom'), {'iso': 'local:iso/debian-13.iso'})
+        self.assertEqual(vm['attrs']['vm_state'], 'stopped')
+        for key in ('ciuser', 'os_type', 'cicustom'):
+            self.assertNotIn(key, vm['attrs'])
+
+    def test_a_template_is_its_snippets_as_cicustom(self):
+        saved = self.saved(templ())
+        blocks, text = self.export(saved)
+        vm = next(b for kind, lab, b in blocks if kind == 'resource' and lab == ['proxmox_vm_qemu', 'nas_app_01'])
+        self.assertEqual(vm['attrs']['cicustom'], 'user=local:snippets/sf-106-app-01-user.yaml,network=local:snippets/sf-106-app-01-net.yaml')
+        self.assertEqual(vm['attrs']['ciuser'], 'admin', 'the options the script sets before cicustom')
+        self.assertEqual(self.block(vm, 'lifecycle'), {'ignore_changes': [('ref', 'cicustom')]})
+        snippets = next(b for kind, _, b in blocks if kind == 'locals')['attrs']
+        ud, net = snippets['nas_app_01_user_data'], snippets['nas_app_01_network_config']
+        self.assertNotIn('@@SF:', ud + net)
+        r, _ = store.render_step(self.conn, saved['tasks'][0]['params'], 'pve-snippet')
+        mine, script = yaml.safe_load(ud), yaml.safe_load(r.files['user-data'])
+        self.assertRegex(mine['users'][1].pop('hashed_passwd'), CRYPT)
+        script['users'][1].pop('hashed_passwd')
+        self.assertEqual(mine, script, 'the export and the script write the same snippet')
+        self.assertEqual(net, r.files['network-config'].decode())
+        self.assertIn('# the cloud-init template web-base v1, rendered as the step renders it', text)
+        self.assertIn('must be on nas before apply: local.nas_app_01_user_data goes to local:snippets/sf-106-app-01-user.yaml and '
+                      'local.nas_app_01_network_config to local:snippets/sf-106-app-01-net.yaml', text)
+        other = self.export(self.saved(templ(snippet_storage='shared', vmid='')))[1]
+        self.assertIn('cicustom = "user=shared:snippets/sf-app-01-user.yaml,network=shared:snippets/sf-app-01-net.yaml"', other)
+
+    def test_puppet_still_leaves_it_out(self):
+        from storageforge_index import wlexport
+        pp = wlexport.puppet(self.saved(templ()))
+        self.assertNotIn('node', pp.split('\n', 3)[-1], 'no node block for a host with nothing Puppet makes')
+        self.assertNotIn('nginx', pp)
+
+
 IMAGE = b'image'
 
 

@@ -334,16 +334,63 @@ class Seed(Base):
 
 
 class Export(Base):
-    """The Terraform export carries a step's template from CT-10b. Until then its seed holds the login only, and says so."""
+    """The Terraform and OpenTofu export carries a step's template (CT-10b): its libvirt_cloudinit_disk holds the user-data and
+    network-config the step's script writes, from the same renderer, with the export's hash of nothing for each account, and the seed and
+    the domain ignore changes to them, so a new template version never replaces a running VM."""
 
-    def test_the_export_says_the_template_is_left_out(self):
+    def resources(self, plan, conn='self') -> dict:
+        from storageforge_index import wlexport
+        try:
+            import test_workload_export as te
+        except ImportError:
+            from tests import test_workload_export as te
+        text = wlexport.terraform(plan, conn=self.conn if conn == 'self' else conn)
+        return {(lab[0], lab[1]): b for kind, lab, b in te.hcl_read(text) if kind == 'resource'}, text
+
+    def test_the_seed_holds_what_the_script_writes(self):
+        saved = self.saved(vm())
+        res, text = self.resources(saved)
+        seed = res[('libvirt_cloudinit_disk', 'kvm_web_copy_seed')]
+        ud, net = seed['attrs']['user_data'], seed['attrs']['network_config']
+        self.assertNotIn('@@SF:', ud + net)
+        mine = yaml.safe_load(ud)
+        hashes = {u['name']: u.pop('hashed_passwd') for u in mine['users']}
+        self.assertEqual(sorted(hashes), ['admin', 'deploy'])
+        for h in hashes.values():
+            self.assertRegex(h, r'^\$6\$[./A-Za-z0-9]{16}\$[./A-Za-z0-9]{86}$')
+        r, _ = store.render_step(self.conn, saved['tasks'][0]['params'], 'vm-create')
+        script = yaml.safe_load(r.files['user-data'])
+        for u in script['users']:
+            u.pop('hashed_passwd')
+        self.assertEqual(mine, script, 'the export and the script give the VM the same document')
+        self.assertEqual(net, r.files['network-config'].decode())
+        self.assertIn('10.0.4.21/24', net)
+        self.assertEqual(seed['attrs']['name'], 'web-copy-seed.iso')
+        self.assertEqual([b['attrs'] for k, _, b in seed['blocks'] if k == 'lifecycle'], [{'ignore_changes': [('ref', 'user_data'), ('ref', 'network_config')]}])
+        dom = res[('libvirt_domain', 'kvm_web_copy')]
+        self.assertEqual([b['attrs'] for k, _, b in dom['blocks'] if k == 'lifecycle'], [{'ignore_changes': [('ref', 'cloudinit')]}])
+        self.assertIn('# the cloud-init template web-base v1, rendered as the step renders it', text)
+        self.assertNotIn('not exported yet', text)
+
+    def test_two_exports_are_the_same_bytes(self):
         from storageforge_index import wlexport
         saved = self.saved(vm())
-        hcl = wlexport.terraform(saved, conn=self.conn)
-        self.assertIn("# the step's cloud-init template web-base@1 is not exported yet: this seed holds only the login", hcl)
-        self.assertNotIn('nginx', hcl)
-        plain = wlexport.terraform({**saved, 'tasks': [{**saved['tasks'][0], 'params': {**saved['tasks'][0]['params'], 'cloudinit': '', 'cloudinit_values': ''}}]}, conn=self.conn)
-        self.assertNotIn('cloud-init template', plain)
+        dated = lambda t: re.sub(r', generated [^\n]*\.\n', ', generated DATE.\n', t, count=1)    # noqa: E731
+        self.assertEqual(dated(wlexport.terraform(saved, conn=self.conn)), dated(wlexport.terraform(saved, conn=self.conn)))
+
+    def test_a_step_without_a_template_is_as_before(self):
+        saved = self.saved(vm())
+        plain = {**saved, 'tasks': [{**saved['tasks'][0], 'params': {**saved['tasks'][0]['params'], 'cloudinit': '', 'cloudinit_values': ''}}]}
+        res, text = self.resources(plain)
+        self.assertNotIn('network_config', res[('libvirt_cloudinit_disk', 'kvm_web_copy_seed')]['attrs'])
+        self.assertNotIn('cloud-init template', text)
+
+    def test_a_template_the_export_cannot_render_is_said_and_the_seed_holds_the_login(self):
+        saved = self.saved(vm())
+        res, text = self.resources(saved, conn=None)
+        self.assertIn('# the cloud-init template web-base v1 cannot be exported here: the template web-base is read from the database, and none '
+                      'was given. This seed holds only the login', text)
+        self.assertEqual([u['name'] for u in yaml.safe_load(res[('libvirt_cloudinit_disk', 'kvm_web_copy_seed')]['attrs']['user_data'])['users']], ['admin'])
 
 
 class Clone(test_vm.Clone):

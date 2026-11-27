@@ -816,7 +816,10 @@ SECRET_REFUSED = {
                                  'on the node sees it, and cannot carry a file'),
     'xo': ('Xen Orchestra', 'it keeps the cloud config on a config-drive disk that anyone who may read or export the VM reads'),
 }
-LEFT_OUT = ('tf-libvirt',)          # an export holds no secret: the parts that name one are left out, and a note says so
+# The Terraform and OpenTofu exports (wlexport.py, CT-10b), each rendered as the step it stands for. An export holds no secret: the parts
+# that name one are left out, and a note says so (LEFT_OUT). tf-incus and tf-pve are not TARGETS, so no preview or CLI offers them
+EXPORT_TARGETS = {'tf-libvirt': 'vm-create', 'tf-incus': 'incus', 'tf-pve': 'pve-snippet'}
+LEFT_OUT = tuple(EXPORT_TARGETS)
 
 
 def secret_uses(body: dict) -> list[tuple[str, str, str]]:
@@ -848,7 +851,8 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
     doc, files = {}, dict.fromkeys(FILES)
     login, pkgs, run = None, [], []
     alpine = str(vm.get('image') or '').startswith('alpine')
-    if target in ('vm-create', 'tf-libvirt'):
+    step = EXPORT_TARGETS.get(target, target)
+    if step == 'vm-create':
         login, key = _word(vm.get('user') or 'admin'), _word(vm.get('ssh_key'))
         lu = {'name': login, 'lock_passwd': False, 'hashed_passwd': slot('randhash', login), 'ssh_authorized_keys': [key] if key else []}
         if (vm.get('sudo') or 'nopasswd') == 'nopasswd':
@@ -861,7 +865,7 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
             pkgs.append('qemu-guest-agent')
             run.append(['sh', '-c', AGENT_START])
         files['meta-data'] = f'instance-id: sf-{name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
-    elif target == 'pve-snippet':
+    elif step == 'pve-snippet':
         # cicustom user= replaces the user-data Proxmox VE makes, so the snippet holds the login that one gives the step's user (ciuser):
         # the image's default user renamed, with the key, as qemu-server's Cloudinit.pm writes it (CT-13 reads it with qm cloudinit dump)
         login, key = _word(vm.get('user') or 'admin'), _word(vm.get('ssh_key'))
@@ -1073,8 +1077,8 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
     """template: a version's body, or None for Login only. vm: the step's checked params, and for a template its parameter values
     ('values', parameter to text), the public half of each vault key it names ('keys', name to key, from the plan's pin) and, for
     os-install, the mount points the step's reading carries ('carried_mounts'). target: one of TARGETS; a template renders for
-    TEMPLATE_TARGETS, and the others say which item brings them. ValueError (TemplateError for the template's own problems) refuses."""
-    if target not in TARGETS:
+    TEMPLATE_TARGETS and the export targets (EXPORT_TARGETS), and the others say which item brings them. ValueError (TemplateError for the template's own problems) refuses."""
+    if target not in TARGETS and target not in EXPORT_TARGETS:
         raise ValueError(f'no cloud-init target {target}')
     files, qm, notes, wanted = dict.fromkeys(FILES), None, [], []
     if template is not None and target == 'pve-native':

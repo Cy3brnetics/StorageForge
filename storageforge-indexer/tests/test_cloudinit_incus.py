@@ -248,18 +248,40 @@ class Check(Base):
 
 
 class Export(Base):
-    """The Terraform and Puppet exports carry an Incus step's template from CT-10b. Until then they leave it out, and say so."""
+    """The Terraform export carries an Incus step's template (CT-10b) in the incus_instance's config, as the step's instance config holds
+    it, with the export's hash of nothing for each account. Puppet never puts cloud-init text in a command: it says where it is."""
 
-    def test_the_exports_say_the_template_is_left_out(self):
+    def test_terraform_carries_it_in_the_instance_config(self):
         from storageforge_index import wlexport
+        try:
+            import test_workload_export as te
+        except ImportError:
+            from tests import test_workload_export as te
         saved = self.saved(templ())
-        hcl = wlexport.terraform(saved, conn=self.conn)
-        self.assertIn("# the step's cloud-init template web-base@1 is not exported yet: the instance the plan's script makes gets it, this one does not", hcl)
-        self.assertNotIn('cloud-init.user-data', hcl)
-        pp = wlexport.puppet(saved)
-        self.assertIn("# the cloud-init template web-base@1 of incus c1 is not exported yet: the instance the plan's script makes gets it, this one does not", pp)
+        text = wlexport.terraform(saved, conn=self.conn)
+        res = {(lab[0], lab[1]): b for kind, lab, b in te.hcl_read(text) if kind == 'resource'}
+        config = res[('incus_instance', 'nas_c1')]['attrs']['config']
+        ud, net = config['cloud-init.user-data'], config['cloud-init.network-config']
+        self.assertNotIn('@@SF:', ud + net)
+        r, _ = store.render_step(self.conn, saved['tasks'][0]['params'], 'incus')
+        mine, script = yaml.safe_load(ud), yaml.safe_load(r.files['user-data'])
+        self.assertRegex(mine['users'][0].pop('hashed_passwd'), CRYPT)
+        script['users'][0].pop('hashed_passwd')
+        self.assertEqual(mine, script, 'the export and the script give the instance the same document')
+        self.assertEqual(net, r.files['network-config'].decode())
+        self.assertEqual(config['user.storageforge.managed'], 'true')
+        self.assertIn('# the cloud-init template web-base v1, rendered as the step renders it', text)
+        self.assertNotIn('not exported yet', text)
         plain = self.saved(incus())
-        self.assertNotIn('cloud-init template', wlexport.terraform(plain, conn=self.conn) + wlexport.puppet(plain))
+        self.assertNotIn('cloud-init', wlexport.terraform(plain, conn=self.conn))
+
+    def test_puppet_says_where_it_is_and_carries_none_of_it(self):
+        from storageforge_index import wlexport
+        pp = wlexport.puppet(self.saved(templ()))
+        self.assertIn('# web-base v1 is the cloud-init of incus c1: the Bash or Terraform export carries it\n', pp)
+        for word in ('nginx', '10.0.4.21', 'cloud-init.user-data', 'not exported yet'):
+            self.assertNotIn(word, pp)
+        self.assertNotIn('cloud-init', wlexport.puppet(self.saved(incus())))
 
 
 INCUS = r'''
