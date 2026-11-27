@@ -2,7 +2,9 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.6 — 2026-11-27
+
+The fifth version of the [0.7.0 roadmap](roadmap-0.7.0.md): hosts, keys and credentials. Every signing key goes through one `Vault.signing_key`, every login with a vault key through one `keyinstall.key_session`, and the KEK rotation rewraps its sealed tables from one list on both the local vault and the key enclave. The name rules, the host actions shared by the security pages, and the store for host readings are each defined once. Two fixes came out of it, both under Security: a credential removed by name can no longer take a secret or an API token of another kind with it, by either the device route or the secrets route. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each, with no failure; **not lab-tested**.
 
 ### Security
 - **Removing a secret for plan steps by name no longer removes an API connection's token that happens to look like one.** Since 0.6.2, storing refused a name another kind of credential held, but `DELETE /api/keys/secrets/<name>` and `vault secret-remove` decided the kind from the row's user alone. A token whose id is `secret` (TrueNAS allows it) was taken for a step's secret and deleted, and the connection lost its token. It is now refused with the reason, as the device credential route has refused since BE-84.
