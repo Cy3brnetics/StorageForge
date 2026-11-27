@@ -25,6 +25,10 @@ id_ed25519*
 known_hosts
 known_hosts.old
 
+# Tools' caches in a checkout. .maker/ copies the files it watches, and on 2026-11-26 it held copies of secrets/ (the
+# vault secret among them): it must never be committed
+.maker/
+
 # Runtime data: databases hold the encrypted vault, host inventory, file index and audit log; backups are copies
 data/
 *.db
