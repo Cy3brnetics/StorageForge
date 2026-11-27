@@ -156,6 +156,7 @@ MEDIUM = {
     'test_cloudinit_vmcreate.Seed',            # t_vm_create with a template, run with the goldens' stand-ins: the seed, its mode, the report
     'test_cloudinit_incus.Bash',               # t_incus with a template against a stand-in incus: the config on stdin, the variant, the profiles
     'test_cloudinit_pve.Bash',                 # t_pve_vm with a template against stand-in qm and pvesm: the snippets, their mode, cicustom, the undo
+    'test_cloudinit_osinstall.Seed',           # t_os_install's first-boot part with a template, run as the goldens run it: the folder, the mounts, the secrets
     'test_cloudinit.SlotsInBash',              # the slot filler every script that delivers rendered cloud-init carries, run in bash
     'test_cloudinit_secrets.SlotsInBash',      # its pwhash and b64 slots, from the vault secrets on the host, and openssl's fallback
     'test_cloudinit_secrets.Seed',             # t_vm_create with a template that names secrets, delivered as an apply delivers them

@@ -146,6 +146,7 @@ def pve_native_bash() -> str:
 SCHEMA = 1
 MAX_BODY = 64 * 1024                # the canonical JSON of a body
 MAX_RENDERED = 64 * 1024            # user-data and network-config together: the Ansible export carries them in one argv string
+MAX_RENDERED_OS_INSTALL = 56 * 1024     # the same for an OS install, whose Ansible task carries an install function four times vm-create's
 SECRET_NAME = names.SECRET         # a vault secret a template names for a password or a file: never its value
 PWHASH_NAME_MAX = 58                # a password's hash reaches the host as NAME.crypt, and sf_secrets_in takes names of at most 64
 BODY_FIELDS = ('schema', 'note', 'hostname', 'users', 'packages', 'package_update', 'package_upgrade', 'timezone', 'locale', 'ntp_servers',
@@ -966,8 +967,10 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
         text = text[:-2] + tail + text[-2:] if tail else text
     files['user-data'] = f'#cloud-config\n{text}\n'.encode()
     size = len(files['user-data']) + len(files['network-config'] or b'')
-    if size > MAX_RENDERED:
-        raise ValueError(f'rendered user-data and network-config are {size // 1024} KiB, over {MAX_RENDERED // 1024} KiB')
+    cap = MAX_RENDERED_OS_INSTALL if target == 'os-install' else MAX_RENDERED
+    if size > cap:
+        raise ValueError(f'rendered user-data and network-config are {size // 1024} KiB, over {cap // 1024} KiB'
+                         + (' for an OS install, whose Ansible task carries the whole install function in the same argument' if target == 'os-install' else ''))
     secrets_ = []
     for name, how, what in secret_uses(t):
         if not keep:
@@ -1229,7 +1232,7 @@ sf_ci_randhash() { # a string in the shape of a SHA-512 crypt hash, of random ch
   ((${#rnd} >= 102)) || return 1
   printf '%s' "\$6\$${rnd:0:16}\$${rnd:16:86}"
 }
-sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at its marker (never a pattern replace, which reads & in a value). randhash:USER is made here, pwhash:NAME and b64:NAME are read from the vault secrets in /run/storageforge/secrets; the others are given. A slot nothing fills, or a value out of its form, returns 1 with the reason in sf_ci_why and FILE is left as it was
+sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at its marker (never a pattern replace, which reads & in a value). randhash:USER is made here, pwhash:NAME and b64:NAME are read from the vault secrets in /run/storageforge/secrets; the others are given. A slot nothing fills, or a value out of its form, returns 1 with the reason in sf_ci_why and FILE is left as it was. A missing secret names the step to send it for: sf_ci_step, which the caller may set, or vm-create
   local f=$1 rest='' out='' mark='' val='' v='' found=0 n='' raw='' at=$'\x40\x40' sd=/run/storageforge/secrets; shift
   if ((EUID != 0)); then sd=${SF_SECRET_DIR:-$sd}; fi
   IFS= read -r -d '' rest <"$f" || :
@@ -1247,7 +1250,7 @@ sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at i
         if [[ $mark == pwhash:* && -s $sd/$n.crypt && ! ( -s $sd/$n && $sd/$n -nt $sd/$n.crypt ) ]]; then # a hash an apply left, unless vault send-secret or a rotation wrote the cleartext since
           IFS= read -r val <"$sd/$n.crypt" || :
         elif [[ ! -s $sd/$n ]]; then
-          sf_ci_why="vault secret $n is not on this host: an apply from StorageForge brings it; to run this script on its own, send it first with vault send-secret $n --host HOST --step vm-create"; return 1
+          sf_ci_why="vault secret $n is not on this host: an apply from StorageForge brings it; to run this script on its own, send it first with vault send-secret $n --host HOST --step ${sf_ci_step:-vm-create}"; return 1
         elif [[ $mark == pwhash:* ]]; then
           command -v openssl >/dev/null || { sf_ci_why="vault secret $n is on this host as itself, as vault send-secret leaves it, and there is no openssl to hash it: install openssl, or apply the plan from StorageForge, which sends only its hash"; return 1; }
           val=$(openssl passwd -6 -stdin <"$sd/$n" 2>/dev/null) || { sf_ci_why="openssl could not hash vault secret $n: nothing was written"; return 1; }

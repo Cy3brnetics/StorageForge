@@ -837,6 +837,10 @@ def cmd_vm(args) -> int:
                 raise ValueError(f'no image in the catalog for {pk.get("distro")} {pk.get("version") or ""}: give one with --image (see vm images)')
             name = args.name or f'{moves_slug(pk["host"])}-copy'
             params = {'name': name, 'spec': args.spec or ('test-copy' if args.test else 'server'), 'image': image, **_kv(args.set)}
+            if args.template:       # the short form of --set cloudinit=NAME
+                if params.get('cloudinit', args.template) != args.template:
+                    raise ValueError(f'--template {args.template} and --set cloudinit={params["cloudinit"]} name two templates: give one')
+                params['cloudinit'] = args.template
             if 'data_disks' not in params:
                 params['data_disks'] = _data_disks(conn, pk['host'])
             if 'user' not in params:
@@ -2356,6 +2360,7 @@ def build_parser() -> argparse.ArgumentParser:
             vc.add_argument('--name', help='the VM name (default <source>-copy)')
             vc.add_argument('--test', action='store_true', help='on the isolated network, from the test-copy spec')
             vc.add_argument('--skip', help='packages to leave out, by commas')
+            vc.add_argument('--template', help='a cloud-init template for its first boot (cloudinit list): the short form of --set cloudinit=NAME')
         else:
             vc.add_argument('--name', required=True)
         vc.add_argument('--host', required=True, help='the scanned libvirt host it runs on')

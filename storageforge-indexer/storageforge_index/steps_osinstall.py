@@ -39,9 +39,10 @@ the interface, the IPv6 ones set by hand, the gateway, name servers and search d
 """
 from __future__ import annotations
 
+import re
 import shlex
 
-from . import changes, cloudinit, steps_vm
+from . import changes, cloudinit, cloudinit_store, steps_vm
 from .changes import F
 
 # Alpine's image starts from a BIOS boot sector and has no EFI partition
@@ -65,6 +66,9 @@ INSTALL_FIELDS = [
     F('network', 'choice', 'Network', options=['same', 'fixed', 'dhcp'], default='same'),
     F('carry', 'choice', 'Data filesystems of this system', options=['mount', 'none'], default='mount'),
     F('scratch', 'path', 'Folder for the download', placeholder='/var/tmp'),
+    # a cloud-init template, pinned when the plan is saved (cloudinit_store.pin_steps); neither is a word of t_os_install's line
+    F('cloudinit', 'cloudinit', 'Cloud-init template (empty: the login account only)', added=True, placeholder='web-base'),
+    F('cloudinit_values', 'tvalues', "The template's parameters", added=True, placeholder='media=%2Fsrv%2Fmedia'),
 ]
 INSTALL_ARGS = ('name', 'image', 'image_url', 'image_sha', 'disk', 'size_gb', 'user', 'ssh_key', 'sudo', 'host_keys', 'network', 'carry', 'scratch')
 
@@ -196,15 +200,23 @@ sf_os_network() { # network-config for first boot, from what this system has now
   printf '}}}\n'
 }
 
+sf_os_ci_clash() { # WORD: the mount points of a template (base64, one a line) that this system carries over too, one a line. Not base64 returns 1
+  local points=''
+  [[ $1 =~ ^[A-Za-z0-9+/]*=*$ ]] || return 1
+  points=$(base64 -d <<<"$1" 2>/dev/null) || return 1
+  [[ -n $points ]] || return 0
+  sf_os_mounts | grep -o '\["[^"]*", "[^"]*"' | sed 's/^.*", "//; s/"$//' | grep -Fx -f <(printf '%s\n' "$points") || :
+}
+
 sf_os_mounts() { # the data filesystems of this system as cloud-init mounts: what fstab mounts by a name that holds on any system
   # one line: a test that looks for plan values running as code pairs single quotes line by line
   awk '$1 !~ /^#/ && NF >= 4 && $2 ~ /^\// && $2 != "/" && $2 !~ /^\/(boot|efi|proc|sys|dev|run|tmp|var\/tmp)(\/|$)/ && $1 ~ /^(UUID|LABEL|PARTUUID|PARTLABEL)=|^\/dev\/disk\/by-/ && $3 ~ /^(ext[234]|xfs|btrfs|vfat|exfat|ntfs|ntfs3|f2fs)$/ { o = $4; if (o !~ /(^|,)nofail(,|$)/) o = o ",nofail"; gsub(/["\\]/, "", $0); printf "%s[\"%s\", \"%s\", \"%s\", \"%s\", \"0\", \"2\"]", (n++ ? ", " : ""), $1, $2, $3, o }' "${SF_FSTAB:-/etc/fstab}" 2>/dev/null
 }
 
-t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 key=$8 sudo=${9:-nopasswd} hostkeys=${10:-same} network=${11:-same} carry=${12:-mount} scratch=${13:-/var/tmp} userdata=${14:-} netconf=${15:-}
+t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 key=$8 sudo=${9:-nopasswd} hostkeys=${10:-same} network=${11:-same} carry=${12:-mount} scratch=${13:-/var/tmp} userdata=${14:-} netconf=${15:-} ci=${16:-} sec=${17:-} cimounts=${18:-}
   local c='' sums='' base='' raw='' have='' dump='' root='' big=0 p='' n='' s='' z='' t='' u='' esp='' num='' made=() m='' free=0 need=0 loader='' order='' new='' seed='' fs='' var='' line=''
   local BIOS=21686148-6449-6E6F-744E-656564454649 ESP=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-  local sb='' trust=''
+  local sb='' trust='' sf_ci_step=os-install
   ((${#name} <= @NAMEMAX@)) || { conflict "the name $name is longer than @NAMEMAX@ characters: a partition name holds 36, so the system could not be found again"; return 0; }
   sf_os_uefi || { sf_os_bios "a second system beside the first needs the boot entries of UEFI, and is not installed here"; return 0; }
   for c in qemu-img sgdisk sfdisk efibootmgr curl blkid wipefs sha256sum sha512sum; do
@@ -248,6 +260,15 @@ t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 ke
   local where='unpartitioned space'; ((blank)) && where='a blank disk'
   info "on $disk, in $((free / 1024)) GiB of $where: its own EFI partition, and a root of ${size:-all that is left}${size:+ GiB}"
   info "login $user with the SSH key; SSH host keys: $hostkeys; network: $network; data filesystems of this system: $carry"
+  if [[ -n $ci ]]; then     # a template: its fields go into the same folder, beside the login and what is read here
+    info "first boot also from the template $ci, in the NoCloud folder of the new root beside the login: root only (0600 in a 0700 folder)"
+    # by name only: an apply brings them on stdin, and the slots of the user-data are filled from them below
+    [[ -n $sec ]] && info "the seed takes vault secrets $sec, at deploy: readable by root in the new system only"
+    if [[ $carry == mount ]]; then      # the carried mounts are known here only
+      c=$(sf_os_ci_clash "$cimounts") || { conflict "the mount points of the template $ci in this script are not base64: generate the script again"; return 0; }
+      [[ -z $c ]] || { conflict "the template $ci mounts $(paste -sd, - <<<"$c" | sed 's/,/, /g') where this system has a data filesystem that is carried over: one would be mounted over the other. Choose carry none, or another mount point in the template"; return 0; }
+    fi
+  fi
   info "the partitions and the bootloader of the running system are not written to, and the new boot entry is not put in the boot order"
   sb=$(sf_os_secureboot)
   case $sb in
@@ -327,15 +348,16 @@ t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 ke
   printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$name" "$(date +%s)" "$name" >"$seed/meta-data"
   # the user-data the controller rendered (cloudinit.py), decoded from its base64 word into a 0600 file, with this host's own facts in
   # its slots: the SSH host keys and the data mounts are read and written here, and never leave it
-  local hostkeys_json='' mounts_json=''
+  local hostkeys_json='' mounts_json='' more_json=''
   if [[ $hostkeys == same ]]; then
     hostkeys_json=', "ssh_deletekeys": false, "ssh_keys": {'; c=''
     for line in /etc/ssh/ssh_host_*_key; do [[ -r $line && -r $line.pub ]] || continue; t=${line##*/ssh_host_}; t=${t%_key}
       hostkeys_json+=$(printf '%s"%s_private": %s, "%s_public": %s' "$c" "$t" "$(sf_os_json "$line")" "$t" "$(sf_os_json "$line.pub")"); c=', '; done
     hostkeys_json+='}'
   fi
-  if [[ $carry == mount ]]; then line=$(sf_os_mounts); if [[ -n $line ]]; then mounts_json=", \"mounts\": [$line]"; fi; fi
-  if ! { sf_ci_put "$seed/user-data" "$userdata" && sf_ci_fill "$seed/user-data" "os-hostkeys=$hostkeys_json" "os-mounts=$mounts_json"; }; then
+  # the carried mounts: the whole key without a template or with one that has no mounts, else after the mounts of the template
+  if [[ $carry == mount ]]; then line=$(sf_os_mounts); if [[ -n $line ]]; then mounts_json=", \"mounts\": [$line]"; more_json=", $line"; fi; fi
+  if ! { sf_ci_put "$seed/user-data" "$userdata" && sf_ci_fill "$seed/user-data" "os-hostkeys=$hostkeys_json" "os-mounts=$mounts_json" "os-mounts-more=$more_json"; }; then
     rm -f -- "$seed/user-data"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; conflict "$sf_ci_why"; return 0
   fi
   chmod 0600 "$seed/user-data"
@@ -454,6 +476,44 @@ def _check_install(conn, c, h, p, say):
     say('note', 'needs UEFI, and on the host: qemu-img, sgdisk, efibootmgr, curl. A machine started by BIOS is refused, and nothing on it is changed')
     say('note', 'Secure Boot: the script reads whether it is on. If it is, an image whose loader carries no signature, or one signed with a key '
                 'the firmware does not list, is not installed. What it cannot read (a revoked shim) is found by starting the system once')
+    if str(p.get('cloudinit') or '').strip():
+        _check_template(conn, h, p, say)
+
+
+# what sf_os_mounts carries over: a data filesystem fstab mounts by a name that holds on any system
+_CARRIED_SPEC = re.compile(r'(UUID|LABEL|PARTUUID|PARTLABEL)=.*|/dev/disk/by-.*')
+_NOT_CARRIED = re.compile(r'/(boot|efi|proc|sys|dev|run|tmp|var/tmp)(/.*)?')
+_CARRIED_FS = {'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'vfat', 'exfat', 'ntfs', 'ntfs3', 'f2fs'}
+
+
+def _host_facts(conn, host: str) -> tuple[list[str], dict]:
+    """From the host's last scan: the mount points sf_os_mounts would carry over (its fstab, read as the script reads it) and its
+    accounts, name to uid. Empty where the scan holds no fstab or no accounts: the script looks at the fstab again on the host."""
+    from . import hostconfig
+    from .db import loads
+    inv = loads(conn.scalar('SELECT inventory_json FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host})) or {}
+    fstab = ((inv.get('configs') or {}).get('files') or {}).get('/etc/fstab') or ''
+    carried = [e['target_raw'] for e in hostconfig.parse_fstab_lines(fstab)
+               if len(e['line'].split()) >= 4 and e['target_raw'].startswith('/') and e['target_raw'] != '/' and not _NOT_CARRIED.fullmatch(e['target_raw'])
+               and _CARRIED_SPEC.fullmatch(e['spec']) and e['fstype'] in _CARRIED_FS]
+    users = {u['name']: u['uid'] for u in hostconfig.parse_accounts(inv.get('accounts') or '')['users']}
+    return carried, users
+
+
+def _check_template(conn, h, p, say):
+    """The step's template (CT-08): what say_step says of any VM step, with the mount points the scan says this step carries over, so one
+    the template mounts too is a crit; and a warning for each template user who is already an account of this host."""
+    carried, users = _host_facts(conn, h['name'])
+    filled = cloudinit_store.say_step(conn, {**p, 'carried_mounts': carried}, 'os-install', say, login=p['user'], host=h['name'], step='os-install')
+    if filled is None:
+        return
+    m = cloudinit_store.FIELD.fullmatch(p['cloudinit'])
+    tv = f'{m["name"]} v{m["version"]}'
+    for u in filled['users']:
+        if u['name'] in users:
+            say('warn', f'user {u["name"]} is in {tv} and already an account of {h["name"]} (uid {users[u["name"]]}): the new system makes its own '
+                        f'{u["name"]}, whose uid may differ' + (f', so what {u["name"]} owns on the data filesystems carried over may show another owner there'
+                                                                if (p.get('carry') or 'mount') == 'mount' else ''))
 
 
 def _check_boot(conn, c, h, p, say):
@@ -473,9 +533,21 @@ def _check_running(conn, c, h, p, say):
 
 def _install_args_of(conn, t) -> list[str]:
     """The first boot of the new system, rendered here, as two base64 words after the 13 of INSTALL_ARGS: user-data, and
-    network-config (its slot for this host's network) or an empty word for network dhcp."""
-    r = cloudinit.render(None, t['params'], 'os-install')
-    return [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
+    network-config (its slot for this host's network) or an empty word for network dhcp. With a template (the version its plan pinned,
+    cloudinit_store.resolve), three more: a label for the report, the vault secrets it names (never a value: an apply brings them,
+    SECRETS_OF) or an empty word, and the template's mount points as base64, one a line, which the script compares with the mounts it
+    carries over, or an empty word."""
+    p = t['params']
+    r, pinned = cloudinit_store.render_step(conn, p, 'os-install')
+    words = [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
+    if not pinned:
+        return words
+    filled = cloudinit.fill_values(cloudinit.check(pinned['body'])[0], p.get('name'), cloudinit.decode_values(p.get('cloudinit_values')))
+    points = ''.join(m['path'] + '\n' for m in filled['mounts'])
+    return words + [cloudinit_store.label(pinned, r), cloudinit_store.secrets_text(r) if r.secrets else '', cloudinit.word(points.encode()) if points else '']
+
+
+ANSIBLE_HEAD = changes.ansible_head('doing() { :; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n')
 
 
 def _ansible(fn: str, args: tuple, args_of=None):
@@ -483,9 +555,17 @@ def _ansible(fn: str, args: tuple, args_of=None):
         q = shlex.quote
         p = t['params']
         call = ' '.join(q(w) for w in changes.words_of(p, args) + (args_of(conn, t) if args_of else []))
-        head = changes.ansible_head('doing() { :; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n')
-        return changes.shell_task(t, head + steps_vm.bash() + bash() + f'\n{fn} {call}\n')
+        return changes.shell_task(t, ANSIBLE_HEAD + steps_vm.bash() + bash() + f'\n{fn} {call}\n')
     return render
+
+
+def _install_ansible(t, conn=None):
+    """os-install's task. With a template it carries, of vm-create's functions, only the two t_os_install calls (sf_vm_image and
+    sf_vm_fetch): the whole task is one argv string for bash -c, capped at 128 KiB, and the template's files take most of it."""
+    if not str(t['params'].get('cloudinit') or '').strip():
+        return _ansible('t_os_install', INSTALL_ARGS, _install_args_of)(t, conn)
+    call = ' '.join(shlex.quote(w) for w in changes.words_of(t['params'], INSTALL_ARGS) + _install_args_of(conn, t))
+    return changes.shell_task(t, ANSIBLE_HEAD + changes.bash_fn(steps_vm.bash(), 'sf_vm_image', 'sf_vm_fetch') + bash() + f'\nt_os_install {call}\n')
 
 
 def _image(p):
@@ -495,7 +575,7 @@ def _image(p):
 changes.register('os-install', {'group': 'Systems', 'label': 'Install a second system beside this one', 'destructive': True, 'fields': INSTALL_FIELDS,
     'help': 'A distribution\'s cloud image, checked against its checksum, on unpartitioned space or a blank disk, with an EFI partition of its own. '
             'The running system is not written to. UEFI only. Start it with an os-boot step.'},
-    INSTALL_ARGS, lambda p: f'Install {p["name"]} ({_image(p)}) on {p["disk"]}', _check_install, _ansible('t_os_install', INSTALL_ARGS, _install_args_of), args_of=_install_args_of)
+    INSTALL_ARGS, lambda p: f'Install {p["name"]} ({_image(p)}) on {p["disk"]}', _check_install, _install_ansible, args_of=_install_args_of)
 
 changes.register('os-boot', {'group': 'Systems', 'label': 'Choose which system starts', 'fields': [
     F('name', 'vmname', 'System', required=True), F('when', 'choice', 'Start it', options=['once', 'always', 'never'], default='once'),
@@ -514,3 +594,4 @@ changes.register('os-running', {'group': 'Systems', 'label': 'Go on only in a se
     ('name',), lambda p: f'Go on only if {p["name"]} is the system that is running', _check_running, _ansible('t_os_running', ('name',)))
 
 changes.EXTRA_BASH.append(bash())
+changes.SECRETS_OF['os-install'] = lambda conn, t: cloudinit_store.step_secrets(conn, t['params'], 'os-install')      # its template's password and file secrets
