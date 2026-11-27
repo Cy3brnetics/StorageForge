@@ -2,7 +2,9 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.9 — 2026-11-27
+
+The eighth version of the [0.7.0 roadmap](roadmap-0.7.0.md): the agent and the key enclave. The agent's plugin programs take their capped file read, disk list, clock and hex from the agent library, and the key enclave signs with RSA keys using blinding, which reduces what a signature's timing can reveal (RUSTSEC-2023-0071 stays open until rsa 0.10; use ed25519 keys in the enclave). **The enclave image changed: rebuild it and sign it again with the release key** (`enclave/image/build.sh`, then `enclave/image/sign.sh`); its new checksums are in `enclave/image/SHA256SUMS` and `SHA256SUMS.arm64`. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each; **not lab-tested**. Three browser-test stalls under load in the heavy runs passed when run again, as browser tests have since 0.6.2.
 
 ### Security
 - **The key enclave now signs with an RSA key using blinding, which reduces how much a signature's timing can reveal about the private key** (RUSTSEC-2023-0071, the Marvin timing attack). Before, an RSA key held in the vault signed without blinding, and someone who could time many signatures might learn the key. Blinding makes that harder but does not close the advisory: the rsa crate's 0.9 series still does its arithmetic in time that depends on the key, and RUSTSEC-2023-0071 stays open until the enclave moves to rsa 0.10. For keys the enclave holds, use ed25519. Signatures are the same bytes as before and verify as before; ed25519 and ECDSA keys are not affected. This changes the enclave program, so the released enclave image carries new checksums in `enclave/image/SHA256SUMS` and `SHA256SUMS.arm64`: after upgrading, rebuild the enclave image (`enclave/image/build.sh`), sign it again with your release key (`enclave/image/sign.sh`), and set `STORAGEFORGE_ENCLAVE_IMAGE` to the new image's digest if you pin it. An enclave left on the old image keeps working, without the fix.

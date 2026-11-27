@@ -121,7 +121,7 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 ```bash
 git clone https://github.com/Cy3brnetics/StorageForge.git
 cd StorageForge/storageforge-indexer
-git checkout v0.6.8
+git checkout v0.6.9
 docker compose up -d --build
 ```
 
@@ -153,7 +153,7 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 
 ## Where it stands
 
-- Version 0.6.8 (2026-11-27). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
+- Version 0.6.9 (2026-11-27). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
 - It is meant for a LAN behind its TLS proxy. Don't publish it on the internet. The one port that may face it is the optional [tunnel for remote nodes](docs/remote-nodes.md).
 - 0.6.2 onwards follow the [0.7.0 roadmap](roadmap-0.7.0.md): the backend is being consolidated so each job is done in one place, with fixes along the way. What has not met a real device or service is listed in the [changelog](CHANGELOG.md), [roadmap.md](roadmap.md) and [progress.md](progress.md).
 
