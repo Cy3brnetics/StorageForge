@@ -9,13 +9,14 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import alerts, backup, db as dbmod, deploy, permissions, retire, secscripts as sx, security, server, users
+from storageforge_index import alerts, backup, db as dbmod, deploy, permissions, retire, secplus, secscripts as sx, security, server, users
 from storageforge_index.db import Database
 
 PW = 'a very secure password for tests'
@@ -1748,6 +1749,52 @@ class Section9Depth(unittest.TestCase):
             res = alerts.send(alerts.settings(self.conn, reveal=True)['alerts'], 'Alert title', 'Disk failed', 'crit')
         self.assertIn('sms: sent', res)
         self.assertTrue(any('sms.example/send' in str(call.args[0]) for call in p.call_args_list))
+
+
+class ThreatKill(Base):
+    """A suspicious process stopped for real, and its program moved to quarantine only from where it really is."""
+
+    def start(self, folder, name='evil'):
+        folder.mkdir(parents=True, exist_ok=True)
+        prog = folder / name
+        shutil.copy(shutil.which('sleep'), prog)
+        p = subprocess.Popen(['sleep', '30'], executable=str(prog))
+        reaper = threading.Thread(target=p.wait, daemon=True)     # the script waits for /proc/PID to go, so reap it
+        reaper.start()
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        time.sleep(0.2)
+        return p
+
+    def kill(self, p, path):
+        return secplus.kill_threat(self.db, self.conn, {'host': 'nas', 'pid': p.pid, 'comm': 'evil', 'path': str(path), 'quarantine': True, 'mode': 'apply'}, 'admin1')
+
+    def detections(self):
+        return self.conn.dicts('SELECT path, signature, state, quarantine_id, sha256, handled_by FROM clamav_detections')
+
+    def test_kill_moves_the_program_to_quarantine_and_records_it(self):
+        real = self.tmp / 'data'
+        p = self.start(real)
+        res = self.kill(p, real / 'evil')
+        self.assertTrue(res['ok'], res)
+        self.assertTrue(res['killed'] and res['quarantined'], res)
+        self.assertFalse((real / 'evil').exists())
+        [d] = self.detections()
+        self.assertEqual((d['path'], d['signature'], d['state'], d['handled_by']), (str(real / 'evil'), 'THREAT:evil', 'quarantined', 'admin1'))
+        q = self.root / 'var/lib/storageforge/quarantine' / d['quarantine_id']
+        self.assertEqual((q / 'file').stat().st_mode & 0o777, 0)
+        meta = dict(line.split('=', 1) for line in (q / 'meta').read_text().splitlines())
+        self.assertEqual((base64.b64decode(meta['b64']).decode(), meta['signature'], meta['sha256']), (str(real / 'evil'), 'THREAT:evil', d['sha256']))
+
+    def test_a_path_through_a_symlinked_folder_is_not_moved(self):
+        real = self.tmp / 'real'
+        p = self.start(real)
+        (self.tmp / 'link').symlink_to(real)
+        res = self.kill(p, self.tmp / 'link' / 'evil')
+        self.assertTrue(res['ok'] and res['killed'], res)              # the kill still counts
+        self.assertFalse(res['quarantined'], res)
+        self.assertTrue((real / 'evil').exists(), 'moved from where the symlinked folder points')
+        self.assertIn('symlinked folder', res['output'])
+        self.assertEqual(self.detections(), [])
 
 
 if __name__ == '__main__':

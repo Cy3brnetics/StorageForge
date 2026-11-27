@@ -254,7 +254,10 @@ if [[ -d /proc/$PID ]]; then kill -KILL "$PID" 2>/dev/null || :; sleep 0.1; fi
 ok "stopped process $PID ($actual)"
 echo "KILLED_PID $PID"
 if ((QUARANTINE)) && [[ -n $TPATH && ! -L $TPATH && -f $TPATH ]]; then
-  case $TPATH in
+  real=$(realpath -e -- "$TPATH" 2>/dev/null) || real=''
+  if [[ $real != "$TPATH" ]]; then
+    info "$TPATH goes through a symlinked folder (it is ${real:-unreadable}): it was not moved to quarantine"
+  else case $TPATH in
     /bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/usr/*|/boot/*|/etc/*)
       info "system path $TPATH was not moved to quarantine" ;;
     *)
@@ -269,7 +272,7 @@ if ((QUARANTINE)) && [[ -n $TPATH && ! -L $TPATH && -f $TPATH ]]; then
         ok "quarantined $TPATH"
         echo "QUARANTINED $QID $sha"
       fi ;;
-  esac
+  esac; fi
 fi
 finished
 """
