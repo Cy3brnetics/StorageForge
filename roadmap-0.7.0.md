@@ -147,11 +147,11 @@ The order goes from what is wrong today, to the small shared pieces everything e
 
 | Item | What is combined | Found as | Status |
 | :--- | :--- | :--- | :--- |
-| **BE-76** | The Ansible exports of the partition, wipe, secure-delete and archive steps run the steps' own Bash functions | Bug in one copy | |
-| **BE-77** | The three rclone-served share kinds write their serve unit and login file through `rclone.LIB`, each unit's text unchanged | Duplicate | |
-| **BE-78** | The three block-disk share kinds share the sparse image file, the blank-disk decision and the one-client rule | Duplicate | |
-| **BE-79** | One file quarantine for ClamAV detections and threat kills. The threat copy gains the resolved-path check it lacks today | Bug in one copy | |
-| **BE-80** | One package-manager layer in the generated scripts: detect, wait for the lock, retry the update, install | Duplicate | |
+| **BE-76** | The Ansible exports of the partition, wipe, secure-delete and archive steps run the steps' own Bash functions | Bug in one copy | `964bb3e, c258150` |
+| **BE-77** | The three rclone-served share kinds write their serve unit and login file through `rclone.LIB`, each unit's text unchanged | Duplicate | `53fb3e4, 4a77dcf` |
+| **BE-78** | The three block-disk share kinds share the sparse image file, the blank-disk decision and the one-client rule | Duplicate | `886c938` |
+| **BE-79** | One file quarantine for ClamAV detections and threat kills. The threat copy gains the resolved-path check it lacks today | Bug in one copy | `29bd13b, 4200aa2` |
+| **BE-80** | One package-manager layer in the generated scripts: detect, wait for the lock, retry the update, install | Duplicate | `eaba864` |
 
 ## 0.6.9: The Rust programs and the secure channels
 
@@ -196,6 +196,7 @@ The design, with the commit order and the questions its major checkpoints decide
 | The audit of everything since 0.6.1, to the [audit rules](notebook/Audit%20rules/Audit%20rules.md), and its bugfix round | |
 | Every alias left by rule 4 that nothing reads any more is removed | |
 | The browser tests' page stall: under load, about one browser test per local heavy run (and some on GitHub CI) times out waiting for a page. Seen since 0.6.2 and not caused by this roadmap. On 2026-11-26 the test runner's thread dumps showed the test's server idle, with no request in flight, while Chromium waited on a navigation (`waiting for "http://127.0.0.1:PORT/" navigation to finish`) or never sent the page's requests. So it is on the browser's side, not a database lock. Next: Chromium's network log on a stall. Also seen: each test's server leaves its four scan-worker threads running, 108 sets in one worker by the end of the heavy block | |
+| Found while building 0.6.8, to check and fix: the Ansible export of `archive-extract` is still a second copy of its step and has no check that an archive member's path stays inside the target; and `t_archive` takes an empty verify word as 1 (`${4:-1}`), so clearing verify on an archive step does not turn it off | |
 | The full unit suites on SQLite and PostgreSQL | |
 | The full lab, every tier | |
 | The release, with every *not lab-tested* label listed in the notes | |
