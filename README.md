@@ -2,25 +2,19 @@
 
 Map, plan and change the storage on a fleet of Linux machines from one place. StorageForge indexes every host over SSH with no agent (an optional agent is switched on per host), shows what it found as an editable topology, checks every plan against that index, and turns plans into scripts that report before they change anything.
 
+Think of it as an SSH client with extras. What it sets up on a host belongs to that host: shares, pools, schedules, jobs, tunnels and firewall rules keep working when the controller is down, and still work if the controller and its database are gone for good.
+
 ![Topology view](docs/images/topology.jpg)
 
-## Read this first: no promises
+## Before you point it at real machines
 
-**It will probably work. Don't blame me if it doesn't.**
+StorageForge logs in as root to partition disks, make filesystems, move data and change firewall, SSH and router settings. It reports before it changes anything and asks you at each step, but you know your machines and it doesn't. So:
 
-StorageForge logs in to your machines as root, partitions disks, makes and destroys filesystems, snapshots, sends and prunes data, rewrites `/etc/fstab`, firewall rules and SSH settings, and pushes configuration to routers. Every one of those can lose data or lock you out if something goes wrong, and things go wrong. It is tested on unit tests and a lab of throwaway VMs, not on your hardware, your distro's quirks or your network. The security audits found real bugs and were partial. A good part of the code was written with AI assistance. Several features have never met a real device or service, and the [changelog](CHANGELOG.md) lists which.
+- Have backups you have restored from, and a way into each machine that doesn't go through StorageForge (a console, IPMI, physical access).
+- Try it on something disposable first, and read the dry run before you apply anything.
+- Run it on your LAN behind its TLS proxy, not on the internet.
 
-So:
-
-- **It comes with no warranty of any kind,** express or implied: not that it works, not that it is fit for any purpose, and not that it won't break something. You use it entirely at your own risk.
-- **Nobody who wrote or contributed to it is liable** for lost data, downtime, a machine you can't log in to, a firewall that shut you out, a broken router, a security incident, or anything else that follows from using it, however it happens.
-- **Have backups you have actually restored from,** and a way into every machine and device that does not depend on StorageForge (a console, IPMI, physical access), before you let it change anything.
-- **Try it on something disposable first.** Read every dry run and every script before you apply it; that is what they are for. Don't point it at production until you have watched it work on a copy.
-- **It is for a LAN behind its TLS proxy,** run by people who know what the commands it shows will do. Don't put it on the internet.
-
-If any of that is not acceptable, don't run it.
-
-It is released under the [WTFPL](LICENSE) (Do What the Fuck You Want to Public License, version 2), with the no-warranty notice above written into the licence file as well.
+It is released under the [WTFPL](LICENSE), version 2, with no warranty: you use it at your own risk, and nobody who wrote it is liable for what it does. A good part of the code was written with AI assistance, and some features haven't been tested in the lab yet (see [How it is tested](#how-it-is-tested)).
 
 ## Why it exists
 
@@ -47,22 +41,74 @@ I built it because I wanted to use it, not because I wanted to maintain a storag
 - **Raises alerts** for failed jobs, drift, disk and pool health, and a broken `/etc/fstab`, and sends them to your alert channels (ntfy, Gotify, webhook, SMS).
 - **Writes reports:** Markdown architecture reports and Obsidian `.canvas` exports.
 
-[What StorageForge can do](docs/capabilities.md) lists all of it as one tree. Much of what 0.6.0 added is built and unit-tested and has **not** been through the lab: the pages and the [changelog](CHANGELOG.md) say which.
+[What StorageForge can do](docs/capabilities.md) lists all of it as one tree.
 
 ## How it works
 
-1. **Scan.** A bound vault key connects over SSH, and tools already on the host read it: `find`, `findmnt`, `lsblk`, `df`, plus `zpool`, `git` and `docker` when present. Scans change nothing and install nothing.
+1. **Scan.** A bound vault key connects over SSH and runs ordinary commands that read: `find`, `findmnt`, `lsblk`, `df`, `ip`, `ss`, `journalctl`, `zpool`, `git`, `docker` and the package manager's queries. It also reads files such as `/etc/fstab`, the Samba configuration and each account's `authorized_keys`. A scan installs nothing, and the only thing it leaves behind is a short-lived temp folder in `/tmp`, which it removes.
 2. **Look.** Topology, search and the inventory panels answer from the index, without connecting to a host.
 3. **Design.** Mark tiers, protection, exports and links. Your intent survives rescans.
 4. **Plan.** Stage changes, moves, shares or a task. Each one is checked against the index as you edit.
-5. **Act.** Download the script and run it yourself, or deploy it through a runner on the host that only runs scripts StorageForge signed. Run with no options, a script only reports `ok`, `missing` or `conflict`.
+5. **Act.** Download the script and run it yourself, or deploy it through the runner on the host, which runs only scripts StorageForge signed. Run with no options, a script only reports `ok`, `missing` or `conflict`. It changes something only when you pass its mode flag (`--apply`, or `--run`, `--install` or `--cutover` for moves and tasks).
 6. **Rescan.** The next scan shows the result, and flags drift if something deployed was changed by hand.
 
-The rules every feature follows are in [Concepts](docs/concepts.md#the-rules), and the protections are in [Security](docs/security.md). In short: SSH keys are encrypted at rest and held in memory only for the length of a task (optionally inside a small key enclave VM), trash and cutovers rename instead of deleting, drive tasks have three separate locks, and the audit log is hash-chained.
+The rules every feature follows are in [Concepts](docs/concepts.md#the-rules).
+
+## What it leaves on your hosts
+
+Everything StorageForge puts on a host works without it. Generated scripts and units carry their own helpers and call nothing on the controller that they need in order to run.
+
+- **Schedules, storage tasks and jobs** (copies, mirrors, rsnapshot, git mirrors, snapshot sends, their checks and rotations) run from systemd timers on the host, or cron where there is no systemd. The controller never starts them. A run reports back to the controller if it can; if it can't, the script says so, keeps the record on the host for the next scan, and carries on.
+- **Shares, mounts, firewall rules, private networks, tunnels and the ransomware decoy watcher** are ordinary services and configuration, and they come back after a reboot by themselves.
+- **Installed scripts can be read and run by hand.** Without flags they only report, so you can see what one would do with nothing else running.
+
+Some things do need the controller, or something you keep yourself:
+
+- New deploys and changes, scans, alerts and the web views.
+- **LUKS and rclone crypt keys live in the controller's vault.** Keep an offline copy of each: without one, a host can't reopen an encrypted pool after a reboot if the controller is gone.
+- SSH CA host certificates (90 days) and Nebula certificates (two years by default) are renewed from the controller.
+- On a private network where the controller itself is the hub, hosts stop reaching each other through it when it is gone.
+- Retention holds are released through the controller. Without it, root on the host has to release them by hand.
+
+Removing deploy access (`storageforge-index deploy setup-script --remove`, run as root) takes away StorageForge's account, runner and sudo rule and leaves data, shares and timers in place. A job or snapshot send that logs in to that host from another one uses that account, so move or remove those first. Each kind of thing StorageForge installs (schedules, tasks, jobs, the decoy watcher, the agent, scan access) has its own uninstall.
+
+## What it can open on a host, and what it can't
+
+StorageForge never opens a port or loosens a firewall by itself. Every opening comes from something a person designed and applied, and the plan says what it will open before it runs. The only firewall changes it makes without someone applying them are blocks: the ransomware brake, once you have armed it.
+
+- **Scanning** opens no port, changes no firewall rule and adds nothing. It sees only what the scan account can read.
+- **Read-only scan access** (optional, set up once as root) adds no sudoers rule. It adds a group, copies of `find` and `sha256sum` that can read every file and write nothing, a key the host signs its scan results with, and an hourly root job that collects SMART and btrfs health.
+- **Deploy access** (optional) opens no port and doesn't touch the firewall or `sshd_config`. It adds one system account with no password, whose SSH key can only start the runner, and a sudoers file that lets that account run two things as root: the runner, and the fixed set of actions jobs use to serve each other. The runner checks on the host that each script was signed by this controller, for this host, in the last ten minutes, and has never run before. A stolen deploy key alone runs nothing.
+- **The sudo password** you type to set up access goes to that one SSH session and is never stored, logged or audited. It is only sent to a host whose key a person has compared and confirmed. You can run the setup script as root yourself instead.
+- **Things that open ports when you apply them:** shares, Toolbox tools, private networks and tunnels. Applying a share also opens its port in the host's firewall: with ufw only to the clients you list, but with firewalld, or with no addresses listed, to any source. S3, WebDAV and rclone serve listen on every interface, and so do Toolbox tools whose job is serving the network (WireGuard, OpenVPN, Samba, NFS, Caddy, Traefik and a few others). Most other tools listen on loopback. A tunnel can publish a service without opening any port, so a firewall reading won't show it.
+- **Firewall and SSH rules** change only through a plan step. An allow rule with no source means "from anywhere". On routers and other network devices every change first plants a rollback timer on the device itself, which undoes the change unless it is confirmed, even if StorageForge is gone. On Linux hosts that timer is optional.
+- **The agent** is off on every host until someone switches it on. It never listens: it dials out to the controller and adds a firewall rule that limits it to reaching the controller. Through that connection the controller can send only plugins you have approved, never commands.
+- **The controller** publishes one port, 8443, HTTPS only, on every interface unless you set `STORAGEFORGE_HTTPS_BIND=127.0.0.1`. Without signing in, someone can reach only the sign-in and invite pages, a health check and report endpoints that each need their own token. Remote nodes (port 2222), the agent receiver (7843) and netconsole are separate add-ons, off unless you start them.
+
+The one thing to keep in mind: once a host has deploy access, whoever controls StorageForge and holds the `hosts.command` permission can run their own commands there as root. That is no more than the root SSH access you gave it, but it makes the controller worth protecting. The rest of the protection:
+
+- **SSH keys are encrypted at rest.** A key derived from the vault secret with Argon2id wraps a separate AES-256-GCM key for each SSH key. A key is decrypted into locked memory only when a task needs it, handed to an ssh-agent that lives only for that task, and wiped after. With the optional [key enclave](docs/secrets.md), a small VM with no network or disk, the vault key and SSH keys stay inside the VM and signatures are made there. RSA keys and keys you import pass through the controller once, on the way in.
+- **Backups never hold the vault secret.** Keep it somewhere else. Turn on the [second lock](docs/security.md) and the secret alone opens nothing.
+- **Plan secrets** (auth keys, passwords, tokens) stay in the vault until a plan is applied. They reach the host on the signed run's standard input and land in memory under `/run/storageforge/secrets`. They never appear in a plan, a script, an export, run output or the audit log.
+- **Every action checks a permission.** Roles are sets of permissions, with four built in. Running commands on hosts and other sensitive actions ask for your password again after five minutes. A FIDO2 key can sign you in and confirm emergency actions. Sessions last 30 minutes by default, and failed sign-ins are rate-limited. Roles apply to the web UI and the API. The CLI on the server has full access.
+- **Host keys:** StorageForge keeps its own `known_hosts` and ignores `~/.ssh/config`. It saves a host's key the first time it scans that host, and a changed key fails after that. Before it sends a password or opens the console, a person has to confirm the fingerprint.
+- **The audit log is append-only and hash-chained,** and `storageforge-index audit verify` checks it. Without the enclave, entries cut off the end of the log aren't detected. With it, they are.
+
+[Security](docs/security.md) has the full picture.
+
+## How it is tested
+
+- **Unit suite:** about 3,980 tests in three blocks. *Light* is pure Python and the API. *Medium* runs the generated Bash scripts against stand-in tools, the scheduler, nft and iptables in check mode, and the real Rust enclave and agent. *Heavy* uses Chromium through Playwright, a real sshd, Docker, the kernel firewall and WireGuard. Property tests run in every light run, and again with 2,000 examples and a fresh seed in a *deep* run.
+- **Both databases, every release:** every release from 0.6.4 on runs light, medium and heavy on SQLite and on PostgreSQL 16. Each PostgreSQL run applies every migration to a fresh database. Upgrading an existing 0.5.x PostgreSQL database has not been tested.
+- **CI** (GitHub and Forgejo) runs every block on both databases, ruff and shellcheck, zizmor over the workflows, a check that the browser planner and `capacity.py` agree, the Rust tests of the agent and wire crates, and a build of the key enclave image twice to check it is reproducible. The image scan job (Trivy and Grype) is red on known issues in the enclave kernel and the base image, which are waiting on a decision.
+- **Every feature is mapped to its tests:** `tests/feature_map.py` lists each feature with its unit tests and lab checks, and a test fails if a feature, route or command has none.
+- **The [KVM lab](docs/kvm-lab.md)** scans, deploys, sends between hosts and breaks things on throwaway VMs across Debian, Ubuntu, Fedora, openSUSE, Arch, Rocky Linux, AlmaLinux and Alpine, with btrfs, ZFS, LVM, mdadm, LUKS and XFS, plus Proxmox VE, TrueNAS, XCP-ng, RouterOS, OpenWrt and OPNsense. It works mostly through the API, and one check loads every page of the web UI. The last full run, on 2026-11-17 for 0.5.3, passed 589 checks, failed none and skipped 2.
+- **Not lab-tested yet:** no 0.6.x release has been through the lab. Most of what 0.6.0 added is built and unit-tested only, including the Workloads page, the platform connections, the Toolbox, the agent, the SSH CA, private-network steps and much of the security, network and migration work. The [changelog](CHANGELOG.md) says which. Alpine can be scanned, but deploys are refused because it has no bash or systemd.
+- **What no test checks yet:** a test checks that scripts carry the shared kit whole, and the job, send and scheduler tests run the real host programs with no controller. No test yet cuts the controller off mid-run, or checks every generated script for self-containment.
 
 ## Install
 
-**You need** a Linux machine with Docker and Compose v2 that can reach your hosts over SSH, and hosts with an SSH server. Nothing is installed on a host to scan it. [Install and set up](docs/install.md) is the full guide: settings, certificates, first admin, read-only and deploy access, the optional parts, upgrading and removing.
+**You need** a Linux machine with Docker and Compose v2 that can reach your hosts over SSH, and hosts with an SSH server. Nothing has to be installed on a host to scan it. [Install and set up](docs/install.md) is the full guide: settings, certificates, first admin, read-only and deploy access, the optional parts, upgrading and removing.
 
 **1. Start it.**
 
@@ -73,7 +119,7 @@ git checkout v0.6.6
 docker compose up -d --build
 ```
 
-**2. Keep the vault secret somewhere else.** Without it, the vault's SSH keys cannot be read, and backups never hold it.
+**2. Keep the vault secret somewhere else.** Without it, the vault's SSH keys can't be read, and backups never hold it.
 
 ```bash
 docker compose exec storageforge cat /run/sf-secrets/vault_secret
@@ -95,16 +141,15 @@ docker compose exec storageforge storageforge-index vault bind --key fleet --hos
 docker compose exec storageforge storageforge-index scan --host 10.0.20.5
 ```
 
-**5. When you want it to change things,** give the host read-only scan access (**Access**) and deploy access (**Deploy → Set up…**). Each asks for a sudo password once, for that session only.
+**5. Optionally,** give the host read-only scan access (**Access**) so scans can see every file. **When you want it to change things,** set up deploy access (**Deploy → Set up…**). Each asks for a sudo password once, for that session only.
 
 To try it without touching a real host, `examples/demo/demo.sh` runs the whole flow against a disposable SSH target. Without Docker, see [Install and set up → Without Docker](docs/install.md#5-without-docker).
 
 ## Where it stands
 
-- Version 0.6.6 (2026-11-26). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
-- It is meant for a LAN behind its TLS proxy. Do not publish it on the internet. The one port that may face it is the optional [tunnel for remote nodes](docs/remote-nodes.md).
-- The [KVM lab](docs/kvm-lab.md) tests scans and deploys on real VMs across Debian, Ubuntu, Fedora, Arch, openSUSE, Rocky Linux and AlmaLinux. Alpine can be scanned, but deploys are refused because it has no bash or systemd. The lab tests through the API, not the web pages. The last full release run in the lab, on 2026-11-06, passed 561 of 564 checks. 0.6.0 added much more than it has been lab-tested for: the Workloads page, the Proxmox VE steps, Docker engine settings, the extra share protocols, rclone mounts, the Windows agent and much of the security, network and migration work are **built, not lab-tested**. What has not met a real device or service is listed in the [changelog](CHANGELOG.md), [roadmap.md](roadmap.md) and [progress.md](progress.md).
-- The CI workflow (`.github/workflows/ci.yml`) runs the test blocks. The PostgreSQL migrations of 0.6.0 have not been run against PostgreSQL in its release checks.
+- Version 0.6.6 (2026-11-27). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
+- It is meant for a LAN behind its TLS proxy. Don't publish it on the internet. The one port that may face it is the optional [tunnel for remote nodes](docs/remote-nodes.md).
+- 0.6.2 onwards follow the [0.7.0 roadmap](roadmap-0.7.0.md): the backend is being consolidated so each job is done in one place, with fixes along the way. What has not met a real device or service is listed in the [changelog](CHANGELOG.md), [roadmap.md](roadmap.md) and [progress.md](progress.md).
 
 ## Find your way around
 
