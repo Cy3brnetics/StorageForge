@@ -644,6 +644,10 @@ class RealSshServer(unittest.TestCase):
             hostkeys.confirm(self.conn, '127.0.0.1', self.port, 'SHA256:not-the-key', 'test')
         hostkeys.confirm(self.conn, '127.0.0.1', self.port, self.fingerprint, 'test')
         hostkeys.require_confirmed(self.conn, '127.0.0.1', self.port)
+        # confirming again (the key is pinned now) keeps one row per key, with the newest check: hostkeys.remember, as adoption uses
+        hostkeys.confirm(self.conn, '127.0.0.1', self.port, self.fingerprint, 'second')
+        self.assertEqual(self.conn.all('SELECT fingerprint, confirmed_by FROM host_key_confirmations WHERE address = :a AND port = :p',
+                                       {'a': '127.0.0.1', 'p': self.port}), [(self.fingerprint, 'second')])
         with self.assertRaisesRegex(ValueError, 'not the key StorageForge holds'):
             hostkeys.confirm(self.conn, '127.0.0.1', self.port, 'SHA256:another', 'test')
 

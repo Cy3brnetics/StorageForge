@@ -70,6 +70,15 @@ def _confirmed(conn: Conn, host: str, port: int) -> set[str]:
                                    {'a': host, 'p': port})}
 
 
+def remember(conn: Conn, address: str, port: int, fingerprint: str, actor: str) -> None:
+    """Records that actor compared fingerprint with the host's own, for Keys -> Confirm and monitoring-only adoption. The caller
+    checks the key against the pinned one and pins it first; one row per address, port and key, the newest check kept."""
+    conn.execute('DELETE FROM host_key_confirmations WHERE address = :a AND port = :p AND fingerprint = :f',
+                 {'a': address, 'p': port, 'f': fingerprint})
+    conn.execute("""INSERT INTO host_key_confirmations (address, port, fingerprint, confirmed_by, confirmed_at)
+                    VALUES (:a, :p, :f, :b, :t)""", {'a': address, 'p': port, 'f': fingerprint, 'b': actor, 't': int(time.time())})
+
+
 def require_confirmed(conn: Conn, host: str, port: int = 22) -> None:
     """Raises HostKeyNeeded unless the key StorageForge holds for host:port was confirmed by a person."""
     pinned = known_host_keys(host, port, str(known_hosts_path()))
@@ -95,8 +104,5 @@ def confirm(conn: Conn, host: str, port: int, fingerprint: str, actor: str) -> d
             raise ValueError(f'{host}:{port} now presents a different key than the one you confirmed: nothing was pinned')
         with kh.open('a') as f:
             f.write(match[0]['line'].strip() + '\n')
-    conn.execute('DELETE FROM host_key_confirmations WHERE address = :a AND port = :p AND fingerprint = :f',
-                 {'a': host, 'p': port, 'f': fingerprint})
-    conn.execute("""INSERT INTO host_key_confirmations (address, port, fingerprint, confirmed_by, confirmed_at)
-                    VALUES (:a, :p, :f, :b, :t)""", {'a': host, 'p': port, 'f': fingerprint, 'b': actor, 't': int(time.time())})
+    remember(conn, host, port, fingerprint, actor)
     return {'host': host, 'port': port, 'fingerprint': fingerprint, 'known_hosts': known_hosts_name(host, port)}

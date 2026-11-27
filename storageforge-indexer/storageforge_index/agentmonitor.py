@@ -20,9 +20,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-import time
 
-from . import agentwatch, deploy, sfagent
+from . import agentwatch, deploy, hostkeys, sfagent
 from .db import Database
 from .sshwire import fingerprint_of_blob
 
@@ -182,9 +181,7 @@ def _pin(conn, address: str, port: int, key_b64: str, actor: str) -> str:
     if not pinned:
         with kh.open('a') as f:
             f.write(f'{known_hosts_name(address, port)} ssh-ed25519 {key_b64}\n')
-    conn.execute('DELETE FROM host_key_confirmations WHERE address = :a AND port = :p AND fingerprint = :f', {'a': address, 'p': port, 'f': fp})
-    conn.execute("""INSERT INTO host_key_confirmations (address, port, fingerprint, confirmed_by, confirmed_at) VALUES (:a, :p, :f, :b, :t)""",
-                 {'a': address, 'p': port, 'f': fp, 'b': actor, 't': int(time.time())})
+    hostkeys.remember(conn, address, port, fp, actor)
     return fp
 
 
