@@ -48,6 +48,7 @@ h1,h2,h3{font-family:var(--f-display);font-weight:600;letter-spacing:.01em;margi
 .rail-sec .lbl{text-transform:uppercase;letter-spacing:.08em;font-size:10.5px;font-family:var(--f-display);font-weight:600;color:var(--faint)}
 .seg2{display:flex;border:1px solid var(--line-2);border-radius:var(--r);overflow:hidden}
 .seg2 button{all:unset;cursor:pointer;flex:1;text-align:center;padding:5px 0;font-family:var(--f-mono);font-size:11.5px;color:var(--muted)}
+.seg2 button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .seg2 button.on{background:var(--accent);color:var(--accent-ink)}
 .rail .spacer{flex:1}
 .btn{cursor:pointer;border:1px solid var(--line-2);background:var(--panel-2);border-radius:var(--r);padding:6px 11px;font-size:12.5px;font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -146,6 +147,7 @@ label.f{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--
 .seg b{font-weight:600;color:var(--fg);font-size:11.5px;overflow:hidden;text-overflow:ellipsis}
 .seg span{color:var(--muted);overflow:hidden;text-overflow:ellipsis}
 .seg:hover{background:color-mix(in srgb,var(--fc) 34%,var(--panel-2))}
+.seg:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .seg.sel{box-shadow:inset 0 0 0 2px var(--accent)}
 .seg.free{--fc:var(--line-2);cursor:default;background:repeating-linear-gradient(135deg,var(--panel-2) 0 6px,var(--bg) 6px 12px)}
 .seg.dead{--fc:var(--crit);cursor:default;background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--crit) 16%,var(--panel-2)) 0 5px,var(--bg) 5px 10px)}
@@ -212,6 +214,7 @@ pre.code .k{color:var(--accent)}
 .preset .btn{align-self:flex-start;margin-top:auto}
 .xbtn{all:unset;cursor:pointer;color:var(--faint);padding:0 6px;font-size:16px;line-height:1}
 .xbtn:hover{color:var(--crit)}
+.xbtn:focus-visible{outline:2px solid var(--accent);border-radius:3px}
 /* topology */
 .topo-wrap{overflow-x:auto}
 .topo{position:relative;display:grid;grid-template-columns:repeat(5,minmax(170px,1fr));gap:0 56px;min-width:1080px;padding:6px 4px 10px}

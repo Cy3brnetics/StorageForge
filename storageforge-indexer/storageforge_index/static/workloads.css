@@ -22,6 +22,7 @@
 .wl-node .wl-sub { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .wl-node .wl-fold { all: unset; cursor: pointer; width: 16px; text-align: center; color: var(--muted); }
 .wl-node .wl-fold:hover { color: var(--accent); }
+.wl-node .wl-fold:focus-visible { outline: 2px solid var(--accent); border-radius: 3px; }
 .wl-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--unknown); }
 .wl-dot.up { background: var(--protected); }
 .wl-dot.down { background: transparent; border: 2px solid var(--unknown); box-sizing: border-box; }

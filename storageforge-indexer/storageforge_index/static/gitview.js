@@ -596,12 +596,12 @@ function renderDrawerChangelog() {
   const entries = changelog.map((rel) => {
     const cats = [];
     const catLabels = {
-      features: '✨ Features',
-      fixes: '🐛 Bug Fixes',
-      docs: '📝 Documentation',
-      perf: '⚡ Performance',
-      maintenance: '🔧 Maintenance & Refactor',
-      other: '📌 Other Changes',
+      features: 'Features',
+      fixes: 'Fixes',
+      docs: 'Documentation',
+      perf: 'Performance',
+      maintenance: 'Maintenance',
+      other: 'Other changes',
     };
 
     for (const [key, label] of Object.entries(catLabels)) {
