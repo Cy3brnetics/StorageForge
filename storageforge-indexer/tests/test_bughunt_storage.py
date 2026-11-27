@@ -89,7 +89,60 @@ class AnsibleExport(Stubs):
         f.write_text('x')
         self.assertEqual(self.secure_delete(str(f)).returncode, 0)
         self.assertFalse(f.exists())
-        self.assertIn('unchanged', self.secure_delete(str(f)).stdout)
+        again = self.secure_delete(str(f))
+        self.assertEqual(again.returncode, 0)
+        self.assertNotIn('changed', again.stdout)
+
+    def test_storage_exports_run_the_steps_own_functions(self):
+        # the task carries the step's Bash function and calls it, with the change script's helpers, instead of a second copy
+        for kind, params, fn in (
+                ('partition-edit', dict(disk='/dev/sdb', partition='/dev/sdb1', name='x', confirm='/dev/sdb1'), 't_partition_edit'),
+                ('partition-delete', dict(disk='/dev/sdb', partition='/dev/sdb1', method='zero', confirm='/dev/sdb1'), 't_partition_delete'),
+                ('drive-wipe', dict(device='/dev/sdb', method='zero', confirm='/dev/sdb'), 't_drive_wipe'),
+                ('secure-delete', dict(path='/srv/x', method='zero', confirm='/srv/x'), 't_secure_delete'),
+                ('archive', dict(path='/srv/a', dest='/srv/a.tar.zst'), 't_archive')):
+            task = changes._ansible_task(plan_task(kind, **params), None, None)
+            cmd = task['ansible.builtin.shell']['cmd']
+            self.assertIn(f'\n{fn}() {{', cmd, kind)
+            self.assertRegex(cmd, rf'\n{fn} [^\n]+\n$', kind)
+            self.assertIn("'changed' in sf_out.stdout", task['changed_when'], kind)
+            r = subprocess.run(['bash', '-n'], input=cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, kind + r.stderr)
+        for kind, params in (('format', dict(device='/dev/sdb1', fstype='ext4', secure_wipe='random', confirm='/dev/sdb1')),
+                             ('partition', dict(disk='/dev/sdb', secure_wipe='discard', confirm='/dev/sdb'))):
+            wipe = changes._ansible_task(plan_task(kind, **params), None, None)[0]['ansible.builtin.shell']['cmd']
+            self.assertIn('\nwipe_dev() {', wipe, kind)
+
+    def test_partition_edit_export_stops_at_a_device_that_is_not_a_block_device(self):
+        for name in ('parted', 'partprobe', 'udevadm'):
+            self.stub(name, 'echo "$0 $*" >>"$STUB_LOG"')
+        self.stub('lsblk', 'echo 1')
+        t = plan_task('partition-edit', disk='/dev/null', partition='/dev/null', name='x', confirm='/dev/null')
+        r = bash(changes._ansible_task(t, None, None)['ansible.builtin.shell']['cmd'], self.env())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('not a block device', r.stderr)
+        self.assertEqual(self.log.read_text(), '', 'parted never ran')
+
+    def test_secure_wipe_before_format_or_partition_checks_the_device(self):
+        for name in ('shred', 'wipefs', 'blkdiscard', 'dd'):
+            self.stub(name, 'echo "$0 $*" >>"$STUB_LOG"')
+        for kind, params in (('format', dict(device='/dev/null', fstype='ext4', secure_wipe='zero', confirm='/dev/null')),
+                             ('partition', dict(disk='/dev/null', secure_wipe='zero', confirm='/dev/null'))):
+            self.log.write_text('')
+            task = changes._ansible_task(plan_task(kind, **params), None, None)[0]
+            self.assertTrue(task['name'].startswith('Securely wipe'))
+            r = bash(task['ansible.builtin.shell']['cmd'], self.env())
+            self.assertNotEqual(r.returncode, 0, kind)
+            self.assertIn('not a block device', r.stderr, kind)
+            self.assertEqual(self.log.read_text(), '', f'{kind}: nothing was wiped')
+
+    def test_archive_export_through_a_worker_checks_the_round_trip_there(self):
+        from storageforge_index import steps_archive
+        t = plan_task('archive', path='/srv/a', dest='/srv/a.tar.zst', compress_host='beefy')
+        with mock.patch.object(steps_archive, '_resolve_worker', return_value=(None, 'root@beefy', 2222)):
+            cmd = changes._ansible_task(t, None, object())['ansible.builtin.shell']['cmd']
+        self.assertIn('sf_remote_compress_cmd() {', cmd)
+        self.assertTrue(cmd.endswith(" root@beefy 2222\n"), cmd[-200:])
 
     def test_network_steps_carry_their_helpers_and_refuse_a_rollback(self):
         if not Path('/sys/class/net/lo/mtu').exists():
@@ -136,6 +189,27 @@ class Archive(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue((dest / 'dataset' / 'alpha.txt').exists())
         self.assertEqual(oct(dest.stat().st_mode & 0o7777), '0o750')
+
+    @unittest.skipUnless(shutil.which('zstd') and shutil.which('tar'), 'needs tar and zstd')
+    def test_archive_export_verifies_writes_the_checksum_and_trashes_the_source(self):
+        src = ta._make_sample_tree(self.tmp)
+        arc = self.tmp / 'out' / 'a.tar.zst'
+        t = changes.normalize({'name': 'p', 'tasks': [{'type': 'archive', 'host': ta.ME, 'params': {
+            'path': str(src), 'dest': str(arc), 'codec': 'zstd-high', 'verify': True, 'trash_source': True}}]})['tasks'][0]
+        cmd = changes._ansible_task(t, None, self.conn)['ansible.builtin.shell']['cmd']
+        env = {'SF_TRASH_HOME': str(self.tmp / 'trash-disk')}
+        (self.tmp / 'trash-disk').mkdir()
+        r = bash(cmd, env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('changed', r.stdout)
+        self.assertTrue(arc.is_file())
+        want = subprocess.run(['sha256sum', str(arc)], capture_output=True, text=True).stdout.split()[0]
+        self.assertEqual(Path(f'{arc}.sha256').read_text(), f'{want}  a.tar.zst\n')
+        self.assertFalse(src.exists(), 'the source goes to the trash once the archive is checked')
+        self.assertTrue(list((self.tmp / 'trash-disk' / '.storageforge-trash').rglob('alpha.txt')))
+        again = bash(cmd, env)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertNotIn('changed', again.stdout)
 
 
 class DiskImage(Stubs):

@@ -15,7 +15,7 @@ from __future__ import annotations
 import posixpath
 import shlex
 
-from . import changes
+from . import changes, steps_storage
 from .changes import F
 from .db import Conn
 from .fsmap import SYSTEM_DIRS
@@ -384,48 +384,11 @@ def _check_extract(conn: Conn, c: changes.Host, h: dict, p: dict, say):
 
 
 def _ansible_archive(t: dict, conn: Conn | None = None) -> dict:
-    p = t['params']
-    q = shlex.quote
-    src, dst, codec = q(p['path']), q(p['dest']), p.get('codec') or 'zstd-ultra'
-    _, comp_login, comp_port = _resolve_worker(conn, t) if conn is not None else (None, '', 22)
-    parent_expr = f'parent=$(dirname -- "$(realpath -m -- {src})"); base=$(basename -- "$(realpath -m -- {src})")'
-    if comp_login and codec != '7z-ultra':
-        remote_comp = 'xz -9 -e -T0 -c' if codec == 'xz-extreme' else ('zstd -q -T0 -19 -c' if codec == 'zstd-high' else '( zstd -q -T0 --ultra -22 --long=27 -c )')
-        pack_cmd = f'nice -n 19 tar -C "$parent" --numeric-owner --sparse -cf - -- "$base" | ssh -o BatchMode=yes -p {int(comp_port)} {q(comp_login)} {q(remote_comp)} >"$part"'
-        ver_cmd = ''
-    elif codec == 'xz-extreme':
-        pack_cmd = 'nice -n 19 tar -C "$parent" --numeric-owner --sparse -cf - -- "$base" | nice -n 19 xz -9 -e -T0 -c >"$part"'
-        ver_cmd = 'xz -dc -- "$part" | tar -tf - >/dev/null'
-    elif codec == '7z-ultra':
-        pack_cmd = 'seven=$(command -v 7z || command -v 7zz || command -v 7za); ( cd "$parent" && nice -n 19 "$seven" a -t7z -m0=lzma2 -mx=9 -mfb=273 -md=64m -ms=on -mmt=on -bd -- "$part" "$base" >/dev/null )'
-        ver_cmd = 'seven=$(command -v 7z || command -v 7zz || command -v 7za); "$seven" t -bd -- "$part" >/dev/null'
-    elif codec == 'zstd-high':
-        pack_cmd = 'nice -n 19 tar -C "$parent" --numeric-owner --sparse -cf - -- "$base" | nice -n 19 zstd -q -T0 -19 -c >"$part"'
-        ver_cmd = '( zstd -dc --long=31 -- "$part" ) | tar -tf - >/dev/null'
-    else:
-        pack_cmd = 'nice -n 19 tar -C "$parent" --numeric-owner --sparse -cf - -- "$base" | ( nice -n 19 zstd -q -T0 --ultra -22 --long=27 -c ) >"$part"'
-        ver_cmd = '( zstd -dc --long=31 -- "$part" ) | tar -tf - >/dev/null'
-    verify_line = f'{ver_cmd}\n' if (p.get('verify', True) and ver_cmd) else ''
-    return {
-        'name': changes.title(t),
-        'ansible.builtin.shell': {
-            'executable': '/bin/bash',
-            'cmd': (
-                f'set -euo pipefail\n'
-                f'[ -f {dst} ] && {{ echo unchanged; exit 0; }}\n'
-                f'mkdir -p -- "$(dirname -- {dst})"\n'
-                f'part="$(realpath -m -- {dst}).sf-part.$$"\n'
-                f'trap \'rm -f -- "$part"\' EXIT\n'
-                f'{parent_expr}\n'
-                f'{pack_cmd}\n'
-                f'{verify_line}'
-                f'sha256sum <"$part" | awk \'{{print $1}}\' >{dst}.sha256\n'
-                f'mv -n -- "$part" {dst}\n'
-            ),
-        },
-        'register': 'sf_out',
-        'changed_when': "'unchanged' not in sf_out.stdout",
-    }
+    """The playbook runs t_archive itself, with the change script's t_trash and the helpers it calls, so it checks the archive
+    (on the compression host, when there is one) before it writes the checksum and moves the source to the trash, as the
+    plan's script does."""
+    more = _args_archive(conn, t) if conn is not None else ['', '']
+    return steps_storage.ansible_run(t, 't_archive', BASH, ('fs_top', 'trash_home', 't_trash'), more)
 
 
 def _ansible_extract(t: dict) -> dict:

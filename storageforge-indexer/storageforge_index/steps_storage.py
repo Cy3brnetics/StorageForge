@@ -99,7 +99,8 @@ def _part_num_bash() -> str:
     )
 
 
-# Uses need, dev_guard, act, try, later and report helpers of changes.py. No apostrophes in bash text.
+# Uses need, dev_guard, act, try, later, human and report helpers of changes.py, which the Ansible exports carry too. No
+# apostrophes in bash text.
 BASH = r"""
 # ── partition edit/delete, secure wipe and secure delete ──────────────
 """ + _part_num_bash() + r"""
@@ -403,107 +404,43 @@ def _check_secure_delete(conn: Conn, c: changes.Host, h: dict, p: dict, say):
     c.gone.add(path)
 
 
-def _ansible_edit(t: dict) -> dict:
-    p = t['params']
+# The head of an exported step that runs a function of BASH: the report helpers, and the act, try, later, need and human of the
+# change script as a playbook needs them (a conflict stops the task). The task carries every helper it calls.
+ANSIBLE_HEAD = 'set -u; STAMP=$(date +%Y%m%d-%H%M%S); TODAY=$(date +%F)\n' + changes.ansible_head(
+    'act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n'
+    'need() { command -v "$1" >/dev/null || conflict "$1 is not installed (package ${2:-$1})"; }\n'
+    'human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "$1 B"; }\n')
+
+
+def ansible_run(t: dict, fn: str, bash: str = BASH, helpers: tuple = ('dev_guard',), more: list | tuple = ()) -> dict:
+    """The task that runs the step's own Bash function fn with its parameters (as the plan's script passes them, then more),
+    carrying bash, the head and the helpers it names from the change script. The destructive gate is added by changes."""
+    call = ' '.join(shlex.quote(w) for w in [*changes.words_of(t['params'], changes.ARGS[t['type']]), *more])
+    return changes.shell_task(t, ANSIBLE_HEAD + changes.bash_fn(changes.CHANGE_BODY_3, *helpers) + bash + f'\n{fn} {call}\n')
+
+
+def ansible_wipe(dev: str, method: str) -> str:
+    """The Bash of the secure wipe a partition or format step does first: the device is checked as the plan's script checks it,
+    then wiped by wipe_dev, one pass, as t_partition and t_format do."""
     q = shlex.quote
-    disk, part = q(p['disk']), q(p['partition'])
-    num_cmd = f'b=$(basename {part}); num=$(cat /sys/class/block/$b/partition 2>/dev/null || lsblk -nro PARTN -- {part} | head -n 1); '
-    ops = []
-    if p.get('name'):
-        ops.append(f'parted -s -- {disk} name "$num" {q(p["name"])}')
-    if p.get('size'):
-        ops.append(
-            f'row=$(parted -sm -- {disk} unit B print | awk -F: -v n="$num" \'$1==n {{print; exit}}\'); '
-            f'start=$(printf "%s" "$row" | cut -d: -f2 | tr -d B); want=$(numfmt --from=iec {q(p["size"])}); '
-            f'end=$(((start + want) / 1048576))MiB; parted -s -- {disk} resizepart "$num" "$end"'
-        )
-    if p.get('flag'):
-        ops.append(f'parted -s -- {disk} set "$num" {q(p["flag"])} {q(p.get("flag_state") or "on")}')
-    return {
-        'name': changes.title(t),
-        'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': f'set -euo pipefail\n{num_cmd}' + '\n'.join(ops) + f'\npartprobe -- {disk} || true\nudevadm settle || true'},
-        'tags': ['destructive'],
-        'when': 'storageforge_destructive | default(false) | bool',
-    }
+    return (ANSIBLE_HEAD + changes.bash_fn(changes.CHANGE_BODY_3, 'dev_guard') + BASH
+            + f'\ndev_guard {q(dev)} || exit 1\nwipe_dev {q(dev)} {q(method)} 1\n')
 
 
-def _ansible_guards() -> str:
-    """The host-side refusals of the script (device in use, holds RAID/LVM/LUKS), so a playbook run keeps them too."""
-    guard = changes.bash_fn(changes.CHANGE_BODY_3, 'dev_guard')
-    return ('APPLY=1; conflict() { echo "conflict: $*" >&2; exit 1; }; later() { conflict "$*"; }\n' + guard)
-
-
-def _ansible_wipe_snippet(dev_expr: str, method: str, passes: str) -> str:
-    if method == 'discard':
-        return f'blkdiscard -f -- {dev_expr}\nwipefs -aq -- {dev_expr}'
-    if method == 'nvme-sanitize':
-        return f'nvme format -s 1 --force -- {dev_expr}\nwipefs -aq -- {dev_expr}'
-    if method == 'zero':
-        return f'shred -n 0 -z -- {dev_expr}\nwipefs -aq -- {dev_expr}'
-    if method == 'random':
-        return f'shred -n {passes} -- {dev_expr}\nwipefs -aq -- {dev_expr}'
-    if method == 'random-zero':
-        return f'shred -n {passes} -z -- {dev_expr}\nwipefs -aq -- {dev_expr}'
-    return ''
+def _ansible_edit(t: dict) -> dict:
+    return ansible_run(t, 't_partition_edit')
 
 
 def _ansible_part_delete(t: dict) -> dict:
-    p = t['params']
-    q = shlex.quote
-    disk, part = q(p['disk']), q(p['partition'])
-    wipe = _ansible_wipe_snippet(part, p.get('method') or 'quick', p.get('passes') or '1')
-    wipe_line = (wipe + '\n') if wipe else f'wipefs -aq -- {part}\n'
-    return {
-        'name': changes.title(t),
-        'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': (
-            f'set -euo pipefail\n[ -b {part} ] || {{ echo unchanged; exit 0; }}\n{_ansible_guards()}dev_guard {part}\n'
-            f'b=$(basename {part}); num=$(cat /sys/class/block/$b/partition 2>/dev/null || lsblk -nro PARTN -- {part} | head -n 1)\n'
-            f'{wipe_line}parted -s -- {disk} rm "$num"\npartprobe -- {disk} || true\nudevadm settle || true')},
-        'register': 'sf_out', 'changed_when': "'unchanged' not in sf_out.stdout",
-        'tags': ['destructive'], 'when': 'storageforge_destructive | default(false) | bool',
-    }
+    return ansible_run(t, 't_partition_delete')
 
 
 def _ansible_drive_wipe(t: dict) -> dict:
-    p = t['params']
-    q = shlex.quote
-    dev = q(p['device'])
-    zap = f'sgdisk --zap-all -- {dev} || true\nwipefs -aq -- {dev} || true\n' if p.get('wipe_table') else ''
-    wipe = _ansible_wipe_snippet(dev, p.get('method') or 'zero', p.get('passes') or '1')
-    return {
-        'name': changes.title(t),
-        'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': f'set -euo pipefail\n{_ansible_guards()}dev_guard {dev}\n{zap}{wipe}\npartprobe -- {dev} || true\nudevadm settle || true'},
-        'tags': ['destructive'], 'when': 'storageforge_destructive | default(false) | bool',
-    }
+    return ansible_run(t, 't_drive_wipe')
 
 
 def _ansible_secure_delete(t: dict) -> dict:
-    p = t['params']
-    q = shlex.quote
-    target, method, passes = '"$t"', p.get('method') or 'random-zero', p.get('passes') or '1'
-    # the same refusals as t_secure_delete: a system path, a link, a mount point, a filesystem mounted inside
-    guard = (f't=$(realpath -m -s -- {q(p["path"])}) || {{ echo "conflict: cannot work out the path" >&2; exit 1; }}\n'
-             'case $t in\n  /|/bin|/boot|/boot/efi|/boot/firmware|/dev|/efi|/etc|/home|/lib|/lib64|/proc|/root|/run|/sbin|/sys|/usr|/var)\n'
-             '    echo "conflict: refusing to delete system path $t" >&2; exit 1 ;;\nesac\n'
-             'if [ -e "$t" ] || [ -L "$t" ]; then\n'
-             '  [ ! -L "$t" ] || { echo "conflict: $t is a symbolic link" >&2; exit 1; }\n'
-             '  ! mountpoint -q -- "$t" || { echo "conflict: $t is a mount point" >&2; exit 1; }\n'
-             '  if [ -d "$t" ] && findmnt -rn -o TARGET | awk -v a="${t%/}/" \'index($0 "/", a) == 1 { f = 1 } END { exit !f }\'; then\n'
-             '    echo "conflict: a filesystem is mounted inside $t" >&2; exit 1\n  fi\nfi\n')
-    if method == 'unlink':
-        cmd = f'rm -rf -- {target}'
-    elif method == 'zero':
-        cmd = f'if [ -f {target} ]; then shred -u -n 0 -z -- {target}; else find {target} -xdev -type f -exec shred -u -n 0 -z -- {{}} +; rm -rf -- {target}; fi'
-    elif method == 'random':
-        cmd = f'if [ -f {target} ]; then shred -u -n {passes} -- {target}; else find {target} -xdev -type f -exec shred -u -n {passes} -- {{}} +; rm -rf -- {target}; fi'
-    else:
-        cmd = f'if [ -f {target} ]; then shred -u -n {passes} -z -- {target}; else find {target} -xdev -type f -exec shred -u -n {passes} -z -- {{}} +; rm -rf -- {target}; fi'
-    return {
-        'name': changes.title(t),
-        'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': f'set -euo pipefail\n{guard}[ ! -e {target} ] && [ ! -L {target} ] && {{ echo unchanged; exit 0; }}\n{cmd}'},
-        'register': 'sf_out', 'changed_when': "'unchanged' not in sf_out.stdout",
-        'tags': ['destructive'], 'when': 'storageforge_destructive | default(false) | bool',
-    }
+    return ansible_run(t, 't_secure_delete', helpers=())
 
 
 changes.register(

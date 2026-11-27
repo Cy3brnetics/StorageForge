@@ -2,6 +2,14 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Security
+- **The Ansible exports of the partition edit, partition delete, drive wipe, secure delete and archive steps, and the secure wipe before a partition or format step, run the step's own Bash function instead of a second copy of it, so a playbook checks what the plan's script checks.** The copies had drifted. Editing a partition never checked the disk and partition were block devices, that the table was GPT before naming, or that a partition was unmounted before it was shrunk. The secure wipe before partitioning or formatting wiped the device without asking whether it was mounted, used for swap or held RAID, LVM or LUKS. The drive wipe had no `dd` fallback when `shred` is missing and its task always counted as changed. The archive wrote its `.sha256` before the archive was in place, skipped the round-trip check when a remote compression host was set, and ignored "move the original to the trash". Each task now carries the step's function with the change script's helpers it calls, and counts as changed when that function reports a change (BE-76).
+
+### Changed
+- An archive step's Ansible task now checks the archive by reading it back even when "verify" is cleared, as the plan's script already did, since it runs the same function. A playbook task that stops at a check now fails with the step's own `conflict:` line where some of the old copies printed their own text or `unchanged` (BE-76).
+
 ## 0.6.7 — 2026-11-27
 
 The sixth version of the [0.7.0 roadmap](roadmap-0.7.0.md): plans, jobs, alerts and routes. Move plans, change plans and storage tasks save through one store, the deploy routes read one table of deployable kinds, the route modules share audit-and-answer and the script download, deployed and imported snapshot jobs share their listing parser, and the controller starts its restart clean-up and its loops from one place. Three fixes change what people see: one alert check that crashes no longer stops every other alert, a failed schedule is pushed once at level crit instead of twice, and every time printed as YYYY-MM-DD HH:MM is in UTC and says so. The README is rewritten, each claim checked against the code. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each; **not lab-tested**. One browser test stalled under load in the SQLite heavy run and passed when run again, as it has since 0.6.2.

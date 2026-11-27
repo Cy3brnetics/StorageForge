@@ -1957,7 +1957,7 @@ def _ansible_task(t: dict, c: Host | None, conn: Conn | None = None) -> dict:
     if k == 'partition':
         tasks = []
         if p.get('secure_wipe'):
-            tasks.append({'name': f'Securely wipe {p["disk"]} ({p["secure_wipe"]})', 'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': steps_storage._ansible_wipe_snippet(q(p['disk']), p['secure_wipe'], '1')}, **gate})
+            tasks.append({'name': f'Securely wipe {p["disk"]} ({p["secure_wipe"]})', 'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': steps_storage.ansible_wipe(p['disk'], p['secure_wipe'])}, **gate})
         tasks.append({'name': name, 'community.general.parted': {'device': p['disk'], 'label': p['table'] or 'gpt', 'number': 1, 'state': 'present',
                       'part_start': '1MiB', 'part_end': '100%', **({'flags': [p['flag']]} if p['flag'] else {})}, **gate})
         if p['fstype']:
@@ -1969,7 +1969,7 @@ def _ansible_task(t: dict, c: Host | None, conn: Conn | None = None) -> dict:
         fmt_task = {'name': name, 'community.general.filesystem': {k2: v for k2, v in (
             ('dev', p['device']), ('fstype', p['fstype']), ('force', p['wipe'] or p.get('secure_wipe') or None), ('opts', _mkfs_opts(p))) if v}, **gate}
         if p.get('secure_wipe'):
-            return [{'name': f'Securely wipe {p["device"]} ({p["secure_wipe"]})', 'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': steps_storage._ansible_wipe_snippet(q(p['device']), p['secure_wipe'], '1')}, **gate}, fmt_task]
+            return [{'name': f'Securely wipe {p["device"]} ({p["secure_wipe"]})', 'ansible.builtin.shell': {'executable': '/bin/bash', 'cmd': steps_storage.ansible_wipe(p['device'], p['secure_wipe'])}, **gate}, fmt_task]
         return fmt_task
     if k == 'btrfs-add':
         return {'name': name, 'ansible.builtin.command': {'argv': ['btrfs', 'device', 'add'] + (['-f'] if p['wipe'] else [])
