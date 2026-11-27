@@ -716,8 +716,8 @@ fn sign_with(secret: &Secret, data: &[u8], flags: u64) -> Option<Vec<u8>> {
             (b"ecdsa-sha2-nistp384", both)
         }
         // an RSA key signs with the hash the agent protocol's flags ask for, SHA-512 when they ask for neither or both: never SHA-1.
-        // It signs with blinding (a random number from OsRng), so the time a signature takes says nothing of the private key
-        // (RUSTSEC-2023-0071, Marvin). PKCS#1 v1.5 is deterministic: the signature is the same bytes as without it.
+        // It signs with blinding (a random number from OsRng), which narrows what a signature's timing says of the private key; rsa 0.9's
+        // arithmetic is still not constant-time, so RUSTSEC-2023-0071 (Marvin) stays open until rsa 0.10. PKCS#1 v1.5: same bytes as without it.
         Secret::Rsa { n, e, d, p, q } => {
             use signature::RandomizedSigner;
             let big = |b: &[u8]| rsa::BigUint::from_bytes_be(b);
