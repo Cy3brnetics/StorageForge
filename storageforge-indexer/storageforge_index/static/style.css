@@ -1300,3 +1300,8 @@ body.sf-console-page { margin: 0; height: 100vh; display: flex; flex-direction: 
 .pve-table th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; white-space: nowrap; }
 .pve-table tbody tr { cursor: pointer; }
 .pve-table tbody tr:hover { background: var(--panel-2); }
+
+/* Controls reset with all: unset lose the :focus-visible ring above, since the reset comes later: give it back to each. */
+.copies .copy:focus-visible, .browser .dir:focus-visible, .link:focus-visible, .fscrumbs .crumb:focus-visible, .fsrow .fsopen:focus-visible,
+button.fsrow:focus-visible, .fsmnt:focus-visible, .swsteps button:focus-visible, .tkitem:focus-visible, .tkfold:focus-visible,
+.tkmenu:focus-visible, .tktpl:focus-visible, .pdrawer-toggle:focus-visible, .fmrow .tw:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

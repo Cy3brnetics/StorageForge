@@ -210,6 +210,24 @@ class FocusRing(unittest.TestCase):
                     self.assertIsNotNone(m, f'{sel} in {name} has no :focus-visible rule')
                     self.assertRegex(m.group(1), r'outline:\s*2px solid')
 
+    def test_every_unset_control_in_every_stylesheet_has_a_ring(self):
+        """Not only the eleven: any rule that resets a control with all: unset must be matched by a :focus-visible outline."""
+        for path in sorted(STATIC.glob('*.css')):
+            if path.name.startswith('xterm'):
+                continue                            # the bundled terminal shows focus with its own cursor
+            css = re.sub(r'/\*.*?\*/', '', path.read_text(), flags=re.S)
+            rings = set()
+            for sels, body in re.findall(r'([^{}]+)\{([^}]*)\}', css):
+                if re.search(r'outline:\s*[1-9]\d*px solid', body):
+                    rings.update(x.strip() for x in sels.split(','))
+            for sels, body in re.findall(r'([^{}]+)\{([^}]*)\}', css):
+                if re.search(r'all:\s*unset', body):
+                    for sel in (x.strip() for x in sels.split(',')):
+                        with self.subTest(name=path.name, selector=sel):
+                            last = sel.split()[-1]          # .fsb .link is covered by a ring on .link
+                            self.assertTrue(any(r.startswith((sel + ':focus-visible', last + ':focus-visible')) for r in rings),
+                                            f'{sel} in {path.name} resets outline with all: unset and has no :focus-visible ring')
+
     def test_the_git_changelog_headings_are_plain_words(self):
         js = (STATIC / 'gitview.js').read_text()
         labels = re.search(r'const catLabels = \{(.*?)\};', js, re.S).group(1)
