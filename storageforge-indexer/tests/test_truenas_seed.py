@@ -29,7 +29,7 @@ try:
     from test_apiconn import Base
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_apiconn import Base
-from storageforge_index import apiconn, apiread, changes, cloudinit, cloudinit_store, deploy, steps_truenas
+from storageforge_index import apiconn, apiread, changes, cloudinit, cloudinit_store, deploy, preflight, steps_truenas
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq0b8f8l1bXQpZk9zv3mWm0n5c6bZ1kW0bq8hGxW0aB gabe@laptop'
 WEB = {'note': 'web servers', 'packages': ['zz-only-in-the-template'], 'network': {'mode': 'dhcp'},
@@ -138,6 +138,14 @@ class TheCheck(Seed):
         self.assertIn('runs in the StorageForge controller', changes.ansible(self.conn, plan))
         items = changes.deploy_items(self.db, self.conn, plan, 'report', 'gabe')
         self.assertEqual([(it['host'], 'work' in it) for it in items], [('nas', True), ('kvm', False)])
+
+    def test_a_step_after_it_on_the_same_host_keeps_its_script_and_preflight_refuses_it(self):
+        snap = {'type': 'zfs-snapshot', 'host': 'nas', 'params': {'dataset': 'tank/seeds', 'name': 'pre'}}
+        for tasks in ((self.task(), snap), (snap, self.task())):
+            items = changes.deploy_items(self.db, self.conn, self.plan(*tasks), 'apply', 'gabe')
+            self.assertEqual(sorted((it['host'], 'work' in it) for it in items), [('nas', False), ('nas', True)], tasks[0]['type'])
+            on_hosts = [it['host'] for it in items if 'work' not in it]
+            self.assertTrue(any('nas' == b['host'] for b in preflight.blockers(self.conn, on_hosts, 'changes')), tasks[0]['type'])
 
 
 class TheScript(Seed):

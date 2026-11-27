@@ -1102,6 +1102,7 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
     owner = f'c{plan_id or 0}'
     plan = normalize(plan)
     hs, order, runs = hosts(conn), [], []        # runs: a host's script, or a step the controller carries out, in the order the plan first uses them
+    scripted = set()                             # the hosts with a script in runs: a controller step on a host does not stand for its script
     for t in plan['tasks']:
         if t['type'] in CONTROLLER:
             runs.append(t)
@@ -1112,6 +1113,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
         name = h['name'] if h else t['host']
         if name not in order:
             order.append(name)
+        if name not in scripted:
+            scripted.add(name)
             runs.append(name)
     text = script(conn, plan, owner=owner)
     args = (['--apply'] + (['--destructive'] if destructive else [])) if mode == 'apply' else []
