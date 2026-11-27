@@ -57,6 +57,19 @@ class TextIsData(unittest.TestCase):
             self.assertEqual(d[k], v)
         self.assertEqual(r.slots, ['randhash:admin', 'stamp'])
 
+    @given(st.dictionaries(st.from_regex(r'[a-z][a-z0-9_]{0,31}', fullmatch=True), hostile, max_size=20))
+    @example({'motd': 'a&b=c%20/d'})
+    def test_a_step_s_values_read_back_as_written(self, values):
+        """cloudinit_values (CT-05): any parameter values are encoded into the field's form, or are too long for it, and read back."""
+        try:
+            text = ci.encode_values(values)
+        except UnicodeEncodeError:      # a lone surrogate is not text a request can carry
+            return
+        if not values or len(text) > 4000:
+            return
+        self.assertRegex(text, ci.VALUES_RE)
+        self.assertEqual(ci.decode_values(text), values)
+
 
 if __name__ == '__main__':
     unittest.main()

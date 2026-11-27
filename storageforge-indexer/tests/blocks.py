@@ -153,6 +153,7 @@ MEDIUM = {
     'test_cloudinit_goldens.VmCreateSeed',      # the writers' own Bash, run with stand-ins, against the golden seed files
     'test_cloudinit_goldens.OsInstallSeed',
     'test_cloudinit_goldens.PveVmLogin',
+    'test_cloudinit_vmcreate.Seed',            # t_vm_create with a template, run with the goldens' stand-ins: the seed, its mode, the report
     'test_cloudinit.SlotsInBash',              # the slot filler every script that delivers rendered cloud-init carries, run in bash
     'test_osinstall_more.AnAddressSetByHand',   # the real ip in a network namespace of this user's own
     'test_osinstall_more.SecureBoot',

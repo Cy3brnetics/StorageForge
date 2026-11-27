@@ -24,6 +24,8 @@ A VM is made by `vm-create`, a step of a change plan like any other: scan, plan,
 
 The script never writes over a disk or a seed file that is already there, and never touches a VM it didn't make: StorageForge marks the VMs it makes in their libvirt metadata.
 
+**A cloud-init template** gives the first boot more than the login: further users, packages, files, commands, the network and so on (`storageforge-index cloudinit`). Name it on the step with `--set cloudinit=web-base`, and give its parameters with `--set cloudinit_values=address=10.0.4.21%2F24` (`NAME=VALUE` pairs joined by `&`, each value percent-encoded); `vm clone` takes the same `--set`. When the plan is saved, the step is pinned to the template's newest version and a hash of it and of the vault keys it names, so a later edit of the template, or a rotated key, does not change what the saved plan deploys: the script refuses a key that changed until the plan is saved again. The login account still comes from the step and is always the first user. The seed of a template is root's alone (mode 0600), and libvirt hands it to the VM when it starts; with `dynamic_ownership = 0` in `/etc/libvirt/qemu.conf` the VM may not read it, and the report says so. A spec never carries a template.
+
 ### VM specs
 
 A spec is a named set of field values: CPUs, memory, disk sizes, image, pool, network, firmware, CPU model, console, login account and key. A step that names a spec has its empty fields filled from it when the plan is saved. So a saved plan always says everything it will do, and changing a spec later changes no plan that was saved with it.

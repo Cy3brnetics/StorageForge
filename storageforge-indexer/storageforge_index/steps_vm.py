@@ -12,13 +12,15 @@ changes no plan that was saved with it.
 
 Every value reaches the script through the field checks in changes.CHECKS and as a shlex-quoted word. The cloud-init files
 are rendered in the controller (cloudinit.py) and reach the script as base64 words, which it decodes and fills the slots of.
+A step may name a cloud-init template (cloudinit, with its parameters in cloudinit_values): the save pins it to a version and
+its hash (cloudinit_store.pin_steps), the check reads it (cloudinit_store.say_step), and its seed is built under umask 077.
 """
 from __future__ import annotations
 
 import re
 import shlex
 
-from . import changes, cloudinit, pvenode
+from . import changes, cloudinit, cloudinit_store, pvenode
 from .changes import F
 
 NS = 'https://storageforge.invalid/vm'      # the libvirt metadata namespace that marks a VM StorageForge made
@@ -66,6 +68,8 @@ changes.CHECKS.update({
     'pubkey': re.compile(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)'
                          r' [A-Za-z0-9+/]{16,4096}={0,3}( [A-Za-z0-9@._+-]{1,100})?'),
     'vmname': re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}'),
+    'cloudinit': cloudinit.FIELD_RE,        # a cloud-init template: NAME, NAME@VERSION, or NAME@VERSION:SHA once its plan is saved
+    'tvalues': cloudinit.VALUES_RE,         # its parameters' values: NAME=VALUE&..., each value percent-encoded
 })
 
 FIELDS = [
@@ -91,10 +95,16 @@ FIELDS = [
     F('autostart', 'bool', 'Start with the libvirt host'),
     # added: plans saved before keep their hash. With it, snapshots and backups can freeze the filesystems of the guest first
     F('guest_agent', 'bool', 'Install the guest agent (snapshots then freeze its filesystems first)', added=True),
+    # added: a cloud-init template for the first boot, beside the login above. Empty is Login only, what the step wrote before
+    # templates. The save pins it to NAME@VERSION:SHA (cloudinit_store.pin_steps)
+    F('cloudinit', 'cloudinit', 'Cloud-init template (empty: the login account only)', added=True, placeholder='web-base'),
+    F('cloudinit_values', 'tvalues', "The template's parameters", added=True, placeholder='address=10.0.4.21%2F24'),
 ]
 ARGS = ('name', 'image', 'image_url', 'image_sha', 'osinfo', 'vcpus', 'ram_mb', 'disk_gb', 'data_disks', 'pool', 'network', 'bridge',
         'firmware', 'cpu', 'console', 'user', 'ssh_key', 'sudo', 'autostart', 'guest_agent')
-SPEC_FIELDS = tuple(f['name'] for f in FIELDS if f['name'] not in ('name', 'spec'))
+# a VM spec never carries a template: a spec that held a pinned NAME@VERSION:SHA would break every plan made from it once a vault key
+# the template names rotates. The template's files come by args_of, so they are not in ARGS either
+SPEC_FIELDS = tuple(f['name'] for f in FIELDS if f['name'] not in ('name', 'spec', 'cloudinit', 'cloudinit_values'))
 DEFAULTS = {'vcpus': '2', 'ram_mb': '2048', 'disk_gb': '20', 'pool': 'default', 'network': 'default', 'firmware': 'bios',
             'cpu': 'host-model', 'console': 'serial', 'user': 'admin', 'sudo': 'nopasswd'}
 
@@ -138,7 +148,7 @@ vm_undo() { # the disks a failed t_vm_create made in this run (its made array), 
   local f; for f in "${made[@]}"; do [[ -e $f ]] && rm -f -- "$f"; done
   info "removed what this run had made: ${made[*]##*/}"
 }
-t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram=${7:-2048} disk=${8:-20} data=$9 pool=${10:-default} network=${11:-default} bridge=${12} firmware=${13:-bios} cpu=${14:-host-model} console=${15:-serial} user=${16:-admin} key=${17} sudo=${18:-nopasswd} autostart=${19} agent=${20} userdata=${21:-} netconf=${22:-}
+t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram=${7:-2048} disk=${8:-20} data=$9 pool=${10:-default} network=${11:-default} bridge=${12} firmware=${13:-bios} cpu=${14:-host-model} console=${15:-serial} user=${16:-admin} key=${17} sudo=${18:-nopasswd} autostart=${19} agent=${20} userdata=${21:-} netconf=${22:-} ci=${23:-}
   not_on_pve || return 0
   local V="virsh -c qemu:///system" c sums='' dir net root f i=0 d files=() need base have fmt seed tool
   for c in virsh virt-install qemu-img curl sha256sum sha512sum; do
@@ -182,6 +192,12 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
   info "$name: $vcpus vCPU, $ram MiB, a ${disk} GiB root disk${data:+ and data disks of $data GiB}, on $net, $firmware, $cpu, $console console"
   local how=' (no sudo)'; [[ $sudo == nopasswd ]] && how=' and sudo without a password'
   info "from $(basename "$url"), checked against ${sum:+the checksum given}${sums:+$sums}; login $user with the SSH key$how"
+  if [[ -n $ci ]]; then     # a template: its seed is built under umask 077, and libvirt's dynamic_ownership hands it to qemu when the VM starts
+    info "seed: user-data from the template $ci, meta-data${netconf:+ and network-config}: root's alone (0600) on this host"
+    if grep -Eqs '^[[:space:]]*dynamic_ownership[[:space:]]*=[[:space:]]*0' /etc/libvirt/qemu.conf; then
+      info "dynamic_ownership is 0 in /etc/libvirt/qemu.conf, so libvirt does not hand the seed to qemu when the VM starts: the VM may not read its seed"
+    fi
+  fi
   act "create VM $name in $pool" || return 0
   install -d -m 0755 "$dir/.storageforge-images"
   sf_vm_fetch "$url" "$sum" "$sums" "$base" || return 0
@@ -209,11 +225,14 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
   fi
   made+=("$seed")
   for tool in xorriso genisoimage mkisofs; do command -v $tool >/dev/null && break; tool=; done
+  local um; um=$(umask)
+  if [[ -n $ci ]]; then umask 077; fi
   case $tool in
-    xorriso) try xorriso -as mkisofs -quiet -volid cidata -joliet -rock -o "$seed" "${cfiles[@]}" 2>/dev/null || { rm -rf "$cd"; vm_undo; return 0; } ;;
-    genisoimage|mkisofs) try $tool -quiet -volid cidata -joliet -rock -o "$seed" "${cfiles[@]}" || { rm -rf "$cd"; vm_undo; return 0; } ;;
-    *) rm -rf "$cd"; vm_undo; conflict "no xorriso, genisoimage or mkisofs here, to write the cloud-init seed: install one (xorriso is in every distro)"; return 0 ;;
+    xorriso) try xorriso -as mkisofs -quiet -volid cidata -joliet -rock -o "$seed" "${cfiles[@]}" 2>/dev/null || { umask "$um"; rm -rf "$cd"; vm_undo; return 0; } ;;
+    genisoimage|mkisofs) try $tool -quiet -volid cidata -joliet -rock -o "$seed" "${cfiles[@]}" || { umask "$um"; rm -rf "$cd"; vm_undo; return 0; } ;;
+    *) umask "$um"; rm -rf "$cd"; vm_undo; conflict "no xorriso, genisoimage or mkisofs here, to write the cloud-init seed: install one (xorriso is in every distro)"; return 0 ;;
   esac
+  umask "$um"
   rm -rf "$cd"
   diskargs+=(--disk "path=$seed,device=cdrom,bus=sata,readonly=on")
   if [[ $network == @ISOLATED@ ]] && ! $V net-info "$network" >/dev/null 2>&1; then
@@ -366,6 +385,9 @@ def _check(conn, c, h, p, say):
     from . import inframeasure
     if pvenode.refuse_on_node(conn, h, say):
         return
+    tmpl = cloudinit_store.say_step(conn, p, 'vm-create', say, login=p['user'] or DEFAULTS['user'])
+    if tmpl is not None:
+        _say_image_fit(p, tmpl, cloudinit_store.FIELD.fullmatch(p['cloudinit'])['name'], say)
     r = inframeasure.reading(conn, h['name'])
     if not r:
         say('crit', f'{h["name"]} has no infrastructure reading yet, so nothing is known of its libvirt: measure it first')
@@ -421,10 +443,32 @@ def _check(conn, c, h, p, say):
     say('note', 'nothing already there is written over: an existing disk or VM of that name is a conflict')
 
 
+# images whose cloud-init renders network-config version 2 without netplan: through its translators, which drop what they cannot carry
+NO_NETPLAN = {'rocky', 'almalinux', 'fedora', 'opensuse-leap', 'opensuse-tumbleweed', 'arch', 'alpine'}
+
+
+def _say_image_fit(p, t: dict, name: str, say):
+    """What the image may not do of a template: the first contents of the per-image table, which the lab (CT-13) corrects."""
+    if p['image'] == 'custom':
+        say('warn', f'a custom image: its cloud-init version is unknown, so check after first boot that it did what {name} says')
+        return
+    row = IMAGES.get(p['image'])
+    if not row:
+        return
+    if row[4] == 'alpine' and (t['locale'] or t['ntp_servers']):
+        say('warn', f'{row[0]}: cloud-init may not set the locale or NTP servers on it, as {name} asks: check after first boot')
+    if row[4] in NO_NETPLAN and t['network']['mode'] != 'image':
+        say('warn', f'{row[0]} has no netplan: cloud-init translates the network-config of {name} for it and drops what it cannot carry: '
+                    'check the network after first boot')
+
+
 def _args_of(conn, t) -> list[str]:
-    """The cloud-init of the VM, rendered here, as two base64 words after the 20 of ARGS: user-data, and network-config or an empty word."""
-    r = cloudinit.render(None, t['params'], 'vm-create')
-    return [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
+    """The cloud-init of the VM, rendered here, as base64 words after the 20 of ARGS: user-data, and network-config or an empty word.
+    With a template, a third word names it for the report (and builds the seed under umask 077). The template is the version the plan
+    pinned when it was saved: a name never pinned, or a vault key changed since, is refused (cloudinit_store.resolve)."""
+    r, pinned = cloudinit_store.render_step(conn, t['params'], 'vm-create')
+    words = [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
+    return words + [cloudinit_store.label(pinned, r)] if pinned else words
 
 
 def _ansible(t, conn=None):
@@ -447,3 +491,4 @@ changes.register('vm-create', {'group': 'Workloads', 'label': 'Create a VM from 
     ARGS, _title, _check, _ansible, args_of=_args_of)
 changes.EXTRA_BASH.append(bash())
 changes.PREPARE.append(expand)
+changes.PREPARE.append(cloudinit_store.pin_steps)      # after expand: a spec never carries a template, the step does

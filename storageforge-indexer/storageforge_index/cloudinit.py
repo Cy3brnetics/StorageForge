@@ -923,6 +923,42 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
     return Rendered(files=files, qm=qm, slots=found, notes=notes, sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items() if v is not None})
 
 
+# ── a VM step's fields (CT-05) ──────────────────────────────────────
+# cloudinit: the template, empty for Login only. A save pins it to NAME@VERSION:SHA (cloudinit_store.pin_steps). The name is the store's
+# rule, so it never holds the @ or : the pin adds
+FIELD_RE = re.compile(r'(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(@(?P<version>[1-9]\d{0,5})(:(?P<sha>[0-9a-f]{64}))?)?')
+# cloudinit_values: the parameters' values, NAME=VALUE pairs joined by &, each value percent-encoded; at most 20 pairs, 4000 characters
+_PAIR = r'[a-z][a-z0-9_]{0,31}=(?:[A-Za-z0-9_.~-]|%[0-9A-Fa-f]{2})*'
+VALUES_RE = re.compile(rf'(?=[A-Za-z0-9_.~%=&-]{{1,4000}}\Z){_PAIR}(?:&{_PAIR}){{0,19}}')
+
+
+def encode_values(values: dict) -> str:
+    """A step's parameter values as its cloudinit_values field."""
+    from urllib.parse import quote
+    return '&'.join(f'{k}={quote(str(v), safe="")}' for k, v in values.items())
+
+
+def decode_values(text: str | None) -> dict:
+    """A step's cloudinit_values field as parameter name -> text. ValueError for a field out of its form, a name given twice, or a value
+    that is not UTF-8."""
+    from urllib.parse import unquote
+    text = str(text or '')
+    if not text:
+        return {}
+    if not VALUES_RE.fullmatch(text):
+        raise ValueError('the values of a template are NAME=VALUE pairs joined by &, each value percent-encoded')
+    out = {}
+    for pair in text.split('&'):
+        k, _, v = pair.partition('=')
+        if k in out:
+            raise ValueError(f'the value of {k} is given twice')
+        try:
+            out[k] = unquote(v, errors='strict')
+        except UnicodeDecodeError:
+            raise ValueError(f'the value of {k} is not UTF-8 text') from None
+    return out
+
+
 def word(data: bytes | None) -> str:
     """A rendered file as the one word a step's Bash function takes: base64, or an empty word for no file."""
     return base64.b64encode(data).decode() if data is not None else ''

@@ -13,6 +13,9 @@ first, and it cannot be saved, removed or compared.
 The API (routes_cloudinit.py) and the CLI (`storageforge-index cloudinit`) go through these functions. root_parts() says what in a body
 runs as root on every VM made from it, which the API's save asks hosts.command for. preview() renders a saved version, a body being
 edited or Login only, with the vault keys' public halves read from ssh_keys: it opens no vault and saves nothing.
+
+A VM step names a template in its cloudinit field (CT-05). pin_steps, a changes.PREPARE hook, pins it to NAME@VERSION:SHA when its plan
+is checked or saved; resolve() renders only a pinned name whose hash still matches, and say_step() gives the step check's items.
 """
 from __future__ import annotations
 
@@ -29,7 +32,7 @@ MAX_NOTE = 200              # what changed in a version, one line
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')     # the secret name rule (secretstore.NAME): never @ or :, which a step's field uses
 LOGIN_ONLY = 'login-only'
 LOGIN_ONLY_NOTE = 'built in: what each system wrote before templates'
-FIELD = re.compile(r'(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(@(?P<version>[1-9]\d{0,5})(:[0-9a-f]{64})?)?')     # a step's cloudinit field
+FIELD = cloudinit.FIELD_RE     # a step's cloudinit field: NAME, NAME@VERSION, or NAME@VERSION:SHA once its plan is saved
 VM_FIELDS = ('name', 'user', 'ssh_key', 'sudo', 'image', 'host_keys', 'carry', 'network', 'storage')     # a VM step's values a preview takes
 
 
@@ -336,3 +339,222 @@ def preview(conn, *, name: str | None = None, version: int | None = None, templa
     return {'template': label, 'version': number, 'target': target,
             'files': {k: (v.decode() if v is not None else None) for k, v in r.files.items()}, 'sha256': r.sha256, 'qm': r.qm,
             'slots': r.slots, 'items': [{'level': 'warn', 'text': w} for w in warns] + [{'level': lv, 'text': t} for lv, t in r.notes]}
+
+
+# ── a VM step's template: the pin, and what the step renders and checks (CT-05, CT-12's controller half) ──
+# A step names a template in its cloudinit field. When its plan is checked or saved, pin_steps (a changes.PREPARE hook, after the VM
+# spec's expand) writes NAME@VERSION:SHA: the version, the newest for a bare name, and the hash of that version's canonical body and of the
+# public half of every vault key it names, as ssh_keys holds them now. The field is hashed into plan_hash, so editing the template or
+# rotating a key never changes what an approved plan deploys: the script renders the pinned version, computes the hash again and refuses
+# a mismatch, and refuses a name that was never pinned rather than take the newest version.
+STEPS = {'vm-create'}       # the step types whose cloudinit field is pinned; each item that delivers a template adds its own
+
+
+def pin_sha(text: str, keys: dict) -> str:
+    """The pin's hash: a version's canonical body, then each vault key it names with its public half ('' for one not in the vault)."""
+    h = hashlib.sha256(text.encode())
+    for name in sorted(keys):
+        h.update(f'\n{name} {keys[name]}'.encode())
+    return h.hexdigest()
+
+
+def _pinned(conn, row: dict, version: int) -> tuple[dict, str, dict]:
+    """A version's body, its pin hash now, and the public half of each vault key it names (absent: not in the vault)."""
+    v = conn.one('SELECT body_json, sha256 FROM cloudinit_template_versions WHERE template_id = :t AND version = :v',
+                 {'t': row['id'], 'v': int(version)})
+    if not v:
+        raise LookupError(f'{row["name"]} has no v{version}')
+    if sha(v['body_json']) != v['sha256']:
+        raise ValueError(f'{row["name"]} v{version} does not match its hash: its body was changed in the database')
+    body = json.loads(v['body_json'])
+    names = set(_vault_keys_of(body))
+    keys = public_keys(conn, names)
+    return body, pin_sha(v['body_json'], {n: keys.get(n, '') for n in names}), keys
+
+
+def _problems(e: Exception) -> str:
+    return '; '.join(e.problems) if isinstance(e, cloudinit.TemplateError) else str(e)
+
+
+def pin(conn, value: str, vm_name, values_text) -> str:
+    """value as the pinned field: '' for Login only, else NAME@VERSION:SHA with a fresh hash. A bare name takes the newest version and
+    is refused for a removed template; the version number given is never changed. The values are checked against the version's
+    parameters, and the filled fields checked again. LookupError or ValueError refuses."""
+    v = str(value or '').strip()
+    if not v or v.lower() == LOGIN_ONLY:
+        return ''
+    m = FIELD.fullmatch(v)
+    if not m:
+        raise ValueError(f'cloud-init {v!r} is not a template name, NAME@VERSION or NAME@VERSION:SHA')
+    row = _row(conn, m['name'])
+    if m['version'] is None:
+        if row['removed_at'] is not None:
+            raise ValueError(f'{row["name"]} was removed: it can no longer be chosen for new steps')
+        number = row['current_version']
+    else:
+        number = int(m['version'])
+    body, pinned, _ = _pinned(conn, row, number)
+    checked, _ = cloudinit.check(body)
+    cloudinit.fill_values(checked, vm_name, cloudinit.decode_values(values_text))
+    return f'{row["name"]}@{number}:{pinned}'
+
+
+def pin_steps(conn, body: dict) -> dict:
+    """The changes.PREPARE hook: each step of STEPS has its template pinned, before the plan is checked or saved."""
+    for i, t in enumerate(body.get('tasks') or [], 1):
+        if not isinstance(t, dict) or t.get('type') not in STEPS or not isinstance(t.get('params'), dict):
+            continue
+        p = t['params']
+        if p.get('cloudinit') in (None, ''):
+            continue
+        try:
+            p['cloudinit'] = pin(conn, p['cloudinit'], p.get('name'), p.get('cloudinit_values'))
+        except (LookupError, ValueError) as e:
+            raise ValueError(f'task {i}: {_problems(e)}') from e
+    return body
+
+
+def resolve(conn, value) -> dict | None:
+    """A step's pinned template as the script renders it: None for Login only, else name, version, body and the vault keys' public
+    halves. A name never pinned, or a hash that no longer matches (a vault key it names changed), is refused with ValueError."""
+    v = str(value or '').strip()
+    if not v or v.lower() == LOGIN_ONLY:
+        return None
+    m = FIELD.fullmatch(v)
+    if not m:
+        raise ValueError(f'cloud-init {v!r} is not a pinned template')
+    if not m['sha']:
+        raise ValueError(f'save the plan to pin {m["name"]}: a step renders the version of its template its plan was saved with')
+    if conn is None:
+        raise ValueError(f'the template {m["name"]} is read from the database, and none was given')
+    row = _row(conn, m['name'])
+    number = int(m['version'])
+    body, now, keys = _pinned(conn, row, number)
+    if now != m['sha']:
+        raise ValueError(f'a vault key named by {row["name"]} v{number} changed since the plan was saved: save the plan again to use it')
+    return {'name': row['name'], 'version': number, 'body': body, 'keys': keys, 'row': row}
+
+
+def vm_of(p: dict, pinned: dict) -> dict:
+    """What render takes for a step with a template: its fields, the parameter values and the vault keys of the pin."""
+    return {**p, 'values': cloudinit.decode_values(p.get('cloudinit_values')), 'keys': pinned['keys']}
+
+
+def render_step(conn, p: dict, target: str):
+    """A step's cloud-init for target: (Rendered, the pin or None for Login only). Login only needs no database."""
+    pinned = resolve(conn, p.get('cloudinit'))
+    if pinned is None:
+        return cloudinit.render(None, p, target), None
+    return cloudinit.render(pinned['body'], vm_of(p, pinned), target), pinned
+
+
+def size_text(n: int) -> str:
+    return f'{n / 1024:.1f} KiB'
+
+
+def label(pinned: dict, r) -> str:
+    """The words a step's report names its seed by: the template, its version and the size of its user-data."""
+    return f'{pinned["name"]} v{pinned["version"]}, {size_text(len(r.files["user-data"]))}'
+
+
+def _plural(n: int, word: str) -> str:
+    return f'{n} {word}{"" if n == 1 else "s"}'
+
+
+def say_step(conn, p: dict, target: str, say, login: str | None = None) -> dict | None:
+    """The step check's items for its template (CT-12, the controller half): the pin, the version, the values, the rendered files and
+    their keys against the vendored list, and what runs as root. login is the step's login account. Gives the filled template when it
+    renders, for the step's own notes (its image), else None."""
+    v = str(p.get('cloudinit') or '').strip()
+    if not v or v.lower() == LOGIN_ONLY:
+        return None
+    m = FIELD.fullmatch(v)
+    if not m:
+        say('crit', f'cloud-init {v!r} is not a template name')
+        return None
+    try:
+        row = _row(conn, m['name'])
+    except LookupError as e:
+        say('crit', str(e))
+        return None
+    name = row['name']
+    if m['version'] is None:
+        say('crit', f'{name} was removed: it can no longer be chosen for new steps' if row['removed_at'] is not None
+            else f'save the plan to pin {name}: a step renders the version of its template its plan was saved with')
+        return None
+    number = int(m['version'])
+    try:
+        body, now, keys = _pinned(conn, row, number)
+    except (LookupError, ValueError) as e:
+        say('crit', str(e))
+        return None
+    tv = f'{name} v{number}'
+    if not m['sha']:
+        say('crit', f'save the plan to pin {name}: a step renders the version of its template its plan was saved with')
+    elif now != m['sha']:
+        say('crit', f'a vault key named by {tv} changed since the plan was saved: save the plan again to use it')
+    if row['removed_at'] is not None:
+        say('note', f'{name} was removed after this plan was saved; this plan keeps v{number}')
+    elif row['current_version'] > number:
+        newest = conn.one('SELECT author, created_at FROM cloudinit_template_versions WHERE template_id = :t AND version = :v',
+                          {'t': row['id'], 'v': row['current_version']})
+        when = time.strftime('%Y-%m-%d', time.gmtime(newest['created_at'])) if newest else '?'
+        say('note', f'{name} has a v{row["current_version"]} (saved {when} by {newest["author"] if newest else "?"}): this step keeps v{number}')
+    missing = sorted(set(_vault_keys_of(body)) - set(keys))
+    for k in missing:
+        say('crit', f'vault key {k}, named by {tv}, is not in the vault: add it, or save {name} without it')
+    if missing:
+        return None
+    try:
+        checked, _ = cloudinit.check(body)
+        values = cloudinit.decode_values(p.get('cloudinit_values'))
+        filled = cloudinit.fill_values(checked, p.get('name'), values)
+        r = cloudinit.render(checked, {**p, 'values': values, 'keys': keys}, target)
+    except cloudinit.TemplateError as e:
+        for problem in e.problems:
+            say('crit', f'{tv}: {problem}')
+        return None
+    except ValueError as e:
+        say('crit', f'{tv}: {e}')
+        return None
+    net = filled['network']
+    parts = [_plural(len(filled['users']), 'user'), _plural(len(filled['packages']), 'package'), _plural(len(filled['write_files']), 'file')]
+    if net['mode'] == 'dhcp':
+        parts.append('DHCP')
+    elif net['mode'] == 'static':
+        parts.append(f'fixed address {net["interfaces"][0]["addresses"][0]}')
+    say('ok', f'first boot from {tv}: {", ".join(parts)}')
+    for lv, text in r.notes:
+        say(lv, text)
+    import yaml
+    from . import cloudinit_keys
+    doc = yaml.safe_load(r.files['user-data'].decode())
+    said = f'rendered user-data parses, {size_text(len(r.files["user-data"]))}'
+    if r.files['network-config'] is not None:
+        nc = yaml.safe_load(r.files['network-config'].decode())
+        if not isinstance(nc, dict) or nc.get('version') != 2:
+            say('crit', f'the rendered network-config of {tv} is not network-config version 2')
+            return None
+        said += '; network-config version 2 parses'
+    say('ok', said)
+    import difflib
+    for key in doc:
+        if key not in cloudinit_keys.KEYS:
+            near = difflib.get_close_matches(key, sorted(cloudinit_keys.KEYS), n=1)
+            say('warn', f'cloud-init would ignore {key} in the user-data of {tv}' + (f' (did you mean {near[0]}?)' if near else '') +
+                ': a newer cloud-init than the list StorageForge holds may know it')
+    if login is not None:
+        n = len(filled['users'])
+        say('note', f'the login account comes from this step ({login}); {name} adds {f"{n} more" if n else "no other user"}')
+    if filled['runcmd']:
+        say('note', f'the commands at first boot of {name} run as root on the new VM')
+    if filled['write_files']:
+        say('note', f'the files of {name} are written as root on the new VM at first boot')
+    if filled['extra']:
+        say('note', f'the extra block of {name} is applied as root on the new VM at first boot')
+    if filled['bootcmd']:
+        say('note', f'the commands on every boot of {name} run as root, early, before the network, on every boot of the new VM')
+    for u in filled['users']:
+        if u['sudo'] == 'nopasswd':
+            say('note', f'{u["name"]} gets sudo without a password' + (': its SSH key is root on the VM' if u['ssh_keys'] else ''))
+    return filled
