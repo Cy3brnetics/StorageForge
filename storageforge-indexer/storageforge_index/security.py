@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 
-from . import alerts, deploy, hostaction, secscripts as sx
+from . import alerts, deploy, hostaction, readings, secscripts as sx
 from .db import Conn, epoch, loads
 from .runner import connect_address
 
@@ -44,7 +44,7 @@ STORAGE_DAEMONS = frozenset({'smbd', 'nmbd', 'nfsd', 'rpc.mountd', 'rsync', 'zfs
 
 CLOCK_JUMP = 60                     # seconds a clock may be off before releases stop on that host
 MEASURE_EVERY = 6 * 3600            # how often a host with the sentinel or holds is read without being asked
-STALE_AFTER = 24 * 3600             # a measurement older than this says nothing about now
+STALE_AFTER = readings.STALE_AFTER  # a measurement older than this says nothing about now
 DEFAULT_COOL_OFF = 24
 COOL_OFF_HOURS = (12, 24, 48, 72)
 MIN_CIDR = {4: 16, 6: 48}           # a network wider than this is a mistake, not a quarantine
@@ -455,22 +455,13 @@ def store_measurement(conn: Conn, host: str, data: dict, started: int, finished:
     data['clock_offset'] = off
     if off:
         freeze_clock(conn, host, f'the clock on {host} and the controller differ by {off} s', via, 'offset')
-    _save_measurement(conn, host, 'host', finished, via, data)
+    readings.save(conn, host, 'host', finished, via, data)
     _reconcile(conn, host, data, finished)
     _secplus().after_measure(conn, host, data, finished)
 
 
-def _save_measurement(conn: Conn, host: str, kind: str, at: int, via: str, data: dict):
-    conn.execute('DELETE FROM security_measurements WHERE host = :h AND kind = :k', {'h': host, 'k': kind})
-    conn.execute('INSERT INTO security_measurements (host, kind, measured_at, via, data_json) VALUES (:h, :k, :t, :v, :d)',
-                 {'h': host, 'k': kind, 't': at, 'v': via, 'd': json.dumps(data)})
-
-
-def measurement(conn: Conn, host: str, kind: str = 'host') -> dict | None:
-    rows = conn.all('SELECT measured_at, via, data_json FROM security_measurements WHERE lower(host) = lower(:h) AND kind = :k', {'h': host, 'k': kind})
-    if not rows:
-        return None
-    return {**(loads(rows[0][2]) or {}), 'measured_at': rows[0][0], 'via': rows[0][1], 'stale': time.time() - rows[0][0] > STALE_AFTER}
+_save_measurement = readings.save          # the store of host readings is readings.py (BE-66); tests and older callers use these names
+measurement = readings.get
 
 
 def _reconcile(conn: Conn, host: str, data: dict, now: int):
@@ -847,7 +838,7 @@ def tick(db) -> dict:
         want = {d['host'] for d in deploy.deployed(conn, kind='security')} | {r[0] for r in conn.all("SELECT DISTINCT host FROM security_retention_holds WHERE status <> 'released'")}
         # with this machine's clock in doubt, every host would look wrong against it, and be frozen for it
         for host in sorted(want) if clock_ok else ():
-            m = conn.scalar("SELECT measured_at FROM security_measurements WHERE host = :h AND kind = 'host'", {'h': host})
+            m = readings.last_at(conn, host, 'host')
             if deploy.ready(conn, host) and (m is None or now - m >= MEASURE_EVERY):
                 try:
                     if measure(db, conn, host, 'system')['ok']:
@@ -1402,7 +1393,7 @@ def sample_entropy(db, conn: Conn, body: dict, actor: str) -> dict:
     now = int(time.time())
     if flagged:
         record_event(conn, name, 'entropy_flagged', f'{len(flagged)} changed file(s) look encrypted on {name}', json.dumps([f['path'] for f in flagged[:20]]), 'sample', now)
-    _save_measurement(conn, name, 'entropy', now, 'sample', {'asked': len(paths), 'read': len(samples), 'threshold': ENTROPY_FLAG, 'buckets': buckets, 'flagged_count': len(flagged), 'flagged': flagged[:200]})
+    readings.save(conn, name, 'entropy', now, 'sample', {'asked': len(paths), 'read': len(samples), 'threshold': ENTROPY_FLAG, 'buckets': buckets, 'flagged_count': len(flagged), 'flagged': flagged[:200]})
     return {'ok': True, 'host': name, 'read': len(samples), 'flagged': len(flagged), 'run_id': res.get('run_id')}
 
 

@@ -17,7 +17,7 @@ import json
 import re
 import time
 
-from . import accessproxies, exposure, inframeasure, netfacts, overlays, tunnels, workloads
+from . import accessproxies, exposure, inframeasure, netfacts, overlays, readings, tunnels, workloads
 from .db import Conn, loads
 
 LAYERS = ('storage', 'network', 'services', 'firewall', 'workloads', 'access', 'manual', 'scan')
@@ -391,8 +391,8 @@ def rebuild(conn: Conn, host: str) -> tuple[int, int]:
     """Replaces this host's nodes above the storage layer. An unknown edge target is dropped rather than invented."""
     now = int(time.time())
     net, infra = netfacts.reading(conn, host), inframeasure.reading(conn, host)
-    dev_raw = conn.scalar("SELECT data_json FROM security_measurements WHERE host = :h AND kind = 'device' ORDER BY measured_at DESC LIMIT 1", {'h': host})
-    device = loads(dev_raw) if isinstance(dev_raw, str) else (dev_raw if isinstance(dev_raw, dict) else None)
+    device = readings.data(conn, host, 'device')
+    device = device if isinstance(device, dict) else None
     listed = workloads.listing(conn, host)['workloads']
     mount_nodes = {r[0] for r in conn.all("SELECT node_id FROM graph_nodes WHERE host = :h AND kind = 'MountPoint'", {'h': host})}
     from .netdevice import forwards

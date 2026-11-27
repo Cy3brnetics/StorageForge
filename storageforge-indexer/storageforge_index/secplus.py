@@ -20,7 +20,7 @@ import shlex
 import time
 import uuid
 
-from . import alerts, changes, deploy, errlog, hostaction, names, secscripts as sx, security
+from . import alerts, changes, deploy, errlog, hostaction, names, readings, secscripts as sx, security
 from .db import Conn, loads
 from .scriptkit import HELPERS, PACKAGES, need_line
 
@@ -1839,7 +1839,7 @@ def package_check(db, conn: Conn, body: dict, actor: str) -> dict:
     out = {m[1]: m[2] for m in re.finditer(r'^TOOL (\S+) (\S+)$', res['output'], re.M)}
     pm = re.search(r'^PM (\S+)$', res['output'], re.M)
     now = NOW()
-    security._save_measurement(conn, host, 'packages', now, 'check', {'pm': pm[1] if pm else None, 'tools': out})
+    readings.save(conn, host, 'packages', now, 'check', {'pm': pm[1] if pm else None, 'tools': out})
     return {'ok': True, 'host': host, 'pm': pm[1] if pm else None, 'tools': out, 'checked_at': now, 'run_id': res.get('run_id')}
 
 

@@ -57,7 +57,7 @@ def routes(conn, host: str) -> list[dict]:
     """The addresses a console can use: the LAN address the host is scanned at, and its address on each private network a scan
     saw it on, named for that network (overlays.network_of): Tailscale on tailscale0, NetBird on wt0, the StorageForge network on
     sf0. An address in 100.64.0.0/10 on an interface that says nothing is 'overlay', a private network, and no longer Tailscale."""
-    from . import overlays
+    from . import overlays, readings
     from .db import loads
     row = conn.all('SELECT host_id, ssh_host, ssh_port FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host})
     if not row:
@@ -66,7 +66,7 @@ def routes(conn, host: str) -> list[dict]:
     out = [{'route': 'lan', 'label': 'LAN', 'address': lan, 'port': port or 22}] if lan else []
     net = loads(conn.scalar('SELECT data_json FROM host_network WHERE host_id = :h', {'h': hid}) or '{}') or {}
     # what each tool on the host said is its own interface and address: Nebula's interface can have any name, and Netmaker's too
-    infra = loads(conn.scalar("SELECT data_json FROM security_measurements WHERE kind = 'infra' AND lower(host) = lower(:h)", {'h': host}) or '{}') or {}
+    infra = readings.data(conn, host, 'infra') or {}
     access = infra.get('access') if isinstance(infra, dict) else None
     known = overlays.interfaces_of(access.get('overlays') if isinstance(access, dict) else None)
     for iface in net.get('interfaces') or []:

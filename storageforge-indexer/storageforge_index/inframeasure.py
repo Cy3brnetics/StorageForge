@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 
-from . import alerts, deploy, firewall, netfacts, security
+from . import alerts, deploy, firewall, netfacts, readings, security
 from .db import Conn
 from . import accessproxies, confread, overlays, tbadapters, tunnels, wlread
 from .runtimes import docker, guests
@@ -433,7 +433,7 @@ def measure(db, conn: Conn, host, actor: str) -> dict:
     if data is None:
         return {'ok': False, 'host': name, 'error': 'the reading was cut short: nothing was recorded', 'run_id': res.get('run_id')}
     now = int(time.time())
-    security._save_measurement(conn, name, 'infra', now, 'measure', data)
+    readings.save(conn, name, 'infra', now, 'measure', data)
     from .infragraph import rebuild
     rebuild(conn, name)
     try:
@@ -478,7 +478,7 @@ def tick(db) -> int:
             host = row['host']
             if host in off or row.get('state') != 'ready' or not deploy.ready(conn, host):
                 continue
-            at = conn.scalar("SELECT measured_at FROM security_measurements WHERE host = :h AND kind = 'infra'", {'h': host})
+            at = readings.last_at(conn, host, 'infra')
             if at is None or now - at >= MEASURE_EVERY:
                 try:
                     done += bool(measure(db, conn, host, 'system')['ok'])

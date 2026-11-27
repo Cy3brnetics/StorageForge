@@ -18,7 +18,7 @@ import time
 import uuid
 from xml.etree import ElementTree
 
-from . import cisco, exposure, openwrt, pfsense, rostranspiler, routeros, security, traffic
+from . import cisco, exposure, openwrt, pfsense, readings, rostranspiler, routeros, security, traffic
 from .db import Conn, loads
 from .keyinstall import HOST
 from .nettransport import DirectTransport, NetworkTransport, TelnetTransport
@@ -242,8 +242,8 @@ def store(db, conn: Conn, d: dict, data: dict) -> dict:
         hid = conn.scalar('SELECT host_id FROM hosts WHERE hostname = :h', {'h': d['name']})
         conn.execute('DELETE FROM host_network WHERE host_id = :h', {'h': hid})
         conn.execute('INSERT INTO host_network (host_id, data_json, scan_id, updated_at) VALUES (:h, :d, NULL, :t)', {'h': hid, 'd': json.dumps(net), 't': now})
-        security._save_measurement(conn, d['name'], 'infra', now, 'device', infra)
-        security._save_measurement(conn, d['name'], 'device', now, 'device', {**{k: v for k, v in facts.items() if k != 'counters'}, 'config': data.get('config')})
+        readings.save(conn, d['name'], 'infra', now, 'device', infra)
+        readings.save(conn, d['name'], 'device', now, 'device', {**{k: v for k, v in facts.items() if k != 'counters'}, 'config': data.get('config')})
         conn.execute('UPDATE network_devices SET last_read_at = :t, last_error = NULL WHERE device_id = :i', {'t': now, 'i': d['id']})
     traffic.record(conn, d['name'], facts.get('counters') or [], now)
     from .graph import rebuild_host
