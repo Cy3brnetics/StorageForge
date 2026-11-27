@@ -261,17 +261,9 @@ def kill_threat(db, conn: Conn, body: dict, actor: str) -> dict:
     killed = bool(re.search(rf'^KILLED_PID {pid}$', output, re.M)) or f'process {pid} is already gone' in output
     qm = re.search(rf'^QUARANTINED {qid} ([0-9a-f]{{64}})$', output, re.M)
     if qm and path:
-        now = NOW()
-        b64p = sx.b64(path)
-        sig = f'THREAT:{comm or "proc"}'
-        existing = conn.scalar("SELECT detection_id FROM clamav_detections WHERE lower(host) = lower(:h) AND path = :p AND state = 'open' LIMIT 1", {'h': host, 'p': path})
-        if existing:
-            conn.execute("""UPDATE clamav_detections SET state = 'quarantined', quarantine_id = :q, sha256 = :s, handled_by = :a, handled_at = :t
-                            WHERE detection_id = :i""", {'q': qid, 's': qm[1], 'a': actor, 't': now, 'i': existing})
-        else:
-            conn.execute("""INSERT INTO clamav_detections (host, path_b64, path, signature, state, ignored, quarantine_id, sha256, first_seen, last_seen, handled_by, handled_at)
-                            VALUES (:h, :b, :p, :sig, 'quarantined', 0, :q, :s, :t, :t, :a, :t)""",
-                         {'h': host, 'b': b64p, 'p': path, 'sig': sig, 'q': qid, 's': qm[1], 't': now, 'a': actor})
+        from . import clamav
+        with conn.tx():
+            clamav.mark_quarantined(conn, clamav.open_detection(conn, host, path, f'THREAT:{comm or "proc"}'), qid, qm[1], actor)
     err = None if (res['status'] in deploy.FINISHED and killed) else f'could not stop process {pid}: see the output'
     return {**hostaction.result(res, mode, err), 'host': host, 'pid': pid, 'killed': killed, 'quarantined': bool(qm)}
 
@@ -1481,13 +1473,7 @@ def run_actions(db, conn: Conn, pb: dict, host: str, event: dict, fields: dict) 
         if clamav.is_system_path(tpath):
             steps.append({'step': 'quarantine_file', 'status': 'skipped', 'detail': f'system path kept: {tpath}'})
         else:
-            did = conn.scalar("SELECT detection_id FROM clamav_detections WHERE lower(host) = lower(:h) AND path = :p AND state = 'open' LIMIT 1", {'h': host, 'p': tpath})
-            if not did:
-                now = NOW()
-                conn.execute("""INSERT INTO clamav_detections (host, path_b64, path, signature, state, ignored, first_seen, last_seen)
-                                VALUES (:h, :b, :p, :s, 'open', 0, :t, :t)""",
-                             {'h': host, 'b': sx.b64(tpath), 'p': tpath, 's': fields.get('sig') or 'THREAT:Playbook', 't': now})
-                did = conn.scalar("SELECT detection_id FROM clamav_detections WHERE lower(host) = lower(:h) AND path = :p AND state = 'open' ORDER BY detection_id DESC LIMIT 1", {'h': host, 'p': tpath})
+            did = clamav.open_detection(conn, host, tpath, fields.get('sig') or 'THREAT:Playbook')
             if did:
                 q = clamav.quarantine(db, conn, did, actor, allow_system=False, kill_open='kill_proc' in actions)
                 steps.append({'step': 'quarantine_file', 'status': 'ok' if q.get('ok') else 'failed', 'detail': tpath + (f' (killed {q["killed"]})' if q.get('killed') else '')})

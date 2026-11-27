@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import shlex
 
+from .clamav import QUARANTINE, QUARANTINE_LIB
 from .scriptkit import HELPERS, PACKAGES, need_line
 
 CONF = '/etc/storageforge/security'
@@ -23,7 +24,6 @@ SENTINEL = f'{SBIN}/storageforge-sentinel'
 BRAKE = f'{SBIN}/storageforge-brake'
 FENCE = f'{SBIN}/storageforge-fence'
 AUDIT_RULES = '/etc/audit/rules.d/storageforge-security.rules'
-QUARANTINE = '/var/lib/storageforge/quarantine'
 CANARY_KEY = 'sf_canary'
 BRAKE_ACTIONS = ('triage', 'quarantine', 'snapshot', 'freeze')
 SEBOOLEANS = ('samba_export_all_rw', 'samba_export_all_ro', 'samba_enable_home_dirs', 'nfs_export_all_rw', 'nfs_export_all_ro')
@@ -261,22 +261,14 @@ if ((QUARANTINE)) && [[ -n $TPATH && ! -L $TPATH && -f $TPATH ]]; then
     /bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/usr/*|/boot/*|/etc/*)
       info "system path $TPATH was not moved to quarantine" ;;
     *)
-      q=$QUAR/$QID
-      if [[ ! -e $q/file ]]; then
-        sha=$(sha256sum -- "$TPATH" | cut -d' ' -f1)
-        b64p=$(printf %s "$TPATH" | base64 -w0)
-        mkdir -p -m 0700 "$QUAR"; chmod 0700 "$QUAR"; mkdir -m 0700 "$q"
-        printf 'b64=%s\nmode=%s\nowner=%s\nsignature=%s\nsha256=%s\nat=%s\n' \
-          "$b64p" "$(stat -c %a -- "$TPATH")" "$(stat -c %u:%g -- "$TPATH")" "THREAT:${actual:-proc}" "$sha" "$(date +%s)" >"$q/meta"
-        mv -- "$TPATH" "$q/file"; chmod 000 "$q/file"
-        ok "quarantined $TPATH"
-        echo "QUARANTINED $QID $sha"
+      if [[ ! -e $QUAR/$QID/file ]]; then
+        quarantine_move "$QUAR" "$QID" "$TPATH" "$(printf %s "$TPATH" | base64 -w0)" "THREAT:${actual:-proc}"
       fi ;;
   esac; fi
 fi
 finished
 """
-    return (head() + APPLY_ONLY
+    return (head(QUARANTINE_LIB) + APPLY_ONLY
             + f'PID={int(pid)} COMM={shlex.quote(comm)} TPATH_B64={shlex.quote(b64(path) if path else "")} QUARANTINE={1 if quarantine_file else 0} QID={shlex.quote(qid)}\n'
             + body)
 

@@ -110,6 +110,17 @@ class Results(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]['actions'], ['quarantine_file', 'kill_proc'])
 
+    def test_open_detection_is_quiet_and_reuses_the_open_row(self):
+        from storageforge_index import security
+        clamav.save_config(self.conn, 'nas', {'response_mode': 'confirm'}, 'me')
+        did = clamav.open_detection(self.conn, 'NAS', '/srv/x y', 'THREAT:evil')
+        self.assertEqual(clamav.open_detection(self.conn, 'nas', '/srv/x y', 'THREAT:other'), did)     # one open row a path
+        self.assertEqual(security.list_events(self.conn, 'nas', 10), [])                             # no event, no playbook run
+        clamav.mark_quarantined(self.conn, did, 'c' * 32, 'f' * 64, 'me')
+        d = clamav.get_detection(self.conn, did)
+        self.assertEqual((d['b64'], d['signature'], d['state'], d['qid']), (base64.b64encode(b'/srv/x y').decode(), 'THREAT:evil', 'quarantined', 'c' * 32))
+        self.assertNotEqual(clamav.open_detection(self.conn, 'nas', '/srv/x y', 'THREAT:evil'), did)  # a quarantined one is not reused
+
     def test_deploy_items_follow_the_mode(self):
         deploy_args = lambda **k: clamav.deploy_items(self.db, self.conn, 'nas', k.pop('mode', 'apply'), 'me', **k)[0]['args']   # noqa: E731
         self.assertEqual(deploy_args(mode='report'), [])

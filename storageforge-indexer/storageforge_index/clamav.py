@@ -191,6 +191,25 @@ systemctl enable --now sf-clamav.timer 2>&1 && ok "scan timer on"
 finished
 """
 
+# The move into quarantine, shared by the ClamAV quarantine and the threat kill (secscripts.threat_kill_script). Each
+# script carries this text, and each makes its own checks first: the caller has already refused a symlink, a path
+# through a symlinked folder and a system path. Arguments: quarantine folder, quarantine id, path, the path in base64,
+# signature. The meta file is what restore reads; QUARANTINED is printed only once the file has moved.
+QUARANTINE_LIB = r"""
+quarantine_move() {
+  local quar=$1 qid=$2 path=$3 b64=$4 sig=$5 sha
+  sha=$(sha256sum -- "$path" | cut -d' ' -f1)
+  mkdir -p -m 0700 "$quar"; chmod 0700 "$quar"
+  mkdir -m 0700 "$quar/$qid"
+  printf 'b64=%s\nmode=%s\nowner=%s\nsignature=%s\nsha256=%s\nat=%s\n' \
+    "$b64" "$(stat -c %a -- "$path")" "$(stat -c %u:%g -- "$path")" "$sig" "$sha" "$(date +%s)" >"$quar/$qid/meta"
+  mv -- "$path" "$quar/$qid/file"
+  chmod 000 "$quar/$qid/file"
+  ok "moved $path to quarantine"
+  echo "QUARANTINED $qid $sha"
+}
+"""
+
 ACTION_HEAD = r"""
 QUAR=@QUAR@ QID=@QID@ B64=@B64@
 APPLY=0
@@ -242,14 +261,7 @@ fi
 if ((APPLY == 0)); then
   doing "would move $path to $q"; finished; exit 0
 fi
-sha=$(sha256sum "$path" | cut -d' ' -f1)
-mkdir -p -m 0700 "$QUAR"; chmod 0700 "$QUAR"
-mkdir -m 0700 "$q"
-{ printf 'b64=%s\nmode=%s\nowner=%s\nsignature=%s\nsha256=%s\nat=%s\n' "$B64" "$(stat -c %a "$path")" "$(stat -c %u:%g "$path")" "$SIG" "$sha" "$(date +%s)"; } >"$q/meta"
-mv -- "$path" "$q/file"
-chmod 000 "$q/file"
-ok "moved to quarantine"
-echo "QUARANTINED $QID $sha"
+quarantine_move "$QUAR" "$QID" "$path" "$B64" "$SIG"
 """
 
 RESTORE_BODY = r"""
@@ -586,7 +598,7 @@ def _action_script(body: str, qid: str, b64: str, **values) -> str:
 def quarantine_script(d: dict, qid: str, allow_system: bool = False, kill_open: bool = False) -> str:
     skip = 1 if str(d.get('signature') or '').startswith(('YARA:', 'THREAT:')) else 0
     return _action_script(
-        QUARANTINE_BODY,
+        QUARANTINE_LIB + QUARANTINE_BODY,
         qid,
         d['b64'],
         SYSTEM=1 if allow_system else 0,
@@ -598,6 +610,26 @@ def quarantine_script(d: dict, qid: str, allow_system: bool = False, kill_open: 
 
 def restore_script(d: dict) -> str:
     return _action_script(RESTORE_BODY, d['qid'], d['b64'])
+
+
+def open_detection(conn: Conn, host: str, path: str, signature: str) -> int:
+    """The open detection of this path on this host, or a new open one with this signature. Quiet, unlike add_found: no
+    security event and no playbook run, since its callers are a threat kill and a playbook already acting on the file."""
+    q = "SELECT detection_id FROM clamav_detections WHERE lower(host) = lower(:h) AND path = :p AND state = 'open' ORDER BY detection_id DESC LIMIT 1"
+    did = conn.scalar(q, {'h': host, 'p': path})
+    if not did:
+        now = int(time.time())
+        b64 = base64.b64encode(path.encode('utf-8', 'surrogateescape')).decode()
+        conn.execute("""INSERT INTO clamav_detections (host, path_b64, path, signature, state, ignored, first_seen, last_seen)
+                        VALUES (:h, :b, :p, :s, 'open', 0, :t, :t)""", {'h': host, 'b': b64, 'p': path, 's': signature, 't': now})
+        did = conn.scalar(q, {'h': host, 'p': path})
+    return did
+
+
+def mark_quarantined(conn: Conn, did: int, qid: str, sha: str, actor: str):
+    """A detection whose file a script moved to quarantine: it printed QUARANTINED qid sha."""
+    conn.execute("""UPDATE clamav_detections SET state = 'quarantined', quarantine_id = :q, sha256 = :s, handled_by = :a, handled_at = :t
+                    WHERE detection_id = :i""", {'q': qid, 's': sha, 'a': actor, 't': int(time.time()), 'i': did})
 
 
 def quarantine(db, conn: Conn, did: int, actor: str, allow_system: bool = False, kill_open: bool | None = None) -> dict:
@@ -613,8 +645,7 @@ def quarantine(db, conn: Conn, did: int, actor: str, allow_system: bool = False,
     killed = [int(x) for x in km[1].split() if x.isdigit()] if km else []
     m = re.search(rf'^QUARANTINED {qid} ([0-9a-f]{{64}})$', output, re.M)
     if res['status'] == 'ok' and m:
-        conn.execute("""UPDATE clamav_detections SET state = 'quarantined', quarantine_id = :q, sha256 = :s, handled_by = :a, handled_at = :t
-                        WHERE detection_id = :i""", {'q': qid, 's': m[1], 'a': actor, 't': int(time.time()), 'i': did})
+        mark_quarantined(conn, did, qid, m[1], actor)
         return {'ok': True, 'output': output, 'killed': killed}
     return {'ok': False, 'output': output, 'killed': killed, 'error': 'the file was not moved: see the output'}
 
