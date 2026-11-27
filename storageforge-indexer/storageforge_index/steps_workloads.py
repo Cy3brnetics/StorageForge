@@ -279,6 +279,7 @@ t_incus() { local name=$1 image=${2:-images:debian/13} type=${3:-container} prof
     elif [[ -n $variant ]]; then info "$image is the cloud variant: it carries cloud-init"
     else info "$image names no variant: it is taken to carry cloud-init, as the ubuntu: images do"; fi
     info "cloud-init: user-data${net:+ and network-config} from the template $ci, kept in the config of $name, which whoever may run incus config show reads"
+    ((APPLY)) || sf_ci_schema "incus=$cfg"      # the report: each file's sha256, and what this host's cloud-init schema says of it
   fi
   info "incus init $image $name ${args[*]}"
   act "create Incus $type $name from $image" || { wl_fw "Incus instance" "$name" input "$ports" "$allow"; return 0; }

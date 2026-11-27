@@ -163,6 +163,7 @@ t_pve_vm() { local vmid=$1 name=$2 source=$3 iso=$4 image=$5 store=$6 disk=${7:-
   if [[ -n $ciud ]]; then
     [[ $source == image ]] || { conflict "a VM from an ISO takes no cloud-init template: it runs no cloud-init"; return 0; }
     pve_vm_snippets || return 0
+    ((APPLY)) || sf_ci_schema "user-data=$ciud" "network-config=$cinet"      # the report: each file's sha256, and what this node's cloud-init schema says of it
   fi
   act "create VM $vmid ($name) from ${iso:-$image} on $store: ${disk} GiB, $cores cores, ${mem} MiB, bridge $bridge" || return 0
   tmp=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }

@@ -268,6 +268,8 @@ t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 ke
       c=$(sf_os_ci_clash "$cimounts") || { conflict "the mount points of the template $ci in this script are not base64: generate the script again"; return 0; }
       [[ -z $c ]] || { conflict "the template $ci mounts $(paste -sd, - <<<"$c" | sed 's/,/, /g') where this system has a data filesystem that is carried over: one would be mounted over the other. Choose carry none, or another mount point in the template"; return 0; }
     fi
+    # the report: each file's sha256, and what this host's cloud-init schema says of it, with this host's facts left empty (they are read at install)
+    ((APPLY)) || sf_ci_schema "user-data=$userdata" "network-config=$netconf" -- os-hostkeys= os-mounts= os-mounts-more= os-network=
   fi
   info "the partitions and the bootloader of the running system are not written to, and the new boot entry is not put in the boot order"
   sb=$(sf_os_secureboot)

@@ -199,6 +199,8 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
     fi
     # by name only: an apply brings them on stdin, and the slots of the user-data are filled from them below
     [[ -n $sec ]] && info "the seed takes vault secrets $sec, at deploy: readable by root on this host only"
+    # the report: each file's sha256, and what this host's cloud-init schema says of it, as info lines that never stop the step
+    ((APPLY)) || sf_ci_schema "user-data=$userdata" "network-config=$netconf"
   fi
   act "create VM $name in $pool" || return 0
   install -d -m 0755 "$dir/.storageforge-images"

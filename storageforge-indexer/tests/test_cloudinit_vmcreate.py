@@ -291,11 +291,21 @@ class Check(Base):
 class Seed(Base):
     """t_vm_create with a template, against the stand-in tools of the goldens: what the seed holds, its mode, and what the report says."""
 
-    def run_step(self, task, apply=True, qemu_conf=None):
+    def run_step(self, task, apply=True, qemu_conf=None, cloud_init=None):
         h = g.VmCreateSeed('run_script')
         h.conn = self.conn
         root = Path(self.tmp) / f'run{len(list(Path(self.tmp).glob("run*")))}'
         root.mkdir()
+        if cloud_init is not None:     # a stand-in cloud-init on the host, first on the PATH
+            made = h.bin_dir
+            (root / 'cilog').mkdir()
+
+            def bin_dir(r):
+                b = made(r)
+                (b / 'cloud-init').write_text(cloud_init.replace('$CILOG', shlex.quote(str(root / 'cilog'))))
+                (b / 'cloud-init').chmod(0o755)
+                return b
+            h.bin_dir = bin_dir
         harness = g.VM_HARNESS.replace('APPLY=1', f'APPLY={int(apply)}') + 'umask 022\n'
         bash = steps_vm.bash
         if qemu_conf is not None:
@@ -331,6 +341,33 @@ class Seed(Base):
         self.assertIn('would: create VM web-copy', r.stdout)
         r, _, _ = self.run_step(task, apply=False, qemu_conf='#dynamic_ownership = 0\n')
         self.assertNotIn('the VM may not read its seed', r.stdout)
+
+    def test_the_report_gives_the_sums_and_the_host_cloud_init_reads_the_files(self):
+        """CT-12's host half: in report mode, the sha256 of each rendered file and what the host's cloud-init schema says, as info lines."""
+        import hashlib
+        import test_cloudinit
+        task = self.saved(vm())['tasks'][0]
+        words = g.run_words(self.conn, task)
+        n = len(words) - 3
+        ud, net = base64.b64decode(words[n]), base64.b64decode(words[n + 1])
+        r, _, root = self.run_step(task, apply=False, cloud_init=test_cloudinit.FAKE_CLOUD_INIT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f'info: user-data: sha256 {hashlib.sha256(ud).hexdigest()}, as the controller rendered it, its slots not filled\n'
+                      f'info: network-config: sha256 {hashlib.sha256(net).hexdigest()}, as the controller rendered it, its slots not filled\n'
+                      'info: user-data: the cloud-init of this host (24.4-0ubuntu1) reads it without an error\n'
+                      'info: network-config: the cloud-init of this host (24.4-0ubuntu1) reads it without an error\n', r.stdout)
+        self.assertLess(r.stdout.index('reads it without an error'), r.stdout.index('would: create VM web-copy'))
+        self.assertEqual((root / 'cilog' / 'cloud-config').read_bytes(), ud, 'its slots as markers: report mode holds no secret')
+
+    def test_an_apply_and_a_step_without_a_template_run_no_schema(self):
+        import test_cloudinit
+        r, _, root = self.run_step(self.saved(vm())['tasks'][0], cloud_init=test_cloudinit.FAKE_CLOUD_INIT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('sha256', r.stdout)
+        self.assertFalse((root / 'cilog' / 'calls').exists())
+        r, _, root = self.run_step(self.saved(test_vm.task())['tasks'][0], apply=False, cloud_init=test_cloudinit.FAKE_CLOUD_INIT)
+        self.assertNotIn('sha256', r.stdout)
+        self.assertFalse((root / 'cilog' / 'calls').exists())
 
 
 class Export(Base):

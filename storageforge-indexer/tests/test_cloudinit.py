@@ -6,6 +6,7 @@ os-install reads (its SSH host keys, its data mounts, its network). Filled as th
 test_cloudinit_goldens byte for byte, and the user-data reaches the step's Bash function as one base64 word, never as Bash text.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 try:
     import dbfactory
@@ -243,6 +246,142 @@ class SlotsInBash(unittest.TestCase):
     def test_the_kit_parses_and_holds_no_literal_marker(self):
         self.assertEqual(subprocess.run(['bash', '-n'], input=cloudinit.BASH, text=True, capture_output=True).stderr, '')
         self.assertNotIn('@', re.sub(r'#.*', '', cloudinit.BASH), 'a placeholder test reads every @ as one left in')
+
+
+# cloud-init, as a hypervisor has it: --version, schema with -t network-config (23.4 and later), and what it read in $CILOG
+FAKE_CLOUD_INIT = r"""#!/bin/bash
+case "$*" in
+  --version) echo "/usr/bin/cloud-init 24.4-0ubuntu1" ;;
+  "schema --help") echo "usage: cloud-init schema [-h] [-t {cloud-config,network-config}] [-c CONFIG_FILE]" ;;
+  schema*)
+    echo "$*" >>"$CILOG/calls"; f=${*: -1}; t=cloud-config; [[ "$*" == *network-config* ]] && t=network-config
+    cp "$f" "$CILOG/$t"; stat -c %a "$f" >"$CILOG/$t.mode"; stat -c %a "$(dirname "$f")" >"$CILOG/$t.dir"
+    if [[ -e $CILOG/fail-$t ]]; then printf 'Invalid %s %s\nError: Cloud config schema errors: users.0.name: 1 is not of type string\n' "$t" "$f" >&2; exit 1; fi
+    echo "Valid schema $f" ;;
+  *) exit 2 ;;
+esac
+"""
+# an older cloud-init: no schema command of its own, devel schema, and no network-config schema
+OLD_CLOUD_INIT = r"""#!/bin/bash
+case "$*" in
+  --version) echo "/usr/bin/cloud-init 22.1-14" ;;
+  "devel schema --help") echo "usage: cloud-init devel schema [-h] [-c CONFIG_FILE] [--system] [-d DOCS] [--annotate]" ;;
+  "devel schema -c "*) echo "$*" >>"$CILOG/calls"; cp "${*: -1}" "$CILOG/cloud-config"; echo "Valid cloud-config: ${*: -1}" ;;
+  *) echo "invalid choice" >&2; exit 2 ;;
+esac
+"""
+
+
+class SchemaInBash(unittest.TestCase):
+    """sf_ci_schema, the report's look at the rendered files (CT-12's host half): their sha256, and what the host's own cloud-init schema
+    says of them, as info lines and never a failure. The files are decoded with their slots as markers, in a folder of their own under
+    umask 077 that is removed on every way out."""
+
+    TOOLS = ('bash', 'base64', 'mktemp', 'rm', 'sha256sum', 'awk', 'tr', 'cut', 'timeout', 'cp', 'cat', 'stat', 'grep', 'dirname', 'head')
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sf-ci-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin, self.log, self.tmpdir = self.tmp / 'bin', self.tmp / 'log', self.tmp / 'tmp'
+        for p in (self.bin, self.log, self.tmpdir):
+            p.mkdir()
+        for t in self.TOOLS:       # a PATH of these alone: no cloud-init but the stand-in, whatever the machine running the tests has
+            if shutil.which(t):
+                (self.bin / t).symlink_to(shutil.which(t))
+
+    def cloud_init(self, text: str):
+        (self.bin / 'cloud-init').write_text(text)
+        (self.bin / 'cloud-init').chmod(0o755)
+
+    def run_bash(self, args: str) -> subprocess.CompletedProcess:
+        # as a generated script runs it: set -euo pipefail, and a conflict or a missing that ends the run, as an Ansible task's does
+        head = ('set -euo pipefail\nconflict() { echo "conflict: $*"; exit 1; }\nmissing() { echo "missing: $*"; exit 1; }\n'
+                'info() { echo "info: $*"; }\n')
+        return subprocess.run([shutil.which('bash'), '-c', head + cloudinit.BASH + f'\nsf_ci_schema {args}\necho end\n'], capture_output=True, text=True,
+                              timeout=60, env={'PATH': str(self.bin), 'TMPDIR': str(self.tmpdir), 'CILOG': str(self.log), 'HOME': str(self.tmp)})
+
+    def words(self, **files) -> str:
+        return ' '.join(shlex.quote(f'{k.replace("_", "-")}={cloudinit.word(v)}') for k, v in files.items())
+
+    UD = b'#cloud-config\n{"users": [{"name": "deploy", "hashed_passwd": "@@SF:randhash:deploy@@"}]}\n'
+    NET = b'{"version": 2, "ethernets": {"en": {"match": {"name": "en*"}, "dhcp4": true}}}\n'
+
+    def sums(self, **files) -> list:
+        return [f'info: {k.replace("_", "-")}: sha256 {hashlib.sha256(v).hexdigest()}, as the controller rendered it, its slots not filled'
+                for k, v in files.items()]
+
+    def test_without_cloud_init_the_sums_are_said_and_nothing_fails(self):
+        r = self.run_bash(self.words(user_data=self.UD, network_config=self.NET))
+        self.assertEqual(r.stdout.splitlines(), self.sums(user_data=self.UD, network_config=self.NET) + [
+            'info: this host has no cloud-init to check the files with; the controller checked them', 'end'], r.stderr)
+        self.assertEqual(list(self.tmpdir.iterdir()), [], 'the folder is removed')
+
+    def test_the_host_cloud_init_reads_the_files_as_rendered_in_a_folder_of_its_own(self):
+        self.cloud_init(FAKE_CLOUD_INIT)
+        r = self.run_bash(self.words(user_data=self.UD, network_config=self.NET))
+        self.assertEqual(r.stdout.splitlines(), self.sums(user_data=self.UD, network_config=self.NET) + [
+            'info: user-data: the cloud-init of this host (24.4-0ubuntu1) reads it without an error',
+            'info: network-config: the cloud-init of this host (24.4-0ubuntu1) reads it without an error', 'end'], r.stderr)
+        self.assertEqual((self.log / 'cloud-config').read_bytes(), self.UD, 'the slots as their markers: report mode holds no secret')
+        self.assertEqual((self.log / 'network-config').read_bytes(), self.NET)
+        for t in ('cloud-config', 'network-config'):
+            self.assertEqual(((self.log / f'{t}.mode').read_text(), (self.log / f'{t}.dir').read_text()), ('600\n', '700\n'))
+        calls = (self.log / 'calls').read_text().splitlines()
+        self.assertRegex(calls[0], r'^schema -c \S+/user-data\.c$')
+        self.assertRegex(calls[1], r'^schema -t network-config -c \S+/network-config\.c$')
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_what_cloud_init_finds_is_an_info_line_and_never_a_failure(self):
+        self.cloud_init(FAKE_CLOUD_INIT)
+        (self.log / 'fail-cloud-config').touch()
+        r = self.run_bash(self.words(user_data=self.UD))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("info: user-data: the cloud-init of this host (24.4-0ubuntu1) says: Invalid cloud-config user-data; Error: Cloud config "
+                      "schema errors: users.0.name: 1 is not of type string. It is this host's cloud-init, not the image's, and may be newer or "
+                      "older: the step goes on\n", r.stdout)
+        self.assertNotIn(str(self.tmpdir), r.stdout)
+        self.assertNotIn('conflict', r.stdout)
+        self.assertNotIn('missing', r.stdout)
+        self.assertTrue(r.stdout.endswith('end\n'))
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_an_older_cloud_init_checks_the_user_data_with_devel_schema(self):
+        self.cloud_init(OLD_CLOUD_INIT)
+        r = self.run_bash(self.words(user_data=self.UD, network_config=self.NET))
+        self.assertEqual(r.stdout.splitlines()[2:], [
+            'info: user-data: the cloud-init of this host (22.1-14) reads it without an error',
+            'info: network-config: the cloud-init of this host (22.1-14) checks no network-config; the controller parsed it', 'end'], r.stderr)
+        self.assertEqual((self.log / 'calls').read_text().split()[:3], ['devel', 'schema', '-c'])
+
+    def test_the_host_facts_of_an_os_install_are_left_empty_for_the_check(self):
+        self.cloud_init(FAKE_CLOUD_INIT)
+        body, _ = cloudinit.check({'packages': ['nginx'], 'mounts': [{'device': 'LABEL=media', 'path': '/media/store', 'fs': 'ext4'}]})
+        rd = cloudinit.render(body, {**g.os_task('same', 'mount', 'same')['params'], 'values': {}, 'keys': {}}, 'os-install')
+        self.assertIn('os-mounts-more', rd.slots)
+        r = self.run_bash(self.words(user_data=rd.files['user-data'], network_config=rd.files['network-config'])
+                          + ' -- os-hostkeys= os-mounts= os-mounts-more= os-network=')
+        self.assertEqual(r.stdout.splitlines(), [f'info: {k}: sha256 {rd.sha256[k]}, as the controller rendered it, its slots not filled' for k in ('user-data', 'network-config')] + [
+            'info: user-data: the cloud-init of this host (24.4-0ubuntu1) reads it without an error',
+            "info: network-config: this host's own, read when the step runs: not checked here", 'end'], r.stderr)
+        doc = yaml.safe_load((self.log / 'cloud-config').read_text())
+        self.assertEqual(doc['mounts'], [['LABEL=media', '/media/store', 'ext4', 'defaults,nofail']])
+        self.assertNotIn('@@SF:', (self.log / 'cloud-config').read_text())
+
+    def test_an_incus_config_is_read_as_its_two_files(self):
+        self.cloud_init(FAKE_CLOUD_INIT)
+        body, _ = cloudinit.check({'packages': ['nginx'], 'network': {'mode': 'dhcp'}})
+        rd = cloudinit.render(body, {**g.os_task('same', 'mount', 'same')['params'], 'name': 'c1', 'values': {}, 'keys': {}}, 'incus')
+        r = self.run_bash(shlex.quote('incus=' + cloudinit.word(cloudinit.incus_config(rd))))
+        self.assertEqual(r.stdout.splitlines()[:2], [f'info: {k}: sha256 {rd.sha256[k]}, as the controller rendered it, its slots not filled' for k in ('user-data', 'network-config')], r.stderr)
+        self.assertEqual((self.log / 'cloud-config').read_bytes(), rd.files['user-data'])
+        self.assertEqual((self.log / 'network-config').read_bytes(), rd.files['network-config'])
+
+    def test_no_word_is_no_file_and_a_word_that_is_not_base64_is_said(self):
+        r = self.run_bash(self.words(user_data=self.UD) + " network-config=")
+        self.assertEqual(r.stdout.splitlines()[0], self.sums(user_data=self.UD)[0])
+        self.assertNotIn('network-config', r.stdout)
+        r = self.run_bash("'user-data=not base64!'")
+        self.assertEqual(r.stdout, 'info: the cloud-init the controller rendered for this step is not base64: generate the script again\nend\n')
 
 
 if __name__ == '__main__':

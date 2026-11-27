@@ -344,6 +344,26 @@ class Bash(Base):
         self.assertIn('would: create Incus container c1', out.stdout)
         self.assertNotIn('incus init', self.log())
 
+    def test_the_report_gives_the_sums_of_the_two_files_and_the_host_cloud_init_reads_them(self):
+        """CT-12's host half: the instance config is read as its user-data and network-config, each summed and given to the host's
+        cloud-init schema, an info line that never stops the step."""
+        import hashlib
+        import test_cloudinit
+        (self.fake / 'variant').write_text('cloud')
+        (self.d / 'cilog').mkdir()
+        tw.stub(self.bin, 'cloud-init', test_cloudinit.FAKE_CLOUD_INIT.split('\n', 1)[1].replace('$CILOG', shlex.quote(str(self.d / 'cilog'))))
+        (self.d / 'cilog' / 'fail-cloud-config').touch()
+        words = self.words()
+        conf = yaml.safe_load(base64.b64decode(words[len(wl.INCUS_ARGS) + 1]))['config']
+        out = self.run_fn(False, words)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        for f in ('user-data', 'network-config'):
+            self.assertIn(f'info: {f}: sha256 {hashlib.sha256(conf["cloud-init." + f].encode()).hexdigest()}, as the controller rendered it', out.stdout)
+        self.assertIn('info: user-data: the cloud-init of this host (24.4-0ubuntu1) says: Invalid cloud-config user-data;', out.stdout)
+        self.assertIn('info: network-config: the cloud-init of this host (24.4-0ubuntu1) reads it without an error', out.stdout)
+        self.assertIn('would: create Incus container c1', out.stdout)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
     def test_apply_gives_incus_init_the_filled_config_on_its_standard_input(self):
         (self.fake / 'variant').write_text('cloud')
         out = self.run_fn(True, self.words())

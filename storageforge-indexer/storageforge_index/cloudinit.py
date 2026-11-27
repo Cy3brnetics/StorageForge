@@ -1226,10 +1226,55 @@ def export_randhash(key: bytes, plan_id, step_id: str, user: str) -> str:
 # A failure returns 1 with its reason in sf_ci_why and calls no conflict: in an Ansible task conflict exits, so the caller removes
 # what its run made first and then reports it.
 # The marker's two at signs are written \x40 here, so that no test that reads an @ in a step's Bash as a placeholder left in finds one.
+# sf_ci_schema is report mode's look at the rendered files (CT-12's host half), as info lines and never a failure. Each is decoded with
+# its slots as markers (report mode holds no secret) into a folder of its own under umask 077, removed on every way out, and its sha256
+# said: the preview shows the same sums. Where the host has cloud-init, its schema command (devel schema on older releases) reads each,
+# with the slots after -- filled (an os-install's host facts, left empty). That is the hypervisor's cloud-init, not the image's, and may
+# be newer or older. incus=WORD is an Incus instance config (incus_config), read as the files of its cloud-init keys.
 BASH = r"""
 sf_ci_put() { # FILE WORD [UMASK]: the base64 WORD the controller rendered, decoded into FILE under UMASK (077: a 0600 file). Not base64 returns 1 with the reason in sf_ci_why
   [[ $2 =~ ^[A-Za-z0-9+/]*=*$ ]] || { sf_ci_why="the cloud-init the controller rendered for this step is not base64: generate the script again"; return 1; }
   ( umask "${3:-077}"; printf '%s' "$2" | base64 -d >"$1" ) 2>/dev/null || { rm -f -- "$1"; sf_ci_why="could not decode the cloud-init the controller rendered for this step"; return 1; }
+}
+sf_ci_schema() { # [user-data=WORD] [network-config=WORD] [incus=WORD] [-- SLOT=VALUE...]: report mode only, never a failure
+  ( local d a f w v t out rc ver m at=$'\x40\x40' fills='' after=0 dev=''
+    IFS=$' \t\n'; umask 077; d=$(mktemp -d) || exit 0; trap 'rm -rf -- "$d"' EXIT
+    for a; do
+      if ((after)); then fills+=$a$'\n'; continue; fi
+      [[ $a == -- ]] && { after=1; continue; }
+      f=${a%%=*}; w=${a#*=}; [[ -n $w ]] || continue
+      case $f in
+        user-data|network-config) sf_ci_put "$d/$f" "$w" || { info "$sf_ci_why"; exit 0; } ;;
+        incus) sf_ci_put "$d/i" "$w" || { info "$sf_ci_why"; exit 0; }
+          awk -v d="$d" '/^ cloud-init\.(user-data|network-config): \|$/ {o = d "/" substr($1, 12, length($1) - 12); next} /^ ?[^ ]/ {o = ""; next} o != "" {print substr($0, 3) > o}' "$d/i" || exit 0 ;;
+      esac
+    done
+    for f in user-data network-config; do [[ -f $d/$f ]] && v=$(sha256sum "$d/$f") && info "$f: sha256 ${v%% *}, as the controller rendered it, its slots not filled"; done
+    command -v cloud-init >/dev/null || { info "this host has no cloud-init to check the files with; the controller checked them"; exit 0; }
+    command -v timeout >/dev/null || exit 0
+    ver=$(timeout 60 cloud-init --version 2>&1 | awk '{v = $NF} END {print v}')
+    [[ $ver =~ ^[0-9][A-Za-z0-9.+~-]{0,40}$ ]] || ver='its version unknown'
+    if timeout 60 cloud-init schema --help >"$d/h" 2>&1; then :
+    elif timeout 60 cloud-init devel schema --help >"$d/h" 2>&1; then dev=1
+    else info "the cloud-init of this host ($ver) has no schema command to check the files with; the controller checked them"; exit 0; fi
+    for f in user-data network-config; do
+      [[ -f $d/$f ]] || continue
+      v=$(<"$d/$f")
+      while IFS= read -r a; do # cut at the marker, as sf_ci_fill does
+        m="${at}SF:${a%%=*}${at}"; out=''
+        while [[ -n $a && $v == *"$m"* ]]; do out+=${v%%"$m"*}${a#*=}; v=${v#*"$m"}; done
+        v=$out$v
+      done <<<"$fills"
+      [[ -n ${v//[[:space:]]/} ]] || { info "$f: this host's own, read when the step runs: not checked here"; continue; }
+      printf '%s\n' "$v" >"$d/$f.c"
+      if [[ $f == network-config ]] && ! grep -q network-config "$d/h"; then info "$f: the cloud-init of this host ($ver) checks no network-config; the controller parsed it"; continue; fi
+      t=''; [[ $f == network-config ]] && t='-t network-config'
+      out=$(timeout 60 cloud-init ${dev:+devel} schema $t -c "$d/$f.c" 2>&1); rc=$?
+      out=${out//"$d/$f.c"/$f}; out=$(printf '%s' "${out//"$d/"/}" | awk 'NF {gsub(/^[ \t]+|[ \t]+$/, ""); printf "%s%s", (n++ ? "; " : ""), $0}' | cut -c 1-400)
+      if ((rc == 0)); then [[ $out == *eprecat* ]] || out=''; info "$f: the cloud-init of this host ($ver) reads it without an error${out:+, and says: $out}"
+      else info "$f: the cloud-init of this host ($ver) says: ${out:-nothing, and ends with $rc}. It is this host's cloud-init, not the image's, and may be newer or older: the step goes on"; fi
+    done
+  ) || :
 }
 sf_ci_randhash() { # a string in the shape of a SHA-512 crypt hash, of random characters from this host: no password matches it
   local rnd; rnd=$(LC_ALL=C tr -dc A-Za-z0-9./ < <(head -c 4000 /dev/urandom))

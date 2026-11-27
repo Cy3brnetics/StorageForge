@@ -11,6 +11,7 @@ already an account of the host is a warning. A step without a template writes th
 import base64
 import json
 import os
+import re
 import shlex
 import subprocess
 import unittest
@@ -115,6 +116,19 @@ class Script(Base):
     def test_a_name_that_was_never_pinned_never_reaches_a_host(self):
         with self.assertRaisesRegex(ValueError, 'save the plan to pin web-base'):
             changes.script(self.conn, {'name': 'x', 'tasks': [templ()]})
+
+    def test_the_report_looks_at_the_files_with_the_host_facts_left_empty(self):
+        """CT-12's host half: before anything is made, report mode sums the files and gives them to the host's cloud-init schema, with
+        every slot of the host's own facts left empty (sf_ci_schema is tried in test_cloudinit). The partitioning around it is the lab's."""
+        text = so.bash()
+        fn = text[text.index('t_os_install() {'):]
+        fn = fn[:fn.index('\n}\n')]
+        call = '((APPLY)) || sf_ci_schema "user-data=$userdata" "network-config=$netconf" -- os-hostkeys= os-mounts= os-mounts-more= os-network='
+        self.assertIn(call, fn)
+        self.assertLess(fn.index(call), fn.index('act "install $name on $disk"'))
+        documented = set(re.findall(r'^    (os-[a-z-]+) ', cloudinit.__doc__.split('Slots.')[1], re.M))
+        self.assertEqual(documented, {'os-hostkeys', 'os-mounts', 'os-mounts-more', 'os-network'})
+        self.assertEqual({w.rstrip('=') for w in call.split(' -- ')[1].split()}, documented)
 
     def test_a_template_network_over_a_copied_one_is_refused(self):
         store.save(self.conn, 'dhcp', {'network': {'mode': 'dhcp'}}, 'ann')

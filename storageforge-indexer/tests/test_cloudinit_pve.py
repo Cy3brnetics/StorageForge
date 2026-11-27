@@ -483,6 +483,19 @@ esac''')
         self.assertEqual(list(self.snip.iterdir()), [])
         self.assertNotIn('qm create', self.log())
 
+    def test_the_report_gives_the_sums_and_says_when_the_node_has_no_cloud_init(self):
+        """CT-12's host half: a Proxmox node has no cloud-init of its own as a rule, and the report says the controller checked the files."""
+        words = self.words()
+        ud, net = (base64.b64decode(w) for w in words[len(px.VM_ARGS):len(px.VM_ARGS) + 2])
+        tw.stub(self.bin, 'cloud-init', 'exit 127')       # a cloud-init that is not one: no schema command
+        out = self.run_fn(False, words)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f'info: user-data: sha256 {hashlib.sha256(ud).hexdigest()}, as the controller rendered it, its slots not filled\n'
+                      f'info: network-config: sha256 {hashlib.sha256(net).hexdigest()}, as the controller rendered it, its slots not filled\n'
+                      'info: the cloud-init of this host (its version unknown) has no schema command to check the files with; the controller checked them\n', out.stdout)
+        self.assertIn('would: create VM 106 (app-01)', out.stdout)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
     def test_a_snippet_already_there_is_a_conflict_before_anything_is_made(self):
         (self.snip / 'sf-106-app-01-user.yaml').write_text('someone else\n')
         out = self.run_fn(True, self.words())
