@@ -1115,23 +1115,21 @@ Then the version, the changelog heading and the tag (rule 8). Tell the owner it 
 15. **The new permission.** Custom roles do not get `cloudinit.edit`. A changelog line.
 16. **People expect an edit to reach every plan.** The "v4 exists" note answers it and must be easy to see.
 
-## Open questions for the owner
+## The owner's answers (2026-11-26)
 
-1. Should a plan pin a reference with its hash (proposed), or copy the template body into itself?
-2. CT-04: hash the password in the controller after release (proposed, matches "never sent as text"), or on the host with openssl, as
-   `pve-ct` does with its root password?
-3. Proxmox without snippets: a warn that lists the fields left out and makes the VM (proposed, as the roadmap reads), or a crit?
-4. CT-09, Xen Orchestra: is a controller-side plan step that writes through the API acceptable under rule 5? The REST endpoint or
-   JSON-RPC `vm.create`? Or the written decision?
-5. TrueNAS: an ISO writer on the appliance, pycdlib (a new dependency), a hand-written ISO or VFAT image, or the written decision?
-   Is a root `midclt` attach over SSH acceptable?
-6. Extra block: refuse configuration-management pulls (ansible, puppet, chef, salt) outright (proposed), or allow them with a warning?
-7. Secrets on Proxmox snippets: refused until the lab proves who reads them (proposed), or allowed on local storage from the start?
-8. Is `hosts.command` required, beside `cloudinit.edit`, for templates with commands, files, extra, or a user with keys and sudo
-   (proposed)? A keyed sudo user is root on every VM made from the template just as a command is.
-9. The CLI audits template saves (proposed), while the CLI-against-web audit decision stays open?
-10. May 0.6.10 be tagged early as "libvirt only" after commit 7, or only after CT-14?
-11. Should a removed template's versions ever be purged once no plan names them?
+The open questions as asked and answered. Where the owner was not asked, the proposed answer stands, and is marked so.
+
+1. A plan pins a reference with its hash. *(proposed, stands)*
+2. **The password is hashed in the controller** after release, so only the hash leaves it. *(the owner)*
+3. Proxmox without a snippets storage: a warn listing the fields left out, and the VM is made. *(proposed, stands)*
+4. **Xen Orchestra: yes,** through its API's create-VM action, only when the connection's action list allows it. CT-09 stays a major checkpoint before merge. The REST endpoint or JSON-RPC `vm.create` is the builder's choice, by what the lab's `sf-xcp` answers. *(the owner)*
+5. **TrueNAS: yes,** a NoCloud seed written over SSH and attached with `midclt` as root. No new Python dependency: the seed is built on the appliance with a tool it has (an ISO writer if present, else a VFAT image labelled `CIDATA`, which NoCloud also reads), and the check says which. *(the owner)*
+6. The extra block refuses configuration-management pulls (ansible, puppet, chef, salt). *(proposed, stands)*
+7. **Secrets on Proxmox snippets are refused** until the lab shows who can read them. *(the owner)*
+8. **Saving a template with commands, files, the extra block or a keyed sudo user needs `hosts.command`** beside `cloudinit.edit`. *(the owner)*
+9. The CLI audits template saves. *(proposed, stands)*
+10. 0.6.10 is tagged only after CT-14, not early. *(proposed, stands)*
+11. A removed template's versions are kept while any plan names them, and are not purged otherwise before 1.0. *(proposed, stands)*
 
 ## Post-1.0 list
 
