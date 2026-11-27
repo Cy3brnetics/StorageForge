@@ -140,7 +140,7 @@ function ciPreview(o) {
     }));
     if (P.err) pre.textContent = '';
     else if (!r) pre.textContent = '…';
-    else if (P.tab === 'qm options') pre.textContent = [...(r.qm.set || []), ...((r.qm.missing || []).length ? ['', `Not carried: ${r.qm.missing.join(', ')}`] : [])].join(' ');
+    else if (P.tab === 'qm options') pre.textContent = [...(r.qm.set || []), ...((r.qm.left_out || []).length ? ['', `Not carried: ${r.qm.left_out.join(', ')}`] : [])].join(' ');
     else pre.textContent = files[P.tab] == null ? `(no ${P.tab}: ${P.tab === 'network-config' ? 'the network is left to the image' : 'nothing to write'})` : ciSlots(files[P.tab]);
     const list = P.err ? [{ level: 'crit', text: P.err }, ...P.problems.slice(1).map((t) => ({ level: 'crit', text: t }))] : (r ? r.items : []);
     items.replaceChildren(...list.map((x) => text('li', x.text, `lv-${x.level}`)));

@@ -165,6 +165,13 @@ class Render(Base):
         self.assertIn(('warn', "Proxmox VE's own cloud-init options cannot carry these fields of the template, which are left out: "
                                '1 more user (deploy), packages (nginx, chrony), updating the package list, 1 file, time zone'), r.notes)
 
+    def test_the_template_editor_reads_the_left_out_list_by_the_key_the_renderer_gives(self):
+        r = cloudinit.render(cloudinit.check(WEB)[0], self.vm(), 'pve-native')
+        self.assertIn('left_out', r.qm)
+        js = (Path(store.__file__).parent / 'static' / 'cloudinitwiz.js').read_text()
+        self.assertIn('r.qm.left_out', js, "the qm options tab shows what Proxmox's own options cannot carry")
+        self.assertNotIn('r.qm.missing', js)
+
     def test_dhcp_and_the_image_network_keep_the_login_only_address(self):
         for mode in ('dhcp', 'image'):
             r = cloudinit.render(cloudinit.check({'network': {'mode': mode}, 'package_upgrade': True, 'package_update': False})[0], self.vm(values={}), 'pve-native')
