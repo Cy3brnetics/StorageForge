@@ -48,6 +48,7 @@ EXTRA_BASH: list[str] = []
 VALIDATE: dict = {}    # step type -> (params, where) raising ValueError: a rule across fields (docker-daemon: at least one setting), kept apart from TYPES, which is served as JSON
 LONG_RUN: dict = {}    # step type -> (params) true when one run of it may take hours (a data move, a disk import): the deploy gives the plan receiving.LONG_RUN, not the default 1800 s
 PREPARE: list = []     # (conn, body) -> body, before a plan is checked or saved: steps_vm.py fills a VM step from its spec
+SECRETS_OF: dict = {}  # step type -> (conn, task) -> [(vault secret, how)]: the secrets a step needs beyond its secret fields (a cloud-init template's password, how 'pwhash', or file, how 'file'), for secretstore.plan_secrets
 
 
 def prepare(conn, body: dict) -> dict:

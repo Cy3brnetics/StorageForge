@@ -4,10 +4,12 @@ signed runner's stdin, and rotated.
     make         a new value of a kind (password, token, hex, pin, wireguard) and length, sealed in the vault, inside the key
                  enclave when it is configured, with the policy it is bound by (a step, a host, a platform). The value is given back
                  this once, to show; nothing lists it again.
-    a plan run   a step that names a vault secret (tailscale, netbird, cloudflared...) gets it on the runner's stdin in an apply,
+    a plan run   a step that names a vault secret (tailscale, netbird, cloudflared..., or a cloud-init template's password or file
+                 through changes.SECRETS_OF) gets it on the runner's stdin in an apply,
                  after the signed request: released for that host and that step, so a policy that names others refuses it and the
                  enclave writes the release into the audit log. The script writes it to /run/storageforge/secrets/NAME (memory, mode
                  600), where the step reads it, as it reads what `vault send-secret` writes there.
+                 A password a cloud-init template names is hashed here (sha512_crypt) and only its hash is sent, as NAME.crypt.
     rotate       a new value, sent the same way to every host the secret was delivered to, into NAME.next; only when every host
                  has it is the vault row replaced and NAME.next moved over NAME. A host that does not take it leaves the old value in
                  place everywhere, as `rotate` leaves an SSH key when one host does not take the new one.
@@ -211,8 +213,10 @@ def secret_fields(spec: dict) -> list[str]:
     return [f['name'] for f in spec.get('fields', []) if f.get('kind') == 'secret' or (f['name'] == 'secret' and f.get('kind') == 'name')]
 
 
-def plan_secrets(conn, plan: dict) -> dict[str, list[tuple[str, str]]]:
-    """host name -> [(secret, step kind)] that the plan's apply delivers. A step that leaves (state absent) needs no secret."""
+def plan_secrets(conn, plan: dict) -> dict[str, list[tuple[str, str, str]]]:
+    """host name -> [(secret, step kind, how)] that the plan's apply delivers. how is 'file' for a secret delivered as itself (a step's
+    secret field, a cloud-init template's file) and 'pwhash' for a password a cloud-init template names, delivered as its hash only:
+    those come from changes.SECRETS_OF, which reads a step's pinned template. A step that leaves (state absent) needs no secret."""
     from . import changes
     from .moves import find_host, hosts
     hs, out = hosts(conn), {}
@@ -220,16 +224,65 @@ def plan_secrets(conn, plan: dict) -> dict[str, list[tuple[str, str]]]:
         spec = changes.TYPES.get(t['type']) or {}
         if t['params'].get('state') == 'absent':
             continue
-        for field in secret_fields(spec):
-            name = str(t['params'].get(field) or '')
+        wants = [(str(t['params'].get(field) or ''), 'file') for field in secret_fields(spec)]
+        if t['type'] in changes.SECRETS_OF:
+            wants += changes.SECRETS_OF[t['type']](conn, t)
+        for name, how in wants:
             if not NAME.fullmatch(name):
                 continue
             h = find_host(hs, t['host'])
-            want = (name, t['type'])
+            want = (name, t['type'], how)
             got = out.setdefault(h['name'] if h else t['host'], [])
             if want not in got:
                 got.append(want)
     return out
+
+
+CRYPT64 = './0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+# the order sha512-crypt writes its 64 bytes in, three at a time: Drepper's "Unix crypt using SHA-256 and SHA-512"
+_CRYPT_ORDER = [(i, (i + 21) % 63, (i + 42) % 63) for i in (0, 22, 44, 3, 25, 47, 6, 28, 50, 9, 31, 53, 12, 34, 56, 15, 37, 59, 18, 40, 62)]
+
+
+def sha512_crypt(key: str, setting: str | None = None) -> str:
+    """key hashed as glibc's crypt does for $6$ (sha512-crypt), which cloud-init's hashed_passwd and /etc/shadow take. setting is
+    $6$SALT or $6$rounds=N$SALT; none gives a fresh salt of 16 characters and the default 5000 rounds, which is what the slot filler
+    on the host accepts. Python has no crypt module from 3.13 and no dependency offers it, so it is written here, and tested against
+    the specification's vectors and openssl. A password a template names is hashed here and only the hash leaves the controller."""
+    import hashlib
+    if setting is None:
+        setting = '$6$' + ''.join(secrets.choice(CRYPT64) for _ in range(16))
+    m = re.fullmatch(r'\$6\$(?:rounds=(\d{1,9})\$)?([^$]*)', setting)
+    if not m:
+        raise ValueError('a sha512-crypt setting is $6$SALT or $6$rounds=N$SALT')
+    custom = m[1] is not None
+    rounds = min(max(int(m[1]), 1000), 999_999_999) if custom else 5000
+    salt, k = m[2][:16].encode(), key.encode()
+
+    def repeat(digest: bytes, n: int) -> bytes:
+        return (digest * (n // 64 + 1))[:n]
+    b = hashlib.sha512(k + salt + k).digest()
+    a = hashlib.sha512(k + salt + repeat(b, len(k)))
+    n = len(k)
+    while n:
+        a.update(b if n & 1 else k)
+        n >>= 1
+    da = a.digest()
+    p = repeat(hashlib.sha512(k * len(k)).digest(), len(k))
+    s = repeat(hashlib.sha512(salt * (16 + da[0])).digest(), len(salt))
+    for i in range(rounds):
+        c = hashlib.sha512(p if i & 1 else da)
+        if i % 3:
+            c.update(s)
+        if i % 7:
+            c.update(p)
+        c.update(da if i & 1 else p)
+        da = c.digest()
+    out = []
+    for x, y, z in _CRYPT_ORDER:
+        w = (da[x] << 16) | (da[y] << 8) | da[z]
+        out += [CRYPT64[(w >> (6 * j)) & 63] for j in range(4)]
+    out += [CRYPT64[(da[63] >> (6 * j)) & 63] for j in range(2)]
+    return f'$6${f"rounds={rounds}$" if custom else ""}{salt.decode()}${"".join(out)}'
 
 
 def _why(exc: Exception) -> str:
@@ -252,10 +305,20 @@ class Refused:
         self.why = why
 
 
-def stream(db, host: str, wants: list[tuple[str, str]], token: str | None = None):
+def stream(db, host: str, wants: list[tuple], token: str | None = None):
     """deploy.run's data for one host: a generator, so nothing is released until the run starts and the signed request has gone
-    first. Each secret is released for this host and its step, which the enclave checks against the secret's policy and writes up."""
+    first. wants: (secret, step) or (secret, step, how), how 'file' when not given. Each secret is released once for this host and its
+    step, which the enclave checks against the secret's policy and writes up. 'file' sends the value as itself under its name;
+    'pwhash' hashes it here with sha512-crypt and a fresh salt and sends only the hash, under NAME.crypt, so the cleartext of a
+    password a cloud-init template names never leaves the controller unless the same name is also wanted as a file."""
     from .vault import Vault
+    order: list[tuple[str, str]] = []
+    hows: dict[tuple[str, str], set] = {}
+    for w in wants:
+        name, step, how = (*w, 'file')[:3]
+        if (name, step) not in hows:
+            order.append((name, step))
+        hows.setdefault((name, step), set()).add(how)
 
     def gen():
         present_token(token)
@@ -265,16 +328,22 @@ def stream(db, host: str, wants: list[tuple[str, str]], token: str | None = None
             try:
                 v = Vault(db, conn).unlock()
             except VaultError as exc:
-                pairs = [(name, Refused(_why(exc))) for name, _ in wants]
+                pairs = [(name, Refused(_why(exc))) for name, _ in order]
             else:
                 with v:
-                    for name, step in wants:
+                    for name, step in order:
                         try:
-                            pairs.append((name, v.credential(name, host=host, step=step)['password']))
+                            value = v.credential(name, host=host, step=step)['password']
                         except VaultError as exc:
                             pairs.append((name, Refused(_why(exc))))
                             continue
-                        delivered(conn, name, host, step, 'plan')
+                        how = hows[(name, step)]
+                        if 'file' in how:
+                            pairs.append((name, value))
+                        if 'pwhash' in how:
+                            pairs.append((name + '.crypt', sha512_crypt(value)))
+                        value = None
+                        delivered(conn, name, host, step, 'plan' if 'file' in how else 'plan-hash')
             data = payload(pairs)
             pairs.clear()
             yield data

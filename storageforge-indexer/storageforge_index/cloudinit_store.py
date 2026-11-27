@@ -178,8 +178,13 @@ def summary(body: dict) -> str:
 
 
 def fits(body: dict | None) -> list[dict]:
-    """The systems a template (None: Login only) is delivered on, each with ok and, when it cannot go there, the reason."""
-    return [{'system': system, 'step': step, 'ok': True, 'reason': ''} for step, system in SYSTEMS]
+    """The systems a template (None: Login only) is delivered on, each with ok and, when it cannot go there, the reason: a secret it
+    names that the system refuses (CT-04)."""
+    out = []
+    for step, system in SYSTEMS:
+        refused = cloudinit.secrets_refused(body, step) if body is not None else []
+        out.append({'system': system, 'step': step, 'ok': not refused, 'reason': f'secret: {refused[0]}' if refused else ''})
+    return out
 
 
 def _truthy(v) -> bool:
@@ -525,6 +530,18 @@ def render_step(conn, p: dict, target: str):
     return cloudinit.render(pinned['body'], vm_of(p, pinned), target), pinned
 
 
+def step_secrets(conn, p: dict, target: str) -> list[tuple[str, str]]:
+    """(vault secret, how) for each secret a step's pinned template needs on target, for changes.SECRETS_OF: none for Login only."""
+    if not str(p.get('cloudinit') or '').strip():
+        return []
+    return render_step(conn, p, target)[0].secrets
+
+
+def secrets_text(r) -> str:
+    """The secrets a rendered template takes at deploy, by name, for the step's report: never a value."""
+    return ' and '.join(f'{n} ({"a password, as its hash" if how == "pwhash" else "a file"})' for n, how in r.secrets)
+
+
 def size_text(n: int) -> str:
     return f'{n / 1024:.1f} KiB'
 
@@ -534,14 +551,46 @@ def label(pinned: dict, r) -> str:
     return f'{pinned["name"]} v{pinned["version"]}, {size_text(len(r.files["user-data"]))}'
 
 
+def _say_secrets(conn, filled: dict, r, tv: str, name: str, host: str, step: str, say) -> bool:
+    """The step check's items for the vault secrets a template names: each is in the vault, and what an apply releases. False when one
+    is missing, so the step does not pass and find nothing on the host."""
+    from . import secretstore
+    if not r.secrets:
+        return True
+    uses = {(n, how): what for n, how, what in cloudinit.secret_uses(filled)}
+    missing = [n for n, _ in r.secrets if secretstore.meta(conn, n) is None]
+    for n in dict.fromkeys(missing):
+        say('crit', f'vault secret {n}, named by {tv}, is not in the vault: add it under Keys > Secrets, or save {name} without it')
+    if missing:
+        return False
+    for n, how in r.secrets:
+        what = uses[(n, how)]
+        if how == 'pwhash':
+            say('note', f"at deploy: vault secret {n} for {what.removeprefix('the password of ')}'s password, released for {host} and step {step}, "
+                        'and sent as its hash only')
+        else:
+            mode = what + ' (mode 0600)'
+            say('note', f'at deploy: vault secret {n} for {mode}, released for {host} and step {step}')
+    say('note', f'the seed holds what the vault secrets of {name} give it (a password as its hash), readable by root on {host} only, and '
+                "in the new VM's /var/lib/cloud (root only). To run this step's script on its own (downloaded, or the Ansible export), "
+                f'send each first: vault send-secret NAME --host {host} --step {step}')
+    for n in dict.fromkeys(n for n, _ in r.secrets):
+        policy = (secretstore.meta(conn, n) or {}).get('policy') or {}
+        if not policy.get('hosts'):
+            say('note', f'vault secret {n} has no policy that names a host, so any {step} step on any host may have it released: '
+                        f'give it a policy that names {host}')
+    return True
+
+
 def _plural(n: int, word: str) -> str:
     return f'{n} {word}{"" if n == 1 else "s"}'
 
 
-def say_step(conn, p: dict, target: str, say, login: str | None = None) -> dict | None:
+def say_step(conn, p: dict, target: str, say, login: str | None = None, host: str | None = None, step: str | None = None) -> dict | None:
     """The step check's items for its template (CT-12, the controller half): the pin, the version, the values, the rendered files and
-    their keys against the vendored list, and what runs as root. login is the step's login account. Gives the filled template when it
-    renders, for the step's own notes (its image), else None."""
+    their keys against the vendored list, the vault secrets it names (CT-04), and what runs as root. login is the step's login account,
+    host the host it runs on and step its type, which a secret is released for. Gives the filled template when it renders, for the
+    step's own notes (its image), else None."""
     v = str(p.get('cloudinit') or '').strip()
     if not v or v.lower() == LOGIN_ONLY:
         return None
@@ -621,6 +670,8 @@ def say_step(conn, p: dict, target: str, say, login: str | None = None) -> dict 
             near = difflib.get_close_matches(key, sorted(cloudinit_keys.KEYS), n=1)
             say('warn', f'cloud-init would ignore {key} in the user-data of {tv}' + (f' (did you mean {near[0]}?)' if near else '') +
                 ': a newer cloud-init than the list StorageForge holds may know it')
+    if not _say_secrets(conn, filled, r, tv, name, host or 'the host', step or target, say):
+        return None
     if login is not None:
         n = len(filled['users'])
         say('note', f'the login account comes from this step ({login}); {name} adds {f"{n} more" if n else "no other user"}')

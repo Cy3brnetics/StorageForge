@@ -77,8 +77,8 @@ class Store(Base):
         with self.assertRaises(ci.TemplateError) as e:
             store.save(self.conn, 'web', {'colour': 'red'}, 'ann')
         self.assertIn('colour is not a field', str(e.exception))
-        with self.assertRaisesRegex(ValueError, 'CT-04'):
-            store.save(self.conn, 'web', {'users': [{'name': 'deploy', 'password_secret': 'web-pw'}]}, 'ann')
+        with self.assertRaisesRegex(ValueError, 'not a vault secret name'):
+            store.save(self.conn, 'web', {'users': [{'name': 'deploy', 'password_secret': '../web-pw'}]}, 'ann')
         with self.assertRaisesRegex(ValueError, 'note'):
             store.save(self.conn, 'web', PLAIN, 'ann', note='two\nlines')
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM cloudinit_templates'), 0, 'nothing is kept of a refused save')

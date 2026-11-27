@@ -23,6 +23,14 @@ Slots. A value that exists only where the step runs is written as a marker, @@SF
     os-mounts       os-install: this host's data filesystems, as cloud-init mounts
     os-mounts-more  os-install with a template that has mounts: the same filesystems, each after a comma, joining the template's list
     os-network      os-install: this host's network, as network-config
+    pwhash:NAME     a template user's password: the sha512-crypt hash of vault secret NAME. An apply hashes it in the controller and sends
+                    only the hash (NAME.crypt, secretstore.stream); a script run on its own finds the cleartext vault send-secret left
+                    and hashes it on the host with openssl, through a file and a pipe
+    b64:NAME        a template file's contents: vault secret NAME as it is stored (the delivery's newline taken off), in base64
+
+A template names a vault secret, never a value: render lists what its files need in Rendered.secrets as (name, how), which a step hands
+to secretstore.plan_secrets through changes.SECRETS_OF. The systems that keep user-data where people who may read the VM read it refuse
+a template with a secret (SECRET_REFUSED), and an export leaves those parts out (LEFT_OUT).
 
 The rendered files reach a step's Bash function as base64 words (args_of), whose characters are [A-Za-z0-9+/=]: no template byte is
 ever Bash text. BASH is the kit that decodes a word into a 0600 file and fills its slots by cutting at each marker, never with
@@ -40,6 +48,8 @@ import secrets
 import time
 from dataclasses import dataclass, field
 
+from . import names
+
 MARK = '@@SF:'
 TARGETS = ('vm-create', 'os-install', 'pve-native', 'pve-snippet', 'incus', 'xo', 'truenas', 'tf-libvirt')
 LOGIN_ONLY = ('vm-create', 'os-install', 'pve-native', 'tf-libvirt')     # the flavours of Login only: what each writer wrote before
@@ -47,6 +57,7 @@ FILES = ('user-data', 'meta-data', 'network-config', 'vendor-data')
 SLOT = re.compile(r'[a-z0-9-]{1,32}(:[A-Za-z0-9_.-]{1,64})?')
 CRYPT_HASH = re.compile(r'\$[0-9a-z]+\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{20,}')
 SUDO = 'ALL=(ALL) NOPASSWD:ALL'
+SUDO_PASSWORD = 'ALL=(ALL) ALL'      # a template user's sudo with the password the vault holds
 AGENT_START = 'systemctl start qemu-guest-agent 2>/dev/null || { rc-update add qemu-guest-agent default; rc-service qemu-guest-agent start; }'
 
 
@@ -133,7 +144,8 @@ def pve_native_bash() -> str:
 SCHEMA = 1
 MAX_BODY = 64 * 1024                # the canonical JSON of a body
 MAX_RENDERED = 64 * 1024            # user-data and network-config together: the Ansible export carries them in one argv string
-SECRETS_LATER = 'secrets in templates come with CT-04'
+SECRET_NAME = names.SECRET         # a vault secret a template names for a password or a file: never its value
+PWHASH_NAME_MAX = 58                # a password's hash reaches the host as NAME.crypt, and sf_secrets_in takes names of at most 64
 BODY_FIELDS = ('schema', 'note', 'hostname', 'users', 'packages', 'package_update', 'package_upgrade', 'timezone', 'locale', 'ntp_servers',
                'write_files', 'runcmd', 'bootcmd', 'mounts', 'swap', 'growpart', 'network', 'power_state', 'params', 'extra')
 LABEL = r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
@@ -470,7 +482,12 @@ def _users(c, us, vault_keys) -> list:
             c.err(f'Users, {name}: sudo is none, nopasswd or password')
         pw = u.get('password_secret') or ''
         if pw:
-            c.err(f'Users, {name}: a password from the vault: {SECRETS_LATER}')
+            if not isinstance(pw, str) or not SECRET_NAME.fullmatch(pw):
+                c.err(f'Users, {name}: {pw!r} is not a vault secret name (a letter or digit, then letters, digits, . _ -, at most 64)')
+                pw = ''
+            elif len(pw) > PWHASH_NAME_MAX:
+                c.err(f'Users, {name}: the vault secret of a password has a name of at most {PWHASH_NAME_MAX} characters, so its hash '
+                      'reaches the host beside it as NAME.crypt')
         elif sudo == 'password':
             c.err(f'Users, {name}: sudo with a password needs the user\'s password from the vault')
         keys = []
@@ -524,8 +541,12 @@ def _files(c, fs) -> list:
             mode = mode.rjust(4, '0')
             if path.startswith('/etc/sudoers.d/') and mode != '0440':
                 c.warns.append(f'{where}: mode {mode} lets everyone read a sudo rule; 0440 is what sudo wants')
-        if f.get('content_secret'):
-            c.err(f'{where}: contents from the vault: {SECRETS_LATER}')
+        secret = f.get('content_secret') or ''
+        if secret and (not isinstance(secret, str) or not SECRET_NAME.fullmatch(secret)):
+            c.err(f'{where}: {secret!r} is not a vault secret name (a letter or digit, then letters, digits, . _ -, at most 64)')
+            secret = ''
+        elif secret and f.get('content'):
+            c.err(f'{where}: a file holds its text or a vault secret, not both')
         content = f.get('content') or ''
         if not isinstance(content, str):
             c.err(f'{where}: the contents are text')
@@ -540,7 +561,7 @@ def _files(c, fs) -> list:
                 c.err(f'{where}: the contents are not UTF-8 text')
         if not c.filled:
             c.refs.update((r, where) for r in PARAM_REF.findall(content))
-        out.append({'path': path, 'owner': owner, 'mode': mode, 'content': content, 'content_secret': '',
+        out.append({'path': path, 'owner': owner, 'mode': mode, 'content': content, 'content_secret': secret,
                     'append': c.flag(f'{where}, append', f.get('append'), False), 'defer': c.flag(f'{where}, defer', f.get('defer'), False)})
     return out
 
@@ -735,7 +756,7 @@ def _merge(first: list, more: list) -> list:
     return out
 
 
-def _user_doc(u: dict, keys: dict) -> dict:
+def _user_doc(u: dict, keys: dict, keep: bool = True) -> dict:
     d = {'name': u['name']}
     if u['gecos']:
         d['gecos'] = u['gecos']
@@ -745,9 +766,12 @@ def _user_doc(u: dict, keys: dict) -> dict:
         d['groups'] = ','.join(u['groups'])
     if u['sudo'] == 'nopasswd':
         d['sudo'] = SUDO
-    # not locked, on every target: OpenSSH without PAM (Alpine) refuses a key for a locked account. A hash of nothing, made on the host
+    elif u['sudo'] == 'password':
+        d['sudo'] = SUDO_PASSWORD
+    # not locked, on every target: OpenSSH without PAM (Alpine) refuses a key for a locked account. Its password is the hash of the vault
+    # secret it names, filled on the host from what the deploy released (pwhash), or else a hash of nothing, made on the host
     d['lock_passwd'] = False
-    d['hashed_passwd'] = slot('randhash', u['name'])
+    d['hashed_passwd'] = slot('pwhash', u['password_secret']) if u.get('password_secret') and keep else slot('randhash', u['name'])
     ak = []
     for k in u['ssh_keys']:
         if 'pubkey' in k:
@@ -780,10 +804,38 @@ def _network_doc(net: dict) -> dict | None:
     return {'version': 2, 'ethernets': eth}
 
 
-def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list]:
+# the systems that refuse a template naming a vault secret, and why: each keeps user-data where people who may read the VM read it
+SECRET_REFUSED = {
+    'incus': ('Incus', "it keeps an instance's cloud-init in the instance's config, which anyone who may run incus config show reads"),
+    'pve-snippet': ('Proxmox VE', 'a snippet is a plain file that every node and every mount of a shared storage reads, and who may read it '
+                                  'through the API is not proven until the lab (CT-13) shows it'),
+    'pve-native': ('Proxmox VE', 'its own cloud-init options take a password only on the command line (--cipassword), where every process '
+                                 'on the node sees it, and cannot carry a file'),
+    'xo': ('Xen Orchestra', 'it keeps the cloud config on a config-drive disk that anyone who may read or export the VM reads'),
+}
+LEFT_OUT = ('tf-libvirt',)          # an export holds no secret: the parts that name one are left out, and a note says so
+
+
+def secret_uses(body: dict) -> list[tuple[str, str, str]]:
+    """(vault secret, how, what it is) for each secret a checked body names: how 'pwhash' for a user's password, delivered as its hash,
+    and 'file' for a file's contents, delivered as itself."""
+    out = [(u['password_secret'], 'pwhash', f'the password of {u["name"]}') for u in body.get('users') or [] if u.get('password_secret')]
+    return out + [(f['content_secret'], 'file', f'the file {f["path"]}') for f in body.get('write_files') or [] if f.get('content_secret')]
+
+
+def secrets_refused(body: dict, target: str) -> list[str]:
+    """What of a checked body target refuses, as 'the password of deploy is vault secret web-pw': empty where secrets may go."""
+    return [f'{what} is vault secret {name}' for name, _, what in secret_uses(body)] if target in SECRET_REFUSED else []
+
+
+def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, list]:
+    body, _ = check(body)
+    refused = secrets_refused(body, target)
+    if refused:
+        system, why = SECRET_REFUSED[target]
+        raise TemplateError([f'{r}: {system} refuses secrets in a template, since {why}' for r in refused])
     if target in LATER:
         raise ValueError(f'a template on {target} comes with {LATER[target]}')
-    body, _ = check(body)
     t = fill_values(body, vm.get('name'), vm.get('values'))
     from . import cloudinit_extra
     extra, _ = cloudinit_extra.load(t['extra'])
@@ -818,7 +870,8 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list]:
     doc['hostname'] = host.split('.')[0]
     if '.' in host:
         doc['fqdn'] = host
-    users = [_user_doc(u, keys) for u in t['users']]
+    keep = target not in LEFT_OUT
+    users = [_user_doc(u, keys, keep) for u in t['users']]
     if login is not None and any(u['name'] == login for u in users):
         crits.append(f'Users: {login} is the login account of this step and a user of the template: give one of them another name')
     if users:
@@ -837,13 +890,18 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list]:
     if t['write_files']:
         wf = []
         for f in t['write_files']:
+            if f['content_secret'] and not keep:
+                continue
             d = {'path': f['path'], 'content': f['content'], 'owner': f['owner'], 'permissions': f['mode']}
+            if f['content_secret']:     # the stored value, from the file the deploy released, base64 on the host: root's alone in the VM
+                d.update(content=slot('b64', f['content_secret']), encoding='b64', permissions='0600')
             if f['append']:
                 d['append'] = True
             if f['defer']:
                 d['defer'] = True
             wf.append(d)
-        doc['write_files'] = wf
+        if wf:
+            doc['write_files'] = wf
     run = _merge(run, t['runcmd'])
     if run:
         doc['runcmd'] = run
@@ -894,7 +952,14 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list]:
     size = len(files['user-data']) + len(files['network-config'] or b'')
     if size > MAX_RENDERED:
         raise ValueError(f'rendered user-data and network-config are {size // 1024} KiB, over {MAX_RENDERED // 1024} KiB')
-    return files, notes
+    secrets_ = []
+    for name, how, what in secret_uses(t):
+        if not keep:
+            notes.append(('note', f"{what} is vault secret {name}: StorageForge's own run " +
+                          ('sets it, and this export leaves the account with a password nobody knows' if how == 'pwhash' else 'writes it, and this export leaves the file out')))
+        elif (name, how) not in secrets_:
+            secrets_.append((name, how))
+    return files, notes, secrets_
 
 
 def render(template: dict | None, vm: dict, target: str) -> Rendered:
@@ -904,9 +969,9 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
     TEMPLATE_TARGETS, and the others say which item brings them. ValueError (TemplateError for the template's own problems) refuses."""
     if target not in TARGETS:
         raise ValueError(f'no cloud-init target {target}')
-    files, qm, notes = dict.fromkeys(FILES), None, []
+    files, qm, notes, wanted = dict.fromkeys(FILES), None, [], []
     if template is not None:
-        files, notes = _render_template(template, vm, target)
+        files, notes, wanted = _render_template(template, vm, target)
     elif target not in LOGIN_ONLY:
         raise ValueError(f'{target} has no Login only flavour')
     elif target in ('vm-create', 'tf-libvirt'):
@@ -920,7 +985,7 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
         for m in re.findall(rb'@@SF:([^@]*)@@', data or b''):
             if m.decode() not in found:
                 found.append(m.decode())
-    return Rendered(files=files, qm=qm, slots=found, notes=notes, sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items() if v is not None})
+    return Rendered(files=files, qm=qm, slots=found, secrets=wanted, notes=notes, sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items() if v is not None})
 
 
 # ── a VM step's fields (CT-05) ──────────────────────────────────────
@@ -966,7 +1031,7 @@ def word(data: bytes | None) -> str:
 
 # ── slots ───────────────────────────────────────────────────────────
 def _form_ok(kind: str, value: str) -> bool:
-    if kind == 'randhash':
+    if kind in ('randhash', 'pwhash'):
         return bool(CRYPT_HASH.fullmatch(value))
     if kind == 'b64':
         return bool(re.fullmatch(r'[A-Za-z0-9+/]*=*', value))
@@ -1031,8 +1096,9 @@ sf_ci_randhash() { # a string in the shape of a SHA-512 crypt hash, of random ch
   ((${#rnd} >= 102)) || return 1
   printf '%s' "\$6\$${rnd:0:16}\$${rnd:16:86}"
 }
-sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at its marker (never a pattern replace, which reads & in a value). randhash:USER is made here; the others are given. A slot nothing fills, or a value out of its form, returns 1 with the reason in sf_ci_why and FILE is left as it was
-  local f=$1 rest='' out='' mark='' val='' v='' found=0 at=$'\x40\x40'; shift
+sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at its marker (never a pattern replace, which reads & in a value). randhash:USER is made here, pwhash:NAME and b64:NAME are read from the vault secrets in /run/storageforge/secrets; the others are given. A slot nothing fills, or a value out of its form, returns 1 with the reason in sf_ci_why and FILE is left as it was
+  local f=$1 rest='' out='' mark='' val='' v='' found=0 n='' raw='' at=$'\x40\x40' sd=/run/storageforge/secrets; shift
+  if ((EUID != 0)); then sd=${SF_SECRET_DIR:-$sd}; fi
   IFS= read -r -d '' rest <"$f" || :
   while [[ $rest == *"${at}SF:"* ]]; do
     out+=${rest%%"${at}SF:"*}; rest=${rest#*"${at}SF:"}; mark=${rest%%"$at"*}
@@ -1042,6 +1108,26 @@ sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at i
       randhash:*)
         val=$(sf_ci_randhash) || { sf_ci_why="could not read enough from /dev/urandom"; return 1; }
         [[ $val =~ ^\$[0-9a-z]+\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{20,}$ ]] || { sf_ci_why="the password hash made for ${mark#*:} is not in its form: nothing was written"; return 1; } ;;
+      pwhash:*|b64:*) # a vault secret: from the file the deploy released, or vault send-secret wrote. Read by redirection, never on a command line, and never printed
+        n=${mark#*:}
+        [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { sf_ci_why="the slot $mark does not name a vault secret: nothing was written"; return 1; }
+        if [[ $mark == pwhash:* && -s $sd/$n.crypt ]]; then
+          IFS= read -r val <"$sd/$n.crypt" || :
+        elif [[ ! -s $sd/$n ]]; then
+          sf_ci_why="vault secret $n is not on this host: an apply from StorageForge brings it; to run this script on its own, send it first with vault send-secret $n --host HOST --step vm-create"; return 1
+        elif [[ $mark == pwhash:* ]]; then
+          command -v openssl >/dev/null || { sf_ci_why="vault secret $n is on this host as itself, as vault send-secret leaves it, and there is no openssl to hash it: install openssl, or apply the plan from StorageForge, which sends only its hash"; return 1; }
+          val=$(openssl passwd -6 -stdin <"$sd/$n" 2>/dev/null) || { sf_ci_why="openssl could not hash vault secret $n: nothing was written"; return 1; }
+        else
+          IFS= read -r -d '' raw <"$sd/$n" || :
+          raw=${raw%$'\n'}
+          val=$(printf '%s' "$raw" | base64 -w0); raw=''
+        fi
+        if [[ $mark == pwhash:* ]]; then
+          [[ $val =~ ^\$[0-9a-z]+\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{20,}$ ]] || { val=''; sf_ci_why="the password hash of vault secret $n is not in its form: nothing was written"; return 1; }
+        else
+          [[ $val =~ ^[A-Za-z0-9+/]*=*$ ]] || { val=''; sf_ci_why="vault secret $n could not be put in base64: nothing was written"; return 1; }
+        fi ;;
       *)
         for v; do if [[ ${v%%=*} == "$mark" ]]; then val=${v#*=}; found=1; break; fi; done
         ((found)) || { sf_ci_why="the cloud-init of this step has a slot this step does not fill ($mark): nothing was written"; return 1; }

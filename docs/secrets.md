@@ -55,6 +55,16 @@ Where each secret went is recorded (`secret_deliveries`): the host, the step, ho
 
 The file holds the secret in the clear for whoever can read it: its owner and mode are what protect it. The check warns when the mode lets every account read it, and refuses a path under `/run/storageforge` or a few system files.
 
+### In a cloud-init template
+
+A cloud-init template can name a vault secret for a user's password (`password_secret`) or for a file's contents (`content_secret` in place of its text). The template holds the name only: its preview shows `<vault secret NAME, hashed at deploy>`, and no plan, script, export or audit row holds the value. The name of a password's secret is at most 58 characters, so its hash fits beside it as `NAME.crypt`.
+
+When a `vm-create` step with such a template is applied from StorageForge, each secret is released for that host and the step `vm-create` as above. A file's secret goes to the host as itself and is written into the seed in base64, byte for byte the stored value, as a file of mode 0600. A password is hashed in the controller (SHA-512 crypt with a fresh salt) and only the hash goes to the host, as `/run/storageforge/secrets/NAME.crypt`: the cleartext never reaches the hypervisor. The seed ISO is root's alone on the libvirt host, and in the new VM what the seed held stays in `/var/lib/cloud` (root only). A secret's release is checked against the step kind, so one released to `vm-create` on a host is released to every `vm-create` step there: give it a policy that names the host. The plan check says what an apply would release, and a secret that is not in the vault stops the step.
+
+To run such a step's script on its own (downloaded, or the Ansible export), send each secret first with `vault send-secret NAME --host HOST --step vm-create`. That writes the cleartext, so the script hashes a password on the host with `openssl passwd -6`, reading it from the file through a pipe; without openssl the step stops with a conflict. The Terraform and OpenTofu export holds no secret: it leaves those parts out (the account then has a password nobody knows).
+
+Incus, Proxmox VE and Xen Orchestra refuse a template that names a secret, with the reason: Incus keeps an instance's cloud-init in its config, which anyone who may read the instance reads; Proxmox's own options take a password only on the command line, and who can read a Proxmox snippet is not proven yet; Xen Orchestra keeps the cloud config on a disk anyone who may read the VM reads.
+
 ## Rotating
 
 **Rotate** on the page, or `vault secret-rotate NAME` (a dry run) and `vault secret-rotate NAME --apply`. It works like `rotate` for SSH keys:

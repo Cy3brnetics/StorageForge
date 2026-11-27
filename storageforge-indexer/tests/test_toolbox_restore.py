@@ -207,7 +207,7 @@ class RestoreTest(tts.Steps):
         text = changes.script(self.conn, plan)
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, capture_output=True, text=True).returncode, 0)
         from storageforge_index import secretstore
-        self.assertEqual(secretstore.plan_secrets(self.conn, plan), {'box': [('restic-photos', 'restore-test')]}, 'the key is brought with the apply')
+        self.assertEqual(secretstore.plan_secrets(self.conn, plan), {'box': [('restic-photos', 'restore-test', 'file')]}, 'the key is brought with the apply')
 
 
 @unittest.skipUnless(shutil.which('restic'), 'restic is not installed here')

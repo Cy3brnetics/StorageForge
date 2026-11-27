@@ -155,6 +155,9 @@ MEDIUM = {
     'test_cloudinit_goldens.PveVmLogin',
     'test_cloudinit_vmcreate.Seed',            # t_vm_create with a template, run with the goldens' stand-ins: the seed, its mode, the report
     'test_cloudinit.SlotsInBash',              # the slot filler every script that delivers rendered cloud-init carries, run in bash
+    'test_cloudinit_secrets.SlotsInBash',      # its pwhash and b64 slots, from the vault secrets on the host, and openssl's fallback
+    'test_cloudinit_secrets.Seed',             # t_vm_create with a template that names secrets, delivered as an apply delivers them
+    'test_cloudinit_secrets.NowhereElse',      # a known secret searched for in every plan, script, export, preview, run output and row
     'test_osinstall_more.AnAddressSetByHand',   # the real ip in a network namespace of this user's own
     'test_osinstall_more.SecureBoot',
     'test_osinstall_more.StartedByBios',

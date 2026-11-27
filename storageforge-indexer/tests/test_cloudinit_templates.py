@@ -2,7 +2,7 @@
 the extra block with its refusals, the vendored known keys, and render with a template.
 
 Pure functions: nothing here touches a database or a host, and nothing in the product calls them yet (CT-02 stores templates, CT-05
-delivers them). Secrets are refused until CT-04.
+delivers them). The secrets a template names are tested in test_cloudinit_secrets (CT-04).
 """
 import json
 import unittest
@@ -182,15 +182,9 @@ class Fields(unittest.TestCase):
 
 
 class Secrets(unittest.TestCase):
-    def test_save_refuses_a_password_and_a_secret_file_until_ct_04(self):
-        refused(self, {'users': [{'name': 'deploy', 'password_secret': 'web-admin-pw'}]}, ci.SECRETS_LATER)
-        refused(self, {'write_files': [{'path': '/etc/x', 'content_secret': 'tok'}]}, ci.SECRETS_LATER)
-        self.assertEqual(ci.SECRETS_LATER, 'secrets in templates come with CT-04')
-
-    def test_render_refuses_them_too(self):
-        for body in ({'users': [{'name': 'deploy', 'password_secret': 'pw'}]}, {'write_files': [{'path': '/x', 'content_secret': 'tok'}]}):
-            with self.assertRaisesRegex(ValueError, 'secrets in templates come with CT-04'):
-                ci.render(body, VM, 'vm-create')
+    def test_save_takes_a_password_and_a_secret_file_by_their_vault_names(self):
+        self.assertEqual(ok({'users': [{'name': 'deploy', 'password_secret': 'web-admin-pw'}]})['users'][0]['password_secret'], 'web-admin-pw')
+        self.assertEqual(ok({'write_files': [{'path': '/etc/x', 'content_secret': 'tok'}]})['write_files'][0]['content_secret'], 'tok')
 
     def test_sudo_with_a_password_needs_the_vault(self):
         refused(self, {'users': [{'name': 'deploy', 'sudo': 'password'}]}, 'password from the vault')

@@ -221,7 +221,7 @@ class Container(Steps):
     def test_the_secret_is_delivered_by_name_and_the_script_holds_only_the_name(self):
         from storageforge_index import secretstore
         p = plan('pve-ct', password_secret='ct-root')
-        self.assertEqual(secretstore.plan_secrets(self.conn, p), {'nas': [('ct-root', 'pve-ct')]})
+        self.assertEqual(secretstore.plan_secrets(self.conn, p), {'nas': [('ct-root', 'pve-ct', 'file')]})
         text = changes.script(self.conn, changes.normalize(p))
         self.assertIn('ct-root', text)
         self.assertNotIn(PASSWORD, text)

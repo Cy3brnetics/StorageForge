@@ -148,7 +148,7 @@ vm_undo() { # the disks a failed t_vm_create made in this run (its made array), 
   local f; for f in "${made[@]}"; do [[ -e $f ]] && rm -f -- "$f"; done
   info "removed what this run had made: ${made[*]##*/}"
 }
-t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram=${7:-2048} disk=${8:-20} data=$9 pool=${10:-default} network=${11:-default} bridge=${12} firmware=${13:-bios} cpu=${14:-host-model} console=${15:-serial} user=${16:-admin} key=${17} sudo=${18:-nopasswd} autostart=${19} agent=${20} userdata=${21:-} netconf=${22:-} ci=${23:-}
+t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram=${7:-2048} disk=${8:-20} data=$9 pool=${10:-default} network=${11:-default} bridge=${12} firmware=${13:-bios} cpu=${14:-host-model} console=${15:-serial} user=${16:-admin} key=${17} sudo=${18:-nopasswd} autostart=${19} agent=${20} userdata=${21:-} netconf=${22:-} ci=${23:-} sec=${24:-}
   not_on_pve || return 0
   local V="virsh -c qemu:///system" c sums='' dir net root f i=0 d files=() need base have fmt seed tool
   for c in virsh virt-install qemu-img curl sha256sum sha512sum; do
@@ -197,6 +197,8 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
     if grep -Eqs '^[[:space:]]*dynamic_ownership[[:space:]]*=[[:space:]]*0' /etc/libvirt/qemu.conf; then
       info "dynamic_ownership is 0 in /etc/libvirt/qemu.conf, so libvirt does not hand the seed to qemu when the VM starts: the VM may not read its seed"
     fi
+    # by name only: an apply brings them on stdin, and the slots of the user-data are filled from them below
+    [[ -n $sec ]] && info "the seed takes vault secrets $sec, at deploy: readable by root on this host only"
   fi
   act "create VM $name in $pool" || return 0
   install -d -m 0755 "$dir/.storageforge-images"
@@ -385,7 +387,7 @@ def _check(conn, c, h, p, say):
     from . import inframeasure
     if pvenode.refuse_on_node(conn, h, say):
         return
-    tmpl = cloudinit_store.say_step(conn, p, 'vm-create', say, login=p['user'] or DEFAULTS['user'])
+    tmpl = cloudinit_store.say_step(conn, p, 'vm-create', say, login=p['user'] or DEFAULTS['user'], host=h['name'], step='vm-create')
     if tmpl is not None:
         _say_image_fit(p, tmpl, cloudinit_store.FIELD.fullmatch(p['cloudinit'])['name'], say)
     r = inframeasure.reading(conn, h['name'])
@@ -464,11 +466,14 @@ def _say_image_fit(p, t: dict, name: str, say):
 
 def _args_of(conn, t) -> list[str]:
     """The cloud-init of the VM, rendered here, as base64 words after the 20 of ARGS: user-data, and network-config or an empty word.
-    With a template, a third word names it for the report (and builds the seed under umask 077). The template is the version the plan
-    pinned when it was saved: a name never pinned, or a vault key changed since, is refused (cloudinit_store.resolve)."""
+    With a template, a third word names it for the report (and builds the seed under umask 077), and a fourth, when it names vault
+    secrets, names them (never a value: an apply brings them, SECRETS_OF). The template is the version the plan pinned when it was saved:
+    a name never pinned, or a vault key changed since, is refused (cloudinit_store.resolve)."""
     r, pinned = cloudinit_store.render_step(conn, t['params'], 'vm-create')
     words = [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config'])]
-    return words + [cloudinit_store.label(pinned, r)] if pinned else words
+    if not pinned:
+        return words
+    return words + [cloudinit_store.label(pinned, r)] + ([cloudinit_store.secrets_text(r)] if r.secrets else [])
 
 
 def _ansible(t, conn=None):
@@ -492,3 +497,4 @@ changes.register('vm-create', {'group': 'Workloads', 'label': 'Create a VM from 
 changes.EXTRA_BASH.append(bash())
 changes.PREPARE.append(expand)
 changes.PREPARE.append(cloudinit_store.pin_steps)      # after expand: a spec never carries a template, the step does
+changes.SECRETS_OF['vm-create'] = lambda conn, t: cloudinit_store.step_secrets(conn, t['params'], 'vm-create')      # its template's password and file secrets
