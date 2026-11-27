@@ -73,7 +73,7 @@ def register(web, ctx):
             plan = changes.get_plan(conn(), plan_id)
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
-        name, text = wlexport.render(plan, target)
+        name, text = wlexport.render(plan, target, conn())
         core.audit(conn(), actor(), f'changes.export.{target}', 'ok', None, {'plan': plan_id})
         return Response(text, mimetype='text/plain', headers={'Content-Disposition': f'attachment; filename="{name}"'})
 

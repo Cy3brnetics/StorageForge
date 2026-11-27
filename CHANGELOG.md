@@ -4,6 +4,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 
 ## Unreleased
 
+### Security
+- **The Terraform and OpenTofu export of a VM gives its login account sudo only when the step does, as the script always did, and an Alpine VM accepts its key.** Before, the export of a `vm-create` step always gave the login passwordless sudo, even for a step with sudo set to none, and its locked account made an Alpine VM refuse the SSH key. It also left out the guest agent and, on Alpine, the sudo package. The export's `libvirt_cloudinit_disk` now holds the document the step's script writes on the host, with a login that is not locked and a password hash no password matches. That hash is made from a key this controller keeps, so exporting the same plan again gives the same bytes and applying it does not replace the VM (CT-10a).
+
 ### Internal
 - Golden files of the cloud-init each writer makes before templates: the seed of vm-create (by sudo, image and guest agent) and of os-install (by host keys, carried mounts and network), made by running their own Bash with fixed inputs, pve-vm's qm options, and the Terraform export's user_data. A plan saved before templates, with one step of every kind, keeps each step's plan_hash and, for every step but vm-create and os-install, its line in the plan script (CT-01a).
 

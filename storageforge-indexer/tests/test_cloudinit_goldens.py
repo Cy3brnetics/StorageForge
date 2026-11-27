@@ -305,12 +305,32 @@ def tf_user_data(main: str) -> list[tuple[str, str]]:
     return out
 
 
+EXPORT_KEY = '5f' * 32       # the controller's export key, pinned so the goldens' hashes of nothing stay put
+
+
 class TerraformLogin(Golden):
-    """The Terraform export of the eight vm-create cases: what libvirt_cloudinit_disk gets before templates (and before CT-10a fixes it)."""
+    """The Terraform export of the eight vm-create cases: what libvirt_cloudinit_disk gets before templates. Since CT-10a it is
+    vm-create's own document, with a hash of nothing made from the controller's key, the plan, the step and the user."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute("INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES ('cloudinit.export_key', :v, 0, 'test')", {'v': json.dumps(EXPORT_KEY)})
+
+    def main_tf(self) -> str:
+        plan = {'name': 'golden', 'tasks': [vm_task(*case, name=vm_case(*case)) for case in VM_CASES]}
+        return re.sub(r', generated [^\n]*\.\n', ', generated DATE.\n', wlexport.terraform(plan, conn=self.conn), count=1)
+
+    def test_each_user_data_is_the_seed_vm_create_writes(self):
+        """The export's user_data and the seed vm-create writes on the host differ only in the host name and the hash of nothing."""
+        hashed = re.compile(r'"hashed_passwd": "(\$6\$[./A-Za-z0-9]{16}\$[./A-Za-z0-9]{86})"')
+        for case, (_, ud) in zip(VM_CASES, tf_user_data(self.main_tf()), strict=True):
+            with self.subTest(vm_case(*case)):
+                seed = (GOLDEN / 'vm-create' / vm_case(*case) / 'user-data').read_text()
+                mine = hashed.sub('"hashed_passwd": "H"', ud.replace(f'"hostname": "{vm_case(*case)}"', '"hostname": "web-01"'), count=1)
+                self.assertEqual(mine, hashed.sub('"hashed_passwd": "H"', seed, count=1))
 
     def test_main_tf_and_each_user_data(self):
-        plan = {'name': 'golden', 'tasks': [vm_task(*case, name=vm_case(*case)) for case in VM_CASES]}
-        main = re.sub(r', generated [^\n]*\.\n', ', generated DATE.\n', wlexport.terraform(plan), count=1)
+        main = self.main_tf()
         self.assertIn(', generated DATE.\n', main)
         self.same_file('terraform/main.tf', main)
         seeds = tf_user_data(main)

@@ -7,14 +7,18 @@ where there is none (Incus, LXC, libvirt), so a second run changes nothing.
 
 What has no counterpart is said in a comment where it would be, never dropped silently: a firewall rule (allow_from) goes through
 storageforge-fwrules, which neither tool drives. No export holds a secret: the steps that are exported carry none (a compose file with a
-secret written into it is refused by its check), and a VM's login key is a public key.
+secret written into it is refused by its check), a VM's login key is a public key, and its password is a hash of nothing (randhash).
 
 Apply inside StorageForge always goes through the signed runner; these files are for running elsewhere.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
+import secrets
+import time
 
 from . import changes
 from .steps_workloads import compose_model, incus_ports, labels_of, parse_publish
@@ -60,7 +64,7 @@ def model(plan: dict) -> list[dict]:
         if k not in KINDS:
             out.append({'kind': 'skipped', 'step': k, 'host': t['host'], 'title': changes.title(t)})
             continue
-        base = {'kind': k, 'host': t['host'], 'name': p.get('name') or ''}
+        base = {'kind': k, 'host': t['host'], 'name': p.get('name') or '', 'step_id': t['id']}
         if k == 'container':
             out.append({**base, 'runtime': p['runtime'], 'image': p['image'], 'ports': _publish(p['publish']), 'volumes': _binds(p['binds']),
                         'restart': p['restart'] or 'unless-stopped', 'network': p['network'], 'labels': {'storageforge.managed': 'true'}})
@@ -95,7 +99,8 @@ def model(plan: dict) -> list[dict]:
             if k == 'vm-create':
                 img = steps_vm.IMAGES.get(p['image'])
                 vm.update(source=p['image_url'] if p['image'] == 'custom' else (img[1] if img else ''), disk_gb=int(p['disk_gb'] or 20),
-                          user=p['user'] or 'admin', ssh_key=p['ssh_key'], firmware=p['firmware'] or 'bios')
+                          user=p['user'] or 'admin', ssh_key=p['ssh_key'], firmware=p['firmware'] or 'bios', image=p['image'] or '',
+                          sudo=p['sudo'] or 'nopasswd', agent=bool(p.get('guest_agent')))
             elif k == 'vm-iso':
                 iso = steps_vmiso.ISOS.get(p['iso'])
                 vm.update(iso=p['iso_url'] if p['iso'] == 'custom' else '', iso_list=iso[1] if iso else '', disk_gb=int(p['disk_gb'] or 32), firmware=p['firmware'] or 'bios')
@@ -151,8 +156,11 @@ def _docker_container(rid: str, name: str, image: str, ports, volumes, labels: d
     return [_block(f'resource "docker_image" "{rid}"', [('attr', 'name', image), ('attr', 'keep_locally', True)]), _block(f'resource "docker_container" "{rid}"', body)]
 
 
-def terraform(plan: dict, target: str = 'terraform') -> str:
+def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
+    """conn: the controller's database, which holds the key of a VM login's hash of nothing (export_key). Without one the key is
+    empty: the hash is still of no password, but the same plan gives the same one on every controller."""
     items = model(plan)
+    key = export_key(conn) if conn is not None and any(i['kind'] == 'vm-create' for i in items) else b''
     used = {i['kind'] for i in items}
     providers = []
     if used & {'container', 'stack'}:
@@ -203,18 +211,54 @@ def terraform(plan: dict, target: str = 'terraform') -> str:
         elif i['kind'] == 'lxc':
             out.append(f'# LXC container {i["name"]} on {i["host"]}: plain LXC has no provider. Use the Bash export, or Incus')
         else:
-            out += _libvirt(rid, i)
+            out += _libvirt(rid, i, randhash(key, plan.get('id'), i['step_id'], i['user']) if i['kind'] == 'vm-create' else '')
     return _refs('\n\n'.join(out)) + '\n'
 
 
-def _libvirt(rid: str, i: dict) -> list[str]:
+EXPORT_KEY = 'cloudinit.export_key'
+CRYPT = './ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+
+
+def export_key(conn) -> bytes:
+    """The controller's key for the export's hashes of nothing, made the first time it is asked for."""
+    conn.execute('INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (:k, :v, :t, :a) ON CONFLICT (key) DO NOTHING',
+                 {'k': EXPORT_KEY, 'v': json.dumps(secrets.token_hex(32)), 't': int(time.time()), 'a': 'system'})
+    return bytes.fromhex(json.loads(conn.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': EXPORT_KEY})))
+
+
+def randhash(key: bytes, plan_id, step_id: str, user: str) -> str:
+    """A string in the shape of a SHA-512 crypt hash ($6$, 16 then 86 characters) that is the hash of no password: the login is not
+    locked, so OpenSSH without PAM (Alpine) takes its key, and no password opens it. vm-create makes its own from /dev/urandom on the
+    host; an export is made again on every download, and libvirt_cloudinit_disk.user_data is ForceNew, so here it is the same for the
+    same plan, step and user: HMAC-SHA512 under the controller's key, mapped to the crypt alphabet (256 is a multiple of 64)."""
+    msg = f'{plan_id if plan_id is not None else ""}\0{step_id}\0{user}'.encode()
+    raw = b''.join(hmac.new(key, msg + bytes([n]), hashlib.sha512).digest() for n in (0, 1))
+    c = ''.join(CRYPT[b & 63] for b in raw[:102])
+    return f'$6${c[:16]}${c[16:]}'
+
+
+def _vm_create_user_data(i: dict, hashed: str) -> str:
+    """The user-data t_vm_create writes on the host (steps_vm.py), byte for byte, with hashed in place of its random hash: sudo only
+    for sudo=nopasswd, Alpine's sudo package for it, and the guest agent's package and its start. The packages are joined with ','
+    alone, as the script's IFS=, join does."""
+    sudo = ', "sudo": "ALL=(ALL) NOPASSWD:ALL"' if i['sudo'] == 'nopasswd' else ''
+    want = (['"sudo"'] if i['sudo'] == 'nopasswd' and i['image'].startswith('alpine') else []) + (['"qemu-guest-agent"'] if i['agent'] else [])
+    pkgs = f', "packages": [{",".join(want)}]' if want else ''
+    if i['agent']:
+        pkgs += ', "runcmd": [["sh", "-c", "systemctl start qemu-guest-agent 2>/dev/null || { rc-update add qemu-guest-agent default; rc-service qemu-guest-agent start; }"]]'
+    q = lambda s: json.dumps(s)[1:-1]     # noqa: E731  the same text for what the field checks let through: no quote, backslash or non-ASCII
+    return (f'#cloud-config\n{{"hostname": "{q(i["name"])}", "manage_etc_hosts": true, "ssh_pwauth": false, "disable_root": true, "users": [{{"name": "{q(i["user"])}", '
+            f'"lock_passwd": false, "hashed_passwd": "{hashed}", "ssh_authorized_keys": ["{q(i["ssh_key"])}"]{sudo}}}]{pkgs}}}\n')
+
+
+def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
     out = []
     disks = []
     if i['kind'] == 'vm-create':
         out.append(_block(f'resource "libvirt_volume" "{rid}_base"', [('attr', 'name', f'{i["name"]}-base.qcow2'), ('attr', 'pool', i['pool']), ('attr', 'source', i['source'])]))
         out.append(_block(f'resource "libvirt_volume" "{rid}_root"', [('attr', 'name', f'{i["name"]}-root.qcow2'), ('attr', 'pool', i['pool']),
                                                                         ('attr', 'base_volume_id', f'{REF}libvirt_volume.{rid}_base.id'), ('attr', 'size', i['disk_gb'] * 2**30)]))
-        user = '#cloud-config\n' + json.dumps({'hostname': i['name'], 'ssh_pwauth': False, 'users': [{'name': i['user'], 'ssh_authorized_keys': [i['ssh_key']], 'sudo': 'ALL=(ALL) NOPASSWD:ALL'}]})
+        user = _vm_create_user_data(i, hashed)
         out.append(_block(f'resource "libvirt_cloudinit_disk" "{rid}_seed"', [('attr', 'name', f'{i["name"]}-seed.iso'), ('attr', 'pool', i['pool']), ('attr', 'user_data', user)]))
         disks.append([('attr', 'volume_id', f'{REF}libvirt_volume.{rid}_root.id')])
     elif i['kind'] == 'vm-iso':
@@ -312,11 +356,11 @@ def puppet(plan: dict) -> str:
     return '\n\n'.join(out) + '\n'
 
 
-def render(plan: dict, target: str) -> tuple[str, str]:
+def render(plan: dict, target: str, conn=None) -> tuple[str, str]:
     """(file name, text)."""
     if target not in TARGETS:
         raise ValueError(f'the target is one of {", ".join(TARGETS)}')
     from .moves import slug
     if target == 'puppet':
         return f'workloads-{slug(plan["name"])}.pp', puppet(plan)
-    return f'workloads-{slug(plan["name"])}.tf', terraform(plan, target)
+    return f'workloads-{slug(plan["name"])}.tf', terraform(plan, target, conn)

@@ -1,2 +1,2 @@
 #cloud-config
-{"hostname": "alpine324-nopasswd-noagent", "ssh_pwauth": false, "users": [{"name": "admin", "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop"], "sudo": "ALL=(ALL) NOPASSWD:ALL"}]}
+{"hostname": "alpine324-nopasswd-noagent", "manage_etc_hosts": true, "ssh_pwauth": false, "disable_root": true, "users": [{"name": "admin", "lock_passwd": false, "hashed_passwd": "$6$ORxZE75azI5Qjny4$4LW0UPtPqgRdhYgbUk.gON7CXMSLSs9RZbkAX6UWW9Wbr2An0Mprg8RYfChgBsF13JsGU.WpgM5mJUjJ2sKp8E", "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop"], "sudo": "ALL=(ALL) NOPASSWD:ALL"}], "packages": ["sudo"]}

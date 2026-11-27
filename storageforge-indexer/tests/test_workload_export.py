@@ -255,6 +255,71 @@ class Export(unittest.TestCase):
         from storageforge_index import permissions
         self.assertEqual(permissions.required('GET', f'/api/changes/{pid}/export/opentofu'), 'plans.scripts')
 
+    # ── CT-10a: the VM's cloud-init is vm-create's document ──────────
+    def seed_of(self, params: dict, conn=None, plan: dict | None = None) -> dict:
+        """The user_data of the one vm-create step, read back as the JSON it is."""
+        plan = plan or {'name': 'one vm', 'tasks': [{'type': 'vm-create', 'host': 'kvm', 'params': {'name': 'web-01', 'image': 'debian13', 'ssh_key': KEY, **params}}]}
+        res = {(lab[0], lab[1]): b for kind, lab, b in hcl_read(wlexport.render(plan, 'terraform', conn)[1]) if kind == 'resource'}
+        ud = res[('libvirt_cloudinit_disk', 'kvm_web_01_seed')]['attrs']['user_data']
+        self.assertTrue(ud.startswith('#cloud-config\n'), ud)
+        return json.loads(ud.split('\n', 1)[1])
+
+    def test_sudo_only_when_the_step_asks(self):
+        """The script gives the login sudo only for sudo=nopasswd (its default); the export used to give it always."""
+        self.assertNotIn('sudo', self.seed_of({'sudo': 'none'}, self.conn)['users'][0])
+        for sudo in ('nopasswd', ''):
+            with self.subTest(sudo=sudo):
+                self.assertEqual(self.seed_of({'sudo': sudo}, self.conn)['users'][0]['sudo'], 'ALL=(ALL) NOPASSWD:ALL')
+
+    def test_the_login_is_not_locked_so_alpine_takes_the_key(self):
+        """OpenSSH without PAM (Alpine) refuses a key for a locked account, and cloud-init locks one that has no password."""
+        for image in ('alpine324', 'debian13'):
+            with self.subTest(image):
+                u = self.seed_of({'image': image}, self.conn)['users'][0]
+                self.assertIs(u['lock_passwd'], False)
+                self.assertRegex(u['hashed_passwd'], r'^\$6\$[./A-Za-z0-9]{16}\$[./A-Za-z0-9]{86}$')
+        doc = self.seed_of({'image': 'alpine324', 'sudo': 'nopasswd'}, self.conn)
+        self.assertEqual(doc['packages'], ['sudo'])             # Alpine's cloud image has no sudo
+        self.assertNotIn('packages', self.seed_of({'image': 'alpine324', 'sudo': 'none'}, self.conn))
+        self.assertNotIn('packages', self.seed_of({'image': 'debian13'}, self.conn))
+
+    def test_the_guest_agent_is_installed_and_started(self):
+        doc = self.seed_of({'image': 'alpine324', 'guest_agent': True}, self.conn)
+        self.assertEqual(doc['packages'], ['sudo', 'qemu-guest-agent'])
+        self.assertIn('qemu-guest-agent', doc['runcmd'][0][2])
+        self.assertNotIn('runcmd', self.seed_of({'guest_agent': False}, self.conn))
+
+    def test_two_exports_of_a_saved_plan_are_the_same_bytes(self):
+        """libvirt_cloudinit_disk.user_data is ForceNew: a new random hash in each export would replace the seed and the VM on apply."""
+        from storageforge_index import server, users
+        users.create(self.conn, 'root', 'a long enough password', 'admin')
+        pid = changes.save_plan(self.conn, PLAN, 'root')
+        other = changes.save_plan(self.conn, {**PLAN, 'name': 'web tier 2'}, 'root')
+        c = server.create_app(server.App(self.db), 's' * 48).test_client()
+        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': 'a long enough password'}).status_code, 200)
+        dated = lambda t: re.sub(r', generated [^\n]*\.\n', ', generated DATE.\n', t, count=1)    # noqa: E731
+        texts = [dated(c.get(f'/api/changes/{p}/export/{target}').get_data(as_text=True)) for p, target in ((pid, 'terraform'), (pid, 'terraform'), (other, 'terraform'), (pid, 'opentofu'))]
+        self.assertEqual(texts[0], texts[1])
+        hashes = [re.findall(r'hashed_passwd\\": \\"([^\\]+)\\"', t) for t in texts]
+        self.assertEqual(len(hashes[0]), 1)
+        self.assertNotEqual(hashes[0], hashes[2], 'each plan has its own')
+        self.assertEqual(hashes[0], hashes[3], 'OpenTofu and Terraform export the same seed')
+        self.assertEqual(hashes[0], [h for h in re.findall(r'hashed_passwd\\": \\"([^\\]+)\\"', wlexport.render(changes.get_plan(self.conn, pid), 'terraform', self.conn)[1])])
+
+    def test_the_hash_is_keyed_by_the_controller(self):
+        """A hash of nothing: no password was hashed. It depends on this controller's key (made once), the plan, the step and the user."""
+        plan = {'id': 7, 'name': 'p', 'tasks': [{'id': 's1', 'type': 'vm-create', 'host': 'kvm', 'params': {'name': 'web-01', 'image': 'debian13', 'ssh_key': KEY}}]}
+        first = self.seed_of({}, self.conn, plan)['users'][0]['hashed_passwd']
+        key = self.conn.scalar("SELECT value_json FROM settings WHERE key = 'cloudinit.export_key'")
+        self.assertRegex(json.loads(key), r'^[0-9a-f]{64}$')
+        self.assertEqual(self.seed_of({}, self.conn, plan)['users'][0]['hashed_passwd'], first)
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM settings WHERE key = 'cloudinit.export_key'"), 1)
+        for change in ({'id': 8}, {'tasks': [{**plan['tasks'][0], 'id': 's2'}]}, {'tasks': [{**plan['tasks'][0], 'params': {**plan['tasks'][0]['params'], 'user': 'ops'}}]}):
+            with self.subTest(change):
+                self.assertNotEqual(self.seed_of({}, self.conn, {**plan, **change})['users'][0]['hashed_passwd'], first)
+        self.conn.execute("UPDATE settings SET value_json = :v WHERE key = 'cloudinit.export_key'", {'v': json.dumps('0' * 64)})
+        self.assertNotEqual(self.seed_of({}, self.conn, plan)['users'][0]['hashed_passwd'], first)
+
 
 if __name__ == '__main__':
     unittest.main()

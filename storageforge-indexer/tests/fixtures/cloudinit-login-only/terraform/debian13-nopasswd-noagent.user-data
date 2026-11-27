@@ -1,2 +1,2 @@
 #cloud-config
-{"hostname": "debian13-nopasswd-noagent", "ssh_pwauth": false, "users": [{"name": "admin", "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop"], "sudo": "ALL=(ALL) NOPASSWD:ALL"}]}
+{"hostname": "debian13-nopasswd-noagent", "manage_etc_hosts": true, "ssh_pwauth": false, "disable_root": true, "users": [{"name": "admin", "lock_passwd": false, "hashed_passwd": "$6$1pGZsYtbp4p/p7.J$LW6Ym2JtfioZOq.g5DUuu8Q2dsdHmiN79YnLkXimFljc1X7johsvb6eXqH8iRrzx/tOrK3LJDQxYDjTfvKfW.C", "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop"], "sudo": "ALL=(ALL) NOPASSWD:ALL"}]}
