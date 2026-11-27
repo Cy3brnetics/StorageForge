@@ -19,9 +19,8 @@ import hashlib
 import json
 import re
 import shlex
-import time
 
-from . import receiving, site
+from . import planstore, receiving, site
 from .db import Conn
 from .moves import _path, _under, find_host, host_slug, hosts, mount_of, slug, subtree
 from .scriptkit import HELPERS, RECEIVE_KIT, REMOTE, SEND_KIT, comments, one_line
@@ -323,21 +322,8 @@ def get_task(conn: Conn, task_id: int) -> dict:
 
 
 def save_task(conn: Conn, body: dict, actor: str, task_id: int | None = None) -> int:
-    task = normalize(body)
-    now = int(time.time())
-    clash = conn.scalar('SELECT task_id FROM storage_tasks WHERE lower(name) = lower(:n)', {'n': task['name']})
-    if clash and clash != task_id:
-        raise ValueError(f'a task named "{task["name"]}" already exists')
-    p = {'n': task['name'], 'b': json.dumps(task), 't': now, 'a': actor}
-    with conn.tx():
-        if task_id:
-            if not conn.scalar('SELECT 1 FROM storage_tasks WHERE task_id = :i', {'i': task_id}):
-                raise LookupError(f'no task #{task_id}')
-            conn.execute('UPDATE storage_tasks SET name = :n, body_json = :b, updated_at = :t, updated_by = :a WHERE task_id = :i',
-                         {**p, 'i': task_id})
-            return task_id
-        return conn.scalar("""INSERT INTO storage_tasks (name, body_json, created_at, updated_at, updated_by)
-                              VALUES (:n, :b, :t, :t, :a) RETURNING task_id""", p)
+    return planstore.save(conn, 'storage_tasks', normalize(body), actor, task_id,
+                          exists='a task named "{name}" already exists', missing='no task #{id}')
 
 
 def delete_task(conn: Conn, task_id: int):

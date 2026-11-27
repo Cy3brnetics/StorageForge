@@ -290,6 +290,30 @@ class MoveExtras(Fleet):
         self.assertEqual(len(gitrepos.listing(self.conn)['repos']), 1)
 
 
+class PlanStore(Fleet):
+    """Move plans, change plans and storage tasks save through one store and keep their own error texts."""
+
+    def test_each_kind_keeps_its_errors(self):
+        from storageforge_index import changes
+        move = {'name': 'Media', 'steps': []}
+        change = {'name': 'Media', 'tasks': []}
+        task = {'name': 'Media', 'host': 'nas', 'schedule': 'hourly', 'blocks': []}
+        for save, body, get, exists, missing in (
+                (moves.save_plan, move, moves.get_plan, 'a plan named "media" already exists', 'no move plan #'),
+                (changes.save_plan, change, changes.get_plan, 'a plan named "media" already exists', 'no change plan #'),
+                (tasks.save_task, task, tasks.get_task, 'a task named "media" already exists', 'no task #')):
+            rid = save(self.conn, body, 'alice')
+            with self.assertRaises(ValueError) as e:              # another row by the same name in any case
+                save(self.conn, {**body, 'name': 'media'}, 'alice')
+            self.assertEqual(str(e.exception), exists)
+            self.assertEqual(save(self.conn, {**body, 'name': 'MEDIA'}, 'bob', rid), rid)     # renaming itself is no clash
+            self.assertEqual(get(self.conn, rid)['name'], 'MEDIA')
+            with self.assertRaises(LookupError) as e:
+                save(self.conn, {**body, 'name': 'Other'}, 'bob', rid + 1000)
+            self.assertEqual(str(e.exception), f'{missing}{rid + 1000}')
+        self.assertEqual(self.conn.scalar('SELECT updated_by FROM storage_tasks'), 'bob')
+
+
 class DeployedProtection(Fleet):
     ROWS = [{'node': 'a', 'dataset': 'pool', 'path': '/mnt/pool', 'sync': {'state': 'None'},
              'snapshots': {'enabled': False}, 'backup': {'target': 'typed', 'enc': 'gpg', 'ratio': 2, 'last': '2020-01-01', 'offsite': False}},

@@ -2,6 +2,14 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Changed
+- Saving a move plan, a change plan or a storage task checks that no other one has its name while it holds the database's write lock, so two saves of one new name at the same moment can no longer both be stored; the second is refused as a name clash, as a later save always was (BE-67).
+
+### Internal
+- Move plans, change plans and storage tasks are saved through one `planstore.save` (the name clash check, the update or insert, in one transaction). Each kind keeps its own normalising, its own reads and its own error texts ("a plan named", "a task named", "no move plan #", "no change plan #", "no task #") (BE-67).
+
 ## 0.6.6 — 2026-11-27
 
 The fifth version of the [0.7.0 roadmap](roadmap-0.7.0.md): hosts, keys and credentials. Every signing key goes through one `Vault.signing_key`, every login with a vault key through one `keyinstall.key_session`, and the KEK rotation rewraps its sealed tables from one list on both the local vault and the key enclave. The name rules, the host actions shared by the security pages, and the store for host readings are each defined once. Two fixes came out of it, both under Security: a credential removed by name can no longer take a secret or an API token of another kind with it, by either the device route or the secrets route. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each, with no failure; **not lab-tested**.

@@ -23,9 +23,8 @@ import ipaddress
 import posixpath
 import re
 import shlex
-import time
 
-from . import hostid, site
+from . import hostid, planstore, site
 from .db import Conn
 from .paths import deepest, is_under
 from .scriptkit import CODEC_EXT, COMPRESS_KIT, HELPERS, REMOTE, STREAM_CODECS, codec_tool, comments, host_name, one_line, package_check
@@ -671,21 +670,8 @@ def copy_plan(conn: Conn, plan_id: int, actor: str) -> int:
 
 
 def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
-    plan = normalize(body)
-    now = int(time.time())
-    clash = conn.scalar('SELECT plan_id FROM move_plans WHERE lower(name) = lower(:n)', {'n': plan['name']})
-    if clash and clash != plan_id:
-        raise ValueError(f'a plan named "{plan["name"]}" already exists')
-    with conn.tx():
-        if plan_id:
-            if not conn.scalar('SELECT 1 FROM move_plans WHERE plan_id = :i', {'i': plan_id}):
-                raise LookupError(f'no move plan #{plan_id}')
-            conn.execute('UPDATE move_plans SET name = :n, body_json = :b, updated_at = :t, updated_by = :a WHERE plan_id = :i',
-                         {'n': plan['name'], 'b': json.dumps(plan), 't': now, 'a': actor, 'i': plan_id})
-            return plan_id
-        return conn.scalar("""INSERT INTO move_plans (name, body_json, created_at, updated_at, updated_by)
-                              VALUES (:n, :b, :t, :t, :a) RETURNING plan_id""",
-                           {'n': plan['name'], 'b': json.dumps(plan), 't': now, 'a': actor})
+    return planstore.save(conn, 'move_plans', normalize(body), actor, plan_id,
+                          exists='a plan named "{name}" already exists', missing='no move plan #{id}')
 
 
 def delete_plan(conn: Conn, plan_id: int):

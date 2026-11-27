@@ -19,9 +19,8 @@ import json
 import posixpath
 import re
 import shlex
-import time
 
-from . import receiving, site
+from . import planstore, receiving, site
 from .db import Conn
 from .moves import _fmt, _path, find_host, host_slug, hosts, mount_of, slug, subtree
 from .secretstore import NAME as _SECRET_NAME
@@ -1011,21 +1010,8 @@ def get_plan(conn: Conn, plan_id: int) -> dict:
 
 
 def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
-    plan = normalize(prepare(conn, body))
-    now = int(time.time())
-    clash = conn.scalar('SELECT plan_id FROM change_plans WHERE lower(name) = lower(:n)', {'n': plan['name']})
-    if clash and clash != plan_id:
-        raise ValueError(f'a plan named "{plan["name"]}" already exists')
-    with conn.tx():
-        if plan_id:
-            if not conn.scalar('SELECT 1 FROM change_plans WHERE plan_id = :i', {'i': plan_id}):
-                raise LookupError(f'no change plan #{plan_id}')
-            conn.execute('UPDATE change_plans SET name = :n, body_json = :b, updated_at = :t, updated_by = :a WHERE plan_id = :i',
-                         {'n': plan['name'], 'b': json.dumps(plan), 't': now, 'a': actor, 'i': plan_id})
-            return plan_id
-        return conn.scalar("""INSERT INTO change_plans (name, body_json, created_at, updated_at, updated_by)
-                              VALUES (:n, :b, :t, :t, :a) RETURNING plan_id""",
-                           {'n': plan['name'], 'b': json.dumps(plan), 't': now, 'a': actor})
+    return planstore.save(conn, 'change_plans', normalize(prepare(conn, body)), actor, plan_id,
+                          exists='a plan named "{name}" already exists', missing='no change plan #{id}')
 
 
 def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 'replace') -> int:
