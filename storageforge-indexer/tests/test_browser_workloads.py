@@ -1,14 +1,14 @@
 """The Workloads page in a real browser: the tree of a fixture fleet (a Docker host with a stack, a libvirt host, a Proxmox VE node), folding, the
 filter, the keyboard, an action from the panel through its check to a saved plan, typed confirmation of a destructive step, typing in a review that
-keeps re-checking, the create wizard on a Proxmox node, and cloud-init templates: made, previewed and compared in their dialog, and chosen
-or made on the wizard's First boot page. Nothing is applied: the page only saves plans. Needs Playwright and its Chromium."""
+keeps re-checking, the create wizard on a Proxmox node, and cloud-init templates: made, previewed and compared in their dialog, given a vault
+secret by name for a password or a file, and chosen or made on the wizard's First boot page. Nothing is applied: the page only saves plans. Needs Playwright and its Chromium."""
 import json
 import tempfile
 import threading
 import time
 import unittest
 
-from storageforge_index import pvenode, security, server, users
+from storageforge_index import pvenode, secretstore, security, server, users, vault
 from storageforge_index.db import Database
 
 try:
@@ -16,6 +16,7 @@ try:
 except ImportError:
     sync_playwright = None
 PW = 'a long enough password'
+SECRET = 's' * 48
 NODE = pvenode.parse_node([
     's\tlocal\tdir\tactive\t98497780\t12345678',
     's\tlocal-lvm\tlvmthin\tactive\t365768704\t0',
@@ -53,6 +54,9 @@ class BrowserWorkloads(unittest.TestCase):
             {'kind': 'qemu', 'vmid': 101, 'name': 'web', 'state': 'running', 'memory_mib': 2048, 'cores': 2, 'disks': [], 'nics': []},
             {'kind': 'lxc', 'vmid': 200, 'name': 'dns', 'state': 'stopped', 'memory_mib': 512, 'cores': 1, 'disks': [], 'nics': [], 'unprivileged': True}],
             'lxc': [{'name': '200', 'state': 'stopped'}]})
+        vault.Vault(cls.db, conn, SECRET.encode()).init()          # two step secrets, for a template that names them; their values stay here
+        with vault.Vault(cls.db, conn, SECRET.encode()).unlock() as v:
+            cls.values = [secretstore.make(v, conn, n, k, 24)[1] for n, k in (('web-admin-pw', 'password'), ('app-token', 'token'))]
         conn.close()
         cls.http = make_server('127.0.0.1', 0, server.create_app(server.App(cls.db), 's' * 48), threaded=True)
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
@@ -368,6 +372,45 @@ class BrowserWorkloads(unittest.TestCase):
         step, lines = self.checked()
         self.assertEqual(step['params']['cloudinit'], 'web-base')         # the newest: the save pins it
         self.assertTrue(any(x.startswith('first boot from web-base v2') for x in lines), lines)
+
+    def test_a_password_and_a_file_take_a_vault_secret_by_name_and_the_preview_shows_only_the_name(self):
+        D = self.D
+        self.page.click('#wl-ci')
+        self.page.wait_for_selector(f'{D} .ci-row')
+        self.page.click(f'{D} button:text-is("+ New template")')
+        self.page.fill(f'{D} input[aria-label="Template name"]', 'with-secrets')
+        self.page.click(f'{D} details[data-sec="Users"] > summary')
+        self.page.click(f'{D} details[data-sec="Users"] button:text-is("+ User")')
+        card = f'{D} .ci-card[data-user]'
+        self.field(card, 'Name').fill('deploy')
+        pw = self.page.locator(f'{card} select[aria-label="Password"]')
+        pw.locator('option[value="web-admin-pw"]').wait_for(state='attached')          # the vault's names, filled in once they are read
+        self.assertEqual(pw.locator('option').all_inner_texts(), ['None', 'app-token', 'web-admin-pw'])
+        pw.select_option('web-admin-pw')
+        self.page.check(f'{card} input[type=radio][value="password"]')
+        self.page.click(f'{D} details[data-sec="Files"] > summary')
+        self.page.click(f'{D} details[data-sec="Files"] button:text-is("+ File")')
+        f = f'{D} details[data-sec="Files"] .ci-card'
+        self.field(f, 'Path').fill('/etc/app/token')
+        self.page.check(f'{f} input[type=radio][value="secret"]')
+        self.page.locator(f'{f} select[aria-label="Contents from the vault"]').select_option('app-token')
+        self.assertEqual(self.page.locator(f'{f} textarea').count(), 0, 'a secret file has no text box')
+        self.page.wait_for_function("""() => document.querySelector('dialog.ciwiz .ci-pre').textContent.includes('vault secret app-token')""")
+        pre = self.page.inner_text(f'{D} .ci-pre')
+        self.assertIn('<vault secret web-admin-pw, hashed at deploy>', pre)
+        self.assertIn('<vault secret app-token>', pre)
+        self.assertNotIn('@@SF:', pre)
+        self.assertEqual(self.page.locator(f'{D} input[type=password]').count(), 0, 'no box takes a value')
+        self.page.click(f'{D} .cisave')
+        self.page.wait_for_selector(f'{D} h2:text-is("Cloud-init template with-secrets")')
+        saved = self.page.evaluate("async () => (await (await fetch('/api/cloudinit/templates/with-secrets')).json()).template")
+        self.assertEqual(saved['users'][0]['password_secret'], 'web-admin-pw')
+        self.assertEqual(saved['users'][0]['sudo'], 'password')
+        self.assertEqual((saved['write_files'][0]['content_secret'], saved['write_files'][0]['content']), ('app-token', ''))
+        self.assertEqual(self.page.input_value(f'{D} .ci-card[data-user] select[aria-label="Password"]'), 'web-admin-pw', 'the saved template opens with its names')
+        html = self.page.content()
+        for value in self.values:
+            self.assertNotIn(value, html)
 
     def test_make_a_template_from_this_vm_copies_the_guest_agent_and_no_address(self):
         self.wizard('kvm', 'vm-create')

@@ -6,10 +6,11 @@
    Everything goes through /api/cloudinit (routes_cloudinit.py). The server checks a template when it is saved and when it is previewed, and
    its check is the one that counts: the editor only builds the body. Rendered files are template text, which is untrusted, so they are put
    in a <pre> with textContent and never parsed as HTML; a slot (a value made on the host at deploy) is shown as what it stands for, never a
-   value. The preview asks once after a short pause in typing; nothing polls. Loaded after workloadwiz.js (wwDialog's styles, el, text,
+   value. A user's password and a file's secret contents are chosen by their vault secret's name, from the secret store's listing, which holds
+   no value; no box here ever takes a secret's value. The preview asks once after a short pause in typing; nothing polls. Loaded after workloadwiz.js (wwDialog's styles, el, text,
    button from ui.js). */
 
-const CI = { data: null, keys: null, seq: 0 };
+const CI = { data: null, keys: null, secrets: null, seq: 0 };
 const CI_FOR = { 'vm-create': 'libvirt', 'os-install': 'OS install', incus: 'Incus', 'tf-libvirt': 'Terraform', 'pve-snippet': 'Proxmox VE (snippets)',
   'pve-native': 'Proxmox VE (no snippets)', xo: 'Xen Orchestra', truenas: 'TrueNAS' };
 const CI_MAKE_FROM = ['vm-create', 'pve-vm', 'os-install'];      // the steps POST /api/cloudinit/from-step makes a template from: an incus step says nothing beyond its template
@@ -38,6 +39,15 @@ async function ciVaultKeys() {          // the vault's key names for the key box
   if (CI.keys === null) { try { CI.keys = ((await getJSON('/api/keys')).keys || []).map((k) => k.name); } catch { CI.keys = []; } }
   return CI.keys;
 }
+
+async function ciVaultSecrets(force = false) {      // the vault's step secret names, never a value; null without keys.view, when they are typed by hand
+  if (CI.secrets === null || force) {
+    try { CI.secrets = ((await getJSON('/api/keys/secrets')).secrets || []).map((x) => x.name); } catch { CI.secrets = false; }
+  }
+  return CI.secrets || null;
+}
+const CI_SECRET_STAYS = 'It stays in the VM\'s cloud-init files, which only root reads. The vault releases it at deploy for each host and step its policy names: '
+  + 'give the secret a policy that names the hosts.';
 
 /* a rendered file as a person reads it: each slot as what it stands for */
 function ciSlots(s) {
@@ -167,7 +177,7 @@ function ciEditor(box, opts) {
   if (!B.network) B.network = { mode: 'image', interfaces: [] };
   if (!B.power_state) B.power_state = { mode: 'none', delay: 0, message: '' };
   delete B.schema;
-  const E = { detail: opts.detail || null, dirty: false, extraProblems: [], sums: [], uid: ++CI.seq };
+  const E = { detail: opts.detail || null, dirty: false, extraProblems: [], sums: [], uid: ++CI.seq, secretsStale: false, redrawSecrets: [], picked: new WeakSet() };   // picked: the files whose contents come from the vault, before a secret is chosen
   const sums = E.sums;
   let preview = null;
   const changed = () => { E.dirty = true; sums.forEach((f) => f()); if (preview) preview.refresh(); };
@@ -198,6 +208,32 @@ function ciEditor(box, opts) {
       return el('label', { class: 'check' }, r, l);
     })));
   };
+  /* a vault secret by name: a list of the vault's names (an empty choice first), or, without keys.view, a box for the name. Never a value. */
+  const secretPick = (label, get, put, empty, after = () => {}) => {
+    const cur = get() || '';
+    const names = CI.secrets || null;
+    let ctl;
+    if (names) {
+      ctl = el('select', { 'aria-label': label, class: 'mono ci-secret' }, new Option(empty, ''), ...names.map((n) => new Option(n, n)),
+        ...(cur && !names.includes(cur) ? [new Option(`${cur} (not in the vault)`, cur)] : []));
+      ctl.value = cur;
+      ctl.addEventListener('change', () => { put(ctl.value); changed(); after(); });
+    } else {
+      ctl = el('input', { type: 'text', class: 'mono ci-secret', autocomplete: 'off', spellcheck: false, maxLength: 64, 'aria-label': label, placeholder: 'a vault secret name' });
+      ctl.value = cur;
+      ctl.addEventListener('input', () => { put(ctl.value.trim()); changed(); after(); });
+    }
+    const make = can('keys.manage') ? el('a', { href: '/admin#/secrets', target: '_blank', rel: 'noopener', class: 'small' }, '+ New secret in the vault…') : null;
+    if (make) make.addEventListener('click', () => { E.secretsStale = true; });
+    ctl.addEventListener('focus', async () => {          // back from making one in the other tab: read the names again, once
+      if (!E.secretsStale) return;
+      E.secretsStale = false;
+      await ciVaultSecrets(true);
+      E.redrawSecrets.forEach((f) => f());
+    });
+    return el('div', { class: 'field col' }, el('label', { class: 'field col' }, el('span', {}, label), ctl),
+      names === null && CI.secrets === false ? text('span', 'Your account cannot list the vault\'s secrets (keys.view): type the secret\'s name.', 'muted small') : null, make);
+  };
   const minus = (label, fn) => { const b = button('−', fn, 'btn ghost sm ci-minus'); b.title = label; b.setAttribute('aria-label', label); return b; };
   const sec = (title, sum, build, open = false) => {
     const s = el('span', { class: 'muted small ci-sum' });
@@ -205,6 +241,7 @@ function ciEditor(box, opts) {
     const d = el('details', { class: 'ci-sec', open, 'data-sec': title }, el('summary', {}, el('b', {}, title), ' ', s), body);
     const redraw = () => { body.replaceChildren(...build(redraw).filter(Boolean)); sums.forEach((f) => f()); };
     sums.push(() => { s.textContent = sum(); });
+    if (title === 'Users' || title === 'Files') E.redrawSecrets.push(redraw);      // the sections with a secret chooser, drawn again once the names are read
     redraw();
     return d;
   };
@@ -216,7 +253,8 @@ function ciEditor(box, opts) {
   const userCard = (u, i, redraw) => {
     u.ssh_keys = u.ssh_keys || []; u.groups = u.groups || [];
     const warn = text('p', 'A key with sudo is root on every VM made from this template.', 'st-warn small');
-    const showWarn = () => { warn.hidden = !(u.ssh_keys.length && u.sudo && u.sudo !== 'none'); };
+    const showWarn = () => { warn.hidden = !(u.ssh_keys.length && u.sudo && u.sudo !== 'none'); need.hidden = !(u.sudo === 'password' && !u.password_secret); };
+    const need = text('p', 'sudo with its password needs the user\'s password from the vault, below.', 'st-warn small');
     showWarn();
     const keys = u.ssh_keys.map((k, j) => {
       const vault = 'vault_key' in k;
@@ -234,8 +272,10 @@ function ciEditor(box, opts) {
         input('Full name (optional)', () => u.gecos, set(u, 'gecos'))),
       pick('Shell', [['', "The image's own"], ['/bin/bash', '/bin/bash'], ['/bin/sh', '/bin/sh']], () => u.shell || '', set(u, 'shell')),
       words('Groups (optional)', () => u.groups, set(u, 'groups'), { class: 'mono', placeholder: 'adm, docker' }),
-      radios('sudo', [['none', 'No sudo'], ['nopasswd', 'sudo without a password']], () => u.sudo, set(u, 'sudo'), showWarn),
-      warn,
+      radios('sudo', [['none', 'No sudo'], ['nopasswd', 'sudo without a password'], ['password', 'sudo with its password']], () => u.sudo, set(u, 'sudo'), showWarn),
+      warn, need,
+      secretPick('Password', () => u.password_secret, set(u, 'password_secret'), 'None', showWarn),
+      text('p', `A password from the vault is hashed at deploy and only its hash leaves the controller. ${CI_SECRET_STAYS}`, 'muted small'),
       text('span', 'SSH keys', 'small'), ...keys,
       el('div', { class: 'row' }, button('+ Key', () => { u.ssh_keys.push({ vault_key: '' }); changed(); redraw(); }, 'btn ghost sm'),
         button('Remove this user', () => { B.users.splice(i, 1); changed(); redraw(); }, 'btn ghost sm')));
@@ -244,12 +284,18 @@ function ciEditor(box, opts) {
     input('Path', () => f.path, (v) => { f.path = v.trim(); }, { class: 'mono', placeholder: '/etc/motd' }),
     el('div', { class: 'row' }, input('Owner', () => f.owner || 'root:root', (v) => { f.owner = v.trim(); }, { class: 'mono' }),
       input('Mode', () => f.mode || '0644', (v) => { f.mode = v.trim(); }, { class: 'mono', maxLength: 5 })),
-    (() => {
+    radios('Contents', [['text', 'Text, stored in the template'], ['secret', 'A vault secret']], () => (f.content_secret || E.picked.has(f) ? 'secret' : 'text'), (v) => {
+      if (v === 'secret') { E.picked.add(f); f.content = ''; } else { E.picked.delete(f); f.content_secret = ''; }
+    }, () => redraw()),
+    ...(f.content_secret || E.picked.has(f) ? [
+      secretPick('Contents from the vault', () => f.content_secret, set(f, 'content_secret'), '(choose a secret)'),
+      text('p', `The file is the secret's value, one line, byte for byte, written with mode 0600 whatever the mode above. ${CI_SECRET_STAYS}`, 'muted small'),
+    ] : [(() => {
       const t = el('textarea', { class: 'mono', rows: 4, spellcheck: false, 'aria-label': 'Contents' });
       t.value = f.content || '';
       t.addEventListener('input', () => { f.content = t.value; changed(); });
-      return el('label', { class: 'field col' }, el('span', {}, 'Contents'), t);
-    })(),
+      return el('label', { class: 'field col' }, el('span', {}, 'Text'), t);
+    })()]),
     el('div', { class: 'row' }, tick('Append to the file', () => f.append, set(f, 'append')), tick('Write it after the users are made', () => f.defer, set(f, 'defer')),
       button('Remove this file', () => { B.write_files.splice(i, 1); changed(); redraw(); }, 'btn ghost sm')));
   const commandList = (k, redraw) => {
@@ -307,9 +353,10 @@ function ciEditor(box, opts) {
         input('Locale', () => B.locale, (v) => { B.locale = v.trim(); }, { class: 'mono', placeholder: 'en_GB.UTF-8' })),
       words('NTP servers', () => B.ntp_servers, set(B, 'ntp_servers'), { class: 'mono', placeholder: 'ntp.example.net' })]),
     sec('Files', () => (B.write_files.length ? B.write_files.map((f) => f.path || '?').join(', ') : 'none'), (redraw) => [
-      text('p', 'A file\'s contents are stored in clear in the template: everyone who may read templates reads them. Keep secrets in the vault.', 'muted small'),
+      text('p', 'A file\'s text is stored in clear in the template and shown in the preview, the script and the exports: everyone who may read templates reads it. '
+        + 'For a token or a password, choose a vault secret instead.', 'muted small'),
       ...B.write_files.map((f, i) => fileCard(f, i, redraw)),
-      button('+ File', () => { B.write_files.push({ path: '', owner: 'root:root', mode: '0644', content: '', append: false, defer: false }); changed(); redraw(); }, 'btn ghost sm')]),
+      button('+ File', () => { B.write_files.push({ path: '', owner: 'root:root', mode: '0644', content: '', content_secret: '', append: false, defer: false }); changed(); redraw(); }, 'btn ghost sm')]),
     sec('Commands', () => [B.runcmd.length ? `${ciPlural(B.runcmd.length, 'command')} at first boot` : '', B.bootcmd.length ? `${ciPlural(B.bootcmd.length, 'command')} on every boot` : ''].filter(Boolean).join(' · ') || 'none', (redraw) => [
       text('p', 'Each command is a list of words, one per box, never a line of shell. They run as root on the new VM.', 'muted small'),
       text('h3', 'At first boot, once'), ...commandList('runcmd', redraw),
@@ -426,6 +473,7 @@ function ciEditor(box, opts) {
   preview.now();
   if (nameInput) nameInput.focus();
   ciVaultKeys().then((ks) => { const dl = box.querySelector(`#ci-vk-${E.uid}`); if (dl) dl.replaceChildren(...ks.map((k) => new Option(k, k))); });
+  if (CI.secrets === null) ciVaultSecrets().then(() => E.redrawSecrets.forEach((f) => f()));
   return E;
 }
 

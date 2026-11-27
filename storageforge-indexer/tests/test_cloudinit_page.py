@@ -143,6 +143,13 @@ class Api(Base):
         self.assertNotIn('innerHTML', js)
         self.assertNotIn('insertAdjacentHTML', js)
 
+    def test_a_secret_is_chosen_by_its_vault_name_and_no_box_takes_a_value(self):
+        js = (Path(server.__file__).parent / 'static' / 'cloudinitwiz.js').read_text()
+        self.assertIn("'/api/keys/secrets'", js, 'the names come from the secret store\'s listing, which gives no value')
+        self.assertIn('password_secret', js)
+        self.assertIn('content_secret', js)
+        self.assertNotIn("type: 'password'", js)
+
 
 if __name__ == '__main__':
     unittest.main()
