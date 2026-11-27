@@ -10,6 +10,7 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 ### Internal
 - Move plans, change plans and storage tasks are saved through one `planstore.save` (the name clash check, the update or insert, in one transaction). Each kind keeps its own normalising, its own reads and its own error texts ("a plan named", "a task named", "no move plan #", "no change plan #", "no task #") (BE-67).
 - The deploy routes read one table of deployable kinds (`server.DEPLOYABLES`: how each loads, its fingerprint, whether it holds raw commands, its second hops and its send receivers) in place of four if-chains and the tuple of kinds a retry accepts. Each reader keeps the errors it caught before, and building a deploy's runs stays per kind. The scheduler's script builder finds a change or move plan by name through `_plan_id`, keeping "change plan" and "move plan" in its errors (BE-68).
+- The route modules take two helpers from the shared route context: `ctx.audited`, the audit-and-answer of the security actions that `routes_security.py` and `routes_secplus.py` each defined (no row for a preview, 200 when it went well, else 409), and `ctx.download`, the attachment response of the eleven script and plan downloads. Every route keeps its path, its status codes, its file name and its media type (BE-69).
 
 ## 0.6.6 — 2026-11-27
 

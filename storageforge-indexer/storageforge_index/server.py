@@ -1184,9 +1184,21 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         users.end_all_sessions(conn(), current_user.username)
         return jsonify(signed_out=True)
 
+    def audited(action: str, res: dict, **detail):
+        """The answer to a host action that took a mode: audit what it did, wake the alert loop, 200 when it went well, else 409.
+        Previews change nothing and run nothing, so they leave no row."""
+        if res.get('mode') != 'preview':
+            core.audit(conn(), actor(), action, 'ok' if res.get('ok') else 'failed', res.get('host'), {**detail, 'mode': res.get('mode'), 'run': res.get('run_id')})
+        core.alerts_wake.set()
+        return jsonify(res), 200 if res.get('ok') else 409
+
+    def download(text, filename: str, mimetype: str = 'text/x-shellscript'):
+        """A file the browser saves rather than shows: a script by default."""
+        return Response(text, mimetype=mimetype, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+
     ctx = SimpleNamespace(login_limit=LOGIN_LIMIT_PER_IP, login_limit_user=LOGIN_LIMIT_PER_USER, core=core, db=db, limiter=limiter, conn=conn, actor=actor, need=need, may_hand_out=may_hand_out, json_body=json_body,
                           arg_num=arg_num, password_stale=password_stale, password_confirmed=password_confirmed,
-                          need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref))
+                          need_for_commands=lambda c, kind, ref: need_for_commands(c, kind, ref), audited=audited, download=download)
     routes_accounts.register(web, ctx)
     routecode.register(web, ctx, session_secret)
 
@@ -1665,8 +1677,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(error=str(exc)), 404
         name = moves.slug(plan['name']) + '.sh'
         core.audit(conn(), actor(), 'moves.script', 'ok', None, {'plan': plan_id})
-        return Response(moves.script(conn(), plan), mimetype='text/x-shellscript',
-                        headers={'Content-Disposition': f'attachment; filename="{name}"'})
+        return download(moves.script(conn(), plan), name)
 
     @web.get('/api/capacity')
     @login_required
@@ -1781,8 +1792,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
         core.audit(conn(), actor(), 'shares.script', 'ok', host, {})
-        return Response(text, mimetype='text/x-shellscript',
-                        headers={'Content-Disposition': f'attachment; filename="shares-{moves.host_slug(host)}.sh"'})
+        return download(text, f'shares-{moves.host_slug(host)}.sh')
 
     @web.post('/api/shares/validate')
     @login_required
@@ -1873,8 +1883,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         body = json_body()
         name = 'task-' + moves.slug(str(body.get('name') or 'task')) + '.sh'
         core.audit(conn(), actor(), 'tasks.script', 'ok', None, {'task': body.get('id'), 'name': body.get('name')})
-        return Response(tasks.script(conn(), body), mimetype='text/x-shellscript',
-                        headers={'Content-Disposition': f'attachment; filename="{name}"'})
+        return download(tasks.script(conn(), body), name)
 
     @web.get('/api/disks')
     @login_required
@@ -2213,8 +2222,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         text = changes.script(conn(), plan) if kind == 'script' else changes.ansible(conn(), plan)
         name = f'changes-{moves.slug(plan["name"])}.' + ('sh' if kind == 'script' else 'yml')
         core.audit(conn(), actor(), f'changes.{kind}', 'ok', None, {'plan': plan_id})
-        return Response(text, mimetype='text/x-shellscript' if kind == 'script' else 'application/yaml',
-                        headers={'Content-Disposition': f'attachment; filename="{name}"'})
+        return download(text, name, 'text/x-shellscript' if kind == 'script' else 'application/yaml')
 
     @web.get('/api/docker')
     @login_required
@@ -2248,9 +2256,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def api_deploy_setup_script():
         remove = bool(json_body().get('remove'))
         core.audit(conn(), actor(), 'deploy.setup-script', 'ok', None, {})
-        return Response(deploy.setup_for_download(db, conn()) if not remove else deploy.remove_script(),
-                        mimetype='text/x-shellscript',
-                        headers={'Content-Disposition': 'attachment; filename="storageforge-deploy-setup.sh"'})
+        return download(deploy.setup_for_download(db, conn()) if not remove else deploy.remove_script(), 'storageforge-deploy-setup.sh')
 
     @web.post('/api/deploy/access')
     @login_required
@@ -2719,8 +2725,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not v:
             return jsonify(error=f'nothing captured for {host}: scan it first'), 404
         core.audit(conn(), actor(), 'hostconfig.script', 'ok', v['host'], {'version': v['config_id']})
-        return Response(site.stamp(conn(), reinstall.script(v)).encode('utf-8', 'surrogateescape'), mimetype='text/x-shellscript',
-                        headers={'Content-Disposition': f'attachment; filename="reinstall-{moves.host_slug(v["host"])}.sh"'})
+        return download(site.stamp(conn(), reinstall.script(v)).encode('utf-8', 'surrogateescape'), f'reinstall-{moves.host_slug(v["host"])}.sh')
 
     @web.get('/api/hostconfigs/packages')
     @login_required
@@ -2744,8 +2749,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
         core.audit(conn(), actor(), 'hostconfig.packages', 'ok', host, {})
-        return Response(site.stamp(conn(), text).encode('utf-8', 'surrogateescape'), mimetype='text/x-shellscript',
-                        headers={'Content-Disposition': f'attachment; filename="packages-{moves.host_slug(host)}.sh"'})
+        return download(site.stamp(conn(), text).encode('utf-8', 'surrogateescape'), f'packages-{moves.host_slug(host)}.sh')
 
     @web.get('/api/hostconfigs/bundle')
     @login_required

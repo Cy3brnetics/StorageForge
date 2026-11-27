@@ -166,8 +166,7 @@ def register(web, ctx):
             need_to_read_commands(sched)
             script, args = scheduler.generate_task_script(c, sched)
             core.audit(c, actor(), 'scheduler.script', 'ok', sched['host'], {'schedule_id': schedule_id})
-            return Response(script, mimetype='text/x-shellscript',
-                            headers={'Content-Disposition': f'attachment; filename="task-{schedule_id}.sh"'})
+            return ctx.download(script, f'task-{schedule_id}.sh')
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
 
@@ -182,8 +181,7 @@ def register(web, ctx):
             # the token and add it to the config on the host, or deploy over SSH
             scr = scheduler.generate_install_script(c, sched, alerts.get_setting(c, 'report_url'), '')
             core.audit(c, actor(), 'scheduler.install-script', 'ok', sched['host'], {'schedule_id': schedule_id})
-            return Response(scr, mimetype='text/x-shellscript',
-                            headers={'Content-Disposition': f'attachment; filename="install-schedule-{schedule_id}.sh"'})
+            return ctx.download(scr, f'install-schedule-{schedule_id}.sh')
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
 

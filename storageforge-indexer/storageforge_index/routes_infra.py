@@ -309,7 +309,7 @@ def register(web, ctx):
         else:
             raise ValueError('target is bash, ansible, terraform or puppet')
         core.audit(conn(), actor(), 'map.design.export', 'ok', None, {'id': design_id, 'target': target})
-        return Response(text, mimetype=mime, headers={'Content-Disposition': f'attachment; filename="design-{design_id}.{ext}"'})
+        return ctx.download(text, f'design-{design_id}.{ext}', mime)
 
     @web.get('/api/map/snapshots')
     @login_required

@@ -15,12 +15,7 @@ def register(web, ctx):
     core, db, conn, actor, json_body, password_confirmed, limiter = (ctx.core, ctx.db, ctx.conn, ctx.actor, ctx.json_body, ctx.password_confirmed, ctx.limiter)
     step_up = ctx.step_up
 
-    def audit(action: str, res: dict, **detail):
-        """Previews change nothing and run nothing, so they leave no row."""
-        if res.get('mode') != 'preview':
-            core.audit(conn(), actor(), action, 'ok' if res.get('ok') else 'failed', res.get('host'), {**detail, 'mode': res.get('mode'), 'run': res.get('run_id')})
-        core.alerts_wake.set()
-        return jsonify(res), 200 if res.get('ok') else 409
+    audit = ctx.audited
 
     def host_arg():
         return request.args.get('host') or None

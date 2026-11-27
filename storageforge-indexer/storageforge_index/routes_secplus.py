@@ -7,7 +7,7 @@ import json
 import secrets
 import time
 
-from flask import Response, jsonify, request, session
+from flask import jsonify, request, session
 from flask_login import current_user, login_required
 
 from . import alerts, clamav, deploy, hostaction, secplus, secscripts as sx, security, tbfeeds, webauthn
@@ -17,11 +17,7 @@ def register(web, ctx):
     core, db, conn, actor, json_body, password_confirmed = ctx.core, ctx.db, ctx.conn, ctx.actor, ctx.json_body, ctx.password_confirmed
     limiter, need = ctx.limiter, ctx.need
 
-    def audit(action: str, res: dict, **detail):
-        if res.get('mode') != 'preview':
-            core.audit(conn(), actor(), action, 'ok' if res.get('ok') else 'failed', res.get('host'), {**detail, 'mode': res.get('mode'), 'run': res.get('run_id')})
-        core.alerts_wake.set()
-        return jsonify(res), 200 if res.get('ok') else 409
+    audit = ctx.audited
 
     def note_audit(action: str, res: dict, **detail):
         core.audit(conn(), actor(), action, 'ok', res.get('host') if isinstance(res.get('host'), str) else None, detail)
@@ -170,7 +166,7 @@ def register(web, ctx):
         host = must_host()
         profile = request.args.get('profile') or 'cis-l1'
         secplus.std_for(conn(), profile)
-        return Response(sx.compliance_script(profile, host), mimetype='text/x-shellscript', headers={'Content-Disposition': 'attachment; filename="sf-init-compliance.sh"'})
+        return ctx.download(sx.compliance_script(profile, host), 'sf-init-compliance.sh')
 
     @web.get('/api/security/trend')
     @login_required
