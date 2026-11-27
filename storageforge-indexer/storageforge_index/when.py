@@ -1,6 +1,7 @@
 """A moment as people read it. Every text that prints a moment as YYYY-MM-DD HH:MM (alerts, notices, CLI listings, reports, the header of a
-generated script) prints it here, in one clock that it names: UTC. The controller in a container runs in UTC and a workstation install
-often does not, and a time with no clock named could be either. Each caller gives its own word for no moment ('never', '-', '—')."""
+generated script) prints it here, in one clock that it names: UTC. A controller can run in any zone (compose mounts the host's
+/etc/localtime, and a workstation install uses its own), so every text uses UTC and names it, and all texts show the same clock.
+Each caller gives its own word for no moment ('never', '-', '—')."""
 from __future__ import annotations
 
 import datetime as dt
