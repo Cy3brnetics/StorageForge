@@ -16,7 +16,6 @@ scan already confirmed is accepted: over Tailscale the key of the host's LAN add
 """
 from __future__ import annotations
 
-import datetime as dt
 import errno
 import fcntl
 import ipaddress
@@ -517,7 +516,3 @@ def close_all(reason: str = 'StorageForge stopped'):
         all_ = list(_REGISTRY.values())
     for s in all_:
         s.close(reason)
-
-
-def stamp(ts: float | None) -> str:
-    return dt.datetime.fromtimestamp(ts or 0, dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')

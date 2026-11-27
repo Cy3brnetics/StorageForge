@@ -12,6 +12,7 @@ from .analysis import (boot_stages, use_pct, capacity_summary, containing_mount,
                        local_disks, protection_status, real_mounts)
 from .capacity import fmt_bin, fmt_dec, power_budget
 from .health import unallocated
+from .when import moment
 
 SEV_ICON = {'crit': '🔴', 'warn': '🟡', 'info': '🔵'}
 PROT_LABEL = {'protected': '🟢 Protected', 'local-only': '🟡 Local Only', 'critical': '🔴 Critical', 'excluded': '⚪ Excluded'}
@@ -197,7 +198,7 @@ def render_report(nodes: list[dict], title: str | None = None, as_of: dt.date | 
     L += ['## 1. Executive Summary & Topology Blueprint', '', '### 1.1 System identity', '']
     L += table(['Node', 'Node ID', 'IP address', 'Operating system', 'Last scanned', 'Inputs'],
                [[code(n['hostname']), code(n['node_id']), n.get('ip'), n.get('os'),
-                 dt.datetime.fromtimestamp(n['last_scanned'], dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC') if n.get('last_scanned') else 'not scanned (design input)',
+                 moment(n.get('last_scanned'), none='not scanned (design input)'),
                  '; '.join(n['sources'])] for n in nodes])
     L += ['', '### 1.2 Capacity', '']
     remote_total = sum(s['remote_total'] for s in sums)

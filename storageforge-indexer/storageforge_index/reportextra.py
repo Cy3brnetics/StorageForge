@@ -2,22 +2,17 @@
 functions the API uses, so the report and the web UI agree. A section that can't be built says so and the rest still print."""
 from __future__ import annotations
 
-import datetime as dt
-
 from .capacity import fmt_bin, trends
 from .db import Conn
 from .report import code, table
-
-
-def _when(ts) -> str:
-    return dt.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M') if ts else 'never'
+from .when import moment
 
 
 def _jobs(conn: Conn) -> list[str]:
     from .jobs import overview
     rows = [[code(j['name']), j['method'], j['source'] or '—', j['runner'], j['state'],
-             _when((j['last'] or {}).get('end') or (j['last'] or {}).get('start')),
-             _when((j['last_ok'] or {}).get('end') or (j['last_ok'] or {}).get('start'))] for j in overview(conn)]
+             moment((j['last'] or {}).get('end') or (j['last'] or {}).get('start')),
+             moment((j['last_ok'] or {}).get('end') or (j['last_ok'] or {}).get('start'))] for j in overview(conn)]
     return table(['Job', 'Method', 'Source', 'Runs on', 'State', 'Last run', 'Last good run'], rows) if rows else ['No jobs are deployed.']
 
 
@@ -25,14 +20,14 @@ def _tasks(conn: Conn) -> list[str]:
     tasks = conn.all("SELECT host, ref, deployed_at FROM deployed WHERE kind = 'tasks' ORDER BY host, ref")
     moves = conn.scalar('SELECT count(*) FROM move_plans')
     plans = conn.scalar('SELECT count(*) FROM change_plans')
-    lines = table(['Storage task', 'Host', 'Deployed'], [[code(r), h, _when(at)] for h, r, at in tasks]) if tasks else ['No storage tasks are deployed.']
+    lines = table(['Storage task', 'Host', 'Deployed'], [[code(r), h, moment(at)] for h, r, at in tasks]) if tasks else ['No storage tasks are deployed.']
     return [*lines, '', f'{moves} move plan(s) and {plans} change plan(s) are saved.']
 
 
 def _alerts(conn: Conn) -> list[str]:
     from .alerts import drift, list_alerts
     open_ = list_alerts(conn, limit=1000)
-    lines = table(['Alert', 'Detail', 'Since'], [[a['title'], a['message'] or '', _when(a['first_at'])] for a in open_]) if open_ else ['No open alerts.']
+    lines = table(['Alert', 'Detail', 'Since'], [[a['title'], a['message'] or '', moment(a['first_at'])] for a in open_]) if open_ else ['No open alerts.']
     changed = drift(conn)
     if changed:
         lines += ['', '**Changed by hand on the host**', '', *[f'- {d["host"]}: {d["text"]}' for d in changed]]

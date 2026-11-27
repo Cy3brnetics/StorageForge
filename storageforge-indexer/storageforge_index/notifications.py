@@ -16,6 +16,7 @@ import re
 import time
 
 from .db import Conn
+from .when import moment
 
 LEVELS = ('crit', 'warn', 'info')
 SECURITY_KINDS = ('clamav', 'shared-key', 'map-listener', 'device-telnet', 'toolbox-cve', 'toolbox-bouncer-vip', 'toolbox-suricata')      # beside every kind that starts with security-
@@ -277,7 +278,7 @@ def snooze(conn: Conn, key: str, seconds: float, actor: str, note: str = '') -> 
     now = int(time.time())
     with conn.tx():
         conn.execute('UPDATE alerts SET snoozed_until = :u, snoozed_by = :a WHERE alert_key = :k', {'u': now + int(float(seconds)), 'a': actor, 'k': key})
-        record(conn, key, x['kind'], x['host'], x['level'], x['title'], 'snoozed', actor, note or f'until {time.strftime("%Y-%m-%d %H:%M", time.localtime(now + int(float(seconds))))}', now)
+        record(conn, key, x['kind'], x['host'], x['level'], x['title'], 'snoozed', actor, note or f'until {moment(now + int(float(seconds)))}', now)
     return get(conn, key)
 
 

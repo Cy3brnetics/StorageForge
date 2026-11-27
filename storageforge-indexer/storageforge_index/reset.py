@@ -21,6 +21,7 @@ from .alerts import get_setting, set_setting
 from .db import Conn, Database
 from .runner import data_dir
 from .vault import MIN_SECRET_LEN, POLICY_KEY, AuditLog, Vault, actor_name, importable_keys, secret_from_env
+from .when import now_text
 
 README = """StorageForge archive of {name} (site {id}), made {when}.
 
@@ -221,7 +222,7 @@ def _write_archive(db: Database, part: Path, secret: bytes, old_backups, kept_da
         f.write(secret)
     (part / 'left-behind.json').write_text(json.dumps(left, indent=2) + '\n')
     (part / 'README.txt').write_text(README.format(name=old_name or 'an unnamed site', id=old_id,
-                                                   when=dt.datetime.now().strftime('%Y-%m-%d %H:%M')))
+                                                   when=now_text()))
 
 
 def archive(db: Database, archive_root: str | None) -> dict:

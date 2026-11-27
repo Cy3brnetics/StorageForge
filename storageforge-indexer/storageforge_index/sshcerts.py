@@ -25,6 +25,7 @@ import time
 from . import sshca
 from .sshwire import put
 from .db import Conn
+from .when import now_text
 
 CA_KEY = 'storageforge-ssh-ca'
 CONSOLE_SECONDS = 5 * 60            # only the login has to fall inside it: an open session is not cut when it ends
@@ -314,7 +315,7 @@ def plan(conn: Conn, body: dict, actor: str) -> dict:
     if not isinstance(wanted_hosts, list) or len(wanted_hosts) > 500:
         raise CAError('hosts is a list of host names')
     names = list(dict.fromkeys(_known_host(conn, h) for h in wanted_hosts))
-    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    stamp = now_text(seconds=True)
     if kind == 'krl':
         names = names or sorted({r[0] for r in conn.all('SELECT host FROM ssh_ca_hosts')} | {r[0] for r in conn.all("SELECT DISTINCT host FROM ssh_certificates WHERE kind = 'host'")})
         tasks = [{'type': 'ssh-ca-krl', 'host': n, 'params': {}} for n in names]

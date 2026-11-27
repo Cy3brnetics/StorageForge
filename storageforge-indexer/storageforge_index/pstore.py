@@ -21,6 +21,7 @@ import time
 from . import hostlogs
 from .db import Conn
 from .remote import READONLY_DIR
+from .when import moment
 
 FILES, FILE_BYTES, LINES_PER_FILE = 6, 32768, 300
 ALERT_DAYS = 3
@@ -143,7 +144,7 @@ def problems(conn: Conn, now: float | None = None) -> dict:
             # the newest record's most urgent line, the first of them: what the kernel said when it gave up, before what followed
             last = conn.scalar("""SELECT message FROM host_log_lines WHERE host = :h AND via = 'pstore' AND at_us >= :lo ORDER BY priority, at_us, line_id LIMIT 1""",
                                {'h': host, 'lo': int(at * 1e6) - LINES_PER_FILE - 1})
-        when = time.strftime('%Y-%m-%d %H:%M', time.localtime(at))
+        when = moment(at)
         what = f'The worst line it holds: {last}' if last else (note or 'it could not be read')
         out[f'log-pstore:{host}'] = ('log-pstore', host, f'The kernel on {host} crashed and left a record',
                                      f'{n} crash record(s) in pstore, the newest written {when}, found after the host came back. {what}', 'warn')

@@ -30,6 +30,7 @@ import secrets
 import time
 
 from . import alerts
+from .when import moment
 
 RING = 'session.ring'
 FAILED = 'rotation.failed'
@@ -152,7 +153,7 @@ def problems(conn) -> dict:
     out = {}
     for what, f in (alerts.get_setting(conn, FAILED) or {}).items():
         out[f'rotation-failed:{what}'] = ('rotation-failed', what, f'Rotating {names.get(what, what)} failed',
-                                          f'{f["why"]}. It has been failing since {time.strftime("%Y-%m-%d %H:%M", time.localtime(f["since"]))} and is tried again every few minutes. '
+                                          f'{f["why"]}. It has been failing since {moment(f["since"])} and is tried again every few minutes. '
                                           'The key in use stays in use meanwhile.', 'warn')
     return out
 

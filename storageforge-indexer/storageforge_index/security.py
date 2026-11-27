@@ -30,6 +30,7 @@ import uuid
 from . import alerts, deploy, hostaction, readings, secscripts as sx
 from .db import Conn, epoch, loads
 from .runner import connect_address
+from .when import moment
 
 # ── limits and names ─────────────────────────────────────────────────
 ZFS_SNAP_RE = re.compile(r'[A-Za-z0-9_.:/-]{1,200}@[A-Za-z0-9_.:-]{1,200}')
@@ -1863,10 +1864,10 @@ def problems(conn: Conn) -> dict:
     out: dict = {}
     for e in list_events(conn, None, 200, False):
         if e['severity'] == 'crit' and not e['acknowledged_at']:
-            out[f'security-event:{e["id"]}'] = ('security-event', str(e['id']), f'{e["host"]}: {e["summary"]}'[:200], f'{e["kind"]} at {time.strftime("%Y-%m-%d %H:%M", time.localtime(e["occurred_at"]))}', 'crit')
+            out[f'security-event:{e["id"]}'] = ('security-event', str(e['id']), f'{e["host"]}: {e["summary"]}'[:200], f'{e["kind"]} at {moment(e["occurred_at"])}', 'crit')
     for t in _timelocks(conn):
         target = t['target_ref'] if t['action'] == 'worm_release' else 'the offline key'
-        when = 'waiting for a second admin' if t['mode'] == 'dual_admin' else f'runs {time.strftime("%Y-%m-%d %H:%M", time.localtime(t["executes_at"]))}'
+        when = 'waiting for a second admin' if t['mode'] == 'dual_admin' else f'runs {moment(t["executes_at"])}'
         out[f'security-timelock:{t["id"]}'] = ('security-timelock', str(t['id']), f'{t["actor"]} asked to release {target}', f'{when}. If that was not them, abort it in the WORM panel.', 'crit')
     if controller_time_synced() is False:
         out['security-controller-unsynced'] = ('security-clock', 'controller', 'This machine\'s clock is not synchronized',

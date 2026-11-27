@@ -25,6 +25,7 @@ import time
 
 from .moves import find_host
 from .scriptkit import SEND_KIT, need_line, one_line
+from .when import now_text
 
 KIND = 'sends'                     # deploy_runs and deployed: what this module's runs are called
 LONG_RUN = 6 * 3600                # how long a deploy lets a run holding a send go on, as a restore gets
@@ -223,7 +224,7 @@ ENDING = 'echo\nif ((PROBLEMS)); then echo "$PROBLEMS problem(s)"; exit 1; fi\ne
 
 def _head(prefix: str, title: str, host: str, role: str) -> str:
     from .jobs import HOST_FUNCS
-    head = HEAD.replace('@TITLE@', one_line(title)).replace('@ROLE@', role).replace('@HOST@', one_line(host)).replace('@DATE@', time.strftime('%Y-%m-%d %H:%M')).replace('@PREFIX@', shlex.quote(prefix))
+    head = HEAD.replace('@TITLE@', one_line(title)).replace('@ROLE@', role).replace('@HOST@', one_line(host)).replace('@DATE@', now_text()).replace('@PREFIX@', shlex.quote(prefix))
     return head + HOST_FUNCS + KEY_FUNCS + 'if [[ $MODE == remove ]]; then take_off; fi\n'
 
 

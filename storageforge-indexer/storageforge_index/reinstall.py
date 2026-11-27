@@ -18,6 +18,7 @@ from . import __version__
 from .hostconfig import CONFIG_PATH, REBUILT_MARK
 from .moves import host_slug
 from .scriptkit import CIFS_KERNEL, HELPERS, PACKAGES, REMOTE, comments, need_tuple, one_line
+from .when import moment
 
 # filesystem or layer -> the program that shows its tools are there, then packages for apt, dnf, pacman, zypper
 TOOLS = {'btrfs': need_tuple('btrfs-progs'),
@@ -293,7 +294,7 @@ def script(version: dict) -> str:
     """The Bash script for a stored version: {'host', 'config_id', 'captured_at', 'body'}."""
     b = version['body']
     name, at = version['host'], version.get('captured_at') or int(time.time())
-    when = time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(at))
+    when = moment(at)
     files = {p: t for p, t in (b.get('files') or {}).items() if CONFIG_PATH.fullmatch(p)}
     mounts = b.get('mounts') or []
     active = [m for m in mounts if m['kind'] not in ('system', 'rootfs')]

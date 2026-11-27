@@ -13,12 +13,12 @@ Apply inside StorageForge always goes through the signed runner; these files are
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import re
 
 from . import changes
 from .steps_workloads import compose_model, incus_ports, labels_of, parse_publish
+from .when import now_text
 
 KINDS = ('container', 'stack', 'incus', 'lxc', 'vm-create', 'vm-iso', 'vm')
 TARGETS = ('terraform', 'opentofu', 'puppet')
@@ -163,7 +163,7 @@ def terraform(plan: dict, target: str = 'terraform') -> str:
         providers.append(('libvirt', 'dmacvicar/libvirt', '~> 0.8'))
     tool = 'OpenTofu' if target == 'opentofu' else 'Terraform'
     cmd = 'tofu' if target == 'opentofu' else 'terraform'
-    out = [f'# {tool} for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {dt.datetime.now():%Y-%m-%d %H:%M}.\n'
+    out = [f'# {tool} for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
            f'#   {cmd} init && {cmd} plan        # read it first; StorageForge itself applies through its signed runner, not this\n'
            '# One provider block per kind: each points at the host its steps are on (docker over ssh://, an incus remote, qemu+ssh:// for libvirt).']
     if providers:
@@ -264,7 +264,7 @@ def _resource(rtype: str, title: str, attrs: dict) -> str:
 
 def puppet(plan: dict) -> str:
     items = model(plan)
-    out = [f'# Puppet manifest for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {dt.datetime.now():%Y-%m-%d %H:%M}.\n'
+    out = [f'# Puppet manifest for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
            '# Needs the puppetlabs-docker module for containers and stacks. Incus, LXC and libvirt use exec with an unless guard: a second run changes nothing.\n'
            '#   puppet apply --noop this.pp        # read it first; StorageForge itself applies through its signed runner, not this']
     hosts = sorted({i['host'] for i in items if i['kind'] != 'skipped'})

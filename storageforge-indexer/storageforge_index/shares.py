@@ -16,7 +16,6 @@ it did not write are not edited: a different fstab line for the same mount point
 """
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import re
@@ -27,6 +26,7 @@ from .db import Conn, loads
 from .moves import _subtree_sql, find_host, host_slug, hosts, mount_of
 from .payloads import is_designed, share_key
 from .scriptkit import CIFS_KERNEL, FSTAB_ERRORS, HELPERS, PACKAGES, REMOTE, comments, host_name, one_line, package_check
+from .when import now_text
 from . import secretstore
 
 SMB_NAME = re.compile(r'[A-Za-z0-9_.$-]{1,80}')
@@ -690,7 +690,7 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
             lines.append(f'#       mounted on {mt["host"]}:{mt["path"]}')
     problems = [f'#   {x["level"].upper()}: {x["text"]}' for x in c['items'] if x['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in {**e_arrays, **c_arrays}.items())
-    return (SHARES_HEAD.format(host=one_line(c['host']), slug=host_slug(c['host']), date=dt.datetime.now().strftime('%Y-%m-%d %H:%M'),
+    return (SHARES_HEAD.format(host=one_line(c['host']), slug=host_slug(c['host']), date=now_text(),
                                shares=comments(lines, '#   (no exports in the design)'), problems=comments(problems, '#   none'))
             + f'SERVER={q(host_slug(c["host"]))}\nSERVER_ADDR={q(c["address"])}\n{decl}\n'
             + f'PREV_CLIENTS=({" ".join(q(host_slug(h)) for h in prev_clients or [])})\n'

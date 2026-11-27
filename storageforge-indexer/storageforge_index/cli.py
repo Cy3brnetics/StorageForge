@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from .db import Database, epoch
 from .remote import DEFAULT_EXCLUDE_NAMES, DEFAULT_EXCLUDE_PATHS, RemoteError, Transport
 from .scanner import ScanOptions, scan_host
 from .search import SearchQuery, dupes_totals, run_changes, run_dupes, run_search
+from .when import moment
 
 DEFAULT_DB = os.environ.get('STORAGEFORGE_DB', '~/.local/share/storageforge/index.db')
 
@@ -49,7 +49,7 @@ def open_db(args):
 
 
 def when(ts) -> str:
-    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime('%Y-%m-%d %H:%M') if ts is not None else '—'
+    return moment(ts, none='—')
 
 
 # commands
@@ -430,7 +430,7 @@ def cmd_deploy(args) -> int:
     for j in jobs.overview(conn):
         last = j['last'] or {}
         print(f'  {j["state"]:<9} {j["id"]:<14} {j["name"]}  last run: '
-              + (time.strftime('%Y-%m-%d %H:%M', time.localtime(last['end'] or last['start'])) + f' rc={last["rc"]}' if last else 'none'))
+              + (moment(last['end'] or last['start']) + f' rc={last["rc"]}' if last else 'none'))
     for d in alerts.drift(conn):
         print(f'  drift     {d["host"]}: {d["text"]}')
     return 0
@@ -460,7 +460,7 @@ def cmd_backup(args) -> int:
     db = Database(args.db)
     if args.backup_cmd == 'list':
         for b in backup.listing(Path(args.dir) if args.dir else None):
-            print(f'{dt.datetime.fromtimestamp(b["created"]):%Y-%m-%d %H:%M}  {b["kind"]:<10} {fmt_bin(b["bytes"]):>10}  {b["path"]}')
+            print(f'{moment(b["created"])}  {b["kind"]:<10} {fmt_bin(b["bytes"]):>10}  {b["path"]}')
         return 0
     _, conn = open_db(args)
     site.ensure(conn)      # so this backup can be told from another client's
@@ -478,7 +478,7 @@ def cmd_config(args) -> int:
     try:
         if args.config_cmd == 'list':
             for v in hostconfig.versions(conn, args.host):
-                print(f'{v["config_id"]:>6}  {dt.datetime.fromtimestamp(v["captured_at"]):%Y-%m-%d %H:%M}  {v["host"]:<24} '
+                print(f'{v["config_id"]:>6}  {moment(v["captured_at"])}  {v["host"]:<24} '
                       f'{v["mounts"]} mounts, {v["shares"]} shares, {v["users"]} users, {v["links"]} links')
             return 0
         if args.config_cmd == 'diff':
@@ -1509,7 +1509,7 @@ def cmd_hostlogs(args) -> int:
     db, conn = open_db(args)
     if args.status:
         for s in hostlogs.status(conn, args.host):
-            when = time.strftime('%Y-%m-%d %H:%M', time.localtime(s['collected_at']))
+            when = moment(s['collected_at'])
             print(f'{s["host"]}  {s["state"]}  collected {when}, {s["new_lines"]} new, {s["lines"]} kept' + (f'\n  {s["note"]}' if s['note'] else ''))
         return 0
     try:
@@ -1552,7 +1552,7 @@ def cmd_audit(args) -> int:
         if args.format == 'json':
             print(json.dumps(e))
             continue
-        when_ = dt.datetime.fromtimestamp(e['ts'], dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        when_ = moment(e['ts'], seconds=True)
         detail = ' '.join(f'{k}={v}' for k, v in e['detail'].items())
         print(f'{when_}  {e["outcome"]:<6} {e["action"]:<18} {e["host"] or "—":<22} {e["actor"]:<16} {detail}')
     return 0
@@ -1704,12 +1704,12 @@ def cmd_schedule(args) -> int:
                 if not schedules:
                     print("No schedules found.")
                     return 0
-                print(f"{'ID':<6} {'NAME':<24} {'HOST':<16} {'CRON':<16} {'TYPE':<8} {'PAUSED':<8} {'NEXT RUN':<18} {'LAST STATUS'}")
-                print("-" * 110)
+                print(f"{'ID':<6} {'NAME':<24} {'HOST':<16} {'CRON':<16} {'TYPE':<8} {'PAUSED':<8} {'NEXT RUN':<21} {'LAST STATUS'}")
+                print("-" * 113)
                 for s in schedules:
-                    nxt = dt.datetime.fromtimestamp(s['next_run_at'], dt.timezone.utc).strftime('%Y-%m-%d %H:%M') if s['next_run_at'] else '—'
+                    nxt = when(s['next_run_at'])
                     print(f"{s['schedule_id']:<6} {s['name'][:23]:<24} {s['host'][:15]:<16} {s['cron_expr']:<16} "
-                          f"{s['task_type']:<8} {'yes' if s['paused'] else 'no':<8} {nxt:<18} {s['last_status'] or '—'}")
+                          f"{s['task_type']:<8} {'yes' if s['paused'] else 'no':<8} {nxt:<21} {s['last_status'] or '—'}")
             return 0
 
         elif cmd == 'add':
@@ -1766,13 +1766,13 @@ def cmd_schedule(args) -> int:
                 if not runs:
                     print("No runs recorded.")
                     return 0
-                print(f"{'RUN ID':<8} {'SCHED':<6} {'STATUS':<12} {'STARTED':<18} {'EXIT':<6} {'VERIFIED':<10} {'SUMMARY'}")
-                print("-" * 90)
+                print(f"{'RUN ID':<8} {'SCHED':<6} {'STATUS':<12} {'STARTED':<21} {'EXIT':<6} {'VERIFIED':<10} {'SUMMARY'}")
+                print("-" * 93)
                 for r in runs:
-                    st = dt.datetime.fromtimestamp(r['started_at'], dt.timezone.utc).strftime('%Y-%m-%d %H:%M')
+                    st = when(r['started_at'])
                     v = 'passed' if r['verified'] == 1 else 'failed' if r['verified'] == -1 else 'none'
                     summ = (r['verify_result'] or {}).get('summary', '')[:30]
-                    print(f"{r['run_id']:<8} {r['schedule_id']:<6} {r['status']:<12} {st:<18} {str(r['exit_code']):<6} {v:<10} {summ}")
+                    print(f"{r['run_id']:<8} {r['schedule_id']:<6} {r['status']:<12} {st:<21} {str(r['exit_code']):<6} {v:<10} {summ}")
             return 0
 
         elif cmd == 'cron':

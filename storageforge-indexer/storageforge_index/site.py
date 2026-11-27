@@ -3,7 +3,6 @@ another's, and the name is shown wherever someone could act on the wrong client 
 backups carry it."""
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import re
@@ -125,8 +124,9 @@ def status(conn: Conn) -> dict:
     """The few facts an overview of all sites shows. No file names, paths or addresses."""
     from .backup import listing
     from .db import epoch
+    from .when import moment
     def clock(ts):
-        return dt.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M') if ts else '-'
+        return moment(ts, none='-')
     made = [b['created'] for b in listing()]
     scans = [epoch(r[0]) for r in conn.all('SELECT last_scanned_at FROM hosts WHERE last_scanned_at IS NOT NULL')]
     return {'name': name(conn) or '(no name)', 'hosts': conn.scalar('SELECT count(*) FROM hosts'),

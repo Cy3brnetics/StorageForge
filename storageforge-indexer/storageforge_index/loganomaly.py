@@ -34,6 +34,7 @@ import time
 
 from .db import Conn
 from .hostlogs import COUNT_KEEP_DAYS, COUNT_SECS, LEVELS, NAME_CHARS
+from .when import moment
 
 WEEK_SECS = 7 * 86400
 WEEK = WEEK_SECS // COUNT_SECS          # buckets in a week
@@ -250,10 +251,6 @@ def assess(conn: Conn, host: str, now: float | None = None) -> dict:
 
 
 # ── as sources of alerts ────────────────────────────────────────────
-def _when(ts) -> str:
-    return time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))
-
-
 def _n(x: float) -> str:
     return f'{x:,.0f}' if x >= 10 or x == int(x) else f'{x:.1f}'
 
@@ -277,11 +274,11 @@ def problems(conn: Conn, now: float | None = None) -> dict:
             s = a['silent']
             how = 'its agent pushes its lines as they are written, and none came' if a['pushed'] else 'the scans since brought none'
             out[f'log-silence:{host}'] = ('log-silence', host, f'{host} has stopped logging',
-                                          f'No new line since {_when(s["since"])}: {how}. It usually logs {_n(s["usual"])} lines in this part of the week. '
+                                          f'No new line since {moment(s["since"])}: {how}. It usually logs {_n(s["usual"])} lines in this part of the week. '
                                           'A host that locks up, loses its disk or has its logging stopped looks like this', 'crit' if a['pushed'] else 'warn')
         if a['silent_units']:
             shown = a['silent_units'][:LIST_MAX]
-            text = '; '.join(f'{x["unit"]} since {_when(x["since"])}, usually {_n(x["usual"])} lines by now' for x in shown)
+            text = '; '.join(f'{x["unit"]} since {moment(x["since"])}, usually {_n(x["usual"])} lines by now' for x in shown)
             out[f'log-unit-silence:{host}'] = ('log-unit-silence', host, f'Services on {host} have stopped logging',
                                                f'{text}{_more(shown, len(a["silent_units"]), "unit(s)")}. The host itself goes on logging', 'warn')
     for (host,) in conn.all('SELECT DISTINCT host FROM host_log_kinds ORDER BY host'):

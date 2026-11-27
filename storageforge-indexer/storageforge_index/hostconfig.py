@@ -28,6 +28,7 @@ from .db import Conn, loads
 from .moves import host_slug
 from .payloads import node_from_index, shares_from_inventory
 from .remote import NETWORK_FS, PSEUDO_FS, TMP_FS, is_under, unoctal
+from .when import moment
 
 KEEP = 30              # versions kept per host
 CONFIG_PATH = re.compile(r'/etc/(fstab|crypttab|mdadm\.conf|mdadm/mdadm\.conf|exports|exports\.d/[\w.-]+\.exports'
@@ -421,7 +422,7 @@ def _add(tar: tarfile.TarFile, path: str, data: bytes, mtime: int, mode: int = 0
     tar.addfile(info, io.BytesIO(data))
 
 
-README = """Rebuild record of {host}, captured {when} UTC by StorageForge.
+README = """Rebuild record of {host}, captured {when} by StorageForge.
 
 reinstall.sh   Reports what is missing; with --apply it mounts every drive and subvolume, and restores fstab lines,
                accounts, shares and symlinks. It never formats or partitions anything. Everything it needs is inside it.
@@ -456,7 +457,7 @@ def bundle(conn: Conn, hosts: list[str] | None = None, config_id: int | None = N
         for v in picked:
             body, at = v['body'], v['captured_at']
             root = host_slug(v['host'])
-            when = time.strftime('%Y-%m-%d %H:%M', time.gmtime(at))
+            when = moment(at)
             _add(tar, f'{root}/README.txt', README.format(host=v['host'], when=when).encode(), at, 0o644)
             _add(tar, f'{root}/reinstall.sh', stamp(conn, script(v)).encode('utf-8', 'surrogateescape'), at, 0o755)
             _add(tar, f'{root}/config.json', json.dumps(body, indent=1).encode(), at)

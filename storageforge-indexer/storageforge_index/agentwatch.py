@@ -32,6 +32,7 @@ import time
 
 from . import agentaction
 from .db import Conn
+from .when import moment
 
 SILENT_SECS = 300            # five beats missed
 BEAT_SILENT_SECS = 30        # three beats of the heartbeat plugin missed
@@ -139,10 +140,10 @@ def problems(conn: Conn, now: float | None = None) -> dict:
     for host, gaps, gap_at in conn.all('SELECT host, seq_gaps, seq_gap_at FROM host_log_status WHERE seq_gap_at >= :t', {'t': now - GAP_SECS}):
         out[f'log-gap:{host}'] = ('log-gap', host, f'Lines are missing from the journal of {host}',
                                   f'{int(gaps or 0)} numbered line(s) of the journal its agent pushed never came, the last on '
-                                  f'{time.strftime("%Y-%m-%d %H:%M", time.localtime(gap_at))}: deleted on the host, or lost on the way', 'warn')
+                                  f'{moment(gap_at)}: deleted on the host, or lost on the way', 'warn')
     from .agentguard import UNCHECKED_SECS
     for host, detail, wiped_at in conn.all("SELECT host, detail, wiped_at FROM agents WHERE enabled = 1 AND state = 'wiped'"):
-        when = time.strftime('%Y-%m-%d %H:%M', time.localtime(wiped_at)) if wiped_at else 'at some point'
+        when = moment(wiped_at) if wiped_at else 'at some point'
         out[f'security-agent-wiped:{host}'] = ('security-agent-wiped', host, f'The agent on {host} was wiped',
                                                f'{when}: {str(detail or "")[:600]}. Its key is revoked and its container stopped. Scans over SSH go on; '
                                                'look at the host, then enroll an agent again (an admin) or remove it', 'crit')
@@ -156,7 +157,7 @@ def problems(conn: Conn, now: float | None = None) -> dict:
         last_ok = last.get('last_ok') or (checked_at if last.get('ok') else None)
         failing = not last.get('ok') and now - (last_ok or enrolled_at or now) > UNCHECKED_SECS
         if failing or now - checked_at > UNCHECKED_SECS:
-            said = f'the last try said: {str(last.get("error") or "")[:300]}' if not last.get('ok') else f'no check has run since {time.strftime("%Y-%m-%d %H:%M", time.localtime(checked_at))}'
+            said = f'the last try said: {str(last.get("error") or "")[:300]}' if not last.get('ok') else f'no check has run since {moment(checked_at)}'
             out[f'agent-unchecked:{host}'] = ('agent-unchecked', host, f'The agent on {host} could not be checked from outside', said, 'warn')
     rows = conn.all("""SELECT a.host, a.fingerprint, a.manifest_sha, a.updated_at, a.endpoint, h.machine_id, p.last_seen, p.claims_json
                        FROM agents a LEFT JOIN hosts h ON h.hostname = a.host LEFT JOIN agent_peers p ON p.fingerprint = a.fingerprint
@@ -167,7 +168,7 @@ def problems(conn: Conn, now: float | None = None) -> dict:
                 out[f'agent-silent:{host}'] = ('agent-silent', host, f'The agent on {host} has not reported', 'it has a tunnel and has not opened a session since it was set up', 'warn')
             elif last_seen is not None and now - last_seen > SILENT_SECS:
                 out[f'agent-silent:{host}'] = ('agent-silent', host, f'The agent on {host} went silent',
-                                               f'last heard {time.strftime("%Y-%m-%d %H:%M", time.localtime(last_seen))}: stopped, wiped, cut off, or hiding what it sees. Scans over SSH go on', 'warn')
+                                               f'last heard {moment(last_seen)}: stopped, wiped, cut off, or hiding what it sees. Scans over SSH go on', 'warn')
         e = events(conn, host, now - RECENT_SECS, ('gap', 'repeat', 'malformed', 'over-quota', 'lost'))
         if e.get('gap') or e.get('repeat'):
             out[f'agent-gap:{host}'] = ('agent-gap', host, f'Batches from the agent on {host} are missing or came again',

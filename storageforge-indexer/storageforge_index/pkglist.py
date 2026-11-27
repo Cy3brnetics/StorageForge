@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import re
 import shlex
-import time
 from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
 from .scriptkit import HELPERS, REMOTE, comments, one_line
+from .when import now_text
 
 MANAGERS = ('apt-get', 'dnf', 'yum', 'zypper', 'pacman', 'apk', 'rpm-ostree', 'apt-rpm')
 # names are only comparable within a family. rpm-ostree layers Fedora's own rpms; apt on rpm (ALT, PCLinuxOS) has names of its own
@@ -497,7 +497,7 @@ def script(pk: dict, host: str, when: str = '', also: list | None = None) -> str
     flat = pk.get('flatpak') or []
     snaps = pk.get('snap') or []
     head = ('#!/usr/bin/env bash\n'
-            f'# Written by StorageForge {__version__} on {time.strftime("%Y-%m-%d %H:%M")}: the packages of {one_line(host)}, for another machine.\n'
+            f'# Written by StorageForge {__version__} on {now_text()}: the packages of {one_line(host)}, for another machine.\n'
             '# With no flags it only reports.\n'
             '#\n# Usage: packages.sh [--apply] [--no-apps] [--skip NAME]... [--host [user@]name]\n'
             '#   --apply      install what this host lacks, with the same package manager\n'

@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import errlog
 from .db import Conn, epoch, loads
+from .when import moment
 
 URL_RE = re.compile(r'https?://[^\s"<>]{3,500}')
 # The report URL also ends up in scripts run as root on hosts: scheme, host, port and a plain path, no shell characters.
@@ -434,7 +435,7 @@ def scan_problems(conn: Conn) -> dict:
                 seen_at = epoch(seen)
                 if kind not in NO_USAGE_FS and seen_at and seen_at > cutoff and newest and total:
                     now[f'mount-gone:{host}:{mp}'] = ('mount-gone', f'{host}:{mp}', f'{mp} is gone on {host}',
-                                                      f'{source} was there until {time.strftime("%Y-%m-%d %H:%M", time.localtime(seen_at))}', 'warn')
+                                                      f'{source} was there until {moment(seen_at)}', 'warn')
                 continue
             base = (source or mp).split('[')[0]          # btrfs subvolumes share one filesystem: one alert for it
             if state == 'bind-alias' or kind in NO_USAGE_FS or not total or base in seen_fs:
@@ -498,7 +499,7 @@ def backup_problems(conn: Conn) -> dict:
             found = []
         if found and found[0]['created'] < time.time() - BACKUP_STALE_DAYS * 86400:
             now['backup-stale'] = ('backup-stale', 'backup', f'No backup in {BACKUP_STALE_DAYS} days',
-                                   f'the newest is {time.strftime("%Y-%m-%d %H:%M", time.localtime(found[0]["created"]))}', 'warn')
+                                   f'the newest is {moment(found[0]["created"])}', 'warn')
     return now
 
 
@@ -559,7 +560,7 @@ def _job_problems(conn: Conn) -> dict:
         elif j['state'] == 'stale':
             last = (j['last_ok'] or {}).get('end')
             now[f'job-stale:{j["id"]}'] = ('job-stale', j['id'], f'No good run: {j["name"]}',
-                                           f'last good run {time.strftime("%Y-%m-%d %H:%M", time.localtime(last))}' if last
+                                           f'last good run {moment(last)}' if last
                                            else 'it has not completed a run yet', 'warn')
         v = j.get('verify')
         if v and v['rc'] not in (0, None):

@@ -14,7 +14,6 @@ Deploys from the web UI run the same script through storageforge-run: report, --
 """
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import re
@@ -24,6 +23,7 @@ from . import planstore, receiving, site
 from .db import Conn
 from .moves import _path, _under, find_host, host_slug, hosts, mount_of, slug, subtree
 from .scriptkit import HELPERS, RECEIVE_KIT, REMOTE, SEND_KIT, comments, one_line
+from .when import now_text
 
 NAME_RE = re.compile(r'[^\n\r\t]{1,80}')
 # [user@]host; neither part starts with '-', which rsync and ssh would read as an option
@@ -808,7 +808,7 @@ def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] 
     q = shlex.quote
     sl = slug(task['name'])
     return (TASK_HEAD.format(name=one_line(task['name']), slug=sl, host=task['host'] or '(any)',
-                             date=dt.datetime.now().strftime('%Y-%m-%d %H:%M'),
+                             date=now_text(),
                              schedule=task['schedule'] or 'none (by hand)', outline=comments(outline, '#   (no blocks)'),
                              problems=comments(problems, '#   none'))
             + f'TASK={q(sl)}\nTASK_KEY={q(key)}\nRETIRED=({" ".join(q(x) for x in (retired or []) if SAFE_REF.fullmatch(x) and x != key)})\nTASK_NAME={q(task["name"])}\nTASK_HOST={q(host_slug(task["host"]) if task["host"] else "")}\n'

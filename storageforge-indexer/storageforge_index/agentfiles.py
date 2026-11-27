@@ -30,6 +30,7 @@ import time
 from .agentwatch import LABEL
 from .db import Conn, loads
 from .paths import deepest
+from .when import moment
 
 MOST_EVENTS_PER_HOST = 50_000
 KEEP_READS_SECS = 8 * 86400
@@ -292,7 +293,7 @@ def problems(conn: Conn, now: float | None = None) -> dict:
                                                         WHERE host = :h AND managed = 1 AND at > :s GROUP BY path""", {'h': host, 's': last_seen}):
             who = f'{process or "a process"} as {user or (f"uid {uid}" if uid is not None else "an account it could not tell")}'
             out[f'agent-hand-edit:{host}:{path}'] = ('drift', host, f'{path} on {host} was edited by hand',
-                                                     f'{LABEL}: changed by {who} at {time.strftime("%Y-%m-%d %H:%M", time.localtime(at))}, while no deploy of the host ran. '
+                                                     f'{LABEL}: changed by {who} at {moment(at)}, while no deploy of the host ran. '
                                                      'Scan the host to keep this version in its configuration history, or deploy again to put the managed one back', 'warn')
         hour = (now // 3600) * 3600
         for uid, user, reads in conn.all("""SELECT uid, max(user_name), sum(reads) FROM agent_file_reads WHERE host = :h AND minute >= :m GROUP BY uid""",

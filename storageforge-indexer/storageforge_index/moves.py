@@ -17,7 +17,6 @@ everything that changes a disk, only-adds, resumable, runnable here or on anothe
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import ipaddress
 import posixpath
@@ -28,6 +27,7 @@ from . import hostid, planstore, site
 from .db import Conn
 from .paths import deepest, is_under
 from .scriptkit import CODEC_EXT, COMPRESS_KIT, HELPERS, REMOTE, STREAM_CODECS, codec_tool, comments, host_name, one_line, package_check
+from .when import now_text
 
 METHODS = ('copy', 'move', 'mirror', 'rsnapshot', 'git', 'archive')
 ARCHIVE_CODECS = STREAM_CODECS
@@ -726,7 +726,7 @@ def script(conn: Conn, plan: dict) -> str:
                 if it['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in arrays.items())
     return (SCRIPT_HEAD.format(name=one_line(plan['name']), slug=slug(plan['name']),
-                               date=dt.datetime.now().strftime('%Y-%m-%d %H:%M'), steps=comments(summary, '#   (no steps)'),
+                               date=now_text(), steps=comments(summary, '#   (no steps)'),
                                problems=comments(problems, '#   none'),
                                total=_fmt(chk['bytes']), eta=_eta(chk['eta_s']))
             + f'PLAN={q(slug(plan["name"]))}\nPLAN_NAME={q(plan["name"])}\n{decl}\n' + SCRIPT_BODY)

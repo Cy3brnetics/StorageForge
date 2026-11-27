@@ -27,6 +27,7 @@ import time
 
 from . import alerts, changes, overlays, security, sfcontroller, sfnet
 from .db import Conn
+from .when import now_text
 
 KEY = 'sfnet'
 NAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?){0,8}')
@@ -359,7 +360,7 @@ def plan(conn: Conn, actor: str) -> dict:
     todo = tasks(conn)
     if not todo:
         return {'plan_id': None, 'tasks': 0}
-    name = f'StorageForge network {time.strftime("%Y-%m-%d %H:%M:%S")}'
+    name = f'StorageForge network {now_text(seconds=True)}'
     return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': todo}, actor), 'tasks': len(todo), 'name': name}
 
 

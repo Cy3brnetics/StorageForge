@@ -13,7 +13,6 @@ goes there too.
 """
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import posixpath
@@ -26,6 +25,7 @@ from .moves import _fmt, _path, find_host, host_slug, hosts, mount_of, slug, sub
 from .secretstore import NAME as _SECRET_NAME
 from .scriptkit import FSTAB_ERRORS, HELPERS, RECEIVE_KIT, REMOTE, SEND_KIT, comments, host_name, one_line
 from .tasks import HOST_RE
+from .when import now_text
 
 PROFILES = ['single', 'dup', 'raid1', 'raid1c3', 'raid1c4', 'raid10', 'raid5', 'raid6']
 BTRFS_ROOM_AWK = '/Device size:/ {size = $NF} /Unallocated:/ {seen = 1; want = size / 10; if (want < 268435456) want = 268435456; if (want > 1073741824) want = 1073741824; if ($NF + 0 >= want) n++} END {print seen ? n + 0 : -1}'    # how many devices have room for a new chunk (10% of the device, 256 MiB to 1 GiB)
@@ -1149,7 +1149,7 @@ def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
     problems = [f'#   task {x["task"]}: {it["level"].upper()}: {it["text"]}' for x in chk['tasks'] for it in x['items']
                 if it['level'] in ('crit', 'warn')]
     return (CHANGE_HEAD.format(name=one_line(plan['name']), slug=slug(plan['name']),
-                               date=dt.datetime.now().strftime('%Y-%m-%d %H:%M'), tasks=comments(summary, '#   (no tasks)'),
+                               date=now_text(), tasks=comments(summary, '#   (no tasks)'),
                                problems=comments(problems, '#   none'))
             + f'PLAN={q(slug(plan["name"]))}\n'
             + f'REQUIRED_ACCEPTS={q(",".join(sorted(str(x) for x in (plan.get("require_accept") or []))))}\n'
@@ -2143,7 +2143,7 @@ def ansible(conn: Conn, plan: dict) -> str:
             plays.append({'name': f'{plan["name"]} on {name}', 'hosts': name, 'become': True, 'gather_facts': False, 'tasks': made})
     inventory = comments((f'#   {h["name"]} ansible_host={h["ssh_host"]} ansible_user={h["ssh_user"] or "root"}'
                           for h in (find_host(hs, n) for n in dict.fromkeys(p['hosts'] for p in plays)) if h), '')
-    head = (f'# StorageForge change plan "{one_line(plan["name"])}" as an Ansible playbook, generated {dt.datetime.now():%Y-%m-%d %H:%M}.\n'
+    head = (f'# StorageForge change plan "{one_line(plan["name"])}" as an Ansible playbook, generated {now_text()}.\n'
             '# Needs the ansible.posix and community.general collections.\n'
             '#   ansible-playbook -i inventory.ini this.yml --check --diff        # look first\n'
             '#   ansible-playbook -i inventory.ini this.yml                       # apply (drive tasks skipped)\n'

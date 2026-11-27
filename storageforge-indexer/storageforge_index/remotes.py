@@ -29,6 +29,7 @@ from .db import Conn
 from .remote import known_hosts_name
 from .scriptkit import host_name
 from .vault import AuditLog, Vault
+from .when import moment
 
 NET = '127.77.'
 LISTEN_PORT = 10022
@@ -257,7 +258,7 @@ def install_script(name: str, node_id: int, endpoint: tuple[str, int], tunnel_ho
     host, port = endpoint
     known = f'{known_hosts_name(host, port)} {tunnel_host_key}'
     values = {'@NAME@': name, '@HOST@': q(host.strip('[]')), '@PORT@': str(port), '@LISTEN@': f'{address(node_id)}:{LISTEN_PORT}',
-              '@SCAN@': SCAN_USER, '@LOGIN@': TUNNEL_USER, '@EXPIRES@': time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expires_at)),
+              '@SCAN@': SCAN_USER, '@LOGIN@': TUNNEL_USER, '@EXPIRES@': moment(expires_at),
               '@TAG@': 'SF_' + os.urandom(6).hex().upper(), '@PRIVATE@': private.strip(), '@KNOWN@': known,
               '@SCAN_KEY@': ' '.join(scan_pub.split()[:2]) + ' storageforge:scan',
               '@SETUP_ACCESS@': access.setup_script(SCAN_USER), '@REMOVE_ACCESS@': access.remove_script(SCAN_USER),

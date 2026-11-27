@@ -21,6 +21,7 @@ from collections.abc import Iterator
 
 from . import deploy
 from .db import Conn, Database
+from .when import moment
 
 
 TASK_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}')     # what moves.slug makes
@@ -97,7 +98,7 @@ def ingest_runs(conn: Conn, host: str, text: str) -> list[dict]:
 
         # The same reading the run got when it ended: exit code 0 with steps left stays incomplete
         new_status = deploy.run_status(rc, mode, cur_out or '')
-        note = f"\n[confirmed by scan at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))}: host finished with exit code {rc}]\n"
+        note = f"\n[confirmed by scan at {moment(now, seconds=True)}: host finished with exit code {rc}]\n"
         conn.execute("""UPDATE deploy_runs
                         SET host_state = 'finished', host_exit = :rc, confirmed_at = :now,
                             status = :st, exit_code = :rc, finished_at = COALESCE(finished_at, :fin),
@@ -114,7 +115,7 @@ def ingest_runs(conn: Conn, host: str, text: str) -> list[dict]:
                     {'h': host, 'now': now})
     for rid, nonce in rows:
         if nonce and nonce not in seen_nonces and not deploy.is_running(nonce):
-            note = f"\n[scan at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))}: no record of this run on host; marked absent]\n"
+            note = f"\n[scan at {moment(now, seconds=True)}: no record of this run on host; marked absent]\n"
             conn.execute("""UPDATE deploy_runs
                             SET host_state = 'absent', confirmed_at = :now, status = 'failed',
                                 output = output || :note

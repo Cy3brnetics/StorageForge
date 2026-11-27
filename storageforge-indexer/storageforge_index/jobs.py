@@ -35,6 +35,7 @@ from .jobscript import JOB_SCRIPT
 from .remote import known_host_entries
 from .runner import known_hosts_path
 from .scriptkit import HELPERS, PACKAGES, codec_tool, longest_gap, need_line, one_line
+from .when import now_text
 
 SCHEDULED = ('mirror', 'rsnapshot', 'git')
 REPORT_CA = '/etc/storageforge/report-ca.pem'       # the self-signed certificate an https report URL is checked against
@@ -365,7 +366,7 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
     compressor_specs = list(compressor_specs or ())
     q = shlex.quote
     prefix = f'p{int(plan["id"])}-'
-    parts = [HOST_HEAD.format(name=one_line(plan['name']), host=one_line(host), date=time.strftime('%Y-%m-%d %H:%M'),
+    parts = [HOST_HEAD.format(name=one_line(plan['name']), host=one_line(host), date=now_text(),
                               prefix=q(prefix)), HOST_FUNCS]
     methods = {s['method'] for s in runner_specs}
     parts.append('section "tools"\n')
