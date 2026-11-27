@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 
 from . import netshares
+from .blockshares import BASH as BLOCK_BASH, format_note, one_client
 from .moves import find_host, host_slug
 from .netshares import Driver, Field
 
@@ -26,7 +27,7 @@ NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')       # part of an IQN and of a ba
 CHAP_USER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,31}')
 ADDRESS = re.compile(r'[0-9a-fA-F.:]+(/[0-9]+)?')
 
-BASH = r"""
+BASH = BLOCK_BASH + r"""
 ISCSI_PREFIX=iqn.2026-11.org.storageforge
 ISCSI_NODES=${SF_ISCSI_NODES:-/var/lib/iscsi/nodes}
 ISCSI_BYPATH=${SF_ISCSI_BYPATH:-/dev/disk/by-path}
@@ -59,21 +60,13 @@ iscsi_set_auth() { # ACL-PATH USER PASSWORD -> CHAP on that ACL. The password go
   ISCSI_CHANGED=1
 }
 iscsi_share() { # share index -> image, backstore, target, LUN, portal, attributes and ACLs of one share
-  local i=$1 p=${E_PARAM[$1]} iqn bs size u sf pf pw img want have tpg ini grown=0 cu cpw acls x kv wanted
+  local i=$1 p=${E_PARAM[$1]} iqn bs size u sf pf pw img tpg ini grown=0 cu cpw acls x kv wanted rc
   iqn=$(par iqn "$p"); bs=$(par backstore "$p"); size=$(par size_gb "$p"); u=$(par chap_user "$p"); sf=$(par chap_secret "$p")
   wanted=$(par initiators "$p"); img=${E_PATH[$i]}/${E_NAME[$i]}.img; tpg=/iscsi/$iqn/tpg1
   [[ $size =~ ^[0-9]+$ ]] || { conflict "${E_NAME[$i]}: the size is not a number of GiB"; return 0; }
-  want=$((size * 1073741824))
   if [[ -d ${E_PATH[$i]} ]]; then ok "${E_PATH[$i]} exists"; elif act "mkdir -p ${E_PATH[$i]}"; then mkdir -p -- "${E_PATH[$i]}"; fi
-  if [[ -e $img ]]; then
-    have=$(stat -c %s "$img")
-    if ((have == want)); then ok "$img is $size GiB"
-    elif ((have < want)); then
-      if act "grow $img from $((have >> 30)) to $size GiB"; then truncate -s "$want" "$img" && grown=1 || conflict "could not grow $img"; fi
-    else conflict "$img is $((have >> 30)) GiB, more than the $size GiB the share says: shrinking it would cut the disk, so it is left alone"; fi
-  elif act "create the sparse image $img ($size GiB)"; then
-    truncate -s "$want" "$img" || conflict "could not create $img"
-  fi
+  rc=0; blk_image "$img" "$size" GiB 1 || rc=$?
+  if ((rc == 1)); then return 0; elif ((rc == 3)); then grown=1; fi
   pf=$(secret "$sf"); pw=
   if [[ -n $pf ]]; then
     pw=$(iscsi_pw "$pf")
@@ -192,7 +185,7 @@ iscsi_disk() { # IQN TRIES -> the block device of its LUN 0, waiting up to TRIES
   return 0
 }
 client_iscsi() {
-  local i=$1 t=${C_TARGET[$1]} p=${C_PARAM[$1]} iqn ini u sf fmt port portal pf pw rec cur new dev fs uuid rc out unit opts body changed=0
+  local i=$1 t=${C_TARGET[$1]} p=${C_PARAM[$1]} iqn ini u sf fmt port portal pf pw rec cur new dev fs uuid rc out why unit opts body changed=0
   iqn=$(par iqn "$p"); ini=$(par initiator "$p"); u=$(par chap_user "$p"); sf=$(par chap_secret "$p"); fmt=$(par format "$p"); port=$(par port "$p")
   portal=$SERVER_ADDR:$port; [[ $SERVER_ADDR == *:* ]] && portal=[$SERVER_ADDR]:$port
   unit=$(share_unit "$t").service
@@ -243,15 +236,15 @@ client_iscsi() {
     else missing "not logged in yet: would find the disk of $iqn and mount it at $t"; fi
     return 0
   fi
-  out=$(blkid -p "$dev" 2>/dev/null) && rc=0 || rc=$?
-  if ((rc == 2)); then       # blkid sees nothing at all on it
+  why=$(blk_blank "$dev" 2>&1) && rc=0 || rc=$?
+  if ((rc == 0)); then       # blkid sees nothing at all on it
     if [[ $fmt == none || -z $fmt ]]; then conflict "$dev has no filesystem and the mount says not to format it: make one by hand, or set format to ext4 or xfs"; return 0
     elif ! command -v "mkfs.$fmt" >/dev/null; then conflict "mkfs.$fmt is not installed, so $dev cannot be formatted"; return 0
     elif act "format the blank disk $dev as $fmt"; then
       "mkfs.$fmt" -q "$dev" >/dev/null 2>&1 || { conflict "mkfs.$fmt failed on $dev"; return 0; }
       udevadm settle 2>/dev/null || true
     else return 0; fi
-  elif ((rc != 0)); then conflict "could not look at $dev with blkid"; return 0; fi
+  elif ((rc != 1)); then conflict "$why"; return 0; fi
   fs=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null) || true
   uuid=$(blkid -p -s UUID -o value "$dev" 2>/dev/null) || true
   if [[ ! $fs =~ ^[a-z0-9]+$ || ! $uuid =~ ^[A-Za-z0-9-]+$ ]]; then
@@ -344,11 +337,7 @@ class Iscsi(Driver):
             say('crit', 'name the vault secret with the CHAP password (a line password = ..., 12 to 16 characters): without CHAP anyone who reaches port 3260 can read the disk')
         if not CHAP_USER.fullmatch(st.get('chap_user') or 'storageforge'):
             say('crit', 'the CHAP user is letters, digits and . _ @ - (up to 32)')
-        mounts = e.get('mounts') or []
-        if len(mounts) > 1:
-            say('crit', f'{len(mounts)} clients mount this disk: a disk with an ordinary filesystem is corrupted when two hosts use it at once. '
-                        'Keep one client, or share a filesystem (NFS, SMB) instead')
-        elif not mounts:
+        if not one_client(e, say):
             say('warn', 'no client mount: the target lets no initiator in until one is added')
         say('warn', 'the disk is one file on the share\'s filesystem: a snapshot of that filesystem holds it as it was at that instant, '
                     'which the client sees as a crash (crash-consistent only)')
@@ -357,11 +346,7 @@ class Iscsi(Driver):
         if host_slug(mt['host']) != host_slug(ch['name']):
             say('crit', f'{mt["host"]} is another name for {ch["name"]}: name the client by its host name, because the initiator name '
                         f'({self.initiator(mt["host"])}) is made from it')
-        st = mt.get('settings') or {}
-        if (st.get('format') or 'none') == 'none':
-            say('note', f'{ch["name"]}:{mt["path"]}: a blank disk is not formatted (format is none): the disk needs a filesystem already')
-        else:
-            say('note', f'{ch["name"]}:{mt["path"]}: a blank disk is formatted as {st["format"]}; a disk with anything on it is never touched')
+        format_note(f'{ch["name"]}:{mt["path"]}', (mt.get('settings') or {}).get('format') or 'none', say)
 
     def server_params(self, e, srv, hs):
         st = e.get('settings') or {}

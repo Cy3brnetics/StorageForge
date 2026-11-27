@@ -17,13 +17,14 @@ import ipaddress
 import re
 
 from . import netshares
+from .blockshares import BASH as BLOCK_BASH, format_note, one_client
 from .netshares import Driver, Field
 
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,40}')
 PATH = re.compile(r'/[A-Za-z0-9_./@+=,:-]{1,300}')
 MAX_GB = 1048576
 
-BASH = r"""
+BASH = BLOCK_BASH + r"""
 NBD_DIR=${SF_NBD_DIR:-/etc/nbd-server}
 NBD_CONF=$NBD_DIR/config
 NBD_CONFD=$NBD_DIR/conf.d
@@ -65,17 +66,10 @@ nbd_prune() { # KEEP-FILE-NAMES... -> StorageForge exports and allow-lists no sh
   done < <({ find "$NBD_CONFD" -maxdepth 1 -type f -name "storageforge-*.conf" 2>/dev/null; find "$NBD_DIR" -maxdepth 1 -type f -name "storageforge-*.allow" 2>/dev/null; } | sort)
   return 0
 }
-nbd_image() { # PATH SIZE_GB -> the backing file: made sparse when missing, grown when smaller, never shrunk
-  local img=$1 gb=$2 want have user group
-  want=$((gb * 1024 * 1024 * 1024))
-  if [[ -e $img ]]; then
-    have=$(stat -c %s -- "$img")
-    if ((have == want)); then ok "$img is $gb GB"
-    elif ((have > want)); then conflict "$img is $((have / 1024 / 1024 / 1024)) GB and the design says $gb GB: StorageForge never shrinks a disk image (that would cut off data); set the size back, or shrink it yourself"
-    elif ((APPLY)); then truncate -s "$want" -- "$img" && doing "grew $img to $gb GB; the filesystem on it grows when the client runs resize2fs or xfs_growfs" || conflict "could not grow $img"
-    else missing "$img would grow from $((have / 1024 / 1024 / 1024)) GB to $gb GB"; fi
-  elif ((APPLY)); then truncate -s "$want" -- "$img" && doing "created $img, $gb GB, sparse" || { conflict "could not create $img"; return 0; }
-  else missing "$img (would be created: $gb GB, sparse)"; fi
+nbd_image() { # PATH SIZE_GB -> the backing file (blk_image: made sparse when missing, grown when smaller, never shrunk), owned by nbd-server's user
+  local img=$1 user group rc=0
+  blk_image "$img" "$2" GB 1 || rc=$?
+  if ((rc == 1)); then return 0; fi
   if ((APPLY)) && [[ -e $img ]]; then
     user=$(grep -E "^[[:space:]]*user[[:space:]]*=" "$NBD_CONF" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d " \t" || true)
     group=$(grep -E "^[[:space:]]*group[[:space:]]*=" "$NBD_CONF" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d " \t" || true)
@@ -138,7 +132,7 @@ $(tr " " "\n" <<<"$allow")" && NBD_RESTART=1
   if ((APPLY && NBD_RESTART && active)); then systemctl restart "$unit" && doing "restarted $unit: its config changed" || conflict "could not restart $unit"; fi
 }
 nbd_run() { # start | stop: what the client unit does. Written into the helper beside its settings (DEV SERVER NAME TARGET FORMAT MNTOPTS ARGS)
-  local fs rc uuid n src
+  local uuid n src
   case ${1:-} in
     start)
       modprobe nbd 2>/dev/null || true
@@ -151,15 +145,7 @@ nbd_run() { # start | stop: what the client unit does. Written into the helper b
         sleep 1
       done
       udevadm settle 2>/dev/null || true
-      rc=0; fs=$(blkid -p -o value -s TYPE "$DEV" 2>/dev/null) || rc=$?
-      if ((rc == 2)); then
-        case $FORMAT in
-          ext4) mkfs.ext4 -q "$DEV" || return 1 ;;
-          xfs) mkfs.xfs -q "$DEV" || return 1 ;;
-          *) echo "$DEV holds no filesystem and the format setting is none" >&2; return 1 ;;
-        esac
-        udevadm settle 2>/dev/null || true
-      elif ((rc != 0)); then echo "blkid could not read $DEV (status $rc): not formatting it" >&2; return 1; fi
+      blk_ready "$DEV" "$FORMAT" || return 1
       uuid=$(blkid -p -o value -s UUID "$DEV" 2>/dev/null) || uuid=""
       src=$DEV; [[ -n $uuid ]] && src=UUID=$uuid
       mountpoint -q "$TARGET" || mount -o "$MNTOPTS" "$src" "$TARGET" ;;
@@ -212,7 +198,7 @@ TARGET=$(printf %q "$t")
 FORMAT=$(printf %q "$fmt")
 MNTOPTS=$(printf %q "$opts")
 ARGS=($(printf "%q " ${args[@]+"${args[@]}"}))
-$(declare -f nbd_run)
+$(declare -f blk_blank blk_ready nbd_run)
 nbd_run \"\$@\""
   if own_file "$helper" "$body"; then changed=1; ((APPLY)) && chmod 0755 -- "$helper"; fi
   body="# Written by StorageForge: the NBD share $name of $SERVER, attached at $dev and mounted at $t.
@@ -315,9 +301,7 @@ class Nbd(Driver):
         e['_nbd_allow'] = allow
         if not allow:
             say('crit', 'an NBD share needs the address of the client that uses it: nbd-server has no logins, so without one anyone could connect')
-        if len(e['mounts']) > 1:
-            say('crit', f'{len(e["mounts"])} clients mount this disk: a block device with an ordinary filesystem has one writer, and a second '
-                        'client corrupts it. Keep one mount, or use NFS or SMB to share files')
+        one_client(e, say)
         say('note', f'{e["path"]}/{e["name"]}.img, {st.get("size_gb", "?")} GB sparse, is exported as "{e["name"]}" on port 10809: '
                     'a bigger size grows it, a smaller one is refused')
         say('note', 'nbd-server has no user authentication: only the address allow-list ('
@@ -337,10 +321,7 @@ class Nbd(Driver):
             say('crit', f'{where}: the server wants a client certificate (it has a CA file): set the client certificate and key paths')
         if not es.get('tls_cert') and any(st.get(k) for k in ('tls_ca', 'tls_cert')):
             say('note', f'{where}: has TLS files but the share has no TLS; the client will ask for TLS and the server will refuse')
-        if (st.get('format') or 'ext4') == 'none':
-            say('note', f'{where}: format is none: the disk must already hold a filesystem, or the mount fails')
-        else:
-            say('note', f'{where}: formatted {st.get("format") or "ext4"} only when the disk holds nothing at all')
+        format_note(where, st.get('format') or 'ext4', say)
 
     def server_params(self, e, srv, hs):
         st = e.get('settings') or {}

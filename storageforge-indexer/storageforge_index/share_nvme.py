@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 
 from . import netshares
+from .blockshares import BASH as BLOCK_BASH, BOOT, format_note, one_client
 from .moves import host_slug
 from .netshares import Driver, Field
 
@@ -28,7 +29,7 @@ def nqn(server: str, name: str) -> str:
     return f'{PREFIX}:{host_slug(server)}.{name}'
 
 
-BASH = r"""
+BASH = BLOCK_BASH + r"""
 nvme_nqn() { echo "nqn.2026-11.org.storageforge:$SERVER.$1"; }   # SHARE NAME -> its subsystem NQN
 # The two functions below are copied into the boot script of each share (declare -f), so they use no helper of this script and no glob
 # (set -f is in force here). NVMET, NQN, DEV, FILE, PORT, ADDR, FAM and HOSTS are variables of the caller.
@@ -98,7 +99,7 @@ nvmet_ours() { # the StorageForge subsystems of this server that are in configfs
 server_nvme() {
   local NVMET=${SF_NVMET_ROOT:-/sys/kernel/config/nvmet} dir=${SF_NVMET_DIR:-/etc/storageforge/nvmet}
   local modconf=${SF_NVMET_MODLOAD:-/etc/modules-load.d/storageforge-nvmet.conf}
-  local i j idx=() keep=() scripts=" " want=" " name n file dev size port param unit script body ubody hosts hl h changed addr fam clients f
+  local i j idx=() keep=() scripts=" " want=" " name n file dev size port param unit script body ubody hosts hl h changed addr fam clients f rc
   mapfile -t idx < <(indices_of NVME)
   for i in ${idx[@]+"${idx[@]}"}; do
     n=$(nvme_nqn "${E_NAME[$i]}"); want+="$n "; keep+=("storageforge-nvmet-${E_NAME[$i]}.service"); scripts+="${E_NAME[$i]}.sh "
@@ -133,12 +134,8 @@ server_nvme() {
     else
       file=${E_PATH[$i]}/$name.img
       share_dir "${E_PATH[$i]}"
-      if [[ -f $file ]]; then
-        ok "$file ($(stat -c %s "$file") bytes)"
-        [[ $(stat -c %s "$file") -ge $((size * 1073741824)) ]] || info "$file is smaller than the ${size} GB the design asks for: StorageForge never resizes a disk that clients may hold data on"
-      elif ((APPLY)); then
-        truncate -s "${size}G" "$file" && doing "created $file (${size} GB, sparse: it takes space as it is written)" || { conflict "could not create $file"; continue; }
-      else missing "$file (a sparse ${size} GB file)"; fi
+      rc=0; blk_image "$file" "$size" GB 0 || rc=$?
+      if ((rc == 1)); then continue; fi
     fi
     hosts=(); hl=
     for j in "${!C_PROTO[@]}"; do
@@ -194,9 +191,9 @@ WantedBy=multi-user.target"
   fi
   return 0
 }
-nvme_client_sh() { # the part of a client script that does not depend on the mount
+nvme_client_sh() { # the part of a client script that does not depend on the mount: blockshares.BOOT's text, then its own
   cat <<"EOF"
-dev_of() { # the namespace of the subsystem NQN
+""" + BOOT + r"""dev_of() { # the namespace of the subsystem NQN
   local s d
   for s in /sys/class/nvme-subsystem/nvme-subsys*; do
     [[ -r $s/subsysnqn && $(cat "$s/subsysnqn") == "$NQN" ]] || continue
@@ -205,16 +202,13 @@ dev_of() { # the namespace of the subsystem NQN
   return 1
 }
 start() {
-  local dev= uuid n rc
+  local dev= uuid n
   modprobe nvme-tcp 2>/dev/null
   if ! dev_of >/dev/null; then nvme connect -t tcp -a "$ADDR" -s "$PORT" -n "$NQN" || return 1; fi
   for n in $(seq 1 30); do dev=$(dev_of) && break; sleep 1; done
   [[ -b $dev ]] || { echo "no namespace for $NQN after connecting" >&2; return 1; }
   udevadm settle 2>/dev/null || true
-  rc=0; blkid -p "$dev" >/dev/null 2>&1 || rc=$?
-  if ((rc == 2)); then       # blkid sees nothing at all on it: only then is it blank
-    if [[ $FORMAT != none ]]; then "mkfs.$FORMAT" "$dev" || return 1; udevadm settle 2>/dev/null || true; fi
-  elif ((rc != 0)); then echo "blkid could not read $dev (status $rc): not formatting it" >&2; return 1; fi
+  blk_ready "$dev" "$FORMAT" || return 1
   uuid=$(blkid -p -o value -s UUID "$dev" 2>/dev/null) || uuid=
   [[ -n $uuid ]] || { echo "$dev holds no filesystem: choose a format for the mount, or make one by hand" >&2; return 1; }
   mkdir -p "$TARGET"
@@ -331,11 +325,7 @@ class Nvme(Driver):
             say('crit', 'set the size of the disk in GB (a file in the share folder) or a block device on the server to export')
         elif st.get('size_gb') and re.search(r'\s', e['path'] or ''):
             say('crit', f'{e["path"]} has a space in it: the disk file lives there, so use a folder without spaces')
-        n = len(e.get('mounts') or [])
-        if n > 1:
-            say('crit', 'a block device is shared with one client at a time: two hosts mounting an ordinary filesystem on it corrupt it. '
-                        'Keep one client mount, or use NFS or SMB to share files')
-        elif n == 0:
+        if not one_client(e, say):
             say('crit', 'name the one client that connects: only its NVMe host name is let in')
         if st.get('device'):
             say('note', f'{st["device"]} on {srv["name"]} is exported whole: whatever is on it is what the client sees, and it must not be mounted on the server')
@@ -349,13 +339,9 @@ class Nvme(Driver):
             say('note', 'no client addresses: the firewall port is opened to any source')
 
     def check_mount(self, conn, srv, e, mt, ch, say):
-        st = mt.get('settings') or {}
         who = f'{ch["name"]}:{mt["path"]}'
         say('note', f'{who} connects as {PREFIX}:host:{host_slug(ch["name"])}, set in /etc/nvme/hostnqn')
-        if (st.get('format') or 'none') == 'none':
-            say('note', f'{who}: no format chosen, so the disk must already hold a filesystem; choose ext4 or xfs to make one on a blank disk')
-        else:
-            say('note', f'{who}: a {st["format"]} filesystem is made only if the disk shows no signature at all')
+        format_note(who, (mt.get('settings') or {}).get('format') or 'none', say)
 
     def server_params(self, e, srv, hs):
         st = e.get('settings') or {}
