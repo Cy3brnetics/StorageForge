@@ -374,6 +374,7 @@ Everything sent to a host to run as root is signed, with these named exceptions.
 | Scans: inventory, file walk, checksums, network, containers, Git | No | Read-only, as the scan user |
 | First-time scan and deploy access | No | No signer is on the host yet. It takes a fresh password and a host key a person confirmed |
 | **`rsync` to or from another host in a task block** | **No** | The signed script on the first host logs in with that host's own root key. Nothing is signed there and no run is recorded, so the check says so and the `deploy.start` audit row names the host (`second_hops`). Use a Moves step instead: a [deployed job](deployments.md#deployed-jobs) has a forced-command key of its own |
+| A `truenas-seed` step on a TrueNAS appliance (*since 0.6.10*) | **No** | TrueNAS takes no signed runner. StorageForge sends the script over SSH with the vault key bound to the appliance for deploy, to the host key pinned at scan, as root or through `sudo -n`. Applied with `deploy.apply`; audited as `deploy.changes` and `truenas.seed`. See [Platform API tokens](#platform-api-tokens) above |
 | Scripts you download and run yourself | No | Yours to read |
 
 The Falco install fetches its vendor's key at run time, which a signature cannot vouch for, so the script compares it with a fingerprint it carries.
