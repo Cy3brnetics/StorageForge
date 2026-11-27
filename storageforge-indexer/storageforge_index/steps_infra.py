@@ -17,6 +17,7 @@ import shlex
 
 from . import changes, pvenode
 from .changes import F
+from .scriptkit import PKG_ADD
 
 SMB, NFS, ISCSI = '445,139', '2049,111,20048', '3260'
 SERVICE_PORTS = {'smb': SMB, 'nfs': NFS, 'iscsi': ISCSI}
@@ -327,7 +328,7 @@ WantedBy=multi-user.target
 
 CONFIRM_SCRIPT = '#!/usr/bin/env bash\n# Written by StorageForge. Reaching the host to run this is the proof the change did not cut it off.\nset -u\n/usr/local/sbin/storageforge-fwrules confirm\n'
 
-BASH = r"""
+BASH = PKG_ADD + r"""
 # ── firewall, network, hardening and workload steps ─────────────────
 fw_tool() { # the program that writes rules. A report uses a throwaway copy, so it changes nothing here
   [[ -n ${FW:-} ]] && return 0
@@ -350,12 +351,7 @@ fw_need_nft() { # a host with no firewall tool at all gets nftables, as a share 
   if ((!APPLY)); then missing "nftables is not installed: --apply installs it"; return 1; fi
   doing "install nftables"
   local m; for m in apt-get dnf yum zypper pacman; do command -v "$m" >/dev/null && break; done
-  case $m in
-    apt-get) DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq nftables >/dev/null 2>&1 ;;
-    dnf|yum) "$m" install -y -q nftables >/dev/null 2>&1 ;;
-    zypper) zypper -nq install nftables >/dev/null 2>&1 ;;
-    pacman) pacman -S --needed --noconfirm nftables >/dev/null 2>&1 ;;
-  esac
+  pkg_add "$m" nftables >/dev/null 2>&1
   command -v nft >/dev/null || { conflict "nftables did not install"; return 1; }
 }
 # arm MINUTES UNDO: journal how to undo this, and start the timer. The plan's next signed run stops the timer.

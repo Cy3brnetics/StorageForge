@@ -23,6 +23,7 @@ import shlex
 
 from . import changes, names
 from .changes import F
+from .scriptkit import PKG_ADD
 
 RUNTIMES = ['docker', 'podman', 'incus', 'lxc', 'libvirt']
 SOURCES = ['distro', 'vendor']
@@ -34,9 +35,8 @@ DOCKER_APT_FPR = '9DC858229FC7DD38854AE2D88D81803C0EBFCD88'
 DOCKER_RPM_FPR = '060A61C51B558A7F742B77AAC52FEB6B621E9F35'
 RHEL_LIKE = ('rhel', 'centos', 'rocky', 'almalinux', 'ol')
 
-# No apostrophes: the script text is checked for values that could end a quoted word.
-BASH = r"""
-RT_DOCKER_APT_FPR=@APT_FPR@ RT_DOCKER_RPM_FPR=@RPM_FPR@
+# No apostrophes: the script text is checked for values that could end a quoted word. It carries scriptkit.PKG_ADD whole.
+BASH = '\n' + PKG_ADD + r"""RT_DOCKER_APT_FPR=@APT_FPR@ RT_DOCKER_RPM_FPR=@RPM_FPR@
 rt_os() { # what this host is: RT_ID RT_VER RT_LIKE RT_CODENAME RT_PM RT_MODE RT_ARCH
   local root=${RT_ROOT:-} m
   RT_ID= RT_VER= RT_LIKE= RT_CODENAME= RT_PM=none RT_MODE=normal RT_ARCH=$(uname -m)
@@ -65,15 +65,7 @@ rt_avail() { # package -> 0 it can be installed (or is), 1 it cannot, 2 not know
     *) return 1 ;;
   esac
 }
-rt_install() { # packages... with this host package manager
-  case $RT_PM in
-    apt-get) DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq "$@" 2>&1 ;;
-    dnf|yum) "$RT_PM" install -y -q "$@" 2>&1 ;;
-    zypper) zypper -n -q install "$@" 2>&1 ;;
-    pacman) pacman -S --needed --noconfirm "$@" 2>&1 || { echo "(the pacman package lists may be out of date: run pacman -Syu on the host, reboot if the kernel changed, then run this again)"; return 1; } ;;
-    apk) apk add --no-cache "$@" 2>&1 ;;
-  esac
-}
+rt_install() { pkg_add "$RT_PM" "$@"; }   # packages... with this host package manager
 rt_present() { # runtime -> its version on stdout when it is there
   local v
   case $1 in
@@ -312,10 +304,7 @@ t_runtime_install() { local rt=$1 src=${2:-distro} rootless=${3:-} user=${4:-} h
     for p in "${RT_OPT[@]}"; do
       for q in ${p//|/ }; do rt_avail "$q" && { want+=("$q"); break; }; done
     done
-    if ! out=$(rt_install "${want[@]}"); then
-      if [[ $RT_PM == apt-get ]]; then apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1 && out=$(rt_install "${want[@]}") && out=; fi
-      [[ -n $out ]] && { conflict "could not install ${want[*]}: $(tail -n 3 <<<"$out" | tr "\n" " ")"; return 0; }
-    fi
+    if ! out=$(rt_install "${want[@]}"); then conflict "could not install ${want[*]}: $(tail -n 3 <<<"$out" | tr "\n" " ")"; return 0; fi
     have=$(rt_present "$rt") || { conflict "the packages installed, and $rt is still not there"; return 0; }
     ok "installed: $have"
   fi

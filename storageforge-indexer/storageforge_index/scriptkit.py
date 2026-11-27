@@ -513,19 +513,33 @@ def need_line(what: str) -> str:
     return f'need_cmd {cmd} "{what}" {" ".join(names)}\n'
 
 
-# Needs APPLY and the HELPERS. The host decides when the script runs: the scan only predicts it.
-PACKAGES = r"""pm() { for m in apt-get dnf yum zypper pacman; do command -v $m >/dev/null && { echo $m; return; }; done; echo none; }
-apt_install() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq "$1" 2>&1; }
-install_pkg() { # manager package
-  case $1 in
-    apt-get) apt_install "$2" || { apt-get -o DPkg::Lock::Timeout=120 update -qq 2>&1 && apt_install "$2"; } ;;   # the package lists may be stale
-    dnf|yum) "$1" install -y -q "$2" 2>&1 && return 0
-      # some packages only come from EPEL on RHEL and its rebuilds. Rocky and Alma carry epel-release in their own repos.
-      case $2 in rsnapshot|lynis|yara|inotify-tools|clamav) ;; *) return 1 ;; esac
-      "$1" install -y -q epel-release 2>&1 && "$1" install -y -q "$2" 2>&1 ;;
-    zypper) zypper -nq install "$2" 2>&1 ;;
-    pacman) pacman -S --needed --noconfirm "$2" 2>&1 || { echo "(the pacman package lists may be out of date: run pacman -Syu on the host, reboot if the kernel changed, then deploy again)"; return 1; } ;;   # no -Sy: refreshing without upgrading is a partial upgrade
+# The one install command of the generated scripts: rclone.LIB (rc_install), the firewall steps (fw_need_nft), the runtime steps
+# (rt_install) and PACKAGES (install_pkg) each carry this text whole, so a script never needs a file another one installed. It
+# needs nothing else: no HELPERS, no APPLY. Its output is the package manager's, for the caller to show or drop. apt waits up to two
+# minutes for the dpkg lock (an unattended upgrade holds it) and refreshes the package lists once when the install fails, as they
+# may be stale; pacman never refreshes alone (-Sy without -u is a partial upgrade). No apostrophes: change plans carry it.
+PKG_ADD = r"""pkg_add() { # manager package... -> the manager output, and 0 when it installed them
+  local m=$1; shift
+  case $m in
+    apt-get) DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq "$@" 2>&1 && return 0
+      apt-get -o DPkg::Lock::Timeout=120 update -qq 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq "$@" 2>&1 ;;
+    dnf|yum) "$m" install -y -q "$@" 2>&1 ;;
+    zypper) zypper -n -q install "$@" 2>&1 ;;
+    pacman) pacman -S --needed --noconfirm "$@" 2>&1 || { echo "(the pacman package lists may be out of date: run pacman -Syu on the host, reboot if the kernel changed, then run this again)"; return 1; } ;;
+    apk) apk add --no-cache "$@" 2>&1 ;;
+    *) echo "no package manager I know"; return 1 ;;
   esac
+}
+"""
+
+# Needs APPLY and the HELPERS. The host decides when the script runs: the scan only predicts it.
+PACKAGES = PKG_ADD + r"""pm() { for m in apt-get dnf yum zypper pacman; do command -v $m >/dev/null && { echo $m; return; }; done; echo none; }
+install_pkg() { # manager package
+  pkg_add "$1" "$2" && return 0
+  case $1 in dnf|yum) ;; *) return 1 ;; esac
+  # some packages only come from EPEL on RHEL and its rebuilds. Rocky and Alma carry epel-release in their own repos.
+  case $2 in rsnapshot|lynis|yara|inotify-tools|clamav) ;; *) return 1 ;; esac
+  "$1" install -y -q epel-release 2>&1 && "$1" install -y -q "$2" 2>&1
 }
 need_cmd() { # command what apt rpm arch suse
   if command -v "$1" >/dev/null; then ok "$2 installed"; return 0; fi

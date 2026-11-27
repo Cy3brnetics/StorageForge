@@ -27,6 +27,7 @@ import shlex
 
 from . import changes
 from .changes import F
+from .scriptkit import PKG_ADD
 
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,40}')
 BACKEND = re.compile(r'[a-z][a-z0-9]{1,30}')
@@ -44,8 +45,8 @@ SECRET_KEYS = ('token', 'client_secret', 'password', 'pass', 'secret_access_key'
                'service_account_credentials')
 
 # Shared by the plan step and share_rclone.py. No apostrophes: a change plan's script is checked for words that could end a quote.
-LIB = r"""
-rc_bin() { command -v rclone 2>/dev/null || { [[ -x /usr/bin/rclone ]] && echo /usr/bin/rclone; }; }
+# It carries scriptkit.PKG_ADD whole, as netshares scripts have no other copy.
+LIB = '\n' + PKG_ADD + r"""rc_bin() { command -v rclone 2>/dev/null || { [[ -x /usr/bin/rclone ]] && echo /usr/bin/rclone; }; }
 rc_install() { # rclone and FUSE, from the package manager of this host
   local m pkgs="rclone fuse3"
   if [[ -n $(rc_bin) ]] && { command -v fusermount3 >/dev/null || command -v fusermount >/dev/null; }; then ok "rclone $(rclone version 2>/dev/null | head -n 1 | cut -d" " -f2) and FUSE installed"; return 0; fi
@@ -53,12 +54,7 @@ rc_install() { # rclone and FUSE, from the package manager of this host
   [[ -n $m ]] || { conflict "rclone is not installed and this host has no package manager I know (apt, dnf, yum, zypper, pacman)"; return 1; }
   [[ $m == zypper ]] && pkgs="rclone fuse3"
   act "install $pkgs with $m" || return 1
-  case $m in
-    apt-get) DEBIAN_FRONTEND=noninteractive apt-get install -y -q $pkgs >/dev/null 2>&1 || { apt-get update -q >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q $pkgs >/dev/null 2>&1; } ;;
-    dnf|yum) $m install -y -q $pkgs >/dev/null 2>&1 ;;
-    zypper) zypper -n -q install $pkgs >/dev/null 2>&1 ;;
-    pacman) pacman -S --noconfirm --needed $pkgs >/dev/null 2>&1 ;;
-  esac
+  pkg_add "$m" $pkgs >/dev/null 2>&1
   [[ -n $(rc_bin) ]] || { conflict "could not install rclone with $m"; return 1; }
   ok "installed rclone $(rclone version 2>/dev/null | head -n 1 | cut -d" " -f2)"
 }
