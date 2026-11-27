@@ -130,7 +130,17 @@ class VmCreateSeed(Golden):
 
     def run_case(self, image, sudo, agent) -> tuple[dict[str, bytes], str]:
         root = self.tmp / vm_case(image, sudo, agent)
+        r, fake = self.run_script(root, vm_task(image, sudo, agent), VM_HARNESS)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        files = {p.name: p.read_bytes() for p in sorted((fake / 'seed').iterdir())}
+        iso = (fake / 'iso.log').read_text().replace(str(root / 'pool'), '$POOL')
+        return files, re.sub(r'/[^ ]*/tmp\.[A-Za-z0-9]+/', '$SEEDDIR/', iso)
+
+    def run_script(self, root: Path, task: dict, harness: str, random: bytes | None = None) -> tuple[subprocess.CompletedProcess, Path]:
         b = self.bin_dir(root)
+        if random is not None:
+            (root / 'random').write_bytes(random)
+        (root / 'tmp').mkdir()
         pool, fake = root / 'pool', root / 'fake'
         pool.mkdir()
         fake.mkdir()
@@ -151,14 +161,23 @@ if [[ -n $out ]]; then cp {shlex.quote(str(root / "image"))} "$out"; else echo "
 for a; do if [[ $prev == -o ]]; then out=$a; elif [[ -n $out && $a != -* ]]; then files+=("$a"); fi; prev=$a; done
 mkdir -p {shlex.quote(str(fake / "seed"))}; for f in "${{files[@]}}"; do cp "$f" {shlex.quote(str(fake / "seed"))}/; done; touch "$out"''')
         import hashlib
-        words = run_words(self.conn, vm_task(image, sudo, agent))
-        script = VM_HARNESS + steps_vm.bash() + '\nt_vm_create ' + ' '.join(shlex.quote(w) for w in words) + '\nexit $((PROBLEMS > 0))\n'
+        words = run_words(self.conn, task)
+        script = harness + steps_vm.bash() + '\nt_vm_create ' + ' '.join(shlex.quote(w) for w in words) + '\nexit $((PROBLEMS > 0))\n'
         r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=120,
-                           env={**os.environ, 'PATH': f'{b}:{os.environ["PATH"]}', 'SUM': hashlib.sha512(b'not really a disk image').hexdigest()})
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        files = {p.name: p.read_bytes() for p in sorted((fake / 'seed').iterdir())}
-        iso = (fake / 'iso.log').read_text().replace(str(pool), '$POOL')
-        return files, re.sub(r'/[^ ]*/tmp\.[A-Za-z0-9]+/', '$SEEDDIR/', iso)
+                           env={**os.environ, 'PATH': f'{b}:{os.environ["PATH"]}', 'TMPDIR': str(root / 'tmp'), 'SUM': hashlib.sha512(b'not really a disk image').hexdigest()})
+        return r, fake
+
+    def test_a_seed_it_cannot_fill_is_cleaned_up_before_an_ansible_conflict_exits(self):
+        # the Ansible task's conflict exits the shell: the disks this run made and the cloud-init folder are gone before it does
+        root = self.tmp / 'short-random'
+        task = vm_task('debian13', 'nopasswd', True)
+        task['params']['data_disks'] = '5'
+        r, _ = self.run_script(root, task, VM_HARNESS.replace('PROBLEMS=$((PROBLEMS + 1)); }', 'exit 1; }', 1), random=b'')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('conflict: could not read enough from /dev/urandom', r.stdout)
+        self.assertIn('info: removed what this run had made: web-01-root.qcow2 web-01-data1.qcow2', r.stdout)
+        self.assertEqual(sorted(p.name for p in (root / 'pool').glob('*.qcow2')), [], 'the disks this run made are removed')
+        self.assertEqual(list((root / 'tmp').iterdir()), [], 'the cloud-init folder is removed')
 
     def test_each_case_writes_the_seed_it_wrote_before_templates(self):
         for case in VM_CASES:

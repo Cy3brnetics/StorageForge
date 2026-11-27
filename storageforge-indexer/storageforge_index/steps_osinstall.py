@@ -336,14 +336,14 @@ t_os_install() { local name=$1 image=$2 url=$3 sum=$4 disk=$5 size=$6 user=$7 ke
   fi
   if [[ $carry == mount ]]; then line=$(sf_os_mounts); if [[ -n $line ]]; then mounts_json=", \"mounts\": [$line]"; fi; fi
   if ! { sf_ci_put "$seed/user-data" "$userdata" && sf_ci_fill "$seed/user-data" "os-hostkeys=$hostkeys_json" "os-mounts=$mounts_json"; }; then
-    rm -f -- "$seed/user-data"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; return 0
+    rm -f -- "$seed/user-data"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; conflict "$sf_ci_why"; return 0
   fi
   chmod 0600 "$seed/user-data"
   # network same or fixed: the network this host has now, read here (network dhcp renders none, and the image asks DHCP itself)
   if [[ -n $netconf ]]; then
     if line=$(sf_os_network "$network"); then
       if ! { sf_ci_put "$seed/network-config" "$netconf" "$(umask)" && sf_ci_fill "$seed/network-config" "os-network=$line"; }; then
-        rm -f -- "$seed/network-config"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; return 0
+        rm -f -- "$seed/network-config"; umount "$m" || :; rmdir "$m" || :; sf_os_undo "$disk" "$name" "${made[@]}"; conflict "$sf_ci_why"; return 0
       fi
       info "network: $(sed 's/.*"lan": //; s/}}$//' <<<"$line")"
       # a DHCP server knows a machine by what its client says it is, and two systems say it differently

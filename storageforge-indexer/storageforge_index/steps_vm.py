@@ -200,11 +200,11 @@ t_vm_create() { local name=$1 image=$2 url=$3 sum=$4 osinfo=$5 vcpus=${6:-2} ram
   # written by Bash. The login's password is a hash of nothing anyone knows, made here for this VM (its slot), so the key is the only
   # way in: not a locked account, which OpenSSH without PAM (Alpine) refuses a key for
   local cd; cd=$(mktemp -d)
-  sf_ci_put "$cd/user-data" "$userdata" && sf_ci_fill "$cd/user-data" || { rm -rf "$cd"; vm_undo; return 0; }
+  sf_ci_put "$cd/user-data" "$userdata" && sf_ci_fill "$cd/user-data" || { rm -rf "$cd"; vm_undo; conflict "$sf_ci_why"; return 0; }
   printf 'instance-id: sf-%s-%s\nlocal-hostname: %s\n' "$name" "$STAMP" "$name" >"$cd/meta-data"
   local cfiles=("$cd/user-data" "$cd/meta-data")
   if [[ -n $netconf ]]; then
-    sf_ci_put "$cd/network-config" "$netconf" || { rm -rf "$cd"; vm_undo; return 0; }
+    sf_ci_put "$cd/network-config" "$netconf" || { rm -rf "$cd"; vm_undo; conflict "$sf_ci_why"; return 0; }
     cfiles+=("$cd/network-config")
   fi
   made+=("$seed")

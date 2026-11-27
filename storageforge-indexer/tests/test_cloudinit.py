@@ -222,15 +222,23 @@ class SlotsInBash(unittest.TestCase):
     def test_a_slot_it_cannot_fill_is_a_conflict_and_the_file_is_left(self):
         for data, args in ((b'x @@SF:b64:tskey@@ y', ''), (b'x @@SF:os-mounts y', '"os-mounts=1"'), (b'x @@SF:os-network@@', '"os-network=a"$\'\\n\'"b"')):
             with self.subTest(data):
-                r = self.run_bash(f'sf_ci_put f {self.put(data)} && sf_ci_fill f {args} && echo done')
+                r = self.run_bash(f'sf_ci_put f {self.put(data)} && sf_ci_fill f {args} && echo done || conflict "$sf_ci_why"')
                 self.assertIn('conflict: ', r.stdout)
                 self.assertNotIn('done', r.stdout)
                 self.assertEqual((self.tmp / 'f').read_bytes(), data)
 
     def test_a_word_that_is_not_base64_is_a_conflict(self):
-        r = self.run_bash('sf_ci_put f "a b" && echo done')
-        self.assertIn('conflict: ', r.stdout)
+        r = self.run_bash('sf_ci_put f "a b" && echo done || conflict "$sf_ci_why"')
+        self.assertEqual(r.stdout, 'conflict: the cloud-init the controller rendered for this step is not base64: generate the script again\n')
         self.assertFalse((self.tmp / 'f').exists())
+
+    def test_a_failure_returns_to_the_caller_where_conflict_exits(self):
+        # an Ansible task's conflict exits the shell: the kit only returns, so the caller removes what its run made before it reports
+        for body in ('sf_ci_put f "a b"', f'sf_ci_put f {self.put(b"x @@SF:os-mounts@@")} && sf_ci_fill f'):
+            with self.subTest(body):
+                r = self.run_bash('conflict() { echo "conflict: $*"; exit 1; }\n' + body + ' || { echo cleaned; conflict "$sf_ci_why"; }')
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stdout, r'^cleaned\nconflict: \S')
 
     def test_the_kit_parses_and_holds_no_literal_marker(self):
         self.assertEqual(subprocess.run(['bash', '-n'], input=cloudinit.BASH, text=True, capture_output=True).stderr, '')

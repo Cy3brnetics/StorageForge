@@ -982,32 +982,34 @@ def export_randhash(key: bytes, plan_id, step_id: str, user: str) -> str:
 
 
 # ── the kit a step that delivers rendered files carries ─────────────
+# A failure returns 1 with its reason in sf_ci_why and calls no conflict: in an Ansible task conflict exits, so the caller removes
+# what its run made first and then reports it.
 # The marker's two at signs are written \x40 here, so that no test that reads an @ in a step's Bash as a placeholder left in finds one.
 BASH = r"""
-sf_ci_put() { # FILE WORD [UMASK]: the base64 WORD the controller rendered, decoded into FILE under UMASK (077: a 0600 file). Not base64 is a conflict
-  [[ $2 =~ ^[A-Za-z0-9+/]*=*$ ]] || { conflict "the cloud-init the controller rendered for this step is not base64: generate the script again"; return 1; }
-  ( umask "${3:-077}"; printf '%s' "$2" | base64 -d >"$1" ) 2>/dev/null || { rm -f -- "$1"; conflict "could not decode the cloud-init the controller rendered for this step"; return 1; }
+sf_ci_put() { # FILE WORD [UMASK]: the base64 WORD the controller rendered, decoded into FILE under UMASK (077: a 0600 file). Not base64 returns 1 with the reason in sf_ci_why
+  [[ $2 =~ ^[A-Za-z0-9+/]*=*$ ]] || { sf_ci_why="the cloud-init the controller rendered for this step is not base64: generate the script again"; return 1; }
+  ( umask "${3:-077}"; printf '%s' "$2" | base64 -d >"$1" ) 2>/dev/null || { rm -f -- "$1"; sf_ci_why="could not decode the cloud-init the controller rendered for this step"; return 1; }
 }
 sf_ci_randhash() { # a string in the shape of a SHA-512 crypt hash, of random characters from this host: no password matches it
   local rnd; rnd=$(LC_ALL=C tr -dc A-Za-z0-9./ < <(head -c 4000 /dev/urandom))
   ((${#rnd} >= 102)) || return 1
   printf '%s' "\$6\$${rnd:0:16}\$${rnd:16:86}"
 }
-sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at its marker (never a pattern replace, which reads & in a value). randhash:USER is made here; the others are given. A slot nothing fills, or a value out of its form, is a conflict and FILE is left as it was
+sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at its marker (never a pattern replace, which reads & in a value). randhash:USER is made here; the others are given. A slot nothing fills, or a value out of its form, returns 1 with the reason in sf_ci_why and FILE is left as it was
   local f=$1 rest='' out='' mark='' val='' v='' found=0 at=$'\x40\x40'; shift
   IFS= read -r -d '' rest <"$f" || :
   while [[ $rest == *"${at}SF:"* ]]; do
     out+=${rest%%"${at}SF:"*}; rest=${rest#*"${at}SF:"}; mark=${rest%%"$at"*}
-    if [[ $rest != *"$at"* || ! $mark =~ ^[a-z0-9-]{1,32}(:[A-Za-z0-9_.-]{1,64})?$ ]]; then conflict "a slot in the cloud-init of this step is not closed, or not in its form: nothing was written"; return 1; fi
+    if [[ $rest != *"$at"* || ! $mark =~ ^[a-z0-9-]{1,32}(:[A-Za-z0-9_.-]{1,64})?$ ]]; then sf_ci_why="a slot in the cloud-init of this step is not closed, or not in its form: nothing was written"; return 1; fi
     rest=${rest#*"$at"}; val=''; found=0
     case $mark in
       randhash:*)
-        val=$(sf_ci_randhash) || { conflict "could not read enough from /dev/urandom"; return 1; }
-        [[ $val =~ ^\$[0-9a-z]+\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{20,}$ ]] || { conflict "the password hash made for ${mark#*:} is not in its form: nothing was written"; return 1; } ;;
+        val=$(sf_ci_randhash) || { sf_ci_why="could not read enough from /dev/urandom"; return 1; }
+        [[ $val =~ ^\$[0-9a-z]+\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{20,}$ ]] || { sf_ci_why="the password hash made for ${mark#*:} is not in its form: nothing was written"; return 1; } ;;
       *)
         for v; do if [[ ${v%%=*} == "$mark" ]]; then val=${v#*=}; found=1; break; fi; done
-        ((found)) || { conflict "the cloud-init of this step has a slot this step does not fill ($mark): nothing was written"; return 1; }
-        [[ $val != *$'\n'* ]] || { conflict "the value for the slot $mark holds a line break: nothing was written"; return 1; } ;;
+        ((found)) || { sf_ci_why="the cloud-init of this step has a slot this step does not fill ($mark): nothing was written"; return 1; }
+        [[ $val != *$'\n'* ]] || { sf_ci_why="the value for the slot $mark holds a line break: nothing was written"; return 1; } ;;
     esac
     out+=$val
   done
