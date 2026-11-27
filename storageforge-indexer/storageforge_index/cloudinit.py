@@ -25,7 +25,8 @@ Slots. A value that exists only where the step runs is written as a marker, @@SF
     os-network      os-install: this host's network, as network-config
     pwhash:NAME     a template user's password: the sha512-crypt hash of vault secret NAME. An apply hashes it in the controller and sends
                     only the hash (NAME.crypt, secretstore.stream); a script run on its own finds the cleartext vault send-secret left
-                    and hashes it on the host with openssl, through a file and a pipe
+                    and hashes it on the host with openssl, through a file and a pipe. A cleartext newer than NAME.crypt wins: the
+                    hash an apply left stays in /run until reboot, and must not outlive a value sent or rotated after it
     b64:NAME        a template file's contents: vault secret NAME as it is stored (the delivery's newline taken off), in base64
 
 A template names a vault secret, never a value: render lists what its files need in Rendered.secrets as (name, how), which a step hands
@@ -1111,7 +1112,7 @@ sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at i
       pwhash:*|b64:*) # a vault secret: from the file the deploy released, or vault send-secret wrote. Read by redirection, never on a command line, and never printed
         n=${mark#*:}
         [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { sf_ci_why="the slot $mark does not name a vault secret: nothing was written"; return 1; }
-        if [[ $mark == pwhash:* && -s $sd/$n.crypt ]]; then
+        if [[ $mark == pwhash:* && -s $sd/$n.crypt && ! ( -s $sd/$n && $sd/$n -nt $sd/$n.crypt ) ]]; then # a hash an apply left, unless vault send-secret or a rotation wrote the cleartext since
           IFS= read -r val <"$sd/$n.crypt" || :
         elif [[ ! -s $sd/$n ]]; then
           sf_ci_why="vault secret $n is not on this host: an apply from StorageForge brings it; to run this script on its own, send it first with vault send-secret $n --host HOST --step vm-create"; return 1

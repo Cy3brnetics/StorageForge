@@ -222,10 +222,25 @@ class SlotsInBash(unittest.TestCase):
 
     def test_the_controller_hash_comes_first(self):
         h = secretstore.sha512_crypt('pw')
-        (self.secrets / 'web-pw.crypt').write_text(h + '\n')
         (self.secrets / 'web-pw').write_text('something else\n')
+        (self.secrets / 'web-pw.crypt').write_text(h + '\n')
+        os.utime(self.secrets / 'web-pw', (1_000_000, 1_000_000))
         self.assertEqual(self.fill(b'@@SF:pwhash:web-pw@@').stdout, 'done\n')
-        self.assertEqual((self.tmp / 'f').read_text(), h)
+        self.assertEqual((self.tmp / 'f').read_text(), h, 'an apply sent the hash after the cleartext: the hash is used')
+
+    def test_a_cleartext_sent_after_the_hash_wins(self):
+        """An apply left web-pw.crypt in /run; then the secret was rotated and vault send-secret wrote web-pw. A script run on its own
+        must hash the new value, not fill the seed with the hash of the old one."""
+        if not shutil.which('openssl'):
+            self.skipTest('no openssl here')
+        (self.secrets / 'web-pw.crypt').write_text(secretstore.sha512_crypt('old') + '\n')
+        os.utime(self.secrets / 'web-pw.crypt', (1_000_000, 1_000_000))
+        (self.secrets / 'web-pw').write_text('new\n')
+        r = self.fill(b'@@SF:pwhash:web-pw@@')
+        self.assertEqual(r.stdout, 'done\n', r.stderr)
+        h = (self.tmp / 'f').read_text()
+        self.assertEqual(secretstore.sha512_crypt('new', setting=f'$6${crypt_salt(h)}'), h)
+        self.assertIn('openssl passwd -6 -stdin', self.log.read_text())
 
     def test_no_openssl_and_no_hash_is_a_conflict(self):
         (self.secrets / 'web-pw').write_text('a password\n')
