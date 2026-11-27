@@ -81,7 +81,8 @@ class TextIsData(unittest.TestCase):
         plan = {'id': 1, 'name': 'p', 'tasks': steps}
         plain = {**plan, 'tasks': [{**t, 'params': {**t['params'], 'cloudinit': ''}} for t in steps]}
         with mock.patch.object(cloudinit_store, 'resolve', return_value={'name': 'web-base', 'version': 1, 'body': b, 'keys': {}}), \
-                mock.patch.object(ci, 'export_key', return_value=b'k'):
+                mock.patch.object(ci, 'export_key', return_value=b'k'), \
+                mock.patch.object(wlexport, '_snippet_storage', return_value='local'):      # the node's reading, which conn stands in for
             hcl = wlexport.terraform(plan, conn=object())
             pp, pp_plain = wlexport.puppet(plan), wlexport.puppet(plain)
         self.assertNotIn('cannot be exported', hcl)
