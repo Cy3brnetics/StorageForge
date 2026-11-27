@@ -5,7 +5,7 @@ import ipaddress
 import time
 import uuid
 
-from . import alerts, changes, security
+from . import alerts, changes, hostaction, security
 from .db import Conn, loads
 
 SURICATA_DEDUPE_SECS = 6 * 3600
@@ -54,7 +54,7 @@ def ingest(conn: Conn, host: str, reading: dict, at: int | None = None) -> dict:
             seen = conn.scalar(
                 """SELECT 1 FROM security_events
                    WHERE lower(host) = lower(:h) AND kind = 'suricata_alert' AND summary = :s AND occurred_at > :t LIMIT 1""",
-                {'h': host, 's': security.clean_text(summary), 't': now - SURICATA_DEDUPE_SECS},
+                {'h': host, 's': hostaction.clean_text(summary), 't': now - SURICATA_DEDUPE_SECS},
             )
             if not seen:
                 added += bool(security.record_event(conn, host, 'suricata_alert', summary, detail, 'suricata', now))
@@ -121,7 +121,7 @@ def bouncer_view(conn: Conn, host: str | None = None, reading: dict | None = Non
 
 def reconcile_bouncer(db, conn: Conn, body: dict, actor: str) -> dict:
     """Reconcile CrowdSec/fail2ban bans with StorageForge quarantine and VIP exemptions."""
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     action = str(body.get('action') or '')
     if action not in ('unban_vips', 'push_quarantine', 'import_bans'):
         raise ValueError('action is unban_vips, push_quarantine or import_bans')
@@ -159,9 +159,7 @@ def reconcile_bouncer(db, conn: Conn, body: dict, actor: str) -> dict:
         pid = changes.save_plan(conn, {'name': f'Push quarantine to {tool} on {host}'[:80], 'tasks': tasks}, actor)
         return {'ok': True, 'host': host, 'action': action, 'plan_id': pid, 'tasks': len(tasks)}
     # import_bans
-    mode = str(body.get('mode') or 'report')
-    if mode not in ('preview', 'report', 'apply'):
-        raise ValueError('mode is preview, report or apply')
+    mode = hostaction.mode_of(body)
     targets = view['unsynced_bouncer'][:50]
     if not targets:
         return {'ok': True, 'mode': mode, 'host': host, 'action': action, 'imported': 0, 'message': 'every bouncer ban is already quarantined'}

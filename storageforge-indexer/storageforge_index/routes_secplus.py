@@ -10,7 +10,7 @@ import time
 from flask import Response, jsonify, request, session
 from flask_login import current_user, login_required
 
-from . import alerts, clamav, deploy, secplus, secscripts as sx, security, tbfeeds, webauthn
+from . import alerts, clamav, deploy, hostaction, secplus, secscripts as sx, security, tbfeeds, webauthn
 
 
 def register(web, ctx):
@@ -28,7 +28,7 @@ def register(web, ctx):
         return jsonify(res)
 
     def must_host():
-        return security.known_host(conn(), request.args.get('host'))
+        return hostaction.known_host(conn(), request.args.get('host'))
 
     # ── step-up: a touch on a hardware key, for those who enrolled one ──
     def rp():
@@ -75,7 +75,7 @@ def register(web, ctx):
             cred = webauthn.register_finish(body, session.pop('webauthn_challenge', ''), origin, host)
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError(f'that key could not be enrolled: {exc}') from None
-        kid = webauthn.add_key(conn(), current_user.username, cred, security.clean_text(body.get('name') or 'security key', 60))
+        kid = webauthn.add_key(conn(), current_user.username, cred, hostaction.clean_text(body.get('name') or 'security key', 60))
         core.audit(conn(), actor(), 'security.webauthn.enroll', 'ok', None, {'key': kid})
         session['webauthn_at'] = time.time()
         return jsonify(ok=True, id=kid)
@@ -221,7 +221,7 @@ def register(web, ctx):
     @password_confirmed
     def api_policies_apply():
         body = json_body()
-        if security._mode(body) == 'apply':      # seeing what it would hold is security.manage; a hold takes what worm/hold takes
+        if hostaction.mode_of(body) == 'apply':      # seeing what it would hold is security.manage; a hold takes what worm/hold takes
             need('security.emergency')
         return audit('security.policy.apply', secplus.apply_policies(db, conn(), body, actor()))
 
@@ -350,7 +350,7 @@ def register(web, ctx):
     @password_confirmed
     def api_filters():
         body = json_body()
-        skip = security._int(body.get('skip_over_mb'), 500)
+        skip = hostaction.int_or(body.get('skip_over_mb'), 500)
         if skip is None or not 1 <= skip <= 1_000_000:
             raise ValueError('skip_over_mb is 1 to 1000000')
         exts = lambda key: sorted({('.' + str(x).lstrip('.')).lower()[:16] for x in (body.get(key) or [])[:100] if str(x).strip()})  # noqa: E731
@@ -400,7 +400,7 @@ def register(web, ctx):
     @password_confirmed
     def api_malware_preview():
         """The first bytes and any readable text of a detected file, read on the host. Only reads, and nothing runs it."""
-        did = security._int(json_body().get('id'))
+        did = hostaction.int_or(json_body().get('id'))
         d = clamav.get_detection(conn(), did)
         if d['state'] == 'quarantined':
             raise ValueError('that file is in quarantine, so it is not at its path: restore it to look at it')
@@ -410,8 +410,8 @@ sha256sum -- "$p" | cut -d' ' -f1 | sed 's/^/SHA /'; stat -c 'SIZE %s %a %U:%G' 
 echo "@@HEX"; head -c 512 -- "$p" | od -An -tx1 -v
 echo "@@STRINGS"; head -c 1048576 -- "$p" | LC_ALL=C tr -c '[:print:]\n' '\n' | grep -aE '.{6,}' | head -n 40 | cut -c1-120
 """)
-        res = security._run(db, d['host'], script, ref=f'preview:{did}', mode='report', actor=actor(), timeout=60)
-        out = {**security._result(res, 'report'), 'host': d['host'], 'id': did}
+        res = hostaction.run(db, d['host'], script, ref=f'preview:{did}', mode='report', actor=actor(), timeout=60)
+        out = {**hostaction.result(res, 'report'), 'host': d['host'], 'id': did}
         return audit('security.malware.preview', out, id=did)
 
     # ── playbooks ───────────────────────────────────────────────────

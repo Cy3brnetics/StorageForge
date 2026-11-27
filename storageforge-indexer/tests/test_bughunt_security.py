@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import agentaction, agentplugins, agentreceiver, backup, cli, reset, secplus, secscripts, security, server, sfagent
+from storageforge_index import agentaction, agentplugins, agentreceiver, backup, cli, hostaction, reset, secplus, secscripts, security, server, sfagent
 
 
 class Base(unittest.TestCase):
@@ -77,7 +77,7 @@ class CleanRoom(Base):
         if not self.conn.scalar("SELECT count(*) FROM hosts WHERE hostname = 'nas'"):
             self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port) VALUES ('nas', '10.0.0.5', 22)")
         res = {'status': 'ok', 'output': output, 'run_id': 1}
-        with mock.patch.object(security, '_run', return_value=res), mock.patch.object(secplus, 'yara_text', return_value=''):
+        with mock.patch.object(hostaction, 'run', return_value=res), mock.patch.object(secplus, 'yara_text', return_value=''):
             return secplus.clean_room_sweep(self.db, self.conn, {'host': 'nas'}, 'test')
 
     def test_a_scanner_that_failed_is_not_a_clean_result(self):

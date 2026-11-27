@@ -16,8 +16,6 @@ See docs/ransomware-defense.md for what this does and does not protect against.
 """
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import ipaddress
 import json
@@ -29,7 +27,7 @@ import threading
 import time
 import uuid
 
-from . import alerts, deploy, secscripts as sx
+from . import alerts, deploy, hostaction, secscripts as sx
 from .db import Conn, epoch, loads
 from .runner import connect_address
 
@@ -97,59 +95,16 @@ def profile_key(host: str) -> str:
     return f'security.profile:{host.lower()}'
 
 
-def known_host(conn: Conn, host) -> str:
-    """Anything that runs on a host names one that has been scanned: nothing here acts on a name it has never seen."""
-    name = deploy.known(conn, host)
-    if not name:
-        raise ValueError(f'{str(host or "")[:80]!r} has not been scanned')
-    return name
-
-
-def clean_path(value, what: str = 'path') -> str:
-    p = str(value or '').strip()
-    if not p.startswith('/') or '/../' in p + '/' or len(p) > 1000 or any(ord(c) < 32 or ord(c) == 127 for c in p):
-        raise ValueError(f'{what} must be an absolute path: {p[:80]}')
-    return p.rstrip('/') or '/'
-
-
-def clean_text(value, limit: int = 500) -> str:
-    """Text a host sent, or an operator typed, ready to be stored: no control characters, not unbounded."""
-    return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(value or ''))[:limit]
-
-
-def _b64text(value: str) -> str | None:
-    try:
-        return base64.b64decode(value, validate=True).decode('utf-8', 'replace')
-    except (binascii.Error, ValueError):
-        return None
-
-
-def _mode(body: dict) -> str:
-    mode = str(body.get('mode') or 'report')
-    if mode not in ('preview', 'report', 'apply'):
-        raise ValueError('mode is preview, report or apply')
-    return mode
-
-
-def _result(res: dict, mode: str, error: str | None = None, **more) -> dict:
-    ok = res['status'] in deploy.FINISHED and not error
-    out = {'ok': ok, 'mode': mode, 'status': res['status'], 'output': res.get('output') or '', 'run_id': res.get('run_id'), **more}
-    if not ok:
-        out['error'] = error or f'the run ended {res["status"]}: see the output'
-    return out
-
-
-def _run(db, host: str, script: str, args=(), *, ref: str, mode: str, actor: str, timeout: int = 300, data=None) -> dict:
-    return deploy.run(db, host, script, list(args), kind='security', ref=ref, mode=mode, actor=actor, timeout=timeout, data=data)
-
-
-def _act(db, host: str, script: str, mode: str, ref: str, actor: str, marker: str | None = None, timeout: int = 300) -> tuple[dict | None, dict]:
-    """Show the script, dry-run it or apply it. Returns (the run, or None for a preview, and the answer so far)."""
-    if mode == 'preview':
-        return None, {'ok': True, 'mode': mode, 'script': script}
-    res = _run(db, host, script, ['--apply'] if mode == 'apply' else [], ref=ref, mode=mode, actor=actor, timeout=timeout)
-    missing_marker = mode == 'apply' and marker and res['status'] in deploy.FINISHED and not re.search(marker, res.get('output') or '', re.M)
-    return res, _result(res, mode, 'the script ended without confirming it' if missing_marker else None)
+# the preview/report/apply plumbing is shared with secplus.py (hostaction.py); the old names stay for this module and its tests
+known_host = hostaction.known_host
+clean_path = hostaction.clean_path
+clean_text = hostaction.clean_text
+_b64text = hostaction.b64text
+_int = hostaction.int_or
+_mode = hostaction.mode_of
+_result = hostaction.result
+_run = hostaction.run
+_act = hostaction.act
 
 
 # ── events ───────────────────────────────────────────────────────────
@@ -300,13 +255,6 @@ def _sections(text: str) -> dict | None:
         elif cur:
             out[cur].append(line)
     return out if 'end' in out and 'now' in out else None     # cut short: a part reading must not look like a whole one
-
-
-def _int(text, default=None):
-    try:
-        return int(str(text).strip())
-    except (TypeError, ValueError):
-        return default
 
 
 def _parse_avc(line: str) -> dict | None:

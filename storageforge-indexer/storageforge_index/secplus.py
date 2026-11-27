@@ -20,7 +20,7 @@ import shlex
 import time
 import uuid
 
-from . import alerts, changes, deploy, errlog, names, secscripts as sx, security
+from . import alerts, changes, deploy, errlog, hostaction, names, secscripts as sx, security
 from .db import Conn, loads
 from .scriptkit import HELPERS, PACKAGES, need_line
 
@@ -62,14 +62,14 @@ def waived(conn: Conn, host: str) -> dict:
 
 
 def save_waiver(conn: Conn, body: dict, actor: str) -> dict:
-    host = '*' if body.get('host') == '*' else security.known_host(conn, body.get('host'))
+    host = '*' if body.get('host') == '*' else hostaction.known_host(conn, body.get('host'))
     finding = str(body.get('finding') or '').strip()
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,60}', finding):
         raise ValueError('a waiver names a compliance check or a Lynis finding, such as sysctl or KRNL-6000')
-    reason = security.clean_text(body.get('reason') or '', 500).strip()
+    reason = hostaction.clean_text(body.get('reason') or '', 500).strip()
     if len(reason) < 8:
         raise ValueError('a waiver needs a real reason: someone will ask')
-    days = security._int(body.get('days'), 0)
+    days = hostaction.int_or(body.get('days'), 0)
     if days is None or not 1 <= days <= 730:
         raise ValueError('a waiver ends, in 1 to 730 days')
     now = NOW()
@@ -99,7 +99,7 @@ def save_profile(conn: Conn, body: dict, actor: str) -> dict:
     clean = {}
     for key, lo, hi in (('target_lynis', 0, 100), ('min_worm_days', 0, 3650)):
         if o.get(key) not in (None, ''):
-            v = security._int(o[key])
+            v = hostaction.int_or(o[key])
             if v is None or not lo <= v <= hi:
                 raise ValueError(f'{key} is {lo} to {hi}')
             clean[key] = v
@@ -164,22 +164,22 @@ def parse_threats(lines: list[str]) -> dict:
         f = line.split('\t')
         tag = f[0]
         if tag in ('deleted', 'tmp_exe') and len(f) == 5 and f[1].isdigit():
-            path = security._b64text(f[4])
+            path = hostaction.b64text(f[4])
             if path and len(out['deleted_exe'] if tag == 'deleted' else out['tmp_exe']) < 100:
-                entry = {'pid': int(f[1]), 'uid': security._int(f[2], 0), 'comm': security.clean_text(f[3], 64), 'path': security.clean_text(path, 500)}
+                entry = {'pid': int(f[1]), 'uid': hostaction.int_or(f[2], 0), 'comm': hostaction.clean_text(f[3], 64), 'path': hostaction.clean_text(path, 500)}
                 (out['deleted_exe'] if tag == 'deleted' else out['tmp_exe']).append(entry)
         elif tag == 'preload' and len(f) == 2:
-            val = security._b64text(f[1])
+            val = hostaction.b64text(f[1])
             if val and len(out['ld_preload']) < 20:
-                out['ld_preload'].append(security.clean_text(val, 200))
+                out['ld_preload'].append(hostaction.clean_text(val, 200))
         elif tag == 'uid0' and len(f) == 2 and f[1] and len(out['uid0_users']) < 20:
-            out['uid0_users'].append(security.clean_text(f[1], 64))
+            out['uid0_users'].append(hostaction.clean_text(f[1], 64))
         elif tag == 'promisc' and len(f) == 2 and f[1] and len(out['promisc']) < 20:
-            out['promisc'].append(security.clean_text(f[1], 64))
+            out['promisc'].append(hostaction.clean_text(f[1], 64))
         elif tag == 'persist' and len(f) == 3 and names.SHA256_HEX.fullmatch(f[1]):
-            path = security._b64text(f[2])
+            path = hostaction.b64text(f[2])
             if path and path.startswith('/') and len(out['persistence']) < 200:
-                out['persistence'][security.clean_text(path, 300)] = f[1]
+                out['persistence'][hostaction.clean_text(path, 300)] = f[1]
     return out
 
 
@@ -226,7 +226,7 @@ def _evaluate_threats(conn: Conn, host: str, data: dict, at: int):
             detail = f'path_b64={sx.b64(top["path"])};pid={top["pid"]};comm={top["comm"].replace(";", "_").replace("=", "_")}' if top else ';'.join(preload[:2] + uid0[:2])
             recent = conn.scalar(
                 "SELECT 1 FROM security_events WHERE lower(host) = lower(:h) AND kind = 'rootkit_suspect' AND acknowledged_at IS NULL AND summary = :s AND occurred_at > :t LIMIT 1",
-                {'h': host, 's': security.clean_text(summary), 't': at - 3600},
+                {'h': host, 's': hostaction.clean_text(summary), 't': at - 3600},
             )
             if not recent:
                 uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'threat:{host.lower()}:{at}'))
@@ -243,21 +243,21 @@ def _evaluate_threats(conn: Conn, host: str, data: dict, at: int):
 
 def kill_threat(db, conn: Conn, body: dict, actor: str) -> dict:
     """Stop a flagged suspicious PID after verifying its /proc comm, and optionally quarantine its executable."""
-    host, mode = security.known_host(conn, body.get('host')), security._mode(body)
-    pid = security._int(body.get('pid'), 0) or 0
+    host, mode = hostaction.known_host(conn, body.get('host')), hostaction.mode_of(body)
+    pid = hostaction.int_or(body.get('pid'), 0) or 0
     if pid <= 1:
         raise ValueError('pid must be greater than 1')
-    comm = security.clean_text(body.get('comm') or '', 64).strip()
-    path = security.clean_path(body['path'], 'the path') if body.get('path') else ''
+    comm = hostaction.clean_text(body.get('comm') or '', 64).strip()
+    path = hostaction.clean_path(body['path'], 'the path') if body.get('path') else ''
     quar = bool(body.get('quarantine'))
     qid = uuid.uuid4().hex
     script = sx.threat_kill_script(pid, comm, path, quar, qid)
     if mode == 'preview':
         return {'ok': True, 'mode': mode, 'host': host, 'pid': pid, 'script': script}
-    res = security._run(db, host, script, ['--apply'] if mode == 'apply' else [], ref=f'threat-kill:{pid}', mode=mode, actor=actor, timeout=120)
+    res = hostaction.run(db, host, script, ['--apply'] if mode == 'apply' else [], ref=f'threat-kill:{pid}', mode=mode, actor=actor, timeout=120)
     output = res.get('output') or ''
     if mode == 'report':
-        return {**security._result(res, mode), 'host': host, 'pid': pid}
+        return {**hostaction.result(res, mode), 'host': host, 'pid': pid}
     killed = bool(re.search(rf'^KILLED_PID {pid}$', output, re.M)) or f'process {pid} is already gone' in output
     qm = re.search(rf'^QUARANTINED {qid} ([0-9a-f]{{64}})$', output, re.M)
     if qm and path:
@@ -273,7 +273,7 @@ def kill_threat(db, conn: Conn, body: dict, actor: str) -> dict:
                             VALUES (:h, :b, :p, :sig, 'quarantined', 0, :q, :s, :t, :t, :a, :t)""",
                          {'h': host, 'b': b64p, 'p': path, 'sig': sig, 'q': qid, 's': qm[1], 't': now, 'a': actor})
     err = None if (res['status'] in deploy.FINISHED and killed) else f'could not stop process {pid}: see the output'
-    return {**security._result(res, mode, err), 'host': host, 'pid': pid, 'killed': killed, 'quarantined': bool(qm)}
+    return {**hostaction.result(res, mode, err), 'host': host, 'pid': pid, 'killed': killed, 'quarantined': bool(qm)}
 
 
 def after_measure(conn: Conn, host: str, data: dict, at: int):
@@ -349,7 +349,7 @@ def lynis_tasks(host: str, m: dict) -> tuple[list[dict], list[dict]]:
 
 
 def stage_lynis(conn: Conn, body: dict, actor: str) -> dict:
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     m = security.measurement(conn, host)
     if not m or not m.get('lynis'):
         return {'ok': False, 'host': host, 'error': 'no Lynis audit has been read from this host'}
@@ -383,7 +383,7 @@ def reconverge_tasks(conn: Conn, host: str, profile: str) -> tuple[list[dict], l
 
 
 def reconverge(conn: Conn, body: dict, actor: str) -> dict:
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     profile = str(body.get('profile') or alerts.get_setting(conn, security.profile_key(host)) or 'cis-l1')
     tasks, by_hand = reconverge_tasks(conn, host, profile)
     plan = stage_plan(conn, f'Re-converge: {host}'[:80], tasks, actor) if tasks else None
@@ -396,11 +396,11 @@ def list_policies(conn: Conn) -> list[dict]:
 
 
 def save_policy(conn: Conn, body: dict, actor: str) -> dict:
-    host = '*' if body.get('host') == '*' else security.known_host(conn, body.get('host'))
+    host = '*' if body.get('host') == '*' else hostaction.known_host(conn, body.get('host'))
     pattern = str(body.get('pattern') or '').strip()
     if not re.fullmatch(r'[A-Za-z0-9_.:/*?-]{1,200}', pattern):
         raise ValueError('a pattern is a dataset or path with * in it, such as tank/prod/* or /data/*')
-    days = security._int(body.get('days'), 0)
+    days = hostaction.int_or(body.get('days'), 0)
     legal = body.get('legal') is True
     if not legal and (days is None or not 1 <= days <= 3650):
         raise ValueError('days is 1 to 3650, or make it a legal hold')
@@ -439,7 +439,7 @@ def policy_targets(conn: Conn, host: str) -> list[dict]:
 
 
 def apply_policies(db, conn: Conn, body: dict, actor: str) -> dict:
-    host, mode = security.known_host(conn, body.get('host')), security._mode(body)
+    host, mode = hostaction.known_host(conn, body.get('host')), hostaction.mode_of(body)
     targets = policy_targets(conn, host)
     if mode == 'preview':
         return {'ok': True, 'mode': mode, 'host': host, 'targets': targets, 'measured_at': (security.measurement(conn, host) or {}).get('measured_at')}
@@ -482,22 +482,22 @@ finished
 
 def freeze(db, conn: Conn, body: dict, actor: str) -> dict:
     """Every snapshot under a dataset, held until released. A scheduled prune fails on a held ZFS snapshot, which is the point."""
-    host, mode = security.known_host(conn, body.get('host')), security._mode(body)
+    host, mode = hostaction.known_host(conn, body.get('host')), hostaction.mode_of(body)
     target = str(body.get('target') or '').strip()
     kind = 'btrfs' if target.startswith('/') else 'zfs'
     if kind == 'btrfs':
-        target = security.clean_path(target, 'the folder')
+        target = hostaction.clean_path(target, 'the folder')
     elif not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,199}', target):
         raise ValueError('name a ZFS dataset, or a btrfs folder')
     tag = 'sf-legal-freeze'
     script = sx.head() + sx.APPLY_ONLY + f'TARGET={shlex.quote(target)} KIND={kind} TAG={tag}\n' + FREEZE_BODY
-    res, out = security._act(db, host, script, mode, f'freeze:{target}'[:200], actor, r'^FROZE ', 1800)
+    res, out = hostaction.act(db, host, script, mode, f'freeze:{target}'[:200], actor, r'^FROZE ', 1800)
     out.update(host=host, target=target)
     if res and mode == 'apply' and out['ok']:
         now = NOW()
         n = 0
         for m in re.finditer(r'^HELD (zfs|btrfs) (\S+) (\S+)$', res['output'], re.M):
-            snap = security._b64text(m[2])
+            snap = hostaction.b64text(m[2])
             if snap:
                 security._record_hold(conn, host, m[1], snap, tag, None, True, actor, now)
                 n += 1
@@ -524,33 +524,33 @@ echo "DONE"
 
 def rollback_preview(db, conn: Conn, body: dict, actor: str) -> dict:
     """What would change, on the host, read only. `zfs diff` counts: M modified, + added since, - removed since, R renamed."""
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     snap = str(body.get('snapshot') or '').strip()
     live = ''
     if not security.ZFS_SNAP_RE.fullmatch(snap):
-        snap = security.clean_path(snap, 'the snapshot')
-        live = security.clean_path(body.get('live') or '', 'the live folder')
+        snap = hostaction.clean_path(snap, 'the snapshot')
+        live = hostaction.clean_path(body.get('live') or '', 'the live folder')
     script = '#!/usr/bin/env bash\n# Written by StorageForge. Only reads.\nset -u\nexport LC_ALL=C\n' + f'SNAP={shlex.quote(snap)} LIVE={shlex.quote(live)}\n' + PREVIEW_BODY
-    res = security._run(db, host, script, ref=f'preview:{snap}'[:200], mode='report', actor=actor, timeout=400)
+    res = hostaction.run(db, host, script, ref=f'preview:{snap}'[:200], mode='report', actor=actor, timeout=400)
     output = res.get('output') or ''
     err = re.search(r'^ERROR (.*)$', output, re.M)     # the script stops here with no DONE, so this comes first
     if res['status'] == 'ok' and err:
         return {'ok': False, 'host': host, 'error': err[1]}
     if res['status'] != 'ok' or 'DONE' not in output:
-        return security._result(res, 'report', 'the preview did not finish: see the output', host=host)
+        return hostaction.result(res, 'report', 'the preview did not finish: see the output', host=host)
     counts = {m[1]: int(m[2]) for m in re.finditer(r'^C\t(\S+)\t(\d+)$', output, re.M)}
     samples = [{'what': m[1], 'path': m[2]} for m in re.finditer(r'^S\t(\S+)\t(.*)$', output, re.M)]
     return {'ok': True, 'host': host, 'snapshot': snap, 'counts': counts, 'samples': samples, 'run_id': res.get('run_id')}
 
 
 def stage_rollback(conn: Conn, body: dict, actor: str) -> dict:
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     snap = str(body.get('snapshot') or '').strip()
     if security.ZFS_SNAP_RE.fullmatch(snap):
         ds, name = snap.split('@', 1)
         task = {'type': 'zfs-rollback', 'host': host, 'params': {'dataset': ds, 'snapshot': name}}
     else:
-        task = {'type': 'subvolume-restore', 'host': host, 'params': {'source': security.clean_path(snap, 'the snapshot'), 'path': security.clean_path(body.get('live') or '', 'the live folder')}}
+        task = {'type': 'subvolume-restore', 'host': host, 'params': {'source': hostaction.clean_path(snap, 'the snapshot'), 'path': hostaction.clean_path(body.get('live') or '', 'the live folder')}}
     return {'ok': True, 'host': host, 'plan_id': stage_plan(conn, f'Roll back: {host} from {snap}'[:80], [task], actor)}
 
 
@@ -561,7 +561,7 @@ STATEMENT = ('This is a record of what StorageForge measured and did, signed so 
 
 def evidence(db, conn: Conn, host: str | None, since: int | None, until: int | None, actor: str) -> dict:
     from .vault import Vault
-    name = security.known_host(conn, host) if host else None
+    name = hostaction.known_host(conn, host) if host else None
     until = until or NOW()
     since = since or until - 90 * 86400
     who = {'h': name, 'a': since, 'b': until}
@@ -701,19 +701,19 @@ def identity_config(conn: Conn, host: str) -> dict:
 
 def identity_deploy(db, conn: Conn, body: dict, actor: str) -> dict:
     """Off by default. It writes down who connected from where on the host, which is a decision about people and needs making."""
-    host, mode = security.known_host(conn, body.get('host')), security._mode(body)
+    host, mode = hostaction.known_host(conn, body.get('host')), hostaction.mode_of(body)
     enabled = body.get('enabled') is not False
-    max_shares = security._int(body.get('max_shares'), 10)
+    max_shares = hostaction.int_or(body.get('max_shares'), 10)
     if max_shares is None or not 2 <= max_shares <= 1000:
         raise ValueError('max_shares is 2 to 1000')
     hours = []
     for key in ('off_from', 'off_to'):
         v = body.get(key)
-        h = None if v in (None, '') else security._int(v)
+        h = None if v in (None, '') else hostaction.int_or(v)
         if h is not None and not 0 <= h <= 23:
             raise ValueError('hours are 0 to 23')
         hours.append(h)
-    res, out = security._act(db, host, identity_script(max_shares, hours[0], hours[1], not enabled), mode, 'identity', actor, r'^IDENTITY (on|off)$')
+    res, out = hostaction.act(db, host, identity_script(max_shares, hours[0], hours[1], not enabled), mode, 'identity', actor, r'^IDENTITY (on|off)$')
     out.update(host=host, enabled=enabled)
     if res and mode == 'apply' and out['ok']:
         alerts.set_setting(conn, IDENTITY + host, {'enabled': enabled, 'max_shares': max_shares, 'off_from': hours[0], 'off_to': hours[1]}, actor)
@@ -741,7 +741,7 @@ def _offhours_reads(conn: Conn, host: str) -> list[dict]:
                 continue
         m = re.search(r'\b(?:smbd_audit|full_audit)\b[^|]*\|([^|\s]+)\|[^|]*\|(?:pread|open|read)\b', str(msg or ''))
         if m:
-            user = security.clean_text(m.group(1), 64)
+            user = hostaction.clean_text(m.group(1), 64)
             counts[user] = counts.get(user, 0) + 1
     return [{'user': u, 'reads': n, 'source': 'vfs_full_audit'} for u, n in sorted(counts.items(), key=lambda kv: -kv[1])]
 
@@ -761,7 +761,7 @@ def parse_sessions(lines: list[str]) -> list[dict]:
     for line in lines[-200:]:
         f = line.split('\t')
         if len(f) == 4 and f[0].isdigit():
-            out.append({'at': int(f[0]), 'user': security.clean_text(f[1], 80), 'client': security.clean_text(f[2], 64), 'share': security.clean_text(f[3], 120)})
+            out.append({'at': int(f[0]), 'user': hostaction.clean_text(f[1], 80), 'client': hostaction.clean_text(f[2], 64), 'share': hostaction.clean_text(f[3], 120)})
     return out
 
 
@@ -910,12 +910,12 @@ def falco_script(rules: str, remove: bool = False) -> str:
 
 
 def falco_deploy(db, conn: Conn, body: dict, actor: str) -> dict:
-    host, mode = security.known_host(conn, body.get('host')), security._mode(body)
+    host, mode = hostaction.known_host(conn, body.get('host')), hostaction.mode_of(body)
     remove = body.get('enabled') is False
     if body.get('rules') is not None:
         check_falco_yaml(str(body['rules']))
     text = str(body['rules']) if body.get('rules') is not None else falco_rules(conn)
-    res, out = security._act(db, host, falco_script(render_falco(conn, host, text), remove), mode, 'falco', actor, r'^FALCO (on|off)$', 1200)
+    res, out = hostaction.act(db, host, falco_script(render_falco(conn, host, text), remove), mode, 'falco', actor, r'^FALCO (on|off)$', 1200)
     out.update(host=host)
     if res and mode == 'apply' and out['ok'] and body.get('rules') is not None:
         alerts.set_setting(conn, FALCO_RULES, text, actor)
@@ -939,7 +939,7 @@ def parse_falco(lines: list[str]) -> list[dict]:
     for line in lines[-200:]:
         f = line.split('\t')
         if len(f) == 7 and f[0] == 'a':
-            out.append({'rule': security.clean_text(f[1], 200), 'priority': f[2].lower(), 'time': f[3], 'proc': security.clean_text(f[4], 100), 'path': security.clean_text(f[5], 300), 'user': security.clean_text(f[6], 80)})
+            out.append({'rule': hostaction.clean_text(f[1], 200), 'priority': f[2].lower(), 'time': f[3], 'proc': hostaction.clean_text(f[4], 100), 'path': hostaction.clean_text(f[5], 300), 'user': hostaction.clean_text(f[6], 80)})
     return out
 
 
@@ -1115,7 +1115,7 @@ def _render_falco_output(template: str, ev: dict) -> str:
 def simulate_falco(conn: Conn, body: dict) -> dict:
     """Evaluates Falco YAML rules against recorded sessions/events and optional built-in scenarios without deploying to a host."""
     import yaml
-    host = security.known_host(conn, body['host']) if body.get('host') else None
+    host = hostaction.known_host(conn, body['host']) if body.get('host') else None
     text = str(body.get('rules') if body.get('rules') is not None else falco_rules(conn))
     check_falco_yaml(text)
     rendered = render_falco(conn, host, text) if host else text
@@ -1276,40 +1276,40 @@ def filtered_paths(conn: Conn, host: str, limit: int = 5000) -> list[str]:
 def yara_scan(db, conn: Conn, body: dict, actor: str) -> dict:
     """Found files join ClamAV's list, so quarantine and restore work the same. dry: a test of a rule set, and nothing is recorded."""
     from . import clamav
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     dry = body.get('dry') is True
     paths = filtered_paths(conn, host)
     if not paths:
         return {'ok': False, 'host': host, 'error': 'the last scan saw no changed files to scan'}
     rules = str(body['rules']) if dry and body.get('rules') else yara_text(conn)
     data = (rules + '\n@@files\n' + ''.join(sx.b64(p) + '\n' for p in paths)).encode()
-    res = security._run(db, host, YARA_SCAN, ref='yara-scan', mode='report', actor=actor, timeout=1800, data=data)
+    res = hostaction.run(db, host, YARA_SCAN, ref='yara-scan', mode='report', actor=actor, timeout=1800, data=data)
     if res['status'] != 'ok':
-        return security._result(res, 'report', host=host)
+        return hostaction.result(res, 'report', host=host)
     output = res.get('output') or ''
     if 'NO yara' in output:
-        return security._result(res, 'report', f'{host} has no YARA: install it with the baseline, or the package', host=host)
+        return hostaction.result(res, 'report', f'{host} has no YARA: install it with the baseline, or the package', host=host)
     if 'BADRULES' in output:
-        return security._result(res, 'report', 'YARA refused these rules: see the output', host=host)
+        return hostaction.result(res, 'report', 'YARA refused these rules: see the output', host=host)
     m = re.search(r'^SCANNED (\d+) (\d+) (\d+)$', output, re.M)
     if not m:
-        return security._result(res, 'report', 'YARA did not finish: see the output', host=host)
+        return hostaction.result(res, 'report', 'YARA did not finish: see the output', host=host)
     if dry:
         return {'ok': True, 'host': host, 'dry': True, 'scanned': int(m[1]), 'hits': int(m[2]), 'seconds': int(m[3]), 'matches': re.findall(r'^found\t\S+\t(.+)$', output, re.M)[:50], 'run_id': res.get('run_id')}
     return {'ok': True, 'host': host, 'asked': len(paths), 'scanned': int(m[1]), 'seconds': int(m[3]), 'found': clamav.add_found(conn, host, output), 'run_id': res.get('run_id')}
 
 
 def clean_room_sweep(db, conn: Conn, body: dict, actor: str) -> dict:
-    host = security.known_host(conn, body.get('host'))
-    mount = security.clean_path(body.get('mount') or '/mnt/sf-cleanroom', 'the mount point')
-    res = security._run(db, host, YARA_TREE, [mount], ref=f'sweep:{mount}'[:200], mode='report', actor=actor, timeout=3600, data=yara_text(conn).encode())
+    host = hostaction.known_host(conn, body.get('host'))
+    mount = hostaction.clean_path(body.get('mount') or '/mnt/sf-cleanroom', 'the mount point')
+    res = hostaction.run(db, host, YARA_TREE, [mount], ref=f'sweep:{mount}'[:200], mode='report', actor=actor, timeout=3600, data=yara_text(conn).encode())
     output = res.get('output') or ''
     if res['status'] != 'ok':
-        return security._result(res, 'report', host=host)
+        return hostaction.result(res, 'report', host=host)
     if 'NOTCLEANROOM' in output:
         return {'ok': False, 'host': host, 'error': f'{mount} is not mounted read-only: mount the clean room first'}
     if 'SWEEP done' not in output:
-        return security._result(res, 'report', 'the sweep did not finish: see the output', host=host)
+        return hostaction.result(res, 'report', 'the sweep did not finish: see the output', host=host)
     hits = re.findall(r'^HIT (\w+) (.*)$', output, re.M)
     files = re.search(r'^FILES (\d+)$', output, re.M)
     # A scanner that printed an exit code did not necessarily scan: clamscan exits 0 clean or 1 infected and anything else
@@ -1384,7 +1384,7 @@ def save_playbook(conn: Conn, body: dict, actor: str) -> dict:
     if not actions:
         raise ValueError('a playbook has to do something')
     c = body.get('conditions') or {}
-    conditions = {k: security.clean_text(c[k], 200).strip() for k in ('host', 'path') if c.get(k)}
+    conditions = {k: hostaction.clean_text(c[k], 200).strip() for k in ('host', 'path') if c.get(k)}
     # it starts by saying what it would do. Turning that off is a choice, made after watching it: a missing mode is the safe one,
     # and a value that is none of the known ones (null, a typo) is refused rather than taken for 'do it by itself'
     mode = body.get('mode') or 'dry_run'
@@ -1421,7 +1421,7 @@ def event_fields(detail: str) -> dict:
         except ValueError:
             del out['client']
     if out.get('path_b64'):
-        out['path'] = security._b64text(out['path_b64']) or ''
+        out['path'] = hostaction.b64text(out['path_b64']) or ''
     return out
 
 
@@ -1512,7 +1512,7 @@ def run_actions(db, conn: Conn, pb: dict, host: str, event: dict, fields: dict) 
         if not tpath:
             steps.append({'step': 'stop_workload', 'status': 'skipped', 'detail': 'no path in event'})
         else:
-            w = security._run(db, host, sx.stop_workload_script(tpath), ['--apply'], ref='stop-workload', mode='apply', actor=actor, timeout=120)
+            w = hostaction.run(db, host, sx.stop_workload_script(tpath), ['--apply'], ref='stop-workload', mode='apply', actor=actor, timeout=120)
             stopped = re.findall(r'^STOPPED_CONTAINER \w+ (\S+)$', w.get('output') or '', re.M)
             ok = w['status'] in deploy.FINISHED
             steps.append({'step': 'stop_workload', 'status': 'ok' if ok else 'failed', 'detail': ', '.join(stopped) if stopped else 'no matching container'})
@@ -1636,10 +1636,10 @@ def save_ban_tiers(conn: Conn, body: dict, actor: str) -> dict:
     out = {}
     for t in ('1', '2', '3'):
         v = (body.get('tiers') or {}).get(t) or {}
-        minutes = security._int(v.get('minutes'))
+        minutes = hostaction.int_or(v.get('minutes'))
         if minutes is None or not 0 <= minutes <= 525600:
             raise ValueError(f'tier {t}: minutes is 0 (until lifted) to 525600')
-        out[t] = {'label': security.clean_text(v.get('label') or DEFAULT_BAN_TIERS[t]['label'], 80), 'minutes': minutes}
+        out[t] = {'label': hostaction.clean_text(v.get('label') or DEFAULT_BAN_TIERS[t]['label'], 80), 'minutes': minutes}
     alerts.set_setting(conn, BAN_TIERS, out, actor)
     return {'ok': True, 'tiers': out}
 
@@ -1666,14 +1666,14 @@ def thresholds(conn: Conn) -> dict:
 def save_thresholds(conn: Conn, body: dict, actor: str) -> dict:
     vel = {}
     for host, v in (body.get('velocity') or {}).items():
-        name = security.known_host(conn, host)
-        factor, floor = float(v.get('factor') or security.VELOCITY_FACTOR), security._int(v.get('floor'), security.VELOCITY_FLOOR)
+        name = hostaction.known_host(conn, host)
+        factor, floor = float(v.get('factor') or security.VELOCITY_FACTOR), hostaction.int_or(v.get('floor'), security.VELOCITY_FLOOR)
         if not 1 <= factor <= 100 or floor is None or not 1 <= floor <= 10_000_000:
             raise ValueError('a factor is 1 to 100, and a floor 1 to 10,000,000 files an hour')
         vel[name] = {'factor': factor, 'floor': floor}
     ent = []
     for e in body.get('entropy') or []:
-        prefix = security.clean_path(e.get('prefix'), 'a folder')
+        prefix = hostaction.clean_path(e.get('prefix'), 'a folder')
         t = float(e.get('threshold') or 0)
         if not 1 <= t <= 8:
             raise ValueError('an entropy threshold is 1 to 8 bits a byte')
@@ -1701,7 +1701,7 @@ def avc_noise(conn: Conn) -> list[dict]:
 
 
 def save_avc_noise(conn: Conn, body: dict, actor: str) -> dict:
-    rows = [{'daemon': security.clean_text(x.get('daemon') or '*', 60), 'path': security.clean_text(x.get('path') or '*', 200)} for x in (body.get('rules') or [])[:200]]
+    rows = [{'daemon': hostaction.clean_text(x.get('daemon') or '*', 60), 'path': hostaction.clean_text(x.get('path') or '*', 200)} for x in (body.get('rules') or [])[:200]]
     alerts.set_setting(conn, AVC_NOISE, rows, actor)
     return {'ok': True, 'rules': rows}
 
@@ -1727,7 +1727,7 @@ def save_context_map(conn: Conn, body: dict, actor: str) -> dict:
         t = str(x.get('type') or '')
         if not security.SE_TYPE_RE.fullmatch(t):
             raise ValueError(f'{t[:40]} is not an SELinux type')
-        rows.append({'pattern': security.clean_path(x.get('pattern'), 'a path pattern'), 'type': t})
+        rows.append({'pattern': hostaction.clean_path(x.get('pattern'), 'a path pattern'), 'type': t})
     alerts.set_setting(conn, CONTEXT_MAP, rows, actor)
     return {'ok': True, 'rules': rows}
 
@@ -1743,7 +1743,7 @@ def context_drift(conn: Conn, host: str, fcontext: list[dict]) -> list[dict]:
 
 
 def stage_context(conn: Conn, body: dict, actor: str) -> dict:
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     m = security.measurement(conn, host) or {}
     tasks = [{'type': 'selinux-relabel', 'host': host, 'params': {'path': d['path'], 'type': d['want']}} for d in context_drift(conn, host, m.get('fcontext') or [])]
     if not tasks:
@@ -1753,7 +1753,7 @@ def stage_context(conn: Conn, body: dict, actor: str) -> dict:
 
 def stage_apparmor(conn: Conn, body: dict, actor: str) -> dict:
     """Stages AppArmor local path rules and/or profile mode changes into Changes."""
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     profile = str(body.get('profile') or '').strip()
     if not profile or not re.fullmatch(r'[A-Za-z0-9._-]+', profile):
         raise ValueError('profile must be an AppArmor profile filename such as usr.sbin.smbd')
@@ -1776,7 +1776,7 @@ def aide_watch(conn: Conn) -> list[str]:
 
 
 def save_aide_watch(conn: Conn, body: dict, actor: str) -> dict:
-    rows = sorted({security.clean_path(p, 'a path') for p in (body.get('paths') or [])[:200]})
+    rows = sorted({hostaction.clean_path(p, 'a path') for p in (body.get('paths') or [])[:200]})
     alerts.set_setting(conn, AIDE_WATCH, rows, actor)
     return {'ok': True, 'paths': rows}
 
@@ -1830,12 +1830,12 @@ finished
 def package_check(db, conn: Conn, body: dict, actor: str) -> dict:
     """Satisfied, installable or blocked for each tool, from the host's own package lists. Read only."""
     from .scriptkit import NEEDS
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     tools = ''.join(f'{w} {NEEDS[w][0]}\n' for w in TOOLS)
     script = sx.head() + PACKAGES + 'APPLY=0\n' + _tools_map() + CHECK_BODY.replace('@TOOLS@', tools)
-    res = security._run(db, host, script, ref='packages', mode='report', actor=actor, timeout=300)
+    res = hostaction.run(db, host, script, ref='packages', mode='report', actor=actor, timeout=300)
     if res['status'] != 'ok' or 'DONE' not in (res.get('output') or ''):
-        return security._result(res, 'report', 'the check did not finish: see the output', host=host)
+        return hostaction.result(res, 'report', 'the check did not finish: see the output', host=host)
     out = {m[1]: m[2] for m in re.finditer(r'^TOOL (\S+) (\S+)$', res['output'], re.M)}
     pm = re.search(r'^PM (\S+)$', res['output'], re.M)
     now = NOW()
@@ -1855,10 +1855,10 @@ def _tools_map() -> str:
 
 def bundle(db, conn: Conn, body: dict, actor: str) -> dict:
     """Runs on an online host of the same distro. The file stays on that host until someone moves it, with its checksum."""
-    host, mode = security.known_host(conn, body.get('host')), security._mode(body)
+    host, mode = hostaction.known_host(conn, body.get('host')), hostaction.mode_of(body)
     # the distro's own names, worked out on the host
     script = sx.head() + PACKAGES + sx.APPLY_ONLY + _tools_map() + 'PKGS=$(for w in ' + ' '.join(TOOLS) + '; do pkg_for "$(pm)" "$w"; done | tr "\\n" " ")\n' + BUNDLE_BODY
-    res, out = security._act(db, host, script, mode, 'bundle', actor, r'^BUNDLE ', 1800)
+    res, out = hostaction.act(db, host, script, mode, 'bundle', actor, r'^BUNDLE ', 1800)
     out.update(host=host)
     if res and mode == 'apply' and out['ok']:
         m = re.search(r'^BUNDLE (\S+) (\S+) (\d+)$', res['output'], re.M)
@@ -1869,7 +1869,7 @@ def bundle(db, conn: Conn, body: dict, actor: str) -> dict:
 def discover_mirrors(conn: Conn, host: str) -> dict:
     """Returns configured package mirrors/repositories discovered on `host` by the package inventory scan."""
     from . import pkglist
-    name = security.known_host(conn, host)
+    name = hostaction.known_host(conn, host)
     pk = pkglist.for_host(conn, name) or {}
     seen, mirrors = set(), []
     for r in pk.get('repos') or []:
@@ -1898,13 +1898,13 @@ def tile(conn: Conn, kind: str, host: str | None) -> dict:
     """Every number here was measured. A tile with nothing to read says so; it never shows zero for unread."""
     if kind.startswith('tool:'):
         from . import tbadapters
-        return tbadapters.tool_tile(conn, kind.split(':', 1)[1], security.known_host(conn, host) if host else None)
+        return tbadapters.tool_tile(conn, kind.split(':', 1)[1], hostaction.known_host(conn, host) if host else None)
     if kind not in TILES:
         raise LookupError(f'no such tile: {kind[:40]}')
-    names = [security.known_host(conn, host)] if host else [r[0] for r in conn.all('SELECT hostname FROM hosts ORDER BY hostname')]
+    names = [hostaction.known_host(conn, host)] if host else [r[0] for r in conn.all('SELECT hostname FROM hosts ORDER BY hostname')]
     if kind == 'toolbox':
         from . import tbadapters
-        return tbadapters.dashboard_summary(conn, security.known_host(conn, host) if host else None)
+        return tbadapters.dashboard_summary(conn, hostaction.known_host(conn, host) if host else None)
     if kind == 'posture':
         p = security.posture(conn, host)
         return {'state': p['state'], 'text': p['banner']}
@@ -1981,7 +1981,7 @@ def share_matrix(conn: Conn, host: str) -> dict:
     """Each share's declared clients, what the firewall really allows on its ports, and who is connected. Reads the index only."""
     from . import exposure, inframeasure, netfacts, shares, workloads
     from .steps_infra import NFS, SMB
-    name = security.known_host(conn, host)
+    name = hostaction.known_host(conn, host)
     report = exposure.host_report(netfacts.reading(conn, name), inframeasure.reading(conn, name), workloads.containers_of(conn, name), name, _router_forwards(conn))
     infra = inframeasure.reading(conn, name) or {}
     levels = {i['port']: i for i in report['items'] if i['proto'] == 'tcp'}
@@ -2004,7 +2004,7 @@ def share_matrix(conn: Conn, host: str) -> dict:
 
 
 def stage_fence(conn: Conn, body: dict, actor: str) -> dict:
-    host = security.known_host(conn, body.get('host'))
+    host = hostaction.known_host(conn, body.get('host'))
     clients = str(body.get('clients') or '').replace(' ', '')
     for part in clients.split(','):
         ipaddress.ip_network(part, strict=False)

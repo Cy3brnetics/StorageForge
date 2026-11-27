@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import alerts, backup, clamav, deploy, engine, folders, graph, hostkeys, jobs, preflight, secplus, security, vault, workloads
+from storageforge_index import alerts, backup, clamav, deploy, engine, folders, graph, hostaction, hostkeys, jobs, preflight, secplus, security, vault, workloads
 from storageforge_index.db import Database
 from storageforge_index.remote import Transport
 from storageforge_index.scanner import ScanOptions, scan_host
@@ -520,7 +520,7 @@ class SecurityActions(Base):
         self.snap('tank/shares@b')
         with self.zstate.open('a') as f:
             f.write('tank/shares\n')
-        with mock.patch.object(security, '_b64text', lambda s: base64.b64decode(s).decode()):
+        with mock.patch.object(hostaction, 'b64text', lambda s: base64.b64decode(s).decode()):
             dry = self.post('/api/security/worm/freeze', host='nas', target='tank/shares', mode='report')
             self.assertEqual(dry.status_code, 200, dry.get_data(as_text=True))
             self.assertIsNone(self.hold_status())
