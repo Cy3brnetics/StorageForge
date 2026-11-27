@@ -17,13 +17,13 @@ import re
 
 from . import netshares
 from .netshares import Driver, Field
-from .rclone import LIB
+from .rclone import LIB, SERVE_LIB
 
 BUCKET = re.compile(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]')
 FILE = re.compile(r'/[A-Za-z0-9_.+@:/-]{1,300}')       # a path in a unit: no space and no % or quote that systemd would read
 DEFAULT_PORT = 9000
 
-BASH = LIB + r"""
+BASH = LIB + SERVE_LIB + r"""
 S3_DIR=${SF_S3_DIR:-/etc/storageforge/s3}
 s3_secret_keys() { # SECRET FILE -> the access key id and the secret key in it, comma separated, only if both are plain
   local id key
@@ -33,7 +33,7 @@ s3_secret_keys() { # SECRET FILE -> the access key id and the secret key in it, 
 }
 s3_slug() { printf "%s" "$1" | tr -c "A-Za-z0-9" "-" | sed "s/--*/-/g; s/^-//; s/-$//"; }
 server_s3() {
-  local tlsargs i idx=() ports=() keep=() keepf=() name port tls cert key unit conf envf src keys body changed started f dup
+  local tlsargs i idx=() ports=() keep=() keepf=() name port tls cert key unit conf envf src keys body changed started f dup rc
   mapfile -t idx < <(indices_of S3)
   if ((!${#idx[@]})); then
     if compgen -G "/etc/systemd/system/storageforge-s3-*" >/dev/null || compgen -G "$S3_DIR/*" >/dev/null; then
@@ -70,10 +70,10 @@ upstreams = \"$name=${E_PATH[$i]}\""
         conflict "the vault secret $src is not on this host, or lacks plain access_key_id and secret_access_key lines: $unit is not started without keys (rclone would serve $name to anyone)"
         continue
       fi
-      if [[ -e $envf && $(cat "$envf") == "RCLONE_AUTH_KEY=$keys" ]]; then ok "$envf"
-      else (umask 077; mkdir -p "$S3_DIR"; printf "RCLONE_AUTH_KEY=%s\n" "$keys" >"$envf.new" && mv -f -- "$envf.new" "$envf") && doing "wrote the access keys to $envf (root only)" && changed=1
-      fi
+      rc=0; rc_login_file "$envf" "RCLONE_AUTH_KEY=$keys" "the access keys to $envf" || rc=$?
       keys=
+      if ((rc == 2)); then continue; fi
+      if ((rc == 0)); then changed=1; fi
     elif [[ -e $envf ]]; then ok "$envf (the keys are checked in an apply, against the vault secret $src)"
     else missing "$envf (the access keys from the vault secret $src)"; fi
     tlsargs=
@@ -98,12 +98,7 @@ RestartSec=10
 
 [Install]
 WantedBy=multi-user.target"
-    unit_file "$unit" "$body" && changed=1
-    if ((APPLY)); then
-      if systemctl is-active -q "$unit"; then
-        ((changed)) && { systemctl restart "$unit" || conflict "$unit did not start again: journalctl -u $unit"; }
-      else systemctl enable --now "$unit" >/dev/null 2>&1 || conflict "$unit did not start: journalctl -u $unit"; fi
-    else systemctl is-active -q "$unit" 2>/dev/null && ok "$unit running" || missing "$unit is not running"; fi
+    rc_serve_unit "$unit" "$body" "$changed"
     open_port "S3 $name" "$port/tcp" "${E_CLIENTS[$i]}"
   done
   drop_units storageforge-s3- "${keep[@]}"

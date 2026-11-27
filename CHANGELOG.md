@@ -9,6 +9,10 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 
 ### Changed
 - An archive step's Ansible task now checks the archive by reading it back even when "verify" is cleared, as the plan's script already did, since it runs the same function. A playbook task that stops at a check now fails with the step's own `conflict:` line where some of the old copies printed their own text or `unchanged` (BE-76).
+- A WebDAV, S3 or rclone serve share's server now starts, restarts and reports its serve unit the way the WebDAV share already did. An S3 share's apply now says when its unit is running, and its check says "is not running yet". An rclone serve share whose unit fails to restart after a change now reports a conflict ("did not start again") where before the failure was silent. A login file of any of the three is written as the rclone serve share wrote it: into a folder only root can open, flushed to disk before it is swapped in, and the log says "write FILE (root only)" then "wrote FILE". An S3 share whose access key file cannot be written now reports a conflict and is not started, where before nothing was said. No unit text changes, so no share restarts on upgrade (BE-77).
+
+### Internal
+- The WebDAV, S3 and rclone serve shares write their login file and their serve unit through `rc_login_file` and `rc_serve_unit` in `rclone.SERVE_LIB`, beside the rclone library. Each share kind still builds its own unit text, byte for byte as before (BE-77).
 
 ## 0.6.7 — 2026-11-27
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from test_tasks import Fleet
 
-from storageforge_index import netshares, shares
+from storageforge_index import netshares, rclone, share_rclone, share_s3, share_webdav, shares
 
 SHARE = {'protocol': 'RCLONE', 'name': 'gdrive', 'path': '/mnt/pool/gdrive-cache', 'clients': '10.0.0.0/24',
          'settings': {'backend': 'drive', 'remote_path': 'Backups/nas', 'options': 'scope=drive', 'secret': 'gd-rclone', 'crypt': True,
@@ -99,6 +99,61 @@ class RcloneShare(Fleet):
         self.assertIn('rclone, webdav', out)
         self.assertNotIn('unbound variable', out)
         self.assertNotIn('command not found', out)
+
+
+STUBS = r"""
+set -euo pipefail
+ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; doing() { echo "doing: $*"; }; conflict() { echo "conflict: $*"; }
+durable() { :; }; act() { if ((APPLY)); then doing "$*"; return 0; fi; missing "would: $*"; return 1; }
+unit_file() { if [[ -e $T/$1 && $(cat "$T/$1") == "$2" ]]; then return 1; fi; ((APPLY)) && printf "%s\n" "$2" >"$T/$1"; ((APPLY)); }
+"""
+
+
+class ServeLibrary(unittest.TestCase):
+    """rclone.SERVE_LIB: the login file and the serve unit of the WebDAV, S3 and rclone serve shares, written in one place."""
+
+    def tmpdir(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return Path(d.name)
+
+    def bash(self, tmp, body, restart_ok=True):
+        (tmp / 'systemctl').write_text('#!/bin/bash\necho "systemctl $*" >>"$T/calls"\n'
+                                       f'case $1 in is-active) [[ -e $T/active ]] ;; restart) exit {0 if restart_ok else 1} ;; enable) touch "$T/active" ;; esac\n')
+        (tmp / 'systemctl').chmod(0o755)
+        env = {**os.environ, 'T': str(tmp), 'PATH': f'{tmp}:{os.environ["PATH"]}', 'APPLY': '1'}
+        r = subprocess.run(['bash', '-s'], input=STUBS + rclone.SERVE_LIB + body, env=env, capture_output=True, text=True, timeout=60)
+        return r.stdout + r.stderr
+
+    def test_the_login_file_is_root_only_and_rewritten_only_when_it_differs(self):
+        tmp = self.tmpdir()
+        f = tmp / 'login' / 'a.env'
+        out = self.bash(tmp, f'APPLY=1; rc=0; rc_login_file {f} "K=1" || rc=$?; echo rc=$rc; rc=0; rc_login_file {f} "K=1" || rc=$?; echo rc=$rc\n'
+                             f'APPLY=0; rc=0; rc_login_file {f} "K=2" || rc=$?; echo rc=$rc\n')
+        self.assertIn('rc=0\n', out)
+        self.assertEqual(out.count('rc=1\n'), 2, out)
+        self.assertIn('would: write', out)
+        self.assertEqual(f.read_text(), 'K=1\n')
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(f.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_a_serve_unit_restarts_when_what_it_reads_changed_and_says_so_when_it_cannot(self):
+        tmp = self.tmpdir()
+        self.bash(tmp, 'rc_serve_unit u.service "body" 0\n')
+        self.assertEqual((tmp / 'u.service').read_text(), 'body\n')
+        self.assertIn('systemctl enable --now u.service', (tmp / 'calls').read_text())
+        out = self.bash(tmp, 'rc_serve_unit u.service "body" 0\n')
+        self.assertNotIn('restart', out + (tmp / 'calls').read_text())
+        out = self.bash(tmp, 'rc_serve_unit u.service "body" 1\n', restart_ok=False)
+        self.assertIn('systemctl restart u.service', (tmp / 'calls').read_text())
+        self.assertIn('conflict: u.service did not start again', out)
+
+    def test_the_three_share_kinds_write_through_it(self):
+        for mod in (share_webdav, share_s3, share_rclone):
+            self.assertIn(rclone.SERVE_LIB, mod.BASH)
+            self.assertIn('rc_serve_unit "$unit" "$body"', mod.BASH)
+            self.assertIn('rc_login_file ', mod.BASH)
+            self.assertNotIn('systemctl restart', mod.BASH.replace(rclone.SERVE_LIB, '').replace(rclone.LIB, ''))
 
 
 if __name__ == '__main__':

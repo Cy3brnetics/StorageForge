@@ -151,6 +151,32 @@ rc_drop_unit() { # UNIT -> stopped, disabled and removed
 }
 """
 
+# Shared by the three share kinds rclone serves (share_webdav.py, share_s3.py, share_rclone.py): the login file a serve unit reads and
+# the unit itself. They call the share script helpers (unit_file, act, durable), so they sit apart from LIB, which the rclone-mount
+# step also runs in its Ansible task without those. Each share kind builds its own unit text; this writes it as given.
+SERVE_LIB = r"""
+rc_login_file() { # FILE BODY [WHAT] -> the login a serve unit reads, root only, in a folder only root opens. 0: written now, 1: as it was (or a check), 2: could not (said why)
+  local dest=$1 body=$2 dir=${1%/*} tmp
+  if [[ -e $dest && $(cat "$dest") == "$body" ]]; then ok "$dest"; return 1; fi
+  act "write ${3:-$dest} (root only)" || return 1
+  (umask 077; mkdir -p "$dir") && chmod 700 "$dir"
+  if tmp=$(mktemp "$dir/.${dest##*/}.XXXXXX") && printf "%s\n" "$body" >"$tmp" && chmod 600 "$tmp" && durable "$tmp" && mv -f -- "$tmp" "$dest"; then
+    ok "wrote $dest"; return 0
+  fi
+  rm -f -- "${tmp:-}"; conflict "could not write $dest"; return 2
+}
+rc_serve_unit() { # UNIT BODY CHANGED -> the serve unit written as given, restarted when it or what it reads CHANGED, enabled and running
+  local unit=$1 changed=${3:-0}
+  unit_file "$unit" "$2" && changed=1
+  if ((APPLY)); then
+    if ((changed)) && systemctl is-active -q "$unit"; then systemctl restart "$unit" || conflict "$unit did not start again: journalctl -u $unit"; fi
+    systemctl is-active -q "$unit" || systemctl enable --now "$unit" >/dev/null 2>&1 || conflict "$unit did not start: journalctl -u $unit"
+  fi
+  if systemctl is-active -q "$unit" 2>/dev/null; then ok "$unit running"; elif ((!APPLY)); then missing "$unit is not running yet"; fi
+  return 0
+}
+"""
+
 BASH = LIB + r"""
 t_rclone_mount() { local name=$1 backend=$2 rpath=$3 opts=$4 secret=$5 crypt=$6 csecret=$7 fnenc=${8:-standard} target=$9 owner=${10:-root} cache=${11:-writes} state=${12:-present}
   local unit conf=${SF_RCLONE_DIR:-/etc/storageforge/rclone}/$1.conf remote rc

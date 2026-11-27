@@ -18,14 +18,14 @@ import re
 
 from . import netshares
 from .netshares import Driver, Field
-from .rclone import LIB
+from .rclone import LIB, SERVE_LIB
 
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,40}')
 CERT_PATH = re.compile(r'/[A-Za-z0-9_./@+-]{1,300}')
 ADDRESS = re.compile(r'[0-9.:]+(/[0-9]+)?')    # what the firewall helper (cidrs in shares.py) keeps of a clients list
 DEFAULT_PORT = 8088
 
-BASH = LIB + r"""
+BASH = LIB + SERVE_LIB + r"""
 WEBDAV_DIR=${SF_WEBDAV_DIR:-/etc/storageforge/webdav}
 WEBDAV_NAME_RE="^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}\$"
 WEBDAV_USER_RE="^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}\$"
@@ -40,7 +40,7 @@ webdav_prune() { # NAME... -> htpasswd files of shares the design no longer has 
   return 0
 }
 server_webdav() {
-  local i idx=() keep=() ports=" " name path port ro cert key sec unit htp src body bin extra chg units=()
+  local i idx=() keep=() ports=" " name path port ro cert key sec unit htp src body bin extra chg rc units=()
   mapfile -t idx < <(indices_of WEBDAV)
   if ((!${#idx[@]})); then
     if compgen -G "/etc/systemd/system/storageforge-webdav-*" >/dev/null || [[ -n $(find "$WEBDAV_DIR" -maxdepth 1 -name "*.htpasswd" 2>/dev/null) ]]; then
@@ -69,11 +69,9 @@ server_webdav() {
       src=$(secret "$sec")
       if [[ -z $src ]]; then conflict "the vault secret $sec (the users of $name) is not on this host: deploy from StorageForge, which brings it"; continue; fi
       if ! grep -qE "^[^:#[:space:]]+:[^[:space:]]+\$" "$src"; then conflict "the vault secret $sec has no user:hash line: it is an htpasswd file (htpasswd -nB user)"; continue; fi
-      if [[ -e $htp ]] && cmp -s -- "$src" "$htp"; then ok "$htp"
-      else
-        (umask 077; mkdir -p "$WEBDAV_DIR") && chmod 700 "$WEBDAV_DIR" && install -m 600 -- "$src" "$htp" && doing "wrote $htp (root only)" && chg=1 \
-          || { conflict "could not write $htp"; continue; }
-      fi
+      rc=0; rc_login_file "$htp" "$(cat -- "$src")" || rc=$?
+      if ((rc == 2)); then continue; fi
+      if ((rc == 0)); then chg=1; fi
     elif [[ -e $htp ]]; then ok "$htp"; else missing "would write $htp from the vault secret $sec (root only)"; fi
     extra=
     if [[ $ro == 1 ]]; then extra+=" --read-only"; fi
@@ -94,12 +92,7 @@ NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target"
-    unit_file "$unit" "$body" && chg=1
-    if ((APPLY)); then
-      if ((chg)) && systemctl is-active -q "$unit"; then systemctl restart "$unit" || conflict "$unit did not start again: journalctl -u $unit"; fi
-      systemctl is-active -q "$unit" || systemctl enable --now "$unit" >/dev/null 2>&1 || conflict "$unit did not start: journalctl -u $unit"
-    fi
-    if systemctl is-active -q "$unit" 2>/dev/null; then ok "$unit running"; elif ((!APPLY)); then missing "$unit is not running yet"; fi
+    rc_serve_unit "$unit" "$body" "$chg"
     open_port "WebDAV $name" "$port/tcp" "${E_CLIENTS[$i]}"
   done
   drop_units storageforge-webdav- ${units[@]+"${units[@]}"}

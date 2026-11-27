@@ -24,7 +24,7 @@ SAFE_PATH = re.compile(r'/[A-Za-z0-9_./+@: -]*')
 ADDRESS = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,200}')
 SECRET_KEYS = rclone.SECRET_KEYS
 
-BASH = rclone.LIB + r"""
+BASH = rclone.LIB + rclone.SERVE_LIB + r"""
 RCLONE_DIR=${SF_RCLONE_DIR:-/etc/storageforge/rclone}
 RCS_CHANGED=0
 rcs_client_name() { # share index -> the rclone remote name of one client mount: server, share and mount point keep two mounts apart
@@ -41,7 +41,7 @@ rcs_drop_files() { # KEEP... -> sf-serve-* files of shares that are no longer in
   return 0
 }
 rcs_access() { # SERVE_AS SECRET NAME -> the file with the client login the unit reads, root only. RCS_CHANGED=1 when rewritten, 2 when it cannot be made
-  local as=$1 sname=$2 n=$3 src dest body line u p tmp re_u="^[A-Za-z0-9._@-]{1,64}$" re_p="^[A-Za-z0-9/+=._@-]{1,200}$" re_h="^[A-Za-z0-9._@-]{1,64}:[^[:space:]]{3,200}$"
+  local as=$1 sname=$2 n=$3 src dest body line u p rc=0 re_u="^[A-Za-z0-9._@-]{1,64}$" re_p="^[A-Za-z0-9/+=._@-]{1,200}$" re_h="^[A-Za-z0-9._@-]{1,64}:[^[:space:]]{3,200}$"
   case $as in webdav|http) dest=$RCLONE_DIR/sf-serve-$n.htpasswd ;; *) dest=$RCLONE_DIR/sf-serve-$n.env ;; esac
   MANAGED_FILES+=("$dest")
   [[ -n $sname ]] || { conflict "the share needs a vault secret with the login clients use"; return 2; }
@@ -61,16 +61,13 @@ rcs_access() { # SERVE_AS SECRET NAME -> the file with the client login the unit
       if [[ $as == sftp ]]; then body=$(printf "RCLONE_USER=\"%s\"\nRCLONE_PASS=\"%s\"" "$u" "$p"); else body=$(printf "RCLONE_AUTH_KEY=\"%s,%s\"" "$u" "$p"); fi
       u= p= line= ;;
   esac
-  if [[ -e $dest && $(cat "$dest") == "$body" ]]; then ok "$dest"; return 0; fi
-  act "write $dest (root only)" || return 0
-  (umask 077; mkdir -p "$RCLONE_DIR") && chmod 700 "$RCLONE_DIR"
-  if tmp=$(mktemp "$RCLONE_DIR/.$n.XXXXXX") && printf "%s\n" "$body" >"$tmp" && chmod 600 "$tmp" && durable "$tmp" && mv -f -- "$tmp" "$dest"; then
-    RCS_CHANGED=1; ok "wrote $dest"; return 0
-  fi
-  rm -f -- "${tmp:-}"; conflict "could not write $dest"; return 2
+  rc_login_file "$dest" "$body" || rc=$?
+  body=
+  case $rc in 0) RCS_CHANGED=1 ;; 2) return 2 ;; esac
+  return 0
 }
 server_rclone() {
-  local i idx=() keep=() n rn conf unit dest bin remote args body changed rc re_p="^/[A-Za-z0-9_./+@: -]*$" re_n="^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$"
+  local i idx=() keep=() n rn conf unit dest bin remote args body rc re_p="^/[A-Za-z0-9_./+@: -]*$" re_n="^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$"
   local backend rpath opts secret crypt csecret as port asecret ro cache envline
   mapfile -t idx < <(indices_of RCLONE)
   if ((!${#idx[@]})); then
@@ -121,12 +118,7 @@ RequiresMountsFor=${E_PATH[$i]}
 Type=simple"
     [[ -z $envline ]] || body+=$'\n'"$envline"
     body+=$'\n'"ExecStart=$bin serve $as \"$remote\" $args"$'\n'"Restart=on-failure"$'\n'"RestartSec=15"$'\n\n'"[Install]"$'\n'"WantedBy=multi-user.target"
-    changed=$RCS_CHANGED; unit_file "$unit" "$body" && changed=1
-    if ((APPLY)); then
-      if ((changed)) && systemctl is-active -q "$unit"; then systemctl restart "$unit" 2>/dev/null || true; fi
-      systemctl is-active -q "$unit" || systemctl enable --now "$unit" >/dev/null 2>&1 || conflict "$unit did not start: journalctl -u $unit"
-    fi
-    if systemctl is-active -q "$unit" 2>/dev/null; then ok "$unit running"; elif ((!APPLY)); then missing "$unit is not running yet"; fi
+    rc_serve_unit "$unit" "$body" "$RCS_CHANGED"
     open_port "rclone serve $n" "$port/tcp" "${E_CLIENTS[$i]}"
   done
   drop_units storageforge-rclone-serve- "${keep[@]/#sf-serve-/storageforge-rclone-serve-}"
