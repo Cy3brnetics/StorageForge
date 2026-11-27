@@ -2025,6 +2025,52 @@ class HostAccessTests(DBCase):
         with self.assertRaisesRegex(access.RemoteError, 'did not accept'):      # a password sudo does check is still refused
             access._finish(wrong, 'pw', 'nas', 'rpi', 'scan')
 
+    def test_sudo_run_over_a_vault_key_keeps_the_key_in_its_own_agent_and_the_password_on_stdin(self):
+        # BE-61: the scan key and an admin's vault key both log in through keyinstall.key_session: the key goes into an
+        # ephemeral agent under the enclave task 'access', ssh takes only a pinned host key and no ~/.ssh/config, the
+        # connection is closed after, and the password reaches sudo on stdin and never the command line.
+        import contextlib
+        from unittest import mock
+        from storageforge_index import access, hostkeys, keyinstall, remote
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            v.generate_key('fleet')
+            v.generate_key('adm')
+            v.bind('fleet', '10.0.0.5', 'scan', actions='scan')
+        log = []
+        real = vault.Vault.decrypt_key
+
+        def decrypt(v, kid, task=None):
+            log.append(('task', task))
+            return real(v, kid, task)
+
+        @contextlib.contextmanager
+        def agent(key, ttl):
+            log.append(('agent', ttl))
+            yield '/run/agent.sock'
+
+        def fake_run(argv, **kw):
+            log.append(('ssh', argv, kw.get('input')))
+            return subprocess.CompletedProcess(argv, 0, 'done', '')
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_DATA_DIR': str(self.tmp)}), \
+             mock.patch.object(hostkeys, 'require_confirmed', lambda *a: None), \
+             mock.patch.object(vault.Vault, 'decrypt_key', decrypt), mock.patch.object(keyinstall, 'ephemeral_agent', agent), \
+             mock.patch.object(remote.Transport, 'close', lambda t: log.append(('close',))), \
+             mock.patch.object(access.subprocess, 'run', fake_run):
+            scan = access.sudo_run(self.db, self.conn, 'nas', lambda u: f'echo {u}', 'hunter2')
+            admin = access.sudo_run(self.db, self.conn, 'nas', lambda u: 'id', 'hunter2', admin_user='root2', admin_key='adm')
+            with self.assertRaisesRegex(ValueError, 'the vault has no key named nope'):
+                access.sudo_run(self.db, self.conn, 'nas', lambda u: 'id', 'hunter2', admin_user='root2', admin_key='nope')
+        self.assertEqual((scan['via'], admin['via']), ('scan', 'root2 (key adm)'))
+        self.assertEqual([e[0] for e in log], ['task', 'agent', 'ssh', 'close'] * 2)
+        self.assertEqual([e[1] for e in log if e[0] in ('task', 'agent')], ['access', 120, 'access', access.TIMEOUT + 30])
+        for (_, argv, stdin), login in zip([e for e in log if e[0] == 'ssh'], ('scan@10.0.0.5', 'root2@10.0.0.5')):
+            self.assertEqual(stdin, 'hunter2\n')
+            self.assertNotIn('hunter2', ' '.join(argv))
+            self.assertIn(login, argv)
+            for opt in ('StrictHostKeyChecking=yes', 'IdentityAgent=/run/agent.sock', 'GlobalKnownHostsFile=/dev/null'):
+                self.assertIn(opt, argv)
+            self.assertEqual(argv[1:3], ['-F', '/dev/null'])
+
     def test_adopt_binds_one_host_and_only_while_it_works(self):
         from unittest import mock
         from storageforge_index import deploy

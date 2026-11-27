@@ -25,9 +25,9 @@ from pathlib import Path
 
 from . import health
 from .db import epoch
-from .keyinstall import PASSWORD_AUTH_OPTS, askpass_env, validate
-from .remote import READONLY_DIR, RemoteError, Transport, child_env
-from .runner import connect_address, ephemeral_agent, known_hosts_path, runtime_dir
+from .keyinstall import PASSWORD_AUTH_OPTS, askpass_env, key_session, validate
+from .remote import READONLY_DIR, RemoteError, child_env
+from .runner import connect_address, known_hosts_path, runtime_dir
 from .vault import NoBinding, Vault
 
 GROUP = 'storageforge-scan'
@@ -178,6 +178,12 @@ def grant(db, conn, host: str, password: str, admin_user: str | None = None, rem
     return res
 
 
+def _sudo_over_key(v, key_id: int, host: str, user: str, port: int, sudo: str, password: str, ttl: int) -> subprocess.CompletedProcess:
+    """sudo run as user, logged in with a vault key (keyinstall.key_session); the password goes to sudo -S on stdin only."""
+    with key_session(v, key_id, 'access', host, user, port, ttl=ttl) as t:
+        return subprocess.run(t.argv(sudo), input=password + '\n', capture_output=True, text=True, timeout=TIMEOUT, env=child_env())
+
+
 def sudo_run(db, conn, host: str, make_script, password: str, admin_user: str | None = None,
              admin_key: str | None = None) -> dict:
     """Run a root script on host once, with sudo: make_script(scan_user) -> script, scan_user None when no scan key
@@ -206,14 +212,7 @@ def sudo_run(db, conn, host: str, make_script, password: str, admin_user: str | 
                 'sudo -S -p "" sh -c ' + shlex.quote('exec </dev/null\n' + script))
         if b and (not admin_user or admin_user == b.user):
             # the scan user's own sudo rights, connecting with its vault key
-            with ephemeral_agent(v.decrypt_key(b.key_id, 'access'), ttl=120) as sock:
-                t = Transport(host=host, user=b.user, port=b.port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                              isolated=True, strict=True)
-                try:
-                    p = subprocess.run(t.argv(sudo), input=password + '\n', capture_output=True, text=True,
-                                       timeout=TIMEOUT, env=child_env())
-                finally:
-                    t.close()
+            p = _sudo_over_key(v, b.key_id, host, b.user, b.port, sudo, password, ttl=120)
             return {'host': host, 'port': port, 'user': b.user, 'via': b.user, **_finish(p, password, host, b.user, 'scan')}
         if admin_key:         # an admin account with a key from the vault
             if not admin_user:
@@ -222,14 +221,7 @@ def sudo_run(db, conn, host: str, make_script, password: str, admin_user: str | 
             kid = conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': admin_key})
             if kid is None:
                 raise ValueError(f'the vault has no key named {admin_key}')
-            with ephemeral_agent(v.decrypt_key(kid, 'access'), ttl=TIMEOUT + 30) as sock:
-                t = Transport(host=host, user=admin_user, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                              isolated=True, strict=True)
-                try:
-                    p = subprocess.run(t.argv(sudo), input=password + '\n', capture_output=True, text=True,
-                                       timeout=TIMEOUT, env=child_env())
-                finally:
-                    t.close()
+            p = _sudo_over_key(v, kid, host, admin_user, port, sudo, password, ttl=TIMEOUT + 30)
             return {'host': host, 'port': port, 'user': b.user if b else None, 'via': f'{admin_user} (key {admin_key})',
                     **_finish(p, password, host, admin_user, 'key')}
     # an admin account: password login (askpass answers ssh once), then sudo with the same password on stdin

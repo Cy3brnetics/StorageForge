@@ -6,6 +6,7 @@ file scans use, so a later scan fails if the host key changes.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -46,6 +47,22 @@ def askpass_env(password: str) -> dict:
             'STORAGEFORGE_ASKPASS_SECRET': password}
 
 
+@contextlib.contextmanager
+def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: int, ttl: int):
+    """Log in to user@host with the vault key key_id and yield the Transport, for rotation, key install and sudo access. The key
+    goes only into an ephemeral agent of its own for ttl seconds (task is what the key enclave counts it under), ssh reads no
+    ~/.ssh/config (isolated) and takes only a host key already in the vault's known_hosts (strict: a login here never pins one),
+    and the connection is closed when the block ends. The caller looks the key up and says which key is missing, runs its command
+    (t.run, or subprocess on t.argv with sudo's password on stdin, never on a command line) and maps the errors."""
+    with ephemeral_agent(v.decrypt_key(key_id, task), ttl=ttl) as sock:
+        t = Transport(host=host, user=user, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()),
+                      isolated=True, connect_timeout=10, strict=True)
+        try:
+            yield t
+        finally:
+            t.close()
+
+
 def validate(host: str, user: str, port: int) -> None:
     if not HOST.fullmatch(host) or host.startswith('-'):
         raise ValueError('host must be a hostname or IP address')
@@ -63,15 +80,11 @@ def key_login_works(db, conn, key_name: str, host: str, user: str, port: int = 2
         key_id = conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': key_name})
         if key_id is None:
             raise VaultError(f'No key named {key_name}')
-        with ephemeral_agent(v.decrypt_key(key_id, 'access'), ttl=60) as sock:
-            t = Transport(host=host, user=user, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                          isolated=True, connect_timeout=10, strict=True)   # a probe never pins a host key
+        with key_session(v, key_id, 'access', host, user, port, ttl=60) as t:     # strict: a probe never pins a host key
             try:
                 return t.run('true', timeout=30) is not None
             except (RemoteError, subprocess.TimeoutExpired):
                 return False
-            finally:
-                t.close()
 
 
 FROM_ENV = 'STORAGEFORGE_SSH_FROM'       # the addresses or networks the controller logs in from, as hosts see them: from= on every key line

@@ -17,6 +17,7 @@ from storageforge_index import rotation
 from storageforge_index.vault import AuditLog, Vault
 
 SECRET = 'r' * 40
+REAL_RUN = rotation._run          # the setUp below replaces it with the stand-in fleet
 
 
 class Fleet:
@@ -144,6 +145,38 @@ class Rotation(unittest.TestCase):
         with mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': 'n' * 40}):
             with Vault(self.db, self.conn).unlock() as v:
                 self.assertEqual(len(v.list_keys()), 2)
+
+
+    def test_a_rotation_login_goes_through_the_shared_vault_key_session(self):
+        # BE-61: _run logs in with keyinstall.key_session under the enclave task 'rotate', to a pinned host key only, closes the
+        # connection after, and names the account in a RotationError when the login fails.
+        import contextlib
+        from storageforge_index import keyinstall, remote
+        log = []
+        real = Vault.decrypt_key
+
+        @contextlib.contextmanager
+        def agent(key, ttl):
+            log.append(('agent', ttl))
+            yield '/run/agent.sock'
+
+        def run(t, command, timeout=120):
+            log.append(('run', t.argv(command), timeout))
+            raise remote.RemoteError('Permission denied (publickey)')
+        place = {'address': '10.0.0.5', 'host': 'nas', 'user': 'scan', 'port': 2222}
+        with mock.patch.object(Vault, 'decrypt_key', lambda v, kid, task=None: log.append(('task', task)) or real(v, kid, task)), \
+             mock.patch.object(keyinstall, 'ephemeral_agent', agent), mock.patch.object(remote.Transport, 'run', run), \
+             mock.patch.object(remote.Transport, 'close', lambda t: log.append(('close',))), Vault(self.db, self.conn).unlock() as v:
+            with self.assertRaisesRegex(rotation.RotationError, r'^scan@nas: Permission denied'):
+                REAL_RUN(v, self.conn, 'fleet', place, 'echo ok')
+            with self.assertRaisesRegex(rotation.RotationError, 'no key named nope'):
+                REAL_RUN(v, self.conn, 'nope', place, 'echo ok')
+        self.assertEqual([e[0] for e in log], ['task', 'agent', 'run', 'close'])
+        self.assertEqual((log[0][1], log[1][1], log[2][2]), ('rotate', 120, 60))
+        argv = log[2][1]
+        for opt in ('StrictHostKeyChecking=yes', 'IdentityAgent=/run/agent.sock', 'ConnectTimeout=10', 'scan@10.0.0.5'):
+            self.assertIn(opt, argv)
+        self.assertEqual(argv[argv.index('-p') + 1], '2222')
 
 
 class AuthorizedKeysLines(unittest.TestCase):
