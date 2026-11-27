@@ -869,6 +869,102 @@ def cmd_vm(args) -> int:
     return 2
 
 
+def cmd_cloudinit(args) -> int:
+    """`storageforge-index cloudinit ...`: cloud-init templates, through the functions the web uses (cloudinit_store.py). Saves and
+    removes are audited in the CLI's actor format, with the name, the version and the hash, never the body."""
+    from . import cloudinit, cloudinit_store as store
+    db, conn = open_db(args)
+    with closing(conn):
+        return _cloudinit(args, db, conn, cloudinit, store)
+
+
+def _cloudinit(args, db, conn, cloudinit, store) -> int:
+    a = args.ci_cmd
+    try:
+        if a == 'list':
+            for t in store.listing(conn, removed=args.removed):
+                if t['builtin']:
+                    print(f'{t["name"]:<24} {"":<5} {t["note"]}')
+                    continue
+                gone = '  (removed)' if t['removed_at'] else ''
+                uses = f'  used by {t["used_by"]} saved plan{"" if t["used_by"] == 1 else "s"}' if t['used_by'] else ''
+                print(f'{t["name"]:<24} v{t["current_version"]:<4} {when(t["newest"]["created_at"])} {t["newest"]["author"]}'
+                      + (f'  {t["note"]}' if t['note'] else '') + uses + gone)
+            return 0
+        if a == 'show':
+            t = store.get(conn, args.name, args.version)
+            if t['builtin']:
+                print(json.dumps(t, indent=2) if args.json else f'{t["name"]}: {t["note"]} ({", ".join(t["flavours"])})')
+                return 0
+            if args.json:
+                print(json.dumps(t['template'], indent=2, ensure_ascii=False))
+                return 0
+            print(f'{t["name"]} v{t["version"]}' + ('  (removed)' if t['removed_at'] else ''))
+            for v in t['versions']:
+                print(f'  v{v["version"]:<4} {when(v["created_at"])} {v["author"]:<12} {v["sha256"][:12]}' + (f'  {v["note"]}' if v['note'] else ''))
+            print(json.dumps(t['template'], indent=2, ensure_ascii=False))
+            return 0
+        if a == 'save':
+            import yaml
+            with open(args.file, encoding='utf-8') as f:
+                text = f.read(1 << 20)
+            body = yaml.safe_load(text)         # JSON is YAML too
+            if not isinstance(body, dict):
+                raise ValueError(f'{args.file} does not hold a template: an object of its fields, in JSON or YAML')
+            res = store.save(conn, args.name, body, f'cli:{os.environ.get("USER", "?")}', args.note or '')
+            _audit(db, conn, None, 'cloudinit.template.save', name=res['name'], version=res['version'], sha256=res['sha256'])
+            for w in res['warnings']:
+                print(f'warn: {w}', file=sys.stderr)
+            print(f'saved {res["name"]} v{res["version"]} (sha256 {res["sha256"]})')
+            return 0
+        if a == 'remove':
+            if args.version:
+                res = store.delete_version(conn, args.name, args.version)
+                _audit(db, conn, None, 'cloudinit.template.remove', name=res['name'], version=res['version'])
+                print(f'deleted {res["name"]} v{res["version"]}')
+                return 0
+            res = store.remove(conn, args.name, f'cli:{os.environ.get("USER", "?")}')
+            _audit(db, conn, None, 'cloudinit.template.remove', name=res['name'])
+            print(f'removed {res["name"]}: {res["message"]}')
+            return 0
+        if a == 'compare':
+            for line in store.compare(conn, args.name, args.a, args.b)['changes']:
+                print(line)
+            return 0
+        if a == 'render':
+            name, _, ver = args.name.partition('@')
+            if ver and not ver.isdigit():
+                raise ValueError(f'{args.name}: give NAME or NAME@VERSION')
+            vm = {'name': args.vm} if args.vm else {}
+            r = store.preview(conn, name=name, version=int(ver) if ver else None, target=args.target, values=_kv(args.set), vm=vm)
+            for it in r['items']:
+                print(f'{it["level"]}: {it["text"]}', file=sys.stderr)
+            if r['qm']:
+                print('qm set ' + ' '.join(r['qm']['set']) + (f'   (--sshkeys a file holding: {r["qm"]["sshkeys"]})' if r['qm']['sshkeys'] else ''))
+            files = {k: v for k, v in r['files'].items() if v is not None}
+            if args.out:
+                os.makedirs(args.out, mode=0o700, exist_ok=True)
+                for k, v in files.items():
+                    with open(os.path.join(args.out, k), 'w', encoding='utf-8') as f:
+                        f.write(v)
+                    print(f'wrote {os.path.join(args.out, k)} (sha256 {r["sha256"][k]})')
+                if r['slots']:
+                    print(f'the slots stay as markers: {", ".join(r["slots"])}')
+                return 0
+            for k, v in files.items():
+                print(f'--- {k} (sha256 {r["sha256"][k]})')
+                print(v, end='' if v.endswith('\n') else '\n')
+            return 0
+    except cloudinit.TemplateError as exc:
+        for p in exc.problems:
+            print(p, file=sys.stderr)
+        return 1
+    except (ValueError, LookupError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 2
+
+
 def _first_user(conn, host: str) -> str | None:
     """The account of the first person on a host: the lowest UID from 1000, as a VM login name allows."""
     from . import hostconfig
@@ -2280,6 +2376,33 @@ def build_parser() -> argparse.ArgumentParser:
     vcp.add_argument('--keep-macs', action='store_true', help='keep the MAC addresses (run only one of the two)')
     vcp.add_argument('--plan', help='the plan name')
     vm.set_defaults(fn=cmd_vm)
+
+    ci = sub.add_parser('cloudinit', help='cloud-init templates for new VMs: list, show, save, remove, compare and render them')
+    cis = ci.add_subparsers(dest='ci_cmd', required=True)
+    cis.add_parser('list', help='Login only and your templates, with the saved plans that use each').add_argument(
+        '--removed', action='store_true', help='removed templates too')
+    x = cis.add_parser('show', help="a template's versions and one version's body (the newest by default)")
+    x.add_argument('name')
+    x.add_argument('--version', type=int, metavar='N')
+    x.add_argument('--json', action='store_true', help='only the body, as JSON')
+    x = cis.add_parser('save', help='save FILE (JSON or YAML of the body) as the next version of NAME')
+    x.add_argument('name')
+    x.add_argument('file')
+    x.add_argument('--note', help='what changed, one line')
+    x = cis.add_parser('remove', help='remove a template (its versions stay for the plans that pin them), or with --version delete one no saved plan names')
+    x.add_argument('name')
+    x.add_argument('--version', type=int, metavar='N')
+    x = cis.add_parser('compare', help='two versions of a template, in sentences')
+    x.add_argument('name')
+    x.add_argument('a', type=int)
+    x.add_argument('b', type=int)
+    x = cis.add_parser('render', help='the files a step would deliver, with the slots shown as markers (login-only for Login only)')
+    x.add_argument('name', metavar='NAME[@N]')
+    x.add_argument('--for', dest='target', required=True, choices=('vm-create', 'os-install', 'pve-snippet', 'pve-native', 'incus', 'xo', 'truenas', 'tf-libvirt'))
+    x.add_argument('--vm', metavar='VMNAME', help='the VM name (default new-vm)')
+    x.add_argument('--set', action='append', metavar='PARAM=VALUE', help="a parameter's value; again for more")
+    x.add_argument('--out', metavar='DIR', help='write the files into DIR instead of printing them')
+    ci.set_defaults(fn=cmd_cloudinit)
 
     h = sub.add_parser('hosts', help='list indexed hosts')
     hs = h.add_subparsers(dest='hosts_cmd')

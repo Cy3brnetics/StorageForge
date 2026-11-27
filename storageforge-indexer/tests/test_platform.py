@@ -1495,7 +1495,8 @@ class ServerTests(DBCase):
         self.assertEqual(self.client.get('/api/me').get_json()['role'], 'viewer')
         self.assertEqual(self.client.get('/api/hosts').status_code, 200)
         allowed = {'/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/me/password', '/api/jobs/report', '/api/jobs/state', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',
-                   '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview'}    # a what-if, a compile, an entry checked and a plan or bundle previewed read only
+                   '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview',
+                   '/api/cloudinit/render'}    # a what-if, a compile, an entry checked, a plan or bundle previewed and a cloud-init template rendered read only
         wrote = []
         for rule in self.web.url_map.iter_rules():
             path = re.sub(r'<int:\w+>', '1', rule.rule)

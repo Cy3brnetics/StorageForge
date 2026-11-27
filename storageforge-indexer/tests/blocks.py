@@ -180,6 +180,7 @@ MEDIUM = {
     # longer API walks
     'test_audit_2026_11_03.EveryWayToAHold',
     'test_consistency.EgressFirewall',
+    'test_cloudinit_store.Api',
     'test_design_versions.Api',
     'test_infra.Network',
     'test_infra.ThroughTheRoutes',

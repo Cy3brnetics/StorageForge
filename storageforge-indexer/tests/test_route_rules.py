@@ -246,6 +246,9 @@ NO_FRESH_PASSWORD = {
     ('DELETE', '/api/console/sessions/<sid>'),        # closing a session of your own
     ('PUT', '/api/vm/specs/<name>'),               # a VM spec only fills a step's empty fields when a plan is saved: nothing runs
     ('DELETE', '/api/vm/specs/<name>'),
+    ('PUT', '/api/cloudinit/templates/<name>'),    # a template only shapes a VM step when a plan is saved: nothing runs
+    ('DELETE', '/api/cloudinit/templates/<name>'),
+    ('POST', '/api/cloudinit/render'),             # reads only, saves nothing
     ('POST', '/api/workloads/captures'),          # adopting a workload saves its capture in the database: nothing runs on a host
     ('DELETE', '/api/workloads/captures/<int:cid>'),
     ('POST', '/api/toolbox/stage'),               # saves a plan, as /api/changes does; accepting an unsigned entry asks for the password in the route
@@ -353,6 +356,7 @@ NOT_AUDITED = {
     'api_shares_validate': 'compares with the index and saves nothing',
     'api_planner_changes': 'compares with the index and saves nothing',
     'api_planner_version_compare': 'compares two designs and saves nothing',
+    'api_cloudinit_render': 'reads only: the files a template would give, saves nothing',
     'api_toolbox_preview': 'builds a plan from the catalog and saves nothing',
     'api_toolbox_bundle_preview': 'builds a bundle plan from the catalog and saves nothing',
     'api_toolbox_validate': 'checks an entry against the schema and saves nothing',

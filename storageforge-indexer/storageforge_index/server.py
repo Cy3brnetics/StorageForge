@@ -136,6 +136,15 @@ GET  /api/hostconfigs/bundle?host=&id=   a .tar.gz of scripts, records and confi
 POST /api/clone/preview, POST /api/clone {source, target, files, map, mode, accept: [risk ids]}   plans that copy a host onto another
 GET  /api/vm/images                  the cloud images a vm-create step can start from
 GET  /api/vm/specs;  PUT|DELETE /api/vm/specs/<name>   VM specs: built in, and your own
+GET  /api/cloudinit/templates[?removed=1]   cloud-init templates: Login only first, then yours, with the saved plans that use each
+GET  /api/cloudinit/templates/<name>[?version=N]   one version's body (the newest by default) and the list of versions
+GET  /api/cloudinit/templates/<name>/compare?a=&b=   two versions in sentences
+PUT  /api/cloudinit/templates/<name>  {"template", "note"?}   save a new version (cloudinit.edit; hosts.command for commands, files,
+                                    the extra block or a user whose key has sudo)
+DELETE /api/cloudinit/templates/<name>[?version=N]   remove a template (its versions stay for the plans that pin them), or delete
+                                    one version no saved plan names
+POST /api/cloudinit/render  {"name", "version"?} or {"template"}, "target", "values"?, "vm"?   the files a step would deliver, the
+                                    qm words, the slots and the check items. Opens no vault, saves nothing
 GET  /api/hostconfigs/packages?host=[&against=]   packages a host was given on purpose, or how two hosts differ
 GET  /api/hostconfigs/packages/script?host=   a script that installs them on another machine (reports unless --apply)
 GET  /api/backups                    backups on disk;  POST {"kind": "essentials"|"full"} makes one now
@@ -182,7 +191,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
-               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
+               folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
 from . import copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from .runtimes import docker
@@ -231,7 +240,7 @@ BODY_LIMITS = {('PUT', '/api/planner/design'): MAX_BLUEPRINT, ('POST', '/api/pla
                ('POST', '/api/security/report'): MAX_REPORT,       # a sentinel's path can be 4 KiB, which base64 makes 5.5
                ('POST', '/api/dsl/compile'): MAX_LONG_TEXT, ('POST', '/api/dsl/whatif'): MAX_LONG_TEXT, ('POST', '/api/dsl/stage'): MAX_LONG_TEXT,
                ('POST', '/api/map/views'): MAX_LONG_TEXT, ('POST', '/api/map/designs'): MAX_LONG_TEXT,
-               ('PUT', '/api/planner/infrastructure'): MAX_LONG_TEXT,
+               ('PUT', '/api/planner/infrastructure'): MAX_LONG_TEXT, ('POST', '/api/cloudinit/render'): MAX_LONG_TEXT,
                ('POST', '/api/security/behavior/yara/rules'): MAX_LONG_TEXT, ('POST', '/api/security/behavior/falco'): MAX_LONG_TEXT}
 # Failed sign-ins allowed before /api/login answers 429; successful ones are not counted.
 LOGIN_LIMIT_PER_IP = '10 per minute; 50 per hour'
@@ -811,6 +820,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def body_limit():
         limit = BODY_LIMITS.get((request.method, request.path))
         if request.method == 'POST' and re.fullmatch(r'/api/devices/[^/]+/report', request.path):     # a route with a name in it, as long as the others in the language
+            limit = MAX_LONG_TEXT
+        if request.method == 'PUT' and re.fullmatch(r'/api/cloudinit/templates/[^/]+', request.path):     # a template: 64 KiB of fields, which JSON escaping can grow
             limit = MAX_LONG_TEXT
         if request.method == 'POST' and re.fullmatch(r'/api/console/sessions/[a-f0-9]{24}/input', request.path):
             limit = MAX_CONSOLE_INPUT
@@ -1778,6 +1789,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_planner.register(web, ctx)
     routes_workloads.register(web, ctx)    # placement, captures and drift, exports (0.5.11)
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
+    routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
 
     @web.get('/api/shares/protocols')
     @login_required

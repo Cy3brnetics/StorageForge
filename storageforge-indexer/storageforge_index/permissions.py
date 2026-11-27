@@ -26,7 +26,8 @@ CATALOG = (
         ('plans.view', 'See moves, changes, tasks and schedules', False),
         ('plans.edit', 'Create and edit plans, tasks, shares and designs', True),
         ('plans.scripts', 'Download generated scripts and config bundles', False),
-        ('hosts.command', 'Write and deploy raw commands, which run as root: command schedules, task command blocks, move hooks', True),)),
+        ('hosts.command', 'Write and deploy raw commands, which run as root: command schedules, task command blocks, move hooks', True),
+        ('cloudinit.edit', 'Create and change cloud-init templates, whose commands and files run as root on every new VM made from them', True),)),
     ('Deploy', (
         ('deploy.view', 'See deploys, runs and jobs', False),
         ('notifications.manage', 'Acknowledge, snooze and mute notifications. Critical ones, drift and security findings can only be acknowledged', False),
@@ -77,7 +78,7 @@ _VIEWER = frozenset({'search.files', 'hosts.view', 'files.browse', 'services.vie
 BUILTIN = {
     'search': ('Searches files across hosts, and nothing else', frozenset({'search.files'})),
     'viewer': ('Browses and searches', _VIEWER),
-    'operator': ('Also plans, scans and deploys', _VIEWER | {'hostlogs.view', 'hostlogs.rules', 'notifications.manage', 'scans.run','plans.edit', 'plans.scripts', 'deploy.report', 'deploy.apply',
+    'operator': ('Also plans, scans and deploys', _VIEWER | {'hostlogs.view', 'hostlogs.rules', 'notifications.manage', 'scans.run','plans.edit', 'cloudinit.edit', 'plans.scripts', 'deploy.report', 'deploy.apply',
                                                             'deploy.destructive', 'deploy.setup', 'git.live', 'git.sync', 'security.manage', 'map.edit', 'devices.manage', 'devices.apply', 'netscan.run'}),
     'admin': ('Everything, including keys, accounts and settings', ALL),
 }
@@ -168,6 +169,9 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/desktop/profiles(/[^/]+/render)?', 'plans.view'),
     (('PUT', 'DELETE'), r'/api/desktop/profiles/[^/]+', 'plans.edit'),
     (('POST',), r'/api/desktop/render', 'plans.edit'),          # a profile being edited, as text: nothing is saved. A saved one is read with GET
+    (('POST',), r'/api/cloudinit/render', 'plans.view'),              # a read: the files a step would deliver, nothing saved
+    (('PUT', 'DELETE'), r'/api/cloudinit/templates/[^/]+', 'cloudinit.edit'),     # saving one with commands, files, extra or a keyed sudo user also takes hosts.command
+    (READ, r'/api/cloudinit(/.*)?', 'plans.view'),                     # templates, their versions and comparisons
     (READ, r'/api/os-install/offer', 'plans.view'),
     (('POST',), r'/api/os-install/plan', 'plans.edit'),
     (READ, r'/api/sfnet(/directory)?', 'hosts.view'),
