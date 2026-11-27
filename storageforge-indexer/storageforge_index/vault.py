@@ -55,6 +55,15 @@ POLICY_KEY = 'vault.policy'
 # rotation that died, and is ignored.
 ROTATING_KEY = 'vault.rotating_since'
 ROTATING_STALE = 3600
+# Every table that holds a DEK wrapped by the KEK, which a rotation rewraps in one transaction: (table, id column, uuid column in the
+# DEK's associated data, whether the row keeps a rotated_at stamp). ssh_keys comes first: a rotation returns how many of its rows it
+# rewrapped. A new sealed table goes here, or a rotation leaves it under a KEK that is gone (test_vault_rotation checks the migrations).
+# The names are put into SQL as they are: they come from here only.
+SEALED_TABLES = (
+    ('ssh_keys', 'key_id', 'key_uuid', True),
+    ('device_credentials', 'credential_id', 'cred_uuid', True),
+    ('enclave_stepup', 'username', 'rec_uuid', False),
+)
 
 
 class VaultError(RuntimeError):
@@ -786,21 +795,10 @@ class Vault:
             marked = True
             with self.conn.tx():
                 # read inside the transaction, with writers held off by the mark, so no row is left under the old KEK
-                rows = self.conn.all('SELECT key_id, key_uuid, dek_nonce, wrapped_dek FROM ssh_keys')
-                for kid, uuid, dn, wd in rows:
-                    with open_into(kek, self._blob(dn), self._blob(wd), self._aad(uuid, 'dek')) as dek:
-                        n2, w2 = seal(new.view(), dek.view(), self._aad(uuid, 'dek'))
-                    self.conn.execute('UPDATE ssh_keys SET dek_nonce = :n, wrapped_dek = :w, rotated_at = :t WHERE key_id = :k',
-                                      {'n': n2, 'w': w2, 't': int(time.time()), 'k': kid})
-                for cid, uuid, dn, wd in self.conn.all('SELECT credential_id, cred_uuid, dek_nonce, wrapped_dek FROM device_credentials'):
-                    with open_into(kek, self._blob(dn), self._blob(wd), self._aad(uuid, 'dek')) as dek:
-                        n2, w2 = seal(new.view(), dek.view(), self._aad(uuid, 'dek'))
-                    self.conn.execute('UPDATE device_credentials SET dek_nonce = :n, wrapped_dek = :w, rotated_at = :t WHERE credential_id = :c',
-                                      {'n': n2, 'w': w2, 't': int(time.time()), 'c': cid})
-                for user, uuid, dn, wd in self.conn.all('SELECT username, rec_uuid, dek_nonce, wrapped_dek FROM enclave_stepup'):
-                    with open_into(kek, self._blob(dn), self._blob(wd), self._aad(uuid, 'dek')) as dek:
-                        n2, w2 = seal(new.view(), dek.view(), self._aad(uuid, 'dek'))
-                    self.conn.execute('UPDATE enclave_stepup SET dek_nonce = :n, wrapped_dek = :w WHERE username = :u', {'n': n2, 'w': w2, 'u': user})
+                def rewrap(uuid, dn, wd):
+                    with open_into(kek, dn, wd, self._aad(uuid, 'dek')) as dek:
+                        return seal(new.view(), dek.view(), self._aad(uuid, 'dek'))
+                count = self._rewrap_rows(rewrap, lambda: int(time.time()))       # each row stamped when it is rewrapped
                 vn, vct = seal(new.view(), VERIFIER, b'storageforge:verifier')
                 an, act = seal(new.view(), self.audit_key.view(), b'storageforge:audit-key')
                 self.conn.execute("""UPDATE vault_meta SET kdf_salt = :s, kdf_time_cost = :t, kdf_memory_kib = :m,
@@ -816,7 +814,22 @@ class Vault:
                 self._unmark_rotating()
         self._kek.wipe()
         self._kek, self._secret = new, new_secret
-        return len(rows)
+        return count
+
+    def _rewrap_rows(self, rewrap, now) -> int:
+        """Rewrap the DEK of every row of SEALED_TABLES with rewrap(uuid, dek_nonce, wrapped_dek) -> (dek_nonce, wrapped_dek), inside the
+        caller's transaction, stamping rotated_at with now() where the table keeps one. Returns how many ssh_keys rows it rewrapped."""
+        count = 0
+        for table, id_col, uuid_col, stamped in SEALED_TABLES:
+            rows = self.conn.all(f'SELECT {id_col}, {uuid_col}, dek_nonce, wrapped_dek FROM {table}')
+            stamp = ', rotated_at = :t' if stamped else ''
+            for rid, uuid, dn, wd in rows:
+                n2, w2 = rewrap(uuid, self._blob(dn), self._blob(wd))
+                self.conn.execute(f'UPDATE {table} SET dek_nonce = :n, wrapped_dek = :w{stamp} WHERE {id_col} = :i',
+                                  {'n': n2, 'w': w2, 'i': rid} | ({'t': now()} if stamped else {}))
+            if table == 'ssh_keys':
+                count = len(rows)
+        return count
 
     def _rotate_in_enclave(self, new_secret: bytes | None, second_lock=lock2.KEEP, current: bytes | None = None) -> int:
         """The same rotation with the KEKs inside: the enclave derives the new one, rewraps each DEK without letting it out, and
@@ -837,16 +850,8 @@ class Vault:
                 self._mark_rotating()
                 marked = True
                 with self.conn.tx():
-                    rows = self.conn.all('SELECT key_id, key_uuid, dek_nonce, wrapped_dek FROM ssh_keys')
-                    for kid, uuid, dn, wd in rows:
-                        n2, w2 = _asked(e.rewrap, uuid, self._blob(dn), self._blob(wd))
-                        self.conn.execute('UPDATE ssh_keys SET dek_nonce = :n, wrapped_dek = :w, rotated_at = :t WHERE key_id = :k', {'n': n2, 'w': w2, 't': now, 'k': kid})
-                    for cid, uuid, dn, wd in self.conn.all('SELECT credential_id, cred_uuid, dek_nonce, wrapped_dek FROM device_credentials'):
-                        n2, w2 = _asked(e.rewrap, uuid, self._blob(dn), self._blob(wd))
-                        self.conn.execute('UPDATE device_credentials SET dek_nonce = :n, wrapped_dek = :w, rotated_at = :t WHERE credential_id = :c', {'n': n2, 'w': w2, 't': now, 'c': cid})
-                    for user, uuid, dn, wd in self.conn.all('SELECT username, rec_uuid, dek_nonce, wrapped_dek FROM enclave_stepup'):
-                        n2, w2 = _asked(e.rewrap, uuid, self._blob(dn), self._blob(wd))
-                        self.conn.execute('UPDATE enclave_stepup SET dek_nonce = :n, wrapped_dek = :w WHERE username = :u', {'n': n2, 'w': w2, 'u': user})
+                    # every row stamped with the one time this rotation began
+                    count = self._rewrap_rows(lambda uuid, dn, wd: _asked(e.rewrap, uuid, dn, wd), lambda: now)
                     self.conn.execute("""UPDATE vault_meta SET kdf_salt = :s, kdf_time_cost = :t, kdf_memory_kib = :m, kdf_lanes = :l, verifier_nonce = :vn, verifier = :v,
                                              audit_key_nonce = :an, audit_key_wrapped = :ak, rotated_at = :now, second_lock = :sl WHERE id = 1""",
                                       {'s': salt, 't': p['time_cost'], 'm': p['memory_kib'], 'l': p['lanes'], 'vn': meta['verifier_nonce'], 'v': meta['verifier'],
@@ -865,7 +870,7 @@ class Vault:
                 _asked(e.rotate_commit)
             finally:
                 self._unmark_rotating()          # only now: until the enclave switches, a new seal would still go under the old KEK
-        return len(rows)
+        return count
 
     # host bindings
     @staticmethod
