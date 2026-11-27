@@ -65,6 +65,20 @@ In the wizard, a `vm-create` or `incus` step, and a `pve-vm` step from a cloud i
 
 Applied, the step runs in StorageForge itself, not on a host: one request to Xen Orchestra's API makes the VM from the template with its cloud config ([Making a VM on Xen Orchestra](api-connections.md#the-least-each-token-needs)). A template that names a vault secret is refused, since Xen Orchestra keeps the cloud config where anyone who may read the VM reads it. The VM keeps its cloud-init on its own config drive and depends on nothing of StorageForge.
 
+## TrueNAS
+
+*Since 0.6.10, built, not lab-tested.* A VM made in TrueNAS can get its first boot from StorageForge: a `truenas-seed` step (in **Changes**, group *Workloads*) writes a NoCloud seed for it into a dataset of the appliance and attaches it to the VM, before the VM first starts. Its fields are the VM's name in TrueNAS (letters and digits, which is also its host name), the dataset for the seed, the login account and its key, sudo, and a cloud-init template with its parameters, pinned when the plan is saved as on the other VM steps. The step's host is the TrueNAS host as it was scanned.
+
+TrueNAS takes no deploys, so this step does not run in a script on the appliance. StorageForge runs it itself, over SSH as root, with the vault key bound to the appliance for deploy (bind one to root, or to an account that may run `sudo` without a password), never with the read-only API key of a TrueNAS connection. That is a root write beside the read-only key model, and the plan check says so. It changes nothing of TrueNAS's own system: it writes one file into a dataset and adds one device to the VM through TrueNAS's middleware (`midclt call vm.device.create`), both of which an upgrade keeps.
+
+- **What the appliance needs.** `midclt`, `zfs` and `jq`, which TrueNAS has, and an image writer: `xorriso`, `genisoimage` or `mkisofs` gives an ISO seed labelled `cidata`, attached as a CD-ROM; without one, `mkfs.vfat` gives a VFAT image labelled `CIDATA` (filled with `mcopy`, or through a loop mount), attached as a raw disk. NoCloud reads either. The plan check names these, and the dry run says which it uses.
+- **A dry run** reads the dataset's mount point, the SMB and NFS shares and the VM, and says which seed it would write and how it would attach it. It writes nothing.
+- **An apply** writes `sf-VM-seed.iso` (or `.img`) in the dataset's folder, root's alone (mode 0600), and attaches it. It refuses a dataset an SMB or NFS share reaches (anyone who may read the share would read the seed; the plan check says so too when a TrueNAS connection has read the shares), a VM that is not stopped, a seed file that is already there and not this VM's, and an appliance with no image writer. A VM that already has its seed is left as it is. A seed that TrueNAS will not attach is removed again.
+- **No secrets.** A template that names a vault secret is refused: a secret reaches a host only on the signed runner's standard input, released for that host and step, which TrueNAS does not take.
+- **The audit.** The run is a deploy run of the TrueNAS host, audited as `deploy.changes`, and an apply also as `truenas.seed` with the VM, the dataset, the account and key it ran as and the sha256 of the user-data, never its text. The plan's script and playbook carry no line for the step and say so.
+
+The VM keeps its seed in the dataset and depends on nothing of StorageForge afterwards. Leave the seed attached: cloud-init looks for it at every boot, and without it may take the VM for a new instance and run its first-boot modules again.
+
 ## Proxmox VE
 
 Four steps (group *Proxmox VE* in **Changes**) run `qm` and `pct` on the node over SSH, so what they make is a guest of Proxmox itself and shows in the Proxmox web UI, across the cluster.
@@ -104,6 +118,7 @@ The page needs the `workloads.view` permission, and the buttons need `plans.edit
 The page runs in a headless Chromium against fixture data in the test suite, and the generated scripts run against stand-in `qm`, `pct`, `pvesh` and `pveam`. Not yet run:
 
 - An `xo-vm` step against a real Xen Orchestra: the `create_vm` request and its answer, and whether `vm create` on a pool is all the role needs (CT-13, on `sf-xcp`).
+- A `truenas-seed` step on a real TrueNAS: the `vm.query` and `vm.device.create` shapes of TrueNAS 25.10, which image writer the appliance has, whether its VMs read a root-only seed, and whether a VFAT image attached as a raw disk boots like the ISO (CT-13, on `sf-truenas`).
 - Any `pve-*` step on a real Proxmox VE node (`qm create`, `pct create`, `pveam` downloads, `pvesm` readings, destroy).
 - A cloud-init template on a `pve-vm` step: the snippets and `--cicustom`, the login the snippet copies from Proxmox's own user-data (still to be read with `qm cloudinit dump` on `sf-pve`), and the native options without a snippets storage (CT-13).
 - The Ansible export of the Proxmox steps.

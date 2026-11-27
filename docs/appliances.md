@@ -13,6 +13,8 @@ ESXi isn't supported or tested: its installer needs a Broadcom account, so the l
 
 Deploys are refused on TrueNAS and XCP-ng because an upgrade replaces the system they would change, and on TrueNAS `/usr` is read-only and the package tools are turned off. The setup scripts stop before they change anything.
 
+One step reaches TrueNAS all the same: `truenas-seed` (*since 0.6.10, built, not lab-tested*) writes a cloud-init seed for a VM made in TrueNAS into one of your datasets and attaches it with `midclt`, as root over SSH with the vault key bound to the appliance for deploy. It changes nothing of the system an upgrade replaces ([Workloads page](workloads-page.md#truenas)).
+
 ## Connect
 
 Create an ordinary user on the host, give it your SSH key, and scan it. Don't scan as root.

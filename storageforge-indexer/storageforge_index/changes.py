@@ -2201,6 +2201,7 @@ from . import steps_secretfile  # noqa: E402,F401  (a vault secret written to a 
 from . import steps_workloads  # noqa: E402,F401  (compose stacks, LXC containers and Incus instances, after steps_infra, whose firewall tool they use)
 from . import steps_proxmox  # noqa: E402,F401  (Proxmox VE guests through qm and pct)
 from . import steps_xo  # noqa: E402,F401  (a VM made through Xen Orchestra's API, in the controller: CONTROLLER)
+from . import steps_truenas  # noqa: E402,F401  (a cloud-init seed on a TrueNAS appliance, over SSH from the controller: CONTROLLER)
 from . import steps_dockerd  # noqa: E402,F401  (docker-daemon: the engine's daemon.json and its data directory, after steps_proxmox, whose export head it uses)
 from . import steps_vmiso  # noqa: E402,F401  (VMs from installer ISOs)
 from . import steps_mac  # noqa: E402,F401  (letting VMs use a folder of disks under SELinux or AppArmor)

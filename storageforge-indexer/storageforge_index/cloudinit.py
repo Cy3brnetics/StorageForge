@@ -739,8 +739,8 @@ def fill_values(body: dict, name: str, values: dict | None) -> dict:
 
 
 # ── rendering a template ────────────────────────────────────────────
-TEMPLATE_TARGETS = ('vm-create', 'os-install', 'pve-native', 'pve-snippet', 'incus', 'xo', 'tf-libvirt')
-LATER = {'truenas': 'CT-09'}
+TEMPLATE_TARGETS = ('vm-create', 'os-install', 'pve-native', 'pve-snippet', 'incus', 'xo', 'truenas', 'tf-libvirt')
+LATER: dict = {}      # a target whose templates come with a later item, and that item
 MOUNTS_MORE = '\0os-mounts-more'        # where os-install's carried mounts join the template's own: no checked value holds a NUL
 
 
@@ -815,6 +815,8 @@ SECRET_REFUSED = {
     'pve-native': ('Proxmox VE', 'its own cloud-init options take a password only on the command line (--cipassword), where every process '
                                  'on the node sees it, and cannot carry a file'),
     'xo': ('Xen Orchestra', 'it keeps the cloud config on a config-drive disk that anyone who may read or export the VM reads'),
+    'truenas': ('TrueNAS', 'StorageForge writes its seed over an SSH session of its own, and a vault secret reaches a host only on the signed '
+                           "runner's stdin, released for that host and step, which TrueNAS does not take"),
 }
 # The Terraform and OpenTofu exports (wlexport.py, CT-10b), each rendered as the step it stands for. An export holds no secret: the parts
 # that name one are left out, and a note says so (LEFT_OUT). tf-incus and tf-pve are not TARGETS, so no preview or CLI offers them
@@ -852,7 +854,7 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
     login, pkgs, run = None, [], []
     alpine = str(vm.get('image') or '').startswith('alpine')
     step = EXPORT_TARGETS.get(target, target)
-    if step in ('vm-create', 'xo'):         # Xen Orchestra: vm-create's login, with no guest agent and no meta-data (XO writes its own)
+    if step in ('vm-create', 'xo', 'truenas'):     # Xen Orchestra and TrueNAS: vm-create's login, with no guest agent; XO writes its own meta-data
         login, key = _word(vm.get('user') or 'admin'), _word(vm.get('ssh_key'))
         lu = {'name': login, 'lock_passwd': False, 'hashed_passwd': slot('randhash', login), 'ssh_authorized_keys': [key] if key else []}
         if (vm.get('sudo') or 'nopasswd') == 'nopasswd':
@@ -864,7 +866,7 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
         if vm.get('guest_agent') and step == 'vm-create':
             pkgs.append('qemu-guest-agent')
             run.append(['sh', '-c', AGENT_START])
-        if step == 'vm-create':
+        if step in ('vm-create', 'truenas'):
             files['meta-data'] = f'instance-id: sf-{name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
     elif step == 'pve-snippet':
         # cicustom user= replaces the user-data Proxmox VE makes, so the snippet holds the login that one gives the step's user (ciuser):
@@ -1088,6 +1090,8 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
         files, notes, wanted = _render_template(template, vm, target)
     elif target == 'xo':              # CT-09: vm-create's login document, which Xen Orchestra takes as its cloud config; XO writes the meta-data
         files['user-data'] = _vm_create({**vm, 'guest_agent': False})['user-data']
+    elif target == 'truenas':         # CT-09: vm-create's seed, with no guest agent, written on the appliance (steps_truenas.py)
+        files.update(_vm_create({**vm, 'guest_agent': False}))
     elif target not in LOGIN_ONLY:
         raise ValueError(f'{target} has no Login only flavour')
     elif target in ('vm-create', 'tf-libvirt'):

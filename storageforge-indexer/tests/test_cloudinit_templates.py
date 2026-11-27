@@ -485,10 +485,11 @@ class Render(unittest.TestCase):
     def test_the_terraform_flavour_is_vm_creates_document(self):
         self.assertEqual(ci.render(ok(FULL), self.full(), 'tf-libvirt').files, ci.render(ok(FULL), self.full(), 'vm-create').files)
 
-    def test_targets_that_come_later_say_when(self):
-        for target, item in (('truenas', 'CT-09'),):
-            with self.assertRaisesRegex(ValueError, item):
-                ci.render(ok({}), self.vm(), target)
+    def test_the_truenas_flavour_is_vm_creates_document_without_the_guest_agent(self):
+        """Every target renders a template since CT-09: TrueNAS takes vm-create's seed, written on the appliance (steps_truenas.py)."""
+        self.assertEqual(ci.LATER, {})
+        vm = dict(self.full(), guest_agent=False)
+        self.assertEqual(ci.render(ok(FULL), vm, 'truenas').files, ci.render(ok(FULL), vm, 'vm-create').files)
 
     def test_login_only_is_unchanged(self):
         self.assertEqual(ci.render(None, VM, 'vm-create').files['user-data'][:30], b'#cloud-config\n{"hostname": "we')

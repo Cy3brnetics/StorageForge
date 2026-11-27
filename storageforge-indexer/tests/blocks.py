@@ -161,6 +161,7 @@ MEDIUM = {
     'test_cloudinit_secrets.SlotsInBash',      # its pwhash and b64 slots, from the vault secrets on the host, and openssl's fallback
     'test_cloudinit_secrets.Seed',             # t_vm_create with a template that names secrets, delivered as an apply delivers them
     'test_cloudinit_secrets.NowhereElse',      # a known secret searched for in every plan, script, export, preview, run output and row
+    'test_truenas_seed.Bash',                  # the TrueNAS seed script against stand-in midclt, zfs and image writers: what it writes and attaches
     'test_osinstall_more.AnAddressSetByHand',   # the real ip in a network namespace of this user's own
     'test_osinstall_more.SecureBoot',
     'test_osinstall_more.StartedByBios',

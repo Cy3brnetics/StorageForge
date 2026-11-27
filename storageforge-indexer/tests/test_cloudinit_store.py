@@ -209,8 +209,8 @@ class Store(Base):
         self.assertIsNone(r['version'])
         r = store.preview(self.conn, name='login-only', target='pve-native', vm={'name': 'web-01', 'storage': 'local', 'user': 'gabe'})
         self.assertIn('--ciuser', r['qm']['set'])
-        with self.assertRaisesRegex(ValueError, 'CT-09'):
-            store.preview(self.conn, name='web-base', target='truenas')
+        self.assertTrue(store.preview(self.conn, name='web-base', target='truenas')['files']['meta-data'].startswith('instance-id: sf-'),
+                        'TrueNAS takes a seed written on the appliance, with a meta-data (CT-09)')
         self.assertIsNone(store.preview(self.conn, name='web-base', target='xo')['files']['meta-data'], 'Xen Orchestra writes its own (CT-09)')
         with self.assertRaises(ci.TemplateError):
             store.preview(self.conn, template={'params': [{'name': 'addr', 'kind': 'ip', 'required': True}],
