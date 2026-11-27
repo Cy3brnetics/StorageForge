@@ -57,6 +57,8 @@ The file holds the secret in the clear for whoever can read it: its owner and mo
 
 ### In a cloud-init template
 
+[Cloud-init templates](cloud-init-templates.md#secrets) has what each system allows and what stays where. This section is how the vault side works.
+
 A cloud-init template can name a vault secret for a user's password (`password_secret`) or for a file's contents (`content_secret` in place of its text). The template editor on the Workloads page offers each as a list of the vault's secret names and has no box for a value (see [Workloads page](workloads-page.md)). The template holds the name only: its preview shows `<vault secret NAME, hashed at deploy>`, and no plan, script, export or audit row holds the value. The name of a password's secret is at most 58 characters, so its hash fits beside it as `NAME.crypt`.
 
 When a `vm-create` step with such a template is applied from StorageForge, each secret is released for that host and the step `vm-create` as above. A file's secret goes to the host as itself and is written into the seed in base64, byte for byte the stored value, as a file of mode 0600. A password is hashed in the controller (SHA-512 crypt with a fresh salt) and only the hash goes to the host, as `/run/storageforge/secrets/NAME.crypt`: the cleartext never reaches the hypervisor. The seed ISO is root's alone on the libvirt host, and in the new VM what the seed held stays in `/var/lib/cloud` (root only). A secret's release is checked against the step kind, so one released to `vm-create` on a host is released to every `vm-create` step there: give it a policy that names the host. The plan check says what an apply would release, and a secret that is not in the vault stops the step.
