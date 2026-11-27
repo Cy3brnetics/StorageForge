@@ -34,7 +34,7 @@ import re
 import time
 
 from .db import Conn
-from . import logbook
+from . import logbook, names
 
 LEVELS = ('emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug')
 LINES_IMPORTANT, LINES_ROUTINE = 2000, 5000
@@ -206,7 +206,7 @@ def _line(row: dict, now: float) -> dict | None:
             'unit': _text(row.get('_SYSTEMD_UNIT'), NAME_CHARS) or None, 'ident': _text(row.get('SYSLOG_IDENTIFIER'), NAME_CHARS) or None,
             'pid': pid, 'message': message, 'uid': _number(row.get('_UID'), 0xffffffff), 'comm': _text(row.get('_COMM'), NAME_CHARS) or None,
             'exe': _text(row.get('_EXE'), NAME_CHARS) or None, 'seqnum': _number(row.get('__SEQNUM'), (1 << 63) - 1),
-            'seqnum_id': (_text(row.get('__SEQNUM_ID'), 64) if re.fullmatch(r'[0-9a-f]{32}', _text(row.get('__SEQNUM_ID'), 64)) else None)}
+            'seqnum_id': (_text(row.get('__SEQNUM_ID'), 64) if names.HEX32.fullmatch(_text(row.get('__SEQNUM_ID'), 64)) else None)}
 
 
 def _number(value, most: int) -> int | None:

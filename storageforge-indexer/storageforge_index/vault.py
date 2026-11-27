@@ -41,7 +41,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
 from . import enclave as _enclave
-from . import lock2
+from . import lock2, names
 from .sshwire import fingerprint_of_line
 
 MIN_SECRET_LEN = 32
@@ -692,7 +692,7 @@ class Vault:
         every secret stored before 0.5.5 has none. made: how a step's secret was made (secretstore.py): {'kind', 'length', 'origin',
         'rotated_at'}, stored beside it in the clear, as its name is."""
         kek = None if self.enclave else self._need_kek()
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name or ''):
+        if not names.SECRET.fullmatch(name or ''):
             raise VaultError('a credential name is letters, digits, dot, dash and underscore')
         if not password:
             raise VaultError('a credential needs a password')

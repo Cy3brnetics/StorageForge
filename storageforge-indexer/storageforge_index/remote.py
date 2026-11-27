@@ -21,7 +21,7 @@ import datetime as dt
 from collections import deque
 from dataclasses import asdict, dataclass, field
 
-from . import snapfind
+from . import names, snapfind
 from .paths import is_under  # noqa: F401  (re-exported: many modules import it from here)
 from .snapfind import SNAPFIND
 from .sshwire import fingerprint_of_blob
@@ -639,4 +639,4 @@ def inventory_of(sec: dict[str, str], host: str, local: bool = False) -> HostInv
                          authkeys=parse_authkeys(sec['authkeys']) if 'authkeys' in sec else None,
                          pkglist=pkglist.parse(sec['pkglist']) if 'pkglist' in sec else None,
                          services=steps_services.parse(sec['services']) if 'services' in sec else None,
-                         machine_id=next((m for m in lines('machineid') if re.fullmatch(r'[0-9a-f]{32}', m)), ''))
+                         machine_id=next((m for m in lines('machineid') if names.HEX32.fullmatch(m)), ''))

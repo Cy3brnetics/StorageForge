@@ -20,7 +20,7 @@ import shlex
 import time
 import uuid
 
-from . import alerts, changes, deploy, errlog, secscripts as sx, security
+from . import alerts, changes, deploy, errlog, names, secscripts as sx, security
 from .db import Conn, loads
 from .scriptkit import HELPERS, PACKAGES, need_line
 
@@ -176,7 +176,7 @@ def parse_threats(lines: list[str]) -> dict:
             out['uid0_users'].append(security.clean_text(f[1], 64))
         elif tag == 'promisc' and len(f) == 2 and f[1] and len(out['promisc']) < 20:
             out['promisc'].append(security.clean_text(f[1], 64))
-        elif tag == 'persist' and len(f) == 3 and re.fullmatch(r'[0-9a-f]{64}', f[1]):
+        elif tag == 'persist' and len(f) == 3 and names.SHA256_HEX.fullmatch(f[1]):
             path = security._b64text(f[2])
             if path and path.startswith('/') and len(out['persistence']) < 200:
                 out['persistence'][security.clean_text(path, 300)] = f[1]

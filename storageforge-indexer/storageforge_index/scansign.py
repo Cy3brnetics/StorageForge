@@ -29,13 +29,13 @@ import base64
 import hashlib
 import io
 import os
-import re
 import secrets
 import struct
 import subprocess
 import tempfile
 import time
 
+from . import names
 from .remote import RemoteError, known_host_entries
 from .sshwire import fingerprint_of_line
 
@@ -189,7 +189,7 @@ class Signing:
             key = signer_key(armored)
         except (ValueError, UnicodeDecodeError) as exc:
             raise BadSignature(f'{what}: the signature that came back cannot be read ({exc}). Nothing it sent was used') from None
-        if not re.fullmatch(r'[0-9a-f]{64}', claimed) or claimed != digest:
+        if not names.SHA256_HEX.fullmatch(claimed) or claimed != digest:
             raise BadSignature(f'{what}: the host signed other bytes than arrived, so they were changed on the way. Nothing it sent was used')
         msg = message(nonce, digest)
         host_keys = list(self._host_keys() if callable(self._host_keys) else self._host_keys)

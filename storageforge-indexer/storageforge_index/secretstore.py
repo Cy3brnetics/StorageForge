@@ -28,9 +28,10 @@ import secrets
 import string
 import time
 
+from . import names
 from .vault import NotReleased, StepUpNeeded, VaultError, VaultLocked, present_token, presented_token
 
-NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')     # the one rule for a secret's name: the vault, plan steps, shares and vault send-secret
+NAME = names.SECRET                    # the one rule for a secret's name: the vault, plan steps, shares and vault send-secret
 SECRET_DIR = '/run/storageforge/secrets'                 # where vault send-secret and sf_secrets_in put a secret on a host (as root)
 USERNAME = 'secret'                     # what marks a row of device_credentials as a step's secret, since vault secret-add
 MARK = 'SF-SECRETS 1'

@@ -19,15 +19,14 @@ Paths the script reads and writes are under $RT_ROOT (empty on a host), so the t
 """
 from __future__ import annotations
 
-import re
 import shlex
 
-from . import changes
+from . import changes, names
 from .changes import F
 
 RUNTIMES = ['docker', 'podman', 'incus', 'lxc', 'libvirt']
 SOURCES = ['distro', 'vendor']
-USER = re.compile(r'[a-z_][a-z0-9_.-]{0,31}')
+USER = names.LOGIN
 ARGS = ('runtime', 'source', 'rootless', 'user')
 # Docker's release signing keys, as Docker publishes them (docs.docker.com/engine/install): the apt one for Debian and Ubuntu, the
 # rpm one for Fedora, RHEL and CentOS. A key file with any other primary key in it is not installed.

@@ -20,14 +20,14 @@ import sys
 import time
 from pathlib import Path
 
-from . import alerts, nebulaca
+from . import alerts, names, nebulaca
 from .secretstore import NAME as SECRET_NAME
 
 SETTING = 'nebula_cas'
 DIR = nebulaca.DIR
 CA_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
 HOST = re.compile(r'[A-Za-z0-9_.:-]{1,253}')
-LOGIN = re.compile(r'[a-z_][a-z0-9_.-]{0,31}')
+LOGIN = names.LOGIN
 HS_USER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,63}')
 HS_TAGS = re.compile(r'tag:[a-z0-9][a-z0-9-]{0,62}(,tag:[a-z0-9][a-z0-9-]{0,62}){0,9}')
 HS_EXPIRY = re.compile(r'[0-9]{1,4}[mhd]')

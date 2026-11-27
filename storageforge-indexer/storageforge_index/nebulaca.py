@@ -27,6 +27,8 @@ import ipaddress
 import re
 import time
 
+from . import names
+
 BANNER = 'NEBULA CERTIFICATE'
 PUBLIC_BANNER = 'NEBULA X25519 PUBLIC KEY'
 NAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?')
@@ -38,7 +40,7 @@ DIR = '/etc/nebula'
 PORT = 4242
 ENDPOINT = re.compile(r'(?:[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?){0,8}|\[[0-9A-Fa-f:]{2,39}\]):([0-9]{1,5})')
 RULE = re.compile(r'(icmp|tcp|udp|any)(?:/([0-9]{1,5})(?:-([0-9]{1,5}))?)?(?:@([A-Za-z0-9][A-Za-z0-9_.:-]{0,63}))?')
-FINGERPRINT = re.compile(r'[0-9a-f]{64}')
+FINGERPRINT = names.SHA256_HEX
 
 
 class CertificateError(ValueError):

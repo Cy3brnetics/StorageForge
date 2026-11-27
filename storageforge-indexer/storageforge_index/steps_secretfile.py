@@ -14,11 +14,11 @@ import posixpath
 import re
 import shlex
 
-from . import changes
+from . import changes, names
 from .changes import F
 from .secretstore import NAME
 
-ACCOUNT = re.compile(r'[a-z_][a-z0-9_.-]{0,31}')
+ACCOUNT = names.LOGIN
 MODE = re.compile(r'0?[0-7]{3}')
 ARGS = ('secret', 'path', 'owner', 'group', 'mode', 'state', 'prepare')
 

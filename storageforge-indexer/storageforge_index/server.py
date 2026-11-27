@@ -183,7 +183,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
                folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
 from . import copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
-from . import agentguard, agentingest
+from . import agentguard, agentingest, names
 from .runtimes import docker
 from .capacity import parse_size, trends
 from .db import Database, epoch
@@ -2378,7 +2378,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         digest = deploy_digest(c, kind, ref)
         report = str(body.get('report_group') or '')
         if report and mode == 'apply':      # the dry run someone read must still describe what this applies
-            seen = engine.get(c, report) if re.fullmatch(r'[0-9a-f]{32}', report) else None
+            seen = engine.get(c, report) if names.HEX32.fullmatch(report) else None
             if seen and seen['digest'] != digest:
                 return jsonify(error='the plan changed since this dry run: run the dry run again', stale=True), 409
         if deferred:
@@ -2400,7 +2400,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.post('/api/deploy/groups/<gid>/cancel')
     @login_required
     def api_deploy_group_cancel(gid):
-        if not re.fullmatch(r'[0-9a-f]{32}', gid):
+        if not names.HEX32.fullmatch(gid):
             raise ValueError('bad group id')
         res = engine.cancel(db, gid, actor(), bool(json_body().get('force')))
         core.audit(conn(), actor(), 'deploy.cancel', 'ok', None, {'group': gid, 'force': bool(json_body().get('force'))})
@@ -2410,7 +2410,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     @password_confirmed
     def api_deploy_group_retry(gid):
-        if not re.fullmatch(r'[0-9a-f]{32}', gid):
+        if not names.HEX32.fullmatch(gid):
             raise ValueError('bad group id')
         c = conn()
         g = engine.get(c, gid)
@@ -2444,7 +2444,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/deploy/groups/<gid>')
     @login_required
     def api_deploy_group(gid):
-        if not re.fullmatch(r'[0-9a-f]{32}', gid):
+        if not names.HEX32.fullmatch(gid):
             raise ValueError('bad group id')
         c = conn()
         return jsonify(runs=engine.runs(c, gid), group=engine.get(c, gid))

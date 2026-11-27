@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import re
 
-from . import netshares
+from . import names, netshares
 from .netshares import Driver, Field
 
-ACCOUNT = re.compile(r'[a-z_][a-z0-9_.-]{0,31}')
+ACCOUNT = names.LOGIN
 PUBKEY = re.compile(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]{40,2000}( [^\x00-\x1f\x7f]{0,200})?')
 UMASK = re.compile(r'0?[0-7]{3}')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,40}')

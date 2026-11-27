@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from . import errlog
+from . import errlog, names
 from .db import Database
 from .moves import host_slug
 from .remote import REFUSE_APPLIANCE, RemoteError, Transport, child_env
@@ -81,10 +81,10 @@ def request(key: ed25519.Ed25519PrivateKey, host: str, script: str, args=(), now
     for a in args:
         if not ARG_RE.fullmatch(a):
             raise ValueError(f'argument not allowed: {a!r}')
-    if machine and not re.fullmatch(r'[0-9a-f]{32}', machine):
+    if machine and not names.HEX32.fullmatch(machine):
         raise ValueError('bad machine id')
     nonce = nonce or secrets.token_hex(16)
-    if not re.fullmatch(r'[0-9a-f]{32}', nonce):
+    if not names.HEX32.fullmatch(nonce):
         raise ValueError('bad nonce')
     header = (f'host: {host_slug(host)}\nissued: {int(now or time.time())}\nnonce: {nonce}\n'
               + (f'machine: {machine}\n' if machine else '') + f'args: {" ".join(args)}\n\n')

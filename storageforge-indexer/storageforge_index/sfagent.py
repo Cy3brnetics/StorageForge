@@ -37,7 +37,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 
-from . import agenttunnel, agentwatch, deploy
+from . import agenttunnel, agentwatch, deploy, names
 from .db import Database
 from .remote import REFUSE_APPLIANCE, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
@@ -59,7 +59,7 @@ MAX_REPLY = 64 * 1024
 REFUSED = 97                                    # storageforge-agentctl's exit code for a request it would not act on
 IMAGE_RE = re.compile(r'[a-z0-9][a-z0-9._:/-]{0,199}@sha256:[0-9a-f]{64}')
 PUBLIC_RE = re.compile(r'ssh-ed25519 ([A-Za-z0-9+/]{68}) storageforge-agent')
-MACHINE_RE = re.compile(r'[0-9a-f]{32}')
+MACHINE_RE = names.HEX32
 PODMAN_NOTICE = ('This host has no container runtime. The agent needs one, so Podman will be installed with the host\'s own package '
                  'manager, and the agent will run under it without root. Nothing is installed until you say so: start the '
                  'install again with Podman allowed.')
@@ -236,7 +236,7 @@ def request(signer, op: str, machine: str, now: float | None = None, nonce: str 
     if not MACHINE_RE.fullmatch(machine or ''):
         raise ValueError('bad machine id')
     nonce = nonce or secrets.token_hex(16)
-    if not re.fullmatch(r'[0-9a-f]{32}', nonce):
+    if not names.HEX32.fullmatch(nonce):
         raise ValueError('bad nonce')
     body = {'op': op, 'machine': machine, 'issued': int(now or time.time()), 'nonce': nonce}
     body.update({k: v for k, v in fields.items() if v not in (None, False, [])})

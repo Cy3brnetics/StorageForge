@@ -21,7 +21,7 @@ import shlex
 import time
 import uuid
 
-from . import alerts
+from . import alerts, names
 from .db import Conn
 from .scriptkit import HELPERS, PACKAGES
 
@@ -36,7 +36,7 @@ SCHEDULES = {'daily': '*-*-* 03:15:00', 'weekly': 'Sun *-*-* 03:15:00', 'monthly
 RESPONSE_MODES = ('report', 'confirm', 'auto')
 SYSTEM_PATHS = ('/bin', '/sbin', '/lib', '/lib32', '/lib64', '/usr', '/boot', '/etc')
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
-QID_RE = re.compile(r'[0-9a-f]{32}')
+QID_RE = names.HEX32
 SIG_RE = re.compile(r'[A-Za-z0-9._:+-]{1,200}')
 SIGNATURES_OLD = 7 * 86400
 MAX_FOUND = 5000

@@ -35,6 +35,7 @@ from pathlib import Path
 
 import yaml
 
+from . import names
 from .db import Conn
 
 FORMAT = 1
@@ -327,7 +328,7 @@ def _binary(m: dict, i: int, problems: list) -> dict:
             problems.append(f'{where}: files are given for x86_64 and aarch64 ({arch} is not one)')
             continue
         url = _str(f.get('url'), problems, f'{where} files.{arch}.url', HTTPS, limit=400)
-        sha = _str(f.get('sha256'), problems, f'{where} files.{arch}.sha256', re.compile(r'[0-9a-f]{64}'))
+        sha = _str(f.get('sha256'), problems, f'{where} files.{arch}.sha256', names.SHA256_HEX)
         if url and sha:
             out['files'][arch] = {'url': url, 'sha256': sha}
         if 'archive' in f:
@@ -336,7 +337,7 @@ def _binary(m: dict, i: int, problems: list) -> dict:
                           re.compile(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*'), limit=255)
             if member and any(part in ('.', '..') for part in member.split('/')):
                 problems.append(f'{where}: archive member must be a relative path without dot segments')
-            member_sha = _str(archive.get('sha256'), problems, f'{where} files.{arch}.archive.sha256', re.compile(r'[0-9a-f]{64}'))
+            member_sha = _str(archive.get('sha256'), problems, f'{where} files.{arch}.archive.sha256', names.SHA256_HEX)
             if url and sha and member and member_sha:
                 out['files'][arch]['archive'] = {'member': member, 'sha256': member_sha}
         if 'minisign' in f:
