@@ -1,5 +1,6 @@
 """Unified Scheduler: schedules any task StorageForge can do (Storage task blocks, Change plans,
-Move plans, Host scans, and arbitrary Commands) as cron jobs on client hosts with comprehensive server-side verification.
+Move plans, Shares and arbitrary Commands) as systemd timers on client hosts, or cron jobs where there is no systemd, with server-side
+verification. The host runs them; the controller never starts them. (Host scans run from the controller; the old host-side scan type is refused at save.)
 """
 from __future__ import annotations
 

@@ -11,7 +11,7 @@ Promises from `docs/concepts.md`, `CONTRIBUTING.md` and `security-parm.md`. Ever
 | Reruns are safe; every step looks before it acts | Run it twice |
 | Destructive needs three locks: device typed twice, `--destructive`, device not in use | Try to reach `--destructive` by any route without `deploy.destructive` |
 | Values reach Bash as data | The generator is in `test_no_generator_lets_a_value_run_as_code`, or for the Security panel `SecurityGenerators` in `test_audit_2026_11_03.py` |
-| Nothing is deleted outright: trash, `.migrated-<date>`, backups of fstab | Read the delete paths |
+| Nothing is deleted outright unless the step says it deletes (secure delete or wipe, mirror with delete, snapshot pruning, lower retention): trash, `.migrated-<date>`, backups of fstab | Read the delete paths |
 | Every table is in `backup.ESSENTIAL` or `backup.REBUILDABLE`, both databases | `tests/test_consistency.py` |
 | Secrets never touch disk in plaintext | Search the new code for tokens and keys being written |
 | Commands on hosts need a password typed in the last 5 minutes | Age `auth_at` in the session, then call the route |

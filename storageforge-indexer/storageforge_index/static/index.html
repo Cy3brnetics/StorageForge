@@ -154,7 +154,7 @@ storageforge-index graph import --blueprint atlas.json</pre>
         <div id="deploybox" class="stack"></div>
       </section>
       <section id="deploy-pane-schedule" class="stack" hidden>
-        <p class="muted">Unified Scheduler: schedule any task StorageForge can run (Storage tasks, Change plans, Move plans, Shares, Host scans, or Commands) as cron jobs on client hosts with comprehensive server verification.</p>
+        <p class="muted">Unified Scheduler: schedule Storage tasks, Change plans, Move plans, Shares or Commands as systemd timers on the host (cron where there is no systemd). The host runs them without the controller, and the controller verifies each run.</p>
         <div id="schedulebox" class="stack"></div>
       </section>
     </div>

@@ -3,7 +3,7 @@
 dropped afterwards. The same tests then cover both dialects.
 
 On PostgreSQL a test's database is a copy of a template that already has every migration in it, so `db.migrate(conn)` in a
-test finds nothing left to do. Running the 45 migrations into a new database for each of two thousand tests was most of what
+test finds nothing left to do. Running every migration into a new database for each of two thousand tests was most of what
 made the PostgreSQL run take half an hour. The template is made once per set of migration files (its name holds their hash),
 by whichever worker gets there first; the others wait on a lock and find it made. Templates of older migration sets stay on
 the server until someone drops them (`sf_tmpl_*`): two worktrees may be testing at once. A test of the migrations themselves asks

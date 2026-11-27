@@ -4,7 +4,7 @@
     python tests/run.py                   light, the minute to run after any change
     python tests/run.py light medium      both
     python tests/run.py heavy -j 8        the slow block, eight classes at a time
-    python tests/run.py all -j 8          light, medium and heavy: what CI runs
+    python tests/run.py all -j 6          light, medium and heavy (CI runs them as separate steps through tests/ci.sh, -j 6 at most)
     python tests/run.py deep              the random tests again, with many examples and a fresh seed
     python tests/run.py --list heavy      the classes in a block, and nothing run
 

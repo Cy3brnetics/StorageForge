@@ -1,7 +1,8 @@
 # The GitHub copy of .forgejo/workflows/ci.yml. Three things differ: GitHub runs the job on the runner itself, so PostgreSQL is reached on
 # localhost through a published port; the image job runs on ubuntu-latest, which has Docker; and only GitHub cancels a run a newer push
-# replaces (concurrency, which older Forgejo runners don't take). Change both files together, and keep the action SHAs the same:
-# Dependabot bumps them here (.github/dependabot.yml), and the zizmor job audits both.
+# replaces (concurrency, which older Forgejo runners don't take). Change both files together. The action SHAs are
+# not the same: Dependabot bumps them here only (.github/dependabot.yml), and the Forgejo file is moved by hand once its runner can run
+# the newer actions (it pins checkout v4.4.0 and setup-python v5.6.0). The zizmor job audits both.
 name: CI
 on:
   push:

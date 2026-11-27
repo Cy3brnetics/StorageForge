@@ -1174,7 +1174,7 @@ CHANGE_HEAD = r"""#!/usr/bin/env bash
 #   --task N     only task N            --host [user@]host   run on that machine instead
 #
 # Every task looks before it acts, so rerunning is safe. fstab is backed up before each edit and restored if
-# findmnt --verify rejects the result. Nothing is deleted: trashed paths go to .storageforge-trash/<date>/<their whole
+# findmnt --verify rejects the result. Only a step that says it deletes deletes: trashed paths go to .storageforge-trash/<date>/<their whole
 # path> on the local drive with the most free space (SF_TRASH_HOME=/somewhere picks it instead), copied there from another drive.
 set -euo pipefail
 
