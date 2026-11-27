@@ -98,6 +98,19 @@ class Conn(Dialect):
         rows = self.all(sql, params)  # fetch everything so SQLite finalises RETURNING statements
         return rows[0][0] if rows else None
 
+    def dicts(self, sql: str, params=None) -> list[dict]:
+        """Every row as a dict keyed by the column names the query gives (the cursor's description, alike on sqlite3 and
+        psycopg). A key that is not a plain column name is written 'AS key' in the SQL, in lower case: PostgreSQL folds an
+        unquoted alias to lower case and SQLite keeps it as written."""
+        cur = self.execute(sql, params)
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, r)) for r in cur.fetchall()]
+
+    def one(self, sql: str, params=None) -> dict | None:
+        """The first row as dicts() gives it, or None when there is none."""
+        rows = self.dicts(sql, params)
+        return rows[0] if rows else None
+
     @contextmanager
     def tx(self):
         if self.dialect == 'sqlite' and self.raw.in_transaction:     # nested: a savepoint, as psycopg makes one

@@ -454,17 +454,16 @@ COLUMNS = ('host', 'enabled', 'state', 'public_key', 'fingerprint', 'runtime', '
 
 
 def get(conn, name: str) -> dict | None:
-    rows = conn.all(f'SELECT {", ".join(COLUMNS)} FROM agents WHERE host = :h', {'h': name})
-    return dict(zip(COLUMNS, rows[0])) | {'enabled': bool(rows[0][1])} if rows else None
+    row = conn.one(f'SELECT {", ".join(COLUMNS)} FROM agents WHERE host = :h', {'h': name})
+    return row | {'enabled': bool(row['enabled'])} if row else None
 
 
 def view(conn) -> list[dict]:
     """Every host with its agent's state. A host that was never switched on is `off`."""
-    rows = conn.all(f"""SELECT h.hostname, {", ".join("a." + c for c in COLUMNS[1:])} FROM hosts h
-                        LEFT JOIN agents a ON a.host = h.hostname ORDER BY h.hostname""")
+    rows = conn.dicts(f"""SELECT h.hostname AS host, {", ".join("a." + c for c in COLUMNS[1:])} FROM hosts h
+                          LEFT JOIN agents a ON a.host = h.hostname ORDER BY h.hostname""")
     out = []
-    for r in rows:
-        d = dict(zip(COLUMNS, r))
+    for d in rows:
         out.append(d | {'enabled': bool(d['enabled']), 'state': d['state'] or 'off', 'counter': d['counter'] or 0, 'public_key': None,
                         'mode': d['mode'] or 'ssh', 'deploy_ready': deploy.ready(conn, d['host']), 'plugins': plugins_of(conn, d['host'])})
     return out

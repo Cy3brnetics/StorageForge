@@ -251,8 +251,7 @@ def captures(conn: Conn, host: str | None = None) -> list[dict]:
 
 
 def get(conn: Conn, cid: int) -> dict | None:
-    rows = conn.all('SELECT id, host, runtime, name, format, definition, captured_at, captured_by FROM workload_captures WHERE id = :i', {'i': cid})
-    return dict(zip(('id', 'host', 'runtime', 'name', 'format', 'definition', 'captured_at', 'captured_by'), rows[0])) if rows else None
+    return conn.one('SELECT id, host, runtime, name, format, definition, captured_at, captured_by FROM workload_captures WHERE id = :i', {'i': cid})
 
 
 def forget(conn: Conn, cid: int) -> bool:

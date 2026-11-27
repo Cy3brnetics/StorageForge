@@ -34,11 +34,9 @@ def _text(value, most: int) -> str:
 
 
 def _row(conn: Conn, host: str, dev: str) -> dict | None:
-    rows = conn.all('SELECT at, health_json, raw_json, lines_json, ioerr, ioerr_at, error FROM agent_disks WHERE host = :h AND dev = :d', {'h': host, 'd': dev})
-    if not rows:
-        return None
-    at, health, raw, lines, ioerr, ioerr_at, error = rows[0]
-    return {'at': at, 'health': loads(health), 'raw': loads(raw), 'lines': loads(lines) or [], 'ioerr': ioerr, 'ioerr_at': ioerr_at, 'error': error}
+    d = conn.one('SELECT at, health_json AS health, raw_json AS raw, lines_json AS lines, ioerr, ioerr_at, error FROM agent_disks '
+                 'WHERE host = :h AND dev = :d', {'h': host, 'd': dev})
+    return d | {'health': loads(d['health']), 'raw': loads(d['raw']), 'lines': loads(d['lines']) or []} if d else None
 
 
 def _save(conn: Conn, host: str, dev: str, at: int, **fields):

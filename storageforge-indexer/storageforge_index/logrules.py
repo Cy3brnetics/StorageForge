@@ -98,7 +98,7 @@ def matches(compiled: list[list[str]] | None, value: str) -> bool:
 
 
 # ── the rules ───────────────────────────────────────────────────────
-_COLS = 'rule_id, name, builtin, host, unit, program, min_level, text, threshold, window_secs, level, enabled, note, updated_by, updated_at'
+_COLS = 'rule_id AS id, name, builtin, host, unit, program, min_level, text, threshold, window_secs, level, enabled, note, updated_by, updated_at'
 
 
 def ensure_builtin(conn: Conn):
@@ -115,8 +115,7 @@ def ensure_builtin(conn: Conn):
             conn.execute('UPDATE log_rules SET name = :n, program = :p, min_level = :l, text = :t WHERE builtin = :k', {'n': name, 'p': program, 'l': want[2], 't': text, 'k': key})
 
 
-def _rule(r) -> dict:
-    x = dict(zip(('id', 'name', 'builtin', 'host', 'unit', 'program', 'min_level', 'text', 'threshold', 'window_secs', 'level', 'enabled', 'note', 'updated_by', 'updated_at'), r))
+def _rule(x: dict) -> dict:
     x['min_level'], x['enabled'] = LEVELS[x['min_level']], bool(x['enabled'])
     return x
 
@@ -124,7 +123,7 @@ def _rule(r) -> dict:
 def rules(conn: Conn) -> list[dict]:
     with conn.tx():
         ensure_builtin(conn)
-    return [_rule(r) for r in conn.all(f'SELECT {_COLS} FROM log_rules ORDER BY builtin IS NULL, rule_id')]
+    return [_rule(r) for r in conn.dicts(f'SELECT {_COLS} FROM log_rules ORDER BY builtin IS NULL, rule_id')]
 
 
 def clean(body: dict, builtin: bool = False) -> dict:
@@ -184,15 +183,15 @@ def save(conn: Conn, body: dict, actor: str, rule_id: int | None = None) -> dict
 
 
 def delete(conn: Conn, rule_id: int) -> dict:
-    row = conn.all(f'SELECT {_COLS} FROM log_rules WHERE rule_id = :i', {'i': rule_id})
+    row = conn.one(f'SELECT {_COLS} FROM log_rules WHERE rule_id = :i', {'i': rule_id})
     if not row:
         raise LookupError('no such rule')
-    if row[0][2] is not None:
+    if row['builtin'] is not None:
         raise ValueError('a built-in rule is turned off, not deleted')
     with conn.tx():
         conn.execute('DELETE FROM log_rule_hits WHERE rule_id = :i', {'i': rule_id})
         conn.execute('DELETE FROM log_rules WHERE rule_id = :i', {'i': rule_id})
-    return _rule(row[0])
+    return _rule(row)
 
 
 # ── matching, as lines arrive ───────────────────────────────────────

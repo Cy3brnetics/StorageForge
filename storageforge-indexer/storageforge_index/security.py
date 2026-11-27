@@ -218,10 +218,9 @@ def list_events(conn: Conn, host: str | None = None, limit: int = 200, include_i
     where = ['lower(host) = lower(:h)'] if host else []
     if not include_info:
         where.append("severity <> 'info'")
-    rows = conn.all(f"""SELECT event_id, host, kind, severity, occurred_at, received_at, via, summary, detail, acknowledged_by, acknowledged_at
-                        FROM security_events {'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY occurred_at DESC, event_id DESC LIMIT {int(limit)}""", {'h': host})
-    keys = ('id', 'host', 'kind', 'severity', 'occurred_at', 'received_at', 'via', 'summary', 'detail', 'acknowledged_by', 'acknowledged_at')
-    return [dict(zip(keys, r)) for r in rows]
+    return conn.dicts(f"""SELECT event_id AS id, host, kind, severity, occurred_at, received_at, via, summary, detail, acknowledged_by, acknowledged_at
+                           FROM security_events {'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY occurred_at DESC, event_id DESC LIMIT {int(limit)}""",
+                      {'h': host})
 
 
 def acknowledge_event(conn: Conn, event_id: int, actor: str) -> dict:
@@ -571,11 +570,9 @@ def apply_hold(db, conn: Conn, body: dict, actor: str) -> dict:
 
 
 def hold_rows(conn: Conn, host: str | None = None) -> list[dict]:
-    rows = conn.all(f"""SELECT id, host, snapshot, hold_tag, filesystem, created_at, expires_at, legal_hold, status, applied_by, verified_at, missing_at
-                        FROM security_retention_holds {'WHERE lower(host) = lower(:h)' if host else ''} ORDER BY created_at DESC LIMIT 1000""", {'h': host})
-    keys = ('id', 'host', 'snapshot', 'hold_tag', 'filesystem', 'created_at', 'expires_at', 'legal_hold', 'status', 'applied_by', 'verified_at', 'missing_at')
+    out = conn.dicts(f"""SELECT id, host, snapshot, hold_tag, filesystem, created_at, expires_at, legal_hold, status, applied_by, verified_at, missing_at
+                          FROM security_retention_holds {'WHERE lower(host) = lower(:h)' if host else ''} ORDER BY created_at DESC LIMIT 1000""", {'h': host})
     now = int(time.time())
-    out = [dict(zip(keys, r)) for r in rows]
     for h in out:
         h['legal_hold'] = bool(h['legal_hold'])
         h['expired'] = bool(h['expires_at'] and h['expires_at'] <= now and not h['legal_hold'])
@@ -584,10 +581,9 @@ def hold_rows(conn: Conn, host: str | None = None) -> list[dict]:
 
 def _timelocks(conn: Conn, host: str | None = None, status: str = 'pending') -> list[dict]:
     where = ['status = :st'] + (["(host = '' OR lower(host) = lower(:h))"] if host else [])
-    rows = conn.all(f"""SELECT id, action, target_ref, host, actor, mode, requested_at, executes_at, status, decided_by, decided_at, break_glass_used, detail_json, output
-                        FROM security_timelock_queue WHERE {' AND '.join(where)} ORDER BY requested_at DESC LIMIT 200""", {'st': status, 'h': host})
-    keys = ('id', 'action', 'target_ref', 'host', 'actor', 'mode', 'requested_at', 'executes_at', 'status', 'decided_by', 'decided_at', 'break_glass_used', 'detail', 'output')
-    out = [dict(zip(keys, r)) for r in rows]
+    out = conn.dicts(f"""SELECT id, action, target_ref, host, actor, mode, requested_at, executes_at, status, decided_by, decided_at, break_glass_used,
+                                 detail_json AS detail, output
+                          FROM security_timelock_queue WHERE {' AND '.join(where)} ORDER BY requested_at DESC LIMIT 200""", {'st': status, 'h': host})
     now = int(time.time())
     for t in out:
         t['detail'] = loads(t['detail']) or {}
@@ -1008,10 +1004,8 @@ def record_decoys(conn: Conn, host: str, output: str):
 
 
 def canaries_view(conn: Conn, host: str | None = None) -> dict:
-    rows = conn.all(f"""SELECT id, host, path, sha256, size, deployed_at, status, tripped_at, verified_at FROM security_canaries
-                        {'WHERE lower(host) = lower(:h)' if host else ''} ORDER BY host, path LIMIT 2000""", {'h': host})
-    keys = ('id', 'host', 'path', 'sha256', 'size', 'deployed_at', 'status', 'tripped_at', 'verified_at')
-    decoys = [dict(zip(keys, r)) for r in rows]
+    decoys = conn.dicts(f"""SELECT id, host, path, sha256, size, deployed_at, status, tripped_at, verified_at FROM security_canaries
+                             {'WHERE lower(host) = lower(:h)' if host else ''} ORDER BY host, path LIMIT 2000""", {'h': host})
     out = {'canaries': decoys, 'summary': {'armed': sum(1 for c in decoys if c['status'] == 'armed'), 'tripped': sum(1 for c in decoys if c['status'] == 'tripped')},
            'report_url': bool(alerts.get_setting(conn, 'report_url'))}
     if host:

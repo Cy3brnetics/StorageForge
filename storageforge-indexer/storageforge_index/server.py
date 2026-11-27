@@ -1219,9 +1219,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_hosts():
         c = conn()
-        rows = c.all('SELECT hostname, ip_address, os_info, last_scanned_at FROM hosts ORDER BY hostname')
+        rows = c.dicts('SELECT hostname, ip_address AS ip, os_info AS os, last_scanned_at FROM hosts ORDER BY hostname')
         graph_hosts = [r[0] for r in c.all("SELECT label FROM graph_nodes WHERE kind = 'Host' AND host IS NOT NULL ORDER BY label")]
-        indexed = [dict(zip(('hostname', 'ip', 'os', 'last_scanned_at'), (*r[:3], epoch(r[3])))) for r in rows]
+        indexed = [r | {'last_scanned_at': epoch(r['last_scanned_at'])} for r in rows]
         s_id, j_id, n_id, ev_id, open_n, open_last = c.all("""SELECT
             (SELECT coalesce(max(scan_id), 0) FROM scans WHERE status <> 'running'),
             (SELECT coalesce(max(job_id), 0) FROM scan_jobs WHERE status NOT IN ('queued', 'running')),
@@ -1305,10 +1305,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/jobs')
     @login_required
     def api_jobs():
-        rows = conn().all("""SELECT job_id, host, requested_by, status, queued_at, started_at, finished_at, result_json
-                             FROM scan_jobs ORDER BY job_id DESC LIMIT 50""")
-        jobs = [dict(zip(('job_id', 'host', 'requested_by', 'status', 'queued_at', 'started_at',
-                          'finished_at'), r[:7])) | {'result': json.loads(r[7] or 'null')} for r in rows]
+        rows = conn().dicts("""SELECT job_id, host, requested_by, status, queued_at, started_at, finished_at, result_json AS result
+                               FROM scan_jobs ORDER BY job_id DESC LIMIT 50""")
+        jobs = [r | {'result': json.loads(r['result'] or 'null')} for r in rows]
         waiting = sorted(j['job_id'] for j in jobs if j['status'] == 'queued')
         for j in jobs:
             live = core.progress.get(j['job_id'])
@@ -3055,8 +3054,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_scans_signing():
         from . import scansign
-        pinned = [dict(zip(('address', 'fingerprint', 'pinned_at', 'how'), r))
-                  for r in conn().all('SELECT address, fingerprint, pinned_at, how FROM scan_signers ORDER BY address')]
+        pinned = conn().dicts('SELECT address, fingerprint, pinned_at, how FROM scan_signers ORDER BY address')
         return jsonify(require=scansign.required(conn()), hosts=scansign.status(conn()), pinned=pinned)
 
     @web.put('/api/scans/signing')

@@ -48,12 +48,11 @@ class DeviceError(ValueError):
 
 
 # ── the registry ────────────────────────────────────────────────────
-COLUMNS = 'device_id, name, platform, address, port, transport, username, credential, legacy, wan_json, last_read_at, last_error, created_by, created_at'
-FIELDS = ('id', 'name', 'platform', 'address', 'port', 'transport', 'username', 'credential', 'legacy', 'wan', 'last_read_at', 'last_error', 'created_by', 'created_at')
+COLUMNS = ('device_id AS id, name, platform, address, port, transport, username, credential, legacy, wan_json AS wan, last_read_at, last_error, '
+           'created_by, created_at')
 
 
-def _row(r) -> dict:
-    d = dict(zip(FIELDS, r))
+def _row(d: dict) -> dict:
     d['legacy'] = bool(d['legacy'])
     d['wan'] = loads(d['wan']) if isinstance(d['wan'], str) else (d['wan'] or [])
     d['label'] = PLATFORMS.get(d['platform'], {}).get('label', d['platform'])
@@ -62,14 +61,14 @@ def _row(r) -> dict:
 
 
 def list_devices(conn: Conn) -> list[dict]:
-    return [_row(r) for r in conn.all(f'SELECT {COLUMNS} FROM network_devices ORDER BY name')]
+    return [_row(r) for r in conn.dicts(f'SELECT {COLUMNS} FROM network_devices ORDER BY name')]
 
 
 def get(conn: Conn, name: str) -> dict:
-    rows = conn.all(f'SELECT {COLUMNS} FROM network_devices WHERE lower(name) = lower(:n)', {'n': str(name or '')})
-    if not rows:
+    row = conn.one(f'SELECT {COLUMNS} FROM network_devices WHERE lower(name) = lower(:n)', {'n': str(name or '')})
+    if not row:
         raise DeviceError(f'no device named {str(name or "")[:64]!r}')
-    return _row(rows[0])
+    return _row(row)
 
 
 def names(conn: Conn) -> dict:

@@ -132,16 +132,14 @@ def wider(conn: Conn, reporter: str, fingerprint: str | None, action: str, targe
 
 
 def recent(conn: Conn, host: str | None = None, limit: int = 50) -> list[dict]:
-    q = 'SELECT action_id, at, host, fingerprint, action, target, named_json, witnesses_json, outcome, detail FROM agent_actions'
+    q = ('SELECT action_id AS id, at, host, fingerprint, action, target, named_json AS named, witnesses_json AS witnesses, outcome, detail '
+         'FROM agent_actions')
     p: dict = {'n': max(1, min(int(limit), 500))}
     if host:
         q += ' WHERE host = :h'
         p['h'] = host
-    rows = conn.all(q + ' ORDER BY action_id DESC LIMIT :n', p)
-    keys = ('id', 'at', 'host', 'fingerprint', 'action', 'target', 'named', 'witnesses', 'outcome', 'detail')
     out = []
-    for r in rows:
-        d = dict(zip(keys, r))
+    for d in conn.dicts(q + ' ORDER BY action_id DESC LIMIT :n', p):
         for k in ('named', 'witnesses'):
             try:
                 d[k] = json.loads(d[k]) if d[k] else None

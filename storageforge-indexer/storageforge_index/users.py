@@ -271,8 +271,8 @@ def enroll(conn: Conn, token: str, username: str, password: str) -> dict:
 
 def list_invites(conn: Conn) -> list[dict]:
     """Open invites and the last few closed ones, without anything that could rebuild a link."""
-    cols = ('invite_id', 'role', 'reset_user', 'note', 'created_by', 'created_at', 'expires_at', 'used_at', 'used_by', 'revoked_at')
-    return [dict(zip(cols, r)) for r in conn.all(f'SELECT {", ".join(cols)} FROM invites ORDER BY invite_id DESC LIMIT 50')]
+    return conn.dicts('SELECT invite_id, role, reset_user, note, created_by, created_at, expires_at, used_at, used_by, revoked_at '
+                      'FROM invites ORDER BY invite_id DESC LIMIT 50')
 
 
 def invite_role(conn: Conn, invite_id: int) -> str | None:
@@ -347,8 +347,8 @@ def _update(conn: Conn, username: str, sets: str, params: dict) -> None:
         raise UserError(f'no user {username!r}')
 
 
-def listing(conn: Conn) -> list[tuple]:
-    return conn.all('SELECT username, created_at, last_login_at, disabled_at, role FROM users ORDER BY lower(username)')
+def listing(conn: Conn) -> list[dict]:
+    return conn.dicts('SELECT username, created_at, last_login_at, disabled_at, role FROM users ORDER BY lower(username)')
 
 
 def count(conn: Conn) -> int:

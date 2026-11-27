@@ -208,12 +208,9 @@ def norm_url(url: str) -> str:
 
 
 def listing(conn: Conn, host: str | None = None, include_noise: bool = False) -> dict:
-    rows = conn.all("""SELECT h.hostname, g.path, g.bare, g.branch, g.head_commit, g.head_time, g.head_subject,
-                              g.root_commit, g.refs, g.dirty, g.upstream, g.ahead, g.behind, g.remotes_json, g.size_kb, g.error
-                       FROM git_repos g JOIN hosts h ON h.host_id = g.host_id ORDER BY h.hostname, g.path""")
-    keys = ('host', 'path', 'bare', 'branch', 'head_commit', 'head_time', 'head_subject', 'root_commit', 'refs',
-            'dirty', 'upstream', 'ahead', 'behind', 'remotes', 'size_kb', 'error')
-    repos = [dict(zip(keys, r)) for r in rows]
+    repos = conn.dicts("""SELECT h.hostname AS host, g.path, g.bare, g.branch, g.head_commit, g.head_time, g.head_subject,
+                                 g.root_commit, g.refs, g.dirty, g.upstream, g.ahead, g.behind, g.remotes_json AS remotes, g.size_kb, g.error
+                          FROM git_repos g JOIN hosts h ON h.host_id = g.host_id ORDER BY h.hostname, g.path""")
     for r in repos:
         r['bare'] = bool(r['bare'])
         r['remotes'] = json.loads(r['remotes'] or '[]')

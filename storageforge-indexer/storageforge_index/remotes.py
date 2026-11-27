@@ -76,9 +76,8 @@ def parse_endpoint(text) -> tuple[str, int]:
 
 
 def _rows(conn: Conn, where: str = 'revoked_at IS NULL', params: dict | None = None) -> list[dict]:
-    rows = conn.all(f"""SELECT node_id, name, public_key, created_at, created_by, expires_at, adopted_at, revoked_at
-                        FROM remote_nodes WHERE {where} ORDER BY node_id""", params or {})
-    return [dict(zip(('id', 'name', 'public_key', 'created_at', 'created_by', 'expires_at', 'adopted_at', 'revoked_at'), r)) for r in rows]
+    return conn.dicts(f"""SELECT node_id AS id, name, public_key, created_at, created_by, expires_at, adopted_at, revoked_at
+                           FROM remote_nodes WHERE {where} ORDER BY node_id""", params or {})
 
 
 def authorized_lines(conn: Conn, now: float | None = None) -> str:

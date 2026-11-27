@@ -734,9 +734,8 @@ def ingest_scan(conn: Conn, host: str, text: str) -> int:
 
 
 def runs(conn: Conn, jid: str, limit: int = 50) -> list[dict]:
-    rows = conn.all("""SELECT run_uuid, kind, level, started_at, finished_at, exit_code, bytes, files, message, via
-                       FROM job_runs WHERE job_id = :j ORDER BY started_at DESC LIMIT :l""", {'j': jid, 'l': limit})
-    return [dict(zip(('run', 'kind', 'level', 'start', 'end', 'rc', 'bytes', 'files', 'message', 'via'), r)) for r in rows]
+    return conn.dicts("""SELECT run_uuid AS run, kind, level, started_at AS start, finished_at AS end, exit_code AS rc, bytes, files, message, via
+                          FROM job_runs WHERE job_id = :j ORDER BY started_at DESC LIMIT :l""", {'j': jid, 'l': limit})
 
 
 def good(r: dict) -> bool:

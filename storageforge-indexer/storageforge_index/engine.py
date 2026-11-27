@@ -219,15 +219,14 @@ def summarize(text: str | None) -> dict:
     return out
 
 
-def _row(r) -> dict:
-    g = dict(zip(GROUP_FIELDS, r))
+def _row(g: dict) -> dict:
     g['options'] = json.loads(g.pop('options_json') or '{}')
     return g
 
 
 def get(conn, gid: str) -> dict | None:
-    rows = conn.all(f'SELECT {", ".join(GROUP_FIELDS)} FROM deploy_groups WHERE group_id = :g', {'g': gid})
-    return _row(rows[0]) if rows else None
+    row = conn.one(f'SELECT {", ".join(GROUP_FIELDS)} FROM deploy_groups WHERE group_id = :g', {'g': gid})
+    return _row(row) if row else None
 
 
 def runs(conn, gid: str) -> list[dict]:
@@ -243,9 +242,8 @@ def runs(conn, gid: str) -> list[dict]:
 def recent(conn, limit: int = 30, host: str | None = None) -> list[dict]:
     """Deploys, newest first, each with how its hosts went."""
     where = 'WHERE group_id IN (SELECT group_id FROM deploy_runs WHERE host = :h)' if host else ''
-    rows = conn.all(f'SELECT {", ".join(GROUP_FIELDS)} FROM deploy_groups {where} ORDER BY started_at DESC, group_id LIMIT :l',
-                    {'h': host, 'l': limit})
-    out = [_row(r) for r in rows]
+    out = [_row(r) for r in conn.dicts(f'SELECT {", ".join(GROUP_FIELDS)} FROM deploy_groups {where} ORDER BY started_at DESC, group_id LIMIT :l',
+                                       {'h': host, 'l': limit})]
     ids = {f'g{i}': g['group_id'] for i, g in enumerate(out)}
     by: dict[str, list] = {}
     if ids:

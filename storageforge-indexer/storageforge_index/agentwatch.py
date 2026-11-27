@@ -67,10 +67,9 @@ def peer(conn: Conn, host: str) -> dict | None:
     fp = conn.scalar('SELECT fingerprint FROM agents WHERE host = :h', {'h': host})
     if not fp:
         return None
-    rows = conn.all(f'SELECT {", ".join(PEER)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
-    if not rows:
+    d = conn.one(f'SELECT {", ".join(PEER)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
+    if not d:
         return {'fingerprint': fp, 'heard': False, 'label': LABEL}
-    d = dict(zip(PEER, rows[0]))
     d['claims'] = _loads(d.pop('claims_json'))
     return d | {'heard': True, 'label': LABEL}
 

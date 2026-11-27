@@ -737,8 +737,6 @@ def evaluate(db) -> dict:
 
 
 def list_alerts(conn: Conn, include_resolved: bool = False, limit: int = 100) -> list[dict]:
-    rows = conn.all(f"""SELECT alert_key, kind, ref, title, message, state, first_at, last_at, notified_at, resolved_at
-                        FROM alerts {'' if include_resolved else "WHERE state = 'open'"} ORDER BY last_at DESC LIMIT :l""",
-                    {'l': limit})
-    return [dict(zip(('key', 'kind', 'ref', 'title', 'message', 'state', 'first_at', 'last_at', 'notified_at',
-                      'resolved_at'), r)) for r in rows]
+    return conn.dicts(f"""SELECT alert_key AS key, kind, ref, title, message, state, first_at, last_at, notified_at, resolved_at
+                           FROM alerts {'' if include_resolved else "WHERE state = 'open'"} ORDER BY last_at DESC LIMIT :l""",
+                      {'l': limit})

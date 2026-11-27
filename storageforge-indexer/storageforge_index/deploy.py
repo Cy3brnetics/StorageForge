@@ -655,29 +655,24 @@ def start_task(db: Database, host: str, kind: str, ref: str | None, actor: str, 
 
 
 def group(conn, gid: str) -> list[dict]:
-    rows = conn.all("""SELECT run_id, host, kind, ref, mode, status, exit_code, output, actor, started_at, finished_at, phase,
-                              nonce, host_state, host_exit, confirmed_at
-                       FROM deploy_runs WHERE group_id = :g ORDER BY run_id""", {'g': gid})
-    return [dict(zip(('run_id', 'host', 'kind', 'ref', 'mode', 'status', 'exit_code', 'output', 'actor', 'started_at',
-                      'finished_at', 'phase', 'nonce', 'host_state', 'host_exit', 'confirmed_at'), r)) for r in rows]
+    return conn.dicts("""SELECT run_id, host, kind, ref, mode, status, exit_code, output, actor, started_at, finished_at, phase,
+                                 nonce, host_state, host_exit, confirmed_at
+                          FROM deploy_runs WHERE group_id = :g ORDER BY run_id""", {'g': gid})
 
 
 def history(conn, host: str | None = None, limit: int = 50) -> list[dict]:
-    rows = conn.all(f"""SELECT run_id, group_id, host, kind, ref, mode, status, exit_code, actor, started_at, finished_at,
-                               nonce, host_state, host_exit, confirmed_at
-                        FROM deploy_runs {'WHERE host = :h' if host else ''} ORDER BY run_id DESC LIMIT :l""",
-                    {'h': host, 'l': limit})
-    return [dict(zip(('run_id', 'group_id', 'host', 'kind', 'ref', 'mode', 'status', 'exit_code', 'actor', 'started_at',
-                      'finished_at', 'nonce', 'host_state', 'host_exit', 'confirmed_at'), r)) for r in rows]
+    return conn.dicts(f"""SELECT run_id, group_id, host, kind, ref, mode, status, exit_code, actor, started_at, finished_at,
+                                  nonce, host_state, host_exit, confirmed_at
+                           FROM deploy_runs {'WHERE host = :h' if host else ''} ORDER BY run_id DESC LIMIT :l""",
+                      {'h': host, 'l': limit})
 
 
 def output(conn, run_id: int) -> dict:
-    rows = conn.all("""SELECT run_id, host, kind, ref, mode, status, exit_code, output, nonce, host_state, host_exit, confirmed_at
-                       FROM deploy_runs WHERE run_id = :r""", {'r': run_id})
-    if not rows:
+    row = conn.one("""SELECT run_id, host, kind, ref, mode, status, exit_code, output, nonce, host_state, host_exit, confirmed_at
+                      FROM deploy_runs WHERE run_id = :r""", {'r': run_id})
+    if not row:
         raise LookupError(f'no deploy run {run_id}')
-    return dict(zip(('run_id', 'host', 'kind', 'ref', 'mode', 'status', 'exit_code', 'output', 'nonce', 'host_state',
-                      'host_exit', 'confirmed_at'), rows[0]))
+    return row
 
 
 def forget_deployed(conn, host: str, kind: str, ref: str | None = None):

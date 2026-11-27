@@ -207,8 +207,8 @@ def close_interrupted(conn: Conn, now: int | None = None):
 
 
 def scans(conn: Conn, limit: int = 20) -> list[dict]:
-    keys = ('id', 'target', 'started_at', 'finished_at', 'status', 'actor', 'error', 'hosts')
-    return [dict(zip(keys, r)) for r in conn.all('SELECT scan_id, target, started_at, finished_at, status, actor, error, host_count FROM network_scans ORDER BY scan_id DESC LIMIT :l', {'l': limit})]
+    return conn.dicts('SELECT scan_id AS id, target, started_at, finished_at, status, actor, error, host_count AS hosts '
+                      'FROM network_scans ORDER BY scan_id DESC LIMIT :l', {'l': limit})
 
 
 def range_of(ip: str, targets: list[str]) -> str | None:

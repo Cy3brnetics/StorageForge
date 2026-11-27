@@ -350,11 +350,10 @@ def view(conn: Conn, limit: int = 200) -> dict:
         host_certs[host] = {'serial': str(serial), 'expires_at': expires, 'renew': expires - now < HOST_RENEW_SECONDS}
     hosts = [{'host': name, **settings.get(name, {'console': False, 'scan': False}), 'host_certificate': host_certs.get(name)}
              for (name,) in conn.all('SELECT hostname FROM hosts ORDER BY hostname')]
-    rows = conn.all(f"""SELECT serial, kind, purpose, host, key_id, principals, subject_fp, issued_at, expires_at, issued_by, revoked_at, revoked_by, revoked_reason
-                        FROM ssh_certificates ORDER BY issued_at DESC, serial DESC LIMIT {int(limit)}""")
-    names = ('serial', 'kind', 'purpose', 'host', 'key_id', 'principals', 'subject_fp', 'issued_at', 'expires_at', 'issued_by', 'revoked_at', 'revoked_by', 'revoked_reason')
+    rows = conn.dicts(f"""SELECT serial, kind, purpose, host, key_id, principals, subject_fp, issued_at, expires_at, issued_by, revoked_at, revoked_by, revoked_reason
+                          FROM ssh_certificates ORDER BY issued_at DESC, serial DESC LIMIT {int(limit)}""")
     # a serial is 62 bits: more than a number in JavaScript holds, so it travels as text
-    certificates = [dict(zip(names, r)) | {'serial': str(r[0]), 'principals': r[5].split(','), 'ended': r[8] <= now} for r in rows]
+    certificates = [r | {'serial': str(r['serial']), 'principals': r['principals'].split(','), 'ended': r['expires_at'] <= now} for r in rows]
     return {'ca': {'public_key': ca, 'fingerprint': fingerprint(ca), 'key': CA_KEY, 'known_hosts': sshca.known_hosts_line(ca, '*')} if ca else None,
             'hosts': hosts, 'certificates': certificates, 'krl_version': krl_version(conn), 'revoked': len(revoked_serials(conn, now)),
             'seconds': {'console': CONSOLE_SECONDS, 'scan': SCAN_SECONDS, 'host': HOST_SECONDS}}

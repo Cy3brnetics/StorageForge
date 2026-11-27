@@ -95,13 +95,10 @@ def generate(kind: str, length=None) -> str:
 
 # ── the store ────────────────────────────────────────────────────────
 def _row(conn, name: str) -> dict | None:
-    rows = conn.all("""SELECT name, created_at, value_rotated_at, policy_json, secret_kind, secret_length, secret_origin, rotated_at
-                       FROM device_credentials WHERE name = :n AND username = :u""", {'n': name, 'u': USERNAME})
-    if not rows:
-        return None
-    r = rows[0]
-    return {'name': r[0], 'created_at': r[1], 'value_rotated_at': r[2], 'policy': json.loads(r[3]) if r[3] else None,
-            'kind': r[4], 'length': r[5], 'origin': r[6] or ('generated' if r[4] else 'given'), 'rewrapped_at': r[7]}
+    d = conn.one("""SELECT name, created_at, value_rotated_at, policy_json AS policy, secret_kind AS kind, secret_length AS length,
+                           secret_origin AS origin, rotated_at AS rewrapped_at
+                    FROM device_credentials WHERE name = :n AND username = :u""", {'n': name, 'u': USERNAME})
+    return d | {'policy': json.loads(d['policy']) if d['policy'] else None, 'origin': d['origin'] or ('generated' if d['kind'] else 'given')} if d else None
 
 
 def meta(conn, name: str) -> dict | None:

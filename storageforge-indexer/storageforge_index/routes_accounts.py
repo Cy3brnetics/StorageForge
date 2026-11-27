@@ -14,7 +14,7 @@ def register(web, ctx):
     password_stale, password_confirmed, need_for_commands, may_hand_out = ctx.password_stale, ctx.password_confirmed, ctx.need_for_commands, ctx.may_hand_out
 
     def account_rows():
-        return jsonify(users=[dict(zip(('username', 'created_at', 'last_login_at', 'disabled_at', 'role'), r)) for r in users.listing(conn())])
+        return jsonify(users=users.listing(conn()))
 
     # Reading the account and invite lists needs no fresh password: opening Audit asked for one, and Cancel still showed
     # the panel, so the prompt guarded nothing. Every change to an account or invite still asks.

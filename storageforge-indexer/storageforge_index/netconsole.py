@@ -99,8 +99,9 @@ def parse_packet(data: bytes, now: float | None = None) -> list[dict]:
 
 # ── which host a packet is from ─────────────────────────────────────
 def sources(conn: Conn) -> list[dict]:
-    rows = conn.all('SELECT host, address, port, enabled, note, created_by, created_at, last_at, packets, dropped FROM netconsole_sources ORDER BY host')
-    return [dict(zip(('host', 'address', 'port', 'enabled', 'note', 'by', 'at', 'last_at', 'packets', 'dropped'), r)) | {'enabled': bool(r[3])} for r in rows]
+    rows = conn.dicts('SELECT host, address, port, enabled, note, created_by AS by, created_at AS at, last_at, packets, dropped '
+                      'FROM netconsole_sources ORDER BY host')
+    return [r | {'enabled': bool(r['enabled'])} for r in rows]
 
 
 def save_source(conn: Conn, host: str, address: str, port, actor: str, enabled: bool = True, note: str = '') -> dict:

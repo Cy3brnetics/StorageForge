@@ -86,6 +86,5 @@ def sweep(db: Database) -> int:
 
 
 def recent(conn, host: str, limit: int = 20) -> list[dict]:
-    keys = ('grant', 'user', 'fingerprint', 'opened_by', 'opened_at', 'expires_at', 'closed_at', 'detail')
-    return [dict(zip(keys, r)) for r in conn.all("""SELECT grant_id, user_name, fingerprint, opened_by, opened_at, expires_at, closed_at, close_detail
-                                                   FROM agent_console_grants WHERE host = :h ORDER BY opened_at DESC LIMIT :n""", {'h': host, 'n': limit})]
+    return conn.dicts("""SELECT grant_id AS grant, user_name AS user, fingerprint, opened_by, opened_at, expires_at, closed_at, close_detail AS detail
+                         FROM agent_console_grants WHERE host = :h ORDER BY opened_at DESC LIMIT :n""", {'h': host, 'n': limit})

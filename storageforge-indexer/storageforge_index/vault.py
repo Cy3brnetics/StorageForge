@@ -655,10 +655,9 @@ class Vault:
         return self._store_key(name, pem, None, comment, 'generated')
 
     def list_keys(self) -> list[dict]:
-        rows = self.conn.all("""SELECT k.key_id, k.name, k.key_type, k.fingerprint, k.created_at, k.disabled_at, k.origin,
-                                       (SELECT count(*) FROM key_bindings b WHERE b.key_id = k.key_id)
-                                FROM ssh_keys k ORDER BY k.name""")
-        return [dict(zip(('key_id', 'name', 'type', 'fingerprint', 'created_at', 'disabled_at', 'origin', 'bindings'), r)) for r in rows]
+        return self.conn.dicts("""SELECT k.key_id, k.name, k.key_type AS type, k.fingerprint, k.created_at, k.disabled_at, k.origin,
+                                         (SELECT count(*) FROM key_bindings b WHERE b.key_id = k.key_id) AS bindings
+                                  FROM ssh_keys k ORDER BY k.name""")
 
     def public_key(self, name: str) -> str:
         v = self.conn.scalar('SELECT public_key FROM ssh_keys WHERE name = :n', {'n': name})
@@ -772,8 +771,8 @@ class Vault:
                 return {'username': username, **json.loads(bytes(body.view()))}
 
     def list_credentials(self) -> list[dict]:
-        return [dict(zip(('name', 'username', 'created_at', 'rotated_at'), r[:4])) | {'policy': json.loads(r[4]) if r[4] else None}
-                for r in self.conn.all('SELECT name, username, created_at, rotated_at, policy_json FROM device_credentials ORDER BY name')]
+        rows = self.conn.dicts('SELECT name, username, created_at, rotated_at, policy_json AS policy FROM device_credentials ORDER BY name')
+        return [r | {'policy': json.loads(r['policy']) if r['policy'] else None} for r in rows]
 
     def remove_credential(self, name: str) -> int:
         return self.conn.execute('DELETE FROM device_credentials WHERE name = :n', {'n': name}).rowcount
@@ -920,12 +919,10 @@ class Vault:
         return self.conn.execute('DELETE FROM key_bindings WHERE binding_id = :b', {'b': binding_id}).rowcount
 
     def bindings(self) -> list[dict]:
-        rows = self.conn.all("""SELECT b.binding_id, k.name, b.host_pattern, b.pattern_kind, b.ssh_user, b.ssh_port,
-                                       b.allowed_actions, b.priority, k.fingerprint
-                                FROM key_bindings b JOIN ssh_keys k ON k.key_id = b.key_id
-                                ORDER BY b.priority, b.binding_id""")
-        return [dict(zip(('binding_id', 'key', 'pattern', 'kind', 'user', 'port', 'actions', 'priority', 'fingerprint'), r))
-                for r in rows]
+        return self.conn.dicts("""SELECT b.binding_id, k.name AS key, b.host_pattern AS pattern, b.pattern_kind AS kind, b.ssh_user AS user,
+                                         b.ssh_port AS port, b.allowed_actions AS actions, b.priority, k.fingerprint
+                                  FROM key_bindings b JOIN ssh_keys k ON k.key_id = b.key_id
+                                  ORDER BY b.priority, b.binding_id""")
 
     def resolve(self, host: str, action: str = 'scan') -> Binding:
         """Most specific binding wins: exact host > glob > CIDR (longest prefix), then lowest priority."""

@@ -566,13 +566,13 @@ def evidence(db, conn: Conn, host: str | None, since: int | None, until: int | N
     since = since or until - 90 * 86400
     who = {'h': name, 'a': since, 'b': until}
     where = 'AND lower(host) = lower(:h)' if name else ''
-    holds = [dict(zip(('id', 'host', 'snapshot', 'hold_tag', 'filesystem', 'created_at', 'expires_at', 'legal_hold', 'status', 'verified_at', 'missing_at'), r)) for r in conn.all(
-        f'SELECT id, host, snapshot, hold_tag, filesystem, created_at, expires_at, legal_hold, status, verified_at, missing_at FROM security_retention_holds WHERE created_at <= :b {where} ORDER BY created_at', who)]
-    events = [dict(zip(('uuid', 'host', 'kind', 'severity', 'occurred_at', 'via', 'summary', 'acknowledged_by', 'acknowledged_at'), r)) for r in conn.all(
-        f'SELECT uuid, host, kind, severity, occurred_at, via, summary, acknowledged_by, acknowledged_at FROM security_events WHERE occurred_at BETWEEN :a AND :b {where} ORDER BY occurred_at', who)]
+    holds = conn.dicts(f'SELECT id, host, snapshot, hold_tag, filesystem, created_at, expires_at, legal_hold, status, verified_at, missing_at '
+                       f'FROM security_retention_holds WHERE created_at <= :b {where} ORDER BY created_at', who)
+    events = conn.dicts(f'SELECT uuid, host, kind, severity, occurred_at, via, summary, acknowledged_by, acknowledged_at '
+                        f'FROM security_events WHERE occurred_at BETWEEN :a AND :b {where} ORDER BY occurred_at', who)
     audit_where = 'AND lower(target_host) = lower(:h)' if name else ''
-    audit = [dict(zip(('at_us', 'actor', 'action', 'target_host', 'outcome', 'entry_hash'), r)) for r in conn.all(
-        f"SELECT ts_us, actor, action, target_host, outcome, entry_hash FROM audit_log WHERE ts_us BETWEEN :a * 1000000 AND :b * 1000000 AND action LIKE 'security.%' {audit_where} ORDER BY audit_id", who)]
+    audit = conn.dicts(f"SELECT ts_us AS at_us, actor, action, target_host, outcome, entry_hash FROM audit_log "
+                       f"WHERE ts_us BETWEEN :a * 1000000 AND :b * 1000000 AND action LIKE 'security.%' {audit_where} ORDER BY audit_id", who)
     doc = {'kind': 'storageforge-evidence/v1', 'statement': STATEMENT, 'generated_at': NOW(), 'generated_by': actor, 'host': name, 'from': since, 'to': until, 'holds': holds, 'events': events, 'audit': audit,
            'audit_chain_head': conn.scalar('SELECT entry_hash FROM audit_log ORDER BY audit_id DESC LIMIT 1')}
     text = json.dumps(doc, sort_keys=True, separators=(',', ':'))

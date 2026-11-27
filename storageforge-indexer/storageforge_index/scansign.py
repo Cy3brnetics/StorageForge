@@ -291,7 +291,5 @@ def record(conn, host_name: str, s: Signing):
 
 
 def status(conn, host_name: str | None = None) -> list[dict]:
-    keys = ('host', 'state', 'signed', 'unsigned', 'keys', 'reason', 'checked_at')
     sql = 'SELECT host, state, signed, unsigned, keys, reason, checked_at FROM scan_signatures'
-    rows = conn.all(sql + (' WHERE host = :h' if host_name else '') + ' ORDER BY host', {'h': host_name} if host_name else {})
-    return [dict(zip(keys, r)) for r in rows]
+    return conn.dicts(sql + (' WHERE host = :h' if host_name else '') + ' ORDER BY host', {'h': host_name} if host_name else {})

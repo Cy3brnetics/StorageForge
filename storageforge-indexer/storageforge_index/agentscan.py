@@ -28,11 +28,8 @@ PSEUDO = ('proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'cgroup', 'cgroup2', '
 
 
 def _row(conn: Conn, host: str) -> dict | None:
-    rows = conn.all('SELECT at, received_at, script, sections_json, compared_json FROM agent_inventory WHERE host = :h', {'h': host})
-    if not rows:
-        return None
-    at, received, script, sections, compared = rows[0]
-    return {'at': at, 'received_at': received, 'script': script, 'data': loads(sections) or {}, 'compared': loads(compared)}
+    d = conn.one('SELECT at, received_at, script, sections_json AS data, compared_json AS compared FROM agent_inventory WHERE host = :h', {'h': host})
+    return d | {'data': loads(d['data']) or {}, 'compared': loads(d['compared'])} if d else None
 
 
 def _save(conn: Conn, host: str, **f):

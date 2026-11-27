@@ -187,8 +187,7 @@ COLS = ('conn_id', 'kind', 'name', 'base_url', 'host', 'token_id', 'secret_name'
         'token_expires_at', 'token_expiry_source', 'token_set_at', 'token_previous')
 
 
-def _row(r) -> dict:
-    d = dict(zip(COLS, r))
+def _row(d: dict) -> dict:
     d['actions'] = loads(d.pop('actions_json')) or []
     d['readback'] = loads(d.pop('readback_json'))
     d['read_ok'] = bool(d['read_ok'])
@@ -209,17 +208,17 @@ def state_of(d: dict) -> str:
 
 
 def get(conn: Conn, conn_id) -> dict | None:
-    rows = conn.all(f'SELECT {", ".join(COLS)} FROM platform_connections WHERE conn_id = :i', {'i': int(conn_id)})
-    return _row(rows[0]) if rows else None
+    row = conn.one(f'SELECT {", ".join(COLS)} FROM platform_connections WHERE conn_id = :i', {'i': int(conn_id)})
+    return _row(row) if row else None
 
 
 def by_name(conn: Conn, name: str) -> dict | None:
-    rows = conn.all(f'SELECT {", ".join(COLS)} FROM platform_connections WHERE name = :n', {'n': name})
-    return _row(rows[0]) if rows else None
+    row = conn.one(f'SELECT {", ".join(COLS)} FROM platform_connections WHERE name = :n', {'n': name})
+    return _row(row) if row else None
 
 
 def listing(conn: Conn) -> list[dict]:
-    return [_row(r) for r in conn.all(f'SELECT {", ".join(COLS)} FROM platform_connections ORDER BY name')]
+    return [_row(r) for r in conn.dicts(f'SELECT {", ".join(COLS)} FROM platform_connections ORDER BY name')]
 
 
 def host_for(conn: Conn, base_url: str) -> str | None:

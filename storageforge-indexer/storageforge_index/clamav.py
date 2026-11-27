@@ -514,11 +514,10 @@ def detections(conn: Conn, host: str | None = None, include_closed: bool = False
     where = ["(lower(host) = lower(:h))"] if host else []
     if not include_closed:
         where.append("state IN ('open', 'quarantined')")
-    rows = conn.all(f"""SELECT detection_id, host, path, signature, state, ignored, ignore_reason, quarantine_id, sha256, first_seen, last_seen, handled_by, handled_at
+    out = conn.dicts(f"""SELECT detection_id AS id, host, path, signature, state, ignored, ignore_reason, quarantine_id, sha256, first_seen, last_seen,
+                               handled_by, handled_at
                         FROM clamav_detections {'WHERE ' + ' AND '.join(where) if where else ''}
                         ORDER BY ignored, CASE state WHEN 'open' THEN 0 WHEN 'quarantined' THEN 1 ELSE 2 END, host, path LIMIT 2000""", {'h': host})
-    keys = ('id', 'host', 'path', 'signature', 'state', 'ignored', 'ignore_reason', 'quarantine_id', 'sha256', 'first_seen', 'last_seen', 'handled_by', 'handled_at')
-    out = [dict(zip(keys, r)) for r in rows]
     for d in out:
         d['ignored'] = bool(d['ignored'])
         d['system_path'] = is_system_path(d['path'])
@@ -530,11 +529,8 @@ def is_system_path(path: str) -> bool:
 
 
 def last_run(conn: Conn, host: str) -> dict | None:
-    rows = conn.all("""SELECT started_at, finished_at, exit_code, scanned, found, version, signatures_at FROM clamav_runs
+    return conn.one("""SELECT started_at, finished_at, exit_code, scanned, found, version, signatures_at FROM clamav_runs
                        WHERE lower(host) = lower(:h) ORDER BY finished_at DESC LIMIT 1""", {'h': host})
-    if not rows:
-        return None
-    return dict(zip(('started_at', 'finished_at', 'exit_code', 'scanned', 'found', 'version', 'signatures_at'), rows[0]))
 
 
 def hosts(conn: Conn, host: str | None = None) -> list[dict]:
@@ -573,10 +569,11 @@ def problems(conn: Conn, now: float | None = None) -> dict:
 
 # ── acting on a detection ───────────────────────────────────────────
 def get_detection(conn: Conn, did: int) -> dict:
-    rows = conn.all('SELECT detection_id, host, path_b64, path, signature, state, quarantine_id FROM clamav_detections WHERE detection_id = :i', {'i': did})
-    if not rows:
+    row = conn.one('SELECT detection_id AS id, host, path_b64 AS b64, path, signature, state, quarantine_id AS qid FROM clamav_detections '
+                   'WHERE detection_id = :i', {'i': did})
+    if not row:
         raise LookupError(f'no detection {did}')
-    return dict(zip(('id', 'host', 'b64', 'path', 'signature', 'state', 'qid'), rows[0]))
+    return row
 
 
 def _action_script(body: str, qid: str, b64: str, **values) -> str:

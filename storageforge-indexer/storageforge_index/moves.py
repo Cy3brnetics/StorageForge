@@ -264,9 +264,9 @@ def hosts(conn: Conn) -> dict:
     out = {}
     for hid, name, ssh_host, ssh_user, ssh_port, ip in conn.all(
             'SELECT host_id, hostname, ssh_host, ssh_user, ssh_port, ip_address FROM hosts'):
-        mounts = [dict(zip(('id', 'target', 'source', 'fstype', 'total', 'used', 'state', 'options'), r)) for r in conn.all(
-            """SELECT mount_id, mount_point, source, filesystem_type, total_bytes, used_bytes, scan_state, mount_options FROM mounts
-               WHERE host_id = :h AND scan_state <> 'gone'""", {'h': hid})]
+        mounts = conn.dicts("""SELECT mount_id AS id, mount_point AS target, source, filesystem_type AS fstype, total_bytes AS total,
+                                used_bytes AS used, scan_state AS state, mount_options AS options FROM mounts
+                             WHERE host_id = :h AND scan_state <> 'gone'""", {'h': hid})
         out[name] = {'id': hid, 'name': name, 'ssh_host': ssh_host or ip or name, 'ssh_user': ssh_user,
                      'ssh_port': ssh_port or 22, 'mounts': mounts}
     return out

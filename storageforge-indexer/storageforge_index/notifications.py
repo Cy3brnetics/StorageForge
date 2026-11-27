@@ -68,8 +68,8 @@ def record(conn: Conn, key: str, kind: str, host, level: str, title: str, event:
 # ── mutes ───────────────────────────────────────────────────────────
 def mutes(conn: Conn, now: float | None = None) -> list[dict]:
     now = time.time() if now is None else now
-    rows = conn.all('SELECT mute_id, host, kind, note, until_at, created_by, created_at FROM notification_mutes ORDER BY mute_id')
-    return [dict(zip(('id', 'host', 'kind', 'note', 'until', 'by', 'at'), r)) for r in rows if r[4] is None or r[4] > now]
+    rows = conn.dicts('SELECT mute_id AS id, host, kind, note, until_at AS until, created_by AS by, created_at AS at FROM notification_mutes ORDER BY mute_id')
+    return [r for r in rows if r['until'] is None or r['until'] > now]
 
 
 def muted_by(rules: list[dict], kind: str, host, level: str) -> dict | None:
@@ -99,16 +99,18 @@ def unmute(conn: Conn, mute_id: int) -> bool:
 
 
 # ── the list ────────────────────────────────────────────────────────
-_COLS = 'alert_key, kind, ref, title, message, state, first_at, last_at, notified_at, resolved_at, level, host, acked_by, acked_at, ack_note, snoozed_until, snoozed_by'
+_COLS = ('alert_key AS key, kind, ref, title, message, state, first_at, last_at, notified_at, resolved_at, level, host, acked_by, acked_at, ack_note, '
+         'snoozed_until, snoozed_by')
 
 
-def _item(r, rules: list[dict], now: float) -> dict:
-    x = dict(zip(('key', 'kind', 'ref', 'title', 'message', 'state', 'first_at', 'last_at', 'notified_at', 'resolved_at', 'level', 'host'), r[:12]))
+def _item(x: dict, rules: list[dict], now: float) -> dict:
+    by, at, note, snoozed = x.pop('acked_by'), x.pop('acked_at'), x.pop('ack_note'), x.pop('snoozed_until')
+    del x['snoozed_by']
     x['level'] = level_of(x['level'])
     x['ignorable'] = ignorable(x['kind'], x['level'])
     x['security'] = is_security(x['kind'])
-    x['acked'] = {'by': r[12], 'at': r[13], 'note': r[14] or ''} if r[12] else None
-    x['snoozed_until'] = r[15] if x['ignorable'] and r[15] and r[15] > now else None
+    x['acked'] = {'by': by, 'at': at, 'note': note or ''} if by else None
+    x['snoozed_until'] = snoozed if x['ignorable'] and snoozed and snoozed > now else None
     m = muted_by(rules, x['kind'], x['host'], x['level'])
     x['muted'] = m['id'] if m else None
     x['quiet'] = bool(x['snoozed_until'] or m)
@@ -117,8 +119,8 @@ def _item(r, rules: list[dict], now: float) -> dict:
 
 def get(conn: Conn, key: str) -> dict | None:
     now = time.time()
-    rows = conn.all(f"SELECT {_COLS} FROM alerts WHERE alert_key = :k AND state = 'open'", {'k': key})
-    return _item(rows[0], mutes(conn, now), now) if rows else None
+    row = conn.one(f"SELECT {_COLS} FROM alerts WHERE alert_key = :k AND state = 'open'", {'k': key})
+    return _item(row, mutes(conn, now), now) if row else None
 
 
 def center(conn: Conn, host: str | None = None, kind: str | None = None, level: str | None = None, now: float | None = None) -> dict:
@@ -126,7 +128,7 @@ def center(conn: Conn, host: str | None = None, kind: str | None = None, level: 
     per host and kind with a count, so a flood is one row. Snoozed and muted ones are listed apart, in `quiet`."""
     now = time.time() if now is None else now
     rules = mutes(conn, now)
-    items = [_item(r, rules, now) for r in conn.all(f"SELECT {_COLS} FROM alerts WHERE state = 'open'")]
+    items = [_item(r, rules, now) for r in conn.dicts(f"SELECT {_COLS} FROM alerts WHERE state = 'open'")]
     for x in items:
         fix = fix_for(conn, x)
         x['fix'] = {'label': fix['label'], 'undo': fix['undo'], 'plan': _last_plan(conn, x['key'], x['first_at'])} if fix else None
@@ -305,7 +307,6 @@ def history(conn: Conn, q: str | None = None, host: str | None = None, kind: str
             raise ValueError(f'event is one of {", ".join(EVENTS)}')
         where.append('event = :e')
         p['e'] = event
-    rows = conn.all(f"""SELECT event_id, alert_key, kind, host, level, title, event, actor, note, at FROM notification_events
+    out = conn.dicts(f"""SELECT event_id AS id, alert_key AS key, kind, host, level, title, event, actor, note, at FROM notification_events
                         {'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY at DESC, event_id DESC LIMIT :n OFFSET :o""", p)
-    out = [dict(zip(('id', 'key', 'kind', 'host', 'level', 'title', 'event', 'actor', 'note', 'at'), r)) for r in rows]
     return {'events': out[:p['n'] - 1], 'more': len(out) >= p['n'], 'limit': p['n'] - 1, 'offset': p['o']}

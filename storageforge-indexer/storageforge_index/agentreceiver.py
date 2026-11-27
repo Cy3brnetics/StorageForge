@@ -219,12 +219,12 @@ class Store:
         self.db, self.rows_per_host = db, rows_per_host
 
     def peer(self, conn, fp: str, host: str) -> dict:
-        rows = conn.all(f'SELECT {", ".join(PEER_COLUMNS)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
-        if not rows:
+        row = conn.one(f'SELECT {", ".join(PEER_COLUMNS)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
+        if not row:
             now = int(time.time())
             conn.execute('INSERT INTO agent_peers (fingerprint, host, first_seen) VALUES (:f, :h, :t)', {'f': fp, 'h': host, 't': now})
-            rows = conn.all(f'SELECT {", ".join(PEER_COLUMNS)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
-        return dict(zip(PEER_COLUMNS, rows[0]))
+            row = conn.one(f'SELECT {", ".join(PEER_COLUMNS)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
+        return row
 
     def bump(self, conn, fp: str, **counts):
         sets = ', '.join(f'{k} = {k} + :{k}' for k in counts)

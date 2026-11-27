@@ -1657,8 +1657,9 @@ def cmd_user(args) -> int:
     a = args.user_cmd
     try:
         if a == 'list':
-            for name, created, last, disabled, role in users.listing(conn):
-                print(f'{name:<24} {role:<9} created {when(created)}  last login {when(last)}{"  DISABLED" if disabled else ""}')
+            for u in users.listing(conn):
+                print(f'{u["username"]:<24} {u["role"]:<9} created {when(u["created_at"])}  last login {when(u["last_login_at"])}'
+                      f'{"  DISABLED" if u["disabled_at"] else ""}')
             return 0
         if a == 'add':
             users.create(conn, args.name, _new_password(args), args.role)
