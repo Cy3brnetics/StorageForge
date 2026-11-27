@@ -136,7 +136,8 @@ def listing(conn, removed: bool = False) -> list[dict]:
 
 LOGIN_ONLY_SUMMARY = 'the login account each VM step names, and nothing else'
 # the systems a template is delivered on, by the step that delivers it; each item that delivers a template adds its own (CT-06, CT-07, CT-09)
-SYSTEMS = (('vm-create', 'libvirt'), ('incus', 'Incus'))
+SYSTEMS = (('vm-create', 'libvirt'), ('incus', 'Incus'), ('pve-vm', 'Proxmox VE'))
+TARGET_OF = {'pve-vm': 'pve-snippet'}      # the target a step renders for, where it is not the step's own name: both of Proxmox's refuse a secret
 
 
 def _list_text(xs: list, most: int = 3) -> str:
@@ -182,7 +183,7 @@ def fits(body: dict | None) -> list[dict]:
     names that the system refuses (CT-04)."""
     out = []
     for step, system in SYSTEMS:
-        refused = cloudinit.secrets_refused(body, step) if body is not None else []
+        refused = cloudinit.secrets_refused(body, TARGET_OF.get(step, step)) if body is not None else []
         out.append({'system': system, 'step': step, 'ok': not refused, 'reason': f'secret: {refused[0]}' if refused else ''})
     return out
 
@@ -431,7 +432,7 @@ def preview(conn, *, name: str | None = None, version: int | None = None, templa
 # public half of every vault key it names, as ssh_keys holds them now. The field is hashed into plan_hash, so editing the template or
 # rotating a key never changes what an approved plan deploys: the script renders the pinned version, computes the hash again and refuses
 # a mismatch, and refuses a name that was never pinned rather than take the newest version.
-STEPS = {'vm-create', 'incus'}      # the step types whose cloudinit field is pinned; each item that delivers a template adds its own
+STEPS = {'vm-create', 'incus', 'pve-vm'}       # the step types whose cloudinit field is pinned; each item that delivers a template adds its own
 
 
 def pin_sha(text: str, keys: dict) -> str:

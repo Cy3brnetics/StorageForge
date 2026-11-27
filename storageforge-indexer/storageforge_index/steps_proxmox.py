@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import shlex
 
-from . import changes, cloudinit, pvenode
+from . import changes, cloudinit, cloudinit_store, pvenode
 from .changes import F
 
 KINDS = ['qemu', 'lxc']
@@ -140,11 +140,14 @@ t_pve_ct() { local vmid=$1 host=$2 tmpl=$3 store=$4 disk=${5:-8} cores=${6:-1} m
   return 0
 }
 
-# t_pve_vm VMID NAME SOURCE ISO IMAGE STORAGE DISK_GB CORES MEMORY_MB BRIDGE OSTYPE USER SSH_KEY ONBOOT START
+# t_pve_vm VMID NAME SOURCE ISO IMAGE STORAGE DISK_GB CORES MEMORY_MB BRIDGE OSTYPE USER SSH_KEY ONBOOT START [USER_DATA NETWORK QM SNIPPET_STORAGE STRICT LABEL]
 # From an ISO already on the node, or from a catalog cloud image that is downloaded into a temporary folder, checked and imported. The folder is
 # removed on every way out. pve_vm_make reads this function locals, as every function it calls does in bash.
+# A cloud-init template comes as six more words: its user-data and network-config as base64, its qm set options for a node with no snippets
+# storage as base64, the storage for its snippets, whether to refuse rather than leave fields out, and the words the report names it by.
 t_pve_vm() { local vmid=$1 name=$2 source=$3 iso=$4 image=$5 store=$6 disk=${7:-32} cores=${8:-2} mem=${9:-2048} bridge=${10:-vmbr0} ostype=${11:-l26} user=${12:-admin} key=${13} onboot=${14} start=${15}
-  local tmp= made= rc=0
+  local ciud=${16:-} cinet=${17:-} ciqm=${18:-} snip=${19:-} strict=${20:-} ci=${21:-}
+  local tmp= made= rc=0 sstore= tv=${ci%%,*}
   command -v qm >/dev/null || { conflict "this host is not a Proxmox VE node: qm is not here"; return 0; }
   pve_free_vmid "$vmid" qm || return 0
   vmid=$PVE_VMID
@@ -156,6 +159,10 @@ t_pve_vm() { local vmid=$1 name=$2 source=$3 iso=$4 image=$5 store=$6 disk=${7:-
     fi
   else
     sf_vm_image "$image" >/dev/null || { conflict "no image $image in the catalog"; return 0; }
+  fi
+  if [[ -n $ciud ]]; then
+    [[ $source == image ]] || { conflict "a VM from an ISO takes no cloud-init template: it runs no cloud-init"; return 0; }
+    pve_vm_snippets || return 0
   fi
   act "create VM $vmid ($name) from ${iso:-$image} on $store: ${disk} GiB, $cores cores, ${mem} MiB, bridge $bridge" || return 0
   tmp=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
@@ -174,17 +181,23 @@ t_pve_vm() { local vmid=$1 name=$2 source=$3 iso=$4 image=$5 store=$6 disk=${7:-
   return 0
 }
 
-# pve_vm_undo: qm destroy --purge of the VMID this run created, and only when it still has the name of the step. Reads the locals of t_pve_vm.
-pve_vm_undo() { local cfg got
+# pve_vm_undo: qm destroy --purge of the VMID this run created, and only when it still has the name of the step, then the snippets this run
+# wrote for it (listed in $made/snippets). Reads the locals of t_pve_vm.
+pve_vm_undo() { local cfg got f
   cfg=$(qm config "$vmid" 2>/dev/null) || cfg=
   got=$(awk '$1 == "name:" { print $2; exit }' <<<"$cfg")
   if [[ $got != "$name" ]]; then info "VM $vmid is named ${got:-nothing} now, not $name: it is left as it is"; return 0; fi
-  if qm destroy "$vmid" --purge >/dev/null 2>&1; then ok "removed the half-made VM $vmid ($name) with qm destroy --purge"
+  if qm destroy "$vmid" --purge >/dev/null 2>&1; then
+    ok "removed the half-made VM $vmid ($name) with qm destroy --purge"
+    if [[ -s $made/snippets ]]; then
+      while IFS= read -r f; do rm -f -- "$f"; done <"$made/snippets"
+      ok "removed the cloud-init snippets this run wrote for $vmid"
+    fi
   else rm -rf -- "$tmp" "$made"; conflict "could not remove the half-made VM $vmid ($name): remove it in Proxmox, or with qm destroy $vmid --purge"; fi
   return 0
 }
 
-pve_vm_make() { local url sums cos base keyf help unused
+pve_vm_make() { local url sums cos base help unused
   local -a args=("$vmid" --name "$name" --memory "$mem" --cores "$cores" --net0 "virtio,bridge=$bridge" --scsihw virtio-scsi-single --ostype "$ostype" --agent 1)
   [[ -n $onboot ]] && args+=(--onboot 1)
   if [[ $source == iso ]]; then
@@ -209,8 +222,74 @@ pve_vm_make() { local url sums cos base keyf help unused
       try qm set "$vmid" --scsi0 "$unused" >/dev/null || return 1
     fi
     try qm resize "$vmid" scsi0 "${disk}G" >/dev/null || return 1
-@PVE_CLOUDINIT@  fi
+    pve_vm_ci || return 1
+  fi
   return 0
+}
+
+# pve_vm_snippets: with a template, before anything is made, the storage its snippets go to (sstore): the one the step names, or the first active
+# storage of the node whose content holds snippets. With none, the cloud-init options of Proxmox carry what they can, unless the step asks for
+# all or nothing. A snippet already there is a conflict. Reads and sets the locals of t_pve_vm.
+pve_vm_snippets() { local out list f vol p
+  if ! out=$(pvesm status --content snippets 2>/dev/null); then
+    if ((APPLY)); then conflict "could not read the storages of this node with pvesm"; return 1; fi
+    missing "the storages of this node were not readable as $(id -un): --apply, as root, looks where the snippets of $tv go"; return 0
+  fi
+  list=$(awk 'NR > 1 && $3 == "active" { print $1 }' <<<"$out")
+  if [[ -n $snip ]]; then
+    grep -qxF -- "$snip" <<<"$list" || { conflict "the storage $snip holds no snippets on this node, or is not active: add snippets to its content, or choose another"; return 1; }
+    sstore=$snip
+  else
+    sstore=${list%%$'\n'*}
+  fi
+  if [[ -z $sstore ]]; then
+    if [[ -n $strict ]]; then conflict "no storage on this node holds snippets, and the step asks for all of $tv or nothing: add snippets to the content of a storage (Datacenter > Storage > Content), or let it leave fields out"; return 1; fi
+    info "no storage on this node holds snippets: the cloud-init options of Proxmox carry what they can of $tv, and the rest is left out (the plan check lists it)"
+    return 0
+  fi
+  for f in user ${cinet:+net}; do
+    vol=$sstore:snippets/sf-$vmid-$name-$f.yaml
+    p=$(pvesm path "$vol" 2>/dev/null) || p=
+    [[ -n $p ]] || { conflict "could not find where $sstore keeps snippets"; return 1; }
+    [[ ! -e $p ]] || { conflict "$vol is already there: it is left alone (remove it, or choose another VMID)"; return 1; }
+  done
+  info "cloud-init: user-data${cinet:+ and network-config} from $tv go to $sstore:snippets/sf-$vmid-$name-user.yaml${cinet:+ and $sstore:snippets/sf-$vmid-$name-net.yaml}, set as cicustom"
+}
+
+# pve_vm_ci: the cloud-init of the VM. Login only, and a template on a node with no snippets storage, through the qm set options Proxmox makes its
+# seed from (a template brings its own as one base64 word, a line each, checked here again). A template with a snippets storage also writes the
+# rendered files there, root only, with their slots filled, and sets them as cicustom; each snippet is listed in $made first, so the undo removes it.
+pve_vm_ci() { local keyf line o v f p vol cc= re="^[A-Za-z0-9_][A-Za-z0-9_.:+/,= -]*$"
+  local -a ca=()
+  if [[ -n $ciud && -z $sstore ]]; then
+    if [[ $ciqm =~ ^[A-Za-z0-9+/]*=*$ ]]; then
+      while IFS= read -r line; do
+        o=${line%% *}; v=${line#* }
+        case $o in --ide2|--ciuser|--ipconfig0|--serial0|--vga|--nameserver|--searchdomain|--ciupgrade) ;; *) ca=(); break ;; esac
+        [[ $line == *" "* && $v =~ $re ]] || { ca=(); break; }
+        ca+=("$o" "$v")
+      done < <(printf "%s" "$ciqm" | base64 -d 2>/dev/null)
+    fi
+    ((${#ca[@]})) || { conflict "the Proxmox options the controller rendered for this step are not in their form: generate the script again"; return 1; }
+    try qm set "$vmid" "${ca[@]}" >/dev/null || return 1
+    if [[ -n $key ]]; then
+      keyf=$tmp/key.pub; printf "%s\n" "$key" >"$keyf"
+      try qm set "$vmid" --sshkeys "$keyf" >/dev/null || return 1
+    fi
+  else
+@PVE_CLOUDINIT@  fi
+  [[ -n $ciud && -n $sstore ]] || return 0
+  for f in user ${cinet:+net}; do
+    vol=$sstore:snippets/sf-$vmid-$name-$f.yaml
+    p=$(pvesm path "$vol" 2>/dev/null) || p=
+    [[ -n $p && ! -e $p ]] || { conflict "$vol is already there, or where it goes is not known: it is left alone"; return 1; }
+    printf "%s\n" "$p" >>"$made/snippets"
+    mkdir -p -- "${p%/*}" 2>/dev/null
+    if [[ $f == user ]]; then v=$ciud; cc+=${cc:+,}user=$vol; else v=$cinet; cc+=${cc:+,}network=$vol; fi
+    sf_ci_put "$p" "$v" && sf_ci_fill "$p" || { conflict "$sf_ci_why"; return 1; }
+  done
+  try qm set "$vmid" --cicustom "$cc" >/dev/null || return 1
+  ok "cloud-init of $ci set as cicustom: $cc"
 }
 """.replace('@PVE_CLOUDINIT@', cloudinit.pve_native_bash())      # Login only's qm set options, from the renderer (cloudinit.PVE_NATIVE)
 
@@ -431,14 +510,81 @@ def check_vm(conn, c, h, p, say):
             say('ok', f'{steps_vm.IMAGES[p["image"]][0]}, downloaded to a temporary folder and checked against the checksum its publisher lists')
         if not p.get('ssh_key'):
             say('warn', f'no SSH key: there is no way to log in as {p["user"]} (a cloud image has no password)')
+        _say_template(conn, h, p, node, say)
     elif p.get('ssh_key'):
         say('note', 'the SSH key and user are used with a cloud image only: an ISO installs by hand')
     if p['source'] == 'iso':
         say('note', 'it boots from the ISO: finish the install on its console in Proxmox')
 
 
+STORE_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]{0,63}')     # a Proxmox VE storage ID, which a snippet's volume names before its colon
+FILE_STORES = ('dir', 'nfs', 'cifs', 'cephfs', 'glusterfs', 'btrfs')       # the kinds of storage whose content may hold snippets
+
+
+def _say_template(conn, h, p, node, say):
+    """The check of a cloud-init template on a pve-vm step: the template as every VM step checks it (rendered as the snippet would be),
+    then where it goes. A storage of the node whose content holds snippets takes the rendered files as cicustom snippets (snippet_storage
+    chooses one); with none, Proxmox's own cloud-init options carry what they can, and every field they cannot is listed: a warn, or a
+    crit with cloudinit_strict. Without a reading of the node, the script looks."""
+    tmpl = cloudinit_store.say_step(conn, p, 'pve-snippet', say, login=p.get('user') or 'admin', host=h['name'], step='pve-vm')
+    if tmpl is None:
+        return
+    m = cloudinit_store.FIELD.fullmatch(p['cloudinit'])
+    tv, host, strict = f'{m["name"]} v{m["version"]}', h['name'], bool(p.get('cloudinit_strict'))
+    snip = p.get('snippet_storage') or ''
+    if snip and not STORE_ID.fullmatch(snip):
+        say('crit', f'{snip} is not a Proxmox VE storage ID (a letter, then letters, digits, _ . -)')
+        return
+    stem = f'sf-{p.get("vmid") or "VMID"}-{p["name"]}'
+    files = f'user-data{" and network-config" if tmpl["network"]["mode"] != "image" else ""} of {tv}'
+    where = f'{stem}-user.yaml' + (f' and {stem}-net.yaml' if tmpl['network']['mode'] != 'image' else '')
+    stays = (f'a snippet stays on {host} when the VM is removed outside StorageForge, and a VM that moves to another node needs its snippets '
+             'on a storage both nodes share')
+    if not node:
+        say('note', f'the storages of {host} are not read yet: the script writes the {files} as snippets when a storage of the node holds them, and '
+                    + ('stops otherwise' if strict else "otherwise sets what Proxmox's own cloud-init options carry and leaves the rest out"))
+        say('note', stays)
+        return
+    stores = {s['name']: s for s in node.get('storages') or []}
+    holding = sorted(n for n, s in stores.items() if 'snippets' in (s.get('content') or []) and s.get('active'))
+    if snip:
+        if snip not in stores:
+            say('crit', f'{host} has no storage {snip}: ' + (f'{", ".join(holding)} {"holds" if len(holding) == 1 else "hold"} snippets' if holding else 'none holds snippets'))
+            return
+        if 'snippets' not in (stores[snip].get('content') or []):
+            say('crit', f'{snip} does not hold snippets on {host} (content {", ".join(stores[snip].get("content") or []) or "none"}): add snippets to its content'
+                        + (f', or choose {" or ".join(holding)}' if holding else ''))
+            return
+        if not stores[snip].get('active'):
+            say('warn', f'{snip} is not active on {host}: the script stops unless it is when it runs')
+        chosen = snip
+    elif holding:
+        chosen = holding[0]
+        if len(holding) > 1:
+            say('note', f'{", ".join(holding)} hold snippets: the script takes {chosen}, and the snippet storage field chooses another')
+    else:
+        try:
+            left = cloudinit_store.render_step(conn, p, 'pve-native')[0].qm['left_out']
+        except (LookupError, ValueError):
+            left = None
+        if left is None:
+            return
+        text = (f"no storage on {host} holds snippets, so Proxmox's own cloud-init options carry what they can: the login account and its key, the "
+                'addresses and gateway of the first card, DNS servers and search domain, and upgrading packages. ')
+        if left:
+            fit = next((n for n, s in sorted(stores.items()) if s.get('type') in FILE_STORES), 'local')
+            say('crit' if strict else 'warn', text + f'These fields of {tv} cannot be carried and are left out: {", ".join(left)}. To carry them, add snippets '
+                                                     f"to a storage's content (Datacenter > Storage > {fit} > Content) and measure {host} again")
+        else:
+            say('ok', text + f'They carry all of {tv}')
+        return
+    say('ok', f'{files} go to {chosen}:snippets/{where}, set as cicustom')
+    say('note', stays)
+
+
 def validate_vm(conn, body: dict) -> dict:
-    """Before a plan is checked or saved: a source brings its own field and not the other's."""
+    """Before a plan is checked or saved: a source brings its own field and not the other's, and a cloud-init template comes with a cloud
+    image only (an ISO installs by hand and runs no cloud-init)."""
     for i, t in enumerate(body.get('tasks') or [], 1):
         if t.get('type') != 'pve-vm':
             continue
@@ -452,6 +598,9 @@ def validate_vm(conn, body: dict) -> dict:
             raise ValueError(f'task {i}: a VM from a cloud image needs the image')
         if src == 'image' and iso:
             raise ValueError(f'task {i}: a VM from a cloud image takes no ISO')
+        tmpl = str(p.get('cloudinit') or '').strip()
+        if src == 'iso' and tmpl and tmpl.lower() != cloudinit_store.LOGIN_ONLY:
+            raise ValueError(f'task {i}: a VM from an ISO takes no cloud-init template: it runs no cloud-init through this step')
     return body
 
 
@@ -470,12 +619,53 @@ def _vm_fields():
             F('disk_gb', 'number', 'Disk, GiB', default='32'), F('cores', 'number', 'Cores', default='2'), F('memory_mb', 'number', 'Memory, MiB', default='2048'),
             F('bridge', 'iface', 'Bridge', default='vmbr0'), F('ostype', 'choice', 'Guest type', options=['l26', 'win11', 'other'], default='l26'),
             F('user', 'name', 'Login user (cloud image only)', default='admin'), F('ssh_key', 'pubkey', 'SSH public key (cloud image only)'),
-            F('onboot', 'bool', 'Start with the node'), F('start', 'bool', 'Start it now')]
+            F('onboot', 'bool', 'Start with the node'), F('start', 'bool', 'Start it now'),
+            # a cloud-init template, pinned when the plan is saved (cloudinit_store.pin_steps), with a cloud image only; none of these is a word
+            # of t_pve_vm's line (VM_ARGS), so a step without a template keeps its line
+            F('cloudinit', 'cloudinit', 'Cloud-init template (cloud image only; empty: the login account only)', added=True, placeholder='web-base'),
+            F('cloudinit_values', 'tvalues', "The template's parameters", added=True, placeholder='address=10.0.4.21%2F24'),
+            F('snippet_storage', 'name', 'Storage for its snippets (empty: the first that holds snippets)', added=True, placeholder='local'),
+            F('cloudinit_strict', 'bool', 'Refuse rather than leave fields out (no snippets storage)', added=True)]
 
 
 def _vm_args_of(conn, t) -> list[str]:
-    """More words for t_pve_vm: none for Login only, which Proxmox's own qm set options carry (an empty word would add '' to its line)."""
-    return []
+    """More words for t_pve_vm: none for Login only, which Proxmox's own qm set options carry (an empty word would add '' to its line).
+    With a cloud-init template, the version its plan pinned (a name never pinned, a vault key changed since, or a secret it names is
+    refused): its user-data and network-config as the snippets hold them, its qm set options for a node with no snippets storage
+    (cloudinit.pve_qm_word), the storage the step names for its snippets, whether to refuse rather than leave fields out, and its label."""
+    p = t['params']
+    if not str(p.get('cloudinit') or '').strip():
+        return []
+    pinned = cloudinit_store.resolve(conn, p.get('cloudinit'))
+    if pinned is None:
+        return []
+    if p.get('source') != 'image':
+        raise ValueError('a VM from an ISO takes no cloud-init template: it runs no cloud-init through this step')
+    if not HOSTNAME.fullmatch(str(p.get('name') or '')):
+        raise ValueError('with a cloud-init template, a VM name is letters, digits and hyphens, with dots between labels: it names its snippets')
+    snip = str(p.get('snippet_storage') or '')
+    if snip and not STORE_ID.fullmatch(snip):
+        raise ValueError(f'{snip} is not a Proxmox VE storage ID')
+    vm = cloudinit_store.vm_of(p, pinned)
+    r = cloudinit.render(pinned['body'], vm, 'pve-snippet')
+    native = cloudinit.render(pinned['body'], vm, 'pve-native')
+    return [cloudinit.word(r.files['user-data']), cloudinit.word(r.files['network-config']), cloudinit.word(cloudinit.pve_qm_word(native)),
+            snip, '1' if p.get('cloudinit_strict') else '', cloudinit_store.label(pinned, r)]
+
+
+_vm_plain = ansible_of('t_pve_vm', VM_ARGS, args_of=_vm_args_of)
+
+
+def _vm_ansible(t, conn=None):
+    """The pve-vm step as one shell task. With a cloud-init template it carries only the functions t_pve_vm calls and the cloud-init kit,
+    so its words leave room under the kernel's 128 KiB limit on the one argument bash -c takes; without one, the task is as it was."""
+    if not str(t['params'].get('cloudinit') or '').strip():
+        return _vm_plain(t, conn)
+    q = shlex.quote
+    words = changes.words_of(t['params'], VM_ARGS) + _vm_args_of(conn, t)
+    return changes.shell_task(t, ANSIBLE_HEAD + _vm_helpers() + changes.bash_fn(BASH, 'pve_free_vmid', 'pve_vm_undo', 'pve_vm_make', 'pve_vm_snippets',
+                                                                                 'pve_vm_ci', 't_pve_vm')
+                              + cloudinit.BASH + '\nt_pve_vm ' + ' '.join(q(w) for w in words) + '\n')
 
 
 changes.CHECKS['pveiso'] = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:iso/[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}')
@@ -483,7 +673,8 @@ changes.PREPARE.append(validate_vm)
 changes.LONG_RUN['pve-vm'] = lambda p: p.get('source') == 'image'     # a cloud image is downloaded and imported
 changes.register('pve-vm', {'group': 'Proxmox VE', 'label': 'Create a Proxmox VM', 'fields': _vm_fields(),
     'help': 'Created with qm on the node, so Proxmox shows it. From an ISO on the node it boots the installer. From a cloud image it downloads the image to a temporary folder, '
-            'checks it against the publisher checksum, imports it as the disk and sets a cloud-init login for your key. An existing VMID is left alone.'},
-    VM_ARGS, _vm_title, check_vm, ansible_of('t_pve_vm', VM_ARGS, args_of=_vm_args_of), args_of=_vm_args_of)
+            'checks it against the publisher checksum, imports it as the disk and sets a cloud-init login for your key. An existing VMID is left alone. '
+            'A cloud-init template goes to the node as snippets when a storage holds them, or else through Proxmox\'s own options, as far as they carry it.'},
+    VM_ARGS, _vm_title, check_vm, _vm_ansible, args_of=_vm_args_of)
 
 changes.EXTRA_BASH.append(BASH)

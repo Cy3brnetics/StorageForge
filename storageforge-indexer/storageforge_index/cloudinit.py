@@ -65,7 +65,8 @@ AGENT_START = 'systemctl start qemu-guest-agent 2>/dev/null || { rc-update add q
 @dataclass
 class Rendered:
     files: dict                                     # FILES -> bytes, or None where the target has no such file
-    qm: dict | None = None                          # pve-native: {'set': [qm set words], 'sshkeys': the key for --sshkeys, or None}
+    qm: dict | None = None                          # pve-native: {'set': [qm set words], 'sshkeys': the key for --sshkeys, or None}, and
+                                                    # with a template 'left_out': the fields Proxmox's own options cannot carry
     slots: list = field(default_factory=list)       # the slots the files hold, in order, each once
     secrets: list = field(default_factory=list)     # (vault name, how) for each secret the files need: none in Login only
     notes: list = field(default_factory=list)       # check items for the step's check
@@ -737,8 +738,8 @@ def fill_values(body: dict, name: str, values: dict | None) -> dict:
 
 
 # ── rendering a template ────────────────────────────────────────────
-TEMPLATE_TARGETS = ('vm-create', 'os-install', 'incus', 'tf-libvirt')
-LATER = {'pve-native': 'CT-06', 'pve-snippet': 'CT-06', 'xo': 'CT-09', 'truenas': 'CT-09'}
+TEMPLATE_TARGETS = ('vm-create', 'os-install', 'pve-native', 'pve-snippet', 'incus', 'tf-libvirt')
+LATER = {'xo': 'CT-09', 'truenas': 'CT-09'}
 MOUNTS_MORE = '\0os-mounts-more'        # where os-install's carried mounts join the template's own: no checked value holds a NUL
 
 
@@ -859,6 +860,20 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
             pkgs.append('qemu-guest-agent')
             run.append(['sh', '-c', AGENT_START])
         files['meta-data'] = f'instance-id: sf-{name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
+    elif target == 'pve-snippet':
+        # cicustom user= replaces the user-data Proxmox VE makes, so the snippet holds the login that one gives the step's user (ciuser):
+        # the image's default user renamed, with the key, as qemu-server's Cloudinit.pm writes it (CT-13 reads it with qm cloudinit dump)
+        login, key = _word(vm.get('user') or 'admin'), _word(vm.get('ssh_key'))
+        if not USERNAME.fullmatch(login):
+            crits.append(f'Login: {login} is not a user name cloud-init takes (letters, digits, _ . -, starting with a letter or _): give the step another user')
+        doc = {'hostname': name, 'manage_etc_hosts': True, 'user': login}
+        if login == 'root':
+            doc['disable_root'] = False
+        if key:
+            doc['ssh_authorized_keys'] = [key]
+        doc['chpasswd'] = {'expire': False}
+        if login != 'root':
+            doc['users'] = ['default']
     elif target == 'os-install':
         login, key = _word(vm.get('user')), _word(vm.get('ssh_key'))
         lu = {'name': login, 'shell': '/bin/bash', 'lock_passwd': True, 'ssh_authorized_keys': [key] if key else []}
@@ -963,6 +978,94 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
     return files, notes, secrets_
 
 
+def _count(n: int, word: str, many: str | None = None) -> str:
+    return f'{n} {word if n == 1 else many or word + "s"}'
+
+
+def _pve_native_template(body: dict, vm: dict) -> tuple[dict, list]:
+    """A template through Proxmox VE's own cloud-init options, for a node with no storage that holds snippets: the step's login and its
+    key, the first card's first IPv4 and IPv6 address with their gateways, the DNS servers and search domains, and whether to upgrade
+    packages. Everything else is left out, and listed in qm['left_out'] and a note, so no field is dropped without a word."""
+    body, _ = check(body)
+    refused = secrets_refused(body, 'pve-native')
+    if refused:
+        system, why = SECRET_REFUSED['pve-native']
+        raise TemplateError([f'{r}: {system} refuses secrets in a template, since {why}' for r in refused])
+    t = fill_values(body, vm.get('name'), vm.get('values'))
+    login = _word(vm.get('user') or 'admin')
+    if not USERNAME.fullmatch(login):
+        raise TemplateError([f'Login: {login} is not a user name cloud-init takes (letters, digits, _ . -, starting with a letter or _): give the step another user'])
+    base = _pve_native(vm)
+    pairs = list(zip(base['set'][::2], base['set'][1::2]))
+    left = []
+    if t['users']:
+        left.append(f'{_count(len(t["users"]), "more user")} ({_list(u["name"] for u in t["users"])})')
+    if t['packages']:
+        left.append(f'packages ({_list(t["packages"])})')
+    if t['package_update'] and not t['package_upgrade']:
+        left.append('updating the package list')
+    net, more = t['network'], []
+    if net['mode'] == 'static':
+        first = net['interfaces'][0]
+        v4 = [a for a in first['addresses'] if ':' not in a]
+        v6 = [a for a in first['addresses'] if ':' in a]
+        ip = ([f'ip={v4[0]}'] if v4 else []) + ([f'gw={first["gateway4"]}'] if first['gateway4'] else []) + \
+             ([f'ip6={v6[0]}'] if v6 else []) + ([f'gw6={first["gateway6"]}'] if first['gateway6'] else [])
+        pairs = [(o, ','.join(ip) if o == '--ipconfig0' and ip else v) for o, v in pairs]
+        extra = v4[1:] + v6[1:]
+        if extra:
+            more.append(f'{_count(len(extra), "more address", "more addresses")} ({_list(extra)})')
+        if len(net['interfaces']) > 1:
+            more.append(f'{_count(len(net["interfaces"]) - 1, "more card")} ({_list(i["match"] for i in net["interfaces"][1:])})')
+        dns = _merge([], [d for i in net['interfaces'] for d in i['dns']])
+        search = _merge([], [d for i in net['interfaces'] for d in i['search']])
+        if dns:
+            pairs.append(('--nameserver', ' '.join(dns)))
+        if search:
+            pairs.append(('--searchdomain', ' '.join(search)))
+    pairs.append(('--ciupgrade', '1' if t['package_upgrade'] else '0'))
+    if t['hostname'] != vm.get('name'):
+        left.append(f'host name {t["hostname"]}')
+    for key, what in (('write_files', 'file'), ('runcmd', 'first-boot command'), ('bootcmd', 'every-boot command'), ('mounts', 'mount')):
+        if t[key]:
+            left.append(_count(len(t[key]), what))
+    for key, what in (('timezone', 'time zone'), ('locale', 'locale'), ('ntp_servers', 'NTP servers'), ('swap', 'swap')):
+        if t[key]:
+            left.append(what)
+    if not t['growpart']:
+        left.append('growpart off')
+    if t['power_state']['mode'] != 'none':
+        left.append('when done')
+    if str(t['extra'] or '').strip():
+        left.append('extra')
+    left += more
+    notes = [('warn', "Proxmox VE's own cloud-init options cannot carry these fields of the template, which are left out: " + ', '.join(left))] if left else []
+    return {'set': [w for pair in pairs for w in pair], 'sshkeys': base['sshkeys'], 'left_out': left}, notes
+
+
+def _list(xs) -> str:
+    return ', '.join(xs)
+
+
+# The options of a template through Proxmox VE's own cloud-init, as the one word t_pve_vm takes: base64 of a line "OPTION VALUE" each.
+# Only these options, and values of these characters, are written, and the script checks both again before qm set reads them.
+PVE_QM_OPTS = ('--ide2', '--ciuser', '--ipconfig0', '--serial0', '--vga', '--nameserver', '--searchdomain', '--ciupgrade')
+PVE_QM_VALUE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:+/,= -]{0,1023}')
+
+
+def pve_qm_word(r: Rendered) -> bytes:
+    """The qm set options of a pve-native rendering, a line "OPTION VALUE" each. ValueError for an option or a value out of its form."""
+    s = r.qm['set']
+    lines = []
+    for o, v in zip(s[::2], s[1::2]):
+        if o not in PVE_QM_OPTS:
+            raise ValueError(f'{o} is not an option a template sets through qm set')
+        if not PVE_QM_VALUE.fullmatch(v) or v.endswith(' '):
+            raise ValueError(f'the value of {o} is not in its form')
+        lines.append(f'{o} {v}\n')
+    return ''.join(lines).encode()
+
+
 def render(template: dict | None, vm: dict, target: str) -> Rendered:
     """template: a version's body, or None for Login only. vm: the step's checked params, and for a template its parameter values
     ('values', parameter to text), the public half of each vault key it names ('keys', name to key, from the plan's pin) and, for
@@ -971,7 +1074,9 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
     if target not in TARGETS:
         raise ValueError(f'no cloud-init target {target}')
     files, qm, notes, wanted = dict.fromkeys(FILES), None, [], []
-    if template is not None:
+    if template is not None and target == 'pve-native':
+        qm, notes = _pve_native_template(template, vm)
+    elif template is not None:
         files, notes, wanted = _render_template(template, vm, target)
     elif target not in LOGIN_ONLY:
         raise ValueError(f'{target} has no Login only flavour')

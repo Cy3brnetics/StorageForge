@@ -313,10 +313,16 @@ class BrowserWorkloads(unittest.TestCase):
 
     def test_the_first_boot_page_is_on_vm_create_and_not_on_the_steps_without_a_template(self):
         self.assertIn('First boot', self.wizard('kvm', 'vm-create'))
-        for host, kind in (('kvm', 'vm-iso'), ('pve', 'pve-vm')):        # Proxmox takes a template with CT-06
-            self.page.keyboard.press('Escape')
-            self.page.wait_for_selector('dialog.wlwiz', state='detached')
-            self.assertNotIn('First boot', self.wizard(host, kind), kind)
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_selector('dialog.wlwiz', state='detached')
+        self.assertNotIn('First boot', self.wizard('kvm', 'vm-iso'))
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_selector('dialog.wlwiz', state='detached')
+        self.assertIn('First boot', self.wizard('pve', 'pve-vm'), 'a Proxmox VM from a cloud image takes a template (CT-06)')
+        self.page.locator('dialog.wlwiz label.field:has(> span:text-is("Install from")) select').select_option('iso')
+        self.page.click('dialog.wlwiz button:text-is("Back")')         # the steps are drawn again with the page
+        self.page.click('dialog.wlwiz button:text-is("Next")')
+        self.assertNotIn('First boot', self.page.locator('dialog.wlwiz .wlwiz-steps li').all_inner_texts(), 'nor one from an ISO')
 
     def test_a_template_is_made_previewed_compared_and_chosen_for_a_vm(self):
         D = self.D

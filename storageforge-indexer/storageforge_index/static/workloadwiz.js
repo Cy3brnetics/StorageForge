@@ -237,10 +237,13 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
     W.built = key;
   }
   const missing = (xs) => { const v = W.sf.read(); return xs.filter((x) => x.f.required && typeof v[x.f.name] !== 'boolean' && !String(v[x.f.name] || '').trim()).map((x) => x.f.label); };
-  const steps = () => ['What', ...(W.entry ? W.pages.map((p) => p.title) : []), 'Review'];
+  // a Proxmox VM from an ISO runs no cloud-init: its First boot page is left out until it comes from a cloud image
+  const pages = () => (W.entry ? W.pages.filter((p) => !(W.entry.kind === 'pve-vm' && p.title === 'First boot' && W.sf.read().source !== 'image')) : []);
+  const steps = () => ['What', ...pages().map((p) => p.title), 'Review'];
   const stepObj = () => {
     const params = W.sf.read();
     if (W.entry.kind === 'pve-vm') { if (params.source !== 'iso') params.iso = ''; if (params.source !== 'image') params.image = ''; }      // the one that is hidden is not sent
+    if (W.entry.kind === 'pve-vm' && params.source !== 'image') { params.cloudinit = ''; params.cloudinit_values = ''; }      // a VM from an ISO runs no cloud-init
     return { type: W.entry.kind, host: W.host, params };
   };
 
@@ -276,7 +279,7 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
       wwReview(rv, stepObj(), W.entry.spec, { done: finish, back: () => { W.page--; draw(); } });
       return;
     }
-    const pg = W.pages[W.page - 1];
+    const pg = pages()[W.page - 1];
     box.replaceChildren(el('h2', {}, pg.title), head, W.page === 1 ? text('p', `${W.entry.spec.label} on ${W.host}`, 'muted small') : null, el('div', { class: 'stack' }, ...wwSection(pg.items, W.entry.kind)),
       W.msg ? text('p', W.msg, 'st-failed small') : null,
       nav(button('Next', () => {

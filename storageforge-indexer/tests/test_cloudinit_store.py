@@ -209,8 +209,8 @@ class Store(Base):
         self.assertIsNone(r['version'])
         r = store.preview(self.conn, name='login-only', target='pve-native', vm={'name': 'web-01', 'storage': 'local', 'user': 'gabe'})
         self.assertIn('--ciuser', r['qm']['set'])
-        with self.assertRaisesRegex(ValueError, 'CT-06'):
-            store.preview(self.conn, name='web-base', target='pve-snippet')
+        with self.assertRaisesRegex(ValueError, 'CT-09'):
+            store.preview(self.conn, name='web-base', target='xo')
         with self.assertRaises(ci.TemplateError):
             store.preview(self.conn, template={'params': [{'name': 'addr', 'kind': 'ip', 'required': True}],
                                                'hostname': '{name}'}, target='vm-create', values={'addr': 'not-an-ip'})

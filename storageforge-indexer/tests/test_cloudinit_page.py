@@ -41,7 +41,8 @@ class Summary(unittest.TestCase):
         self.assertEqual(store.summary(ci.check({})[0]), 'nothing beyond the login account')
 
     def test_the_systems_a_template_fits(self):
-        self.assertEqual(store.fits(ci.check({})[0]), [{'system': 'libvirt', 'step': 'vm-create', 'ok': True, 'reason': ''}, {'system': 'Incus', 'step': 'incus', 'ok': True, 'reason': ''}])
+        self.assertEqual(store.fits(ci.check({})[0]), [{'system': 'libvirt', 'step': 'vm-create', 'ok': True, 'reason': ''}, {'system': 'Incus', 'step': 'incus', 'ok': True, 'reason': ''},
+                                                 {'system': 'Proxmox VE', 'step': 'pve-vm', 'ok': True, 'reason': ''}])
 
 
 class FromStep(unittest.TestCase):
@@ -93,7 +94,8 @@ class Listing(Base):
         self.assertEqual(rows[0]['name'], 'login-only')
         self.assertEqual(rows[0]['summary'], 'the login account each VM step names, and nothing else')
         self.assertEqual(rows[1]['summary'], 'nginx')
-        self.assertEqual(rows[1]['fits'], [{'system': 'libvirt', 'step': 'vm-create', 'ok': True, 'reason': ''}, {'system': 'Incus', 'step': 'incus', 'ok': True, 'reason': ''}])
+        self.assertEqual(rows[1]['fits'], [{'system': 'libvirt', 'step': 'vm-create', 'ok': True, 'reason': ''}, {'system': 'Incus', 'step': 'incus', 'ok': True, 'reason': ''},
+                                                 {'system': 'Proxmox VE', 'step': 'pve-vm', 'ok': True, 'reason': ''}])
 
 
 class Api(Base):
