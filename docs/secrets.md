@@ -47,7 +47,7 @@ A secret the vault would not release (its policy names other hosts, it is marked
 
 A report brings no secrets: it has nothing to compare them with, and needs none to say what it would do. A script you download and run yourself never reads its standard input either (run as `curl … | bash`, that would be the script itself): send the secret first with `vault send-secret NAME --host HOST`, which still works as before.
 
-Where each secret went is recorded (`secret_deliveries`): the host, the step, how (a plan, `send-secret` or a rotation) and when. The list shows it.
+Where each secret went is recorded (`secret_deliveries`): the host, the step, how (a plan, `plan-hash` for a cloud-init template's password sent as its hash only, `send-secret` or a rotation) and when. The list shows it.
 
 ### The secret-file step
 
