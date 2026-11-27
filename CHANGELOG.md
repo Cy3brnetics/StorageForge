@@ -5,6 +5,7 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 ## Unreleased
 
 ### Security
+- **Removing a secret for plan steps by name no longer removes an API connection's token that happens to look like one.** Since 0.6.2, storing refused a name another kind of credential held, but `DELETE /api/keys/secrets/<name>` and `vault secret-remove` decided the kind from the row's user alone. A token whose id is `secret` (TrueNAS allows it) was taken for a step's secret and deleted, and the connection lost its token. It is now refused with the reason, as the device credential route has refused since BE-84.
 
 - **Removing a device credential no longer removes a secret for plan steps or an API connection's token of the same name.** The three are rows of one table in the vault, and `DELETE /api/devices/credentials/<name>` deleted whatever row had the name, so a step secret or the token of a Proxmox or other API connection could be removed through it, leaving the connection without its token and the record of where the secret went behind. Since 0.6.2 storing a device credential checked the kind first; removing one now does too: the route answers 400 with which kind holds the name and leaves it in place. Remove a secret or an API connection under Keys, as before (BE-84).
 

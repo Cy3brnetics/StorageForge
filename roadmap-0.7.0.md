@@ -29,7 +29,7 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | **0.6.3** | Shared primitives | BE-11 to BE-34, in the table below | The release |
 | **0.6.4** | One script kit | BE-35 to BE-47, in the table below | The Ansible exports compared before and after, each difference named · the release |
 | **0.6.5** | Platform APIs, network devices and the Toolbox | BE-48 to BE-58, in the table below | The API connection kind is a security boundary: BE-48 and BE-49 before they merge · the release |
-| **0.6.6** | Hosts, keys and credentials | BE-59 to BE-66 and BE-84, in the table below | BE-59, BE-61 and BE-62 each, before they merge: every private key and the KEK rotation pass through them · the release |
+| **0.6.6** | Hosts, keys and credentials | BE-59 to BE-66, BE-84 and BE-85, in the table below | BE-59, BE-61 and BE-62 each, before they merge: every private key and the KEK rotation pass through them · the release |
 | **0.6.7** | Plans, jobs, alerts and routes | BE-67 to BE-75, in the table below | BE-73 changes who is notified and when · the release |
 | **0.6.8** | Shares, archives and quarantine | BE-76 to BE-80, in the table below | The lab run of the share and archive tiers, since generated scripts change · the release |
 | **0.6.9** | The Rust programs | BE-81, in the table below (BE-82 and BE-83 not done, by the owner's choice) | The release |
@@ -127,6 +127,7 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | **BE-65** | `security.py` and `secplus.py` share a host-action module instead of one reaching into the other's private functions | Duplicate | |
 | **BE-66** | One store for host readings (security, infrastructure, device, package), in place of raw SQL in ten modules | Duplicate | |
 | **BE-84** | Removing a device credential by name can no longer remove a step secret or an API connection's token: the remove route checks the kind, as storing does since BE-10 | Bug in one copy | |
+| **BE-85** | Removing a secret for plan steps by name refuses a name an API connection's token holds, as storing does (found by 0.6.6's review: `secretstore.remove` decided the kind from the user alone) | Bug in one copy | |
 
 ## 0.6.7: Plans, jobs, alerts and routes
 

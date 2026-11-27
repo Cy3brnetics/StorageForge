@@ -150,6 +150,15 @@ class Store(Db):
         self.assertEqual(secretstore.remove(self.conn, 'sw1'), 0)
         self.assertEqual(len(self.v.list_credentials()), 1)
 
+    def test_an_api_token_whose_user_is_called_secret_is_not_removed_as_a_secret(self):
+        # a TrueNAS token id may well be "secret": the row then looks like a step's secret by its user alone
+        self.v.store_credential('api-truenas-nas', secretstore.USERNAME, 'api-token-value', policy={'platforms': ['truenas:nas']}, made={'origin': 'given'})
+        self.conn.execute("""INSERT INTO platform_connections (kind, name, base_url, token_id, secret_name, created_by, created_at)
+                             VALUES ('truenas', 'nas', 'https://nas', 'secret', 'api-truenas-nas', 'gabe', 1)""")
+        with self.assertRaisesRegex(secretstore.SecretError, 'the token of an API connection'):
+            secretstore.remove(self.conn, 'api-truenas-nas')
+        self.assertEqual(self.conn.scalar("SELECT COUNT(*) FROM device_credentials WHERE name = 'api-truenas-nas'"), 1)
+
     def test_removed_with_the_record_of_where_it_went(self):
         secretstore.make(self.v, self.conn, 'k', 'hex')
         secretstore.delivered(self.conn, 'k', 'web', 'tailscale', 'plan')
