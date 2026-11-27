@@ -118,16 +118,16 @@ The order goes from what is wrong today, to the small shared pieces everything e
 
 | Item | What is combined | Found as | Status |
 | :--- | :--- | :--- | :--- |
-| **BE-59** | One vault-key signer behind deploys, the agent, SSH certificates and overlay keys | Duplicate | |
-| **BE-60** | One builder of the operator-login SSH command for `send-secret`, `nebula-issue` and `headscale-key` | Duplicate | |
-| **BE-61** | One *log in with a named vault key* helper for rotation, key install and sudo access | Duplicate | |
-| **BE-62** | The KEK rotation walks its sealed tables from one list, for the local vault and the enclave | Duplicate | |
-| **BE-63** | Remembering a host key a person confirmed is one function for the Keys page and monitoring-only adoption | Duplicate | |
-| **BE-64** | The name rules copied between modules (secret name, Unix login, machine id, hex digest) are defined once | Duplicate | |
-| **BE-65** | `security.py` and `secplus.py` share a host-action module instead of one reaching into the other's private functions | Duplicate | |
-| **BE-66** | One store for host readings (security, infrastructure, device, package), in place of raw SQL in ten modules | Duplicate | |
-| **BE-84** | Removing a device credential by name can no longer remove a step secret or an API connection's token: the remove route checks the kind, as storing does since BE-10 | Bug in one copy | |
-| **BE-85** | Removing a secret for plan steps by name refuses a name an API connection's token holds, as storing does (found by 0.6.6's review: `secretstore.remove` decided the kind from the user alone) | Bug in one copy | |
+| **BE-59** | One vault-key signer behind deploys, the agent, SSH certificates and overlay keys | Duplicate | `f2a728c` |
+| **BE-60** | One builder of the operator-login SSH command for `send-secret`, `nebula-issue` and `headscale-key` | Duplicate | `b10e703` |
+| **BE-61** | One *log in with a named vault key* helper for rotation, key install and sudo access | Duplicate | `23cfc7e` |
+| **BE-62** | The KEK rotation walks its sealed tables from one list, for the local vault and the enclave | Duplicate | `4d093fb` |
+| **BE-63** | Remembering a host key a person confirmed is one function for the Keys page and monitoring-only adoption | Duplicate | `918cce3` |
+| **BE-64** | The name rules copied between modules (secret name, Unix login, machine id, hex digest) are defined once | Duplicate | `06624bf` |
+| **BE-65** | `security.py` and `secplus.py` share a host-action module instead of one reaching into the other's private functions | Duplicate | `6c7fac0` |
+| **BE-66** | One store for host readings (security, infrastructure, device, package), in place of raw SQL in ten modules | Duplicate | `4b96db9` |
+| **BE-84** | Removing a device credential by name can no longer remove a step secret or an API connection's token: the remove route checks the kind, as storing does since BE-10 | Bug in one copy | `a3442d3` |
+| **BE-85** | Removing a secret for plan steps by name refuses a name an API connection's token holds, as storing does (found by 0.6.6's review: `secretstore.remove` decided the kind from the user alone) | Bug in one copy | `f57d10d` |
 
 ## 0.6.7: Plans, jobs, alerts and routes
 
