@@ -82,21 +82,14 @@ def key_name(ca: str) -> str:
 
 def signer(v, name: str):
     """(the CA key's 32 public bytes, sign(data) -> the bare signature). With the key enclave the key never leaves it."""
-    from cryptography.hazmat.primitives import serialization
-    from .vault import EnclaveKey, VaultError
+    from .vault import VaultError
     kid = v.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n AND disabled_at IS NULL', {'n': name})
     if kid is None:
         raise VaultError(f'the vault has no key named {name}')
     public = nebulaca.ed25519_public(v.public_key(name))
 
     def sign(data: bytes) -> bytes:
-        buf = v.decrypt_key(kid)
-        if isinstance(buf, EnclaveKey):
-            return buf.sign(data)
-        try:
-            return serialization.load_ssh_private_key(bytes(buf.view()), None).sign(data)
-        finally:
-            buf.wipe()
+        return v.signing_key(kid).sign(data)
     return public, sign
 
 

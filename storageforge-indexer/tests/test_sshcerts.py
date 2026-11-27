@@ -71,6 +71,23 @@ class Kept(unittest.TestCase):
 
 class Authority(Kept):
 
+    def test_the_vault_signer_wipes_the_decrypted_key_and_keeps_its_public_half(self):
+        # deploys, the agent, this CA and the overlay CAs all sign through Vault.signing_key (BE-59): the plaintext buffer is wiped
+        # before it returns, and what comes back still gives public_key(), which secplus's evidence export reads.
+        made = sshcerts.ensure_ca(self.vault)
+        kid = self.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': sshcerts.CA_KEY})
+        bufs = []
+        real = self.vault.decrypt_key
+        with mock.patch.object(self.vault, 'decrypt_key', lambda k, *a: bufs.append(real(k, *a)) or bufs[-1]):
+            key = self.vault.signing_key(kid)
+        self.assertEqual(len(bufs), 1)
+        self.assertEqual(bufs[0].length, 0)
+        self.assertFalse(any(bufs[0].buf), 'the decrypted key is zeroed')
+        public = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+        self.assertEqual(public.split()[:2], self.vault.public_key(sshcerts.CA_KEY).split()[:2])
+        key.public_key().verify(key.sign(b'data'), b'data')
+        self.assertTrue(made['made'])
+
     def test_user_certificate_route_issue(self):
         sshcerts.ensure_ca(self.vault)
         c = server.create_app(server.App(self.db), 's' * 48).test_client()

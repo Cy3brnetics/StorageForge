@@ -685,6 +685,18 @@ class Vault:
         with open_into(kek, self._blob(dn), self._blob(wd), self._aad(uuid, 'dek')) as dek:
             return open_into(dek.view(), self._blob(kn), self._blob(ct), self._aad(uuid, 'key'))
 
+    def signing_key(self, key_id: int):
+        """The key to sign with, for deploy and agent requests, SSH certificates and overlay certificates: with the enclave the
+        EnclaveKey as is, which signs inside it, else the key loaded from the decrypted buffer, which is wiped before this returns.
+        Either has public_key() and sign(data). The caller looks the key up by name and says which key is missing."""
+        buf = self.decrypt_key(key_id, 'sign')
+        if isinstance(buf, EnclaveKey):
+            return buf
+        try:
+            return serialization.load_ssh_private_key(bytes(buf.view()), None)
+        finally:
+            buf.wipe()
+
     # device passwords: for gear that takes no SSH key. Each has its own key, wrapped as an SSH key's is
     def store_credential(self, name: str, username: str | None, password: str, enable_password: str | None = None, policy: dict | None = None,
                          made: dict | None = None) -> dict:

@@ -35,14 +35,13 @@ import subprocess
 import time
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
 
 from . import agenttunnel, agentwatch, deploy, names
 from .db import Database
 from .remote import REFUSE_APPLIANCE, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
 from .sshwire import fingerprint_of_line
-from .vault import AuditLog, EnclaveKey, Vault, actor_name
+from .vault import AuditLog, Vault, actor_name
 
 SIGNING_KEY = 'storageforge-agent-signing'
 LOGIN_KEY = 'storageforge-agentctl'
@@ -217,13 +216,7 @@ def _signer(vault: Vault):
     kid = vault.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': SIGNING_KEY})
     if kid is None:
         raise AgentError('no agent signing key yet: set the agent up on a host first')
-    buf = vault.decrypt_key(kid, 'sign')
-    if isinstance(buf, EnclaveKey):
-        return buf                       # it signs inside the enclave: sshsig needs only public_key() and sign()
-    try:
-        return serialization.load_ssh_private_key(bytes(buf.view()), None)
-    finally:
-        buf.wipe()
+    return vault.signing_key(kid)        # with the enclave it signs inside it: sshsig needs only public_key() and sign()
 
 
 fingerprint = fingerprint_of_line          # SHA256:... of an OpenSSH public key line, worked out here, never taken from a host (sshwire)

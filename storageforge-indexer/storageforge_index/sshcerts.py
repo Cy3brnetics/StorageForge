@@ -63,8 +63,6 @@ def ensure_ca(vault) -> dict:
 
 def signer(vault):
     """sign(data) -> an SSH signature blob made with the CA key, for sshca.issue. With the enclave the key signs inside it."""
-    from cryptography.hazmat.primitives import serialization
-    from .vault import EnclaveKey
     kid = vault.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n AND disabled_at IS NULL', {'n': CA_KEY})
     if kid is None:
         raise CAError('there is no SSH CA yet: make it under Keys')
@@ -72,13 +70,7 @@ def signer(vault):
         raise CAError('the SSH CA is an ed25519 key made in the vault')
 
     def sign(data: bytes) -> bytes:
-        key = vault.decrypt_key(kid)
-        if isinstance(key, EnclaveKey):
-            return put(b'ssh-ed25519') + put(key.sign(data))
-        try:
-            return put(b'ssh-ed25519') + put(serialization.load_ssh_private_key(bytes(key.view()), None).sign(data))
-        finally:
-            key.wipe()
+        return put(b'ssh-ed25519') + put(vault.signing_key(kid).sign(data))
     return sign
 
 

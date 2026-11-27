@@ -37,7 +37,7 @@ from .moves import host_slug
 from .remote import REFUSE_APPLIANCE, RemoteError, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
 from .sshwire import put
-from .vault import AuditLog, EnclaveKey, NoBinding, Vault, VaultError, actor_name
+from .vault import AuditLog, NoBinding, Vault, VaultError, actor_name
 
 SIGNING_KEY = 'storageforge-signing'
 DEPLOY_KEY = 'storageforge-deploy'
@@ -269,13 +269,7 @@ def _signer(vault: Vault) -> ed25519.Ed25519PrivateKey:
     kid = vault.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': SIGNING_KEY})
     if kid is None:
         raise DeployError('no signing key yet: set up deploy access on a host first')
-    buf = vault.decrypt_key(kid)
-    if isinstance(buf, EnclaveKey):
-        return buf                       # it signs inside the enclave: sshsig needs only public_key() and sign()
-    try:
-        return serialization.load_ssh_private_key(bytes(buf.view()), None)
-    finally:
-        buf.wipe()
+    return vault.signing_key(kid)        # with the enclave it signs inside it: sshsig needs only public_key() and sign()
 
 
 def canonical(conn, host: str) -> str:
