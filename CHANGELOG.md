@@ -4,6 +4,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 
 ## Unreleased
 
+### Fixed
+- One alert source that failed with an error (a bug, or a table it reads that is damaged) no longer stops every alert: before, every evaluation (each five minutes and after each job report) stopped at it, so no alert opened, resolved or was pushed until it was fixed. Each source is now asked on its own and its error goes to the controller's log. The alerts a failing source had opened stay open as they were, with their snoozes and acknowledgements, instead of being announced as resolved and then opened again when it recovers (BE-72).
+
 ### Changed
 - Saving a move plan, a change plan or a storage task checks that no other one has its name while it holds the database's write lock, so two saves of one new name at the same moment can no longer both be stored; the second is refused as a name clash, as a later save always was (BE-67).
 - Browsing a snapshot of a deployed or imported job leaves out a line of the host's listing whose size or time is not a number, where before such a line failed the whole browse with Python's own error text. `find -printf` always prints numbers, so this only matters for a broken or odd host (BE-70).

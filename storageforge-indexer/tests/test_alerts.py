@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import alerts
+from storageforge_index import alerts, errlog
 
 TOKEN = 'tk_' + 'a' * 29
 KEY = 'R' * 32
@@ -167,3 +167,65 @@ class Drift(Db):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ASourceThatRaises(Db):
+    """Each alert source is asked on its own (BE-72). One that raises no longer stops every other alert from opening, resolving or being
+    pushed, and the alerts it opened stay as they are: while it raises, its problems are unknown, not gone."""
+    def setUp(self):
+        super().setUp()
+        self.backup, self.vpn, self.sent = {}, {}, []
+        for p in (mock.patch.object(alerts, 'backup_problems', lambda conn: self.answer(self.backup)),
+                  mock.patch.object(alerts, 'openvpn_cert_problems', lambda conn: self.answer(self.vpn)),
+                  mock.patch.object(alerts, 'send', lambda cfg, title, message, level='warn', extra=None: self.sent.append(title) or ['recorded']),
+                  mock.patch.object(alerts, '_owned', {}, create=True),
+                  mock.patch.object(errlog, 'trace', lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def answer(got):
+        if isinstance(got, Exception):
+            raise got
+        return dict(got)
+
+    def states(self):
+        return dict(self.conn.all('SELECT alert_key, state FROM alerts'))
+
+    BACKUP = {'backup-failed': ('backup-failed', 'controller', 'The backup failed', 'disk full', 'crit')}
+    VPN = {'openvpn-cert-ending:a': ('openvpn-cert-ending', 'a', 'OpenVPN certificates ending soon on a', '1', 'warn')}
+    VPN_B = {'openvpn-cert-ending:b': ('openvpn-cert-ending', 'b', 'OpenVPN certificates ending soon on b', '1', 'warn')}
+
+    def test_the_others_go_on_and_its_own_alerts_stay_open(self):
+        self.backup, self.vpn = self.BACKUP, self.VPN
+        alerts.evaluate(self.db)
+        self.assertEqual(self.states(), {'backup-failed': 'open', 'openvpn-cert-ending:a': 'open'})
+        self.sent.clear()
+        self.backup, self.vpn = RuntimeError('the backup source broke'), self.VPN_B
+        alerts.evaluate(self.db)
+        self.assertEqual(self.states(), {'backup-failed': 'open', 'openvpn-cert-ending:a': 'resolved', 'openvpn-cert-ending:b': 'open'})
+        self.assertNotIn('Resolved: The backup failed', self.sent, 'not announced as resolved while its source cannot say')
+        self.assertIn('OpenVPN certificates ending soon on b', self.sent, 'what another source found is still pushed')
+        self.sent.clear()
+        self.backup = self.BACKUP
+        alerts.evaluate(self.db)
+        self.assertEqual(self.sent, [], 'back again, it is the same alert: not opened and pushed a second time')
+        self.backup = {}
+        alerts.evaluate(self.db)
+        self.assertEqual(self.states()['backup-failed'], 'resolved', 'and once it answers that the problem is gone, the alert resolves')
+
+    def test_problems_still_returns_what_the_others_found(self):
+        self.backup, self.vpn = RuntimeError('broke'), self.VPN
+        self.assertEqual(alerts.problems(self.conn), self.VPN)
+
+    def test_a_source_that_has_not_answered_since_a_restart_keeps_what_nobody_claims(self):
+        """After a restart nothing says which open alerts a raising source owns, so none that no answering source gave is resolved."""
+        self.backup, self.vpn = self.BACKUP, self.VPN
+        alerts.evaluate(self.db)
+        alerts._owned.clear()
+        self.backup, self.vpn = RuntimeError('broke'), self.VPN_B
+        alerts.evaluate(self.db)
+        self.assertEqual(self.states(), {'backup-failed': 'open', 'openvpn-cert-ending:a': 'open', 'openvpn-cert-ending:b': 'open'})
+        self.vpn = {}
+        alerts.evaluate(self.db)
+        self.assertEqual(self.states()['openvpn-cert-ending:b'], 'resolved', 'one an answering source gave before is its own, and resolves')

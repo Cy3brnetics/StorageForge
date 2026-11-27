@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import errlog
 from .db import Conn, epoch, loads
 
 URL_RE = re.compile(r'https?://[^\s"<>]{3,500}')
@@ -548,10 +549,9 @@ def _device_problems(conn: Conn) -> dict:
     return {f'device-telnet:{w["device"]}': ('device-telnet', w['device'], f'{w["device"]} is managed over Telnet', w['text'], 'warn') for w in warnings(conn) if w['level'] == 'warn'}
 
 
-def problems(conn: Conn) -> dict:
-    from . import agentwatch, authkeys, clamav, copies, enclave, jobs, loganomaly, logrules, netscan, pstore, rotate_keys, scheduler, security, selfupdate, sfnetwork, site, sshcerts, tbfeeds, traffic
-    now = {**agentwatch.problems(conn), **enclave.problems(), **rotate_keys.problems(conn), **logrules.problems(conn), **loganomaly.problems(conn), **pstore.problems(conn), **scan_problems(conn), **backup_problems(conn), **cert_problems(), **openvpn_cert_problems(conn), **selfupdate.problems(), **sfnetwork.problems(conn), **site.shared_problems(conn), **copies.problems(conn),
-           **authkeys.problems(conn), **clamav.problems(conn), **security.problems(conn), **_map_problems(conn), **_device_problems(conn), **sshcerts.problems(conn), **tbfeeds.problems(conn), **netscan.problems(conn), **traffic.problems(conn)}
+def _job_problems(conn: Conn) -> dict:
+    from . import jobs
+    now = {}
     for j in jobs.overview(conn):
         if j['state'] == 'failed':
             now[f'job-failed:{j["id"]}'] = ('job-failed', j['id'], f'Job failed: {j["name"]}',
@@ -564,12 +564,24 @@ def problems(conn: Conn) -> dict:
         v = j.get('verify')
         if v and v['rc'] not in (0, None):
             now[f'verify:{j["id"]}'] = ('verify', j['id'], f'Verify found differences: {j["name"]}', v.get('message') or '', 'warn')
+    return now
+
+
+def _drift_problems(conn: Conn, now: dict) -> dict:
+    """Files changed by hand on a host. It reads and extends what the sources before it found under the same key, so it is asked after them."""
+    found = {}
     for d in drift(conn):
         if d['kind'] == 'changed':
             key = f'drift:{d["host"]}:{d["ref"]}'
-            prev = now.get(key)
-            now[key] = ('drift', f'{d["host"]}:{d["ref"]}', f'Changed by hand on {d["host"]}',
-                        ((prev[3] + '; ') if prev else '') + d['text'], 'warn')
+            prev = found.get(key) or now.get(key)
+            found[key] = ('drift', f'{d["host"]}:{d["ref"]}', f'Changed by hand on {d["host"]}',
+                          ((prev[3] + '; ') if prev else '') + d['text'], 'warn')
+    return found
+
+
+def _task_problems(conn: Conn) -> dict:
+    from . import jobs
+    now = {}
     # Storage tasks: failed or stale
     for d in conn.all("SELECT host, ref, detail_json FROM deployed WHERE kind = 'tasks'"):
         host, tslug, djson = d
@@ -591,6 +603,12 @@ def problems(conn: Conn) -> dict:
                 if time.time() - last_good > 2 * per + 3600:
                     now[f'task-stale:{host}:{tslug}'] = ('task-stale', f'{host}:{tslug}', f'No good run: task {tname} on {host}',
                                                          f'scheduled on {sched}', 'warn')
+    return now
+
+
+def _schedule_problems(conn: Conn) -> dict:
+    from . import scheduler
+    now = {}
     # Unified Scheduler: failed, verify_failed, or stale schedules
     for s in scheduler.list_schedules(conn):
         if s['paused'] and not scheduler.pause_pending(conn, s):     # stays watched until the host has it
@@ -618,6 +636,46 @@ def problems(conn: Conn) -> dict:
     return now
 
 
+def _sources(now: dict) -> tuple:
+    """Every alert source, by name, in the order its answer is laid over the ones before it (now: what the sources before found). Built on
+    each call, so a test can replace one."""
+    from . import agentwatch, authkeys, clamav, copies, enclave, loganomaly, logrules, netscan, pstore, rotate_keys, security, selfupdate, sfnetwork, site, sshcerts, tbfeeds, traffic
+    return (('agentwatch', agentwatch.problems), ('enclave', lambda conn: enclave.problems()), ('rotate_keys', rotate_keys.problems), ('logrules', logrules.problems),
+            ('loganomaly', loganomaly.problems), ('pstore', pstore.problems), ('scan', scan_problems), ('backup', backup_problems), ('cert', lambda conn: cert_problems()),
+            ('openvpn_cert', openvpn_cert_problems), ('selfupdate', lambda conn: selfupdate.problems()), ('sfnetwork', sfnetwork.problems), ('site', site.shared_problems),
+            ('copies', copies.problems), ('authkeys', authkeys.problems), ('clamav', clamav.problems), ('security', security.problems), ('map', _map_problems),
+            ('device', _device_problems), ('sshcerts', sshcerts.problems), ('tbfeeds', tbfeeds.problems), ('netscan', netscan.problems), ('traffic', traffic.problems),
+            ('jobs', _job_problems), ('drift', lambda conn: _drift_problems(conn, now)), ('tasks', _task_problems), ('schedules', _schedule_problems))
+
+
+# Which open alerts a source owns: the keys it gave the last time it answered, in this process. While a source raises, its problems are
+# unknown, not gone, so evaluate() leaves the alerts it owns as they are. One that has not answered since the controller started could own
+# any open alert, so then no alert that no answering source gave since the start is resolved either (_kept[1]).
+_owned: dict[str, set] = {}
+_kept: tuple = (frozenset(), None)
+
+
+def problems(conn: Conn) -> dict:
+    """What is wrong now, by alert key: (kind, ref, title, message, level). Each source is asked on its own, and one that raises is
+    left out, its traceback logged and its open alerts kept (_kept, read by evaluate)."""
+    global _kept
+    claimed = set().union(*_owned.values())
+    now, failed = {}, []
+    for name, source in _sources(now):
+        try:
+            got = source(conn)
+        except Exception:
+            errlog.trace()
+            failed.append(name)
+            continue
+        now.update(got)
+        _owned[name] = set(got)
+    keep = frozenset().union(*(_owned.get(name, ()) for name in failed))
+    unknown = any(name not in _owned for name in failed)
+    _kept = (keep, frozenset(claimed | set(now)) if unknown else None)
+    return now
+
+
 def evaluate(db) -> dict:
     """Open new alerts, refresh open ones, resolve the ones that are gone; notify on each change. Each alert keeps its level and the host it
     is about, and every opening, worsening and resolving goes into the notification center's history (notifications.py). One that is muted
@@ -628,7 +686,10 @@ def evaluate(db) -> dict:
         try:
             cfg = get_setting(conn, 'alerts')
             now_t = int(time.time())
+            global _kept
+            _kept = (frozenset(), None)
             current = problems(conn)
+            keep, claimed = _kept       # alerts a source that raised may own: not resolved while it cannot say
             open_ = {r[0]: r for r in conn.all("SELECT alert_key, title, message, level, kind, host, snoozed_until FROM alerts WHERE state = 'open'")}
             hosts, rules = notifications.known_hosts(conn), notifications.mutes(conn, now_t)
             sent, to_send = [], []
@@ -657,7 +718,7 @@ def evaluate(db) -> dict:
                     continue
                 to_send.append((key, title, message or title, level, {'state': 'open', 'kind': kind, 'ref': ref, 'host': host}))
             for key, (_k, title, _m, level, kind, host, snoozed) in open_.items():
-                if key not in current:
+                if key not in current and key not in keep and (claimed is None or key in claimed):
                     conn.execute("UPDATE alerts SET state = 'resolved', resolved_at = :t WHERE alert_key = :k",
                                  {'t': now_t, 'k': key})
                     notifications.record(conn, key, kind, host, notifications.level_of(level), title, 'resolved', at=now_t)
