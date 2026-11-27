@@ -794,6 +794,19 @@ Binding, as given:
 Where this spec found that a part of answer 2 cannot be done as asked, it says so in *Tools and targets* and asks below (questions 2
 and 3).
 
+**The owner's answers to the questions below (2026-11-27):**
+
+5. **Question 2, a repository on another host:** rclone over SSH, as designed. The repository host runs `rclone serve restic --stdio`
+   (Kopia: `rclone serve sftp --stdio`) under the job key's forced command, kept to the repository folder, and Borg uses
+   `borg serve --restrict-to-path`. The deploy installs rclone there, and `sshd_config` is not edited.
+6. **Question 4, append-only:** included, off by default, built last within BK-08 so it can be dropped without touching the rest.
+7. **Question 10, the key of a taken-over job:** the vault by default, or the host's existing root-only password file named by path,
+   left in place and never read by the controller.
+8. **Question 16, multi-line secrets:** allowed (BK-02), `vault secret-add --lines`, up to 32 lines and 4096 bytes, with delivery
+   unchanged.
+
+The other questions take their recommended answers unless the owner says otherwise before the item they touch is built.
+
 ## Questions for the owner
 
 Each with the spec's recommended answer.
