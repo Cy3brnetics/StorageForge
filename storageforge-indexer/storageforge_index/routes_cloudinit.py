@@ -1,6 +1,7 @@
 """Web routes: cloud-init templates (cloudinit_store.py, design 2026-11-26-cloud-init-templates, CT-02).
 
-Under /api/cloudinit, not /api/workloads, where every read takes workloads.view. Reading and previewing take plans.view; saving and
+Under /api/cloudinit, not /api/workloads, where every read takes workloads.view. Reading, previewing and making a body from a filled
+VM step (from-step, for the Workloads page's Make a template from this VM, CT-11) take plans.view; saving and
 removing take cloudinit.edit, and saving a template whose commands, files, extra block or keyed sudo user run as root on every VM made
 from it takes hosts.command as well (permissions.py, the owner's answer 8). A template only shapes a VM step when a plan is saved, so
 nothing here runs on a host or asks for a fresh password. Saves and removes are audited with the name, the version and the hash, never
@@ -89,3 +90,10 @@ def register(web, ctx):
                                          template=tpl, target=str(b.get('target') or 'vm-create'), values=b.get('values'), vm=b.get('vm')))
         except cloudinit.TemplateError as exc:
             return refused(exc)
+
+    @web.post('/api/cloudinit/from-step')
+    @login_required
+    def api_cloudinit_from_step():
+        # Make a template from this VM: a body of what a filled VM step says beyond its login, for the editor to open. Saves nothing
+        b = json_body()
+        return jsonify(store.from_step(str(b.get('type') or ''), b.get('params') if 'params' in b else {}))

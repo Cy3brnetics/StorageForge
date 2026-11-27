@@ -12,7 +12,9 @@ const WW_GROUPS = [
   ['Resources', ['cores', 'vcpus', 'memory_mb', 'ram_mb', 'disk_gb', 'disk']],
   ['Network', ['bridge', 'network', 'ip', 'gateway', 'publish']],
   ['Access', ['user', 'ssh_key', 'key', 'password_secret']],
+  ['First boot', ['cloudinit', 'cloudinit_values', 'snippet_storage', 'cloudinit_strict']],      // a cloud-init template: cloudinitwiz.js draws the page
 ];
+const WW_OPEN = ['cloudinit', 'cloudinit_values'];      // not required, but the page is about them: shown open, not under Optional
 const WW = { types: null, dlg: null };
 const wwTypes = async () => { if (!WW.types) WW.types = (await getJSON('/api/changes/types')).types; return WW.types; };
 /* a plan name that is not taken by the same step done earlier: the title, then the time, within the 80 characters plans allow */
@@ -67,6 +69,17 @@ function wwPages(spec, nodes, kind = '') {
   return pages.filter(([, xs]) => xs.length).map(([title, xs]) => ({ title, items: xs }));
 }
 
+/* a step with a cloud-init template field gets the First boot page of cloudinitwiz.js in place of its two text boxes, which stay the
+   controls read() reads, so the plan holds what the Changes form would write */
+function wwFirstBoot(spec, sf, host, kind) {
+  const nodes = [...sf.nodes];
+  const at = (name) => spec.fields.findIndex((f) => f.name === name);
+  if (typeof ciStepPanel !== 'function' || at('cloudinit') < 0) return nodes;
+  nodes[at('cloudinit')] = ciStepPanel(sf, { type: kind, host }).node;
+  if (at('cloudinit_values') >= 0) nodes[at('cloudinit_values')] = el('span', { hidden: true });
+  return nodes;
+}
+
 /* a Proxmox VM has the ISO field when it installs from an ISO and the image field when it comes from a cloud image, never both */
 function wwVmSource(spec, sf) {
   const node = (name) => sf.nodes[spec.fields.findIndex((f) => f.name === name)];
@@ -75,7 +88,7 @@ function wwVmSource(spec, sf) {
   show();
 }
 const wwSection = (xs, kind = '') => {         // required first, optional under More; what a VM is made from is not optional to look at
-  const open = (x) => x.f.required || (WW_WHERE_OF[kind] || []).includes(x.f.name);
+  const open = (x) => x.f.required || (WW_WHERE_OF[kind] || []).includes(x.f.name) || WW_OPEN.includes(x.f.name);
   const req = xs.filter(open), opt = xs.filter((x) => !open(x));
   return [...req.map((x) => x.node), opt.length ? el('details', {}, el('summary', {}, req.length ? 'More' : 'Optional'), ...opt.map((x) => x.node)) : null];
 };
@@ -219,7 +232,7 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
     const prior = W.sf ? W.sf.read() : {};
     W.sf = stepFields(W.entry.spec, { ...prior, ...(W.entry.spec.fields.some((f) => f.name === 'runtime') ? { runtime: W.entry.runtime } : {}) },
       { type: W.entry.kind, host: W.host, choices: wwChoices(W.entry, hostObj(W.host)) });
-    W.pages = wwPages(W.entry.spec, W.sf.nodes, W.entry.kind);
+    W.pages = wwPages(W.entry.spec, wwFirstBoot(W.entry.spec, W.sf, W.host, W.entry.kind), W.entry.kind);
     if (W.entry.kind === 'pve-vm') wwVmSource(W.entry.spec, W.sf);
     W.built = key;
   }

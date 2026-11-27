@@ -145,6 +145,8 @@ DELETE /api/cloudinit/templates/<name>[?version=N]   remove a template (its vers
                                     one version no saved plan names
 POST /api/cloudinit/render  {"name", "version"?} or {"template"}, "target", "values"?, "vm"?   the files a step would deliver, the
                                     qm words, the slots and the check items. Opens no vault, saves nothing
+POST /api/cloudinit/from-step  {"type", "host"?, "params"}   a template body of what a filled VM step says beyond its login, for
+                                    Make a template from this VM. Saves nothing
 GET  /api/hostconfigs/packages?host=[&against=]   packages a host was given on purpose, or how two hosts differ
 GET  /api/hostconfigs/packages/script?host=   a script that installs them on another machine (reports unless --apply)
 GET  /api/backups                    backups on disk;  POST {"kind": "essentials"|"full"} makes one now
@@ -978,7 +980,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "mapview.js", "netscanview.js", "manage.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployview.js", "sharewiz.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "adminview.js", "adminpage.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js"):name>')
+    @web.get('/<any("session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "mapview.js", "netscanview.js", "manage.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployview.js", "sharewiz.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "adminview.js", "adminpage.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)

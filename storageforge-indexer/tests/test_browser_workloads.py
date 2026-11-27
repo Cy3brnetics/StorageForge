@@ -1,6 +1,7 @@
 """The Workloads page in a real browser: the tree of a fixture fleet (a Docker host with a stack, a libvirt host, a Proxmox VE node), folding, the
 filter, the keyboard, an action from the panel through its check to a saved plan, typed confirmation of a destructive step, typing in a review that
-keeps re-checking, and the create wizard on a Proxmox node. Nothing is applied: the page only saves plans. Needs Playwright and its Chromium."""
+keeps re-checking, the create wizard on a Proxmox node, and cloud-init templates: made, previewed and compared in their dialog, and chosen
+or made on the wizard's First boot page. Nothing is applied: the page only saves plans. Needs Playwright and its Chromium."""
 import json
 import tempfile
 import threading
@@ -279,3 +280,110 @@ class BrowserWorkloads(unittest.TestCase):
         after = shown()
         self.assertEqual(after[:3], ['Name', 'Install from', 'ISO image on the node (iso only) (optional)'], after)
         self.assertFalse(any(t.startswith('Cloud image') for t in after))
+
+
+    # ── cloud-init templates (CT-11): the toolbar's dialog makes, previews and compares a template, the wizard's First boot page of a
+    # vm-create step chooses it, and Make a template from this VM copies what the step says beyond its login
+    D = 'dialog.ciwiz'
+
+    def wizard(self, host, kind):
+        self.open_panel(f'host:{host}')
+        self.page.click('#wl-panel button:text-is("+ New")')
+        self.page.wait_for_selector('dialog.wlwiz .wlwiz-kind')
+        self.page.click(f'.wlwiz-kind[data-kind="{kind}"] input')
+        self.page.click('dialog.wlwiz button:text-is("Next")')
+        return self.page.locator('dialog.wlwiz .wlwiz-steps li').all_inner_texts()
+
+    def to_page(self, title):
+        for _ in range(8):
+            if self.page.inner_text('dialog.wlwiz h2') == title:
+                return
+            self.page.click('dialog.wlwiz button:text-is("Next")')
+        self.fail(f'no page {title}')
+
+    def field(self, scope, label):
+        return self.page.locator(f'{scope} label.field:has(> span:text-is("{label}")) input').first
+
+    def checked(self):
+        """The step the review sends to the check, and the check's lines."""
+        with self.page.expect_request(lambda r: r.url.endswith('/api/changes/check') and r.method == 'POST') as req:
+            self.to_page('Review')
+        self.page.wait_for_selector('dialog.wlwiz .wl-check li')
+        return json.loads(req.value.post_data)['tasks'][0], self.page.locator('dialog.wlwiz .wl-check li').all_inner_texts()
+
+    def test_the_first_boot_page_is_on_vm_create_and_not_on_the_steps_without_a_template(self):
+        self.assertIn('First boot', self.wizard('kvm', 'vm-create'))
+        for host, kind in (('kvm', 'vm-iso'), ('pve', 'pve-vm')):        # Proxmox takes a template with CT-06
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_selector('dialog.wlwiz', state='detached')
+            self.assertNotIn('First boot', self.wizard(host, kind), kind)
+
+    def test_a_template_is_made_previewed_compared_and_chosen_for_a_vm(self):
+        D = self.D
+        self.page.click('#wl-ci')
+        self.page.wait_for_selector(f'{D} .ci-row')
+        self.assertEqual(self.page.locator(f'{D} .ci-row').first.get_attribute('data-name'), 'login-only')
+        self.page.click(f'{D} button:text-is("+ New template")')
+        self.page.fill(f'{D} input[aria-label="Template name"]', 'web-base')
+        self.page.click(f'{D} details[data-sec="Packages"] > summary')
+        self.field(f'{D} details[data-sec="Packages"]', 'Packages').fill('nginx chrony')
+        self.page.wait_for_function("""() => document.querySelector('dialog.ciwiz .ci-pre').textContent.includes('"chrony"')""")
+        pre = self.page.inner_text(f'{D} .ci-pre')
+        self.assertIn('<a password nobody knows, made on the host>', pre)
+        self.assertNotIn('@@SF:', pre)
+        self.page.click(f'{D} .cisave')
+        self.page.wait_for_selector(f'{D} h2:text-is("Cloud-init template web-base")')
+        self.page.click(f'{D} details[data-sec="Time and language"] > summary')
+        self.field(D, 'Time zone').fill('UTC')
+        self.page.click(f'{D} button:text-is("Save as v2")')
+        self.page.wait_for_selector(f'{D} button:text-is("Save as v3")')
+        self.page.click(f'{D} .ci-cmp > summary')
+        self.page.click(f'{D} .ci-cmp button:text-is("Compare")')
+        self.page.wait_for_selector(f'{D} .ci-compare li')
+        self.assertEqual(self.page.locator(f'{D} .ci-compare li').all_inner_texts(), ["Time zone is the image's own in v1 and UTC in v2."])
+        self.page.click(f'{D} button:text-is("Back to the list")')
+        row = self.page.locator(f'{D} .ci-row[data-name="web-base"]')
+        row.wait_for()
+        self.assertIn('nginx, chrony · UTC', row.inner_text())
+        self.assertIn('libvirt ✓', row.inner_text())
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_selector(D, state='detached')
+        # the wizard: the template on the First boot page, its newest version, and the preview with this step's values
+        self.wizard('kvm', 'vm-create')
+        self.field('dialog.wlwiz', 'VM name, and its host name').fill('web-01')
+        self.to_page('First boot')
+        self.page.select_option('dialog.wlwiz select[aria-label="Template"]', 'web-base')
+        self.page.wait_for_selector('dialog.wlwiz select[aria-label="Version"] option:text-is("v2 (newest)")', state='attached')
+        self.page.click('dialog.wlwiz .ci-stepprev > summary')
+        self.page.wait_for_function("""() => document.querySelector('dialog.wlwiz .ci-pre').textContent.includes('"UTC"')""")
+        pre = self.page.inner_text('dialog.wlwiz .ci-pre')
+        self.assertIn('"hostname": "web-01"', pre)
+        self.assertNotIn('@@SF:', pre)
+        step, lines = self.checked()
+        self.assertEqual(step['params']['cloudinit'], 'web-base')         # the newest: the save pins it
+        self.assertTrue(any(x.startswith('first boot from web-base v2') for x in lines), lines)
+
+    def test_make_a_template_from_this_vm_copies_the_guest_agent_and_no_address(self):
+        self.wizard('kvm', 'vm-create')
+        self.field('dialog.wlwiz', 'VM name, and its host name').fill('web-02')
+        self.to_page('Settings')
+        self.page.click('dialog.wlwiz details > summary')                   # the optional settings, folded
+        self.page.check('dialog.wlwiz label.check:has-text("Install the guest agent") input')
+        self.page.click('dialog.wlwiz button:text-is("Back")')
+        self.page.wait_for_selector('dialog.wlwiz h2:text-is("First boot")')
+        self.page.click('dialog.wlwiz button:text-is("Make a template from this VM…")')
+        D = 'dialog.ciwiz'
+        self.page.wait_for_selector(f'{D} details[data-sec="Packages"]')
+        self.assertEqual(self.page.input_value(f'{D} input[aria-label="Template name"]'), 'web-02-base')
+        self.assertIn('The login account stays in each VM step', self.page.inner_text(D))
+        self.assertEqual(self.page.inner_text(f'{D} details[data-sec="Packages"] .ci-sum'), 'qemu-guest-agent · update first')
+        self.assertIn('1 command at first boot', self.page.inner_text(f'{D} details[data-sec="Commands"] .ci-sum'))
+        self.assertEqual(self.page.inner_text(f'{D} details[data-sec="Network"] .ci-sum'), 'left to the image')
+        self.assertTrue(self.page.inner_text(f'{D} details[data-sec="Parameters"] .ci-sum').startswith('none'))
+        self.page.click(f'{D} button:text-is("Save as v1")')
+        self.page.wait_for_selector(D, state='detached')
+        self.page.wait_for_selector('dialog.wlwiz select[aria-label="Version"] option:text-is("v1 (newest)")', state='attached')
+        self.assertEqual(self.page.input_value('dialog.wlwiz select[aria-label="Template"]'), 'web-02-base')
+        step, _ = self.checked()
+        self.assertEqual(step['params']['cloudinit'], 'web-02-base@1')
+        self.assertIs(step['params']['guest_agent'], True)

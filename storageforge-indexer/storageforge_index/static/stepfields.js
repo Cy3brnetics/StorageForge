@@ -1,7 +1,8 @@
 'use strict';
 /* The fields of one plan step as form controls, shared by the Changes forms (changes.js openTask) and the Workloads wizard (workloadwiz.js).
    stepFields(spec, values, {type, host, preset, pickPath, vmSpecs, choices}) -> {nodes, read, controls}: nodes are the labelled inputs in the order
-   of spec.fields (choices {field: [{value, label}]} turns a text field into a select of those, as the wizard does for what a Proxmox node holds),
+   of spec.fields (choices {field: [{value, label}]} turns a text field into a select of those, as the wizard does for what a Proxmox node holds; the list's
+   .empty names the empty choice and .free adds a name typed by hand),
    read() gives the params as the server's check expects them, controls maps a field name to its input. Needs ui.js (el, text). */
 
 function stepFields(spec, values, { type = '', host = '', preset = {}, pickPath = null, vmSpecs = null, choices = {} } = {}) {
@@ -18,7 +19,7 @@ function stepFields(spec, values, { type = '', host = '', preset = {}, pickPath 
     if (vmSpecs && f.name === 'spec') {
       input = el('select', {}, new Option('(none)', ''), ...vmSpecs.map((x) => new Option(x.note ? `${x.name}: ${x.note}` : x.name, x.name))); input.value = v || '';
     } else if (choices[f.name] && f.kind !== 'choice') {
-      input = el('select', {}, new Option(f.required ? '(choose)' : '(none)', ''), ...choices[f.name].map((o) => new Option(o.label || o.value, o.value)));
+      input = el('select', {}, new Option(choices[f.name].empty || (f.required ? '(choose)' : '(none)'), ''), ...choices[f.name].map((o) => new Option(o.label || o.value, o.value)));
       input.value = v && choices[f.name].some((o) => o.value === v) ? v : '';
       if (choices[f.name].free) {         // a list with .free also takes a name typed by hand
         const other = '\u0000other', typed = el('input', { type: 'text', class: 'mono', hidden: true, autocomplete: 'off', spellcheck: 'false', 'aria-label': f.label });

@@ -396,6 +396,7 @@ function wlWire() {
     if (me.site) document.title = `${me.site} · Workloads · StorageForge`;
     if (!can('workloads.view')) { root.replaceChildren(text('p', 'Your account cannot see workloads: it needs the workloads.view permission.', 'st-failed')); return; }
     wlWire();
+    if (can('plans.view') && typeof ciOpen === 'function') { $('#wl-ci').hidden = false; $('#wl-ci').addEventListener('click', () => ciOpen()); }     // cloudinitwiz.js
     $('#wl-nodes').replaceChildren(text('p', 'Loading…', 'muted'));
     wlLoad(await getJSON('/api/workloads'));
   } catch (err) {

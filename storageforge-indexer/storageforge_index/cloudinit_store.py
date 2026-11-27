@@ -111,19 +111,98 @@ def used_by(conn) -> dict:
 
 
 def listing(conn, removed: bool = False) -> list[dict]:
-    """Login only first, then each template by name with its newest version and the saved plans that use it."""
+    """Login only first, then each template by name with its newest version, what it does in one line, the systems it fits and the
+    saved plans that use it."""
     uses = used_by(conn)
-    out = [{'name': LOGIN_ONLY, 'builtin': True, 'note': LOGIN_ONLY_NOTE, 'flavours': list(cloudinit.LOGIN_ONLY), 'used_by': None}]
+    out = [{'name': LOGIN_ONLY, 'builtin': True, 'note': LOGIN_ONLY_NOTE, 'flavours': list(cloudinit.LOGIN_ONLY), 'used_by': None,
+            'summary': LOGIN_ONLY_SUMMARY, 'fits': fits(None)}]
     rows = conn.dicts('SELECT t.id, t.name, t.note, t.current_version, t.created_by, t.created_at, t.updated_at, t.removed_at, '
-                      'v.author, v.created_at AS saved_at, v.sha256 FROM cloudinit_templates t JOIN cloudinit_template_versions v '
+                      'v.author, v.created_at AS saved_at, v.sha256, v.body_json FROM cloudinit_templates t JOIN cloudinit_template_versions v '
                       'ON v.template_id = t.id AND v.version = t.current_version' + ('' if removed else ' WHERE t.removed_at IS NULL'))
     for r in sorted(rows, key=lambda r: r['name'].lower()):
         plans = uses.get(r['name'].lower(), [])
+        try:
+            body = json.loads(r['body_json']) if sha(r['body_json']) == r['sha256'] else None
+        except ValueError:
+            body = None
         out.append({'name': r['name'], 'builtin': False, 'note': r['note'], 'current_version': r['current_version'],
                     'newest': {'version': r['current_version'], 'author': r['author'], 'created_at': r['saved_at'], 'sha256': r['sha256']},
                     'created_by': r['created_by'], 'created_at': r['created_at'], 'updated_at': r['updated_at'], 'removed_at': r['removed_at'],
-                    'used_by': len({p['plan_id'] for p in plans}), 'plans': plans})
+                    'used_by': len({p['plan_id'] for p in plans}), 'plans': plans,
+                    'summary': summary(body) if body is not None else 'its body does not match its hash: it was changed in the database',
+                    'fits': fits(body) if body is not None else []})
     return out
+
+
+LOGIN_ONLY_SUMMARY = 'the login account each VM step names, and nothing else'
+# the systems a template is delivered on, by the step that delivers it; each item that delivers a template adds its own (CT-06, CT-07, CT-09)
+SYSTEMS = (('vm-create', 'libvirt'),)
+
+
+def _list_text(xs: list, most: int = 3) -> str:
+    return ', '.join(xs[:most]) + (f' and {len(xs) - most} more' if len(xs) > most else '')
+
+
+def summary(body: dict) -> str:
+    """What a checked body does, in one line, for the list of templates: "3 users · nginx, chrony · 3 files · fixed address"."""
+    parts = []
+    if body.get('users'):
+        parts.append(_plural(len(body['users']), 'user'))
+    if body.get('packages'):
+        parts.append(_list_text(body['packages']))
+    if body.get('write_files'):
+        parts.append(_plural(len(body['write_files']), 'file'))
+    commands = len(body.get('runcmd') or []) + len(body.get('bootcmd') or [])
+    if commands:
+        parts.append(_plural(commands, 'command'))
+    if body.get('mounts'):
+        parts.append(_plural(len(body['mounts']), 'mount'))
+    if body.get('swap'):
+        parts.append(f'swap {body["swap"]["size"]}')
+    mode = (body.get('network') or {}).get('mode')
+    if mode == 'dhcp':
+        parts.append('DHCP')
+    elif mode == 'static':
+        n = sum(len(i['addresses']) for i in body['network']['interfaces'])
+        parts.append('fixed address' if n == 1 else 'fixed addresses')
+    if body.get('timezone'):
+        parts.append(body['timezone'])
+    power = (body.get('power_state') or {}).get('mode')
+    if power in ('poweroff', 'reboot'):
+        parts.append('power off when done' if power == 'poweroff' else 'reboot when done')
+    if body.get('params'):
+        parts.append(_plural(len(body['params']), 'parameter'))
+    if body.get('extra'):
+        parts.append('extra cloud-config')
+    return ' · '.join(parts) or 'nothing beyond the login account'
+
+
+def fits(body: dict | None) -> list[dict]:
+    """The systems a template (None: Login only) is delivered on, each with ok and, when it cannot go there, the reason."""
+    return [{'system': system, 'step': step, 'ok': True, 'reason': ''} for step, system in SYSTEMS]
+
+
+def _truthy(v) -> bool:
+    return v is True or str(v).strip().lower() in ('true', '1', 'yes', 'on')
+
+
+def from_step(kind: str, params: dict) -> dict:
+    """Make a template from this VM: a body of what a filled VM step says beyond its login, which is never copied (the login stays in
+    each step). vm-create's guest agent becomes its package and start command, pve-vm's network DHCP on the first card, os-install's
+    network dhcp DHCP, and its same and fixed the image's own, since those are copied on the host. No step holds an address, so no
+    address parameter is ever made. Saves nothing."""
+    if kind not in ('vm-create', 'pve-vm', 'os-install'):
+        raise ValueError(f'a template is made from a vm-create, pve-vm or os-install step, not {kind}')
+    if not isinstance(params, dict):
+        raise ValueError('params is an object of the step\'s values')
+    vm = re.sub(r'[^A-Za-z0-9._-]', '-', str(params.get('name') or '').strip()).lstrip('._-')[:59] or 'new-vm'
+    body = {'note': f'made from the {kind} step {vm}'}
+    if kind == 'vm-create' and _truthy(params.get('guest_agent')):
+        body['packages'] = ['qemu-guest-agent']
+        body['runcmd'] = [['sh', '-c', cloudinit.AGENT_START]]
+    elif kind == 'pve-vm' or (kind == 'os-install' and params.get('network') == 'dhcp'):
+        body['network'] = {'mode': 'dhcp'}
+    return {'name': f'{vm}-base', 'template': body}
 
 
 def load(conn, name: str, version: int) -> dict:

@@ -45,7 +45,17 @@ An action whose step needs more than the panel knows (a snapshot name, the field
 
 The plan's name starts as the step's title and the time. Saving the same action twice in a minute does not fail on the clash: the second one gets `(2)`.
 
-**+ New**, at the top of a host or runtime panel, opens a wizard built from the plan steps' own field lists, so the same form appears in **Changes**. It asks what to create, where, then the step's remaining fields in groups (resources, network, access), and ends in the same review.
+**+ New**, at the top of a host or runtime panel, opens a wizard built from the plan steps' own field lists, so the same form appears in **Changes**. It asks what to create, where, then the step's remaining fields in groups (resources, network, access, and first boot for a VM made from a cloud image), and ends in the same review.
+
+## Cloud-init templates
+
+**Cloud-init templates**, in the toolbar, lists the templates: what a new VM is given at first boot beyond its login account. *Login only*, the built-in one, comes first: it is what each VM step wrote before templates, and **Copy to edit** starts a new template from it. Each template shows its newest version, what it does in one line, the systems that take it, and the saved plans that use it. **Import JSON** opens the editor with a template from a file.
+
+The editor has plain fields in folded sections, each summary line saying what is set: the host name, users (name, groups, sudo, SSH keys from the vault or pasted), packages, time and language, files, commands (each a list of words, one per box; a pasted line is split into words for you to check), disks, the network, what to do when done, parameters, and an *extra* block of raw cloud-config for what the fields do not cover. The server checks the template when you save it and refuses what it cannot take, with the reason; refusals of the extra block are listed under it. Beside the fields, the preview shows the files a VM step would get, for each system that takes a template, with boxes to try the parameters. A value made on the host at deploy, such as the login's unknown password, is shown as what it stands for, never as a value. **Save as v2** keeps a new version; a version is never changed. **Compare…** says in sentences what differs between two versions.
+
+Saving a template takes `cloudinit.edit`, and also `hosts.command` when it has commands, files, the extra block or a user whose key has sudo, since those run as root on every VM made from it.
+
+In the wizard, a `vm-create` step has a **First boot** page: the template (Login only, the default, gives the VM its login account and nothing else, as before), its version, its parameters, and a folded preview with this step's values. Saving the plan keeps the version it was saved with, so editing the template later changes no saved plan until it is saved again. **Make a template from this VM…** opens the editor with what the step says beyond its login (the guest agent becomes its package and start command) and, once saved, sets the step to it. The login account and its key stay in the step. In **Changes**, the same field is a list of the templates.
 
 ## Proxmox VE
 

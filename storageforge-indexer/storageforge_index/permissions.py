@@ -169,7 +169,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/desktop/profiles(/[^/]+/render)?', 'plans.view'),
     (('PUT', 'DELETE'), r'/api/desktop/profiles/[^/]+', 'plans.edit'),
     (('POST',), r'/api/desktop/render', 'plans.edit'),          # a profile being edited, as text: nothing is saved. A saved one is read with GET
-    (('POST',), r'/api/cloudinit/render', 'plans.view'),              # a read: the files a step would deliver, nothing saved
+    (('POST',), r'/api/cloudinit/(render|from-step)', 'plans.view'),  # reads: the files a step would deliver, a body from a step; nothing saved
     (('PUT', 'DELETE'), r'/api/cloudinit/templates/[^/]+', 'cloudinit.edit'),     # saving one with commands, files, extra or a keyed sudo user also takes hosts.command
     (READ, r'/api/cloudinit(/.*)?', 'plans.view'),                     # templates, their versions and comparisons
     (READ, r'/api/os-install/offer', 'plans.view'),
