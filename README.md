@@ -10,6 +10,14 @@ Think of it as an SSH client with extras. What it sets up on a host belongs to t
 
 StorageForge brings no storage stack of its own. It logs in over SSH and drives the tools your machines already have: `rsync`, `zfs`, `btrfs`, LVM, mdadm, NFS, Samba, systemd, `nft` and the rest. A share it makes is an ordinary NFS or Samba share, a schedule is an ordinary systemd timer, and a copy is an ordinary `rsync` or snapshot send. What it adds is the automation: it knows what every host holds, checks a plan against that before anything runs, and writes the script for you, so you don't have to remember the commands or the order.
 
+It also takes over what you already have, so it can be edited from one place:
+
+- **Disk layouts:** a scanned host opens in the planner as a design built from what is there, including its disks, pools, subvolumes, LVM, mdadm and mounts.
+- **NFS and Samba shares** the scan found can be edited. On apply, the old line in `/etc/exports` or `smb.conf` is commented out after a backup, and StorageForge's own file serves the share from then on.
+- **rsnapshot and snapper jobs** can be imported. They keep their own config and timers, and StorageForge can run, pause, restore from them and change their retention.
+- **Containers and VMs** can be captured as compose, a Quadlet unit, libvirt XML or Incus YAML, and later readings are compared with the capture.
+- **Docker engine settings:** the keys you change are merged into the host's existing `daemon.json`, and the old file is kept.
+
 So it is about as safe as running those commands yourself, and the same care applies. Every script shows what it would do before it does anything, so read that before you apply. Keep backups, and a way into each machine besides SSH, as you would anyway. Run it on your LAN behind its TLS proxy rather than on the internet.
 
 It is released under the [WTFPL](LICENSE), version 2, with no warranty. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
