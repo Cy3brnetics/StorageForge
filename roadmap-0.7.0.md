@@ -134,14 +134,14 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | Item | What is combined | Found as | Status |
 | :--- | :--- | :--- | :--- |
 | **BE-67** | One named-plan store behind move plans, change plans and storage tasks, each keeping its own errors | Duplicate | |
-| **BE-68** | One table of deployable kinds replaces the if-chains over deploy kind in the server and over task type in the scheduler | Duplicate | |
-| **BE-69** | The route modules take *audit and answer* and the script download from the shared route context | Duplicate | |
-| **BE-70** | Deployed jobs and imported snapshot jobs share their listing parser and their after-action update | Duplicate | |
-| **BE-71** | The controller's restart clean-up and its periodic loops are started from one place | Duplicate | |
-| **BE-72** | Alert sources are separate functions, and one that raises no longer stops every alert from opening, resolving or being pushed | Bug in one copy | |
-| **BE-73** | A failed schedule is pushed once, through the alert state machine with its mute and its history, not a second time at level `failed` | Bug in one copy | |
-| **BE-74** | Queries that list their columns twice use one connection method that returns dictionaries | Duplicate | |
-| **BE-75** | The forty places that print a moment as `YYYY-MM-DD HH:MM` use one function that says which clock it is | Bug in one copy | |
+| **BE-68** | One table of deployable kinds replaces the if-chains over deploy kind in the server and over task type in the scheduler | Duplicate | `e9d2e04` |
+| **BE-69** | The route modules take *audit and answer* and the script download from the shared route context | Duplicate | `764c504` |
+| **BE-70** | Deployed jobs and imported snapshot jobs share their listing parser and their after-action update | Duplicate | `6afd48d` |
+| **BE-71** | The controller's restart clean-up and its periodic loops are started from one place | Duplicate | `709ffdc, d3fceb9` |
+| **BE-72** | Alert sources are separate functions, and one that raises no longer stops every alert from opening, resolving or being pushed | Bug in one copy | `98c2f3c, ea438af` |
+| **BE-73** | A failed schedule is pushed once, through the alert state machine with its mute and its history, not a second time at level `failed` | Bug in one copy | `2e17816, 6525313,c7c0dbf` |
+| **BE-74** | Queries that list their columns twice use one connection method that returns dictionaries | Duplicate | `54ed94a` |
+| **BE-75** | The forty places that print a moment as `YYYY-MM-DD HH:MM` use one function that says which clock it is | Bug in one copy | `e983f7d, 7577ff2` |
 
 ## 0.6.8: Shares, archives and quarantine
 
