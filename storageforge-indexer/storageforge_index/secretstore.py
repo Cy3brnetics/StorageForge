@@ -165,6 +165,13 @@ def free_for(conn, name: str, kind: str) -> None:
         raise SecretError(f'{name} is {_HELD[held]}, which storing {_HELD[kind]} of that name would replace: remove it first, or use another name')
 
 
+def removable_as(conn, name: str, kind: str) -> None:
+    """Refuses to remove, as KIND, a name that a credential of another kind holds: its own page removes it with what goes with it."""
+    held = held_as(conn, name)
+    if held not in (None, kind):
+        raise SecretError(f'{name} is {_HELD[held]}, not {_HELD[kind]}: remove it under Keys')
+
+
 def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     """A value someone has (an auth key, a token) stored as the secret NAME. A secret of that name is replaced, under the policy
     named here or, with none named, the one it had; a credential of another kind is not. The new row says the value was given and,

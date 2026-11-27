@@ -1150,6 +1150,28 @@ class Api(Base):
         with vault.Vault(self.db, self.conn).unlock() as v:
             self.assertEqual(v.credential('sw'), {'username': 'admin', 'password': 'hunter3', 'enable': None})
 
+    def test_removing_a_device_credential_leaves_a_step_secret_and_an_api_token_alone(self):
+        # the remove route checks the kind as the store route does (BE-84): the three kinds share one table and one name space
+        from storageforge_index import secretstore
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            secretstore.put_given(v, self.conn, 'ts-key', 'tskey-auth-123456', {'steps': ['tailscale']})
+            v.store_credential('api-proxmox-pve', 'root@pam!sf', 'api-token-value', policy={'platforms': ['proxmox:pve']}, made={'origin': 'given'})
+            v.store_credential('sw', 'admin', 'hunter2')
+        self.conn.execute("""INSERT INTO platform_connections (kind, name, base_url, token_id, secret_name, created_by, created_at)
+                             VALUES ('proxmox', 'pve', 'https://pve:8006', 'root@pam!sf', 'api-proxmox-pve', 'gabe', 1)""")
+        for name, what in (('ts-key', 'a secret for plan steps'), ('api-proxmox-pve', 'the token of an API connection')):
+            got = self.client.delete(f'/api/devices/credentials/{name}')
+            self.assertEqual(got.status_code, 400)
+            self.assertIn(f'{name} is {what}', got.get_json()['error'])
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(v.credential('ts-key', step='tailscale')['password'], 'tskey-auth-123456')
+            self.assertEqual(v.credential('api-proxmox-pve', platform='proxmox:pve')['password'], 'api-token-value')
+        self.assertFalse(self.conn.scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'device.credential.remove'"))
+        # a device credential still goes, and a name nothing holds still answers ok false
+        self.assertTrue(self.client.delete('/api/devices/credentials/sw').get_json()['ok'])
+        self.assertFalse(self.client.delete('/api/devices/credentials/sw').get_json()['ok'])
+        self.assertEqual(self.conn.scalar("SELECT COUNT(*) FROM device_credentials WHERE name IN ('ts-key', 'api-proxmox-pve')"), 2)
+
     def test_the_scanner_routes_start_off(self):
         self.assertFalse(self.client.get('/api/netscan').get_json()['settings']['enabled'])
         self.assertEqual(self.client.post('/api/netscan/run', json={}).status_code, 400)

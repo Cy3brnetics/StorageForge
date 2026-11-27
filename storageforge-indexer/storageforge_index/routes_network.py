@@ -119,6 +119,8 @@ def register(web, ctx):
     @login_required
     @password_confirmed
     def api_device_credential_remove(name):
+        """Only a device credential: a plan step's secret or an API token of that name is refused, as storing over one is."""
+        secretstore.removable_as(conn(), name, 'device')
         with Vault(db, conn()).unlock() as v:
             n = v.remove_credential(name)
         core.audit(conn(), actor(), 'device.credential.remove', 'ok', None, {'name': name})
