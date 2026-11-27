@@ -4,6 +4,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 
 ## Unreleased
 
+### Security
+- **The key enclave now signs with an RSA key using blinding, so how long a signature takes no longer leaks anything about the private key** (RUSTSEC-2023-0071, the Marvin timing attack). Before, an RSA key held in the vault signed without blinding, and someone who could time many signatures might learn the key. Signatures are the same bytes as before and verify as before; ed25519 and ECDSA keys are not affected. This changes the enclave program, so the released enclave image carries new checksums in `enclave/image/SHA256SUMS` and `SHA256SUMS.arm64`: after upgrading, rebuild the enclave image (`enclave/image/build.sh`), sign it again with your release key (`enclave/image/sign.sh`), and set `STORAGEFORGE_ENCLAVE_IMAGE` to the new image's digest if you pin it. An enclave left on the old image keeps working, without the fix.
+
 ### Internal
 - The agent's disks, files, health and network plugins read a file up to their own size limit with `hostread::read_capped`, and the disks plugin and storageforge-agentctl take the host's whole disks from one `hostread::whole_disks`, so the devices handed to the container and the ones the plugin reads stay one list. The health plugin keeps its wider disk list, which includes md and device-mapper devices. The plugins and the agent tell the time with `pluginside::now`, and the agent's key file and journal reader write hex with one `sig::hex`. The plugin programs' digests change with the rebuild (BE-81).
 

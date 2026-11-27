@@ -715,14 +715,18 @@ fn sign_with(secret: &Secret, data: &[u8], flags: u64) -> Option<Vec<u8>> {
             ssh_mpint(&mut both, &s);
             (b"ecdsa-sha2-nistp384", both)
         }
-        // an RSA key signs with the hash the agent protocol's flags ask for, SHA-512 when they ask for neither or both: never SHA-1
+        // an RSA key signs with the hash the agent protocol's flags ask for, SHA-512 when they ask for neither or both: never SHA-1.
+        // It signs with blinding (a random number from OsRng), so the time a signature takes says nothing of the private key
+        // (RUSTSEC-2023-0071, Marvin). PKCS#1 v1.5 is deterministic: the signature is the same bytes as without it.
         Secret::Rsa { n, e, d, p, q } => {
+            use signature::RandomizedSigner;
             let big = |b: &[u8]| rsa::BigUint::from_bytes_be(b);
             let private = rsa::RsaPrivateKey::from_components(big(n), big(e), big(d), vec![big(p), big(q)]).ok()?;
+            let mut rng = rand_core::OsRng;
             if flags & 2 != 0 && flags & 4 == 0 {
-                (b"rsa-sha2-256", rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private).try_sign(data).ok()?.to_vec())
+                (b"rsa-sha2-256", rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private).try_sign_with_rng(&mut rng, data).ok()?.to_vec())
             } else {
-                (b"rsa-sha2-512", rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private).try_sign(data).ok()?.to_vec())
+                (b"rsa-sha2-512", rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private).try_sign_with_rng(&mut rng, data).ok()?.to_vec())
             }
         }
     };
@@ -1808,5 +1812,39 @@ mod tests {
         slow.next_frame();
         let mut few = [0u8; 2];
         assert!(slow.read_exact(&mut few).is_ok());
+    }
+
+    /// An RSA key signs with blinding (RUSTSEC-2023-0071), and the signature is still PKCS#1 v1.5's one deterministic answer:
+    /// the same bytes the unblinded signer gives, and they verify under the public key, for both hashes the flags pick.
+    #[test]
+    fn an_rsa_key_signs_with_blinding_and_the_signature_verifies() {
+        use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+        use signature::{Signer, Verifier};
+        let private = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 1024).unwrap();
+        let primes = private.primes();
+        let secret = Secret::Rsa {
+            n: private.n().to_bytes_be(),
+            e: private.e().to_bytes_be(),
+            d: Zeroizing::new(private.d().to_bytes_be()),
+            p: Zeroizing::new(primes[0].to_bytes_be()),
+            q: Zeroizing::new(primes[1].to_bytes_be()),
+        };
+        let data = b"a challenge to sign";
+        for (flags, name) in [(2u64, &b"rsa-sha2-256"[..]), (4, &b"rsa-sha2-512"[..]), (0, &b"rsa-sha2-512"[..])] {
+            let wire = sign_with(&secret, data, flags).unwrap();
+            let mut w = Wire(&wire);
+            assert_eq!(w.string().unwrap(), name);
+            let sig = rsa::pkcs1v15::Signature::try_from(w.string().unwrap()).unwrap();
+            let public = private.to_public_key();
+            if name == b"rsa-sha2-256" {
+                rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public).verify(data, &sig).unwrap();
+                let plain = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private.clone()).sign(data);
+                assert_eq!(plain, sig);
+            } else {
+                rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(public).verify(data, &sig).unwrap();
+                let plain = rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private.clone()).sign(data);
+                assert_eq!(plain, sig);
+            }
+        }
     }
 }
