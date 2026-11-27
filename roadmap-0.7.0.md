@@ -32,7 +32,7 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | **0.6.6** | Hosts, keys and credentials | BE-59 to BE-66, BE-84 and BE-85, in the table below | BE-59, BE-61 and BE-62 each, before they merge: every private key and the KEK rotation pass through them · the release |
 | **0.6.7** | Plans, jobs, alerts and routes | BE-67 to BE-75, in the table below | BE-73 changes who is notified and when · the release |
 | **0.6.8** | Shares, archives and quarantine | BE-76 to BE-80, in the table below | The lab run of the share and archive tiers, since generated scripts change · the release |
-| **0.6.9** | The Rust programs | BE-81, in the table below (BE-82 and BE-83 not done, by the owner's choice) | The release |
+| **0.6.9** | The Rust programs | BE-81 and BE-86, in the table below (BE-82 and BE-83 not done, by the owner's choice) | BE-86 changes the enclave image: the owner re-signs it · the release |
 | **0.6.10** | Cloud-init templates | CT-01 to CT-14, in the table below | The secrets a template may carry (CT-04) and the Xen Orchestra create action (CT-09) are each a security boundary · the lab run of every system a template reaches · the release |
 | **0.7.0** | The release | The audit of everything since 0.6.1, to the audit rules, and its bugfix round, a commit per finding · the full unit suites on SQLite and PostgreSQL · the full lab, since generated scripts changed in 0.6.4, 0.6.8 and 0.6.10 | The audit's findings · the lab results · the release |
 
@@ -158,6 +158,7 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | Item | What is combined | Found as | Status |
 | :--- | :--- | :--- | :--- |
 | **BE-81** | The agent's plugin programs take their bounded file read, disk list, clock and hex from the agent library | Duplicate | |
+| **BE-86** | The key enclave signs with an RSA key using blinding (`try_sign_with_rng` in place of `try_sign`), closing the timing side channel of RUSTSEC-2023-0071 (Marvin) for RSA keys held in the vault. Found by the owner's secret scan of 2026-11-27. It changes the enclave binary: the image's checksums are recorded again and the owner re-signs it at 0.6.9's release. The scan's other enclave finding, `crypto-bigint` 0.5.5 (RUSTSEC-2026-0387, P-256 and P-384 keys), has no fix within `ssh-key` 0.6: the docs advise ed25519 for keys the enclave holds, and the upgrade to `ssh-key` 0.7 waits until after 1.0 | Bug in one copy | |
 | **BE-82** | The two Python Noise implementations (the agent tunnel and the enclave channel) share one symmetric state, cipher and framing | Duplicate | Not done: the owner chose on 2026-11-26 to leave the secure channels and the enclave image as they are before 1.0 |
 | **BE-83** | The enclave takes its Noise primitives from the `wire` crate instead of its own copy | Duplicate | Not done: the owner chose on 2026-11-26 to leave the secure channels and the enclave image as they are before 1.0 |
 
@@ -207,6 +208,7 @@ The design, with the commit order and the questions its major checkpoints decide
 | **What StorageForge makes on a host outlives the controller** (rule 2, and [Concepts](docs/concepts.md#the-rules) rule 16) | 2026-11-26, the owner |
 | **Cloud-init templates are added as 0.6.10,** before the 0.7.0 release | 2026-11-26, the owner |
 | **0.6.9 leaves the secure channels alone:** BE-82 (the two Python Noise implementations) and BE-83 (the enclave's own Noise code) are not done before 1.0. The duplication stays, and the enclave image keeps its digest | 2026-11-26, the owner |
+| **The enclave's RSA blinding fix (BE-86) goes in 0.6.9** even though it changes the enclave image: a security fix, unlike the Noise items | 2026-11-27, the owner |
 | **The cloud-init template editor lives on the Workloads page,** beside the VM steps, and a template takes a checked *extra* block of raw cloud-config as well as its plain fields | 2026-11-26, the owner |
 | **Cloud-init templates' security answers:** a password is hashed in the controller; secrets on Proxmox snippets are refused until the lab shows who reads them; a template with commands, files, the extra block or a keyed sudo user needs `hosts.command` to save; Xen Orchestra and TrueNAS both get the create path (the API's create-VM action behind the connection's action list, and a NoCloud seed attached with `midclt`). The spec's other answers stand as proposed | 2026-11-26, the owner |
 
