@@ -2,11 +2,11 @@
 
 0.7.0 has one theme: **features that do the same job share one backend.** StorageForge grew to 0.6.0 one feature at a time, and many features brought their own copy of something another already had: a parser, a quoting rule, a script fragment, a table of names. A copy that drifts is a bug in one feature and not its twin, and the survey behind this page found ten of those. This page lists what gets combined, in what order, and what stays apart on purpose.
 
-It was written on 2026-11-26 from the [backend consolidation survey](docs/audit-2026-11-26-backend.md) of `a9bdc3a` (0.6.1), which holds the evidence for every item: the lines of each copy, what a second reader corrected, and the first commit it named. [roadmap.md](roadmap.md) is still the ledger of the features 0.6.0 built and of what in them is *not lab-tested*. Nothing here adds a feature, except 0.6.10: cloud-init templates, which the owner added on 2026-11-26.
+It was written on 2026-11-26 from the [backend consolidation survey](docs/audit-2026-11-26-backend.md) of `a9bdc3a` (0.6.1), which holds the evidence for every item: the lines of each copy, what a second reader corrected, and the first commit it named. [roadmap.md](roadmap.md) is still the ledger of the features 0.6.0 built and of what in them is *not lab-tested*. Nothing here adds a feature, except 0.6.10: cloud-init templates, which the owner added on 2026-11-26, and 0.6.11: backup jobs with restic, Borg and Kopia, added on 2026-11-27.
 
 ## How to read this
 
-An item is `BE` and a number. Each was found either as a **bug in one copy** or as a **duplicate**. **Fix** (a bug in one copy) means the item changes what StorageForge does, because one copy was wrong: its changelog line says what changed for the user. **Duplicate** means the item was found as a plain duplicate with no bug in it. It may still leave every caller with the best copy's behaviour (see rule 1). **Feature** (0.6.10 only) is something new, and an item starting with `CT` is part of the cloud-init templates. The **Status** cell is the ledger: whoever finishes an item writes the commit that finished it. There are no time estimates on this page.
+An item is `BE` and a number. Each was found either as a **bug in one copy** or as a **duplicate**. **Fix** (a bug in one copy) means the item changes what StorageForge does, because one copy was wrong: its changelog line says what changed for the user. **Duplicate** means the item was found as a plain duplicate with no bug in it. It may still leave every caller with the best copy's behaviour (see rule 1). **Feature** (0.6.10 and 0.6.11) is something new; an item starting with `CT` is part of the cloud-init templates, and one starting with `BK` part of the backup jobs. The **Status** cell is the ledger: whoever finishes an item writes the commit that finished it. There are no time estimates on this page.
 
 ## Rules for the release
 
@@ -34,7 +34,8 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | **0.6.8** | Shares, archives and quarantine | BE-76 to BE-80, in the table below | The lab run of the share and archive tiers, since generated scripts change · the release |
 | **0.6.9** | The Rust programs | BE-81 and BE-86, in the table below (BE-82 and BE-83 not done, by the owner's choice) | BE-86 changes the enclave image: the owner re-signs it · the release |
 | **0.6.10** | Cloud-init templates | CT-01 to CT-14, in the table below | The secrets a template may carry (CT-04) and the Xen Orchestra create action (CT-09) are each a security boundary · the lab run of every system a template reaches · the release |
-| **0.7.0** | The release | The audit of everything since 0.6.1, to the audit rules, and its bugfix round, a commit per finding · the full unit suites on SQLite and PostgreSQL · the full lab, since generated scripts changed in 0.6.4, 0.6.8 and 0.6.10 | The audit's findings · the lab results · the release |
+| **0.6.11** | Backup jobs with restic, Borg and Kopia | BK items, in the table below, once the design is written | The design and its questions, before the build · a job's repository key, which is a security boundary · the release |
+| **0.7.0** | The release | The audit of everything since 0.6.1, to the audit rules, and its bugfix round, a commit per finding · the full unit suites on SQLite and PostgreSQL · the full lab, since generated scripts changed in 0.6.4, 0.6.8, 0.6.10 and 0.6.11 | The audit's findings · the lab results · the release |
 
 ## 0.6.2: What the survey found broken
 
@@ -189,6 +190,14 @@ The design, with the commit order and the questions its major checkpoints decide
 | **CT-13** | The lab: a VM made from one template on `sf-ubuntu` (libvirt and Incus), `sf-pve` and `sf-xcp`, then scanned after first boot to show its users, packages, files and network are what the template said; TrueNAS on `sf-truenas` as CT-09 decides | Feature | |
 | **CT-14** | Docs (a page of its own, and the VM pages updated) and the changelog | Feature | |
 
+## 0.6.11: Backup jobs with restic, Borg and Kopia
+
+The owner's addition of 2026-11-27. StorageForge installs restic, Borg and Kopia from the Toolbox, finds their repositories in a scan, and restore-tests restic and Borg repositories (`steps_restoretest.py`), but it makes no backup with them. 0.6.11 adds a backup job for all three: one job model with an adapter per tool for init, backup, retention (forget and prune), check, snapshot listing, browsing and restore. Like 0.6.10 it is a feature, not a consolidation.
+
+The design, with its BK items, commit order and questions, is [docs/superpowers/specs/2026-11-27-backup-tools-design.md](docs/superpowers/specs/2026-11-27-backup-tools-design.md). The items go in a table here once the owner has read it.
+
+**What the owner decided.** The repository may be a folder on the same host, another StorageForge host over SFTP (or `borg serve`) through a job key whose forced command allows nothing else, or any backend the tool speaks (S3, B2, rest-server, rclone) with credentials named from the vault. The repository key is set per job. By default it is a root-only file on the host, delivered from the vault, so scheduled backups keep running with the controller gone. It can instead be released at each run and never kept on the host, which means the controller runs the job and backups stop while it is down. Existing restic, Borg and Kopia setups are found and adopted so they can be edited, as rsnapshot and snapper jobs are. Retention that forgets snapshots counts as deleting and shows as such in the dry run.
+
 ## 0.7.0: The release
 
 | Item | Status |
@@ -208,6 +217,7 @@ The design, with the commit order and the questions its major checkpoints decide
 | **Better behaviour is allowed when copies are combined,** as long as it stays backwards compatible (rule 1) | 2026-11-26, the owner |
 | **What StorageForge makes on a host outlives the controller** (rule 2, and [Concepts](docs/concepts.md#the-rules) rule 16) | 2026-11-26, the owner |
 | **An exported VM ignores changes to its cloud-init seed** (`lifecycle { ignore_changes }` on the seed and the domain), so the CT-10a fix, a new template version or another controller never replaces a running VM; a new seed means rebuilding the VM on purpose | 2026-11-27, the owner |
+| **Backup jobs with restic, Borg and Kopia are added as 0.6.11,** before the 0.7.0 release. Repositories may be a local folder, another host over SFTP, or any backend with vault credentials; the repository key is a root-only file on the host by default, or released at each run when the job says so | 2026-11-27, the owner |
 | **Cloud-init templates are added as 0.6.10,** before the 0.7.0 release | 2026-11-26, the owner |
 | **0.6.9 leaves the secure channels alone:** BE-82 (the two Python Noise implementations) and BE-83 (the enclave's own Noise code) are not done before 1.0. The duplication stays, and the enclave image keeps its digest | 2026-11-26, the owner |
 | **The enclave's RSA blinding fix (BE-86) goes in 0.6.9** even though it changes the enclave image: a security fix, unlike the Noise items | 2026-11-27, the owner |
