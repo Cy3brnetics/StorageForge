@@ -171,6 +171,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable, NamedTuple
 from urllib.parse import urlencode, urlsplit
 
 from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory, session
@@ -265,6 +266,38 @@ def in_quiet_hours(quiet: str | None, hour: int) -> bool:
         return False
     start, end = int(m[1]), int(m[2])
     return start <= hour < end if start <= end else hour >= start or hour < end
+
+
+class Deployable(NamedTuple):
+    """What the deploy routes ask of one kind of deployable, each from the object load returns: its fingerprint, whether it puts raw
+    commands on a host, the hosts its rsync blocks log in to and the hosts its sends reach. None: the kind has no such thing.
+    Building its runs stays in deploy_items_for, since every kind takes options of its own."""
+    load: Callable | None = None
+    digest: Callable | None = None
+    holds_commands: Callable | None = None
+    second_hops: Callable | None = None
+    receivers: Callable | None = None
+
+
+def _by_name(c, ref):
+    return str(ref or '')
+
+
+DEPLOYABLES: dict[str, Deployable] = {
+    'jobs': Deployable(lambda c, ref: moves.get_plan(c, int(ref)), digest=lambda c, plan: jobs.plan_hash(plan),
+                       holds_commands=lambda c, plan: moves.has_raw_hooks(plan)),
+    'shares': Deployable(_by_name, digest=shares.design_hash),
+    'changes': Deployable(lambda c, ref: changes.get_plan(c, int(ref)), digest=lambda c, plan: changes.plan_hash(plan),
+                          receivers=changes.receivers),
+    'tasks': Deployable(lambda c, ref: tasks.get_task(c, int(ref)), digest=lambda c, task: tasks.task_hash(task),
+                        holds_commands=lambda c, task: tasks.has_command(task), second_hops=lambda c, task: tasks.second_hops(task),
+                        receivers=tasks.receivers),
+    'schedules': Deployable(lambda c, ref: scheduler.get_schedule(c, int(ref)), digest=scheduler.schedule_hash,
+                            holds_commands=scheduler.holds_commands, second_hops=scheduler.second_hops, receivers=scheduler.receivers),
+    updates.KIND: Deployable(),
+    'clamav': Deployable(_by_name, digest=clamav.digest),
+    'security': Deployable(_by_name, digest=security.digest),
+}
 
 
 class App:
@@ -2279,10 +2312,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     def need_for_commands(c, kind, ref):
         """Raw commands run as root, so deploying them takes hosts.command, whoever wrote them. Taking them off a host doesn't."""
+        entry = DEPLOYABLES.get(kind)
+        if not entry or not entry.holds_commands:
+            return
         try:
-            holds = (moves.has_raw_hooks(moves.get_plan(c, int(ref))) if kind == 'jobs' else
-                     tasks.has_command(tasks.get_task(c, int(ref))) if kind == 'tasks' else
-                     scheduler.holds_commands(c, scheduler.get_schedule(c, int(ref))) if kind == 'schedules' else False)
+            holds = entry.holds_commands(c, entry.load(c, ref))
         except LookupError:
             return
         if holds:
@@ -2291,24 +2325,20 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def second_hops(c, kind, ref):
         """Hosts this deploy's rsync blocks log in to by themselves, with the first host's own key. No signature reaches them and no run
         is recorded there, so the audit row is what says they were involved."""
+        entry = DEPLOYABLES.get(kind)
         try:
-            if kind == 'tasks':
-                return tasks.second_hops(tasks.get_task(c, int(ref)))
-            if kind == 'schedules':
-                return scheduler.second_hops(c, scheduler.get_schedule(c, int(ref)))
+            if entry and entry.second_hops:
+                return entry.second_hops(c, entry.load(c, ref))
         except (LookupError, TypeError, ValueError):
             pass
         return []
 
     def send_receivers(c, kind, ref):
         """Hosts this deploy's sends reach. Each gets a signed run of its own, and the audit row of the deploy says which."""
+        entry = DEPLOYABLES.get(kind)
         try:
-            if kind == 'changes':
-                return changes.receivers(c, changes.get_plan(c, int(ref)))
-            if kind == 'tasks':
-                return tasks.receivers(c, tasks.get_task(c, int(ref)))
-            if kind == 'schedules':
-                return scheduler.receivers(c, scheduler.get_schedule(c, int(ref)))
+            if entry and entry.receivers:
+                return entry.receivers(c, entry.load(c, ref))
         except (LookupError, TypeError, ValueError):
             pass
         return []
@@ -2329,24 +2359,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     def deploy_digest(c, kind, ref):
         """A fingerprint of what this deploy is made from, to tell whether a dry run still describes it."""
+        entry = DEPLOYABLES.get(kind)
+        if not entry or not entry.digest:
+            return None
         try:
-            if kind == 'jobs':
-                return jobs.plan_hash(moves.get_plan(c, int(ref)))
-            if kind == 'shares':
-                return shares.design_hash(c, str(ref or ''))
-            if kind == 'changes':
-                return changes.plan_hash(changes.get_plan(c, int(ref)))
-            if kind == 'tasks':
-                return tasks.task_hash(tasks.get_task(c, int(ref)))
-            if kind == 'schedules':
-                return scheduler.schedule_hash(c, scheduler.get_schedule(c, int(ref)))
-            if kind == 'clamav':
-                return clamav.digest(c, str(ref or ''))
-            if kind == 'security':
-                return security.digest(c, str(ref or ''))
+            return entry.digest(c, entry.load(c, ref))
         except LookupError:
             return None
-        return None
 
     @web.post('/api/deploy/start')
     @login_required
@@ -2419,7 +2438,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         need_for_deploy(c, g['kind'], g['ref'], g['mode'], g['options'])
         if engine.running(gid):
             return jsonify(error='that deploy is still running'), 409
-        if g['kind'] not in ('jobs', 'shares', 'changes', 'tasks', 'schedules', updates.KIND, 'clamav', 'security'):
+        if g['kind'] not in DEPLOYABLES:
             raise ValueError('only plans and designs can be retried')
         items = deploy_items_for(c, g['kind'], g['ref'], g['mode'], g['options'])
         if g['kind'] != 'jobs':       # job keys are new on every apply, so a job's two hosts must get them together. A send's too

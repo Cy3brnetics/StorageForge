@@ -322,10 +322,11 @@ def normalize_schedule(body: dict) -> dict:
     }
 
 
-def _plan_id(conn: Conn, table: str, ref: str) -> int:
+def _plan_id(conn: Conn, table: str, ref: str, noun: str = 'plan') -> int:
+    """A plan named by its id or, ignoring case, its name. noun is what the error calls it."""
     pid = int(ref) if ref.isdigit() else conn.scalar(f'SELECT plan_id FROM {table} WHERE lower(name) = lower(:n)', {'n': ref})
     if not pid:
-        raise LookupError(f'plan "{ref}" not found')
+        raise LookupError(f'{noun} "{ref}" not found')
     return pid
 
 
@@ -700,19 +701,11 @@ def generate_task_script(conn: Conn, schedule: dict) -> tuple[str, list[str]]:
         return tasks.script(conn, task_obj, owner=f's{schedule.get("schedule_id") or 0}'), ['--run']
 
     elif ttype == 'change':
-        plan_id = int(tref) if tref.isdigit() else conn.scalar(
-            'SELECT plan_id FROM change_plans WHERE lower(name) = lower(:n)', {'n': tref})
-        if not plan_id:
-            raise LookupError(f'change plan "{tref}" not found')
-        p = changes.get_plan(conn, plan_id)
+        p = changes.get_plan(conn, _plan_id(conn, 'change_plans', tref, 'change plan'))
         return changes.script(conn, p, owner=f's{schedule.get("schedule_id") or 0}'), ['--apply']
 
     elif ttype == 'move':
-        plan_id = int(tref) if tref.isdigit() else conn.scalar(
-            'SELECT plan_id FROM move_plans WHERE lower(name) = lower(:n)', {'n': tref})
-        if not plan_id:
-            raise LookupError(f'move plan "{tref}" not found')
-        p = moves.get_plan(conn, plan_id)
+        p = moves.get_plan(conn, _plan_id(conn, 'move_plans', tref, 'move plan'))
         return moves.script(conn, p), ['--run']
 
     elif ttype == 'shares':

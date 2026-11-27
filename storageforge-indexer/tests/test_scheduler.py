@@ -226,6 +226,12 @@ class ScriptGenerationTests(SchedulerBaseTest):
         self.assertIn('echo "hello from cron"', scr2)
         self.assertEqual(args2, [])
 
+    def test_a_missing_plan_is_named_by_its_kind(self):
+        for ttype, noun in (('change', 'change plan'), ('move', 'move plan')):
+            s = {'schedule_id': 3, 'name': 's-missing', 'host': 'nas', 'task_type': ttype, 'task_ref': 'no-such-plan', 'config': {}}
+            with self.assertRaisesRegex(LookupError, f'^{noun} "no-such-plan" not found$'):
+                scheduler.generate_task_script(self.conn, s)
+
     def test_generate_cron_and_install_bundle(self):
         s = {
             'schedule_id': 42,
