@@ -93,11 +93,12 @@ class LoginOnly(unittest.TestCase):
                 want = golden(f'terraform/{g.vm_case(*case)}.user-data')
                 self.assertEqual(cloudinit.fill(r.files['user-data'], {'randhash:admin': cloudinit.export_randhash(key, None, step, 'admin')}), want)
 
-    def test_the_four_targets_and_no_template_yet(self):
+    def test_login_only_has_four_targets(self):
+        """Templates render since CT-03 (test_cloudinit_templates); Login only stays the four flavours of the writers before them."""
         with self.assertRaises(ValueError):
             cloudinit.render(None, g.vm_task('debian13', 'none', False)['params'], 'xo')
         with self.assertRaises(ValueError):
-            cloudinit.render({'users': []}, g.vm_task('debian13', 'none', False)['params'], 'vm-create')
+            cloudinit.render(None, g.vm_task('debian13', 'none', False)['params'], 'incus')
 
     def test_the_sha256_of_each_file_as_rendered(self):
         import hashlib

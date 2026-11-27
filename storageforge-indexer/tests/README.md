@@ -42,6 +42,7 @@ The **random** tests are the `test_props_*.py` modules, using [Hypothesis](https
 | `test_props_capacity.py` | Every byte of a pool's raw space is counted once, no pool survives losing all its disks, more disks never give less, and any route needs a known permission, with more permissions never allowing less |
 | `test_props_paths.py` | A path is under a folder exactly when the folder's names are the first of its own, so `/tank2` is not under `/tank` and no relative path is under `/`, and the mount of a path is the deepest folder that holds it |
 | `test_props_scripts.py` | A hostile value built from every piece of shell syntax is data in every send, task and plan script, or is refused. Checked as text by a scanner that follows Bash's quoting, with `bash -n`, and by running the send scripts |
+| `test_props_cloudinit.py` | A cloud-init template's note, full name, file, command words and extra block are refused with a reason, or rendered into user-data that YAML reads back to exactly what was written, with no StorageForge marker from the template |
 
 They run in two ways ([`props.py`](props.py)):
 

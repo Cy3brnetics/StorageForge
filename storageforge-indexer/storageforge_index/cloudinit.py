@@ -1,8 +1,10 @@
 """Cloud-init, rendered once in the controller: one renderer, many deliveries (design 2026-11-26-cloud-init-templates, CT-01).
 
 render(template, vm, target) gives the files a VM's first boot reads (user-data, meta-data, network-config and vendor-data) and, for
-Proxmox's own options, the qm set words. Each system's step only delivers them. A template of None is Login only, the built-in template
-that is what each writer wrote before templates, one flavour per target:
+Proxmox's own options, the qm set words. Each system's step only delivers them. A template is a version's body (CT-03): check() reads
+one as a save does, fill_values() fills its parameters, cloudinit_extra reads its extra block, and render emits it as #cloud-config and
+JSON after StorageForge's login part for the target. A template of None is Login only, the built-in template that is what each writer
+wrote before templates, one flavour per target:
 
     vm-create    the libvirt seed ISO: one unlocked login with a hash of nothing, its key, sudo, Alpine's sudo package and the guest agent
     os-install   the NoCloud folder in the new root: one locked login, and the host's own SSH host keys, data mounts and network
@@ -19,6 +21,7 @@ Slots. A value that exists only where the step runs is written as a marker, @@SF
     randhash:USER   a string in the shape of a SHA-512 crypt hash, of random characters: no password matches it
     os-hostkeys     os-install: this host's SSH host keys, read and written on the host, never leaving it
     os-mounts       os-install: this host's data filesystems, as cloud-init mounts
+    os-mounts-more  os-install with a template that has mounts: the same filesystems, each after a comma, joining the template's list
     os-network      os-install: this host's network, as network-config
 
 The rendered files reach a step's Bash function as base64 words (args_of), whose characters are [A-Za-z0-9+/=]: no template byte is
@@ -123,17 +126,790 @@ def pve_native_bash() -> str:
             '    fi\n')
 
 
+# ── templates (CT-03) ───────────────────────────────────────────────
+# A template is a named, versioned body of plain fields, JSON schema 1. check() reads a body as a save would, and gives it back in its
+# canonical form with its warnings, or refuses with TemplateError naming each problem. Parameters are filled by fill_values(), over a
+# fixed set of {word} names with re.sub, never str.format, and the filled fields are checked again, since a value comes after the save.
+SCHEMA = 1
+MAX_BODY = 64 * 1024                # the canonical JSON of a body
+MAX_RENDERED = 64 * 1024            # user-data and network-config together: the Ansible export carries them in one argv string
+SECRETS_LATER = 'secrets in templates come with CT-04'
+BODY_FIELDS = ('schema', 'note', 'hostname', 'users', 'packages', 'package_update', 'package_upgrade', 'timezone', 'locale', 'ntp_servers',
+               'write_files', 'runcmd', 'bootcmd', 'mounts', 'swap', 'growpart', 'network', 'power_state', 'params', 'extra')
+LABEL = r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+HOSTNAME = re.compile(rf'{LABEL}(\.{LABEL})*')                   # RFC 1123 labels, at most 253 characters in all; never tasks.HOST_RE
+USERNAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,31}')          # sshcerts.USER_NAME: CHECKS['user'] without its numeric uid
+PACKAGE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+_:-]{0,99}')
+TIMEZONE = re.compile(r'[A-Za-z0-9_+/-]{1,64}')
+LOCALE = re.compile(r'[A-Za-z0-9_.@-]{1,32}')
+PARAM = re.compile(r'[a-z][a-z0-9_]{0,31}')
+PARAM_REF = re.compile(r'(?<!\$)\{([a-z][a-z0-9_]{0,31})\}')     # ${word} is a shell variable in a file, never a parameter
+IFACE = re.compile(r'[A-Za-z0-9_.*?-]{1,15}|([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}')
+MAC = re.compile(r'([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}')
+VAULT_KEY = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:+@-]{0,127}')
+SHELLS = ('', '/bin/bash', '/bin/sh')
+SUDO_KINDS = ('none', 'nopasswd', 'password')
+NETWORKS = ('image', 'dhcp', 'static')
+POWER = ('none', 'poweroff', 'reboot')
+KINDS = ('text', 'number', 'path', 'label', 'hostname', 'username', 'cidr', 'ip', 'choice')
+REFUSED_FILES = ('/etc/shadow', '/etc/gshadow', '/etc/passwd', '/etc/sudoers')
+REFUSED_UNDER = ('/root/.ssh', '/var/lib/cloud', '/etc/cloud')
+REFUSED_KEYS = re.compile(r'/home/[^/]+/\.ssh/authorized_keys2?')
+REFUSED_TEXT = (MARK, '@@ref ')     # the renderer's slot marker, and what wlexport._refs turns into a bare reference
+LIMITS = {'users': 16, 'groups': 16, 'ssh_keys': 8, 'packages': 200, 'ntp_servers': 8, 'write_files': 32, 'runcmd': 32, 'bootcmd': 32,
+          'mounts': 16, 'interfaces': 4, 'addresses': 8, 'dns': 3, 'search': 6, 'params': 16, 'options': 20, 'words': 64}
+NAMES = {'runcmd': 'Commands, first boot', 'bootcmd': 'Commands, every boot'}
+# YAML refuses these characters even inside a quoted string, or reads them as a line break and folds it into a space (NEL, LS and PS),
+# and json.dumps(ensure_ascii=False) leaves them as they are
+YAML_UNPRINTABLE = re.compile(r'[^\x09\x0a\x0d\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')
+
+
+class TemplateError(ValueError):
+    """A template body or its values are refused. problems holds every reason; the message is the first."""
+
+    def __init__(self, problems: list[str]):
+        self.problems = list(problems)
+        more = len(self.problems) - 1
+        super().__init__(self.problems[0] + (f' (and {more} more)' if more > 0 else ''))
+
+
+def _checks():
+    from . import changes       # here, not at the top: changes imports the steps, and the steps import this module
+    return changes
+
+
+def _host_ok(v: str) -> bool:
+    return len(v) <= 253 and bool(HOSTNAME.fullmatch(v))
+
+
+def _ip(v: str, version: int | None = None) -> bool:
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(v)
+    except ValueError:
+        return False
+    return version is None or a.version == version
+
+
+def _cidr(v: str) -> bool:
+    import ipaddress
+    if '/' not in v:
+        return False
+    try:
+        ipaddress.ip_interface(v)
+    except ValueError:
+        return False
+    return True
+
+
+def _refused_path(p: str) -> bool:
+    import posixpath
+    n = posixpath.normpath('/' + p.lstrip('/'))
+    return (n in REFUSED_FILES or any(n == d or n.startswith(d + '/') for d in REFUSED_UNDER) or bool(REFUSED_KEYS.fullmatch(n)))
+
+
+def kind_ok(kind: str, value: str, options=()) -> bool:
+    """A parameter's value against its kind: only the first check, the filled field is checked again."""
+    c = _checks().CHECKS
+    if kind == 'choice':
+        return value in options
+    if kind == 'hostname':
+        return _host_ok(value)
+    if kind == 'username':
+        return bool(USERNAME.fullmatch(value))
+    if kind == 'cidr':
+        return _cidr(value)
+    if kind == 'ip':
+        return _ip(value)
+    return kind in ('text', 'number', 'path', 'label') and bool(c[kind].fullmatch(value))
+
+
+class _Check:
+    """One read of a body: errors refuse it, warns are said and kept."""
+
+    def __init__(self, filled: bool = False):
+        self.errors, self.warns = [], []
+        self.filled = filled        # True after fill_values: a {word} left is text, and every fillable field gets its full check
+        self.refs = set()           # the {word} names the fillable fields use
+
+    def err(self, msg):
+        self.errors.append(msg)
+
+    def text(self, where, v, limit=200, lines=False):
+        if not isinstance(v, str):
+            self.err(f'{where}: is text')
+            return ''
+        if '\0' in v or (not lines and ('\n' in v or '\r' in v)):
+            self.err(f'{where}: no line break or NUL')
+        elif len(v) > limit:
+            self.err(f'{where}: at most {limit} characters')
+        try:
+            v.encode('utf-8')
+        except UnicodeEncodeError:
+            self.err(f'{where}: is not UTF-8 text')
+        return v
+
+    def flag(self, where, v, default):
+        if v is None:
+            return default
+        if not isinstance(v, bool):
+            self.err(f'{where}: yes or no')
+            return default
+        return v
+
+    def items(self, where, v, limit):
+        if v is None:
+            return []
+        if not isinstance(v, list):
+            self.err(f'{where}: is a list')
+            return []
+        if len(v) > limit:
+            self.err(f'{where}: at most {limit}')
+            return v[:limit]
+        return v
+
+    def obj(self, where, v, fields):
+        if not isinstance(v, dict):
+            self.err(f'{where}: is an object of {", ".join(fields)}')
+            return {}
+        for k in v:
+            if k not in fields:
+                self.err(f'{where}: {k} is not one of its fields ({", ".join(fields)})')
+        return v
+
+    def fillable(self, where, v, full):
+        """A field parameters may fill: its references are noted, and its full check runs once nothing is left to fill."""
+        v = self.text(where, v, 4096)
+        refs = [] if self.filled else PARAM_REF.findall(v)
+        self.refs.update((r, where) for r in refs)
+        if refs:
+            shape = PARAM_REF.sub('x', v)
+            if ('{' in shape or '}' in shape) and full is not None:
+                self.err(f'{where}: only {{name}}, {{domain}} and declared parameters may be written in braces')
+            return v
+        if v and full is not None and not full(v):
+            self.err(f'{where}: {v!r} is not {full.__doc__}')
+        return v
+
+
+def _full(doc, fn):
+    fn.__doc__ = doc
+    return fn
+
+
+def _hostname_full():
+    return _full('a host name (letters, digits and hyphens in labels joined by dots, at most 253 characters)', _host_ok)
+
+
+def _path_full():
+    c = _checks().CHECKS
+    return _full('an absolute path on one line', lambda v: bool(c['path'].fullmatch(v)))
+
+
+def _body(c: _Check, b, vault_keys) -> dict:
+    ck = _checks()
+    C = ck.CHECKS
+    if not isinstance(b, dict):
+        c.err('a template is an object of its fields')
+        return {}
+    for k in b:
+        if k not in BODY_FIELDS:
+            c.err(f'{k} is not a field of a template')
+    if b.get('schema', SCHEMA) != SCHEMA:
+        c.err(f'schema {b.get("schema")!r} is not one this StorageForge reads (schema {SCHEMA})')
+    out = {'schema': SCHEMA, 'note': c.text('Note', b.get('note') or '', 200)}
+    params = _params(c, b.get('params'))
+    out['hostname'] = c.fillable('Host name', b.get('hostname') or '{name}', _hostname_full())
+    out['users'] = _users(c, b.get('users'), vault_keys)
+    pk = []
+    for i, p in enumerate(c.items('Packages', b.get('packages'), LIMITS['packages'])):
+        if not isinstance(p, str) or not PACKAGE.fullmatch(p):
+            c.err(f'Packages: {p!r} is not a package name')
+        elif p not in pk:
+            pk.append(p)
+    out['packages'] = pk
+    out['package_update'] = c.flag('Packages, update first', b.get('package_update'), True)
+    out['package_upgrade'] = c.flag('Packages, upgrade first', b.get('package_upgrade'), False)
+    for f, rx, label in (('timezone', TIMEZONE, 'Time zone'), ('locale', LOCALE, 'Locale')):
+        v = c.text(label, b.get(f) or '', 64)
+        if v and not rx.fullmatch(v):
+            c.err(f'{label}: {v!r} is not a {label.lower()} (such as {"Europe/Berlin" if f == "timezone" else "en_GB.UTF-8"})')
+        out[f] = v
+    ntp = []
+    for v in c.items('NTP servers', b.get('ntp_servers'), LIMITS['ntp_servers']):
+        if not isinstance(v, str) or '@' in v or not ck.HOST_RE.fullmatch(v):
+            c.err(f'NTP servers: {v!r} is not a host name or address')
+        else:
+            ntp.append(v)
+    out['ntp_servers'] = ntp
+    out['write_files'] = _files(c, b.get('write_files'))
+    for f in ('runcmd', 'bootcmd'):
+        out[f] = _commands(c, f, b.get(f))
+    mounts = []
+    for i, m in enumerate(c.items('Disks, mounts', b.get('mounts'), LIMITS['mounts']), 1):
+        m = c.obj(f'Disks, mount {i}', m, ('device', 'path', 'fs', 'options'))
+        mounts.append(_mount(c, i, m))
+    out['mounts'] = mounts
+    sw = b.get('swap')
+    if sw:
+        sw = c.obj('Disks, swap', sw, ('size', 'path'))
+        size, path = c.text('Disks, swap size', sw.get('size') or '', 20), c.text('Disks, swap path', sw.get('path') or '/swap.img', 4096)
+        if not C['size'].fullmatch(size):
+            c.err(f'Disks, swap size: {size!r} is not a size (such as 2G)')
+        if not C['path'].fullmatch(path) or _refused_path(path):
+            c.err(f'Disks, swap path: {path!r} is not a path a swap file can take')
+        out['swap'] = {'size': size, 'path': path}
+    else:
+        out['swap'] = None
+    out['growpart'] = c.flag('Disks, grow the root partition', b.get('growpart'), True)
+    out['network'] = _network(c, b.get('network'))
+    out['power_state'] = _power(c, b.get('power_state'))
+    out['params'] = params
+    extra = b.get('extra') or ''
+    if not isinstance(extra, str):
+        c.err('Extra: is text')
+        extra = ''
+    if extra.strip():
+        from . import cloudinit_extra
+        try:
+            _, warns = cloudinit_extra.load(extra)
+            c.warns.extend(warns)
+        except ValueError as e:
+            c.err(str(e))
+    out['extra'] = extra if extra.strip() else ''
+    # every {word} a fillable field uses is declared; name and domain always exist
+    declared = {p['name'] for p in params}
+    for ref, where in sorted(c.refs):
+        if ref != 'name' and ref not in declared and ref != 'domain':
+            c.err(f'Parameters: {ref} is used in {where} but not declared. Declare {ref} as a parameter?')
+    if any(r == 'domain' for r, w in c.refs if w == 'Host name'):
+        dom = next((p for p in params if p['name'] == 'domain'), None)
+        if not dom or not (dom['default'] or dom['required']):
+            c.err(f'Host name: {out["hostname"]} needs domain: declare domain as a parameter with a default, or make it required')
+    for where, s in _strings(b):
+        if any(m in s for m in REFUSED_TEXT):
+            c.err(f'{where}: @@SF: and "@@ref " are StorageForge\'s own markers and cannot be in a template')
+    return out
+
+
+def _strings(v, where='template'):
+    """Every string of a body, keys too, with where it is."""
+    if isinstance(v, str):
+        yield where, v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield where, str(k)
+            yield from _strings(x, str(k) if where == 'template' else f'{where} > {k}')
+    elif isinstance(v, list):
+        for x in v:
+            yield from _strings(x, where)
+
+
+def _params(c, ps) -> list:
+    out, seen = [], set()
+    for i, p in enumerate(c.items('Parameters', ps, LIMITS['params']), 1):
+        p = c.obj(f'Parameters, row {i}', p, ('name', 'label', 'kind', 'options', 'default', 'required'))
+        name = p.get('name') or ''
+        if not isinstance(name, str) or not PARAM.fullmatch(name):
+            c.err(f'Parameters, row {i}: {name!r} is not a parameter name (a-z, digits and _, starting with a letter)')
+            continue
+        if name == 'name':
+            c.err('Parameters: name is the VM\'s name, which every template has: give the parameter another name')
+            continue
+        if name in seen:
+            c.err(f'Parameters: {name} is declared twice')
+            continue
+        seen.add(name)
+        kind = p.get('kind') or 'text'
+        if kind not in KINDS:
+            c.err(f'Parameters, {name}: kind {kind!r} is not one of {", ".join(KINDS)}')
+            kind = 'text'
+        opts = []
+        if kind == 'choice':
+            for o in c.items(f'Parameters, {name}, options', p.get('options'), LIMITS['options']):
+                o = c.text(f'Parameters, {name}, options', o, 200)
+                if o and o not in opts:
+                    opts.append(o)
+            if not opts:
+                c.err(f'Parameters, {name}: a choice needs its options')
+        elif p.get('options'):
+            c.err(f'Parameters, {name}: only a choice has options')
+        default = c.text(f'Parameters, {name}, default', p.get('default') or '', 4096)
+        if default and not kind_ok(kind, default, opts):
+            c.err(f'Parameters, {name}: the default {default!r} is not a {kind}')
+        out.append({'name': name, 'label': c.text(f'Parameters, {name}, label', p.get('label') or '', 80), 'kind': kind, 'options': opts,
+                    'default': default, 'required': c.flag(f'Parameters, {name}, required', p.get('required'), False)})
+    return out
+
+
+def _users(c, us, vault_keys) -> list:
+    C = _checks().CHECKS
+    out, seen = [], set()
+    for i, u in enumerate(c.items('Users', us, LIMITS['users']), 1):
+        u = c.obj(f'Users, user {i}', u, ('name', 'gecos', 'shell', 'groups', 'sudo', 'ssh_keys', 'password_secret'))
+        name = u.get('name') or ''
+        if not isinstance(name, str) or not USERNAME.fullmatch(name):
+            c.err(f'Users, user {i}: {name!r} is not a user name (a letter or _, then letters, digits, _ . -, at most 32)')
+            continue
+        if name in seen:
+            c.err(f'Users: {name} is listed twice')
+        seen.add(name)
+        if name == 'admin':
+            c.warns.append('Users: admin is the login account of the VM steps: give this user another name')
+        shell = u.get('shell') or ''
+        if shell not in SHELLS:
+            c.err(f'Users, {name}: the shell is the image\'s own, /bin/bash or /bin/sh')
+        groups = []
+        for g in c.items(f'Users, {name}, groups', u.get('groups'), LIMITS['groups']):
+            if not isinstance(g, str) or not USERNAME.fullmatch(g):
+                c.err(f'Users, {name}: {g!r} is not a group name')
+            elif g not in groups:
+                groups.append(g)
+        sudo = u.get('sudo') or 'none'
+        if sudo not in SUDO_KINDS:
+            c.err(f'Users, {name}: sudo is none, nopasswd or password')
+        pw = u.get('password_secret') or ''
+        if pw:
+            c.err(f'Users, {name}: a password from the vault: {SECRETS_LATER}')
+        elif sudo == 'password':
+            c.err(f'Users, {name}: sudo with a password needs the user\'s password from the vault')
+        keys = []
+        for j, k in enumerate(c.items(f'Users, {name}, keys', u.get('ssh_keys'), LIMITS['ssh_keys']), 1):
+            if not isinstance(k, dict) or len(k) != 1 or not ({'vault_key', 'pubkey'} & set(k)):
+                c.err(f'Users, {name}, key {j}: a vault key by name ({{"vault_key": NAME}}) or a pasted public key ({{"pubkey": ...}})')
+                continue
+            if 'vault_key' in k:
+                v = k['vault_key']
+                if not isinstance(v, str) or not VAULT_KEY.fullmatch(v):
+                    c.err(f'Users, {name}, key {j}: {v!r} is not a vault key name')
+                    continue
+                if vault_keys is not None and v not in vault_keys:
+                    c.warns.append(f'Users, {name}: vault key {v} is not in the vault: a VM step that uses this template will be refused')
+                keys.append({'vault_key': v})
+            else:
+                v = k['pubkey']
+                if not isinstance(v, str) or not C['pubkey'].fullmatch(v):
+                    c.err(f'Users, {name}, key {j}: not an SSH public key on one line (ssh-ed25519 AAAA… comment)')
+                    continue
+                keys.append({'pubkey': v})
+        out.append({'name': name, 'gecos': c.text(f'Users, {name}, full name', u.get('gecos') or '', 200), 'shell': shell, 'groups': groups,
+                    'sudo': sudo, 'ssh_keys': keys, 'password_secret': pw})
+    return out
+
+
+def _files(c, fs) -> list:
+    C = _checks().CHECKS
+    out, seen = [], set()
+    for i, f in enumerate(c.items('Files', fs, LIMITS['write_files']), 1):
+        f = c.obj(f'Files, file {i}', f, ('path', 'owner', 'mode', 'content', 'content_secret', 'append', 'defer'))
+        where = f'Files, {f.get("path") or i}'
+        path = c.fillable(where, f.get('path') or '', _path_full())
+        if not path:
+            c.err(f'Files, file {i}: a file needs its path')
+        elif not PARAM_REF.search(path) or c.filled:
+            if _refused_path(path):
+                c.err(f'{where}: StorageForge keeps that file (the accounts, sudo, root\'s and users\' SSH keys, and cloud-init\'s own): '
+                      'use the template\'s users instead')
+            elif path in seen:
+                c.err(f'{where}: is written twice')
+            seen.add(path)
+        owner = c.text(f'{where}, owner', f.get('owner') or 'root:root', 65)
+        parts = owner.split(':')
+        if len(parts) != 2 or not all(C['user'].fullmatch(p) for p in parts):
+            c.err(f'{where}: the owner is user:group')
+        mode = c.text(f'{where}, mode', str(f.get('mode') or '0644'), 5)
+        if not C['mode'].fullmatch(mode):
+            c.err(f'{where}: the mode is octal, such as 0644')
+        else:
+            mode = mode.rjust(4, '0')
+            if path.startswith('/etc/sudoers.d/') and mode != '0440':
+                c.warns.append(f'{where}: mode {mode} lets everyone read a sudo rule; 0440 is what sudo wants')
+        if f.get('content_secret'):
+            c.err(f'{where}: contents from the vault: {SECRETS_LATER}')
+        content = f.get('content') or ''
+        if not isinstance(content, str):
+            c.err(f'{where}: the contents are text')
+            content = ''
+        elif '\0' in content:
+            c.err(f'{where}: the contents hold a NUL character')
+        else:
+            try:
+                if len(content.encode('utf-8')) > 16 * 1024:
+                    c.err(f'{where}: the contents are over 16 KiB')
+            except UnicodeEncodeError:
+                c.err(f'{where}: the contents are not UTF-8 text')
+        if not c.filled:
+            c.refs.update((r, where) for r in PARAM_REF.findall(content))
+        out.append({'path': path, 'owner': owner, 'mode': mode, 'content': content, 'content_secret': '',
+                    'append': c.flag(f'{where}, append', f.get('append'), False), 'defer': c.flag(f'{where}, defer', f.get('defer'), False)})
+    return out
+
+
+def _commands(c, field_, cmds) -> list:
+    out = []
+    label = NAMES[field_]
+    for n, cmd in enumerate(c.items(label, cmds, LIMITS[field_]), 1):
+        if isinstance(cmd, str) or (isinstance(cmd, list) and len(cmd) == 1 and isinstance(cmd[0], str) and re.search(r'\s', cmd[0].strip())):
+            c.err(f'{label}, line {n}: a command is a list of words, one per box')
+            continue
+        if not isinstance(cmd, list) or not cmd:
+            c.err(f'{label}, line {n}: a command is a list of words')
+            continue
+        if len(cmd) > LIMITS['words']:
+            c.err(f'{label}, line {n}: at most {LIMITS["words"]} words')
+            continue
+        words = []
+        for w in cmd:
+            if not isinstance(w, str) or '\0' in w or '\n' in w or '\r' in w or len(w) > 1024:
+                c.err(f'{label}, line {n}: each word is text of at most 1024 characters on one line')
+                break
+            words.append(w)
+        else:
+            if not words[0]:
+                c.err(f'{label}, line {n}: the first word is the program to run')
+            else:
+                out.append(words)
+    return out
+
+
+def _mount(c, i, m) -> dict:
+    ck = _checks()
+    C = ck.CHECKS
+    where = f'Disks, mount {i}'
+    dev = c.fillable(f'{where}, device', m.get('device') or '', _full('a device (UUID=, LABEL=, /dev/..., host:/path or //host/share)',
+                                                                       lambda v: bool(C['spec'].fullmatch(v))))
+    path = c.fillable(f'{where}, mount point', m.get('path') or '', _path_full())
+    fs = c.fillable(f'{where}, filesystem', m.get('fs') or 'auto', _full(f'a filesystem ({", ".join(ck.MOUNT_FS)} or auto)',
+                                                                         lambda v: v in ck.MOUNT_FS or v == 'auto'))
+    opts = c.fillable(f'{where}, options', m.get('options') or 'defaults,nofail', _full('mount options', lambda v: bool(C['options'].fullmatch(v))))
+    if not dev or not path:
+        c.err(f'{where}: a mount needs its device and its mount point')
+    return {'device': dev, 'path': path, 'fs': fs, 'options': opts}
+
+
+def _network(c, n) -> dict:
+    if not n:
+        return {'mode': 'image', 'interfaces': []}
+    n = c.obj('Network', n, ('mode', 'interfaces'))
+    mode = n.get('mode') or 'image'
+    if mode not in NETWORKS:
+        c.err('Network: leave it to the image, DHCP, or fixed addresses (image, dhcp, static)')
+        return {'mode': 'image', 'interfaces': []}
+    if mode != 'static':
+        if n.get('interfaces'):
+            c.err(f'Network: only fixed addresses list interfaces, not {mode}')
+        return {'mode': mode, 'interfaces': []}
+    out, seen = [], set()
+    cidr = _full('an address with its prefix, such as 10.0.4.21/24', _cidr)
+    for i, f in enumerate(c.items('Network', n.get('interfaces'), LIMITS['interfaces']), 1):
+        f = c.obj(f'Network, interface {i}', f, ('match', 'addresses', 'gateway4', 'gateway6', 'dns', 'search'))
+        match = f.get('match') or ''
+        if not isinstance(match, str) or not IFACE.fullmatch(match):
+            c.err(f'Network, interface {i}: match a card by name, a name glob such as enp*, or a MAC address')
+            match = str(match)
+        if match in seen:
+            c.err(f'Network: {match} is matched twice')
+        seen.add(match)
+        where = f'Network > {match}'
+        addrs = [c.fillable(where, a, cidr) for a in c.items(f'{where}, addresses', f.get('addresses'), LIMITS['addresses'])]
+        if not addrs:
+            c.err(f'{where}: fixed addresses need at least one address')
+        g4 = c.fillable(f'{where}, IPv4 gateway', f.get('gateway4') or '', _full('an IPv4 address', lambda v: _ip(v, 4)))
+        g6 = c.fillable(f'{where}, IPv6 gateway', f.get('gateway6') or '', _full('an IPv6 address', lambda v: _ip(v, 6)))
+        dns = [c.fillable(f'{where}, DNS', a, _full('an address', _ip)) for a in c.items(f'{where}, DNS', f.get('dns'), LIMITS['dns'])]
+        search = [c.fillable(f'{where}, search', a, _hostname_full()) for a in c.items(f'{where}, search', f.get('search'), LIMITS['search'])]
+        out.append({'match': match, 'addresses': addrs, 'gateway4': g4, 'gateway6': g6, 'dns': dns, 'search': search})
+    if not out:
+        c.err('Network: fixed addresses need at least one interface')
+    return {'mode': 'static', 'interfaces': out}
+
+
+def _power(c, p) -> dict:
+    if not p:
+        return {'mode': 'none', 'delay': 0, 'message': ''}
+    p = c.obj('When done', p, ('mode', 'delay', 'message'))
+    mode = p.get('mode') or 'none'
+    if mode not in POWER:
+        c.err('When done: none, poweroff or reboot')
+        mode = 'none'
+    delay = p.get('delay') or 0
+    if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= 1440:
+        c.err('When done: the delay is a whole number of minutes, at most 1440')
+        delay = 0
+    return {'mode': mode, 'delay': delay, 'message': c.text('When done, message', p.get('message') or '', 200)}
+
+
+def check(body: dict, vault_keys=None) -> tuple[dict, list[str]]:
+    """A template body as a save reads it: its canonical form and its warnings, or TemplateError with every problem. vault_keys, when
+    given, is the names of the vault's keys: a key the body names that is not there is a warning here and a crit in a VM step."""
+    c = _Check()
+    out = _body(c, body, vault_keys)
+    if not c.errors:
+        size = len(canonical(out).encode())
+        if size > MAX_BODY:
+            c.err(f'the template is {size // 1024} KiB, over {MAX_BODY // 1024} KiB')
+    if c.errors:
+        raise TemplateError(c.errors)
+    return out, c.warns
+
+
+def canonical(body: dict) -> str:
+    """A body's canonical JSON, as a version stores and hashes it: sorted keys, as design_versions.canonical."""
+    return json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def fill_values(body: dict, name: str, values: dict | None) -> dict:
+    """The checked body with its parameters filled from values (a dict of parameter to text) and their defaults, name the VM's name.
+    Every value is checked against its parameter's kind, and then the filled fields get their full checks again, the refused paths and
+    the refusal of StorageForge's markers: TemplateError lists each problem. Commands and the extra block are never filled."""
+    values = dict(values or {})
+    params = {p['name']: p for p in body.get('params') or []}
+    errs = []
+    if 'name' in values:
+        errs.append('Parameters: name is the VM\'s name, not a value to give')
+    fills = {'name': str(name or ''), 'domain': ''}
+    for k, v in values.items():
+        if not isinstance(v, str):
+            errs.append(f'Parameters: the value of {k} is text')
+            continue
+        if any(m in v for m in REFUSED_TEXT):
+            errs.append(f'Parameters: the value of {k} holds @@SF: or "@@ref ", StorageForge\'s own markers')
+        elif k != 'domain' and k not in params:
+            errs.append(f'Parameters: the template does not declare {k}')
+        elif k == 'domain' and k not in params and v and not _host_ok(v):
+            errs.append(f'Parameters: domain {v!r} is not a domain name')
+    for p in params.values():
+        v = values.get(p['name'])
+        v = p['default'] if v in (None, '') else v
+        if not isinstance(v, str):
+            continue
+        if not v and p['required']:
+            errs.append(f'Parameters: {p["name"]} is required and empty')
+        elif v and not kind_ok(p['kind'], v, p['options']):
+            errs.append(f'Parameters: {p["name"]} {v!r} is not a {"value of its choice" if p["kind"] == "choice" else p["kind"]}')
+        fills[p['name']] = v
+    if 'domain' not in params and isinstance(values.get('domain'), str):
+        fills['domain'] = values['domain']
+    if errs:
+        raise TemplateError(errs)
+
+    def sub(s: str) -> str:
+        return PARAM_REF.sub(lambda m: fills.get(m[1], m[0]), s)
+
+    filled = json.loads(json.dumps(body))
+    filled['hostname'] = sub(filled['hostname'])
+    for f in filled['write_files']:
+        f['path'], f['content'] = sub(f['path']), sub(f['content'])
+    for m in filled['mounts']:
+        for k in ('device', 'path', 'fs', 'options'):
+            m[k] = sub(m[k])
+    for i in filled['network']['interfaces']:
+        i['addresses'] = [sub(a) for a in i['addresses']]
+        i['gateway4'], i['gateway6'] = sub(i['gateway4']), sub(i['gateway6'])
+        i['dns'], i['search'] = [sub(a) for a in i['dns']], [sub(a) for a in i['search']]
+    c = _Check(filled=True)
+    again = _body(c, filled, None)
+    if c.errors:
+        raise TemplateError(c.errors)
+    return again
+
+
+# ── rendering a template ────────────────────────────────────────────
+TEMPLATE_TARGETS = ('vm-create', 'os-install', 'incus', 'tf-libvirt')
+LATER = {'pve-native': 'CT-06', 'pve-snippet': 'CT-06', 'xo': 'CT-09', 'truenas': 'CT-09'}
+MOUNTS_MORE = '\0os-mounts-more'        # where os-install's carried mounts join the template's own: no checked value holds a NUL
+
+
+def _dump(doc) -> str:
+    """JSON, which YAML reads: every string quoted, so YAML 1.1's on, yes and 0644 cannot happen, and no anchor or alias. Non-ASCII
+    stays UTF-8 (PyYAML does not join surrogate pairs); the few characters YAML refuses even in a quoted string are escaped."""
+    s = json.dumps(doc, indent=2, ensure_ascii=False)
+    return YAML_UNPRINTABLE.sub(lambda m: '\\u%04x' % ord(m[0]), s)
+
+
+def _merge(first: list, more: list) -> list:
+    out = []
+    for x in first + more:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def _user_doc(u: dict, keys: dict) -> dict:
+    d = {'name': u['name']}
+    if u['gecos']:
+        d['gecos'] = u['gecos']
+    if u['shell']:
+        d['shell'] = u['shell']
+    if u['groups']:
+        d['groups'] = ','.join(u['groups'])
+    if u['sudo'] == 'nopasswd':
+        d['sudo'] = SUDO
+    # not locked, on every target: OpenSSH without PAM (Alpine) refuses a key for a locked account. A hash of nothing, made on the host
+    d['lock_passwd'] = False
+    d['hashed_passwd'] = slot('randhash', u['name'])
+    ak = []
+    for k in u['ssh_keys']:
+        if 'pubkey' in k:
+            ak.append(k['pubkey'])
+        else:
+            pub = keys.get(k['vault_key'])
+            if not pub:
+                raise ValueError(f'the public half of vault key {k["vault_key"]} was not given: the pin of the plan holds it')
+            ak.append(_word(pub))
+    if ak:
+        d['ssh_authorized_keys'] = ak
+    return d
+
+
+def _network_doc(net: dict) -> dict | None:
+    if net['mode'] == 'image':
+        return None
+    if net['mode'] == 'dhcp':       # DHCP on the cards a VM's first card is named after
+        return {'version': 2, 'ethernets': {'en': {'match': {'name': 'en*'}, 'dhcp4': True}, 'eth': {'match': {'name': 'eth*'}, 'dhcp4': True}}}
+    eth = {}
+    for n, i in enumerate(net['interfaces']):
+        d = {'match': {'macaddress': i['match'].lower()} if MAC.fullmatch(i['match']) else {'name': i['match']}, 'addresses': i['addresses']}
+        if i['gateway4']:
+            d['gateway4'] = i['gateway4']
+        if i['gateway6']:
+            d['gateway6'] = i['gateway6']
+        if i['dns'] or i['search']:
+            d['nameservers'] = {k: v for k, v in (('addresses', i['dns']), ('search', i['search'])) if v}
+        eth[f'if{n}'] = d
+    return {'version': 2, 'ethernets': eth}
+
+
+def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list]:
+    if target in LATER:
+        raise ValueError(f'a template on {target} comes with {LATER[target]}')
+    body, _ = check(body)
+    t = fill_values(body, vm.get('name'), vm.get('values'))
+    from . import cloudinit_extra
+    extra, _ = cloudinit_extra.load(t['extra'])
+    name = _word(vm.get('name'))
+    keys = dict(vm.get('keys') or {})
+    notes, crits = [], []
+    doc, files = {}, dict.fromkeys(FILES)
+    login, pkgs, run = None, [], []
+    alpine = str(vm.get('image') or '').startswith('alpine')
+    if target in ('vm-create', 'tf-libvirt'):
+        login, key = _word(vm.get('user') or 'admin'), _word(vm.get('ssh_key'))
+        lu = {'name': login, 'lock_passwd': False, 'hashed_passwd': slot('randhash', login), 'ssh_authorized_keys': [key] if key else []}
+        if (vm.get('sudo') or 'nopasswd') == 'nopasswd':
+            lu['sudo'] = SUDO
+        doc = {'hostname': name, 'manage_etc_hosts': True, 'ssh_pwauth': False, 'disable_root': True, 'users': [lu]}
+        # Alpine cloud images have no sudo: cloud-init installs it on first boot for any user given sudo, or the rule is for nothing
+        if alpine and ('sudo' in lu or any(u['sudo'] != 'none' for u in t['users'])):
+            pkgs.append('sudo')
+        if vm.get('guest_agent'):
+            pkgs.append('qemu-guest-agent')
+            run.append(['sh', '-c', AGENT_START])
+        files['meta-data'] = f'instance-id: sf-{name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
+    elif target == 'os-install':
+        login, key = _word(vm.get('user')), _word(vm.get('ssh_key'))
+        lu = {'name': login, 'shell': '/bin/bash', 'lock_passwd': True, 'ssh_authorized_keys': [key] if key else []}
+        if (vm.get('sudo') or 'nopasswd') == 'nopasswd':
+            lu['sudo'] = SUDO
+        doc = {'hostname': name, 'preserve_hostname': False, 'growpart': {'mode': 'off'}, 'users': [lu]}
+        files['meta-data'] = f'instance-id: {name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
+    # the template's fields, in the order of the field table, merged into the login part by a fixed rule per key
+    host = t['hostname']
+    doc['hostname'] = host.split('.')[0]
+    if '.' in host:
+        doc['fqdn'] = host
+    users = [_user_doc(u, keys) for u in t['users']]
+    if login is not None and any(u['name'] == login for u in users):
+        crits.append(f'Users: {login} is the login account of this step and a user of the template: give one of them another name')
+    if users:
+        doc['users'] = doc.get('users', []) + users
+    pkgs = _merge(pkgs, t['packages'])
+    if pkgs:
+        doc['packages'] = pkgs
+    doc['package_update'] = t['package_update']
+    doc['package_upgrade'] = t['package_upgrade']
+    if t['timezone']:
+        doc['timezone'] = t['timezone']
+    if t['locale']:
+        doc['locale'] = t['locale']
+    if t['ntp_servers']:
+        doc['ntp'] = {'enabled': True, 'servers': t['ntp_servers']}
+    if t['write_files']:
+        wf = []
+        for f in t['write_files']:
+            d = {'path': f['path'], 'content': f['content'], 'owner': f['owner'], 'permissions': f['mode']}
+            if f['append']:
+                d['append'] = True
+            if f['defer']:
+                d['defer'] = True
+            wf.append(d)
+        doc['write_files'] = wf
+    run = _merge(run, t['runcmd'])
+    if run:
+        doc['runcmd'] = run
+    if t['bootcmd']:
+        doc['bootcmd'] = t['bootcmd']
+    carry = target == 'os-install' and (vm.get('carry') or 'mount') == 'mount'
+    if t['mounts']:
+        points = [m['path'] for m in t['mounts']]
+        if carry:
+            for p in points:
+                if p in (vm.get('carried_mounts') or ()):
+                    crits.append(f'Disks: {p} is a mount point of the template and one this step carries from the host')
+        doc['mounts'] = [[m['device'], m['path'], m['fs'], m['options']] for m in t['mounts']] + ([MOUNTS_MORE] if carry else [])
+    if t['swap']:
+        doc['swap'] = {'filename': t['swap']['path'], 'size': t['swap']['size']}
+    if target == 'os-install':
+        if t['growpart']:
+            notes.append(('note', 'growpart of the template is left off: this system shares its disk'))
+    else:
+        doc['growpart'] = {'mode': 'auto' if t['growpart'] else 'off'}
+    if t['power_state']['mode'] != 'none':
+        ps = t['power_state']
+        doc['power_state'] = {'mode': ps['mode'], 'delay': f'+{ps["delay"]}' if ps['delay'] else 'now'}
+        if ps['message']:
+            doc['power_state']['message'] = ps['message']
+    doc.update(extra)
+    # network-config
+    net = _network_doc(t['network'])
+    if target == 'os-install':
+        osnet = vm.get('network') or 'same'
+        if net is not None and osnet != 'dhcp':
+            crits.append(f'Network: the template\'s network would replace the one copied from this host (network {osnet}): leave the '
+                         'template\'s network to the image, or choose network dhcp')
+        elif net is None and osnet != 'dhcp':
+            files['network-config'] = f'{slot("os-network")}\n'.encode()
+    if net is not None:
+        files['network-config'] = (_dump(net) + '\n').encode()
+    if crits:
+        raise TemplateError(crits)
+    text = _dump(doc)
+    if carry and t['mounts']:
+        text = re.sub(r',\s*"\\u0000os-mounts-more"', slot('os-mounts-more'), text, count=1)
+    if target == 'os-install':
+        # the host's own facts, read and written on the host as Login only does: its SSH host keys, and its data mounts when the template has none
+        tail = (slot('os-hostkeys') if (vm.get('host_keys') or 'same') == 'same' else '') + (slot('os-mounts') if carry and not t['mounts'] else '')
+        text = text[:-2] + tail + text[-2:] if tail else text
+    files['user-data'] = f'#cloud-config\n{text}\n'.encode()
+    size = len(files['user-data']) + len(files['network-config'] or b'')
+    if size > MAX_RENDERED:
+        raise ValueError(f'rendered user-data and network-config are {size // 1024} KiB, over {MAX_RENDERED // 1024} KiB')
+    return files, notes
+
+
 def render(template: dict | None, vm: dict, target: str) -> Rendered:
-    """template: a version's body, or None for Login only. vm: the step's checked params. target: one of TARGETS."""
+    """template: a version's body, or None for Login only. vm: the step's checked params, and for a template its parameter values
+    ('values', parameter to text), the public half of each vault key it names ('keys', name to key, from the plan's pin) and, for
+    os-install, the mount points the step's reading carries ('carried_mounts'). target: one of TARGETS; a template renders for
+    TEMPLATE_TARGETS, and the others say which item brings them. ValueError (TemplateError for the template's own problems) refuses."""
     if target not in TARGETS:
         raise ValueError(f'no cloud-init target {target}')
+    files, qm, notes = dict.fromkeys(FILES), None, []
     if template is not None:
-        raise ValueError('only Login only is rendered so far: templates come with CT-03')
-    if target not in LOGIN_ONLY:
+        files, notes = _render_template(template, vm, target)
+    elif target not in LOGIN_ONLY:
         raise ValueError(f'{target} has no Login only flavour')
-    files = dict.fromkeys(FILES)
-    qm = None
-    if target in ('vm-create', 'tf-libvirt'):
+    elif target in ('vm-create', 'tf-libvirt'):
         files.update(_vm_create(vm))
     elif target == 'os-install':
         files.update(_os_install(vm))
@@ -144,7 +920,7 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
         for m in re.findall(rb'@@SF:([^@]*)@@', data or b''):
             if m.decode() not in found:
                 found.append(m.decode())
-    return Rendered(files=files, qm=qm, slots=found, sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items() if v is not None})
+    return Rendered(files=files, qm=qm, slots=found, notes=notes, sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items() if v is not None})
 
 
 def word(data: bytes | None) -> str:
