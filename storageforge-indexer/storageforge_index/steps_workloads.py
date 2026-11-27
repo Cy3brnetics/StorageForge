@@ -29,7 +29,7 @@ import shlex
 
 import yaml
 
-from . import changes, pvenode
+from . import changes, cloudinit, cloudinit_store, pvenode
 from .changes import F
 
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}=[A-Za-z0-9_.:/@+-]{0,200}')
@@ -229,9 +229,9 @@ wl_incus_rest() { # name publish labels: proxy devices and user keys, made to ma
   done
   return 0
 }
-t_incus() { local name=$1 image=${2:-images:debian/13} type=${3:-container} profiles=${4:-default} cpus=$5 mem=$6 pool=$7 network=$8 publish=$9 nesting=${10} autostart=${11} labels=${12} allow=${13} ports=${14}
+t_incus() { local name=$1 image=${2:-images:debian/13} type=${3:-container} profiles=${4:-default} cpus=$5 mem=$6 pool=$7 network=$8 publish=$9 nesting=${10} autostart=${11} labels=${12} allow=${13} ports=${14} cfg=${15:-} ci=${16:-}
   not_on_pve || return 0
-  local args=() p l fp state
+  local args=() p l fp state iinfo variant net='' k cd rc tv=${ci%%,*}
   command -v incus >/dev/null || { later "Incus is not installed: add a runtime-install step (incus) before this one"; return 0; }
   if ! incus info >/dev/null 2>&1; then
     if ((APPLY)); then conflict "cannot reach the Incus daemon"; else missing "cannot reach Incus as $(id -un): --apply, as root, looks"; fi
@@ -242,13 +242,22 @@ t_incus() { local name=$1 image=${2:-images:debian/13} type=${3:-container} prof
     state=$(incus list -f csv -c s "$name" 2>/dev/null || true); state=${state%%$'\n'*}
     if [[ $state == RUNNING ]]; then ok "$name exists, made by StorageForge, and runs"
     elif act "start $name"; then try incus start "$name" && ok "$name started"; fi
+    [[ -n $cfg ]] && info "$name exists: the cloud-init of $tv applies only when an instance is made, so it is left as it is"
     wl_incus_rest "$name" "$publish" "$labels"
     wl_fw "Incus instance" "$name" input "$ports" "$allow"
     return 0
   fi
+  # a template: its instance config (cloud-init.user-data, and cloud-init.network-config when it sets a network) comes as one base64 word,
+  # given to incus init on its standard input, never on its command line. It replaces whole what a profile sets for those keys
+  if [[ -n $cfg && $(printf "%s" "$cfg" | base64 -d 2>/dev/null) == *$'\n cloud-init.network-config: '* ]]; then net=1; fi
   for p in ${profiles//,/ }; do
     incus profile show "$p" >/dev/null 2>&1 || { conflict "there is no Incus profile $p here"; return 0; }
     info "profile $p brings: $(incus profile device list "$p" 2>/dev/null | tr "\n" " ")"
+    if [[ -n $cfg ]]; then
+      for k in user-data ${net:+network-config}; do
+        [[ -n $(incus profile get "$p" "cloud-init.$k" 2>/dev/null || true) ]] && info "profile $p has a cloud-init.$k of its own: the one of $tv replaces it whole for $name"
+      done
+    fi
     args+=(-p "$p")
   done
   if [[ -n $pool ]]; then incus storage show "$pool" >/dev/null 2>&1 || { conflict "there is no Incus storage pool $pool here"; return 0; }; args+=(-s "$pool"); fi
@@ -260,11 +269,28 @@ t_incus() { local name=$1 image=${2:-images:debian/13} type=${3:-container} prof
   [[ -n $autostart ]] && args+=(-c boot.autostart=true)
   args+=(-c user.storageforge.managed=true)
   for l in ${labels//,/ }; do args+=(-c "user.${l%%=*}=${l#*=}"); done
-  fp=$(incus image info "$image" 2>/dev/null | sed -n "s/^Fingerprint: //p" | head -n 1 || true)
+  iinfo=$(incus image info "$image" 2>/dev/null || true)
+  fp=$(sed -n "s/^Fingerprint: //p" <<<"$iinfo" | head -n 1 || true)
   if [[ -n $fp ]]; then info "image $image, fingerprint $fp"; else info "image $image: its fingerprint is known once the image server answers"; fi
+  if [[ -n $cfg ]]; then # an image without cloud-init ignores the keys, so its variant is read before anything is made
+    variant=$(sed -n "s/^ *variant: *//p" <<<"$iinfo" | head -n 1 || true)
+    if [[ -z $fp ]]; then conflict "could not read the image $image, so whether it carries cloud-init is not known: nothing was made"; return 0
+    elif [[ -n $variant && $variant != cloud ]]; then conflict "$image has no cloud-init (its variant is $variant): choose its cloud variant, or no template"; return 0
+    elif [[ -n $variant ]]; then info "$image is the cloud variant: it carries cloud-init"
+    else info "$image names no variant: it is taken to carry cloud-init, as the ubuntu: images do"; fi
+    info "cloud-init: user-data${net:+ and network-config} from the template $ci, kept in the config of $name, which whoever may run incus config show reads"
+  fi
   info "incus init $image $name ${args[*]}"
   act "create Incus $type $name from $image" || { wl_fw "Incus instance" "$name" input "$ports" "$allow"; return 0; }
-  try incus init "$image" "$name" "${args[@]}" >/dev/null || return 0
+  if [[ -n $cfg ]]; then # decoded into a 0600 file in a folder of its own, its slots filled here, and removed on every way out
+    cd=$(mktemp -d) || { conflict "could not make a temporary folder for the cloud-init of $name"; return 0; }
+    sf_ci_put "$cd/instance.yaml" "$cfg" && sf_ci_fill "$cd/instance.yaml" || { rm -rf "$cd"; conflict "$sf_ci_why"; return 0; }
+    incus init "$image" "$name" "${args[@]}" <"$cd/instance.yaml" >/dev/null; rc=$?
+    rm -rf "$cd"
+    ((rc == 0)) || { conflict "failed: incus init $image $name ${args[*]}"; return 0; }
+  else
+    try incus init "$image" "$name" "${args[@]}" >/dev/null || return 0
+  fi
   wl_incus_rest "$name" "$publish" ""
   try incus start "$name" && ok "$name is made and runs"
   wl_fw "Incus instance" "$name" input "$ports" "$allow"
@@ -731,11 +757,63 @@ def check_incus(conn, c, h, p, say):
         say('warn', 'nesting lets the instance run containers of its own, and widens what it can reach of the kernel')
     _labels_check(p, say, RESERVED_INCUS)
     say('note', 'profiles, pool and network are checked on the host first; the report lists what each profile brings')
+    tmpl = cloudinit_store.say_step(conn, p, 'incus', say, host=h['name'], step='incus')
+    if tmpl is not None:
+        name = cloudinit_store.FIELD.fullmatch(p['cloudinit'])['name']
+        _say_incus_image(p.get('image') or INCUS_IMAGE, say)
+        say('note', f'this step gives {p["name"]} no login account: the users of {name} are all its users')
+        say('note', "the instance's cloud-init.user-data replaces a profile's whole, and so does its network-config: the report names each "
+                    'profile that sets them')
+
+
+INCUS_IMAGE = 'images:debian/13'       # what t_incus makes an instance from when the step names no image
+CLOUD_REMOTES = ('ubuntu', 'ubuntu-daily', 'ubuntu-minimal', 'ubuntu-minimal-daily')       # Canonical's cloud images: each carries cloud-init
+VARIANTS = ('cloud', 'default', 'desktop')      # the variants of the images: server, the third word of an alias or later
+
+
+def incus_cloud(image: str) -> tuple[bool | None, str, str]:
+    """Whether an Incus image carries cloud-init, read from its name: (True, '', '') for an images: alias of the cloud variant and an
+    image of Canonical's remotes, (False, its variant, the alias of its cloud variant) for another images: alias, and (None, '', '') when
+    the name does not say (a local alias, a fingerprint, another remote), where the script reads the image's variant."""
+    remote, colon, alias = image.partition(':')
+    if not colon:
+        return None, '', ''
+    if remote in CLOUD_REMOTES:
+        return True, '', ''
+    if remote != 'images':
+        return None, '', ''
+    parts = alias.split('/')
+    named = [x for x in parts[1:] if x in VARIANTS]
+    if 'cloud' in named:
+        return True, '', ''
+    rest = [x for x in parts if x not in VARIANTS]
+    at = min(2, len(rest))
+    return False, named[0] if named else 'default', 'images:' + '/'.join(rest[:at] + ['cloud'] + rest[at:])
+
+
+def _say_incus_image(image: str, say):
+    has, variant, cloud = incus_cloud(image)
+    if has:
+        say('ok', f'{image} is the cloud variant: it carries cloud-init')
+    elif has is False:
+        say('crit', f'{image} has no cloud-init (its variant is {variant}): choose {cloud}, or no template')
+    else:
+        say('note', f'the name {image} does not say whether the image carries cloud-init: the script reads its variant before it makes '
+                    'anything, and stops unless it is cloud')
 
 
 def _incus_extra(conn, t) -> list[str]:
-    ports, _ = incus_ports(t['params'].get('publish'))
-    return [fenced_ports(ports)]
+    """The ports to fence, and with a cloud-init template its instance config as a base64 word (cloudinit.incus_config) and the words
+    the report names it by. The template is the version the plan pinned: a name never pinned, a vault key changed since, or a secret it
+    names (Incus keeps an instance's cloud-init where whoever reads the instance reads it) is refused (cloudinit_store.render_step)."""
+    p = t['params']
+    ports, _ = incus_ports(p.get('publish'))
+    if not str(p.get('cloudinit') or '').strip():
+        return [fenced_ports(ports)]
+    r, pinned = cloudinit_store.render_step(conn, p, 'incus')
+    if not pinned:
+        return [fenced_ports(ports)]
+    return [fenced_ports(ports), cloudinit.word(cloudinit.incus_config(r)), cloudinit_store.label(pinned, r)]
 
 
 def _stack_extra(conn, t) -> list[str]:
@@ -760,6 +838,21 @@ def ansible_of(fn: str, args: tuple, extra=None):
         words = changes.words_of(p, args) + (extra(conn, t) if extra else [])
         return changes.shell_task(t, ANSIBLE_HEAD + BASH + f'\n{fn} ' + ' '.join(q(w) for w in words) + '\n')
     return render
+
+
+_incus_plain = ansible_of('t_incus', INCUS_ARGS, _incus_extra)
+
+
+def _incus_ansible(t, conn=None):
+    """The incus step as one shell task. With a cloud-init template it carries only the functions t_incus calls and the cloud-init kit,
+    so the instance config's word leaves room under the kernel's 128 KiB limit on the one argument bash -c takes; without one, the
+    task is as it was."""
+    if not str(t['params'].get('cloudinit') or '').strip():
+        return _incus_plain(t, conn)
+    q = shlex.quote
+    words = changes.words_of(t['params'], INCUS_ARGS) + _incus_extra(conn, t)
+    return changes.shell_task(t, ANSIBLE_HEAD + changes.bash_fn(BASH, 'wl_fw', 'wl_incus_rest', 't_incus') + cloudinit.BASH
+                              + '\nt_incus ' + ' '.join(q(w) for w in words) + '\n')
 
 
 ALLOW = F('allow_from', 'cidrs', 'Only these may reach what it publishes', placeholder='192.168.1.0/24')
@@ -787,10 +880,14 @@ changes.register('incus', {'group': 'Workloads', 'label': 'Run an Incus instance
     F('type', 'choice', 'Kind', options=['container', 'vm'], default='container'), F('profiles', 'word', 'Profiles', placeholder='default'),
     F('cpus', 'number', 'CPUs'), F('memory_mb', 'number', 'Memory, MiB'), F('pool', 'name', 'Storage pool'), F('network', 'name', 'Network'),
     F('publish', 'publish', 'Ports to publish', placeholder='8080:80/tcp'), F('nesting', 'bool', 'Allow containers inside it'),
-    F('autostart', 'bool', 'Start with the host'), LABELS, ALLOW],
-    'help': 'Profiles, pool and network are checked first. Labels are user.* keys, published ports are proxy devices, and only the addresses you allow reach them.'},
+    F('autostart', 'bool', 'Start with the host'), LABELS, ALLOW,
+    # a cloud-init template, pinned when the plan is saved (cloudinit_store.pin_steps), only with an image that carries cloud-init
+    F('cloudinit', 'cloudinit', 'Cloud-init template (an image of the cloud variant)', added=True, placeholder='web-base'),
+    F('cloudinit_values', 'tvalues', "The template's parameters", added=True, placeholder='address=10.0.4.21%2F24')],
+    'help': 'Profiles, pool and network are checked first. Labels are user.* keys, published ports are proxy devices, and only the addresses you allow reach them. '
+            'A cloud-init template sets up the instance at its first start.'},
     INCUS_ARGS, lambda p: f'Incus {p["type"] or "container"} {p["name"]} from {p["image"] or "images:debian/13"}', check_incus,
-    ansible_of('t_incus', INCUS_ARGS, _incus_extra), args_of=_incus_extra)
+    _incus_ansible, args_of=_incus_extra)
 
 
 REMOVE_ARGS = ('runtime', 'name')

@@ -84,7 +84,8 @@ def model(plan: dict) -> list[dict]:
             out.append({**base, 'image': p['image'] or 'images:debian/13', 'type': 'virtual-machine' if p['type'] == 'vm' else 'container',
                         'profiles': [x for x in (p['profiles'] or 'default').split(',') if x], 'pool': p['pool'], 'network': p['network'], 'config': config,
                         'proxies': [{'name': f'sf-port-{x["proto"]}-{x["published"]}', 'listen': f'{x["proto"]}:{x["bind"]}:{x["published"]}',
-                                     'connect': f'{x["proto"]}:127.0.0.1:{x["target"]}'} for x in ports], 'allow_from': p['allow_from']})
+                                     'connect': f'{x["proto"]}:127.0.0.1:{x["target"]}'} for x in ports], 'allow_from': p['allow_from'],
+                        'cloudinit': (p.get('cloudinit') or '').split(':')[0]})
         elif k == 'lxc':
             out.append({**base, 'distro': p['distro'], 'release': p['release'], 'arch': p['arch'] or 'amd64', 'network': p['network'], 'bridge': p['bridge'],
                         'autostart': bool(p['autostart'])})
@@ -203,6 +204,9 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
                 body.append(('block', 'device', [('attr', 'name', x['name']), ('attr', 'type', 'proxy'), ('attr', 'properties', {'listen': x['listen'], 'connect': x['connect']})]))
             if i['allow_from']:
                 body.append(('comment', f'only {i["allow_from"]} may reach its proxy ports: a fence storageforge-fwrules writes, not this'))
+            if i['cloudinit'] and i['cloudinit'].lower() != 'login-only':      # the step's script delivers it; the export carries it from CT-10b
+                body.insert(0, ('comment', f'the step\'s cloud-init template {i["cloudinit"]} is not exported yet: the instance the plan\'s script '
+                                           'makes gets it, this one does not'))
             out.append(_block(f'resource "incus_instance" "{rid}"', body))
         elif i['kind'] == 'lxc':
             out.append(f'# LXC container {i["name"]} on {i["host"]}: plain LXC has no provider. Use the Bash export, or Incus')
@@ -305,6 +309,9 @@ def puppet(plan: dict) -> str:
             elif i['kind'] == 'incus':
                 args = ' '.join([f'-p {p}' for p in i['profiles']] + ([f'-s {i["pool"]}'] if i['pool'] else []) + ([f'-n {i["network"]}'] if i['network'] else [])
                                 + (['--vm'] if i['type'] == 'virtual-machine' else []) + [f'-c {k}={v}' for k, v in i['config'].items()])
+                if i['cloudinit'] and i['cloudinit'].lower() != 'login-only':
+                    body.append(f'# the cloud-init template {i["cloudinit"]} of incus {i["name"]} is not exported yet: the instance the plan\'s script makes gets it, '
+                                'this one does not')
                 body.append(_resource('exec', f'incus {i["name"]}', {'command': f'incus launch {i["image"]} {i["name"]} {args}', 'unless': f'incus info {i["name"]}',
                                                                      'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
                 for x in i['proxies']:

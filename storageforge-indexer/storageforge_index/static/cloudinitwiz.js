@@ -12,6 +12,7 @@
 const CI = { data: null, keys: null, seq: 0 };
 const CI_FOR = { 'vm-create': 'libvirt', 'os-install': 'OS install', incus: 'Incus', 'tf-libvirt': 'Terraform', 'pve-snippet': 'Proxmox VE (snippets)',
   'pve-native': 'Proxmox VE (no snippets)', xo: 'Xen Orchestra', truenas: 'TrueNAS' };
+const CI_MAKE_FROM = ['vm-create', 'pve-vm', 'os-install'];      // the steps POST /api/cloudinit/from-step makes a template from: an incus step says nothing beyond its template
 const CI_STEP_TARGET = { 'vm-create': 'vm-create' };       // the target a VM step's preview renders for; each item that delivers a template adds its own
 const CI_SLOT = {
   randhash: () => 'a password nobody knows, made on the host',
@@ -541,7 +542,7 @@ function ciStepPanel(sf, { type, host }) {
   }
   tplSel.addEventListener('change', async () => { S.name = tplSel.value; S.version = null; await loadTemplate(); write(); });
   verSel.addEventListener('change', async () => { S.version = Number(verSel.value) || null; await loadTemplate(); write(); });
-  const make = can('cloudinit.edit') ? button('Make a template from this VM…', async () => {
+  const make = can('cloudinit.edit') && CI_MAKE_FROM.includes(type) ? button('Make a template from this VM…', async () => {
     let made, data;
     try {
       made = await (await postJSON('/api/cloudinit/from-step', { type, host, params: sf.read() })).json();

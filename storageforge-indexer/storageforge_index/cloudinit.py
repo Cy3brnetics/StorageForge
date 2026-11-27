@@ -1030,6 +1030,33 @@ def word(data: bytes | None) -> str:
     return base64.b64encode(data).decode() if data is not None else ''
 
 
+# ── Incus: the instance config incus init reads on its standard input (CT-07) ──
+INCUS_KEYS = (('user-data', 'cloud-init.user-data'), ('network-config', 'cloud-init.network-config'))
+
+
+def incus_config(r: Rendered) -> bytes:
+    """The rendered user-data and network-config of an Incus target as the instance config incus init reads on its standard input:
+    the cloud-init.* keys, each a literal block, so each file is there as rendered, its slots as their markers for the host to fill in
+    place. A rendered file is JSON after its first line: printable, its line breaks only \\n, no line that ends in a space (_dump), so a
+    literal block holds it unchanged; reading it back proves that, or it is refused."""
+    lines = ['config:']
+    for f, key in INCUS_KEYS:
+        data = r.files.get(f)
+        if data is None:
+            continue
+        text = data.decode()
+        if not text.endswith('\n') or text.startswith((' ', '\n')):
+            raise ValueError(f'the rendered {f} cannot be an Incus config key as it is')
+        lines.append(f' {key}: |')      # indented as little as YAML allows: every line of the file takes it, and the word must fit an argv string
+        lines += [f'  {line}' for line in text[:-1].split('\n')]
+    out = ('\n'.join(lines) + '\n').encode()
+    import yaml
+    back = yaml.safe_load(out)
+    if back != {'config': {key: r.files[f].decode() for f, key in INCUS_KEYS if r.files.get(f) is not None}}:
+        raise ValueError('the rendered cloud-init does not read back as it is from an Incus instance config')
+    return out
+
+
 # ── slots ───────────────────────────────────────────────────────────
 def _form_ok(kind: str, value: str) -> bool:
     if kind in ('randhash', 'pwhash'):
