@@ -2419,10 +2419,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(error=str(exc), hosts=exc.hosts), 409
         if not items:
             raise ValueError('nothing to deploy: no hosts are involved')
-        missing = [it['host'] for it in items if not deploy.ready(c, it['host'])]
+        on_hosts = [it for it in items if 'work' not in it]       # a step the controller carries out reaches no host: its connection's action list gates it
+        missing = [it['host'] for it in on_hosts if not deploy.ready(c, it['host'])]
         if missing:
             return jsonify(error='set up deploy access first on: ' + ', '.join(sorted(set(missing))), hosts=sorted(set(missing))), 409
-        blocked = preflight.blockers(c, [it['host'] for it in items], kind)
+        blocked = preflight.blockers(c, [it['host'] for it in on_hosts], kind)
         if blocked:
             return jsonify(error='; '.join(f'{b["host"]}: {b["text"]}' for b in blocked), blockers=blocked), 409
         digest = deploy_digest(c, kind, ref)

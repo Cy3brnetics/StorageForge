@@ -32,6 +32,7 @@ function wlTree(listing) {
   };
   const byHost = new Map(hosts.map((h) => [h.name, []]));
   const loose = new Map();                                              // connection name → entries
+  for (const m of listing.makers || []) loose.set(m.connection, []);     // a Xen Orchestra connection a VM can be made through has its node, empty or not
   for (const w of listing.workloads || []) {
     if (byHost.has(w.host)) byHost.get(w.host).push(w);
     else if (w.source === 'api' || !w.host) {
@@ -325,6 +326,14 @@ function wlPanel() {
     out.push(text('p', 'Nothing has read this host yet, so there is nothing to draw.', 'muted'), wlLink(wlScanHref(d.host), 'Scan it'));
   } else if (n.kind === 'connections') {
     out.push(text('p', 'These come from a connection (an API), not from a host this controller scans. They are shown here and cannot be changed from this page.', 'muted'));
+    const maker = d.connection && (WL.listing.makers || []).find((m) => m.connection === d.connection);
+    if (maker && can('plans.edit')) {          // CT-09: StorageForge makes a VM there itself, through the API, when the connection's action list allows it
+      const b = button('+ New VM', () => WL.onNew({ host: maker.host, runtime: 'xen' }), 'btn sm pri');
+      b.disabled = !maker.create;
+      if (!maker.create) b.setAttribute('aria-describedby', 'wl-maker-why');
+      out.push(el('div', { class: 'wl-actions' }, b), maker.create ? text('p', `A VM made here is made by StorageForge through ${maker.connection}'s API, from a VM template, with its cloud-init: nothing runs on a host.`, 'muted small')
+        : el('p', { id: 'wl-maker-why', class: 'muted small' }, maker.why));
+    }
   } else wlWorkloadPanel(n, out);
   p.replaceChildren(...out);
 }

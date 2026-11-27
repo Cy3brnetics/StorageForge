@@ -399,7 +399,11 @@ def register(web, ctx):
     @login_required
     def api_workloads():
         host = request.args.get('host') or None
-        return jsonify(apiviews.annotate_workloads(conn(), workloads.listing(conn(), host), host))   # the API beside the scan, compared
+        out = apiviews.annotate_workloads(conn(), workloads.listing(conn(), host), host)   # the API beside the scan, compared
+        if not host:          # the Xen Orchestra connections a VM can be made through (CT-09), and why not where it cannot
+            from . import steps_xo
+            out['makers'] = steps_xo.makers(conn())
+        return jsonify(out)
 
     @web.get('/api/workloads/libvirt')
     @login_required

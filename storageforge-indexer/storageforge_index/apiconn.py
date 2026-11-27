@@ -16,6 +16,8 @@ holds for every one of them:
                      of an answer, and a retry only for a read that failed in a way a retry can fix (a dropped connection, 502, 503,
                      504, 429), never for a refused token or a changed certificate.
     read-only        the default. A request that is not a GET is refused here unless the person turned on the action it is for.
+                     The one write StorageForge makes (Xen Orchestra's create-vm, CT-09) goes through Client.act, which names its action:
+                     never retried, refused here when the connection's action list does not hold it, and audited by its caller.
     root             a token of root@pam is refused with the reason, not warned about: it can do everything on the platform.
 
 The platforms' own readers are apipve.py, apipbs.py and apipdm.py; the guide to the least each token needs is apiguide.py.
@@ -576,8 +578,9 @@ class Client:
         """A GET, or a POST the platform uses for reading (Komodo's /read/NAME)."""
         return method == 'GET' or (method == 'POST' and bool(self.spec.get('read_post')) and re.fullmatch(self.spec['read_post'], path) is not None)
 
-    def request(self, method: str, path: str, params: dict | None = None, action: str | None = None) -> str:
-        """The body of the answer, as text. Anything that changes something: refused unless the person turned on the action it is for."""
+    def request(self, method: str, path: str, params: dict | None = None, action: str | None = None, query: dict | None = None) -> str:
+        """The body of the answer, as text. Anything that changes something: refused unless the person turned on the action it is for.
+        params: a GET's query, or the JSON body of anything else; query: the query of anything else."""
         if self._auth is None:
             raise ApiError('this client was closed')
         if self.fatal:
@@ -587,7 +590,7 @@ class Client:
             raise ReadOnly(f'{self.row["name"]} is read-only: {method} {path} needs an action turned on for it' + (f' ({action})' if action else ''))
         if self.sent >= self.budget:
             raise ApiError(f'this read reached its limit of {self.budget} requests: the rest was not read')
-        url = self.path_of(path, params if method == 'GET' else None)
+        url = self.path_of(path, params if method == 'GET' else query)
         body = json.dumps(params if params is not None else {}).encode() if method != 'GET' else None
         tries = RETRIES if reading else 0
         attempt = redirects = 0
@@ -649,6 +652,14 @@ class Client:
 
     def get(self, path: str, **params) -> str:
         return self.request('GET', path, params)
+
+    def act(self, path: str, body: dict, action: str, query: dict | None = None) -> str:
+        """A POST that changes something on the platform, for one action a person turned on for this connection (set_actions, which
+        takes keys.manage). request() refuses it when the connection's action list does not hold that action, and sends it once: a write
+        is never retried, since a retry after an answer that was lost could make a second of what the first made."""
+        if not action:
+            raise ReadOnly(f'{self.row["name"]} is read-only: a write names the action it is for')
+        return self.request('POST', path, body, action=action, query=query)
 
     def post_read(self, path: str, params: dict | None = None) -> str:
         """A read the platform takes as a POST (Komodo): refused by request() unless the path is one of the platform's reading paths."""

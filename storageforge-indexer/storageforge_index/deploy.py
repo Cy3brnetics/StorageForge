@@ -554,6 +554,52 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
     return {'run_id': run_id, 'group_id': group_id, 'host': host, 'status': status, 'exit_code': rc, 'output': ''.join(out)}
 
 
+def run_in_controller(db: Database, host: str, work, *, kind: str, ref: str | None = None, mode: str = 'report', actor: str | None = None,
+                      group_id: str | None = None, run_id: int | None = None, live=None, **_) -> dict:
+    """A step StorageForge carries out itself, in the controller, not in a signed script on a host (changes.CONTROLLER: a VM made through
+    Xen Orchestra's API, CT-09). work(conn, out) appends the lines a script would print and returns its exit code. Recorded in deploy_runs
+    and audited as deploy.KIND, as a script's run is, one at a time per host (here the platform connection, api:NAME), so two deploys
+    never make the same VM side by side."""
+    actor = actor or actor_name()
+    group_id = group_id or uuid.uuid4().hex
+    conn = db.connect()
+    started = int(time.time())
+    if run_id:
+        conn.execute("UPDATE deploy_runs SET status = 'running', started_at = :t WHERE run_id = :r", {'t': started, 'r': run_id})
+    else:
+        run_id = conn.scalar("""INSERT INTO deploy_runs (group_id, host, kind, ref, mode, status, actor, started_at)
+                                VALUES (:g, :h, :k, :r, :m, 'running', :a, :t) RETURNING run_id""",
+                             {'g': group_id, 'h': host, 'k': kind, 'r': ref, 'm': mode, 'a': actor, 't': started})
+    out: list[str] = []
+
+    def save(status: str | None = None, rc: int | None = None):
+        text = ''.join(out)[-MAX_OUTPUT:]
+        conn.execute('UPDATE deploy_runs SET output = :o' + (', status = :s, exit_code = :c, finished_at = :f' if status else '')
+                     + ' WHERE run_id = :id', {'o': text, 's': status, 'c': rc, 'f': int(time.time()), 'id': run_id})
+
+    status, rc = 'failed', None
+    try:
+        with _host_turn(host, out, save, live):
+            if live and live.cancelled:
+                raise DeployError(f'not run: cancelled by {live.by}')
+            rc = work(conn, out)
+        status = run_status(rc, mode, ''.join(out))
+        with Vault(db, conn).unlock() as v:
+            AuditLog(db, conn, v.audit_key).append(actor, f'deploy.{kind}', audit_outcome(status), host, None,
+                                                   {'mode': mode, 'ref': ref, 'run': run_id, 'exit': rc, 'where': 'controller'})
+    except (DeployError, VaultError, ValueError) as exc:
+        out.append(f'{exc}\n')
+    except Exception as exc:                       # never leave a run "running"
+        errlog.trace()
+        out.append(f'internal error: {type(exc).__name__}: {exc}\n')
+    finally:
+        if live and live.cancelled and rc is None and status == 'failed':
+            status = 'cancelled'
+        save(status, rc)
+        conn.close()
+    return {'run_id': run_id, 'group_id': group_id, 'host': host, 'status': status, 'exit_code': rc, 'output': ''.join(out)}
+
+
 @contextmanager
 def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = None, actor: str | None = None,
         group_id: str | None = None):

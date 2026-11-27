@@ -739,8 +739,8 @@ def fill_values(body: dict, name: str, values: dict | None) -> dict:
 
 
 # ── rendering a template ────────────────────────────────────────────
-TEMPLATE_TARGETS = ('vm-create', 'os-install', 'pve-native', 'pve-snippet', 'incus', 'tf-libvirt')
-LATER = {'xo': 'CT-09', 'truenas': 'CT-09'}
+TEMPLATE_TARGETS = ('vm-create', 'os-install', 'pve-native', 'pve-snippet', 'incus', 'xo', 'tf-libvirt')
+LATER = {'truenas': 'CT-09'}
 MOUNTS_MORE = '\0os-mounts-more'        # where os-install's carried mounts join the template's own: no checked value holds a NUL
 
 
@@ -852,7 +852,7 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
     login, pkgs, run = None, [], []
     alpine = str(vm.get('image') or '').startswith('alpine')
     step = EXPORT_TARGETS.get(target, target)
-    if step == 'vm-create':
+    if step in ('vm-create', 'xo'):         # Xen Orchestra: vm-create's login, with no guest agent and no meta-data (XO writes its own)
         login, key = _word(vm.get('user') or 'admin'), _word(vm.get('ssh_key'))
         lu = {'name': login, 'lock_passwd': False, 'hashed_passwd': slot('randhash', login), 'ssh_authorized_keys': [key] if key else []}
         if (vm.get('sudo') or 'nopasswd') == 'nopasswd':
@@ -861,10 +861,11 @@ def _render_template(body: dict, vm: dict, target: str) -> tuple[dict, list, lis
         # Alpine cloud images have no sudo: cloud-init installs it on first boot for any user given sudo, or the rule is for nothing
         if alpine and ('sudo' in lu or any(u['sudo'] != 'none' for u in t['users'])):
             pkgs.append('sudo')
-        if vm.get('guest_agent'):
+        if vm.get('guest_agent') and step == 'vm-create':
             pkgs.append('qemu-guest-agent')
             run.append(['sh', '-c', AGENT_START])
-        files['meta-data'] = f'instance-id: sf-{name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
+        if step == 'vm-create':
+            files['meta-data'] = f'instance-id: sf-{name}-{slot("stamp")}\nlocal-hostname: {name}\n'.encode()
     elif step == 'pve-snippet':
         # cicustom user= replaces the user-data Proxmox VE makes, so the snippet holds the login that one gives the step's user (ciuser):
         # the image's default user renamed, with the key, as qemu-server's Cloudinit.pm writes it (CT-13 reads it with qm cloudinit dump)
@@ -1085,6 +1086,8 @@ def render(template: dict | None, vm: dict, target: str) -> Rendered:
         qm, notes = _pve_native_template(template, vm)
     elif template is not None:
         files, notes, wanted = _render_template(template, vm, target)
+    elif target == 'xo':              # CT-09: vm-create's login document, which Xen Orchestra takes as its cloud config; XO writes the meta-data
+        files['user-data'] = _vm_create({**vm, 'guest_agent': False})['user-data']
     elif target not in LOGIN_ONLY:
         raise ValueError(f'{target} has no Login only flavour')
     elif target in ('vm-create', 'tf-libvirt'):
@@ -1209,6 +1212,13 @@ def export_key(conn) -> bytes:
     conn.execute('INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (:k, :v, :t, :a) ON CONFLICT (key) DO NOTHING',
                  {'k': EXPORT_KEY, 'v': json.dumps(secrets.token_hex(32)), 't': int(time.time()), 'a': 'system'})
     return bytes.fromhex(json.loads(conn.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': EXPORT_KEY})))
+
+
+def random_hash() -> str:
+    """A hash of nothing made in the controller, once per VM, where no host runs Bash to make it from /dev/urandom (a Xen Orchestra VM):
+    $6$, 16 then 86 characters of the crypt alphabet from secrets. No password matches it."""
+    c = ''.join(secrets.choice(CRYPT) for _ in range(102))
+    return f'$6${c[:16]}${c[16:]}'
 
 
 def export_randhash(key: bytes, plan_id, step_id: str, user: str) -> str:

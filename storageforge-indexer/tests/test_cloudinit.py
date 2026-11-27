@@ -97,9 +97,10 @@ class LoginOnly(unittest.TestCase):
                 self.assertEqual(cloudinit.fill(r.files['user-data'], {'randhash:admin': cloudinit.export_randhash(key, None, step, 'admin')}), want)
 
     def test_login_only_has_four_targets(self):
-        """Templates render since CT-03 (test_cloudinit_templates); Login only stays the four flavours of the writers before them."""
-        with self.assertRaises(ValueError):
-            cloudinit.render(None, g.vm_task('debian13', 'none', False)['params'], 'xo')
+        """Templates render since CT-03 (test_cloudinit_templates); Login only stays the four flavours of the writers before them, and
+        Xen Orchestra (CT-09), which takes vm-create's login document as its cloud config."""
+        vm = g.vm_task('debian13', 'none', False)['params']
+        self.assertEqual(cloudinit.render(None, vm, 'xo').files, {**cloudinit.render(None, vm, 'vm-create').files, 'meta-data': None})
         with self.assertRaises(ValueError):
             cloudinit.render(None, g.vm_task('debian13', 'none', False)['params'], 'incus')
 

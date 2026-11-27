@@ -12,7 +12,7 @@ The tree runs left to right: the fleet, then each host, then the runtimes found 
 - **Stacks:** the containers of one Compose project hang under one node, with how many of them run.
 - **Dots:** green is running, grey is stopped or exited, red is failed, no dot is something else. The state is written on the card too.
 - **Proxmox nodes:** a node has one `proxmox` branch holding its VMs and containers, named by VMID (`101 web`). Proxmox ships `lxc-ls`, so its containers are also read as plain LXC; the page hides that second copy.
-- **Seen through connections:** guests that only a platform connection (a Proxmox API token, Xen Orchestra, TrueNAS, a panel) reports, and whose host is not scanned, hang under their own branch. They are read-only here: the steps need SSH to the host.
+- **Seen through connections:** guests that only a platform connection (a Proxmox API token, Xen Orchestra, TrueNAS, a panel) reports, and whose host is not scanned, hang under their own branch. They are read-only here: the steps need SSH to the host. A Xen Orchestra connection has its node even with no such guest, and its panel has **+ New VM** (below).
 - **Managed by something else:** a container that Portainer, Komodo, Dockhand or Proxmox manages says so in its panel, with the warning that a change made here can be undone by that tool.
 
 Click a card, or move to it and press Enter, to open its panel: what the scan read (state, image or disks, memory, mounts, networks, ports, findings) and the actions that apply.
@@ -59,6 +59,12 @@ Saving a template takes `cloudinit.edit`, and also `hosts.command` when it has c
 
 In the wizard, a `vm-create` or `incus` step, and a `pve-vm` step from a cloud image, has a **First boot** page: the template (Login only, the default, gives the VM its login account and nothing else, as before), its version, its parameters, and a folded preview with this step's values. Saving the plan keeps the version it was saved with, so editing the template later changes no saved plan until it is saved again. On a `vm-create` or `pve-vm` step, **Make a template from this VM…** opens the editor with what the step says beyond its login (the guest agent becomes its package and start command; a Proxmox VM's network becomes DHCP) and, once saved, sets the step to it. The login account and its key stay in the step. An `incus` step has no login account, so the template's users are all its users, and its image must be a cloud variant (see [Workloads](workloads.md#compose-stacks-lxc-containers-and-incus-instances)). How a `pve-vm` step delivers it is under [Proxmox VE](#proxmox-ve). In **Changes**, the same field is a list of the templates. An `os-install` step, which the wizard does not make, takes a template in the Changes form (see [A second system beside the first](host-migration.md#a-second-system-beside-the-first)).
 
+## Xen Orchestra
+
+*Since 0.6.10, built, not lab-tested.* A Xen Orchestra connection's node under *Seen through connections* has **+ New VM**. It is off on a connection that only reads, and says why: turn on `create-vm` for the connection under Keys, Platform connections, and give its role `vm create` on the pool. On a connection that allows it, the wizard makes an `xo-vm` step: the VM's name, the pool (a list of the pools the connection read), the VM template's UUID, the login account and its key, whether to start it, and a **First boot** page for a cloud-init template. Saving it saves a plan, as every step here does.
+
+Applied, the step runs in StorageForge itself, not on a host: one request to Xen Orchestra's API makes the VM from the template with its cloud config ([Making a VM on Xen Orchestra](api-connections.md#the-least-each-token-needs)). A template that names a vault secret is refused, since Xen Orchestra keeps the cloud config where anyone who may read the VM reads it. The VM keeps its cloud-init on its own config drive and depends on nothing of StorageForge.
+
 ## Proxmox VE
 
 Four steps (group *Proxmox VE* in **Changes**) run `qm` and `pct` on the node over SSH, so what they make is a guest of Proxmox itself and shows in the Proxmox web UI, across the cluster.
@@ -97,6 +103,7 @@ The page needs the `workloads.view` permission, and the buttons need `plans.edit
 
 The page runs in a headless Chromium against fixture data in the test suite, and the generated scripts run against stand-in `qm`, `pct`, `pvesh` and `pveam`. Not yet run:
 
+- An `xo-vm` step against a real Xen Orchestra: the `create_vm` request and its answer, and whether `vm create` on a pool is all the role needs (CT-13, on `sf-xcp`).
 - Any `pve-*` step on a real Proxmox VE node (`qm create`, `pct create`, `pveam` downloads, `pvesm` readings, destroy).
 - A cloud-init template on a `pve-vm` step: the snippets and `--cicustom`, the login the snippet copies from Proxmox's own user-data (still to be read with `qm cloudinit dump` on `sf-pve`), and the native options without a snippets storage (CT-13).
 - The Ansible export of the Proxmox steps.

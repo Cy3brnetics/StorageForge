@@ -5,7 +5,7 @@
    spec (GET /api/changes/types) through stepFields, the same code the Changes forms use. Loaded after workloads.js, stepfields.js. */
 
 // the kinds that create something, by the runtime that holds what they make
-const WW_KINDS = { docker: ['container', 'stack'], podman: ['container', 'stack'], libvirt: ['vm-create', 'vm-iso', 'vm'], incus: ['incus'], lxc: ['lxc'], proxmox: ['pve-vm', 'pve-ct'] };
+const WW_KINDS = { docker: ['container', 'stack'], podman: ['container', 'stack'], libvirt: ['vm-create', 'vm-iso', 'vm'], incus: ['incus'], lxc: ['lxc'], proxmox: ['pve-vm', 'pve-ct'], xen: ['xo-vm'] };
 const WW_WHERE = ['storage', 'pool', 'template', 'iso'];
 const WW_WHERE_OF = { 'pve-vm': ['source', 'iso', 'image'] };      // what a VM is made from belongs with where its disk goes
 const WW_GROUPS = [
@@ -29,6 +29,7 @@ const wwPlanHref = (id) => `/${sfFormatHash(['topo', 'changes'], { plan: id })}`
    VM, LXC and Incus steps (they refuse a node); no other host gets the Proxmox ones. A runtime is offered when the scan found it, and Docker and Podman
    always elsewhere (the step installs nothing: runtime-install does that). */
 function wwKinds(types, host, runtime) {
+  if (runtime === 'xen') return (WW_KINDS.xen || []).filter((k) => types[k]).map((kind) => ({ kind, runtime, spec: types[kind], note: '' }));      // a Xen Orchestra connection (api:NAME), not a host
   const have = (host && host.runtimes) || [];
   let rts = host && host.proxmox ? ['proxmox', ...['docker', 'podman'].filter((r) => have.includes(r))] : ['docker', 'podman', ...((host && host.runtimes) || []).filter((r) => !['docker', 'podman', 'proxmox'].includes(r))];
   if (runtime) rts = rts.filter((r) => r === runtime);
@@ -44,7 +45,12 @@ function wwKinds(types, host, runtime) {
 }
 
 /* What a Proxmox node holds, as the select options of the fields that name it; a field with nothing to pick from stays free text */
-function wwChoices(entry, host) {
+function wwChoices(entry, host, where = '') {
+  if (entry.runtime === 'xen') {            // where is api:NAME: the pools that connection read, by name
+    const maker = ((WL.listing && WL.listing.makers) || []).find((m) => m.host === where);
+    const pools = ((maker && maker.pools) || []).map((p) => ({ value: p.id, label: p.name }));
+    return pools.length ? { pool: pools } : {};
+  }
   const node = entry.runtime === 'proxmox' && host && host.proxmox_node;
   if (!node) return {};
   const need = entry.kind === 'pve-ct' ? 'rootdir' : 'images';
@@ -231,7 +237,7 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
     if (W.built === key) return;
     const prior = W.sf ? W.sf.read() : {};
     W.sf = stepFields(W.entry.spec, { ...prior, ...(W.entry.spec.fields.some((f) => f.name === 'runtime') ? { runtime: W.entry.runtime } : {}) },
-      { type: W.entry.kind, host: W.host, choices: wwChoices(W.entry, hostObj(W.host)) });
+      { type: W.entry.kind, host: W.host, choices: wwChoices(W.entry, hostObj(W.host), W.host) });
     W.pages = wwPages(W.entry.spec, wwFirstBoot(W.entry.spec, W.sf, W.host, W.entry.kind), W.entry.kind);
     if (W.entry.kind === 'pve-vm') wwVmSource(W.entry.spec, W.sf);
     W.built = key;

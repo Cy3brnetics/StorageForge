@@ -6,7 +6,8 @@
                      cancel: nothing new starts; force also stops the ssh of what is running
                      end: state = cancelled | failed | incomplete | ok, then after(host) per applied host (rescans)
 
-An item is a dict of deploy.run arguments, plus on_ok, on_fail and phase. Items without a phase run one at a time in
+An item is a dict of deploy.run arguments, plus on_ok, on_fail and phase, or of deploy.run_in_controller's for a step StorageForge carries
+out itself (it has work in place of a script). Items without a phase run one at a time in
 the order given. Generators give one when hosts don't depend on each other: only they know that. One host never runs
 two scripts at once, across groups too (deploy.run takes the host's lock).
 
@@ -98,7 +99,8 @@ def _work(db, gid, ids, items, phases, live, stop_on_failure, limit, after):
     def one(rid, it):
         try:
             args = {k: v for k, v in it.items() if k not in ('on_ok', 'on_fail', 'phase')}
-            res = deploy.run(db, group_id=gid, actor=_actor(db, gid), run_id=rid, live=live, **args)
+            run = deploy.run_in_controller if 'work' in it else deploy.run        # work: a step the controller carries out (changes.CONTROLLER)
+            res = run(db, group_id=gid, actor=_actor(db, gid), run_id=rid, live=live, **args)
             hook = it.get('on_ok' if res['status'] in deploy.FINISHED else 'on_fail')
             if hook:
                 _protect(lambda: hook(res))
@@ -125,7 +127,7 @@ def _work(db, gid, ids, items, phases, live, stop_on_failure, limit, after):
                 if state['failed']:
                     _not_run(db, rid, 'skipped', 'not run: an earlier host failed')
                     continue
-                if it.get('mode') == 'apply':
+                if it.get('mode') == 'apply' and 'work' not in it:       # a step the controller carried out changed no host to rescan
                     applied[it['host']] = True
                 with wake:
                     busy[0] += 1

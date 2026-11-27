@@ -486,7 +486,7 @@ class Render(unittest.TestCase):
         self.assertEqual(ci.render(ok(FULL), self.full(), 'tf-libvirt').files, ci.render(ok(FULL), self.full(), 'vm-create').files)
 
     def test_targets_that_come_later_say_when(self):
-        for target, item in (('xo', 'CT-09'), ('truenas', 'CT-09')):
+        for target, item in (('truenas', 'CT-09'),):
             with self.assertRaisesRegex(ValueError, item):
                 ci.render(ok({}), self.vm(), target)
 

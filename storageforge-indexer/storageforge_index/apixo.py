@@ -6,6 +6,8 @@ XCP-ng pools that SSH scans see only in part (an SSH scan of an XCP-ng host read
     GET /rest/v0/users/me/authentication_tokens its tokens with their expiration: only the one in use is looked at, in memory
     GET /rest/v0/pools, /hosts, /vms, /srs      with fields=, as the REST API returns objects instead of URLs when fields are asked for
     GET /rest/v0/backup-jobs, /backup-logs      the jobs, and their runs with status
+    POST /rest/v0/pools/ID/actions/create_vm    the one write (CT-09, steps_xo.py), only with the create-vm action turned on: a VM from a
+                                                template with its cloud config, the new VM's id in the answer with ?sync=true
 
 The token goes in the authenticationToken cookie, as the REST API documentation shows. A Xen Orchestra token's ID is the token itself,
 so the list of the user's tokens holds secrets: it is read only to find the expiry of the token in use, compared in memory, and nothing
@@ -52,6 +54,10 @@ GUIDE = {
     'actions': {
         'snapshot': {'title': 'take snapshots of VMs', 'privs': ['vm:snapshot'], 'on': 'the VMs, by a selector (a tag or a pool)', 'role': 'a role with vm snapshot'},
         'power': {'title': 'start and stop VMs', 'privs': ['vm:start', 'vm:shutdown:clean'], 'on': 'the VMs, by a selector', 'role': 'a role with vm start and shutdown:clean'},
+        # the one action StorageForge carries out (CT-09): a plan's xo-vm step, through the pool's create_vm action. The privilege is the
+        # one the design names; the lab (CT-13, sf-xcp) proves it is all Xen Orchestra asks for
+        'create-vm': {'title': 'make VMs from a template, with their cloud-init', 'privs': ['vm:create'], 'on': 'one pool, by a $pool selector',
+                      'role': 'a role with vm create narrowed to a pool', 'selector': '$pool: POOL-UUID', 'selector_say': 'one pool: put its UUID in place of POOL-UUID'},
     },
     'admin': ['permission admin', 'user, group, acl-role, acl-privilege or server actions', 'the Administrator template'],
     'never': ['admin@admin.net or any administrator user (an administrator has every endpoint; refused here for admin@admin.net, and a finding for any other)',
@@ -96,10 +102,11 @@ def steps(user: str, token: str, scope, expire: int) -> list[dict]:
 
 def action_steps(action: str, spec: dict, user: str) -> list[dict]:
     from .apiguide import _q
+    selector = spec.get('selector', 'tags: storageforge')
     run = [f'curl -sS -u ADMIN -H {_q("Content-Type: application/json")} -d '
-           f'{_q(json.dumps({"resource": "vm", "action": p.split(":", 1)[1], "effect": "allow", "selector": "tags: storageforge", "roleId": "ROLE_ID"}))} https://XO/rest/v0/acl-privileges'
+           f'{_q(json.dumps({"resource": p.split(":", 1)[0], "action": p.split(":", 1)[1], "effect": "allow", "selector": selector, "roleId": "ROLE_ID"}))} https://XO/rest/v0/acl-privileges'
            for p in spec['privs']]
-    return [{'where': 'a shell that reaches Xen Orchestra, as an administrator', 'say': f'To {spec["title"]}: add {", ".join(spec["privs"])} to the StorageForge role, narrowed by a selector (here the VMs tagged storageforge). Never the Administrator template.',
+    return [{'where': 'a shell that reaches Xen Orchestra, as an administrator', 'say': f'To {spec["title"]}: add {", ".join(spec["privs"])} to the StorageForge role, narrowed by a selector (here {spec.get("selector_say", "the VMs tagged storageforge")}). Never the Administrator template.',
              'run': run}]
 
 
@@ -192,6 +199,42 @@ def parse_backup_logs(text: str) -> dict:
         out.append({'id': str(x['id'])[:40], 'job': _uuid(x.get('jobId')), 'job_name': _s(x.get('jobName'), 200), 'status': _s(x.get('status'), 20),
                     'start': (_i(x.get('start')) or 0) // 1000 or None, 'end': (_i(x.get('end')) or 0) // 1000 or None})
     return {'logs': out, 'unreadable': bad}
+
+
+# ── the create-vm action (CT-09) ─────────────────────────────────────
+def parse_pool(text: str) -> dict:
+    """One pool: {'id', 'name'}, or {} when the answer is not one."""
+    doc = _load(text)
+    return {'id': _uuid(doc.get('id')), 'name': _s(doc.get('name_label'), 128)} if isinstance(doc, dict) and _uuid(doc.get('id')) else {}
+
+
+def parse_vm_template(text: str) -> dict:
+    """One VM template: {'id', 'name', 'pool'}, or {} when the answer is not one."""
+    doc = _load(text)
+    if not isinstance(doc, dict) or not _uuid(doc.get('id')):
+        return {}
+    return {'id': _uuid(doc['id']), 'name': _s(doc.get('name_label'), 128), 'pool': _uuid(doc.get('$pool'))}
+
+
+def parse_made(text: str) -> dict:
+    """The VMs with their descriptions and tags, where a step's marker finds the VM it made."""
+    items, bad = _list(text)
+    out = []
+    for x in items:
+        if not _uuid(x.get('id')):
+            continue
+        tags = x.get('tags') if isinstance(x.get('tags'), list) else []
+        out.append({'id': _uuid(x['id']), 'name': _s(x.get('name_label'), 128), 'description': _s(x.get('name_description'), 1024) or '',
+                    'tags': [t[:200] for t in tags if isinstance(t, str)][:50]})
+    return {'vms': out, 'unreadable': bad}
+
+
+def parse_created(text: str) -> dict:
+    """The answer to create_vm with ?sync=true: the new VM's id, as a JSON string or an object holding it. {'id': None} otherwise."""
+    doc = _load(text)
+    if isinstance(doc, dict):
+        doc = doc.get('id')
+    return {'id': _uuid(doc)}
 
 
 # ── the read-back ─────────────────────────────────────────────────────

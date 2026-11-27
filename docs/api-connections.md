@@ -61,12 +61,22 @@ The recommendation is always the narrowest that works: never `root@pam`, an admi
 | Proxmox Datacenter Manager | none | PDM has no built-in role narrower than Administrator that may manage or migrate guests |
 | TrueNAS | `snapshot` | `REPLICATION_ADMIN` on the StorageForge privilege; it also lets the key change replication tasks and keychain credentials, and is the narrowest TrueNAS 25.10 keeps |
 | Xen Orchestra | `snapshot`, `power` | `vm snapshot`, or `vm start` and `shutdown:clean`, in the role, narrowed by a selector |
+| Xen Orchestra | `create-vm` | `vm create` in the role, narrowed to one pool with a `$pool` selector. The privilege is the one the design names; the lab (CT-13) has not yet proven it is all Xen Orchestra asks for |
 | Dockhand | `redeploy` | a role with stack edit and start, tied to the one environment |
 | Portainer | `redeploy` | Operator on the one environment |
 | Komodo | `redeploy` | Execute on the stacks it may redeploy |
 | Pangolin | none | StorageForge only reads what Pangolin publishes |
 
-No action is carried out by StorageForge yet: turning one on only tells the read-back that its privileges are wanted.
+One action is carried out by StorageForge: Xen Orchestra's `create-vm`, which a plan's `xo-vm` step uses to make a VM (below). Turning any other action on only tells the read-back that its privileges are wanted.
+
+**Making a VM on Xen Orchestra (`create-vm`).** *Since 0.6.10, built, not lab-tested.* This is the only write StorageForge makes through a platform's API. A VM is made by a plan step, `xo-vm`, whose host is the connection (`api:NAME`), from a VM template in a pool, with a cloud-init template or the login account alone. The step runs in StorageForge itself, not in a script on a host: a dry run reads the pool, the VM template and the VMs and says what an apply would make; an apply does the same reads, then sends one request, `POST /rest/v0/pools/POOL/actions/create_vm?sync=true`, with the VM's name, the template, whether to start it, and the rendered cloud config and network config. The write is gated four times:
+
+- **The action list.** `create-vm` must be turned on for the connection, which takes `keys.manage` and a fresh password and is audited (`platform.actions`). StorageForge refuses the request before sending anything when it is not, and the plan check says so: "This connection only reads. To make VMs here, allow "create VMs" on Connections > NAME, and give the StorageForge role vm:create narrowed to a pool".
+- **The platform.** The token's role must hold `vm create` on the pool, which the guide shows when the action is turned on. The read-back flags `vm:create` as more than needed while the action is off.
+- **The plan.** The step is saved in a plan (`plans.edit`), checked, and applied as any plan is (`deploy.apply` and a fresh password); an apply that names the dry run it follows is refused when the plan changed since.
+- **The audit.** The run is recorded as a deploy run of host `api:NAME` and audited as `deploy.changes`, and the request itself as `platform.write` with the connection, the pool, the VM template, the VM's name and id, the step's marker and the sha256 of the cloud config, never its text and never the token.
+
+Xen Orchestra accepts two VMs of one name, so the VM's description holds the step's marker (`made by StorageForge (storageforge-step-...)`) and an apply looks for it first: a second apply, or a retry, finds the VM and makes nothing. A request is never retried by itself. A cloud-init template that names a vault secret is refused: Xen Orchestra keeps the cloud config on a config-drive disk that anyone who may read or export the VM reads. The VM keeps its cloud-init on that drive and depends on nothing of StorageForge afterwards. The playbook and the plan's script carry no line for the step and say so.
 
 ## The read-back
 
@@ -122,6 +132,7 @@ Each request has a 15 second timeout, at most 10 requests a second go to one pla
 The web app is the part of StorageForge that faces the browser, and it is the part that reads platforms. What it can and cannot do with a token kept here:
 
 - **It can have a token released and use it, for that platform only.** The token's vault row carries a policy naming the one platform instance (`pve:NAME`), sealed with it. With the key enclave the policy is checked inside the enclave, each release is written into the audit log by the enclave, and one secret leaves at most 60 times a minute. A web app taken over could make the platform calls the token allows, within those limits, and each release would be written up.
+- **It can make a VM on Xen Orchestra, and nothing else, and only where a person allowed it.** The one write is `create-vm`, sent only for a connection whose action list holds it and for a plan step being applied; see [Making a VM on Xen Orchestra](#the-least-each-token-needs).
 - **What the token allows is what the platform allows it.** That is why the guide recommends only `.Audit` privileges and the read-back raises an un-mutable finding for anything more: a taken-over web app holding an auditor token can read the platform and change nothing on it. StorageForge's own read-only rule (no request but GET unless an action is on) is a second fence, but it lives in the same process, so the platform's permissions are the one that counts.
 - **It cannot send the token anywhere else through StorageForge.** The token goes only into the header the platform reads it from (for TrueNAS, the login call inside the TLS connection) of a request to the accepted certificate, and a redirect is followed only to another API path on the same server; changing the accepted certificate takes a fresh password and is in the audit log.
 - **It cannot read a token back through any route.** No answer, audit row, log line or error message holds one; the tests search each of them for it.

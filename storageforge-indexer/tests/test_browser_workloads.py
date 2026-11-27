@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 
-from storageforge_index import pvenode, secretstore, security, server, users, vault
+from storageforge_index import apiconn, pvenode, secretstore, security, server, users, vault
 from storageforge_index.db import Database
 
 try:
@@ -24,6 +24,7 @@ NODE = pvenode.parse_node([
     't\tlocal-lvm\timages,rootdir',
     'i\tlocal:iso/debian-13.iso\t786432000',
     'v\tlocal:vztmpl/debian-13-standard_13.0-1_amd64.tar.zst\t126000000'])
+XO_POOL = 'b7569d99-30f8-178a-7d94-801de3e29b5b'
 DISK = {'target': 'vda', 'device': 'disk', 'bus': 'virtio', 'format': 'qcow2', 'source': '/var/lib/libvirt/images/x.qcow2'}
 
 
@@ -57,6 +58,13 @@ class BrowserWorkloads(unittest.TestCase):
         vault.Vault(cls.db, conn, SECRET.encode()).init()          # two step secrets, for a template that names them; their values stay here
         with vault.Vault(cls.db, conn, SECRET.encode()).unlock() as v:
             cls.values = [secretstore.make(v, conn, n, k, 24)[1] for n, k in (('web-admin-pw', 'password'), ('app-token', 'token'))]
+            for name in ('xo-ro', 'xo-lab'):          # two Xen Orchestra connections: one only reads, one may make VMs (CT-09)
+                row = apiconn.add(v, conn, 'xo', name, f'https://{name}.example', 'storageforge', 'x' * 43, 'admin')
+                conn.execute("UPDATE platform_connections SET cert_sha256 = :c WHERE conn_id = :i", {'c': ':'.join(['AB'] * 32), 'i': row['conn_id']})
+                if name == 'xo-lab':
+                    apiconn.set_actions(conn, row['conn_id'], ['create-vm'])
+                    conn.execute("INSERT INTO platform_objects (conn_id, kind, ref, data_json, read_at) VALUES (:i, 'xo-pool', :p, :d, :t)",
+                                 {'i': row['conn_id'], 'p': XO_POOL, 'd': json.dumps({'id': XO_POOL, 'name': 'XO Lab'}), 't': now})
         conn.close()
         cls.http = make_server('127.0.0.1', 0, server.create_app(server.App(cls.db), 's' * 48), threaded=True)
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
@@ -262,6 +270,33 @@ class BrowserWorkloads(unittest.TestCase):
         self.assertEqual(got['docker'], ['docker:container', 'docker:stack', 'proxmox:pve-ct', 'proxmox:pve-vm'])
         self.assertEqual(got['buttons'], ['proxmox', 'docker', 'podman'])
         self.assertEqual(got['plain'], ['lxc', 'libvirt'])
+
+    def test_a_xen_orchestra_connection_offers_a_vm_only_when_its_action_list_allows_it(self):
+        self.open_panel('conn:xo-ro')
+        new = self.page.locator('#wl-panel button:text-is("+ New VM")')
+        self.assertTrue(new.is_disabled())
+        self.assertIn('This connection only reads. To make VMs here, allow "create VMs" on Connections > xo-ro', self.page.locator('#wl-maker-why').inner_text())
+        self.open_panel('conn:xo-lab')
+        self.act('+ New VM')
+        self.assertEqual(self.page.locator('dialog.wlwiz .wlwiz-kind').evaluate_all('xs => xs.map(x => x.dataset.kind)'), ['xo-vm'])
+        self.page.click('dialog.wlwiz button:text-is("Next")')
+        field = lambda label, tag: self.page.locator(f'dialog.wlwiz label.field:has(> span:text-is("{label}")) {tag}').first
+        field('VM name, and its host name', 'input').fill('web-01')
+        pool = field('Pool (its UUID)', 'select')
+        self.assertIn('XO Lab', pool.evaluate('n => [...n.options].map(o => o.text)'))
+        pool.select_option(XO_POOL)
+        field('VM template (its UUID, in that pool)', 'input').fill('f03cd1b0-6f0b-4e22-a3b4-5a8a3f1b2c3d')
+        for _ in range(6):
+            if self.page.locator('.wlsave').count():
+                break
+            self.page.click('dialog.wlwiz button:text-is("Next")')
+        self.ready()
+        self.assertIn('runs in the controller', self.page.locator('dialog.wlwiz').inner_text())
+        self.page.click('.wlsave')
+        self.page.wait_for_selector('.wlopen')
+        made = [p for p in self.plans() if any(t['type'] == 'xo-vm' for t in p['tasks'])]
+        self.assertEqual(len(made), 1)
+        self.assertEqual((made[0]['tasks'][0]['host'], made[0]['tasks'][0]['params']['pool']), ('api:xo-lab', XO_POOL))
 
     def test_a_rootless_podman_container_offers_no_actions_and_says_who_manages_it(self):
         self.open_panel('wl:kvm:podman:ana-app')

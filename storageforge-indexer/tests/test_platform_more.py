@@ -171,6 +171,9 @@ class ChangePlanSteps(unittest.TestCase):
     def test_every_step_has_all_of_what_a_step_needs(self):
         for kind in changes.EXTRA:
             self.assertIn(kind, changes.ARGS, kind)
+            if kind in changes.CONTROLLER:       # carried out in the controller (steps_xo.py): no script holds it, so it has no function
+                self.assertNotIn(f't_{kind.replace("-", "_")}()', ''.join(changes.EXTRA_BASH), kind)
+                continue
             self.assertIn(f't_{kind.replace("-", "_")}()', ''.join(changes.EXTRA_BASH), kind)     # steps_infra, steps_vm, steps_clone
 
     def test_the_whole_script_parses(self):

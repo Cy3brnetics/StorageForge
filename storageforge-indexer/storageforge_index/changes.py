@@ -48,6 +48,10 @@ EXTRA_BASH: list[str] = []
 VALIDATE: dict = {}    # step type -> (params, where) raising ValueError: a rule across fields (docker-daemon: at least one setting), kept apart from TYPES, which is served as JSON
 LONG_RUN: dict = {}    # step type -> (params) true when one run of it may take hours (a data move, a disk import): the deploy gives the plan receiving.LONG_RUN, not the default 1800 s
 PREPARE: list = []     # (conn, body) -> body, before a plan is checked or saved: steps_vm.py fills a VM step from its spec
+# step type -> (db, conn, plan, task, mode, actor, out) -> exit code: a step StorageForge carries out itself, in the controller, not in a host's
+# script (steps_xo.py: a VM made through Xen Orchestra's API). Its task's host names the platform connection (api:NAME). The plan's script
+# and playbook carry no line for it, and its deploy runs it as an item of its own (deploy.run_in_controller), in plan order
+CONTROLLER: dict = {}
 SECRETS_OF: dict = {}  # step type -> (conn, task) -> [(vault secret, how)]: the secrets a step needs beyond its secret fields (a cloud-init template's password, how 'pwhash', or file, how 'file'), for secretstore.plan_secrets
 
 
@@ -510,6 +514,10 @@ def check(conn: Conn, plan: dict) -> dict:
     for i, t in enumerate(plan['tasks'], 1):
         items = []
         say = lambda level, text: items.append({'level': level, 'text': text})   # noqa: E731
+        if t['type'] in CONTROLLER:          # no host runs it: its check reads the connection it goes through
+            EXTRA[t['type']]['check'](conn, None, {'name': t['host']}, t['params'], say)
+            out.append({'task': i, 'title': title(t), 'host': t['host'], 'items': items})
+            continue
         h = find_host(hs, t['host'])
         if not h:
             out.append({'task': i, 'title': title(t), 'items': [{'level': 'crit', 'text': f'{t["host"]} has not been scanned'}]})
@@ -1093,12 +1101,18 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
     plan_id, digest = plan.get('id'), plan_hash(plan)
     owner = f'c{plan_id or 0}'
     plan = normalize(plan)
-    hs, order = hosts(conn), []
+    hs, order, runs = hosts(conn), [], []        # runs: a host's script, or a step the controller carries out, in the order the plan first uses them
     for t in plan['tasks']:
+        if t['type'] in CONTROLLER:
+            runs.append(t)
+            if t['host'] not in order:
+                order.append(t['host'])
+            continue
         h = find_host(hs, t['host'])
         name = h['name'] if h else t['host']
         if name not in order:
             order.append(name)
+            runs.append(name)
     text = script(conn, plan, owner=owner)
     args = (['--apply'] + (['--destructive'] if destructive else [])) if mode == 'apply' else []
     if mode == 'apply' and destructive:          # the risks accepted when the plan was made; any other still stops its step
@@ -1124,8 +1138,14 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
     # stopped halfway, a send starts again from nothing, and a data move or a disk import leaves a half-done copy
     long_run = {'timeout': receiving.LONG_RUN} if any(t['type'] in SEND_TYPES or (t['type'] in LONG_RUN and LONG_RUN[t['type']](t['params'])) for t in plan['tasks']) else {}
     carried = secretstore.items_data(db, conn, plan, mode)          # the secrets its steps name, on the runner's stdin, in an apply only
-    return [*before, *({'host': h, 'script': text, 'args': args + (['--secrets-stdin'] if h in carried else []), 'kind': 'changes', 'ref': plan['name'],
-                        'mode': mode, **long_run, **carried.get(h, {}), **({'on_ok': mark(h)} if mode == 'apply' and plan_id else {})} for h in order), *after]
+
+    def item(r):
+        if isinstance(r, dict):          # a step the controller carries out: its own run, recorded and audited as a script's is
+            return {'host': r['host'], 'work': lambda c, out, t=r: CONTROLLER[t['type']](db, c, plan, t, mode, actor, out), 'kind': 'changes', 'ref': plan['name'],
+                    'mode': mode, **({'on_ok': mark(r['host'])} if mode == 'apply' and plan_id else {})}
+        return {'host': r, 'script': text, 'args': args + (['--secrets-stdin'] if r in carried else []), 'kind': 'changes', 'ref': plan['name'],
+                'mode': mode, **long_run, **carried.get(r, {}), **({'on_ok': mark(r)} if mode == 'apply' and plan_id else {})}
+    return [*before, *(item(r) for r in runs), *after]
 
 
 @site.stamped
@@ -1137,6 +1157,9 @@ def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
     q = shlex.quote
     calls, summary = [], []
     for i, (t, c) in enumerate(zip(plan['tasks'], chk['tasks']), 1):
+        if t['type'] in CONTROLLER:
+            summary.append(f'#   {i:>2}. [{t["host"]}] {title(t)}   (runs in the StorageForge controller, not in this script)')
+            continue
         h = find_host(hs, t['host'])
         args = [('1' if t['params'][a] else '') if isinstance(t['params'][a], bool) else
                 mkfs_args(t['params']['fstype'], t['params'][a]) if a == 'mkfs' else t['params'][a] for a in ARGS[t['type']]]
@@ -2131,8 +2154,11 @@ def ansible(conn: Conn, plan: dict) -> str:
 
     plan = normalize(plan)
     hs = hosts(conn)
-    plays, ctx = [], {}
-    for t in plan['tasks']:
+    plays, ctx, elsewhere = [], {}, []
+    for i, t in enumerate(plan['tasks'], 1):
+        if t['type'] in CONTROLLER:
+            elsewhere.append(f'#   task {i}, {one_line(title(t))}, runs in the StorageForge controller through {t["host"]}: not in this playbook\n')
+            continue
         h = find_host(hs, t['host'])
         name = h['name'] if h else t['host']
         c = ctx.setdefault(name, Host(conn, h)) if h else None
@@ -2150,7 +2176,7 @@ def ansible(conn: Conn, plan: dict) -> str:
             '#   ansible-playbook -i inventory.ini this.yml                       # apply (drive tasks skipped)\n'
             '#   ansible-playbook -i inventory.ini this.yml -e storageforge_destructive=true   # also partition/format/create pools/add devices\n'
             '# Unlike the Bash script, unmount removes the fstab line (a backup is kept) and trash has no "already done" check.\n'
-            '# inventory.ini from the last scans:\n' + (inventory or '#   (no scanned hosts)') + '\n')
+            + ''.join(elsewhere) + '# inventory.ini from the last scans:\n' + (inventory or '#   (no scanned hosts)') + '\n')
     return head + yaml.dump(lit(plays), Dumper=Dumper, sort_keys=False, default_flow_style=False, width=120, allow_unicode=True)
 
 
@@ -2174,6 +2200,7 @@ from . import steps_runtime  # noqa: E402,F401  (runtime-install: Docker, Podman
 from . import steps_secretfile  # noqa: E402,F401  (a vault secret written to a file a service reads)
 from . import steps_workloads  # noqa: E402,F401  (compose stacks, LXC containers and Incus instances, after steps_infra, whose firewall tool they use)
 from . import steps_proxmox  # noqa: E402,F401  (Proxmox VE guests through qm and pct)
+from . import steps_xo  # noqa: E402,F401  (a VM made through Xen Orchestra's API, in the controller: CONTROLLER)
 from . import steps_dockerd  # noqa: E402,F401  (docker-daemon: the engine's daemon.json and its data directory, after steps_proxmox, whose export head it uses)
 from . import steps_vmiso  # noqa: E402,F401  (VMs from installer ISOs)
 from . import steps_mac  # noqa: E402,F401  (letting VMs use a folder of disks under SELinux or AppArmor)
