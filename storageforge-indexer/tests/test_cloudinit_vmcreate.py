@@ -142,9 +142,15 @@ class Pin(Base):
     def test_a_removed_template_is_no_choice_for_a_new_step_and_a_saved_plan_keeps_it(self):
         pid = changes.save_plan(self.conn, test_vm.plan(vm()), 'ann')
         store.remove(self.conn, 'web-base', 'ann')
-        with self.assertRaisesRegex(ValueError, 'web-base was removed: it can no longer be chosen for new steps'):
-            self.saved(vm())
+        for chosen in ('web-base', 'web-base@1'):
+            with self.subTest(chosen), self.assertRaisesRegex(ValueError, 'web-base was removed: it can no longer be chosen for new steps'):
+                self.saved(vm(cloudinit=chosen))
+        said = []
+        store.say_step(self.conn, {'cloudinit': 'web-base@1', 'cloudinit_values': VALUES, 'name': 'web1'}, 'vm-create', lambda lv, t: said.append((lv, t)))
+        self.assertIn(('crit', 'web-base was removed: it can no longer be chosen for new steps'), said)
+        self.assertFalse([t for _, t in said if 'removed after' in t], 'an unpinned step was not saved before the remove')
         plan = changes.get_plan(self.conn, pid)
+        self.assertTrue(self.pinned(vm(cloudinit=plan['tasks'][0]['params']['cloudinit'])).startswith('web-base@1:'), 'a clone of the pinned step keeps it')
         self.assertEqual(changes.save_plan(self.conn, plan, 'ann', pid), pid)
         items = changes.check(self.conn, changes.get_plan(self.conn, pid))['tasks'][0]['items']
         self.assertIn({'level': 'note', 'text': 'web-base was removed after this plan was saved; this plan keeps v1'}, items)

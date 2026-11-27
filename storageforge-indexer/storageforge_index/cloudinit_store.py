@@ -456,9 +456,10 @@ def _problems(e: Exception) -> str:
 
 
 def pin(conn, value: str, vm_name, values_text) -> str:
-    """value as the pinned field: '' for Login only, else NAME@VERSION:SHA with a fresh hash. A bare name takes the newest version and
-    is refused for a removed template; the version number given is never changed. The values are checked against the version's
-    parameters, and the filled fields checked again. LookupError or ValueError refuses."""
+    """value as the pinned field: '' for Login only, else NAME@VERSION:SHA with a fresh hash. A bare name takes the newest version; the
+    version number given is never changed. A removed template is refused unless the value is already pinned (carries a hash), so a
+    saved plan that pins it can be saved again or cloned, and a new step cannot choose it by name or by NAME@VERSION. The values are
+    checked against the version's parameters, and the filled fields checked again. LookupError or ValueError refuses."""
     v = str(value or '').strip()
     if not v or v.lower() == LOGIN_ONLY:
         return ''
@@ -466,12 +467,9 @@ def pin(conn, value: str, vm_name, values_text) -> str:
     if not m:
         raise ValueError(f'cloud-init {v!r} is not a template name, NAME@VERSION or NAME@VERSION:SHA')
     row = _row(conn, m['name'])
-    if m['version'] is None:
-        if row['removed_at'] is not None:
-            raise ValueError(f'{row["name"]} was removed: it can no longer be chosen for new steps')
-        number = row['current_version']
-    else:
-        number = int(m['version'])
+    if row['removed_at'] is not None and not m['sha']:
+        raise ValueError(f'{row["name"]} was removed: it can no longer be chosen for new steps')
+    number = row['current_version'] if m['version'] is None else int(m['version'])
     body, pinned, _ = _pinned(conn, row, number)
     checked, _ = cloudinit.check(body)
     cloudinit.fill_values(checked, vm_name, cloudinit.decode_values(values_text))
@@ -569,10 +567,11 @@ def say_step(conn, p: dict, target: str, say, login: str | None = None) -> dict 
         return None
     tv = f'{name} v{number}'
     if not m['sha']:
-        say('crit', f'save the plan to pin {name}: a step renders the version of its template its plan was saved with')
+        say('crit', f'{name} was removed: it can no longer be chosen for new steps' if row['removed_at'] is not None
+            else f'save the plan to pin {name}: a step renders the version of its template its plan was saved with')
     elif now != m['sha']:
         say('crit', f'a vault key named by {tv} changed since the plan was saved: save the plan again to use it')
-    if row['removed_at'] is not None:
+    if row['removed_at'] is not None and m['sha']:
         say('note', f'{name} was removed after this plan was saved; this plan keeps v{number}')
     elif row['current_version'] > number:
         newest = conn.one('SELECT author, created_at FROM cloudinit_template_versions WHERE template_id = :t AND version = :v',
