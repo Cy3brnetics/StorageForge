@@ -226,6 +226,9 @@ def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
             # the step's template is delivered by its script; the export carries it from CT-10b, until then only the login
             seed.insert(0, ('comment', f'the step\'s cloud-init template {i["cloudinit"]} is not exported yet: this seed holds only the login, '
                                        'and the VM the plan\'s script makes also gets what the template says'))
+        # cloud-init reads its seed once, at first boot: a changed seed (a new template version, or this export's own fixes) must
+        # not replace a running VM, so the seed and the domain ignore it. To give a VM a new seed, rebuild it on purpose.
+        seed.append(('block', 'lifecycle', [('attr', 'ignore_changes', [f'{REF}user_data'])]))
         out.append(_block(f'resource "libvirt_cloudinit_disk" "{rid}_seed"', seed))
         disks.append([('attr', 'volume_id', f'{REF}libvirt_volume.{rid}_root.id')])
     elif i['kind'] == 'vm-iso':
@@ -248,6 +251,8 @@ def _libvirt(rid: str, i: dict, hashed: str = '') -> list[str]:
     body.append(('block', 'network_interface', [('attr', 'bridge', i['bridge'])] if i['bridge'] else [('attr', 'network_name', i['network'])]))
     body.append(('block', 'graphics', [('attr', 'type', 'spice'), ('attr', 'listen_type', 'address'), ('attr', 'listen_address', '127.0.0.1')]))
     body.append(('block', 'console', [('attr', 'type', 'pty'), ('attr', 'target_port', '0'), ('attr', 'target_type', 'serial')]))
+    if i['kind'] == 'vm-create':
+        body.append(('block', 'lifecycle', [('attr', 'ignore_changes', [f'{REF}cloudinit'])]))
     out.append(_block(f'resource "libvirt_domain" "{rid}"', body))
     return out
 
