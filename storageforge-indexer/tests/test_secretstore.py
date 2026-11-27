@@ -466,6 +466,26 @@ class Rotate(Db):
         self.assertEqual([r['stage'] for r in got['results']], ['staged', 'absent'])
         self.assertFalse((self.dirs['web'] / 'app').exists())
 
+    def test_a_host_that_holds_only_a_password_hash_is_sent_nothing(self):
+        """A cloud-init template's password went to nas as its hash only (plan-hash): its new cleartext must not go there either,
+        and nas does not need to be reachable for the rotation."""
+        secretstore.delivered(self.conn, 'app', 'nas', 'vm-create', 'plan-hash')
+        (self.dirs['nas'] / 'app').unlink()
+        (self.dirs['nas'] / 'app.crypt').write_text('$6$salt$hash\n')
+        with mock.patch.object(deploy, 'ready', lambda conn, h: h != 'nas'):
+            plan = secretstore.rotate_plan(self.conn, 'app')
+            self.assertEqual(plan['blocked'], [])
+            self.assertEqual({h['host']: h['sends'] for h in plan['hosts']}, {'nas': False, 'web': True})
+            self.assertIn('nothing is sent', plan['hosts'][0]['why'])
+            got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+        self.assertTrue(got['rotated'], got)
+        self.assertEqual([h for h, _ in self.runs], ['web', 'web'])
+        self.assertEqual({r['host']: r['stage'] for r in got['results']}, {'nas': 'hash only, nothing sent', 'web': 'staged'})
+        self.assertEqual(sorted(p.name for p in self.dirs['nas'].iterdir()), ['app.crypt'])
+        self.assertEqual(got['why'], '')
+        how = dict(self.conn.all("SELECT host, how FROM secret_deliveries WHERE name = 'app'"))
+        self.assertEqual(how, {'nas': 'plan-hash', 'web': 'rotate'})
+
     def test_a_host_that_cannot_be_reached_by_a_signed_run_blocks_it(self):
         with mock.patch.object(deploy, 'ready', lambda conn, h: h != 'nas'):
             got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')

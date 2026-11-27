@@ -35,7 +35,7 @@ function vsecRow(s, manage, apply) {
     if (plan.blocked.length) { vsecMsg(`Not rotated: ${plan.blocked.join('; ')}`, false); return; }
     if (!(await confirmDialog({ title: `Rotate ${s.name}?`, confirm: 'Rotate',
       body: `A new value (${plan.note}) goes to each host below into a file beside the old one. Only when every host has it does the vault switch and each host move it over the old one; if one does not take it, nothing changes anywhere.\n\nA service that read the old value keeps using it until it reads the file again.`,
-      items: plan.hosts.length ? plan.hosts.map((h) => `${h.host} (${h.how}${h.step ? `, step ${h.step}` : ''})`) : ['No host yet: only the vault changes.'] }))) return;
+      items: plan.hosts.length ? plan.hosts.map((h) => `${h.host} (${h.how}${h.step ? `, step ${h.step}` : ''})${h.sends === false ? ': holds only a hash, nothing is sent' : ''}`) : ['No host yet: only the vault changes.'] }))) return;
     const got = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/rotate`, {})).json();     // a 409 throws, with why
     vsecMsg(got.why ? `Rotated. ${got.why}` : `Rotated on ${got.results.length} host${got.results.length === 1 ? '' : 's'}.`, !got.why);
     if (got.value) vsecShowOnce(s.name, got.value, 'The new value of');

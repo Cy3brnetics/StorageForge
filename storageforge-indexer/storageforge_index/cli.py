@@ -1273,7 +1273,7 @@ def _secret_store(db, conn, v, args) -> int:
         if not args.apply:
             print(f'{args.name}: {plan["note"]}, sent to:', file=sys.stderr)
             for h in plan['hosts']:
-                print(f'  {h["host"]:<24} ({h["how"]}{", step " + h["step"] if h["step"] else ""})' + ('' if h['ready'] else f'  blocked: {h["why"]}'), file=sys.stderr)
+                print(f'  {h["host"]:<24} ({h["how"]}{", step " + h["step"] if h["step"] else ""})' + ('' if h['ready'] and h['sends'] else f'  {"blocked" if h["sends"] else "nothing sent"}: {h["why"]}'), file=sys.stderr)
             if not plan['hosts']:
                 print('  no host yet: only the vault changes', file=sys.stderr)
             print('nothing changed: --apply rotates it', file=sys.stderr)

@@ -419,6 +419,10 @@ esac
 """
 
 
+HASH_ONLY = ('it holds only the hash of a cloud-init password, so nothing is sent: the old hash stays until reboot or the next apply, '
+             'and vault send-secret brings the new value for a script run on its own')
+
+
 def rotate_plan(conn, name: str) -> dict:
     """What a rotation would do, changing nothing: the hosts it sends the new value to, and whether each can be reached by a signed run."""
     from . import deploy
@@ -427,11 +431,14 @@ def rotate_plan(conn, name: str) -> dict:
         raise LookupError(f'no secret named {name}')
     hosts = []
     for d in conn.all('SELECT host, step, how, last_at FROM secret_deliveries WHERE name = :n ORDER BY host', {'n': name}):
+        if d[2] == 'plan-hash':    # a cloud-init template's password went there as its hash only: its cleartext never goes there
+            hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'why': HASH_ONLY})
+            continue
         try:
             ready = deploy.ready(conn, deploy.canonical(conn, d[0]))
         except Exception:
             ready = False
-        hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': bool(ready),
+        hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': bool(ready), 'sends': True,
                       'why': '' if ready else f'{d[0]} is not set up for deploys, so a signed run cannot bring it the new value'})
     blocked = [h['why'] for h in hosts if not h['ready']]
     if row['origin'] != 'generated':
@@ -468,6 +475,9 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None) -> dict
     data = payload([(name, new)])
     staged, results = [], []
     for h in plan['hosts']:
+        if not h['sends']:
+            results.append({'host': h['host'], 'stage': 'hash only, nothing sent', 'run_id': None})
+            continue
         got = _phase(db, h['host'], name, 'stage', actor, data)
         results.append({'host': h['host'], 'stage': got['said'] or 'failed', 'run_id': got['run_id']})
         if not got['ok']:

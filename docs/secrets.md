@@ -70,7 +70,7 @@ Incus, Proxmox VE and Xen Orchestra refuse a template that names a secret, with 
 **Rotate** on the page, or `vault secret-rotate NAME` (a dry run) and `vault secret-rotate NAME --apply`. It works like `rotate` for SSH keys:
 
 1. A new value of the same kind and length is made.
-2. Each host the secret was delivered to gets it in a signed run, into `/run/storageforge/secrets/NAME.next`, beside the old one. A host where the step already removed the file (`tailscale` and `netbird` do once they have joined) has nothing to replace and says so. A host that got a cloud-init template's password as its hash only keeps `NAME.crypt`, the old value's hash, until reboot or the next apply from StorageForge; a script run there on its own uses the new value once `vault send-secret` has written it.
+2. Each host the secret was delivered to gets it in a signed run, into `/run/storageforge/secrets/NAME.next`, beside the old one. A host where the step already removed the file (`tailscale` and `netbird` do once they have joined) has nothing to replace and says so. A host that got a cloud-init template's password as its hash only (`plan-hash`) is sent nothing, so the new cleartext never reaches it and it need not be set up for deploys; it keeps `NAME.crypt`, the old value's hash, until reboot or the next apply from StorageForge; a script run there on its own uses the new value once `vault send-secret` has written it.
 3. Only when every host has it is the vault's value replaced, and then each host moves `NAME.next` over `NAME`.
 4. If one host does not take it, the hosts that did have `NAME.next` removed, the vault keeps the old value, and nothing changed anywhere.
 
