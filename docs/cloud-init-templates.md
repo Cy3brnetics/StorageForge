@@ -45,7 +45,7 @@ Some rules worth knowing before you write one:
 - **A static network** matches each card by name (`enp1s0`), by a name glob (`en*`) or by MAC address, with its addresses (with their prefix), its IPv4 and IPv6 gateways, up to 3 DNS servers and up to 6 search domains. It is written as network-config version 2. `dhcp` asks for an address on the cards named `en*` or `eth*`. Card names differ between systems (`enp1s0` on libvirt, `ens18` on Proxmox VE, `eth0` on Incus) and the MAC is not known before the VM is made, so a glob is usually the right match.
 - **The text `@@SF:` and `@@ref `** cannot appear anywhere in a template or a parameter's value. They are StorageForge's own markers.
 
-Every user a template adds is unlocked with a password nobody knows (a random string in the shape of a SHA-512 crypt hash, made on the host), unless it names a password from the vault. A locked account on Alpine, whose OpenSSH has no PAM, would refuse the user's key, so a template behaves the same on every image.
+Every user a template adds is unlocked with a password nobody knows (a random string in the shape of a SHA-512 crypt hash, made on the host, or in StorageForge itself for an `xo-vm` step, where no host runs a script), unless it names a password from the vault. A locked account on Alpine, whose OpenSSH has no PAM, would refuse the user's key, so a template behaves the same on every image.
 
 ### Parameters
 
