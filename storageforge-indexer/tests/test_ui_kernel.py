@@ -192,5 +192,29 @@ class Kernel(unittest.TestCase):
             conn.close()
 
 
+
+class FocusRing(unittest.TestCase):
+    """A button styled with all: unset loses the browser's focus outline, so tabbing to it shows nothing unless a :focus-visible rule
+    gives one back (fixed in 21a2faa for these eleven)."""
+    RINGS = {'style.css': ['.crumb button', '.nbrs button', '.results button', '.tchev', '.tksl'],
+             'manage.css': ['.mg-tree button', '.mg-seg button'],
+             'planner.css': ['.seg2 button', '.seg', '.xbtn'],
+             'workloads.css': ['.wl-node .wl-fold']}
+
+    def test_each_unset_button_that_lost_its_ring_has_one_again(self):
+        for name, selectors in self.RINGS.items():
+            css = (STATIC / name).read_text()
+            for sel in selectors:
+                with self.subTest(name=name, selector=sel):
+                    m = re.search(r'(?m)^' + re.escape(sel) + r':focus-visible\s*\{([^}]*)\}', css)
+                    self.assertIsNotNone(m, f'{sel} in {name} has no :focus-visible rule')
+                    self.assertRegex(m.group(1), r'outline:\s*2px solid')
+
+    def test_the_git_changelog_headings_are_plain_words(self):
+        js = (STATIC / 'gitview.js').read_text()
+        labels = re.search(r'const catLabels = \{(.*?)\};', js, re.S).group(1)
+        self.assertEqual(re.findall(r"'([^']*)'", labels),
+                         ['Features', 'Fixes', 'Documentation', 'Performance', 'Maintenance', 'Other changes'])
+
 if __name__ == '__main__':
     unittest.main()
