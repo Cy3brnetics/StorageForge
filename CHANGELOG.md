@@ -2,7 +2,9 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.7 — 2026-11-27
+
+The sixth version of the [0.7.0 roadmap](roadmap-0.7.0.md): plans, jobs, alerts and routes. Move plans, change plans and storage tasks save through one store, the deploy routes read one table of deployable kinds, the route modules share audit-and-answer and the script download, deployed and imported snapshot jobs share their listing parser, and the controller starts its restart clean-up and its loops from one place. Three fixes change what people see: one alert check that crashes no longer stops every other alert, a failed schedule is pushed once at level crit instead of twice, and every time printed as YYYY-MM-DD HH:MM is in UTC and says so. The README is rewritten, each claim checked against the code. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each; **not lab-tested**. One browser test stalled under load in the SQLite heavy run and passed when run again, as it has since 0.6.2.
 
 ### Fixed
 - One alert source that failed with an error (a bug, or a table it reads that is damaged) no longer stops every alert: before, every evaluation (each five minutes and after each job report) stopped at it, so no alert opened, resolved or was pushed until it was fixed. Each source is now asked on its own and its error goes to the controller's log. The alerts a failing source had opened stay open as they were, with their snoozes and acknowledgements, instead of being announced as resolved and then opened again when it recovers. After the controller restarts, while a source that has not answered since the start keeps failing, an alert of another source whose problem cleared while the controller was down is not resolved either, since it could be the failing source's; it resolves once that source answers once (BE-72).
