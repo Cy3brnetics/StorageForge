@@ -300,10 +300,56 @@ DEPLOYABLES: dict[str, Deployable] = {
 }
 
 
+def close_interrupted(db: Database, scans: bool = False) -> None:
+    """The restart clean-up, every table in one place: work a restart cut off is marked failed (a deploy group interrupted),
+    not left "running" forever, since the thread that would have closed it went with the process. scans: the file scans too,
+    which only serve() asks for. A test's App leaves them be, as it always has."""
+    now = int(time.time())
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE deploy_runs SET status = 'failed', finished_at = :t, output = output || :o "
+                     "WHERE status IN ('queued', 'running')",
+                     {'t': now, 'o': '\ninterrupted by restart: this run may or may not have finished on the host\n'})
+        engine.close_interrupted(conn, now)
+        netscan.close_interrupted(conn, now)
+        conn.execute("UPDATE scan_jobs SET status = 'failed', finished_at = :t, result_json = :r "
+                     "WHERE status IN ('queued', 'running')",
+                     {'t': now, 'r': json.dumps({'error': 'interrupted by restart'})})
+        if scans:
+            stale = conn.all("SELECT scan_id FROM scans WHERE status = 'running'")
+            if stale:
+                conn.execute(f"UPDATE scans SET status = 'failed', finished_at = {db.ts(':now')} WHERE status = 'running'", {'now': now})
+                print(f'marked {len(stale)} interrupted scan(s) as failed', file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def _repeat(body: Callable, wait: Callable, first: Callable | None = None) -> None:
+    """The shape of every periodic loop here: first waited once, then body, what it raises traced and the loop kept, then wait
+    (a sleep, or an event that wakes it sooner), forever."""
+    if first:
+        first()
+    while True:
+        try:
+            body()
+        except Exception:
+            errlog.trace()
+        wait()
+
+
+def _waiter(event: threading.Event, timeout: float | None = None) -> Callable:
+    """A wait for _repeat that an event ends early: it waits, then clears the event for the next round."""
+    def wait():
+        event.wait(timeout)
+        event.clear()
+    return wait
+
+
 class App:
     def __init__(self, db: Database, scan_interval: int | None = None, parallel: int = 4, timers: bool = False):
-        """timers: the scheduler, the nightly backup, alerts and security ticks. serve() turns them on. A test's App has them off:
-        they outlive the test, and the nightly backup read STORAGEFORGE_BACKUP_DIR two minutes later, from whichever test ran then."""
+        """timers: the App serve() makes, which closes the file scans a restart cut off and whose periodic loops serve() starts
+        (start_loops). A test's App has them off: they outlive the test, and the nightly backup read STORAGEFORGE_BACKUP_DIR two
+        minutes later, from whichever test ran then."""
         self.db, self.parallel, self.scan_db = db, parallel, db.patient()
         self.audit_key = None
         self.progress: dict = {}          # job id → scanner.Progress, for the scans that are running now
@@ -329,59 +375,27 @@ class App:
         self.workers = [threading.Thread(target=self._work, name=f'scan-worker-{i}', daemon=True) for i in range(SCAN_WORKERS)]
         for w in self.workers:
             w.start()
-        conn = db.connect()
-        try:   # jobs interrupted by a restart are marked failed, not left "running" forever
-            conn.execute("UPDATE deploy_runs SET status = 'failed', finished_at = :t, output = output || :o "
-                         "WHERE status IN ('queued', 'running')",
-                         {'t': int(time.time()), 'o': '\ninterrupted by restart: this run may or may not have finished on the host\n'})
-            engine.close_interrupted(conn)
-            netscan.close_interrupted(conn)
-            conn.execute("UPDATE scan_jobs SET status = 'failed', finished_at = :t, result_json = :r "
-                         "WHERE status IN ('queued', 'running')",
-                         {'t': int(time.time()), 'r': json.dumps({'error': 'interrupted by restart'})})
-        finally:
-            conn.close()
+        close_interrupted(db, scans=timers)
         self.alerts_wake = threading.Event()
         # serve() makes the folder analyses in a process of their own (folderwork.py); a test's App makes them here, where its mocks reach
         self.folder_worker = folderwork.Worker() if timers else None
-        if timers:
-            threading.Thread(target=self._schedule, args=(scan_interval,), name='scheduler', daemon=True).start()
-            threading.Thread(target=self._nightly, name='nightly', daemon=True).start()
-            threading.Thread(target=self._alerts, name='alerts', daemon=True).start()
-            threading.Thread(target=self._security, name='security', daemon=True).start()
-            threading.Thread(target=selfupdate.run, kwargs={'wake': self.alerts_wake.set}, name='release-check', daemon=True).start()
-            threading.Thread(target=agentingest.run, args=(self.db, self.alerts_wake.set), name='agent-ingest', daemon=True).start()
-            from . import netconsole          # kernel messages over UDP, when STORAGEFORGE_NETCONSOLE_LISTEN says where: a socket and a thread of its own
-            threading.Thread(target=netconsole.run, args=(self.db, self.alerts_wake.set), name='netconsole', daemon=True).start()
 
     def _alerts(self):
-        self.alerts_wake.wait(30)
-        self.alerts_wake.clear()
-        while True:
-            try:
-                alerts.evaluate(self.db)
-            except Exception:
-                errlog.trace()
-            self.alerts_wake.wait(ALERT_TICK)
-            self.alerts_wake.clear()
+        _repeat(lambda: alerts.evaluate(self.db), _waiter(self.alerts_wake, ALERT_TICK), first=_waiter(self.alerts_wake, 30))
 
     def _security(self):
         """Timelocks that have waited long enough, and hosts due for a reading. Each run on a host can take a while, so not on the alerts thread."""
-        time.sleep(60)
-        while True:
-            try:
-                done = security.tick(self.db)
-                done['infra'] = inframeasure.tick(self.db)
-                done['devices'] = netdevice.tick(self.db)
-                done['netscan'] = netscan.tick(self.db)
-                done['agents'] = agentguard.tick(self.db)      # wipe and stop: each agent checked from outside, over SSH
-                from . import apiread
-                done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
-                if any(done.values()):
-                    self.alerts_wake.set()
-            except Exception:
-                errlog.trace()
-            time.sleep(60)
+        def body():
+            done = security.tick(self.db)
+            done['infra'] = inframeasure.tick(self.db)
+            done['devices'] = netdevice.tick(self.db)
+            done['netscan'] = netscan.tick(self.db)
+            done['agents'] = agentguard.tick(self.db)      # wipe and stop: each agent checked from outside, over SSH
+            from . import apiread
+            done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
+            if any(done.values()):
+                self.alerts_wake.set()
+        _repeat(body, lambda: time.sleep(60), first=lambda: time.sleep(60))
 
     @staticmethod
     def canonical(conn, host: str) -> str:
@@ -550,31 +564,29 @@ class App:
 
     def _nightly(self):
         from . import backup
-        time.sleep(120)                          # let start-up and any first scan settle
-        try:
-            newest = backup.listing()
-            if self.db.dialect == 'sqlite' and (not [b for b in newest if b['kind'] == 'essentials']
-                                                or time.time() - newest[0]['created'] > 86400):
-                self.nightly_once()
-        except Exception:
-            errlog.trace()
-        while True:
+
+        def until_the_hour():
             now = time.localtime()
             wait = ((BACKUP_HOUR - now.tm_hour) % 24) * 3600 - now.tm_min * 60 - now.tm_sec
             time.sleep(wait if wait > 0 else wait + 86400)
+
+        def first():
+            time.sleep(120)                          # let start-up and any first scan settle
             try:
-                self.nightly_once()
+                newest = backup.listing()
+                if self.db.dialect == 'sqlite' and (not [b for b in newest if b['kind'] == 'essentials']
+                                                    or time.time() - newest[0]['created'] > 86400):
+                    self.nightly_once()
             except Exception:
                 errlog.trace()
+            until_the_hour()
+        _repeat(self.nightly_once, until_the_hour, first)
 
     def _schedule(self, interval: int | None):
-        while True:
-            try:
-                for h in self.due_hosts(interval):
-                    self.enqueue(h, 'scheduler')
-            except Exception:
-                errlog.trace()
-            time.sleep(min(interval or SCHEDULE_TICK, SCHEDULE_TICK))
+        def body():
+            for h in self.due_hosts(interval):
+                self.enqueue(h, 'scheduler')
+        _repeat(body, lambda: time.sleep(min(interval or SCHEDULE_TICK, SCHEDULE_TICK)))
 
 
 class _FromProxy:
@@ -3199,6 +3211,31 @@ def planner_activity(c, host: str) -> dict:
             'unreadable': acc['denied_total'] if acc else None, 'access': acc['access'] if acc else None}
 
 
+def start_loops(core: App, web, scan_interval: int | None, rotation: tuple) -> None:
+    """Every periodic loop of the controller, started here and only from serve(): a test's App starts none (tests/test_app_timers.py).
+    rotation: the session secret and the audit call the key rotation takes (rotate_keys.run)."""
+    from . import netconsole          # kernel messages over UDP, when STORAGEFORGE_NETCONSOLE_LISTEN says where: a socket and a thread of its own
+
+    def reap_consoles():
+        from . import console
+        console.reap()
+    wake = core.alerts_wake.set
+    loops = {
+        'scheduler': lambda: core._schedule(scan_interval),
+        'nightly': core._nightly,
+        'alerts': core._alerts,
+        'security': core._security,
+        'release-check': lambda: selfupdate.run(wake=wake),
+        'agent-ingest': lambda: agentingest.run(core.db, wake),
+        'netconsole': lambda: netconsole.run(core.db, wake),
+        'key-rotation': lambda: rotate_keys.run(core.db, web, *rotation),      # serve() ran the first look before this
+        'filemap-warm': lambda: _repeat(web.warm_filemap, _waiter(core.scan_done)),
+        'console-reaper': lambda: _repeat(reap_consoles, lambda: time.sleep(30), first=lambda: time.sleep(30)),
+    }
+    for name, loop in loops.items():
+        threading.Thread(target=loop, name=name, daemon=True).start()
+
+
 def serve(db: Database, host: str, port: int, scan_interval: int | None, parallel: int = 4):
     from waitress import serve as waitress_serve
     server_lock = reset.hold_server_lock(db)     # noqa: F841  a reset refuses while this is held; freed when the process ends
@@ -3207,11 +3244,6 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
         site.ensure(conn)
         if not users.count(conn):
             print('warning: no web users yet; create one with: storageforge-index user add <name>', file=sys.stderr)
-        stale = conn.all("SELECT scan_id FROM scans WHERE status = 'running'")   # killed by the last shutdown
-        if stale:
-            conn.execute(f"UPDATE scans SET status = 'failed', finished_at = {db.ts(':now')} WHERE status = 'running'",
-                         {'now': int(time.time())})
-            print(f'marked {len(stale)} interrupted scan(s) as failed', file=sys.stderr)
     finally:
         conn.close()
     secure = os.environ.get('STORAGEFORGE_COOKIE_SECURE', '0').lower() in ('1', 'true', 'yes')
@@ -3253,27 +3285,8 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
         rotate_keys.tick(db, web, session_master, rotate_audit)
     except Exception:
         errlog.trace()
-    threading.Thread(target=rotate_keys.run, args=(db, web, session_master, rotate_audit), name='key-rotation', daemon=True).start()
-
-    def warm():
-        while True:
-            try:
-                web.warm_filemap()
-            except Exception:
-                errlog.trace()
-            web_core.scan_done.wait()
-            web_core.scan_done.clear()
-    threading.Thread(target=warm, name='filemap-warm', daemon=True).start()
+    start_loops(web_core, web, scan_interval, (session_master, rotate_audit))
     print(f'StorageForge {__version__} listening on http://{host}:{port}', file=sys.stderr, flush=True)
-    def reap_consoles():
-        from . import console
-        while True:
-            time.sleep(30)
-            try:
-                console.reap()
-            except Exception:
-                errlog.trace()
-    threading.Thread(target=reap_consoles, name='console-reaper', daemon=True).start()
     # 8 for the app, and room for the open consoles, each of which holds a thread while it waits for output. Waitress takes 100 connections
     # by default and keeps an idle one 120 s, so the 101st browser tab waited, unanswered, for someone else to leave (tests/stress/hammer.py at
     # 128 clients): 500, and an idle connection closed after 30 s, which a browser reopens without anyone seeing
