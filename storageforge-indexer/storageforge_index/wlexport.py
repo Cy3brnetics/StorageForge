@@ -332,6 +332,18 @@ PROXMOX_VERSION = '3.0.1-rc4'       # telmate/proxmox: its 3.0 releases are all 
 PVE_ATTRS = {'--ciuser': 'ciuser', '--ipconfig0': 'ipconfig0', '--nameserver': 'nameserver', '--searchdomain': 'searchdomain'}
 
 
+def _snippet_storage(conn, host: str) -> str | None:
+    """The storage of a Proxmox node a pve-vm step's script writes its snippets to when snippet_storage is empty, as the plan check
+    names it from the node's last reading: the first active storage, by name, whose content holds snippets. None without a reading or
+    such a storage."""
+    if conn is None:
+        return None
+    from . import inframeasure
+    node = (inframeasure.reading(conn, host) or {}).get('proxmox_node') or {}
+    holding = sorted(s['name'] for s in node.get('storages') or [] if 'snippets' in (s.get('content') or []) and s.get('active'))
+    return holding[0] if holding else None
+
+
 def _proxmox(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
     """A pve-vm step as a proxmox_vm_qemu: what qm create makes, and for a cloud image the qm set options the step's script sets
     (cloudinit's pve-native flavour). A template is the snippets the script writes, set as cicustom: their text is in locals, rendered as
@@ -371,16 +383,25 @@ def _proxmox(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
         if _templated(i):
             t = _rendered(conn, i, 'tf-pve', hashed)
             if 'files' in t:
-                store = p.get('snippet_storage') or 'local'
-                stem = f'sf-{p["vmid"]}-{i["name"]}' if str(p.get('vmid') or '').isdigit() else f'sf-{i["name"]}'
+                store = p.get('snippet_storage') or _snippet_storage(conn, i['host'])
+                fixed = str(p.get('vmid') or '').isdigit()
+                stem = f'sf-{p["vmid"]}-{i["name"]}' if fixed else f'sf-{i["name"]}'
                 net = t['files']['network-config'] is not None
                 snippets = [('attr', f'{rid}_user_data', t['files']['user-data'])] + ([('attr', f'{rid}_network_config', t['files']['network-config'])] if net else [])
                 out.append(_block('locals', snippets))
-                attrs.append(('attr', 'cicustom', f'user={store}:snippets/{stem}-user.yaml' + (f',network={store}:snippets/{stem}-net.yaml' if net else '')))
-                said += t['notes'] + [('comment', f'cicustom names snippets that must be on {i["host"]} before apply: local.{rid}_user_data goes to {store}:snippets/{stem}-user.yaml'
-                                                  + (f' and local.{rid}_network_config to {store}:snippets/{stem}-net.yaml' if net else '')
-                                                  + ", root's alone. The plan's script writes them itself"
-                                                  + ('' if p.get('snippet_storage') else ', on the first storage of the node that holds snippets'))]
+                put = store or 'STORAGE'
+                attrs.append(('attr', 'cicustom', f'user={put}:snippets/{stem}-user.yaml' + (f',network={put}:snippets/{stem}-net.yaml' if net else '')))
+                where = (f'cicustom names snippets that must be on {i["host"]} before apply: local.{rid}_user_data goes to {put}:snippets/{stem}-user.yaml'
+                         + (f' and local.{rid}_network_config to {put}:snippets/{stem}-net.yaml' if net else '') + ", root's alone")
+                if not store:
+                    where += (f'. No storage of {i["host"]} is known to hold snippets: put one whose content holds snippets in place of STORAGE, '
+                              'or set the step\'s snippet storage and export again')
+                elif fixed:
+                    where += ". The plan's script writes the same files there itself"
+                else:
+                    where += (f". The plan's script names its files sf-VMID-{i['name']}-user.yaml with the VMID it chooses, so this export expects you to put "
+                              'them at the cicustom path')
+                said += t['notes'] + [('comment', where)]
                 blocks.append(('block', 'lifecycle', [('attr', 'ignore_changes', [f'{REF}cicustom'])]))
             else:
                 said += _cannot(i, t, 'This VM gets only the login')

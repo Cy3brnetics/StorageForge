@@ -389,6 +389,7 @@ class Export(Base):
             self.assertNotIn(key, vm['attrs'])
 
     def test_a_template_is_its_snippets_as_cicustom(self):
+        self.node()
         saved = self.saved(templ())
         blocks, text = self.export(saved)
         vm = next(b for kind, lab, b in blocks if kind == 'resource' and lab == ['proxmox_vm_qemu', 'nas_app_01'])
@@ -409,6 +410,30 @@ class Export(Base):
                       'local.nas_app_01_network_config to local:snippets/sf-106-app-01-net.yaml', text)
         other = self.export(self.saved(templ(snippet_storage='shared', vmid='')))[1]
         self.assertIn('cicustom = "user=shared:snippets/sf-app-01-user.yaml,network=shared:snippets/sf-app-01-net.yaml"', other)
+        self.assertIn("The plan's script names its files sf-VMID-app-01-user.yaml with the VMID it chooses", other)
+        self.assertIn("The plan's script writes the same files there itself", text)
+
+    def test_without_a_snippet_storage_the_export_takes_the_one_the_check_names(self):
+        self.node({**NO_SNIPPETS, 'storages': NO_SNIPPETS['storages'] + [
+            {'name': 'zz-snips', 'type': 'dir', 'active': True, 'content': ['snippets']},
+            {'name': 'nfs-snips', 'type': 'nfs', 'active': True, 'content': ['snippets']},
+            {'name': 'aa-off', 'type': 'dir', 'active': False, 'content': ['snippets']}]})
+        blocks, text = self.export(self.saved(templ()))
+        vm = next(b for kind, lab, b in blocks if kind == 'resource' and lab[0] == 'proxmox_vm_qemu')
+        self.assertEqual(vm['attrs']['cicustom'], 'user=nfs-snips:snippets/sf-106-app-01-user.yaml,network=nfs-snips:snippets/sf-106-app-01-net.yaml')
+        self.assertIn('go to nfs-snips:snippets/sf-106-app-01-user.yaml', ' '.join(t for _, t in self.items(templ())), 'the check names the same')
+
+    def test_with_no_storage_known_to_hold_snippets_cicustom_says_to_choose_one(self):
+        for reading in (None, NO_SNIPPETS):
+            with self.subTest(reading=bool(reading)):
+                if reading:
+                    self.node(reading)
+                blocks, text = self.export(self.saved(templ()))
+                vm = next(b for kind, lab, b in blocks if kind == 'resource' and lab[0] == 'proxmox_vm_qemu')
+                self.assertTrue(vm['attrs']['cicustom'].startswith('user=STORAGE:snippets/sf-106-app-01-user.yaml'))
+                self.assertNotIn('local:snippets', text)
+                self.assertIn('put one whose content holds snippets in place of STORAGE', text)
+                self.assertNotIn("The plan's script writes", text)
 
     def test_puppet_still_leaves_it_out(self):
         from storageforge_index import wlexport
