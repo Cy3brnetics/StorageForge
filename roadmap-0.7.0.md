@@ -207,6 +207,7 @@ The design, with the commit order and the questions its major checkpoints decide
 | :--- | :--- |
 | **Better behaviour is allowed when copies are combined,** as long as it stays backwards compatible (rule 1) | 2026-11-26, the owner |
 | **What StorageForge makes on a host outlives the controller** (rule 2, and [Concepts](docs/concepts.md#the-rules) rule 16) | 2026-11-26, the owner |
+| **An exported VM ignores changes to its cloud-init seed** (`lifecycle { ignore_changes }` on the seed and the domain), so the CT-10a fix, a new template version or another controller never replaces a running VM; a new seed means rebuilding the VM on purpose | 2026-11-27, the owner |
 | **Cloud-init templates are added as 0.6.10,** before the 0.7.0 release | 2026-11-26, the owner |
 | **0.6.9 leaves the secure channels alone:** BE-82 (the two Python Noise implementations) and BE-83 (the enclave's own Noise code) are not done before 1.0. The duplication stays, and the enclave image keeps its digest | 2026-11-26, the owner |
 | **The enclave's RSA blinding fix (BE-86) goes in 0.6.9** even though it changes the enclave image: a security fix, unlike the Noise items | 2026-11-27, the owner |
