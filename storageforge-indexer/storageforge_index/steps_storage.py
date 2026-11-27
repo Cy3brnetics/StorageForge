@@ -412,11 +412,18 @@ ANSIBLE_HEAD = 'set -u; STAMP=$(date +%Y%m%d-%H%M%S); TODAY=$(date +%F)\n' + cha
     'human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "$1 B"; }\n')
 
 
+# An exported step's task is changed when act printed a line, which starts with 'changed: ' (Ansible's match test is anchored).
+ANSIBLE_CHANGED = "sf_out.stdout_lines | select('match', 'changed: ') | list | length > 0"
+
+
 def ansible_run(t: dict, fn: str, bash: str = BASH, helpers: tuple = ('dev_guard',), more: list | tuple = ()) -> dict:
     """The task that runs the step's own Bash function fn with its parameters (as the plan's script passes them, then more),
-    carrying bash, the head and the helpers it names from the change script. The destructive gate is added by changes."""
+    carrying bash, the head and the helpers it names from the change script. The destructive gate is added by changes.
+    The task counts as changed only when a line starts with act's 'changed: ', so a path that holds the word does not count."""
     call = ' '.join(shlex.quote(w) for w in [*changes.words_of(t['params'], changes.ARGS[t['type']]), *more])
-    return changes.shell_task(t, ANSIBLE_HEAD + changes.bash_fn(changes.CHANGE_BODY_3, *helpers) + bash + f'\n{fn} {call}\n')
+    task = changes.shell_task(t, ANSIBLE_HEAD + changes.bash_fn(changes.CHANGE_BODY_3, *helpers) + bash + f'\n{fn} {call}\n')
+    task['changed_when'] = ANSIBLE_CHANGED
+    return task
 
 
 def ansible_wipe(dev: str, method: str) -> str:

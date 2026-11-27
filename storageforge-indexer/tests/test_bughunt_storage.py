@@ -93,6 +93,23 @@ class AnsibleExport(Stubs):
         self.assertEqual(again.returncode, 0)
         self.assertNotIn('changed', again.stdout)
 
+    def test_secure_delete_rerun_of_a_path_holding_changed_is_not_changed(self):
+        # the task counts act's 'changed: ' lines, not the word anywhere, so a rerun on such a path stays unchanged
+        f = self.tmp / 'changed-logs'
+        f.write_text('x')
+        t = {'type': 'secure-delete', 'host': 'nas', 'params': {'path': str(f), 'method': 'unlink'}}
+        self.assertEqual(steps_storage._ansible_secure_delete(t)['changed_when'], steps_storage.ANSIBLE_CHANGED)
+
+        def changed(out):  # what ANSIBLE_CHANGED evaluates to: Ansible's match test is re.match on each line
+            return any(re.match('changed: ', line) for line in out.splitlines())
+        first = self.secure_delete(str(f), 'unlink')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(changed(first.stdout), first.stdout)
+        again = self.secure_delete(str(f), 'unlink')
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn('changed-logs', again.stdout)
+        self.assertFalse(changed(again.stdout), again.stdout)
+
     def test_storage_exports_run_the_steps_own_functions(self):
         # the task carries the step's Bash function and calls it, with the change script's helpers, instead of a second copy
         for kind, params, fn in (
@@ -105,7 +122,7 @@ class AnsibleExport(Stubs):
             cmd = task['ansible.builtin.shell']['cmd']
             self.assertIn(f'\n{fn}() {{', cmd, kind)
             self.assertRegex(cmd, rf'\n{fn} [^\n]+\n$', kind)
-            self.assertIn("'changed' in sf_out.stdout", task['changed_when'], kind)
+            self.assertEqual(steps_storage.ANSIBLE_CHANGED, task['changed_when'], kind)
             r = subprocess.run(['bash', '-n'], input=cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, kind + r.stderr)
         for kind, params in (('format', dict(device='/dev/sdb1', fstype='ext4', secure_wipe='random', confirm='/dev/sdb1')),
