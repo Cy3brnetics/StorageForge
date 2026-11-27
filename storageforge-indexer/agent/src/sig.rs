@@ -247,6 +247,11 @@ pub fn sign(key: &SigningKey, namespace: &str, message: &[u8]) -> String {
     out
 }
 
+/// `bytes` in lower-case hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The lower-case hex sha256 of `bytes`: how a manifest names a descriptor and a descriptor names its program.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()

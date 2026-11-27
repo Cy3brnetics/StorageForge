@@ -24,12 +24,7 @@ const EVERY: u64 = 60;
 const SSH_EVERY: u64 = 10;
 
 fn read(path: &Path) -> String {
-    use std::io::Read;
-    let mut out = String::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(1 << 20).read_to_string(&mut out);
-    }
-    out
+    hostread::read_capped(path, 1 << 20)
 }
 
 fn disks(host: &Path) -> BTreeSet<String> {

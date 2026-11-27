@@ -19,12 +19,7 @@ const EVERY: u64 = 60;
 const LOOK: u64 = 5;
 
 fn read(path: &str) -> String {
-    use std::io::Read;
-    let mut out = String::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(16 << 20).read_to_string(&mut out);
-    }
-    out
+    hostread::read_capped(path, 16 << 20)
 }
 
 fn clients() -> BTreeMap<(String, String), u32> {

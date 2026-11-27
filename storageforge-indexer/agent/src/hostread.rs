@@ -5,8 +5,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::path::Path;
 
 use serde::Serialize;
+
+/// The text of a file, at most `most` bytes of it, or nothing where it cannot be opened or read: each plugin passes its own limit.
+pub fn read_capped(path: impl AsRef<Path>, most: u64) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(most).read_to_string(&mut out);
+    }
+    out
+}
+
+/// The host's whole disks by name, from its /sys/block (`sys_block`): what storageforge-agentctl hands the container for the `disks`
+/// device class, and what the disks plugin then reads, so the two stay one list. Not loop, RAM, device-mapper, md, optical, floppy or
+/// network block devices; names of at most 32 letters and digits, sorted, at most 64 of them.
+pub fn whole_disks(sys_block: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(sys_block)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"].iter().any(|p| n.starts_with(p)))
+                .filter(|n| n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out.truncate(64);
+    out
+}
 
 /// The first line of /proc/stat: the time the CPUs spent, (busy, total), in ticks.
 pub fn cpu_ticks(stat: &str) -> Option<(u64, u64)> {
@@ -292,6 +321,21 @@ mod tests {
         assert_eq!(clients[&("smb".to_string(), "10.0.0.9".to_string())], 2);
         assert_eq!(clients[&("nfs".to_string(), "10.0.0.8".to_string())], 1);
         assert!(tcp_sockets("header\ngarbage line\n").is_empty());
+    }
+
+    #[test]
+    fn a_capped_read_and_the_whole_disks() {
+        let root = std::env::temp_dir().join(format!("sfhostread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["nvme0n1", "sda", "loop0", "dm-0", "md127", "sr0", "zram0", "a-b"] {
+            std::fs::create_dir_all(root.join("block").join(d)).unwrap();
+        }
+        assert_eq!(whole_disks(&root.join("block")), ["nvme0n1", "sda"]);
+        assert!(whole_disks(&root.join("absent")).is_empty());
+        std::fs::write(root.join("f"), "0123456789").unwrap();
+        assert_eq!(read_capped(root.join("f"), 4), "0123");
+        assert_eq!(read_capped(root.join("absent"), 4), "");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

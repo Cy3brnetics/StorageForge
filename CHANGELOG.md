@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Internal
+- The agent's disks, files, health and network plugins read a file up to their own size limit with `hostread::read_capped`, and the disks plugin and storageforge-agentctl take the host's whole disks from one `hostread::whole_disks`, so the devices handed to the container and the ones the plugin reads stay one list. The health plugin keeps its wider disk list, which includes md and device-mapper devices. The plugins and the agent tell the time with `pluginside::now`, and the agent's key file and journal reader write hex with one `sig::hex`. The plugin programs' digests change with the rebuild (BE-81).
+
 ## 0.6.8 — 2026-11-27
 
 The seventh version of the [0.7.0 roadmap](roadmap-0.7.0.md): generated scripts. The Ansible exports of the partition, wipe, secure-delete and archive steps run the steps' own Bash, so a playbook checks what the plan's script checks. The WebDAV, S3 and rclone serve shares write their login file and serve unit through one pair of helpers, the iSCSI, NBD and NVMe over TCP shares share their image file and blank-disk decision, the ClamAV quarantine and the threat kill move a file into quarantine one way, and every generated script installs packages through one function it carries whole. A threat kill with "quarantine its program" no longer follows a symlinked folder to a system file. NBD and NVMe over TCP shares restart once at their next deploy, and ClamAV shows as not deployed until it is deployed again. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each; **not lab-tested**. One browser test stalled under load in the PostgreSQL heavy run and passed when run again, as browser tests have since 0.6.2.

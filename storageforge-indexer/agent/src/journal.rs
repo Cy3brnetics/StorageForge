@@ -16,6 +16,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use crate::sig::hex;
+
 const SIGNATURE: &[u8; 8] = b"LPKSHHRH";
 const HEADER_MIN: u64 = 208;
 const INCOMPATIBLE_XZ: u32 = 1;
@@ -45,10 +47,6 @@ fn le64(b: &[u8], at: usize) -> u64 {
 
 fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// What a journal file's header says, as far as reading needs it.

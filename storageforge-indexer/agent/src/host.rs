@@ -208,19 +208,7 @@ impl Host {
 
     /// The host's whole disks, as devices: what the `disks` device class means here.
     pub fn disks(&self) -> Vec<String> {
-        let mut out: Vec<String> = match std::fs::read_dir(self.at("/sys/block")) {
-            Ok(entries) => entries
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"].iter().any(|p| n.starts_with(p)))
-                .filter(|n| n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .map(|n| format!("/dev/{n}"))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        out.sort();
-        out.truncate(64);
-        out
+        crate::hostread::whole_disks(&self.at("/sys/block")).into_iter().map(|n| format!("/dev/{n}")).collect()
     }
 }
 

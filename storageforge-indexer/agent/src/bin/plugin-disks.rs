@@ -19,6 +19,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use storageforge_agent::hostread;
 use storageforge_agent::journal::Reader;
 use storageforge_agent::pluginside::Agent;
 use storageforge_agent::smart;
@@ -28,28 +29,12 @@ const LOOK: u64 = 10;
 const MOST_LINES: usize = 50;
 
 fn read(path: &Path) -> String {
-    use std::io::Read;
-    let mut out = String::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(64 << 10).read_to_string(&mut out);
-    }
-    out
+    hostread::read_capped(path, 64 << 10)
 }
 
 /// The host's whole disks, as storageforge-agentctl gives them to the container (`/dev/NAME`).
 fn disks(host: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(host.join("sys/block"))
-        .map(|d| {
-            d.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"].iter().any(|p| n.starts_with(p)))
-                .filter(|n| n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort();
-    out.truncate(64);
-    out
+    hostread::whole_disks(&host.join("sys/block"))
 }
 
 #[repr(C)]

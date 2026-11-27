@@ -19,7 +19,7 @@ use ed25519_dalek::SigningKey;
 use rand_core::RngCore;
 use zeroize::Zeroizing;
 
-use crate::sig;
+use crate::sig::{self, hex};
 
 pub const KEY_FILE: &str = "agent_key";
 pub const PUBLIC_FILE: &str = "agent_key.pub";
@@ -50,10 +50,6 @@ pub fn write_whole(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> 
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn unhex(text: &str) -> Option<[u8; 32]> {

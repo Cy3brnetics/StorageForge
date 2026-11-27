@@ -374,9 +374,7 @@ pub enum Ended {
     Failed(String),
 }
 
-pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+pub use crate::pluginside::now;
 
 /// Runs a loaded plugin until it ends: says hello, takes what it reports into `outbox`, and kills it the moment it steps outside
 /// the protocol. `log` gets lines for the agent's own log.

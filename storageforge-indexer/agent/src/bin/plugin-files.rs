@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{json, Value};
+use storageforge_agent::hostread;
 use storageforge_agent::pluginside::{now, Agent};
 
 const EVERY: u64 = 5;
@@ -58,12 +59,7 @@ const MASK: u64 = FAN_CLOSE_WRITE | FAN_CLOSE_NOWRITE | FAN_MOVED_FROM | FAN_MOV
 const LOCAL: [&str; 12] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "jfs", "vfat", "exfat", "ntfs3"];
 
 fn read(path: &Path) -> String {
-    use std::io::Read;
-    let mut out = String::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(4 << 20).read_to_string(&mut out);
-    }
-    out
+    hostread::read_capped(path, 4 << 20)
 }
 
 fn unoctal(s: &str) -> String {
