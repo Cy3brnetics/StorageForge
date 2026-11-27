@@ -1,0 +1,2 @@
+#cloud-config
+{"hostname": "nas-fedora", "preserve_hostname": false, "growpart": {"mode": "off"}, "users": [{"name": "gabe", "shell": "/bin/bash", "lock_passwd": true, "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop"], "sudo": "ALL=(ALL) NOPASSWD:ALL"}]}

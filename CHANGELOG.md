@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Internal
+- Golden files of the cloud-init each writer makes before templates: the seed of vm-create (by sudo, image and guest agent) and of os-install (by host keys, carried mounts and network), made by running their own Bash with fixed inputs, pve-vm's qm options, and the Terraform export's user_data. A plan saved before templates, with one step of every kind, keeps each step's plan_hash and, for every step but vm-create and os-install, its line in the plan script (CT-01a).
+
 ## 0.6.9 — 2026-11-27
 
 The eighth version of the [0.7.0 roadmap](roadmap-0.7.0.md): the agent and the key enclave. The agent's plugin programs take their capped file read, disk list, clock and hex from the agent library, and the key enclave signs with RSA keys using blinding, which reduces what a signature's timing can reveal (RUSTSEC-2023-0071 stays open until rsa 0.10; use ed25519 keys in the enclave). **The enclave image changed: rebuild it and sign it again with the release key** (`enclave/image/build.sh`, then `enclave/image/sign.sh`); its new checksums are in `enclave/image/SHA256SUMS` and `SHA256SUMS.arm64`. Built and unit-tested on SQLite and PostgreSQL 16, light, medium and heavy on each; **not lab-tested**. Three browser-test stalls under load in the heavy runs passed when run again, as browser tests have since 0.6.2.

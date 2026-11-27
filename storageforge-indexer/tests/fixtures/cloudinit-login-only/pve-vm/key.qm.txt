@@ -1,0 +1,6 @@
+qm status 106
+qm help create
+qm create 106 --name app-01 --memory 2048 --cores 2 --net0 virtio,bridge=vmbr0 --scsihw virtio-scsi-single --ostype l26 --agent 1 --boot order=scsi0 --scsi0 local-lvm:0,import-from=$TMP/debian-13-genericcloud-amd64.qcow2
+qm resize 106 scsi0 32G
+qm set 106 --ide2 local-lvm:cloudinit --ciuser admin --ipconfig0 ip=dhcp --serial0 socket --vga serial0
+qm set 106 --sshkeys $TMP/key.pub

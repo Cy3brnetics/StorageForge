@@ -1,0 +1,1876 @@
+{
+ "name": "old plan",
+ "notes": "",
+ "tasks": [
+  {
+   "host": "nas",
+   "id": "t1",
+   "note": "",
+   "params": {
+    "from_host": "pc",
+    "homes": true
+   },
+   "type": "accounts"
+  },
+  {
+   "host": "nas",
+   "id": "t2",
+   "note": "",
+   "params": {
+    "profile": "snap",
+    "rules": "note"
+   },
+   "type": "apparmor-local"
+  },
+  {
+   "host": "nas",
+   "id": "t3",
+   "note": "",
+   "params": {
+    "mode": "enforce",
+    "profile": "snap"
+   },
+   "type": "apparmor-mode"
+  },
+  {
+   "host": "nas",
+   "id": "t4",
+   "note": "",
+   "params": {
+    "proxy": "defaults",
+    "state": "present"
+   },
+   "type": "apt-proxy"
+  },
+  {
+   "host": "nas",
+   "id": "t5",
+   "note": "",
+   "params": {
+    "codec": "zstd-ultra",
+    "compress_host": "pc",
+    "dest": "/srv/data",
+    "path": "/srv/data",
+    "trash_source": true,
+    "verify": true
+   },
+   "type": "archive"
+  },
+  {
+   "host": "nas",
+   "id": "t6",
+   "note": "",
+   "params": {
+    "archive": "/srv/data",
+    "dest": "/srv/data",
+    "verify_checksum": true
+   },
+   "type": "archive-extract"
+  },
+  {
+   "host": "nas",
+   "id": "t7",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "target": "/srv/data",
+    "wipe": true
+   },
+   "type": "btrfs-add"
+  },
+  {
+   "host": "nas",
+   "id": "t8",
+   "note": "",
+   "params": {
+    "data": "single",
+    "metadata": "single",
+    "target": "/srv/data"
+   },
+   "type": "btrfs-balance"
+  },
+  {
+   "host": "nas",
+   "id": "t9",
+   "note": "",
+   "params": {
+    "target": "/srv/data"
+   },
+   "type": "btrfs-quota"
+  },
+  {
+   "host": "nas",
+   "id": "t10",
+   "note": "",
+   "params": {
+    "dusage": "4096",
+    "musage": "4096",
+    "target": "/srv/data"
+   },
+   "type": "btrfs-reclaim"
+  },
+  {
+   "host": "nas",
+   "id": "t11",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "target": "/srv/data"
+   },
+   "type": "btrfs-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t12",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "old": "/dev/sdb",
+    "target": "/srv/data",
+    "wipe": true
+   },
+   "type": "btrfs-replace"
+  },
+  {
+   "host": "nas",
+   "id": "t13",
+   "note": "",
+   "params": {
+    "devid": "4096",
+    "target": "/srv/data"
+   },
+   "type": "btrfs-resize"
+  },
+  {
+   "host": "nas",
+   "id": "t14",
+   "note": "",
+   "params": {
+    "dest": "/srv/data",
+    "dest_host": "pc",
+    "parent": "/srv/data",
+    "source": "/srv/data"
+   },
+   "type": "btrfs-send"
+  },
+  {
+   "host": "nas",
+   "id": "t15",
+   "note": "",
+   "params": {
+    "port": "4096",
+    "site": "snap",
+    "state": "present"
+   },
+   "type": "caddy-route"
+  },
+  {
+   "host": "nas",
+   "id": "t16",
+   "note": "",
+   "params": {
+    "servers": "yes"
+   },
+   "type": "chrony-nts"
+  },
+  {
+   "host": "nas",
+   "id": "t17",
+   "note": "",
+   "params": {
+    "secret": "snap",
+    "state": "present"
+   },
+   "type": "cloudflare-tunnel"
+  },
+  {
+   "host": "nas",
+   "id": "t18",
+   "note": "",
+   "params": {
+    "from_host": "pc"
+   },
+   "type": "config-files"
+  },
+  {
+   "host": "nas",
+   "id": "t19",
+   "note": "",
+   "params": {
+    "binds": "/srv/a:/data",
+    "image": "nginx:1",
+    "name": "snap",
+    "network": "snap",
+    "publish": "127.0.0.1:8080:80/tcp",
+    "restart": "no",
+    "runtime": "docker"
+   },
+   "type": "container"
+  },
+  {
+   "host": "nas",
+   "id": "t20",
+   "note": "",
+   "params": {
+    "compositor": "niri",
+    "profile": "snap",
+    "user": "root"
+   },
+   "type": "desktop-profile"
+  },
+  {
+   "host": "nas",
+   "id": "t21",
+   "note": "",
+   "params": {
+    "group": "root",
+    "mode": "0755",
+    "owner": "root",
+    "path": "/srv/data"
+   },
+   "type": "dir"
+  },
+  {
+   "host": "nas",
+   "id": "t22",
+   "note": "",
+   "params": {
+    "dest": "/srv/data",
+    "fix_boot": true,
+    "format": "qcow2",
+    "source_dev": "/dev/sdb"
+   },
+   "type": "disk-image"
+  },
+  {
+   "host": "nas",
+   "id": "t23",
+   "note": "",
+   "params": {
+    "data_root": "/srv/data",
+    "live_restore": "on",
+    "log_driver": "json-file",
+    "log_max_file": "4096",
+    "log_max_size": "10m",
+    "move_data": true,
+    "registry_mirrors": "https://m.example",
+    "storage_driver": "overlay2"
+   },
+   "type": "docker-daemon"
+  },
+  {
+   "host": "nas",
+   "id": "t24",
+   "note": "",
+   "params": {
+    "device": "/dev/sdb",
+    "read_ahead": "4096",
+    "scheduler": "none",
+    "spindown": "off",
+    "write_cache": "on"
+   },
+   "type": "drive-tune"
+  },
+  {
+   "host": "nas",
+   "id": "t25",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "method": "zero",
+    "passes": "1",
+    "wipe_table": true
+   },
+   "type": "drive-wipe"
+  },
+  {
+   "host": "nas",
+   "id": "t26",
+   "note": "",
+   "params": {
+    "compositor": "niri",
+    "installer_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "terminal": "ghostty",
+    "user": "root",
+    "version": "snap"
+   },
+   "type": "dux-install"
+  },
+  {
+   "host": "nas",
+   "id": "t27",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "fstype": "ext4",
+    "label": "data",
+    "mkfs": "",
+    "secure_wipe": "zero",
+    "wipe": true
+   },
+   "type": "format"
+  },
+  {
+   "host": "nas",
+   "id": "t28",
+   "note": "",
+   "params": {
+    "clients": "10.0.0.0/24,10.0.1.0/24",
+    "iface": "eth0",
+    "name": "data",
+    "ports": "445,139",
+    "rollback": "4096",
+    "service": "smb",
+    "state": "present"
+   },
+   "type": "fw-fence"
+  },
+  {
+   "host": "nas",
+   "id": "t29",
+   "note": "",
+   "params": {
+    "action": "allow",
+    "hook": "input",
+    "iface": "eth0",
+    "port": "8080",
+    "proto": "tcp",
+    "rollback": "4096",
+    "source": "10.0.0.0/24",
+    "state": "present"
+   },
+   "type": "fw-rule"
+  },
+  {
+   "host": "nas",
+   "id": "t30",
+   "note": "",
+   "params": {
+    "container": "snap",
+    "runtime": "docker",
+    "service": "snap",
+    "stack": "snap",
+    "unit": "nginx.service",
+    "wait": "4096"
+   },
+   "type": "image-update"
+  },
+  {
+   "host": "nas",
+   "id": "t31",
+   "note": "",
+   "params": {
+    "allow_from": "10.0.0.0/24,10.0.1.0/24",
+    "autostart": true,
+    "cpus": "4096",
+    "image": "yes",
+    "labels": "yes",
+    "memory_mb": "4096",
+    "name": "vm1",
+    "nesting": true,
+    "network": "snap",
+    "pool": "snap",
+    "profiles": "yes",
+    "publish": "127.0.0.1:8080:80/tcp",
+    "type": "container"
+   },
+   "type": "incus"
+  },
+  {
+   "host": "nas",
+   "id": "t32",
+   "note": "",
+   "params": {
+    "duration": "yes",
+    "ip": "10.0.0.0/24",
+    "jail": "snap",
+    "reason": "note",
+    "state": "banned",
+    "tool": "crowdsec"
+   },
+   "type": "ips-decision"
+  },
+  {
+   "host": "nas",
+   "id": "t33",
+   "note": "",
+   "params": {
+    "label": "data",
+    "target": "/srv/data"
+   },
+   "type": "label"
+  },
+  {
+   "host": "nas",
+   "id": "t34",
+   "note": "",
+   "params": {
+    "address": "10.0.0.0/24",
+    "autostart": true,
+    "bridge": "eth0",
+    "dhcp": "10.0.0.100-10.0.0.200",
+    "mode": "nat",
+    "name": "snap",
+    "restart": true,
+    "state": "present"
+   },
+   "type": "libvirt-network"
+  },
+  {
+   "host": "nas",
+   "id": "t35",
+   "note": "",
+   "params": {
+    "autostart": true,
+    "name": "snap",
+    "path": "/srv/data",
+    "source": "tank/data",
+    "state": "present",
+    "type": "dir"
+   },
+   "type": "libvirt-pool"
+  },
+  {
+   "host": "nas",
+   "id": "t36",
+   "note": "",
+   "params": {
+    "device": "/dev/sdb",
+    "new_secret": "snap",
+    "secret": "snap"
+   },
+   "type": "luks-add-key"
+  },
+  {
+   "host": "nas",
+   "id": "t37",
+   "note": "",
+   "params": {
+    "name": "snap"
+   },
+   "type": "luks-close"
+  },
+  {
+   "host": "nas",
+   "id": "t38",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "crypttab": "noauto",
+    "device": "/dev/sdb",
+    "name": "snap",
+    "open": true,
+    "secret": "snap",
+    "wipe": true
+   },
+   "type": "luks-format"
+  },
+  {
+   "host": "nas",
+   "id": "t39",
+   "note": "",
+   "params": {
+    "crypttab": "noauto",
+    "device": "/dev/sdb",
+    "name": "snap",
+    "secret": "snap"
+   },
+   "type": "luks-open"
+  },
+  {
+   "host": "nas",
+   "id": "t40",
+   "note": "",
+   "params": {
+    "lv": "snap",
+    "size": "10G",
+    "vg": "snap"
+   },
+   "type": "lvm-extend"
+  },
+  {
+   "host": "nas",
+   "id": "t41",
+   "note": "",
+   "params": {
+    "fstype": "ext4",
+    "label": "data",
+    "lv": "snap",
+    "size": "10G",
+    "vg": "snap"
+   },
+   "type": "lvm-lv"
+  },
+  {
+   "host": "nas",
+   "id": "t42",
+   "note": "",
+   "params": {
+    "lv": "snap",
+    "name": "snap",
+    "size": "10G",
+    "vg": "snap"
+   },
+   "type": "lvm-snapshot"
+  },
+  {
+   "host": "nas",
+   "id": "t43",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "devices": "/dev/sdb",
+    "vg": "snap",
+    "wipe": true
+   },
+   "type": "lvm-vg"
+  },
+  {
+   "host": "nas",
+   "id": "t44",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "vg": "snap",
+    "wipe": true
+   },
+   "type": "lvm-vg-extend"
+  },
+  {
+   "host": "nas",
+   "id": "t45",
+   "note": "",
+   "params": {
+    "allow_from": "10.0.0.0/24,10.0.1.0/24",
+    "arch": "amd64",
+    "autostart": true,
+    "bridge": "eth0",
+    "distro": "yes",
+    "labels": "yes",
+    "name": "vm1",
+    "network": "bridge",
+    "ports": "445,139",
+    "release": "yes"
+   },
+   "type": "lxc"
+  },
+  {
+   "host": "nas",
+   "id": "t46",
+   "note": "",
+   "params": {
+    "framework": "apparmor"
+   },
+   "type": "mac-setup"
+  },
+  {
+   "host": "nas",
+   "id": "t47",
+   "note": "",
+   "params": {
+    "confirm": "vm1",
+    "name": "vm1",
+    "runtime": "docker"
+   },
+   "type": "managed-workload-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t48",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "name": "snap",
+    "wipe": true
+   },
+   "type": "md-add"
+  },
+  {
+   "host": "nas",
+   "id": "t49",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "devices": "/dev/sdb",
+    "fstype": "ext4",
+    "label": "data",
+    "level": "raid1",
+    "metadata": "1.2",
+    "name": "snap",
+    "wipe": true
+   },
+   "type": "md-array"
+  },
+  {
+   "host": "nas",
+   "id": "t50",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "devices": "/dev/sdb",
+    "name": "snap",
+    "size": "max",
+    "wipe": true
+   },
+   "type": "md-grow"
+  },
+  {
+   "host": "nas",
+   "id": "t51",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "name": "snap",
+    "old": "/dev/sdb",
+    "wipe": true
+   },
+   "type": "md-replace"
+  },
+  {
+   "host": "nas",
+   "id": "t52",
+   "note": "",
+   "params": {
+    "fsck_pass": "1",
+    "fstype": "btrfs",
+    "options": "defaults",
+    "source": "nas:/srv/data",
+    "subvol": "note",
+    "target": "/srv/data"
+   },
+   "type": "mount"
+  },
+  {
+   "host": "nas",
+   "id": "t53",
+   "note": "",
+   "params": {
+    "options": "defaults",
+    "target": "/srv/data"
+   },
+   "type": "mount-options"
+  },
+  {
+   "host": "nas",
+   "id": "t54",
+   "note": "",
+   "params": {
+    "ca": "snap",
+    "inbound": "note",
+    "lighthouse": true,
+    "lighthouses": "note",
+    "port": "4096",
+    "state": "present"
+   },
+   "type": "nebula"
+  },
+  {
+   "host": "nas",
+   "id": "t55",
+   "note": "",
+   "params": {
+    "address": "10.0.0.0/24",
+    "iface": "eth0",
+    "rollback": "4096",
+    "state": "present"
+   },
+   "type": "net-address"
+  },
+  {
+   "host": "nas",
+   "id": "t56",
+   "note": "",
+   "params": {
+    "address": "10.0.0.0/24",
+    "dhcp": true,
+    "mode": "active-backup",
+    "name": "eth0",
+    "ports": "yes",
+    "rollback": "4096"
+   },
+   "type": "net-bond"
+  },
+  {
+   "host": "nas",
+   "id": "t57",
+   "note": "",
+   "params": {
+    "address": "10.0.0.0/24",
+    "name": "eth0",
+    "ports": "yes",
+    "rollback": "4096"
+   },
+   "type": "net-bridge"
+  },
+  {
+   "host": "nas",
+   "id": "t58",
+   "note": "",
+   "params": {
+    "family": "ipv4",
+    "iface": "eth0",
+    "rollback": "4096",
+    "state": "on"
+   },
+   "type": "net-dhcp"
+  },
+  {
+   "host": "nas",
+   "id": "t59",
+   "note": "",
+   "params": {
+    "iface": "eth0",
+    "mtu": "4096",
+    "rollback": "4096"
+   },
+   "type": "net-mtu"
+  },
+  {
+   "host": "nas",
+   "id": "t60",
+   "note": "",
+   "params": {
+    "dst": "10.0.0.0/24",
+    "iface": "eth0",
+    "metric": "4096",
+    "rollback": "4096",
+    "state": "present",
+    "via": "10.0.0.0/24"
+   },
+   "type": "net-route"
+  },
+  {
+   "host": "nas",
+   "id": "t61",
+   "note": "",
+   "params": {
+    "address": "10.0.0.0/24",
+    "parent": "eth0",
+    "rollback": "4096",
+    "vlan_id": "4096"
+   },
+   "type": "net-vlan"
+  },
+  {
+   "host": "nas",
+   "id": "t62",
+   "note": "",
+   "params": {
+    "hostname": "note",
+    "management_url": "note",
+    "secret": "snap",
+    "state": "present"
+   },
+   "type": "netbird"
+  },
+  {
+   "host": "nas",
+   "id": "t63",
+   "note": "",
+   "params": {
+    "interface": "snap",
+    "port": "4096",
+    "source_port": "4096",
+    "state": "present",
+    "target": "10.0.0.5"
+   },
+   "type": "netconsole"
+  },
+  {
+   "host": "nas",
+   "id": "t64",
+   "note": "",
+   "params": {
+    "identity": "snap",
+    "secret": "snap",
+    "state": "present"
+   },
+   "type": "openziti"
+  },
+  {
+   "host": "nas",
+   "id": "t65",
+   "note": "",
+   "params": {
+    "name": "vm1",
+    "restart": "no",
+    "when": "once"
+   },
+   "type": "os-boot"
+  },
+  {
+   "host": "nas",
+   "id": "t66",
+   "note": "",
+   "params": {
+    "carry": "mount",
+    "confirm": "/dev/sdb",
+    "disk": "/dev/sdb",
+    "host_keys": "same",
+    "image": "debian13",
+    "image_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "image_url": "https://x.example/a.qcow2",
+    "name": "vm1",
+    "network": "same",
+    "scratch": "/srv/data",
+    "size_gb": "4096",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    "sudo": "nopasswd",
+    "user": "root"
+   },
+   "type": "os-install"
+  },
+  {
+   "host": "nas",
+   "id": "t67",
+   "note": "",
+   "params": {
+    "name": "vm1"
+   },
+   "type": "os-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t68",
+   "note": "",
+   "params": {
+    "name": "vm1"
+   },
+   "type": "os-running"
+  },
+  {
+   "host": "nas",
+   "id": "t69",
+   "note": "",
+   "params": {
+    "also": "vim",
+    "apps": true,
+    "from_host": "pc",
+    "skip": "vim"
+   },
+   "type": "packages"
+  },
+  {
+   "host": "nas",
+   "id": "t70",
+   "note": "",
+   "params": {
+    "endpoint": "note",
+    "secret": "snap",
+    "site_id": "note",
+    "state": "present"
+   },
+   "type": "pangolin-site"
+  },
+  {
+   "host": "nas",
+   "id": "t71",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "disk": "/dev/sdb",
+    "flag": "esp",
+    "fstype": "ext4",
+    "label": "data",
+    "mkfs": "",
+    "secure_wipe": "zero",
+    "table": "gpt",
+    "wipe": true
+   },
+   "type": "partition"
+  },
+  {
+   "host": "nas",
+   "id": "t72",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "disk": "/dev/sdb",
+    "flag": "esp",
+    "fstype": "ext4",
+    "label": "data",
+    "mkfs": "",
+    "name": "data",
+    "size": "10G"
+   },
+   "type": "partition-add"
+  },
+  {
+   "host": "nas",
+   "id": "t73",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "disk": "/dev/sdb",
+    "method": "quick",
+    "partition": "/dev/sdb",
+    "passes": "1"
+   },
+   "type": "partition-delete"
+  },
+  {
+   "host": "nas",
+   "id": "t74",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "disk": "/dev/sdb",
+    "flag": "esp",
+    "flag_state": "on",
+    "name": "data",
+    "partition": "/dev/sdb",
+    "size": "10G"
+   },
+   "type": "partition-edit"
+  },
+  {
+   "host": "nas",
+   "id": "t75",
+   "note": "",
+   "params": {
+    "group": "root",
+    "mode": "0755",
+    "owner": "root",
+    "path": "/srv/data",
+    "recursive": true
+   },
+   "type": "perms"
+  },
+  {
+   "host": "nas",
+   "id": "t76",
+   "note": "",
+   "params": {
+    "action": "start",
+    "kind": "qemu",
+    "name": "snap",
+    "snapshot": "snap",
+    "vmid": "101"
+   },
+   "type": "pve-action"
+  },
+  {
+   "host": "nas",
+   "id": "t77",
+   "note": "",
+   "params": {
+    "bridge": "eth0",
+    "cores": "4096",
+    "disk_gb": "4096",
+    "gateway": "10.0.0.5",
+    "hostname": "snap",
+    "ip": "10.0.0.5/24",
+    "memory_mb": "4096",
+    "onboot": true,
+    "password_secret": "some-secret",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    "start": true,
+    "storage": "snap",
+    "template": "debian-13.tar.zst",
+    "unprivileged": true,
+    "vmid": "101"
+   },
+   "type": "pve-ct"
+  },
+  {
+   "host": "nas",
+   "id": "t78",
+   "note": "",
+   "params": {
+    "confirm": "snap",
+    "kind": "qemu",
+    "name": "snap",
+    "purge": true,
+    "vmid": "101"
+   },
+   "type": "pve-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t79",
+   "note": "",
+   "params": {
+    "bridge": "eth0",
+    "cores": "4096",
+    "disk_gb": "4096",
+    "image": "debian13",
+    "iso": "",
+    "memory_mb": "4096",
+    "name": "snap",
+    "onboot": true,
+    "ostype": "l26",
+    "source": "image",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    "start": true,
+    "storage": "snap",
+    "user": "admin",
+    "vmid": "101"
+   },
+   "type": "pve-vm"
+  },
+  {
+   "host": "nas",
+   "id": "t80",
+   "note": "",
+   "params": {
+    "backend": "drive",
+    "cache": "writes",
+    "crypt": true,
+    "crypt_secret": "some-secret",
+    "filename_encryption": "standard",
+    "name": "snap",
+    "options": "defaults",
+    "owner": "root",
+    "remote_path": "note",
+    "secret": "snap",
+    "state": "present",
+    "target": "/srv/data"
+   },
+   "type": "rclone-mount"
+  },
+  {
+   "host": "nas",
+   "id": "t81",
+   "note": "",
+   "params": {
+    "mirror": "defaults",
+    "registries": "defaults",
+    "scheme": "http",
+    "state": "present"
+   },
+   "type": "registry-mirror"
+  },
+  {
+   "host": "nas",
+   "id": "t82",
+   "note": "",
+   "params": {
+    "dest": "/srv/data",
+    "path": "/srv/data"
+   },
+   "type": "rename"
+  },
+  {
+   "host": "nas",
+   "id": "t83",
+   "note": "",
+   "params": {
+    "name": "data",
+    "repo": "defaults",
+    "sample": "4096",
+    "schedule": "none",
+    "scratch": "/srv/data",
+    "secret": "snap",
+    "source": "/srv/data",
+    "tool": "restic"
+   },
+   "type": "restore-test"
+  },
+  {
+   "host": "nas",
+   "id": "t84",
+   "note": "",
+   "params": {
+    "rootless": true,
+    "runtime": "docker",
+    "source": "distro",
+    "user": "root"
+   },
+   "type": "runtime-install"
+  },
+  {
+   "host": "nas",
+   "id": "t85",
+   "note": "",
+   "params": {
+    "target": "/srv/data"
+   },
+   "type": "scrub"
+  },
+  {
+   "host": "nas",
+   "id": "t86",
+   "note": "",
+   "params": {
+    "group": "root",
+    "mode": "0755",
+    "owner": "root",
+    "path": "/srv/data",
+    "prepare": true,
+    "secret": "snap",
+    "state": "present"
+   },
+   "type": "secret-file"
+  },
+  {
+   "host": "nas",
+   "id": "t87",
+   "note": "",
+   "params": {
+    "confirm": "/srv/data",
+    "method": "random-zero",
+    "passes": "1",
+    "path": "/srv/data"
+   },
+   "type": "secure-delete"
+  },
+  {
+   "host": "nas",
+   "id": "t88",
+   "note": "",
+   "params": {
+    "name": "snap",
+    "value": "on"
+   },
+   "type": "selinux-boolean"
+  },
+  {
+   "host": "nas",
+   "id": "t89",
+   "note": "",
+   "params": {
+    "path": "/srv/data",
+    "type": "snap"
+   },
+   "type": "selinux-relabel"
+  },
+  {
+   "host": "nas",
+   "id": "t90",
+   "note": "",
+   "params": {
+    "from_host": "pc",
+    "timers": true
+   },
+   "type": "services"
+  },
+  {
+   "host": "nas",
+   "id": "t91",
+   "note": "",
+   "params": {
+    "dest": "/srv/data",
+    "readonly": true,
+    "source": "/srv/data"
+   },
+   "type": "snapshot"
+  },
+  {
+   "host": "nas",
+   "id": "t92",
+   "note": "",
+   "params": {},
+   "type": "ssh-ca-krl"
+  },
+  {
+   "host": "nas",
+   "id": "t93",
+   "note": "",
+   "params": {
+    "host_cert": true,
+    "principals": "defaults",
+    "rollback": "4096",
+    "state": "present",
+    "users": "defaults"
+   },
+   "type": "ssh-ca-trust"
+  },
+  {
+   "host": "nas",
+   "id": "t94",
+   "note": "",
+   "params": {
+    "key": "PermitRootLogin",
+    "rollback": "4096",
+    "value": "yes"
+   },
+   "type": "sshd-option"
+  },
+  {
+   "host": "nas",
+   "id": "t95",
+   "note": "",
+   "params": {
+    "allow_from": "10.0.0.0/24,10.0.1.0/24",
+    "compose": "note",
+    "dir": "/srv/data",
+    "labels": "yes",
+    "name": "snap",
+    "runtime": "docker",
+    "selinux": "private"
+   },
+   "type": "stack"
+  },
+  {
+   "host": "nas",
+   "id": "t96",
+   "note": "",
+   "params": {
+    "method": "stop",
+    "runtime": "docker",
+    "stack": "snap"
+   },
+   "type": "stack-snapshot"
+  },
+  {
+   "host": "nas",
+   "id": "t97",
+   "note": "",
+   "params": {
+    "nocow": true,
+    "path": "/srv/data"
+   },
+   "type": "subvolume"
+  },
+  {
+   "host": "nas",
+   "id": "t98",
+   "note": "",
+   "params": {
+    "path": "/srv/data",
+    "source": "/srv/data"
+   },
+   "type": "subvolume-restore"
+  },
+  {
+   "host": "nas",
+   "id": "t99",
+   "note": "",
+   "params": {
+    "path": "/srv/data",
+    "target": "/srv/data"
+   },
+   "type": "symlink"
+  },
+  {
+   "host": "nas",
+   "id": "t100",
+   "note": "",
+   "params": {
+    "key": "fs.protected_hardlinks",
+    "value": "yes"
+   },
+   "type": "sysctl-set"
+  },
+  {
+   "host": "nas",
+   "id": "t101",
+   "note": "",
+   "params": {
+    "accept_routes": true,
+    "hostname": "note",
+    "login_server": "note",
+    "secret": "snap",
+    "ssh": true,
+    "state": "present",
+    "tags": "note"
+   },
+   "type": "tailscale"
+  },
+  {
+   "host": "nas",
+   "id": "t102",
+   "note": "",
+   "params": {
+    "path": "/srv/data"
+   },
+   "type": "to-subvolume"
+  },
+  {
+   "host": "nas",
+   "id": "t103",
+   "note": "",
+   "params": {
+    "confirm": "snap",
+    "tool": "snap"
+   },
+   "type": "tool-data-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t104",
+   "note": "",
+   "params": {
+    "allow_from": "10.0.0.0/24,10.0.1.0/24",
+    "bind": "10.0.0.5",
+    "exposure": "loopback",
+    "method": "container",
+    "override": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tool": "snap"
+   },
+   "type": "tool-install"
+  },
+  {
+   "host": "nas",
+   "id": "t105",
+   "note": "",
+   "params": {
+    "method": "container",
+    "tool": "snap"
+   },
+   "type": "tool-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t106",
+   "note": "",
+   "params": {
+    "path": "/srv/data"
+   },
+   "type": "trash"
+  },
+  {
+   "host": "nas",
+   "id": "t107",
+   "note": "",
+   "params": {
+    "images": "note",
+    "scanner": "trivy",
+    "target": "running"
+   },
+   "type": "trivy-scan"
+  },
+  {
+   "host": "nas",
+   "id": "t108",
+   "note": "",
+   "params": {
+    "value": "0755"
+   },
+   "type": "umask-set"
+  },
+  {
+   "host": "nas",
+   "id": "t109",
+   "note": "",
+   "params": {
+    "state": "started",
+    "unit": "nginx.service"
+   },
+   "type": "unit-state"
+  },
+  {
+   "host": "nas",
+   "id": "t110",
+   "note": "",
+   "params": {
+    "target": "/srv/data"
+   },
+   "type": "unmount"
+  },
+  {
+   "host": "nas",
+   "id": "t111",
+   "note": "",
+   "params": {
+    "bridge": "eth0",
+    "disk": "/srv/data",
+    "name": "snap",
+    "network": "snap",
+    "os_variant": "snap",
+    "ram_mb": "4096",
+    "vcpus": "4096"
+   },
+   "type": "vm"
+  },
+  {
+   "host": "nas",
+   "id": "t112",
+   "note": "",
+   "params": {
+    "autostart": true,
+    "bridge": "eth0",
+    "console": "serial",
+    "cpu": "host-model",
+    "data_disks": "10",
+    "disk_gb": "4096",
+    "firmware": "bios",
+    "guest_agent": true,
+    "image": "debian13",
+    "image_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "image_url": "https://x.example/a.qcow2",
+    "name": "vm1",
+    "network": "snap",
+    "osinfo": "snap",
+    "pool": "snap",
+    "ram_mb": "4096",
+    "spec": "",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    "sudo": "nopasswd",
+    "user": "root",
+    "vcpus": "4096"
+   },
+   "type": "vm-create"
+  },
+  {
+   "host": "nas",
+   "id": "t113",
+   "note": "",
+   "params": {
+    "autostart": true,
+    "cpu": "host-model",
+    "disks": "vda:virtio:qcow2:vm1-vda.qcow2",
+    "firmware": "bios",
+    "folder": "/srv/data",
+    "graphics": "none",
+    "machine": "q35",
+    "memory_mib": "4096",
+    "name": "snap",
+    "nics": "network=default:virtio:new",
+    "osinfo": "debian12",
+    "serial": true,
+    "start": true,
+    "tpm": true,
+    "vcpus": "4096"
+   },
+   "type": "vm-define"
+  },
+  {
+   "host": "nas",
+   "id": "t114",
+   "note": "",
+   "params": {
+    "add_disk": "10G",
+    "add_label": "snap",
+    "autostart": "on",
+    "grow_disk": "snap",
+    "grow_to": "10G",
+    "memory_mib": "4096",
+    "name": "snap",
+    "remove_disk": "snap",
+    "restart": true,
+    "vcpus": "4096"
+   },
+   "type": "vm-edit"
+  },
+  {
+   "host": "nas",
+   "id": "t115",
+   "note": "",
+   "params": {
+    "autostart": true,
+    "bridge": "eth0",
+    "console": "spice",
+    "disk_gb": "4096",
+    "firmware": "bios",
+    "iso": "debian13",
+    "iso_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "iso_url": "https://x.example/a.qcow2",
+    "name": "vm1",
+    "network": "snap",
+    "osinfo": "debian12",
+    "pool": "snap",
+    "ram_mb": "4096",
+    "tpm": true,
+    "vcpus": "4096"
+   },
+   "type": "vm-iso"
+  },
+  {
+   "host": "nas",
+   "id": "t116",
+   "note": "",
+   "params": {
+    "path": "/srv/data",
+    "system": "selinux"
+   },
+   "type": "vm-mac"
+  },
+  {
+   "host": "nas",
+   "id": "t117",
+   "note": "",
+   "params": {
+    "name": "snap",
+    "snapshot": "snap",
+    "start": true
+   },
+   "type": "vm-revert"
+  },
+  {
+   "host": "nas",
+   "id": "t118",
+   "note": "",
+   "params": {
+    "as_name": "snap",
+    "dest": "/srv/data",
+    "dest_host": "pc",
+    "live": true,
+    "name": "snap",
+    "quiesce": "auto"
+   },
+   "type": "vm-send"
+  },
+  {
+   "host": "nas",
+   "id": "t119",
+   "note": "",
+   "params": {
+    "action": "create",
+    "disk_only": true,
+    "name": "snap",
+    "quiesce": "auto",
+    "snapshot": "snap"
+   },
+   "type": "vm-snapshot"
+  },
+  {
+   "host": "nas",
+   "id": "t120",
+   "note": "",
+   "params": {
+    "iface": "eth0",
+    "range": "10.0.0.0/24",
+    "state": "present"
+   },
+   "type": "wg-forward"
+  },
+  {
+   "host": "nas",
+   "id": "t121",
+   "note": "",
+   "params": {
+    "address": "10.0.0.0/24",
+    "iface": "eth0",
+    "port": "8080",
+    "state": "present"
+   },
+   "type": "wg-interface"
+  },
+  {
+   "host": "nas",
+   "id": "t122",
+   "note": "",
+   "params": {
+    "allowed": "10.0.0.0/24,10.0.1.0/24",
+    "endpoint": "10.0.0.5:51820",
+    "iface": "eth0",
+    "keepalive": "4096",
+    "pubkey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+    "state": "present"
+   },
+   "type": "wg-peer"
+  },
+  {
+   "host": "nas",
+   "id": "t123",
+   "note": "",
+   "params": {
+    "iface": "eth0",
+    "phase": "prepare",
+    "pubkey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa="
+   },
+   "type": "wg-rotate"
+  },
+  {
+   "host": "nas",
+   "id": "t124",
+   "note": "",
+   "params": {
+    "action": "start",
+    "name": "snap",
+    "runtime": "docker"
+   },
+   "type": "workload-action"
+  },
+  {
+   "host": "nas",
+   "id": "t125",
+   "note": "",
+   "params": {
+    "name": "snap",
+    "runtime": "docker"
+   },
+   "type": "workload-remove"
+  },
+  {
+   "host": "nas",
+   "id": "t126",
+   "note": "",
+   "params": {
+    "network": "note",
+    "state": "present"
+   },
+   "type": "zerotier"
+  },
+  {
+   "host": "nas",
+   "id": "t127",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "devices": "/dev/sdb",
+    "level": "mirror",
+    "pool": "snap",
+    "role": "log",
+    "wipe": true
+   },
+   "type": "zfs-add"
+  },
+  {
+   "host": "nas",
+   "id": "t128",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "existing": "yes",
+    "pool": "snap",
+    "wipe": true
+   },
+   "type": "zfs-attach"
+  },
+  {
+   "host": "nas",
+   "id": "t129",
+   "note": "",
+   "params": {
+    "dataset": "tank/data",
+    "mountpoint": "/srv/data",
+    "options": "defaults"
+   },
+   "type": "zfs-dataset"
+  },
+  {
+   "host": "nas",
+   "id": "t130",
+   "note": "",
+   "params": {
+    "snapshot": "tank/data@s1",
+    "tag": "snap"
+   },
+   "type": "zfs-hold"
+  },
+  {
+   "host": "nas",
+   "id": "t131",
+   "note": "",
+   "params": {
+    "ashift": "9",
+    "confirm": "/dev/sdb",
+    "devices": "/dev/sdb",
+    "fs_props": "defaults",
+    "level": "stripe",
+    "mountpoint": "/srv/data",
+    "pool": "snap",
+    "pool_props": "defaults",
+    "wipe": true
+   },
+   "type": "zfs-pool"
+  },
+  {
+   "host": "nas",
+   "id": "t132",
+   "note": "",
+   "params": {
+    "confirm": "/dev/sdb",
+    "device": "/dev/sdb",
+    "old": "yes",
+    "pool": "snap",
+    "wipe": true
+   },
+   "type": "zfs-replace"
+  },
+  {
+   "host": "nas",
+   "id": "t133",
+   "note": "",
+   "params": {
+    "dataset": "tank/data",
+    "snapshot": "snap"
+   },
+   "type": "zfs-rollback"
+  },
+  {
+   "host": "nas",
+   "id": "t134",
+   "note": "",
+   "params": {
+    "pool": "snap"
+   },
+   "type": "zfs-scrub"
+  },
+  {
+   "host": "nas",
+   "id": "t135",
+   "note": "",
+   "params": {
+    "base": "snap",
+    "dataset": "tank/data",
+    "dest": "tank/data",
+    "dest_host": "pc",
+    "name": "snap",
+    "raw": true,
+    "recursive": true
+   },
+   "type": "zfs-send"
+  },
+  {
+   "host": "nas",
+   "id": "t136",
+   "note": "",
+   "params": {
+    "dataset": "tank/data",
+    "name": "snap",
+    "recursive": true
+   },
+   "type": "zfs-snapshot"
+  },
+  {
+   "host": "kvm",
+   "id": "t137",
+   "note": "",
+   "params": {
+    "autostart": false,
+    "bridge": "",
+    "console": "",
+    "cpu": "",
+    "data_disks": "",
+    "disk_gb": "",
+    "firmware": "",
+    "guest_agent": true,
+    "image": "alpine324",
+    "image_sha": "",
+    "image_url": "",
+    "name": "web-01",
+    "network": "",
+    "osinfo": "",
+    "pool": "",
+    "ram_mb": "",
+    "spec": "",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop",
+    "sudo": "nopasswd",
+    "user": "admin",
+    "vcpus": ""
+   },
+   "type": "vm-create"
+  },
+  {
+   "host": "kvm",
+   "id": "t138",
+   "note": "",
+   "params": {
+    "autostart": false,
+    "bridge": "",
+    "console": "",
+    "cpu": "",
+    "data_disks": "",
+    "disk_gb": "",
+    "firmware": "",
+    "guest_agent": false,
+    "image": "debian13",
+    "image_sha": "",
+    "image_url": "",
+    "name": "web-01",
+    "network": "",
+    "osinfo": "",
+    "pool": "",
+    "ram_mb": "",
+    "spec": "",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop",
+    "sudo": "none",
+    "user": "admin",
+    "vcpus": ""
+   },
+   "type": "vm-create"
+  },
+  {
+   "host": "nas",
+   "id": "t139",
+   "note": "",
+   "params": {
+    "carry": "mount",
+    "confirm": "/dev/nvme0n1",
+    "disk": "/dev/nvme0n1",
+    "host_keys": "same",
+    "image": "fedora44",
+    "image_sha": "",
+    "image_url": "",
+    "name": "nas-fedora",
+    "network": "fixed",
+    "scratch": "",
+    "size_gb": "",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop",
+    "sudo": "nopasswd",
+    "user": "gabe"
+   },
+   "type": "os-install"
+  },
+  {
+   "host": "nas",
+   "id": "t140",
+   "note": "",
+   "params": {
+    "bridge": "vmbr0",
+    "cores": "2",
+    "disk_gb": "32",
+    "image": "debian13",
+    "iso": "",
+    "memory_mb": "2048",
+    "name": "app-01",
+    "onboot": false,
+    "ostype": "l26",
+    "source": "image",
+    "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop",
+    "start": false,
+    "storage": "local-lvm",
+    "user": "admin",
+    "vmid": "106"
+   },
+   "type": "pve-vm"
+  },
+  {
+   "host": "nas",
+   "id": "t141",
+   "note": "",
+   "params": {
+    "bridge": "vmbr0",
+    "cores": "2",
+    "disk_gb": "32",
+    "image": "",
+    "iso": "local:iso/debian-13.iso",
+    "memory_mb": "2048",
+    "name": "iso-01",
+    "onboot": false,
+    "ostype": "l26",
+    "source": "iso",
+    "ssh_key": "",
+    "start": false,
+    "storage": "local-lvm",
+    "user": "admin",
+    "vmid": "107"
+   },
+   "type": "pve-vm"
+  },
+  {
+   "host": "nas",
+   "id": "t142",
+   "note": "",
+   "params": {
+    "allow_from": "",
+    "autostart": false,
+    "cpus": "",
+    "image": "images:debian/13",
+    "labels": "",
+    "memory_mb": "",
+    "name": "web",
+    "nesting": false,
+    "network": "",
+    "pool": "",
+    "profiles": "",
+    "publish": "8080:80",
+    "type": "container"
+   },
+   "type": "incus"
+  }
+ ]
+}

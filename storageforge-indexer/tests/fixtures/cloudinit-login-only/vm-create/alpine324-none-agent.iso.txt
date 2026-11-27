@@ -1,0 +1,1 @@
+xorriso -as mkisofs -quiet -volid cidata -joliet -rock -o $POOL/web-01-seed.iso $SEEDDIR/user-data $SEEDDIR/meta-data

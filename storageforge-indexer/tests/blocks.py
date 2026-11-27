@@ -150,6 +150,9 @@ MEDIUM = {
     'test_desktop_steps.Dux',
     'test_desktop_steps.WrittenProfile',
     'test_osinstall.TheScript',
+    'test_cloudinit_goldens.VmCreateSeed',      # the writers' own Bash, run with stand-ins, against the golden seed files
+    'test_cloudinit_goldens.OsInstallSeed',
+    'test_cloudinit_goldens.PveVmLogin',
     'test_osinstall_more.AnAddressSetByHand',   # the real ip in a network namespace of this user's own
     'test_osinstall_more.SecureBoot',
     'test_osinstall_more.StartedByBios',

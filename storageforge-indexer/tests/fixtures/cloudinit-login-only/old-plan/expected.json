@@ -1,0 +1,715 @@
+{
+ "plan_hash": "67069ec3f889ed06",
+ "tasks": [
+  {
+   "type": "accounts",
+   "plan_hash": "872c484447e0bd86",
+   "run": "run 1 nas accounts 'Accounts of pc' pc 1 ''"
+  },
+  {
+   "type": "apparmor-local",
+   "plan_hash": "d01cd383aa317f98",
+   "run": "run 1 nas apparmor-local 'AppArmor rules for snap' snap note"
+  },
+  {
+   "type": "apparmor-mode",
+   "plan_hash": "7b4e55c7b571207f",
+   "run": "run 1 nas apparmor-mode 'AppArmor snap enforce' snap enforce"
+  },
+  {
+   "type": "apt-proxy",
+   "plan_hash": "9c884ed4ab67f4fa",
+   "run": "run 1 nas apt-proxy 'Fetch packages through defaults' defaults present"
+  },
+  {
+   "type": "archive",
+   "plan_hash": "1a70c9069c1707d7",
+   "run": "run 1 nas archive 'Compress /srv/data \u2192 /srv/data (zstd-ultra, via pc)' /srv/data /srv/data zstd-ultra 1 1 pc scan@pc 22"
+  },
+  {
+   "type": "archive-extract",
+   "plan_hash": "5ca1c29b35aeb2be",
+   "run": "run 1 nas archive-extract 'Extract /srv/data \u2192 /srv/data' /srv/data /srv/data 1"
+  },
+  {
+   "type": "btrfs-add",
+   "plan_hash": "7501351c3ce67e38",
+   "run": "run 1 nas btrfs-add 'Add /dev/sdb to the btrfs pool at /srv/data' /dev/sdb /srv/data 1"
+  },
+  {
+   "type": "btrfs-balance",
+   "plan_hash": "5fc27bb6a9d0312c",
+   "run": "run 1 nas btrfs-balance 'Convert /srv/data to single/single' /srv/data single single"
+  },
+  {
+   "type": "btrfs-quota",
+   "plan_hash": "34beade0ebc3f682",
+   "run": "run 1 nas btrfs-quota 'Turn on quotas for /srv/data' /srv/data"
+  },
+  {
+   "type": "btrfs-reclaim",
+   "plan_hash": "2fd1edd8b1636cec",
+   "run": "run 1 nas btrfs-reclaim 'Reclaim free space on /srv/data' /srv/data 4096 4096"
+  },
+  {
+   "type": "btrfs-remove",
+   "plan_hash": "2f5167e68f57d3a5",
+   "run": "run 1 nas btrfs-remove 'Remove /dev/sdb from the pool at /srv/data' /srv/data /dev/sdb"
+  },
+  {
+   "type": "btrfs-replace",
+   "plan_hash": "23e38fb89787be33",
+   "run": "run 1 nas btrfs-replace 'Replace /dev/sdb with /dev/sdb in the pool at /srv/data' /srv/data /dev/sdb /dev/sdb 1"
+  },
+  {
+   "type": "btrfs-resize",
+   "plan_hash": "e54e4c4c1f3808f2",
+   "run": "run 1 nas btrfs-resize 'Grow /srv/data to fill device 4096' /srv/data 4096"
+  },
+  {
+   "type": "btrfs-send",
+   "plan_hash": "4f7261c8b9e479ab",
+   "run": "run 1 nas btrfs-send 'Send /srv/data to pc:/srv/data' /srv/data /srv/data /srv/data none pc 22"
+  },
+  {
+   "type": "caddy-route",
+   "plan_hash": "cfff2311ab2b68d5",
+   "run": "run 1 nas caddy-route 'Caddy: snap to 127.0.0.1:4096' snap 4096 present"
+  },
+  {
+   "type": "chrony-nts",
+   "plan_hash": "e89435fd7b253971",
+   "run": "run 1 nas chrony-nts 'NTS time from yes' yes"
+  },
+  {
+   "type": "cloudflare-tunnel",
+   "plan_hash": "7b604f4d9d78823a",
+   "run": "run 1 nas cloudflare-tunnel 'Run a Cloudflare Tunnel from a token in the vault' snap present"
+  },
+  {
+   "type": "config-files",
+   "plan_hash": "200a6667a810daf2",
+   "run": "run 1 nas config-files 'Share files of pc' pc ''"
+  },
+  {
+   "type": "container",
+   "plan_hash": "5dd50ff5b03913dd",
+   "run": "run 1 nas container 'Run nginx:1 as snap on docker' docker snap nginx:1 127.0.0.1:8080:80/tcp /srv/a:/data no snap"
+  },
+  {
+   "type": "desktop-profile",
+   "plan_hash": "68e8a6b8d107e33a",
+   "run": "run 1 nas desktop-profile 'Desktop profile snap for root (niri)' snap root niri ''"
+  },
+  {
+   "type": "dir",
+   "plan_hash": "44cb21afbeb15d98",
+   "run": "run 1 nas dir 'Create folder /srv/data' /srv/data root root 0755"
+  },
+  {
+   "type": "disk-image",
+   "plan_hash": "1a1262dd36fd9c18",
+   "run": "run 1 nas disk-image 'Disk image /dev/sdb -> /srv/data (qcow2)' /dev/sdb /srv/data qcow2 1"
+  },
+  {
+   "type": "docker-daemon",
+   "plan_hash": "cded76e153042606",
+   "run": "run 1 nas docker-daemon 'Docker engine settings: data directory /srv/data, log driver json-file, log size 10m, 4096 log files, live-restore on, registry mirrors, storage driver overlay2' /srv/data 1 json-file 10m 4096 on https://m.example overlay2"
+  },
+  {
+   "type": "drive-tune",
+   "plan_hash": "356af2f73f6a7619",
+   "run": "run 1 nas drive-tune 'Tune /dev/sdb: scheduler none, read-ahead 4096 KiB, spin down off, write cache on' /dev/sdb none 4096 off on"
+  },
+  {
+   "type": "drive-wipe",
+   "plan_hash": "f6d600354ff884e9",
+   "run": "run 1 nas drive-wipe 'Securely wipe /dev/sdb (zero)' /dev/sdb zero 1 1"
+  },
+  {
+   "type": "dux-install",
+   "plan_hash": "82eab32a953eff75",
+   "run": "run 1 nas dux-install 'Dux snap for root with niri' root niri ghostty snap aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "type": "format",
+   "plan_hash": "8d55cd9ea6392b58",
+   "run": "run 1 nas format 'Format /dev/sdb as ext4' /dev/sdb ext4 data 1 '' zero"
+  },
+  {
+   "type": "fw-fence",
+   "plan_hash": "a300c94b61001547",
+   "run": "run 1 nas fw-fence 'Fence smb (data) to 10.0.0.0/24,10.0.1.0/24 on eth0' data smb 445,139 10.0.0.0/24,10.0.1.0/24 eth0 present 4096"
+  },
+  {
+   "type": "fw-rule",
+   "plan_hash": "bb00c2e967cb0672",
+   "run": "run 1 nas fw-rule 'Allow tcp/8080 from 10.0.0.0/24 on eth0' allow tcp 8080 10.0.0.0/24 eth0 input present 4096"
+  },
+  {
+   "type": "image-update",
+   "plan_hash": "1a8079461901118d",
+   "run": "run 1 nas image-update 'Update the images of stack snap, service snap' docker snap snap nginx.service snap 4096"
+  },
+  {
+   "type": "incus",
+   "plan_hash": "dc9afe09de15a40a",
+   "run": "run 1 nas incus 'Incus container vm1 from yes' vm1 yes container yes 4096 4096 snap snap 127.0.0.1:8080:80/tcp 1 1 yes 10.0.0.0/24,10.0.1.0/24 ''"
+  },
+  {
+   "type": "ips-decision",
+   "plan_hash": "e6948b1f405d26e5",
+   "run": "run 1 nas ips-decision 'crowdsec: ban 10.0.0.0/24' crowdsec 10.0.0.0/24 banned snap yes note"
+  },
+  {
+   "type": "label",
+   "plan_hash": "79338410a34b2e94",
+   "run": "run 1 nas label 'Label /srv/data \"data\"' /srv/data data"
+  },
+  {
+   "type": "libvirt-network",
+   "plan_hash": "ae47eb2ab9635ebc",
+   "run": "run 1 nas libvirt-network 'Network snap (nat 10.0.0.0/24)' snap nat eth0 10.0.0.0/24 10.0.0.100-10.0.0.200 1 1 present"
+  },
+  {
+   "type": "libvirt-pool",
+   "plan_hash": "25f53169eaa64e17",
+   "run": "run 1 nas libvirt-pool 'Pool snap (dir /srv/data)' snap dir /srv/data tank/data 1 present"
+  },
+  {
+   "type": "luks-add-key",
+   "plan_hash": "19e26106500dbddf",
+   "run": "run 1 nas luks-add-key 'Add the key snap to /dev/sdb' /dev/sdb snap snap"
+  },
+  {
+   "type": "luks-close",
+   "plan_hash": "291962348d892784",
+   "run": "run 1 nas luks-close 'Close snap' snap"
+  },
+  {
+   "type": "luks-format",
+   "plan_hash": "e44f482c92f190d6",
+   "run": "run 1 nas luks-format 'Encrypt /dev/sdb with LUKS and open it as snap' /dev/sdb snap snap 1 1 noauto"
+  },
+  {
+   "type": "luks-open",
+   "plan_hash": "02d6e57fef5acf5e",
+   "run": "run 1 nas luks-open 'Open /dev/sdb as snap' /dev/sdb snap snap noauto"
+  },
+  {
+   "type": "lvm-extend",
+   "plan_hash": "aefdabcc78d5df18",
+   "run": "run 1 nas lvm-extend 'Grow snap/snap to 10G' snap snap 10G"
+  },
+  {
+   "type": "lvm-lv",
+   "plan_hash": "e98b641046dcaafa",
+   "run": "run 1 nas lvm-lv 'Create volume snap/snap (10G)' snap snap 10G ext4 data"
+  },
+  {
+   "type": "lvm-snapshot",
+   "plan_hash": "9aab81e3b6038315",
+   "run": "run 1 nas lvm-snapshot 'Snapshot snap/snap as snap' snap snap snap 10G"
+  },
+  {
+   "type": "lvm-vg",
+   "plan_hash": "1d6b78db2e31bd69",
+   "run": "run 1 nas lvm-vg 'Create volume group snap on /dev/sdb' snap /dev/sdb 1"
+  },
+  {
+   "type": "lvm-vg-extend",
+   "plan_hash": "ae473efe263ccbe5",
+   "run": "run 1 nas lvm-vg-extend 'Add /dev/sdb to volume group snap' snap /dev/sdb 1"
+  },
+  {
+   "type": "lxc",
+   "plan_hash": "9c69cea7c2365856",
+   "run": "run 1 nas lxc 'LXC container vm1 (yes yes)' vm1 yes yes amd64 bridge eth0 1 yes 445,139 10.0.0.0/24,10.0.1.0/24"
+  },
+  {
+   "type": "mac-setup",
+   "plan_hash": "34ec0884fa5c94a7",
+   "run": "run 1 nas mac-setup 'Set up apparmor' apparmor"
+  },
+  {
+   "type": "managed-workload-remove",
+   "plan_hash": "964321aae14d1a96",
+   "run": "run 1 nas managed-workload-remove 'Remove managed docker stack vm1' docker vm1"
+  },
+  {
+   "type": "md-add",
+   "plan_hash": "b25b3349040b3b9d",
+   "run": "run 1 nas md-add 'Add /dev/sdb to mdadm array snap' snap /dev/sdb 1"
+  },
+  {
+   "type": "md-array",
+   "plan_hash": "5d66453d93bc6b1c",
+   "run": "run 1 nas md-array 'Create mdadm array snap (raid1) on /dev/sdb' snap raid1 /dev/sdb 1.2 ext4 data 1"
+  },
+  {
+   "type": "md-grow",
+   "plan_hash": "b4bfbd6902588493",
+   "run": "run 1 nas md-grow 'Grow mdadm array snap onto /dev/sdb to the full size of its devices' snap /dev/sdb max 1"
+  },
+  {
+   "type": "md-replace",
+   "plan_hash": "1ca41bde27ec153d",
+   "run": "run 1 nas md-replace 'Replace /dev/sdb with /dev/sdb in mdadm array snap' snap /dev/sdb /dev/sdb 1"
+  },
+  {
+   "type": "mount",
+   "plan_hash": "e48973da96a7362d",
+   "run": "run 1 nas mount 'Mount nas:/srv/data[note] at /srv/data' nas:/srv/data note /srv/data btrfs defaults 1"
+  },
+  {
+   "type": "mount-options",
+   "plan_hash": "a42d261ccbadfd92",
+   "run": "run 1 nas mount-options 'Mount options of /srv/data: defaults' /srv/data defaults"
+  },
+  {
+   "type": "nebula",
+   "plan_hash": "c697cdab3f7de1be",
+   "run": "run 1 nas nebula 'Join the Nebula network of CA snap as a lighthouse' snap 1 note 4096 note present '' ''"
+  },
+  {
+   "type": "net-address",
+   "plan_hash": "f03548a02038a154",
+   "run": "run 1 nas net-address 'Give eth0 10.0.0.0/24' eth0 10.0.0.0/24 present 4096"
+  },
+  {
+   "type": "net-bond",
+   "plan_hash": "48f479953a6e5968",
+   "run": "run 1 nas net-bond 'Create bond eth0 (active-backup) over yes' eth0 yes active-backup 10.0.0.0/24 1 4096"
+  },
+  {
+   "type": "net-bridge",
+   "plan_hash": "dd564688acd696b6",
+   "run": "run 1 nas net-bridge 'Create bridge eth0 over yes' eth0 yes 10.0.0.0/24 4096"
+  },
+  {
+   "type": "net-dhcp",
+   "plan_hash": "fb579d733fea5024",
+   "run": "run 1 nas net-dhcp 'DHCP on for ipv4 on eth0' eth0 ipv4 on 4096"
+  },
+  {
+   "type": "net-mtu",
+   "plan_hash": "a79acbe3fc7e195f",
+   "run": "run 1 nas net-mtu 'MTU 4096 on eth0' eth0 4096 4096"
+  },
+  {
+   "type": "net-route",
+   "plan_hash": "8d24fa5fb9fa0bc6",
+   "run": "run 1 nas net-route 'Route 10.0.0.0/24 via 10.0.0.0/24 on eth0' 10.0.0.0/24 10.0.0.0/24 eth0 4096 present 4096"
+  },
+  {
+   "type": "net-vlan",
+   "plan_hash": "a6369f9e638d5bdc",
+   "run": "run 1 nas net-vlan 'Create VLAN 4096 on eth0' eth0 4096 10.0.0.0/24 4096"
+  },
+  {
+   "type": "netbird",
+   "plan_hash": "619d7f07df46b069",
+   "run": "run 1 nas netbird 'Join the NetBird network at note' snap note note present"
+  },
+  {
+   "type": "netconsole",
+   "plan_hash": "b4ae25e775c3bb08",
+   "run": "run 1 nas netconsole 'Send kernel messages to 10.0.0.5 port 4096 over netconsole' 10.0.0.5 4096 4096 snap present"
+  },
+  {
+   "type": "openziti",
+   "plan_hash": "6d10ce24b8749e1f",
+   "run": "run 1 nas openziti 'Enroll the OpenZiti identity snap' snap snap present"
+  },
+  {
+   "type": "os-boot",
+   "plan_hash": "12e63e89c525fbe3",
+   "run": "run 1 nas os-boot 'Start vm1 once' vm1 once no"
+  },
+  {
+   "type": "os-install",
+   "plan_hash": "0543291a09f88f8b",
+   "run": null
+  },
+  {
+   "type": "os-remove",
+   "plan_hash": "b998febe81a0ca21",
+   "run": "run 1 nas os-remove 'Remove the system vm1' vm1"
+  },
+  {
+   "type": "os-running",
+   "plan_hash": "fcde9e27c516ec7b",
+   "run": "run 1 nas os-running 'Go on only if vm1 is the system that is running' vm1"
+  },
+  {
+   "type": "packages",
+   "plan_hash": "96c5af66a875d2bd",
+   "run": "run 1 nas packages 'Packages of pc, less vim' pc vim 1 vim ''"
+  },
+  {
+   "type": "pangolin-site",
+   "plan_hash": "6487bc4e0664e1e9",
+   "run": "run 1 nas pangolin-site 'Join note as site note' snap note note present"
+  },
+  {
+   "type": "partition",
+   "plan_hash": "608037120a3b33c4",
+   "run": "run 1 nas partition 'Partition /dev/sdb and format it ext4' /dev/sdb ext4 data 1 gpt esp '' zero"
+  },
+  {
+   "type": "partition-add",
+   "plan_hash": "3573e4d55a0779f9",
+   "run": "run 1 nas partition-add 'Add partition data (10G) on /dev/sdb and format it ext4' /dev/sdb data 10G ext4 data esp ''"
+  },
+  {
+   "type": "partition-delete",
+   "plan_hash": "d186aaa8d75b502f",
+   "run": "run 1 nas partition-delete 'Delete partition /dev/sdb from /dev/sdb' /dev/sdb /dev/sdb quick 1"
+  },
+  {
+   "type": "partition-edit",
+   "plan_hash": "78b4d0a175abe05e",
+   "run": "run 1 nas partition-edit 'Edit partition /dev/sdb on /dev/sdb' /dev/sdb /dev/sdb data 10G esp on"
+  },
+  {
+   "type": "perms",
+   "plan_hash": "4ff7f7e438a9865d",
+   "run": "run 1 nas perms 'Owner and permissions of /srv/data' /srv/data root root 0755 1"
+  },
+  {
+   "type": "pve-action",
+   "plan_hash": "7feb08e104d16746",
+   "run": "run 1 nas pve-action 'Proxmox qemu snap (101): start' qemu 101 snap start snap"
+  },
+  {
+   "type": "pve-ct",
+   "plan_hash": "efe76135827753b3",
+   "run": "run 1 nas pve-ct 'Proxmox container snap on snap' 101 snap debian-13.tar.zst snap 4096 4096 4096 eth0 10.0.0.5/24 10.0.0.5 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' some-secret 1 1 1"
+  },
+  {
+   "type": "pve-remove",
+   "plan_hash": "5d3018c73e97f7c7",
+   "run": "run 1 nas pve-remove 'Remove Proxmox qemu snap (101)' qemu 101 snap 1"
+  },
+  {
+   "type": "pve-vm",
+   "plan_hash": "5fd279cbf6d0e20e",
+   "run": "run 1 nas pve-vm 'Proxmox VM snap from debian13' 101 snap image '' debian13 snap 4096 4096 4096 eth0 l26 admin 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' 1 1"
+  },
+  {
+   "type": "rclone-mount",
+   "plan_hash": "22b58caf11580e6b",
+   "run": "run 1 nas rclone-mount 'Mount drive remote snap at /srv/data (encrypted)' snap drive note defaults snap 1 some-secret standard /srv/data root writes present"
+  },
+  {
+   "type": "registry-mirror",
+   "plan_hash": "230c87834b84c2aa",
+   "run": "run 1 nas registry-mirror 'Pull images through defaults' defaults defaults http present"
+  },
+  {
+   "type": "rename",
+   "plan_hash": "76a597b3030df1cb",
+   "run": "run 1 nas rename 'Rename /srv/data \u2192 /srv/data' /srv/data /srv/data"
+  },
+  {
+   "type": "restore-test",
+   "plan_hash": "b6659a25aeb06cc9",
+   "run": "run 1 nas restore-test 'Restore test data: /srv/data from restic' data restic defaults snap /srv/data /srv/data 4096 none"
+  },
+  {
+   "type": "runtime-install",
+   "plan_hash": "3d115295ceabd0f4",
+   "run": "run 1 nas runtime-install 'Install Docker, rootless for root' docker distro 1 root"
+  },
+  {
+   "type": "scrub",
+   "plan_hash": "7171f94138afaf98",
+   "run": "run 1 nas scrub 'Scrub /srv/data' /srv/data"
+  },
+  {
+   "type": "secret-file",
+   "plan_hash": "7d8bfe2b9a7e1407",
+   "run": "run 1 nas secret-file 'Write the secret snap to /srv/data' snap /srv/data root root 0755 present 1"
+  },
+  {
+   "type": "secure-delete",
+   "plan_hash": "f469b3679fdcf8be",
+   "run": "run 1 nas secure-delete 'Securely delete /srv/data (random-zero)' /srv/data random-zero 1"
+  },
+  {
+   "type": "selinux-boolean",
+   "plan_hash": "f2b971966397742b",
+   "run": "run 1 nas selinux-boolean 'SELinux snap on' snap on"
+  },
+  {
+   "type": "selinux-relabel",
+   "plan_hash": "25a987de2976ac00",
+   "run": "run 1 nas selinux-relabel 'Label /srv/data snap' /srv/data snap"
+  },
+  {
+   "type": "services",
+   "plan_hash": "abfcdd7df8a20eea",
+   "run": "run 1 nas services 'Services of pc' pc 1 '' '' ''"
+  },
+  {
+   "type": "snapshot",
+   "plan_hash": "349165ea9347be89",
+   "run": "run 1 nas snapshot 'Snapshot /srv/data \u2192 /srv/data' /srv/data /srv/data 1"
+  },
+  {
+   "type": "ssh-ca-krl",
+   "plan_hash": "ffcc564fb9783ba1",
+   "run": "run 1 nas ssh-ca-krl 'Install the list of revoked SSH certificates' '' '' 0"
+  },
+  {
+   "type": "ssh-ca-trust",
+   "plan_hash": "20a89f54b44ececb",
+   "run": "run 1 nas ssh-ca-trust 'Trust the SSH CA for defaults' defaults defaults 1 present 4096 '' nas '' 0 ''"
+  },
+  {
+   "type": "sshd-option",
+   "plan_hash": "66b4534208d13684",
+   "run": "run 1 nas sshd-option 'SSH: PermitRootLogin yes' PermitRootLogin yes 4096"
+  },
+  {
+   "type": "stack",
+   "plan_hash": "27c2883260d57884",
+   "run": "run 1 nas stack 'Stack snap on docker' docker snap note /srv/data yes 10.0.0.0/24,10.0.1.0/24 '' '' forward"
+  },
+  {
+   "type": "stack-snapshot",
+   "plan_hash": "526cb01ac16181a2",
+   "run": "run 1 nas stack-snapshot 'Snapshot stack snap (stop)' docker snap stop"
+  },
+  {
+   "type": "subvolume",
+   "plan_hash": "c82783ba757d84d5",
+   "run": "run 1 nas subvolume 'Create subvolume /srv/data' /srv/data 1"
+  },
+  {
+   "type": "subvolume-restore",
+   "plan_hash": "e700a624f2155fc7",
+   "run": "run 1 nas subvolume-restore 'Restore /srv/data from /srv/data' /srv/data /srv/data"
+  },
+  {
+   "type": "symlink",
+   "plan_hash": "25389d42d74fa1d6",
+   "run": "run 1 nas symlink 'Link /srv/data \u2192 /srv/data' /srv/data /srv/data"
+  },
+  {
+   "type": "sysctl-set",
+   "plan_hash": "0a3e558cbfcd6cc3",
+   "run": "run 1 nas sysctl-set 'Set fs.protected_hardlinks to yes' fs.protected_hardlinks yes"
+  },
+  {
+   "type": "tailscale",
+   "plan_hash": "dedaa820f3b3ca67",
+   "run": "run 1 nas tailscale 'Join the tailnet (note)' snap note note 1 1 present note"
+  },
+  {
+   "type": "to-subvolume",
+   "plan_hash": "bc0c7b193ab516a8",
+   "run": "run 1 nas to-subvolume 'Turn /srv/data into a subvolume' /srv/data"
+  },
+  {
+   "type": "tool-data-remove",
+   "plan_hash": "5f18196cb962792b",
+   "run": "run 1 nas tool-data-remove 'Move the data of snap to the trash' snap snap refused 'StorageForge has no record of installing snap on nas'"
+  },
+  {
+   "type": "tool-install",
+   "plan_hash": "710aa9aedb5a30c0",
+   "run": "run 1 nas tool-install 'Install snap (rootless container)' snap container aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa loopback 10.0.0.5 10.0.0.0/24,10.0.1.0/24 refused 'there is no catalog entry snap it can be installed from'"
+  },
+  {
+   "type": "tool-remove",
+   "plan_hash": "943dc3d410a5334c",
+   "run": "run 1 nas tool-remove 'Remove snap, keeping its data' snap container refused 'StorageForge has no record of installing snap on nas'"
+  },
+  {
+   "type": "trash",
+   "plan_hash": "7026864a0a3a7594",
+   "run": "run 1 nas trash 'Move /srv/data to the trash' /srv/data"
+  },
+  {
+   "type": "trivy-scan",
+   "plan_hash": "6896d5e69e8146ed",
+   "run": "run 1 nas trivy-scan 'Scan the running images with trivy' running note trivy ok 'Trivy entry revision 1, came in the package with this version; there is no release key in it yet to sign the catalog' docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb '{{- range . }}{{- range .Vulnerabilities }}v\t{{ .VulnerabilityID }}\t{{ .PkgName }}\t{{ .InstalledVersion }}\t{{ .FixedVersion }}\t{{ .Severity }}\n{{ end }}{{ end }}'"
+  },
+  {
+   "type": "umask-set",
+   "plan_hash": "36879cf881770b22",
+   "run": "run 1 nas umask-set 'Default umask 0755' 0755"
+  },
+  {
+   "type": "unit-state",
+   "plan_hash": "d97db6d05e076003",
+   "run": "run 1 nas unit-state 'nginx.service: started' nginx.service started"
+  },
+  {
+   "type": "unmount",
+   "plan_hash": "4f5ffcb70fd10a45",
+   "run": "run 1 nas unmount 'Unmount /srv/data' /srv/data"
+  },
+  {
+   "type": "vm",
+   "plan_hash": "0b92adc916da07a0",
+   "run": "run 1 nas vm 'VM snap from /srv/data' snap /srv/data 4096 4096 snap snap eth0"
+  },
+  {
+   "type": "vm-create",
+   "plan_hash": "adc965f3f32f7169",
+   "run": null
+  },
+  {
+   "type": "vm-define",
+   "plan_hash": "1f8bce0ea23649de",
+   "run": "run 1 nas vm-define 'Define VM snap on /srv/data' snap /srv/data vda:virtio:qcow2:vm1-vda.qcow2 4096 4096 bios host-model network=default:virtio:new debian12 q35 none 1 1 1 1"
+  },
+  {
+   "type": "vm-edit",
+   "plan_hash": "0d1ba306296901a4",
+   "run": "run 1 nas vm-edit 'Change VM snap: 4096 vCPUs, 4096 MiB, autostart on, add 10G disk, grow snap to 10G, detach snap' snap 4096 4096 on 10G snap snap 10G snap 1"
+  },
+  {
+   "type": "vm-iso",
+   "plan_hash": "a4cf0e94c898d29c",
+   "run": "run 1 nas vm-iso 'VM vm1 from Debian 13 (netinst)' vm1 debian13 https://x.example/a.qcow2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa debian12 4096 4096 4096 snap snap eth0 bios 1 spice 1"
+  },
+  {
+   "type": "vm-mac",
+   "plan_hash": "b09ca35a0a351b19",
+   "run": "run 1 nas vm-mac 'Let VMs use /srv/data (selinux)' /srv/data selinux"
+  },
+  {
+   "type": "vm-revert",
+   "plan_hash": "5c2002165a4a3405",
+   "run": "run 1 nas vm-revert 'Revert snap to snap' snap snap 1"
+  },
+  {
+   "type": "vm-send",
+   "plan_hash": "782c7f47aa78f439",
+   "run": "run 1 nas vm-send 'Send VM snap to pc:/srv/data (live)' snap pc /srv/data 1 auto snap none pc 22"
+  },
+  {
+   "type": "vm-snapshot",
+   "plan_hash": "1125f7374b5faea8",
+   "run": "run 1 nas vm-snapshot 'Snapshot snap as snap' snap snap create 1 auto"
+  },
+  {
+   "type": "wg-forward",
+   "plan_hash": "7189681209555037",
+   "run": "run 1 nas wg-forward 'WireGuard hub forwarding on eth0' eth0 10.0.0.0/24 present"
+  },
+  {
+   "type": "wg-interface",
+   "plan_hash": "e969e3ed1e7c907a",
+   "run": "run 1 nas wg-interface 'WireGuard interface eth0 at 10.0.0.0/24' eth0 10.0.0.0/24 8080 present"
+  },
+  {
+   "type": "wg-peer",
+   "plan_hash": "5bef7830e4f568fe",
+   "run": "run 1 nas wg-peer 'WireGuard peer on eth0: aaaaaaaa\u2026' eth0 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa= 10.0.0.0/24,10.0.1.0/24 present 10.0.0.5:51820 4096"
+  },
+  {
+   "type": "wg-rotate",
+   "plan_hash": "817756c3465f898b",
+   "run": "run 1 nas wg-rotate 'Make the next key of eth0' eth0 prepare aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa="
+  },
+  {
+   "type": "workload-action",
+   "plan_hash": "e36713d77b5eabbf",
+   "run": "run 1 nas workload-action 'Start docker snap' docker snap start"
+  },
+  {
+   "type": "workload-remove",
+   "plan_hash": "7a174c88c940b196",
+   "run": "run 1 nas workload-remove 'Remove docker snap' docker snap"
+  },
+  {
+   "type": "zerotier",
+   "plan_hash": "c3b94a8244cd7f8e",
+   "run": "run 1 nas zerotier 'Join ZeroTier network note' note present"
+  },
+  {
+   "type": "zfs-add",
+   "plan_hash": "9916b5e0882eb96f",
+   "run": "run 1 nas zfs-add 'Add mirror /dev/sdb to ZFS pool snap as log' snap mirror /dev/sdb log 1"
+  },
+  {
+   "type": "zfs-attach",
+   "plan_hash": "d75ca0cb01143988",
+   "run": "run 1 nas zfs-attach 'Attach /dev/sdb to yes in ZFS pool snap' snap yes /dev/sdb 1"
+  },
+  {
+   "type": "zfs-dataset",
+   "plan_hash": "35037f60b74b0463",
+   "run": "run 1 nas zfs-dataset 'Create ZFS dataset tank/data' tank/data /srv/data defaults"
+  },
+  {
+   "type": "zfs-hold",
+   "plan_hash": "8f460eb71275608f",
+   "run": "run 1 nas zfs-hold 'Hold ZFS snapshot tank/data@s1 (snap)' tank/data@s1 snap"
+  },
+  {
+   "type": "zfs-pool",
+   "plan_hash": "5eacf3137e1ebf68",
+   "run": "run 1 nas zfs-pool 'Create ZFS pool snap (stripe) on /dev/sdb' snap stripe /dev/sdb /srv/data 1 9 defaults defaults"
+  },
+  {
+   "type": "zfs-replace",
+   "plan_hash": "acfd3aab9ad430ee",
+   "run": "run 1 nas zfs-replace 'Replace yes with /dev/sdb in ZFS pool snap' snap yes /dev/sdb 1"
+  },
+  {
+   "type": "zfs-rollback",
+   "plan_hash": "5cfd1eb1b0d72c74",
+   "run": "run 1 nas zfs-rollback 'Roll tank/data back to @snap' tank/data snap"
+  },
+  {
+   "type": "zfs-scrub",
+   "plan_hash": "1dd4ba62bb3f9f2f",
+   "run": "run 1 nas zfs-scrub 'Scrub ZFS pool snap' snap"
+  },
+  {
+   "type": "zfs-send",
+   "plan_hash": "3e7aceb8f791b291",
+   "run": "run 1 nas zfs-send 'Send tank/data@snap to pc:tank/data' tank/data snap snap tank/data 1 1 none pc 22"
+  },
+  {
+   "type": "zfs-snapshot",
+   "plan_hash": "1ab4535e9f22f35a",
+   "run": "run 1 nas zfs-snapshot 'Snapshot tank/data@snap' tank/data snap 1"
+  },
+  {
+   "type": "vm-create",
+   "plan_hash": "df94f09c262cfb28",
+   "run": null
+  },
+  {
+   "type": "vm-create",
+   "plan_hash": "4401ecb581da2159",
+   "run": null
+  },
+  {
+   "type": "os-install",
+   "plan_hash": "d8eab63240782229",
+   "run": null
+  },
+  {
+   "type": "pve-vm",
+   "plan_hash": "0cde35f6ba18ac5e",
+   "run": "run 1 nas pve-vm 'Proxmox VM app-01 from debian13' 106 app-01 image '' debian13 local-lvm 32 2 2048 vmbr0 l26 admin 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@laptop' '' ''"
+  },
+  {
+   "type": "pve-vm",
+   "plan_hash": "3b2fff9854ca63a0",
+   "run": "run 1 nas pve-vm 'Proxmox VM iso-01 from local:iso/debian-13.iso' 107 iso-01 iso local:iso/debian-13.iso '' local-lvm 32 2 2048 vmbr0 l26 admin '' '' ''"
+  },
+  {
+   "type": "incus",
+   "plan_hash": "33576f1dbc8961f0",
+   "run": "run 1 nas incus 'Incus container web from images:debian/13' web images:debian/13 container '' '' '' '' '' 8080:80 '' '' '' '' 8080/tcp"
+  }
+ ]
+}
