@@ -617,8 +617,9 @@ def _schedule_problems(conn: Conn) -> dict:
         sruns = scheduler.get_schedule_runs(conn, schedule_id=sid, limit=5)
         if sruns:
             latest = sruns[0]
-            if latest['status'] in ('failed', 'verify_failed'):
-                summ = (latest.get('verify_result') or {}).get('summary') or f'exit code {latest.get("exit_code")}'
+            vr = latest.get('verify_result') or {}
+            if latest['status'] in ('failed', 'verify_failed') and scheduler.alerts_on(s['config'], latest['exit_code'], vr.get('passed', latest['status'] != 'verify_failed')):
+                summ = vr.get('summary') or f'exit code {latest.get("exit_code")}'
                 now[f'schedule-failed:{sid}'] = (
                     'schedule-failed', str(sid),
                     f'Schedule {latest["status"].replace("_", " ")}: {s["name"]} on {s["host"]}',

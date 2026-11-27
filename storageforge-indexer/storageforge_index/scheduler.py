@@ -17,7 +17,7 @@ import zoneinfo
 from typing import Any
 
 from . import site
-from . import alerts, changes, moves, receiving, schedscript, tasks
+from . import changes, moves, receiving, schedscript, tasks
 from .confirm import jsonl_dicts
 from .db import Conn, epoch
 from .moves import find_host, host_slug, hosts, slug
@@ -883,6 +883,13 @@ def verify_run(conn: Conn, schedule: dict, report: dict) -> dict:
     return result(True, 'Checked against a scan newer than the run')
 
 
+def alerts_on(cfg: dict, exit_code, passed: bool) -> bool:
+    """Whether a run raises the schedule's alert: its "Alert on execution failure" (failure) and "Alert on server verification failure"
+    (verify_failure) choices, both on when the schedule names none."""
+    notify_on = cfg.get('notify_on', ['failure', 'verify_failure'])
+    return ('failure' in notify_on and exit_code != 0) or ('verify_failure' in notify_on and not passed)
+
+
 def run_status(exit_code: int, v_result: dict) -> tuple[str, int]:
     """(status, verified). verified: the scan agrees · reported: the host says so, and nothing has checked · verify_failed: a check failed."""
     if exit_code != 0:
@@ -1028,25 +1035,8 @@ def ingest_report(conn: Conn, report: dict, report_source: str) -> dict:
                         WHERE schedule_id = :sid""",
                      {'sid': sid, 'lr': started_at, 'nxt': next_ts, 'st': status})
 
-    # Trigger alerts if configured
+    # A failed run is pushed by the alert state machine (alerts.evaluate, woken after a report), once, with its mutes and history (BE-73)
     cfg = schedule['config']
-    notify_on = cfg.get('notify_on', ['failure', 'verify_failure'])
-    should_alert = False
-    if 'failure' in notify_on and exit_code != 0:
-        should_alert = True
-    if 'verify_failure' in notify_on and not v_result['passed']:
-        should_alert = True
-
-    if should_alert:
-        try:
-            alerts_conf = alerts.get_setting(conn, 'alerts')
-            alerts.send(alerts_conf, f'StorageForge Schedule Alert: {schedule["name"]} ({status})',
-                        f'Host: {schedule["host"]}\nStatus: {status}\nExit code: {exit_code}\n'
-                        f'Verification: {v_result["summary"]}\nOutput snippet:\n{output[-500:]}',
-                        'failed', {'schedule': schedule['name'], 'run_id': run_id, 'host': schedule['host']})
-        except Exception:
-            pass
-
     return {
         'run_id': run_id,
         'schedule_id': sid,

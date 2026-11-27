@@ -139,6 +139,52 @@ class ConfigNormalizationTests(unittest.TestCase):
             scheduler.normalize_config({'config': {'retry_count': 20}})
 
 
+class FailedRunPushedOnceTests(SchedulerBaseTest):
+    """A failed schedule run is pushed once, by the alert state machine (BE-73): ingest_report sends nothing itself, so the run is not pushed
+    a second time at level 'failed', and the schedule's "Alert on ..." choices decide whether the alert opens at all."""
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        from storageforge_index import alerts
+        self.alerts, self.sent = alerts, []
+        p = mock.patch.object(alerts, 'send', lambda cfg, title, message, level='warn', extra=None: self.sent.append((title, level)) or ['recorded'])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def failing(self, name, **config):
+        sched, _ = scheduler.create_schedule(self.conn, {'name': name, 'host': 'nas', 'cron_expr': '0 1 * * *', 'task_type': 'command',
+                                                         'task_ref': 'exit 2', 'config': {'verify_rules': {'require_exit_zero': True}, **config}},
+                                             'admin')
+        return sched['schedule_id']
+
+    def report(self, sid, nonce, exit_code=2):
+        return scheduler.ingest_report(self.conn, {'schedule_id': sid, 'exit_code': exit_code, 'output': 'fatal', 'nonce': nonce}, 'test')
+
+    def test_one_push_at_crit_through_the_state_machine(self):
+        sid = self.failing('nightly')
+        self.assertEqual(self.report(sid, 'n1')['status'], 'failed')
+        self.assertEqual(self.sent, [], 'the report itself pushes nothing')
+        self.alerts.evaluate(self.db)
+        self.assertEqual(self.sent, [('Schedule failed: nightly on nas', 'crit')])
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM notification_events WHERE alert_key = :k", {'k': f'schedule-failed:{sid}'}), 1)
+        self.sent.clear()
+        self.report(sid, 'n2')
+        self.alerts.evaluate(self.db)
+        self.assertEqual(self.sent, [], 'a second failure in a row: the alert is already open')
+
+    def test_alert_choices_are_honoured(self):
+        quiet = self.failing('quiet', notify_on=[])
+        verify_only = self.failing('verify-only', notify_on=['verify_failure'])
+        exit_only = self.failing('exit-only', notify_on=['failure'])
+        for sid in (quiet, verify_only, exit_only):
+            self.report(sid, f'n{sid}')
+        probs = self.alerts.problems(self.conn)
+        self.assertNotIn(f'schedule-failed:{quiet}', probs, 'both boxes cleared: no alert')
+        self.assertIn(f'schedule-failed:{verify_only}', probs, 'exit 2 with require_exit_zero also fails verification')
+        self.assertIn(f'schedule-failed:{exit_only}', probs)
+        self.assertEqual(self.sent, [])
+
+
 class ScheduleCrudTests(SchedulerBaseTest):
     def test_create_and_get_schedule(self):
         body = {
