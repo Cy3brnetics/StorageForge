@@ -241,6 +241,22 @@ class Tick(Deployed):
     def ran(self, jid, at, kind='run', rc=0):
         jobs.ingest(self.conn, {'run': str(uuid.uuid4()), 'job': jid, 'kind': kind, 'start': int(at), 'end': int(at) + 60, 'rc': rc}, 'test')
 
+    def test_invalid_saved_schedule_records_one_failure_and_still_checks(self):
+        now = 1_767_225_600  # Thursday, 2026-01-01 UTC
+        with self.assertRaisesRegex(ValueError, 'schedule has no occurrence'):
+            self.deployed(run_step(schedule='0 0 31 2 *'))
+        p, _ = self.deployed(run_step(check='weekly'), at=now - 14 * DAY)
+        jid = f'p{p["id"]}-s1'
+        self.conn.execute("UPDATE jobs SET schedule = '0 0 31 2 *' WHERE job_id = :j", {'j': jid})
+        self.assertEqual(backupjobs.tick(self.db, now), 1)
+        self.assertEqual([r['ref'] for r in self.started], [f'{jid}:verify'])
+        backupjobs.forget()  # restarting the controller must not duplicate the error
+        self.ran(jid, now, kind='verify')
+        self.assertEqual(backupjobs.tick(self.db, now + 60), 0)
+        failures = [r for r in jobs.runs(self.conn, jid) if r['rc']]
+        self.assertEqual(len(failures), 1)
+        self.assertIn('schedule has no occurrence', failures[0]['message'])
+
     def test_a_due_job_starts_once_not_twice(self):
         now = time.time()
         p, _ = self.deployed(run_step(), at=now - 2 * DAY)
@@ -374,6 +390,20 @@ class Tick(Deployed):
 
 
 class Actions(Deployed):
+    def test_early_dispatch_exception_finishes_group_and_records_job_failure(self):
+        p, _ = self.deployed(run_step())
+        jid = f'p{p["id"]}-s1'
+        with mock.patch.object(deploy, 'run', side_effect=RuntimeError('dispatch failed')), mock.patch('storageforge_index.errlog.trace'):
+            result = backupjobs.start(self.db, self.conn, jid, 'run', 'web:gabe', None)
+            deadline = time.monotonic() + 5
+            group = deploy.group(self.conn, result['group'])
+            while group and group[0]['status'] == 'running' and time.monotonic() < deadline:
+                time.sleep(0.01)
+                group = deploy.group(self.conn, result['group'])
+        self.assertEqual([r['status'] for r in group], ['failed'])
+        self.assertIn('dispatch failed', group[0]['output'])
+        self.assertIn('dispatch failed', jobs.runs(self.conn, jid)[0]['message'])
+
     def test_run_and_check_start_as_a_task_with_the_key_on_stdin_and_dry_run_answers(self):
         p, _ = self.deployed(run_step())
         jid = f'p{p["id"]}-s1'

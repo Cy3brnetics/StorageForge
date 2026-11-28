@@ -320,6 +320,26 @@ class Bash(unittest.TestCase):
         r = self.bash('WANT=()\n' + jobs.BACKUP_FUNCS + f'bk_key_file {self.tmp}/none\necho "PROBLEMS=$PROBLEMS"')
         self.assertIn('PROBLEMS=1', r.stdout)
 
+    def test_give_back_restores_script_execute_bits_without_broadening_read_access(self):
+        (self.bin / 'stat').unlink()  # check the real mode of a temporary file
+        script = self.tmp / 'backup'
+        script.write_text('#!/bin/sh\n')
+        rec = {'name': 'backup', 'schedule': [{'kind': 'script', 'file': str(script)}]}
+        for original in (0o700, 0o750, 0o755):
+            with self.subTest(original=oct(original)):
+                script.chmod(original)
+                for _ in range(2):
+                    result = self.bash(backtakeover.TAKEOVER_KIT + backtakeover.host_section(rec, True, False))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(script.stat().st_mode & 0o777, original & ~0o111)
+                result = self.bash(backtakeover.give_back_script(rec))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(script.stat().st_mode & 0o777, original)
+        script.chmod(0o600)  # a takeover created by an older StorageForge
+        result = self.bash(backtakeover.give_back_script(rec))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(script.stat().st_mode & 0o777, 0o700)
+
     def test_every_script_passes_shellcheck(self):
         sc = shutil.which('shellcheck') or shutil.which('shellcheck', path=str(Path(os.sys.executable).parent))
         if not sc:

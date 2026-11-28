@@ -233,10 +233,14 @@ def _backup(step: dict, o: dict, i: int):
         raise ValueError(f'step {i}: the host\'s own password file is for a backup taken over from that host: name the repository key '
                          'as a vault secret')
     if j['key_mode'] == 'run' and so['schedule'] not in SCHEDULES:
-        from .scheduler import validate_cron
+        from .scheduler import next_run, validate_cron
         if not validate_cron(so['schedule']):
             raise ValueError(f'step {i}: a key released at each run is started by StorageForge, which reads hourly, daily, weekly, '
                              'monthly or a five-field cron expression such as "30 2 * * *", not a systemd calendar time')
+        try:
+            next_run(so['schedule'])
+        except ValueError as exc:
+            raise ValueError(f'step {i}: backup schedule has no occurrence: {so["schedule"]}') from exc
     so.update(checksum=False, src_login=None, verify=None, keep=j['keep'],
               tool=j['tool'], repo_kind=kind, backend=j['backend'], backend_where=j['where'], credentials=j['credentials'],
               key_secret=j['key_secret'], key_mode=j['key_mode'], prune=j['prune'], check=j['check'], check_data=j['check_data'],

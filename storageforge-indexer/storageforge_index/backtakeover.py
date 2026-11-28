@@ -295,11 +295,43 @@ to_take_conf() { # apply config: a copy beside it, CONFIG.sf-takeover-<time>, on
     if cp -p -- "$2" "$b"; then doing "backed up $2 as $b (the config stays where it is)"; else conflict "could not back up $2: nothing was taken over"; return 1; fi
   else missing "would copy $2 to $2.sf-takeover-<time> (the config stays where it is)"; fi
 }
-to_script() { # apply file: a run-parts script that runs it loses its x bit, so run-parts passes it by
+to_script_mode_file() {
+  printf "%s/.%s.sf-takeover-mode" "${1%/*}" "${1##*/}"
+}
+to_script() { # apply file: save the original mode before clearing execute bits
+  local mode saved
   if [[ ! -e $2 ]]; then info "$2 is not there any more"
   elif [[ ! -x $2 ]]; then ok "$2 does not run (no x bit)"
-  elif (($1)); then if chmod a-x -- "$2"; then doing "took the x bit off $2, so run-parts passes it by"; else conflict "could not change $2"; return 1; fi
+  elif (($1)); then
+    saved=$(to_script_mode_file "$2")
+    if [[ ! -f $2 || -L $2 ]] || ! mode=$(stat -c %a -- "$2") || [[ ! $mode =~ ^[0-7]{1,4}$ ]]; then
+      conflict "could not read the mode of $2"; return 1
+    fi
+    if ! (umask 077; set -o noclobber; printf "%s\n" "$mode" >"$saved"); then
+      # A retry after saving the mode but before chmod can reuse the same record.
+      if [[ ! -f $saved || -L $saved || $(cat -- "$saved") != "$mode" ]]; then
+        conflict "could not record the mode of $2"; return 1
+      fi
+    fi
+    if chmod a-x -- "$2"; then doing "took the x bit off $2, so run-parts passes it by"; else conflict "could not change $2"; return 1; fi
   else missing "would take the x bit off $2, so run-parts passes it by"; fi
+}
+to_script_back() { # file: add back only the original execute bits
+  local mode original saved
+  saved=$(to_script_mode_file "$1")
+  if [[ ! -f $1 || -L $1 ]]; then conflict "$1 is not a regular script"; return 1; fi
+  if [[ -e $saved || -L $saved ]]; then
+    if [[ ! -f $saved || -L $saved ]] || ! read -r original <"$saved" || [[ ! $original =~ ^[0-7]{1,4}$ ]] ||
+       ! mode=$(stat -c %a -- "$1") || [[ ! $mode =~ ^[0-7]{1,4}$ ]]; then
+      conflict "could not read the saved mode for $1"; return 1
+    fi
+    if ! chmod "$(printf "%o" "$((8#$mode | (8#$original & 0111)))")" -- "$1" || ! rm -- "$saved"; then
+      conflict "could not restore the execute bits of $1"; return 1
+    fi
+  elif [[ ! -x $1 ]] && ! chmod u+x -- "$1"; then
+    conflict "could not change $1"; return 1
+  fi
+  doing "restored the execute bits of $1"
 }
 to_unit() { # apply unit [--now]: disabled, its unit file left where it is
   local st; st=$(systemctl is-enabled "$2" 2>/dev/null)
@@ -357,8 +389,7 @@ def host_section(rec: dict, apply: bool, paused: bool) -> str:
 
 
 def give_back_script(rec: dict) -> str:
-    """Give back: each line commented out as #sf-taken-over back as it was, each script its x bit, each unit enabled again. Nothing is
-    deleted, the backup of its config included."""
+    """Give back: each line commented out as #sf-taken-over back as it was, each script its x bit, each unit enabled again. The saved script mode is cleared after restoration. The backup of its config stays."""
     q = shlex.quote
     out = []
     for e in (_entry(x) for x in rec.get('schedule') or []):
@@ -368,9 +399,7 @@ def give_back_script(rec: dict) -> str:
             timer = e['kind'] == 'timer'
             out.append(f'to_unit_back {q(e["unit"] + (".timer" if timer else ".service"))}{" --now" if timer else ""}')
         elif e['kind'] == 'script':
-            f = q(e['file'])
-            out.append(f'if [[ -x {f} ]]; then ok {q(e["file"] + " runs")}; elif chmod u+x,go+rx -- {f}; then doing {q("gave " + e["file"] + " its x bit again")}; '
-                       f'else conflict {q("could not change " + e["file"])}; fi')
+            out.append(f'to_script_back {q(e["file"])}')
         else:
             out.append(f'to_uncron {q(e["file"])} {q(e["line"])}')
     if not out:

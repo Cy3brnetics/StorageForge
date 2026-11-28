@@ -87,6 +87,11 @@ class CronEngineTests(unittest.TestCase):
         self.assertFalse(scheduler.validate_cron('* * * 13 *'))
         self.assertFalse(scheduler.validate_cron('* * * * 8'))
 
+    def test_next_run_handles_sparse_leap_day_schedules(self):
+        start = dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)
+        expected = dt.datetime(2044, 2, 29, tzinfo=dt.timezone.utc)
+        self.assertEqual(scheduler.next_run('0 0 29 2 mon', int(start.timestamp())), int(expected.timestamp()))
+
     def test_next_run(self):
         # Jan 1 2026, 00:00 UTC
         base_ts = 1767225600

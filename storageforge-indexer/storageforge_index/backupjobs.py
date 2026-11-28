@@ -35,6 +35,7 @@ CHECK_CRON = {'weekly': '0 4 * * 6', 'monthly': '0 4 15 * *'}      # jobs.VERIFY
 RELEASES_PER_PASS = 60
 RATE_SECONDS = 6 * 3600
 RUN_TIMEOUT = 24 * 3600
+BAD_SCHEDULE = 'not started: backup schedule has no occurrence'
 NOT_STARTED = 3                 # what storageforge-job says when the key is not there
 
 SCRIPTS = {    # the job's key on stdin, whichever way the run is started; a run as storageforge-job's own service would have it
@@ -146,10 +147,12 @@ def start(db, conn, job, verb: str, actor: str, token: str | None) -> dict:
 
     def go(gid=None):
         at = int(time.time())
+        dispatch_error = None
         try:
             res = deploy.run(db, runner, script, kind='job-action', ref=f'{jid}:{verb}', mode='apply', actor=actor, group_id=gid,
                              data=secretstore.stream(db, runner, w, token), timeout=RUN_TIMEOUT if background else 600)
         except Exception as exc:        # never reached the host: said in the run line below
+            dispatch_error = exc
             res = {'status': 'failed', 'output': str(exc)}
         finally:
             with _lock:
@@ -162,6 +165,8 @@ def start(db, conn, job, verb: str, actor: str, token: str | None) -> dict:
                 _failed(c, jid, kind, f'could not start on {runner}: {why}', at)
             finally:
                 c.close()
+        if background and dispatch_error is not None:
+            raise dispatch_error
         return res
 
     if not background:
@@ -198,7 +203,15 @@ def tick(db, now: float | None = None) -> int:
                     with _lock:
                         if (jid, verb) in _running:
                             continue
-                    due = next_time(conn, j, now, verb)
+                    try:
+                        due = next_time(conn, j, now, verb)
+                    except ValueError:
+                        message = f'{BAD_SCHEDULE}: {j["schedule"]}'
+                        if not conn.scalar("""SELECT 1 FROM job_runs WHERE job_id = :j AND kind = :k AND via = 'controller'
+                                              AND started_at >= :deployed AND message = :message LIMIT 1""",
+                                           {'j': jid, 'k': verb, 'deployed': j['deployed_at'] or 0, 'message': message[:2000]}):
+                            _failed(conn, jid, verb, message, now)
+                        continue
                     if due is None or due > now:
                         continue
                     need = len(wants(spec))

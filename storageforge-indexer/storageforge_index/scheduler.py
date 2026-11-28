@@ -144,8 +144,9 @@ def next_run(expr: str, after_ts: int | None = None, tz_name: str = 'UTC') -> in
     # Start looking from the next full minute
     dt_next = (dt_cur + dt.timedelta(minutes=1)).replace(second=0, microsecond=0)
 
-    # Search up to 5 years ahead minute by minute / day jump
-    for _ in range(5 * 366 * 24 * 60):
+    # Weekdays and leap dates repeat over the 400-year Gregorian cycle.
+    limit = dt_next.replace(year=min(dt_next.year + 400, 9999))
+    while dt_next < limit:
         if dt_next.month not in months:
             # Advance to first day of next month
             y = dt_next.year + (1 if dt_next.month == 12 else 0)
@@ -165,7 +166,7 @@ def next_run(expr: str, after_ts: int | None = None, tz_name: str = 'UTC') -> in
             return int(dt_next.timestamp())
         dt_next += dt.timedelta(minutes=1)
 
-    raise ValueError(f'cannot find next run occurrence within 5 years for cron: {expr}')
+    raise ValueError(f'cannot find next run occurrence for cron: {expr}')
 
 
 @functools.lru_cache(maxsize=512)
