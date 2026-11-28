@@ -1278,6 +1278,8 @@ def _secret_store(db, conn, v, args) -> int:
             print(f'{args.name}: {plan["note"]}, sent to:', file=sys.stderr)
             for h in plan['hosts']:
                 print(f'  {h["host"]:<24} ({h["how"]}{", step " + h["step"] if h["step"] else ""})' + ('' if h['ready'] and h['sends'] else f'  {"blocked" if h["sends"] else "nothing sent"}: {h["why"]}'), file=sys.stderr)
+                if h.get('reloads'):
+                    print(f'  {"":<24} then into the files of backup job(s) {", ".join(h["reloads"])}', file=sys.stderr)
             if not plan['hosts']:
                 print('  no host yet: only the vault changes', file=sys.stderr)
             print('nothing changed: --apply rotates it', file=sys.stderr)
@@ -1291,7 +1293,8 @@ def _secret_store(db, conn, v, args) -> int:
         _audit(db, conn, v, 'vault.secret_rotate', 'ok' if got['rotated'] else 'failed', name=args.name,
                hosts=[r['host'] for r in got.get('results', [])], why=got['why'][:200])
         for r in got.get('results', []):
-            print(f'  {r["host"]:<24} {r["stage"]}' + (f', {r["commit"]}' if r.get('commit') else ''), file=sys.stderr)
+            print(f'  {r["host"]:<24} {r["stage"]}' + (f', {r["commit"]}' if r.get('commit') else '')
+                  + (f', {r["reload"]}' if r.get('reload') else ''), file=sys.stderr)
         if not got['rotated']:
             print(f'not rotated: {got["why"]}', file=sys.stderr)
             return 1

@@ -447,6 +447,13 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   line; it is not a copy of `rclone.rc_config`. A credential that goes into the env file must be one line. The credentials' copies
   under `/run/storageforge/secrets` are removed with the key's (the owner's BK-05 decision), and a credential file the job no longer
   takes is removed at the next apply.
+- As built in BK-07: `reload-secrets` is a phase of `secretstore.rotate`, not a `storageforge-job` verb. It is a signed script of its own
+  (`jobs.reload_script`), built from the jobs table's specs and carrying `BACKUP_FUNCS`, so it works with any `storageforge-job` already
+  on the host. Since the deploy removed the credential's `/run` copy, the stage phase takes `held` for such a host and stages the value
+  anyway; after the commit, `bk_cred_line` rewrites only that credential's line of `ID.env` (the others' `/run` copies are gone, so the
+  whole file cannot be written again), `bk_cred_file` writes a file credential whole, and the `/run` copy goes again unless it was there
+  before the rotation. A Kopia job's `ID.kopia/repository.config` is removed, since Kopia keeps the storage credentials there, and the
+  next run connects. A job that cannot take the value does not undo the rotation: the result names its host and says to apply the plan.
 
 ### Retention, dry run and the run
 

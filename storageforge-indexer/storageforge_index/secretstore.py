@@ -13,6 +13,8 @@ signed runner's stdin, and rotated.
     rotate       a new value, sent the same way to every host the secret was delivered to, into NAME.next; only when every host
                  has it is the vault row replaced and NAME.next moved over NAME. A host that does not take it leaves the old value in
                  place everywhere, as `rotate` leaves an SSH key when one host does not take the new one.
+                 A backup job that holds the secret as a storage credential reads its own files, not /run: on its host a third
+                 phase, reload-secrets, copies the committed value into them (jobs.reload_script). A repository key is never rotated.
 
 What it never does: put a value on a command line, in a plan, a script, a playbook, an export, deploy_runs output, a log line or an
 audit row. The tests search each of those for the value.
@@ -424,11 +426,13 @@ sf_secrets_in() { local line name b64 d=/run/storageforge/secrets n=0
 
 # ── rotation ─────────────────────────────────────────────────────────
 # One signed run per host and phase. stage: the new value from stdin into NAME.next, only where NAME is (a step that removed it after
-# use, as tailscale does, has nothing to replace). commit: NAME.next over NAME. discard: NAME.next removed.
+# use, as tailscale does, has nothing to replace), or with held where a backup job holds it as a storage credential (its deploy removed
+# NAME once the job had it; the reload-secrets phase takes it from there, jobs.reload_script). commit: NAME.next over NAME. discard:
+# NAME.next removed.
 ROTATE_SCRIPT = r"""#!/bin/bash
 # Written by StorageForge: one phase of a secret rotation. The new value comes on stdin; it is on no command line and in no output.
 set -euo pipefail
-name=${1:-} phase=${2:-} d=/run/storageforge/secrets
+name=${1:-} phase=${2:-} held=${3:-} d=/run/storageforge/secrets
 ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
 [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { echo "not a secret name"; exit 2; }
 f=$d/$name
@@ -438,10 +442,13 @@ case $phase in
     [[ $line == "SF-SECRETS 1" ]] || { echo "stdin is not a secret from StorageForge"; exit 1; }
     IFS=" " read -r got b64 || { echo "no secret on stdin"; exit 1; }
     [[ $got == "$name" && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "the secret on stdin is not $name"; exit 1; }
-    if [[ ! -e $f ]]; then b64=; echo "SF-SECRET absent: $f is not on this host, so there is nothing to replace"; exit 0; fi
+    if [[ ! -e $f && $held != held ]]; then b64=; echo "SF-SECRET absent: $f is not on this host, so there is nothing to replace"; exit 0; fi
+    was=staged; [[ -e $f ]] || was=held
+    (umask 077; mkdir -p "$d") && chmod 700 "$d"
     (umask 077; printf "%s\n" "$b64" | base64 -d >"$f.next")
     b64=
-    echo "SF-SECRET staged: the new value is in $f.next" ;;
+    if [[ $was == held ]]; then echo "SF-SECRET held: the new value is in $f.next, for the backup jobs here that hold it"
+    else echo "SF-SECRET staged: the new value is in $f.next"; fi ;;
   commit)
     if [[ ! -e $f.next ]]; then echo "SF-SECRET nothing staged"; exit 0; fi
     mv -f -- "$f.next" "$f"
@@ -465,24 +472,26 @@ REPOKEY = ('it is a backup repository\'s key, so nothing is sent and the vault k
 def rotate_plan(conn, name: str) -> dict:
     """What a rotation would do, changing nothing: the hosts it sends the new value to, and whether each can be reached by a signed run.
     A repository key (plan-repokey, or a restore test's key recorded as plan before that name existed) blocks the rotation: the
-    repository keeps accepting only the old password, so a new vault value would open nothing."""
-    from . import deploy
+    repository keeps accepting only the old password, so a new vault value would open nothing. reloads: the backup jobs on that host
+    that hold it as a storage credential, which the reload-secrets phase gives the new value (BK-07)."""
+    from . import deploy, jobs
     row = _row(conn, name)
     if not row:
         raise LookupError(f'no secret named {name}')
     hosts = []
     for d in conn.all('SELECT host, step, how, last_at FROM secret_deliveries WHERE name = :n ORDER BY host', {'n': name}):
         if d[2] == 'plan-repokey' or (d[2] == 'plan' and d[1] in REPOKEY_STEPS):
-            hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'why': REPOKEY})
+            hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'reloads': [], 'why': REPOKEY})
             continue
         if d[2] == 'plan-hash':    # a cloud-init template's password went there as its hash only: its cleartext never goes there
-            hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'why': HASH_ONLY})
+            hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'reloads': [], 'why': HASH_ONLY})
             continue
         try:
             ready = deploy.ready(conn, deploy.canonical(conn, d[0]))
         except Exception:
             ready = False
         hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': bool(ready), 'sends': True,
+                      'reloads': [s['id'] for s in jobs.credential_jobs(conn, d[0], name)],
                       'why': '' if ready else f'{d[0]} is not set up for deploys, so a signed run cannot bring it the new value'})
     blocked = [h['why'] for h in hosts if not h['ready']] + [f'{h["host"]}: {h["why"]}' for h in hosts if h['why'] == REPOKEY]
     if row['origin'] != 'generated':
@@ -492,10 +501,11 @@ def rotate_plan(conn, name: str) -> dict:
     return {'name': name, 'kind': row['kind'], 'origin': row['origin'], 'hosts': hosts, 'blocked': blocked, 'note': note}
 
 
-def _phase(db, host: str, name: str, phase: str, actor: str, data=None) -> dict:
+def _phase(db, host: str, name: str, phase: str, actor: str, data=None, held: bool = False, script: str | None = None,
+           args: list | None = None) -> dict:
     from . import deploy
-    res = deploy.run(db, host, ROTATE_SCRIPT, [name, phase], kind='secrets', ref=f'rotate {name}: {phase}', mode='apply', actor=actor,
-                     data=data, timeout=120)
+    res = deploy.run(db, host, script or ROTATE_SCRIPT, args or [name, phase] + (['held'] if held else []), kind='secrets',
+                     ref=f'rotate {name}: {phase}', mode='apply', actor=actor, data=data, timeout=120)
     out = res.get('output') or ''
     said = next((line.split(':', 1)[0].split(' ', 1)[1] for line in out.splitlines() if line.startswith('SF-SECRET ')), '')
     return {'ok': res['status'] in deploy.FINISHED and bool(said), 'said': said, 'run_id': res.get('run_id')}
@@ -523,14 +533,14 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: 
         if not h['sends']:
             results.append({'host': h['host'], 'stage': 'hash only, nothing sent', 'run_id': None})
             continue
-        got = _phase(db, h['host'], name, 'stage', actor, data)
+        got = _phase(db, h['host'], name, 'stage', actor, data, held=bool(h.get('reloads')))
         results.append({'host': h['host'], 'stage': got['said'] or 'failed', 'run_id': got['run_id']})
         if not got['ok']:
             for back in staged:
                 _phase(db, back, name, 'discard', actor)
             return {**plan, 'rotated': False, 'results': results,
                     'why': f'{h["host"]} did not take the new value: nothing changed, and the old value stays everywhere'}
-        if got['said'] == 'staged':
+        if got['said'] in ('staged', 'held'):
             staged.append(h['host'])
     del data
     try:
@@ -544,8 +554,26 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: 
             got = _phase(db, r['host'], name, 'commit', actor)
             r['commit'] = (got['said'] or 'failed') if got['ok'] else 'failed'
             if r['commit'] == 'switched':
-                delivered(conn, name, r['host'], next(h['step'] for h in plan['hosts'] if h['host'] == r['host']), 'rotate')
+                h = next(h for h in plan['hosts'] if h['host'] == r['host'])
+                delivered(conn, name, r['host'], h['step'], 'rotate')
+                if h.get('reloads'):     # the backup jobs there read their own files, not /run: the third phase (BK-07)
+                    got = _reload(db, conn, r['host'], name, actor, drop=r['stage'] == 'held')
+                    r['reload'] = (got['said'] or 'failed') if got['ok'] else 'failed'
     late = [r['host'] for r in results if r.get('commit') not in (None, 'switched')]
-    return {**plan, 'rotated': True, 'results': results, 'value': new if row['origin'] == 'generated' else None,
-            'why': (f'the vault holds the new value; {", ".join(late)} still has the old one in place and the new one beside it: '
-                    'the next apply of a plan with this step delivers it') if late else ''}
+    unloaded = [r['host'] for r in results if r.get('reload') not in (None, 'reloaded')]
+    why = ([f'the vault holds the new value; {", ".join(late)} still has the old one in place and the new one beside it: '
+            'the next apply of a plan with this step delivers it'] if late else []) + \
+          ([f'the backup jobs on {", ".join(unloaded)} still hold the old value in their own files: apply its Moves plan again, '
+            'which brings them the new one'] if unloaded else [])
+    return {**plan, 'rotated': True, 'results': results, 'value': new if row['origin'] == 'generated' else None, 'why': '; '.join(why)}
+
+
+def _reload(db, conn, host: str, name: str, actor: str, drop: bool) -> dict:
+    """The reload-secrets phase on one host: the committed value into the files of the backup jobs there that hold it (jobs.reload_script).
+    drop: the rotation put the /run copy there, so it goes again once every job has it."""
+    from . import jobs
+    specs = jobs.credential_jobs(conn, host, name)
+    if not specs:
+        return {'ok': True, 'said': 'reloaded', 'run_id': None}
+    return _phase(db, host, name, 'reload-secrets', actor, script=jobs.reload_script(specs, name),
+                  args=[name, 'reload-secrets', 'drop' if drop else 'keep'])

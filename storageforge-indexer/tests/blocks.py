@@ -188,6 +188,7 @@ MEDIUM = {
     'test_backup_jobs.Program',                # storageforge-job run, verify, dryrun, init, forget and test of a backup job, against stand-in tools
     'test_backup_jobs.KeyIn',                  # the deploy script's copy of a repository key into its root-only file, in bash
     'test_backup_jobs.CredsIn',                # the deploy script's copy of a backend's credentials into the job's root-only files, in bash
+    'test_backup_jobs.Reload',                 # a rotated storage credential into the backup jobs that hold it, the rotation's scripts in bash
     'test_backup_jobs.RemovedInBash',          # what each tool's retention printed, read in bash as parse_retention reads it
     'test_folderwork.Worker',
     'test_storage_ops.Types',

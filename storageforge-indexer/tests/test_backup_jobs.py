@@ -426,6 +426,131 @@ class Backend(Base):
         self.assertTrue(any('rclone' in t and 'nas01' in t for t in texts), texts)
 
 
+class Reload(Base):
+    """BK-07: rotating a vault secret that a backup job holds as a storage credential. The deploy removed its copy under /run, so the
+    stage phase stages it for the job anyway, the commit puts it there, and a third phase, reload-secrets, copies it into the job's own
+    files (its line of the env file, or the GCS or rclone file) and removes the /run copy again. deploy.run is replaced by bash running
+    each signed script against folders standing in for /run/storageforge/secrets and /etc/storageforge/jobs on the host."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (('S3-ID', S3_ID), ('S3-KEY', S3_KEY), ('GCS-JSON', GCS_JSON)):
+            self.v.store_credential(name, 'secret', value, made={'origin': 'given'})
+        self.run_dir, self.jobs_dir = self.tmp / 'run', self.tmp / 'etc-jobs'
+        self.run_dir.mkdir()
+        self.jobs_dir.mkdir()
+        self.runs, self.outputs, self.fail_on = [], [], set()
+        for name, fn in (('ready', lambda conn, h: True), ('canonical', lambda conn, h: h), ('run', self.fake_run)):
+            p = mock.patch.object(deploy, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_run(self, db, host, script, args=(), *, kind, ref=None, mode='report', actor=None, data=None, timeout=1800, **kw):
+        stdin = b''.join(data) if data and not isinstance(data, bytes) else (data or b'')
+        self.runs.append((host, list(args)))
+        if (host, args[1]) in self.fail_on:
+            return {'status': 'failed', 'output': 'ssh: connect to host refused\n', 'run_id': len(self.runs)}
+        script = script.replace('/etc/storageforge/jobs/', f'{self.jobs_dir}/')
+        self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True).returncode, 0, script[-2000:])
+        p = subprocess.run(['bash', '-c', script, 'storageforge-run', *args], input=stdin, capture_output=True, timeout=30,
+                           env={**os.environ, 'SF_SECRET_DIR': str(self.run_dir)})
+        out = (p.stdout + p.stderr).decode()
+        self.outputs.append(out)
+        return {'status': 'ok' if p.returncode == 0 else 'failed', 'output': out, 'run_id': len(self.runs)}
+
+    def deploy(self, *steps):
+        """An apply as far as the controller goes: the job's row, and the deliveries its stream records. The host side is the files the
+        deploy script leaves: the job's files written, the copies under /run removed."""
+        p = self.save(*steps)
+        with mock.patch.object(deploy, 'run', side_effect=AssertionError('the deploy itself is not run here')):
+            items = jobs.deploy_items(self.db, self.conn, p, 'apply', 'https://sf.example', 'test')
+        b''.join(next(it for it in items if it['kind'] == 'jobs')['data'])
+        return f'p{p["id"]}-s1'
+
+    def test_the_dry_run_names_the_jobs_that_take_the_new_value(self):
+        jid = self.deploy(step('restic', 'backend'))
+        plan = secretstore.rotate_plan(self.conn, 'S3-KEY')
+        self.assertEqual(plan['blocked'], [])
+        self.assertEqual([(h['host'], h['sends'], h['reloads']) for h in plan['hosts']], [('nas01', True, [jid])])
+        self.assertTrue(secretstore.rotate_plan(self.conn, 'RESTIC-PHOTOS')['blocked'], 'the repository key is still never rotated')
+        self.assertEqual(self.runs, [])
+
+    def test_a_rotated_credential_reaches_its_line_of_the_env_file_and_leaves_run(self):
+        jid = self.deploy(step('restic', 'backend'))
+        env = self.jobs_dir / f'{jid}.env'
+        env.write_text(f'AWS_ACCESS_KEY_ID={S3_ID}\nAWS_SECRET_ACCESS_KEY={S3_KEY}\n')
+        env.chmod(0o600)
+        new = 's3-NEW-secret-never-a-word'
+        got = secretstore.rotate(self.db, self.conn, self.v, 'S3-KEY', 'gabe', new)
+        self.assertTrue(got['rotated'], got)
+        self.assertEqual(got['why'], '')
+        self.assertEqual([a[1:] for _, a in self.runs], [['stage', 'held'], ['commit'], ['reload-secrets', 'drop']])
+        self.assertEqual([(r['stage'], r['commit'], r['reload']) for r in got['results']], [('held', 'switched', 'reloaded')])
+        self.assertEqual(env.read_text(), f'AWS_ACCESS_KEY_ID={S3_ID}\nAWS_SECRET_ACCESS_KEY={new}\n', 'the other line and the order stay')
+        self.assertEqual(oct(env.stat().st_mode & 0o777), '0o600')
+        self.assertEqual(list(self.run_dir.iterdir()), [], 'one copy stays on the host: the job\'s')
+        self.assertEqual(sorted(p.name for p in self.jobs_dir.iterdir()), [f'{jid}.env'], 'no temporary file is left')
+        self.assertEqual(self.v.credential('S3-KEY')['password'], new)
+        for value in (new, S3_ID, S3_KEY):
+            self.assertNotIn(value, ''.join(self.outputs))
+        self.assertEqual(self.everywhere(new), [], 'sealed in the vault, and nowhere else in the database')
+
+    def test_a_credential_that_is_a_file_is_rewritten_whole(self):
+        jid = self.deploy(step('restic', 'backend', backend='gs', backend_where='photos:nas01',
+                               credentials=[{'env': 'GOOGLE_APPLICATION_CREDENTIALS', 'secret': 'GCS-JSON'}]))
+        f = self.jobs_dir / f'{jid}.gcs.json'
+        f.write_text(GCS_JSON + '\n')
+        new = '{"type":"service_account","private_key":"gcs-NEW-never-a-word"}'
+        got = secretstore.rotate(self.db, self.conn, self.v, 'GCS-JSON', 'gabe', new)
+        self.assertTrue(got['rotated'], got)
+        self.assertEqual(got['results'][0]['reload'], 'reloaded')
+        self.assertEqual(f.read_text(), new + '\n')
+        self.assertEqual(oct(f.stat().st_mode & 0o777), '0o600')
+        self.assertNotIn('gcs-NEW', ''.join(self.outputs))
+
+    def test_a_kopia_job_connects_again_with_the_new_credential(self):
+        """Kopia keeps the storage credentials in its connection file: it goes, and the next run connects with the env file's."""
+        jid = self.deploy(step('kopia', 'backend', backend='b2', backend_where='photos:nas01',
+                               credentials=[{'env': 'B2_KEY_ID', 'secret': 'S3-ID'}, {'env': 'B2_KEY', 'secret': 'S3-KEY'}]))
+        (self.jobs_dir / f'{jid}.env').write_text(f'B2_KEY_ID={S3_ID}\nB2_KEY={S3_KEY}\n')
+        conn_file = self.jobs_dir / f'{jid}.kopia' / 'repository.config'
+        conn_file.parent.mkdir()
+        conn_file.write_text('{"storage": {"config": {"key": "old"}}}')
+        got = secretstore.rotate(self.db, self.conn, self.v, 'S3-KEY', 'gabe', 'b2-NEW-never-a-word')
+        self.assertEqual(got['results'][0]['reload'], 'reloaded', got)
+        self.assertFalse(conn_file.exists())
+        self.assertIn('next run connects', ''.join(self.outputs))
+
+    def test_a_job_that_cannot_take_it_is_named_and_its_run_copy_stays(self):
+        self.deploy(step('restic', 'backend'))       # its env file is not on the host
+        got = secretstore.rotate(self.db, self.conn, self.v, 'S3-KEY', 'gabe', 's3-NEW-never-a-word')
+        self.assertTrue(got['rotated'], 'the vault and /run hold the new value')
+        self.assertEqual(got['results'][0]['reload'], 'failed')
+        self.assertIn('nas01', got['why'])
+        self.assertIn('apply its Moves plan again', got['why'])
+        self.assertEqual((self.run_dir / 'S3-KEY').read_text(), 's3-NEW-never-a-word\n', 'kept for the next apply')
+
+    def test_a_run_copy_another_step_reads_stays(self):
+        jid = self.deploy(step('restic', 'backend'))
+        env = self.jobs_dir / f'{jid}.env'
+        env.write_text(f'AWS_ACCESS_KEY_ID={S3_ID}\nAWS_SECRET_ACCESS_KEY={S3_KEY}\n')
+        (self.run_dir / 'S3-KEY').write_text(S3_KEY + '\n')
+        got = secretstore.rotate(self.db, self.conn, self.v, 'S3-KEY', 'gabe', 's3-NEW-never-a-word')
+        self.assertEqual([a[1:] for _, a in self.runs], [['stage', 'held'], ['commit'], ['reload-secrets', 'keep']])
+        self.assertEqual(got['results'][0]['stage'], 'staged')
+        self.assertEqual((self.run_dir / 'S3-KEY').read_text(), 's3-NEW-never-a-word\n')
+        self.assertIn('AWS_SECRET_ACCESS_KEY=s3-NEW-never-a-word\n', env.read_text())
+
+    def test_a_host_without_a_backup_job_rotates_as_before(self):
+        jid = self.deploy(step('restic', 'backend'))
+        self.conn.execute('UPDATE jobs SET removed_at = 1 WHERE job_id = :j', {'j': jid})
+        (self.run_dir / 'S3-KEY').write_text(S3_KEY + '\n')
+        got = secretstore.rotate(self.db, self.conn, self.v, 'S3-KEY', 'gabe', 's3-NEW-never-a-word')
+        self.assertTrue(got['rotated'], got)
+        self.assertEqual([a for _, a in self.runs], [['S3-KEY', 'stage'], ['S3-KEY', 'commit']])
+        self.assertNotIn('reload', got['results'][0])
+
+
 # ── storageforge-job itself, with stand-in tools ────────────────────
 RESTIC_SUMMARY = ('{"message_type":"status","percent_done":0.5,"total_files":3,"files_done":1}\n'
                   '{"message_type":"summary","files_new":3,"files_changed":0,"data_added":4096,"total_files_processed":3,'

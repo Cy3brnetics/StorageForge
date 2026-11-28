@@ -723,6 +723,82 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     return ''.join(out)
 
 
+# ── a rotated storage credential, into the backup jobs that hold it (BK-07) ──
+# The third phase of secretstore.rotate on a host where a backup job holds the secret as a storage credential: the deploy removed its
+# copy under /run, so the stage phase staged it for the job anyway and the commit put it there. This copies it into the job's own files
+# with BACKUP_FUNCS (bk_cred_file whole, and bk_cred_line for its one line of the env file, the other lines as they were), then removes
+# the /run copy again when the rotation put it there (drop), so one copy stays on the host. Kopia keeps the storage credentials in its
+# connection file as well: it goes, and the next run connects with the job's files. A signed script of its own, carrying every helper it
+# uses; names of secrets and paths only, never a value.
+RELOAD_HEAD = r"""#!/bin/bash
+# Written by StorageForge: a rotated vault secret into the files of the backup jobs here that hold it as a storage credential. The value
+# is on no command line and in no output.
+set -uo pipefail
+APPLY=1 WANT=()
+"""
+RELOAD_FUNCS = r"""
+bk_cred_line() { # env-file NAME secret: the NAME= line of the job's env file from the secret's new value; its other lines stay as they are
+  local dst=$1 d=/run/storageforge/secrets src tmp; ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
+  src=$d/$3
+  if [[ ! -f $dst ]]; then conflict "$dst is not on this host: apply its Moves plan from StorageForge, which writes it"; BK_KEYS_KEEP+=("$src"); return 1; fi
+  if (($(grep -c '' -- "$src") > 1)); then
+    conflict "the credential $2 is more than one line: an environment value is one line, so $dst was not changed"; BK_KEYS_KEEP+=("$src"); return 1
+  fi
+  tmp=$(mktemp "$dst.XXXXXX") || { conflict "could not write $dst"; BK_KEYS_KEEP+=("$src"); return 1; }
+  # awk reads the value from the file, never from its command line
+  if ! awk -v n="$2=" 'FNR == NR { v = $0; next } index($0, n) == 1 { if (!done) print n v; done = 1; next } { print } END { if (!done) print n v }' "$src" "$dst" >"$tmp"; then
+    rm -f -- "$tmp"; conflict "could not write $dst"; BK_KEYS_KEEP+=("$src"); return 1
+  fi
+  if bk_put "$tmp" "$dst" "the credential $2 ($3)"; then BK_KEYS_IN+=("$src"); else BK_KEYS_KEEP+=("$src"); return 1; fi
+}
+bk_kopia_reconnect() { # config: Kopia's connection file holds the old credential; without it the next run connects with the job's files
+  [[ -e $1 ]] || return 0
+  rm -f -- "$1" && doing "removed $1: the next run connects to the repository with the new credential" || conflict "could not remove $1"
+}
+"""
+
+
+def credential_jobs(conn: Conn, host: str, name: str) -> list[dict]:
+    """The deployed backup jobs on host that hold the vault secret name as a storage credential, as their specs. An imported job holds
+    none: its credentials are the host's own."""
+    out = []
+    for jid, spec in conn.all("SELECT job_id, spec_json FROM jobs WHERE method = 'backup' AND runner_host = :h AND removed_at IS NULL "
+                              'ORDER BY job_id', {'h': host}):
+        s = json.loads(spec or '{}')
+        bk = s.get('backup') or {}
+        if not s.get('imported') and any(c.get('secret') == name for c in bk.get('credentials') or []):
+            out.append(s)
+    return out
+
+
+def reload_script(specs: list[dict], name: str) -> str:
+    """The reload-secrets phase for one host: argv is NAME reload-secrets drop|keep. It ends with an SF-SECRET line, reloaded when every
+    job took the new value."""
+    if not secretstore.NAME.fullmatch(name):
+        raise ValueError(f'not a vault secret name: {name!r}')
+    q = shlex.quote
+    body = ['d=/run/storageforge/secrets; ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}\n',
+            f'[[ ${{1:-}} == {q(name)} && ${{2:-}} == reload-secrets ]] || {{ echo "the arguments are {name} reload-secrets drop|keep"; exit 2; }}\n',
+            f'[[ -r $d/{q(name)} ]] || {{ echo "SF-SECRET missing: the new value of {name} is not in $d"; exit 1; }}\n']
+    for s in specs:
+        bk, jid = s['backup'], s['id']
+        envs, files, _ = _credential_files(bk, jid)
+        body.append(f'section {q("backup job " + jid)}\nbk_ok=1\n')
+        for env, secret in envs:
+            if secret == name:
+                body.append(f'bk_cred_line {q(f"/etc/storageforge/jobs/{jid}.env")} {q(env)} {q(name)} || bk_ok=0\n')
+        for secret, f, env, remote in files:
+            if secret == name:
+                body.append(f'bk_cred_file {q(name)} {q(f)} {q(env)}{" " + q(remote) if remote else ""} || bk_ok=0\n')
+        if bk['tool'] == 'kopia':
+            body.append(f'((bk_ok)) && bk_kopia_reconnect {q(f"/etc/storageforge/jobs/{jid}.kopia/repository.config")}\n')
+    jids = ' '.join(s['id'] for s in specs)
+    body.append('[[ ${3:-} == drop ]] && bk_keys_drop\n'
+                f'if ((PROBLEMS)); then echo "SF-SECRET failed: not every backup job here took the new value of {name}"; exit 1; fi\n'
+                f'echo "SF-SECRET reloaded: the backup job(s) {jids} hold the new value of {name}"\n')
+    return RELOAD_HEAD + HELPERS + BACKUP_FUNCS + RELOAD_FUNCS + ''.join(body)
+
+
 def plan_hash(plan: dict) -> str:
     """A fingerprint of a plan's steps: a deployment whose hash differs has changes not deployed yet."""
     return hashlib.sha256(json.dumps(moves.normalize(plan)['steps'], sort_keys=True).encode()).hexdigest()[:16]
