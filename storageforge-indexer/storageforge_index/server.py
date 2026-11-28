@@ -1642,7 +1642,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/moves')
     @login_required
     def api_moves():
-        return jsonify(plans=moves.list_plans(conn()))
+        return jsonify(plans=moves.list_plans(conn()), backup=moves.backup_form())
 
     @web.post('/api/moves')
     @login_required

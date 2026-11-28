@@ -333,6 +333,13 @@ pre.script { background: var(--bg); border: 1px solid var(--line); border-radius
 .mvstep .opts { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
 .mvstep textarea { width: 100%; background: var(--bg); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 8px; color: var(--fg); font-size: 12px; resize: vertical; }
 .mvstep .keep input { width: 52px; }
+.bkstep { gap: 8px; } .bkstep .lbl, .bkcreds .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+.bkkinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+.bkkind { all: unset; box-sizing: border-box; cursor: pointer; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg); }
+.bkkind.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.bkkind:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bkkind:disabled { cursor: not-allowed; opacity: .55; }
+.bkstep .bkrun, .bkstep .bksentence { margin: 0; }
 .browser { border: 1px solid var(--line); border-radius: 6px; padding: 6px; background: var(--bg); display: flex; flex-direction: column; gap: 6px; }
 .browser .dirs { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; }
 .browser .dir { all: unset; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; width: 100%; box-sizing: border-box; padding: 3px 6px; border-radius: 4px; font-family: var(--mono); font-size: 12px; }

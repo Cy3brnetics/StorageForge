@@ -1,8 +1,8 @@
 'use strict';
-/* Moves tab: plan rsync steps (copy, move, mirror, rsnapshot) between folders on scanned hosts, check the plan
-   against the index, and download the script that runs it. Loaded after app.js, topology.js and checks.js. */
+/* Moves tab: plan rsync steps (copy, move, mirror, rsnapshot) between folders on scanned hosts, and backup steps (restic, Borg,
+   Kopia), check the plan against the index, and download the script that runs it. Loaded after app.js, topology.js and checks.js. */
 
-const MV = { plans: [], plan: null, hosts: [], result: null, dirty: false };
+const MV = { plans: [], plan: null, hosts: [], result: null, dirty: false, backup: null, secrets: undefined };
 sfUnsaved({ id: 'moves', label: 'the move plan you were editing', kept: false, dirty: () => MV.dirty });
 const METHOD_HELP = {
   copy: 'Copy the folder. The source is left alone.',
@@ -10,6 +10,7 @@ const METHOD_HELP = {
   mirror: 'Keep a copy in sync on a timer (systemd). Optionally remove files at the destination that are gone from the source.',
   rsnapshot: 'Rotating hard-linked snapshots of the source at the destination, on timers (needs rsnapshot there).',
   git: 'A bare archive of a git repository (git clone --mirror): every branch and tag, refreshed by --run and on a timer after --install.',
+  backup: 'Snapshots of the folder in a restic, Borg or Kopia repository, on a timer, with a retention. Deployed as a job only: its repository key comes from the vault.',
   archive: 'Lossless ultra-compressed archive (.tar.zst or .tar.xz + .sha256): compress on the sender (smaller network transfer), the receiver (spares sender CPU), or a remote compression agent host (offloads compression from busy hosts).',
 };
 const SCHEDULE_PRESETS = { hourly: 'hourly', daily: 'daily (midnight)', '*-*-* 02:30:00': 'daily at 02:30', '*-*-* 00/4:00:00': 'every 4 hours',
@@ -25,12 +26,18 @@ const blankStep = (src = {}, dst = {}) => ({ method: 'copy', src: { host: src.ho
 async function loadMoves(selectId) {
   const box = $('#movesbox');
   try {
-    const [{ plans }, { indexed }] = await Promise.all([getJSON('/api/moves'), getJSON('/api/hosts')]);
-    MV.plans = plans; MV.hosts = indexed.map((h) => h.hostname).sort();
+    const [{ plans, backup }, { indexed }] = await Promise.all([getJSON('/api/moves'), getJSON('/api/hosts')]);
+    MV.plans = plans; MV.backup = backup || null; MV.hosts = indexed.map((h) => h.hostname).sort();
     if (selectId) MV.plan = await getJSON(`/api/moves/${selectId}`);
   } catch (err) { box.replaceChildren(text('p', err.message, 'st-failed')); return; }
   if (!MV.plan) MV.plan = { name: '', steps: [] };
   renderMoves();
+}
+async function mvSecrets() {      // the vault's secret names for the key and credential selects, never a value; null without keys.view: typed by hand
+  if (MV.secrets !== undefined) return;
+  MV.secrets = null;
+  if (!can('keys.view')) return;
+  try { MV.secrets = ((await getJSON('/api/keys/secrets')).secrets || []).map((x) => x.name); renderMoves(); } catch { MV.secrets = null; }
 }
 function touch() { MV.dirty = true; MV.result = null; const b = $('#mvsave'); if (b) b.textContent = 'Save*'; }
 function renderMoves() {
@@ -76,8 +83,9 @@ function hostSelect(value, onchange) {
   s.value = value || '';
   return s;
 }
-function endEditor(s, side, label) {
+function endEditor(s, side, label, fixedHost) {   // fixedHost: the end is on that host (a backup's repository of this host)
   const end = s[side];
+  if (fixedHost !== undefined) end.host = fixedHost;
   const path = el('input', { type: 'text', class: 'mono', placeholder: side === 'src' ? '/mnt/data01/media' : '/mnt/coldStorage/media',
     'aria-label': `${label} path`, onchange: () => { end.path = path.value.trim(); touch(); } });
   path.value = end.path || '';
@@ -88,21 +96,25 @@ function endEditor(s, side, label) {
     if (!browser.hidden) openBrowser(browser, end.host, end.path || '/', (p) => { end.path = p; path.value = p; touch(); browser.hidden = true; });
   }, 'btn ghost sm');
   return el('div', { class: 'mvend' }, el('span', { class: 'lbl' }, label),
-    el('div', { class: 'row' }, hostSelect(end.host, (h) => { end.host = h; touch(); }), path, browse), browser);
+    el('div', { class: 'row' }, fixedHost !== undefined ? text('span', fixedHost || 'the source host', 'mono small')
+      : hostSelect(end.host, (h) => { end.host = h; touch(); if (s.method === 'backup') renderMoves(); }), path, browse), browser);
 }
 function openBrowser(box, host, path, choose) {     // the shared index browser (fsbrowse.js), inline
   box.replaceChildren(fsBrowser({ host, path, onPick: choose }));
 }
 function stepCard(s, i) {
   const p = MV.plan, o = s.options;
-  const method = el('select', { 'aria-label': 'Method', onchange: () => { s.method = method.value; touch(); renderMoves(); } },
-    ...['copy', 'move', 'mirror', 'rsnapshot', 'git', 'archive'].map((m) => new Option(m, m)));
+  const method = el('select', { 'aria-label': 'Method', onchange: () => { s.method = method.value; if (s.method === 'backup') bkDefaults(s); touch(); renderMoves(); } },
+    ...['copy', 'move', 'mirror', 'rsnapshot', 'git', 'archive', ...(MV.backup ? ['backup'] : [])].map((m) => new Option(m, m)));
   method.value = s.method;
   const opt = (key, label) => { const c = el('input', { type: 'checkbox', onchange: () => { o[key] = c.checked; touch(); } }); c.checked = !!o[key]; return el('label', { class: 'check' }, c, label); };
   const excl = el('textarea', { rows: 2, class: 'mono', placeholder: 'excludes, one per line: *.tmp  .Trash-*  cache/', 'aria-label': 'Excludes',
     onchange: () => { s.excludes = excl.value.split('\n').map((x) => x.trim()).filter(Boolean); touch(); } });
   excl.value = (s.excludes || []).join('\n');
-  const opts = el('div', { class: 'opts' }, opt('remote_sudo', 'sudo on the source host'), opt('one_fs', 'stay on one filesystem'), opt('checksum', 'compare by checksum'));
+  const backup = s.method === 'backup';
+  if (backup) mvSecrets();
+  const opts = backup ? el('div', { class: 'opts' }, opt('one_fs', 'stay on one filesystem'))
+    : el('div', { class: 'opts' }, opt('remote_sudo', 'sudo on the source host'), opt('one_fs', 'stay on one filesystem'), opt('checksum', 'compare by checksum'));
   if (s.method === 'move') opts.append(opt('link_back', 'leave a symlink at the old path (same host)'));
   if (s.method === 'mirror' && !s.single_file) opts.append(opt('delete', 'delete files gone from the source (--delete-after)'));
   if (['copy', 'move', 'mirror'].includes(s.method)) {
@@ -145,7 +157,7 @@ function stepCard(s, i) {
       opts.append(text('p', 'Same-host archive: runs under idle CPU/IO priority here, or pick "Remote compression agent" above to offload compression CPU to another machine.', 'muted small'));
     }
   }
-  if (s.method === 'mirror' || s.method === 'rsnapshot' || s.method === 'git') {
+  if (['mirror', 'rsnapshot', 'git', 'backup'].includes(s.method)) {
     const custom = el('input', { type: 'text', class: 'mono', placeholder: 'systemd time, e.g. Mon..Fri 22:00', 'aria-label': 'Custom schedule',
       onchange: () => { o.schedule = custom.value.trim() || 'daily'; touch(); } });
     const sch = el('select', { 'aria-label': 'Schedule', onchange: () => {
@@ -179,10 +191,11 @@ function stepCard(s, i) {
         button('Remove', () => { p.steps.splice(i, 1); touch(); renderMoves(); }, 'btn ghost sm danger'))),
     text('p', s.single_file ? 'Mirror this file to the exact destination filename on a timer.' : METHOD_HELP[s.method], 'muted small'),
     marks.length ? text('p', `${marks.join(' · ')} (at the last scan of ${s.dst.host})`, 'st-ok small') : '',
-    endEditor(s, 'src', 'From'), endEditor(s, 'dst', 'To'),
+    backup ? [endEditor(s, 'src', 'Back up'), bkEditor(s)] : [endEditor(s, 'src', 'From'), endEditor(s, 'dst', 'To')],
     s.only?.length ? el('div', { class: 'muted small' }, text('p', `Only these ${s.only.length} file${s.only.length === 1 ? '' : 's'} from that folder:`), sfMoreList(s.only, (f) => el('li', { class: 'mono' }, f), { limit: 8, label: 'files', tag: 'ul' })) : null,
-    el('details', {}, el('summary', {}, 'Options'), opts, excl, s.src.host && s.dst.host && s.src.host !== s.dst.host ? login : ''),
-    result ? el('ul', { class: 'mvcheck' }, ...result.items.map((it) => el('li', { class: `lv-${it.level}` }, it.text))) : '');
+    el('details', {}, el('summary', {}, 'Options'), opts, excl, !backup && s.src.host && s.dst.host && s.src.host !== s.dst.host ? login : ''),
+    result ? el('ul', { class: 'mvcheck' }, ...result.items.map((it) => el('li', { class: `lv-${it.level}` }, it.text,
+      it.fix && it.fix.toolbox && can('plans.edit') ? [' ', button(`Install ${(MV.backup?.labels || {})[it.fix.toolbox] || it.fix.toolbox} on ${it.fix.host} from the Toolbox`, () => mvToolbox(it.fix), 'btn ghost sm mvfix')] : ''))) : '');
   const redo = (fn) => () => { fn(); touch(); renderMoves(); };
   li._menu = () => [{ heading: `Step ${i + 1} · ${s.method}${s.src.path ? ' · ' + s.src.path : ''}` },
     { label: 'Move up', disabled: !i, run: redo(() => { [p.steps[i - 1], p.steps[i]] = [p.steps[i], p.steps[i - 1]]; }) },
@@ -192,6 +205,118 @@ function stepCard(s, i) {
     s.src.host && s.src.path ? { label: 'Browse the source folder', run: () => browseFolders(s.src.host, s.src.path, mountFor(s.src.host, s.src.path)) } : null,
     '-', { label: 'Remove', danger: true, run: redo(() => { p.steps.splice(i, 1); }) }];
   return li;
+}
+/* a backup step: the tool, the repository (three kinds, each greyed with its reason where the tool cannot), the key, retention, check */
+function bkDefaults(s) {
+  const o = s.options;
+  o.tool = o.tool || 'restic'; o.repo_kind = o.repo_kind || 'local'; o.key_mode = o.key_mode || 'file';
+  o.prune = o.prune || 'with-retention'; o.check = o.check || 'weekly';
+  if (!s.dst.host && o.repo_kind === 'local') s.dst.host = s.src.host;
+}
+function bkKindWhy(tool, kind) {
+  const F = MV.backup;
+  return kind === 'backend' && !(F.backends[tool] || []).length ? F.why.borg_backend : '';
+}
+function bkSentence(keep) {        // the live sentence under the retention boxes: retention is deleting
+  const F = MV.backup;
+  const kept = F.keep.filter((k) => +(keep || {})[k]).map((k) => `${keep[k]} ${k}`);
+  if (!kept.length) return 'Keeps every snapshot: the repository only grows.';
+  return `Keeps the ${kept.join(', ')}: older snapshots are deleted at each run.`;
+}
+function bkEditor(s) {
+  const F = MV.backup, o = s.options;
+  bkDefaults(s);
+  const redo = () => { touch(); renderMoves(); };
+  const field = (label, input, hint) => el('label', { class: 'field' }, el('span', {}, label), input, hint ? text('small', hint, 'muted') : '');
+  const select = (label, value, options, set) => {
+    const c = el('select', { 'aria-label': label, onchange: () => set(c.value) }, ...options.map(([v, t]) => new Option(t, v)));
+    c.value = value ?? ''; return c;
+  };
+  const secretPick = (label, value, set) => {      // a vault secret's name: a select of the vault's names, or typed without keys.view
+    if (!Array.isArray(MV.secrets)) {
+      const i = el('input', { type: 'text', class: 'mono', 'aria-label': label, placeholder: 'vault secret name', onchange: () => set(i.value.trim()) });
+      i.value = value || ''; return i;
+    }
+    const names = MV.secrets.includes(value) || !value ? MV.secrets : [value, ...MV.secrets];
+    return select(label, value, [['', 'vault secret…'], ...names.map((n) => [n, n])], set);
+  };
+  const tool = select('Backup tool', o.tool, F.tools.map((t) => [t, F.labels[t]]), (v) => {
+    o.tool = v;
+    if (bkKindWhy(v, o.repo_kind)) o.repo_kind = 'local';
+    if (o.backend && !(F.backends[v] || []).includes(o.backend)) o.backend = null;
+    if (o.compression && !(F.compression[v] || []).includes(o.compression)) o.compression = null;
+    if (v === 'kopia') o.append_only = false;
+    redo();
+  });
+  const kinds = [['local', 'This host', 'A folder on the host backed up. It dies with that host: keep another copy elsewhere.'],
+    ['host', 'Another StorageForge host', 'A folder of another host, reached through a job key that opens only the tool\'s server in that folder.'],
+    ['backend', 'A storage service', 'S3, B2, Azure, Google Cloud Storage, a REST server or an rclone remote, with credentials from the vault.']];
+  const cards = el('div', { class: 'bkkinds', role: 'radiogroup', 'aria-label': 'Repository' }, ...kinds.map(([k, title, sub]) => {
+    const why = bkKindWhy(o.tool, k), on = o.repo_kind === k;
+    return el('button', { type: 'button', role: 'radio', class: `bkkind${on ? ' on' : ''}`, 'aria-checked': String(on), disabled: !!why, 'data-kind': k,
+      onclick: () => { o.repo_kind = k; if (k === 'local') s.dst = { host: s.src.host, path: s.dst.path || '' }; if (k === 'backend') s.dst = { host: s.src.host }; if (k !== 'host') o.append_only = false; redo(); } },
+    el('b', {}, title), text('span', why || sub, 'muted small'));
+  }));
+  const where = [];
+  if (o.repo_kind === 'local') where.push(endEditor(s, 'dst', 'Repository folder', s.src.host || ''));
+  else if (o.repo_kind === 'host') where.push(endEditor(s, 'dst', 'Repository host and folder'));
+  else {
+    const backends = F.backends[o.tool] || [];
+    const addr = el('input', { type: 'text', class: 'mono', 'aria-label': 'Backend address', placeholder: o.backend === 'rest' || o.backend === 'webdav' ? 'https://rest.example.org/photos'
+      : o.backend === 'rclone' ? 'remote:path' : o.backend === 's3' ? 's3.amazonaws.com/bucket/prefix' : 'bucket:prefix', onchange: () => { o.backend_where = addr.value.trim() || null; touch(); } });
+    addr.value = o.backend_where || '';
+    const names = F.credentials[`${o.tool}:${o.backend}`] || [];
+    const creds = (o.credentials = o.credentials || []);
+    const off = el('input', { type: 'checkbox', onchange: () => { o.offsite = off.checked; touch(); } }); off.checked = o.offsite !== false;
+    where.push(el('div', { class: 'row wrap' },
+      field('Service', select('Backend', o.backend, [['', 'choose…'], ...backends.map((b) => [b, b])], (v) => { o.backend = v || null; o.credentials = []; redo(); })),
+      field('Address, without any password', addr)),
+    el('div', { class: 'stack bkcreds' }, text('span', 'Credentials, each from a vault secret', 'lbl'),
+      ...creds.map((c, n) => el('div', { class: 'row' },
+        select('Variable', c.env, [['', 'variable…'], ...names.map((x) => [x, x])], (v) => { c.env = v; touch(); }),
+        secretPick(`Vault secret for ${c.env || 'this variable'}`, c.secret, (v) => { c.secret = v; touch(); }),
+        button('Remove', () => { creds.splice(n, 1); redo(); }, 'btn ghost sm'))),
+      o.backend && creds.length < F.max_credentials ? button('+ Credential', () => { creds.push({ env: names[creds.length] || '', secret: '' }); redo(); }, 'btn ghost sm') : ''),
+    el('label', { class: 'check' }, off, 'Counts as off site (untick for a store on this network, such as a MinIO here)'));
+  }
+  const runWarning = F.run_warning.replace('{host}', s.src.host || 'the host');
+  const mode = (value, label) => {
+    const r = el('input', { type: 'radio', name: `bkmode-${s.id || ''}-${MV.plan.steps.indexOf(s)}`, value, onchange: () => { o.key_mode = value; redo(); } });
+    r.checked = (o.key_mode || 'file') === value; return el('label', { class: 'check' }, r, label);
+  };
+  const keep = el('div', { class: 'row keep wrap' }, text('span', 'Keep', 'muted'), ...F.keep.map((k) => {
+    const n = el('input', { type: 'number', min: 0, max: F.keep_max, 'aria-label': `${k} snapshots to keep`,
+      onchange: () => { o.keep = { ...(o.keep || {}), [k]: Math.max(0, Math.min(+n.value || 0, F.keep_max)) }; touch(); sentence.textContent = bkSentence(o.keep); } });
+    n.value = (o.keep || {})[k] || 0; return el('label', { class: 'field' }, el('span', {}, k), n);
+  }));
+  const sentence = text('p', bkSentence(o.keep), 'small bksentence');
+  const pct = el('input', { type: 'number', min: 0, max: 100, size: 4, 'aria-label': 'Share of the data the check reads', onchange: () => { o.check_data = Math.max(0, Math.min(+pct.value || 0, 100)); touch(); } });
+  pct.value = o.check_data || 0;
+  const append = el('input', { type: 'checkbox', onchange: () => { o.append_only = append.checked; touch(); } }); append.checked = !!o.append_only;
+  return el('div', { class: 'stack bkstep' },
+    el('div', { class: 'row wrap' }, field('Tool', tool)),
+    text('span', 'Repository', 'lbl'), cards, ...where,
+    el('div', { class: 'row wrap' }, field('Repository key', secretPick('Repository key', o.key_secret, (v) => { o.key_secret = v; touch(); })),
+      el('a', { href: '/admin#/keys', target: '_blank', rel: 'noopener', class: 'btn ghost sm' }, 'Make one'),
+      Array.isArray(MV.secrets) ? button('Reload the list', () => { MV.secrets = undefined; mvSecrets(); }, 'btn ghost sm') : ''),
+    el('div', { class: 'stack' }, mode('file', 'Kept on the host in a root-only file (default): backups keep running when StorageForge is down'),
+      mode('run', 'Released at each run, never kept on the host'),
+      text('p', runWarning, `small bkrun ${o.key_mode === 'run' ? 'st-running' : 'muted'}`)),
+    keep, sentence,
+    el('div', { class: 'row wrap' },
+      field('Give the space back', select('Give the space back', o.prune, [['with-retention', 'with each retention'], ['weekly', 'weekly']], (v) => { o.prune = v; touch(); })),
+      field('Check the repository', select('Check the repository', o.check, F.checks.map((c) => [c, c]), (v) => { o.check = v; touch(); })),
+      field('Data the check reads (%)', pct),
+      field('Compression', select('Compression', o.compression, [['', 'the tool\'s default'], ...(F.compression[o.tool] || []).map((c) => [c, c])], (v) => { o.compression = v || null; touch(); }))),
+    o.repo_kind === 'host' && o.tool !== 'kopia' ? el('label', { class: 'check' }, append, 'Append-only: this host cannot delete its own backups; retention runs on the repository host') : '');
+}
+async function mvToolbox(fix) {   // a check's fix: the Toolbox's install of a backup tool, saved as a change plan. Nothing runs until it is deployed there
+  try {
+    const got = await (await postJSON('/api/toolbox/stage', { host: fix.host, tool: fix.toolbox })).json();
+    const m = $('#mvmsg'); m.hidden = false; m.className = 'st-ok';
+    m.replaceChildren(`${(MV.backup?.labels || {})[fix.toolbox] || fix.toolbox} on ${fix.host}: saved as the change plan #${got.plan_id}. Nothing has run: check and deploy it from Changes. `,
+      button('Open it in Changes', () => { showTab('changes'); loadChanges(got.plan_id); }, 'btn ghost sm'));
+  } catch (err) { alertMv(err.message); }
 }
 /* what only deployed jobs use: run window, day/night bandwidth, pre/post commands, btrfs snapshot first, verify */
 function jobOptions(s) {
@@ -234,6 +359,17 @@ function jobOptions(s) {
       touch(); renderMoves();
     } catch (err) { alertMv(err.message); }
   }, 'btn ghost sm');
+  if (s.method === 'backup') {       // a backup runs on the host it backs up: no transfer engine, dedup or verify of its own (the check above is its verify)
+    return el('details', { class: 'jobopts' }, el('summary', {}, 'When deployed as a job'),
+      el('div', { class: 'row wrap' }, line('window', 'Only run between', '01:00-06:00', { size: 12 }),
+        line('bwlimit', 'Upload limit by day (KB/s)', 'unlimited', { size: 9, inputmode: 'numeric' }),
+        line('bwlimit_night', 'by night (KB/s)', 'unlimited', { size: 9, inputmode: 'numeric' }),
+        line('night', 'Night is', '22:00-07:00', { size: 12 })),
+      cmds('pre', 'Before each run (one command per line, as root)', 'docker compose -p immich stop'),
+      cmds('post', 'After it (also when the run fails)', 'docker compose -p immich start'),
+      el('div', { class: 'row wrap' }, suggest, el('label', { class: 'check' }, snap, 'Back up a btrfs snapshot of the folder (stops the stack only for the snapshot)')),
+      s.options.repo_kind === 'host' ? el('label', { class: 'field col' }, el('span', {}, 'Routes to the repository host, tried in order, each "lan|mesh address [interface]". Empty: the scanned address'), routes) : '');
+  }
   return el('details', { class: 'jobopts' }, el('summary', {}, 'When deployed as a job'),
     text('p', 'Used when this step is deployed from the Deploy tab (the downloaded script ignores them).', 'muted small'),
     el('div', { class: 'row wrap' }, line('window', 'Only run between', '01:00-06:00', { size: 12 }),

@@ -9,6 +9,9 @@ A plan is a list of steps. Each step takes one folder (src host + path) to anoth
   rsnapshot  rotating hard-linked snapshots of the source under dst: --install writes an rsnapshot config and timers
   git        a bare archive copy of a repository (git clone --mirror), refreshed by --run and, after --install,
              on a timer; every branch and tag, nothing deleted from the archive unless the source deleted it
+  backup     restic, Borg or Kopia snapshots of the source into a repository (a folder of this host, a folder of another
+             StorageForge host, or a backend such as S3), deployed as a job only: its key comes from the vault, so the
+             downloadable script lists it and runs nothing (design 2026-11-27-backup-tools-design)
 
 StorageForge never moves data itself. check() answers what it can from the index without touching any host (sizes,
 free space on the destination mount, unmounted planned mounts, unreadable folders, files already there, loops) and
@@ -23,13 +26,13 @@ import posixpath
 import re
 import shlex
 
-from . import hostid, planstore, site
+from . import backuptools, hostid, planstore, site
 from .db import Conn
 from .paths import deepest, is_under
 from .scriptkit import CODEC_EXT, COMPRESS_KIT, HELPERS, REMOTE, STREAM_CODECS, codec_tool, comments, host_name, one_line, package_check
 from .when import now_text
 
-METHODS = ('copy', 'move', 'mirror', 'rsnapshot', 'git', 'archive')
+METHODS = ('copy', 'move', 'mirror', 'rsnapshot', 'git', 'archive', 'backup')
 ARCHIVE_CODECS = STREAM_CODECS
 COMPRESS_ON = ('source', 'destination', 'worker')
 WIRE_COMPRESS = ('', 'zstd', 'max')
@@ -184,6 +187,62 @@ def _engine(o: dict, i: int, method: str, excludes: list, snapshot: bool) -> dic
     return out
 
 
+def _backup_dst(src: dict, dst: dict, o: dict, i: int) -> dict:
+    """A backup step's repository end: a folder of the source host (local, the host filled in when none was given), a folder of another
+    host (host), or the source host alone (backend), whose repository is the backend address in the options."""
+    kind = o.get('repo_kind') or 'local'
+    if kind not in backuptools.KINDS:
+        raise ValueError(f'step {i}: repository kind must be one of {", ".join(backuptools.KINDS)}')
+    if kind == 'backend':
+        return {'host': src.get('host')}
+    if kind == 'local':
+        return {**dst, 'host': dst.get('host') or src.get('host'), 'path': dst.get('path')}
+    return {**dst, 'path': dst.get('path')}
+
+
+def _backup(step: dict, o: dict, i: int):
+    """A backup step's own options, checked by the adapter's one validation (backuptools.validate) and kept in the step's options beside
+    the shared ones (schedule, window, bandwidth, hooks, snapshot, one_fs, routes). Only a backup step has them, so every other step
+    normalises as before and keeps its plan_hash. The plan holds the names of vault secrets, never a value."""
+    so, kind = step['options'], o.get('repo_kind') or 'local'
+    if so.get('extent_dedup') or so.get('preflight'):
+        raise ValueError(f'step {i}: a backup step writes into its repository, not files beside the source: it takes no extent dedup '
+                         'and no room check')
+    same = host_slug(step['src']['host']) == host_slug(step['dst']['host'])
+    if kind == 'local' and not same:
+        raise ValueError(f'step {i}: a repository of this host is a folder on {step["src"]["host"]}: for a folder on '
+                         f'{step["dst"]["host"]}, make it a repository on another StorageForge host')
+    if kind == 'host' and same:
+        raise ValueError(f'step {i}: the repository host is the host backed up: make it a repository of this host')
+    # the job's id and the host names its snapshots carry come at deploy, from the index (jobs.specs): stand-ins here
+    try:
+        j = backuptools.validate({
+            'id': 'p0-s', 'host': 'h', 'tool': o.get('tool'), 'kind': kind, 'src': step['src']['path'], 'key_secret': o.get('key_secret'),
+            'repo': step['dst'].get('path'), 'repo_host': 'h', 'backend': o.get('backend'), 'where': o.get('backend_where'),
+            'credentials': o.get('credentials'), 'keep': o.get('keep'), 'prune': o.get('prune'), 'check': o.get('check'),
+            'check_data': o.get('check_data'), 'compression': o.get('compression'), 'excludes': step['excludes'],
+            'one_fs': so['one_fs'], 'append_only': o.get('append_only'), 'key_mode': o.get('key_mode')})
+    except ValueError as exc:
+        raise ValueError(f'step {i}: {exc}') from None
+    if j['key_mode'] == 'run' and so['schedule'] not in SCHEDULES:
+        from .scheduler import validate_cron
+        if not validate_cron(so['schedule']):
+            raise ValueError(f'step {i}: a key released at each run is started by StorageForge, which reads hourly, daily, weekly, '
+                             'monthly or a five-field cron expression such as "30 2 * * *", not a systemd calendar time')
+    so.update(checksum=False, src_login=None, verify=None, keep=j['keep'],
+              tool=j['tool'], repo_kind=kind, backend=j['backend'], backend_where=j['where'], credentials=j['credentials'],
+              key_secret=j['key_secret'], key_mode=j['key_mode'], prune=j['prune'], check=j['check'], check_data=j['check_data'],
+              compression=j['compression'], append_only=j['append_only'], offsite=kind == 'backend' and o.get('offsite', True) is not False)
+
+
+def backup_place(s: dict) -> str:
+    """Where a normalised backup step keeps its repository, in words: 'restic backup01:/srv/backup/photos', 'restic s3:bucket/prefix'."""
+    o = s['options']
+    if o['repo_kind'] == 'backend':
+        return f'{o["tool"]} {o["backend"]}:{o["backend_where"]}'
+    return f'{o["tool"]} {s["dst"]["host"]}:{s["dst"]["path"]}'
+
+
 def normalize(body: dict) -> dict:
     """Validate a plan from the UI or CLI and fill defaults. Raises ValueError with a readable reason."""
     name = str(body.get('name') or '').strip()
@@ -195,6 +254,8 @@ def normalize(body: dict) -> dict:
         if method not in METHODS:
             raise ValueError(f'step {i}: method must be one of {", ".join(METHODS)}')
         src, dst = s.get('src') or {}, s.get('dst') or {}
+        if method == 'backup':          # its destination is the repository: on the source host but for the host kind, no folder for a backend
+            dst = _backup_dst(src, dst, s.get('options') or {}, i)
         if not src.get('host') or not dst.get('host'):
             raise ValueError(f'step {i}: pick a source and a destination host')
         src_host, dst_host = host_name(src['host'], f'step {i}: the source host'), host_name(dst['host'], f'step {i}: the destination host')
@@ -235,7 +296,7 @@ def normalize(body: dict) -> dict:
         steps.append({
             'id': str(s.get('id') or f's{i}'), 'method': method, 'note': one_line(s.get('note') or '')[:300],
             'src': {'host': src_host, 'path': _path(src.get('path'), f'step {i} source')},
-            'dst': {'host': dst_host, 'path': _path(dst.get('path'), f'step {i} destination')},
+            'dst': {'host': dst_host, **({'path': _path(dst.get('path'), f'step {i} destination')} if 'path' in dst or method != 'backup' else {})},
             'excludes': excludes,
             **({'only': only} if only else {}),
             **({'single_file': True} if s.get('single_file') else {}),
@@ -255,6 +316,8 @@ def normalize(body: dict) -> dict:
                         **({'dirs_only': True} if o.get('dirs_only') and method in ('copy', 'mirror') else {}),
                         **({'keep_replaced': True} if o.get('keep_replaced') and method in ('copy', 'mirror', 'move') else {})},
         })
+        if method == 'backup':
+            _backup(steps[-1], o, i)
     return {'name': name, 'notes': str(body.get('notes') or '')[:2000], 'steps': steps,
             'net_mbps': max(1, min(int(body.get('net_mbps') or NET_MBPS), 100_000))}
 
@@ -372,6 +435,9 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
     out, space = [], {}
     moved_away: list[tuple[str, str]] = []
     for i, s in enumerate(plan['steps'], 1):
+        if s['method'] == 'backup':
+            out.append(_check_backup(conn, hs, plan, s, i))
+            continue
         items, info = [], {'step': i, 'id': s['id']}
         say = lambda level, text: items.append({'level': level, 'text': text})   # noqa: E731
         sh, dh = find_host(hs, s['src']['host']), find_host(hs, s['dst']['host'])
@@ -607,6 +673,161 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
             'eta_s': sum(st.get('eta_s', 0) for st in out)}
 
 
+TOOL_LABEL = {'restic': 'restic', 'borg': 'Borg', 'kopia': 'Kopia'}
+RUN_KEY_WARNING = ('Released at each run: the repository key never stays on {host}. StorageForge starts every backup of this job itself, so '
+                   'backups stop while StorageForge is down or its vault is locked, and start again when it is back. Keep a copy of the key '
+                   'somewhere else: without it nobody can read these backups, StorageForge included.')
+
+
+def backup_form() -> dict:
+    """What the Moves page's backup form offers, from the adapter's tables (backuptools.py), so the page and the check never differ: the
+    tools, the backends each reaches, the credential names a backend may set, the compression of each tool, and the reasons a choice is
+    greyed. No value of anything."""
+    bt = backuptools
+    return {'tools': list(bt.TOOLS), 'labels': TOOL_LABEL, 'kinds': list(bt.KINDS), 'backends': {t: list(b) for t, b in bt.BACKENDS.items()},
+            'credentials': {f'{t}:{b}': list(v) for (t, b), v in bt.CREDENTIALS.items()}, 'max_credentials': bt.MAX_CREDENTIALS,
+            'compression': {t: list(c) for t, c in bt.COMPRESSION.items()}, 'keep': list(bt.KEEP), 'keep_max': bt.KEEP_MAX,
+            'prunes': list(bt.PRUNES), 'checks': list(bt.CHECKS), 'schedules': list(SCHEDULES),
+            'why': {'borg_backend': bt.BORG_BACKEND, 'kopia_append_only': bt.KOPIA_APPEND_ONLY, 'append_only_kind': bt.APPEND_ONLY_KIND},
+            'run_warning': RUN_KEY_WARNING}
+
+
+def tool_version(conn: Conn, host: str, tool: str) -> tuple[bool, str | None]:
+    """(whether the host's last infrastructure reading lists its programs, the version line of this tool there or None). The Toolbox's
+    reading prints restic version, borg --version and kopia --version (tbadapters_c.BODY)."""
+    from . import readings
+    c = ((readings.data(conn, host, 'infra') or {}).get('toolbox') or {}).get('c')
+    if not isinstance(c, dict):
+        return False, None
+    return True, (c.get('versions') or {}).get(tool) or None
+
+
+def _say_tool(conn: Conn, h: dict, tool: str, o: dict, say, holds: str = '') -> str | None:
+    """The check of a backup tool on a host, from its last reading: installed and of a version a backup job runs, or the Toolbox's install
+    offered as a fix. The deploy never installs a backup tool by itself (the design's question 5). Gives the version line when it passes."""
+    label, fix = TOOL_LABEL[tool], {'toolbox': tool, 'host': h['name']}
+    read, line = tool_version(conn, h['name'], tool)
+    if not read:
+        say('warn', f'StorageForge has no reading of the programs on {h["name"]}{holds}, so it cannot tell whether {label} is installed: take an '
+                    f'infrastructure reading of {h["name"]}, or install {label} from the Toolbox', fix)
+        return None
+    if not line:
+        say('crit', f'{label} is not installed on {h["name"]}{holds}: install it from the Toolbox', fix)
+        return None
+    why = backuptools.version_refusal(tool, line, o.get('backend'), o['repo_kind'])
+    if why:
+        say('crit', f'{h["name"]}: {why}', fix)
+        return None
+    say('ok', f'{line} on {h["name"]}')
+    return line
+
+
+def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
+    """What the index, the hosts' readings and the vault say about a backup step (design 2026-11-27-backup-tools-design, The step, Check).
+    It runs on the host that holds the folder. An item may carry a fix, {toolbox, host}, which the Moves page offers as a button that
+    stages the Toolbox's install."""
+    from . import deploy, secretstore, vault
+    items, info = [], {'step': i, 'id': s['id']}
+
+    def say(level, text, fix=None):
+        items.append({'level': level, 'text': text, **({'fix': fix} if fix else {})})
+
+    o, src, tool, kind = s['options'], s['src']['path'], s['options']['tool'], s['options']['repo_kind']
+    sh = find_host(hs, s['src']['host'])
+    if not sh:
+        say('crit', f'source host {s["src"]["host"]} has not been scanned')
+        return {**info, 'items': items}
+    info.update(runner=sh['name'], same_host=kind != 'host', repository=backup_place(s))
+    runner_line = _say_tool(conn, sh, tool, o, say)
+    size, sm = None, mount_of(sh, src)
+    if not sm:
+        say('warn', f'{src} is not on a scanned mount of {sh["name"]}; size unknown')
+    elif sm['state'] != 'indexed':
+        say('warn', f'{sm["target"]} on {sh["name"]} was not indexed (skipped); size unknown')
+    else:
+        size = subtree(conn, sm, src)
+        info['src'] = {'mount': sm['target'], 'fstype': sm['fstype'], **size}
+        if not size['entries']:
+            say('warn', f'{src} is not in the index: it may not exist, or the last scan could not read it')
+        else:
+            say('ok', f'{size["files"]:,} files, {_fmt(size["bytes"])} to back up')
+    if kind == 'backend':
+        say('note', 'an object lock or bucket versioning on the backend protects the repository from a host that was taken over; '
+                    'StorageForge does not set it')
+    else:
+        rh = sh if kind == 'local' else find_host(hs, s['dst']['host'])
+        repo = s['dst']['path']
+        if not rh:
+            say('crit', f'repository host {s["dst"]["host"]} has not been scanned')
+        else:
+            if kind == 'host':
+                info['repository_host'] = rh['name']
+                if not deploy.ready(conn, rh['name']):
+                    say('crit', f'{rh["name"]} is not set up for deploys: set up deploy access there first, so the job\'s key can be put on it')
+                if tool == 'borg':
+                    line = _say_tool(conn, rh, 'borg', o, say, ', which holds the repository')
+                    mine, theirs = (backuptools.parse_version('borg', x or '') for x in (runner_line, line))
+                    if mine and theirs and mine[0] != theirs[0]:
+                        say('crit', f'Borg {".".join(map(str, mine))} on {sh["name"]} and {".".join(map(str, theirs))} on {rh["name"]}: '
+                                    'the repository host runs the same major version', {'toolbox': 'borg', 'host': rh['name']})
+                else:
+                    say(*package_check(conn, rh, 'rclone'))
+                if not o.get('routes') and (rh['ssh_host'] or '').startswith('127.77.'):
+                    say('crit', f'{rh["name"]} is a remote node, reachable only from StorageForge through its tunnel, so {sh["name"]} '
+                                'cannot reach it: add a route, such as a mesh address')
+            dm = mount_of(rh, repo)
+            planned = max((t for t in _planned_mounts(conn, rh['name']) if _under(repo, t)), key=len, default=None)
+            info['dst'] = {'mount': dm and dm['target'], 'planned_mount': None}
+            if planned and (not dm or len(planned) > len(dm['target'])):
+                info['dst']['planned_mount'] = planned
+                say('warn', f'{planned} is a planned mount that is not mounted yet: the job waits for it and never writes to '
+                            f'{dm["target"] if dm else "/"} instead; set it up first')
+            elif dm:
+                free = (dm['total'] or 0) - (dm['used'] or 0) if dm['total'] else None
+                info['dst'].update(fstype=dm['fstype'], free=free)
+                if size and size['bytes'] and free is not None and free < size['bytes'] * 1.2:
+                    say('warn', f'{dm["target"]} on {rh["name"]} has {_fmt(free)} free: a first backup of {src} ({_fmt(size["bytes"])}) '
+                                'can take about as much, and more while it runs')
+                if kind == 'local' and sm and dm['target'] == sm['target']:
+                    say('warn', f'{repo} is on {dm["target"]}, the filesystem of {src}: a repository on the source\'s own disk dies with it')
+            else:
+                say('crit', f'{repo} is not under any mount of {rh["name"]}')
+    if o['append_only']:
+        say('note', f'append-only: {sh["name"]} cannot delete its own backups, so a host that is taken over cannot either; retention runs '
+                    f'on {s["dst"]["host"]}, which holds the repository key too')
+    wanted = [('the repository key', o['key_secret'])] + [(f'the credential {c["env"]}', c['secret']) for c in o['credentials']]
+    for what, name in wanted:
+        m = secretstore.meta(conn, name)
+        if m is None:
+            say('crit', f'vault secret {name}, {what}, is not in the vault: add it under Keys > Secrets')
+            continue
+        policy = m['policy'] or {}
+        if policy.get('steps') and 'backup' not in policy['steps']:
+            say('crit', f'vault secret {name} is released only for the steps {", ".join(policy["steps"])}: its policy has to name the step '
+                        'backup, or the deploy is refused')
+        if policy.get('hosts') and vault.release_name(sh['name']) not in policy['hosts']:
+            say('crit', f'vault secret {name} is released only for {", ".join(policy["hosts"])}: its policy has to name {sh["name"]}, '
+                        'or the deploy is refused')
+        if o['key_mode'] == 'run' and name == o['key_secret'] and policy.get('sensitive'):
+            say('crit', f'vault secret {name} is marked sensitive: a sensitive secret needs a person\'s step-up at each release, and a '
+                        'scheduled run has nobody to give it')
+    retention = backuptools.retention_sentence({'keep': o['keep'], 'src': src, 'prune': o['prune']})
+    if backuptools.keeps_all(o):
+        say('note', retention)
+    else:
+        say('warn', retention)
+        if tool == 'kopia':
+            say('note', 'Kopia applies its retention after each snapshot')
+    if o['key_mode'] == 'run':
+        say('warn', RUN_KEY_WARNING.format(host=sh['name']))
+    if tool == 'borg':
+        place = backup_place(s)
+        if any(t is not s and t['method'] == 'backup' and t['options']['tool'] == 'borg' and backup_place(t) == place for t in plan['steps']):
+            say('warn', f'another Borg step of this plan uses {place}: two Borg jobs on one repository wait for each other and rebuild each '
+                        "other's cache. Give each its own repository")
+    return {**info, 'items': items}
+
+
 def _fmt(n) -> str:
     n = float(n or 0)
     for u in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'):
@@ -693,7 +914,7 @@ def script(conn: Conn, plan: dict) -> str:
         o = s['options']
         wh = find_host(hs, o.get('compress_host') or '') if (s['method'] == 'archive' and o.get('compress_on') == 'worker') else None
         dst_mount = (c.get('dst') or {}).get('planned_mount') or (c.get('dst') or {}).get('mount') or '/'
-        dst_out = archive_path(s['src']['path'], s['dst']['path'], o.get('archive_codec') or 'zstd-ultra') if s['method'] == 'archive' else s['dst']['path']
+        dst_out = archive_path(s['src']['path'], s['dst']['path'], o.get('archive_codec') or 'zstd-ultra') if s['method'] == 'archive' else s['dst'].get('path', '')
         flags = ' '.join(f for f, on in (('checksum', o['checksum']), ('delete', o['delete']), ('sudo', o['remote_sudo']),
                                           ('onefs', o['one_fs']), ('link', o['link_back']), ('dirsonly', o.get('dirs_only')),
                                           ('keepold', o.get('keep_replaced')), ('singlefile', s.get('single_file'))) if on)
@@ -717,6 +938,8 @@ def script(conn: Conn, plan: dict) -> str:
             'S_KEEP': ' '.join(f'{k}={v}' for k, v in o['keep'].items() if v),
             'S_DESC': f'{s["method"]} {s["src"]["host"]}:{s["src"]["path"]} -> {s["dst"]["host"]}:{dst_out}',
         }
+        if s['method'] == 'backup':        # listed, never run: the script below skips it
+            vals['S_DESC'] = f'backup {s["src"]["host"]}:{s["src"]["path"]} -> {backup_place(s)}'
         for k, v in vals.items():
             arrays[k].append(v)
         size = (c.get('src') or {}).get('bytes')
@@ -1222,6 +1445,7 @@ echo "${H}$PLAN_NAME${N0} · $MODE on $(uname -n)"
 for ((i = 0; i < N; i++)); do
   [[ -n $ONLY && $ONLY != $((i + 1)) ]] && continue
   section "step $((i + 1)): ${S_DESC[$i]}"
+  if [[ ${S_METHOD[$i]} == backup ]]; then skip "backup steps need their repository key from the vault: deploy the plan from StorageForge"; continue; fi
   if [[ ${S_RUNNER[$i]} != "$ME" ]]; then skip "runs on ${S_RUNNER[$i]}: ./$(basename "$0") --host <user>@${S_RUNNER[$i]} ${ARGS[*]}"; continue; fi
   case $MODE in
     check) check_step "$i" ;;

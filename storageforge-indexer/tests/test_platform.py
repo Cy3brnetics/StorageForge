@@ -1186,7 +1186,7 @@ class ServerTests(DBCase):
     def test_move_plan_api(self):
         self.assertEqual(self.client.get('/api/moves').status_code, 401)
         self.login()
-        self.assertEqual(self.client.get('/api/moves').json, {'plans': []})
+        self.assertEqual(self.client.get('/api/moves').json['plans'], [])      # beside it, what the backup form offers (BK-04)
         self.assertEqual(self.client.post('/api/moves', json={'name': '', 'steps': []}).status_code, 400)
         body = {'name': 'Media', 'steps': [{'method': 'mirror', 'src': {'host': 'nas', 'path': '/srv/media'},
                                             'dst': {'host': 'atlas', 'path': '/mnt/media'}, 'options': {'delete': True}}]}

@@ -109,6 +109,10 @@ def period(schedule: str | None) -> int:
 def specs(conn: Conn, plan: dict) -> list[dict]:
     """Every step of a saved plan as a job, with the hosts and paths resolved from the index."""
     norm = moves.normalize(plan)
+    backup = next((s for s in norm['steps'] if s['method'] == 'backup'), None)
+    if backup:
+        raise ValueError(f'step {backup["id"]} is a backup step: backup jobs come with BK-05, so this plan can be saved and checked, '
+                         'and not deployed yet')
     chk = moves.check(conn, norm)
     hs = moves.hosts(conn)
     paused = {r[0] for r in conn.all('SELECT job_id FROM jobs WHERE paused = 1')}
