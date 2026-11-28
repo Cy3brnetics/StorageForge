@@ -195,6 +195,11 @@ MEDIUM = {
     'test_backadopt.Scripts',                  # an imported backup's pause, retention and restore scripts in bash, against stand-in tools
     'test_backtakeover.Bash',                  # taking a backup over and giving it back, in bash, against a cron file and stand-in systemctl
     'test_backtakeover.Program',               # storageforge-job with the host's own password file, against a stand-in restic
+    'test_backup_runmode.RunProgram',          # storageforge-job with the key and credentials on its stdin, against stand-in tools
+    'test_backup_restore.Program',             # storageforge-job snapshots, ls and restore in bash, against stand-in restic, borg and kopia
+    'test_backup_restore.RunProgram',          # the same with the key on its stdin
+    'test_backup_tieins.RestoreLatest',        # storageforge-job restore-latest of a restore test, in bash, against stand-in tools
+    'test_backfind.Search',                    # the BACKFIND search script in sh, against cron files, units and configs
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',

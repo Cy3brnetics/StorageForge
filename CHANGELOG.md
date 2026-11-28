@@ -39,6 +39,7 @@ Backup jobs with restic, Borg and Kopia: a backup step in a Moves plan keeps sna
 ### Internal
 - A backup job's deploy removes the repository key's delivered copy under `/run/storageforge/secrets` once the key is in the job's root-only `.repokey` file, after every backup job of that host has it, so one copy stays on the host, as the owner decided at BK-05's checkpoint; the report says what it removes, a key a job could not write stays for the next apply, and other steps' secrets are left alone (BK-05).
 - The adapter of each backup tool a backup job will run, `backuptools.py`: for restic, Borg and Kopia, the words of init, backup, retention, check, snapshot listing, browse and restore for a folder on the same host, another host and a backend, the versions each accepts (restic 0.14 or newer, 0.17 for a REST server with a password, Borg 1.2 to 1.4, Kopia as the Toolbox pins it), the credential names each backend may set, the shape of a snapshot id, the parsers of what each tool prints, and the `bk_*` Bash functions of `storageforge-job`, built from the same tables, which the backup jobs above run (BK-03).
+- The tests that run `storageforge-job` or the backup search script in a shell against stand-in tools (`test_backup_runmode.RunProgram`, `test_backup_restore.Program` and `RunProgram`, `test_backup_tieins.RestoreLatest`, `test_backfind.Search`) run in the medium block, as the other backup jobs' shell tests do, not the light one.
 
 ## 0.6.10 — 2026-11-27
 
