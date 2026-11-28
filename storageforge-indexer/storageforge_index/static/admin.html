@@ -17,9 +17,10 @@
       <div><b>StorageForge</b><small>Admin &amp; Vault</small></div>
     </div>
     <nav id="adnav" class="win-nav" aria-label="Administration sections">
-      <button type="button" data-sec="keys" aria-current="page">Keys &amp; Bindings</button>
+      <button type="button" data-sec="keys" aria-current="page">SSH Keys</button>
+      <button type="button" data-sec="connections">Connections</button>
       <button type="button" data-sec="enclave">Enclave, Agent &amp; CA</button>
-      <button type="button" data-sec="secrets">Secrets &amp; Platforms</button>
+      <button type="button" data-sec="secrets">Secrets</button>
       <button type="button" data-sec="users">Users &amp; Roles</button>
       <button type="button" data-sec="audit">Audit Log &amp; Backups</button>
       <button type="button" data-sec="maintenance">Controller maintenance</button>
@@ -32,16 +33,17 @@
   <main class="win-main">
     <header class="win-head">
       <div>
-        <h1 id="adtitle">Keys &amp; Host Bindings</h1>
-        <p id="adsub" class="muted">Generate keys inside the encrypted vault, install public keys onto hosts, and bind allowed actions.</p>
+        <h1 id="adtitle">SSH Keys</h1>
+        <p id="adsub" class="muted">Generate and inspect SSH keys kept in the vault.</p>
       </div>
       <div data-sf-chrome="chip" data-here="admin"></div>
     </header>
     <div id="ad-kpis" class="pve-kpis" style="margin-bottom:14px" hidden></div>
     <div class="win-body">
+      <p id="instmsg" role="status" hidden></p>
       <section id="ad-sec-keys" class="stack">
-        <div class="card stack">
-          <h3>1 · Generate a key</h3>
+        <div id="ad-generate-key" class="card stack" hidden>
+          <h3>Generate a key</h3>
           <form id="genform" class="row wrap">
             <input id="genname" type="text" placeholder="key name, e.g. fleet" aria-label="Key name" autocomplete="off" spellcheck="false" required>
             <select id="gentype" aria-label="Key type"><option value="ed25519">ed25519</option><option value="rsa">RSA 4096</option></select>
@@ -51,38 +53,24 @@
         </div>
 
         <div class="card stack">
-          <h3>2 · Install on a host with ssh-copy-id</h3>
-          <form id="installform" class="stack">
-            <label class="field col"><span>Key</span><select id="instkey" required></select></label>
-            <div class="row">
-              <label class="field col grow"><span>Host</span><input id="insthost" type="text" placeholder="nas-02 or 10.0.20.5" autocomplete="off" spellcheck="false" required></label>
-              <label class="field col port"><span>Port</span><input id="instport" type="number" min="1" max="65535" value="22" required></label>
-            </div>
-            <label class="field col"><span>User</span><input id="instuser" type="text" placeholder="scan" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
-            <label class="field col"><span>That user's SSH password (used once, not stored)</span><input id="instpw" type="password" autocomplete="off" required
-                   data-1p-ignore data-lpignore="true" data-bwignore="true"></label>
-            <label class="check"><input id="instbind" type="checkbox" checked> Bind the key to this host for scans</label>
-            <label class="check"><input id="instsum" type="checkbox"> Allow checksum scans too (finds identical files, across hosts as well)</label>
-            <label class="check"><input id="instconsole" type="checkbox"> Allow the web console too: a terminal as this user</label>
-            <div class="row end"><button class="btn pri" type="submit">Install key</button></div>
-          </form>
-          <p id="instmsg" class="muted" hidden></p>
-        </div>
-
-        <div class="card stack">
           <h3>Keys</h3>
           <ol id="keys" class="list"></ol>
         </div>
 
-        <div class="card stack">
-          <h3>Bindings</h3>
-          <p class="muted small">What each key may do on a host: scan it, checksum its files, or open a terminal on it from the web console. A console login can do whatever that account can, so give it a login of its own where you can.</p>
+        <a class="small" href="/admin#/connections">Install and bind SSH keys</a>
+      </section>
+
+      <section id="ad-sec-connections" class="stack" hidden>
+        <div id="ad-ssh-connections" class="card stack">
+          <h2>SSH bindings</h2>
+          <p class="muted small">Manage which SSH key StorageForge uses to scan a host, checksum files, or open its console.</p>
+          <a class="small" href="/admin#/keys">Manage vault SSH keys</a>
           <div id="ad-bindbar" class="pve-toolbar">
             <select id="ad-bindact" aria-label="Filter bindings by capability"><option value="">All actions</option><option value="scan">scan</option><option value="checksum">checksum</option><option value="console">console</option><option value="deploy">deploy</option></select>
             <input id="ad-bindfind" type="search" placeholder="Filter host, user or key…" aria-label="Filter bindings">
           </div>
           <ol id="bindings" class="list"></ol>
-          <details id="bindadd">
+          <details id="bindadd" hidden>
             <summary>Bind a key that is already on a host</summary>
             <form id="bindform" class="stack">
               <label class="field col"><span>Key</span><select id="bindkey" required></select></label>
@@ -99,6 +87,36 @@
               <div class="row end"><button class="btn pri" type="submit">Bind</button></div>
             </form>
           </details>
+        </div>
+        <details id="ad-install-key" class="card stack" hidden>
+          <summary>Install a key on a host</summary>
+          <form id="installform" class="stack">
+            <label class="field col"><span>Key</span><select id="instkey" required></select></label>
+            <div class="row">
+              <label class="field col grow"><span>Host</span><input id="insthost" type="text" placeholder="nas-02 or 10.0.20.5" autocomplete="off" spellcheck="false" required></label>
+              <label class="field col port"><span>Port</span><input id="instport" type="number" min="1" max="65535" value="22" required></label>
+            </div>
+            <label class="field col"><span>User</span><input id="instuser" type="text" placeholder="scan" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+            <label class="field col"><span>That user's SSH password (used once, not stored)</span><input id="instpw" type="password" autocomplete="off" required
+                   data-1p-ignore data-lpignore="true" data-bwignore="true"></label>
+            <label class="check"><input id="instbind" type="checkbox" checked> Bind the key to this host for scans</label>
+            <label class="check"><input id="instsum" type="checkbox"> Allow checksum scans too (finds identical files, across hosts as well)</label>
+            <label class="check"><input id="instconsole" type="checkbox"> Allow the web console too: a terminal as this user</label>
+            <div class="row end"><button class="btn pri" type="submit">Install key</button></div>
+          </form>
+        </details>
+
+        <div id="ad-deploy-connections" class="card stack">
+          <h2>Signed deploy access</h2>
+          <p class="muted small">Set up the SSH account and runner that execute signed StorageForge scripts on a host.</p>
+          <div id="ad-deploy-setup"></div>
+          <ul id="ad-deploy-hosts" class="dklist"></ul>
+        </div>
+        <div id="ad-platform-connections" class="card stack">
+          <h2>Platform connections</h2>
+          <p class="muted small">Connect Proxmox VE, Backup Server, Datacenter Manager, or another supported platform. Accept its certificate before StorageForge sends the vault token. Connections are read-only until you enable actions.</p>
+          <p id="platformmsg" class="muted" role="status" hidden></p>
+          <div id="platformbox" class="stack"></div>
         </div>
       </section>
 
@@ -121,12 +139,7 @@
           <div id="secretonce" class="stack" role="status" hidden></div>
           <div id="secretbox" class="stack"></div>
         </div>
-        <div class="card stack">
-          <h3>Platform connections</h3>
-          <p class="muted small">Proxmox VE, Backup Server and Datacenter Manager read through their own APIs, beside SSH. First what the token needs, the least that works and never root or a full-access role; then the token, kept in the vault; then the platform's certificate, which you accept before the token is sent anywhere. Read-only unless you turn an action on. Not lab-tested.</p>
-          <p id="platformmsg" class="muted" role="status" hidden></p>
-          <div id="platformbox" class="stack"></div>
-        </div>
+        <a class="small" href="/admin#/connections">Manage platform connections</a>
       </section>
 
       <section id="ad-sec-users" class="stack" hidden>
@@ -209,6 +222,7 @@
 <script src="/sshcaview.js"></script>
 <script src="/secretsview.js"></script>
 <script src="/apiconnview.js"></script>
+<script src="/deployaccess.js"></script>
 <script src="/adminview.js"></script>
 <script src="/adminpage.js"></script>
 </body>

@@ -2,7 +2,7 @@
 
 *Since 0.5.10: built, not lab-tested. Lab tier 27 is written and has not run.*
 
-StorageForge can read a platform through the platform's own HTTPS API as well as over SSH, for what SSH reads badly or not at all: Proxmox guests and their backups, what a Backup Server holds and whether it was verified, the clusters a Datacenter Manager sees, what TrueNAS's middleware knows, the VMs of an XCP-ng pool, what a Docker panel manages, and what Pangolin publishes. SSH stays the default and keeps everything it does. A connection is something you add, one per platform instance, under **Keys → Platform connections**.
+StorageForge can read a platform through the platform's own HTTPS API as well as over SSH, for what SSH reads badly or not at all: Proxmox guests and their backups, what a Backup Server holds and whether it was verified, the clusters a Datacenter Manager sees, what TrueNAS's middleware knows, the VMs of an XCP-ng pool, what a Docker panel manages, and what Pangolin publishes. SSH stays the default and keeps everything it does. A connection is something you add, one per platform instance, under **Admin → Connections → Platform connections**. The same Admin section manages SSH key bindings and signed deploy access.
 
 Nine platforms can be connected, each built and not lab-tested:
 

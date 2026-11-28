@@ -68,8 +68,8 @@ function renderBindingsList() {
     const li = document.createElement('li');
     const acts = b.actions.split(',');
     li.append(text('span', `${b.user}@${b.pattern}:${b.port} → ${b.key}`), text('span', `${b.kind} · ${b.actions}`, 'm'));
-    if (b.kind === 'host') li.append(button('Scan now', () => queueScan(b.pattern), 'btn ghost sm'));
-    if (!acts.includes('deploy')) {
+    if (b.kind === 'host' && can('scans.run')) li.append(button('Scan now', () => queueScan(b.pattern), 'btn ghost sm'));
+    if (can('keys.manage') && !acts.includes('deploy')) {
       const toggle = (act, label) => {
         const on = acts.includes(act);
         const next = on ? acts.filter((a) => a !== act && !(act === 'scan' && a === 'checksum')) : [...acts, act, ...(act === 'checksum' && !acts.includes('scan') ? ['scan'] : [])];
@@ -81,7 +81,7 @@ function renderBindingsList() {
       };
       li.append(toggle('checksum', 'Checksums'), toggle('console', 'Console'));
     }
-    li.append(button('Unbind', () => removeVaultItem(`/api/bindings/${b.binding_id}`, `Stop using ${b.key} for ${b.user}@${b.pattern}?`), 'btn ghost sm danger'));
+    if (can('keys.manage')) li.append(button('Unbind', () => removeVaultItem(`/api/bindings/${b.binding_id}`, `Stop using ${b.key} for ${b.user}@${b.pattern}?`), 'btn ghost sm danger'));
     return li;
   }));
   if (!filtered.length) bindingsEl.replaceChildren(text('li', AD_STATE.bindings.length ? 'No bindings match the filter.' : 'No bindings yet.', 'muted'));
@@ -109,8 +109,7 @@ function renderAuditList() {
 }
 
 async function loadKeys(select) {
-  if (typeof loadEnclave === 'function') loadEnclave();
-  if (typeof loadAgents === 'function') loadAgents();
+  $('#ad-generate-key').hidden = !can('keys.manage');
   const keysEl = $('#keys');
   if (!keysEl) return;
   try {
@@ -135,7 +134,7 @@ async function loadKeys(select) {
           try { await navigator.clipboard.writeText(k.public_key); ev.target.textContent = 'Copied'; }
           catch { getSelection().selectAllChildren(pub); }
         }, 'btn ghost sm'),
-        k.bindings ? '' : button('Remove', () => removeVaultItem(`/api/keys/${encodeURIComponent(k.name)}`, `Remove key ${k.name}? It cannot be recovered.`), 'btn ghost sm danger'),
+        k.bindings || !can('keys.manage') ? '' : button('Remove', () => removeVaultItem(`/api/keys/${encodeURIComponent(k.name)}`, `Remove key ${k.name}? It cannot be recovered.`), 'btn ghost sm danger'),
       );
       return li;
     }));
@@ -157,10 +156,47 @@ async function loadKeys(select) {
     renderBindingsList();
   } catch (err) {
     keysEl.replaceChildren(text('li', err.message, 'muted'));
+    keyMsg(err.message, false);
   }
-  if (typeof loadSshCa === 'function') loadSshCa();
-  if (typeof loadSecrets === 'function') loadSecrets();
-  if (typeof loadPlatforms === 'function') loadPlatforms();
+}
+
+function loadConnections() {
+  const ssh = can('keys.view');
+  $('#ad-ssh-connections').hidden = !ssh;
+  $('#ad-platform-connections').hidden = !ssh;
+  $('#ad-install-key').hidden = !ssh || !can('keys.manage');
+  $('#bindadd').hidden = !can('keys.manage');
+  if (ssh) {
+    loadKeys();
+    loadPlatforms(false);
+  }
+  const deploy = can('deploy.view');
+  $('#ad-deploy-connections').hidden = !deploy;
+  if (deploy) loadAdminDeployAccess();
+}
+
+async function loadAdminDeployAccess() {
+  const list = $('#ad-deploy-hosts');
+  try {
+    const { access } = await getJSON('/api/deploy/access');
+    list.replaceChildren(...access.map((a) => {
+      const row = el('div', { class: 'row wrap' }, el('b', { class: 'mono' }, a.host),
+        text('span', { ready: 'ready', failed: 'setup failed', removed: 'removed', none: 'not set up' }[a.state] || a.state,
+          `pill ${a.state === 'ready' ? 'protected' : a.state === 'failed' ? 'broken' : 'unknown'}`));
+      const remove = a.state === 'ready';
+      if (can('access.manage') || (!remove && can('deploy.setup'))) {
+        row.append(button(remove ? 'Remove access…' : 'Set up access…', () => {
+          const { form, password } = deployAccessForm(a.host, remove, loadAdminDeployAccess);
+          $('#ad-deploy-setup').replaceChildren(form);
+          (can('access.manage') ? password : form.querySelector('button')).focus();
+        }, 'btn ghost sm'));
+      }
+      return el('li', {}, row, a.state === 'failed' && a.detail ? text('span', a.detail.split('\n').slice(-2).join(' '), 'st-failed small') : '');
+    }));
+    if (!access.length) list.replaceChildren(text('li', 'No hosts available for signed deploy access.', 'muted'));
+  } catch (err) {
+    list.replaceChildren(text('li', err.message, 'st-failed'));
+  }
 }
 
 async function setBindingActions(b, actions) {

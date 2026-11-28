@@ -317,61 +317,11 @@ function renderGroup() {
 
 /* ── deploy access per host ─────────────────────────────────────── */
 function setupForm(host, remove = false) {
-  const pw = el('input', { type: 'password', autocomplete: 'off', placeholder: 'sudo password', 'aria-label': 'sudo password' });
-  const admin = el('input', { type: 'text', autocomplete: 'off', placeholder: 'admin user (optional)', 'aria-label': 'Admin user' });
-  const msg = el('p', { class: 'muted small', hidden: true });
-  const warn = el('p', { class: 'st-warn small', hidden: true });
-
-  const title = remove ? `Remove deploy access from ${host}` : `Set up deploy access on ${host}`;
-  const intro = remove
-    ? 'Removes the storageforge-deploy user, its sudoers rule and the runner. Jobs installed on this host keep running on their timers, but a job or snapshot send that logs in to this host from another one uses that user and stops: move or remove those first. Needs root once: password is never stored.'
-    : 'Creates the storageforge-deploy user, whose SSH key can only start a runner that checks StorageForge\'s signature, and installs that runner. Needs root once: password is never stored. Leave admin user empty to use scan user\'s sudo.';
-
-  const submitBtn = el('button', { type: 'submit', class: remove ? 'btn danger sm' : 'btn pri sm' }, remove ? 'Remove access' : 'Set up');
-  const rowInputs = el('div', { class: 'row wrap' }, pw, admin, submitBtn);
-
-  const formKids = [
-    el('div', { class: 'row' }, el('b', {}, title), button('Cancel', () => { DP.setup = null; form.remove(); }, 'btn ghost sm')),
-    text('p', intro, 'muted small'),
-    rowInputs
-  ];
-
-  if (!remove) {
-    formKids.push(
-      el('div', { class: 'row wrap' }, text('span', 'Or run it yourself as root:', 'muted small'),
-        button('Download the setup script', () => download('/api/deploy/setup-script', 'storageforge-deploy-setup.sh', {}), 'btn ghost sm'),
-        button('I ran it: test', async () => {
-          msg.hidden = false; msg.textContent = 'Testing a signed run…';
-          try {
-            const r = await (await postJSON('/api/deploy/adopt', { host })).json();
-            msg.textContent = r.output;
-            msg.className = r.state === 'ready' ? 'st-ok small' : 'st-failed small';
-            loadDeploy();
-          } catch (err) { msg.textContent = err.message; msg.className = 'st-failed small'; }
-        }, 'btn ghost sm'))
-    );
-  }
-  formKids.push(msg, warn);
-
-  const form = el('form', { class: 'card stack' }, ...formKids);
-  form.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    warn.hidden = true;
-    msg.hidden = false; msg.className = 'muted small'; msg.textContent = remove ? 'Removing access…' : 'Setting up…';
-    try {
-      const r = await (await postJSON('/api/deploy/access', { host, password: pw.value, admin_user: admin.value.trim() || null, remove })).json();
-      pw.value = '';
-      msg.className = (r.state === 'ready' || r.state === 'removed') ? 'st-ok small' : 'st-failed small';
-      msg.textContent = r.output || `Deploy access ${r.state}`;
-      warn.textContent = r.warning || ''; warn.hidden = !r.warning;
-      loadDeploy();
-    } catch (err) { pw.value = ''; msg.className = 'st-failed small'; msg.textContent = err.message; }
-  });
-
+  const { form, password } = deployAccessForm(host, remove, loadDeploy, () => { DP.setup = null; });
   DP.setup = form;
   showTab('deploy');
   $('#dpsetup')?.replaceChildren(form);
-  pw.focus();
+  (can('access.manage') ? password : form.querySelector('button')).focus();
 }
 
 /* Hosts behind NAT that dial in through the tunnel. The install script holds the node's private key and comes only once. */

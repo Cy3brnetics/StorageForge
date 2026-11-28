@@ -1,4 +1,4 @@
-"""Keys, Platform connections, in a real browser against a real TLS platform on 127.0.0.1 (apifake.py): the guide comes first, then the
+"""Admin Connections, in a real browser against a real TLS platform on 127.0.0.1 (apifake.py): the guide comes first, then the
 token, then the certificate; a cancelled certificate dialog sends nothing and does not redraw the page; a test reads the token back; the
 token is never on the page after it is sent; the connection is removed."""
 import threading
@@ -26,6 +26,7 @@ class BrowserPlatforms(Base):
         from werkzeug.serving import make_server
         self.fake.routes.update(pve_routes())
         users.create(self.conn, 'admin', PW, 'admin')
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('pve-lab', 'pve-lab', 'scan', '{}')")
         http = make_server('127.0.0.1', 0, server.create_app(server.App(self.db), 's' * 48), threaded=True)
         threading.Thread(target=http.serve_forever, daemon=True).start()
         self.addCleanup(http.shutdown)
@@ -42,7 +43,22 @@ class BrowserPlatforms(Base):
         page.press('input[type=password]', 'Enter')
         page.wait_for_url(base + '/**')
         page.wait_for_selector('html[data-route-ready]', state='attached')
-        page.goto(base + '/admin#/secrets')
+        page.goto(base + '/admin#/keys')
+        page.fill('#genname', 'fixture')
+        page.click('#genform button[type=submit]')
+        page.wait_for_selector('#keys li:has-text("fixture")')
+        page.click('#adnav button[data-sec=connections]')
+        self.assertEqual(page.url, base + '/admin#/connections')
+        page.click('#bindadd summary')
+        page.select_option('#bindkey', 'fixture')
+        page.fill('#bindhost', 'pve-lab')
+        page.fill('#binduser', 'scan')
+        page.click('#bindform button[type=submit]')
+        page.wait_for_selector('#bindings li:has-text("scan@pve-lab:22")')
+        page.click('#ad-deploy-hosts li:has-text("pve-lab") button:has-text("Set up access")')
+        page.wait_for_selector('#ad-deploy-setup form')
+        page.click('#ad-deploy-setup button:has-text("Cancel")')
+        page.wait_for_selector('#ad-deploy-setup form', state='detached')
         page.wait_for_selector('#platformbox li:has-text("No platform connections yet.")')
         page.click('#platadd summary')
         self.assertTrue(page.is_hidden('#plattokenform'), 'the token is not asked for before the guide is shown')

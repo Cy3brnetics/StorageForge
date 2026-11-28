@@ -130,6 +130,14 @@ class SearchOnly(Base):
 
 
 class CustomRoles(Base):
+    def test_deploy_access_list_is_readable_without_permission_to_change_it(self):
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user) VALUES ('pve-lab', 'pve-lab', 'scan')")
+        viewer = self.as_user('viewer-one', 'viewer')
+        response = viewer.get('/api/deploy/access')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([(r['host'], r['state']) for r in response.json['access']], [('pve-lab', 'none')])
+        self.assertEqual(viewer.post('/api/deploy/access', json={'host': 'pve-lab'}).status_code, 403)
+
     def test_a_custom_role_gets_what_it_lists(self):
         admin = self.as_user('root')
         r = admin.post('/api/roles', json={'name': 'scanner', 'description': 'runs scans', 'permissions': ['scans.view', 'hosts.view']})

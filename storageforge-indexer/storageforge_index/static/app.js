@@ -1176,7 +1176,7 @@ async function firstRun(who) {
       ask('keys.view', '/api/keys', (d) => d.bindings.length > 0),
       ask('scans.view', '/api/jobs', (d) => d.jobs.some((j) => j.result && j.result.scan_id)),
       ask('settings.manage', '/api/deploy/settings', (d) => ['ntfy', 'gotify', 'webhook'].some((ch) => d.alerts?.[ch]?.url))]);
-    const steps = [['keys.view', 'Enrol a host', 'Install a key on it, so scans can log in', '/admin#/keys', bound],
+    const steps = [['keys.view', 'Enrol a host', 'Install a key on it, so scans can log in', '/admin#/connections', bound],
                    ['scans.view', 'Run the first scan', 'Scans reads its disks, mounts and files', '#/topo/jobs', scanned],
                    ['deploy.view', 'Set up a backup alert', 'Say where a failed or stale job is pushed', '#/topo/deploy', alerting]]
       .filter(([need]) => can(need)).map(([, label, detail, href, done]) => ({ label, detail, href, done }));

@@ -1,11 +1,12 @@
 'use strict';
 /* Standalone Administration & Vault window (/admin): manages Keys, Enclave/Agent/SSH CA,
-   Secrets & Platforms, Accounts & Roles, and Audit Log & Backups cleanly in focused sections. */
+   Connections, Secrets, Accounts & Roles, and Audit Log & Backups cleanly in focused sections. */
 
 const AD_SECS = {
-  keys: ['Keys & Host Bindings', 'Generate keys inside the encrypted vault, install public keys onto hosts, and bind allowed actions.'],
+  keys: ['SSH Keys', 'Generate and inspect SSH keys kept in the vault.'],
+  connections: ['Connections', 'Manage SSH access and platform APIs from one place.'],
   enclave: ['Enclave, Agent & SSH CA', 'Vault step-up verification, StorageForge host agents, and short-lived SSH certificates.'],
-  secrets: ['Secrets & Platforms', 'Plan-step vault secrets and Proxmox VE / PBS / PDM platform API connections.'],
+  secrets: ['Secrets', 'Manage vault secrets used by plan steps.'],
   users: ['User Management', 'Manage user accounts, one-time invite links, password resets and role permissions.'],
   audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and StorageForge essentials backups.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
@@ -15,6 +16,7 @@ const AD_SECS = {
 const AD = { sec: 'keys', booted: false };
 
 function adAllowed(sec) {
+  if (sec === 'connections') return can('keys.view') || can('deploy.view');
   if (sec === 'keys' || sec === 'enclave' || sec === 'secrets') return can('keys.view');
   if (sec === 'users') return can('users.manage') || can('roles.manage');
   if (sec === 'audit') return can('audit.view') || can('audit.verify') || can('backups.view');
@@ -24,6 +26,13 @@ function adAllowed(sec) {
 function adOpen(sec, push = true) {
   if (!AD_SECS[sec] || !adAllowed(sec)) {
     sec = Object.keys(AD_SECS).find(adAllowed) || 'account';
+  }
+  if (sec !== AD.sec) {
+    $('#instmsg').hidden = true;
+    $('#ad-deploy-setup').replaceChildren();
+    $('#instpw').value = '';
+    const token = $('#plattoken');
+    if (token) token.value = '';
   }
   AD.sec = sec;
   document.querySelectorAll('#adnav button').forEach((b) => {
@@ -39,7 +48,10 @@ function adOpen(sec, push = true) {
   $('#adtitle').textContent = title;
   $('#adsub').textContent = sub;
   if (push && AD.booted) sfPushHash(sfFormatHash([sec]));
-  if (sec === 'keys' || sec === 'enclave' || sec === 'secrets') loadKeys();
+  if (sec === 'keys') loadKeys();
+  if (sec === 'connections') loadConnections();
+  if (sec === 'enclave') { loadEnclave(); loadAgents(); loadSshCa(); }
+  if (sec === 'secrets') loadSecrets();
   if (sec === 'users') loadUsers();
   if (sec === 'audit') loadAudit();
   if (sec === 'maintenance' && typeof loadMaintenance === 'function') loadMaintenance();
@@ -76,6 +88,7 @@ sfPaletteSource(() => {
       if (!AD.booted || document.querySelector('dialog[open]')) return;
       if (typeof loadAdminSummary === 'function') loadAdminSummary();
       if (AD.sec === 'audit') loadAudit();
+      if (AD.sec === 'connections' && can('deploy.view')) loadAdminDeployAccess();
     });
   } catch (err) {
     if (!/Sign in/.test(err.message)) notify(err.message, 'error');
