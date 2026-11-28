@@ -217,17 +217,31 @@ def remove(conn, name: str) -> int:
     return n
 
 
+def _storage_credential(conn, host: str, name: str, how: str) -> bool:
+    """name goes to a backup job on host as a storage credential, and no backup job there takes it as its repository key. A plan's
+    apply says so by delivering it as a file (how plan); vault send-secret needs a deployed job there that holds it."""
+    from . import jobs
+    if how not in ('plan', 'send-secret') or (how == 'send-secret' and not jobs.credential_jobs(conn, host, name)):
+        return False
+    for (spec,) in conn.all("SELECT spec_json FROM jobs WHERE method = 'backup' AND runner_host = :h AND removed_at IS NULL", {'h': host}):
+        if ((json.loads(spec or '{}').get('backup') or {}).get('key_secret')) == name:
+            return False
+    return True
+
+
 def delivered(conn, name: str, host: str, step: str, how: str) -> None:
     """One row per secret and host. A repository key stays recorded as one whatever later goes there under the same name (another
     step's plan, a cloud-init password's hash, vault send-secret), and send-secret for a restore test or a backup step records one,
-    so rotate_plan never takes it for a value it may replace."""
+    so rotate_plan never takes it for a value it may replace. A backup job's storage credential is not a repository key: send-secret
+    of one records it as sent, and its plan delivery replaces a repository key's record that send-secret wrote before the job held it."""
     now = int(time.time())
-    if how == 'send-secret' and step in REPOKEY_STEPS + ('backup',):
+    cred = step == 'backup' and _storage_credential(conn, host, name, how)
+    if how == 'send-secret' and step in REPOKEY_STEPS + ('backup',) and not cred:
         how = 'plan-repokey'
     with conn.tx():
         old = conn.one('SELECT step, how FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host})
         if old:
-            if old['how'] == 'plan-repokey' or (old['how'] == 'plan' and old['step'] in REPOKEY_STEPS):
+            if (old['how'] == 'plan-repokey' and not (cred and old['step'] == 'backup')) or (old['how'] == 'plan' and old['step'] in REPOKEY_STEPS):
                 step, how = old['step'], 'plan-repokey'
             conn.execute('UPDATE secret_deliveries SET step = :s, how = :w, last_at = :t WHERE name = :n AND host = :h',
                          {'n': name, 'h': host, 's': step or '', 'w': how, 't': now})

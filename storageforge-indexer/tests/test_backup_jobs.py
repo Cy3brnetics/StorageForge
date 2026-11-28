@@ -538,6 +538,21 @@ class Reload(Base):
         self.assertEqual((self.run_dir / 'S3-KEY').read_text(), 's3-NEW-never-a-word\n')
         self.assertIn('AWS_SECRET_ACCESS_KEY=s3-NEW-never-a-word\n', env.read_text())
 
+    def test_a_credential_sent_with_vault_send_secret_before_the_apply_can_still_be_rotated(self):
+        """vault send-secret --step backup, to try a storage credential before the first apply, records it as a repository key, since
+        no job holds it yet. The apply delivers it as the job's credential, so its record says so and a rotation reaches the job."""
+        secretstore.delivered(self.conn, 'S3-KEY', 'nas01', 'backup', 'send-secret')
+        self.assertTrue(secretstore.rotate_plan(self.conn, 'S3-KEY')['blocked'], 'no job holds it yet: it may be a repository key')
+        jid = self.deploy(step('restic', 'backend'))
+        how = {r[0]: r[1] for r in self.conn.all("SELECT name, how FROM secret_deliveries WHERE host = 'nas01'")}
+        self.assertEqual((how['S3-KEY'], how['RESTIC-PHOTOS']), ('plan', 'plan-repokey'))
+        plan = secretstore.rotate_plan(self.conn, 'S3-KEY')
+        self.assertEqual((plan['blocked'], [(h['sends'], h['reloads']) for h in plan['hosts']]), ([], [(True, [jid])]))
+        secretstore.delivered(self.conn, 'S3-KEY', 'nas01', 'backup', 'send-secret')
+        self.assertEqual(secretstore.rotate_plan(self.conn, 'S3-KEY')['blocked'], [], 'send-secret of a credential a job holds is no repository key')
+        secretstore.delivered(self.conn, 'RESTIC-PHOTOS', 'nas01', 'backup', 'send-secret')
+        self.assertTrue(secretstore.rotate_plan(self.conn, 'RESTIC-PHOTOS')['blocked'], 'the repository key is still never rotated')
+
     def test_a_host_without_a_backup_job_rotates_as_before(self):
         jid = self.deploy(step('restic', 'backend'))
         self.conn.execute('UPDATE jobs SET removed_at = 1 WHERE job_id = :j', {'j': jid})
