@@ -880,6 +880,7 @@ bk_kopia_ssh() { # the host kind: Kopia keeps the ssh words it was given in its 
   # none of the route's. This program, Kopia's ssh command, adds the words of the route this run chose (BK_ADDR, BK_IFACE and BK_VIA,
   # which bk_route exports) at each call, before Kopia's own, since ssh takes the first value of an option
   local f=$BK_KOPIA/ssh body
+  # shellcheck disable=SC2016   # the program's own words, expanded when it runs
   body=$(printf '%s\n' '#!/bin/bash' '# Written by storageforge-job: ssh to the repository host of a Kopia job, by the route its run chose' \
     'w=(-o ConnectTimeout=15); [[ ${BK_VIA:-} == lan ]] && w=(-o ConnectTimeout=4)' \
     'if [[ -n ${BK_ADDR:-} ]]; then w+=(-o "HostName=$BK_ADDR" -o ServerAliveInterval=10 -o ServerAliveCountMax=3); [[ -n ${BK_IFACE:-} ]] && w+=(-o "BindInterface=$BK_IFACE"); fi' \
