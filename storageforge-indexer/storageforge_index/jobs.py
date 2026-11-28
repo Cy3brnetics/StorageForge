@@ -357,17 +357,28 @@ need() { command -v "$1" >/dev/null 2>&1 && ok "$1: $(command -v "$1")" || confl
 
 # Only in the script of a plan with a backup job: the secrets an apply brings on stdin (secretstore.BASH, carried whole), and the copy of
 # a repository key from there into the job's own root-only file, so its timer finds it with StorageForge gone. The value is never printed.
+# Once every backup job of the host has its key, bk_keys_drop removes the copies sf_secrets_in left, so one copy stays on the host (the
+# owner's BK-05 checkpoint); a key some job of this host could not write stays there for the next apply.
 BACKUP_FUNCS = r"""
+BK_KEYS_IN=() BK_KEYS_KEEP=()
 bk_key_in() { # secret job-key-file: the repository key, from where sf_secrets_in put it, into the job's own file, root only, when it differs
   local d=/run/storageforge/secrets src tmp=; ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
   src=$d/$1; WANT+=("$2")
   if [[ -r $src ]]; then
-    if [[ -f $2 ]] && cmp -s -- "$src" "$2"; then ok "$2 holds the repository key $1 (root only)"; return 0; fi
+    if [[ -f $2 ]] && cmp -s -- "$src" "$2"; then ok "$2 holds the repository key $1 (root only)"; BK_KEYS_IN+=("$src"); return 0; fi
     if tmp=$(mktemp "$2.XXXXXX") && chmod 0600 "$tmp" && cat -- "$src" >"$tmp" && mv -f -- "$tmp" "$2"; then
-      durable "$2"; doing "wrote $2 (the repository key $1, root only)"
-    else rm -f -- "$tmp"; conflict "could not write $2"; return 1; fi
+      durable "$2"; doing "wrote $2 (the repository key $1, root only)"; BK_KEYS_IN+=("$src")
+    else rm -f -- "$tmp"; conflict "could not write $2"; BK_KEYS_KEEP+=("$src"); return 1; fi
   elif [[ -s $2 ]]; then info "the repository key $1 did not come this time: $2 stays as it was"
   else conflict "the repository key $1 is not on this host: apply this plan from StorageForge, which brings it from the vault on the runner stdin"; return 1; fi
+}
+bk_keys_drop() { # after every backup job of this host: each key copied into its job file leaves /run, so one copy stays on the host
+  local f
+  for f in ${BK_KEYS_IN[@]+"${BK_KEYS_IN[@]}"}; do
+    [[ -e $f ]] || continue
+    if printf '%s\n' ${BK_KEYS_KEEP[@]+"${BK_KEYS_KEEP[@]}"} | grep -Fxq -- "$f"; then info "$f stays: a backup job here could not write its key file"; continue; fi
+    rm -f -- "$f" && doing "removed $f: the repository key stays only in its backup job file, root only" || conflict "could not remove $f"
+  done
 }
 """
 BACKUP_HEAD = 'SECRETS_STDIN=0; [[ ${2:-} == --secrets-stdin ]] && SECRETS_STDIN=1\n' + secretstore.BASH + BACKUP_FUNCS
@@ -541,6 +552,8 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
                          f'|| missing "would write the job token{"" if (s["local"] and not s.get("compressor")) else " and SSH key(s)"}"\n')
         if s.get('backup'):
             parts.append(_backup_section(s, conf_text(s, report_url), secrets_ is not None))
+    if bks and secrets_ is not None:
+        parts.append('bk_keys_drop\n')
     keylines = []
     for s in source_specs:
         parts.append(f'section {q("serves job " + s["id"] + " (" + s["runner"] + " pulls " + s["src"] + ")")}\n')
@@ -606,6 +619,8 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
                    f'    *) info {q("cannot tell whether a " + where + " is there: ")}"$(tail -n 1 <<<"$st")" ;;\n'
                    f'  esac\n'
                    f'else missing {q("would create a " + where + " unless one is there: the apply looks first and never makes one over another")}; fi\n')
+    if not apply:
+        out.append(f'info {q("an apply removes its copy under /run/storageforge/secrets once the key is in " + keyfile + ", so one copy stays on the host")}\n')
     out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
     return ''.join(out)
 

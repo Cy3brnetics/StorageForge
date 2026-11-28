@@ -153,6 +153,8 @@ class Deploy(Base):
         self.assertIn(f'/etc/storageforge/jobs/{jid}.repokey', text)
         self.assertIn('would create a restic repository at /mnt/backup/photos', text)
         self.assertIn('retention is deleting', text)
+        self.assertIn('an apply removes its copy under /run/storageforge/secrets once the key is in ' + f'/etc/storageforge/jobs/{jid}.repokey', text)
+        self.assertNotIn('\nbk_keys_drop\n', text, 'a report removes nothing')
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0, text[-2000:])
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM jobs'), 0, 'a report stores nothing')
 
@@ -175,6 +177,7 @@ class Deploy(Base):
         self.assertIn('sf_secrets_in', text)
         self.assertIn(f'bk_key_in RESTIC-PHOTOS /etc/storageforge/jobs/{jid}.repokey', text)
         self.assertIn(f'"$SELF_BIN" init {jid}', text)
+        self.assertLess(text.index(f'bk_key_in RESTIC-PHOTOS'), text.index('\nbk_keys_drop\n'), 'the /run copy goes after the copy into the job file')
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
         spec = json.loads(self.conn.scalar('SELECT spec_json FROM jobs WHERE job_id = :j', {'j': jid}))
         self.assertEqual(spec['backup']['key_secret'], 'RESTIC-PHOTOS')
@@ -590,6 +593,49 @@ class KeyIn(unittest.TestCase):
         r = self.run_key_in(d, dst)
         self.assertIn('problems=1', r.stdout)
         self.assertIn('brings it from the vault', r.stdout)
+
+    def run_body(self, d, body):
+        script = ('set -uo pipefail\nAPPLY=1 WANT=()\n' + jobs.HOST_FUNCS.split('ETC=/etc/storageforge')[0] + jobs.BACKUP_FUNCS
+                  + body + 'echo "problems=$PROBLEMS"\n')
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=30, env={**os.environ, 'SF_SECRET_DIR': str(d)})
+
+    def test_the_run_copy_goes_once_every_job_has_the_key_and_a_rerun_without_it_works(self):
+        """BK-05's checkpoint: once the key is in the job's file, sf_secrets_in's copy is removed, so one copy stays on the host. Two
+        jobs of one key on one host both get it before it goes; a rerun with the key already in place and no /run copy still works."""
+        tmp = Path(tempfile.mkdtemp(prefix='sf-bk05drop-'))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        d, jobsd = tmp / 'secrets', tmp / 'etc' / 'jobs'
+        d.mkdir()
+        jobsd.mkdir(parents=True)
+        (d / 'RESTIC-PHOTOS').write_text(KEY + '\n')
+        (d / 'OTHER').write_text('not a backup key\n')
+        a, b = jobsd / 'p1-s1.repokey', jobsd / 'p1-s2.repokey'
+        body = f'bk_key_in RESTIC-PHOTOS {shlex.quote(str(a))}\nbk_key_in RESTIC-PHOTOS {shlex.quote(str(b))}\nbk_keys_drop\n'
+        r = self.run_body(d, body)
+        self.assertIn('problems=0', r.stdout, r.stdout + r.stderr)
+        self.assertEqual(a.read_text(), KEY + '\n')
+        self.assertEqual(b.read_text(), KEY + '\n', 'the second job of the key gets it before the copy goes')
+        self.assertFalse((d / 'RESTIC-PHOTOS').exists(), 'one copy stays on the host')
+        self.assertTrue((d / 'OTHER').exists(), 'another secret is left alone')
+        self.assertEqual(r.stdout.count(f'removed {d}/RESTIC-PHOTOS'), 1, r.stdout)
+        self.assertNotIn(KEY, r.stdout + r.stderr)
+        r = self.run_body(d, body)
+        self.assertIn('problems=0', r.stdout, 'a rerun with the key in place and no copy under /run works')
+        self.assertNotIn('removed', r.stdout)
+        self.assertEqual(a.read_text(), KEY + '\n')
+
+    def test_the_run_copy_stays_when_a_job_of_that_key_did_not_get_it(self):
+        tmp = Path(tempfile.mkdtemp(prefix='sf-bk05keep-'))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        d, jobsd = tmp / 'secrets', tmp / 'etc' / 'jobs'
+        d.mkdir()
+        jobsd.mkdir(parents=True)
+        (d / 'RESTIC-PHOTOS').write_text(KEY + '\n')
+        a, bad = jobsd / 'p1-s1.repokey', tmp / 'nowhere' / 'p1-s2.repokey'
+        r = self.run_body(d, f'bk_key_in RESTIC-PHOTOS {shlex.quote(str(a))}\nbk_key_in RESTIC-PHOTOS {shlex.quote(str(bad))}\nbk_keys_drop\n')
+        self.assertIn('problems=1', r.stdout, r.stdout + r.stderr)
+        self.assertTrue((d / 'RESTIC-PHOTOS').exists(), 'kept for the job that could not write its file')
+        self.assertIn(f'{d}/RESTIC-PHOTOS stays', r.stdout)
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')
