@@ -64,19 +64,20 @@ def read(db, conn: Conn, row: dict) -> dict:
             rb = apireadback.readback(client, row)
             if client.fatal:             # a read-back forgives some errors, and a reader writes one down as a skipped line: not this one
                 raise client.fatal
-            apireadback.store(conn, row, rb)
             mod = reader(row['kind'])
             got, skipped = (mod.read(client, row, rb) if mod else ([], ['no reader for this platform yet']))
             if client.fatal:
                 raise client.fatal
+        with conn.tx():
+            counts = store_objects(conn, row['conn_id'], got, now)
+            apireadback.store(conn, row, rb)
+            conn.execute("UPDATE platform_connections SET read_ok = 1, read_error = :e, read_at = :t WHERE conn_id = :i",
+                         {'e': '; '.join(skipped)[:300], 't': now, 'i': row['conn_id']})
     except Exception as exc:
         if not isinstance(exc, apiconn.ApiError):
             exc = apiconn.ApiError(apiconn._clean(f'{type(exc).__name__}: {exc}'))
         apiconn.record_failure(conn, row, exc)
         raise exc from None
-    counts = store_objects(conn, row['conn_id'], got, now)
-    conn.execute("UPDATE platform_connections SET read_ok = 1, read_error = :e, read_at = :t WHERE conn_id = :i",
-                 {'e': '; '.join(skipped)[:300], 't': now, 'i': row['conn_id']})
     return {'readback': rb, 'counts': counts, 'skipped': skipped}
 
 

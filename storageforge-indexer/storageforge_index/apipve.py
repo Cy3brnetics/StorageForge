@@ -100,13 +100,14 @@ def parse_backups(text: str) -> dict:
 def read(client, row: dict, rb: dict) -> tuple[list, list]:
     """(objects, skipped). Each feature the read-back found the token lacks is skipped and said, not asked for and refused."""
     from .apicollect import Reading
+    from .apiconn import ApiError
     feats = rb.get('features') or {}
     r = Reading()
     v = parse_version(client.get('/version'))
     r.objs.append(('platform', 'version', v))
     res = parse_resources(client.get('/cluster/resources'))
     if res['unreadable']:
-        r.skip('the resource list was not readable')
+        raise ApiError('the Proxmox VE cluster resource list was not readable')
     for n in res['nodes']:
         r.objs.append(('node', n['node'], n))
     ceph = r.call('ceph', lambda: parse_ceph_status(client.get('/cluster/ceph/status')), quiet=True)

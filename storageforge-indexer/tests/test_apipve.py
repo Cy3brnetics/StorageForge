@@ -10,14 +10,15 @@ names and types the viewer gives:
     /nodes/{node}/storage/{storage}/content        items with volid, vmid, ctime, size, format, protected, verification {state, upid}
 The SSH side of the comparison is the scan's own parser (runtimes/guests.parse_proxmox) on lines in the form the scan script prints."""
 import time
+from unittest.mock import patch
 
 try:
     from test_apiconn import TOKEN, Base
-    from test_apireadback import PVE_AUDITOR, TOKEN_INFO
+    from test_apireadback import PVE_ADMIN, PVE_AUDITOR, TOKEN_INFO
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_apiconn import TOKEN, Base
-    from tests.test_apireadback import PVE_AUDITOR, TOKEN_INFO
-from storageforge_index import apipve, apiread, apiviews, security, server, users
+    from tests.test_apireadback import PVE_ADMIN, PVE_AUDITOR, TOKEN_INFO
+from storageforge_index import apiconn, apipve, apiread, apireadback, apiviews, security, server, users
 from storageforge_index.runtimes import guests as guest_parsers
 
 GiB = 1 << 30
@@ -100,6 +101,50 @@ class Read(Base):
         unbacked = found['api-guest-unbacked:cluster']
         self.assertEqual((unbacked[3], unbacked[4]), ('200 db', 'info'))
         self.no_token_anywhere()
+
+    def test_unreadable_required_inventory_keeps_guests_but_a_valid_empty_list_replaces_them(self):
+        cid = self.row['conn_id']
+        apiread.read(self.db, self.conn, self.row)
+        previous = apiread.objects(self.conn, cid)
+        self.fake.routes['/cluster/resources'] = {'unexpected': True}
+        with self.assertRaisesRegex(apiconn.ApiError, 'resource list was not readable'):
+            apiread.read(self.db, self.conn, self.row)
+        self.assertEqual(apiread.objects(self.conn, cid), previous)
+        self.assertEqual(apiconn.get(self.conn, cid)['state'], 'failed')
+
+        self.fake.routes['/cluster/resources'] = []
+        apiread.read(self.db, self.conn, self.row)
+        self.assertEqual(apiread.objects(self.conn, cid, 'guest'), [])
+        self.assertEqual(apiconn.get(self.conn, cid)['state'], 'ok')
+
+    def test_late_read_and_write_failures_preserve_previous_inventory_and_token_metadata(self):
+        cid = self.row['conn_id']
+        apiread.read(self.db, self.conn, self.row)
+        previous = apiconn.get(self.conn, cid)
+        objects = apiread.objects(self.conn, cid)
+        self.fake.routes['/access/permissions'] = {'/': PVE_ADMIN}
+        self.fake.routes['/access/users/storageforge@pve/token/storageforge'] = {**TOKEN_INFO, 'expire': TOKEN_INFO['expire'] + 100}
+        self.fake.routes['/cluster/resources'] = []
+        store = apireadback.store
+
+        def fail_after_store(conn, row, readback):
+            store(conn, row, readback)
+            raise RuntimeError('fixture persistence failure')
+
+        failures = (
+            (patch.object(apireadback, 'store', side_effect=fail_after_store), 'fixture persistence failure', 'failed'),
+            (patch.object(apipve, 'read', side_effect=apiconn.CertificateChanged('fixture certificate change', 'AA:BB')),
+             'fixture certificate change', 'certificate-changed'),
+        )
+        for failure, message, state in failures:
+            with self.subTest(state=state), failure:
+                with self.assertRaisesRegex(apiconn.ApiError, message):
+                    apiread.read(self.db, self.conn, self.row)
+                current = apiconn.get(self.conn, cid)
+                self.assertEqual(current['state'], state)
+                self.assertEqual(current['readback'], previous['readback'])
+                self.assertEqual(current['expiry']['at'], previous['expiry']['at'])
+                self.assertEqual(apiread.objects(self.conn, cid), objects)
 
     def test_a_token_without_sys_audit_on_the_root_skips_the_jobs_and_says_so(self):
         self.fake.routes['/access/permissions'] = {'/vms': {'VM.Audit': 1}, '/storage': {'Datastore.Audit': 1}, '/nodes': {'Sys.Audit': 1}}
