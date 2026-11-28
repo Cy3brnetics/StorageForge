@@ -13,7 +13,6 @@ FIFO stream and sends verified archive bytes back, sparing weak or busy storage 
 from __future__ import annotations
 
 import posixpath
-import shlex
 
 from . import changes, steps_storage
 from .changes import F
@@ -116,7 +115,7 @@ sf_check_tar_members() { # reads tar -tf lines on stdin -> 0 if every path is re
   "
 }
 
-t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4:-1} trash=${5:-} comp_host_raw=${6:-} comp_login=${7:-} comp_port=${8:-22}
+t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5:-} comp_host_raw=${6:-} comp_login=${7:-} comp_port=${8:-22}
   src=$(realpath -m -s -- "$src" 2>/dev/null) || { conflict "cannot work out the path $1"; return 0; }    # //proc is /proc
   case $src in
     /|/proc|/sys|/dev|/run) conflict "refusing to archive virtual or root filesystem $src"; return 0 ;;
@@ -192,7 +191,7 @@ t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4:-1} trash=${
     conflict "compression of $src into $dst failed (exit $rc)"
     return 0
   fi
-  if [[ -z $comp_login && $verify == 1 ]]; then
+  if [[ -z $comp_login && ( $verify == 1 || $trash == 1 ) ]]; then
     if ! sf_verify_archive_file "$part" "$codec"; then
       rm -f -- "$part"
       conflict "archive $dst failed lossless round-trip verification; removed partial file"
@@ -216,13 +215,14 @@ t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4:-1} trash=${
   fi
 }
 
-t_archive_extract() { local archive=$1 dest=$2 verify_sum=${3:-1} dmode downer
-  if [[ -f "$dest/.sf-extracted" ]] && [[ $(cat "$dest/.sf-extracted" 2>/dev/null || true) == "$archive" ]]; then
+t_archive_extract() { local archive=$1 dest=$2 verify_sum=${3-1} dmode downer marker
+  dest=${dest%/}; dest=${dest:-/}
+  [[ -L $dest || ( -e $dest && ! -d $dest ) ]] && { conflict "$dest is not a regular directory"; return 0; }
+  if [[ -f "$dest/.sf-extracted" && ! -L "$dest/.sf-extracted" ]] && [[ $(cat "$dest/.sf-extracted" 2>/dev/null || true) == "$archive" ]]; then
     ok "$archive already extracted into $dest"
     return 0
   fi
   [[ -f $archive && ! -L $archive ]] || { later "$archive must exist as a regular file"; return 0; }
-  [[ -L $dest ]] && { conflict "$dest is a symbolic link"; return 0; }
   case $archive in
     *.tar.zst|*.tzst) need tar tar || return 0; need zstd zstd || return 0 ;;
     *.tar.xz|*.txz) need tar tar || return 0; need xz xz-utils || return 0 ;;
@@ -243,9 +243,7 @@ t_archive_extract() { local archive=$1 dest=$2 verify_sum=${3:-1} dmode downer
   act "extract $archive -> $dest" || return 0
   local stage rc=0 seven
   try mkdir -p -- "$(dirname -- "$dest")" || return 0
-  stage="$dest.sf-extract.$$"
-  rm -rf -- "$stage"
-  try mkdir -m 0700 -- "$stage" || return 0
+  stage=$(mktemp -d -- "${dest%/}.sf-extract.XXXXXXXX") || { conflict "could not stage extraction into $dest"; return 0; }
   case $archive in
     *.tar.zst|*.tzst)
       if ! ( set -o pipefail; sf_zstd_decompress "$archive" | tar -tf - | sf_check_tar_members ); then
@@ -269,7 +267,7 @@ t_archive_extract() { local archive=$1 dest=$2 verify_sum=${3:-1} dmode downer
       ( set -o pipefail; sf_idle bzip2 -dc -- "$archive" | tar -C "$stage" --no-same-permissions -xpf - ) || rc=$? ;;
     *.7z)
       seven=$(sf_7z_bin)
-      if ! sf_idle "$seven" l -slt -- "$archive" | sed -n "s/^Path = //p" | tail -n +2 | sf_check_tar_members; then
+      if ! ( set -o pipefail; sf_idle "$seven" l -slt -- "$archive" | sed -n "s/^Path = //p" | tail -n +2 | sf_check_tar_members ); then
         rm -rf -- "$stage"; conflict "$archive contains unsafe member paths (leading / or ..)"; return 0
       fi
       sf_idle "$seven" x -bd -y "-o$stage" -- "$archive" >/dev/null || rc=$? ;;
@@ -283,16 +281,18 @@ t_archive_extract() { local archive=$1 dest=$2 verify_sum=${3:-1} dmode downer
   fi
   chmod 0755 -- "$stage"
   if [[ ! -e $dest ]]; then
-    try mv -T -- "$stage" "$dest" || { rm -rf -- "$stage"; return 0; }
+    mv -T -- "$stage" "$dest" || { rm -rf -- "$stage"; conflict "could not publish extracted files into $dest"; return 0; }
   else
-    try mkdir -p -- "$dest" || { rm -rf -- "$stage"; return 0; }
     # cp -a of "stage/." also copies the attributes of the staging folder onto dest, so its owner and mode are put back after
     dmode=$(stat -c %a -- "$dest") && downer=$(stat -c %u:%g -- "$dest") || { rm -rf -- "$stage"; conflict "could not read the owner of $dest"; return 0; }
-    cp -a -- "$stage/." "$dest/" || { rm -rf -- "$stage"; conflict "could not move extracted files into $dest"; return 0; }
+    cp -a --remove-destination -- "$stage/." "$dest/" || { rm -rf -- "$stage"; conflict "could not move extracted files into $dest"; return 0; }
     chown -- "$downer" "$dest" 2>/dev/null || true; chmod -- "$dmode" "$dest" 2>/dev/null || true
     rm -rf -- "$stage"
   fi
-  printf "%s\n" "$archive" >"$dest/.sf-extracted"
+  marker=$(mktemp -- "$dest/.sf-extracted.XXXXXXXX") && printf "%s\n" "$archive" >"$marker" && mv -fT -- "$marker" "$dest/.sf-extracted" || {
+    [[ -z $marker ]] || rm -f -- "$marker"
+    conflict "could not record extraction into $dest"; return 0
+  }
   ok "extracted $archive into $dest"
 }
 """.replace('@@COMPRESS_KIT@@\n', COMPRESS_KIT + '\n')
@@ -349,6 +349,7 @@ def _check_archive(conn: Conn, c: changes.Host, h: dict, p: dict, say):
                 say('warn', f'destination mount {dm["target"]} has {changes._fmt(free)} free for {changes._fmt(sz["bytes"])} of uncompressed input')
     else:
         say('ok', f'compresses {src} -> {dst} with {codec}' + (' and verifies lossless decompression' if p.get('verify') else ''))
+    say('note', 'writes a .sha256 checksum beside the archive')
     if p.get('trash_source'):
         say('note', 'moves original to .storageforge-trash only after the archive and its decompression check pass')
         c.gone.add(src)
@@ -392,31 +393,7 @@ def _ansible_archive(t: dict, conn: Conn | None = None) -> dict:
 
 
 def _ansible_extract(t: dict) -> dict:
-    p = t['params']
-    q = shlex.quote
-    arc, dst = q(p['archive']), q(p['dest'])
-    return {
-        'name': changes.title(t),
-        'ansible.builtin.shell': {
-            'executable': '/bin/bash',
-            'cmd': (
-                f'set -euo pipefail\n'
-                f'[ -f {dst}/.sf-extracted ] && [ "$(cat {dst}/.sf-extracted)" = {arc} ] && {{ echo unchanged; exit 0; }}\n'
-                f'mkdir -p -- {dst}\n'
-                f'case {arc} in\n'
-                f'  *.tar.zst|*.tzst) ( zstd -dc --long=31 -- {arc} ) | tar -C {dst} --no-same-permissions -xpf - ;;\n'
-                f'  *.tar.xz|*.txz) xz -dc -- {arc} | tar -C {dst} --no-same-permissions -xpf - ;;\n'
-                f'  *.tar.gz|*.tgz) gzip -dc -- {arc} | tar -C {dst} --no-same-permissions -xpf - ;;\n'
-                f'  *.tar.bz2|*.tbz2) bzip2 -dc -- {arc} | tar -C {dst} --no-same-permissions -xpf - ;;\n'
-                f'  *.7z) seven=$(command -v 7z || command -v 7zz || command -v 7za); "$seven" x -bd -y -o{dst} -- {arc} >/dev/null ;;\n'
-                f'  *) echo "unsupported archive" >&2; exit 1 ;;\n'
-                f'esac\n'
-                f'printf "%s\\n" {arc} >{dst}/.sf-extracted\n'
-            ),
-        },
-        'register': 'sf_out',
-        'changed_when': "'unchanged' not in sf_out.stdout",
-    }
+    return steps_storage.ansible_run(t, 't_archive_extract', BASH, ())
 
 
 changes.register(
@@ -428,7 +405,7 @@ changes.register(
             F('path', 'path', 'Source file or folder', required=True),
             F('dest', 'path', 'Archive file to write', required=True, placeholder='/mnt/cold/media.tar.zst'),
             F('codec', 'choice', 'Lossless compression profile', options=CODECS, required=True, default='zstd-ultra'),
-            F('verify', 'bool', 'Verify lossless round-trip decompression and write .sha256', default=True),
+            F('verify', 'bool', 'Verify lossless round-trip decompression (always on before trashing or with a remote worker)', default=True),
             F('trash_source', 'bool', 'Move original to .storageforge-trash after archive verifies', default=False),
             F('compress_host', 'host', 'Remote compression host (optional — spares this host CPU)', added=True,
               placeholder='this host, or a fast host such as tr01 to offload compression CPU'),

@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 try:
     import dbfactory
 except ImportError:
@@ -109,6 +111,48 @@ class ArchiveStepsAndOffloadTests(unittest.TestCase):
             # Idempotent rerun reports ok
             res2 = self._run_change_script(script_text, '--apply')
             self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+
+    def test_an_export_checks_the_sidecar_unless_disabled_and_reuses_the_native_step(self):
+        src = _make_sample_tree(self.tmp)
+        archive, dest = self.tmp / 'fixture.tar.gz', self.tmp / 'output folder'
+        with tarfile.open(archive, 'w:gz') as tar:
+            tar.add(src, arcname='dataset')
+        Path(f'{archive}.sha256').write_text('0' * 64 + '\n')
+        step = {'type': 'archive-extract', 'host': ME, 'params': {'archive': str(archive), 'dest': str(dest)}}
+        plan = {'name': 'Restore archive', 'tasks': [step]}
+
+        def export():
+            task = yaml.safe_load(changes.ansible(self.conn, plan))[0]['tasks'][0]
+            return task['ansible.builtin.shell']['cmd']
+
+        def apply(text):
+            return subprocess.run(['bash', '-c', text], text=True, capture_output=True, timeout=30)
+
+        result = apply(export())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('checksum mismatch', result.stderr)
+        self.assertFalse(dest.exists())
+
+        step['params']['verify_checksum'] = False
+        result = apply(export())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('changed: ', result.stdout)
+        self.assertEqual((dest / 'dataset' / 'alpha.txt').read_bytes(), (src / 'alpha.txt').read_bytes())
+        repeated = apply(export())
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertNotIn('changed: ', repeated.stdout)
+
+    def test_compression_can_skip_round_trip_and_still_writes_a_checksum(self):
+        src = _make_sample_tree(self.tmp)
+        archive = self.tmp / 'fixture.tar.xz'
+        task = {'type': 'archive', 'host': ME, 'params': {'path': str(src), 'dest': str(archive), 'codec': 'xz-extreme', 'verify': False}}
+        plan = {'name': 'Create archive', 'tasks': [task]}
+        script = changes.script(self.conn, plan)
+        script = script.replace('sf_verify_archive_file() {', 'sf_verify_archive_file() { return 1;')
+        result = self._run_change_script(script, '--apply')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(archive.is_file())
+        self.assertTrue(Path(f'{archive}.sha256').is_file())
 
     def test_change_archive_trash_source_and_tamper_guards(self):
         src = _make_sample_tree(self.tmp)
