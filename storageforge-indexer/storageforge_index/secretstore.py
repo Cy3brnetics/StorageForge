@@ -235,12 +235,18 @@ def delivered(conn, name: str, host: str, step: str, how: str) -> None:
     so rotate_plan never takes it for a value it may replace. A backup job's storage credential is not a repository key: send-secret
     of one records it as sent, and its plan delivery replaces a repository key's record that send-secret wrote before the job held it.
     A release for one run of a backup job whose key is released at each run (run-repokey, run) is recorded at most once per host and
-    day, so the table does not grow with every backup, and never in place of a record of another kind."""
+    day, so the table does not grow with every backup, and never in place of a record of another kind, save the storage credential's
+    plan record a job deployed with its key on the host left, once no such job on that host holds the secret any more."""
     now = int(time.time())
     if how in RUN_HOWS:         # released for one run of a backup job whose key is never kept on the host (BK-09)
-        old = conn.one('SELECT how, last_at FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host})
-        if old and (old['how'] not in RUN_HOWS or now - (old['last_at'] or 0) < 86400):
-            return              # never in place of another delivery's record, and at most once per host and day
+        old = conn.one('SELECT step, how, last_at FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host})
+        if old and old['how'] not in RUN_HOWS:
+            from . import jobs
+            if not (how == 'run' and old['how'] == 'plan' and (old['step'] or '') == 'backup'
+                    and not jobs.credential_jobs(conn, host, name)):
+                return          # never in place of another delivery's record
+        elif old and now - (old['last_at'] or 0) < 86400:
+            return              # at most once per host and day
         if old:
             conn.execute('UPDATE secret_deliveries SET step = :s, how = :w, last_at = :t WHERE name = :n AND host = :h',
                          {'n': name, 'h': host, 's': step or '', 'w': how, 't': now})

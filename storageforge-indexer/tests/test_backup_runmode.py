@@ -16,12 +16,12 @@ from unittest import mock
 
 try:
     from test_backup_jobs import (BORG_CREATE, GCS_JSON, KEY, KOPIA_CREATE, PW, RCLONE_LINES, RESTIC_SUMMARY, S3_ID, S3_KEY, Base,
-                                  Program)
+                                  Program, plan)
     from test_backup_step import step
     from test_backuptools import STAND_IN
 except ImportError:
     from tests.test_backup_jobs import (BORG_CREATE, GCS_JSON, KEY, KOPIA_CREATE, PW, RCLONE_LINES, RESTIC_SUMMARY, S3_ID, S3_KEY, Base,
-                                        Program)
+                                        Program, plan)
     from tests.test_backup_step import step
     from tests.test_backuptools import STAND_IN
 
@@ -154,6 +154,34 @@ class Deploy(Deployed):
         self.assertTrue(got['rotated'], got)
         run.assert_not_called()
         self.assertIn('released at each run', got['results'][0]['stage'])
+
+    def test_a_credential_a_job_held_in_a_file_is_not_sent_by_a_rotation_once_the_job_releases_it_at_each_run(self):
+        """A job deployed with its key on the host first recorded its credential as plan; once it is applied in run mode, the run
+        releases replace that record, so a rotation no longer sends the value there or waits for that host."""
+        self.v.store_credential('S3-ID', 'secret', S3_ID, made={'origin': 'given'})
+        self.v.store_credential('S3-KEY', 'secret', S3_KEY, made={'origin': 'given'})
+        p, items = self.deployed(step('restic', 'backend', schedule='daily'))
+        b''.join(next(it for it in items if it['kind'] == 'jobs')['data'])
+        self.assertEqual(self.conn.scalar("SELECT how FROM secret_deliveries WHERE name = 'S3-ID' AND host = 'nas01'"), 'plan')
+        secretstore.delivered(self.conn, 'S3-ID', 'nas01', 'backup', 'run')
+        self.assertEqual(self.conn.scalar("SELECT how FROM secret_deliveries WHERE name = 'S3-ID' AND host = 'nas01'"), 'plan',
+                         'a file-mode job there still holds it, so its record stays')
+        moves.save_plan(self.conn, plan(step('restic', 'backend', key_mode='run', schedule='daily'), name=p['name']), 'test', p['id'])
+        items = jobs.deploy_items(self.db, self.conn, moves.get_plan(self.conn, p['id']), 'apply', 'https://sf.example', 'web:gabe')
+        b''.join(next(it for it in items if it['kind'] == 'job-test')['data'])
+        self.assertEqual(jobs.credential_jobs(self.conn, 'nas01', 'S3-ID'), [])
+        self.assertEqual(self.conn.scalar("SELECT how FROM secret_deliveries WHERE name = 'S3-ID' AND host = 'nas01'"), 'run')
+        rp = secretstore.rotate_plan(self.conn, 'S3-ID')
+        self.assertEqual([(h['host'], h['sends'], h['reloads']) for h in rp['hosts']], [('nas01', False, [])])
+        self.assertEqual(rp['blocked'], [])
+
+    def test_a_run_release_never_replaces_a_send_secret_or_a_repository_key_record(self):
+        for how in ('send-secret', 'plan-hash'):
+            with self.subTest(how):
+                secretstore.delivered(self.conn, 'X-' + how, 'nas01', 'backup', how)
+                before = self.conn.scalar('SELECT how FROM secret_deliveries WHERE name = :n', {'n': 'X-' + how})
+                secretstore.delivered(self.conn, 'X-' + how, 'nas01', 'backup', 'run')
+                self.assertEqual(self.conn.scalar('SELECT how FROM secret_deliveries WHERE name = :n', {'n': 'X-' + how}), before)
 
     def test_a_run_job_holds_no_storage_credential_on_its_host(self):
         self.v.store_credential('S3-ID', 'secret', S3_ID, made={'origin': 'given'})
