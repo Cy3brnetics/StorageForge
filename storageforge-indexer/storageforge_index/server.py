@@ -281,13 +281,14 @@ def in_quiet_hours(quiet: str | None, hour: int) -> bool:
 
 class Deployable(NamedTuple):
     """What the deploy routes ask of one kind of deployable, each from the object load returns: its fingerprint, whether it puts raw
-    commands on a host, the hosts its rsync blocks log in to and the hosts its sends reach. None: the kind has no such thing.
-    Building its runs stays in deploy_items_for, since every kind takes options of its own."""
+    commands on a host, the hosts its rsync blocks log in to, the hosts its sends reach, and whether what it deploys deletes by itself.
+    None: the kind has no such thing. Building its runs stays in deploy_items_for, since every kind takes options of its own."""
     load: Callable | None = None
     digest: Callable | None = None
     holds_commands: Callable | None = None
     second_hops: Callable | None = None
     receivers: Callable | None = None
+    deletes: Callable | None = None
 
 
 def _by_name(c, ref):
@@ -296,7 +297,7 @@ def _by_name(c, ref):
 
 DEPLOYABLES: dict[str, Deployable] = {
     'jobs': Deployable(lambda c, ref: moves.get_plan(c, int(ref)), digest=lambda c, plan: jobs.plan_hash(plan),
-                       holds_commands=lambda c, plan: moves.has_raw_hooks(plan)),
+                       holds_commands=lambda c, plan: moves.has_raw_hooks(plan), deletes=lambda c, plan: moves.retention_deletes(plan)),
     'shares': Deployable(_by_name, digest=shares.design_hash),
     'changes': Deployable(lambda c, ref: changes.get_plan(c, int(ref)), digest=lambda c, plan: changes.plan_hash(plan),
                           receivers=changes.receivers),
@@ -2353,6 +2354,19 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if holds:
             need('hosts.command')
 
+    def need_for_deletes(c, kind, ref):
+        """What deletes by itself once deployed takes deploy.destructive: a backup job whose retention forgets snapshots at each run, as
+        a lower rsnapshot count does. Taking it off a host doesn't, and a dry run deletes nothing."""
+        entry = DEPLOYABLES.get(kind)
+        if not entry or not entry.deletes:
+            return
+        try:
+            deletes = entry.deletes(c, entry.load(c, ref))
+        except LookupError:
+            return
+        if deletes:
+            need('deploy.destructive')
+
     def second_hops(c, kind, ref):
         """Hosts this deploy's rsync blocks log in to by themselves, with the first host's own key. No signature reaches them and no run
         is recorded there, so the audit row is what says they were involved."""
@@ -2387,6 +2401,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             need('deploy.destructive')
         if mode == 'apply' and not options.get('remove'):
             need_for_commands(c, kind, ref)
+            need_for_deletes(c, kind, ref)
 
     def deploy_digest(c, kind, ref):
         """A fingerprint of what this deploy is made from, to tell whether a dry run still describes it."""

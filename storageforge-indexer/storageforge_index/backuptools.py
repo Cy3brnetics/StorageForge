@@ -6,7 +6,8 @@ backend may set, how retention and the check map onto its flags, the shape of a 
 that runs the same commands inside storageforge-job (BASH, the bk_* functions) is built from these tables, so the two cannot drift: a
 keep flag, a credential name or a snapshot id rule is written once, here.
 
-Nothing calls it yet. The backup method (BK-04), the jobs deploy (BK-05) and the actions (BK-10) are its callers.
+Its callers: the backup method (moves.normalize and the step check, BK-04), the jobs deploy and storageforge-job, which carries BASH whole
+(jobs.specs, jobscript.JOB_SCRIPT, BK-05), and the actions (BK-10).
 
 What never leaves the controller as a word: a repository key or a credential. A job's conf holds the names of its vault secrets and
 plain settings only. The key is a root-only file the tool reads by itself (restic RESTIC_PASSWORD_FILE, Borg BORG_PASSCOMMAND) or
@@ -1005,6 +1006,67 @@ bk_kopia_ls() { bk_snap_ok "$1"; bk_rel_ok "${2:-}"; local r=${2#/}; r=${r%/}; b
 bk_kopia_restore() { # snapshot rel target (a new folder)
   bk_snap_ok "$1"; bk_rel_ok "$2"; [[ -n $2 ]] || die "pick a file or folder"
   local r=${2#/}; r=${r%/}; bk_kopia snapshot restore "$1/$r" "$3"
+}
+
+bk_jfield() { # key text -> the first value of that key in what the tool printed as JSON: a number or a string
+  grep -oE "\"$1\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+)" <<<"$2" | head -n 1 | sed -E 's/^"[^"]*"[[:space:]]*:[[:space:]]*"?//; s/"$//'
+}
+bk_summary() { # what a backup printed -> BK_SNAP BYTES FILES: the snapshot it saved, the bytes it added to the repository, the files it read
+  case $TOOL in
+    restic) BK_SNAP=$(bk_jfield snapshot_id "$1"); BYTES=$(bk_jfield data_added "$1"); FILES=$(bk_jfield total_files_processed "$1") ;;
+    borg) BK_SNAP=$(bk_jfield name "$1"); BYTES=$(bk_jfield deduplicated_size "$1"); FILES=$(bk_jfield nfiles "$1") ;;
+    kopia) BK_SNAP=$(bk_jfield obj "$1"); BYTES=; FILES=$(bk_jfield fileCount "$1") ;;
+  esac
+  [[ $BK_SNAP =~ ^[A-Za-z0-9:.T_-]{1,80}$ ]] || BK_SNAP=      # into the run line only in the shape a snapshot id has
+  [[ $TOOL == restic ]] && BK_SNAP=${BK_SNAP:0:8}
+  [[ $BYTES =~ ^[0-9]{1,18}$ ]] || BYTES=0
+  [[ $FILES =~ ^[0-9]{1,18}$ ]] || FILES=0
+  return 0
+}
+bk_removed() { # what a retention printed, on stdin -> "ID<TAB>TIME" for each snapshot it would delete or deleted (parse_retention reads the same)
+  local text rest part t id when
+  text=$(cat)
+  case $TOOL in
+    restic)   # forget --json: each group's remove list comes before its reasons; each removed snapshot has its time, then its short id
+      rest=$text
+      while [[ $rest == *'"remove":['* ]]; do
+        rest=${rest#*'"remove":['}; part=${rest%%'"reasons":'*}
+        t=
+        while IFS= read -r when; do
+          case $when in
+            '"time":'*) t=${when#'"time":"'}; t=${t%'"'}; t=${t:0:19}; t=${t/T/ } ;;
+            '"short_id":'*) id=${when#'"short_id":"'}; id=${id%'"'}; [[ $id =~ ^[0-9a-f]{8,64}$ ]] && printf '%s\t%s\n' "$id" "$t"; t= ;;
+          esac
+        done < <(grep -oE '"(time|short_id)":"[^"]*"' <<<"$part")
+      done ;;
+    borg)     # prune --list: "Would prune:" in a dry run, "Pruning archive (1/2):" for real
+      while IFS= read -r part; do
+        [[ $part =~ ^[[:space:]]*(Would\ prune|Pruning\ archive)[^:]*:[[:space:]]+(sf-[a-z0-9-]+\.[0-9T:-]+)[[:space:]]+(.*)$ ]] || continue
+        id=${BASH_REMATCH[2]} when=${BASH_REMATCH[3]}
+        [[ $when =~ ([0-9]{4}-[0-9]{2}-[0-9]{2})[\ T]([0-9]{2}:[0-9]{2}:[0-9]{2}) ]] && when="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" || when=
+        printf '%s\t%s\n' "$id" "$when"
+      done <<<"$text" ;;
+    kopia)    # snapshot expire: an id and a time on one line (the lab confirms the format)
+      while IFS= read -r part; do
+        [[ $part =~ (^|[^0-9a-z])(k?[0-9a-f]{16,64})([^0-9a-z]|$) ]] || continue
+        id=${BASH_REMATCH[2]}
+        [[ $part =~ ([0-9]{4}-[0-9]{2}-[0-9]{2})[\ T]([0-9]{2}:[0-9]{2}:[0-9]{2}) ]] || continue
+        printf '%s\t%s\n' "$id" "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+      done <<<"$text" ;;
+  esac
+  return 0
+}
+bk_keep_text() { # -> "7 daily, 4 weekly and 12 monthly", or "every snapshot"
+  local k v out=() text=
+  for k in LAST HOURLY DAILY WEEKLY MONTHLY YEARLY; do
+    v=KEEP_$k; v=${!v:-0}; [[ $v =~ ^[0-9]{1,4}$ ]] || v=0
+    ((10#$v)) && out+=("$((10#$v)) ${k,,}")
+  done
+  ((${#out[@]})) || { echo "every snapshot"; return 0; }
+  for k in "${!out[@]}"; do
+    if ((k == 0)); then text=${out[0]}; elif ((k == ${#out[@]} - 1)); then text+=" and ${out[$k]}"; else text+=", ${out[$k]}"; fi
+  done
+  echo "$text"
 }
 
 bk() { # verb args... -> this job's tool runs it

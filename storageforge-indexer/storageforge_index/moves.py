@@ -235,6 +235,16 @@ def _backup(step: dict, o: dict, i: int):
               compression=j['compression'], append_only=j['append_only'], offsite=kind == 'backend' and o.get('offsite', True) is not False)
 
 
+def retention_deletes(plan: dict) -> bool:
+    """Whether a backup step of this plan forgets snapshots by its retention once deployed, which takes deploy.destructive. A plan that
+    does not normalise deletes nothing: its deploy is refused with the reason."""
+    try:
+        steps = normalize(plan)['steps']
+    except ValueError:
+        return False
+    return any(s['method'] == 'backup' and not backuptools.keeps_all(s['options']) for s in steps)
+
+
 def backup_place(s: dict) -> str:
     """Where a normalised backup step keeps its repository, in words: 'restic backup01:/srv/backup/photos', 'restic s3:bucket/prefix'."""
     o = s['options']

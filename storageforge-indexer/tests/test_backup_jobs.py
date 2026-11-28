@@ -1,0 +1,616 @@
+"""Backup jobs deployed and run, the local kind end to end (design 2026-11-27-backup-tools-design, BK-05): a backup step becomes a job
+(jobs.specs, its conf and its units), the jobs deploy brings the repository key from the vault on the signed runner's stdin into a
+root-only file and makes the repository once, never over one, and storageforge-job runs the backup, the retention, the check, the dry
+run and the job test with stand-in restic, Borg and Kopia. Retention needs deploy.destructive to deploy, a backup job turns stale as a
+mirror does, and the key's value is in no plan, conf, script, row or output. Plans without a backup step deploy byte for byte as before."""
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+try:
+    import dbfactory
+    from test_backup_step import _host, _mount, plan, step
+    from test_backuptools import STAND_IN
+except ImportError:
+    from tests import dbfactory
+    from tests.test_backup_step import _host, _mount, plan, step
+    from tests.test_backuptools import STAND_IN
+
+from storageforge_index import alerts, backuptools, deploy, jobs, jobscript, moves, readings, secretstore, server, users, vault
+
+GiB = 1 << 30
+KEY = 'k3y-0f-the-rep0-NEVER-a-word'
+VAULT_SECRET = 'v' * 48
+PW = 'a long enough password'
+
+
+class Base(unittest.TestCase):
+    """nas01 holds /srv/photos and a second disk at /mnt/backup, with restic, Borg and Kopia read in its last infrastructure reading,
+    and a vault holding the repository key."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sf-bk05-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        p = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': VAULT_SECRET})
+        p.start()
+        self.addCleanup(p.stop)
+        c = self.conn
+        self.nas = _host(c, 'nas01', '10.0.0.5')
+        _mount(c, self.nas, '/', 100 * GiB, 10 * GiB)
+        _mount(c, self.nas, '/srv', 100 * GiB, 60 * GiB, 'indexed')
+        _mount(c, self.nas, '/mnt/backup', 400 * GiB, 10 * GiB)
+        readings.save(c, 'nas01', 'infra', 1700000000, 'test', {'toolbox': {'c': {'versions': {
+            'restic': 'restic 0.16.4 compiled with go1.22.2 on linux/amd64', 'borg': 'borg 1.2.8', 'kopia': backuptools.kopia_pin()},
+            'units': {}, 'restore_tests': [], 'seal': None}}})
+        vault.Vault(self.db, c, VAULT_SECRET.encode()).init()
+        self.v = vault.Vault(self.db, c).unlock()
+        self.addCleanup(self.v.close)
+        self.v.store_credential('RESTIC-PHOTOS', 'secret', KEY, made={'origin': 'given'})
+
+    def save(self, *steps, name=None):
+        self.saved = getattr(self, 'saved', 0) + 1
+        pid = moves.save_plan(self.conn, plan(*steps, name=name or f'Photos {self.saved}'), 'test')
+        return moves.get_plan(self.conn, pid)
+
+    def specs(self, *steps):
+        return jobs.specs(self.conn, self.save(*steps))
+
+    def everywhere(self, value: str) -> list[str]:
+        """Every row of every table that holds value, as the secret store's tests search."""
+        if self.db.dialect == 'sqlite':
+            tables = [r[0] for r in self.conn.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+        else:
+            tables = [r[0] for r in self.conn.all("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")]
+        hits = []
+        for t in tables:
+            for row in self.conn.all(f'SELECT * FROM {t}'):
+                if any(value in (bytes(x).decode('latin-1') if isinstance(x, (bytes, bytearray, memoryview)) else str(x)) for x in row if x is not None):
+                    hits.append(t)
+        return hits
+
+
+class Specs(Base):
+    def test_a_local_backup_step_becomes_a_job_on_the_host_that_holds_the_folder(self):
+        sp = self.specs({**step(schedule='Sun *-*-* 03:00:00', check='monthly', check_data=5), 'excludes': ['*.tmp']})[0]
+        pid = sp['plan_id']
+        self.assertEqual((sp['id'], sp['method'], sp['runner'], sp['source'], sp['local']), (f'p{pid}-s1', 'backup', 'nas01', 'nas01', True))
+        self.assertEqual((sp['src'], sp['dst'], sp['dst_mount']), ('/srv/photos', '/mnt/backup/photos', '/mnt/backup'))
+        self.assertEqual((sp['schedule'], sp['verify']), ('Sun *-*-* 03:00:00', 'monthly'))
+        self.assertEqual(sp['name'], 'backup nas01:/srv/photos -> restic nas01:/mnt/backup/photos')
+        bk = sp['backup']
+        self.assertEqual((bk['id'], bk['tool'], bk['kind'], bk['src'], bk['repo'], bk['host'], bk['key_secret'], bk['check_data']),
+                         (sp['id'], 'restic', 'local', '/srv/photos', '/mnt/backup/photos', 'nas01', 'RESTIC-PHOTOS', 5))
+        self.assertEqual(bk['keep'], {'last': 0, 'hourly': 0, 'daily': 7, 'weekly': 4, 'monthly': 12, 'yearly': 0})
+        self.assertEqual(bk['excludes'], ['*.tmp'])
+        self.assertIsNone(self.specs(step(check='none'))[0]['verify'])
+
+    def test_kinds_built_later_are_refused_at_deploy_with_the_item_that_brings_them(self):
+        self.conn.execute("INSERT INTO deploy_access (host, state, updated_at) VALUES ('backup01', 'ready', 1)")
+        _host(self.conn, 'backup01', '10.0.0.6')
+        for s, words in ((step('restic', 'host'), 'another StorageForge host comes with BK-08'),
+                         (step('restic', 'backend'), 'a storage service comes with BK-06'),
+                         (step(key_mode='run', schedule='30 2 * * *'), 'released at each run comes with BK-09')):
+            with self.subTest(words), self.assertRaises(ValueError) as cm:
+                self.specs(s)
+            self.assertIn(words, str(cm.exception))
+            self.assertTrue(str(cm.exception).startswith('step s1: '), str(cm.exception))
+
+    def test_the_conf_holds_the_backup_keys_and_names_the_vault_secret_only(self):
+        sp = self.specs(step(keep={'daily': 7}, compression='max'))[0]
+        conf = jobs.conf_text(sp, 'https://sf.example')
+        for line in ('METHOD=backup', 'TOOL=restic', 'REPO_KIND=local', 'REPO=/mnt/backup/photos', 'KEY_NAME=RESTIC-PHOTOS', 'KEEP_DAILY=7',
+                     'KEEP_WEEKLY=0', 'PRUNE=with-retention', 'COMPRESSION=max', 'KEY_MODE=file', 'BK_HOST=nas01', 'SRC=/srv/photos',
+                     'DST_MOUNT=/mnt/backup', 'KOPIA_STORAGE=()'):
+            self.assertIn(line + '\n', conf)
+        self.assertNotIn(KEY, conf)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=conf, text=True, capture_output=True).returncode, 0)
+
+    def test_units_run_on_the_schedule_and_check_on_the_checks(self):
+        sp = self.specs(step(schedule='daily', check='weekly'))[0]
+        files, timers = jobs.units(sp)
+        jid = sp['id']
+        self.assertEqual(timers, [f'sf-job-{jid}.timer', f'sf-job-{jid}-verify.timer'])
+        self.assertIn(f'ExecStart=/usr/local/sbin/storageforge-job run {jid}\n', files[f'sf-job-{jid}.service'])
+        self.assertIn('RequiresMountsFor=/mnt/backup\n', files[f'sf-job-{jid}.service'])
+        self.assertIn('OnCalendar=daily\n', files[f'sf-job-{jid}.timer'])
+        self.assertIn('restic check of the repository', files[f'sf-job-{jid}-verify.service'])
+        self.assertIn(f'OnCalendar={jobs.VERIFY_CAL["weekly"]}\n', files[f'sf-job-{jid}-verify.timer'])
+        none = self.specs(step(check='none'))[0]
+        files, timers = jobs.units(none)
+        self.assertEqual(timers, [f'sf-job-{none["id"]}.timer'])
+        self.assertIn(f'sf-job-{none["id"]}-verify.service', files, 'a check can still be started by hand')
+
+    def test_a_backup_job_is_scheduled_so_it_turns_stale(self):
+        self.assertIn('backup', jobs.SCHEDULED)
+
+
+class Deploy(Base):
+    def items(self, mode, *steps):
+        p = self.save(*steps)
+        return p, jobs.deploy_items(self.db, self.conn, p, mode, 'https://sf.example', 'test')
+
+    def test_a_report_brings_no_secret_and_says_what_an_apply_would_do(self):
+        p, items = self.items('report', step())
+        self.assertEqual([(it['host'], it['args'], 'data' in it) for it in items], [('nas01', [], False)])
+        text = items[0]['script']
+        jid = f'p{p["id"]}-s1'
+        self.assertIn('need restic ', text)
+        self.assertIn(f'/etc/storageforge/jobs/{jid}.repokey', text)
+        self.assertIn('would create a restic repository at /mnt/backup/photos', text)
+        self.assertIn('retention is deleting', text)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0, text[-2000:])
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM jobs'), 0, 'a report stores nothing')
+
+    def test_an_apply_streams_the_key_on_stdin_and_records_it_as_a_repository_key(self):
+        p, items = self.items('apply', step())
+        jid = f'p{p["id"]}-s1'
+        runner = next(it for it in items if it['kind'] == 'jobs')
+        self.assertEqual(runner['args'], ['--apply', '--secrets-stdin'])
+        data = b''.join(runner['data'])
+        self.assertTrue(data.startswith(b'SF-SECRETS 1\n'))
+        self.assertIn(b'RESTIC-PHOTOS ' + base64.b64encode((KEY + '\n').encode()) + b'\n', data)
+        self.assertEqual(self.conn.one("SELECT step, how FROM secret_deliveries WHERE name = 'RESTIC-PHOTOS' AND host = 'nas01'"),
+                         {'step': 'backup', 'how': 'plan-repokey'})
+        rp = secretstore.rotate_plan(self.conn, 'RESTIC-PHOTOS')
+        self.assertEqual([(h['host'], h['sends']) for h in rp['hosts']], [('nas01', False)])
+        self.assertIn('restic key passwd', rp['hosts'][0]['why'])
+        test = next(it for it in items if it['kind'] == 'job-test')
+        self.assertIn(f'/usr/local/sbin/storageforge-job test {jid} || rc=1\n', test['script'])
+        text = runner['script']
+        self.assertIn('sf_secrets_in', text)
+        self.assertIn(f'bk_key_in RESTIC-PHOTOS /etc/storageforge/jobs/{jid}.repokey', text)
+        self.assertIn(f'"$SELF_BIN" init {jid}', text)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        spec = json.loads(self.conn.scalar('SELECT spec_json FROM jobs WHERE job_id = :j', {'j': jid}))
+        self.assertEqual(spec['backup']['key_secret'], 'RESTIC-PHOTOS')
+        for where in (text, json.dumps(p), json.dumps(spec), test['script']):
+            self.assertNotIn(KEY, where)
+        self.assertEqual(self.everywhere(KEY), [], 'the value is sealed in the vault, and nowhere else in the database')
+
+    def test_two_jobs_of_one_key_on_one_host_release_it_once(self):
+        _, items = self.items('apply', step(), {**step(), 'src': {'host': 'nas01', 'path': '/srv/music'}, 'dst': {'host': 'nas01', 'path': '/mnt/backup/music'}})
+        data = b''.join(next(it for it in items if it['kind'] == 'jobs')['data'])
+        self.assertEqual(data.count(b'RESTIC-PHOTOS '), 1)
+
+    def test_a_refused_release_says_why_on_the_host(self):
+        self.v.store_credential('RESTIC-PHOTOS', 'secret', KEY, made={'origin': 'given'}, policy={'steps': ['tailscale'], 'hosts': [], 'platforms': [], 'sensitive': False})
+        _, items = self.items('apply', step())
+        data = b''.join(next(it for it in items if it['kind'] == 'jobs')['data'])
+        self.assertIn(b'REFUSED RESTIC-PHOTOS ', data)
+        self.assertNotIn(KEY.encode(), data)
+        self.assertNotIn(base64.b64encode((KEY + '\n').encode()), data)
+
+    def test_a_removed_backup_job_takes_its_key_file_and_caches_and_never_the_repository(self):
+        p, _ = self.items('apply', step())
+        deploy.mark_deployed(self.conn, 'nas01', 'jobs', f'p{p["id"]}', 'x', {}, 'test')     # what the apply's hook leaves
+        _, items = self.items_of({**p, 'steps': []}, 'apply')
+        text = items[0]['script']
+        for f in ('.repokey', '.env', '.gcs.json', '.rclone.conf'):
+            self.assertIn(f'"${{f%.conf}}{f}"', text)
+        self.assertIn('"${f%.conf}.kopia"', text)
+        self.assertNotIn('/mnt/backup/photos', text)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+
+    def items_of(self, p, mode):
+        return p, jobs.deploy_items(self.db, self.conn, p, mode, 'https://sf.example', 'test')
+
+
+def _old_spec(m, local=False, **kw):
+    s = {'id': f'p7-{m}', 'plan_id': 7, 'step': m, 'method': m, 'name': f'{m} a:/srv/a -> b:/srv/b', 'runner': 'b', 'source': 'b' if local else 'a',
+         'local': local, 'src_host': '10.0.0.1', 'src_port': 22, 'src': '/srv/a', 'dst': '/srv/b', 'dst_mount': '/srv', 'flags': 'delete',
+         'excludes': ['*.tmp'], 'schedule': 'daily' if m in ('mirror', 'rsnapshot', 'git') else None, 'window': '', 'bw_day': None,
+         'bw_night': None, 'night': '', 'pre': ['echo hi'], 'post': [], 'snapshot': False, 'verify': 'weekly', 'keep': 'daily=3',
+         'lowest': 'daily', 'paused': False, 'routes': [], 'dedup': False, 'hash': 'sha256', 'transport': 'rsync', 'preflight': False,
+         'reserve_gb': 1, 'extent_dedup': None, 'hostkey': ''}
+    s.update(kw)
+    return s
+
+
+class OldPlans(unittest.TestCase):
+    """A plan without a backup step deploys the same host scripts, confs and units as before BK-05, apart from the date line and the bigger
+    storageforge-job (the hashes were taken at d2521d9, with the date and the heredoc tags fixed)."""
+
+    def test_host_scripts_confs_and_units_are_as_before(self):
+        specs = [_old_spec('copy'), _old_spec('mirror'), _old_spec('rsnapshot'), _old_spec('git', verify=None), _old_spec('copy', local=True)]
+        got = {}
+        with mock.patch.object(jobs, 'now_text', lambda: 'DATE'):
+            for mode, sec in (('report', None), ('apply', {s['id']: {'token': 'T', 'key': 'K\n', 'pub': 'ssh-ed25519 AAAA'} for s in specs})):
+                for host in ('a', 'b'):
+                    text = jobs.host_script({'id': 7, 'name': 'old'}, host, [s for s in specs if s['runner'] == host],
+                                            [s for s in specs if s['source'] == host], 'https://sf.example', sec)
+                    i = text.find(jobscript.JOB_SCRIPT)
+                    self.assertGreaterEqual(i, 0)
+                    text = re.sub(r'SF_[0-9A-F]{12}X?', 'SF_TAG', text[:i] + '<JOB_SCRIPT>' + text[i + len(jobscript.JOB_SCRIPT):])
+                    got[f'{mode}-{host}'] = hashlib.sha256(text.encode()).hexdigest()
+        for s in specs:
+            got['conf-' + s['id'] + str(s['local'])] = hashlib.sha256(jobs.conf_text(s, 'https://sf').encode()).hexdigest()
+            got['units-' + s['id'] + str(s['local'])] = hashlib.sha256(json.dumps(jobs.units(s), sort_keys=True).encode()).hexdigest()
+        self.assertEqual(got, OLD_HASHES)
+
+
+OLD_HASHES = {
+    "apply-a": "736b927747640c3bf57c9518be3f13dac93f6044cbc2e9f84a93652ecb496032",
+    "apply-b": "44ecc0c10eae34fb429d6b35d5984682affd4b5b840cbe6b4213e8696908087f",
+    "conf-p7-copyFalse": "c874af4adbbcdd2df7c7c5adf7171cdad4ba53a257d58788f3e0d48630f3199d",
+    "conf-p7-copyTrue": "5d330334acb9ce826d8352ce784f5d7bdbe6e2a417c469ac69d9fced16f542f4",
+    "conf-p7-gitFalse": "77358b2c2db3e550403e93a7862d256f75e2206307a4bd233ba67511346b0f71",
+    "conf-p7-mirrorFalse": "bf1b3e2584de8e7935d530e1743e2c2bcd626e76aae9424069cbb408a1a71db6",
+    "conf-p7-rsnapshotFalse": "112b8195fb561dd4e77bbb5bc8b349388a6e2e41042ef4f460fd02e79eeb4aea",
+    "report-a": "bab79d2e9ef93ce124e9716c3621651d57186234664e687addf9a69b6d76d900",
+    "report-b": "1134a31469b6da2a97cc069459c0dea0ef63635ae142f274293c1733a38a6fbb",
+    "units-p7-copyFalse": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
+    "units-p7-copyTrue": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
+    "units-p7-gitFalse": "eae3f444f34748548e7910343d0f08a23446998dc45ac3267cd668d8ca1d8a0c",
+    "units-p7-mirrorFalse": "f6e6efab406943bb01fd3994c64f38d2bd359abcf366afee7fe8c830e3296f13",
+    "units-p7-rsnapshotFalse": "236c0180f5887a15b79efbfc67211b179107f9d244172280f813e008627d9740",
+}
+
+
+class Retention(Base):
+    """Deploying a plan whose backup step deletes snapshots by its retention takes deploy.destructive; one that keeps every snapshot does not."""
+
+    def test_the_plan_says_whether_its_retention_deletes(self):
+        self.assertTrue(moves.retention_deletes(plan(step())))
+        self.assertFalse(moves.retention_deletes(plan(step(keep={}))))
+        self.assertFalse(moves.retention_deletes(plan({'method': 'rsnapshot', 'src': {'host': 'a', 'path': '/a'}, 'dst': {'host': 'b', 'path': '/b'}})))
+
+    def client(self, role):
+        users.create(self.conn, role, PW, role)
+        web = server.create_app(server.App(self.db), 's' * 48)
+        c = web.test_client()
+        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        return c
+
+    def test_deploying_retention_takes_deploy_destructive(self):
+        users.save_role(self.conn, 'deployer', 'test', ['plans.view', 'deploy.view', 'deploy.report', 'deploy.apply', 'hosts.view'], 'test', True)
+        deletes, keeps = self.save(step()), self.save(step(keep={}), name='keeps')
+        c = self.client('deployer')
+        r = c.post('/api/deploy/start', json={'kind': 'jobs', 'ref': deletes['id'], 'mode': 'apply'})
+        self.assertEqual(r.status_code, 403, r.get_json())
+        r = c.post('/api/deploy/start', json={'kind': 'jobs', 'ref': deletes['id'], 'mode': 'report'})
+        self.assertNotEqual(r.status_code, 403, 'a dry run deletes nothing')
+        r = c.post('/api/deploy/start', json={'kind': 'jobs', 'ref': keeps['id'], 'mode': 'apply'})
+        self.assertNotEqual(r.status_code, 403, r.get_json())
+        r = c.post('/api/deploy/start', json={'kind': 'jobs', 'ref': deletes['id'], 'mode': 'apply', 'remove': True})
+        self.assertNotEqual(r.status_code, 403, 'taking the jobs off deletes no snapshot')
+
+
+class Stale(Base):
+    def test_a_backup_job_that_has_not_run_for_two_periods_is_stale_and_alerts(self):
+        p = self.save(step(schedule='daily'))
+        jobs.deploy_items(self.db, self.conn, p, 'apply', None, 'test')
+        jid = f'p{p["id"]}-s1'
+        now = time.time()
+        self.conn.execute('UPDATE jobs SET deployed_at = :t WHERE job_id = :j', {'t': int(now - 5 * 86400), 'j': jid})
+        jobs.ingest(self.conn, {'run': str(uuid.uuid4()), 'job': jid, 'kind': 'run', 'start': int(now - 4 * 86400), 'end': int(now - 4 * 86400), 'rc': 0}, 'test')
+        row = next(j for j in jobs.overview(self.conn, now) if j['id'] == jid)
+        self.assertEqual((row['state'], row['period']), ('stale', 86400))
+        self.assertEqual(alerts._job_problems(self.conn)[f'job-stale:{jid}'][0], 'job-stale')
+
+
+# ── storageforge-job itself, with stand-in tools ────────────────────
+RESTIC_SUMMARY = ('{"message_type":"status","percent_done":0.5,"total_files":3,"files_done":1}\n'
+                  '{"message_type":"summary","files_new":3,"files_changed":0,"data_added":4096,"total_files_processed":3,'
+                  '"total_bytes_processed":9000,"snapshot_id":"3f2a9c1e0123456789abcdef0123456789abcdef0123456789abcdef01234567"}\n')
+RESTIC_FORGET = ('[{"tags":["sf-job:p1-s1"],"host":"nas01","paths":["/srv/photos"],"keep":[{"time":"2026-11-02T03:00:00Z","tree":"aa",'
+                 '"paths":["/srv/photos"],"hostname":"nas01","id":"' + 'b' * 64 + '","short_id":"bbbbbbbb"}],"remove":[{"time":"2026-10-02T03:00:00.5+00:00",'
+                 '"tree":"cc","paths":["/srv/photos"],"hostname":"nas01","tags":["sf-job:p1-s1"],"id":"' + 'c' * 64 + '","short_id":"cccccccc"},'
+                 '{"time":"2026-10-01T03:00:00Z","tree":"dd","paths":["/srv/\\"time\\":\\"x\\""],"hostname":"nas01","id":"' + 'd' * 64
+                 + '","short_id":"dddddddd"}],"reasons":[{"snapshot":{"time":"2026-11-02T03:00:00Z","short_id":"bbbbbbbb"},"matches":["daily snapshot"]}]}]\n')
+BORG_CREATE = json.dumps({'archive': {'name': 'sf-p1-s1.2026-11-27T03:00:00', 'stats': {'deduplicated_size': 2048, 'nfiles': 7}},
+                          'cache': {'stats': {'deduplicated_size': 999999}}, 'repository': {'id': 'x'}}, indent=4, sort_keys=True) + '\n'
+BORG_PRUNE = ('Keeping archive (rule: daily #1):     sf-p1-s1.2026-11-02T03:00:00   Mon, 2026-11-02 03:00:00 [aaaa]\n'
+              'Pruning archive (1/2):                 sf-p1-s1.2026-10-02T03:00:00   Fri, 2026-10-02 03:00:00 [bbbb]\n'
+              'Would prune:                           sf-p1-s1.2026-10-01T03:00:00   Thu, 2026-10-01 03:00:00 [cccc]\n')
+KOPIA_CREATE = json.dumps({'id': 'm1', 'rootEntry': {'obj': 'k' + 'e' * 32, 'summ': {'size': 10}}, 'stats': {'fileCount': 4}}) + '\n'
+
+
+@unittest.skipUnless(shutil.which('bash') and shutil.which('flock'), 'needs bash and flock')
+class Program(unittest.TestCase):
+    """storageforge-job run, verify, dryrun, init, forget and test for a backup job, against stand-in restic, borg and kopia that record their
+    words and environment, and stand-in unshare, mount and btrfs for a backup of a btrfs snapshot."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sf-bk05job-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.etc, self.var, self.fake, self.bin = (self.tmp / x for x in ('etc', 'var', 'fake', 'bin'))
+        for d in (self.etc / 'jobs', self.etc / 'serve', self.var, self.fake, self.bin, self.tmp / 'srv' / 'photos', self.tmp / 'repo'):
+            d.mkdir(parents=True)
+        for t in backuptools.TOOLS:
+            (self.bin / t).write_text(STAND_IN)
+            (self.bin / t).chmod(0o755)
+        self.job = self.tmp / 'storageforge-job'
+        self.job.write_text(jobscript.JOB_SCRIPT.replace('export LC_ALL=C PATH=', 'export LC_ALL=C PATH="$PATH":'))
+        self.job.chmod(0o755)
+
+    def spec(self, tool='restic', **kw):
+        bk = backuptools.validate({'id': 'p1-s1', 'tool': tool, 'kind': 'local', 'src': str(self.tmp / 'srv' / 'photos'), 'repo': str(self.tmp / 'repo'),
+                                   'host': 'nas01', 'key_secret': 'RESTIC-PHOTOS', 'keep': kw.pop('keep', {'daily': 7, 'weekly': 4}),
+                                   'prune': kw.pop('prune', None), 'check_data': kw.pop('check_data', 0)})
+        s = {'id': 'p1-s1', 'plan_id': 1, 'step': 's1', 'method': 'backup', 'name': f'backup nas01:/srv/photos -> {tool} nas01:/repo', 'runner': 'nas01',
+             'source': 'nas01', 'local': True, 'src_host': '10.0.0.5', 'src_port': 22, 'src': bk['src'], 'dst': bk['repo'], 'dst_mount': '/',
+             'flags': '', 'excludes': [], 'schedule': 'daily', 'window': '', 'bw_day': None, 'bw_night': None, 'night': '', 'pre': [], 'post': [],
+             'snapshot': False, 'verify': 'weekly', 'keep': '', 'lowest': 'daily', 'paused': False, 'routes': [], 'dedup': False, 'hash': 'sha256',
+             'transport': 'rsync', 'preflight': False, 'reserve_gb': 1, 'extent_dedup': None, 'hostkey': '', 'backup': bk}
+        s.update(kw)
+        return s
+
+    def install(self, s, key=True):
+        (self.etc / 'jobs' / f'{s["id"]}.conf').write_text(jobs.conf_text(s, None))
+        (self.etc / 'serve' / f'{s["id"]}.conf').write_text(jobs.serve_text(s))
+        if key:
+            (self.etc / 'jobs' / f'{s["id"]}.repokey').write_text(KEY + '\n')
+
+    def answer(self, tool, out='', err='', rc=0):
+        (self.fake / f'out.{tool}').write_text(out)
+        (self.fake / f'err.{tool}').write_text(err)
+        (self.fake / f'rc.{tool}').write_text(str(rc))
+
+    def sj(self, *args):
+        for f in self.fake.glob('call.*'):
+            f.unlink()
+        r = subprocess.run([str(self.job), *args], capture_output=True, text=True, timeout=60,
+                           env={'PATH': f'{self.bin}:/usr/bin:/bin', 'FAKE_DIR': str(self.fake), 'HOME': str(self.tmp),
+                                'STORAGEFORGE_JOB_ETC': str(self.etc), 'STORAGEFORGE_JOB_VAR': str(self.var)})
+        calls, n = [], 1
+        while (self.fake / f'call.{n}.argv').exists():
+            argv = (self.fake / f'call.{n}.argv').read_bytes().decode().split('\0')[:-1]
+            env = dict(x.split('=', 1) for x in (self.fake / f'call.{n}.env').read_bytes().decode().split('\0') if '=' in x)
+            calls.append({'argv': argv, 'env': env})
+            n += 1
+        for c in calls:
+            self.assertNotIn(KEY, '\0'.join(c['argv']))
+        self.assertNotIn(KEY, r.stdout + r.stderr)
+        return r, calls
+
+    def runs(self):
+        f = self.var / 'jobs' / 'p1-s1' / 'runs.jsonl'
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def words(self, s, verb, **kw):
+        return [c['argv'] for c in backuptools.words(s['backup'], verb, etc=str(self.etc), var=str(self.var), cache=str(self.var / 'cache'), **kw)]
+
+    def test_a_restic_run_backs_up_then_forgets_and_reports(self):
+        s = self.spec()
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c['argv'] for c in calls], self.words(s, 'backup') + self.words(s, 'forget'))
+        self.assertIn('--prune', calls[1]['argv'])
+        self.assertEqual(calls[0]['env']['RESTIC_PASSWORD_FILE'], str(self.etc / 'jobs' / 'p1-s1.repokey'))
+        run = self.runs()[-1]
+        self.assertEqual((run['kind'], run['rc'], run['bytes'], run['files']), ('run', 0, 4096, 3))
+        self.assertIn('snapshot 3f2a9c1e saved', run['message'])
+
+    def test_retention_counts_what_it_deleted(self):
+        s = self.spec()
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY + RESTIC_FORGET)
+        self.sj('run', 'p1-s1')
+        self.assertIn('2 snapshot(s) deleted by retention', self.runs()[-1]['message'])
+
+    def test_without_its_key_file_a_run_fails_and_says_how_to_bring_it(self):
+        s = self.spec()
+        self.install(s, key=False)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual((r.returncode, calls), (3, []))
+        self.assertIn('apply the plan from StorageForge, which brings it from the vault', self.runs()[-1]['message'])
+
+    def test_a_failed_backup_runs_no_retention(self):
+        s = self.spec()
+        self.install(s)
+        self.answer('restic', '', 'Fatal: unable to open config file: does not exist', 1)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('restic backup failed (exit 1)', self.runs()[-1]['message'])
+
+    def test_keeping_everything_runs_no_retention(self):
+        s = self.spec(keep={})
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual([c['argv'][1] for c in calls], ['backup'])
+
+    def test_borg_prunes_and_compacts_and_reads_its_json(self):
+        s = self.spec('borg')
+        self.install(s)
+        self.answer('borg', BORG_CREATE, BORG_PRUNE)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c['argv'][1] for c in calls], ['create', 'prune', 'compact'])
+        run = self.runs()[-1]
+        self.assertEqual((run['bytes'], run['files']), (2048, 7))
+        self.assertIn('snapshot sf-p1-s1.2026-11-27T03:00:00 saved', run['message'])
+        self.assertEqual(calls[0]['env']['BORG_PASSCOMMAND'], f'cat {self.etc}/jobs/p1-s1.repokey')
+
+    def test_kopia_connects_its_own_config_first_and_leaves_retention_to_kopia(self):
+        s = self.spec('kopia')
+        self.install(s)
+        self.answer('kopia', KOPIA_CREATE)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c['argv'][3:5] for c in calls][:2], [['repository', 'connect'], ['snapshot', 'create']])
+        self.assertEqual(calls[1]['env']['KOPIA_PASSWORD'], KEY)
+        self.assertNotIn('expire', [w for c in calls for w in c['argv']])
+        self.assertEqual(self.runs()[-1]['files'], 4)
+
+    def test_weekly_prune_gives_space_back_once_a_week(self):
+        s = self.spec(prune='weekly')
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY)
+        _, calls = self.sj('run', 'p1-s1')
+        self.assertEqual([c['argv'][1] for c in calls], ['backup', 'forget', 'prune'])
+        self.assertNotIn('--prune', calls[1]['argv'])
+        _, calls = self.sj('run', 'p1-s1')
+        self.assertEqual([c['argv'][1] for c in calls], ['backup', 'forget'])
+
+    def test_verify_runs_the_tools_check_as_a_verify_run(self):
+        s = self.spec(check_data=10)
+        self.install(s)
+        r, calls = self.sj('verify', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c['argv'] for c in calls], self.words(s, 'check'))
+        self.assertEqual((self.runs()[-1]['kind'], self.runs()[-1]['rc']), ('verify', 0))
+        self.answer('restic', '', 'Fatal: pack 1234 damaged', 1)
+        r, _ = self.sj('verify', 'p1-s1')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('restic check failed (exit 1)', self.runs()[-1]['message'])
+
+    def test_the_dry_run_lists_what_retention_would_delete_and_changes_nothing(self):
+        s = self.spec()
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY + RESTIC_FORGET)
+        r, calls = self.sj('dryrun', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c['argv'] for c in calls], self.words(s, 'dryrun') + self.words(s, 'forget-dry'))
+        self.assertIn('would read 3 files (9000 bytes) and add about 4096 bytes to the repository', r.stdout)
+        self.assertIn('would delete snapshot cccccccc of 2026-10-02 03:00:00 (keeps 7 daily and 4 weekly)', r.stdout)
+        self.assertIn('would delete snapshot dddddddd of 2026-10-01 03:00:00', r.stdout)
+        self.assertNotIn('bbbbbbbb', r.stdout, 'a kept snapshot is not listed')
+        self.assertEqual(self.runs(), [], 'a dry run is not a run')
+        self.answer('borg', '', BORG_PRUNE)
+        self.install(self.spec('borg'))
+        r, _ = self.sj('forget', 'p1-s1', '--dry-run')
+        self.assertIn('would delete snapshot sf-p1-s1.2026-10-02T03:00:00 of 2026-10-02 03:00:00', r.stdout)
+
+    def test_init_looks_first_and_never_makes_a_repository_over_one(self):
+        s = self.spec()
+        self.install(s)
+        self.answer('restic', '', 'Fatal: repository does not exist', 10)
+        (self.fake / 'once').write_text('')
+        r, calls = self.sj('init', 'p1-s1')
+        (self.fake / 'once').unlink()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c['argv'] for c in calls], self.words(s, 'exists') + self.words(s, 'create'))
+        self.assertIn('made a restic repository', r.stdout)
+        self.answer('restic', '', 'Fatal: wrong password or no key found', 12)
+        r, calls = self.sj('init', 'p1-s1')
+        self.assertEqual((r.returncode, len(calls)), (3, 1))
+        self.assertIn('the vault key RESTIC-PHOTOS does not open it: nothing was changed', r.stderr)
+        self.answer('restic', '', 'Fatal: repository does not exist', 10)
+        r, calls = self.sj('init', 'p1-s1', '--look')
+        self.assertEqual((r.stdout.strip(), len(calls)), ('absent', 1))
+
+    def test_kopia_init_sets_the_policy_of_the_folder(self):
+        s = self.spec('kopia')
+        self.install(s)
+        r, calls = self.sj('init', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c['argv'][3:5] for c in calls], [['repository', 'connect'], ['policy', 'set']])
+
+    def test_the_job_test_opens_the_repository(self):
+        s = self.spec()
+        self.install(s)
+        r, _ = self.sj('test', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('opens with the vault key RESTIC-PHOTOS', r.stdout)
+        self.answer('restic', '', 'Fatal: repository does not exist', 10)
+        r, _ = self.sj('test', 'p1-s1')
+        self.assertEqual(r.returncode, 1)
+
+    def test_pre_and_post_commands_run_around_the_backup(self):
+        log = self.tmp / 'hooks.log'
+        s = self.spec(pre=[f'echo pre >>{log}'], post=[f'echo post >>{log}'])
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY)
+        r, _ = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(log.read_text(), 'pre\npost\n')
+
+    def test_a_btrfs_snapshot_is_backed_up_at_the_folders_own_path(self):
+        """The snapshot is bound over the folder in a mount namespace of the backup's own, so the repository keeps one path per folder
+        and browse and restore find it there."""
+        mlog = self.tmp / 'mount.log'
+        for name, body in (
+                ('stat', '#!/bin/bash\nfor a; do case $a in -f) echo btrfs; exit 0 ;; %i) echo 256; exit 0 ;; esac; done\nexec /usr/bin/stat "$@"\n'),
+                ('btrfs', '#!/bin/bash\ncase "$1 $2" in "subvolume snapshot") mkdir -p "${@: -1}" ;; "subvolume delete") rm -rf "$3" ;; esac\nexit 0\n'),
+                ('unshare', '#!/bin/bash\nprintf "unshare %s\\n" "$*" >>' + shlex.quote(str(mlog)) + '\nwhile [[ $1 != -- ]]; do shift; done; shift; exec "$@"\n'),
+                ('mount', '#!/bin/bash\nprintf "mount %s\\n" "$*" >>' + shlex.quote(str(mlog)) + '\n')):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        s = self.spec(snapshot=True)
+        self.install(s)
+        self.answer('restic', RESTIC_SUMMARY)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = mlog.read_text()
+        self.assertIn('unshare --mount --propagation private -- ', log)
+        m = re.search(r'^mount --bind -- (\S+) (\S+)$', log, re.M)
+        self.assertTrue(m, log)
+        self.assertIn('/.storageforge-snap/p1-s1', m[1])
+        self.assertEqual(m[2], s['src'])
+        self.assertEqual(calls[0]['argv'][-1], s['src'], 'the folder, as the repository knows it')
+
+
+@unittest.skipUnless(shutil.which('bash'), 'needs bash')
+class KeyIn(unittest.TestCase):
+    """The deploy script's bk_key_in: the key from where sf_secrets_in put it into the job's own root-only file, only when it differs."""
+
+    def run_key_in(self, d, dst):
+        script = ('set -uo pipefail\nAPPLY=1 WANT=()\n' + jobs.HOST_FUNCS.split('ETC=/etc/storageforge')[0] + jobs.BACKUP_FUNCS
+                  + f'bk_key_in RESTIC-PHOTOS {shlex.quote(str(dst))}\necho "problems=$PROBLEMS"\n')
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=30, env={**os.environ, 'SF_SECRET_DIR': str(d)})
+
+    def test_the_key_is_copied_root_only_and_only_when_it_differs(self):
+        tmp = Path(tempfile.mkdtemp(prefix='sf-bk05key-'))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        d, dst = tmp / 'secrets', tmp / 'etc' / 'jobs' / 'p1-s1.repokey'
+        d.mkdir()
+        dst.parent.mkdir(parents=True)
+        (d / 'RESTIC-PHOTOS').write_text(KEY + '\n')
+        r = self.run_key_in(d, dst)
+        self.assertIn('problems=0', r.stdout)
+        self.assertEqual(dst.read_text(), KEY + '\n')
+        self.assertEqual(oct(dst.stat().st_mode & 0o777), '0o600')
+        self.assertNotIn(KEY, r.stdout + r.stderr)
+        r = self.run_key_in(d, dst)
+        self.assertIn('ok', r.stdout)
+        self.assertNotIn('wrote', r.stdout)
+        (d / 'RESTIC-PHOTOS').unlink()
+        r = self.run_key_in(d, dst)
+        self.assertIn('problems=0', r.stdout, 'the key it has stays when none was sent')
+        dst.unlink()
+        r = self.run_key_in(d, dst)
+        self.assertIn('problems=1', r.stdout)
+        self.assertIn('brings it from the vault', r.stdout)
+
+
+@unittest.skipUnless(shutil.which('bash'), 'needs bash')
+class RemovedInBash(unittest.TestCase):
+    """bk_removed reads what restic, Borg and Kopia print for a retention as backuptools.parse_retention does."""
+
+    def removed(self, tool, text):
+        script = f'TOOL={tool}\n' + backuptools.BASH + 'bk_removed\n'
+        r = subprocess.run(['bash', '-c', script], input=text, capture_output=True, text=True, timeout=30)
+        return [tuple(x.split('\t')) for x in r.stdout.splitlines()]
+
+    def test_restic_borg_and_kopia(self):
+        self.assertEqual(self.removed('restic', RESTIC_FORGET), [('cccccccc', '2026-10-02 03:00:00'), ('dddddddd', '2026-10-01 03:00:00')])
+        self.assertEqual([s['id'][:8] for s in backuptools.parse_retention('restic', RESTIC_FORGET)], ['cccccccc', 'dddddddd'])
+        self.assertEqual(self.removed('restic', '[{"tags":null,"keep":[],"remove":null,"reasons":[]}]'), [])
+        self.assertEqual(self.removed('borg', BORG_PRUNE), [('sf-p1-s1.2026-10-02T03:00:00', '2026-10-02 03:00:00'),
+                                                            ('sf-p1-s1.2026-10-01T03:00:00', '2026-10-01 03:00:00')])
+        self.assertEqual([s['id'] for s in backuptools.parse_retention('borg', BORG_PRUNE)], [x[0] for x in self.removed('borg', BORG_PRUNE)])
+        kopia = 'k' + 'a' * 32 + ' 2026-10-02 03:00:00 UTC  would delete\nnot a line\n'
+        self.assertEqual(self.removed('kopia', kopia), [('k' + 'a' * 32, '2026-10-02 03:00:00')])
+
+
+if __name__ == '__main__':
+    unittest.main()

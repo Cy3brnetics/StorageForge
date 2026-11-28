@@ -435,6 +435,12 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   same day and night logic the rsync jobs use (`jobscript.py:338-344`).
 - The run report keeps its format (`jobscript.py:615-616`): `bytes` is the data the run added to the repository and `files` the files it
   read, from each tool's JSON summary where it has one.
+- As built in BK-05: a backup of a btrfs snapshot runs in a mount namespace of its own (`unshare --mount --propagation private`), where
+  the snapshot is bound over the folder, so the repository keeps the folder's own path and browse and restore find it there; the bind
+  ends with the namespace. `prune: weekly` gives space back at the first run after a week (a state file, no extra timer). Kopia's full
+  maintenance runs at most weekly, and a job that is not the repository's owner notes it and goes on. The plan's dry run opens the
+  repository only for a job whose conf on the host is the one the plan would write, with the key already there; otherwise it says what
+  an apply would do. A repository that a run finds gone fails the run: only an apply makes one.
 
 ### Retention, dry run and the run
 

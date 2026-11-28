@@ -1,6 +1,6 @@
 """The backup step of a Moves plan (design 2026-11-27-backup-tools-design, BK-04): the method in moves.normalize, the step check with the
 Toolbox fix offer and the retention warning, the downloadable script that reports a backup step and never runs it, and the jobs deploy
-that refuses a plan with one until BK-05. Plans saved before the method existed keep their plan_hash."""
+that refuses the kinds it does not make yet. Plans saved before the method existed keep their plan_hash."""
 import json
 import shutil
 import subprocess
@@ -283,14 +283,15 @@ class Check(unittest.TestCase):
         self.assertEqual(got['bytes'], 30 * GiB)
         self.assertEqual(got['crit'], sum(1 for it in got['steps'][0]['items'] if it['level'] == 'crit'))
 
-    def test_the_jobs_deploy_refuses_a_backup_step_until_bk05(self):
-        pid = moves.save_plan(self.conn, plan(step()), 'test')
+    def test_the_jobs_deploy_refuses_a_kind_it_does_not_make_yet(self):
+        """BK-05 deploys the local kind (test_backup_jobs); another host and a backend come with BK-08 and BK-06."""
+        pid = moves.save_plan(self.conn, plan(step('restic', 'backend')), 'test')
         saved = moves.get_plan(self.conn, pid)
         self.assertEqual(saved['steps'][0]['method'], 'backup', 'saved')
         for mode in ('report', 'apply'):
             with self.assertRaises(ValueError) as cm:
                 jobs.deploy_items(self.db, self.conn, saved, mode, None, 'test')
-            self.assertIn('backup jobs come with BK-05', str(cm.exception))
+            self.assertIn('a repository on a storage service comes with BK-06', str(cm.exception))
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM jobs'), 0, 'nothing stored')
 
     def test_the_downloadable_script_reports_a_backup_step_and_never_runs_it(self):

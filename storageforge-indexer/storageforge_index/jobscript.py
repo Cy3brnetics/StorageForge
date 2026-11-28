@@ -1,5 +1,5 @@
-"""storageforge-job: the program StorageForge installs on hosts to run rsync, rsnapshot and git jobs and to serve
-their sources. Deploys install and update it; it is static, and everything per job is in /etc/storageforge.
+"""storageforge-job: the program StorageForge installs on hosts to run rsync, rsnapshot, git and backup jobs (restic, Borg,
+Kopia) and to serve their sources. Deploys install and update it; it is static, and everything per job is in /etc/storageforge.
 
   on the host that runs a job (its destination):
     storageforge-job run <id> [level]     one run: window, bandwidth, pre, btrfs snapshot, post, transfer, report
@@ -8,6 +8,8 @@ their sources. Deploys install and update it; it is static, and everything per j
     storageforge-job test <id>            can this host reach the source with the job's key?
     storageforge-job status               every job here as JSON lines (timers, last run)
     storageforge-job snapshots|ls|pack    rsnapshot jobs: list snapshots, list a folder in one, tar a path out of one
+    storageforge-job init <id> [--look]   backup jobs: make the repository when none is there, never over one (--look: only say which)
+    storageforge-job forget <id> [--dry-run]   backup jobs: the job's retention now, or what it would delete
   on the source host, through the job key's forced SSH command (sudo, see deploy.py):
     storageforge-job --serve <id> "<ssh command>"
         pre | post | snap | unsnap | ping, rsync --server --daemon . (chrooted into the job's root: modules src and snap),
@@ -22,6 +24,7 @@ their sources. Deploys install and update it; it is static, and everything per j
     storageforge-job with-lock <folder> [--shared] -- <command...>   wait for sync streams on that volume, then run it
 """
 
+from .backuptools import BASH as BACKUP_KIT
 from .scriptkit import COMPRESS_KIT, RECEIVE_KIT
 from .syncindex import SYNC_PY
 
@@ -64,6 +67,7 @@ serve_load() {
   SID=$1
 }
 @@COMPRESS_KIT@@
+@@BACKUP_KIT@@
 sf_compress_verified_stream() { # codec -> stdin raw tar -> stdout round-trip verified archive
   local codec=${1:-zstd-ultra} tmpd vp rc=0
   tmpd=$(mktemp -d "$TMPD/sf-comp.XXXXXX" 2>/dev/null || mktemp -d) || return 2
@@ -264,6 +268,8 @@ load() {
   ID= NAME= METHOD= SRC_LOCAL=1 SRC_HOST= SRC_PORT=22 SRC= DST= DST_MOUNT=/ FLAGS= KEEP= LOWEST= WINDOW= BW_DAY= BW_NIGHT=
   SINGLE_FILE=0 COMPRESS= ARCHIVE_CODEC= COMPRESS_ON=source COMP_HOST= COMP_PORT=22 NIGHT= SNAP=0 HOOKS=0 REPORT_URL=; EXCLUDES=(); ONLY=(); ROUTES=()
   DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
+  TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME=
+  KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0; KOPIA_STORAGE=()
   # shellcheck disable=SC1090
   source "$ETC/jobs/$1.conf"
   KEY=$ETC/jobs/$ID.key
@@ -738,6 +744,7 @@ run_job() { # id [level]
       if [[ -d $DST ]]; then git -C "$DST" remote update --prune 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
       else mkdir -p "$(dirname "$DST")"; git clone --mirror "$url" "$DST" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}; fi
       ((rc == 0)) && msg="archive up to date" || msg="git failed (exit $rc): $(tail -3 "$log" | tr '\n' ' ')" ;;
+    backup) backup_run ;;
     archive)
       mkdir -p -- "$(dirname -- "$DST")"
       preflight 0
@@ -788,6 +795,7 @@ verify_job() {
   dst_guard || { report 3 "$DST_MOUNT is not mounted"; exit 3; }
   volume_lock -s || { report 75 "$DST_MOUNT is busy: verify did not run"; exit 75; }
   resolve_route || { report 8 "no route to the source answers"; exit 8; }
+  [[ $METHOD == backup ]] && backup_verify
   [[ $TRANSPORT == rsync ]] || stream_verify
   local target=$DST
   if [[ $METHOD == rsnapshot ]]; then target="${DST%/}/$LOWEST.0/$(basename "${SRC%/}")"; fi
@@ -843,6 +851,7 @@ dryrun_job() { # what the next run would transfer, from this host, changing noth
   [[ -z $ROUTE_VIA ]] || echo "route now: $ROUTE_VIA ($SRC_HOST${ROUTE_IFACE:+ on $ROUTE_IFACE})"
   local bw; bw=$(bwlimit); echo "bandwidth limit now: ${bw:-none}${bw:+ KB/s}"
   if ((PREFLIGHT)); then local why; why=$(headroom "$DST_MOUNT" 0) && echo "room to receive: ok" || echo "room to receive: $why"; fi
+  [[ $METHOD == backup ]] && backup_dryrun
   if [[ $TRANSPORT != rsync ]]; then
     echo "transport: $TRANSPORT snapshot stream"; hook "stream-has sf-00000000T000000" >/dev/null && echo "the source can stream" || exit 1
     stream_target && echo "stream target: $STREAM_DIR"; exit $?
@@ -935,6 +944,153 @@ unpack() { # id target -> extracts tar from stdin into target (a new folder unde
   return "$rc"
 }
 
+# ── backup jobs: restic, Borg and Kopia, through the bk_* functions above. The runner is the host that holds the folder ──
+backup_load() { load "$1"; [[ $METHOD == backup ]] || die "job $ID is not a backup job"; bk_paths; }
+backup_ready() { # -> 0 when the repository key is here, or why not on stdout
+  [[ -r $BK_KEYFILE ]] && return 0
+  echo "the repository key of job $ID is not on $(uname -n) ($BK_KEYFILE): apply the plan from StorageForge, which brings it from the vault"
+  return 1
+}
+backup_connect() { # Kopia keeps its connection in the job's own config file; the first run after a deploy that did not make it connects
+  [[ $TOOL == kopia && ! -s $BK_KOPIA/repository.config ]] || return 0
+  local st; st=$(bk exists 2>&1) || { echo "cannot tell whether a Kopia repository is at $REPO: ${st:0:300}"; return 2; }
+  case $st in
+    opens) return 0 ;;
+    absent) echo "no Kopia repository is at $REPO: apply the plan from StorageForge, which makes it" ;;
+    *) echo "a repository is at $REPO and the vault key $KEY_NAME does not open it" ;;
+  esac
+  return 3
+}
+backup_tool_run() { # id [snapshot folder] -> the tool's backup, its output on stdout. A btrfs snapshot of the folder is backed up in a
+  # mount namespace of its own, where it is bound over the folder: the repository keeps the folder's own path, so a snapshot of a
+  # snapshot looks like any other, and browse and restore find it there. The bind ends with the namespace, whatever happens
+  backup_load "$1"
+  if [[ -n ${2:-} ]]; then exec unshare --mount --propagation private -- "$SELF" bk-backup-ns "$1" "$2"; fi
+  bk backup
+}
+backup_tool_run_ns() { # id snapshot folder: only inside the namespace backup_tool_run made
+  backup_load "$1"
+  local snap=$2
+  [[ $snap == */.storageforge-snap/"$ID" || $snap == */.storageforge-snap/"$ID"/* ]] && [[ -d $snap && ! -L $snap ]] || die "$snap is not a snapshot of job $ID"
+  mount --bind -- "$snap" "$SRC" || die "could not show the snapshot at $SRC"
+  bk backup
+}
+backup_run() { # one run's backup and retention -> rc msg BYTES FILES (run_job did the window, the lock, pre and the snapshot)
+  local out err bw
+  bk_paths
+  if ! msg=$(backup_ready); then rc=3; return; fi
+  if ! msg=$(backup_connect); then rc=3; return; fi
+  bw=$(bwlimit); err=$(mktemp)
+  emit transferring 0
+  out=$(BK_BW=$bw "${stop[@]}" "$SELF" bk-backup "$ID" "$( ((snapped)) && printf '%s' "$src")" 2>"$err"); rc=$?
+  bk_summary "$out"
+  case $TOOL:$rc in
+    *:0) msg="snapshot ${BK_SNAP:-} saved: $FILES files read, $BYTES bytes added" ;;
+    restic:3) rc=0; msg="snapshot ${BK_SNAP:-} saved, without some files it could not read: $(tail -n 3 "$err" | tr '\n' ' ')" ;;
+    borg:1) rc=0; msg="snapshot ${BK_SNAP:-} saved with warnings: $(tail -n 3 "$err" | tr '\n' ' ')" ;;
+    *:124) msg="stopped at the end of the run window: no snapshot was saved, the next run starts again" ;;
+    *) msg="$TOOL backup failed (exit $rc): $(tail -n 3 "$err" | tr '\n' ' ')" ;;
+  esac
+  rm -f "$err"
+  ((rc == 0)) || return 0
+  backup_retention || rc=$?
+}
+backup_retention() { # after a saved snapshot: this job's retention, and the space given back when it is time. Adds to msg
+  local out rc=0 n
+  if [[ $TOOL != kopia ]]; then       # Kopia applies its retention after each snapshot by itself
+    bk_keep || return 0
+    out=$(bk forget 2>&1) || rc=$?
+    if ((rc)); then msg+="; retention failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')"; return "$rc"; fi
+    n=$(bk_removed <<<"$out" | grep -c . || true)
+    msg+=", ${n:-0} snapshot(s) deleted by retention"
+    [[ $PRUNE == weekly ]] || return 0  # forget --prune, or prune and compact, gave the space back already
+  fi
+  [[ -n $(find "$BK_STATE/pruned" -mmin -10080 2>/dev/null) ]] && return 0
+  out=$(bk prune 2>&1) || rc=$?
+  if ((rc == 0)); then mkdir -p -- "$BK_STATE" && touch -- "$BK_STATE/pruned"; msg+=", space given back"
+  elif [[ $TOOL == kopia ]]; then msg+=" (Kopia's full maintenance is left to the repository's owner)"; rc=0
+  else msg+="; giving space back failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')"; fi
+  return "$rc"
+}
+backup_retention_dry() { # what retention would delete now, changing nothing: one line per snapshot
+  local out rc=0 keeps id t n=0
+  if [[ $TOOL != kopia ]] && ! bk_keep; then echo "retention keeps every snapshot: the repository only grows"; return 0; fi
+  out=$(bk forget --dry-run 2>&1) || rc=$?
+  ((rc == 0)) || { echo "the dry run of the retention failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')" >&2; return "$rc"; }
+  keeps=$(bk_keep_text)
+  while IFS=$'\t' read -r id t; do
+    [[ -n $id ]] || continue
+    echo "would delete snapshot $id of ${t:-an unknown time} (keeps $keeps)"; n=$((n + 1))
+  done < <(bk_removed <<<"$out")
+  ((n)) || echo "retention would delete nothing now (keeps $keeps)"
+  return 0
+}
+backup_dryrun() { # what the next run would read and what its retention would delete, changing nothing
+  bk_paths
+  local why out rc=0
+  why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  why=$(backup_connect) || { echo "$why" >&2; exit 3; }
+  echo "would back up $SRC with $TOOL into $REPO"
+  BK_BW=$(bwlimit)
+  out=$(bk backup --dry-run 2>&1) || rc=$?
+  case $TOOL in
+    restic) echo "would read $(bk_jfield total_files_processed "$out") files ($(bk_jfield total_bytes_processed "$out") bytes) and add about $(bk_jfield data_added "$out") bytes to the repository" ;;
+    borg) echo "would read $(grep -c . <<<"$out" || true) files and folders"; head -n 5 <<<"$out" ;;
+    kopia) tail -n 10 <<<"$out" ;;
+  esac
+  case $TOOL:$rc in *:0|restic:3|borg:1) ;; *) echo "the dry run of the backup failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')" >&2; exit "$rc" ;; esac
+  backup_retention_dry; exit $?
+}
+backup_verify() { # the tool's check of the repository, as a verify run
+  bk_paths
+  local why out rc=0
+  why=$(backup_ready) || { report 3 "$why"; exit 3; }
+  why=$(backup_connect) || { report 3 "$why"; exit 3; }
+  out=$(bk check 2>&1) || rc=$?
+  if ((rc == 0)); then report 0 "the $TOOL repository at $REPO checks out$( ((CHECK_DATA)) && printf ', with %s%% of its data read' "$CHECK_DATA")"
+  else report "$rc" "$TOOL check failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')"; fi
+  exit "$rc"
+}
+backup_test() { # after an apply: the repository opens with the key the deploy brought
+  bk_paths
+  local why st
+  why=$(backup_ready) || { echo "$why" >&2; exit 1; }
+  st=$(bk exists) || exit 1
+  case $st in
+    opens) echo "the $TOOL repository at $REPO opens with the vault key $KEY_NAME" ;;
+    absent) echo "no $TOOL repository is at $REPO: apply the plan again" >&2; exit 1 ;;
+    *) echo "a repository is at $REPO and the vault key $KEY_NAME does not open it" >&2; exit 1 ;;
+  esac
+}
+backup_init() { # id [--look]: the repository made when none is there, never over one; Kopia's policy set from the job. --look only says
+  # absent, opens or closed
+  backup_load "$1"
+  local why
+  why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  if [[ ${2:-} == --look ]]; then bk exists; exit $?; fi
+  exec 9>"$LOCKS/storageforge-job-$ID.lock" || die "cannot open the job lock"
+  flock -w 600 9 || die "a run of $ID has held its lock for ten minutes: apply again when it is done"
+  bk_init || exit $?
+  if [[ $TOOL == kopia ]]; then
+    local out; out=$(bk policy 2>&1) || { echo "could not set Kopia's policy on $SRC: $(tail -n 3 <<<"$out" | tr '\n' ' ')" >&2; exit 2; }
+    echo "Kopia's policy on $SRC keeps $(bk_keep_text)"
+  fi
+}
+backup_forget() { # id [--dry-run]: the job's retention now, or what it would delete
+  backup_load "$1"
+  local why out rc=0 n
+  why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  why=$(backup_connect) || { echo "$why" >&2; exit 3; }
+  if [[ ${2:-} == --dry-run ]]; then backup_retention_dry; exit $?; fi
+  exec 9>"$LOCKS/storageforge-job-$ID.lock" || die "cannot open the job lock"
+  flock -w 600 9 || die "a run of $ID is in progress"
+  if [[ $TOOL != kopia ]] && ! bk_keep; then echo "retention keeps every snapshot: nothing to delete"; exit 0; fi
+  out=$(bk forget 2>&1) || rc=$?
+  ((rc == 0)) || { echo "retention failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')" >&2; exit "$rc"; }
+  n=$(bk_removed <<<"$out" | grep -c . || true)
+  echo "${n:-0} snapshot(s) deleted by retention"
+}
+
 case ${1:-} in
   --serve) idok "${2:-}"; serve "$2" "${3:-}" ;;
   run) run_job "${2:?job id}" "${3:-}" ;;
@@ -942,7 +1098,8 @@ case ${1:-} in
   dryrun) dryrun_job "${2:?job id}" ;;
   cutover) cutover_job "${2:?job id}" ;;
   test) load "${2:?job id}"
-        if ((SRC_LOCAL)); then echo "source is on this host"; else
+        if [[ $METHOD == backup ]]; then backup_test
+        elif ((SRC_LOCAL)); then echo "source is on this host"; else
           resolve_route || { echo "no route to the source answers: ${ROUTES[*]}" >&2; exit 1; }
           hook ping >/dev/null && echo "reached $SRC_HOST with the job key" || { echo "cannot reach storageforge-deploy@$SRC_HOST with the job key" >&2; exit 1; }
         fi
@@ -955,8 +1112,12 @@ case ${1:-} in
   pack) pack "${2:?job id}" "${3:?snapshot}" "${4:?path}" ;;
   unpack) unpack "${2:?job id}" "${3:?target}" ;;
   dedupe) dedupe_job "${2:?job id}" ;;
+  init) backup_init "${2:?job id}" "${3:-}" ;;
+  forget) backup_forget "${2:?job id}" "${3:-}" ;;
+  bk-backup) backup_tool_run "${2:?job id}" "${3:-}" ;;
+  bk-backup-ns) backup_tool_run_ns "${2:?job id}" "${3:?snapshot}" ;;
   with-lock) shift; with_lock "$@" ;;
   version) echo "storageforge-job 1" ;;
-  *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|dedupe|with-lock|version ..." >&2; exit 2 ;;
+  *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
 esac
-""".replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n'))
+""".replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n'))
