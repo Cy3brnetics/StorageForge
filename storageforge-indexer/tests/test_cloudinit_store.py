@@ -13,7 +13,7 @@ import dbfactory
 
 from storageforge_index import cloudinit as ci
 from storageforge_index import cloudinit_store as store
-from storageforge_index import server, users
+from storageforge_index import changes, server, users
 
 PW = 'a long enough password'
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGtleWtleWtleWtleQ me@laptop'
@@ -139,6 +139,28 @@ class Store(Base):
         with self.assertRaisesRegex(LookupError, 'web-base has no v1'):
             store.delete_version(self.conn, 'web-base', 1)
         self.assertEqual(store.save(self.conn, 'web-base', PLAIN, 'ann')['version'], 4)
+
+    def test_a_version_deleted_after_plan_preparation_cannot_be_saved_as_a_pin(self):
+        for _ in range(2):
+            store.save(self.conn, 'web-base', PLAIN, 'ann')
+        prepare = changes.prepare
+
+        def prepare_then_delete(conn, body):
+            prepared = prepare(conn, body)
+            other = self.db.connect()
+            try:
+                store.delete_version(other, 'web-base', 1)
+            finally:
+                other.close()
+            return prepared
+
+        body = {'name': 'web', 'tasks': [{'type': 'vm-create', 'host': 'kvm', 'params': {'name': 'web', 'cloudinit': 'web-base@1'}}]}
+        with mock.patch.object(changes, 'prepare', side_effect=prepare_then_delete):
+            with self.assertRaisesRegex(ValueError, 'web-base has no v1'):
+                changes.save_plan(self.conn, body, 'ann')
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM change_plans'), 0)
+        body['tasks'][0]['params']['cloudinit'] = 'web-base@2'
+        self.assertTrue(changes.save_plan(self.conn, body, 'ann'))
 
     def test_the_last_version_is_not_deleted(self):
         store.save(self.conn, 'web-base', PLAIN, 'ann')

@@ -498,6 +498,25 @@ def pin_steps(conn, body: dict) -> dict:
     return body
 
 
+def lock_plan_versions(conn, plan: dict) -> None:
+    """Keep pinned versions available through the plan write, under the same template lock as deletion."""
+    versions: dict[str, set[int]] = {}
+    for task in plan['tasks']:
+        if task['type'] in STEPS:
+            match = FIELD.fullmatch(task['params'].get('cloudinit') or '')
+            if match and match['version']:
+                versions.setdefault(match['name'].lower(), set()).add(int(match['version']))
+    # Lock in the same order for plans containing more than one template.
+    for name in sorted(versions):
+        try:
+            row = _row(conn, name, lock=True)
+        except LookupError as exc:
+            raise ValueError(str(exc)) from exc
+        present = {v['version'] for v in _versions(conn, row['id'])}
+        if missing := versions[name] - present:
+            raise ValueError(f'{row["name"]} has no v{min(missing)}: choose a version and save the plan again')
+
+
 def resolve(conn, value) -> dict | None:
     """A step's pinned template as the script renders it: None for Login only, else name, version, body and the vault keys' public
     halves. A name never pinned, or a hash that no longer matches (a vault key it names changed), is refused with ValueError."""

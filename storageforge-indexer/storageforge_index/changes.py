@@ -1019,8 +1019,13 @@ def get_plan(conn: Conn, plan_id: int) -> dict:
 
 
 def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
-    return planstore.save(conn, 'change_plans', normalize(prepare(conn, body)), actor, plan_id,
-                          exists='a plan named "{name}" already exists', missing='no change plan #{id}')
+    from .cloudinit_store import lock_plan_versions
+
+    plan = normalize(prepare(conn, body))
+    with conn.tx():
+        lock_plan_versions(conn, plan)
+        return planstore.save(conn, 'change_plans', plan, actor, plan_id,
+                              exists='a plan named "{name}" already exists', missing='no change plan #{id}')
 
 
 def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 'replace') -> int:
