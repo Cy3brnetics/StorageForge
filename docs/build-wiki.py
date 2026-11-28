@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / 'docs'
 DEFAULT_REMOTE = 'ssh://git@10.42.0.3:2222/Gabe/StorageForge.wiki.git'
 DEFAULT_REPO = 'http://10.42.0.3:3000/Gabe/StorageForge'
-LINK = re.compile(r'(!?\[[^\]]*\]\()([^)\s]+)(\))')
+TOKEN = re.compile(r'(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)|(?P<before>!?\[[^\]]*\]\()(?P<url>[^)\s]+)(?P<after>\))')
 PREFIX = {'features': 'Feature'}
 
 
@@ -49,7 +49,9 @@ def anchors(path):
 
 def convert(path, names, repo_url, errors):
     def fix(match):
-        before, url, after = match.groups()
+        if match['ticks'] is not None:
+            return match.group(0)
+        before, url, after = match['before'], match['url'], match['after']
         if re.match(r'[a-z]+:', url):
             return match.group(0)
         target, _, frag = url.partition('#')
@@ -70,7 +72,9 @@ def convert(path, names, repo_url, errors):
     for line in path.read_text().splitlines():
         if line.lstrip().startswith('```'):
             fenced = not fenced
-        out.append(line if fenced else LINK.sub(fix, line))
+            out.append(line)
+            continue
+        out.append(line if fenced else TOKEN.sub(fix, line))
     return '\n'.join(out) + '\n'
 
 
