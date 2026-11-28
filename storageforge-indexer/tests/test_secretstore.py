@@ -21,7 +21,7 @@ try:
     from test_enclave_stepup import Base as EnclaveBase
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_enclave_stepup import Base as EnclaveBase
-from storageforge_index import changes, cli, deploy, secretstore, server, steps_secretfile, steps_tailscale, users, vault
+from storageforge_index import changes, cli, deploy, secretstore, server, steps_restoretest, steps_secretfile, steps_tailscale, users, vault
 
 SECRET = 's' * 48
 PW = 'a long enough password'
@@ -485,6 +485,42 @@ class Rotate(Db):
         self.assertEqual(got['why'], '')
         how = dict(self.conn.all("SELECT host, how FROM secret_deliveries WHERE name = 'app'"))
         self.assertEqual(how, {'nas': 'plan-hash', 'web': 'rotate'})
+
+    def test_a_restore_tests_repository_key_is_recorded_as_one(self):
+        """The repository key of a restore test reaches nas on stdin as any step secret does, and is recorded as plan-repokey: the
+        restore test copies it into its own key file, and only the backup tool can change the password the repository accepts."""
+        plan = {'name': 'rt', 'tasks': [{'host': 'nas', 'type': 'restore-test', 'params': {
+            'name': 'photos', 'tool': steps_restoretest.TOOLS[0], 'repo': '/srv/backup/restic', 'secret': 'app', 'source': '/srv/photos',
+            'scratch': '/srv/rt'}}]}
+        with mock.patch('storageforge_index.receiving.items', return_value=([], [])):
+            item = changes.deploy_items(self.db, self.conn, plan, 'apply', 'gabe')[0]
+        data = b''.join(item['data'])
+        self.assertIn(b'\napp ', data)                                   # the value itself goes, as for every step secret
+        self.assertEqual(self.conn.scalar("SELECT how FROM secret_deliveries WHERE name = 'app' AND host = 'nas'"), 'plan-repokey')
+        secretstore.delivered(self.conn, 'app', 'nas', 'secret-file', 'plan')     # the same secret to another step there later
+        self.assertEqual(self.conn.one("SELECT step, how FROM secret_deliveries WHERE name = 'app' AND host = 'nas'"),
+                         {'step': 'restore-test', 'how': 'plan-repokey'})
+
+    def test_a_repository_key_is_not_rotated_and_nothing_is_sent(self):
+        """Rotating a restore test's repository key would leave the repository on the old password and the vault on a new one that
+        opens nothing: it is listed with the reason, nothing is sent to any host, and the vault keeps the old value. A delivery
+        recorded before plan-repokey existed (how plan, step restore-test) is the same."""
+        for how in ('plan-repokey', 'plan'):
+            with self.subTest(how=how):
+                self.conn.execute("UPDATE secret_deliveries SET step = 'restore-test', how = :w WHERE name = 'app' AND host = 'nas'", {'w': how})
+                plan = secretstore.rotate_plan(self.conn, 'app')
+                nas = next(h for h in plan['hosts'] if h['host'] == 'nas')
+                self.assertFalse(nas['sends'])
+                self.assertIn('restic key passwd', nas['why'])
+                self.assertIn('kopia repository change-password', nas['why'])
+                self.assertTrue(plan['blocked'])
+                got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+                self.assertFalse(got['rotated'])
+                self.assertNotIn('value', got)
+                self.assertIn('borg key change-passphrase', got['why'])
+                self.assertEqual(self.runs, [])                           # nothing sent to nas, nor to web
+                self.assertEqual(self.v.credential('app', step='t')['password'], self.old)
+                self.assertEqual((self.dirs['nas'] / 'app').read_text(), self.old + '\n')
 
     def test_a_host_that_cannot_be_reached_by_a_signed_run_blocks_it(self):
         with mock.patch.object(deploy, 'ready', lambda conn, h: h != 'nas'):

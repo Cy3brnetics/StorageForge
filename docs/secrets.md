@@ -47,7 +47,7 @@ A secret the vault would not release (its policy names other hosts, it is marked
 
 A report brings no secrets: it has nothing to compare them with, and needs none to say what it would do. A script you download and run yourself never reads its standard input either (run as `curl … | bash`, that would be the script itself): send the secret first with `vault send-secret NAME --host HOST`, which still works as before.
 
-Where each secret went is recorded (`secret_deliveries`): the host, the step, how (a plan, `plan-hash` for a cloud-init template's password sent as its hash only, `send-secret` or a rotation) and when. The list shows it.
+Where each secret went is recorded (`secret_deliveries`): the host, the step, how (a plan, `plan-hash` for a cloud-init template's password sent as its hash only, `plan-repokey` for a restore test's repository key, `send-secret` or a rotation) and when. The list shows it.
 
 ### The secret-file step
 
@@ -75,6 +75,8 @@ Incus, Proxmox VE and Xen Orchestra refuse a template that names a secret, with 
 2. Each host the secret was delivered to gets it in a signed run, into `/run/storageforge/secrets/NAME.next`, beside the old one. A host where the step already removed the file (`tailscale` and `netbird` do once they have joined) has nothing to replace and says so. A host that got a cloud-init template's password as its hash only (`plan-hash`) is sent nothing, so the new cleartext never reaches it and it need not be set up for deploys; it keeps `NAME.crypt`, the old value's hash, until reboot or the next apply from StorageForge; a script run there on its own uses the new value once `vault send-secret` has written it.
 3. Only when every host has it is the vault's value replaced, and then each host moves `NAME.next` over `NAME`.
 4. If one host does not take it, the hosts that did have `NAME.next` removed, the vault keeps the old value, and nothing changed anywhere.
+
+A repository key is never rotated. A secret a `restore-test` step uses as its repository key (`plan-repokey`) blocks the rotation before anything is sent, and the vault keeps its value: the repository accepts only the password it was made with, and the restore test keeps its own copy of the key, so a new value in the vault would open nothing. Change a repository's password with its tool (`restic key passwd`, `borg key change-passphrase`, `kopia repository change-password`), then store the new password with `vault secret-add` and apply the plan again.
 
 The new value is shown once, as when the secret was made. A host that cannot be reached by a signed run (not set up for deploys) blocks the rotation before anything is sent, and the dry run says which. A rotation takes `deploy.apply` as well as `keys.manage`, since it runs as root on each host.
 

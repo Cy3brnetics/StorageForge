@@ -2,6 +2,11 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Security
+- **Rotating a vault secret no longer sends a new value to a restore test's repository key, which only its tool can change.** Before, `vault secret-rotate` and **Rotate** on the Secrets page reported success for a secret a `restore-test` step uses as its repository key: the vault took a new value that the repository does not accept, the restore test kept the old key until the next apply, and then failed, and if the vault was the only copy of the old password, the backups could no longer be read. Such a delivery is now recorded as `plan-repokey`, and a rotation of that secret is refused before anything is sent, with the reason and the tool commands that change a repository's password (`restic key passwd`, `borg key change-passphrase`, `kopia repository change-password`). A restore test's key delivered before this version is recognised by its step and refused the same way (BK-01).
+
 ## 0.6.10 — 2026-11-27
 
 Cloud-init templates: one set of plain fields, rendered once in the controller, gives a new VM its users, packages, files, commands, disks and network on libvirt, Incus, Proxmox VE, the OS install, Xen Orchestra and TrueNAS, and the Terraform export makes the same VM. A template may name vault secrets for a password (hashed in the controller) or a file, refused where the system would show them. Built and unit-tested on SQLite and PostgreSQL; nothing of it is lab-tested until 0.7.0's lab run (CT-13). The ninth version of the 0.7.0 roadmap.
