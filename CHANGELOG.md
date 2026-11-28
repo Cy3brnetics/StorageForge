@@ -2,7 +2,9 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
-## Unreleased
+## 0.6.11 — 2026-11-28
+
+Backup jobs with restic, Borg and Kopia: a Moves step backs a folder up into a folder of the same host, a folder of another StorageForge host (through rclone or borg serve, under a forced command) or a storage service, with retention shown as deleting, checks, snapshots, browse and restore, and backups made by hand are found, imported, taken over and given back. The repository key is a root-only file on the host, so backups outlive the controller, or released at each run and kept nowhere on the host. Built and unit-tested on SQLite and PostgreSQL; nothing of it is lab-tested until 0.7.0's lab run (BK-15). The tenth version of the 0.7.0 roadmap.
 
 Backup jobs with restic, Borg and Kopia: a backup step in a Moves plan keeps snapshots of a folder in a repository on the same host, on another StorageForge host or in a storage service, deployed as a job that keeps running with StorageForge gone, its repository key kept on the host in a root-only file or released at each run; retention counts as deleting; the Jobs page lists, browses and restores snapshots; backups set up by hand are found with every secret redacted on the host, and can be imported or taken over. [Backup jobs](docs/backup-jobs.md) is the page for all of it.
 
