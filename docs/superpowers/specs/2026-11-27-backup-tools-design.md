@@ -232,8 +232,10 @@ The check reads the version from the host's last infrastructure reading (`tbadap
   tool and place share one repository. restic and Kopia handle several writers. Borg serialises them with its lock (`--lock-wait`), and
   the check warns that two Borg jobs on one repository wait for each other and rebuild each other's cache. Open question 13.
 - Each job's snapshots are its own: restic tags them `sf-job:ID` and sets `--host` to the scanned host name; Borg names archives
-  `sf-ID-{now}`; Kopia sets its user and host to `storageforge@HOST`, and its sources are paths. Retention only ever looks at the job's
-  own snapshots, so two jobs sharing a repository never forget each other's.
+  `sf-ID.{now}`; Kopia sets its user and host to `sf-ID@HOST`, and its sources are paths. Retention only ever looks at the job's
+  own snapshots, so two jobs sharing a repository never forget each other's. (BK-03 changed two things here: a dash after the id would
+  let the glob `sf-p1-*` of job `p1` match the archives of job `p1-s1`, and no job id holds a dot; and two jobs backing up the same
+  folder of one host into one Kopia repository would share one source, so the job id is in Kopia's user name.)
 - Space is given back repository-wide (restic `prune`, Borg `compact`, Kopia maintenance). Whichever job runs retention does it, under
   the tool's exclusive lock. Kopia's full maintenance has one owner; the job that first initialised the repository sets itself as the
   owner, and the others skip full maintenance with an info line.
@@ -438,8 +440,8 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
 
 | Step of a run | restic | Borg | Kopia |
 | :-- | :-- | :-- | :-- |
-| Backup | `backup --tag sf-job:ID --host H [--one-file-system] [--exclude-file F] PATH` | `create --one-file-system --exclude-from F ::sf-ID-{now} PATH` | `snapshot create PATH` |
-| Retention | `forget --tag sf-job:ID --host H --keep-… [--prune]` | `prune --glob-archives 'sf-ID-*' --keep-…`, then `compact` | The policy on PATH (`policy set --keep-…`), applied by Kopia after each snapshot |
+| Backup | `backup --tag sf-job:ID --host H [--one-file-system] [--exclude-file F] PATH` | `create --one-file-system --exclude-from F ::sf-ID.{now} PATH` | `snapshot create PATH` |
+| Retention | `forget --tag sf-job:ID --host H --keep-… [--prune]` | `prune --glob-archives 'sf-ID.*' --keep-…`, then `compact` | The policy on PATH (`policy set --keep-…`), applied by Kopia after each snapshot |
 | Check | `check [--read-data-subset N%]` | `check [--verify-data]` | `snapshot verify [--verify-files-percent N]` |
 
 - **The job's dry run** (`dryrun` action) shows what the next run would read (restic `backup --dry-run`, Borg `create --dry-run --list`,
@@ -493,9 +495,10 @@ a key that is not append-only, which is the retain job. Open question 4.
 
 - **Snapshots** (`snapshots` action) lists the job's own snapshots, newest first, with time, id and size where the tool gives one. The
   controller parses each tool's JSON; the host only prints it.
-- **Browse** takes a snapshot id with a per-tool regex (restic `[0-9a-f]{8,64}`, Borg `sf-[a-z0-9-]{1,80}-[0-9T:-]{1,32}`, Kopia
+- **Browse** takes a snapshot id with a per-tool regex (restic `[0-9a-f]{8,64}`, Borg `sf-ID.YYYY-MM-DDTHH:MM:SS` (`backuptools.SNAPSHOT_ID`), Kopia
   `k?[0-9a-f]{16,64}`) instead of `[a-z]+\.\d+` (`jobs.py:625-629`), and the same `rel` rule. It lists one folder's children, at most
-  2000, as `type<TAB>size<TAB>mtime<TAB>name` lines, so `snapjobs.parse_entries` reads them unchanged. restic `ls` and Kopia `ls` list
+  2000, in the shape `snapjobs.parse_entries` gives, from `backuptools.parse_listing`, which reads restic's `ls --json`, Kopia's `ls -l`
+  and the lines `storageforge-job` prints for Borg (type, size, ISO time, name). restic `ls` and Kopia `ls` list
   one level; Borg `list` lists a whole subtree, so `storageforge-job` keeps only the direct children and stops at 2000 (the lab
   measures a large archive).
 - **Restore** runs on the runner, which is the source: `storageforge-job restore ID SNAP REL TARGET`. `TARGET` is

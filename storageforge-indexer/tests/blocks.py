@@ -182,6 +182,8 @@ MEDIUM = {
     'test_scheduler.RunnerTests',
     'test_sends.Generated',
     'test_props_scripts.HostileValuesAnywhere',
+    'test_backuptools.Bash',                   # the bk_* functions of storageforge-job in bash, against stand-in restic, borg and kopia
+    'test_props_backuptools.HostileInBash',    # hostile values through the conf and bk backup, in bash
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',

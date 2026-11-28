@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from props import HAVE, given, settings, st, scaled
-from storageforge_index import (apidockhand, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pvenode,
+from storageforge_index import (apidockhand, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pvenode,
                                 pfsense, pkglist, preflight, pstore, remote, routeros, secplus, security, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
 
 FIX = Path(__file__).parent / 'fixtures'
@@ -111,6 +111,9 @@ READS = {
     **{f'apiportainer.{n}': getattr(apiportainer, n) for n in dir(apiportainer) if n.startswith('parse_')},
     **{f'apikomodo.{n}': getattr(apikomodo, n) for n in dir(apikomodo) if n.startswith('parse_')},
     **{f'apipangolin.{n}': getattr(apipangolin, n) for n in dir(apipangolin) if n.startswith('parse_')},
+    # what restic, Borg and Kopia printed on a host, read for each tool
+    **{f'backuptools.{n}': (lambda fn: lambda t: [fn(tool, t) for tool in backuptools.TOOLS])(getattr(backuptools, n))
+       for n in ('parse_version', 'parse_snapshots', 'parse_listing', 'parse_summary', 'parse_retention')},
 }
 SECTIONED_READS = {'netfacts.parse': (netfacts.parse, netfacts.SECTIONS), 'inframeasure.parse': (inframeasure.parse, inframeasure.SECTIONS),
                    'remote.parse_sections': (remote.parse_sections, remote.SECTIONS), 'security.parse_measure': (security.parse_measure, getattr(security, 'SECTIONS', ('end',)))}

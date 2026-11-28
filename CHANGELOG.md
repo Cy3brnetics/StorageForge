@@ -10,6 +10,9 @@ Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. E
 ### Fixed
 - **A vault secret can hold several lines, so the Google Drive setup the docs describe works.** Before, `vault secret-add` refused any value with a line break, so the three rclone config lines a Drive remote needs (`client_id`, `client_secret`, `token`) could not be stored in one secret as [Network filesystems](docs/network-filesystems.md) said. `vault secret-add NAME --lines` now takes up to 32 lines and 4096 bytes, and `vault secret-rotate NAME --apply --given --lines` rotates such a secret; without `--lines` a secret is one line, as before. The value reaches the host line for line, as delivery already did (BK-02).
 
+### Internal
+- The adapter of each backup tool a backup job will run, `backuptools.py`: for restic, Borg and Kopia, the words of init, backup, retention, check, snapshot listing, browse and restore for a folder on the same host, another host and a backend, the versions each accepts (restic 0.14 or newer, 0.17 for a REST server with a password, Borg 1.2 to 1.4, Kopia as the Toolbox pins it), the credential names each backend may set, the shape of a snapshot id, the parsers of what each tool prints, and the `bk_*` Bash functions of `storageforge-job`, built from the same tables. Nothing calls it yet, and no host script changes (BK-03).
+
 ## 0.6.10 — 2026-11-27
 
 Cloud-init templates: one set of plain fields, rendered once in the controller, gives a new VM its users, packages, files, commands, disks and network on libvirt, Incus, Proxmox VE, the OS install, Xen Orchestra and TrueNAS, and the Terraform export makes the same VM. A template may name vault secrets for a password (hashed in the controller) or a file, refused where the system would show them. Built and unit-tested on SQLite and PostgreSQL; nothing of it is lab-tested until 0.7.0's lab run (CT-13). The ninth version of the 0.7.0 roadmap.
