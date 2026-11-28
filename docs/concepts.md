@@ -64,20 +64,20 @@ Every feature follows the same rules. When adding one, follow them too; the [aud
 
    `--apply` makes a host match a description (converges); `--run` performs an action (repeats).
 8. **Idempotent.** Every step looks before it acts, so a rerun after a failure picks up where it stopped.
-9. **Nothing is deleted unless you choose a step that deletes.** The steps that do say so, and are marked destructive where they can lose data: secure delete and secure wipe, a mirror with delete, snapshot pruning in a task, and lowering a retention. Everything else keeps what it replaces. Trash goes to the host's one trash, `.storageforge-trash/<date>/<the whole path>` on the local drive with the most free space when the script runs (`SF_TRASH_HOME=/somewhere` picks it instead); a moved source becomes `<name>.migrated-<date>`; a folder turned into a subvolume leaves its original in the trash; fstab and `smb.conf` are backed up before each edit and restored if verification fails.
+9. **Nothing is deleted unless you choose a step that deletes.** The steps that do say so, and are marked destructive where they can lose data: secure delete and secure wipe, a mirror with delete, snapshot pruning in a task, lowering a retention, and a backup step's retention, which forgets snapshots. Everything else keeps what it replaces. Trash goes to the host's one trash, `.storageforge-trash/<date>/<the whole path>` on the local drive with the most free space when the script runs (`SF_TRASH_HOME=/somewhere` picks it instead); a moved source becomes `<name>.migrated-<date>`; a folder turned into a subvolume leaves its original in the trash; fstab and `smb.conf` are backed up before each edit and restored if verification fails.
 10. **Destructive means three locks.** Drive tasks need the device typed twice in the plan, `--destructive` on the command line, and the device not being mounted, swapped on, or part of RAID, LVM or LUKS.
 11. **Every script runs anywhere.** `--host [user@]host` copies the script to that machine and runs it there with sudo. Your SSH agent is forwarded only with `--forward-agent`.
 
 **Trust**
 
-12. **Secrets never touch disk in plaintext.** Keys are decrypted into locked memory and handed to a short-lived `ssh-agent` on tmpfs. Passwords for one-off setup steps (key install, scan access, deploy access) go to one SSH session through an askpass helper and are never stored or logged.
+12. **Secrets never touch disk in plaintext.** Keys are decrypted into locked memory and handed to a short-lived `ssh-agent` on tmpfs. Passwords for one-off setup steps (key install, scan access, deploy access) go to one SSH session through an askpass helper and are never stored or logged. *The owner's exception, for repository keys:* a restore test or a [backup job](backup-jobs.md#the-repository-key) keeps its restic, Borg or Kopia repository key, and a backup job its storage credentials, in a root-only file on its host, so scheduled backups keep running with StorageForge gone (rule 16). A backup job can instead have its key released at each run, never kept on the host.
 13. **Commands on hosts need a fresh password.** Anything that runs on a host from the web UI asks for your password again unless you typed it in the last 5 minutes.
 14. **Everything is audited.** The audit log is append-only and hash-chained; `audit verify` finds an edited, deleted or reordered row.
 15. **A name proves nothing.** Hosts are pinned to their SSH host keys and machine id. A machine claiming an indexed name is refused, and a signed deploy runs only on the machine it was signed for.
 
 **Independence**
 
-16. **What StorageForge makes outlives it.** StorageForge is an SSH client with extras, and its hosts don't depend on it. A share, a pool, a schedule, a job, a tunnel or a firewall rule it set up keeps working when the controller is down, and still works if the controller and its database are gone for good. So everything put on a host is whole by itself: a generated script or unit carries its own helpers and calls nothing on the controller that it needs in order to work. Reporting back to the controller is extra, and a host that can't reach it carries on. (The owner, 2026-11-26.)
+16. **What StorageForge makes outlives it.** StorageForge is an SSH client with extras, and its hosts don't depend on it. A share, a pool, a schedule, a job, a tunnel or a firewall rule it set up keeps working when the controller is down, and still works if the controller and its database are gone for good. So everything put on a host is whole by itself: a generated script or unit carries its own helpers and calls nothing on the controller that it needs in order to work. Reporting back to the controller is extra, and a host that can't reach it carries on. (The owner, 2026-11-26.) The one exception is a backup job whose repository key is released at each run: StorageForge starts each of its runs, so its backups stop while StorageForge is down, by the owner's choice and as the step says ([Backup jobs](backup-jobs.md#released-at-each-run)).
 
 ## Health colours
 
@@ -97,7 +97,7 @@ Pools and hosts take the worst state of what they contain. A scan cannot see syn
 | Term | Meaning |
 | :--- | :--- |
 | **Changes** | Staged change plans (folders, btrfs, mounts, drives). The CLI calls them `plan`, because `changes` already lists file changes between scans. The API is `/api/changes`. |
-| **Moves** | Move plans: rsync, rsnapshot and git-mirror steps between folders |
+| **Moves** | Move plans: rsync, rsnapshot and git-mirror steps between folders, and backup steps into a restic, Borg or Kopia repository |
 | **Shares** | NFS and SMB exports in a host's design |
 | **Tasks** | Small block-built programs that run on one host, by hand or on a timer |
 | **Jobs** | The steps of a move plan once deployed, run by `storageforge-job` from systemd timers |

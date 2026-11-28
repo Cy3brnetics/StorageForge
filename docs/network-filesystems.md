@@ -56,6 +56,10 @@ rclone's shared Google client ID is being retired during 2026: Google is startin
 
 The token refreshes itself on the host. An account in Google's Advanced Protection Program can't use a self-made client; use a service account or another backend there.
 
+### A remote as a backup repository
+
+A restic or Kopia [backup job](backup-jobs.md#storage-service-credentials) can keep its repository in an rclone remote: the step names the remote and path (`gdrive:Backups/nas`), and a vault secret as its `RCLONE_CONFIG_SECRET`, holding the remote's config lines with a `type =` line, stored with `vault secret-add NAME --lines` as above. The job writes them into its own root-only `/etc/storageforge/jobs/ID.rclone.conf`, not into this page's mount config, and the deploy installs rclone. The repository is encrypted by the backup tool with its own key, so rclone crypt is not needed on top.
+
 ## The share wizard's protocols
 
 | Protocol | Server side | Clients | Who may connect |

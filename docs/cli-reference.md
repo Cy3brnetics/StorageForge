@@ -102,7 +102,7 @@ storageforge-index search [PATTERN] [options]
 | `deploy setup-script [--remove]` | the deploy setup script, to run as root |
 | `deploy alerts` | evaluate alerts now and notify; exits 1 while any are open |
 | `jobs list [--host H] [--format table\|json]` | every deployed or imported job, its tool, state and last run |
-| `jobs snapshots JOB` | a backup job's own snapshots, newest first (a signed run on its host) |
+| `jobs snapshots JOB` | a backup job's own snapshots, newest first (a signed run on its host). See [Backup jobs](backup-jobs.md#the-command-line-and-the-api) |
 | `jobs found [--host H]` | restic, Borg and Kopia backups scans found, redacted on the host, and which are imported |
 | `jobs import HOST KEY [--tool T]` | track a backup `jobs found` lists, leaving it as it is |
 | `jobs take-over JOB --key-secret NAME` or `--key-file PATH` | a Moves plan whose backup steps take an imported backup over when deployed; `--source`, `--repository` and `--credential NAME=SECRET` as the web form has them |

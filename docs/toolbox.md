@@ -112,6 +112,8 @@ An **action** is never done by the adapter: it becomes ordinary plan steps, save
 
 **The WireGuard peer manager** lists each interface and its peers, with their addresses, endpoints and the age of their last handshake, and how many are connected (a handshake in the last three minutes). Its actions are `wg-peer` steps (add a peer by its public key, revoke one) and `wg-rotate` steps (make the next key of an interface, switch to it). A private key is never made, sent or shown: a new peer makes its own key pair and gives you its public key.
 
+**Backup tools.** restic and Borg (the distribution's packages) and Kopia (a pinned binary, checked by two SHA-256 sums) each have a backup tool's panel. It shows the host's restore tests of that tool with their last verdict, the action that stages a new one (*Test a restore, with hashes compared*: a `restore-test` step whose repository key is a vault secret; Kopia's repository is a folder), and the host's [backup jobs](backup-jobs.md) of that tool with their state. A restore test that failed, or a job that failed or is late, makes the tool's health down or warn: a backup nobody restored, or that stopped, is not known to work. Each of the three is labelled `holds-credentials`. A Moves backup step offers the tool's install from here when the host lacks it or has a version a job does not run.
+
 **Links** follow the exposure: on loopback the link is to this machine's end of an SSH tunnel, with the command to open it; on the management network, to the address it is bound to. **sso-link** needs an identity provider from the catalog, which comes with 0.5.13: until one is installed, an entry that supports single sign-on gets a plain link, and the page says so.
 
 ## Custom entries
