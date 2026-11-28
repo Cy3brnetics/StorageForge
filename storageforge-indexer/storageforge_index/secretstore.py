@@ -216,14 +216,17 @@ def remove(conn, name: str) -> int:
 
 
 def delivered(conn, name: str, host: str, step: str, how: str) -> None:
-    """One row per secret and host. A repository key stays recorded as one when the same secret also goes to another step there, so
-    rotate_plan never takes it for a value it may replace."""
+    """One row per secret and host. A repository key stays recorded as one whatever later goes there under the same name (another
+    step's plan, a cloud-init password's hash, vault send-secret), and send-secret for a restore test or a backup step records one,
+    so rotate_plan never takes it for a value it may replace."""
     now = int(time.time())
+    if how == 'send-secret' and step in REPOKEY_STEPS + ('backup',):
+        how = 'plan-repokey'
     with conn.tx():
-        if conn.scalar('SELECT COUNT(*) FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host}):
-            if how == 'plan' and conn.scalar("SELECT COUNT(*) FROM secret_deliveries WHERE name = :n AND host = :h AND how = 'plan-repokey'",
-                                             {'n': name, 'h': host}):
-                step, how = conn.scalar('SELECT step FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host}), 'plan-repokey'
+        old = conn.one('SELECT step, how FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host})
+        if old:
+            if old['how'] == 'plan-repokey' or (old['how'] == 'plan' and old['step'] in REPOKEY_STEPS):
+                step, how = old['step'], 'plan-repokey'
             conn.execute('UPDATE secret_deliveries SET step = :s, how = :w, last_at = :t WHERE name = :n AND host = :h',
                          {'n': name, 'h': host, 's': step or '', 'w': how, 't': now})
         else:

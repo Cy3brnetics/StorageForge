@@ -559,6 +559,29 @@ class Rotate(Db):
         self.assertEqual(self.conn.one("SELECT step, how FROM secret_deliveries WHERE name = 'app' AND host = 'nas'"),
                          {'step': 'restore-test', 'how': 'plan-repokey'})
 
+    def test_a_repository_key_stays_one_whatever_goes_there_later(self):
+        """vault send-secret for a restore test's script run on its own, a cloud-init password's hash, or another step's plan to the
+        same host must not turn a repository key into a value a rotation replaces; send-secret to a restore test or a backup step
+        records one, and so does a restore test's key recorded as plan before plan-repokey existed."""
+        cases = [('restore-test', 'plan-repokey', [('restore-test', 'send-secret'), ('vm-create', 'plan-hash'), ('secret-file', 'plan')]),
+                 ('restore-test', 'plan', [('secret-file', 'plan'), ('send-secret', 'send-secret')]),
+                 (None, None, [('restore-test', 'send-secret')]),
+                 (None, None, [('backup', 'send-secret')])]
+        for step, how, later in cases:
+            with self.subTest(step=step, how=how, later=later):
+                self.conn.execute("DELETE FROM secret_deliveries WHERE name = 'app'")
+                if step:
+                    secretstore.delivered(self.conn, 'app', 'nas', step, how)
+                for s, w in later:
+                    secretstore.delivered(self.conn, 'app', 'nas', s, w)
+                self.assertEqual(self.conn.scalar("SELECT how FROM secret_deliveries WHERE name = 'app' AND host = 'nas'"), 'plan-repokey')
+                plan = secretstore.rotate_plan(self.conn, 'app')
+                self.assertTrue(plan['blocked'])
+                got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+                self.assertFalse(got['rotated'])
+                self.assertEqual(self.runs, [])
+                self.assertEqual(self.v.credential('app', step='t')['password'], self.old)
+
     def test_a_repository_key_is_not_rotated_and_nothing_is_sent(self):
         """Rotating a restore test's repository key would leave the repository on the old password and the vault on a new one that
         opens nothing: it is listed with the reason, nothing is sent to any host, and the vault keeps the old value. A delivery
