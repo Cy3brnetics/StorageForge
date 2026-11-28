@@ -365,6 +365,39 @@ class HostProgram(unittest.TestCase):
         self.assertEqual(calls[0]['env']['BORG_REPO'], 'ssh://storageforge-deploy@10.0.0.6:22/srv/backup/photos',
                          'the repository keeps one address, whichever route carries it, so Borg never takes it for a moved one')
 
+    def test_kopia_keeps_no_route_in_its_config_and_takes_the_one_each_run_chose(self):
+        """Kopia keeps the ssh words it was given at connect in its config file and every later call uses them, so a route kept there
+        would carry every later run, answering or not. Its ssh command adds the route the run chose, at each call."""
+        s = self.host_spec('kopia', routes=[{'via': 'lan', 'address': '192.0.2.1', 'iface': None},
+                                            {'via': 'mesh', 'address': '100.64.0.6', 'iface': None}])
+        self.install(s)
+        r, calls = self.sj('init', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        connect = calls[0]['argv']
+        self.assertEqual(connect, self.words(s, 'exists')[0])
+        wrapper = self.etc / 'jobs' / 'p1-s1.kopia' / 'ssh'
+        self.assertIn(f'--ssh-command={wrapper}', connect)
+        kept = next(w for w in connect if w.startswith('--ssh-args='))
+        for w in ('HostName', 'BindInterface', 'ConnectTimeout', 'ServerAlive'):
+            self.assertNotIn(w, kept)
+        self.assertEqual(oct(wrapper.stat().st_mode & 0o777), '0o700')
+        self.assertEqual(calls[0]['env']['BK_ADDR'], '100.64.0.6')
+
+        def through(env):
+            self.sshlog.write_text('')
+            r = subprocess.run([str(wrapper), '-o', 'BatchMode=yes', '-s', 'storageforge-deploy@10.0.0.6', 'sftp'], capture_output=True, text=True,
+                               env={'PATH': f'{self.bin}:/usr/bin:/bin', **env})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return self.sshlog.read_text().split()
+
+        got = through({k: v for k, v in calls[0]['env'].items() if k.startswith('BK_')})
+        self.assertEqual(got[:8], ['-o', 'ConnectTimeout=15', '-o', 'HostName=100.64.0.6', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3'])
+        self.assertEqual(got[8:], ['-o', 'BatchMode=yes', '-s', 'storageforge-deploy@10.0.0.6', 'sftp'], "then Kopia's own words")
+        got = through({'BK_ADDR': '10.0.0.6', 'BK_IFACE': 'eth0', 'BK_VIA': 'lan'})
+        self.assertEqual(got[:2] + got[8:10], ['-o', 'ConnectTimeout=4', '-o', 'BindInterface=eth0'])
+        self.assertIn('HostName=10.0.0.6', got, 'a later run that found the LAN answering again goes by the LAN')
+        self.assertEqual(through({}), ['-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', '-s', 'storageforge-deploy@10.0.0.6', 'sftp'])
+
     def test_no_route_answering_fails_the_run_and_says_which(self):
         s = self.host_spec(routes=[{'via': 'lan', 'address': '192.0.2.1', 'iface': None}])
         self.install(s)

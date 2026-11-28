@@ -383,10 +383,11 @@ def paths(job: dict, etc: str = ETC, var: str = VAR, cache: str = CACHE) -> dict
             'restic_cache': f'{cache}/restic/{jid}', 'borg_base': f'{var}/borg/{jid}', 'kopia_cache': f'{cache}/kopia/{jid}'}
 
 
-def ssh_words(job: dict, p: dict) -> list[str]:
-    """ssh to the repository host with the job key and the host key StorageForge pinned. Every word is fixed or a path StorageForge made."""
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'IdentitiesOnly=yes', '-i', p['key'], '-p', str(job.get('repo_port') or 22),
-            '-o', 'HostKeyAlias=storageforge-repo', '-o', f'UserKnownHostsFile={p["hostkey"]}', '-o', 'StrictHostKeyChecking=yes']
+def ssh_words(job: dict, p: dict, route: bool = True) -> list[str]:
+    """ssh to the repository host with the job key and the host key StorageForge pinned. Every word is fixed or a path StorageForge made.
+    route=False: the words Kopia keeps in its config file, without the route's ConnectTimeout, which its ssh program adds at each call."""
+    return (['ssh', '-o', 'BatchMode=yes'] + (['-o', 'ConnectTimeout=15'] if route else []) + ['-o', 'IdentitiesOnly=yes', '-i', p['key'], '-p', str(job.get('repo_port') or 22),
+            '-o', 'HostKeyAlias=storageforge-repo', '-o', f'UserKnownHostsFile={p["hostkey"]}', '-o', 'StrictHostKeyChecking=yes'])
 
 
 def repository(job: dict) -> str:
@@ -410,7 +411,7 @@ def kopia_storage_words(job: dict, p: dict) -> list[str]:
         return ['filesystem', f'--path={job["repo"]}']
     if kind == 'host':     # the forced command's rclone serve sftp has the repository folder as its root, so the path is / (the lab confirms)
         return ['sftp', '--path=/', f'--host={job["repo_host"].strip("[]")}', f'--port={job["repo_port"] or 22}', f'--username={DEPLOY_USER}',
-                '--external', '--ssh-command=ssh', '--ssh-args=' + ' '.join(ssh_words(job, p)[1:])]
+                '--external', f'--ssh-command={p["kopia"]}/ssh', '--ssh-args=' + ' '.join(ssh_words(job, p, route=False)[1:])]
     files = {'GOOGLE_APPLICATION_CREDENTIALS': p['gcs']} if any(c['env'] == 'GOOGLE_APPLICATION_CREDENTIALS' for c in job['credentials']) else {}
     return kopia_storage(job['backend'], job['where'], files)
 
@@ -823,12 +824,15 @@ bk_export() { # in the tool's subshell only: the job's credentials into its envi
   if [[ -r $BK_SECRETS/$ID.rclone.conf ]] && bk_file_ok RCLONE_CONFIG_SECRET; then export RCLONE_CONFIG="$BK_SECRETS/$ID.rclone.conf"; fi
   return 0
 }
-bk_ssh() { # -> BK_SSH: ssh to the repository host with the job key and the host key StorageForge pinned. A route that answered gives
-  # the address to connect to (HostName) and the interface: the words that name the repository keep REPO_HOST, so it never looks moved
+bk_ssh() { # [kopia] -> BK_SSH: ssh to the repository host with the job key and the host key StorageForge pinned. A route that answered
+  # gives the address to connect to (HostName) and the interface: the words that name the repository keep REPO_HOST, so it never looks
+  # moved. kopia: the words Kopia keeps in its config file, none of them the route's: its ssh program (bk_kopia_ssh) adds those at each call
   local wait=15; [[ ${BK_VIA:-} == lan ]] && wait=4
-  BK_SSH=(ssh -o BatchMode=yes -o "ConnectTimeout=$wait" -o IdentitiesOnly=yes -i "$ETC/jobs/$ID.key" -p "${REPO_PORT:-22}"
+  BK_SSH=(ssh -o BatchMode=yes)
+  [[ ${1:-} == kopia ]] || BK_SSH+=(-o "ConnectTimeout=$wait")
+  BK_SSH+=(-o IdentitiesOnly=yes -i "$ETC/jobs/$ID.key" -p "${REPO_PORT:-22}"
     -o HostKeyAlias=storageforge-repo -o "UserKnownHostsFile=$ETC/jobs/$ID.hostkey" -o StrictHostKeyChecking=yes)
-  if [[ -n ${BK_ADDR:-} ]]; then
+  if [[ ${1:-} != kopia && -n ${BK_ADDR:-} ]]; then
     BK_SSH+=(-o "HostName=$BK_ADDR" -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
     [[ -n ${BK_IFACE:-} ]] && BK_SSH+=(-o "BindInterface=$BK_IFACE")
   fi
@@ -872,8 +876,20 @@ bk_borg() { # borg words...: the passphrase through BORG_PASSCOMMAND, so it is n
     if [[ $REPO_KIND == host ]]; then bk_ssh; export BORG_RSH="${BK_SSH[*]}"; fi
     exec borg "$@" )
 }
+bk_kopia_ssh() { # the host kind: Kopia keeps the ssh words it was given in its config file and every later call uses them, so they hold
+  # none of the route's. This program, Kopia's ssh command, adds the words of the route this run chose (BK_ADDR, BK_IFACE and BK_VIA,
+  # which bk_route exports) at each call, before Kopia's own, since ssh takes the first value of an option
+  local f=$BK_KOPIA/ssh body
+  body=$(printf '%s\n' '#!/bin/bash' '# Written by storageforge-job: ssh to the repository host of a Kopia job, by the route its run chose' \
+    'w=(-o ConnectTimeout=15); [[ ${BK_VIA:-} == lan ]] && w=(-o ConnectTimeout=4)' \
+    'if [[ -n ${BK_ADDR:-} ]]; then w+=(-o "HostName=$BK_ADDR" -o ServerAliveInterval=10 -o ServerAliveCountMax=3); [[ -n ${BK_IFACE:-} ]] && w+=(-o "BindInterface=$BK_IFACE"); fi' \
+    'exec ssh "${w[@]}" "$@"')
+  [[ -x $f && $(<"$f") == "$body" ]] && return 0
+  mkdir -p -- "$BK_KOPIA" && chmod 0700 -- "$BK_KOPIA" && printf '%s\n' "$body" >"$f.new" && chmod 0700 -- "$f.new" && mv -f -- "$f.new" "$f"
+}
 bk_kopia() { # kopia words...: the job's own config file and logs. Kopia has no password file, so the key goes into its environment
   ( bk_export
+    if [[ $REPO_KIND == host ]]; then bk_kopia_ssh || exit 2; fi
     export KOPIA_CHECK_FOR_UPDATES=false KOPIA_PASSWORD
     KOPIA_PASSWORD=$(<"$BK_KEYFILE") || exit 2
     exec kopia "--config-file=$BK_KOPIA/repository.config" "--log-dir=$BK_CACHE/kopia/$ID/logs" "$@" )
@@ -1009,7 +1025,7 @@ bk_borg_restore() { # snapshot rel target (a new folder): Borg extracts into the
 bk_kopia_who() { BK_WHO=("--override-username=sf-$ID" "--override-hostname=$BK_HOST" "--cache-directory=$BK_CACHE/kopia/$ID" --no-persist-credentials); }
 bk_kopia_storage() { # -> BK_STORAGE: where the repository is
   if [[ $REPO_KIND == host ]]; then
-    bk_ssh; BK_STORAGE=(sftp --path=/ "--host=$REPO_HOST" "--port=${REPO_PORT:-22}" --username=storageforge-deploy --external --ssh-command=ssh "--ssh-args=${BK_SSH[*]:1}")
+    bk_ssh kopia; BK_STORAGE=(sftp --path=/ "--host=$REPO_HOST" "--port=${REPO_PORT:-22}" --username=storageforge-deploy --external "--ssh-command=$BK_KOPIA/ssh" "--ssh-args=${BK_SSH[*]:1}")
   else BK_STORAGE=(${KOPIA_STORAGE[@]+"${KOPIA_STORAGE[@]}"}); fi
 }
 bk_kopia_exists() { # connects this job's config file to the repository when it opens

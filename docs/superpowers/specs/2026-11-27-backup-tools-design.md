@@ -459,7 +459,9 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   has the folder as its root (BK-03's words had the folder, which would have nested the repository inside itself). A job's routes are
   tried in order with an ssh to the repository host that the forced command answers by starting its server, which ends with no input:
   only ssh's own exit 255 means the route failed. The route's address goes to ssh as `-o HostName=`, so the words that name the repository
-  keep the scanned address and Borg never takes it for a moved repository. A repository host with no pinned host key is refused at deploy
+  keep the scanned address and Borg never takes it for a moved repository. Kopia keeps the ssh words it was given at connect in its config
+  file, so they hold none of the route's: its `--ssh-command` is `ID.kopia/ssh`, a program `storageforge-job` writes, which adds the
+  route the run chose (`BK_ADDR`, `BK_IFACE`, `BK_VIA` in its environment) at each call, and a Kopia job fails over as restic and Borg do. A repository host with no pinned host key is refused at deploy
   and in the check. The host that runs a host kind job does not make the repository in its own script: its key is new on each apply and the
   repository host allows it in only at the end of its script, so the job test (phase 2, after every host's script) runs `init` and
   then `test`, and a retention job's test comes after that (phase 3). Two hosts that each hold the other's repository work in one

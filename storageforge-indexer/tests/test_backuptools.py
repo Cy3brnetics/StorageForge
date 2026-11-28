@@ -239,7 +239,8 @@ class Words(unittest.TestCase):
         b = job('kopia', 'backend', backend='b2', where='photos:nas01', credentials=[{'env': 'B2_KEY_ID', 'secret': 'A'}, {'env': 'B2_KEY', 'secret': 'B'}])
         self.assertEqual(argvs(bt.words(b, 'exists'))[0][3:8], ['repository', 'connect', 'b2', '--bucket=photos', '--prefix=nas01/'])
         h = argvs(bt.words(job('kopia', 'host'), 'exists'))[0]
-        self.assertEqual(h[5:12], ['sftp', '--path=/', '--host=backup01', '--port=2222', '--username=storageforge-deploy', '--external', '--ssh-command=ssh'])
+        self.assertEqual(h[5:12], ['sftp', '--path=/', '--host=backup01', '--port=2222', '--username=storageforge-deploy', '--external', '--ssh-command=/etc/storageforge/jobs/p12-s1.kopia/ssh'])
+        self.assertNotIn('ConnectTimeout', h[12], 'the route chooses it, at each call')
 
     def test_keep_everything(self):
         j = job(keep={})
