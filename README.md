@@ -104,7 +104,7 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 
 ## How it is tested
 
-- **Unit suite:** about 3,980 tests in three blocks. *Light* is pure Python and the API. *Medium* runs the generated Bash scripts against stand-in tools, the scheduler, nft and iptables in check mode, and the real Rust enclave and agent. *Heavy* uses Chromium through Playwright, a real sshd, Docker, the kernel firewall and WireGuard. Property tests run in every light run, and again with 2,000 examples and a fresh seed in a *deep* run.
+- **Unit suite:** about 4,390 tests in three blocks. *Light* is pure Python and the API. *Medium* runs the generated Bash scripts against stand-in tools, the scheduler, nft and iptables in check mode, and the real Rust enclave and agent. *Heavy* uses Chromium through Playwright, a real sshd, Docker, the kernel firewall and WireGuard. Property tests run in every light run, and again with 2,000 examples and a fresh seed in a *deep* run.
 - **Both databases, every release:** every release from 0.6.4 on runs light, medium and heavy on SQLite and on PostgreSQL 16. Each PostgreSQL run applies every migration to a fresh database. Upgrading an existing 0.5.x PostgreSQL database has not been tested.
 - **CI** (GitHub and Forgejo) runs every block on both databases, ruff and shellcheck, zizmor over the workflows, a check that the browser planner and `capacity.py` agree, the Rust tests of the agent and wire crates, and a build of the key enclave image twice to check it is reproducible. The image scan job (Trivy and Grype) is red on known issues in the enclave kernel and the base image, which are waiting on a decision.
 - **Every feature is mapped to its tests:** `tests/feature_map.py` lists each feature with its unit tests and lab checks, and a test fails if a feature, route or command has none.
@@ -121,7 +121,7 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 ```bash
 git clone https://github.com/Cy3brnetics/StorageForge.git
 cd StorageForge/storageforge-indexer
-git checkout v0.6.9
+git checkout v0.6.10
 docker compose up -d --build
 ```
 
@@ -153,7 +153,7 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 
 ## Where it stands
 
-- Version 0.6.9 (2026-11-27). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
+- Version 0.6.10 (2026-11-27). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
 - It is meant for a LAN behind its TLS proxy. Don't publish it on the internet. The one port that may face it is the optional [tunnel for remote nodes](docs/remote-nodes.md).
 - 0.6.2 onwards follow the [0.7.0 roadmap](roadmap-0.7.0.md): the backend is being consolidated so each job is done in one place, with fixes along the way. What has not met a real device or service is listed in the [changelog](CHANGELOG.md), [roadmap.md](roadmap.md) and [progress.md](progress.md).
 
