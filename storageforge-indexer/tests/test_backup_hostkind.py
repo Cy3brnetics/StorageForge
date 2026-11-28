@@ -95,7 +95,8 @@ class HostKind(HostBase):
         p, items = self.items('apply', step('restic', 'host'))
         jid = f'p{p["id"]}-s1'
         self.assertEqual([(it['host'], it['kind'], it['phase']) for it in items],
-                         [('backup01', 'jobs', 0), ('nas01', 'jobs', 1), ('nas01', 'job-test', 2)])
+                         [('backup01', 'jobs', 0), ('nas01', 'jobs', 0), ('nas01', 'job-test', 2)],
+                         'the job test makes the repository, after both scripts')
         repo, runner = items[0], items[1]
         self.assertEqual(repo['args'], ['--apply'], 'no secret goes to the repository host of a job without append-only')
         self.assertNotIn('data', repo)
@@ -112,14 +113,39 @@ class HostKind(HostBase):
         self.assertIn(f'secret_file /etc/storageforge/jobs/{jid}.key', nt)
         self.assertIn(f'want_file /etc/storageforge/jobs/{jid}.hostkey 0644', nt)
         self.assertIn('storageforge-repo ssh-ed25519 ', nt)
-        self.assertIn(f'"$SELF_BIN" init {jid}', nt)
+        self.assertNotIn(f'"$SELF_BIN" init {jid}', nt, 'backup01 allows the new job key in only at the end of its own script')
+        self.assertIn('is made, when none is there, by the job test', nt)
         self.assertIn('need restic ', nt)
         self.assertNotIn('need_cmd rclone', nt, 'restic starts ssh, not rclone, on the runner')
         for t in (rt, nt):
             self.assertEqual(subprocess.run(['bash', '-n'], input=t, text=True, capture_output=True).returncode, 0, t[-2000:])
             self.assertNotIn(KEY, t)
         self.assertNotIn('BEGIN OPENSSH PRIVATE KEY', rt, 'the job key stays on the runner')
-        self.assertIn(f'/usr/local/sbin/storageforge-job test {jid}', items[2]['script'])
+        self.assertEqual(items[2]['script'], f'/usr/local/sbin/storageforge-job init {jid} || rc=1\n'
+                                             f'/usr/local/sbin/storageforge-job test {jid} || rc=1\nexit ${{rc:-0}}\n')
+
+    def test_two_hosts_that_hold_each_others_repository_make_both_after_both_scripts(self):
+        """Each job key is new on each apply and its repository host allows it in at the end of its own script, so with each host the
+        other's repository host, no order of the two scripts lets an init inside them reach the other: the job tests make them."""
+        self.kh.write_text(f'10.0.0.6 {PUB}\n10.0.0.5 {PUB}\n')
+        back = {'method': 'backup', 'src': {'host': 'backup01', 'path': '/srv/backup/photos'}, 'dst': {'host': 'nas01', 'path': '/mnt/backup/b01'},
+                'options': {'tool': 'borg', 'repo_kind': 'host', 'key_secret': 'RESTIC-PHOTOS', 'keep': {}}}
+        p, items = self.items('apply', step('borg', 'host', keep={}), back)
+        a, b = f'p{p["id"]}-s1', f'p{p["id"]}-s2'
+        self.assertEqual([(it['host'], it['kind'], it['phase']) for it in items],
+                         [('backup01', 'jobs', 0), ('nas01', 'jobs', 0), ('backup01', 'job-test', 2), ('nas01', 'job-test', 2)])
+        for it in items[:2]:
+            self.assertNotIn('"$SELF_BIN" init p', it['script'])
+        self.assertIn(f'storageforge-job init {b} || rc=1', items[2]['script'])
+        self.assertIn(f'storageforge-job init {a} || rc=1', items[3]['script'])
+
+    def test_a_retention_job_is_tested_after_the_job_test_made_its_repository(self):
+        p, items = self.items('apply', step('restic', 'host', append_only=True))
+        jid = f'p{p["id"]}-s1'
+        tests = [(it['host'], it['phase'], it['script']) for it in items if it['kind'] == 'job-test']
+        self.assertEqual([(h, ph) for h, ph, _ in tests], [('nas01', 2), ('backup01', 3)])
+        self.assertIn(f'init {jid} || rc=1', tests[0][2])
+        self.assertIn(f'test {jid}-retain || rc=1', tests[1][2])
 
     def test_borg_needs_borg_on_the_repository_host_and_the_deploy_never_installs_it(self):
         _, items = self.items('apply', step('borg', 'host'))

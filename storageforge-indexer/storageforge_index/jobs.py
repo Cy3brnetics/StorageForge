@@ -774,13 +774,17 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
                        f'fi\n')
             out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
             return ''.join(out)
-        out.append(f'  out=$("$SELF_BIN" init {jid} 2>&1); rc=$?\n'
-                   f'  case $rc in\n'
-                   f'    0) ok {q(where + ": ")}"$(tail -n 1 <<<"$out")" ;;\n'
-                   f'    3) conflict "$(tail -n 1 <<<"$out")" ;;\n'
-                   f'    *) conflict {q("the " + where + ": ")}"$(tail -n 3 <<<"$out" | tr \'\\n\' \' \')" ;;\n'
-                   f'  esac\n'
-                   f'fi\n')
+        if s.get('repo_server'):    # its key is new and the repository host allows it in at the end of its own script
+            out.append(f'  info {q("the " + where + " is made, when none is there, by the job test after every host of this plan is done")}\n'
+                       f'fi\n')
+        else:
+            out.append(f'  out=$("$SELF_BIN" init {jid} 2>&1); rc=$?\n'
+                       f'  case $rc in\n'
+                       f'    0) ok {q(where + ": ")}"$(tail -n 1 <<<"$out")" ;;\n'
+                       f'    3) conflict "$(tail -n 1 <<<"$out")" ;;\n'
+                       f'    *) conflict {q("the " + where + ": ")}"$(tail -n 3 <<<"$out" | tr \'\\n\' \' \')" ;;\n'
+                       f'  esac\n'
+                       f'fi\n')
     else:
         out.append(f'[[ -s {q(keyfile)} ]] && ok {q(keyfile + " holds the repository key " + name + " (root only)")} '
                    f'|| missing {q("would write " + keyfile + " from the vault secret " + name + ", root only: an apply brings it on the runner stdin")}\n')
@@ -937,10 +941,7 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
     backends = sources | compressors | repos
     order = sorted(backends) + sorted(runners - backends) + sorted(before - backends - runners)
     serving = sorted(backends | runners)
-    # a host that runs a backup job into another host's repository goes after it, unless something else needs it first: its init
-    # reaches that repository through the serve conf and the key line the repository host's script puts there
-    late = {s['runner'] for s in sp if s.get('repo_server')} - repos - compressors - {s['source'] for s in sp if not s['local']}
-    phase = {h: 0 if h in backends and h not in late else 1 for h in order}    # serve configs and keys go first: runners test them
+    phase = {h: 0 if h in backends else 1 for h in order}    # serve configs and keys go first: runners test them
     # a backup job's repository key: released by the vault for its runner and the step kind backup when the run starts, after the
     # signed request, and recorded as plan-repokey, so a rotation never gives the vault a value the repository does not accept. A
     # backend's credentials come the same way, as themselves ('file', recorded as plan): a credential can be rotated
@@ -986,11 +987,21 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
                       'kind': 'jobs', 'ref': ref, 'mode': mode, 'phase': phase[h],
                       **({'data': secretstore.stream(db, h, wants[h], token)} if carried else {}), **({'on_ok': done} if mode == 'apply' else {})})
     if mode == 'apply':
+        # A backup job into another host's repository makes it here, once every host's script has run: its key is new on each apply,
+        # and the repository host allows it in only at the end of its own script, which may also run a job into this host (BK-08).
+        # A retention job looks at that repository, so its test comes after.
         for h in sorted(runners):      # a backup job's test opens its repository with the key the deploy brought
-            remote = [s['id'] for s in sp if s['runner'] == h and (not s['local'] or s.get('compressor') or s.get('backup'))]
+            made = [s['id'] for s in sp if s['runner'] == h and s.get('repo_server')]
+            remote = [s['id'] for s in sp if s['runner'] == h and not s.get('retain_of') and (not s['local'] or s.get('compressor') or s.get('backup'))]
             if remote:
                 items.append({'host': h, 'kind': 'job-test', 'ref': ref, 'mode': 'apply', 'phase': 2,
-                              'script': ''.join(f'{deploy.JOBBIN} test {j} || rc=1\n' for j in remote) + 'exit ${rc:-0}\n'})
+                              'script': ''.join(f'{deploy.JOBBIN} init {j} || rc=1\n' for j in made)
+                              + ''.join(f'{deploy.JOBBIN} test {j} || rc=1\n' for j in remote) + 'exit ${rc:-0}\n'})
+        for h in sorted(runners):
+            retain = [s['id'] for s in sp if s['runner'] == h and s.get('retain_of')]
+            if retain:
+                items.append({'host': h, 'kind': 'job-test', 'ref': ref, 'mode': 'apply', 'phase': 3,
+                              'script': ''.join(f'{deploy.JOBBIN} test {j} || rc=1\n' for j in retain) + 'exit ${rc:-0}\n'})
     return items
 
 

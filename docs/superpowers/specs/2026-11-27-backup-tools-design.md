@@ -460,8 +460,10 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   tried in order with an ssh to the repository host that the forced command answers by starting its server, which ends with no input:
   only ssh's own exit 255 means the route failed. The route's address goes to ssh as `-o HostName=`, so the words that name the repository
   keep the scanned address and Borg never takes it for a moved repository. A repository host with no pinned host key is refused at deploy
-  and in the check. The host that runs a host kind job goes after its repository host (phase 1), unless it is itself a repository host or
-  the source of a job from elsewhere. The forced command logs what it was asked with `logger` when it runs as root.
+  and in the check. The host that runs a host kind job does not make the repository in its own script: its key is new on each apply and the
+  repository host allows it in only at the end of its script, so the job test (phase 2, after every host's script) runs `init` and
+  then `test`, and a retention job's test comes after that (phase 3). Two hosts that each hold the other's repository work in one
+  apply. The forced command logs what it was asked with `logger` when it runs as root.
 - As built in BK-08, append-only: the retention job `ID-retain` is made only for a step with a retention. It is a local job on the
   repository folder whose conf names the job it serves (`RETAIN_OF`), so its tag, archive prefix and host name are that job's; it never
   backs up, makes no repository (the job's runner does, through the server; its apply only looks) and has no serve conf, pre or post
