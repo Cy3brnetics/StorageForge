@@ -764,6 +764,8 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
     if kind == 'backend':
         say('note', 'an object lock or bucket versioning on the backend protects the repository from a host that was taken over; '
                     'StorageForge does not set it')
+        if o['backend'] == 'rclone':        # restic and Kopia start rclone on the runner for an rclone remote
+            say(*package_check(conn, sh, 'rclone'))
     else:
         rh = sh if kind == 'local' else find_host(hs, s['dst']['host'])
         repo = s['dst']['path']

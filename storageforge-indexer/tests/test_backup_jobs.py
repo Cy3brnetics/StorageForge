@@ -103,7 +103,6 @@ class Specs(Base):
         self.conn.execute("INSERT INTO deploy_access (host, state, updated_at) VALUES ('backup01', 'ready', 1)")
         _host(self.conn, 'backup01', '10.0.0.6')
         for s, words in ((step('restic', 'host'), 'another StorageForge host comes with BK-08'),
-                         (step('restic', 'backend'), 'a storage service comes with BK-06'),
                          (step(key_mode='run', schedule='30 2 * * *'), 'released at each run comes with BK-09')):
             with self.subTest(words), self.assertRaises(ValueError) as cm:
                 self.specs(s)
@@ -304,6 +303,127 @@ class Stale(Base):
         row = next(j for j in jobs.overview(self.conn, now) if j['id'] == jid)
         self.assertEqual((row['state'], row['period']), ('stale', 86400))
         self.assertEqual(alerts._job_problems(self.conn)[f'job-stale:{jid}'][0], 'job-stale')
+
+
+S3_ID, S3_KEY = 'AKIA-ID-never-a-word', 's3-SECRET-never-a-word'
+GCS_JSON = '{"type":"service_account","private_key":"gcs-PRIVATE-never-a-word"}'
+RCLONE_LINES = '[whatever]\ntype = s3\naccess_key_id = rc-ID\nsecret_access_key = rc-SECRET-never-a-word'
+
+
+class Backend(Base):
+    """BK-06: a backup step into a storage service. restic's and Kopia's backends, the credential names each allows, and the credentials
+    brought from the vault on the runner's stdin into the job's own root-only files (the env file, the GCS and rclone files), named and
+    never shown; Borg refused."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (('S3-ID', S3_ID), ('S3-KEY', S3_KEY), ('GCS-JSON', GCS_JSON)):
+            self.v.store_credential(name, 'secret', value, made={'origin': 'given'})
+        self.v.store_credential('RCLONE-CONF', 'secret', RCLONE_LINES, made={'origin': 'given'})
+
+    def items(self, mode, *steps):
+        p = self.save(*steps)
+        return p, jobs.deploy_items(self.db, self.conn, p, mode, 'https://sf.example', 'test')
+
+    def test_a_backend_step_becomes_a_job_whose_conf_names_the_backend_and_the_secrets_only(self):
+        sp = self.specs(step('restic', 'backend'))[0]
+        jid = sp['id']
+        self.assertEqual((sp['runner'], sp['source'], sp['local'], sp['dst'], sp['dst_mount']), ('nas01', 'nas01', True, '', '/'))
+        self.assertEqual(sp['name'], 'backup nas01:/srv/photos -> restic s3:s3.example.com/photos/nas01')
+        bk = sp['backup']
+        self.assertEqual((bk['kind'], bk['backend'], bk['where']), ('backend', 's3', 's3.example.com/photos/nas01'))
+        self.assertEqual(bk['credentials'], [{'env': 'AWS_ACCESS_KEY_ID', 'secret': 'S3-ID'}, {'env': 'AWS_SECRET_ACCESS_KEY', 'secret': 'S3-KEY'}])
+        conf = jobs.conf_text(sp, None)
+        for line in ('REPO_KIND=backend', 'BACKEND=s3', 'REPO=s3:s3.example.com/photos/nas01', "DST=''", 'DST_MOUNT=/'):
+            self.assertIn(line + '\n', conf)
+        files, _ = jobs.units(sp)
+        self.assertNotIn('RequiresMountsFor', files[f'sf-job-{jid}.service'])
+        kopia = self.specs(step('kopia', 'backend', backend='b2', backend_where='photos:nas01',
+                                credentials=[{'env': 'B2_KEY_ID', 'secret': 'S3-ID'}, {'env': 'B2_KEY', 'secret': 'S3-KEY'}]))[0]
+        self.assertIn("KOPIA_STORAGE=(b2 --bucket=photos --prefix=nas01/)\n", jobs.conf_text(kopia, None))
+        for value in (S3_ID, S3_KEY):
+            self.assertNotIn(value, conf + json.dumps(sp) + jobs.conf_text(kopia, None))
+
+    def test_borg_cannot_use_a_backend(self):
+        with self.assertRaises(ValueError) as cm:
+            self.specs(step('borg', 'backend'))
+        self.assertIn(backuptools.BORG_BACKEND, str(cm.exception))
+
+    def test_a_credential_off_the_backends_list_is_refused(self):
+        for env in ('LD_PRELOAD', 'PATH', 'BORG_RSH', 'B2_KEY'):
+            with self.subTest(env), self.assertRaises(ValueError) as cm:
+                self.specs(step('restic', 'backend', credentials=[{'env': env, 'secret': 'S3-ID'}]))
+            self.assertIn('is not a credential restic takes for s3', str(cm.exception))
+
+    def test_a_report_says_which_files_an_apply_writes_and_brings_nothing(self):
+        p, items = self.items('report', step('restic', 'backend'))
+        jid = f'p{p["id"]}-s1'
+        self.assertEqual([(it['host'], it['args'], 'data' in it) for it in items], [('nas01', [], False)])
+        text = items[0]['script']
+        self.assertIn(f'would write /etc/storageforge/jobs/{jid}.env from the vault secrets S3-ID and S3-KEY (AWS_ACCESS_KEY_ID and '
+                      'AWS_SECRET_ACCESS_KEY), root only', text)
+        self.assertIn('would create a restic repository at s3:s3.example.com/photos/nas01', text)
+        self.assertIn('an apply removes the copies of its credentials under /run/storageforge/secrets', text)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0, text[-2000:])
+
+    def test_an_apply_streams_the_credentials_and_records_them_as_rotatable(self):
+        p, items = self.items('apply', step('restic', 'backend'))
+        jid = f'p{p["id"]}-s1'
+        runner = next(it for it in items if it['kind'] == 'jobs')
+        self.assertEqual(runner['args'], ['--apply', '--secrets-stdin'])
+        data = b''.join(runner['data'])
+        for name, value in (('RESTIC-PHOTOS', KEY), ('S3-ID', S3_ID), ('S3-KEY', S3_KEY)):
+            self.assertIn(name.encode() + b' ' + base64.b64encode((value + '\n').encode()) + b'\n', data)
+        got = {r[0]: (r[1], r[2]) for r in self.conn.all("SELECT name, step, how FROM secret_deliveries WHERE host = 'nas01'")}
+        self.assertEqual(got, {'RESTIC-PHOTOS': ('backup', 'plan-repokey'), 'S3-ID': ('backup', 'plan'), 'S3-KEY': ('backup', 'plan')})
+        self.assertEqual([h['sends'] for h in secretstore.rotate_plan(self.conn, 'S3-KEY')['hosts']], [True], 'a credential can be rotated')
+        text = runner['script']
+        self.assertIn(f'bk_creds_in /etc/storageforge/jobs/{jid}.env AWS_ACCESS_KEY_ID S3-ID AWS_SECRET_ACCESS_KEY S3-KEY || bk_ok=0', text)
+        self.assertLess(text.index('bk_creds_in'), text.index(f'"$SELF_BIN" init {jid}'))
+        self.assertLess(text.index('bk_creds_in'), text.index('\nbk_keys_drop\n'))
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        spec = self.conn.scalar('SELECT spec_json FROM jobs WHERE job_id = :j', {'j': jid})
+        test = next(it for it in items if it['kind'] == 'job-test')
+        for value in (KEY, S3_ID, S3_KEY):
+            for where in (text, json.dumps(p), spec, test['script']):
+                self.assertNotIn(value, where)
+            self.assertEqual(self.everywhere(value), [], 'sealed in the vault, and nowhere else in the database')
+
+    def test_gcs_and_rclone_credentials_are_files_and_rclone_is_installed(self):
+        _, items = self.items('apply', step('restic', 'backend', backend='gs', backend_where='photos:nas01',
+                                            credentials=[{'env': 'GOOGLE_APPLICATION_CREDENTIALS', 'secret': 'GCS-JSON'}]))
+        text = next(it for it in items if it['kind'] == 'jobs')['script']
+        self.assertRegex(text, r'bk_cred_file GCS-JSON /etc/storageforge/jobs/p\d+-s1\.gcs\.json GOOGLE_APPLICATION_CREDENTIALS \|\| bk_ok=0')
+        self.assertNotIn('bk_creds_in /etc', text, 'no env file for a credential that is a file')
+        self.assertNotIn('need_cmd rclone', text)
+        _, items = self.items('apply', step('kopia', 'backend', backend='rclone', backend_where='gdrive:backup/nas01',
+                                            credentials=[{'env': 'RCLONE_CONFIG_SECRET', 'secret': 'RCLONE-CONF'}]))
+        text = next(it for it in items if it['kind'] == 'jobs')['script']
+        self.assertRegex(text, r'bk_cred_file RCLONE-CONF /etc/storageforge/jobs/p\d+-s1\.rclone\.conf RCLONE_CONFIG_SECRET gdrive \|\| bk_ok=0')
+        self.assertIn('need_cmd rclone', text, 'restic and Kopia start rclone on the runner')
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        data = b''.join(next(it for it in items if it['kind'] == 'jobs')['data'])
+        self.assertIn(b'RCLONE-CONF ' + base64.b64encode((RCLONE_LINES + '\n').encode()), data)
+
+    def test_a_job_that_no_longer_takes_credentials_loses_their_files(self):
+        _, items = self.items('apply', step())
+        text = next(it for it in items if it['kind'] == 'jobs')['script']
+        self.assertRegex(text, r'bk_cred_gone /etc/storageforge/jobs/p\d+-s1\.env /etc/storageforge/jobs/p\d+-s1\.gcs\.json '
+                               r'/etc/storageforge/jobs/p\d+-s1\.rclone\.conf\n')
+
+    def test_a_refused_credential_says_why_and_shows_nothing(self):
+        self.v.store_credential('S3-KEY', 'secret', S3_KEY, made={'origin': 'given'},
+                                policy={'steps': ['tailscale'], 'hosts': [], 'platforms': [], 'sensitive': False})
+        _, items = self.items('apply', step('restic', 'backend'))
+        data = b''.join(next(it for it in items if it['kind'] == 'jobs')['data'])
+        self.assertIn(b'REFUSED S3-KEY ', data)
+        self.assertNotIn(base64.b64encode((S3_KEY + '\n').encode()), data)
+
+    def test_the_check_says_the_deploy_installs_rclone_for_an_rclone_backend(self):
+        s = step('restic', 'backend', backend='rclone', backend_where='gdrive:backup', credentials=[{'env': 'RCLONE_CONFIG_SECRET', 'secret': 'RCLONE-CONF'}])
+        got = moves.check(self.conn, moves.normalize(plan(s, name='p')))
+        texts = [it['text'] for it in got['steps'][0]['items']]
+        self.assertTrue(any('rclone' in t and 'nas01' in t for t in texts), texts)
 
 
 # ── storageforge-job itself, with stand-in tools ────────────────────
@@ -561,6 +681,37 @@ class Program(unittest.TestCase):
         self.assertEqual(m[2], s['src'])
         self.assertEqual(calls[0]['argv'][-1], s['src'], 'the folder, as the repository knows it')
 
+    def backend_spec(self, tool, backend, where, creds):
+        s = self.spec(tool)
+        s.update(backup=backuptools.validate({**s['backup'], 'kind': 'backend', 'backend': backend, 'where': where, 'credentials': creds}), dst='')
+        return s
+
+    def test_a_backend_job_gives_its_credentials_to_the_tool_only(self):
+        """BK-06: the env file's names on the backend's list reach the tool's environment, never a word, a line or the run line."""
+        s = self.backend_spec('restic', 's3', 's3.example.com/photos/nas01',
+                              [{'env': 'AWS_ACCESS_KEY_ID', 'secret': 'S3-ID'}, {'env': 'AWS_SECRET_ACCESS_KEY', 'secret': 'S3-KEY'}])
+        self.install(s)
+        (self.etc / 'jobs' / 'p1-s1.env').write_text(f'AWS_ACCESS_KEY_ID={S3_ID}\nAWS_SECRET_ACCESS_KEY={S3_KEY}\nLD_PRELOAD=/tmp/x.so\n')
+        self.answer('restic', RESTIC_SUMMARY)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        env = calls[0]['env']
+        self.assertEqual((env['RESTIC_REPOSITORY'], env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']),
+                         ('s3:s3.example.com/photos/nas01', S3_ID, S3_KEY))
+        self.assertNotIn('LD_PRELOAD', env)
+        for value in (S3_ID, S3_KEY):
+            self.assertNotIn(value, '\0'.join(w for c in calls for w in c['argv']) + r.stdout + r.stderr + json.dumps(self.runs()))
+
+    def test_a_kopia_job_on_an_rclone_remote_names_its_rclone_file(self):
+        s = self.backend_spec('kopia', 'rclone', 'gdrive:backup/nas01', [{'env': 'RCLONE_CONFIG_SECRET', 'secret': 'RCLONE-CONF'}])
+        self.install(s)
+        (self.etc / 'jobs' / 'p1-s1.rclone.conf').write_text('[gdrive]\ntype = drive\n')
+        self.answer('kopia', KOPIA_CREATE)
+        r, calls = self.sj('run', 'p1-s1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls[0]['argv'][3:7], ['repository', 'connect', 'rclone', '--remote-path=gdrive:backup/nas01'])
+        self.assertEqual(calls[0]['env']['RCLONE_CONFIG'], str(self.etc / 'jobs' / 'p1-s1.rclone.conf'))
+
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')
 class KeyIn(unittest.TestCase):
@@ -636,6 +787,101 @@ class KeyIn(unittest.TestCase):
         self.assertIn('problems=1', r.stdout, r.stdout + r.stderr)
         self.assertTrue((d / 'RESTIC-PHOTOS').exists(), 'kept for the job that could not write its file')
         self.assertIn(f'{d}/RESTIC-PHOTOS stays', r.stdout)
+
+
+@unittest.skipUnless(shutil.which('bash'), 'needs bash')
+class CredsIn(unittest.TestCase):
+    """BK-06 in the deploy script: a backend's credentials from where sf_secrets_in put them into the job's own root-only files (NAME=value
+    lines of the env file, the GCS file, the rclone file under the remote's name), only when they differ, never shown; their copies under
+    /run go once every job has them, as the repository key's do (the owner's BK-05 checkpoint)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sf-bk06-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.d, self.jobsd = self.tmp / 'secrets', self.tmp / 'etc' / 'jobs'
+        self.d.mkdir()
+        self.jobsd.mkdir(parents=True)
+
+    def run_body(self, body):
+        script = ('set -uo pipefail\nAPPLY=1 WANT=()\n' + jobs.HOST_FUNCS.split('ETC=/etc/storageforge')[0] + jobs.BACKUP_FUNCS
+                  + body + 'echo "problems=$PROBLEMS"\n')
+        r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=30, env={**os.environ, 'SF_SECRET_DIR': str(self.d)})
+        for value in (S3_ID, S3_KEY, 'gcs-PRIVATE', 'rc-SECRET'):
+            self.assertNotIn(value, r.stdout + r.stderr)
+        return r
+
+    def test_the_env_file_holds_one_line_per_credential_root_only_and_is_rewritten_only_when_it_differs(self):
+        (self.d / 'S3-ID').write_text(S3_ID + '\n')
+        (self.d / 'S3-KEY').write_text(S3_KEY + '\n')
+        env = self.jobsd / 'p1-s1.env'
+        body = f'bk_creds_in {shlex.quote(str(env))} AWS_ACCESS_KEY_ID S3-ID AWS_SECRET_ACCESS_KEY S3-KEY\n'
+        r = self.run_body(body + 'bk_keys_drop\n')
+        self.assertIn('problems=0', r.stdout, r.stdout + r.stderr)
+        self.assertEqual(env.read_text(), f'AWS_ACCESS_KEY_ID={S3_ID}\nAWS_SECRET_ACCESS_KEY={S3_KEY}\n')
+        self.assertEqual(oct(env.stat().st_mode & 0o777), '0o600')
+        self.assertFalse((self.d / 'S3-ID').exists() or (self.d / 'S3-KEY').exists(), 'one copy stays on the host')
+        r = self.run_body(body)
+        self.assertIn('problems=0', r.stdout, 'a credential that did not come leaves the file as it was')
+        self.assertIn('stays as it was', r.stdout)
+        self.assertEqual(env.read_text(), f'AWS_ACCESS_KEY_ID={S3_ID}\nAWS_SECRET_ACCESS_KEY={S3_KEY}\n')
+        (self.d / 'S3-ID').write_text(S3_ID + '\n')
+        (self.d / 'S3-KEY').write_text(S3_KEY + '\n')
+        r = self.run_body(body)
+        self.assertIn('ok', r.stdout)
+        self.assertNotIn('wrote', r.stdout)
+        env.unlink()
+        (self.d / 'S3-KEY').unlink()
+        r = self.run_body(body + 'bk_keys_drop\n')
+        self.assertIn('problems=1', r.stdout)
+        self.assertIn('S3-KEY', r.stdout)
+        self.assertFalse(env.exists())
+        self.assertTrue((self.d / 'S3-ID').exists(), 'a copy stays while its job has no file')
+
+    def test_a_credential_of_several_lines_is_not_an_environment_value(self):
+        (self.d / 'S3-ID').write_text(S3_ID + '\nLD_PRELOAD=/tmp/x.so\n')
+        env = self.jobsd / 'p1-s1.env'
+        r = self.run_body(f'bk_creds_in {shlex.quote(str(env))} AWS_ACCESS_KEY_ID S3-ID\nbk_keys_drop\n')
+        self.assertIn('problems=1', r.stdout)
+        self.assertIn('more than one line', r.stdout)
+        self.assertFalse(env.exists())
+        self.assertEqual(list(self.jobsd.iterdir()), [], 'no temporary file is left')
+        self.assertTrue((self.d / 'S3-ID').exists())
+
+    def test_a_value_without_its_last_line_break_still_ends_its_line(self):
+        (self.d / 'A').write_text('one')
+        (self.d / 'B').write_text('two')
+        env = self.jobsd / 'p1-s1.env'
+        self.run_body(f'bk_creds_in {shlex.quote(str(env))} AWS_ACCESS_KEY_ID A AWS_SECRET_ACCESS_KEY B\n')
+        self.assertEqual(env.read_text(), 'AWS_ACCESS_KEY_ID=one\nAWS_SECRET_ACCESS_KEY=two\n')
+
+    def test_the_gcs_file_is_the_secret_as_it_is(self):
+        (self.d / 'GCS-JSON').write_text(GCS_JSON + '\n')
+        f = self.jobsd / 'p1-s1.gcs.json'
+        r = self.run_body(f'bk_cred_file GCS-JSON {shlex.quote(str(f))} GOOGLE_APPLICATION_CREDENTIALS\nbk_keys_drop\n')
+        self.assertIn('problems=0', r.stdout, r.stdout + r.stderr)
+        self.assertEqual(f.read_text(), GCS_JSON + '\n')
+        self.assertEqual(oct(f.stat().st_mode & 0o777), '0o600')
+        self.assertFalse((self.d / 'GCS-JSON').exists())
+
+    def test_the_rclone_file_is_the_remote_of_the_address_with_the_secrets_lines(self):
+        (self.d / 'RCLONE-CONF').write_text(RCLONE_LINES + '\n')
+        f = self.jobsd / 'p1-s1.rclone.conf'
+        r = self.run_body(f'bk_cred_file RCLONE-CONF {shlex.quote(str(f))} RCLONE_CONFIG_SECRET gdrive\n')
+        self.assertIn('problems=0', r.stdout, r.stdout + r.stderr)
+        self.assertEqual(f.read_text(), '[gdrive]\ntype = s3\naccess_key_id = rc-ID\nsecret_access_key = rc-SECRET-never-a-word\n')
+        (self.d / 'RCLONE-CONF').write_text('access_key_id = rc-ID\n')
+        r = self.run_body(f'bk_cred_file RCLONE-CONF {shlex.quote(str(f))} RCLONE_CONFIG_SECRET gdrive\n')
+        self.assertIn('problems=1', r.stdout)
+        self.assertIn('type =', r.stdout)
+        self.assertIn('rc-SECRET', f.read_text(), 'the file it had stays')
+
+    def test_files_a_job_no_longer_takes_are_removed(self):
+        a, b = self.jobsd / 'p1-s1.env', self.jobsd / 'p1-s1.gcs.json'
+        a.write_text('AWS_ACCESS_KEY_ID=x\n')
+        r = self.run_body(f'bk_cred_gone {shlex.quote(str(a))} {shlex.quote(str(b))}\n')
+        self.assertIn('problems=0', r.stdout)
+        self.assertFalse(a.exists())
+        self.assertIn(f'removed {a}', r.stdout)
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')

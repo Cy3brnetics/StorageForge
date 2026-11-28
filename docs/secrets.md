@@ -41,7 +41,7 @@ A step names the secret in its form (the `secret` field of `tailscale`, `netbird
 1. When the run on that host starts, and not before, StorageForge releases each secret the plan's steps on that host name, for that host and that step. With the key enclave, the enclave checks the policy, takes a step-up for a sensitive secret, limits how often one secret leaves (60 times a minute), and writes the release into the audit log itself.
 2. The values go to the host on the signed runner's standard input, after the signed request, as base64 lines. They are not part of what is signed, so they are not in the request either.
 3. The plan's script, started with `--secrets-stdin`, writes each to `/run/storageforge/secrets/NAME` before its first step: `/run` is memory, the folder is mode 700, the file mode 600, and both are gone at reboot. `printf` is a shell builtin and `base64` reads a pipe, so the value is on no command line.
-4. The step reads the file there, as it reads what `vault send-secret` writes. A backup job's deploy copies its repository key into the job's root-only file and then removes the copy under `/run/storageforge/secrets`, so one copy stays on the host; other steps' secrets are left as they were.
+4. The step reads the file there, as it reads what `vault send-secret` writes. A backup job's deploy copies its repository key, and the credentials of a storage service, into the job's root-only files and then removes their copies under `/run/storageforge/secrets`, so one copy stays on the host; other steps' secrets are left as they were.
 
 A secret the vault would not release (its policy names other hosts, it is marked sensitive and nobody stepped up, the vault is locked, it does not exist) is said in the run's output as a conflict on that host, with the reason, and the step that needed it stops there.
 
@@ -80,7 +80,7 @@ A repository key is never rotated. A secret a `restore-test` or `backup` step us
 
 The new value is shown once, as when the secret was made. A host that cannot be reached by a signed run (not set up for deploys) blocks the rotation before anything is sent, and the dry run says which. A rotation takes `deploy.apply` as well as `keys.manage`, since it runs as root on each host.
 
-What a rotation does not do: tell the service that uses the secret. A service that read the old value at start keeps it until it reads the file again, and a file a `secret-file` step wrote gets the new value the next time that plan is applied. A secret a person gave is rotated with the new value on standard input: `vault secret-rotate NAME --apply --given`, with `--lines` as well for a secret of several lines.
+What a rotation does not do: tell the service that uses the secret. A service that read the old value at start keeps it until it reads the file again, and a file a `secret-file` step wrote gets the new value the next time that plan is applied. So does a backup job's storage credential: the job keeps it in its own files and has no copy under `/run` to replace, so apply its Moves plan again after rotating it. A secret a person gave is rotated with the new value on standard input: `vault secret-rotate NAME --apply --given`, with `--lines` as well for a secret of several lines.
 
 ## Removing
 

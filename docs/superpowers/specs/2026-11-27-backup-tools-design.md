@@ -441,6 +441,12 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   maintenance runs at most weekly, and a job that is not the repository's owner notes it and goes on. The plan's dry run opens the
   repository only for a job whose conf on the host is the one the plan would write, with the key already there; otherwise it says what
   an apply would do. A repository that a run finds gone fails the run: only an apply makes one.
+- As built in BK-06: the deploy script writes the credential files (`bk_creds_in`, `bk_cred_file`), not `storageforge-job`, as it writes
+  the key file; BK-07's `reload-secrets` can carry the same functions. The step has no plain rclone options, so `ID.rclone.conf` is
+  `[REMOTE]` (the remote of the address) followed by the secret's lines without their own section headers, and needs a `type =`
+  line; it is not a copy of `rclone.rc_config`. A credential that goes into the env file must be one line. The credentials' copies
+  under `/run/storageforge/secrets` are removed with the key's (the owner's BK-05 decision), and a credential file the job no longer
+  takes is removed at the next apply.
 
 ### Retention, dry run and the run
 

@@ -284,14 +284,14 @@ class Check(unittest.TestCase):
         self.assertEqual(got['crit'], sum(1 for it in got['steps'][0]['items'] if it['level'] == 'crit'))
 
     def test_the_jobs_deploy_refuses_a_kind_it_does_not_make_yet(self):
-        """BK-05 deploys the local kind (test_backup_jobs); another host and a backend come with BK-08 and BK-06."""
-        pid = moves.save_plan(self.conn, plan(step('restic', 'backend')), 'test')
+        """BK-05 and BK-06 deploy the local and backend kinds (test_backup_jobs); another host comes with BK-08."""
+        pid = moves.save_plan(self.conn, plan(step('restic', 'host')), 'test')
         saved = moves.get_plan(self.conn, pid)
         self.assertEqual(saved['steps'][0]['method'], 'backup', 'saved')
         for mode in ('report', 'apply'):
             with self.assertRaises(ValueError) as cm:
                 jobs.deploy_items(self.db, self.conn, saved, mode, None, 'test')
-            self.assertIn('a repository on a storage service comes with BK-06', str(cm.exception))
+            self.assertIn('a repository on another StorageForge host comes with BK-08', str(cm.exception))
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM jobs'), 0, 'nothing stored')
 
     def test_the_downloadable_script_reports_a_backup_step_and_never_runs_it(self):

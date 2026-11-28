@@ -167,14 +167,13 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
     return out
 
 
-BACKUP_LATER = {'host': 'a repository on another StorageForge host comes with BK-08',
-                'backend': 'a repository on a storage service comes with BK-06'}
+BACKUP_LATER = {'host': 'a repository on another StorageForge host comes with BK-08'}
 
 
 def _backup_later(s: dict) -> None:
     """A backup step of a kind the jobs deploy does not make yet: refused with the item that brings it, so it can be saved and checked."""
     o, why = s['options'], None
-    if o['repo_kind'] != 'local':
+    if o['repo_kind'] in BACKUP_LATER:
         why = BACKUP_LATER[o['repo_kind']]
     elif o['key_mode'] == 'run':
         why = 'a repository key released at each run comes with BK-09'
@@ -185,12 +184,13 @@ def _backup_later(s: dict) -> None:
 def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set) -> dict:
     """A backup step as a job: it runs on the host that holds the folder, which is its source too, so its pre and post commands and its
     btrfs snapshot go through the serve conf there as a local job's do. 'backup' is the adapter's job (backuptools.validate), with the
-    name of the vault secret that is its repository key, never a value."""
+    name of the vault secret that is its repository key and, for a backend, the names of the vault secrets its credentials are, never a
+    value. A backend has no folder on the host: its dst is empty and nothing waits for a mount."""
     o, jid = s['options'], job_id(plan['id'], s['id'])
     try:
         bk = backuptools.validate({
-            'id': jid, 'host': h['name'], 'tool': o['tool'], 'kind': o['repo_kind'], 'src': s['src']['path'], 'repo': s['dst']['path'],
-            'key_secret': o['key_secret'], 'keep': o['keep'], 'prune': o['prune'], 'check': o['check'], 'check_data': o['check_data'],
+            'id': jid, 'host': h['name'], 'tool': o['tool'], 'kind': o['repo_kind'], 'src': s['src']['path'], 'repo': s['dst'].get('path'),
+            'backend': o.get('backend'), 'where': o.get('backend_where'), 'credentials': o.get('credentials') or [], 'key_secret': o['key_secret'], 'keep': o['keep'], 'prune': o['prune'], 'check': o['check'], 'check_data': o['check_data'],
             'compression': o['compression'], 'excludes': s['excludes'], 'one_fs': o['one_fs'], 'append_only': o['append_only'],
             'key_mode': o['key_mode']})
     except ValueError as exc:
@@ -200,7 +200,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set) -> dict:
         'id': jid, 'plan_id': plan['id'], 'step': s['id'], 'method': 'backup',
         'name': f'backup {h["name"]}:{s["src"]["path"]} -> {moves.backup_place(s)}',
         'runner': h['name'], 'source': h['name'], 'local': True, 'src_host': h['ssh_host'], 'src_port': h['ssh_port'] or 22,
-        'src': s['src']['path'], 'dst': s['dst']['path'], 'dst_mount': dst.get('planned_mount') or dst.get('mount') or '/',
+        'src': s['src']['path'], 'dst': s['dst'].get('path') or '', 'dst_mount': dst.get('planned_mount') or dst.get('mount') or '/',
         'flags': 'onefs' if o['one_fs'] else '', 'excludes': s['excludes'], 'schedule': o['schedule'],
         'window': o['window'], 'bw_day': o['bwlimit'], 'bw_night': o['bwlimit_night'], 'night': o['night'],
         'pre': o['pre'], 'post': o['post'], 'snapshot': o['snapshot'], 'verify': None if o['check'] == 'none' else o['check'],
@@ -357,8 +357,9 @@ need() { command -v "$1" >/dev/null 2>&1 && ok "$1: $(command -v "$1")" || confl
 
 # Only in the script of a plan with a backup job: the secrets an apply brings on stdin (secretstore.BASH, carried whole), and the copy of
 # a repository key from there into the job's own root-only file, so its timer finds it with StorageForge gone. The value is never printed.
-# Once every backup job of the host has its key, bk_keys_drop removes the copies sf_secrets_in left, so one copy stays on the host (the
-# owner's BK-05 checkpoint); a key some job of this host could not write stays there for the next apply.
+# A backend's credentials go the same way into the job's env file (NAME=value lines) or its GCS or rclone file (bk_creds_in, bk_cred_file).
+# Once every backup job of the host has its key and credentials, bk_keys_drop removes the copies sf_secrets_in left, so one copy stays on
+# the host (the owner's BK-05 checkpoint); a key or credential some job of this host could not write stays there for the next apply.
 BACKUP_FUNCS = r"""
 BK_KEYS_IN=() BK_KEYS_KEEP=()
 bk_key_in() { # secret job-key-file: the repository key, from where sf_secrets_in put it, into the job's own file, root only, when it differs
@@ -372,12 +373,64 @@ bk_key_in() { # secret job-key-file: the repository key, from where sf_secrets_i
   elif [[ -s $2 ]]; then info "the repository key $1 did not come this time: $2 stays as it was"
   else conflict "the repository key $1 is not on this host: apply this plan from StorageForge, which brings it from the vault on the runner stdin"; return 1; fi
 }
-bk_keys_drop() { # after every backup job of this host: each key copied into its job file leaves /run, so one copy stays on the host
+bk_put() { # tmp dst what: tmp (0600, from mktemp) over dst when they differ, root only; tmp never stays. Names, never a value
+  if [[ -f $2 ]] && cmp -s -- "$1" "$2"; then rm -f -- "$1"; ok "$2 holds $3 (root only)"; return 0; fi
+  if chmod 0600 "$1" && mv -f -- "$1" "$2"; then durable "$2"; doing "wrote $2 ($3, root only)"; return 0; fi
+  rm -f -- "$1"; conflict "could not write $2"; return 1
+}
+bk_creds_in() { # env-file [NAME SECRET]...: a backend's credentials, from where sf_secrets_in put them, as NAME=value lines of the job's
+  # own root-only file, which storageforge-job reads line by line and never sources. Rewritten only when it differs
+  local dst=$1 d=/run/storageforge/secrets tmp i gone= names=() srcs=(); ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
+  shift; WANT+=("$dst")
+  while (($# >= 2)); do names+=("$1"); srcs+=("$d/$2"); [[ -r $d/$2 ]] || gone+=" $2"; shift 2; done
+  if [[ -n $gone ]]; then
+    if [[ -s $dst ]]; then info "the credential(s)$gone did not come this time: $dst stays as it was"; return 0; fi
+    conflict "the credential(s)$gone are not on this host: apply this plan from StorageForge, which brings them from the vault on the runner stdin"; return 1
+  fi
+  for i in "${!srcs[@]}"; do
+    if (($(grep -c '' -- "${srcs[$i]}") > 1)); then
+      conflict "the credential ${names[$i]} is more than one line: an environment value is one line, so $dst was not written"
+      BK_KEYS_KEEP+=("${srcs[@]}"); return 1
+    fi
+  done
+  tmp=$(mktemp "$dst.XXXXXX") || { conflict "could not write $dst"; BK_KEYS_KEEP+=("${srcs[@]}"); return 1; }
+  for i in "${!srcs[@]}"; do   # printf is a builtin and cat reads the file: the value is on no command line
+    { printf '%s=' "${names[$i]}"; cat -- "${srcs[$i]}"; [[ -z $(tail -c 1 -- "${srcs[$i]}") ]] || echo; } >>"$tmp" \
+      || { rm -f -- "$tmp"; conflict "could not write $dst"; BK_KEYS_KEEP+=("${srcs[@]}"); return 1; }
+  done
+  if bk_put "$tmp" "$dst" "the credentials ${names[*]}"; then BK_KEYS_IN+=("${srcs[@]}"); else BK_KEYS_KEEP+=("${srcs[@]}"); return 1; fi
+}
+bk_cred_file() { # secret file name [rclone-remote]: a credential that is a file, into the job's own root-only file when it differs. The
+  # GCS file is the secret as it is; the rclone file is the remote of the job's address with the secret's config lines under it
+  local d=/run/storageforge/secrets src tmp; ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
+  src=$d/$1; WANT+=("$2")
+  if [[ ! -r $src ]]; then
+    if [[ -s $2 ]]; then info "the credential $3 ($1) did not come this time: $2 stays as it was"; return 0; fi
+    conflict "the credential $3 ($1) is not on this host: apply this plan from StorageForge, which brings it from the vault on the runner stdin"; return 1
+  fi
+  if [[ -n ${4:-} ]] && ! grep -Eq '^[[:space:]]*type[[:space:]]*=' -- "$src"; then
+    conflict "the vault secret $1 has no type = line: an rclone remote needs its type, so $2 was not written"; BK_KEYS_KEEP+=("$src"); return 1
+  fi
+  tmp=$(mktemp "$2.XXXXXX") || { conflict "could not write $2"; BK_KEYS_KEEP+=("$src"); return 1; }
+  if [[ -n ${4:-} ]]; then { printf '[%s]\n' "$4"; grep -Ev '^[[:space:]]*\[' -- "$src" || true; } >"$tmp"; else cat -- "$src" >"$tmp"; fi \
+    || { rm -f -- "$tmp"; conflict "could not write $2"; BK_KEYS_KEEP+=("$src"); return 1; }
+  if bk_put "$tmp" "$2" "the credential $3 ($1)"; then BK_KEYS_IN+=("$src"); else BK_KEYS_KEEP+=("$src"); return 1; fi
+}
+bk_cred_gone() { # file...: credential files this job no longer takes go, so no old secret stays on the host
+  local f
+  for f in "$@"; do
+    [[ -e $f ]] || continue
+    rm -f -- "$f" && doing "removed $f: the job no longer takes those credentials" || conflict "could not remove $f"
+  done
+  return 0
+}
+bk_keys_drop() { # after every backup job of this host: each key and credential copied into its job's files leaves /run, so one copy
+  # stays on the host
   local f
   for f in ${BK_KEYS_IN[@]+"${BK_KEYS_IN[@]}"}; do
     [[ -e $f ]] || continue
-    if printf '%s\n' ${BK_KEYS_KEEP[@]+"${BK_KEYS_KEEP[@]}"} | grep -Fxq -- "$f"; then info "$f stays: a backup job here could not write its key file"; continue; fi
-    rm -f -- "$f" && doing "removed $f: the repository key stays only in its backup job file, root only" || conflict "could not remove $f"
+    if printf '%s\n' ${BK_KEYS_KEEP[@]+"${BK_KEYS_KEEP[@]}"} | grep -Fxq -- "$f"; then info "$f stays: a backup job here could not write its key or credential file"; continue; fi
+    rm -f -- "$f" && doing "removed $f: it stays only in its backup job's files, root only" || conflict "could not remove $f"
   done
 }
 """
@@ -491,6 +544,8 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
             parts.append('need zfs "ZFS snapshot streams"\n')
         for tool in sorted({s['backup']['tool'] for s in bks}):     # never installed by the deploy: the Toolbox records what it installs
             parts.append(f'need {tool} {q(f"backup jobs run it: install {moves.TOOL_LABEL[tool]} from the Toolbox")}\n')
+        if any(s['backup'].get('backend') == 'rclone' for s in bks):   # restic and Kopia start rclone for an rclone remote
+            parts.append(need_line('rclone'))
         if any(r.get('iface') for s in runner_specs for r in s.get('routes') or []):
             parts.append('ssh -G -o BindInterface=lo localhost >/dev/null 2>&1 && ok "ssh can bind to an interface" '
                          '|| conflict "this OpenSSH has no BindInterface: update it, or leave the interface out of the routes"\n')
@@ -584,19 +639,52 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
     return ''.join(parts)
 
 
+def _credential_files(bk: dict, jid: str) -> tuple[list, list, list]:
+    """A backend's credentials as the job's files take them: ([(NAME, secret)] for the env file, [(secret, file, NAME, rclone remote or
+    '')] for the credentials that are files, [the job's credential files it does not take]). Names of vault secrets only."""
+    base = f'/etc/storageforge/jobs/{jid}'
+    envs, files = [], []
+    for c in bk.get('credentials') or []:
+        if c['env'] in backuptools.FILE_CREDENTIALS:
+            remote = bk['where'].split(':', 1)[0] if c['env'] == 'RCLONE_CONFIG_SECRET' else ''
+            files.append((c['secret'], f'{base}.{backuptools.FILE_CREDENTIALS[c["env"]]}', c['env'], remote))
+        else:
+            envs.append((c['env'], c['secret']))
+    taken = {f for _, f, _, _ in files} | ({f'{base}.env'} if envs else set())
+    gone = [f for f in (f'{base}.env', *(f'{base}.{x}' for x in backuptools.FILE_CREDENTIALS.values())) if f not in taken]
+    return envs, files, gone
+
+
+def _and(words: list[str]) -> str:
+    return ', '.join(words[:-1]) + (' and ' if len(words) > 1 else '') + words[-1]
+
+
 def _backup_section(s: dict, conf: str, apply: bool) -> str:
-    """A backup job's repository key and repository. An apply copies the key the vault released into its root-only file and makes the
-    repository when none is there, never over one (storageforge-job init looks first). A report says what is there and, for a job
-    already deployed as this plan has it, what its retention would delete now; it opens the repository only with the key already on
-    the host, and brings none."""
+    """A backup job's repository key, its backend's credentials and its repository. An apply copies the key and the credentials the
+    vault released into the job's root-only files and makes the repository when none is there, never over one (storageforge-job init
+    looks first). A report says what is there and, for a job already deployed as this plan has it, what its retention would delete
+    now; it opens the repository only with the key already on the host, and brings none."""
     q = shlex.quote
     bk, jid = s['backup'], s['id']
-    keyfile, label, repo, name = f'/etc/storageforge/jobs/{jid}.repokey', moves.TOOL_LABEL[bk['tool']], bk['repo'], bk['key_secret']
+    keyfile, label, name = f'/etc/storageforge/jobs/{jid}.repokey', moves.TOOL_LABEL[bk['tool']], bk['key_secret']
+    repo = bk['repo'] or f'{bk["backend"]}:{bk["where"]}'
     where = f'{label} repository at {repo}'
+    envs, files, gone = _credential_files(bk, jid)
+    envfile = f'/etc/storageforge/jobs/{jid}.env'
     out = []
     if apply:
-        out.append(f'if bk_key_in {q(name)} {q(keyfile)}; then\n'
-                   f'  out=$("$SELF_BIN" init {jid} 2>&1); rc=$?\n'
+        if gone:
+            out.append(f'bk_cred_gone {" ".join(q(f) for f in gone)}\n')
+        if envs or files:
+            out.append(f'bk_ok=1\nbk_key_in {q(name)} {q(keyfile)} || bk_ok=0\n')
+            if envs:
+                out.append(f'bk_creds_in {q(envfile)} {" ".join(q(e) + " " + q(n) for e, n in envs)} || bk_ok=0\n')
+            for secret, f, env, remote in files:
+                out.append(f'bk_cred_file {q(secret)} {q(f)} {q(env)}{" " + q(remote) if remote else ""} || bk_ok=0\n')
+            out.append('if ((bk_ok)); then\n')
+        else:
+            out.append(f'if bk_key_in {q(name)} {q(keyfile)}; then\n')
+        out.append(f'  out=$("$SELF_BIN" init {jid} 2>&1); rc=$?\n'
                    f'  case $rc in\n'
                    f'    0) ok {q(where + ": ")}"$(tail -n 1 <<<"$out")" ;;\n'
                    f'    3) conflict "$(tail -n 1 <<<"$out")" ;;\n'
@@ -606,6 +694,14 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     else:
         out.append(f'[[ -s {q(keyfile)} ]] && ok {q(keyfile + " holds the repository key " + name + " (root only)")} '
                    f'|| missing {q("would write " + keyfile + " from the vault secret " + name + ", root only: an apply brings it on the runner stdin")}\n')
+        if envs:
+            out.append(f'[[ -s {q(envfile)} ]] && ok {q(envfile + " holds the credentials " + _and([e for e, _ in envs]) + " (root only)")} '
+                       f'|| missing {q("would write " + envfile + " from the vault secrets " + _and([n for _, n in envs]) + " (" + _and([e for e, _ in envs]) + "), root only: an apply brings them on the runner stdin")}\n')
+        for secret, f, env, _ in files:
+            out.append(f'[[ -s {q(f)} ]] && ok {q(f + " holds the credential " + env + " (root only)")} '
+                       f'|| missing {q("would write " + f + " from the vault secret " + secret + " (" + env + "), root only: an apply brings it on the runner stdin")}\n')
+        if gone:
+            out.append(f'for f in {" ".join(q(f) for f in gone)}; do [[ -e $f ]] && missing "would remove $f: the job no longer takes those credentials"; done; true\n')
         out.append(_heredoc('conf_now=$(cat', conf) + ')\n')
         out.append(f'if [[ -s {q(keyfile)} && -x $SELF_BIN && $(cat {q("/etc/storageforge/jobs/" + jid + ".conf")} 2>/dev/null) == "$conf_now" ]] '
                    f'&& grep -q backup_init "$SELF_BIN"; then\n'
@@ -621,6 +717,8 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
                    f'else missing {q("would create a " + where + " unless one is there: the apply looks first and never makes one over another")}; fi\n')
     if not apply:
         out.append(f'info {q("an apply removes its copy under /run/storageforge/secrets once the key is in " + keyfile + ", so one copy stays on the host")}\n')
+        if envs or files:
+            out.append(f'info {q("an apply removes the copies of its credentials under /run/storageforge/secrets once they are in the job's files, so one copy stays on the host")}\n')
     out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
     return ''.join(out)
 
@@ -670,13 +768,14 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
     serving = sorted(backends | runners)
     phase = {h: 0 if h in backends else 1 for h in order}    # serve configs and keys go first: runners test them
     # a backup job's repository key: released by the vault for its runner and the step kind backup when the run starts, after the
-    # signed request, and recorded as plan-repokey, so a rotation never gives the vault a value the repository does not accept
+    # signed request, and recorded as plan-repokey, so a rotation never gives the vault a value the repository does not accept. A
+    # backend's credentials come the same way, as themselves ('file', recorded as plan): a credential can be rotated
     wants: dict[str, list] = {}
     for s in sp:
         if s.get('backup'):
-            w = (s['backup']['key_secret'], 'backup', 'repokey')
-            if w not in wants.setdefault(s['runner'], []):
-                wants[s['runner']].append(w)
+            for w in [(s['backup']['key_secret'], 'backup', 'repokey')] + [(c['secret'], 'backup', 'file') for c in s['backup']['credentials']]:
+                if w not in wants.setdefault(s['runner'], []):
+                    wants[s['runner']].append(w)
     token = secretstore.presented_token() if mode == 'apply' and wants else None
     backups = bool(wants) or bool(conn.scalar("SELECT count(*) FROM jobs WHERE plan_id = :p AND method = 'backup'", {'p': plan['id']}))
     sec = new_secrets(sp) if mode == 'apply' else None     # {} for a plan with no steps left: apply still cleans up
