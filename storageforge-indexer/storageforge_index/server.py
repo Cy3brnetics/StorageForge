@@ -126,6 +126,9 @@ POST /api/deploy/snapjobs/snapper    {"host", "path", "name"}: create a snapper 
 GET  /api/deploy/backupjobs          restic, Borg and Kopia backups found on hosts, redacted on the host
 POST /api/deploy/backupjobs/probe    {"host"}: look again as root (signed, read-only)
 POST /api/deploy/backupjobs/import   {"host", "key"}: track a backup found on a host, leaving it as it is
+POST /api/deploy/backupjobs/take-over {"job", "key_secret"|"key_file", "sources", "repository", "credentials"}: a Moves plan whose
+                                     backup steps take an imported backup over on apply (its config backed up, its cron lines or timer off)
+POST /api/deploy/jobs/<id>/give-back what a job took over, or what was taken over from an imported backup, runs again as its host set it up
 GET|PUT /api/deploy/settings         report URL and alert channels;  POST /api/deploy/settings/test sends a test alert
 GET  /api/remote/nodes               nodes that dial in through the tunnel, and whether each is connected
 POST /api/remote/nodes  {"name", "endpoint"}   a new node and its install script (holds its private key; shown once)
@@ -198,7 +201,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
                folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
-from . import backadopt, copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
+from . import backadopt, backtakeover, copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -2647,6 +2650,35 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             redraw_host(h)
         core.audit(conn(), actor(), 'deploy.job-import', 'ok', host, {'job': jid, 'key': key})
         return jsonify(job=jid)
+
+    @web.post('/api/deploy/backupjobs/take-over')
+    @login_required
+    @password_confirmed
+    def api_backupjobs_take_over():
+        need('plans.edit')          # it writes a Moves plan; deploying it asks for deploy.apply again
+        body = json_body()
+        jid = str(body.get('job', ''))
+
+        def text(k):
+            return str(body[k]) if body.get(k) else None
+        sources = body.get('sources')
+        if sources is not None and (not isinstance(sources, list) or not all(isinstance(x, str) for x in sources)):
+            raise ValueError('sources is a list of folders')
+        creds = body.get('credentials')
+        if creds is not None and (not isinstance(creds, list) or not all(isinstance(c, dict) for c in creds)):
+            raise ValueError('credentials is a list of {env, secret}')
+        res = backtakeover.take_over(conn(), jid, actor(), key_secret=text('key_secret'), key_file=text('key_file'), credentials=creds,
+                                     sources=sources, repository=text('repository'))
+        core.audit(conn(), actor(), 'deploy.job-take-over', 'ok', jobs.get(conn(), jid)['runner'], {'job': jid, 'plan': res['plan']})
+        return jsonify(res)
+
+    @web.post('/api/deploy/jobs/<jid>/give-back')
+    @login_required
+    @password_confirmed
+    def api_deploy_job_give_back(jid):
+        res = backtakeover.give_back(db, conn(), jid, actor())
+        core.audit(conn(), actor(), 'deploy.job-give-back', deploy.audit_outcome(res['status']), None, {'job': jid})
+        return jsonify(res)
 
     @web.post('/api/deploy/snapjobs/import')
     @login_required

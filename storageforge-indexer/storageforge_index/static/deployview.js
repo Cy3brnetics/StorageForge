@@ -478,6 +478,7 @@ function jobMenu(j) {
     run ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'))
       : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-', { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, j.extent_dedup ? a('Run duperemove now', 'dedupe') : null, j.method === 'move' ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
+    j.took_over && !j.took_over.given_back ? { label: `Give back ${j.took_over.name}…`, run: () => giveBack(j, j.took_over.name) } : null,
     '-', { label: 'Open the plan in Moves', run: () => { showTab('moves'); loadMoves(j.plan_id); } },
     { label: 'Copy job id', run: () => copyText(j.id) }];
 }
@@ -498,6 +499,9 @@ function jobRow(j) {
       j.dedup ? 'dedup' : '', j.extent_dedup ? `duperemove ${j.extent_dedup}` : '',
       `runs on ${j.runner}`].filter(Boolean).join(' · '), 'muted small'),
     j.key_mode === 'run' ? text('span', RUN_KEY_LINE, 'small st-running') : '',
+    j.took_over ? text('span', j.took_over.given_back ? `took over ${j.took_over.name}, given back ${when(j.took_over.given_back.at)}: it runs as its host set it up`
+      : `took over ${j.took_over.name}: its config is backed up and its cron lines or timer are off. Removing this job does not bring it back: Give back does.`, 'muted small') : '',
+    j.taken_over ? text('span', j.taken_over.given_back ? `given back ${when(j.taken_over.given_back.at)}` : `taken over into Moves plan #${j.taken_over.plan}, whose jobs run in its place`, 'muted small') : '',
     j.live && !['finished', 'failed'].includes(j.live.state) ? text('span', [j.live.state, j.live.percent != null ? `${j.live.percent}%` : '', j.live.speed,
       j.live.route ? `via ${j.live.route} ${j.live.node}` : '', j.live.dedup_ratio ? `dedup ${Math.round(j.live.dedup_ratio * 100)}%` : '',
       // a killed run never says it ended, and a stream says nothing while it sends: show how old this is, not that it is current
@@ -573,7 +577,10 @@ function snapJobMenu(j, a) {
 }
 // a restic, Borg or Kopia backup StorageForge did not deploy: its host's own setup runs it, and only its retention changes in place
 function backupImportMenu(j, a) {
-  return [{ heading: j.name }, { label: 'Retention…', run: () => editRetention(j) }, '-',
+  const taken = j.taken_over && !j.taken_over.given_back;
+  return [{ heading: j.name }, { label: 'Retention…', run: () => editRetention(j) },
+    taken ? { label: 'Give back…', run: () => giveBack(j, j.name) } : { label: 'Take over…', run: () => takeOverBackup(j) },
+    taken ? { label: `Open Moves plan #${j.taken_over.plan}`, run: () => { showTab('moves'); loadMoves(j.taken_over.plan); } } : null, '-',
     a('Run now', 'run'), j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
     j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, '-',
@@ -725,6 +732,36 @@ async function editRetention(j) {
   try {
     const r = await (await postJSON(`/api/deploy/jobs/${j.id}/retention`, { keep })).json();
     DP.job = { job: j, title: 'retention', output: r.output }; renderJobPanel(); loadDeploy();
+  } catch (err) { notify(err.message, 'error'); }
+}
+// Take over: backup steps in a new Moves plan, filled from what was found; its apply backs up the config and turns the old schedule off
+async function takeOverBackup(j) {
+  const form = await formDialog({
+    title: `Take over ${j.name}?`,
+    body: `This makes a Moves plan with a backup step for each folder, filled from what was found on ${j.runner}. Nothing changes on the host until you deploy it: then its config is copied to <config>.sf-takeover-<time>, its cron lines are commented out (#sf-taken-over) or its timer disabled, and nothing is deleted. Give back puts them back.\n\nThe repository key: a vault secret (add it under Keys > Secrets first), or the host's own root-only password file, named by its path, which StorageForge never reads.`,
+    confirm: 'Make the plan',
+    fields: [{ name: 'key_secret', label: 'Repository key, as a vault secret', placeholder: 'RESTIC-PHOTOS' },
+             { name: 'key_file', label: 'or the host\'s own password file', value: j.password_file || '', placeholder: '/etc/restic/password' },
+             { name: 'sources', label: 'Folders to back up', value: (j.sources || []).join(', '), placeholder: '/srv/photos, /home', hint: 'Absolute paths, a comma between them.',
+               validate: (v) => (v && v.split(',').every((p) => p.trim().startsWith('/')) ? '' : 'Name at least one folder, each an absolute path.') }],
+  });
+  if (form === null) return;
+  if (!form.key_secret === !form.key_file) { notify('Name the repository key once: a vault secret, or the host\'s own password file.', 'error'); return; }
+  try {
+    const r = await (await postJSON('/api/deploy/backupjobs/take-over', {
+      job: j.id, ...(form.key_secret ? { key_secret: form.key_secret } : { key_file: form.key_file }),
+      sources: form.sources.split(',').map((p) => p.trim()).filter(Boolean) })).json();
+    toast(`Moves plan #${r.plan} made: deploy it to take ${j.name} over`);
+    for (const n of r.notes || []) notify(n, 'info');
+    loadDeploy(); showTab('moves'); loadMoves(r.plan);
+  } catch (err) { notify(err.message, 'error'); }
+}
+async function giveBack(j, name) {
+  if (!(await confirmDialog({ title: `Give back ${name}?`, body: `Its cron lines and timer on ${j.runner} run it again, as the host set it up, and the plan's applies leave it alone from now on. A StorageForge job that took it over keeps running as its plan says: remove its step to stop it. Nothing is deleted.`, confirm: 'Give back' }))) return;
+  try {
+    const r = await (await postJSON(`/api/deploy/jobs/${j.id}/give-back`, {})).json();
+    DP.job = { job: j, title: 'give back', output: r.output }; renderJobPanel(); loadDeploy();
+    toast(r.status === 'ok' ? 'Given back' : `give back: ${r.status}`);
   } catch (err) { notify(err.message, 'error'); }
 }
 async function forgetJob(j) {

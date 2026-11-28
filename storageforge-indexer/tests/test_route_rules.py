@@ -57,6 +57,8 @@ FRESH_PASSWORD = {
     ('POST', '/api/deploy/snapjobs/snapper'),
     ('POST', '/api/deploy/backupjobs/probe'),
     ('POST', '/api/deploy/backupjobs/import'),
+    ('POST', '/api/deploy/backupjobs/take-over'),
+    ('POST', '/api/deploy/jobs/<jid>/give-back'),
     ('PUT', '/api/deploy/settings'),
     ('POST', '/api/deploy/start'),
     ('POST', '/api/git/sync'),

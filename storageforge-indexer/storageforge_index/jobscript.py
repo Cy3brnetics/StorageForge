@@ -310,7 +310,7 @@ load() {
   ID= NAME= METHOD= SRC_LOCAL=1 SRC_HOST= SRC_PORT=22 SRC= DST= DST_MOUNT=/ FLAGS= KEEP= LOWEST= WINDOW= BW_DAY= BW_NIGHT=
   SINGLE_FILE=0 COMPRESS= ARCHIVE_CODEC= COMPRESS_ON=source COMP_HOST= COMP_PORT=22 NIGHT= SNAP=0 HOOKS=0 REPORT_URL=; EXCLUDES=(); ONLY=(); ROUTES=()
   DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
-  TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME=
+  TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME= KEY_FILE=
   KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0 RETAIN_OF=; KOPIA_STORAGE=()
   RUN_CREDS=() RUN_RCLONE_REMOTE=
   # shellcheck disable=SC1090
@@ -1010,6 +1010,10 @@ backup_ready() { # -> 0 when the repository key is here, or why not on stdout
     echo "${BK_KEY_WHY:-the repository key of job $ID did not come on stdin}"; return 1
   fi
   [[ -r $BK_KEYFILE ]] && return 0
+  if [[ -n ${KEY_FILE:-} ]]; then
+    echo "the password file $KEY_FILE of job $ID is not on $(uname -n), or root cannot read it: it is this host's own file, which StorageForge never brings"
+    return 1
+  fi
   echo "the repository key of job $ID is not on $(uname -n) ($BK_KEYFILE): apply the plan from StorageForge, which brings it from the vault"
   return 1
 }
@@ -1019,7 +1023,7 @@ backup_connect() { # Kopia keeps its connection in the job's own config file; th
   case $st in
     opens) return 0 ;;
     absent) echo "no Kopia repository is at $REPO: apply the plan from StorageForge, which makes it" ;;
-    *) echo "a repository is at $REPO and the vault key $KEY_NAME does not open it" ;;
+    *) echo "a repository is at $REPO and $BK_KEY_LABEL does not open it" ;;
   esac
   return 3
 }
@@ -1132,9 +1136,9 @@ backup_test() { # after an apply: the repository opens with the key the deploy b
   backup_reach || exit 1
   st=$(bk exists) || exit 1
   case $st in
-    opens) echo "the $TOOL repository at $REPO opens with the vault key $KEY_NAME" ;;
+    opens) echo "the $TOOL repository at $REPO opens with $BK_KEY_LABEL" ;;
     absent) echo "no $TOOL repository is at $REPO: apply the plan again" >&2; exit 1 ;;
-    *) echo "a repository is at $REPO and the vault key $KEY_NAME does not open it" >&2; exit 1 ;;
+    *) echo "a repository is at $REPO and $BK_KEY_LABEL does not open it" >&2; exit 1 ;;
   esac
 }
 backup_init() { # id [--look]: the repository made when none is there, never over one; Kopia's policy set from the job. --look only says

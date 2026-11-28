@@ -154,7 +154,10 @@ def _spec(found: dict) -> dict:
             'repositories': repos, 'repository': repos[0] if repos else None, 'src': sources[0] if sources else None, 'sources': sources,
             'levels': keep, 'keep': ' '.join(f'{k}={v}' for k, v in keep.items()), 'schedule': found.get('schedule') or [],
             'secrets': sorted(set(found.get('secrets') or [])), 'readable': bool(found.get('readable', True)), 'opens': _opens(found),
-            'password_saved': bool(found.get('password_saved')), 'fit': _fit(found)}
+            'password_saved': bool(found.get('password_saved')), 'fit': _fit(found),
+            # what taking it over fills a backup step with (BK-13): places and patterns, never a value
+            'storage': found.get('storage') or {}, 'excludes': [x for x in found.get('excludes') or [] if isinstance(x, str)],
+            'password_file': found.get('password_file') if isinstance(found.get('password_file'), str) else None}
 
 
 def _name(found: dict) -> str:
@@ -193,10 +196,12 @@ def import_job(conn: Conn, host: str, key: str, actor: str, tool: str | None = N
     if found.get('server') and 'snapshot' not in (found.get('verbs') or []):
         raise ValueError(f'{key} is a Kopia server, which serves a repository to others: it is not a backup to track')
     jid = job_key(host, key)
+    old = loads(conn.scalar('SELECT spec_json FROM jobs WHERE job_id = :j', {'j': jid})) or {}
+    kept = {'taken_over': old['taken_over']} if old.get('taken_over') else {}      # what was taken over stays known (BK-13)
     conn.execute('DELETE FROM jobs WHERE job_id = :j', {'j': jid})      # a job forgotten earlier comes back as new
     conn.execute("""INSERT INTO jobs (job_id, name, method, runner_host, source_host, schedule, spec_json, paused, deployed_at)
                     VALUES (:j, :n, 'backup', :h, :h, :s, :sp, :p, :t)""",
-                 {'j': jid, 'n': _name(found), 'h': host, 's': _schedule(found), 'sp': json.dumps(_spec(found)), 'p': 1 if _paused(found) else 0,
+                 {'j': jid, 'n': _name(found), 'h': host, 's': _schedule(found), 'sp': json.dumps({**_spec(found), **kept}), 'p': 1 if _paused(found) else 0,
                   't': int(time.time())})
     return jid
 
@@ -220,7 +225,7 @@ def refresh(conn: Conn, host: str, found: list[dict]) -> int:
             continue
         if not j.get('readable', True):
             continue
-        new = {**_spec(j), **({'seen': spec['seen']} if spec.get('seen') else {})}
+        new = {**_spec(j), **{k: spec[k] for k in ('seen', 'taken_over') if spec.get(k)}}
         conn.execute('UPDATE jobs SET name = :n, schedule = :sc, spec_json = :s, paused = :p WHERE job_id = :j',
                      {'n': _name(j), 'sc': _schedule(j), 's': json.dumps(new), 'p': 1 if _paused(j) else 0, 'j': jid})
         n += 1
@@ -471,6 +476,9 @@ def script(j: dict, verb: str) -> str:
 
 
 def action(db, conn: Conn, j: dict, verb: str, actor: str) -> dict:
+    t = j['spec'].get('taken_over')
+    if t and not t.get('given_back') and verb in ('run', 'pause', 'resume'):
+        raise ValueError(f'it was taken over into Moves plan #{t["plan"]}, whose jobs run in its place: give it back first')
     res = deploy.run(db, j['runner'], script(j, verb), kind='job-action', ref=f'{j["id"]}:{verb}', mode='apply', actor=actor, timeout=600)
     if res['status'] != 'ok':
         return res

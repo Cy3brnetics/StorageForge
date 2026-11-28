@@ -625,6 +625,19 @@ Nothing is deleted. The repository is the same one, so its snapshots stay and th
 snapshots (tags and prefixes differ), until the person chooses otherwise. **Give back** on the Jobs page uncomments the line or enables
 the timer again; removing the new job from its plan does not (open question 12).
 
+As built in BK-13 (`backtakeover.py`): take over makes one backup step per folder the backup names (or the folders the person gives, since a
+Kopia connection and a cron line name none), each carrying `takeover` (the imported job's id) and, for the host's own password file, `key_file`
+(a path; `key_secret` is then empty, the key mode is `file`, and append-only is refused, since the retention job on the repository host would
+need the key). Both options are kept only when set, so every other step keeps its plan hash. The imported row keeps what was taken over and
+into which plan (`taken_over`, with the record of its config and the cron lines, scripts and units the scan saw, redacted), and the deploy
+acts on that record, not on anything a plan names, so a plan can only take over a backup someone took over into it, and a copy of the plan
+cannot. The take-over runs once per host script, after every job that takes it over and before the timers, only when nothing before it in the
+script went wrong (`PROBLEMS`) and not while those jobs are paused; it is idempotent (one config backup, a line already commented is left).
+Give back is recorded on the imported row and on every job that took it over, so later applies leave the old backup alone; it is offered on the
+imported row too, since a job removed from its plan is no longer listed. The host's own password file is checked on the host (a regular file of
+root's, mode without group or other bits) with `stat`, never read, and a `.repokey` an earlier deploy of the job left is removed. The cron lines
+are found with BACKFIND's `REDACT` carried whole, under the name `TO_RED`, since `R` is the colour of the deploy script's helpers.
+
 ## Tie-ins
 
 - **Protection.** `_facts_from_jobs` (`protection.py:33-58`) handles `backup`: the backup cell of the row holding the source, target

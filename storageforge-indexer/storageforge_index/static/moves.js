@@ -296,10 +296,14 @@ function bkEditor(s) {
   return el('div', { class: 'stack bkstep' },
     el('div', { class: 'row wrap' }, field('Tool', tool)),
     text('span', 'Repository', 'lbl'), cards, ...where,
+    // a backup taken over (BK-13): its key may stay in the host's own root-only password file, which StorageForge never reads
+    o.takeover ? text('p', `Takes over ${o.takeover} on ${s.src.host || 'its host'}: the apply backs up its config, comments out its cron lines or disables its timer, and deletes nothing. Removing this step does not bring it back: Give back on the Jobs page does.`, 'small muted') : '',
+    o.key_file ? el('div', { class: 'row wrap' }, text('p', `The repository key stays in ${o.key_file}, ${s.src.host || 'the host'}'s own root-only password file, which StorageForge never reads.`, 'small'),
+      button('Use a vault secret instead', () => { delete o.key_file; redo(); }, 'btn ghost sm')) :
     el('div', { class: 'row wrap' }, field('Repository key', secretPick('Repository key', o.key_secret, (v) => { o.key_secret = v; touch(); })),
       el('a', { href: '/admin#/keys', target: '_blank', rel: 'noopener', class: 'btn ghost sm' }, 'Make one'),
       Array.isArray(MV.secrets) ? button('Reload the list', () => { MV.secrets = undefined; mvSecrets(); }, 'btn ghost sm') : ''),
-    el('div', { class: 'stack' }, mode('file', 'Kept on the host in a root-only file (default): backups keep running when StorageForge is down'),
+    o.key_file ? '' : el('div', { class: 'stack' }, mode('file', 'Kept on the host in a root-only file (default): backups keep running when StorageForge is down'),
       mode('run', 'Released at each run, never kept on the host'),
       text('p', runWarning, `small bkrun ${o.key_mode === 'run' ? 'st-running' : 'muted'}`),
       o.key_mode === 'run' ? text('p', 'StorageForge starts it on its schedule: hourly, daily, weekly, monthly or a five-field cron expression such as 30 2 * * *, read in UTC. Each scheduled run acts as whoever deploys this plan, and the job stops with an alert when that person can no longer deploy.', 'small muted bkrunwhen') : ''),

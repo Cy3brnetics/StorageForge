@@ -48,6 +48,7 @@ ADDRESS_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?')
 IFACE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}')     # what the kernel allows: tailscale0, ztabcdef12, wt0
 TRANSPORTS = ('rsync', 'btrfs', 'zfs')
 HASHES = ('sha256', 'blake3')
+TAKEOVER_RE = re.compile(r'x-bk-[0-9a-f]{12}')      # the imported backup a backup step takes over (backadopt.job_key)
 
 
 def slug(text: str) -> str:
@@ -218,12 +219,19 @@ def _backup(step: dict, o: dict, i: int):
     try:
         j = backuptools.validate({
             'id': 'p0-s', 'host': 'h', 'tool': o.get('tool'), 'kind': kind, 'src': step['src']['path'], 'key_secret': o.get('key_secret'),
+            'key_file': o.get('key_file'),
             'repo': step['dst'].get('path'), 'repo_host': 'h', 'backend': o.get('backend'), 'where': o.get('backend_where'),
             'credentials': o.get('credentials'), 'keep': o.get('keep'), 'prune': o.get('prune'), 'check': o.get('check'),
             'check_data': o.get('check_data'), 'compression': o.get('compression'), 'excludes': step['excludes'],
             'one_fs': so['one_fs'], 'append_only': o.get('append_only'), 'key_mode': o.get('key_mode')})
     except ValueError as exc:
         raise ValueError(f'step {i}: {exc}') from None
+    takeover = str(o.get('takeover') or '')
+    if takeover and not TAKEOVER_RE.fullmatch(takeover):
+        raise ValueError(f'step {i}: a backup taken over names the imported backup it takes over, x-bk- and its id')
+    if j.get('key_file') and not takeover:
+        raise ValueError(f'step {i}: the host\'s own password file is for a backup taken over from that host: name the repository key '
+                         'as a vault secret')
     if j['key_mode'] == 'run' and so['schedule'] not in SCHEDULES:
         from .scheduler import validate_cron
         if not validate_cron(so['schedule']):
@@ -233,6 +241,10 @@ def _backup(step: dict, o: dict, i: int):
               tool=j['tool'], repo_kind=kind, backend=j['backend'], backend_where=j['where'], credentials=j['credentials'],
               key_secret=j['key_secret'], key_mode=j['key_mode'], prune=j['prune'], check=j['check'], check_data=j['check_data'],
               compression=j['compression'], append_only=j['append_only'], offsite=kind == 'backend' and o.get('offsite', True) is not False)
+    if takeover:        # only when set, so every step saved before keeps its plan_hash (BK-13)
+        so['takeover'] = takeover
+    if j.get('key_file'):
+        so['key_file'] = j['key_file']
 
 
 def retention_deletes(plan: dict) -> bool:
@@ -813,7 +825,13 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
     if o['append_only']:
         say('note', f'append-only: {sh["name"]} cannot delete its own backups, so a host that is taken over cannot either; '
                     + (f'retention runs on {retain_host}, which holds the repository key too' if retain_host else 'and this step keeps every snapshot'))
-    wanted = [('the repository key', o['key_secret'])] + [(f'the credential {c["env"]}', c['secret']) for c in o['credentials']]
+    wanted = ([('the repository key', o['key_secret'])] if o['key_secret'] else []) + [(f'the credential {c["env"]}', c['secret']) for c in o['credentials']]
+    if o.get('key_file'):
+        say('note', f'the repository key stays in {o["key_file"]}, {sh["name"]}\'s own password file: StorageForge never reads it, and the '
+                    'deploy checks that it is there and that only root can read it')
+    if o.get('takeover'):
+        from . import backtakeover
+        say(*backtakeover.check_line(conn, plan.get('id'), s['id'], sh['name'], o['takeover']))
     for what, name in wanted:
         m = secretstore.meta(conn, name)
         if m is None:

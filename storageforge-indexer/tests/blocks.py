@@ -193,6 +193,8 @@ MEDIUM = {
     'test_backup_hostkind.RepoServe',          # the repository host's forced command: one server per job, its conf read line by line, in bash
     'test_backup_hostkind.HostProgram',        # a job into another host's repository, its routes, append-only and the retention job, in bash
     'test_backadopt.Scripts',                  # an imported backup's pause, retention and restore scripts in bash, against stand-in tools
+    'test_backtakeover.Bash',                  # taking a backup over and giving it back, in bash, against a cron file and stand-in systemctl
+    'test_backtakeover.Program',               # storageforge-job with the host's own password file, against a stand-in restic
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',

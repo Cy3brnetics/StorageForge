@@ -275,6 +275,8 @@ Each plan type has the same shape: list, create, one, check, script.
 | GET | `/api/deploy/backupjobs` | restic, Borg and Kopia backups found on hosts, redacted on the host |
 | POST | `/api/deploy/backupjobs/probe` | 🔑 `{"host"}`: look again as root (signed, read-only) |
 | POST | `/api/deploy/backupjobs/import` | 🔑 `{"host", "key"}`: track a backup found on a host, leaving it as it is |
+| POST | `/api/deploy/backupjobs/take-over` | 🔑 `{"job", "key_secret"` or `"key_file", "sources", "repository", "credentials"}`: a Moves plan whose backup steps take an imported backup over when deployed (needs `plans.edit` too) |
+| POST | `/api/deploy/jobs/<id>/give-back` | 🔑 what a job took over, or what was taken over from an imported backup, runs again as its host set it up |
 
 ## Security
 

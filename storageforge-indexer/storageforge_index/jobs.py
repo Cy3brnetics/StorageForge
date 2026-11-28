@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import site
-from . import backadopt, backupjobs, backuptools, deploy, moves, secretstore, snapjobs
+from . import backadopt, backtakeover, backupjobs, backuptools, deploy, moves, secretstore, snapjobs
 from .confirm import jsonl_dicts
 from .db import Conn
 from .jobscript import JOB_SCRIPT
@@ -131,6 +131,11 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
             raise ValueError(f'step {s["id"]}: {s["src"]["host"] if not sh else s["dst"]["host"]} has not been scanned')
         if s['method'] == 'backup':
             bk = _backup_spec(plan, s, c, sh, paused, hs)
+            if s['options'].get('takeover'):      # the backup it takes over, as the person took it over into this plan (BK-13)
+                try:
+                    bk['took_over'] = backtakeover.record(conn, plan['id'], s['id'], sh['name'], s['options']['takeover'])
+                except ValueError as exc:
+                    raise ValueError(f'step {s["id"]}: {exc}') from None
             out.append(bk)
             if bk['backup']['append_only'] and not backuptools.keeps_all(bk['backup']):
                 out.append(_retain_spec(plan, s, c, bk, paused))
@@ -208,7 +213,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
             'repo_host': _repo_addr(rh) if rh else None, 'repo_port': (rh['ssh_port'] or 22) if rh else None,
             'backend': o.get('backend'), 'where': o.get('backend_where'), 'credentials': o.get('credentials') or [], 'key_secret': o['key_secret'], 'keep': o['keep'], 'prune': o['prune'], 'check': o['check'], 'check_data': o['check_data'],
             'compression': o['compression'], 'excludes': s['excludes'], 'one_fs': o['one_fs'], 'append_only': o['append_only'],
-            'key_mode': o['key_mode']})
+            'key_mode': o['key_mode'], 'key_file': o.get('key_file')})
     except ValueError as exc:
         raise ValueError(f'step {s["id"]}: {exc}') from None
     dst = c.get('dst') or {}
@@ -427,6 +432,16 @@ bk_key_in() { # secret job-key-file: the repository key, from where sf_secrets_i
     else rm -f -- "$tmp"; conflict "could not write $2"; BK_KEYS_KEEP+=("$src"); return 1; fi
   elif [[ -s $2 ]]; then info "the repository key $1 did not come this time: $2 stays as it was"
   else conflict "the repository key $1 is not on this host: apply this plan from StorageForge, which brings it from the vault on the runner stdin"; return 1; fi
+}
+bk_key_file() { # path: a backup taken over keeps its repository key in the host's own password file, where it was. It is never read
+  # here, nor printed: only that it is a file of root's that nobody else can read or change
+  local u m
+  if [[ ! -f $1 ]]; then conflict "the password file $1 is not on this host: it is the host's own file, which StorageForge never brings"; return 1; fi
+  u=$(stat -c %u -- "$1") && m=$(stat -c %a -- "$1") || { conflict "cannot tell who owns $1"; return 1; }
+  if [[ $u != 0 ]] || (( (8#$m) & 8#077 )); then
+    conflict "the password file $1 is not root's alone (owner $u, mode $m): only root may read it, so it was not used"; return 1
+  fi
+  ok "$1 holds the repository key, root only (this host's own file)"
 }
 bk_put() { # tmp dst what: tmp (0600, from mktemp) over dst when they differ, root only; tmp never stays. Names, never a value
   if [[ -f $2 ]] && cmp -s -- "$1" "$2"; then rm -f -- "$1"; ok "$2 holds $3 (root only)"; return 0; fi
@@ -672,6 +687,15 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
             parts.append(_backup_section(s, conf_text(s, report_url), secrets_ is not None))
     if bks and secrets_ is not None:
         parts.append('bk_keys_drop\n')
+    took: dict[str, tuple] = {}      # a backup taken over (BK-13): once, after every job that takes it over, before any timer is on
+    for s in bks:
+        if s.get('took_over'):
+            took.setdefault(s['took_over']['from'], (s['took_over'], []))[1].append(s)
+    if took:
+        parts.append(backtakeover.TAKEOVER_KIT)
+    for rec, ss in took.values():
+        parts.append(f'section {q("takes over " + rec["name"] + " (" + rec["from"] + ")")}\n')
+        parts.append(backtakeover.host_section(rec, secrets_ is not None, all(x['paused'] for x in ss)))
     keylines = []
     for s in source_specs:
         parts.append(f'section {q("serves job " + s["id"] + " (" + s["runner"] + " pulls " + s["src"] + ")")}\n')
@@ -743,6 +767,8 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     q = shlex.quote
     bk, jid = s['backup'], s['id']
     keyfile, label, name = f'/etc/storageforge/jobs/{jid}.repokey', moves.TOOL_LABEL[bk['tool']], bk['key_secret']
+    if bk.get('key_file'):
+        return _own_key_section(s, conf, apply)
     repo = f'{s["repo_server"]}:{bk["repo"]}' if s.get('repo_server') else bk['repo'] or f'{bk["backend"]}:{bk["where"]}'
     where = f'{label} repository at {repo}'
     if run_mode(s):
@@ -817,6 +843,66 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
         out.append(f'info {q("append-only, so the retention runs on " + s["repo_server"] + " as job " + jid + "-retain: it " + backuptools.retention_sentence(bk))}\n')
     else:
         out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
+    return ''.join(out)
+
+
+def _own_key_section(s: dict, conf: str, apply: bool) -> str:
+    """A backup taken over whose repository key stays in the host's own root-only password file, named by path (the owner's answer to
+    question 10): nothing comes from the vault, and StorageForge never reads the file. The script only checks that it is there and that
+    only root can read it, then makes the repository when none is there and the file opens one already there, as for a key from the vault.
+    A report opens the repository only with a conf already as this plan writes it."""
+    q = shlex.quote
+    bk, jid = s['backup'], s['id']
+    kf, label, old = bk['key_file'], moves.TOOL_LABEL[bk['tool']], f'/etc/storageforge/jobs/{jid}.repokey'
+    repo = f'{s["repo_server"]}:{bk["repo"]}' if s.get('repo_server') else bk['repo'] or f'{bk["backend"]}:{bk["where"]}'
+    where = f'{label} repository at {repo}'
+    envs, files, gone = _credential_files(bk, jid)
+    out = []
+    if apply:
+        if gone:
+            out.append(f'bk_cred_gone {" ".join(q(f) for f in gone)}\n')
+        out.append(f'bk_ok=1\nbk_key_file {q(kf)} || bk_ok=0\n'
+                   f'if [[ -e {q(old)} ]]; then rm -f -- {q(old)} && doing {q("removed " + old + ": the key stays in " + kf)} '
+                   f'|| conflict {q("could not remove " + old)}; fi\n')
+        if envs:
+            out.append(f'bk_creds_in {q(f"/etc/storageforge/jobs/{jid}.env")} {" ".join(q(e) + " " + q(n) for e, n in envs)} || bk_ok=0\n')
+        for secret, f, env, remote in files:
+            out.append(f'bk_cred_file {q(secret)} {q(f)} {q(env)}{" " + q(remote) if remote else ""} || bk_ok=0\n')
+        out.append('if ((bk_ok)); then\n')
+        if s.get('repo_server'):
+            out.append(f'  info {q("the " + where + " is made, when none is there, by the job test after every host of this plan is done")}\n')
+        else:
+            out.append(f'  out=$("$SELF_BIN" init {jid} 2>&1); rc=$?\n'
+                       f'  case $rc in\n'
+                       f'    0) ok {q(where + ": ")}"$(tail -n 1 <<<"$out")" ;;\n'
+                       f'    3) conflict "$(tail -n 1 <<<"$out")" ;;\n'
+                       f'    *) conflict {q("the " + where + ": ")}"$(tail -n 3 <<<"$out" | tr \'\\n\' \' \')" ;;\n'
+                       f'  esac\n')
+        out.append('fi\n')
+    else:
+        out.append(f'bk_key_file {q(kf)} || true\n'
+                   f'[[ -e {q(old)} ]] && missing {q("would remove " + old + ": the key stays in " + kf)}\n')
+        if envs:
+            envfile = f'/etc/storageforge/jobs/{jid}.env'
+            out.append(f'[[ -s {q(envfile)} ]] && ok {q(envfile + " holds the credentials " + _and([e for e, _ in envs]) + " (root only)")} '
+                       f'|| missing {q("would write " + envfile + " from the vault secrets " + _and([n for _, n in envs]) + ", root only: an apply brings them on the runner stdin")}\n')
+        for secret, f, env, _ in files:
+            out.append(f'[[ -s {q(f)} ]] && ok {q(f + " holds the credential " + env + " (root only)")} '
+                       f'|| missing {q("would write " + f + " from the vault secret " + secret + " (" + env + "), root only: an apply brings it on the runner stdin")}\n')
+        out.append(_heredoc('conf_now=$(cat', conf) + ')\n')
+        out.append(f'if [[ -r {q(kf)} && -x $SELF_BIN && $(cat {q("/etc/storageforge/jobs/" + jid + ".conf")} 2>/dev/null) == "$conf_now" ]]; then\n'
+                   f'  st=$("$SELF_BIN" init {jid} --look 2>&1 | tail -n 1)\n'
+                   f'  case $st in\n'
+                   f'    opens) ok {q("the " + where + " opens with the password file " + kf)}\n'
+                   f'      while IFS= read -r l; do if [[ $l == "would delete "* ]]; then missing "$l"; elif [[ -n $l ]]; then info "$l"; fi; done '
+                   f'< <("$SELF_BIN" forget {jid} --dry-run 2>&1) ;;\n'
+                   f'    absent) missing {q("would create a " + where)} ;;\n'
+                   f'    closed) conflict {q("a repository is at " + repo + " and the password file " + kf + " does not open it: an apply changes nothing there")} ;;\n'
+                   f'    *) info {q("cannot tell whether a " + where + " is there: ")}"$(tail -n 1 <<<"$st")" ;;\n'
+                   f'  esac\n'
+                   f'else missing {q("would create a " + where + " unless one is there: the apply looks first and never makes one over another")}; fi\n')
+    out.append(f'info {q("the repository key stays in " + kf + ", this host's own file: StorageForge never brings it or reads it")}\n')
+    out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
     return ''.join(out)
 
 
@@ -979,7 +1065,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
                     if w not in run_wants.setdefault(s['runner'], []):
                         run_wants[s['runner']].append(w)
                 continue
-            for w in [(s['backup']['key_secret'], 'backup', 'repokey')] + [(c['secret'], 'backup', 'file') for c in s['backup']['credentials']]:
+            key = [(s['backup']['key_secret'], 'backup', 'repokey')] if s['backup']['key_secret'] else []     # none: the host's own file
+            for w in key + [(c['secret'], 'backup', 'file') for c in s['backup']['credentials']]:
                 if w not in wants.setdefault(s['runner'], []):
                     wants[s['runner']].append(w)
     token = secretstore.presented_token() if mode == 'apply' and (wants or run_wants) else None
@@ -1343,5 +1430,8 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
                     'imported': imported, 'sources': sources, 'places': places, 'config': s.get('config'), 'levels': s.get('levels'),
                     'backups': s.get('backups') or [], 'excludes': s.get('excludes') or [], 'root': s.get('root') or s.get('dst'),
                     'fstype': s.get('fstype'), 'mount': s.get('mount'), 'fit': s.get('fit') or [], 'count': s.get('count'),
-                    'key_mode': (s.get('backup') or {}).get('key_mode')})
+                    'key_mode': (s.get('backup') or {}).get('key_mode'),
+                    **({'took_over': {k: s['took_over'].get(k) for k in ('from', 'name', 'given_back')}} if s.get('took_over') else {}),
+                    **({'taken_over': {k: s['taken_over'].get(k) for k in ('plan', 'at', 'by', 'given_back')}} if s.get('taken_over') else {}),
+                    **({'password_file': s['password_file']} if imported and s.get('password_file') else {})})
     return out

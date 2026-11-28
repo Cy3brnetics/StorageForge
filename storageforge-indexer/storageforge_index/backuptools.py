@@ -86,6 +86,7 @@ FLOORS = {'restic': ((0, 14), None), 'borg': ((1, 2), (2,)), 'kopia': (None, Non
 REST_CREDENTIALS_FLOOR = (0, 17)                                   # RESTIC_REST_USERNAME and _PASSWORD; before it only the URL held them
 
 PATH_RE = re.compile(r'/[^\0\n]*')
+KEY_FILE_RE = re.compile(r'/[A-Za-z0-9._+@:/-]{1,250}')                # the host's own password file of a backup taken over
 EXCLUDE_RE = re.compile(r'[^\0\n]{1,400}')
 SNAP_HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}')       # restic --host and Kopia's host name: no colon, which ends Kopia's user@host
 REPO_HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}|\[[0-9A-Fa-f:.]{2,45}\]')
@@ -244,7 +245,8 @@ def _path(p, what: str) -> str:
 def validate(job: dict) -> dict:
     """The adapter's input, checked and with its defaults: a ValueError with the reason for the first thing wrong.
 
-    id, tool, kind, src (the folder backed up), host (the name snapshots carry), key_secret, and by kind: repo (local and host),
+    id, tool, kind, src (the folder backed up), host (the name snapshots carry), key_secret (or key_file: the path of the host's own
+    password file, for a backup taken over), and by kind: repo (local and host),
     repo_host and repo_port (host), backend, where and credentials [{env, secret}] (backend). Optional: keep {last..yearly}, prune,
     check, check_data, compression, one_fs, excludes, append_only, key_mode, and of: the job whose snapshots this one's retention looks
     at, for the retention job an append-only repository's host runs (BK-08); it is the job itself when not given."""
@@ -262,8 +264,22 @@ def validate(job: dict) -> dict:
     j['src'] = _path(j.get('src'), 'the folder to back up')
     if not SNAP_HOST.fullmatch(str(j.get('host') or '')):
         raise ValueError('the host name snapshots carry is letters, digits, dots, dashes and underscores')
-    if not names.SECRET.fullmatch(str(j.get('key_secret') or '')):
-        raise ValueError('the repository key is the name of a vault secret')
+    if j.get('key_file'):        # a backup taken over (BK-13): the host's own root-only password file, named by path, never read here
+        if j.get('key_secret'):
+            raise ValueError('the repository key is a vault secret or the host\'s own password file, not both')
+        j['key_file'] = _path(j['key_file'], 'the host\'s own password file')
+        if not KEY_FILE_RE.fullmatch(j['key_file']):      # Borg reads it through BORG_PASSCOMMAND, which Borg splits into words
+            raise ValueError('the host\'s own password file is a path of letters, digits and . _ - + @ : only, without spaces or quotes')
+        j['key_secret'] = None
+        if (j.get('key_mode') or 'file') != 'file':
+            raise ValueError('a key kept in the host\'s own password file stays on the host: it is not released at each run')
+        if j.get('append_only'):
+            raise ValueError('append-only runs the retention on the repository host, which needs the repository key from the vault: '
+                             'the host\'s own password file is not there')
+    else:
+        j.pop('key_file', None)
+        if not names.SECRET.fullmatch(str(j.get('key_secret') or '')):
+            raise ValueError('the repository key is the name of a vault secret')
     if kind in ('local', 'host'):
         j['repo'] = _path(j.get('repo'), 'the repository folder')
         if kind == 'local' and (j['repo'] == j['src'] or j['repo'].startswith(j['src'].rstrip('/') + '/')):
@@ -580,8 +596,9 @@ def conf_lines(job: dict) -> str:
          'REPO_PORT': str(job.get('repo_port') or 22), 'BACKEND': job.get('backend') or '', 'BK_HOST': job['host'],
          **{f'KEEP_{k.upper()}': str(keep[k]) for k in KEEP}, 'PRUNE': job['prune'], 'CHECK': job['check'],
          'CHECK_DATA': str(job['check_data']), 'COMPRESSION': job['compression'] or '', 'KEY_MODE': job['key_mode'],
-         'KEY_NAME': job['key_secret'], 'APPEND_ONLY': '1' if job['append_only'] else '0', 'ONE_FS': '1' if job['one_fs'] else '0',
-         **({'RETAIN_OF': job['of']} if job.get('of') and job['of'] != job['id'] else {})}
+         'KEY_NAME': job['key_secret'] or '', 'APPEND_ONLY': '1' if job['append_only'] else '0', 'ONE_FS': '1' if job['one_fs'] else '0',
+         **({'RETAIN_OF': job['of']} if job.get('of') and job['of'] != job['id'] else {}),
+         **({'KEY_FILE': job['key_file']} if job.get('key_file') else {})}
     storage = kopia_storage_words(job, paths(job)) if job['tool'] == 'kopia' and job['kind'] != 'host' else []
     run = ''
     if job['key_mode'] == 'run':      # which vault secret each credential is, so a run finds its value in what comes on stdin
@@ -788,7 +805,8 @@ def _check_case() -> str:
 
 
 BASH_TEMPLATE = r"""# ── backup jobs: restic, Borg and Kopia (backuptools.py builds these from its tables) ──
-# The job's conf gives TOOL REPO_KIND REPO REPO_HOST REPO_PORT BACKEND BK_HOST KEEP_* PRUNE CHECK CHECK_DATA COMPRESSION ONE_FS KEY_NAME,
+# The job's conf gives TOOL REPO_KIND REPO REPO_HOST REPO_PORT BACKEND BK_HOST KEEP_* PRUNE CHECK CHECK_DATA COMPRESSION ONE_FS KEY_NAME (or
+# KEY_FILE, the host's own password file of a backup taken over),
 # KOPIA_STORAGE=() and EXCLUDES=(), with ID and SRC, and for the host kind ROUTES=() and APPEND_ONLY; a retention job names the job whose
 # snapshots it looks at in RETAIN_OF. The repository key and the credentials are read from root-only files by their
 # path and reach the tool in its own environment: never as a word on a command line, never through a file that is sourced.
@@ -797,7 +815,10 @@ BASH_TEMPLATE = r"""# ── backup jobs: restic, Borg and Kopia (backuptools.py
 bk_paths() { # where this job's files are. A job whose key is released at each run has them in the run's own folder in memory (BK_RUN)
   BK_CACHE=/var/cache/storageforge; ((EUID)) && BK_CACHE=$VAR/cache     # tests only: root ignores it
   BK_SECRETS=$ETC/jobs BK_STATE=$VAR/jobs/$ID BK_BW=${BK_BW:-}
-  BK_KEYFILE=$BK_SECRETS/$ID.repokey BK_KOPIA=$BK_SECRETS/$ID.kopia
+  BK_KEYFILE=$BK_SECRETS/$ID.repokey BK_KOPIA=$BK_SECRETS/$ID.kopia BK_KEY_LABEL="the vault key $KEY_NAME"
+  if [[ -n ${KEY_FILE:-} ]]; then      # a backup taken over: the host's own password file, where it was, which StorageForge never brings
+    BK_KEYFILE=$KEY_FILE BK_KEY_LABEL="the password file $KEY_FILE"
+  fi
   BK_OF=${RETAIN_OF:-$ID}     # whose snapshots: the retention job of an append-only repository looks at the job it serves
   [[ $BK_OF =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad job id: $BK_OF"
   if [[ ${KEY_MODE:-file} == run ]]; then
@@ -1218,9 +1239,9 @@ bk() { # verb args... -> this job's tool runs it
 bk_init() { # apply only: makes the repository when none is there, and never over one
   local st; st=$(bk exists) || return 2
   case $st in
-    opens) echo "the $TOOL repository opens with the vault key $KEY_NAME" ;;
+    opens) echo "the $TOOL repository opens with $BK_KEY_LABEL" ;;
     absent) bk create >&2 && echo "made a $TOOL repository" ;;
-    closed) echo "storageforge-job: a repository is there and the vault key $KEY_NAME does not open it: nothing was changed" >&2; return 3 ;;
+    closed) echo "storageforge-job: a repository is there and $BK_KEY_LABEL does not open it: nothing was changed" >&2; return 3 ;;
     *) return 2 ;;
   esac
 }
