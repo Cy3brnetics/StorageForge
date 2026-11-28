@@ -251,8 +251,8 @@ Each plan type has the same shape: list, create, one, check, script.
 | GET | `/api/deploy/groups/<id>` | | the runs of one deploy, with output (poll while running) |
 | GET | `/api/deploy/runs[?host=&limit=]`, `/api/deploy/runs/<id>` | | history, or one run's output |
 | GET | `/api/deploy/jobs/<id>` | | a deployed job and its runs |
-| POST | `/api/deploy/jobs/<id>/<verb>` | | `dryrun`, `log`, `snapshots`; 🔑 for `run`, `verify`, `pause`, `resume`, `cutover` |
-| POST | `/api/deploy/jobs/<id>/browse` | `{"snapshot", "path"}` | list a folder in an rsnapshot snapshot |
+| POST | `/api/deploy/jobs/<id>/<verb>` | | `dryrun`, `log`, `snapshots`; 🔑 for `run`, `verify`, `check` (a backup job's repository), `pause`, `resume`, `cutover` |
+| POST | `/api/deploy/jobs/<id>/browse` | `{"snapshot", "path"}` | list a folder in an rsnapshot or backup job's snapshot |
 | POST 🔑 | `/api/deploy/jobs/<id>/restore` | `{"snapshot", "path"}` | copy it back as `<path>.restored-<time>` |
 | GET, PUT | `/api/deploy/settings` | `{"report_url", "alerts": {…}}` | |
 | POST | `/api/deploy/settings/test` | | send a test alert; 10/min |

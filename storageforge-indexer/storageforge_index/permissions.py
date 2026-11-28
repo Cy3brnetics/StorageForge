@@ -220,7 +220,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/deploy/jobs/[^/]+/(dryrun|log|snapshots|browse)', 'deploy.report'),
     (('POST',), r'/api/deploy/jobs/[^/]+/(cutover|restore)', 'deploy.destructive'),
     (('POST',), r'/api/deploy/jobs/[^/]+/dedupe', 'deploy.apply'),
-    (('POST',), r'/api/deploy/jobs/[^/]+/(run|verify|pause|resume)', 'deploy.apply'),
+    (('POST',), r'/api/deploy/jobs/[^/]+/(run|verify|check|pause|resume)', 'deploy.apply'),
     (('POST',), r'/api/deploy/jobs/[^/]+/(retention|edit)', 'deploy.destructive'),      # a lower count deletes snapshots
     (('POST',), r'/api/deploy/jobs/[^/]+/forget', 'deploy.apply'),
     (('POST',), r'/api/deploy/snapjobs/probe', 'deploy.report'),

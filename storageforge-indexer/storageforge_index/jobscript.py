@@ -8,8 +8,11 @@ Kopia) and to serve their sources. Deploys install and update it; it is static, 
     storageforge-job test <id>            can this host reach the source with the job's key?
     storageforge-job status               every job here as JSON lines (timers, last run)
     storageforge-job snapshots|ls|pack    rsnapshot jobs: list snapshots, list a folder in one, tar a path out of one
+    storageforge-job snapshots|ls <id> ...   backup jobs: the job's own snapshots, or one folder of one, as the tool prints them
+    storageforge-job restore <id> <snapshot> <path> <target>   backup jobs: path into target, a new folder under the job's folder
     storageforge-job init <id> [--look]   backup jobs: make the repository when none is there, never over one (--look: only say which)
-    ... <verb> <id> --key-stdin            backup jobs whose key is released at each run: run, verify, dryrun, init, forget and test read
+    ... <verb> <id> --key-stdin            backup jobs whose key is released at each run: run, verify, dryrun, init, forget, test,
+                                          snapshots, ls and restore read
                                           it from StorageForge's SF-SECRETS payload on stdin, into variables, never into a file
     storageforge-job forget <id> [--dry-run]   backup jobs: the job's retention now, or what it would delete
   on the source host, through the job key's forced SSH command (sudo, see deploy.py):
@@ -948,13 +951,17 @@ status_all() {
 snap_ok() { [[ $1 =~ ^[a-z]+\.[0-9]+$ ]] || die "bad snapshot name"; }
 rel_ok() { [[ $1 != *..* && $1 != /* ]] || die "bad path"; }
 snapshots() {
-  load "$1"; [[ $METHOD == rsnapshot ]] || die "not an rsnapshot job"
+  load "$1"
+  if [[ $METHOD == backup ]]; then backup_snapshots; return; fi
+  [[ $METHOD == rsnapshot ]] || die "not an rsnapshot job"
   local d; for d in "${DST%/}"/*.[0-9]*; do [[ -d $d ]] || continue
     printf '{"name":"%s","time":%s}\n' "$(basename "$d")" "$(stat -c %Y "$d")"; done
 }
 snap_base() { echo "${DST%/}/$1/$(basename "${SRC%/}")"; }
 ls_snap() { # id snapshot relpath
-  load "$1"; snap_ok "$2"; rel_ok "${3:-}"
+  load "$1"
+  if [[ $METHOD == backup ]]; then backup_ls "$2" "${3:-}"; return; fi
+  snap_ok "$2"; rel_ok "${3:-}"
   local d; d="$(snap_base "$2")/${3:-}"; [[ -d $d ]] || die "no such folder in $2"
   find "$d" -mindepth 1 -maxdepth 1 -printf '%y\t%s\t%T@\t%f\n' | sort -t$'\t' -k4 | head -2000
 }
@@ -965,21 +972,26 @@ pack() { # id snapshot relpath -> tar on stdout
   echo "$(du -sb "$base/$3" | cut -f1)" >&2
   tar -C "$(dirname -- "$base/$3")" --sparse -cf - -- "$(basename -- "$3")"     # or a sparse file comes back at its full size
 }
+restore_clean() { # folder -> device nodes, pipes and sockets removed and setuid and setgid cleared, each counted (unpack, backup_restore)
+  local n d
+  d=$(find "$1" -xdev \( -type b -o -type c -o -type p -o -type s \) -print -delete | wc -l)
+  ((d)) && echo "removed $d device node(s), pipe(s) or socket(s) from the restore"
+  n=$(find "$1" -xdev -type f -perm /6000 -print -exec chmod ug-s {} + | wc -l)
+  ((n)) && echo "removed setuid/setgid from $n restored file(s); set them again by hand if they need it"
+  return 0
+}
 unpack() { # id target -> extracts tar from stdin into target (a new folder under the job's root)
   serve_load "$1"; local t=$2
   under "$t" "$ROOT" || die "$t is outside this job's source"
   [[ -e $t ]] && die "$t already exists"
   mkdir -p -- "$(dirname -- "$t")" && mkdir -m 0700 -- "$t" || return
-  local rc n d; tar -C "$t" -xpf -; rc=$?
+  local rc; tar -C "$t" -xpf -; rc=$?
   # The archive comes from the backup host. GNU tar already refuses ../, absolute names and writes through links, but
   # as root it keeps setuid/setgid bits and makes device nodes (it has no option against either): a backup host that
   # was taken over could restore a setuid-root binary or a world-writable /dev/sda here. $t stays 0700 until both are
   # gone, so no one else can reach them while a long restore runs, or after one that was killed. Cleaned whether or
   # not tar finished, since a failed extraction can still have written some files.
-  d=$(find "$t" -xdev \( -type b -o -type c -o -type p -o -type s \) -print -delete | wc -l)
-  ((d)) && echo "removed $d device node(s), pipe(s) or socket(s) from the restore"
-  n=$(find "$t" -xdev -type f -perm /6000 -print -exec chmod ug-s {} + | wc -l)
-  ((n)) && echo "removed setuid/setgid from $n restored file(s); set them again by hand if they need it"
+  restore_clean "$t"
   chmod 0755 -- "$t"
   ((rc == 0)) && echo "restored into $t"
   ((rc == 0)) || rmdir -- "$t" 2>/dev/null       # nothing arrived: no empty folder left beside the original
@@ -1157,10 +1169,55 @@ backup_forget() { # id [--dry-run]: the job's retention now, or what it would de
   n=$(bk_removed <<<"$out" | grep -c . || true)
   echo "${n:-0} snapshot(s) deleted by retention"
 }
+backup_open() { # the repository opened for a listing or a restore, or why not on stderr, and the program ends
+  bk_paths
+  local why
+  why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  backup_reach || { [[ -n ${BK_WHY:-} ]] && echo "$BK_WHY" >&2; exit 8; }
+  why=$(backup_connect) || { echo "$why" >&2; exit 3; }
+}
+backup_mine() { # snapshot -> dies unless it has this tool's shape and, for Borg, is an archive of this job's (sf-<id>.<time>)
+  bk_snap_ok "$1"
+  [[ $TOOL != borg || $1 == "sf-$BK_OF."* ]] || die "$1 is not an archive of job $BK_OF"
+}
+backup_snapshots() { # the job's own snapshots as the tool prints them in JSON: the controller reads them (backuptools.parse_snapshots)
+  backup_open
+  bk snapshots
+}
+backup_ls() { # snapshot rel -> one folder of the snapshot as the tool lists it (backuptools.parse_listing); Borg's cut to the children
+  bk_paths; backup_mine "$1"; bk_rel_ok "$2"
+  backup_open
+  bk ls "$1" "$2"
+}
+backup_restore() { # id snapshot rel target: rel of the snapshot into target, a new folder beside the original, never over anything.
+  # The tool restores into a folder of its own inside target (restic and Borg put the whole path there), then what was asked for takes
+  # its own name in target, and target is cleaned as unpack cleans before it opens. A restore that fails leaves nothing behind
+  backup_load "$1"
+  local snap=$2 rel=${3#/} t=$4 stage got rc=0
+  rel=${rel%/}
+  backup_mine "$snap"; bk_rel_ok "$rel"; [[ -n $rel ]] || die "pick a file or folder to restore"
+  [[ $t == /* && $t != *$'\n'* ]] || die "the restore target is not an absolute path"
+  under "$t" "$SRC" || die "$t is outside this job's folder $SRC"
+  [[ -e $t || -L $t ]] && die "$t already exists: a restore never goes over anything"
+  backup_open
+  mkdir -p -- "$(dirname -- "$t")" && mkdir -m 0700 -- "$t" || die "could not make $t"
+  stage=$t/.storageforge-restore-$$
+  mkdir -m 0700 -- "$stage" || { rmdir -- "$t"; die "could not make $stage"; }
+  if [[ $TOOL == kopia ]]; then got=$stage/item; bk restore "$snap" "$rel" "$got" >&2 || rc=$?
+  else got=$stage$(bk_inside "$rel"); bk restore "$snap" "$rel" "$stage" >&2 || rc=$?; fi
+  if ((rc == 0)) && [[ -e $got || -L $got ]]; then mv -- "$got" "$t/${rel##*/}" || rc=$?
+  elif ((rc == 0)); then echo "storageforge-job: $rel is not in snapshot $snap" >&2; rc=4
+  else echo "storageforge-job: $TOOL could not restore $rel from snapshot $snap (exit $rc): nothing was kept" >&2; fi
+  rm -rf -- "$stage"        # the folders the tool made on the way, or what a restore that failed wrote
+  restore_clean "$t"
+  chmod 0755 -- "$t"
+  if ((rc == 0)); then echo "restored into $t"; else rmdir -- "$t" 2>/dev/null; fi
+  return "$rc"
+}
 
 BK_STDIN=0
 case ${1:-} in     # --key-stdin: a backup job's key comes on stdin (key mode run, from StorageForge's signed run), wherever it is given
-  run|verify|dryrun|init|forget|test|bk-backup|bk-backup-ns)
+  run|verify|dryrun|init|forget|test|snapshots|ls|restore|bk-backup|bk-backup-ns)
     _args=(); for _a; do if [[ $_a == --key-stdin ]]; then BK_STDIN=1; else _args+=("$_a"); fi; done; set -- ${_args[@]+"${_args[@]}"} ;;
 esac
 case ${1:-} in
@@ -1183,6 +1240,7 @@ case ${1:-} in
   ls) ls_snap "${2:?job id}" "${3:?snapshot}" "${4:-}" ;;
   pack) pack "${2:?job id}" "${3:?snapshot}" "${4:?path}" ;;
   unpack) unpack "${2:?job id}" "${3:?target}" ;;
+  restore) backup_restore "${2:?job id}" "${3:?snapshot}" "${4:-}" "${5:?target}" ;;
   dedupe) dedupe_job "${2:?job id}" ;;
   init) backup_init "${2:?job id}" "${3:-}" ;;
   forget) backup_forget "${2:?job id}" "${3:-}" ;;
@@ -1190,6 +1248,6 @@ case ${1:-} in
   bk-backup-ns) backup_tool_run_ns "${2:?job id}" "${3:?snapshot}" ;;
   with-lock) shift; with_lock "$@" ;;
   version) echo "storageforge-job 1" ;;
-  *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
+  *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|restore|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
 esac
 """.replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n'))

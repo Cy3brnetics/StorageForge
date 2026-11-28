@@ -458,7 +458,7 @@ async function jobAction(j, verb) {
     if (verb === 'snapshots') { DP.job = { job: j, snapshots: r.snapshots || [], output: r.status === 'ok' ? '' : r.output }; renderJobPanel(); return; }
     if (['dryrun', 'log', 'cutover'].includes(verb) || r.status !== 'ok') { DP.job = { job: j, title: verb, output: r.output }; renderJobPanel(); }
     toast(r.status === 'ok' ? `${verb}: done` : `${verb}: ${r.status}`);
-    if (['pause', 'resume', 'run', 'verify'].includes(verb)) setTimeout(loadDeploy, verb === 'run' || verb === 'verify' ? 4000 : 300);
+    if (['pause', 'resume', 'run', 'verify', 'check'].includes(verb)) setTimeout(loadDeploy, ['run', 'verify', 'check'].includes(verb) ? 4000 : 300);
   } catch (err) { notify(err.message, 'error'); }
 }
 async function jobHistory(j) {
@@ -473,7 +473,7 @@ function jobMenu(j) {
   const run = j.key_mode === 'run';
   return [{ heading: j.name }, { label: 'Edit in Moves…', run: () => editJob(j) }, '-',
     a('Run now', 'run'), a(j.method === 'backup' ? 'Dry run (what it would read and delete)' : 'Dry run (what it would copy)', 'dryrun'),
-    j.method !== 'git' ? a(j.method === 'backup' ? 'Check the repository now' : 'Verify checksums now', 'verify') : null,
+    j.method === 'backup' ? a('Check the repository now', 'check') : j.method !== 'git' ? a('Verify checksums now', 'verify') : null,
     run ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'))
       : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-', { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, j.extent_dedup ? a('Run duperemove now', 'dedupe') : null, j.method === 'move' ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
@@ -527,7 +527,7 @@ function renderJobPanel() {
   if (v.snapshots) {
     if (!v.snapshots.length) kids.push(text('p', 'No snapshots yet: the first one is taken on the job\'s schedule (or Run now).', 'muted'));
     kids.push(el('ul', { class: 'dklist' }, ...v.snapshots.map((s) => el('li', {},
-      button(`${s.name} · ${stamp(s.time)}`, () => browseSnapshot(v.job, s.name, ''), 'link')))));
+      button([s.label || s.name, stamp(s.time), s.size ? fmtBytes(s.size) : ''].filter(Boolean).join(' · '), () => browseSnapshot(v.job, s.name, ''), 'link')))));
   }
   if (v.browse) {
     const b = v.browse;

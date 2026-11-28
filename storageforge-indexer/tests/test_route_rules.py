@@ -47,7 +47,7 @@ FRESH_PASSWORD = {
     ('POST', '/api/deploy/access'),
     ('POST', '/api/deploy/adopt'),
     ('POST', '/api/deploy/groups/<gid>/retry'),
-    ('POST', '/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "pause", "resume", "cutover", "log", "snapshots", "dedupe"):verb>'),
+    ('POST', '/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe"):verb>'),
     ('POST', '/api/deploy/jobs/<jid>/restore'),
     ('POST', '/api/deploy/jobs/<jid>/retention'),
     ('POST', '/api/deploy/jobs/<jid>/edit'),

@@ -112,8 +112,8 @@ POST /api/deploy/groups/<id>/retry   run it again on the hosts that did not fini
 POST /api/deploy/check               {"host"}: what the host can run: a signed probe, or from its last scan if not set up
 GET  /api/deploy/runs[/<id>]         deploy history, or one run's output
 GET  /api/deploy/jobs/<id>           one deployed job and its run history
-POST /api/deploy/jobs/<id>/<verb>    run, dryrun, verify, pause, resume, cutover, log, snapshots, dedupe
-POST /api/deploy/jobs/<id>/browse  {"snapshot", "path"}   a folder inside an rsnapshot snapshot (runs ls on the host)
+POST /api/deploy/jobs/<id>/<verb>    run, dryrun, verify, check (a backup job's repository), pause, resume, cutover, log, snapshots, dedupe
+POST /api/deploy/jobs/<id>/browse  {"snapshot", "path"}   a folder inside an rsnapshot or backup snapshot (runs ls on the host)
 POST /api/deploy/jobs/<id>/restore   {"snapshot", "path"}: copy it back to the source as <path>.restored-<time>
 POST /api/deploy/jobs/<id>/retention {"keep": {level: count}}: how many an imported job keeps (a lower count deletes snapshots)
 POST /api/deploy/jobs/<id>/forget    stop tracking an imported job; nothing changes on the host
@@ -2537,7 +2537,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
 
-    @web.post('/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "pause", "resume", "cutover", "log", "snapshots", "dedupe"):verb>')
+    @web.post('/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe"):verb>')
     @login_required
     def api_deploy_job_action(jid, verb):
         if verb not in ('dryrun', 'log', 'snapshots'):   # these only read
@@ -2654,12 +2654,16 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         body = json_body()
         snapshot, rel, who = str(body.get('snapshot', '')), str(body.get('path', '')), actor()
         j, target, parent = jobs.restore_target(conn(), jid, snapshot, rel)
+        from . import secretstore
+        token = secretstore.presented_token()       # a backup job whose key is released at each run: released for this person
 
         def work(gid):
             c = db.connect()
+            secretstore.present_token(token)
             try:
                 jobs.restore(db, c, jid, snapshot, rel, who, gid=gid, target=target)
             finally:
+                secretstore.present_token(None)
                 c.close()
         gid = deploy.start_task(db, j['source'], 'restore', jid, who, work)
         return jsonify(group=gid, target=target, parent=parent), 202

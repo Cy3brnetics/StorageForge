@@ -1051,6 +1051,7 @@ ACTIONS = {
     'run': lambda j: f'systemctl start --no-block sf-job-{j}.service && echo "started sf-job-{j}.service"',
     'dryrun': lambda j: f'exec {deploy.JOBBIN} dryrun {j}',
     'verify': lambda j: f'systemctl start --no-block sf-job-{j}-verify.service && echo "started the checksum verify"',
+    'check': lambda j: f'systemctl start --no-block sf-job-{j}-verify.service && echo "started the repository check"',
     'pause': lambda j: f'for t in /etc/systemd/system/sf-job-{j}.timer /etc/systemd/system/sf-job-{j}-*.timer; do '
                        f'[ -e "$t" ] && systemctl disable --now "$(basename "$t")" && echo "paused $(basename "$t")"; done; true',
     'resume': lambda j: f'for t in /etc/systemd/system/sf-job-{j}.timer /etc/systemd/system/sf-job-{j}-*.timer; do '
@@ -1084,18 +1085,69 @@ def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
         raise ValueError('only move jobs cut over')
     if verb == 'dedupe' and not j['spec'].get('extent_dedup'):
         raise ValueError('this job has no extent dedup')
-    if run_mode(j['spec']) and verb in backupjobs.SCRIPTS:      # the key comes with each of these, released for this person's request
-        return backupjobs.start(db, conn, j, verb, actor, secretstore.presented_token())
+    if verb == 'check' and j['method'] != 'backup':
+        raise ValueError('only a backup job checks a repository: verify compares a copy with its source')
+    if j['method'] == 'backup' and verb == 'snapshots':
+        return _backup_snapshots(db, j, actor)
+    if run_mode(j['spec']) and (verb in backupjobs.SCRIPTS or verb == 'check'):     # the key comes with each of these, released for this person's request
+        return backupjobs.start(db, conn, j, 'verify' if verb == 'check' else verb, actor, secretstore.presented_token())
     res = deploy.run(db, j['runner'], ACTIONS[verb](jid), kind='job-action', ref=f'{jid}:{verb}', mode='apply',
                      actor=actor, timeout=600)
     snapjobs.after_action(conn, jid, verb, res)
     return res
 
 
+def _key_in(db, j: dict) -> tuple[str, object]:
+    """What a listing or a restore of a backup job whose key is released at each run takes: the --key-stdin word, and the signed run's
+    stdin carrying the key and the credentials, released for this person's request as its run and check are (backupjobs.wants). Nothing
+    for any other job."""
+    if not run_mode(j['spec']):
+        return '', None
+    return ' --key-stdin', secretstore.stream(db, j['runner'], backupjobs.wants(j['spec']), secretstore.presented_token())
+
+
+def _backup_snapshots(db, j: dict, actor: str) -> dict:
+    """A backup job's own snapshots, newest first, read from the JSON its tool printed on the host (backuptools.parse_snapshots): each
+    with the id browse and restore take as its name, and a label to show (restic's short id)."""
+    kin, data = _key_in(db, j)
+    res = deploy.run(db, j['runner'], ACTIONS['snapshots'](j['id']) + kin, kind='job-action', ref=f'{j["id"]}:snapshots', mode='apply',
+                     actor=actor, timeout=600, data=data)
+    if res['status'] == 'ok':
+        tool = j['spec']['backup']['tool']
+        res['snapshots'] = [{**s, 'name': s['id'], 'label': s['id'][:8] if tool == 'restic' else s['id']}
+                            for s in backuptools.parse_snapshots(tool, res['output'])]
+    return res
+
+
+def _backup_args(j: dict, snapshot: str, rel: str) -> dict:
+    """Checks a browse or restore of a backup job: the snapshot id has its tool's shape (a Borg archive is one of this job's), and the path
+    stays inside the folder. Returns the job's adapter settings."""
+    bk = j['spec']['backup']
+    if j['spec'].get('retain_of'):
+        raise ValueError(f'this job only applies the retention of {j["spec"]["retain_of"]}: browse and restore from that job')
+    tool = bk['tool']
+    if not backuptools.SNAPSHOT_ID[tool].fullmatch(snapshot or ''):
+        raise ValueError(f'bad {tool} snapshot id')
+    if tool == 'borg' and not snapshot.startswith(f'sf-{j["id"]}.'):
+        raise ValueError(f'{snapshot} is not an archive of job {j["id"]}')
+    rel = rel or ''
+    if '..' in rel.split('/') or rel.startswith('/') or '\n' in rel or '\0' in rel:
+        raise ValueError('bad path')
+    return bk
+
+
 def browse(db, conn: Conn, jid: str, snapshot: str, rel: str, actor: str) -> dict:
     j = get(conn, jid)
     if snapjobs.is_imported(j):
         return snapjobs.browse(db, conn, j, snapshot, rel, actor)
+    if j['method'] == 'backup':
+        bk = _backup_args(j, snapshot, rel)
+        kin, data = _key_in(db, j)
+        res = deploy.run(db, j['runner'], f'exec {deploy.JOBBIN} ls {jid} {shlex.quote(snapshot)} {shlex.quote(rel)}{kin}',
+                         kind='job-action', ref=f'{jid}:ls', mode='apply', actor=actor, timeout=120, data=data)
+        inside = bk['src'].rstrip('/') + '/' + rel.strip('/') if rel.strip('/') else bk['src']
+        return {'job': jid, 'snapshot': snapshot, 'path': rel, 'entries': backuptools.parse_listing(bk['tool'], res['output'], inside),
+                'error': None if res['status'] == 'ok' else res['output'][-500:]}
     _snap_args(snapshot, rel)
     res = deploy.run(db, j['runner'], f'exec {deploy.JOBBIN} ls {jid} {shlex.quote(snapshot)} {shlex.quote(rel)}',
                      kind='job-action', ref=f'{jid}:ls', mode='apply', actor=actor, timeout=120)
@@ -1115,7 +1167,10 @@ def restore_target(conn: Conn, jid: str, snapshot: str, rel: str) -> tuple[dict,
     j = get(conn, jid)
     if snapjobs.is_imported(j):
         return (j, *snapjobs.restore_target(j, snapshot, rel))
-    _snap_args(snapshot, rel)
+    if j.get('method') == 'backup':
+        _backup_args(j, snapshot, rel)
+    else:
+        _snap_args(snapshot, rel)
     if not rel:
         raise ValueError('pick a file or folder to restore')
     src = j['spec'].get('src') or ''
@@ -1131,6 +1186,11 @@ def restore(db, conn: Conn, jid: str, snapshot: str, rel: str, actor: str, gid: 
     if snapjobs.is_imported(j):
         return {**snapjobs.restore(db, j, snapshot, rel, target, actor, gid), 'parent': parent}
     q = shlex.quote
+    if j.get('method') == 'backup':     # the tool restores on the host that holds the folder, which runs the job: one signed run
+        kin, data = _key_in(db, j)
+        res = deploy.run(db, j['runner'], f'exec {deploy.JOBBIN} restore {jid} {q(snapshot)} {q(rel)} {q(target)}{kin}', kind='restore',
+                         ref=jid, mode='apply', actor=actor, group_id=gid, timeout=6 * 3600, data=data)
+        return {**res, 'target': target, 'parent': parent, 'note': 'on an SELinux host, run restorecon -R on the restored folder'}
     pack = f'exec {deploy.JOBBIN} pack {jid} {q(snapshot)} {q(rel)}'
     unpack = f'exec {deploy.JOBBIN} unpack {jid} {q(target)}'
     gid = gid or uuid.uuid4().hex
@@ -1267,7 +1327,8 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
         out.append({'id': jid, 'plan_id': plan_id, 'name': name, 'method': method, 'runner': runner, 'source': source,
                     'schedule': schedule, 'paused': bool(paused), 'deployed_at': deployed_at, 'state': state,
                     'last': last, 'last_ok': ok, 'verify': verify, 'period': per, 'src': s.get('src'), 'dst': s.get('dst'),
-                    'snapshots': method in ('rsnapshot', 'snapper'), 'window': s.get('window'), 'verify_schedule': s.get('verify'),
+                    'snapshots': method in ('rsnapshot', 'snapper') or (method == 'backup' and not imported and not s.get('retain_of')),
+                    'tool': (s.get('backup') or {}).get('tool'), 'window': s.get('window'), 'verify_schedule': s.get('verify'),
                     'pre': s.get('pre') or [], 'post': s.get('post') or [], 'snapshot': s.get('snapshot'),
                     'live': live.get(jid), 'routes': s.get('routes') or [], 'dedup': bool(s.get('dedup')),
                     'transport': s.get('transport') or 'rsync', 'extent_dedup': s.get('extent_dedup'),

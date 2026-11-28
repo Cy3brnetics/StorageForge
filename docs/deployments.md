@@ -124,7 +124,7 @@ Deploying a move plan turns each step into a job with the id `p<plan>-<step>`. A
 
 | File | Purpose |
 | :--- | :--- |
-| `/usr/local/sbin/storageforge-job` | runs, verifies, cuts over, lists and packs snapshots |
+| `/usr/local/sbin/storageforge-job` | runs, verifies, cuts over, lists and packs snapshots, and restores from a backup job's repository |
 | `/etc/storageforge/jobs/<id>.conf` | the job's settings |
 | `/etc/storageforge/jobs/<id>.key` (0600) | the job's own SSH key for the source |
 | `/etc/storageforge/jobs/<id>.token` (0600) | the token it reports with |

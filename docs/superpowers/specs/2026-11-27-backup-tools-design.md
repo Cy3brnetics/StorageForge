@@ -555,6 +555,13 @@ a key that is not append-only, which is the retain job. Open question 4.
   same clean-up as `unpack` runs (device nodes, pipes and sockets removed, setuid and setgid cleared, `jobscript.py:924-933`), then the
   folder opens. Nothing is overwritten. The route and its permission (`deploy.destructive`) stay.
 - In mode `run`, each of these is a signed run with the key on stdin.
+- As built in BK-10: the tool restores into a folder of its own inside the new target (restic and Borg put the whole path there), and what
+  was asked for then takes its own name in the target, `<original>.restored-<time>/<name>`, as an rsnapshot restore leaves it; that
+  folder goes, with whatever a restore that failed wrote, and the target goes too when nothing arrived. The clean-up is one function,
+  `restore_clean`, which `unpack` now calls as well. A Borg job opens only its own archives (`sf-ID.`), checked in the controller and
+  on the host. The retention job of an append-only repository has no snapshots, browse or restore of its own: the job it serves has. The
+  verb `check` starts the same verify service (or, in mode `run`, the same released check) as `verify` does for a backup job, and is
+  refused for other methods. `snapshots`, `ls` and `restore` take `--key-stdin` as the verbs of BK-09 do.
 
 ## Adoption
 

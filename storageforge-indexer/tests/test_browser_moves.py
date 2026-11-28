@@ -2,6 +2,7 @@
 with Borg's storage service greyed and its reason, the live retention sentence, the key released at each run with its warning in full, the
 check's Toolbox offer as a button that stages the install, and the plan saved. Needs playwright and its chromium."""
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -137,6 +138,44 @@ class BrowserMoves(unittest.TestCase):
         row.wait_for(state='visible')
         self.assertIn('runs only while StorageForge is up', row.inner_text())
         self.assertIn('backups stop while StorageForge is down or its vault is locked', row.inner_text())
+        self.assertEqual(self.errors, [])
+
+    def test_a_backup_jobs_snapshots_browse_and_check_on_the_jobs_page(self):
+        """BK-10: the job's menu lists its snapshots by the tool's short id, a snapshot opens as a folder, and the check is its own action."""
+        spec = {'id': 'p8-s1', 'src': '/srv/photos', 'pre': [], 'post': [], 'routes': [], 'backup': {'tool': 'restic', 'key_mode': 'file', 'src': '/srv/photos'}}
+        self.conn.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, schedule, spec_json, token_hash,
+                                               paused, deployed_at)
+                             VALUES ('p8-s1', 8, 's1', 'backup nas01:/srv/photos -> restic nas01:/mnt/backup/photos', 'backup', 'nas01', 'nas01',
+                                     'daily', :s, 'y', 0, 1700000000)""", {'s': json.dumps(spec)})
+        self.addCleanup(self.conn.execute, "DELETE FROM jobs WHERE job_id = 'p8-s1'")
+        snap = '3f2a9c1e' + '0' * 56
+        asked = []
+
+        def answer(body):
+            def fulfill(route):
+                asked.append(route.request.url.rsplit('/', 1)[-1])
+                route.fulfill(status=200, content_type='application/json', body=json.dumps(body))
+            return fulfill
+        page = self.page
+        page.route(re.compile(r'/api/(~[0-9a-f]{8}/)?deploy/jobs/p8-s1/snapshots$'), answer({'status': 'ok', 'output': '', 'snapshots': [
+            {'id': snap, 'name': snap, 'label': snap[:8], 'time': 1790910000, 'size': 2048}]}))
+        page.route(re.compile(r'/api/(~[0-9a-f]{8}/)?deploy/jobs/p8-s1/browse$'), answer({'job': 'p8-s1', 'snapshot': snap, 'path': '', 'error': None,
+                                                              'entries': [{'type': 'd', 'size': 0, 'mtime': 0, 'name': 'june'}]}))
+        page.route(re.compile(r'/api/(~[0-9a-f]{8}/)?deploy/jobs/p8-s1/check$'), answer({'status': 'ok', 'output': 'started the repository check'}))
+        page.click('.tabs button[data-tab="deploy"]')
+        row = page.locator('.dpjob:has-text("/srv/photos -> restic")').first
+        row.wait_for(state='visible')
+        row.locator('button:has-text("⋯")').click()
+        page.locator('.ctxmenu').wait_for(state='visible')
+        self.assertIn('Check the repository now', page.inner_text('.ctxmenu'))
+        page.click('.ctxmenu >> text=Snapshots…')
+        page.wait_for_selector('#dpjobpanel button:has-text("3f2a9c1e")')
+        page.click('#dpjobpanel button:has-text("3f2a9c1e")')
+        page.wait_for_selector('#dpjobpanel button:has-text("june/")')
+        row.locator('button:has-text("⋯")').click()
+        page.click('.ctxmenu >> text=Check the repository now')
+        page.wait_for_timeout(300)
+        self.assertEqual(asked, ['snapshots', 'browse', 'check'])
         self.assertEqual(self.errors, [])
 
 
