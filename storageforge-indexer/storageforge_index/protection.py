@@ -100,7 +100,7 @@ def _facts_from_tasks(conn: Conn, host: str, offsite: set[str]) -> list[dict]:
 
 
 def _facts_detected(conn: Conn, host: str) -> list[dict]:
-    """Backups nothing here deployed: restic, borg and rsnapshot folders in the index, and snapshots a scan saw."""
+    """Backups nothing here deployed: restic, Borg, Kopia and rsnapshot folders in the index, and snapshots a scan saw."""
     row = conn.all('SELECT host_id, inventory_json FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host})
     if not row:
         return []
@@ -112,7 +112,7 @@ def _facts_detected(conn: Conn, host: str) -> list[dict]:
     # SQLite's filename index is NOCASE, so a plain = walks every file on the host: this runs on each design load
     indexed = 'f.filename = :n COLLATE NOCASE AND ' if conn.dialect == 'sqlite' else ''
     for name, tool, siblings in (('keys', 'restic', ('snapshots', 'index', 'data', 'config')), ('hints.1', 'borg', ('config', 'data', 'README')),
-                                 ('daily.0', 'rsnapshot', ()), ('hourly.0', 'rsnapshot', ())):
+                                 ('kopia.repository.f', 'kopia', ()), ('daily.0', 'rsnapshot', ()), ('hourly.0', 'rsnapshot', ())):
         for dir_id, path, newest in conn.all(f"""SELECT d.dir_id, d.path, max(f.modified_at) FROM file_records f JOIN directories d ON d.dir_id = f.dir_id
                                                  JOIN mounts m ON m.mount_id = f.mount_id WHERE {indexed}m.host_id = :h AND f.filename = :n
                                                  GROUP BY d.dir_id, d.path""", {'h': hid, 'n': name}):

@@ -21,8 +21,9 @@ import datetime as dt
 from collections import deque
 from dataclasses import asdict, dataclass, field
 
-from . import names, snapfind
+from . import backfind, names, snapfind
 from .paths import is_under  # noqa: F401  (re-exported: many modules import it from here)
+from .backfind import BACKFIND
 from .snapfind import SNAPFIND
 from .sshwire import fingerprint_of_blob
 from .stream import FIND_FORMAT
@@ -434,8 +435,10 @@ fi
 echo '@@access'; if [ -x /usr/local/lib/storageforge/find ]; then echo capability; else echo user; fi; id -un 2>/dev/null
 echo '@@snapjobs'
 @@SNAPFIND@@
+echo '@@backupjobs'
+@@BACKFIND@@
 echo '@@end'
-""".replace('@@SNAPFIND@@', SNAPFIND).replace('@@PLATFORM@@', PLATFORM).replace('@@PVE_ENTERPRISE@@', PVE_ENTERPRISE)
+""".replace('@@SNAPFIND@@', SNAPFIND).replace('@@BACKFIND@@', BACKFIND).replace('@@PLATFORM@@', PLATFORM).replace('@@PVE_ENTERPRISE@@', PVE_ENTERPRISE)
 
 
 @dataclass
@@ -482,6 +485,7 @@ class HostInventory:
     snapshots: dict | None = None  # ZFS snapshot counts and snapper configs
     authkeys: dict | None = None   # fingerprints in accounts' authorized_keys (authkeys.py); None from older scans
     snapjobs: list | None = None   # rsnapshot and snapper jobs on the host, whoever set them up (snapfind.py)
+    backupjobs: list | None = None  # restic, Borg and Kopia backups on the host, whoever set them up, redacted there (backfind.py)
     zfs_props: str = ''            # ZFS properties set on purpose, not inherited: name, property, value per line
     pkglist: dict | None = None    # distro, packages installed on purpose, Flatpak and Snap apps, package sources (pkglist.py)
     services: dict | None = None   # the init system and what it starts: enabled systemd units, OpenRC services by runlevel
@@ -492,7 +496,7 @@ class HostInventory:
             'collected_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
             'lsblk': self.lsblk, 'zpool_status': self.zpool_status, 'zfs_props': self.zfs_props, 'df': self.df, 'lvs': self.lvs, 'access': self.access, 'scan_user': self.user, 'nfs': self.nfs, 'smb': self.smb, 'btrfs': self.btrfs,
             'jobs': self.jobs, 'tasks': self.tasks, 'schedules': self.schedules, 'runs': self.runs, 'managed': self.managed, 'ids': self.ids, 'packages': self.packages,
-            'configs': self.configs, 'accounts': self.accounts, 'authkeys': self.authkeys, 'moves': self.moves, 'health': self.health, 'snapshots': self.snapshots, 'snapjobs': self.snapjobs,
+            'configs': self.configs, 'accounts': self.accounts, 'authkeys': self.authkeys, 'moves': self.moves, 'health': self.health, 'snapshots': self.snapshots, 'snapjobs': self.snapjobs, 'backupjobs': self.backupjobs,
             'pkglist': self.pkglist, 'services': self.services, 'fstab_verify': self.fstab_verify, 'mounts': [asdict(m) for m in self.mounts],
         })
 
@@ -634,6 +638,7 @@ def inventory_of(sec: dict[str, str], host: str, local: bool = False) -> HostInv
                          packages=sec.get('packages', '').strip(), moves=sec.get('moves', '').strip(),
                          health=parse_report(sec.get('health', '')), snapshots=parse_snapshots(sec.get('snapshots', '')),
                          snapjobs=snapfind.parse(sec.get('snapjobs', '')),
+                         backupjobs=backfind.parse(sec.get('backupjobs', '')),
                          configs=parse_configs(sec['configs']) if 'configs' in sec else None,
                          accounts=sec.get('accounts', '').strip(),
                          authkeys=parse_authkeys(sec['authkeys']) if 'authkeys' in sec else None,

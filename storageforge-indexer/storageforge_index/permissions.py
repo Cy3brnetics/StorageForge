@@ -225,6 +225,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/deploy/jobs/[^/]+/forget', 'deploy.apply'),
     (('POST',), r'/api/deploy/snapjobs/probe', 'deploy.report'),
     (('POST',), r'/api/deploy/snapjobs/(import|snapper)', 'deploy.apply'),
+    (('POST',), r'/api/deploy/backupjobs/probe', 'deploy.report'),    # a signed, read-only look as root; GET is deploy.view, above
 
     (_ANY, r'/api/git/(status|history|commit)', 'git.live'),
     (_WRITE, r'/api/git/sync', 'git.sync'),

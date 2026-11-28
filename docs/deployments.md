@@ -116,6 +116,19 @@ Before running a config as root, the script refuses one not owned by root or wri
 | zfs | neither: a ZFS snapshot task or sanoid |
 | vfat, exfat, cifs | neither: no hard links, so each snapshot would be a full copy |
 
+## Existing restic, Borg and Kopia backups
+
+Each scan also looks, read-only, for backups made with restic, Borg or Kopia that StorageForge did not deploy:
+
+- cron lines (`/etc/crontab`, `/etc/cron.d`, the `cron.hourly` to `cron.monthly` scripts, and crontabs) and systemd services, with their timers and the environment files they name, that run `restic`, `resticprofile`, `autorestic`, `borg`, `borgmatic` or `kopia`;
+- borgmatic configs (`/etc/borgmatic/config.yaml`, `/etc/borgmatic.d/`, root's `~/.config/borgmatic`), resticprofile profiles (`/etc/resticprofile/profiles.*` and root's `~/.config/resticprofile`) and Kopia connection files (root's `~/.config/kopia/*.config`).
+
+**No secret leaves the host.** The search redacts on the host, before anything is printed. A cron, unit or environment line keeps its command, and every `NAME=value` whose name is not a place or a switch (`RESTIC_REPOSITORY`, `BORG_REPO`, `KOPIA_CONFIG_PATH` and a few more) becomes `NAME=<hidden>`, as does the value of every option whose name holds `pass`, `secret`, `token`, `key`, `credential` or `auth`, what `echo`, `printf`, a here-string or a crontab's `%` feed the command, and a URL's password. A config gives only its tool's own fields (repositories, sources, `keep_*`, the storage type, bucket and path), and for a key that holds a secret only that it is set. What was found, and only that, is kept in the host's inventory.
+
+`GET /api/deploy/backupjobs` lists what was found on every host, and `POST /api/deploy/backupjobs/probe` (`deploy.report`) runs the same search as root, as a signed, read-only script, for what the scan account can't read: root's crontab, a config with mode 0600. StorageForge does not import or change these backups.
+
+Kopia repositories in the index (a folder holding `kopia.repository.f`) fill the backup cell of the 3-2-1 matrix as restic and Borg folders do: for the host's other rows, never as off site.
+
 ## Deployed jobs
 
 Deploying a move plan turns each step into a job with the id `p<plan>-<step>`. A job runs on its destination host and pulls from its source through `storageforge-job`, a static program the deploy installs.

@@ -122,6 +122,8 @@ POST /api/deploy/snapjobs/probe      {"host"}: look again as root (signed, read-
 POST /api/deploy/snapjobs/import     {"host", "tool", "config"}: track a job found on a host, leaving it as it is
 GET  /api/deploy/snapjobs/advice?host=&path=   which tool suits that folder's filesystem
 POST /api/deploy/snapjobs/snapper    {"host", "path", "name"}: create a snapper config on btrfs and import it
+GET  /api/deploy/backupjobs          restic, Borg and Kopia backups found on hosts, redacted on the host
+POST /api/deploy/backupjobs/probe    {"host"}: look again as root (signed, read-only)
 GET|PUT /api/deploy/settings         report URL and alert channels;  POST /api/deploy/settings/test sends a test alert
 GET  /api/remote/nodes               nodes that dial in through the tunnel, and whether each is connected
 POST /api/remote/nodes  {"name", "endpoint"}   a new node and its install script (holds its private key; shown once)
@@ -194,7 +196,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
                folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
-from . import copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
+from . import backadopt, copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -2615,6 +2617,20 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             redraw_host(h)
         core.audit(conn(), actor(), 'deploy.snapjobs-probe', 'ok', host, {'found': len(found)})
         return jsonify(found=snapjobs.candidates(conn()))
+
+    @web.get('/api/deploy/backupjobs')
+    @login_required
+    def api_backupjobs():
+        return jsonify(found=backadopt.candidates(conn()))
+
+    @web.post('/api/deploy/backupjobs/probe')
+    @login_required
+    @password_confirmed
+    def api_backupjobs_probe():
+        host = str(json_body().get('host', ''))
+        found = backadopt.probe(db, conn(), host, actor())
+        core.audit(conn(), actor(), 'deploy.backupjobs-probe', 'ok', deploy.canonical(conn(), host), {'found': len(found)})
+        return jsonify(found=backadopt.candidates(conn()))
 
     @web.post('/api/deploy/snapjobs/import')
     @login_required
