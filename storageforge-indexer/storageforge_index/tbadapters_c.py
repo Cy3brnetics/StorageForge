@@ -4,9 +4,10 @@ written here and never taken from an entry, which prints version lines, unit sta
 status OpenBao gives anyone without a token (initialized, sealed, the threshold and the number of shares). None of it is a secret.
 
 Three kinds, so an entry needs no code of its own:
-  CliTool        a program run by hand or by a timer (restic, Borg, sops, age, Ansible, Puppet, OpenTofu, Packer, the Proxmox Backup
-                 client): installed or not, its version. restic and Borg add the restore tests: the last verified restore of each, and an
-                 action that stages a restore-test step (steps_restoretest.py), with its schedule
+  CliTool        a program run by hand or by a timer (restic, Borg, Kopia, sops, age, Ansible, Puppet, OpenTofu, Packer, the Proxmox
+                 Backup client): installed or not, its version. restic, Borg and Kopia (BackupTool) add the restore tests: the last
+                 verified restore of each, and an action that stages a restore-test step (steps_restoretest.py), with its schedule; and
+                 the backup jobs of that tool on the host (jobs.py), each with its state and last good run, from the context
   UnitTool       a service of the distribution (Samba, the NFS server, apt-cacher-ng): its unit, running and enabled
   ContainerTool  a container the Toolbox installed, found by its label or its name (sf-<tool>) in what the scan and the reading saw,
                  with its loopback health check; OpenBao adds its seal status and the unseal quorum
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 from . import tbadapters
 from .tbadapters import Adapter, _container_found, _container_tiles, _containers, _tile
@@ -91,11 +93,17 @@ class CliTool(Adapter):
 
 
 class BackupTool(CliTool):
-    """restic and Borg: the restore tests of this tool on this host, the last verified restore, and the action that stages one."""
+    """restic, Borg and Kopia: the restore tests of this tool on this host, the last verified restore, the action that stages one, and the
+    host's backup jobs of this tool (ctx['backup_jobs'], from tbadapters.context) with their state. A job that failed or is late, like a
+    restore test that failed, makes the tool's health down or warn: a backup nobody restored, or that stopped, is not known to work."""
     level = 'full'
+    JOB_LEVEL = {'ok': 'ok', 'failed': 'crit', 'stale': 'warn', 'never-ran': 'warn', 'paused': 'warn', 'missing': 'crit', 'unseen': 'warn'}
 
     def _tests(self, reading):
         return [t for t in ((reading.get('toolbox') or {}).get('c') or {}).get('restore_tests', []) if t['tool'] == self.name]
+
+    def _jobs(self, ctx):
+        return [j for j in (ctx or {}).get('backup_jobs') or [] if j.get('tool') == self.name]
 
     def status(self, reading, ctx, found):
         tiles = [_tile('Installed', found.get('version') or 'yes')]
@@ -104,14 +112,21 @@ class BackupTool(CliTool):
             tiles.append(_tile(f'Restore test {t["name"]}', ('verified: ' if t['verdict'] == 'ok' else 'FAILED: ') + t['message'], 'ok' if t['verdict'] == 'ok' else 'crit'))
         if not tests:
             tiles.append(_tile('Restore tests', 'none yet: a backup nobody restored is not known to work. Add one below', 'warn'))
-        health = 'down' if any(t['verdict'] != 'ok' for t in tests) else 'ok' if tests else 'warn'
+        jobs = self._jobs(ctx)
+        for j in jobs:
+            last = j.get('last_ok')
+            tiles.append(_tile(f'Backup job {j["id"]}', f'{j["state"]}: {j["name"]}' + (f', last good run {time.strftime("%Y-%m-%d %H:%M", time.localtime(last))}' if last else ''),
+                               self.JOB_LEVEL.get(j['state'], 'warn')))
+        levels = {self.JOB_LEVEL.get(j['state'], 'warn') for j in jobs}
+        health = ('down' if any(t['verdict'] != 'ok' for t in tests) or 'crit' in levels else 'warn' if not tests or 'warn' in levels else 'ok')
         return {'health': health, 'version': found.get('version'), 'tiles': tiles,
-                'restore_tests': [{k: t[k] for k in ('name', 'at', 'verdict', 'compared', 'differ', 'absent', 'message')} for t in tests]}
+                'restore_tests': [{k: t[k] for k in ('name', 'at', 'verdict', 'compared', 'differ', 'absent', 'message')} for t in tests],
+                'jobs': jobs}
 
     def actions(self, reading, ctx):
         return [{'id': 'restore-test', 'label': 'Test a restore, with hashes compared', 'fields': [
             {'name': 'name', 'kind': 'label', 'label': 'Name of the test', 'required': True},
-            {'name': 'repo', 'kind': 'options', 'label': 'Repository', 'required': True},
+            {'name': 'repo', 'kind': 'options', 'label': 'Repository' + (', a folder' if self.name == 'kopia' else ''), 'required': True},
             {'name': 'secret', 'kind': 'name', 'label': 'Repository key (a vault secret)', 'required': True},
             {'name': 'source', 'kind': 'path', 'label': 'Folder that was backed up', 'required': True},
             {'name': 'scratch', 'kind': 'path', 'label': 'Scratch folder, a dataset of its own', 'required': True},
@@ -202,7 +217,7 @@ class OpenBao(ContainerTool):
 
 
 ADAPTERS = [
-    BackupTool('restic'), BackupTool('borg'), CliTool('kopia'), CliTool('proxmox-backup-client'),
+    BackupTool('restic'), BackupTool('borg'), BackupTool('kopia'), CliTool('proxmox-backup-client'),
     UnitTool('proxmox-backup-server', ('proxmox-backup-proxy', 'proxmox-backup')),
     CliTool('sops'), CliTool('age'), CliTool('ansible'), CliTool('puppet'), CliTool('opentofu'), CliTool('packer'),
     UnitTool('samba', ('smbd', 'smb'), 'samba'), UnitTool('nfs-server', ('nfs-server',)), UnitTool('apt-cacher-ng', ('apt-cacher-ng',)),

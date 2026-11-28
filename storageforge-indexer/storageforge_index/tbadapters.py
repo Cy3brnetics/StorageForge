@@ -306,7 +306,17 @@ def context(conn: Conn, host: str, reading: dict) -> dict:
     from . import workloads   # here, not at the top: inframeasure imports this module
     cs = [{'name': c.get('name'), 'image': c.get('image'), 'state': c.get('state'), 'labels': c.get('labels') or {}, 'how': how}
           for c, how in workloads.containers_with_how(conn, host, reading=reading)]
-    return {'host': host, 'containers': cs, 'health': (reading.get('toolbox') or {}).get('health') or {}, 'now': time.time()}
+    return {'host': host, 'containers': cs, 'health': (reading.get('toolbox') or {}).get('health') or {}, 'now': time.time(),
+            'backup_jobs': backup_jobs(conn, host)}
+
+
+def backup_jobs(conn: Conn, host: str) -> list[dict]:
+    """The backup jobs that run on host, deployed or imported, for the panel of their tool: id, name, tool, state and last good run."""
+    from . import jobs      # here, not at the top: jobs imports more than an adapter needs
+    from .moves import host_slug
+    return [{'id': j['id'], 'name': j['name'], 'tool': j['tool'], 'state': j['state'], 'imported': j['imported'],
+             'last_ok': (j['last_ok'] or {}).get('end') or (j['last_ok'] or {}).get('start')}
+            for j in jobs.overview(conn) if j['method'] == 'backup' and j['tool'] and host_slug(j['runner'] or '') == host_slug(host)]
 
 
 def refresh(conn: Conn, host: str, reading: dict | None) -> dict:
@@ -348,7 +358,7 @@ def refresh(conn: Conn, host: str, reading: dict | None) -> dict:
             health, tiles = ('staged' if inst and inst['status'] == 'staged' else 'missing'), [_tile('Installed', 'not found on the host at the last reading', 'warn' if inst and inst['status'] == 'staged' else 'crit')]
         else:
             health, tiles = st['health'], st['tiles']
-        extra = {k: v for k, v in (st or {}).items() if k in ('peers', 'connection', 'guide', 'read_at')}
+        extra = {k: v for k, v in (st or {}).items() if k in ('peers', 'connection', 'guide', 'read_at', 'jobs')}
         row_p = {'h': host, 't': tid, 'c': now, 'd': 1 if found else 0, 'hl': health, 'v': (st or {}).get('version'), 'tj': json.dumps({'tiles': tiles, **extra}),
                  'mj': json.dumps((st or {}).get('metrics') or {}), 'e': error}
         with conn.tx():

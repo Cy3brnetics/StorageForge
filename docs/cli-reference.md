@@ -101,6 +101,13 @@ storageforge-index search [PATTERN] [options]
 | `deploy status` | deploy access, jobs with their last runs, drift |
 | `deploy setup-script [--remove]` | the deploy setup script, to run as root |
 | `deploy alerts` | evaluate alerts now and notify; exits 1 while any are open |
+| `jobs list [--host H] [--format table\|json]` | every deployed or imported job, its tool, state and last run |
+| `jobs snapshots JOB` | a backup job's own snapshots, newest first (a signed run on its host) |
+| `jobs found [--host H]` | restic, Borg and Kopia backups scans found, redacted on the host, and which are imported |
+| `jobs import HOST KEY [--tool T]` | track a backup `jobs found` lists, leaving it as it is |
+| `jobs take-over JOB --key-secret NAME` or `--key-file PATH` | a Moves plan whose backup steps take an imported backup over when deployed; `--source`, `--repository` and `--credential NAME=SECRET` as the web form has them |
+| `jobs give-back JOB` | what a job took over runs again as its host set it up |
+| `jobs restore-test JOB --scratch DIR [--name N] [--sample N] [--schedule none\|daily\|weekly]` | a change plan with a restore test of a backup job, with its own key and settings |
 
 Storage tasks:
 

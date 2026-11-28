@@ -42,7 +42,8 @@ CATALOGUE = {
     'Scheduler': {'unit': ['test_scheduler.SchedulerApiTests', 'test_cli_commands.Commands.test_the_scheduler_from_end_to_end'], 'lab': [(3, 'schedule-timer'), (3, 'schedule-cron')]},
     'Deploy access': {'unit': ['test_platform.ServerTests', 'test_cli_commands.Commands.test_deploy_status_setup_script_and_alerts'], 'lab': [(2, 'deploy-access'), (2, 'remove-access')]},
     'Signed deploys': {'unit': ['test_engine.EngineTests', 'test_feature_routes.EngineCancel'], 'lab': [(2, 'engine'), (4, 'signed-requests'), (13, 'deploy-actions')]},
-    'Deployed jobs': {'unit': ['test_tasks.Fleet'], 'lab': [(2, 'job-run-mirror'), (2, 'job-result-mirror'), (2, 'job-verify-mirror')]},
+    'Deployed jobs': {'unit': ['test_tasks.Fleet', 'test_backup_jobs.Program', 'test_backup_tieins.Protection', 'test_backup_tieins.RestoreTestOfAJob',
+                               'test_backup_tieins.Commands'], 'lab': [(2, 'job-run-mirror'), (2, 'job-result-mirror'), (2, 'job-verify-mirror')]},
     'Sync engine': {'unit': ['test_sync_engine.Engine'], 'lab': [(6, 'sync-dedup'), (6, 'sync-failover'), (6, 'sync-btrfs-stream')]},
     'Existing snapshot jobs': {'unit': ['test_snapjobs.Imported', 'test_snapjobs.Parse'], 'lab': [(13, 'snapjobs-rsnapshot'), (13, 'snapjobs-snapper')]},
     'Alerts': {'unit': ['test_storage_ops.Alerts', 'test_lab_findings.DiskAlerts'], 'lab': [(4, 'disk-full'), (4, 'pool-degraded'), (13, 'deploy-actions')]},
@@ -114,7 +115,7 @@ PLATFORM = {
     'Device transports: SSH terminal, Telnet, legacy SSH and sealed device passwords': {'unit': ['test_nettransport.Telnet', 'test_nettransport.RealSshTerminal', 'test_nettransport.Legacy', 'test_nettransport.Credentials'], 'lab': [], 'why': 'Tier 12 needs the router VMs, which are phase 8 of the networking roadmap. Until then a real sshd with a simulated switch shell, and a real socket server speaking RFC 854. No real router has been connected to, and SSH password logins have not run, since they need root sshd.'},
     'Terraform and Puppet exports': {'unit': ['test_platform_more.Exports'], 'lab': [(10, 'exports-redacted')]},
     'Toolbox: catalog, signatures, installs and adapters': {'unit': ['test_toolbox.Schema', 'test_toolbox.Signatures', 'test_toolbox.Staging', 'test_toolbox_steps.Steps', 'test_toolbox_adapters.Adapters',
-                                                                    'test_toolbox_routes.Routes', 'test_browser_toolbox.BrowserToolbox'],
+                                                                    'test_toolbox_routes.Routes', 'test_browser_toolbox.BrowserToolbox', 'test_backup_tieins.Toolbox'],
                                                            'lab': [(29, 'tb-signed'), (29, 'tb-tampered'), (29, 'tb-kuma-rootless'), (29, 'tb-kuma-remove'), (29, 'tb-wg-pair'), (29, 'tb-plan-changed')]},
 }
 

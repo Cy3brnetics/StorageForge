@@ -566,7 +566,8 @@ def _job_problems(conn: Conn) -> dict:
             now[f'job-stale:{j["id"]}'] = ('job-stale', j['id'], f'No good run: {j["name"]}', why, 'warn')
         v = j.get('verify')
         if v and v['rc'] not in (0, None):
-            now[f'verify:{j["id"]}'] = ('verify', j['id'], f'Verify found differences: {j["name"]}', v.get('message') or '', 'warn')
+            what = 'The repository check failed' if j['method'] == 'backup' else 'Verify found differences'     # a backup job's check (BK-14)
+            now[f'verify:{j["id"]}'] = ('verify', j['id'], f'{what}: {j["name"]}', v.get('message') or '', 'warn')
     return now
 
 

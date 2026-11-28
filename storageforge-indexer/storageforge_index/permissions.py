@@ -229,6 +229,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/deploy/backupjobs/import', 'deploy.apply'),     # tracks it: nothing on the host changes
     (('POST',), r'/api/deploy/backupjobs/take-over', 'deploy.apply'),  # and plans.edit, checked in the route: it writes a Moves plan
     (('POST',), r'/api/deploy/jobs/[^/]+/give-back', 'deploy.apply'),  # its cron lines and timers run it again
+    (('POST',), r'/api/deploy/jobs/[^/]+/restore-test', 'plans.edit'),  # saves a change plan with a restore test of the job; deploying it asks again
 
     (_ANY, r'/api/git/(status|history|commit)', 'git.live'),
     (_WRITE, r'/api/git/sync', 'git.sync'),

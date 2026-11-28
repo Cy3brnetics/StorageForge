@@ -1,10 +1,10 @@
 format: 1
 id: kopia
-revision: 1
+revision: 2
 name: Kopia
 app_version: 0.19.0
 category: backup
-summary: Encrypted, deduplicated, compressed snapshot backup tool supporting S3, Garage, SFTP and local filesystems.
+summary: Encrypted, deduplicated, compressed snapshot backup tool supporting S3, Garage, SFTP and local filesystems. The panel lists its backup jobs and tests restores, with the SHA-256 of each file compared.
 homepage: https://kopia.io/
 license: Apache-2.0
 install:
@@ -35,9 +35,9 @@ backup:
 gui:
   native: none
   panel:
-    level: status
+    level: full
     adapter: kopia
 upgrade:
   strategy: binary
-risk: [runs-as-root]
-notes: Extracted from the release tar.gz archive only after both the archive SHA-256 and the kopia binary SHA-256 match.
+risk: [holds-credentials, runs-as-root]
+notes: Extracted from the release tar.gz archive only after both the archive SHA-256 and the kopia binary SHA-256 match. The repository password is a vault secret, given to Kopia in its own environment and never on a command line; a connection file holds the storage credentials, so it is kept root only.

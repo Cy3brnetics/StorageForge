@@ -10,6 +10,8 @@ Kopia) and to serve their sources. Deploys install and update it; it is static, 
     storageforge-job snapshots|ls|pack    rsnapshot jobs: list snapshots, list a folder in one, tar a path out of one
     storageforge-job snapshots|ls <id> ...   backup jobs: the job's own snapshots, or one folder of one, as the tool prints them
     storageforge-job restore <id> <snapshot> <path> <target>   backup jobs: path into target, a new folder under the job's folder
+    storageforge-job restore-latest <id> <target>   backup jobs: the newest snapshot of the folder, whole, into target, an empty
+                                          folder outside it (a restore test's scratch folder)
     storageforge-job init <id> [--look]   backup jobs: make the repository when none is there, never over one (--look: only say which)
     ... <verb> <id> --key-stdin            backup jobs whose key is released at each run: run, verify, dryrun, init, forget, test,
                                           snapshots, ls and restore read
@@ -1219,6 +1221,39 @@ backup_restore() { # id snapshot rel target: rel of the snapshot into target, a 
   return "$rc"
 }
 
+backup_restore_latest() { # id target: the newest snapshot of the job's folder, whole, into target, an empty folder of root's that the
+  # caller made outside the folder (a restore test's scratch folder, steps_restoretest.py): the folder lands at target<its own path>, as
+  # restic and Borg restore it, and target is cleaned as unpack cleans. The first line says which snapshot, and when it was taken
+  backup_load "$1"
+  local t=$2 out snap when rc=0
+  [[ -z ${RETAIN_OF:-} ]] || die "job $ID is the retention of $RETAIN_OF: it has no snapshots of its own"
+  [[ $t == /* && $t != *$'\n'* && -d $t && ! -L $t ]] || die "the restore target is not a folder here"
+  under "$t" "$SRC" && die "$t is inside this job's folder $SRC"
+  [[ -z $(ls -A -- "$t") ]] || die "$t is not empty: a restore never goes over anything"
+  backup_open
+  out=$(bk snapshots) || { echo "storageforge-job: could not list the snapshots of job $ID" >&2; exit 3; }
+  case $TOOL in      # each tool lists the oldest first: the last one is the newest
+    restic) snap=$(bk_jlast id "$out"); when=$(bk_jlast time "$out") ;;
+    borg) snap=$(bk_jlast name "$out"); when=$(bk_jlast time "$out") ;;
+    kopia) snap=$(bk_jlast obj "$out"); when=$(bk_jlast startTime "$out") ;;
+  esac
+  [[ -n $snap && -n $when ]] || { echo "storageforge-job: no snapshot of job $ID in the repository" >&2; exit 4; }
+  backup_mine "$snap"
+  [[ $when =~ ^[0-9T:.+Z\ -]{10,40}$ ]] || die "bad snapshot time"
+  echo "snapshot $snap of $when"
+  case $TOOL in
+    restic) bk_restic restore "$snap" "--target=$t" "--include=$SRC" >&2 || rc=$? ;;
+    borg) ( cd -- "$t" && bk_borg extract "::$snap" "pp:${SRC#/}" ) >&2 || rc=$? ;;
+    kopia) { mkdir -p -- "$t${SRC%/*}" && bk_kopia snapshot restore "$snap" "$t$SRC"; } >&2 || rc=$? ;;
+  esac
+  restore_clean "$t"
+  ((rc == 0)) || { echo "storageforge-job: $TOOL could not restore snapshot $snap (exit $rc)" >&2; exit "$rc"; }
+  [[ -d $t$SRC ]] || { echo "storageforge-job: snapshot $snap holds no $SRC" >&2; exit 4; }
+  echo "restored $SRC into $t"
+}
+bk_jlast() { # key text -> the last string value of that key in what the tool printed as JSON
+  grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" <<<"$2" | tail -n 1 | sed -E 's/^"[^"]*"[[:space:]]*:[[:space:]]*"//; s/"$//'
+}
 BK_STDIN=0
 case ${1:-} in     # --key-stdin: a backup job's key comes on stdin (key mode run, from StorageForge's signed run), wherever it is given
   run|verify|dryrun|init|forget|test|snapshots|ls|restore|bk-backup|bk-backup-ns)
@@ -1245,6 +1280,7 @@ case ${1:-} in
   pack) pack "${2:?job id}" "${3:?snapshot}" "${4:?path}" ;;
   unpack) unpack "${2:?job id}" "${3:?target}" ;;
   restore) backup_restore "${2:?job id}" "${3:?snapshot}" "${4:-}" "${5:?target}" ;;
+  restore-latest) backup_restore_latest "${2:?job id}" "${3:?target}" ;;
   dedupe) dedupe_job "${2:?job id}" ;;
   init) backup_init "${2:?job id}" "${3:-}" ;;
   forget) backup_forget "${2:?job id}" "${3:-}" ;;
@@ -1252,6 +1288,6 @@ case ${1:-} in
   bk-backup-ns) backup_tool_run_ns "${2:?job id}" "${3:?snapshot}" ;;
   with-lock) shift; with_lock "$@" ;;
   version) echo "storageforge-job 1" ;;
-  *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|restore|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
+  *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|restore|restore-latest|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
 esac
 """.replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n'))

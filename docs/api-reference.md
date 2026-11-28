@@ -277,6 +277,7 @@ Each plan type has the same shape: list, create, one, check, script.
 | POST | `/api/deploy/backupjobs/import` | 🔑 `{"host", "key"}`: track a backup found on a host, leaving it as it is |
 | POST | `/api/deploy/backupjobs/take-over` | 🔑 `{"job", "key_secret"` or `"key_file", "sources", "repository", "credentials"}`: a Moves plan whose backup steps take an imported backup over when deployed (needs `plans.edit` too) |
 | POST | `/api/deploy/jobs/<id>/give-back` | 🔑 what a job took over, or what was taken over from an imported backup, runs again as its host set it up |
+| POST | `/api/deploy/jobs/<id>/restore-test` | `{"scratch", "name", "sample", "schedule"}`: a change plan with a restore test of a backup job, on its host with the job's own key and settings; nothing runs until the plan is deployed (`plans.edit`) |
 
 ## Security
 

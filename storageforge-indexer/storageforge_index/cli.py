@@ -436,6 +436,82 @@ def cmd_deploy(args) -> int:
     return 0
 
 
+def cmd_jobs(args) -> int:
+    """`jobs`: deployed and imported jobs, restic, Borg and Kopia backups found on hosts, and the actions the Jobs page has on them, through
+    the same functions and with the same audit rows as the web. (`backup` is the database backup.)"""
+    from . import backadopt, backtakeover, deploy, graph, jobs, steps_restoretest
+    db, conn = open_db(args)
+    who = f'cli:{os.environ.get("USER", "?")}'
+    c = args.jobs_cmd
+    try:
+        if c == 'list':
+            rows = [j for j in jobs.overview(conn) if not args.host or (j['runner'] or '').lower() == args.host.lower()]
+            if args.format == 'json':
+                print(json.dumps(rows, default=str))
+                return 0
+            for j in rows:
+                last = j['last'] or {}
+                what = j['tool'] or j['method']
+                print(f'{j["state"]:<9} {j["id"]:<16} {what:<9} {j["runner"]:<20} {j["name"]}  last run: '
+                      + (moment(last['end'] or last['start']) + f' rc={last["rc"]}' if last else 'none'))
+            return 0
+        if c == 'found':
+            for f in backadopt.candidates(conn):
+                if args.host and f['host'].lower() != args.host.lower():
+                    continue
+                print(f'{f["host"]:<20} {f["tool"]:<7} {f["key"]}' + (f'  [imported as {f["job"]}]' if f.get('job') else '')
+                      + (f'  repository {f["repository"]}' if f.get('repository') else ''))
+            return 0
+        if c == 'import':
+            jid = backadopt.import_job(conn, args.host, args.key, who, tool=args.tool)
+            host = deploy.canonical(conn, args.host)
+            graph.rebuild_host(db, conn, host)
+            _audit(db, conn, None, 'deploy.job-import', host=host, job=jid, key=args.key)
+            print(f'imported {args.key} on {host} as {jid}')
+            return 0
+        if c == 'take-over':
+            creds = []
+            for pair in args.credential or []:
+                env, _, secret = pair.partition('=')
+                if not env or not secret:
+                    raise ValueError(f'--credential is NAME=vault-secret, not {pair}')
+                creds.append({'env': env, 'secret': secret})
+            res = backtakeover.take_over(conn, args.job, who, key_secret=args.key_secret, key_file=args.key_file, credentials=creds or None,
+                                         sources=args.source or None, repository=args.repository)
+            _audit(db, conn, None, 'deploy.job-take-over', host=jobs.get(conn, args.job)['runner'], job=args.job, plan=res['plan'])
+            print(f'saved Moves plan #{res["plan"]} with {res["steps"]} backup step(s): deploy it to take {args.job} over')
+            for n in res['notes']:
+                print(f'  {n}', file=sys.stderr)
+            return 0
+        if c == 'give-back':
+            res = backtakeover.give_back(db, conn, args.job, who)
+            _audit(db, conn, None, 'deploy.job-give-back', deploy.audit_outcome(res['status']), job=args.job)
+            print(res.get('note') or res.get('output', '')[-500:])
+            return 0 if res['status'] == 'ok' else 1
+        if c == 'snapshots':
+            res = jobs.action(db, conn, args.job, 'snapshots', who)
+            if res.get('status') != 'ok':
+                print(res.get('output', '')[-500:], file=sys.stderr)
+                return 1
+            for snap in res.get('snapshots') or []:
+                print(f'{snap.get("label") or snap["id"]:<34} {moment(snap["time"]) if snap.get("time") else "?":<20} '
+                      + (fmt_bin(snap['size']) if snap.get('size') else '') + (f'  {" ".join(snap["paths"])}' if snap.get('paths') else ''))
+            return 0
+        if c == 'restore-test':
+            got = steps_restoretest.for_job(conn, args.job, {'scratch': args.scratch, 'name': args.name, 'sample': args.sample,
+                                                             'schedule': args.schedule}, who)
+            _audit(db, conn, None, 'deploy.job-restore-test', host=got['tasks'][0]['host'], job=args.job, plan=got['plan_id'])
+            print(f'saved change plan #{got["plan_id"]}: a restore test of {args.job} on {got["tasks"][0]["host"]}. Nothing has run: check '
+                  f'and deploy it with storageforge-index plan check {got["plan_id"]}, or from Changes')
+            return 0
+    except (LookupError, ValueError) as exc:
+        print(str(exc).strip("'\""), file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    return 2
+
+
 def cmd_docker(args) -> int:
     from .runtimes import docker
     _, conn = open_db(args)
@@ -2251,6 +2327,28 @@ def build_parser() -> argparse.ArgumentParser:
     d1.add_argument('--remove', action='store_true', help='the script that removes it instead')
     dps.add_parser('alerts', help='evaluate alerts now (and notify); exit 1 while any are open')
     dp.set_defaults(fn=cmd_deploy)
+
+    jb = sub.add_parser('jobs', help='deployed and imported jobs, and restic, Borg and Kopia backups found on hosts ("backup" is the database backup)')
+    jbs = jb.add_subparsers(dest='jobs_cmd', required=True)
+    j1 = jbs.add_parser('list', help='every job, its state and last run')
+    j1.add_argument('--host'); j1.add_argument('--format', choices=['table', 'json'], default='table')
+    j2 = jbs.add_parser('snapshots', help="a backup job's own snapshots, newest first (runs on its host)"); j2.add_argument('job')
+    j3 = jbs.add_parser('found', help='restic, Borg and Kopia backups scans found, redacted on the host'); j3.add_argument('--host')
+    j4 = jbs.add_parser('import', help='track a backup found on a host, leaving it as it is')
+    j4.add_argument('host'); j4.add_argument('key', help='the key "jobs found" shows'); j4.add_argument('--tool', choices=['restic', 'borg', 'kopia'])
+    j5 = jbs.add_parser('take-over', help='a Moves plan whose backup steps take an imported backup over on apply')
+    j5.add_argument('job')
+    jk = j5.add_mutually_exclusive_group(required=True)
+    jk.add_argument('--key-secret', help='the vault secret that is the repository key')
+    jk.add_argument('--key-file', help="the host's own root-only password file, by its path (never read by StorageForge)")
+    j5.add_argument('--source', action='append', help='a folder to back up (again for more); default: the folders it names')
+    j5.add_argument('--repository', help='which of its repositories, when it names several')
+    j5.add_argument('--credential', action='append', help='NAME=vault-secret, for a storage service (again for more)')
+    j6 = jbs.add_parser('give-back', help='what a job took over runs again as its host set it up'); j6.add_argument('job')
+    j7 = jbs.add_parser('restore-test', help='a change plan with a restore test of a backup job, with its own key and settings')
+    j7.add_argument('job'); j7.add_argument('--scratch', required=True, help='a dataset of its own, such as /srv/restore-test')
+    j7.add_argument('--name'); j7.add_argument('--sample'); j7.add_argument('--schedule', choices=['none', 'daily', 'weekly'])
+    jb.set_defaults(fn=cmd_jobs)
 
     dk = sub.add_parser('docker', help='containers, compose stacks and the folders they use')
     dk.add_argument('--host')

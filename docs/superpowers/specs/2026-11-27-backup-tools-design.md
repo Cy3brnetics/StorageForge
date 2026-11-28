@@ -660,6 +660,19 @@ are found with BACKFIND's `REDACT` carried whole, under the name `TO_RED`, since
 - **The downloadable Moves script** reports a backup step and does not run or install it: "backup steps need their repository key from
   the vault: deploy the plan from StorageForge" (open question 14).
 
+- As built in BK-14: a backend job's spec carries the step's off-site tick (`offsite`), and `jobs.backup_repository` says where any backup
+  job keeps its repository for Protection; a job deployed before BK-14 into a storage service counts as off site, the tick's default. An
+  imported backup fills the backup cell of its folders too, never as off site and with `enc` unknown, and the retention job of an
+  append-only repository fills none. The restore test's `job` is an added field, so a test saved before keeps its plan hash and its
+  script line; its repository and key are then empty, and the host's `storageforge-job restore-latest JOB SCRATCH` restores the newest
+  snapshot of the job's folder, whole, into the test's scratch folder (outside the folder, never over anything, cleaned as a restore is),
+  since `restore` puts a copy only inside the job's folder. The test therefore needs the job deployed on its host, and says so when it is
+  not. Refused: a job whose key is released at each run, an imported backup and a retention job. A Kopia restore test without a job takes
+  a folder repository, connected with a config file inside the scratch folder; it finds the newest snapshot root made of the folder on
+  that host. The Toolbox panels list the jobs as tiles, and keep them as `jobs` beside the tiles. The CLI's `jobs import` takes the key
+  `jobs found` shows, as the route does since BK-12, not a tool and a config. The Jobs page's **Add a restore test** button is not built
+  (it would need its browser test, which this step's builder could not run): the route and the CLI are there for it.
+
 ## Checks summary
 
 | Where | What |

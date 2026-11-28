@@ -1,5 +1,8 @@
-"""What StorageForge deployed or scans found, in the 3-2-1 matrix. Deployed mirror and rsnapshot jobs and scheduled storage
-tasks fill the sync, snapshot and backup cells of the dataset holding their source, with their last good run. A row no
+"""What StorageForge deployed or scans found, in the 3-2-1 matrix. Deployed mirror, rsnapshot and backup jobs (restic, Borg and Kopia,
+deployed or imported) and scheduled storage tasks fill the sync, snapshot and backup cells of the dataset holding their source, with
+their last good run. A backup job counts as off site only where it is one: a repository on another host marked off site, or a storage
+service whose step keeps its off-site tick; a folder of the same host never is. A repository a backup job writes is not detected again
+as a backup nobody deployed. A row no
 job or task covers keeps what was typed into the design, and so does a row whose job is later removed: the typed values
 wait under row['hand'].
 """
@@ -10,6 +13,7 @@ import json
 
 from .alerts import get_setting, set_setting
 from .db import Conn, epoch, loads
+from .jobs import backup_repository
 from .moves import host_slug, slug
 from .remote import is_under
 
@@ -38,6 +42,9 @@ def _facts_from_jobs(conn: Conn, host: str, offsite: set[str]) -> list[dict]:
         if j['method'] == 'snapper' and j['src'] and host_slug(source) == host_slug(host):
             out.append({'path': j['src'], 'why': f'job {j["name"]}', 'job': j['id'],
                         'snapshots': {'enabled': True, 'tool': 'snapper', 'policy': j['schedule'] or 'imported', 'count': j.get('count') or 0, 'overhead': 0}})
+        if j['method'] == 'backup':
+            out.extend(_backup_facts(j, source, host, offsite))
+            continue
         if j['method'] not in ('mirror', 'rsnapshot'):
             continue
         places = j.get('places') or [{'host': source, 'path': s} for s in (j.get('sources') or ([j['src']] if j.get('src') else []))]
@@ -56,6 +63,20 @@ def _facts_from_jobs(conn: Conn, host: str, offsite: set[str]) -> list[dict]:
             fact['sync'] = {'state': 'Lagging' if bad else 'Rsync Scheduled', 'target': fact['backup']['target'], 'lag': bad or ''}
         out.extend({**fact, 'path': src} for src in here)     # an imported rsnapshot can back up several
     return out
+
+
+def _backup_facts(j: dict, source: str, host: str, offsite: set[str]) -> list[dict]:
+    """A restic, Borg or Kopia job: the backup cell of each of its folders on host, encrypted by the repository's key."""
+    r = j.get('repository')
+    if not r:
+        return []
+    here = [p['path'] for p in j.get('places') or [{'host': source, 'path': s} for s in j.get('sources') or []]
+            if host_slug(p['host']) == host_slug(host)]
+    ok = j['last_ok'] or {}
+    away = r['offsite'] if r['offsite'] is not None else host_slug(r['host'] or '') in offsite
+    backup = {'target': r['target'], 'last': _date(ok.get('end') or ok.get('start')), 'offsite': bool(away),
+              'enc': 'unknown' if j.get('imported') else 'repokey'}
+    return [{'path': p, 'why': f'job {j["name"]}', 'job': j['id'], 'backup': backup} for p in here]
 
 
 def _facts_from_tasks(conn: Conn, host: str, offsite: set[str]) -> list[dict]:
@@ -109,6 +130,8 @@ def _facts_detected(conn: Conn, host: str) -> list[dict]:
     out = []
     tracked = [json.loads(r[0]).get('root') or '\0' for r in conn.all(     # already a job, so no second guess at what it backs up
         "SELECT spec_json FROM jobs WHERE plan_id IS NULL AND removed_at IS NULL AND method = 'rsnapshot' AND lower(runner_host) = lower(:h)", {'h': host})]
+    written = [r['path'] for r in (backup_repository(runner, loads(spec) or {}) for runner, spec in conn.all(      # a backup job's repository
+        "SELECT runner_host, spec_json FROM jobs WHERE removed_at IS NULL AND method = 'backup'")) if r and r['path'] and host_slug(r['host']) == host_slug(host)]
     # SQLite's filename index is NOCASE, so a plain = walks every file on the host: this runs on each design load
     indexed = 'f.filename = :n COLLATE NOCASE AND ' if conn.dialect == 'sqlite' else ''
     for name, tool, siblings in (('keys', 'restic', ('snapshots', 'index', 'data', 'config')), ('hints.1', 'borg', ('config', 'data', 'README')),
@@ -117,6 +140,8 @@ def _facts_detected(conn: Conn, host: str) -> list[dict]:
                                                  JOIN mounts m ON m.mount_id = f.mount_id WHERE {indexed}m.host_id = :h AND f.filename = :n
                                                  GROUP BY d.dir_id, d.path""", {'h': hid, 'n': name}):
             if tool == 'rsnapshot' and any(is_under(path, r) for r in tracked):
+                continue
+            if any(is_under(path, r) for r in written):
                 continue
             if all(conn.scalar('SELECT 1 FROM file_records WHERE dir_id = :d AND filename = :n', {'d': dir_id, 'n': s}) for s in siblings):
                 out.append({'repo': path, 'why': f'detected {tool} at {path}', 'tool': tool, 'newest': epoch(newest)})

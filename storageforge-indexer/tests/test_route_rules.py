@@ -272,6 +272,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/deploy/check'),
     ('POST', '/api/deploy/groups/<gid>/cancel'),
     ('POST', '/api/deploy/jobs/<jid>/browse'),
+    ('POST', '/api/deploy/jobs/<jid>/restore-test'),     # saves a change plan with a restore test of the job, as a Toolbox action does
     ('POST', '/api/deploy/settings/test'),
     ('POST', '/api/deploy/setup-script'),
     ('POST', '/api/enroll'),

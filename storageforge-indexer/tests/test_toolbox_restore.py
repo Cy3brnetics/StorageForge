@@ -32,6 +32,19 @@ case $1 in
   list) printf "host-2026-11-20\t%s\n" "$SNAPTIME" ;;
   extract) src=/${3}; mkdir -p "./$3"; cp -a "$src/." "./$3/"; rm -f "./$3/after.txt" ;;
 esac'''
+KOPIA = r'''[[ ${KOPIA_PASSWORD:-} == "s3cret-key" ]] || { echo "invalid repository password" >&2; exit 1; }
+a=(); for w; do [[ $w == --* && $w != --path=* ]] || a+=("$w"); done
+case "${a[0]} ${a[1]}" in
+  "repository connect") ;;
+  "snapshot list") printf "[\n  {\n    \"startTime\": \"%s\"\n  }\n]\n" "$SNAPTIME" ;;
+  "snapshot restore") mkdir -p "${a[3]}"; cp -a "${a[2]}/." "${a[3]}/"; rm -f "${a[3]}/after.txt" ;;
+esac'''
+# storageforge-job as a restore test of a backup job calls it: the newest snapshot of the job folder, whole, into the scratch folder
+SFJOB = r'''[[ $1 == restore-latest ]] || exit 2
+echo "snapshot 3f2a9c1e of $SNAPTIME"
+[[ ${FAILRESTORE:-} == 1 ]] && { echo "storageforge-job: the repository key of job $2 is not on this host" >&2; exit 3; }
+mkdir -p "$3$JOBSRC"; cp -a "$JOBSRC/." "$3$JOBSRC/"; rm -f "$3$JOBSRC/after.txt"
+echo "restored $JOBSRC into $3"'''
 
 
 class RestoreTest(tts.Steps):
@@ -40,7 +53,7 @@ class RestoreTest(tts.Steps):
         for name in ('shuf', 'find', 'date', 'base64', 'tail', 'xargs'):
             if shutil.which(name) and not (self.real / name).exists():
                 (self.real / name).symlink_to(shutil.which(name))
-        for name, body in (('restic', RESTIC), ('borg', BORG)):
+        for name, body in (('restic', RESTIC), ('borg', BORG), ('kopia', KOPIA), ('storageforge-job', SFJOB)):
             (self.bin / name).write_text('#!/bin/bash\necho "' + name + ' $*" >>"$LOG"\n' + body + '\n')
             (self.bin / name).chmod(0o755)
         self.paths[steps_restoretest.RT_LIB] = str(self.root / 'usr/local/lib/storageforge')
@@ -66,12 +79,13 @@ class RestoreTest(tts.Steps):
             text = text.replace(a, b)
         return text
 
-    def run_rt(self, apply, tool='restic', schedule='none', name='photos', **env):
-        words = [name, tool, str(self.root / 'srv/backup/repo'), 'restic-photos', str(self.src), str(self.scratch), '100', schedule]
+    def run_rt(self, apply, tool='restic', schedule='none', name='photos', job='', **env):
+        words = [name, tool, '' if job else str(self.root / 'srv/backup/repo'), '' if job else 'restic-photos', str(self.src), str(self.scratch), '100', schedule]
+        words += [job] if job else []
         call = 't_restore_test ' + ' '.join(f"'{w}'" for w in words)
         e = {'PATH': f'{self.bin}:{self.real}', 'FAKE': str(self.fake), 'LOG': str(self.fake / 'log'), 'HOME': str(self.tmp), 'SF_SECRET_DIR': str(self.secrets), 'DEAD_MOUNT': '', 'RELOAD_FAILS': '',
              'SF_UNIT_ROOT': str(self.root / 'etc/systemd/system'),
-             'SNAPTIME': self.snaptime if tool == 'restic' else time.strftime('%a, %Y-%m-%d %H:%M:%S', time.localtime(time.time() - 60)), **env}
+             'JOBSRC': str(self.src), 'SNAPTIME': self.snaptime if tool in ('restic', 'kopia') or job else time.strftime('%a, %Y-%m-%d %H:%M:%S', time.localtime(time.time() - 60)), **env}
         p = subprocess.run([str(self.real / 'bash'), '-c', tts.HARNESS + f'APPLY={int(apply)}\n' + self.bash() + '\n' + call + '\nexit $((PROBLEMS > 0))\n'],
                            capture_output=True, text=True, timeout=60, env=e)
         return p.stdout + p.stderr
@@ -120,6 +134,47 @@ class RestoreTest(tts.Steps):
         out = self.run_rt(True, tool='borg')
         self.assertIn('ok: restore test photos: 13 files compared', out)
         self.assertIn('borg extract ::host-2026-11-20', self.log())
+
+    def test_kopia_too(self):
+        out = self.run_rt(True, tool='kopia')
+        self.assertIn('ok: restore test photos: 13 files compared', out)
+        log = self.log()
+        self.assertIn('repository connect filesystem --path=' + str(self.root / 'srv/backup/repo'), log)
+        self.assertIn('--no-persist-credentials', log)
+        self.assertIn('snapshot restore ' + str(self.src) + ' ', log)
+        self.assertNotIn('s3cret-key', log + out, 'the key is in the environment of kopia only')
+        self.assertEqual(list(self.scratch.iterdir()), [], 'its connection went with the scratch folder')
+
+    def test_a_backup_jobs_restore_test_restores_with_the_jobs_own_files(self):
+        out = self.run_rt(True, job='p1-s1')
+        self.assertIn('ok: restore test photos: 13 files compared, their SHA-256 match', out)
+        self.assertEqual(self.last()[1:7], ['photos', 'restic', 'ok', '13', '0', '0'])
+        self.assertIn('storageforge-job restore-latest p1-s1 ' + str(self.scratch) + '/sf-restore-', self.log())
+        self.assertNotIn('restic ', self.log(), 'the job runs its tool, with its own settings')
+        self.assertFalse((self.rtdir / 'photos.key').exists(), 'no second copy of the key')
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        out = self.run_rt(True, job='p1-s1', FAILRESTORE='1')
+        self.assertIn('FAILED: the restore failed (exit 3): ', out)
+        self.assertIn('is not on this host', out)
+        out = self.run_rt(False, job='p1-s1')
+        self.assertIn('would: restore the newest snapshot of backup job p1-s1', out)
+
+    def test_a_job_test_removes_the_key_an_earlier_test_kept(self):
+        self.run_rt(True)
+        self.assertTrue((self.rtdir / 'photos.key').exists())
+        out = self.run_rt(True, job='p1-s1')
+        self.assertFalse((self.rtdir / 'photos.key').exists(), out)
+        self.assertIn('the backup job p1-s1 holds the key', out)
+
+    def test_a_scheduled_job_test_calls_the_job_from_its_own_script(self):
+        self.run_rt(True, schedule='weekly', job='p1-s1')
+        script = self.root / 'usr/local/lib/storageforge/restore-test-photos.sh'
+        self.assertIn(' p1-s1\n', script.read_text())
+        (self.rtdir / 'photos.last').unlink()
+        e = {'PATH': f'{self.bin}:{self.real}', 'LOG': str(self.fake / 'log'), 'SNAPTIME': self.snaptime, 'JOBSRC': str(self.src)}
+        p = subprocess.run([str(self.real / 'bash'), str(script)], capture_output=True, text=True, timeout=60, env=e)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.last()[3], 'ok')
 
     def test_a_scheduled_test_writes_a_script_that_runs_alone(self):
         out = self.run_rt(True, schedule='weekly')

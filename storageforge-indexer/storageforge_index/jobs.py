@@ -229,6 +229,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
         'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': (o.get('routes') or []) if rh else [], 'dedup': False, 'hash': 'sha256',
         'dedup_hardlink': False, 'dedup_min_kb': 1024, 'transport': 'rsync', 'preflight': False, 'reserve_gb': 1, 'extent_dedup': None,
         'hostkey': hostkey, 'backup': bk, **({'repo_server': rh['name']} if rh else {}),
+        **({'offsite': o.get('offsite', True) is not False} if o['repo_kind'] == 'backend' else {}),
     }
 
 
@@ -1379,6 +1380,28 @@ def good(r: dict) -> bool:
     return r['rc'] == 0 and r['kind'] == 'run' and not str(r.get('message') or '').startswith('skipped')
 
 
+def backup_repository(runner: str, s: dict) -> dict | None:
+    """Where a backup job keeps its repository, for Protection's 3-2-1 matrix: {kind, host, path, target, offsite}. host and path name a
+    folder of a scanned host (the job's own for the local kind, the repository host for the host kind), None for a storage service.
+    offsite is the step's off-site tick for a storage service (on unless it was unticked), False for a folder of the same host or a
+    repository an imported backup names, and None for another StorageForge host, which is off site when that host is marked so. None
+    for the retention job of an append-only repository, which backs up nothing of its own."""
+    if s.get('imported'):
+        tool, repo = s.get('tool') or 'backup', s.get('repository') or ''
+        if repo.startswith('/'):
+            return {'kind': 'local', 'host': runner, 'path': repo.rstrip('/') or '/', 'target': f'{tool} {runner}:{repo}', 'offsite': False}
+        return {'kind': 'other', 'host': None, 'path': None, 'target': f'{tool} {repo}' if repo else f'{tool} (imported)', 'offsite': False}
+    bk = s.get('backup') or {}
+    if not bk or s.get('retain_of'):
+        return None
+    if bk.get('kind') == 'backend':
+        return {'kind': 'backend', 'host': None, 'path': None, 'target': f'{bk["tool"]} {bk.get("backend")}:{bk.get("where")}',
+                'offsite': s.get('offsite', True) is not False}
+    host = s.get('repo_server') or runner
+    return {'kind': bk.get('kind') or 'local', 'host': host, 'path': bk.get('repo'), 'target': f'{bk["tool"]} {host}:{bk.get("repo")}',
+            'offsite': None if bk.get('kind') == 'host' else False}
+
+
 def overview(conn: Conn, now: float | None = None) -> list[dict]:
     """Every deployed job with its last runs and a state: ok, failed, stale, never-ran, paused, removed."""
     now = now or time.time()
@@ -1431,6 +1454,7 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
                     'backups': s.get('backups') or [], 'excludes': s.get('excludes') or [], 'root': s.get('root') or s.get('dst'),
                     'fstype': s.get('fstype'), 'mount': s.get('mount'), 'fit': s.get('fit') or [], 'count': s.get('count'),
                     'key_mode': (s.get('backup') or {}).get('key_mode'),
+                    **({'repository': backup_repository(runner, s)} if method == 'backup' else {}),
                     **({'took_over': {k: s['took_over'].get(k) for k in ('from', 'name', 'given_back')}} if s.get('took_over') else {}),
                     **({'taken_over': {k: s['taken_over'].get(k) for k in ('plan', 'at', 'by', 'given_back')}} if s.get('taken_over') else {}),
                     **({'password_file': s['password_file']} if imported and s.get('password_file') else {})})

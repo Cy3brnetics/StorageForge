@@ -129,6 +129,8 @@ POST /api/deploy/backupjobs/import   {"host", "key"}: track a backup found on a 
 POST /api/deploy/backupjobs/take-over {"job", "key_secret"|"key_file", "sources", "repository", "credentials"}: a Moves plan whose
                                      backup steps take an imported backup over on apply (its config backed up, its cron lines or timer off)
 POST /api/deploy/jobs/<id>/give-back what a job took over, or what was taken over from an imported backup, runs again as its host set it up
+POST /api/deploy/jobs/<id>/restore-test {"scratch", "name", "sample", "schedule"}: a change plan with a restore test of a backup job,
+                                     on its host with the job's own key and settings (deployed from Changes)
 GET|PUT /api/deploy/settings         report URL and alert channels;  POST /api/deploy/settings/test sends a test alert
 GET  /api/remote/nodes               nodes that dial in through the tunnel, and whether each is connected
 POST /api/remote/nodes  {"name", "endpoint"}   a new node and its install script (holds its private key; shown once)
@@ -201,7 +203,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice, netscan, errlog, remotes, blueprint, canvas, changes, clamav, deploy, engine, filemap, folders, gitrepos, graph, jobs, logbook, receiving, preflight, protection,
                folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
-from . import backadopt, backtakeover, copies, netshares, rotate_keys, routecode, routes_enclave, routes_planner
+from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -2679,6 +2681,17 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         res = backtakeover.give_back(db, conn(), jid, actor())
         core.audit(conn(), actor(), 'deploy.job-give-back', deploy.audit_outcome(res['status']), None, {'job': jid})
         return jsonify(res)
+
+    @web.post('/api/deploy/jobs/<jid>/restore-test')
+    @login_required
+    def api_deploy_job_restore_test(jid):
+        """Saves a change plan, as a Toolbox action does: nothing runs until it is deployed, which asks again."""
+        try:
+            got = steps_restoretest.for_job(conn(), jid, json_body(), actor())
+        except LookupError as exc:
+            return jsonify(error=str(exc)), 404
+        core.audit(conn(), actor(), 'deploy.job-restore-test', 'ok', got['tasks'][0]['host'], {'job': jid, 'plan': got['plan_id']})
+        return jsonify(got), 201
 
     @web.post('/api/deploy/snapjobs/import')
     @login_required
