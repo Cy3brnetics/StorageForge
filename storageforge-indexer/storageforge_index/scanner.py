@@ -472,6 +472,11 @@ def scan_host(db: Database, t: Transport, opts: ScanOptions, log=log_err) -> dic
             after_scan(db, conn, inv.hostname, inv.snapjobs, log=log)
         except Exception as exc:
             log(f'  imported jobs: {exc}')
+        try:                                             # restic, Borg and Kopia backups nobody here deployed, once imported
+            from .backadopt import after_scan as backups_after_scan
+            backups_after_scan(db, conn, inv.hostname, getattr(inv, 'backupjobs', None), log=log)
+        except Exception as exc:
+            log(f'  imported backups: {exc}')
         if getattr(inv, 'runs', None) or getattr(inv, 'tasks', None) or getattr(inv, 'schedules', None):
             try:
                 from . import confirm

@@ -115,7 +115,8 @@ GET  /api/deploy/jobs/<id>           one deployed job and its run history
 POST /api/deploy/jobs/<id>/<verb>    run, dryrun, verify, check (a backup job's repository), pause, resume, cutover, log, snapshots, dedupe
 POST /api/deploy/jobs/<id>/browse  {"snapshot", "path"}   a folder inside an rsnapshot or backup snapshot (runs ls on the host)
 POST /api/deploy/jobs/<id>/restore   {"snapshot", "path"}: copy it back to the source as <path>.restored-<time>
-POST /api/deploy/jobs/<id>/retention {"keep": {level: count}}: how many an imported job keeps (a lower count deletes snapshots)
+POST /api/deploy/jobs/<id>/retention {"keep": {level: count}}: how many an imported job keeps (a lower count deletes snapshots); an
+                                     imported restic, Borg or Kopia backup's config is backed up first and put back if its tool refuses it
 POST /api/deploy/jobs/<id>/forget    stop tracking an imported job; nothing changes on the host
 GET  /api/deploy/snapjobs            rsnapshot and snapper jobs found on hosts, imported or not
 POST /api/deploy/snapjobs/probe      {"host"}: look again as root (signed, read-only)
@@ -124,6 +125,7 @@ GET  /api/deploy/snapjobs/advice?host=&path=   which tool suits that folder's fi
 POST /api/deploy/snapjobs/snapper    {"host", "path", "name"}: create a snapper config on btrfs and import it
 GET  /api/deploy/backupjobs          restic, Borg and Kopia backups found on hosts, redacted on the host
 POST /api/deploy/backupjobs/probe    {"host"}: look again as root (signed, read-only)
+POST /api/deploy/backupjobs/import   {"host", "key"}: track a backup found on a host, leaving it as it is
 GET|PUT /api/deploy/settings         report URL and alert channels;  POST /api/deploy/settings/test sends a test alert
 GET  /api/remote/nodes               nodes that dial in through the tunnel, and whether each is connected
 POST /api/remote/nodes  {"name", "endpoint"}   a new node and its install script (holds its private key; shown once)
@@ -2569,7 +2571,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     @password_confirmed
     def api_deploy_job_retention(jid):
-        res = snapjobs.retention(db, conn(), jid, json_body().get('keep'), actor())
+        retention = backadopt.retention if backadopt.is_import(jobs.get(conn(), jid)) else snapjobs.retention
+        res = retention(db, conn(), jid, json_body().get('keep'), actor())
         core.audit(conn(), actor(), 'deploy.job-retention', deploy.audit_outcome(res['status']), None, {'job': jid})
         return jsonify(res)
 
@@ -2631,6 +2634,19 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         found = backadopt.probe(db, conn(), host, actor())
         core.audit(conn(), actor(), 'deploy.backupjobs-probe', 'ok', deploy.canonical(conn(), host), {'found': len(found)})
         return jsonify(found=backadopt.candidates(conn()))
+
+    @web.post('/api/deploy/backupjobs/import')
+    @login_required
+    @password_confirmed
+    def api_backupjobs_import():
+        body = json_body()
+        host, key = str(body.get('host', '')), str(body.get('key', ''))
+        jid = backadopt.import_job(conn(), host, key, actor(), tool=str(body['tool']) if body.get('tool') else None)
+        host = deploy.canonical(conn(), host)
+        for h in job_hosts(host, jid):
+            redraw_host(h)
+        core.audit(conn(), actor(), 'deploy.job-import', 'ok', host, {'job': jid, 'key': key})
+        return jsonify(job=jid)
 
     @web.post('/api/deploy/snapjobs/import')
     @login_required

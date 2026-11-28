@@ -287,7 +287,8 @@ def refresh(conn: Conn, host: str, found: list[dict]) -> int:
     """Bring imported jobs up to date with what a scan or probe saw. A job not seen keeps its row, marked missing."""
     by_key = {(j['tool'], j['config']): j for j in found}
     n = 0
-    for jid, spec, paused in conn.all('SELECT job_id, spec_json, paused FROM jobs WHERE plan_id IS NULL AND removed_at IS NULL AND lower(runner_host) = lower(:h)', {'h': host}):
+    for jid, spec, paused in conn.all('SELECT job_id, spec_json, paused FROM jobs WHERE plan_id IS NULL AND removed_at IS NULL AND method IN (:a, :b) '
+                                      'AND lower(runner_host) = lower(:h)', {'h': host, 'a': TOOLS[0], 'b': TOOLS[1]}):
         spec = json.loads(spec or '{}')
         j = by_key.get(tuple(spec.get('find_key') or ()))
         if j is None or (not j.get('readable', True) and not j.get('root')):
@@ -307,7 +308,8 @@ def after_scan(db, conn: Conn, host: str, scan: list[dict] | None, log=print):
     scan = scan or []
     refresh(conn, host, found_on(conn, host, scan))
     tracked = [json.loads(r[0]).get('find_key') for r in conn.all(
-        'SELECT spec_json FROM jobs WHERE plan_id IS NULL AND removed_at IS NULL AND lower(runner_host) = lower(:h)', {'h': host})]
+        'SELECT spec_json FROM jobs WHERE plan_id IS NULL AND removed_at IS NULL AND method IN (:a, :b) AND lower(runner_host) = lower(:h)',
+        {'h': host, 'a': TOOLS[0], 'b': TOOLS[1]})]
     seen = {(j['tool'], j['config']) for j in scan if j.get('readable') and j.get('snapshots')}
     if any(k and tuple(k) not in seen for k in tracked) and deploy.ready(conn, host):
         try:
@@ -520,6 +522,8 @@ def retention(db, conn: Conn, jid: str, keep: dict, actor: str) -> dict:
     j = get(conn, jid)
     if not is_imported(j):
         raise ValueError('a deployed job\'s retention is set in its plan')
+    if j.get('method') == 'backup':
+        raise ValueError('an imported backup\'s retention is changed in its own config, by backadopt')
     spec, q = j['spec'], shlex.quote
     if not keep or not isinstance(keep, dict):
         raise ValueError('say how many to keep for which level')
@@ -616,6 +620,8 @@ def edit_job(db, conn: Conn, jid: str, body: dict, actor: str) -> dict:
     j = get(conn, jid)
     if not is_imported(j):
         raise ValueError('a deployed job\'s settings are set in its plan')
+    if j.get('method') == 'backup':
+        raise ValueError('an imported backup changes in place only in its retention: anything else, take it over')
     if not isinstance(body, dict):
         raise ValueError('bad edit body')
     spec, q = dict(j['spec']), shlex.quote

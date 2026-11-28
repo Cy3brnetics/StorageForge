@@ -597,6 +597,18 @@ log, snapshots, and browse and restore where the host's own setup opens the repo
 `keep_*`, resticprofile's `keep-*`, a Kopia policy), with the backup and the put-back of `snapjobs.retention` (`snapjobs.py:517-551`).
 Open question 11.
 
+As built in BK-12 (`backadopt.py`): the import takes `{host, key}`, the key BACKFIND gives each backup, since a config path names neither one
+resticprofile profile of several nor a restic run from a cron line; `tool` may come too and must match. "Opens with the host's own setup"
+means borgmatic, resticprofile, or a Kopia connection file with `.kopia-password` beside it; a backup run by hand from a cron line or a
+unit keeps its password where the scan only saw it hidden, so it is never opened: run (its unit only), pause, resume and log. The probe
+that reads runs is a signed read-only run after a scan, at most hourly per host, listing the snapshots of each such job; listing them
+from the Jobs page counts too. A cron line is paused by redacting each line of its file again on the host, with BACKFIND's `REDACT`
+carried whole, and changing the line whose redaction matches, since the line itself may hold a password. Retention changes one line per
+count the config already sets; a count set more than once in a file (several profiles) is refused rather than guessed. Kopia's
+retention is its global policy, the old one saved beside the connection file first. Browse and restore paths are from the snapshot's
+root (`/` for restic and Borg); a Kopia restore needs the snapshot's folder, which listing its snapshots records. What a validator says
+of a config is not shown, since a schema error can quote a passphrase. None of these tool commands is lab-tested.
+
 ### Take over
 
 "Take over" turns an imported job into a backup step in a new Moves plan, "taken over from HOST", filled from what was found. The

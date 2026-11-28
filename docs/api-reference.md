@@ -274,6 +274,7 @@ Each plan type has the same shape: list, create, one, check, script.
 | POST | `/api/deploy/snapjobs/snapper` | 🔑 create a snapper config on a btrfs subvolume |
 | GET | `/api/deploy/backupjobs` | restic, Borg and Kopia backups found on hosts, redacted on the host |
 | POST | `/api/deploy/backupjobs/probe` | 🔑 `{"host"}`: look again as root (signed, read-only) |
+| POST | `/api/deploy/backupjobs/import` | 🔑 `{"host", "key"}`: track a backup found on a host, leaving it as it is |
 
 ## Security
 

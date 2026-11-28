@@ -192,6 +192,7 @@ MEDIUM = {
     'test_backup_jobs.RemovedInBash',          # what each tool's retention printed, read in bash as parse_retention reads it
     'test_backup_hostkind.RepoServe',          # the repository host's forced command: one server per job, its conf read line by line, in bash
     'test_backup_hostkind.HostProgram',        # a job into another host's repository, its routes, append-only and the retention job, in bash
+    'test_backadopt.Scripts',                  # an imported backup's pause, retention and restore scripts in bash, against stand-in tools
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',

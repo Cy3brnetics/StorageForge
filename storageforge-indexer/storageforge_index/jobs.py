@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import site
-from . import backupjobs, backuptools, deploy, moves, secretstore, snapjobs
+from . import backadopt, backupjobs, backuptools, deploy, moves, secretstore, snapjobs
 from .confirm import jsonl_dicts
 from .db import Conn
 from .jobscript import JOB_SCRIPT
@@ -1077,6 +1077,8 @@ def get(conn: Conn, jid: str) -> dict:
 
 def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
     j = get(conn, jid)
+    if backadopt.is_import(j):         # a restic, Borg or Kopia backup the host runs as it set it up (BK-12)
+        return backadopt.action(db, conn, j, verb, actor)
     if snapjobs.is_imported(j):
         return snapjobs.action(db, conn, j, verb, actor)
     if verb not in ACTIONS:
@@ -1138,6 +1140,8 @@ def _backup_args(j: dict, snapshot: str, rel: str) -> dict:
 
 def browse(db, conn: Conn, jid: str, snapshot: str, rel: str, actor: str) -> dict:
     j = get(conn, jid)
+    if backadopt.is_import(j):
+        return backadopt.browse(db, conn, j, snapshot, rel, actor)
     if snapjobs.is_imported(j):
         return snapjobs.browse(db, conn, j, snapshot, rel, actor)
     if j['method'] == 'backup':
@@ -1165,6 +1169,8 @@ def _snap_args(snapshot: str, rel: str):
 def restore_target(conn: Conn, jid: str, snapshot: str, rel: str) -> tuple[dict, str, str]:
     """Checks a restore request: (job, target, parent folder). The target is new: <original>.restored-<time>."""
     j = get(conn, jid)
+    if backadopt.is_import(j):
+        return (j, *backadopt.restore_target(j, snapshot, rel))
     if snapjobs.is_imported(j):
         return (j, *snapjobs.restore_target(j, snapshot, rel))
     if j.get('method') == 'backup':
@@ -1183,6 +1189,8 @@ def restore(db, conn: Conn, jid: str, snapshot: str, rel: str, actor: str, gid: 
     """Copy rel from a snapshot back to the source host, beside the original: <original>.restored-<time>/<name>."""
     j, made, parent = restore_target(conn, jid, snapshot, rel)
     target = target or made
+    if backadopt.is_import(j):
+        return {**backadopt.restore(db, j, snapshot, rel, target, actor, gid), 'parent': parent}
     if snapjobs.is_imported(j):
         return {**snapjobs.restore(db, j, snapshot, rel, target, actor, gid), 'parent': parent}
     q = shlex.quote
@@ -1327,8 +1335,8 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
         out.append({'id': jid, 'plan_id': plan_id, 'name': name, 'method': method, 'runner': runner, 'source': source,
                     'schedule': schedule, 'paused': bool(paused), 'deployed_at': deployed_at, 'state': state,
                     'last': last, 'last_ok': ok, 'verify': verify, 'period': per, 'src': s.get('src'), 'dst': s.get('dst'),
-                    'snapshots': method in ('rsnapshot', 'snapper') or (method == 'backup' and not imported and not s.get('retain_of')),
-                    'tool': (s.get('backup') or {}).get('tool'), 'window': s.get('window'), 'verify_schedule': s.get('verify'),
+                    'snapshots': method in ('rsnapshot', 'snapper') or (method == 'backup' and (s.get('opens') if imported else not s.get('retain_of'))),
+                    'tool': (s.get('backup') or {}).get('tool') or (s.get('tool') if imported and method == 'backup' else None), 'window': s.get('window'), 'verify_schedule': s.get('verify'),
                     'pre': s.get('pre') or [], 'post': s.get('post') or [], 'snapshot': s.get('snapshot'),
                     'live': live.get(jid), 'routes': s.get('routes') or [], 'dedup': bool(s.get('dedup')),
                     'transport': s.get('transport') or 'rsync', 'extent_dedup': s.get('extent_dedup'),

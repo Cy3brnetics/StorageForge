@@ -16,6 +16,7 @@ async function loadDeploy() {
     DP.data = await getJSON('/api/deploy');
     DP.err = '';
     getJSON('/api/deploy/snapjobs').then((r) => { DP.found = r.found; renderSnapFound(); }).catch(() => {});
+    getJSON('/api/deploy/backupjobs').then((r) => { DP.bfound = r.found; renderSnapFound(); }).catch(() => {});
     // If no deploy panel is open, resume watching any active deploy from recent groups
     if (!DP.group && DP.data?.groups) {
       const active = DP.data.groups.find((g) => ['running', 'queued'].includes(g.state) && !DP.dismissed.has(g.group_id));
@@ -469,7 +470,7 @@ async function jobHistory(j) {
 const RUN_KEY_LINE = 'Key released at each run: the repository key never stays on the host, and StorageForge starts every backup and check of this job itself, so backups stop while StorageForge is down or its vault is locked, and start again when it is back.';
 function jobMenu(j) {
   const a = (label, verb, extra = {}) => ({ label, run: () => jobAction(j, verb), ...extra });
-  if (j.imported) return snapJobMenu(j, a);
+  if (j.imported) return j.method === 'backup' ? backupImportMenu(j, a) : snapJobMenu(j, a);
   const run = j.key_mode === 'run';
   return [{ heading: j.name }, { label: 'Edit in Moves…', run: () => editJob(j) }, '-',
     a('Run now', 'run'), a(j.method === 'backup' ? 'Dry run (what it would read and delete)' : 'Dry run (what it would copy)', 'dryrun'),
@@ -570,6 +571,14 @@ function snapJobMenu(j, a) {
     { label: 'Retention…', run: () => editRetention(j) }, '-',
     { label: 'Forget (leaves the host as it is)', run: () => forgetJob(j), danger: true }, { label: 'Copy job id', run: () => copyText(j.id) }];
 }
+// a restic, Borg or Kopia backup StorageForge did not deploy: its host's own setup runs it, and only its retention changes in place
+function backupImportMenu(j, a) {
+  return [{ heading: j.name }, { label: 'Retention…', run: () => editRetention(j) }, '-',
+    a('Run now', 'run'), j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
+    j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
+    j.snapshots ? a('Snapshots…', 'snapshots') : null, '-',
+    { label: 'Forget (leaves the host as it is)', run: () => forgetJob(j), danger: true }, { label: 'Copy job id', run: () => copyText(j.id) }];
+}
 function snapMapsChanged() {       // the graphs and the Files map hold what they last loaded
   FM.data = null;
   loadGraph(); loadDesigns();
@@ -577,7 +586,7 @@ function snapMapsChanged() {       // the graphs and the Files map hold what the
 }
 function editJob(j) {
   if (!j.imported) { showTab('moves'); loadMoves(j.plan_id); return; }
-  if (j.method === 'snapper') { editRetention(j); return; }
+  if (j.method === 'snapper' || j.method === 'backup') { editRetention(j); return; }
   editRsnapshotJob(j);
 }
 function editRsnapshotJob(j) {
@@ -705,7 +714,8 @@ async function editRetention(j) {
   const now = Object.entries(j.levels || {}).map(([k, v]) => `${k}=${v}`).join(' ');
   const form = await formDialog({
     title: `How many of ${j.name}'s snapshots to keep?`,
-    body: `A lower count deletes older snapshots at the next ${j.method === 'snapper' ? 'cleanup' : 'rotation'}.`,
+    body: j.method === 'backup' ? `A lower count deletes older snapshots at its next prune. Its config is backed up first, and put back if ${j.tool === 'kopia' ? 'Kopia' : 'its tool'} refuses the change.`
+      : `A lower count deletes older snapshots at the next ${j.method === 'snapper' ? 'cleanup' : 'rotation'}.`,
     fields: [{ name: 'keep', label: 'Keep, per level', value: now, placeholder: 'daily=7 weekly=4', hint: 'A level, an equals sign and a count, with a space between levels.',
                validate: (v) => (/^\w+=\d+(\s+\w+=\d+)*$/.test(v) ? '' : 'Write it as level=count, like daily=7 weekly=4.') }],
   });
@@ -724,6 +734,26 @@ async function forgetJob(j) {
 async function importFound(f) {
   try { await postJSON('/api/deploy/snapjobs/import', { host: f.host, tool: f.tool, config: f.config }); toast(`Imported ${f.name}`); loadDeploy(); snapMapsChanged(); }
   catch (err) { notify(err.message, 'error'); }
+}
+async function importBackup(f) {
+  try { await postJSON('/api/deploy/backupjobs/import', { host: f.host, key: f.key }); toast(`Imported ${f.name}`); loadDeploy(); snapMapsChanged(); }
+  catch (err) { notify(err.message, 'error'); }
+}
+async function lookAsRootBackups(host) {
+  toast(`Looking on ${host} as root…`);
+  try { const r = await (await postJSON('/api/deploy/backupjobs/probe', { host })).json(); DP.bfound = r.found; renderSnapFound(); loadDeploy(); toast('Done'); }
+  catch (err) { notify(err.message, 'error'); }
+}
+function backupFoundRow(f, ready) {
+  const usable = f.readable !== false && !(f.server && !(f.verbs || []).includes('snapshot'));
+  const keep = Object.entries(f.keep || {}).map(([k, v]) => `${k} ${v}`).join(', ');
+  return el('li', {}, el('div', { class: 'row wrap' }, text('span', f.tool, 'pill unknown'), el('b', { class: 'mono' }, `${f.host}:${f.name}`),
+    el('span', { class: 'row tools' },
+      ready.has(f.host) && f.readable === false ? button('Look as root', () => lookAsRootBackups(f.host), 'btn ghost sm') : '',
+      usable ? button('Import', () => importBackup(f), 'btn sm') : '')),
+  text('span', [f.via, (f.repositories || []).concat(f.repository ? [f.repository] : []).join(', '), (f.sources || []).join(', '), keep,
+    (f.schedule || []).map((e) => e.unit || e.file).join(', ')].filter(Boolean).join(' · '), 'muted small'),
+  f.readable === false ? text('span', ready.has(f.host) ? 'The scan account cannot read it: look as root.' : 'The scan account cannot read it: set up deploy access to look as root.', 'muted small') : '');
 }
 async function lookAsRoot(host) {
   toast(`Looking on ${host} as root…`);
@@ -765,8 +795,8 @@ function renderSnapFound() {
   const box = $('#dpsnapfound');
   if (!box) return;
   const ready = new Set((DP.data?.access || []).filter((a) => a.state === 'ready').map((a) => a.host));
-  const fresh = (DP.found || []).filter((f) => !f.job);
-  box.replaceChildren(fresh.length ? el('ul', { class: 'dklist' }, ...fresh.map((f) => foundRow(f, ready)))
+  const fresh = (DP.found || []).filter((f) => !f.job), backups = (DP.bfound || []).filter((f) => !f.job);
+  box.replaceChildren(fresh.length || backups.length ? el('ul', { class: 'dklist' }, ...fresh.map((f) => foundRow(f, ready)), ...backups.map((f) => backupFoundRow(f, ready)))
     : text('p', DP.found ? 'Nothing new found. Scans look at /etc, cron and systemd; Look as root also reads what only root can.' : 'Looking…', 'muted small'));
 }
 
