@@ -559,9 +559,11 @@ def _job_problems(conn: Conn) -> dict:
                                             (j['last'] or {}).get('message') or '', 'crit')
         elif j['state'] == 'stale':
             last = (j['last_ok'] or {}).get('end')
-            now[f'job-stale:{j["id"]}'] = ('job-stale', j['id'], f'No good run: {j["name"]}',
-                                           f'last good run {moment(last)}' if last
-                                           else 'it has not completed a run yet', 'warn')
+            why = (f'last good run {moment(last)}' if last else 'it has not completed a run yet')
+            if j.get('key_mode') == 'run':      # nothing on the host starts it (BK-09)
+                why += ('; its key is released at each run, so StorageForge starts it, and it does not run while StorageForge is down '
+                        'or its vault is locked')
+            now[f'job-stale:{j["id"]}'] = ('job-stale', j['id'], f'No good run: {j["name"]}', why, 'warn')
         v = j.get('verify')
         if v and v['rc'] not in (0, None):
             now[f'verify:{j["id"]}'] = ('verify', j['id'], f'Verify found differences: {j["name"]}', v.get('message') or '', 'warn')

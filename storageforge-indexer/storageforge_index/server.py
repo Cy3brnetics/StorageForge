@@ -403,8 +403,9 @@ class App:
             done['devices'] = netdevice.tick(self.db)
             done['netscan'] = netscan.tick(self.db)
             done['agents'] = agentguard.tick(self.db)      # wipe and stop: each agent checked from outside, over SSH
-            from . import apiread
+            from . import apiread, backupjobs
             done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
+            done['backups'] = backupjobs.tick(self.db)      # backup jobs whose key is released at each run: nothing on their host starts them
             if any(done.values()):
                 self.alerts_wake.set()
         _repeat(security_pass, lambda: time.sleep(60), first=lambda: time.sleep(60))

@@ -473,6 +473,18 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   the backup's own timer, which systemd cannot express for a free calendar text. The append-only job's run, retention and plan dry run say
   that retention runs on the repository host, and its `forget` refuses.
 
+- As built in BK-09: `backupjobs.py` holds the tick, the scripts and the rules. The conf of a `run` job names its credentials' vault secrets
+  (`RUN_CREDS`, and `RUN_RCLONE_REMOTE`), which a `file` job's conf does not; `--key-stdin` is taken by `run`, `verify`, `dryrun`, `init`,
+  `forget` and `test`, and the payload is read in `load`, before any pre command, whose stdin is then `/dev/null`. The backup's own process
+  (and its mount namespace) gets the payload again on its stdin. The run's folder in memory is `/run/storageforge/jobs/ID.PID`, one per run,
+  so a dry run beside a run never removes the run's files, and Kopia's connection is `ID.kopia` inside it, not `/run/storageforge/kopia/ID/`.
+  The check is started by the tick too, at `jobs.VERIFY_CAL`'s times as cron, since a `run` job has no check timer either. The job test of an
+  apply runs `init ID --key-stdin` (which opens the repository when one is there) in place of `test`, with the key released for it. The
+  controller itself refuses a sensitive secret for a scheduled run, since a vault without the enclave asks for no step-up. A deployer from
+  the CLI is always allowed (no account to lose). A run that never reached its host is recorded as a failed run (rc 3), as are the starts
+  the rules refuse, so `job-failed` fires once per due time, not once a minute. The retention job of an append-only repository is always
+  `file`, as this design says. Times are UTC, as the scheduler's.
+
 ### Retention, dry run and the run
 
 | Step of a run | restic | Borg | Kopia |

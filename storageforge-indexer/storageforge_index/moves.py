@@ -829,9 +829,9 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
         if retain_host and name == o['key_secret'] and policy.get('hosts') and vault.release_name(retain_host) not in policy['hosts']:
             say('crit', f'vault secret {name} is released only for {", ".join(policy["hosts"])}: its policy has to name {retain_host}, '
                         'whose retention job holds the repository key too, or the deploy is refused')
-        if o['key_mode'] == 'run' and name == o['key_secret'] and policy.get('sensitive'):
-            say('crit', f'vault secret {name} is marked sensitive: a sensitive secret needs a person\'s step-up at each release, and a '
-                        'scheduled run has nobody to give it')
+        if o['key_mode'] == 'run' and policy.get('sensitive'):     # the key and every credential are released at each run
+            say('crit', f'vault secret {name}, {what}, is marked sensitive: a sensitive secret needs a person\'s step-up at each release, '
+                        'and a scheduled run has nobody to give it')
     retention = backuptools.retention_sentence({'keep': o['keep'], 'src': src, 'prune': o['prune']})
     if backuptools.keeps_all(o):
         say('note', retention)
@@ -841,6 +841,17 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
             say('note', 'Kopia applies its retention after each snapshot')
     if o['key_mode'] == 'run':
         say('warn', RUN_KEY_WARNING.format(host=sh['name']))
+        from . import backupjobs
+        per = backupjobs.period(o['schedule'])
+        if per < backupjobs.RATE_SECONDS:
+            n = len(wanted)
+            say('warn', f'"{o["schedule"]}" runs more often than every {backupjobs.RATE_SECONDS // 3600} hours, and each run releases '
+                        f'{"the repository key" if n == 1 else f"the repository key and {n - 1} credential(s)"} from the vault, about '
+                        f'{86400 // per * n} releases a day, each written into the audit log: the key enclave allows 600 releases an '
+                        'hour across every secret, shared with every deploy, so a schedule this often uses that up sooner')
+        say('note', 'scheduled runs act as the person who deploys this plan, recorded as schedule:<name>; when that person can no '
+                    'longer deploy (account removed, disabled or without deploy.apply), the job stops with an alert rather than run as '
+                    'nobody. StorageForge reads the schedule in UTC')
     if tool == 'borg':
         place = backup_place(s)
         if any(t is not s and t['method'] == 'backup' and t['options']['tool'] == 'borg' and backup_place(t) == place for t in plan['steps']):

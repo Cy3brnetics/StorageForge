@@ -283,16 +283,14 @@ class Check(unittest.TestCase):
         self.assertEqual(got['bytes'], 30 * GiB)
         self.assertEqual(got['crit'], sum(1 for it in got['steps'][0]['items'] if it['level'] == 'crit'))
 
-    def test_the_jobs_deploy_refuses_a_kind_it_does_not_make_yet(self):
-        """BK-05 to BK-08 deploy the local, backend and host kinds (test_backup_jobs, test_backup_hostkind); a key released at each run comes
-        with BK-09."""
+    def test_the_jobs_deploy_makes_every_kind_now(self):
+        """BK-05 to BK-08 deploy the local, backend and host kinds (test_backup_jobs, test_backup_hostkind), and BK-09 a key released at
+        each run (test_backup_runmode): the deploy refuses none of them any more. A report stores nothing."""
         pid = moves.save_plan(self.conn, plan(step(key_mode='run', schedule='30 2 * * *')), 'test')
         saved = moves.get_plan(self.conn, pid)
         self.assertEqual(saved['steps'][0]['method'], 'backup', 'saved')
-        for mode in ('report', 'apply'):
-            with self.assertRaises(ValueError) as cm:
-                jobs.deploy_items(self.db, self.conn, saved, mode, None, 'test')
-            self.assertIn('a repository key released at each run comes with BK-09', str(cm.exception))
+        items = jobs.deploy_items(self.db, self.conn, saved, 'report', None, 'test')
+        self.assertEqual([it['host'] for it in items], ['nas01'])
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM jobs'), 0, 'nothing stored')
 
     def test_the_downloadable_script_reports_a_backup_step_and_never_runs_it(self):

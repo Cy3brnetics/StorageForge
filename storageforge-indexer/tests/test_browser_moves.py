@@ -1,4 +1,4 @@
-"""The Moves page's backup step in a real browser (design 2026-11-27-backup-tools-design, BK-04): the tool, the repository as three cards
+"""The Moves page's backup step in a real browser (design 2026-11-27-backup-tools-design, BK-04, and the Jobs page's run job, BK-09): the tool, the repository as three cards
 with Borg's storage service greyed and its reason, the live retention sentence, the key released at each run with its warning in full, the
 check's Toolbox offer as a button that stages the install, and the plan saved. Needs playwright and its chromium."""
 import json
@@ -99,6 +99,7 @@ class BrowserMoves(unittest.TestCase):
         page.wait_for_selector('.bkrun.st-running')
         self.assertIn('backups stop while StorageForge is down or its vault is locked', page.inner_text('.bkrun'))
         self.assertIn('the repository key never stays on nas01', page.inner_text('.bkrun'))
+        self.assertIn('a five-field cron expression such as 30 2 * * *', page.inner_text('.bkrunwhen'))      # BK-09: what its schedule may be
         page.check('.bkstep input[type=radio][value="file"]')
         # the check offers restic from the Toolbox; the button stages it (answered here, as the Toolbox's own tests cover the staging)
         staged = []
@@ -120,6 +121,22 @@ class BrowserMoves(unittest.TestCase):
         self.assertEqual((s['method'], s['options']['tool'], s['options']['repo_kind'], s['options']['key_secret'], s['dst']),
                          ('backup', 'restic', 'local', 'RESTIC-PHOTOS', {'host': 'nas01', 'path': '/mnt/backup/photos'}))
         self.assertEqual(s['options']['keep']['daily'], 9)
+        self.assertEqual(self.errors, [])
+
+    def test_a_job_whose_key_is_released_at_each_run_says_so_on_the_jobs_page(self):
+        """BK-09: the row carries a badge, and says in full that backups stop while StorageForge is down."""
+        spec = {'id': 'p9-s1', 'src': '/srv/photos', 'pre': [], 'post': [], 'routes': [], 'backup': {'tool': 'restic', 'key_mode': 'run'}}
+        self.conn.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, schedule, spec_json, token_hash,
+                                               paused, deployed_at)
+                             VALUES ('p9-s1', 9, 's1', 'backup nas01:/srv/photos -> restic nas01:/mnt/backup/photos', 'backup', 'nas01', 'nas01',
+                                     '30 2 * * *', :s, 'x', 0, 1700000000)""", {'s': json.dumps(spec)})
+        self.addCleanup(self.conn.execute, "DELETE FROM jobs WHERE job_id = 'p9-s1'")
+        page = self.page
+        page.click('.tabs button[data-tab="deploy"]')
+        row = page.locator('.dpjob:has-text("p9-s1"), .dpjob:has-text("/srv/photos")').first
+        row.wait_for(state='visible')
+        self.assertIn('runs only while StorageForge is up', row.inner_text())
+        self.assertIn('backups stop while StorageForge is down or its vault is locked', row.inner_text())
         self.assertEqual(self.errors, [])
 
 

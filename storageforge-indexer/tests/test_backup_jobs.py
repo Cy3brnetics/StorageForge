@@ -99,12 +99,9 @@ class Specs(Base):
         self.assertEqual(bk['excludes'], ['*.tmp'])
         self.assertIsNone(self.specs(step(check='none'))[0]['verify'])
 
-    def test_kinds_built_later_are_refused_at_deploy_with_the_item_that_brings_them(self):
-        for s, words in ((step(key_mode='run', schedule='30 2 * * *'), 'released at each run comes with BK-09'),):
-            with self.subTest(words), self.assertRaises(ValueError) as cm:
-                self.specs(s)
-            self.assertIn(words, str(cm.exception))
-            self.assertTrue(str(cm.exception).startswith('step s1: '), str(cm.exception))
+    def test_no_kind_is_refused_at_deploy_any_more(self):
+        """BK-09 built the last one, a key released at each run (test_backup_runmode)."""
+        self.assertEqual(self.specs(step(key_mode='run', schedule='30 2 * * *'))[0]['backup']['key_mode'], 'run')
 
     def test_the_conf_holds_the_backup_keys_and_names_the_vault_secret_only(self):
         sp = self.specs(step(keep={'daily': 7}, compression='max'))[0]

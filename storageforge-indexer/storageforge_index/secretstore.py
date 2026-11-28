@@ -233,8 +233,21 @@ def delivered(conn, name: str, host: str, step: str, how: str) -> None:
     """One row per secret and host. A repository key stays recorded as one whatever later goes there under the same name (another
     step's plan, a cloud-init password's hash, vault send-secret), and send-secret for a restore test or a backup step records one,
     so rotate_plan never takes it for a value it may replace. A backup job's storage credential is not a repository key: send-secret
-    of one records it as sent, and its plan delivery replaces a repository key's record that send-secret wrote before the job held it."""
+    of one records it as sent, and its plan delivery replaces a repository key's record that send-secret wrote before the job held it.
+    A release for one run of a backup job whose key is released at each run (run-repokey, run) is recorded at most once per host and
+    day, so the table does not grow with every backup, and never in place of a record of another kind."""
     now = int(time.time())
+    if how in RUN_HOWS:         # released for one run of a backup job whose key is never kept on the host (BK-09)
+        old = conn.one('SELECT how, last_at FROM secret_deliveries WHERE name = :n AND host = :h', {'n': name, 'h': host})
+        if old and (old['how'] not in RUN_HOWS or now - (old['last_at'] or 0) < 86400):
+            return              # never in place of another delivery's record, and at most once per host and day
+        if old:
+            conn.execute('UPDATE secret_deliveries SET step = :s, how = :w, last_at = :t WHERE name = :n AND host = :h',
+                         {'n': name, 'h': host, 's': step or '', 'w': how, 't': now})
+        else:
+            conn.execute('INSERT INTO secret_deliveries (name, host, step, how, first_at, last_at) VALUES (:n, :h, :s, :w, :t, :t)',
+                         {'n': name, 'h': host, 's': step or '', 'w': how, 't': now})
+        return
     cred = step == 'backup' and _storage_credential(conn, host, name, how)
     if how == 'send-secret' and step in REPOKEY_STEPS + ('backup',) and not cred:
         how = 'plan-repokey'
@@ -260,6 +273,7 @@ def secret_fields(spec: dict) -> list[str]:
 # Step kinds whose secret is a backup repository's key: the step copies it into a file of its own, and the password the repository
 # accepts is changed only with the backup tool, so a rotation must not give the vault a new value (rotate_plan, REPOKEY).
 REPOKEY_STEPS = ('restore-test',)
+RUN_HOWS = ('run-repokey', 'run')       # released for one run of a backup job whose key never stays on its host (BK-09)
 
 
 def plan_secrets(conn, plan: dict) -> dict[str, list[tuple[str, str, str]]]:
@@ -359,7 +373,8 @@ def stream(db, host: str, wants: list[tuple], token: str | None = None):
     """deploy.run's data for one host: a generator, so nothing is released until the run starts and the signed request has gone
     first. wants: (secret, step) or (secret, step, how), how 'file' when not given. Each secret is released once for this host and its
     step, which the enclave checks against the secret's policy and writes up. 'file' sends the value as itself under its name, and so
-    does 'repokey', which is recorded as plan-repokey so that rotate_plan leaves it alone;
+    does 'repokey', which is recorded as plan-repokey so that rotate_plan leaves it alone, and so do 'run-repokey' and 'run', a backup
+    job's key and credentials released for one run (BK-09), recorded as such at most once a day;
     'pwhash' hashes it here with sha512-crypt and a fresh salt and sends only the hash, under NAME.crypt, so the cleartext of a
     password a cloud-init template names never leaves the controller unless the same name is also wanted as a file."""
     from .vault import Vault
@@ -389,12 +404,13 @@ def stream(db, host: str, wants: list[tuple], token: str | None = None):
                             pairs.append((name, Refused(_why(exc))))
                             continue
                         how = hows[(name, step)]
-                        if how & {'file', 'repokey'}:
+                        if how & {'file', 'repokey', 'run-repokey', 'run'}:
                             pairs.append((name, value))
                         if 'pwhash' in how:
                             pairs.append((name + '.crypt', sha512_crypt(value)))
                         value = None
-                        delivered(conn, name, host, step, 'plan-repokey' if 'repokey' in how else 'plan' if 'file' in how else 'plan-hash')
+                        delivered(conn, name, host, step, 'plan-repokey' if 'repokey' in how else 'plan' if 'file' in how else
+                                  'run-repokey' if 'run-repokey' in how else 'run' if 'run' in how else 'plan-hash')
             data = payload(pairs)
             pairs.clear()
             yield data
@@ -479,6 +495,10 @@ HASH_ONLY = ('it holds only the hash of a cloud-init password, so nothing is sen
              'and vault send-secret brings the new value for a script run on its own')
 
 
+RUN_ONLY = ('a backup job there has it released at each run and keeps nothing of it, so nothing is sent: its next run takes the new value '
+            'from the vault')
+
+
 REPOKEY = ('it is a backup repository\'s key, so nothing is sent and the vault keeps its value: a repository key is changed with its '
            'tool (restic key passwd, borg key change-passphrase, kopia repository change-password), not by a new value in the vault')
 
@@ -494,11 +514,14 @@ def rotate_plan(conn, name: str) -> dict:
         raise LookupError(f'no secret named {name}')
     hosts = []
     for d in conn.all('SELECT host, step, how, last_at FROM secret_deliveries WHERE name = :n ORDER BY host', {'n': name}):
-        if d[2] == 'plan-repokey' or (d[2] == 'plan' and d[1] in REPOKEY_STEPS):
+        if d[2] in ('plan-repokey', 'run-repokey') or (d[2] == 'plan' and d[1] in REPOKEY_STEPS):
             hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'reloads': [], 'why': REPOKEY})
             continue
         if d[2] == 'plan-hash':    # a cloud-init template's password went there as its hash only: its cleartext never goes there
             hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'reloads': [], 'why': HASH_ONLY})
+            continue
+        if d[2] == 'run':          # a backup job takes it from the vault at each run: nothing of it stays there to replace
+            hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': True, 'sends': False, 'reloads': [], 'why': RUN_ONLY})
             continue
         try:
             ready = deploy.ready(conn, deploy.canonical(conn, d[0]))
@@ -545,7 +568,8 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: 
     staged, results = [], []
     for h in plan['hosts']:
         if not h['sends']:
-            results.append({'host': h['host'], 'stage': 'hash only, nothing sent', 'run_id': None})
+            results.append({'host': h['host'], 'stage': 'released at each run, nothing sent' if h['how'] == 'run' else 'hash only, nothing sent',
+                            'run_id': None})
             continue
         got = _phase(db, h['host'], name, 'stage', actor, data, held=bool(h.get('reloads')))
         results.append({'host': h['host'], 'stage': got['said'] or 'failed', 'run_id': got['run_id']})

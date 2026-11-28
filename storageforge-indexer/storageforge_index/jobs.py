@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import site
-from . import backuptools, deploy, moves, secretstore, snapjobs
+from . import backupjobs, backuptools, deploy, moves, secretstore, snapjobs
 from .confirm import jsonl_dicts
 from .db import Conn
 from .jobscript import JOB_SCRIPT
@@ -121,9 +121,6 @@ def period(schedule: str | None) -> int:
 def specs(conn: Conn, plan: dict) -> list[dict]:
     """Every step of a saved plan as a job, with the hosts and paths resolved from the index."""
     norm = moves.normalize(plan)
-    for s in norm['steps']:
-        if s['method'] == 'backup':
-            _backup_later(s)
     chk = moves.check(conn, norm)
     hs = moves.hosts(conn)
     paused = {r[0] for r in conn.all('SELECT job_id FROM jobs WHERE paused = 1')}
@@ -182,15 +179,6 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
     return out
 
 
-def _backup_later(s: dict) -> None:
-    """A backup step of a kind the jobs deploy does not make yet: refused with the item that brings it, so it can be saved and checked."""
-    o, why = s['options'], None
-    if o['key_mode'] == 'run':
-        why = 'a repository key released at each run comes with BK-09'
-    if why:
-        raise ValueError(f'step {s["id"]}: {why}, so this plan can be saved and checked, and not deployed yet')
-
-
 def _repo_addr(host: dict) -> str:
     """How a job names the repository host: its SSH address, an IPv6 one in brackets."""
     a = host['ssh_host'] or ''
@@ -242,10 +230,12 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
 def _retain_spec(plan: dict, s: dict, c: dict, b: dict, paused: set) -> dict:
     """The retention of an append-only repository, as a job of the repository host (BK-08): a local job on the repository folder that
     only applies the step's retention to the snapshots of the backup job it serves (its tag, archive prefix and host name), with the
-    repository key in its own root-only file, delivered for that host and the step kind backup. Its timer comes after a night's backups;
+    repository key in its own root-only file, delivered for that host and the step kind backup, whatever the backup job's key mode: the
+    design keeps it there so the retention runs on its own timer (mode file only). Its timer comes after a night's backups;
     it has no pre or post commands, snapshot or check of its own (the backup job checks the repository)."""
     bk, rid = b['backup'], f'{b["id"]}-retain'
-    rj = backuptools.validate({**bk, 'id': rid, 'of': b['id'], 'kind': 'local', 'repo_host': None, 'repo_port': None, 'append_only': False})
+    rj = backuptools.validate({**bk, 'id': rid, 'of': b['id'], 'kind': 'local', 'repo_host': None, 'repo_port': None, 'append_only': False,
+                               'key_mode': 'file'})
     dst = c.get('dst') or {}
     rh = b['repo_server']
     return {
@@ -339,8 +329,15 @@ def compress_serve_text(spec: dict) -> str:
             f'ARCHIVE_CODEC={q(spec.get("archive_codec") or "zstd-ultra")}\n')
 
 
+def run_mode(spec: dict) -> bool:
+    """A backup job whose repository key is released at each run (BK-09): StorageForge starts its runs and checks (backupjobs.tick), so
+    its host has no timer for them and no key file."""
+    return ((spec.get('backup') or {}).get('key_mode') or 'file') == 'run'
+
+
 def units(spec: dict) -> tuple[dict, list[str]]:
-    """{unit file name: content}, and the timers to enable."""
+    """{unit file name: content}, and the timers to enable. A job whose key is released at each run has its services, which say on the
+    host what it is and refuse to run without the key, and no timer."""
     jid, desc = spec['id'], _unit_escape(spec['name'])
     mounts = f'RequiresMountsFor={_unit_escape(spec["dst_mount"])}\n' if spec['dst_mount'] != '/' else ''
 
@@ -369,13 +366,13 @@ def units(spec: dict) -> tuple[dict, list[str]]:
                 timers.append(f'{base}-{lv}.timer')
     else:
         files[f'{base}.service'] = service('', desc, f'run {jid}')
-        if spec['method'] in SCHEDULED:
+        if spec['method'] in SCHEDULED and not run_mode(spec):
             files[f'{base}.timer'] = timer('', spec['schedule'])
             timers.append(f'{base}.timer')
     if spec['method'] != 'git':
         what = f'{spec["backup"]["tool"]} check of the repository of {desc}' if spec.get('backup') else f'checksum verify of {desc}'
         files[f'{base}-verify.service'] = service(' verify', what, f'verify {jid}')
-        if spec['verify']:
+        if spec['verify'] and not run_mode(spec):
             files[f'{base}-verify.timer'] = timer(' verify', VERIFY_CAL[spec['verify']])
             timers.append(f'{base}-verify.timer')
     if spec.get('extent_dedup'):
@@ -748,6 +745,8 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     keyfile, label, name = f'/etc/storageforge/jobs/{jid}.repokey', moves.TOOL_LABEL[bk['tool']], bk['key_secret']
     repo = f'{s["repo_server"]}:{bk["repo"]}' if s.get('repo_server') else bk['repo'] or f'{bk["backend"]}:{bk["where"]}'
     where = f'{label} repository at {repo}'
+    if run_mode(s):
+        return _run_section(s, where, apply)
     envs, files, gone = _credential_files(bk, jid)
     envfile = f'/etc/storageforge/jobs/{jid}.env'
     out = []
@@ -821,6 +820,30 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     return ''.join(out)
 
 
+RUN_WORDS = ('backups stop while StorageForge is down or its vault is locked, and start again when it is back')
+
+
+def _run_section(s: dict, where: str, apply: bool) -> str:
+    """A backup job whose repository key is released at each run (BK-09): nothing secret comes to this host with the plan, and a key or
+    credential file an earlier deploy of the job left here goes, with its Kopia connection. The repository is made, when none is there,
+    by the job test after every host of the plan is done, with the key released for that alone (deploy_items)."""
+    q = shlex.quote
+    bk, jid = s['backup'], s['id']
+    base = f'/etc/storageforge/jobs/{jid}'
+    left = [f'{base}.repokey', f'{base}.env', f'{base}.gcs.json', f'{base}.rclone.conf', f'{base}.kopia']
+    why = 'the key of this job is released at each run and never kept here'
+    out = [f'info {q("the repository key " + bk["key_secret"] + " is released at each run and never kept on this host: StorageForge starts each run and check of this job (no timer here), so " + RUN_WORDS)}\n']
+    if apply:
+        out.append(f'for f in {" ".join(q(f) for f in left)}; do [[ -e $f ]] || continue\n'
+                   f'  rm -rf -- "$f" && doing "removed $f: {why}" || conflict "could not remove $f"\ndone\n')
+        out.append(f'info {q("the " + where + " is made, when none is there, by the job test after every host of this plan is done, with the key released for it")}\n')
+    else:
+        out.append(f'for f in {" ".join(q(f) for f in left)}; do [[ -e $f ]] && missing "would remove $f: {why}"; done; true\n')
+        out.append(f'info {q("retention is checked at each run: run the job's dry run to see what it would delete")}\n')
+    out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
+    return ''.join(out)
+
+
 # ── a rotated storage credential, into the backup jobs that hold it (BK-07) ──
 # The third phase of secretstore.rotate on a host where a backup job holds the secret as a storage credential: the deploy removed its
 # copy under /run, so the stage phase staged it for the job anyway and the commit put it there. This copies it into the job's own files
@@ -858,13 +881,13 @@ bk_kopia_reconnect() { # config: Kopia's connection file holds the old credentia
 
 def credential_jobs(conn: Conn, host: str, name: str) -> list[dict]:
     """The deployed backup jobs on host that hold the vault secret name as a storage credential, as their specs. An imported job holds
-    none: its credentials are the host's own."""
+    none: its credentials are the host's own; nor does a job whose key is released at each run, which gets them anew each time."""
     out = []
     for jid, spec in conn.all("SELECT job_id, spec_json FROM jobs WHERE method = 'backup' AND runner_host = :h AND removed_at IS NULL "
                               'ORDER BY job_id', {'h': host}):
         s = json.loads(spec or '{}')
         bk = s.get('backup') or {}
-        if not s.get('imported') and any(c.get('secret') == name for c in bk.get('credentials') or []):
+        if not s.get('imported') and not run_mode(s) and any(c.get('secret') == name for c in bk.get('credentials') or []):
             out.append(s)
     return out
 
@@ -945,20 +968,30 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
     # a backup job's repository key: released by the vault for its runner and the step kind backup when the run starts, after the
     # signed request, and recorded as plan-repokey, so a rotation never gives the vault a value the repository does not accept. A
     # backend's credentials come the same way, as themselves ('file', recorded as plan): a credential can be rotated
+    # A job whose key is released at each run gets nothing with its host's script: its job test (below) brings the key for making the
+    # repository, recorded as run-repokey, and every run after brings it again (backupjobs)
     wants: dict[str, list] = {}
+    run_wants: dict[str, list] = {}
     for s in sp:
         if s.get('backup'):
+            if run_mode(s):
+                for w in backupjobs.wants(s):
+                    if w not in run_wants.setdefault(s['runner'], []):
+                        run_wants[s['runner']].append(w)
+                continue
             for w in [(s['backup']['key_secret'], 'backup', 'repokey')] + [(c['secret'], 'backup', 'file') for c in s['backup']['credentials']]:
                 if w not in wants.setdefault(s['runner'], []):
                     wants[s['runner']].append(w)
-    token = secretstore.presented_token() if mode == 'apply' and wants else None
+    token = secretstore.presented_token() if mode == 'apply' and (wants or run_wants) else None
     backups = bool(wants) or bool(conn.scalar("SELECT count(*) FROM jobs WHERE plan_id = :p AND method = 'backup'", {'p': plan['id']}))
     sec = new_secrets(sp) if mode == 'apply' else None     # {} for a plan with no steps left: apply still cleans up
     if sec is not None:      # store before the hosts get them: a run may report the moment its timer fires
         now = int(time.time())
         for s in sp:
             row = {'id': s['id'], 'p': plan['id'], 'st': s['step'], 'n': s['name'], 'm': s['method'], 'r': s['runner'],
-                   'src': s['source'], 'sch': s['schedule'], 'spec': json.dumps({**s, 'pub': sec[s['id']]['pub']}),
+                   'src': s['source'], 'sch': s['schedule'],
+                   # a run job's scheduled starts act as whoever deployed it last (backupjobs.tick)
+                   'spec': json.dumps({**s, 'pub': sec[s['id']]['pub'], **({'deployed_by': actor} if run_mode(s) else {})}),
                    'tok': token_hash(sec[s['id']]['token']), 't': now}
             conn.execute('DELETE FROM jobs WHERE job_id = :id', row)
             conn.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, schedule,
@@ -991,12 +1024,20 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
         # and the repository host allows it in only at the end of its own script, which may also run a job into this host (BK-08).
         # A retention job looks at that repository, so its test comes after.
         for h in sorted(runners):      # a backup job's test opens its repository with the key the deploy brought
-            made = [s['id'] for s in sp if s['runner'] == h and s.get('repo_server')]
-            remote = [s['id'] for s in sp if s['runner'] == h and not s.get('retain_of') and (not s['local'] or s.get('compressor') or s.get('backup'))]
-            if remote:
+            ran = [s['id'] for s in sp if s['runner'] == h and run_mode(s)]
+            made = [s['id'] for s in sp if s['runner'] == h and s.get('repo_server') and not run_mode(s)]
+            remote = [s['id'] for s in sp if s['runner'] == h and not s.get('retain_of') and not run_mode(s)
+                      and (not s['local'] or s.get('compressor') or s.get('backup'))]
+            if remote or ran:
+                # a key released at each run: released once for this test, read here into a variable and given to each job's init on
+                # a pipe, which makes its repository when none is there and otherwise opens it. Never a file
                 items.append({'host': h, 'kind': 'job-test', 'ref': ref, 'mode': 'apply', 'phase': 2,
-                              'script': ''.join(f'{deploy.JOBBIN} init {j} || rc=1\n' for j in made)
-                              + ''.join(f'{deploy.JOBBIN} test {j} || rc=1\n' for j in remote) + 'exit ${rc:-0}\n'})
+                              'script': ('sf_payload=$(cat)\n' if ran else '')
+                              + ''.join(f'{deploy.JOBBIN} init {j} --key-stdin < <(printf \'%s\\n\' "$sf_payload") || rc=1\n' for j in ran)
+                              + ("sf_payload=''\n" if ran else '')
+                              + ''.join(f'{deploy.JOBBIN} init {j} || rc=1\n' for j in made)
+                              + ''.join(f'{deploy.JOBBIN} test {j} || rc=1\n' for j in remote) + 'exit ${rc:-0}\n',
+                              **({'data': secretstore.stream(db, h, run_wants[h], token)} if ran else {})})
         for h in sorted(runners):
             retain = [s['id'] for s in sp if s['runner'] == h and s.get('retain_of')]
             if retain:
@@ -1043,6 +1084,8 @@ def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
         raise ValueError('only move jobs cut over')
     if verb == 'dedupe' and not j['spec'].get('extent_dedup'):
         raise ValueError('this job has no extent dedup')
+    if run_mode(j['spec']) and verb in backupjobs.SCRIPTS:      # the key comes with each of these, released for this person's request
+        return backupjobs.start(db, conn, j, verb, actor, secretstore.presented_token())
     res = deploy.run(db, j['runner'], ACTIONS[verb](jid), kind='job-action', ref=f'{jid}:{verb}', mode='apply',
                      actor=actor, timeout=600)
     snapjobs.after_action(conn, jid, verb, res)
@@ -1198,6 +1241,8 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
         s = json.loads(spec or '{}')
         imported = bool(s.get('imported'))      # no schedule found for it means nobody can say it is late
         per = (period(schedule) if schedule else None) if imported else (period(schedule) if method in SCHEDULED else None)
+        if run_mode(s) and schedule:          # StorageForge reads its schedule as cron (backupjobs.cron_of)
+            per = backupjobs.period(schedule)
         if s.get('missing'):
             state = 'missing'
         elif paused:
@@ -1228,5 +1273,6 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
                     'transport': s.get('transport') or 'rsync', 'extent_dedup': s.get('extent_dedup'),
                     'imported': imported, 'sources': sources, 'places': places, 'config': s.get('config'), 'levels': s.get('levels'),
                     'backups': s.get('backups') or [], 'excludes': s.get('excludes') or [], 'root': s.get('root') or s.get('dst'),
-                    'fstype': s.get('fstype'), 'mount': s.get('mount'), 'fit': s.get('fit') or [], 'count': s.get('count')})
+                    'fstype': s.get('fstype'), 'mount': s.get('mount'), 'fit': s.get('fit') or [], 'count': s.get('count'),
+                    'key_mode': (s.get('backup') or {}).get('key_mode')})
     return out

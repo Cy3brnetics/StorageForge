@@ -583,8 +583,13 @@ def conf_lines(job: dict) -> str:
          'KEY_NAME': job['key_secret'], 'APPEND_ONLY': '1' if job['append_only'] else '0', 'ONE_FS': '1' if job['one_fs'] else '0',
          **({'RETAIN_OF': job['of']} if job.get('of') and job['of'] != job['id'] else {})}
     storage = kopia_storage_words(job, paths(job)) if job['tool'] == 'kopia' and job['kind'] != 'host' else []
+    run = ''
+    if job['key_mode'] == 'run':      # which vault secret each credential is, so a run finds its value in what comes on stdin
+        run = 'RUN_CREDS=(' + ' '.join(q(f'{c["env"]}={c["secret"]}') for c in job['credentials']) + ')\n'
+        if any(c['env'] == 'RCLONE_CONFIG_SECRET' for c in job['credentials']):
+            run += f'RUN_RCLONE_REMOTE={q(job["where"].split(":", 1)[0])}\n'
     return (''.join(f'{k}={q(val)}\n' for k, val in v.items())
-            + 'KOPIA_STORAGE=(' + ' '.join(q(x) for x in storage) + ')\n')
+            + 'KOPIA_STORAGE=(' + ' '.join(q(x) for x in storage) + ')\n' + run)
 
 
 # ── what the tools print ────────────────────────────────────────────
@@ -787,12 +792,80 @@ BASH_TEMPLATE = r"""# ── backup jobs: restic, Borg and Kopia (backuptools.py
 # KOPIA_STORAGE=() and EXCLUDES=(), with ID and SRC, and for the host kind ROUTES=() and APPEND_ONLY; a retention job names the job whose
 # snapshots it looks at in RETAIN_OF. The repository key and the credentials are read from root-only files by their
 # path and reach the tool in its own environment: never as a word on a command line, never through a file that is sourced.
-bk_paths() { # where this job's files are. A run whose key is released each time points BK_SECRETS and BK_KEYFILE elsewhere after this
+# A job whose key is released at each run (KEY_MODE=run, its credentials' vault names in RUN_CREDS) keeps neither: bk_key_take reads them
+# from the SF-SECRETS payload StorageForge sends on stdin into variables, and the tool gets the key through a pipe or its environment.
+bk_paths() { # where this job's files are. A job whose key is released at each run has them in the run's own folder in memory (BK_RUN)
   BK_CACHE=/var/cache/storageforge; ((EUID)) && BK_CACHE=$VAR/cache     # tests only: root ignores it
   BK_SECRETS=$ETC/jobs BK_STATE=$VAR/jobs/$ID BK_BW=${BK_BW:-}
   BK_KEYFILE=$BK_SECRETS/$ID.repokey BK_KOPIA=$BK_SECRETS/$ID.kopia
   BK_OF=${RETAIN_OF:-$ID}     # whose snapshots: the retention job of an append-only repository looks at the job it serves
   [[ $BK_OF =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad job id: $BK_OF"
+  if [[ ${KEY_MODE:-file} == run ]]; then
+    BK_SECRETS=${BK_RUN:-${TMPD:-/run}/storageforge/jobs/$ID.none} BK_KEYFILE=/dev/fd/3
+    BK_KOPIA=$BK_SECRETS/$ID.kopia
+  fi
+  return 0
+}
+# shellcheck disable=SC2034   # BK_KEY_WHY is read by storageforge-job's backup_ready
+bk_key_take() { # KEY_MODE=run, started with --key-stdin: the SF-SECRETS payload on stdin into this process's variables, never a file.
+  # The repository key goes in BK_KEY, the credentials of the env file in BK_ENVS (NAME=value), and a credential that is a file into
+  # BK_RUN, a folder of this run in memory, root only, which the run's first process removes when it ends, whether it worked or not. A
+  # process the run starts (BK_RUN_DIR, the same folder) reads the same payload again from its stdin (bk_payload_out). Nothing is
+  # printed. Without the key, BK_KEY_WHY says why, and backup_ready refuses the run with it
+  [[ ${KEY_MODE:-file} == run && -z ${BK_TAKEN:-} ]] || return 0
+  BK_TAKEN=1 BK_KEY_WHY='' BK_ENVS=() BK_PAYLOAD=(); unset BK_KEY
+  local line name b64 c env sec v why
+  local -A got=() no=()
+  if ((!${BK_STDIN:-0})) || [[ -t 0 ]]; then
+    BK_KEY_WHY="the repository key $KEY_NAME of job $ID is released at each run and never kept on $(uname -n): StorageForge starts this job and brings the key on its standard input"
+    return 0
+  fi
+  if ! IFS= read -r -t 10 line || [[ $line != "SF-SECRETS 1" ]]; then BK_KEY_WHY="what came on stdin is not a secret from StorageForge"; exec 0</dev/null; return 0; fi
+  while IFS=' ' read -r -t 10 name b64; do
+    [[ $name == END ]] && break
+    if [[ $name == REFUSED ]]; then no[${b64%% *}]=${b64#* }; continue; fi
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] && got[$name]=$b64
+  done
+  exec 0</dev/null      # whatever else came stays unread: no pre or post command can read it
+  for sec in "$KEY_NAME" ${RUN_CREDS[@]+"${RUN_CREDS[@]#*=}"}; do
+    if [[ -n ${got[$sec]:-} ]]; then BK_PAYLOAD+=("$sec ${got[$sec]}")
+    elif [[ -n ${no[$sec]:-} ]]; then
+      if [[ $sec == "$KEY_NAME" ]]; then why="the repository key $sec"; else why="the credential $sec"; fi
+      BK_KEY_WHY="StorageForge did not release $why: ${no[$sec]}"; return 0
+    else BK_KEY_WHY="the vault secret $sec did not come on stdin: start the job from StorageForge"; return 0; fi
+  done
+  if [[ -n ${BK_RUN_DIR:-} ]]; then
+    [[ $BK_RUN_DIR =~ ^${TMPD:-/run}/storageforge/jobs/${ID}[.][0-9]+$ && -d $BK_RUN_DIR ]] || die "bad run folder: $BK_RUN_DIR"
+    BK_RUN=$BK_RUN_DIR
+  else
+    BK_RUN=${TMPD:-/run}/storageforge/jobs/$ID.$$
+    rm -rf -- "$BK_RUN"
+    if ! (umask 077; mkdir -p -- "${BK_RUN%/*}" && mkdir -- "$BK_RUN"); then BK_KEY_WHY="could not make $BK_RUN for this run"; BK_RUN=; return 0; fi
+    trap bk_run_end EXIT
+  fi
+  BK_KEY=$(printf '%s\n' "${got[$KEY_NAME]}" | base64 -d) || { BK_KEY_WHY="the repository key $KEY_NAME on stdin is not base64"; unset BK_KEY; return 0; }
+  for c in ${RUN_CREDS[@]+"${RUN_CREDS[@]}"}; do
+    env=${c%%=*} sec=${c#*=}
+    v=$(printf '%s\n' "${got[$sec]}" | base64 -d) || { BK_KEY_WHY="the credential $sec on stdin is not base64"; return 0; }
+    if bk_file_ok "$env"; then
+      [[ -n ${BK_RUN_DIR:-} ]] && continue       # the run's first process wrote it
+      if [[ $env == RCLONE_CONFIG_SECRET ]]; then
+        grep -Eq '^[[:space:]]*type[[:space:]]*=' <<<"$v" || { BK_KEY_WHY="the vault secret $sec has no type = line: an rclone remote needs its type"; return 0; }
+        (umask 077; { printf '[%s]\n' "$RUN_RCLONE_REMOTE"; grep -Ev '^[[:space:]]*\[' <<<"$v" || true; } >"$BK_RUN/$ID.rclone.conf")
+      else (umask 077; printf '%s\n' "$v" >"$BK_RUN/$ID.gcs.json"); fi || { BK_KEY_WHY="could not write the credential $env in $BK_RUN"; return 0; }
+    elif [[ $v == *$'\n'* ]]; then BK_KEY_WHY="the credential $env ($sec) is more than one line: an environment value is one line"; return 0
+    else BK_ENVS+=("$env=$v"); fi
+  done
+  v=
+  return 0
+}
+bk_run_end() { # the run's folder in memory goes when the run ends: the credential files and Kopia's connection
+  [[ -n ${BK_RUN:-} && -z ${BK_RUN_DIR:-} ]] && rm -rf -- "$BK_RUN"
+  return 0
+}
+bk_payload_out() { # for a process this run starts: the secrets it took, in the form they came. printf is a builtin: no command line
+  ((${#BK_PAYLOAD[@]})) || return 0
+  printf 'SF-SECRETS 1\n'; printf '%s\n' "${BK_PAYLOAD[@]}"; printf 'END\n'
 }
 bk_cred_ok() { # name -> 0 when this job's tool and backend take that credential from its env file
   case $TOOL:$BACKEND:$1 in
@@ -806,23 +879,30 @@ bk_file_ok() { # name -> 0 when this job's tool and backend take that credential
   esac
   return 1
 }
-bk_export() { # in the tool's subshell only: the job's credentials into its environment, read line by line and never sourced
+bk_export() { # in the tool's subshell only: the job's credentials into its environment, read line by line and never sourced. A job
+  # whose key is released at each run has them in BK_ENVS, from stdin
   local f=$BK_SECRETS/$ID.env line name n=0
-  if [[ -r $f ]]; then
+  if [[ ${KEY_MODE:-file} == run ]]; then
+    for line in ${BK_ENVS[@]+"${BK_ENVS[@]}"}; do bk_export_line "$line" $((n += 1)); done
+  elif [[ -r $f ]]; then
     while IFS= read -r line || [[ -n $line ]]; do
       n=$((n + 1))
-      [[ -n $line && $line != \#* ]] || continue
-      name=${line%%=*}
-      if [[ $line == *=* && $name =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] && bk_cred_ok "$name"; then
-        export "$name=${line#*=}"
-      else   # the line is not shown: it may be a value
-        echo "storageforge-job: line $n of the credentials of job $ID is not a credential $TOOL takes for ${BACKEND:-this repository}: ignored" >&2
-      fi
+      bk_export_line "$line" "$n"
     done <"$f"
   fi
   if [[ -r $BK_SECRETS/$ID.gcs.json ]] && bk_file_ok GOOGLE_APPLICATION_CREDENTIALS; then export GOOGLE_APPLICATION_CREDENTIALS="$BK_SECRETS/$ID.gcs.json"; fi
   if [[ -r $BK_SECRETS/$ID.rclone.conf ]] && bk_file_ok RCLONE_CONFIG_SECRET; then export RCLONE_CONFIG="$BK_SECRETS/$ID.rclone.conf"; fi
   return 0
+}
+bk_export_line() { # NAME=value line-number: exported when the name is a credential this job's tool and backend take
+  local line=$1 name
+  [[ -n $line && $line != \#* ]] || return 0
+  name=${line%%=*}
+  if [[ $line == *=* && $name =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] && bk_cred_ok "$name"; then
+    export "$name=${line#*=}"
+  else   # the line is not shown: it may be a value
+    echo "storageforge-job: line $2 of the credentials of job $ID is not a credential $TOOL takes for ${BACKEND:-this repository}: ignored" >&2
+  fi
 }
 bk_ssh() { # [kopia] -> BK_SSH: ssh to the repository host with the job key and the host key StorageForge pinned. A route that answered
   # gives the address to connect to (HostName) and the interface: the words that name the repository keep REPO_HOST, so it never looks
@@ -863,6 +943,7 @@ bk_route() { # the host kind with routes: the first route, in the plan's order, 
 bk_restic() { # restic words...: the job's repository, key file, cache and credentials, none of them a word
   ( bk_export
     export RESTIC_REPOSITORY="$REPO" RESTIC_PASSWORD_FILE="$BK_KEYFILE" RESTIC_CACHE_DIR="$BK_CACHE/restic/$ID"
+    if [[ ${KEY_MODE:-file} == run ]]; then exec 3< <(printf '%s\n' "$BK_KEY"); fi   # released at each run: a pipe, read once
     local o=()
     if [[ $REPO_KIND == host ]]; then   # restic starts ssh as its rclone; the host's forced command serves one folder (the lab confirms)
       bk_ssh; o=(-o rclone.program=ssh -o "rclone.args=${BK_SSH[*]:1} storageforge-deploy@$REPO_HOST")
@@ -873,6 +954,9 @@ bk_borg() { # borg words...: the passphrase through BORG_PASSCOMMAND, so it is n
   ( bk_export
     export BORG_REPO="$REPO" BORG_PASSCOMMAND="cat $BK_KEYFILE" BORG_BASE_DIR="$VAR/borg/$ID" \
       BORG_RELOCATED_REPO_ACCESS_IS_OK=no BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK=no
+    if [[ ${KEY_MODE:-file} == run ]]; then   # released at each run: Borg reads it from a pipe on a descriptor
+      unset BORG_PASSCOMMAND; exec 3< <(printf '%s\n' "$BK_KEY"); export BORG_PASSPHRASE_FD=3
+    fi
     if [[ $REPO_KIND == host ]]; then bk_ssh; export BORG_RSH="${BK_SSH[*]}"; fi
     exec borg "$@" )
 }
@@ -892,7 +976,7 @@ bk_kopia() { # kopia words...: the job's own config file and logs. Kopia has no 
   ( bk_export
     if [[ $REPO_KIND == host ]]; then bk_kopia_ssh || exit 2; fi
     export KOPIA_CHECK_FOR_UPDATES=false KOPIA_PASSWORD
-    KOPIA_PASSWORD=$(<"$BK_KEYFILE") || exit 2
+    if [[ ${KEY_MODE:-file} == run ]]; then KOPIA_PASSWORD=$BK_KEY; else KOPIA_PASSWORD=$(<"$BK_KEYFILE") || exit 2; fi
     exec kopia "--config-file=$BK_KOPIA/repository.config" "--log-dir=$BK_CACHE/kopia/$ID/logs" "$@" )
 }
 bk_keep() { # -> BK_KEEP: the keep words of this job's tool. 1 when it keeps everything, so restic and Borg run no retention

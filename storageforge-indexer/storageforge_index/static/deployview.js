@@ -465,12 +465,17 @@ async function jobHistory(j) {
   try { const r = await getJSON(`/api/deploy/jobs/${j.id}`); DP.job = { job: j, runs: r.runs }; renderJobPanel(); }
   catch (err) { notify(err.message, 'error'); }
 }
+// a backup job whose key is released at each run: nothing on its host starts it, so say so wherever it is shown
+const RUN_KEY_LINE = 'Key released at each run: the repository key never stays on the host, and StorageForge starts every backup and check of this job itself, so backups stop while StorageForge is down or its vault is locked, and start again when it is back.';
 function jobMenu(j) {
   const a = (label, verb, extra = {}) => ({ label, run: () => jobAction(j, verb), ...extra });
   if (j.imported) return snapJobMenu(j, a);
+  const run = j.key_mode === 'run';
   return [{ heading: j.name }, { label: 'Edit in Moves…', run: () => editJob(j) }, '-',
-    a('Run now', 'run'), a('Dry run (what it would copy)', 'dryrun'), j.method !== 'git' ? a('Verify checksums now', 'verify') : null,
-    j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause'), '-', { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
+    a('Run now', 'run'), a(j.method === 'backup' ? 'Dry run (what it would read and delete)' : 'Dry run (what it would copy)', 'dryrun'),
+    j.method !== 'git' ? a(j.method === 'backup' ? 'Check the repository now' : 'Verify checksums now', 'verify') : null,
+    run ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'))
+      : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-', { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, j.extent_dedup ? a('Run duperemove now', 'dedupe') : null, j.method === 'move' ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
     '-', { label: 'Open the plan in Moves', run: () => { showTab('moves'); loadMoves(j.plan_id); } },
     { label: 'Copy job id', run: () => copyText(j.id) }];
@@ -479,6 +484,7 @@ function jobRow(j) {
   const last = j.last, verify = j.verify;
   const li = el('li', { class: 'card dpjob' },
     el('div', { class: 'row' }, text('span', j.state, `pill ${JOB_STATE[j.state] || 'unknown'}`), el('b', {}, j.name),
+      j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while StorageForge is up') : '',
       el('span', { class: 'row tools' }, button('Run now', () => jobAction(j, 'run'), 'btn ghost sm'),
         button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm'),
         button('Edit…', () => editJob(j), 'btn ghost sm'),
@@ -490,6 +496,7 @@ function jobRow(j) {
       j.transport && j.transport !== 'rsync' ? `${j.transport} stream` : '', j.routes && j.routes.length ? `routes ${j.routes.map((r) => r.via).join(' > ')}` : '',
       j.dedup ? 'dedup' : '', j.extent_dedup ? `duperemove ${j.extent_dedup}` : '',
       `runs on ${j.runner}`].filter(Boolean).join(' · '), 'muted small'),
+    j.key_mode === 'run' ? text('span', RUN_KEY_LINE, 'small st-running') : '',
     j.live && !['finished', 'failed'].includes(j.live.state) ? text('span', [j.live.state, j.live.percent != null ? `${j.live.percent}%` : '', j.live.speed,
       j.live.route ? `via ${j.live.route} ${j.live.node}` : '', j.live.dedup_ratio ? `dedup ${Math.round(j.live.dedup_ratio * 100)}%` : '',
       // a killed run never says it ended, and a stream says nothing while it sends: show how old this is, not that it is current

@@ -9,6 +9,8 @@ Kopia) and to serve their sources. Deploys install and update it; it is static, 
     storageforge-job status               every job here as JSON lines (timers, last run)
     storageforge-job snapshots|ls|pack    rsnapshot jobs: list snapshots, list a folder in one, tar a path out of one
     storageforge-job init <id> [--look]   backup jobs: make the repository when none is there, never over one (--look: only say which)
+    ... <verb> <id> --key-stdin            backup jobs whose key is released at each run: run, verify, dryrun, init, forget and test read
+                                          it from StorageForge's SF-SECRETS payload on stdin, into variables, never into a file
     storageforge-job forget <id> [--dry-run]   backup jobs: the job's retention now, or what it would delete
   on the source host, through the job key's forced SSH command (sudo, see deploy.py):
     storageforge-job --serve <id> "<ssh command>"
@@ -307,6 +309,7 @@ load() {
   DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
   TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME=
   KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0 RETAIN_OF=; KOPIA_STORAGE=()
+  RUN_CREDS=() RUN_RCLONE_REMOTE=
   # shellcheck disable=SC1090
   source "$ETC/jobs/$1.conf"
   KEY=$ETC/jobs/$ID.key
@@ -314,6 +317,8 @@ load() {
   ROUTE_VIA= ROUTE_IFACE=
   ssh_options
   comp_ssh_options
+  # a backup job whose key is released at each run takes it from stdin now, before any pre command could read it there
+  if [[ $METHOD == backup ]]; then bk_key_take; fi
 }
 comp_ssh_options() {
   COMP_SSHO=()
@@ -988,6 +993,10 @@ backup_reach() { # -> 0 when the repository can be reached: the first route that
   BK_WHY=; bk_route
 }
 backup_ready() { # -> 0 when the repository key is here, or why not on stdout
+  if [[ $KEY_MODE == run ]]; then      # released at each run: only what came on stdin, never a file left on the host
+    [[ -n ${BK_KEY+x} && -z ${BK_KEY_WHY:-} ]] && return 0
+    echo "${BK_KEY_WHY:-the repository key of job $ID did not come on stdin}"; return 1
+  fi
   [[ -r $BK_KEYFILE ]] && return 0
   echo "the repository key of job $ID is not on $(uname -n) ($BK_KEYFILE): apply the plan from StorageForge, which brings it from the vault"
   return 1
@@ -1006,7 +1015,8 @@ backup_tool_run() { # id [snapshot folder] -> the tool's backup, its output on s
   # mount namespace of its own, where it is bound over the folder: the repository keeps the folder's own path, so a snapshot of a
   # snapshot looks like any other, and browse and restore find it there. The bind ends with the namespace, whatever happens
   backup_load "$1"
-  if [[ -n ${2:-} ]]; then exec unshare --mount --propagation private -- "$SELF" bk-backup-ns "$1" "$2"; fi
+  local kin=(); [[ $KEY_MODE == run ]] && kin=(--key-stdin)
+  if [[ -n ${2:-} ]]; then exec unshare --mount --propagation private -- "$SELF" bk-backup-ns "$1" "$2" ${kin[@]+"${kin[@]}"} < <(bk_payload_out); fi
   backup_reach || exit 8
   bk backup
 }
@@ -1019,15 +1029,17 @@ backup_tool_run_ns() { # id snapshot folder: only inside the namespace backup_to
   bk backup
 }
 backup_run() { # one run's backup and retention -> rc msg BYTES FILES (run_job did the window, the lock, pre and the snapshot)
-  local out err bw
+  local out err bw kin=()
   bk_paths
   if ! msg=$(backup_ready); then rc=3; return; fi
+  [[ $KEY_MODE == run ]] && kin=(--key-stdin)
   if [[ -n $RETAIN_OF ]]; then msg="retention of job $RETAIN_OF"; rc=0; backup_retention || rc=$?; return 0; fi
   if ! backup_reach; then rc=8 msg=$BK_WHY; return 0; fi
   if ! msg=$(backup_connect); then rc=3; return; fi
   bw=$(bwlimit); err=$(mktemp)
   emit transferring 0
-  out=$(BK_BW=$bw "${stop[@]}" "$SELF" bk-backup "$ID" "$( ((snapped)) && printf '%s' "$src")" 2>"$err"); rc=$?
+  # a key released at each run goes to the backup's own process the way it came, on its stdin, never as a word or a file
+  out=$(BK_BW=$bw BK_RUN_DIR=${BK_RUN:-} "${stop[@]}" "$SELF" bk-backup "$ID" "$( ((snapped)) && printf '%s' "$src")" ${kin[@]+"${kin[@]}"} 2>"$err" < <(bk_payload_out)); rc=$?
   bk_summary "$out"
   case $TOOL:$rc in
     *:0) msg="snapshot ${BK_SNAP:-} saved: $FILES files read, $BYTES bytes added" ;;
@@ -1146,6 +1158,11 @@ backup_forget() { # id [--dry-run]: the job's retention now, or what it would de
   echo "${n:-0} snapshot(s) deleted by retention"
 }
 
+BK_STDIN=0
+case ${1:-} in     # --key-stdin: a backup job's key comes on stdin (key mode run, from StorageForge's signed run), wherever it is given
+  run|verify|dryrun|init|forget|test|bk-backup|bk-backup-ns)
+    _args=(); for _a; do if [[ $_a == --key-stdin ]]; then BK_STDIN=1; else _args+=("$_a"); fi; done; set -- ${_args[@]+"${_args[@]}"} ;;
+esac
 case ${1:-} in
   --serve) idok "${2:-}"; serve "$2" "${3:-}" ;;
   run) run_job "${2:?job id}" "${3:-}" ;;
