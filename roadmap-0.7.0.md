@@ -34,7 +34,7 @@ The order goes from what is wrong today, to the small shared pieces everything e
 | **0.6.8** | Shares, archives and quarantine | BE-76 to BE-80, in the table below | The lab run of the share and archive tiers, since generated scripts change · the release |
 | **0.6.9** | The Rust programs | BE-81 and BE-86, in the table below (BE-82 and BE-83 not done, by the owner's choice) | BE-86 changes the enclave image: the owner re-signs it · the release |
 | **0.6.10** | Cloud-init templates | CT-01 to CT-14, in the table below | The secrets a template may carry (CT-04) and the Xen Orchestra create action (CT-09) are each a security boundary · the lab run of every system a template reaches · the release |
-| **0.6.11** | Backup jobs with restic, Borg and Kopia | BK items, in the table below, once the design is written | The design and its questions, before the build · a job's repository key, which is a security boundary · the release |
+| **0.6.11** | Backup jobs with restic, Borg and Kopia | BK-01 to BK-16, in the table below | The design and its questions, before the build · a job's repository key, which is a security boundary · the release |
 | **0.7.0** | The release | The audit of everything since 0.6.1, to the audit rules, and its bugfix round, a commit per finding · the full unit suites on SQLite and PostgreSQL · the full lab, since generated scripts changed in 0.6.4, 0.6.8, 0.6.10 and 0.6.11 | The audit's findings · the lab results · the release |
 
 ## 0.6.2: What the survey found broken
@@ -194,7 +194,26 @@ The design, with the commit order and the questions its major checkpoints decide
 
 The owner's addition of 2026-11-27. StorageForge installs restic, Borg and Kopia from the Toolbox, finds their repositories in a scan, and restore-tests restic and Borg repositories (`steps_restoretest.py`), but it makes no backup with them. 0.6.11 adds a backup job for all three: one job model with an adapter per tool for init, backup, retention (forget and prune), check, snapshot listing, browsing and restore. Like 0.6.10 it is a feature, not a consolidation.
 
-The design, with its BK items, commit order and questions, is [docs/superpowers/specs/2026-11-27-backup-tools-design.md](docs/superpowers/specs/2026-11-27-backup-tools-design.md). The owner answered its questions on 2026-11-27 (the spec's *The owner's answers*): a repository on another host is reached through rclone (Borg: `borg serve`) under a forced command, with `sshd_config` left alone; append-only repositories are included, off by default; a taken-over job's key comes from the vault or stays in the host's existing password file; and vault secrets may be several lines (BK-02). The other questions take the recommended answers. Its items are BK-01 to BK-16, and their status goes here as each is built.
+The design, with its BK items, commit order and questions, is [docs/superpowers/specs/2026-11-27-backup-tools-design.md](docs/superpowers/specs/2026-11-27-backup-tools-design.md). The owner answered its questions on 2026-11-27 (the spec's *The owner's answers*): a repository on another host is reached through rclone (Borg: `borg serve`) under a forced command, with `sshd_config` left alone; append-only repositories are included, off by default; a taken-over job's key comes from the vault or stays in the host's existing password file; and vault secrets may be several lines (BK-02). The other questions take the recommended answers.
+
+| Item | What is built | Found as | Status |
+| :--- | :--- | :--- | :--- |
+| **BK-01** | Rotating a restore test's repository key is refused with the reason, recorded as `plan-repokey` | Fix | f4b29e6 (fix 91f2ed5) |
+| **BK-02** | `vault secret-add --lines`: secrets of up to 32 lines and 4096 bytes | Fix | b39c747 |
+| **BK-03** | `backuptools.py`, the adapter of restic, Borg and Kopia, and the `bk_*` Bash of `storageforge-job` | Feature | f3ed43d |
+| **BK-04** | The `backup` method, its check with the Toolbox offer, and the Moves form | Feature | d2521d9 (fix 4260a45) |
+| **BK-05** | A folder on the same host, end to end, with the key in a root-only file | Feature | 4b5a36d, 4129791 (the owner's /run decision); fix 5f58253. The owner's checkpoint, 2026-11-27 |
+| **BK-06** | Storage services for restic and Kopia, credentials from the vault, Borg refused | Feature | 2f50dcb |
+| **BK-07** | Rotating a storage credential reaches the jobs that hold it | Feature | 0597bab (fixes 112b765, 5a7c102) |
+| **BK-08** | A folder on another StorageForge host through rclone or `borg serve`, and append-only | Feature | 158d917 (fixes df4a49c, 5626f5c, bb5b720, 129ce3c). The owner's checkpoint, 2026-11-27 |
+| **BK-09** | The key released at each run, StorageForge starting the runs | Feature | 154c685 (fixes f6c97ac, a251b64). The owner's checkpoint, 2026-11-28: kept |
+| **BK-10** | Snapshots, browse, restore and check from the Jobs page | Feature | ea8dd6e |
+| **BK-11** | Scans find backups made by hand, redacted on the host | Feature | cc294b0 |
+| **BK-12** | Import and track, retention edited in place | Feature | b9a680e |
+| **BK-13** | Take over and give back | Feature | f33daff |
+| **BK-14** | Protection, restore tests with a job and Kopia, the Toolbox panels, the `jobs` CLI | Feature | 5ee1300 (fixes c9bb7a5, eb78c10) |
+| **BK-15** | The lab | Feature | With 0.7.0's lab run |
+| **BK-16** | `docs/backup-jobs.md` and the pages it touches | Feature | 26f3eee |
 
 **What the owner decided.** The repository may be a folder on the same host, another StorageForge host over SFTP (or `borg serve`) through a job key whose forced command allows nothing else, or any backend the tool speaks (S3, B2, rest-server, rclone) with credentials named from the vault. The repository key is set per job. By default it is a root-only file on the host, delivered from the vault, so scheduled backups keep running with the controller gone. It can instead be released at each run and never kept on the host, which means the controller runs the job and backups stop while it is down. Existing restic, Borg and Kopia setups are found and adopted so they can be edited, as rsnapshot and snapper jobs are. Retention that forgets snapshots counts as deleting and shows as such in the dry run.
 
@@ -218,6 +237,7 @@ The design, with its BK items, commit order and questions, is [docs/superpowers/
 | **Better behaviour is allowed when copies are combined,** as long as it stays backwards compatible (rule 1) | 2026-11-26, the owner |
 | **What StorageForge makes on a host outlives the controller** (rule 2, and [Concepts](docs/concepts.md#the-rules) rule 16) | 2026-11-26, the owner |
 | **An exported VM ignores changes to its cloud-init seed** (`lifecycle { ignore_changes }` on the seed and the domain), so the CT-10a fix, a new template version or another controller never replaces a running VM; a new seed means rebuilding the VM on purpose | 2026-11-27, the owner |
+| **The key released at each run (BK-09's checkpoint) is kept,** off unless a job picks it. Scheduled starts act as the person who last deployed the job; a job last deployed from the CLI always runs, since there is no account to revoke | 2026-11-28, the owner |
 | **A backup job's repository key (BK-05's checkpoint):** as built, with one change: once the key is copied into the job's root-only file, its copy under `/run/storageforge/secrets` is removed, so one copy stays on the host (other steps' secrets are unchanged). A Kopia dry run may rewrite the job's own Kopia config file, since connecting is how it looks, and the report says so | 2026-11-27, the owner |
 | **Xen Orchestra's create-vm is kept in 0.6.10,** off until a connection's action list turns it on, labelled not lab-tested until CT-13 proves the request on `sf-xcp`. **TrueNAS's `truenas-seed` is kept** as an unsigned root script sent over SSH with the appliance's bound key, as network devices are changed, listed among the exceptions in [What is signed](docs/security.md), and refusing every template secret | 2026-11-27, the owner |
 | **Backup jobs with restic, Borg and Kopia are added as 0.6.11,** before the 0.7.0 release. Repositories may be a local folder, another host over SFTP, or any backend with vault credentials; the repository key is a root-only file on the host by default, or released at each run when the job says so | 2026-11-27, the owner |
