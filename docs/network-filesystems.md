@@ -15,7 +15,7 @@ Passwords, keys and tokens are never in a plan, a design, a script or a log. Eac
 | Backend | The rclone backend: `drive`, `s3`, `webdav` … Any name `rclone help backends` lists works. |
 | Folder or bucket | Where in the remote to mount, such as `Backups/nas` or `my-bucket/data`. Empty is the remote's top. |
 | Settings that are not secret | `key=value`, comma separated, as `rclone config` names them: `scope=drive.file`, `provider=Minio,endpoint=https://minio.lan:9000`. A password, key or token here is refused. |
-| Vault secret with its rclone config lines | The sensitive part of the remote, one `key = value` per line, the way `rclone config show` prints it. |
+| Vault secret with its rclone config lines | The sensitive part of the remote, one `key = value` per line, the way `rclone config show` prints it. Store it with `vault secret-add NAME --lines` (up to 32 lines and 4096 bytes). |
 | Encrypt with rclone crypt | Files are encrypted before they leave the host. |
 | Vault secret with the crypt passwords | `password = …`, and optionally `password2 = …` (the salt). Plain text: the host obscures them itself. |
 | Mount point, owner, VFS cache | Where it appears, who the files look owned by, and rclone's cache mode (`writes` suits most programs). |
@@ -49,7 +49,7 @@ rclone's shared Google client ID is being retired during 2026: Google is startin
    ```
 
    ```bash
-   docker compose exec -T storageforge storageforge-index vault secret-add gdrive-rclone < gdrive.txt && shred -u gdrive.txt
+   docker compose exec -T storageforge storageforge-index vault secret-add gdrive-rclone --lines < gdrive.txt && shred -u gdrive.txt
    ```
 
 6. Add a **Mount an rclone remote** step: backend `drive`, secret `gdrive-rclone`, and `scope=drive.file` in the settings if rclone should only see what it made. Tick encryption and name a second secret for the crypt passwords if you want the files encrypted.

@@ -1286,7 +1286,7 @@ def _secret_store(db, conn, v, args) -> int:
         if args.given:
             given = sys.stdin.read().strip()
         from .vault import actor_name
-        got = secretstore.rotate(db, conn, v, args.name, actor_name(), given)
+        got = secretstore.rotate(db, conn, v, args.name, actor_name(), given, lines=args.lines)
         del given
         _audit(db, conn, v, 'vault.secret_rotate', 'ok' if got['rotated'] else 'failed', name=args.name,
                hosts=[r['host'] for r in got.get('results', [])], why=got['why'][:200])
@@ -1464,9 +1464,10 @@ def cmd_vault(args) -> int:
             if not secretstore.NAME.fullmatch(args.name):
                 print('a secret name is letters, digits, . _ and -, starting with a letter or digit, up to 64', file=sys.stderr)
                 return 2
-            text = sys.stdin.read().strip()
-            if not text or '\n' in text or len(text) > 4096:
-                print('give the secret on stdin, as one line', file=sys.stderr)
+            try:            # one line, or with --lines up to 32 lines and 4096 bytes: an rclone remote's config lines
+                text = secretstore.given_value(sys.stdin.read(), lines=args.lines)
+            except secretstore.SecretError as exc:
+                print(exc, file=sys.stderr)
                 return 2
             policy = _secret_policy(args)
             try:
@@ -2512,8 +2513,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('user')
     x = vs.add_parser('import-dir', help='import every private key file in a directory (name = file stem)')
     x.add_argument('dir')
-    x = vs.add_parser('secret-add', help='store a secret a plan step reads on a host (one line on stdin), such as a Tailscale auth key')
+    x = vs.add_parser('secret-add', help='store a secret a plan step reads on a host (one line on stdin, or several with --lines), such as a Tailscale auth key')
     x.add_argument('name')
+    x.add_argument('--lines', action='store_true', help='the secret is up to 32 lines and 4096 bytes, such as an rclone remote\'s config lines')
     policy_options = (('--step', dict(action='append', help='a step kind this secret may be released for (repeat for more); none named: any')),
                       ('--for-host', dict(action='append', help='a host it may be released for (repeat for more); none named: any')),
                       ('--platform', dict(action='append', help='a platform it may be released for (repeat for more); none named: any')),
@@ -2531,6 +2533,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('name')
     x.add_argument('--apply', action='store_true')
     x.add_argument('--given', action='store_true', help='for a secret you gave: the new value on stdin, as one line')
+    x.add_argument('--lines', action='store_true', help='with --given: the new value is up to 32 lines and 4096 bytes')
     x = vs.add_parser('secret-remove', help='remove a secret plan steps use, and the record of where it went')
     x.add_argument('name')
     x = vs.add_parser('secret-policy', help='show or change what a stored secret may be released for; --none takes the policy off')

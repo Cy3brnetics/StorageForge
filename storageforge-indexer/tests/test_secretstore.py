@@ -250,7 +250,65 @@ class Store(Db):
         self.assertEqual((row['kind'], row['length'], row['origin']), (None, None, 'given'), 'the value is no longer one StorageForge made')
 
 
-TS_PLAN = {'name': 'join web', 'tasks': [{'host': 'web', 'type': 'tailscale', 'params': {'secret': 'ts-key', 'state': 'present'}}]}
+GDRIVE = ('client_id = 123-abc.apps.googleusercontent.com\nclient_secret = GOCSPX-given\n'
+          'token = {"access_token":"ya29.x","token_type":"Bearer","refresh_token":"1//r","expiry":"2026-11-27T10:00:00Z"}')
+
+
+class Lines(Db):
+    """BK-02: rclone config lines in one secret (docs/network-filesystems.md, Google Drive). vault secret-add --lines takes up to 32
+    lines and 4096 bytes; without it a secret is one line, as before. Delivery is unchanged: the payload is base64 already."""
+
+    def run_cli(self, *argv, stdin=''):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch('sys.stdin', io.StringIO(stdin)):
+            rc = cli.main(['--db', self.db.url, 'vault', *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_the_documented_drive_secret_is_stored_with_lines(self):
+        rc, out, err = self.run_cli('secret-add', 'gdrive-rclone', '--lines', stdin=GDRIVE + '\n')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.v.credential('gdrive-rclone')['password'], GDRIVE)
+        self.assertNotIn('GOCSPX-given', out + err)
+        self.assertEqual(self.everywhere('GOCSPX-given'), [])
+
+    def test_without_lines_a_line_break_is_refused_and_says_how(self):
+        rc, out, err = self.run_cli('secret-add', 'gdrive-rclone', stdin=GDRIVE + '\n')
+        self.assertEqual(rc, 2)
+        self.assertIn('--lines', err)
+        self.assertIsNone(secretstore.meta(self.conn, 'gdrive-rclone'))
+
+    def test_more_than_32_lines_or_4096_bytes_is_refused(self):
+        for text in ('\n'.join(f'k{i} = v' for i in range(33)), 'k = ' + 'é' * 2100):       # 2104 characters, 4204 bytes
+            rc, out, err = self.run_cli('secret-add', 'big', '--lines', stdin=text)
+            self.assertEqual(rc, 2, text[:20])
+            self.assertIn('32 lines and 4096 bytes', err)
+        self.assertIsNone(secretstore.meta(self.conn, 'big'))
+        rc, out, err = self.run_cli('secret-add', 'big', '--lines', stdin='\n'.join(f'k{i} = v' for i in range(32)))
+        self.assertEqual(rc, 0, err)
+
+    def test_the_rule_is_in_the_store(self):
+        self.assertEqual(secretstore.given_value('a = 1\r\nb = 2\r\n', lines=True), 'a = 1\nb = 2')
+        self.assertEqual(secretstore.given_value('  tskey-one \n'), 'tskey-one')
+        for text, lines in (('a\nb', False), ('', True), ('\n\n', True), ('a = 1\nb = \x00', True), ('x' * 4097, False),
+                            ('x\n' * 33, True), ('é' * 2049, True)):
+            with self.assertRaises(secretstore.SecretError, msg=repr(text[:20])):
+                secretstore.given_value(text, lines=lines)
+        with self.assertRaises(secretstore.SecretError):
+            secretstore.put_given(self.v, self.conn, 'big', 'x\n' * 40)
+        self.assertIsNone(secretstore.meta(self.conn, 'big'))
+        secretstore.put_given(self.v, self.conn, 'gd', GDRIVE)
+        self.assertEqual(self.v.credential('gd')['password'], GDRIVE)
+
+    def test_delivered_on_stdin_it_is_the_same_lines_on_the_host(self):
+        secrets = self.tmp / 'secrets'
+        data = secretstore.payload([('gdrive-rclone', GDRIVE)])
+        p = subprocess.run(['bash', '-c', HARNESS + 'APPLY=1; SECRETS_STDIN=1\n' + secretstore.BASH], input=data, capture_output=True,
+                           timeout=60, env={**os.environ, 'SF_SECRET_DIR': str(secrets)})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((secrets / 'gdrive-rclone').read_text(), GDRIVE + '\n')
+
+
+TS_PLAN ={'name': 'join web', 'tasks': [{'host': 'web', 'type': 'tailscale', 'params': {'secret': 'ts-key', 'state': 'present'}}]}
 
 
 class Delivery(Db):
@@ -541,6 +599,19 @@ class Rotate(Db):
         self.assertEqual((self.dirs['web'] / 'given').read_text(), 'new-given-value\n')
         with self.assertRaises(secretstore.SecretError):
             secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe', 'mine')
+
+    def test_a_secret_of_several_lines_is_rotated_with_lines(self):
+        """BK-02: rclone config lines rotate as they were added, with --lines; without it a line break is refused before anything is sent."""
+        self.v.store_credential('gd', 'secret', 'client_id = old\ntoken = old', made={'origin': 'given'})
+        secretstore.delivered(self.conn, 'gd', 'web', 'rclone-mount', 'plan')
+        (self.dirs['web'] / 'gd').write_text('client_id = old\ntoken = old\n')
+        with self.assertRaises(secretstore.SecretError):
+            secretstore.rotate(self.db, self.conn, self.v, 'gd', 'gabe', 'client_id = new\ntoken = new')
+        self.assertEqual(self.runs, [])
+        got = secretstore.rotate(self.db, self.conn, self.v, 'gd', 'gabe', 'client_id = new\ntoken = new', lines=True)
+        self.assertTrue(got['rotated'], got['why'])
+        self.assertEqual((self.dirs['web'] / 'gd').read_text(), 'client_id = new\ntoken = new\n')
+        self.assertEqual(self.v.credential('gd')['password'], 'client_id = new\ntoken = new')
 
 
 class Web(Db):

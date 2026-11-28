@@ -171,12 +171,32 @@ def removable_as(conn, name: str, kind: str) -> None:
         raise SecretError(f'{name} is {_HELD[held]}, not {_HELD[kind]}: remove it under Keys')
 
 
+MAX_LINES, MAX_BYTES = 32, 4096          # a given secret of several lines (vault secret-add --lines): rclone config lines, a Drive token
+
+
+def given_value(text: str, lines: bool = False) -> str:
+    """A value a person gave, as it is stored: one line, up to 4096 characters, or with lines, up to 32 lines and 4096 bytes, such as
+    the rclone config lines of a Drive remote. Blanks around it and Windows line ends go; a NUL is refused. Delivery takes any of
+    these as they are, since the payload is base64."""
+    text = (text or '').replace('\r\n', '\n')
+    text = '\n'.join(line.rstrip('\r') for line in text.split('\n')).strip() if lines else text.strip()
+    if not lines:
+        if not text or '\n' in text or len(text) > MAX_BYTES:
+            raise SecretError('give the secret on stdin, as one line (or as several with --lines)')
+        return text
+    if not text or '\0' in text or text.count('\n') >= MAX_LINES or len(text.encode()) > MAX_BYTES:
+        raise SecretError(f'give the secret on stdin, as up to {MAX_LINES} lines and {MAX_BYTES} bytes, with no NUL')
+    return text
+
+
 def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     """A value someone has (an auth key, a token) stored as the secret NAME. A secret of that name is replaced, under the policy
     named here or, with none named, the one it had; a credential of another kind is not. The new row says the value was given and,
-    when it replaced one, when."""
+    when it replaced one, when. The value is held to given_value's rule: one line, or up to 32 lines and 4096 bytes; vault
+    secret-add asks for one line unless --lines says otherwise."""
     if not NAME.fullmatch(name or ''):
         raise SecretError('a secret name is letters, digits, dot, dash and underscore, up to 64, starting with a letter or digit')
+    value = given_value(value, lines='\n' in (value or '').strip())
     free_for(conn, name, 'secret')
     row = _row(conn, name)
     made = {'origin': 'given', 'created_at': row['created_at'], 'rotated_at': int(time.time())} if row else {'origin': 'given'}
@@ -478,9 +498,10 @@ def _phase(db, host: str, name: str, phase: str, actor: str, data=None) -> dict:
     return {'ok': res['status'] in deploy.FINISHED and bool(said), 'said': said, 'run_id': res.get('run_id')}
 
 
-def rotate(db, conn, v, name: str, actor: str, value: str | None = None) -> dict:
+def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: bool = False) -> dict:
     """A new value for this secret, everywhere it went, or nowhere. Back comes what happened on each host and, when it rotated, the new
-    value, once. value: a person's new value for a secret they gave; a generated one gets a new value made here."""
+    value, once. value: a person's new value for a secret they gave, one line or, with lines, several (given_value); a generated one
+    gets a new value made here."""
     plan = rotate_plan(conn, name)
     row = _row(conn, name)
     if plan['blocked']:
@@ -490,9 +511,9 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None) -> dict
             raise SecretError('a generated secret gets its new value here: give none')
         new = generate(row['kind'], row['length'])
     else:
-        if not value or '\n' in value or len(value) > 4096:
+        if not value:
             raise SecretError(plan['note'])
-        new = value
+        new = given_value(value, lines=lines)
     data = payload([(name, new)])
     staged, results = [], []
     for h in plan['hosts']:

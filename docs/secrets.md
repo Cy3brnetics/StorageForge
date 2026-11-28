@@ -30,7 +30,7 @@ Values come from the operating system's random source. A password leaves out eve
 
 The value is in the answer to that request, and only there. The page shows it with a Copy button until you hide it or the list is loaded again. The command prints it to standard output and everything else to standard error, so `> file` keeps only the value. Nothing lists it again: not the page, not `vault secret-list`, not the API.
 
-A secret you already have (a Tailscale auth key, a Cloudflare token) is stored with `vault secret-add NAME`, one line on standard input, as before. It is listed as *given by a person*. Storing under the name of a secret replaces it, under the policy the command names. Secrets, device credentials and the tokens of API connections share one set of names in the vault: `secret-add` and `headscale-key` refuse a name that one of the other two holds, and say which.
+A secret you already have (a Tailscale auth key, a Cloudflare token) is stored with `vault secret-add NAME`, one line on standard input, as before. With `--lines` it may be up to 32 lines and 4096 bytes, for the config lines of an rclone remote ([Network filesystems](network-filesystems.md)); it reaches the host line for line. It is listed as *given by a person*. Storing under the name of a secret replaces it, under the policy the command names. Secrets, device credentials and the tokens of API connections share one set of names in the vault: `secret-add` and `headscale-key` refuse a name that one of the other two holds, and say which.
 
 The policy options are the ones `vault secret-policy` takes: `--step`, `--for-host`, `--platform` and `--sensitive` (with the key enclave, each release takes a [step-up](security.md#key-enclave)). Without any, the secret is released for any named step or host.
 
@@ -80,7 +80,7 @@ A repository key is never rotated. A secret a `restore-test` step uses as its re
 
 The new value is shown once, as when the secret was made. A host that cannot be reached by a signed run (not set up for deploys) blocks the rotation before anything is sent, and the dry run says which. A rotation takes `deploy.apply` as well as `keys.manage`, since it runs as root on each host.
 
-What a rotation does not do: tell the service that uses the secret. A service that read the old value at start keeps it until it reads the file again, and a file a `secret-file` step wrote gets the new value the next time that plan is applied. A secret a person gave is rotated with the new value on standard input: `vault secret-rotate NAME --apply --given`.
+What a rotation does not do: tell the service that uses the secret. A service that read the old value at start keeps it until it reads the file again, and a file a `secret-file` step wrote gets the new value the next time that plan is applied. A secret a person gave is rotated with the new value on standard input: `vault secret-rotate NAME --apply --given`, with `--lines` as well for a secret of several lines.
 
 ## Removing
 
@@ -104,9 +104,9 @@ Secrets that existed before 0.5.9 (`vault secret-add`) are the same rows and wor
 | :--- | :--- |
 | `vault secret-generate NAME [--kind K] [--length N] [--step S] [--for-host H] [--platform P] [--sensitive]` | make a secret and print it once |
 | `vault secret-list` | names, kinds and where each went: never a value |
-| `vault secret-rotate NAME [--apply] [--given]` | a dry run, or the rotation |
+| `vault secret-rotate NAME [--apply] [--given [--lines]]` | a dry run, or the rotation |
 | `vault secret-remove NAME` | remove it and the record of where it went |
-| `vault secret-add NAME` | store a secret you have, one line on standard input |
+| `vault secret-add NAME [--lines]` | store a secret you have, one line on standard input, or up to 32 lines and 4096 bytes with `--lines` |
 | `vault secret-policy NAME [...]` | show or change what it may be released for |
 | `vault send-secret NAME --host HOST [--step S]` | write it to the host over SSH, for a script you run yourself |
 
