@@ -4,8 +4,10 @@ sends it, read with the same code the SSH collector's report is read with, compa
 What is real: the database on SQLite and PostgreSQL, health._smart, agentplugins.take and the notification center's view. The readings
 are the plugin's form (agent/src/smart.rs, whose own tests decode the disk's bytes); the plugin itself runs in agent/tests/official.rs."""
 import json
+import sqlite3
 import time
 import unittest
+from unittest.mock import patch
 
 import test_agent_plugins
 from storageforge_index import agentdisks, agentplugins, agentwatch, health
@@ -25,6 +27,33 @@ def nvme(media_errors=0, warning=0):
 class Disks(test_agent_plugins.Base):
     def take(self):
         return agentplugins.take(self.db)
+
+    def test_temporary_plugin_failure_rolls_back_and_retries_in_order(self):
+        self.record('disks', 'errors', {'ioerr': {'sda': 1}})
+        self.record('disks', 'errors', {'ioerr': {'sda': 2}})
+        self.record('files', 'reads', {})
+        take_errors = agentdisks.take_errors
+
+        def fail_after_write(*args):
+            take_errors(*args)
+            raise sqlite3.OperationalError('temporary write error')
+
+        with patch.object(agentdisks, 'take_errors', side_effect=fail_after_write) as write, patch.object(agentplugins.errlog, 'trace'):
+            self.assertEqual(self.take(), {'files': 1})
+            write.assert_called_once()
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM agent_disks'), 0)
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM agent_records'), 2)
+        self.assertEqual(self.take(), {'disks': 2})
+        self.assertEqual(self.conn.scalar('SELECT ioerr FROM agent_disks'), 2)
+        self.assertEqual(self.take(), {})
+
+    def test_invalid_plugin_reading_does_not_block_the_next_one(self):
+        self.record('disks', 'errors', {'ioerr': {'sda': 1, 'sdb': 2 ** 70}})
+        self.record('disks', 'errors', {'ioerr': {'sdc': 2}})
+        with patch.object(agentplugins.errlog, 'trace'):
+            self.assertEqual(self.take(), {'disks': 1})
+        self.assertEqual(self.conn.all('SELECT dev, ioerr FROM agent_disks'), [('sdc', 2)])
+        self.assertEqual(self.take(), {})
 
     def test_a_disks_health_is_read_as_the_collectors_and_labelled_as_the_agents(self):
         self.record('disks', 'smart', {'disks': [{'dev': 'sda', 'kind': 'ata', 'model': 'WDC', 'smartctl': ata(reallocated=8)},

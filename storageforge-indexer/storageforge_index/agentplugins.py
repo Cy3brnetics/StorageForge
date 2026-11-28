@@ -9,6 +9,7 @@ the key that signed the batch, never one a reading names), then deleted: what wa
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 
 from . import agentaction, agentdisks, agentfiles, agentscan, errlog
@@ -59,12 +60,25 @@ RECORDS_PER_TICK = 500          # pushed readings taken per tick by each drain, 
 FORGET_CHUNK = 200              # record ids per DELETE
 
 
-def forget(conn, record_ids) -> None:
-    """Deletes the agent_records rows a drain has taken, FORGET_CHUNK ids per statement."""
-    ids = list(record_ids)
+def forget(conn, record_ids) -> set[int]:
+    """Delete queued rows in bounded chunks and return the IDs actually removed."""
+    ids, deleted = list(record_ids), set()
     for i in range(0, len(ids), FORGET_CHUNK):
         part = ids[i:i + FORGET_CHUNK]
-        conn.execute(f"DELETE FROM agent_records WHERE record_id IN ({', '.join(f':r{j}' for j in range(len(part)))})", {f'r{j}': r for j, r in enumerate(part)})
+        marks = ', '.join(f':r{j}' for j in range(len(part)))
+        rows = conn.all(f'DELETE FROM agent_records WHERE record_id IN ({marks}) RETURNING record_id',
+                        {f'r{j}': r for j, r in enumerate(part)})
+        deleted.update(record_id for (record_id,) in rows)
+    return deleted
+
+
+def _invalid_reading(conn, exc: Exception) -> bool:
+    if isinstance(exc, (ValueError, TypeError, KeyError, RecursionError, OverflowError, sqlite3.DataError)):
+        return True
+    if conn.dialect == 'postgres':
+        from psycopg import DataError
+        return isinstance(exc, DataError)
+    return False
 
 
 def _takers() -> dict:
@@ -84,22 +98,32 @@ def take(db: Database, now: float | None = None) -> dict:
         marks = ', '.join(f':p{i}' for i in range(len(plugins)))
         rows = conn.all(f"""SELECT record_id, host, plugin, kind, received_at, body_json FROM agent_records WHERE plugin IN ({marks})
                             ORDER BY record_id LIMIT :n""", {'n': RECORDS_PER_TICK, **{f'p{i}': p for i, p in enumerate(plugins)}})
-        done = []
+        deferred = set()
         for record_id, host, plugin, kind, received_at, body_json in rows:
-            done.append(record_id)
+            stream = (host, plugin)
+            if stream in deferred:
+                continue
             taker = takers.get((plugin, kind))
             try:
                 body = json.loads(body_json or '{}')
-            except ValueError:
-                continue
+            except (ValueError, RecursionError):
+                body = None
             if taker is None or not isinstance(body, dict):
+                forget(conn, [record_id])
                 continue
             try:
-                taker(conn, host, body, int(received_at or now))
+                with conn.tx():
+                    if not forget(conn, [record_id]):
+                        continue
+                    taker(conn, host, body, int(received_at or now))
+            except Exception as exc:
+                errlog.trace()
+                if _invalid_reading(conn, exc):
+                    forget(conn, [record_id])
+                else:
+                    deferred.add(stream)  # later readings from this plugin wait for the failed one
+            else:
                 out[plugin] = out.get(plugin, 0) + 1
-            except Exception:     # any reading that cannot be taken (2**70 fits no INTEGER, on either database) is dropped, never retried
-                errlog.trace()        # a reading of a form nothing here reads: dropped, the rest go on
-        forget(conn, done)
     finally:
         conn.close()
     return out

@@ -8,11 +8,13 @@ key made for the run, reading journal files systemd's own systemd-journal-remote
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import dbfactory
 import test_agent
@@ -111,6 +113,33 @@ class Ingest(Base):
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM agent_records WHERE plugin = 'logs'"), 0, 'taken once')
         # the lines are the host's on every page that shows lines, marked as signed
         self.assertTrue(all(e['signed'] for e in hostlogs.page(self.conn, hostlogs.clean_filter(host='nas'))['entries']))
+
+    def test_temporary_failure_retries_lines_and_commits_status_and_rule_hits_once(self):
+        self.record('logs', 'lines', {'lines': [line(1, 'Out of memory: Killed process 4242 (postgres)', 3)]})
+        store = hostlogs.store
+
+        def fail_after_store(*args, **kwargs):
+            store(*args, **kwargs)
+            raise sqlite3.OperationalError('temporary write error')
+
+        counts = {}
+        with patch.object(hostlogs, 'store', side_effect=fail_after_store), patch.object(agentingest.errlog, 'trace'):
+            self.assertEqual(agentingest.take_lines(self.db, counts=counts), {'nas': 0})
+        self.assertEqual(counts, {})
+        self.assertEqual(self.stored(), [])
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM host_log_status'), 0)
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM agent_records'), 1)
+
+        self.assertEqual(agentingest.take_lines(self.db, counts=counts), {'nas': 1})
+        self.assertEqual(counts['hits'], 1)
+        self.assertEqual(hostlogs.status(self.conn, 'nas')[0]['pushed_lines'], 1)
+        self.assertEqual(agentingest.take_lines(self.db, counts=counts), {})
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_invalid_cursor_does_not_discard_the_valid_lines(self):
+        self.record('logs', 'lines', {'lines': [line(1, 'fine')], 'cursor': {'s': SEQ, 'i': 2 ** 70}})
+        self.assertEqual(agentingest.take_lines(self.db), {'nas': 1})
+        self.assertEqual(self.conn.scalar('SELECT seq_last FROM host_log_status'), 1)
 
     def test_numbers_missing_from_the_journal_are_gaps_and_left_out_debug_lines_are_not(self):
         now = time.time()

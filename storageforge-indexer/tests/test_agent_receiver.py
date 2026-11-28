@@ -239,6 +239,18 @@ class Quotas(Base):
         self.assertEqual(self.peer(loud.fp)['pruned'], ar.PRUNE_EVERY * 3 - 10)
         self.assertTrue(self.events('pruned'))
 
+    def test_pruning_uses_receipt_time_and_breaks_ties_by_record_id(self):
+        store = ar.Store(self.db, rows_per_host=3)
+        fp = 'fixture'
+        store.peer(self.conn, fp, 'nas')
+        for seq, (host, received) in enumerate((('nas', 300), ('web', 50), ('nas', 100), ('nas', 100), ('nas', 200)), 1):
+            self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
+                                 VALUES (:h, :f, 1, :s, 'logs', 'lines', :t, '{}')""", {'h': host, 'f': fp, 's': seq, 't': received})
+        store.prune(self.conn, fp, 'nas')
+        self.assertEqual(self.conn.all('SELECT host, seq FROM agent_records ORDER BY record_id'), [('nas', 1), ('web', 2), ('nas', 4), ('nas', 5)])
+        self.assertEqual(self.peer(fp)['pruned'], 1)
+        self.assertEqual([event[1] for event in self.events('pruned')], [1])
+
     def test_what_is_too_large_or_too_deep_is_refused_before_it_is_kept(self):
         a = Agent(self, 'nas')
         a.open()

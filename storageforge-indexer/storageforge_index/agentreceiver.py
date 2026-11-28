@@ -333,14 +333,14 @@ class Store:
 
     def prune(self, conn, fp: str, host: str):
         """The host's own oldest rows, by when they arrived, past its quota: a flood costs the flooder and nobody else."""
-        n = conn.scalar('SELECT count(*) FROM agent_records WHERE host = :h', {'h': host}) or 0
-        over = n - self.rows_per_host
-        if over <= 0:
-            return
-        cut = conn.scalar('SELECT record_id FROM agent_records WHERE host = :h ORDER BY received_at, record_id LIMIT 1 OFFSET :o', {'h': host, 'o': over - 1})
-        conn.execute('DELETE FROM agent_records WHERE host = :h AND record_id <= :c', {'h': host, 'c': cut})
-        self.bump(conn, fp, pruned=over)
-        self.event(conn, host, fp, 'pruned', over, f'its quota is {self.rows_per_host} rows: the oldest went')
+        removed = conn.execute("""DELETE FROM agent_records WHERE record_id IN (
+                                   SELECT record_id FROM agent_records WHERE host = :h ORDER BY received_at, record_id
+                                   LIMIT (SELECT CASE WHEN count(*) > :n THEN count(*) - :n ELSE 0 END
+                                          FROM agent_records WHERE host = :h))""",
+                               {'h': host, 'n': self.rows_per_host}).rowcount
+        if removed:
+            self.bump(conn, fp, pruned=removed)
+            self.event(conn, host, fp, 'pruned', removed, f'its quota is {self.rows_per_host} rows: the oldest went')
 
     def tidy(self, conn):
         conn.execute('DELETE FROM agent_events WHERE at < :t', {'t': int(time.time()) - EVENT_DAYS * 86400})

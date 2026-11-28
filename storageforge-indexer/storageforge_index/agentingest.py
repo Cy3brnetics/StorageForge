@@ -26,6 +26,7 @@ from .db import Database
 
 TICK_SECS = 5
 RECORDS_PER_TICK = agentplugins.RECORDS_PER_TICK
+MAX_LOG_SEQUENCE = (1 << 63) - 1
 
 
 def _lines_of(body: dict) -> list:
@@ -45,16 +46,23 @@ def take_lines(db: Database, now: float | None = None, counts: dict | None = Non
         for record_id, host, received_at, body_json in rows:
             try:
                 body = json.loads(body_json or '{}')
-            except ValueError:
+            except (ValueError, RecursionError):
                 body = {}
             by_host.setdefault(host, []).append((record_id, received_at, body if isinstance(body, dict) else {}))
         for host, records in by_host.items():
+            host_counts: dict = {}
             try:
-                stored[host] = _take_host(conn, host, records, now, counts)
-            except Exception:       # one host's odd reading (a number past what the database holds) is dropped, never retried forever
+                with conn.tx():
+                    taken = agentplugins.forget(conn, [r[0] for r in records])
+                    batch = [r for r in records if r[0] in taken]
+                    new = _take_host(conn, host, batch, now, host_counts) if batch else 0
+            except Exception:
                 errlog.trace()
                 stored[host] = 0
-            agentplugins.forget(conn, [r[0] for r in records])
+            else:
+                stored[host] = new
+                if 'hits' in host_counts:
+                    counts['hits'] = counts.get('hits', 0) + host_counts['hits']
     finally:
         conn.close()
     return stored
@@ -84,12 +92,13 @@ def _take_host(conn, host: str, records: list, now: float | None, counts: dict) 
             lines.append(line)
         # the reading's cursor covers the debug entries after its last line: counting goes on from there
         c = body.get('cursor')
-        if isinstance(c, dict) and c.get('s') == seq_id and isinstance(c.get('i'), int) and seq_last is not None and c['i'] > seq_last:
+        if isinstance(c, dict) and c.get('s') == seq_id and isinstance(c.get('i'), int) and seq_last is not None and seq_last < c['i'] <= MAX_LOG_SEQUENCE:
             seq_last = c['i']
     new = hostlogs.store(conn, host, {'state': 'ok', 'lines': lines, 'cut': False}, now, via='agent', counts=counts) if lines else 0
     conn.execute("""UPDATE host_log_status SET pushed_at = :t, push_delay_ms = :d, push_lines = push_lines + :n, seq_id = :sid, seq_last = :sl,
-                    seq_gaps = seq_gaps + :g, seq_gap_at = CASE WHEN :g > 0 THEN :t ELSE seq_gap_at END WHERE host = :h""",
-                 {'t': int(now), 'd': int(statistics.median(delays)) if delays else None, 'n': len(lines), 'sid': seq_id, 'sl': seq_last, 'g': gaps, 'h': host})
+                    seq_gaps = CASE WHEN seq_gaps > :max_gap - :g THEN :max_gap ELSE seq_gaps + :g END,
+                    seq_gap_at = CASE WHEN :g > 0 THEN :t ELSE seq_gap_at END WHERE host = :h""",
+                 {'t': int(now), 'd': int(statistics.median(delays)) if delays else None, 'n': len(lines), 'sid': seq_id, 'sl': seq_last, 'g': min(gaps, MAX_LOG_SEQUENCE), 'max_gap': MAX_LOG_SEQUENCE, 'h': host})
     return new
 
 
