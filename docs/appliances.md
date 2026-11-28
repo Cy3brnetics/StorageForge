@@ -46,7 +46,7 @@ Add the user from the control domain's shell. Guest disks live in storage reposi
 
 ## Limits
 
-- **Files and disks first:** scans read filesystems, pools and volumes, and the Proxmox guests `qm` and `pct` list. Since 0.5.10 a [platform connection](api-connections.md) reads Proxmox VE, Backup Server and Datacenter Manager through their APIs (built, not lab-tested). The TrueNAS and Xen APIs are not used yet.
+- **Files and disks first:** scans read filesystems, pools and volumes, and the Proxmox guests `qm` and `pct` list. Since 0.5.10 a [platform connection](api-connections.md) reads Proxmox VE, Backup Server and Datacenter Manager through their APIs (built, not lab-tested). It reads TrueNAS and Xen Orchestra through theirs too, and since 0.6.10 writes to one: an `xo-vm` step makes a VM through Xen Orchestra's API when the connection allows its `create-vm` action (built, not lab-tested; see [cloud-init templates](cloud-init-templates.md)).
 - **TrueNAS's own datasets:** a scan indexes the system's datasets, such as `/usr` and `/var`, as well as your pools.
 - **Tested on single hosts:** the lab has no Proxmox cluster, Ceph or TrueNAS with apps installed.
 
