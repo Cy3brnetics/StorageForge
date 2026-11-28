@@ -454,6 +454,20 @@ of a plan (`jobs.py:425`), and a host's other plans' jobs use the same copy.
   whole file cannot be written again), `bk_cred_file` writes a file credential whole, and the `/run` copy goes again unless it was there
   before the rotation. A Kopia job's `ID.kopia/repository.config` is removed, since Kopia keeps the storage credentials there, and the
   next run connects. A job that cannot take the value does not undo the rotation: the result names its host and says to apply the plan.
+- As built in BK-08: Borg's server is `borg serve --restrict-to-path ROOT --restrict-to-repository ROOT`, both, since the owner's answer
+  names the first and this design the second, which is the stricter. Kopia's `--path` is `/`, not the folder, because `rclone serve sftp`
+  has the folder as its root (BK-03's words had the folder, which would have nested the repository inside itself). A job's routes are
+  tried in order with an ssh to the repository host that the forced command answers by starting its server, which ends with no input:
+  only ssh's own exit 255 means the route failed. The route's address goes to ssh as `-o HostName=`, so the words that name the repository
+  keep the scanned address and Borg never takes it for a moved repository. A repository host with no pinned host key is refused at deploy
+  and in the check. The host that runs a host kind job goes after its repository host (phase 1), unless it is itself a repository host or
+  the source of a job from elsewhere. The forced command logs what it was asked with `logger` when it runs as root.
+- As built in BK-08, append-only: the retention job `ID-retain` is made only for a step with a retention. It is a local job on the
+  repository folder whose conf names the job it serves (`RETAIN_OF`), so its tag, archive prefix and host name are that job's; it never
+  backs up, makes no repository (the job's runner does, through the server; its apply only looks) and has no serve conf, pre or post
+  commands, snapshot or check timer. Its timer is 05:30 each day, on Mondays for a weekly step and the 1st for a monthly one, not "after"
+  the backup's own timer, which systemd cannot express for a free calendar text. The append-only job's run, retention and plan dry run say
+  that retention runs on the repository host, and its `forget` refuses.
 
 ### Retention, dry run and the run
 

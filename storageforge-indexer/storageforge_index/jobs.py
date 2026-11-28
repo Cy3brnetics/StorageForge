@@ -9,6 +9,11 @@ A backup job (restic, Borg or Kopia, design 2026-11-27-backup-tools-design) runs
 both its runner and its source. Its repository key comes from the vault: an apply releases it for that host and the step kind backup,
 streams it on the signed runner's stdin (secretstore.stream), and the script copies it into /etc/storageforge/jobs/pN-<step>.repokey,
 root only, so its timer runs with StorageForge gone. The plan, the conf, the script and the jobs row hold the secret's name only.
+A backup job into a repository on another StorageForge host (BK-08) reaches it with its own key (.key), the repository host's key as
+StorageForge pinned it (.hostkey) and the step's routes. The repository host gets /etc/storageforge/serve/pN-<step>.conf, which names the
+one server the key's forced command starts there (rclone serve restic or sftp, or borg serve), and the key's line in authorized_keys; its
+sshd_config is never touched. With append-only, that key cannot delete, and the repository host runs the retention as a second job,
+pN-<step>-retain, with the repository key in its own root-only file.
 Each deploy only touches its own plan's jobs (the pN- prefix), and removes the ones the plan no longer has.
 Keys and tokens are made fresh on every apply and travel only inside the signed request; StorageForge keeps the
 public key and the token's SHA-256.
@@ -47,6 +52,9 @@ LEVELS = ('hourly', 'daily', 'weekly', 'monthly')
 LEVEL_CAL = {'hourly': 'hourly', 'daily': '*-*-* 02:30:00', 'weekly': 'Sun *-*-* 02:00:00', 'monthly': '*-*-01 01:30:00'}
 VERIFY_CAL = {'weekly': 'Sat *-*-* 04:00:00', 'monthly': '*-*-15 04:00:00'}
 DEDUPE_CAL = {'weekly': 'Sun *-*-* 05:00:00', 'monthly': '*-*-20 05:00:00'}
+# the retention job of an append-only repository: after the backups of a night (a named schedule's run is at midnight), at most daily
+RETAIN_CAL = {'hourly': '*-*-* 05:30:00', 'daily': '*-*-* 05:30:00', 'weekly': 'Mon *-*-* 05:30:00', 'monthly': '*-*-01 05:30:00'}
+RETAIN_DEFAULT = '*-*-* 05:30:00'
 DAY = 86400
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 JOB_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
@@ -125,7 +133,10 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
         if not sh or not dh:
             raise ValueError(f'step {s["id"]}: {s["src"]["host"] if not sh else s["dst"]["host"]} has not been scanned')
         if s['method'] == 'backup':
-            out.append(_backup_spec(plan, s, c, sh, paused))
+            bk = _backup_spec(plan, s, c, sh, paused, hs)
+            out.append(bk)
+            if bk['backup']['append_only'] and not backuptools.keeps_all(bk['backup']):
+                out.append(_retain_spec(plan, s, c, bk, paused))
             continue
         o = s['options']
         comp_on = (o.get('compress_on') or 'source') if s['method'] == 'archive' else ''
@@ -164,32 +175,49 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
             'reserve_gb': o.get('reserve_gb', 1), 'extent_dedup': o.get('extent_dedup'),
             'hostkey': pinned_key(sh) if sh['name'] != dh['name'] else '',
         })
+    retains = [x['id'] for x in out if x.get('retain_of')]
+    for x in out:
+        if not x.get('retain_of') and x['id'] in retains:
+            raise ValueError(f'step {x["step"]}: its job would be {x["id"]}, the retention job of another backup step: give the step another id')
     return out
-
-
-BACKUP_LATER = {'host': 'a repository on another StorageForge host comes with BK-08'}
 
 
 def _backup_later(s: dict) -> None:
     """A backup step of a kind the jobs deploy does not make yet: refused with the item that brings it, so it can be saved and checked."""
     o, why = s['options'], None
-    if o['repo_kind'] in BACKUP_LATER:
-        why = BACKUP_LATER[o['repo_kind']]
-    elif o['key_mode'] == 'run':
+    if o['key_mode'] == 'run':
         why = 'a repository key released at each run comes with BK-09'
     if why:
         raise ValueError(f'step {s["id"]}: {why}, so this plan can be saved and checked, and not deployed yet')
 
 
-def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set) -> dict:
+def _repo_addr(host: dict) -> str:
+    """How a job names the repository host: its SSH address, an IPv6 one in brackets."""
+    a = host['ssh_host'] or ''
+    return f'[{a}]' if ':' in a and not a.startswith('[') else a
+
+
+def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | None = None) -> dict:
     """A backup step as a job: it runs on the host that holds the folder, which is its source too, so its pre and post commands and its
     btrfs snapshot go through the serve conf there as a local job's do. 'backup' is the adapter's job (backuptools.validate), with the
     name of the vault secret that is its repository key and, for a backend, the names of the vault secrets its credentials are, never a
-    value. A backend has no folder on the host: its dst is empty and nothing waits for a mount."""
+    value. A backend has no folder on the host: its dst is empty and nothing waits for a mount. A repository on another host (BK-08)
+    names that host (repo_server) and its address, carries its host key as StorageForge pinned it and the step's routes, and nothing on
+    the runner waits for a mount either."""
     o, jid = s['options'], job_id(plan['id'], s['id'])
+    rh, hostkey = None, ''
+    if o['repo_kind'] == 'host':
+        rh = moves.find_host(hs, s['dst']['host']) if hs is not None else None
+        if not rh:
+            raise ValueError(f'step {s["id"]}: {s["dst"]["host"]} has not been scanned')
+        hostkey = pinned_key(rh, 'storageforge-repo')
+        if not hostkey:
+            raise ValueError(f'step {s["id"]}: StorageForge holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that '
+                             'host and no other')
     try:
         bk = backuptools.validate({
             'id': jid, 'host': h['name'], 'tool': o['tool'], 'kind': o['repo_kind'], 'src': s['src']['path'], 'repo': s['dst'].get('path'),
+            'repo_host': _repo_addr(rh) if rh else None, 'repo_port': (rh['ssh_port'] or 22) if rh else None,
             'backend': o.get('backend'), 'where': o.get('backend_where'), 'credentials': o.get('credentials') or [], 'key_secret': o['key_secret'], 'keep': o['keep'], 'prune': o['prune'], 'check': o['check'], 'check_data': o['check_data'],
             'compression': o['compression'], 'excludes': s['excludes'], 'one_fs': o['one_fs'], 'append_only': o['append_only'],
             'key_mode': o['key_mode']})
@@ -200,20 +228,40 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set) -> dict:
         'id': jid, 'plan_id': plan['id'], 'step': s['id'], 'method': 'backup',
         'name': f'backup {h["name"]}:{s["src"]["path"]} -> {moves.backup_place(s)}',
         'runner': h['name'], 'source': h['name'], 'local': True, 'src_host': h['ssh_host'], 'src_port': h['ssh_port'] or 22,
-        'src': s['src']['path'], 'dst': s['dst'].get('path') or '', 'dst_mount': dst.get('planned_mount') or dst.get('mount') or '/',
+        'src': s['src']['path'], 'dst': s['dst'].get('path') or '',
+        'dst_mount': '/' if rh else dst.get('planned_mount') or dst.get('mount') or '/',
         'flags': 'onefs' if o['one_fs'] else '', 'excludes': s['excludes'], 'schedule': o['schedule'],
         'window': o['window'], 'bw_day': o['bwlimit'], 'bw_night': o['bwlimit_night'], 'night': o['night'],
         'pre': o['pre'], 'post': o['post'], 'snapshot': o['snapshot'], 'verify': None if o['check'] == 'none' else o['check'],
-        'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': [], 'dedup': False, 'hash': 'sha256',
+        'keep': '', 'lowest': 'daily', 'paused': jid in paused, 'routes': (o.get('routes') or []) if rh else [], 'dedup': False, 'hash': 'sha256',
         'dedup_hardlink': False, 'dedup_min_kb': 1024, 'transport': 'rsync', 'preflight': False, 'reserve_gb': 1, 'extent_dedup': None,
-        'hostkey': '', 'backup': bk,
+        'hostkey': hostkey, 'backup': bk, **({'repo_server': rh['name']} if rh else {}),
     }
 
 
-def pinned_key(host: dict) -> str:
+def _retain_spec(plan: dict, s: dict, c: dict, b: dict, paused: set) -> dict:
+    """The retention of an append-only repository, as a job of the repository host (BK-08): a local job on the repository folder that
+    only applies the step's retention to the snapshots of the backup job it serves (its tag, archive prefix and host name), with the
+    repository key in its own root-only file, delivered for that host and the step kind backup. Its timer comes after a night's backups;
+    it has no pre or post commands, snapshot or check of its own (the backup job checks the repository)."""
+    bk, rid = b['backup'], f'{b["id"]}-retain'
+    rj = backuptools.validate({**bk, 'id': rid, 'of': b['id'], 'kind': 'local', 'repo_host': None, 'repo_port': None, 'append_only': False})
+    dst = c.get('dst') or {}
+    rh = b['repo_server']
+    return {
+        **b, 'id': rid, 'name': f'retention of {b["name"]} (append-only: {b["runner"]} cannot delete)', 'runner': rh, 'source': rh,
+        'local': True, 'src_host': '', 'src_port': 22, 'dst': bk['repo'], 'dst_mount': dst.get('planned_mount') or dst.get('mount') or '/',
+        'flags': '', 'excludes': [], 'schedule': RETAIN_CAL.get(s['options']['schedule'], RETAIN_DEFAULT), 'window': '', 'bw_day': None,
+        'bw_night': None, 'night': '', 'pre': [], 'post': [], 'snapshot': False, 'verify': None, 'paused': rid in paused, 'routes': [],
+        'hostkey': '', 'backup': rj, 'retain_of': b['id'], 'repo_server': None,
+    }
+
+
+def pinned_key(host: dict, alias: str = 'storageforge-source') -> str:
     """The source's key as StorageForge pinned it, for a job that reaches it at addresses it never scanned. Empty when
-    it has none yet (the job then trusts its first connection, as jobs without routes do)."""
-    return ''.join(f'storageforge-source {kind} {b64}\n' for kind, b64 in known_host_entries(host['ssh_host'], host['ssh_port'], str(known_hosts_path())))
+    it has none yet (the job then trusts its first connection, as jobs without routes do). alias: the name the job's ssh
+    checks it under (a backup job's repository host is storageforge-repo)."""
+    return ''.join(f'{alias} {kind} {b64}\n' for kind, b64 in known_host_entries(host['ssh_host'], host['ssh_port'], str(known_hosts_path())))
 
 
 def report_ca(report_url: str | None) -> str | None:
@@ -245,7 +293,7 @@ def conf_text(spec: dict, report_url: str | None) -> str:
          'DEDUP_MIN': str((spec.get('dedup_min_kb') or 1024) * 1024), 'HASH': spec.get('hash') or 'sha256',
          'TRANSPORT': spec.get('transport') or 'rsync', 'PREFLIGHT': '1' if spec.get('preflight') else '0',
          'RESERVE_GB': str(spec.get('reserve_gb', 1))}
-    routes = [f'{r["via"]}|{r["address"]}|{r["iface"] or ""}' for r in spec.get('routes') or []] if not spec['local'] else []
+    routes = [f'{r["via"]}|{r["address"]}|{r["iface"] or ""}' for r in spec.get('routes') or []] if not spec['local'] or spec.get('repo_server') else []
     return ('# StorageForge job: written by deploys, replaced by the next one\n'
             + ''.join(f'{k}={q(val)}\n' for k, val in v.items())
             + ('SINGLE_FILE=1\n' if spec.get('single_file') else '')
@@ -272,6 +320,16 @@ def serve_text(spec: dict) -> str:
             + (f'ARCHIVE_CODEC={q(spec["archive_codec"])}\nARCHIVE_ONEFS={1 if "onefs" in (spec.get("flags") or "").split() else 0}\nARCHIVE_EXCLUDES=({" ".join(q(x) for x in spec["excludes"])})\n'
                if spec.get('archive_codec') else '')
             + f'PRE=({" ".join(q(c) for c in spec["pre"])})\nPOST=({" ".join(q(c) for c in spec["post"])})\n')
+
+
+def repo_serve_text(spec: dict) -> str:
+    """The repository host's serve conf of a backup job (BK-08): the one server its key's forced command starts there, and in which folder.
+    Written line by line and read that way (storageforge-job's repo_load), never run, so a value is written as it is."""
+    bk = spec['backup']
+    if '\n' in bk['repo'] or '\r' in bk['repo']:
+        raise ValueError('a repository folder is one line')
+    return (f'# StorageForge: what job {spec["id"]} may do here (its key\'s forced command), read line by line\n'
+            f'REPO_TOOL={bk["tool"]}\nREPO_ROOT={bk["repo"]}\nAPPEND_ONLY={1 if bk["append_only"] else 0}\n')
 
 
 def compress_serve_text(spec: dict) -> str:
@@ -504,11 +562,14 @@ def _heredoc(cmd: str, body: str) -> str:
 
 
 def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: list[dict], report_url: str | None,
-                secrets_: dict | None = None, compressor_specs: list[dict] | None = None, backups: bool = False) -> str:
+                secrets_: dict | None = None, compressor_specs: list[dict] | None = None, backups: bool = False,
+                repo_specs: list[dict] | None = None) -> str:
     """The deploy script for one host and one plan. secrets_ (apply only): {job id: {'key': private, 'pub': public,
     'token': token, ...}}. backups: the plan has or had a backup job, so a removed one's key file goes with it. A backup job's
-    repository key is not in secrets_: it comes on stdin, after the signed request (deploy_items)."""
+    repository key is not in secrets_: it comes on stdin, after the signed request (deploy_items). repo_specs: the backup jobs whose
+    repository this host holds (BK-08): their serve confs and their keys' lines, nothing else of theirs."""
     compressor_specs = list(compressor_specs or ())
+    repo_specs = list(repo_specs or ())
     q = shlex.quote
     prefix = f'p{int(plan["id"])}-'
     bks = [s for s in runner_specs if s.get('backup')]
@@ -556,6 +617,11 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
                          f'" from here (HTTP ${{code:-none}}): runs are still picked up by scans"\n')
         else:
             parts.append('info "no report URL set in StorageForge: runs are picked up by scans only"\n')
+    repo_tools = {s['backup']['tool'] for s in repo_specs}
+    if repo_tools & {'restic', 'kopia'}:      # the forced command serves restic's REST protocol or Kopia's SFTP through rclone
+        parts.append(need_line('rclone'))
+    if 'borg' in repo_tools and not any(s['backup']['tool'] == 'borg' for s in bks):    # never installed by the deploy, as on a runner
+        parts.append(f'need borg {q("backup jobs keep Borg repositories here through borg serve: install Borg from the Toolbox")}\n')
     if any(s['snapshot'] or s.get('transport') == 'btrfs' for s in source_specs):
         parts.append(need_line('btrfs-progs'))
     if any(s.get('transport') == 'zfs' for s in source_specs):
@@ -571,7 +637,7 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
         parts.append(need_line('zstd'))
     if any(_source_compresses(s) and codec_tool(s.get('archive_codec')) == 'xz' for s in source_specs) or any(codec_tool(s.get('archive_codec')) == 'xz' for s in compressor_specs):
         parts.append(need_line('xz'))
-    if runner_specs or source_specs or compressor_specs:
+    if runner_specs or source_specs or compressor_specs or repo_specs:
         parts.append('section "storageforge-job"\n' + _heredoc(f'want_file {deploy.JOBBIN} 0755', JOB_SCRIPT))
         ca = report_ca(report_url) if runner_specs else None
         if ca:          # public: lets reports check StorageForge's self-signed certificate
@@ -598,13 +664,13 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
         if secrets_:
             sec = secrets_[s['id']]
             parts.append(_heredoc(f'secret_file {q("/etc/storageforge/jobs/" + s["id"] + ".token")}', sec['token'] + '\n'))
-            if not s['local']:
+            if not s['local'] or s.get('repo_server'):
                 parts.append(_heredoc(f'secret_file {q("/etc/storageforge/jobs/" + s["id"] + ".key")}', sec['key']))
             if s.get('compressor') and sec.get('comp_key'):
                 parts.append(_heredoc(f'secret_file {q("/etc/storageforge/jobs/" + s["id"] + ".compress.key")}', sec['comp_key']))
         else:
             parts.append(f'[[ -e /etc/storageforge/jobs/{s["id"]}.token ]] && ok "job token present (apply makes a new one)" '
-                         f'|| missing "would write the job token{"" if (s["local"] and not s.get("compressor")) else " and SSH key(s)"}"\n')
+                         f'|| missing "would write the job token{"" if (s["local"] and not s.get("compressor") and not s.get("repo_server")) else " and SSH key(s)"}"\n')
         if s.get('backup'):
             parts.append(_backup_section(s, conf_text(s, report_url), secrets_ is not None))
     if bks and secrets_ is not None:
@@ -623,6 +689,19 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
         if not s['local'] and secrets_:
             pub = secrets_[s['id']]['pub']
             keylines.append(f'restrict,command="sudo -n {deploy.JOBBIN} --serve {s["id"]} \\"$SSH_ORIGINAL_COMMAND\\"" {pub} '
+                            f'storageforge:job:{s["id"]}\n')
+    for s in repo_specs:
+        bk = s['backup']
+        parts.append(f'section {q("holds the repository of backup job " + s["id"] + " (" + s["runner"] + " backs up " + s["src"] + " with " + moves.TOOL_LABEL[bk["tool"]] + ")")}\n')
+        parts.append(f'[[ -d {q(bk["repo"])} ]] && ok {q("repository folder " + bk["repo"])} '
+                     f'|| info {q(bk["repo"] + " is made, root only, when the job first reaches it")}\n')
+        parts.append(_heredoc(f'want_file {q("/etc/storageforge/serve/" + s["id"] + ".conf")} 0644', repo_serve_text(s)))
+        server = {'restic': 'rclone serve restic --stdio', 'kopia': 'rclone serve sftp --stdio', 'borg': 'borg serve'}[bk['tool']]
+        parts.append(f'info {q("the job key of " + s["runner"] + " reaches " + server + " in " + bk["repo"] + " here, and nothing else")}\n')
+        if bk['append_only']:
+            parts.append(f'info {q("append-only: " + s["runner"] + " cannot delete from it; its retention runs here as job " + s["id"] + "-retain")}\n')
+        if secrets_:
+            keylines.append(f'restrict,command="sudo -n {deploy.JOBBIN} --serve {s["id"]} \\"$SSH_ORIGINAL_COMMAND\\"" {secrets_[s["id"]]["pub"]} '
                             f'storageforge:job:{s["id"]}\n')
     for s in compressor_specs:
         cid = f'{s["id"]}-compress'
@@ -667,7 +746,7 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     q = shlex.quote
     bk, jid = s['backup'], s['id']
     keyfile, label, name = f'/etc/storageforge/jobs/{jid}.repokey', moves.TOOL_LABEL[bk['tool']], bk['key_secret']
-    repo = bk['repo'] or f'{bk["backend"]}:{bk["where"]}'
+    repo = f'{s["repo_server"]}:{bk["repo"]}' if s.get('repo_server') else bk['repo'] or f'{bk["backend"]}:{bk["where"]}'
     where = f'{label} repository at {repo}'
     envs, files, gone = _credential_files(bk, jid)
     envfile = f'/etc/storageforge/jobs/{jid}.env'
@@ -684,6 +763,17 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
             out.append('if ((bk_ok)); then\n')
         else:
             out.append(f'if bk_key_in {q(name)} {q(keyfile)}; then\n')
+        if s.get('retain_of'):      # the backup job's runner makes the repository, through this host's server; this job only looks
+            out.append(f'  st=$("$SELF_BIN" init {jid} --look 2>&1 | tail -n 1)\n'
+                       f'  case $st in\n'
+                       f'    opens) ok {q("the " + where + " opens with the vault key " + name)} ;;\n'
+                       f'    absent) info {q("no " + where + " yet: the apply of job " + s["retain_of"] + " on " + bk["host"] + " makes it, and this job's test opens it")} ;;\n'
+                       f'    closed) conflict {q("a repository is at " + repo + " and the vault key " + name + " does not open it: nothing was changed")} ;;\n'
+                       f'    *) info {q("cannot tell whether a " + where + " is there: ")}"$st" ;;\n'
+                       f'  esac\n'
+                       f'fi\n')
+            out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
+            return ''.join(out)
         out.append(f'  out=$("$SELF_BIN" init {jid} 2>&1); rc=$?\n'
                    f'  case $rc in\n'
                    f'    0) ok {q(where + ": ")}"$(tail -n 1 <<<"$out")" ;;\n'
@@ -705,21 +795,25 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
         out.append(_heredoc('conf_now=$(cat', conf) + ')\n')
         out.append(f'if [[ -s {q(keyfile)} && -x $SELF_BIN && $(cat {q("/etc/storageforge/jobs/" + jid + ".conf")} 2>/dev/null) == "$conf_now" ]] '
                    f'&& grep -q backup_init "$SELF_BIN"; then\n'
-                   f'  st=$("$SELF_BIN" init {jid} --look 2>&1)\n'
+                   f'  st=$("$SELF_BIN" init {jid} --look 2>&1 | tail -n 1)\n'
                    f'  case $st in\n'
                    f'    opens) ok {q("the " + where + " opens with the vault key " + name)}\n'
                    f'      while IFS= read -r l; do if [[ $l == "would delete "* ]]; then missing "$l"; elif [[ -n $l ]]; then info "$l"; fi; done '
                    f'< <("$SELF_BIN" forget {jid} --dry-run 2>&1) ;;\n'
-                   f'    absent) missing {q("would create a " + where)} ;;\n'
+                   f'    absent) {"info " + q("no " + where + " yet: the apply of job " + s["retain_of"] + " makes it") if s.get("retain_of") else "missing " + q("would create a " + where)} ;;\n'
                    f'    closed) conflict {q("a repository is at " + repo + " and the vault key " + name + " does not open it: an apply changes nothing there")} ;;\n'
                    f'    *) info {q("cannot tell whether a " + where + " is there: ")}"$(tail -n 1 <<<"$st")" ;;\n'
                    f'  esac\n'
-                   f'else missing {q("would create a " + where + " unless one is there: the apply looks first and never makes one over another")}; fi\n')
+                   + (f'else info {q("the apply of job " + s["retain_of"] + " makes the " + where + " unless one is there")}; fi\n' if s.get('retain_of') else
+                      f'else missing {q("would create a " + where + " unless one is there: the apply looks first and never makes one over another")}; fi\n'))
     if not apply:
         out.append(f'info {q("an apply removes its copy under /run/storageforge/secrets once the key is in " + keyfile + ", so one copy stays on the host")}\n')
         if envs or files:
             out.append(f'info {q("an apply removes the copies of its credentials under /run/storageforge/secrets once they are in the job's files, so one copy stays on the host")}\n')
-    out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
+    if bk['append_only'] and not backuptools.keeps_all(bk):
+        out.append(f'info {q("append-only, so the retention runs on " + s["repo_server"] + " as job " + jid + "-retain: it " + backuptools.retention_sentence(bk))}\n')
+    else:
+        out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
     return ''.join(out)
 
 
@@ -839,10 +933,14 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
     runners = {s['runner'] for s in sp}
     sources = {s['source'] for s in sp}
     compressors = {s['compressor'] for s in sp if s.get('compressor')}
-    backends = sources | compressors
+    repos = {s['repo_server'] for s in sp if s.get('repo_server')}     # a backup job's repository host serves it first (BK-08)
+    backends = sources | compressors | repos
     order = sorted(backends) + sorted(runners - backends) + sorted(before - backends - runners)
     serving = sorted(backends | runners)
-    phase = {h: 0 if h in backends else 1 for h in order}    # serve configs and keys go first: runners test them
+    # a host that runs a backup job into another host's repository goes after it, unless something else needs it first: its init
+    # reaches that repository through the serve conf and the key line the repository host's script puts there
+    late = {s['runner'] for s in sp if s.get('repo_server')} - repos - compressors - {s['source'] for s in sp if not s['local']}
+    phase = {h: 0 if h in backends and h not in late else 1 for h in order}    # serve configs and keys go first: runners test them
     # a backup job's repository key: released by the vault for its runner and the step kind backup when the run starts, after the
     # signed request, and recorded as plan-repokey, so a rotation never gives the vault a value the repository does not accept. A
     # backend's credentials come the same way, as themselves ('file', recorded as plan): a credential can be rotated
@@ -872,13 +970,15 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
             conn.execute('UPDATE jobs SET removed_at = :t WHERE job_id = :j', {'t': now, 'j': jid})
     items = []
     for h in order:
-        script = site.stamp(conn, host_script(plan, h, [s for s in sp if s['runner'] == h], [s for s in sp if s['source'] == h],
-                                              report_url, sec, [s for s in sp if s.get('compressor') == h], backups))
+        # a retention job has no pre or post commands or snapshot, so no serve conf: its source is the repository it runs on
+        script = site.stamp(conn, host_script(plan, h, [s for s in sp if s['runner'] == h], [s for s in sp if s['source'] == h and not s.get('retain_of')],
+                                              report_url, sec, [s for s in sp if s.get('compressor') == h], backups,
+                                              [s for s in sp if s.get('repo_server') == h]))
 
         def done(res, h=h):
             with deploy.hook_conn(db) as c:
                 if h in serving:
-                    deploy.mark_deployed(c, h, 'jobs', ref, plan_hash(plan), {'jobs': [s['id'] for s in sp if h in (s['runner'], s['source'], s.get('compressor'))], 'hosts': serving}, actor)
+                    deploy.mark_deployed(c, h, 'jobs', ref, plan_hash(plan), {'jobs': [s['id'] for s in sp if h in (s['runner'], s['source'], s.get('compressor'), s.get('repo_server'))], 'hosts': serving}, actor)
                 else:   # its jobs have just been removed: a mark would keep the plan from being deleted, and the host from being retired
                     deploy.forget_deployed(c, h, 'jobs', ref)
         carried = mode == 'apply' and h in wants

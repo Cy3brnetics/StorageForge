@@ -100,10 +100,7 @@ class Specs(Base):
         self.assertIsNone(self.specs(step(check='none'))[0]['verify'])
 
     def test_kinds_built_later_are_refused_at_deploy_with_the_item_that_brings_them(self):
-        self.conn.execute("INSERT INTO deploy_access (host, state, updated_at) VALUES ('backup01', 'ready', 1)")
-        _host(self.conn, 'backup01', '10.0.0.6')
-        for s, words in ((step('restic', 'host'), 'another StorageForge host comes with BK-08'),
-                         (step(key_mode='run', schedule='30 2 * * *'), 'released at each run comes with BK-09')):
+        for s, words in ((step(key_mode='run', schedule='30 2 * * *'), 'released at each run comes with BK-09'),):
             with self.subTest(words), self.assertRaises(ValueError) as cm:
                 self.specs(s)
             self.assertIn(words, str(cm.exception))

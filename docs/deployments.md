@@ -134,6 +134,8 @@ Deploying a move plan turns each step into a job with the id `p<plan>-<step>`. A
 
 **On the source:** `/etc/storageforge/serve/<id>.conf` (allowed root, pre/post commands, snapshot mode) and a forced-command line for the job's key in `storageforge-deploy`'s `authorized_keys`. Through it the key can only run `pre`, `post`, `snap`, `unsnap`, `ping`, `rsync --server --sender` and `git-upload-pack` for paths under the job's root. It refuses `--remove-source-files`.
 
+**On the repository host of a backup job** (a repository on another StorageForge host): `/etc/storageforge/serve/<id>.conf`, which names the tool, the repository folder and whether it is append-only, and a forced-command line for the job's key. The conf is read line by line and never run. Through the key, whatever it asks for, `storageforge-job --serve` starts exactly one server in that folder: `rclone serve restic --stdio` (restic), `rclone serve sftp --stdio` (Kopia) or `borg serve --restrict-to-path --restrict-to-repository` (Borg), each with append-only where the step asks for it. With append-only and a retention, the repository host also runs the job's retention as a job of its own, `<id>-retain`. See [Plans and scripts](plans-and-scripts.md#data-moves).
+
 Keys and tokens are made fresh on every apply and travel only inside the signed request. StorageForge keeps the public key and the token's SHA-256. Each deploy only touches its own plan's jobs (the `p<plan>-` prefix) and removes those the plan no longer has. A plan with deployed jobs cannot be deleted until they are removed.
 
 **One run:**

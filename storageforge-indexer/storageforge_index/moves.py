@@ -776,6 +776,9 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                 info['repository_host'] = rh['name']
                 if not deploy.ready(conn, rh['name']):
                     say('crit', f'{rh["name"]} is not set up for deploys: set up deploy access there first, so the job\'s key can be put on it')
+                from .jobs import pinned_key
+                if not pinned_key(rh):
+                    say('crit', f'StorageForge holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that host and no other')
                 if tool == 'borg':
                     line = _say_tool(conn, rh, 'borg', o, say, ', which holds the repository')
                     mine, theirs = (backuptools.parse_version('borg', x or '') for x in (runner_line, line))
@@ -784,6 +787,8 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                                     'the repository host runs the same major version', {'toolbox': 'borg', 'host': rh['name']})
                 else:
                     say(*package_check(conn, rh, 'rclone'))
+                    if o['append_only'] and not backuptools.keeps_all(o):     # the retention job runs restic there
+                        _say_tool(conn, rh, tool, o, say, ', which runs the retention')
                 if not o.get('routes') and (rh['ssh_host'] or '').startswith('127.77.'):
                     say('crit', f'{rh["name"]} is a remote node, reachable only from StorageForge through its tunnel, so {sh["name"]} '
                                 'cannot reach it: add a route, such as a mesh address')
@@ -804,9 +809,10 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                     say('warn', f'{repo} is on {dm["target"]}, the filesystem of {src}: a repository on the source\'s own disk dies with it')
             else:
                 say('crit', f'{repo} is not under any mount of {rh["name"]}')
+    retain_host = s['dst']['host'] if o['append_only'] and not backuptools.keeps_all(o) else None
     if o['append_only']:
-        say('note', f'append-only: {sh["name"]} cannot delete its own backups, so a host that is taken over cannot either; retention runs '
-                    f'on {s["dst"]["host"]}, which holds the repository key too')
+        say('note', f'append-only: {sh["name"]} cannot delete its own backups, so a host that is taken over cannot either; '
+                    + (f'retention runs on {retain_host}, which holds the repository key too' if retain_host else 'and this step keeps every snapshot'))
     wanted = [('the repository key', o['key_secret'])] + [(f'the credential {c["env"]}', c['secret']) for c in o['credentials']]
     for what, name in wanted:
         m = secretstore.meta(conn, name)
@@ -820,6 +826,9 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
         if policy.get('hosts') and vault.release_name(sh['name']) not in policy['hosts']:
             say('crit', f'vault secret {name} is released only for {", ".join(policy["hosts"])}: its policy has to name {sh["name"]}, '
                         'or the deploy is refused')
+        if retain_host and name == o['key_secret'] and policy.get('hosts') and vault.release_name(retain_host) not in policy['hosts']:
+            say('crit', f'vault secret {name} is released only for {", ".join(policy["hosts"])}: its policy has to name {retain_host}, '
+                        'whose retention job holds the repository key too, or the deploy is refused')
         if o['key_mode'] == 'run' and name == o['key_secret'] and policy.get('sensitive'):
             say('crit', f'vault secret {name} is marked sensitive: a sensitive secret needs a person\'s step-up at each release, and a '
                         'scheduled run has nobody to give it')

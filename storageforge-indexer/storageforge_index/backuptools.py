@@ -246,10 +246,14 @@ def validate(job: dict) -> dict:
 
     id, tool, kind, src (the folder backed up), host (the name snapshots carry), key_secret, and by kind: repo (local and host),
     repo_host and repo_port (host), backend, where and credentials [{env, secret}] (backend). Optional: keep {last..yearly}, prune,
-    check, check_data, compression, one_fs, excludes, append_only, key_mode."""
+    check, check_data, compression, one_fs, excludes, append_only, key_mode, and of: the job whose snapshots this one's retention looks
+    at, for the retention job an append-only repository's host runs (BK-08); it is the job itself when not given."""
     j = dict(job)
     if not JOB_ID.fullmatch(str(j.get('id') or '')):
         raise ValueError('a job id is lower-case letters, digits and dashes')
+    j['of'] = j.get('of') or j['id']
+    if not JOB_ID.fullmatch(str(j['of'])):
+        raise ValueError('the job a retention looks at is named by its job id')
     tool, kind = j.get('tool'), j.get('kind') or 'local'
     why = target_refusal(tool, kind, j.get('backend'))
     if why:
@@ -404,8 +408,8 @@ def kopia_storage_words(job: dict, p: dict) -> list[str]:
     kind = job['kind']
     if kind == 'local':
         return ['filesystem', f'--path={job["repo"]}']
-    if kind == 'host':
-        return ['sftp', f'--path={job["repo"]}', f'--host={job["repo_host"].strip("[]")}', f'--port={job["repo_port"] or 22}', f'--username={DEPLOY_USER}',
+    if kind == 'host':     # the forced command's rclone serve sftp has the repository folder as its root, so the path is / (the lab confirms)
+        return ['sftp', '--path=/', f'--host={job["repo_host"].strip("[]")}', f'--port={job["repo_port"] or 22}', f'--username={DEPLOY_USER}',
                 '--external', '--ssh-command=ssh', '--ssh-args=' + ' '.join(ssh_words(job, p)[1:])]
     files = {'GOOGLE_APPLICATION_CREDENTIALS': p['gcs']} if any(c['env'] == 'GOOGLE_APPLICATION_CREDENTIALS' for c in job['credentials']) else {}
     return kopia_storage(job['backend'], job['where'], files)
@@ -447,6 +451,7 @@ def words(job: dict, verb: str, *, snapshot: str | None = None, rel: str = '', t
     if verb not in VERBS:
         raise ValueError(f'no verb {verb}')
     tool, jid, src, host = job['tool'], job['id'], job['src'], job['host']
+    of = job.get('of') or jid                                       # whose snapshots: another job's for a retention job (BK-08)
     p = paths(job, etc, var, cache)
     env = env_of(job, p)
     if verb in ('ls', 'restore'):
@@ -465,7 +470,7 @@ def words(job: dict, verb: str, *, snapshot: str | None = None, rel: str = '', t
         if job['kind'] == 'host':      # restic starts ssh as its rclone; the host's forced command serves one folder (the lab confirms)
             o = ['-o', 'rclone.program=ssh', '-o', 'rclone.args=' + ' '.join(ssh_words(job, p)[1:]) + f' {DEPLOY_USER}@{job["repo_host"].strip("[]")}']
         c = lambda *a: [_cmd('restic', env, o + list(a))]           # noqa: E731
-        sel = [f'--tag=sf-job:{jid}', f'--host={host}']
+        sel = [f'--tag=sf-job:{of}', f'--host={host}']
         if verb == 'exists':
             return c('cat', 'config')
         if verb == 'create':
@@ -495,7 +500,7 @@ def words(job: dict, verb: str, *, snapshot: str | None = None, rel: str = '', t
     if tool == 'borg':
         c = lambda *a, cwd=None: [_cmd('borg', env, list(a), cwd)]  # noqa: E731
         wait = '--lock-wait=600'
-        glob = f'--glob-archives=sf-{jid}.*'
+        glob = f'--glob-archives=sf-{of}.*'
         base = inside.lstrip('/')                                   # Borg keeps paths without their leading slash; pp: so none reads as an option
         if verb == 'exists':
             return c('info')
@@ -574,7 +579,8 @@ def conf_lines(job: dict) -> str:
          'REPO_PORT': str(job.get('repo_port') or 22), 'BACKEND': job.get('backend') or '', 'BK_HOST': job['host'],
          **{f'KEEP_{k.upper()}': str(keep[k]) for k in KEEP}, 'PRUNE': job['prune'], 'CHECK': job['check'],
          'CHECK_DATA': str(job['check_data']), 'COMPRESSION': job['compression'] or '', 'KEY_MODE': job['key_mode'],
-         'KEY_NAME': job['key_secret'], 'APPEND_ONLY': '1' if job['append_only'] else '0', 'ONE_FS': '1' if job['one_fs'] else '0'}
+         'KEY_NAME': job['key_secret'], 'APPEND_ONLY': '1' if job['append_only'] else '0', 'ONE_FS': '1' if job['one_fs'] else '0',
+         **({'RETAIN_OF': job['of']} if job.get('of') and job['of'] != job['id'] else {})}
     storage = kopia_storage_words(job, paths(job)) if job['tool'] == 'kopia' and job['kind'] != 'host' else []
     return (''.join(f'{k}={q(val)}\n' for k, val in v.items())
             + 'KOPIA_STORAGE=(' + ' '.join(q(x) for x in storage) + ')\n')
@@ -777,12 +783,15 @@ def _check_case() -> str:
 
 BASH_TEMPLATE = r"""# ── backup jobs: restic, Borg and Kopia (backuptools.py builds these from its tables) ──
 # The job's conf gives TOOL REPO_KIND REPO REPO_HOST REPO_PORT BACKEND BK_HOST KEEP_* PRUNE CHECK CHECK_DATA COMPRESSION ONE_FS KEY_NAME,
-# KOPIA_STORAGE=() and EXCLUDES=(), with ID and SRC. The repository key and the credentials are read from root-only files by their
+# KOPIA_STORAGE=() and EXCLUDES=(), with ID and SRC, and for the host kind ROUTES=() and APPEND_ONLY; a retention job names the job whose
+# snapshots it looks at in RETAIN_OF. The repository key and the credentials are read from root-only files by their
 # path and reach the tool in its own environment: never as a word on a command line, never through a file that is sourced.
 bk_paths() { # where this job's files are. A run whose key is released each time points BK_SECRETS and BK_KEYFILE elsewhere after this
   BK_CACHE=/var/cache/storageforge; ((EUID)) && BK_CACHE=$VAR/cache     # tests only: root ignores it
   BK_SECRETS=$ETC/jobs BK_STATE=$VAR/jobs/$ID BK_BW=${BK_BW:-}
   BK_KEYFILE=$BK_SECRETS/$ID.repokey BK_KOPIA=$BK_SECRETS/$ID.kopia
+  BK_OF=${RETAIN_OF:-$ID}     # whose snapshots: the retention job of an append-only repository looks at the job it serves
+  [[ $BK_OF =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad job id: $BK_OF"
 }
 bk_cred_ok() { # name -> 0 when this job's tool and backend take that credential from its env file
   case $TOOL:$BACKEND:$1 in
@@ -814,9 +823,38 @@ bk_export() { # in the tool's subshell only: the job's credentials into its envi
   if [[ -r $BK_SECRETS/$ID.rclone.conf ]] && bk_file_ok RCLONE_CONFIG_SECRET; then export RCLONE_CONFIG="$BK_SECRETS/$ID.rclone.conf"; fi
   return 0
 }
-bk_ssh() { # -> BK_SSH: ssh to the repository host with the job key and the host key StorageForge pinned
-  BK_SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes -i "$ETC/jobs/$ID.key" -p "${REPO_PORT:-22}"
+bk_ssh() { # -> BK_SSH: ssh to the repository host with the job key and the host key StorageForge pinned. A route that answered gives
+  # the address to connect to (HostName) and the interface: the words that name the repository keep REPO_HOST, so it never looks moved
+  local wait=15; [[ ${BK_VIA:-} == lan ]] && wait=4
+  BK_SSH=(ssh -o BatchMode=yes -o "ConnectTimeout=$wait" -o IdentitiesOnly=yes -i "$ETC/jobs/$ID.key" -p "${REPO_PORT:-22}"
     -o HostKeyAlias=storageforge-repo -o "UserKnownHostsFile=$ETC/jobs/$ID.hostkey" -o StrictHostKeyChecking=yes)
+  if [[ -n ${BK_ADDR:-} ]]; then
+    BK_SSH+=(-o "HostName=$BK_ADDR" -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
+    [[ -n ${BK_IFACE:-} ]] && BK_SSH+=(-o "BindInterface=$BK_IFACE")
+  fi
+  return 0
+}
+bk_route() { # the host kind with routes: the first route, in the plan's order, whose address answers with the job key and the pinned host
+  # key -> BK_ADDR BK_IFACE BK_VIA, exported for the run's own backup; 8 and BK_WHY when none does. The repository host's forced command starts its server whatever is
+  # asked, and with no input it ends: only ssh itself exits 255. Without routes, REPO_HOST is reached as it is
+  [[ $REPO_KIND == host ]] && ((${#ROUTES[@]})) || return 0
+  local r via addr iface
+  if [[ -n ${BK_ADDR:-} ]]; then   # the run found it already: only an address of this job's routes
+    for r in "${ROUTES[@]}"; do IFS='|' read -r via addr iface <<<"$r"; [[ $addr == "$BK_ADDR" ]] && return 0; done
+    BK_ADDR='' BK_IFACE='' BK_VIA=''
+  fi
+  for r in "${ROUTES[@]}"; do
+    IFS='|' read -r via addr iface <<<"$r"
+    if [[ -n $iface && ! -e /sys/class/net/$iface ]]; then echo "route $via: no interface $iface here" >&2; continue; fi
+    BK_ADDR=$addr BK_IFACE=$iface BK_VIA=$via; bk_ssh
+    if "${BK_SSH[@]}" "storageforge-deploy@$REPO_HOST" reach </dev/null >/dev/null 2>&1 || (($? != 255)); then
+      export BK_ADDR BK_IFACE BK_VIA; return 0
+    fi
+    echo "route $via ($addr) does not answer" >&2
+  done
+  BK_ADDR='' BK_IFACE='' BK_VIA='' BK_WHY="no route to the repository host answers: tried ${ROUTES[*]}"
+  echo "storageforge-job: $BK_WHY" >&2
+  return 8
 }
 bk_restic() { # restic words...: the job's repository, key file, cache and credentials, none of them a word
   ( bk_export
@@ -897,7 +935,7 @@ bk_restic_exists() {
 }
 bk_restic_create() { bk_restic init; }
 bk_restic_backup() { # [--dry-run]
-  local ex w=(--json "--tag=sf-job:$ID" "--host=$BK_HOST"); ex=$(bk_excludes) || return 2
+  local ex w=(--json "--tag=sf-job:$BK_OF" "--host=$BK_HOST"); ex=$(bk_excludes) || return 2
   [[ ${1:-} == --dry-run ]] && w+=(--dry-run)
   ((ONE_FS)) && w+=(--one-file-system)
   [[ -n $ex ]] && w+=("--exclude-file=$ex")
@@ -907,13 +945,13 @@ bk_restic_backup() { # [--dry-run]
 }
 bk_restic_forget() { # [--dry-run]: only this job's snapshots, by its tag and host
   bk_keep || return 0
-  local w=(--json "--tag=sf-job:$ID" "--host=$BK_HOST" '--group-by=host,tags')
+  local w=(--json "--tag=sf-job:$BK_OF" "--host=$BK_HOST" '--group-by=host,tags')
   if [[ ${1:-} == --dry-run ]]; then w+=(--dry-run "${BK_KEEP[@]}"); else w+=("${BK_KEEP[@]}"); [[ $PRUNE == with-retention ]] && w+=(--prune); fi
   bk_restic forget "${w[@]}"
 }
 bk_restic_prune() { bk_restic prune; }
 bk_restic_check() { bk_check_words; bk_restic check ${BK_WORDS[@]+"${BK_WORDS[@]}"}; }
-bk_restic_snapshots() { bk_restic snapshots --json "--tag=sf-job:$ID" "--host=$BK_HOST"; }
+bk_restic_snapshots() { bk_restic snapshots --json "--tag=sf-job:$BK_OF" "--host=$BK_HOST"; }
 bk_restic_ls() { bk_snap_ok "$1"; bk_rel_ok "${2:-}"; bk_restic ls --json "$1" "$(bk_inside "${2:-}")"; }
 bk_restic_restore() { # snapshot rel target (a new folder)
   bk_snap_ok "$1"; bk_rel_ok "$2"; [[ -n $2 ]] || die "pick a file or folder"
@@ -938,14 +976,14 @@ bk_borg_backup() { # [--dry-run]
 }
 bk_borg_forget() { # [--dry-run]: only this job's archives, sf-<id>.<time>
   bk_keep || return 0
-  if [[ ${1:-} == --dry-run ]]; then bk_borg prune --lock-wait=600 --list "--glob-archives=sf-$ID.*" --dry-run "${BK_KEEP[@]}"; return; fi
-  bk_borg prune --lock-wait=600 --list "--glob-archives=sf-$ID.*" "${BK_KEEP[@]}" || return
+  if [[ ${1:-} == --dry-run ]]; then bk_borg prune --lock-wait=600 --list "--glob-archives=sf-$BK_OF.*" --dry-run "${BK_KEEP[@]}"; return; fi
+  bk_borg prune --lock-wait=600 --list "--glob-archives=sf-$BK_OF.*" "${BK_KEEP[@]}" || return
   [[ $PRUNE == with-retention ]] || return 0
   bk_borg compact --lock-wait=600
 }
 bk_borg_prune() { bk_borg compact --lock-wait=600; }
 bk_borg_check() { bk_check_words; bk_borg check --lock-wait=600 ${BK_WORDS[@]+"${BK_WORDS[@]}"}; }
-bk_borg_snapshots() { bk_borg list --json "--glob-archives=sf-$ID.*"; }
+bk_borg_snapshots() { bk_borg list --json "--glob-archives=sf-$BK_OF.*"; }
 bk_borg_ls() { # snapshot rel -> type, size, time and name of each child of that folder, at most @@LIST_MAX@@. Borg lists the whole
   # subtree, so only the direct children are kept here
   bk_snap_ok "$1"; bk_rel_ok "${2:-}"
@@ -971,7 +1009,7 @@ bk_borg_restore() { # snapshot rel target (a new folder): Borg extracts into the
 bk_kopia_who() { BK_WHO=("--override-username=sf-$ID" "--override-hostname=$BK_HOST" "--cache-directory=$BK_CACHE/kopia/$ID" --no-persist-credentials); }
 bk_kopia_storage() { # -> BK_STORAGE: where the repository is
   if [[ $REPO_KIND == host ]]; then
-    bk_ssh; BK_STORAGE=(sftp "--path=$REPO" "--host=$REPO_HOST" "--port=${REPO_PORT:-22}" --username=storageforge-deploy --external --ssh-command=ssh "--ssh-args=${BK_SSH[*]:1}")
+    bk_ssh; BK_STORAGE=(sftp --path=/ "--host=$REPO_HOST" "--port=${REPO_PORT:-22}" --username=storageforge-deploy --external --ssh-command=ssh "--ssh-args=${BK_SSH[*]:1}")
   else BK_STORAGE=(${KOPIA_STORAGE[@]+"${KOPIA_STORAGE[@]}"}); fi
 }
 bk_kopia_exists() { # connects this job's config file to the repository when it opens

@@ -190,6 +190,8 @@ MEDIUM = {
     'test_backup_jobs.CredsIn',                # the deploy script's copy of a backend's credentials into the job's root-only files, in bash
     'test_backup_jobs.Reload',                 # a rotated storage credential into the backup jobs that hold it, the rotation's scripts in bash
     'test_backup_jobs.RemovedInBash',          # what each tool's retention printed, read in bash as parse_retention reads it
+    'test_backup_hostkind.RepoServe',          # the repository host's forced command: one server per job, its conf read line by line, in bash
+    'test_backup_hostkind.HostProgram',        # a job into another host's repository, its routes, append-only and the retention job, in bash
     'test_folderwork.Worker',
     'test_storage_ops.Types',
     'test_updates.Script',

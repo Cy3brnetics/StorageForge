@@ -15,6 +15,9 @@ Kopia) and to serve their sources. Deploys install and update it; it is static, 
         pre | post | snap | unsnap | ping, rsync --server --daemon . (chrooted into the job's root: modules src and snap),
         git-upload-pack '<path>' (under the root only)
         hashes (hashes of the paths on stdin, under the root), stream-* (btrfs or ZFS snapshot streams of the root)
+  on the host that holds a backup job's repository, through that job key's forced command: whatever the command, the one server its
+  serve conf names (REPO_TOOL, read line by line and never run): rclone serve restic --stdio, rclone serve sftp --stdio (Kopia), or
+  borg serve kept to the repository folder (BK-08)
   on the receiving host of a send, through that send's own key's forced command (receive/<id>.conf, a signed deploy wrote it):
     storageforge-job --serve r<owner>-<hash> "recv-<verb> ..."   scriptkit.RECEIVE_KIT: nothing else, and no path from the sender
   restores, on the source host (run through storageforge-run):
@@ -165,8 +168,42 @@ stream_serve() { # "stream-<verb> [name] [parent]"
     *) die "not allowed: ${verb:0:40}" ;;
   esac
 }
+repo_load() { # id -> 0 when this host holds the repository of that backup job. Read line by line and never run, as recv_load reads a
+  # receive conf, so nothing in it can be a command; a serve conf without REPO_TOOL keeps serve_load's reader
+  local conf=$ETC/serve/$1.conf line
+  REPO_TOOL= REPO_ROOT= REPO_APPEND=0
+  [[ -f $conf ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      REPO_TOOL=*) REPO_TOOL=${line#REPO_TOOL=} ;; REPO_ROOT=*) REPO_ROOT=${line#REPO_ROOT=} ;; APPEND_ONLY=*) REPO_APPEND=${line#APPEND_ONLY=} ;;
+    esac
+  done <"$conf"
+  [[ -n $REPO_TOOL ]]
+}
+repo_serve() { # id "ssh command": exactly the server the conf names, in its folder, whatever the command asks. Kopia's sftp subsystem
+  # request, a shell, another folder: none of it is read, only logged
+  local asked=${2//[$'\n\r\t']/ }
+  case $REPO_TOOL in restic|borg|kopia) ;; *) die "job $1 has no repository server I know" ;; esac
+  [[ $REPO_ROOT == /?* && /$REPO_ROOT/ != */../* && /$REPO_ROOT/ != */./* && $REPO_ROOT != *$'\r'* ]] || die "job $1: its repository folder is not an absolute path without .."
+  [[ $REPO_APPEND =~ ^[01]$ ]] || die "job $1: its append-only setting is not 0 or 1"
+  if ((EUID == 0)) && command -v logger >/dev/null; then
+    logger -t storageforge-job -- "job $1: serves its $REPO_TOOL repository in $REPO_ROOT; the command asked for is not run: ${asked:0:80}"
+  fi
+  if [[ ! -e $REPO_ROOT ]]; then mkdir -p -- "$REPO_ROOT" && chmod 0700 -- "$REPO_ROOT" || die "could not make $REPO_ROOT"; fi
+  [[ -d $REPO_ROOT ]] || die "$REPO_ROOT is not a folder"
+  case $REPO_TOOL in
+    restic) command -v rclone >/dev/null || die "rclone is not installed on $(uname -n): apply the plan again, which installs it"
+      if ((REPO_APPEND)); then exec rclone serve restic --stdio --append-only "$REPO_ROOT"; else exec rclone serve restic --stdio "$REPO_ROOT"; fi ;;
+    kopia) command -v rclone >/dev/null || die "rclone is not installed on $(uname -n): apply the plan again, which installs it"
+      exec rclone serve sftp --stdio "$REPO_ROOT" ;;
+    borg) command -v borg >/dev/null || die "borg is not installed on $(uname -n): install it from the Toolbox"
+      if ((REPO_APPEND)); then exec borg serve "--restrict-to-path=$REPO_ROOT" "--restrict-to-repository=$REPO_ROOT" --append-only --umask=077
+      else exec borg serve "--restrict-to-path=$REPO_ROOT" "--restrict-to-repository=$REPO_ROOT" --umask=077; fi ;;
+  esac
+}
 serve() { # id "ssh command"
   if [[ $1 == r* ]]; then recv_serve "$1" "${2:-}"; exit $?; fi       # job ids start with p or x, and a send's with r
+  if repo_load "$1"; then repo_serve "$1" "${2:-}"; exit 2; fi        # a backup job's repository: one server, nothing else
   serve_load "$1"
   local cmd=${2:-} sv snap
   if ((COMPRESS_ONLY)); then
@@ -269,7 +306,7 @@ load() {
   SINGLE_FILE=0 COMPRESS= ARCHIVE_CODEC= COMPRESS_ON=source COMP_HOST= COMP_PORT=22 NIGHT= SNAP=0 HOOKS=0 REPORT_URL=; EXCLUDES=(); ONLY=(); ROUTES=()
   DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
   TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME=
-  KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0; KOPIA_STORAGE=()
+  KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0 RETAIN_OF=; KOPIA_STORAGE=()
   # shellcheck disable=SC1090
   source "$ETC/jobs/$1.conf"
   KEY=$ETC/jobs/$ID.key
@@ -946,6 +983,10 @@ unpack() { # id target -> extracts tar from stdin into target (a new folder unde
 
 # ── backup jobs: restic, Borg and Kopia, through the bk_* functions above. The runner is the host that holds the folder ──
 backup_load() { load "$1"; [[ $METHOD == backup ]] || die "job $ID is not a backup job"; bk_paths; }
+backup_reach() { # -> 0 when the repository can be reached: the first route that answers, for a repository on another host with routes.
+  # Otherwise 8, with why in BK_WHY
+  BK_WHY=; bk_route
+}
 backup_ready() { # -> 0 when the repository key is here, or why not on stdout
   [[ -r $BK_KEYFILE ]] && return 0
   echo "the repository key of job $ID is not on $(uname -n) ($BK_KEYFILE): apply the plan from StorageForge, which brings it from the vault"
@@ -966,6 +1007,7 @@ backup_tool_run() { # id [snapshot folder] -> the tool's backup, its output on s
   # snapshot looks like any other, and browse and restore find it there. The bind ends with the namespace, whatever happens
   backup_load "$1"
   if [[ -n ${2:-} ]]; then exec unshare --mount --propagation private -- "$SELF" bk-backup-ns "$1" "$2"; fi
+  backup_reach || exit 8
   bk backup
 }
 backup_tool_run_ns() { # id snapshot folder: only inside the namespace backup_tool_run made
@@ -973,12 +1015,15 @@ backup_tool_run_ns() { # id snapshot folder: only inside the namespace backup_to
   local snap=$2
   [[ $snap == */.storageforge-snap/"$ID" || $snap == */.storageforge-snap/"$ID"/* ]] && [[ -d $snap && ! -L $snap ]] || die "$snap is not a snapshot of job $ID"
   mount --bind -- "$snap" "$SRC" || die "could not show the snapshot at $SRC"
+  backup_reach || exit 8
   bk backup
 }
 backup_run() { # one run's backup and retention -> rc msg BYTES FILES (run_job did the window, the lock, pre and the snapshot)
   local out err bw
   bk_paths
   if ! msg=$(backup_ready); then rc=3; return; fi
+  if [[ -n $RETAIN_OF ]]; then msg="retention of job $RETAIN_OF"; rc=0; backup_retention || rc=$?; return 0; fi
+  if ! backup_reach; then rc=8 msg=$BK_WHY; return 0; fi
   if ! msg=$(backup_connect); then rc=3; return; fi
   bw=$(bwlimit); err=$(mktemp)
   emit transferring 0
@@ -997,6 +1042,7 @@ backup_run() { # one run's backup and retention -> rc msg BYTES FILES (run_job d
 }
 backup_retention() { # after a saved snapshot: this job's retention, and the space given back when it is time. Adds to msg
   local out rc=0 n
+  if ((APPEND_ONLY)); then msg+=" (append-only: retention runs on the repository host)"; return 0; fi
   if [[ $TOOL != kopia ]]; then       # Kopia applies its retention after each snapshot by itself
     bk_keep || return 0
     out=$(bk forget 2>&1) || rc=$?
@@ -1014,6 +1060,7 @@ backup_retention() { # after a saved snapshot: this job's retention, and the spa
 }
 backup_retention_dry() { # what retention would delete now, changing nothing: one line per snapshot
   local out rc=0 keeps id t n=0
+  if ((APPEND_ONLY)); then echo "append-only: this host cannot delete its own backups; retention runs on the repository host"; return 0; fi
   if [[ $TOOL != kopia ]] && ! bk_keep; then echo "retention keeps every snapshot: the repository only grows"; return 0; fi
   out=$(bk forget --dry-run 2>&1) || rc=$?
   ((rc == 0)) || { echo "the dry run of the retention failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')" >&2; return "$rc"; }
@@ -1029,6 +1076,8 @@ backup_dryrun() { # what the next run would read and what its retention would de
   bk_paths
   local why out rc=0
   why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  if [[ -n $RETAIN_OF ]]; then echo "the retention of job $RETAIN_OF, in its repository at $REPO"; backup_retention_dry; exit $?; fi
+  backup_reach || exit 8
   why=$(backup_connect) || { echo "$why" >&2; exit 3; }
   echo "would back up $SRC with $TOOL into $REPO"
   BK_BW=$(bwlimit)
@@ -1045,6 +1094,7 @@ backup_verify() { # the tool's check of the repository, as a verify run
   bk_paths
   local why out rc=0
   why=$(backup_ready) || { report 3 "$why"; exit 3; }
+  backup_reach || { report 8 "$BK_WHY"; exit 8; }
   why=$(backup_connect) || { report 3 "$why"; exit 3; }
   out=$(bk check 2>&1) || rc=$?
   if ((rc == 0)); then report 0 "the $TOOL repository at $REPO checks out$( ((CHECK_DATA)) && printf ', with %s%% of its data read' "$CHECK_DATA")"
@@ -1055,6 +1105,7 @@ backup_test() { # after an apply: the repository opens with the key the deploy b
   bk_paths
   local why st
   why=$(backup_ready) || { echo "$why" >&2; exit 1; }
+  backup_reach || exit 1
   st=$(bk exists) || exit 1
   case $st in
     opens) echo "the $TOOL repository at $REPO opens with the vault key $KEY_NAME" ;;
@@ -1067,6 +1118,7 @@ backup_init() { # id [--look]: the repository made when none is there, never ove
   backup_load "$1"
   local why
   why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  backup_reach || exit 8
   if [[ ${2:-} == --look ]]; then bk exists; exit $?; fi
   exec 9>"$LOCKS/storageforge-job-$ID.lock" || die "cannot open the job lock"
   flock -w 600 9 || die "a run of $ID has held its lock for ten minutes: apply again when it is done"
@@ -1080,6 +1132,9 @@ backup_forget() { # id [--dry-run]: the job's retention now, or what it would de
   backup_load "$1"
   local why out rc=0 n
   why=$(backup_ready) || { echo "$why" >&2; exit 3; }
+  if [[ ${2:-} == --dry-run ]] && ((APPEND_ONLY)); then backup_retention_dry; exit $?; fi
+  ((APPEND_ONLY)) && die "job $ID is append-only: this host cannot delete its own backups; retention runs on the repository host"
+  backup_reach || exit 8
   why=$(backup_connect) || { echo "$why" >&2; exit 3; }
   if [[ ${2:-} == --dry-run ]]; then backup_retention_dry; exit $?; fi
   exec 9>"$LOCKS/storageforge-job-$ID.lock" || die "cannot open the job lock"
