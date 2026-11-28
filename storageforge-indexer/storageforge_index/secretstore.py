@@ -9,7 +9,7 @@ signed runner's stdin, and rotated.
                  after the signed request: released for that host and that step, so a policy that names others refuses it and the
                  enclave writes the release into the audit log. The script writes it to /run/storageforge/secrets/NAME (memory, mode
                  600), where the step reads it, as it reads what `vault send-secret` writes there.
-                 A password a cloud-init template names is hashed here (sha512_crypt) and only its hash is sent, as NAME.crypt.
+                 A password a cloud-init template names is hashed here (sha512_crypt) and only its hash is sent, as .crypt.NAME.
     rotate       a new value, sent the same way to every host the secret was delivered to, into NAME.next; only when every host
                  has it is the vault row replaced and NAME.next moved over NAME. A host that does not take it leaves the old value in
                  place everywhere, as `rotate` leaves an SSH key when one host does not take the new one.
@@ -182,11 +182,13 @@ def given_value(text: str, lines: bool = False) -> str:
     these as they are, since the payload is base64."""
     text = (text or '').replace('\r\n', '\n')
     text = '\n'.join(line.rstrip('\r') for line in text.split('\n')).strip() if lines else text.strip()
+    if '\0' in text:
+        raise SecretError('a secret cannot contain a NUL character')
     if not lines:
         if not text or '\n' in text or len(text) > MAX_BYTES:
             raise SecretError('give the secret on stdin, as one line (or as several with --lines)')
         return text
-    if not text or '\0' in text or text.count('\n') >= MAX_LINES or len(text.encode()) > MAX_BYTES:
+    if not text or text.count('\n') >= MAX_LINES or len(text.encode()) > MAX_BYTES:
         raise SecretError(f'give the secret on stdin, as up to {MAX_LINES} lines and {MAX_BYTES} bytes, with no NUL')
     return text
 
@@ -381,7 +383,7 @@ def stream(db, host: str, wants: list[tuple], token: str | None = None):
     step, which the enclave checks against the secret's policy and writes up. 'file' sends the value as itself under its name, and so
     does 'repokey', which is recorded as plan-repokey so that rotate_plan leaves it alone, and so do 'run-repokey' and 'run', a backup
     job's key and credentials released for one run (BK-09), recorded as such at most once a day;
-    'pwhash' hashes it here with sha512-crypt and a fresh salt and sends only the hash, under NAME.crypt, so the cleartext of a
+    'pwhash' hashes it here with sha512-crypt and a fresh salt and sends only the hash, under .crypt.NAME, so the cleartext of a
     password a cloud-init template names never leaves the controller unless the same name is also wanted as a file."""
     from .vault import Vault
     order: list[tuple[str, str]] = []
@@ -413,7 +415,7 @@ def stream(db, host: str, wants: list[tuple], token: str | None = None):
                         if how & {'file', 'repokey', 'run-repokey', 'run'}:
                             pairs.append((name, value))
                         if 'pwhash' in how:
-                            pairs.append((name + '.crypt', sha512_crypt(value)))
+                            pairs.append(('.crypt.' + name, sha512_crypt(value)))
                         value = None
                         delivered(conn, name, host, step, 'plan-repokey' if 'repokey' in how else 'plan' if 'file' in how else
                                   'run-repokey' if 'run-repokey' in how else 'run' if 'run' in how else 'plan-hash')
@@ -439,7 +441,7 @@ def items_data(db, conn, plan: dict, mode: str) -> dict[str, dict]:
 # printf is a shell builtin and base64 reads a pipe, so the value is on no command line, and nothing here prints it.
 # No apostrophes: the script text is checked for values that could end a quoted word.
 BASH = r"""
-sf_secrets_in() { local line name b64 d=/run/storageforge/secrets n=0
+sf_secrets_in() { local line name b64 part d=/run/storageforge/secrets n=0
   ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
   [[ -t 0 ]] && return 0
   IFS= read -r -t 10 line || return 0
@@ -448,9 +450,12 @@ sf_secrets_in() { local line name b64 d=/run/storageforge/secrets n=0
   while IFS=" " read -r -t 10 name b64; do
     [[ $name == END ]] && break
     if [[ $name == REFUSED ]]; then conflict "StorageForge did not release the secret ${b64%% *} for this host: ${b64#* }"; continue; fi
-    if [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ || ! $b64 =~ ^[A-Za-z0-9+/]+=*$ ]]; then conflict "a secret on stdin was not in the expected form: skipped"; continue; fi
-    if (umask 077; printf "%s\n" "$b64" | base64 -d >"$d/$name.part") && mv -f -- "$d/$name.part" "$d/$name"; then n=$((n + 1))
-    else rm -f -- "$d/$name.part"; conflict "could not write the secret $name in $d"; fi
+    if [[ ! $name =~ ^(\.crypt\.)?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ || ! $b64 =~ ^[A-Za-z0-9+/]+=*$ ]]; then
+      conflict "a secret on stdin was not in the expected form: skipped"; continue
+    fi
+    part=$(mktemp "$d/.sf-secret-part.XXXXXXXX") || { conflict "could not stage the secret $name in $d"; continue; }
+    if (set -o pipefail; printf "%s\n" "$b64" | base64 -d >"$part") && mv -fT -- "$part" "$d/$name"; then n=$((n + 1))
+    else rm -f -- "$part"; conflict "could not write the secret $name in $d"; fi
   done
   b64=
   ((n)) && info "$n secret(s) from StorageForge written to $d (mode 600, in memory: gone at reboot)"

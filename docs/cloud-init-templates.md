@@ -138,7 +138,7 @@ A template holds a vault name and never a value. A user's password names a vault
 - **A script run on its own** (downloaded, or the Ansible export) uses what `vault send-secret NAME --host HOST --step STEP` left on the host, and hashes a password there with `openssl passwd -6`, reading it from its file on standard input. Without openssl that is a conflict.
 - **Where secrets are refused,** with the reason: Incus (anyone who may run `incus config show` reads an instance's cloud-init), Proxmox VE (its own options take a password only on the command line, and who can read a snippet is not proven until the lab shows it), Xen Orchestra (its config drive is readable by anyone who may read or export the VM) and TrueNAS (a secret reaches a host only on the signed runner's standard input, which TrueNAS does not take). The Terraform and OpenTofu export leaves those parts out and names the vault secret in a comment.
 - **What stays.** The seed holds a password's hash and a file's contents, readable by root on the hypervisor or in the new root only, and the guest keeps its user-data in `/var/lib/cloud/instances/*/user-data.txt` (root only).
-- A password's secret name is at most 58 characters, so its hash fits beside it as `NAME.crypt`.
+- A password's secret name follows the usual 64-character limit. Generated hashes use the reserved filename `.crypt.NAME`.
 
 [Secrets for plan steps](secrets.md#in-a-cloud-init-template) has the rest: how a release is recorded, rotation, and policies.
 

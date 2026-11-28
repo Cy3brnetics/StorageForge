@@ -24,8 +24,8 @@ Slots. A value that exists only where the step runs is written as a marker, @@SF
     os-mounts-more  os-install with a template that has mounts: the same filesystems, each after a comma, joining the template's list
     os-network      os-install: this host's network, as network-config
     pwhash:NAME     a template user's password: the sha512-crypt hash of vault secret NAME. An apply hashes it in the controller and sends
-                    only the hash (NAME.crypt, secretstore.stream); a script run on its own finds the cleartext vault send-secret left
-                    and hashes it on the host with openssl, from the file on its stdin. A cleartext newer than NAME.crypt wins: the
+                    only the hash (.crypt.NAME, secretstore.stream); a script run on its own finds the cleartext vault send-secret left
+                    and hashes it on the host with openssl, from the file on its stdin. A cleartext newer than .crypt.NAME wins: the
                     hash an apply left stays in /run until reboot, and must not outlive a value sent or rotated after it
     b64:NAME        a template file's contents: vault secret NAME as it is stored (the delivery's newline taken off), in base64
 
@@ -148,7 +148,6 @@ MAX_BODY = 64 * 1024                # the canonical JSON of a body
 MAX_RENDERED = 64 * 1024            # user-data and network-config together: the Ansible export carries them in one argv string
 MAX_RENDERED_OS_INSTALL = 56 * 1024     # the same for an OS install, whose Ansible task carries an install function four times vm-create's
 SECRET_NAME = names.SECRET         # a vault secret a template names for a password or a file: never its value
-PWHASH_NAME_MAX = 58                # a password's hash reaches the host as NAME.crypt, and sf_secrets_in takes names of at most 64
 BODY_FIELDS = ('schema', 'note', 'hostname', 'users', 'packages', 'package_update', 'package_upgrade', 'timezone', 'locale', 'ntp_servers',
                'write_files', 'runcmd', 'bootcmd', 'mounts', 'swap', 'growpart', 'network', 'power_state', 'params', 'extra')
 LABEL = r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
@@ -488,9 +487,6 @@ def _users(c, us, vault_keys) -> list:
             if not isinstance(pw, str) or not SECRET_NAME.fullmatch(pw):
                 c.err(f'Users, {name}: {pw!r} is not a vault secret name (a letter or digit, then letters, digits, . _ -, at most 64)')
                 pw = ''
-            elif len(pw) > PWHASH_NAME_MAX:
-                c.err(f'Users, {name}: the vault secret of a password has a name of at most {PWHASH_NAME_MAX} characters, so its hash '
-                      'reaches the host beside it as NAME.crypt')
         elif sudo == 'password':
             c.err(f'Users, {name}: sudo with a password needs the user\'s password from the vault')
         keys = []
@@ -1310,15 +1306,17 @@ sf_ci_fill() { # FILE [SLOT=VALUE]...: each slot of FILE filled, by cutting at i
       pwhash:*|b64:*) # a vault secret: from the file the deploy released, or vault send-secret wrote. Read by redirection, never on a command line, and never printed
         n=${mark#*:}
         [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { sf_ci_why="the slot $mark does not name a vault secret: nothing was written"; return 1; }
-        if [[ $mark == pwhash:* && -s $sd/$n.crypt && ! ( -s $sd/$n && $sd/$n -nt $sd/$n.crypt ) ]]; then # a hash an apply left, unless vault send-secret or a rotation wrote the cleartext since
-          IFS= read -r val <"$sd/$n.crypt" || :
+        if [[ $mark == pwhash:* && -s $sd/.crypt.$n && ! ( -s $sd/$n && $sd/$n -nt $sd/.crypt.$n ) ]]; then # a hash an apply left, unless vault send-secret or a rotation wrote the cleartext since
+          IFS= read -r val <"$sd/.crypt.$n" || :
         elif [[ ! -s $sd/$n ]]; then
           sf_ci_why="vault secret $n is not on this host: an apply from StorageForge brings it; to run this script on its own, send it first with vault send-secret $n --host HOST --step ${sf_ci_step:-vm-create}"; return 1
         elif [[ $mark == pwhash:* ]]; then
           command -v openssl >/dev/null || { sf_ci_why="vault secret $n is on this host as itself, as vault send-secret leaves it, and there is no openssl to hash it: install openssl, or apply the plan from StorageForge, which sends only its hash"; return 1; }
           val=$(openssl passwd -6 -stdin <"$sd/$n" 2>/dev/null) || { sf_ci_why="openssl could not hash vault secret $n: nothing was written"; return 1; }
         else
-          IFS= read -r -d '' raw <"$sd/$n" || :
+          if IFS= read -r -d '' raw <"$sd/$n"; then
+            sf_ci_why="vault secret $n contains a NUL character: nothing was written"; return 1
+          fi
           raw=${raw%$'\n'}
           val=$(printf '%s' "$raw" | base64 -w0); raw=''
         fi

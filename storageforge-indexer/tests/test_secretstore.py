@@ -289,7 +289,7 @@ class Lines(Db):
     def test_the_rule_is_in_the_store(self):
         self.assertEqual(secretstore.given_value('a = 1\r\nb = 2\r\n', lines=True), 'a = 1\nb = 2')
         self.assertEqual(secretstore.given_value('  tskey-one \n'), 'tskey-one')
-        for text, lines in (('a\nb', False), ('', True), ('\n\n', True), ('a = 1\nb = \x00', True), ('x' * 4097, False),
+        for text, lines in (('a\nb', False), ('', True), ('\n\n', True), ('a = 1\nb = \x00', True), ('a\x00b', False), ('x' * 4097, False),
                             ('x\n' * 33, True), ('é' * 2049, True)):
             with self.assertRaises(secretstore.SecretError, msg=repr(text[:20])):
                 secretstore.given_value(text, lines=lines)

@@ -3,7 +3,7 @@
 A template names a vault secret for a user's password or a file's contents and never holds a value. The renderer writes a slot in its
 place (pwhash:NAME, b64:NAME) and says which secrets the files need and how (Rendered.secrets). changes.SECRETS_OF hands them to
 secretstore.plan_secrets with their how, and stream() releases each for its host and step: a password is hashed in the controller with
-sha512-crypt and only the hash is sent (as NAME.crypt); a file secret is sent as itself. On the host the slot filler reads them from
+sha512-crypt and only the hash is sent (as .crypt.NAME); a file secret is sent as itself. On the host the slot filler reads them from
 /run/storageforge/secrets; a script run on its own finds the cleartext vault send-secret left and hashes it with openssl. Incus, Proxmox
 (snippets until the lab shows who reads them, and its own options) and Xen Orchestra refuse a template with a secret; the Terraform
 export leaves it out.
@@ -120,11 +120,11 @@ class Template(unittest.TestCase):
         self.assertEqual(r.secrets, [('web-admin-pw', 'pwhash'), ('app-token', 'file')])
 
     def test_names_and_their_limits(self):
-        ok = ci.check({'users': [{'name': 'deploy', 'password_secret': 'p' * 58}]})[0]
-        self.assertEqual(ok['users'][0]['password_secret'], 'p' * 58)
+        ok = ci.check({'users': [{'name': 'deploy', 'password_secret': 'p' * 64}]})[0]
+        self.assertEqual(ok['users'][0]['password_secret'], 'p' * 64)
         with self.assertRaises(ci.TemplateError) as e:
-            ci.check({'users': [{'name': 'deploy', 'password_secret': 'p' * 59}]})
-        self.assertIn('at most 58 characters', str(e.exception))
+            ci.check({'users': [{'name': 'deploy', 'password_secret': 'p' * 65}]})
+        self.assertIn('at most 64', str(e.exception))
         self.assertEqual(ci.check({'write_files': [{'path': '/x', 'content_secret': 'f' * 64}]})[0]['write_files'][0]['content_secret'], 'f' * 64)
         for bad in ({'users': [{'name': 'deploy', 'password_secret': '../x'}]}, {'write_files': [{'path': '/x', 'content_secret': 'a b'}]},
                     {'write_files': [{'path': '/x', 'content_secret': 'f' * 65}]}):
@@ -213,7 +213,7 @@ class SlotsInBash(unittest.TestCase):
 
     def test_a_hash_from_the_controller_and_a_file_as_it_is_stored(self):
         h = secretstore.sha512_crypt('pw')
-        (self.secrets / 'web-pw.crypt').write_text(h + '\n')
+        (self.secrets / '.crypt.web-pw').write_text(h + '\n')
         (self.secrets / 'tok').write_text('x&y/z\\& tok=\n')          # as payload() delivers it: the value and a newline
         r = self.fill(b'a @@SF:pwhash:web-pw@@ b @@SF:b64:tok@@ c\n')
         self.assertEqual(r.stdout, 'done\n', r.stderr)
@@ -240,18 +240,18 @@ class SlotsInBash(unittest.TestCase):
     def test_the_controller_hash_comes_first(self):
         h = secretstore.sha512_crypt('pw')
         (self.secrets / 'web-pw').write_text('something else\n')
-        (self.secrets / 'web-pw.crypt').write_text(h + '\n')
+        (self.secrets / '.crypt.web-pw').write_text(h + '\n')
         os.utime(self.secrets / 'web-pw', (1_000_000, 1_000_000))
         self.assertEqual(self.fill(b'@@SF:pwhash:web-pw@@').stdout, 'done\n')
         self.assertEqual((self.tmp / 'f').read_text(), h, 'an apply sent the hash after the cleartext: the hash is used')
 
     def test_a_cleartext_sent_after_the_hash_wins(self):
-        """An apply left web-pw.crypt in /run; then the secret was rotated and vault send-secret wrote web-pw. A script run on its own
+        """An apply left .crypt.web-pw in /run; then the secret was rotated and vault send-secret wrote web-pw. A script run on its own
         must hash the new value, not fill the seed with the hash of the old one."""
         if not shutil.which('openssl'):
             self.skipTest('no openssl here')
-        (self.secrets / 'web-pw.crypt').write_text(secretstore.sha512_crypt('old') + '\n')
-        os.utime(self.secrets / 'web-pw.crypt', (1_000_000, 1_000_000))
+        (self.secrets / '.crypt.web-pw').write_text(secretstore.sha512_crypt('old') + '\n')
+        os.utime(self.secrets / '.crypt.web-pw', (1_000_000, 1_000_000))
         (self.secrets / 'web-pw').write_text('new\n')
         r = self.fill(b'@@SF:pwhash:web-pw@@')
         self.assertEqual(r.stdout, 'done\n', r.stderr)
@@ -273,8 +273,27 @@ class SlotsInBash(unittest.TestCase):
                 self.assertIn('conflict: vault secret gone is not on this host', r.stdout)
                 self.assertIn('vault send-secret gone', r.stdout)
 
+    def test_a_fresh_script_ignores_the_legacy_hash_filename(self):
+        (self.secrets / 'web-pw.crypt').write_text(secretstore.sha512_crypt('old') + '\n')
+        result = self.fill(b'hashed_passwd: @@SF:pwhash:web-pw@@\n')
+        self.assertIn('vault secret web-pw is not on this host', result.stdout)
+
+    def test_multiline_secret_keeps_its_bytes_except_the_delivery_newline(self):
+        value = b'first\nsecond\n'
+        (self.secrets / 'token').write_bytes(value + b'\n')
+        result = self.fill(b'@@SF:b64:token@@')
+        self.assertEqual(result.stdout, 'done\n', result.stderr)
+        self.assertEqual(base64.b64decode((self.tmp / 'f').read_bytes()), value)
+
+    def test_a_legacy_secret_with_nul_leaves_the_template_unfilled(self):
+        (self.secrets / 'token').write_bytes(b'left\0right\n')
+        data = b'content: @@SF:b64:token@@\n'
+        result = self.fill(data)
+        self.assertIn('contains a NUL character', result.stdout)
+        self.assertEqual((self.tmp / 'f').read_bytes(), data)
+
     def test_a_hash_out_of_its_form_is_refused(self):
-        (self.secrets / 'p.crypt').write_text('not a hash\n')
+        (self.secrets / '.crypt.p').write_text('not a hash\n')
         r = self.fill(b'@@SF:pwhash:p@@')
         self.assertIn('not in its form', r.stdout)
 
@@ -325,9 +344,9 @@ class Delivery(Base):
         plan = self.saved(test_vm.task(cloudinit='web-base'))
         self.assertNotIn('data', self.items(plan, 'report')[0], 'a report carries none')
         got = self.payload(plan)
-        self.assertEqual(sorted(got), ['app-token', 'web-admin-pw.crypt'], 'the cleartext of a password is never sent')
+        self.assertEqual(sorted(got), ['.crypt.web-admin-pw', 'app-token'], 'the cleartext of a password is never sent')
         self.assertEqual(got['app-token'], self.tok + '\n')
-        h = got['web-admin-pw.crypt'].rstrip('\n')
+        h = got['.crypt.web-admin-pw'].rstrip('\n')
         self.assertRegex(h, CRYPT)
         self.assertEqual(secretstore.sha512_crypt(self.pw, setting=f'$6${crypt_salt(h)}'), h)
         self.assertNotIn(self.pw, json.dumps(got))
@@ -339,13 +358,29 @@ class Delivery(Base):
         store.save(self.conn, 'shared', {'users': [{'name': 'deploy', 'password_secret': 'app-token'}],
                                          'write_files': [{'path': '/etc/x', 'content_secret': 'app-token'}]}, 'ann')
         got = self.payload(self.saved(test_vm.task(cloudinit='shared')))
-        self.assertEqual(sorted(got), ['app-token', 'app-token.crypt'])
+        self.assertEqual(sorted(got), ['.crypt.app-token', 'app-token'])
+
+    def test_hash_and_raw_secret_keep_distinct_names_through_delivery(self):
+        name = 'p' * 64
+        raw_name = 'web-admin-pw.crypt'
+        self.v.store_credential(name, 'secret', self.pw, made={'origin': 'given'})
+        self.v.store_credential(raw_name, 'secret', self.tok, made={'origin': 'given'})
+        wants = [('web-admin-pw', 'vm-create', 'pwhash'), (raw_name, 'vm-create', 'file'), (name, 'vm-create', 'pwhash')]
+        for order, entries in enumerate((wants, wants[::-1])):
+            d = Path(self.tmp) / f'delivery-{order}'
+            data = b''.join(secretstore.stream(self.db, 'kvm', entries))
+            run = subprocess.run(['bash', '-c', g.VM_HARNESS + 'SECRETS_STDIN=1\n' + secretstore.BASH],
+                                 input=data, capture_output=True, timeout=30, env={**os.environ, 'SF_SECRET_DIR': str(d)})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual((d / raw_name).read_text(), self.tok + '\n')
+            for hash_name in ('web-admin-pw', name):
+                self.assertRegex((d / ('.crypt.' + hash_name)).read_text().strip(), CRYPT)
 
     def test_a_secret_its_policy_does_not_release_is_refused_in_the_run(self):
         self.v.store_credential('web-admin-pw', 'secret', self.pw, policy={'steps': ['vm-create'], 'hosts': ['elsewhere']}, made={'origin': 'given'})
         data = b''.join(self.items(self.saved(test_vm.task(cloudinit='web-base')), 'apply')[0]['data']).decode()
         self.assertIn('REFUSED web-admin-pw its policy does not name this host or step', data)
-        self.assertNotIn('web-admin-pw.crypt', data)
+        self.assertNotIn('.crypt.web-admin-pw', data)
 
     def test_shares_still_hand_stream_two_words(self):
         data = b''.join(secretstore.stream(self.db, 'kvm', [('app-token', 'vm-create')])).decode()
@@ -390,7 +425,7 @@ class Seed(Base):
         r = subprocess.run(['bash', '-c', g.VM_HARNESS + 'SECRETS_STDIN=1\n' + secretstore.BASH], input=data, capture_output=True, timeout=60,
                            env={**os.environ, 'SF_SECRET_DIR': str(d)})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(p.name for p in d.iterdir()), ['app-token', 'web-admin-pw.crypt'])
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ['.crypt.web-admin-pw', 'app-token'])
         return d
 
     def check_seed(self, fake: Path, pw: str):
@@ -421,7 +456,7 @@ class Seed(Base):
         plan = self.saved(test_vm.task(cloudinit='web-base'))
         d = Path(self.tmp) / 'sent'
         d.mkdir(mode=0o700)
-        (d / 'web-admin-pw').write_text(self.pw + '\n')      # what vault send-secret writes: the cleartext, never NAME.crypt
+        (d / 'web-admin-pw').write_text(self.pw + '\n')      # what vault send-secret writes: the cleartext, never .crypt.NAME
         (d / 'app-token').write_text(self.tok + '\n')
         r, fake, _ = self.run_step(plan['tasks'][0], d)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -460,7 +495,7 @@ class NowhereElse(Base):
         d = Path(self.tmp) / 'secrets'
         run = subprocess.run(['bash', '-c', g.VM_HARNESS + 'SECRETS_STDIN=1\n' + secretstore.BASH], input=data, capture_output=True, timeout=60,
                              env={**os.environ, 'SF_SECRET_DIR': str(d)})
-        h = (d / 'web-admin-pw.crypt').read_text().strip()
+        h = (d / '.crypt.web-admin-pw').read_text().strip()
         places['run output'] = run.stdout.decode() + run.stderr.decode()
         seed = Seed.run_step(self, plan['tasks'][0], d)[0]
         places['step output'] = seed.stdout + seed.stderr          # what deploy.run keeps as deploy_runs.output
