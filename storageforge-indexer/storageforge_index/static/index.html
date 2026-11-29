@@ -9,33 +9,42 @@
 <link rel="stylesheet" href="/components.css">
 <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="sf-shell sf-main-shell">
 <a class="skip" href="#stage" data-skip="stage">Skip to the view</a><a class="skip" href="#panel" data-skip="panel">Skip to the panel</a>
+  <aside class="sf-sidebar" data-here="main" aria-label="Workspace navigation">
+    <div class="sf-context">
+    <nav class="tabs rail" role="tablist" aria-label="Panels" aria-orientation="vertical">
+      <span class="rgroup" aria-hidden="true">Inspect</span>
+      <button type="button" role="tab" data-tab="details" id="tabbtn-details" aria-controls="tab-details" title="Details of the selection" aria-label="Details of the selection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span class="lbl">Details</span></button>
+      <button type="button" role="tab" data-tab="search" id="tabbtn-search" aria-controls="tab-search" title="File search results" aria-label="File search results"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg><span class="lbl">Search</span><span id="nres" class="cnt"></span></button>
+      <button type="button" role="tab" data-tab="notifications" id="tabbtn-notifications" aria-controls="tab-notifications" title="Notifications: everything that wants attention, most critical first" aria-label="Notifications: everything that wants attention, most critical first"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4z"/><path d="M10 21h4"/></svg><span class="lbl">Notify</span><span id="ncrit" class="cnt"></span></button>
+      <span class="rgroup" aria-hidden="true">Plan</span>
+      <button type="button" role="tab" data-tab="changes" id="tabbtn-changes" aria-controls="tab-changes" title="Staged changes: folders, btrfs, mounts, drives" aria-label="Staged changes: folders, btrfs, mounts, drives"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="lbl">Changes</span></button>
+      <button type="button" role="tab" data-tab="moves" id="tabbtn-moves" aria-controls="tab-moves" title="Data moves with rsync" aria-label="Data moves with rsync"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg><span class="lbl">Moves</span></button>
+      <button type="button" role="tab" data-tab="deploy" id="tabbtn-deploy" aria-controls="tab-deploy" title="Deployments and scheduled cron tasks" aria-label="Deployments and scheduled cron tasks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></svg><span class="lbl">Deploy</span></button>
+      <button type="button" role="tab" data-tab="jobs" id="tabbtn-jobs" aria-controls="tab-jobs" title="Scan jobs and scan access" aria-label="Scan jobs and scan access"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v4h-4"/></svg><span class="lbl">Scans</span><span id="naccess" class="cnt"></span></button>
+      <span class="rgroup" aria-hidden="true">Estate</span>
+      <button type="button" role="tab" data-tab="infra" id="tabbtn-infra" aria-controls="tab-infra" title="Workloads, containers, toolbox, networks and exposure" aria-label="Workloads, containers, toolbox, networks and exposure"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="lbl">Infra</span></button>
+      <button type="button" role="tab" data-tab="git" id="tabbtn-git" aria-controls="tab-git" title="Git repositories and their copies" aria-label="Git repositories and their copies"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-8 4-11 8.5"/></svg><span class="lbl">Git</span></button>
+      <button type="button" role="tab" data-tab="rebuild" id="tabbtn-rebuild" aria-controls="tab-rebuild" title="Host configurations, second OS install and desktop profiles" aria-label="Host configurations, second OS install and desktop profiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/></svg><span class="lbl">Rebuild</span></button>
+      <button type="button" role="tab" data-tab="copies" id="tabbtn-copies" aria-controls="tab-copies" title="Likely copies and cold data" aria-label="Likely copies and cold data"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg><span class="lbl">Cleanup</span></button>
+    </nav>
+    <button type="button" id="railmore" class="railmore" aria-hidden="true" tabindex="-1" title="More panels below: scroll the list" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+    </div>
+  </aside>
+<div class="sf-workspace">
 <header class="bar">
-  <div class="brand"><svg width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect x="2" y="3" width="24" height="6" rx="1.5" class="t1"/><rect x="2" y="11" width="24" height="6" rx="1.5" class="t2"/><rect x="2" y="19" width="24" height="6" rx="1.5" class="t3"/></svg><b>StorageForge</b><span id="sitename" class="sitename" hidden></span><span id="sfversion" class="sfversion" hidden></span></div>
+  <span id="sitename" class="sitename" hidden></span><span id="sfversion" class="sfversion" hidden></span>
   <div id="viewmode" class="seg" role="group" aria-label="View"><button type="button" data-mode="topo" title="Edit what you own: tiers, protection, links and exports. The design of each host, as a table of its disks, pools and mounts" aria-pressed="true">Topology</button><button type="button" data-mode="graph" title="Explore how hosts, pools, mounts and links relate, and where copies of files are. Look here, edit in Topology" aria-pressed="false">Graph</button><button type="button" data-mode="tasks" title="Build storage tasks from blocks: backups, snapshots, syncs and scrubs, as one script" aria-pressed="false">Tasks</button><button type="button" data-mode="map" title="See networks, listeners, firewalls and workloads across hosts, and who can reach what" aria-pressed="false">Map</button><button type="button" data-mode="scan" title="What the network scanner found, which is the one thing here that sends packets" aria-pressed="false">Scan</button></div>
   <label class="field"><span>Host</span><select id="host"><option value="">All hosts</option></select></label>
   <form id="searchform" class="search" role="search"><input id="q" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf  ( / )" aria-label="Search files across hosts" autocomplete="off"></form>
-  <button id="threatbanner" type="button" class="threat sec-unknown" hidden></button>
-  <button id="notifchip" type="button" class="threat nt-none" hidden></button>
   <div class="actions">
+      <label id="sessfield" class="field" title="How long a sign-in lasts (changing it asks for your password)" hidden><span>Session</span><select id="sesslen" aria-label="Session length"><option value="30">30 min</option><option value="60">1 h</option><option value="120">2 h</option><option value="240">4 h</option><option value="480">8 h</option></select></label>
     <div id="graphsub" class="seg" role="group" aria-label="Graph view" hidden><button type="button" data-sub="files">Files</button><button type="button" data-sub="structure">Structure</button></div>
     <label id="hopsfield" class="field"><span>Focus</span><select id="hops"><option value="1">1 hop</option><option value="2" selected>2 hops</option><option value="3">3 hops</option></select></label>
     <button id="reset" type="button" class="btn">Show all</button>
     <button id="export" type="button" class="btn">Export .canvas</button>
     <button id="cmdk" type="button" class="btn ghost" title="Find a page, a panel or an action ( Ctrl+K )">Commands</button>
-    <button id="hmore" type="button" class="btn ghost hmore" aria-expanded="false" aria-controls="hextra">More</button>
-    <span id="hextra" class="hextra">
-      <a id="toplanner" class="btn" href="/planner">Planner</a>
-      <a id="tomanage" class="btn" href="/manage">Manage</a>
-      <a id="tosecurity" class="btn" href="/security">Security</a>
-      <a id="toworkloads" class="btn" href="/workloads">Workloads</a>
-      <a id="tologs" class="btn" href="/logs">Logs</a>
-      <a id="toadmin" class="btn" href="/admin">Admin</a>
-      <label id="sessfield" class="field" title="How long a sign-in lasts (changing it asks for your password)" hidden><span>Session</span><select id="sesslen" aria-label="Session length"><option value="30">30 min</option><option value="60">1 h</option><option value="120">2 h</option><option value="240">4 h</option><option value="480">8 h</option></select></label>
-      <button id="prefs" type="button" class="btn ghost" title="Theme, density and motion, kept in this browser">Preferences</button>
-    </span>
-    <button id="lock" type="button" class="btn ghost" title="Sign out">Sign out</button>
   </div>
 </header>
 
@@ -247,25 +256,9 @@ storageforge-index graph import --blueprint atlas.json</pre>
       </div>
     </div>
     </div>
-    <nav class="tabs rail" role="tablist" aria-label="Panels" aria-orientation="vertical">
-      <span class="rgroup" aria-hidden="true">Inspect</span>
-      <button type="button" role="tab" data-tab="details" id="tabbtn-details" aria-controls="tab-details" title="Details of the selection" aria-label="Details of the selection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span class="lbl">Details</span></button>
-      <button type="button" role="tab" data-tab="search" id="tabbtn-search" aria-controls="tab-search" title="File search results" aria-label="File search results"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg><span class="lbl">Search</span><span id="nres" class="cnt"></span></button>
-      <button type="button" role="tab" data-tab="notifications" id="tabbtn-notifications" aria-controls="tab-notifications" title="Notifications: everything that wants attention, most critical first" aria-label="Notifications: everything that wants attention, most critical first"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4z"/><path d="M10 21h4"/></svg><span class="lbl">Notify</span><span id="ncrit" class="cnt"></span></button>
-      <span class="rgroup" aria-hidden="true">Plan</span>
-      <button type="button" role="tab" data-tab="changes" id="tabbtn-changes" aria-controls="tab-changes" title="Staged changes: folders, btrfs, mounts, drives" aria-label="Staged changes: folders, btrfs, mounts, drives"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="lbl">Changes</span></button>
-      <button type="button" role="tab" data-tab="moves" id="tabbtn-moves" aria-controls="tab-moves" title="Data moves with rsync" aria-label="Data moves with rsync"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg><span class="lbl">Moves</span></button>
-      <button type="button" role="tab" data-tab="deploy" id="tabbtn-deploy" aria-controls="tab-deploy" title="Deployments and scheduled cron tasks" aria-label="Deployments and scheduled cron tasks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></svg><span class="lbl">Deploy</span></button>
-      <button type="button" role="tab" data-tab="jobs" id="tabbtn-jobs" aria-controls="tab-jobs" title="Scan jobs and scan access" aria-label="Scan jobs and scan access"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v4h-4"/></svg><span class="lbl">Scans</span><span id="naccess" class="cnt"></span></button>
-      <span class="rgroup" aria-hidden="true">Estate</span>
-      <button type="button" role="tab" data-tab="infra" id="tabbtn-infra" aria-controls="tab-infra" title="Workloads, containers, toolbox, networks and exposure" aria-label="Workloads, containers, toolbox, networks and exposure"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="lbl">Infra</span></button>
-      <button type="button" role="tab" data-tab="git" id="tabbtn-git" aria-controls="tab-git" title="Git repositories and their copies" aria-label="Git repositories and their copies"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-8 4-11 8.5"/></svg><span class="lbl">Git</span></button>
-      <button type="button" role="tab" data-tab="rebuild" id="tabbtn-rebuild" aria-controls="tab-rebuild" title="Host configurations, second OS install and desktop profiles" aria-label="Host configurations, second OS install and desktop profiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/></svg><span class="lbl">Rebuild</span></button>
-      <button type="button" role="tab" data-tab="copies" id="tabbtn-copies" aria-controls="tab-copies" title="Likely copies and cold data" aria-label="Likely copies and cold data"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg><span class="lbl">Cleanup</span></button>
-    </nav>
-    <button type="button" id="railmore" class="railmore" aria-hidden="true" tabindex="-1" title="More panels below: scroll the list" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
   </aside>
 </main>
+</div>
 
 <script src="/session.js"></script>
 <script src="/kernel.js"></script>

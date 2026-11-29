@@ -706,7 +706,12 @@ function showTab(name) {
     b.classList.toggle('on', on); b.setAttribute('aria-selected', on);
     b.tabIndex = on ? 0 : -1;                                              // one stop in the rail: arrow keys move inside it
     if (!on) return;
-    b.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });        // a panel opened from a link must not sit below the fold of the rail
+    // Scroll only the rail. scrollIntoView also moves Chromium's starting point for Tab past the skip links.
+    const item = b.getBoundingClientRect(), rail = railEl.getBoundingClientRect();
+    railEl.scrollBy({
+      left: Math.min(0, item.left - rail.left) + Math.max(0, item.right - rail.right),
+      top: Math.min(0, item.top - rail.top) + Math.max(0, item.bottom - rail.bottom),
+    });
     $('#ptitle').textContent = b.querySelector('.lbl').textContent;
     let g = b.previousElementSibling;
     while (g && !g.classList.contains('rgroup')) g = g.previousElementSibling;
@@ -744,7 +749,7 @@ function showTab(name) {
   routeSync();
 }
 /* The rail scrolls with its scrollbar hidden, so a fade and a chevron say that more of it is out of sight (UX-01). */
-const railEl = $('.rail'), railMore = $('#railmore'), railNarrow = matchMedia('(max-width: 900px)');
+const railEl = $('.rail'), railMore = $('#railmore'), railNarrow = matchMedia('(max-width: 1000px)');
 function railHint() {
   const h = railNarrow.matches;
   const pos = h ? railEl.scrollLeft : railEl.scrollTop, size = h ? railEl.scrollWidth : railEl.scrollHeight, view = h ? railEl.clientWidth : railEl.clientHeight;
@@ -764,7 +769,7 @@ document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('cli
 
 /* ── side panel: collapse and resize, remembered per browser ─────── */
 const panel = $('#panel');
-const PW = { min: 300, def: 380, max: () => Math.max(300, Math.min(760, innerWidth - 420)) };
+const PW = { min: 300, def: 380, max: () => Math.max(300, Math.min(760, (document.querySelector('.sf-workspace')?.clientWidth || innerWidth) - 360)) };
 const prefs = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch { /* storage blocked: the default is fine */ } return null; };
 /* A panel that is about one host carries its own picker (UX-07), instead of telling a person to look at the top of the page. Choosing sets the page's
    host, as the one at the top does, and draws the panel again. `preferred` is the host to start on: the one with the most to look at. */
@@ -1043,11 +1048,6 @@ function applyPermissions(me) {          // only hides what would answer 403: th
   });
   railHint();                              // fewer tabs for this account: the rail may now fit
   $('#searchform').hidden = !can('search.files');
-  if ($('#tomanage')) $('#tomanage').hidden = !can('devices.view');
-  if ($('#tosecurity')) $('#tosecurity').hidden = !can('security.view');
-  if ($('#toworkloads')) $('#toworkloads').hidden = !can('workloads.view');
-  if ($('#tologs')) $('#tologs').hidden = !can('hostlogs.view');
-  if ($('#toadmin')) $('#toadmin').hidden = !(can('keys.view') || can('audit.view') || can('users.manage'));
   if ($('#scans-sub-access')) $('#scans-sub-access').hidden = !can('keys.view');
   if ($('#deploy-sub-schedule')) $('#deploy-sub-schedule').hidden = !can('plans.view');
   if ($('#rebuild-sub-os2')) $('#rebuild-sub-os2').hidden = !can('plans.view');
@@ -1074,7 +1074,7 @@ async function loadHosts() {
   sel.value = S.host;
 }
 document.addEventListener('sf:scan', () => { afterScanRefresh(false); });
-$('#host').addEventListener('change', () => { $('#toplanner').href = '/planner' + ($('#host').value ? `#overview@${encodeURIComponent($('#host').value)}` : ''); });
+$('#host').addEventListener('change', () => { const link = $('#toplanner'); if (link) link.href = '/planner' + ($('#host').value ? `#overview@${encodeURIComponent($('#host').value)}` : ''); });
 $('#host').addEventListener('change', async () => { S.host = $('#host').value; S.focus = null; S.selected = null; S.byId = new Map(); T.sel = null; routeSync(); await Promise.all([loadGraph(), loadDesigns()]); });
 $('#hops').addEventListener('change', () => { S.hops = Number($('#hops').value); if (S.focus) applyFocus(); });
 $('#reset').addEventListener('click', () => { for (const n of S.nodes) n.fixed = false; alpha = 0.5; setFocus(null); S.selected = null; renderSummary(); fit(); });
@@ -1095,8 +1095,11 @@ function alertPanel(msg) { showTab('details'); $('#summary').prepend(text('p', m
 let user = null;
 function setUser(name, me = null) {
   user = name; sfUserName = name || '';
-  $('#lock').textContent = name ? `Sign out ${name}` : 'Sign in';
-  $('#lock').classList.toggle('locked', !name);
+  const lock = $('#lock');
+  if (lock) {
+    lock.textContent = name ? `Sign out ${name}` : 'Sign in';
+    lock.classList.toggle('locked', !name);
+  }
   $('#sessfield').hidden = !name;
   if (me) { $('#sesslen').value = String(me.session_minutes); sfSessionEnds(me.session_ends); }
 }
@@ -1113,15 +1116,7 @@ $('#sesslen').addEventListener('change', async (ev) => {
     if (!/Sign in/.test(err.message)) notify(err.message, 'error');
   }
 });
-$('#lock').addEventListener('click', sfSignOut);
 $('#cmdk').addEventListener('click', sfPalette);
-$('#hmore').addEventListener('click', () => {          // on a tablet the header keeps its extra controls behind this button
-  const open = $('.bar').dataset.more !== 'open';
-  $('.bar').dataset.more = open ? 'open' : '';
-  $('#hmore').setAttribute('aria-expanded', String(open));
-  $('#hmore').textContent = open ? 'Fewer' : 'More';
-});
-
 /* The command palette (Ctrl+K) offers the views and the panels the router knows, and the Security sub-panels, to the account that may use them. */
 const routeGo = (view, panel, params = {}) => () => {          // the router's own grammar and one step in the history; pushState fires no hashchange, so the page is told here
   sfPushHash(sfFormatHash([view, panel], { host: S.host, ...params }));

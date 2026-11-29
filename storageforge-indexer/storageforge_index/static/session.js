@@ -7,6 +7,7 @@ function sfSignedOut(how = '') {   // how: '' | 'ended' | 'out'
   sfSignedOut.gone = true;
   if (typeof sfLostWork === 'function') sfLostWork();      // the kernel notes what was kept and what could not be, for the sign-in page
   try { localStorage.removeItem('sf.route'); } catch { /* storage blocked */ }      // the route key of the session that is gone
+  try { sessionStorage.removeItem('sf.sidebar.links'); } catch { /* storage blocked */ }
   document.body.replaceChildren();
   const q = new URLSearchParams({ next: location.pathname + location.search + location.hash });
   if (how) q.set(how, '1');

@@ -62,7 +62,7 @@ async function loadSshCa() {
       box.replaceChildren(text('p', 'There is no SSH CA yet.', 'muted'), manage ? button('Make the SSH CA', () => caDo(async () => {
         const r = await (await postJSON('/api/keys/ssh-ca', {})).json();
         caMsg(`The SSH CA was made in the vault (${r.fingerprint}).`, true);
-        loadKeys();
+        await Promise.all([loadKeys(), loadSshCa()]);
       }), 'btn sm') : '');
       return;
     }

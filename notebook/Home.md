@@ -5,6 +5,7 @@ tags: [moc]
 
 Working notes for the StorageForge indexer. Start with the latest audit, then the roadmap.
 
+- [[Audit 2026-11-29]]: repository-wide review of backup integrity, scheduling, telemetry, browser state and compatibility
 - [[Audit 2026-11-28]]: partial 0.7.0 release audit of archive behavior, the wiki build and selected consolidation follow-ups
 - [[Audit 2026-11-05]]: partial: network devices, host logs and the network language since `d78881b`
 - [[Audit 2026-11-03]]: the audit before it, unsigned scripts and auth on new routes since `31fc091`

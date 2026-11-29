@@ -13,12 +13,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import jobs, moves, permissions, server
+from storageforge_index import deploy, jobs, moves, permissions, server, users
 from storageforge_index.jobscript import JOB_SCRIPT
 from storageforge_index.syncindex import SYNC_PY
 
@@ -649,6 +650,64 @@ class Plans(unittest.TestCase):
                     {'job': 'p1-a', 'run': run, 'at': time.time() + 9999}):
             with self.assertRaises(ValueError):
                 jobs.ingest_state(c, bad)
+
+    def test_state_upsert_keeps_newer_and_terminal_events(self):
+        run1 = '12345678-1234-1234-1234-123456789012'
+        run2 = '22345678-1234-1234-1234-123456789012'
+        c = self.db.connect()
+        self.addCleanup(c.close)
+        self.db.migrate(c)
+        jobs.ingest_state(c, {'job': 'p1-a', 'run': run1, 'state': 'finished', 'percent': 100, 'at': 20})
+        jobs.ingest_state(c, {'job': 'p1-a', 'run': run1, 'state': 'transferring', 'percent': 50, 'at': 20})
+        jobs.ingest_state(c, {'job': 'p1-a', 'run': run2, 'state': 'transferring', 'percent': 10, 'at': 19})
+        self.assertEqual(c.all('SELECT run_uuid, state, percent, at FROM job_state WHERE job_id = :j', {'j': 'p1-a'}),
+                         [(run1, 'finished', 100, 20)])
+        jobs.ingest_state(c, {'job': 'p1-a', 'run': run2, 'state': 'starting', 'at': 20})
+        self.assertEqual(c.all('SELECT run_uuid, state, at FROM job_state WHERE job_id = :j', {'j': 'p1-a'}),
+                         [(run2, 'starting', 20)])
+
+    def test_overview_keeps_last_run_after_many_verifies_and_clears_finished_live(self):
+        c = self.db.connect()
+        self.addCleanup(c.close)
+        self.db.migrate(c)
+        c.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, spec_json, token_hash, paused, deployed_at)
+                     VALUES ('p1-a', 1, 'a', 'music', 'archive', 'b', 'a', '{}', :t, 0, 1)""", {'t': jobs.token_hash('tok')})
+        run_ok = '12345678-1234-1234-1234-123456789000'
+        jobs.ingest(c, {'job': 'p1-a', 'run': run_ok, 'kind': 'run', 'start': 100, 'end': 105, 'rc': 0, 'bytes': 512, 'files': 2, 'message': 'done'}, 'report')
+        for i in range(35):
+            jobs.ingest(c, {'job': 'p1-a', 'run': f'12345678-1234-1234-1234-1234567891{i:02d}', 'kind': 'verify',
+                            'start': 200 + i, 'end': 201 + i, 'rc': 0, 'message': 'verified'}, 'report')
+        jobs.ingest_state(c, {'job': 'p1-a', 'run': '99999999-1234-1234-1234-123456789012', 'state': 'starting', 'at': 104})
+        ov = jobs.overview(c, now=300)[0]
+        self.assertEqual(ov['state'], 'ok')
+        self.assertEqual(ov['last']['run'], run_ok)
+        self.assertEqual(ov['last_ok']['run'], run_ok)
+        self.assertIsNone(ov['live'])
+
+    def test_deploy_jobs_route_reflects_run_action_and_completion(self):
+        c = self.db.connect()
+        self.addCleanup(c.close)
+        self.db.migrate(c)
+        users.create(c, 'admin', 'a very secure password for tests', 'admin')
+        c.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, spec_json, token_hash, paused, deployed_at)
+                     VALUES ('p1-a', 1, 'a', 'music', 'archive', 'b', 'a', '{}', :t, 0, 1)""", {'t': jobs.token_hash('tok')})
+        web = server.create_app(server.App(self.db), 's' * 48).test_client()
+        self.assertEqual(web.get('/api/deploy/jobs').status_code, 401)
+        self.assertEqual(web.post('/api/login', json={'username': 'admin', 'password': 'a very secure password for tests'}).status_code, 200)
+        with mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': 'started sf-job-p1-a.service'}):
+            res = web.post('/api/deploy/jobs/p1-a/run', json={})
+        self.assertEqual(res.status_code, 200)
+        listed = web.get('/api/deploy/jobs').get_json()['jobs']
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]['live']['state'], 'starting')
+        run_id = '32345678-1234-1234-1234-123456789012'
+        self.assertEqual(web.post('/api/jobs/report', headers={'Authorization': 'Bearer tok'},
+                                  json={'job': 'p1-a', 'run': run_id, 'kind': 'run', 'start': int(time.time()),
+                                        'end': int(time.time()) + 1, 'rc': 0, 'bytes': 4096, 'files': 3, 'message': 'archived'}).status_code, 200)
+        after = web.get('/api/deploy/jobs').get_json()['jobs'][0]
+        self.assertEqual(after['state'], 'ok')
+        self.assertIsNone(after['live'])
+        self.assertEqual(after['last']['run'], run_id)
 
 
 if __name__ == '__main__':

@@ -4,6 +4,14 @@
 .wl-bar { align-items: flex-end; }
 .wl-bar .field input { min-width: 260px; }
 .wl-zoom { margin-left: auto; align-items: center; }
+.sf-context .wl-bar { flex-direction: column; align-items: stretch; gap: 6px; }
+.sf-context .wl-bar .field { flex-direction: column; align-items: stretch; }
+.sf-context .wl-bar .field input { min-width: 0; width: 100%; }
+.sf-context .wl-zoom { margin-left: 0; }
+@media (max-width: 1000px) {
+  .sf-context .wl-bar { flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .sf-context .wl-bar .field { flex: 1 1 200px; }
+}
 .wl-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 12px; }
 .wl-canvas { position: relative; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background-color: var(--panel-2); background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 24px 24px; touch-action: none; cursor: grab; min-height: 320px; }
 .wl-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }

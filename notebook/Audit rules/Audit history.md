@@ -16,7 +16,8 @@ updated: 2026-11-03
 | 2026-11-01 | [[Audit 2026-11-01]] | Remote nodes, snapshot engine, site isolation | `7855063` | `31fc091` | clean | SF-40 to SF-43, PF-28 to PF-30, EQ-06 |
 | 2026-11-03 | [[Audit 2026-11-03]] | Unsigned scripts and auth on new routes | `31fc091` | `d78881b` | clean | SF-44 to SF-51, PF-31 to PF-33, EQ-07 to EQ-09 |
 | 2026-11-05 | [[Audit 2026-11-05]] | Security, **partial**: network devices, host logs, the network language | `d78881b` | `fc1bb8a` | clean | SF-52 to SF-55 |
-| 2026-11-28 | [[Audit 2026-11-28]] | 0.7.0 release audit, partial | `a9bdc3a` | `25e1ffd` | clean | SF-56 to SF-58, PF-34 to PF-42, EQ-10 |
+| 2026-11-28 | [[Audit 2026-11-28]] | 0.7.0 release audit, partial | `a9bdc3a` | `25e1ffd` | clean | SF-56 to SF-58, PF-34 to PF-44, EQ-10 |
+| 2026-11-29 | [[Audit 2026-11-29]] | Repository-wide, partial manual review | whole tree | `3205814` | yes | PF-45 to PF-54, SF-59, EQ-11 |
 
 ## Not code audits
 These don't move the baseline.

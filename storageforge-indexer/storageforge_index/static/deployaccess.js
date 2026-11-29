@@ -1,6 +1,17 @@
 'use strict';
 /* The signed deploy-access form shared by Admin Connections and Deploy. */
 
+function deployAccessActions(access, openForm) {
+  const actions = [];
+  if (access.state !== 'ready' && (can('access.manage') || can('deploy.setup'))) {
+    actions.push({ label: access.state === 'failed' ? 'Retry setup…' : 'Set up access…', run: () => openForm(access.host, false) });
+  }
+  if ((access.state === 'ready' || access.state === 'failed') && can('access.manage')) {
+    actions.push({ label: 'Remove access…', run: () => openForm(access.host, true), danger: true });
+  }
+  return actions;
+}
+
 function deployAccessForm(host, remove, refresh, close) {
   const pw = el('input', { type: 'password', autocomplete: 'off', placeholder: 'sudo password', 'aria-label': 'sudo password' });
   const admin = el('input', { type: 'text', autocomplete: 'off', placeholder: 'admin user (optional)', 'aria-label': 'Admin user' });

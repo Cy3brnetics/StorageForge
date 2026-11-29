@@ -55,7 +55,9 @@ class Page(unittest.TestCase):
     def test_the_top_bar_names_the_page(self):
         static = Path(server.__file__).parent / 'static'
         self.assertTrue("'/workloads'" in (static / 'chrome.js').read_text())
-        self.assertTrue('href="/workloads"' in (static / 'index.html').read_text())
+        index = (static / 'index.html').read_text()
+        self.assertIn('class="sf-sidebar" data-here="main"', index)
+        self.assertIn('/chrome.js', index)
 
 
 class ProxmoxStepsAreNotWarned(unittest.TestCase):

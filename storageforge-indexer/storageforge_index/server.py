@@ -1446,20 +1446,23 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def api_keys():
         v = Vault(db, conn())
         keys = [k | {'public_key': v.public_key(k['name'])} for k in v.list_keys()]
-        return jsonify(keys=keys, bindings=v.bindings())
+        bindings = [b | {'deploy_managed': deploy.managed_binding(b)} for b in v.bindings()]
+        return jsonify(keys=keys, bindings=bindings)
 
     @web.delete('/api/keys/<name>')
     @login_required
     @password_confirmed
     def api_key_remove(name):
         v = Vault(db, conn())
-        key = next((k for k in v.list_keys() if k['name'] == name), None)
-        if not key:
-            return jsonify(error=f'no key named {name!r}'), 404
-        if key['bindings']:
-            return jsonify(error=f'{name} still has {key["bindings"]} binding(s): remove them first'), 409
-        v.remove_key(name)
-        core.audit(conn(), actor(), 'vault.key.remove', 'ok', None, {'name': name, 'fingerprint': key['fingerprint']})
+        with conn().tx():
+            fp = v.lock_key_for_removal(name)
+            if fp is None:
+                return jsonify(error=f'no key named {name!r}'), 404
+            count = conn().scalar('SELECT count(*) FROM key_bindings WHERE key_id = (SELECT key_id FROM ssh_keys WHERE name = :n)', {'n': name})
+            if count:
+                return jsonify(error=f'{name} still has {count} binding(s): remove them first'), 409
+            v.remove_key(name)
+        core.audit(conn(), actor(), 'vault.key.remove', 'ok', None, {'name': name, 'fingerprint': fp})
         return jsonify(removed=name)
 
     UI_ACTIONS = ('scan', 'checksum', 'console')        # deploy bindings belong to Deploy → access, which makes and removes them
@@ -1519,10 +1522,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @password_confirmed
     def api_binding_remove(binding_id):
         v = Vault(db, conn())
-        b = next((x for x in v.bindings() if x['binding_id'] == binding_id), None)
-        if not b:
-            return jsonify(error=f'no binding #{binding_id}'), 404
-        v.unbind(binding_id)
+        with conn().tx():
+            b = next((x for x in v.bindings() if x['binding_id'] == binding_id), None)
+            if not b:
+                return jsonify(error=f'no binding #{binding_id}'), 404
+            if deploy.managed_binding(b):
+                return jsonify(error='Remove signed deploy access for this host in Admin → Connections.'), 409
+            v.unbind(binding_id)
         core.audit(conn(), actor(), 'vault.unbind', 'ok', b['pattern'], {'key': b['key'], 'user': b['user']})
         return jsonify(removed=binding_id)
 
@@ -2542,6 +2548,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(deploy.output(conn(), run_id))
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
+
+    @web.get('/api/deploy/jobs')
+    @login_required
+    def api_deploy_jobs():
+        fields = ('id', 'state', 'paused', 'last', 'last_ok', 'verify', 'live')
+        return jsonify(jobs=[{key: j[key] for key in fields} for j in jobs.overview(conn())])
 
     @web.get('/api/deploy/jobs/<jid>')
     @login_required

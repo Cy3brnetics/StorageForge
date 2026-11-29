@@ -11,24 +11,9 @@
 <link rel="stylesheet" href="/workloads.css">
 </head>
 <body>
-<div class="win">
-  <aside class="win-rail">
-    <div class="win-brand">
-      <svg width="24" height="24" viewBox="0 0 28 28" aria-hidden="true"><rect x="2" y="3" width="24" height="6" rx="1.5" fill="var(--fast)"/><rect x="2" y="11" width="24" height="6" rx="1.5" fill="var(--mass)"/><rect x="2" y="19" width="24" height="6" rx="1.5" fill="var(--remote)"/></svg>
-      <div><b>StorageForge</b><small>Workloads</small></div>
-    </div>
-    <div class="win-rail-end">
-      <div data-sf-chrome data-here="workloads"></div>
-    </div>
-  </aside>
-  <main class="win-main wl-main">
-    <header class="win-head">
-      <div>
-        <h1>Workloads</h1>
-        <p class="muted">Every container and VM of the fleet, as the last scan of each host read it. Nothing here refreshes by itself.</p>
-      </div>
-    </header>
-    <div id="wl-root" class="wl-root">
+<div class="win sf-shell">
+  <aside class="sf-sidebar" data-here="workloads" aria-label="Workspace navigation">
+    <div class="sf-context">
       <div class="wl-bar row" role="toolbar" aria-label="Tree controls">
         <label class="field"><span>Filter</span><input id="wl-q" type="search" maxlength="100" autocomplete="off" placeholder="name, host, runtime or state"></label>
         <button id="wl-fold" type="button" class="btn sm">Fold all</button>
@@ -42,6 +27,16 @@
         <span id="wl-count" class="muted small" role="status"></span>
         <button id="wl-ci" type="button" class="btn sm" hidden>Cloud-init templates</button>
       </div>
+    </div>
+  </aside>
+  <main class="win-main wl-main">
+    <header class="win-head">
+      <div>
+        <h1>Workloads</h1>
+        <p class="muted">Every container and VM of the fleet, as the last scan of each host read it. Nothing here refreshes by itself.</p>
+      </div>
+    </header>
+    <div id="wl-root" class="wl-root">
       <div class="wl-body">
         <div id="wl-canvas" class="wl-canvas">
           <div id="wl-world" class="wl-world">

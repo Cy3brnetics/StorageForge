@@ -668,6 +668,11 @@ class Vault:
     def remove_key(self, name: str) -> int:
         return self.conn.execute('DELETE FROM ssh_keys WHERE name = :n', {'n': name}).rowcount
 
+    def lock_key_for_removal(self, name: str) -> str | None:
+        """Within a write transaction, lock the key before checking bindings and return its fingerprint."""
+        lock = ' FOR UPDATE' if self.conn.dialect == 'postgres' else ''
+        return self.conn.scalar('SELECT fingerprint FROM ssh_keys WHERE name = :n' + lock, {'n': name})
+
     def decrypt_key(self, key_id: int, task: str = 'other') -> SecretBuffer | EnclaveKey:
         """The key, to hand to runner.ephemeral_agent. With the enclave it is not decrypted at all: what comes back is the row and
         the enclave's address, and the agent socket asks the enclave for each signature. task: the kind of work it is for, which

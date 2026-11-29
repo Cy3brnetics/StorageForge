@@ -307,14 +307,14 @@ class BrowserPolish(unittest.TestCase):
         page = self.open(self.empty)
         page.wait_for_selector('#firstrun:not([hidden])')
         links = page.eval_on_selector_all('#firstrun a', 'els => els.map(a => [a.textContent, a.getAttribute("href")])')
-        self.assertEqual(links, [['Enrol a host', '/admin#/keys'], ['Run the first scan', '#/topo/jobs'], ['Set up a backup alert', '#/topo/deploy']])
+        self.assertEqual(links, [['Enrol a host', '/admin#/connections'], ['Run the first scan', '#/topo/jobs'], ['Set up a backup alert', '#/topo/deploy']])
         self.assertEqual(page.eval_on_selector_all('#firstrun .frstate', 'els => els.map(e => e.textContent)'), ['To do'] * 3)
         page.click('#firstrun a:has-text("Set up a backup alert")')
         page.wait_for_selector('.tabs button[data-tab="deploy"][aria-selected="true"]')
         self.assertIn('/topo/deploy', page.evaluate('location.hash'))
         page.click('#firstrun a:has-text("Enrol a host")')
-        page.wait_for_url('**/admin#/keys')
-        page.wait_for_selector('#keys')
+        page.wait_for_url('**/admin#/connections')
+        page.wait_for_selector('#ad-sec-connections:not([hidden])')
         self.assertEqual(self.errors, [])
 
     def test_the_checklist_stays_gone_once_dismissed_for_that_account_only(self):

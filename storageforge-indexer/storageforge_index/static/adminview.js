@@ -69,7 +69,10 @@ function renderBindingsList() {
     const acts = b.actions.split(',');
     li.append(text('span', `${b.user}@${b.pattern}:${b.port} → ${b.key}`), text('span', `${b.kind} · ${b.actions}`, 'm'));
     if (b.kind === 'host' && can('scans.run')) li.append(button('Scan now', () => queueScan(b.pattern), 'btn ghost sm'));
-    if (can('keys.manage') && !acts.includes('deploy')) {
+    if (b.deploy_managed) {
+      li.append(text('span', 'Managed under Signed deploy access', 'm'));
+    }
+    if (can('keys.manage') && b.key !== 'storageforge-deploy' && !acts.includes('deploy')) {
       const toggle = (act, label) => {
         const on = acts.includes(act);
         const next = on ? acts.filter((a) => a !== act && !(act === 'scan' && a === 'checksum')) : [...acts, act, ...(act === 'checksum' && !acts.includes('scan') ? ['scan'] : [])];
@@ -81,7 +84,9 @@ function renderBindingsList() {
       };
       li.append(toggle('checksum', 'Checksums'), toggle('console', 'Console'));
     }
-    if (can('keys.manage')) li.append(button('Unbind', () => removeVaultItem(`/api/bindings/${b.binding_id}`, `Stop using ${b.key} for ${b.user}@${b.pattern}?`), 'btn ghost sm danger'));
+    if (can('keys.manage') && !b.deploy_managed) {
+      li.append(button('Unbind', () => removeVaultItem(`/api/bindings/${b.binding_id}`, `Stop using ${b.key} for ${b.user}@${b.pattern}?`), 'btn ghost sm danger'));
+    }
     return li;
   }));
   if (!filtered.length) bindingsEl.replaceChildren(text('li', AD_STATE.bindings.length ? 'No bindings match the filter.' : 'No bindings yet.', 'muted'));
@@ -175,6 +180,15 @@ function loadConnections() {
   if (deploy) loadAdminDeployAccess();
 }
 
+function openAdminDeployAccess(host, remove) {
+  const { form, password } = deployAccessForm(host, remove, () => {
+    loadAdminDeployAccess();
+    if (can('keys.view')) loadKeys();
+  });
+  $('#ad-deploy-setup').replaceChildren(form);
+  (can('access.manage') ? password : form.querySelector('button')).focus();
+}
+
 async function loadAdminDeployAccess() {
   const list = $('#ad-deploy-hosts');
   try {
@@ -183,13 +197,8 @@ async function loadAdminDeployAccess() {
       const row = el('div', { class: 'row wrap' }, el('b', { class: 'mono' }, a.host),
         text('span', { ready: 'ready', failed: 'setup failed', removed: 'removed', none: 'not set up' }[a.state] || a.state,
           `pill ${a.state === 'ready' ? 'protected' : a.state === 'failed' ? 'broken' : 'unknown'}`));
-      const remove = a.state === 'ready';
-      if (can('access.manage') || (!remove && can('deploy.setup'))) {
-        row.append(button(remove ? 'Remove access…' : 'Set up access…', () => {
-          const { form, password } = deployAccessForm(a.host, remove, loadAdminDeployAccess);
-          $('#ad-deploy-setup').replaceChildren(form);
-          (can('access.manage') ? password : form.querySelector('button')).focus();
-        }, 'btn ghost sm'));
+      for (const action of deployAccessActions(a, openAdminDeployAccess)) {
+        row.append(button(action.label, action.run, action.danger ? 'btn ghost sm danger' : 'btn ghost sm'));
       }
       return el('li', {}, row, a.state === 'failed' && a.detail ? text('span', a.detail.split('\n').slice(-2).join(' '), 'st-failed small') : '');
     }));

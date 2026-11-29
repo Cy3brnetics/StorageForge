@@ -255,6 +255,22 @@ def remove_script() -> str:
 
 
 # ── keys, access, bindings ──────────────────────────────────────────
+def managed_binding(binding: dict) -> bool:
+    """The exact-host login installed and removed by signed deploy enrollment."""
+    return (binding['kind'] == 'host' and binding['key'] == DEPLOY_KEY and binding['user'] == DEPLOY_USER
+            and 'deploy' in binding['actions'].split(','))
+
+
+def _enrollment_binding(vault, addr, remove=False):
+    for b in vault.bindings():
+        if b['pattern'] == addr and b['key'] == DEPLOY_KEY and b['user'] == DEPLOY_USER:
+            if managed_binding(b):
+                return b['binding_id']
+            if not remove:
+                raise ValueError(f'Unbind SSH binding #{b["binding_id"]} in Admin → Connections before setting up signed deploy access.')
+    return None
+
+
 def ensure_keys(vault: Vault) -> tuple[str, str]:
     """The signing and deploy keys, made on first use. Returns their public lines."""
     have = {k['name'] for k in vault.list_keys()}
@@ -331,6 +347,8 @@ def enroll(db, conn, host: str, password: str, admin_user: str | None = None, ac
             raise RemoteError(f'{name} cannot run deploys: ' + '; '.join(crit))
     with Vault(db, conn).unlock() as v:
         signer_pub, deploy_pub = ensure_keys(v)
+        if not remove:
+            _enrollment_binding(v, addr)   # reject a conflicting manual binding before changing the host
         audit = AuditLog(db, conn, v.audit_key)
         try:
             r = sudo_run(db, conn, addr, lambda _u: remove_script() if remove else setup_script(signer_pub, deploy_pub),
@@ -339,14 +357,14 @@ def enroll(db, conn, host: str, password: str, admin_user: str | None = None, ac
             audit.append(actor, 'deploy.remove' if remove else 'deploy.setup', 'failed', name, None, {'error': str(exc)[:500]})
             raise
         port = conn.scalar('SELECT ssh_port FROM hosts WHERE hostname = :h', {'h': name}) or r['port']   # where sudo_run got in
-        mine = [b for b in v.bindings() if b['key'] == DEPLOY_KEY and b['pattern'] == addr]
+        binding_id = _enrollment_binding(v, addr, remove)
         if remove:
-            for b in mine:
-                v.unbind(b['binding_id'])
+            if binding_id is not None:
+                v.unbind(binding_id)
             set_access(conn, name, 'removed', r['output'], actor)
             audit.append(actor, 'deploy.remove', 'ok', name, None, {})
             return {'host': name, 'state': 'removed', 'output': r['output'], 'warning': r.get('warning')}
-        if not mine:
+        if binding_id is None:
             v.bind(DEPLOY_KEY, addr, DEPLOY_USER, port, actions='deploy', priority=50)
         audit.append(actor, 'deploy.setup', 'ok', name, None, {'via': r.get('via'), 'passwordless': r.get('passwordless')})
     probe = run(db, name, 'echo "signed runs work on $(uname -n): $(id -un), $(ssh -V 2>&1)"', kind='setup', ref='probe',
@@ -772,7 +790,7 @@ def adopt(db, conn, host: str, actor: str | None = None) -> dict:
     made = None
     with Vault(db, conn).unlock() as v:
         ensure_keys(v)
-        if not [b for b in v.bindings() if b['key'] == DEPLOY_KEY and b['pattern'] == addr]:
+        if _enrollment_binding(v, addr) is None:
             made = v.bind(DEPLOY_KEY, addr, DEPLOY_USER, port, actions='deploy', priority=50)
     probe = run(db, name, 'echo "signed runs work on $(uname -n): $(id -un), $(ssh -V 2>&1)"', kind='setup', ref='probe',
                 mode='apply', actor=actor, require_ready=False)

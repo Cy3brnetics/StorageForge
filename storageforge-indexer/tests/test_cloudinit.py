@@ -206,7 +206,8 @@ class SlotsInBash(unittest.TestCase):
         return base64.b64encode(data).decode()
 
     def test_a_value_with_an_ampersand_and_a_slash_goes_in_as_it_is(self):
-        r = self.run_bash(f'sf_ci_put f {self.put(b"a @@SF:os-mounts@@ b\n")} && sf_ci_fill f "os-mounts=x&y/z\\\\&" && echo done')
+        encoded = self.put(b'a @@SF:os-mounts@@ b\n')
+        r = self.run_bash(f'sf_ci_put f {encoded} && sf_ci_fill f "os-mounts=x&y/z\\\\&" && echo done')
         self.assertEqual(r.stdout, 'done\n', r.stderr)
         self.assertEqual((self.tmp / 'f').read_bytes(), b'a x&y/z\\& b\n')
         self.assertEqual((self.tmp / 'f').stat().st_mode & 0o777, 0o600)

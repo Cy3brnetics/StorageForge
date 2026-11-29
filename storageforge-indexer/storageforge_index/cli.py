@@ -1462,6 +1462,7 @@ def _second_lock(args) -> int:
 
 
 def cmd_vault(args) -> int:
+    from . import deploy
     from .vault import Vault, importable_keys, secret_from_env
     a = args.vault_cmd
     if a == 'starter':
@@ -1611,8 +1612,12 @@ def cmd_vault(args) -> int:
         elif a == 'pubkey':
             print(v.public_key(args.name))
         elif a == 'remove':
-            fp = conn.scalar('SELECT fingerprint FROM ssh_keys WHERE name = :n', {'n': args.name})
-            n = v.remove_key(args.name)
+            with conn.tx():
+                fp = v.lock_key_for_removal(args.name)
+                if args.name == deploy.DEPLOY_KEY and any(deploy.managed_binding(b) for b in v.bindings()):
+                    print('Remove signed deploy access for each host in Admin → Connections first.', file=sys.stderr)
+                    return 1
+                n = v.remove_key(args.name)
             _audit(db, conn, v, 'vault.key.remove', 'ok' if n else 'failed', fp=fp, name=args.name)
             print(f'removed {n} key(s) and their bindings')
         elif a == 'bind':
@@ -1621,7 +1626,11 @@ def cmd_vault(args) -> int:
                    port=args.port, actions=args.actions)
             print(f'binding #{bid}: {args.key} → {args.user}@{args.host}:{args.port} ({args.actions})')
         elif a == 'unbind':
-            n = v.unbind(args.id)
+            with conn.tx():
+                if any(b['binding_id'] == args.id and deploy.managed_binding(b) for b in v.bindings()):
+                    print('Remove signed deploy access for this host in Admin → Connections.', file=sys.stderr)
+                    return 1
+                n = v.unbind(args.id)
             _audit(db, conn, v, 'vault.unbind', 'ok' if n else 'failed', binding_id=args.id)
             print(f'removed {n} binding(s)')
         elif a == 'bindings':

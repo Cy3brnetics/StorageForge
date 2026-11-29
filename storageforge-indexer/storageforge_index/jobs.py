@@ -790,10 +790,11 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
         else:
             out.append(f'if bk_key_in {q(name)} {q(keyfile)}; then\n')
         if s.get('retain_of'):      # the backup job's runner makes the repository, through this host's server; this job only looks
+            absent = "no " + where + " yet: the apply of job " + s["retain_of"] + " on " + bk["host"] + " makes it, and this job's test opens it"
             out.append(f'  st=$("$SELF_BIN" init {jid} --look 2>&1 | tail -n 1)\n'
                        f'  case $st in\n'
                        f'    opens) ok {q("the " + where + " opens with the vault key " + name)} ;;\n'
-                       f'    absent) info {q("no " + where + " yet: the apply of job " + s["retain_of"] + " on " + bk["host"] + " makes it, and this job's test opens it")} ;;\n'
+                       f'    absent) info {q(absent)} ;;\n'
                        f'    closed) conflict {q("a repository is at " + repo + " and the vault key " + name + " does not open it: nothing was changed")} ;;\n'
                        f'    *) info {q("cannot tell whether a " + where + " is there: ")}"$st" ;;\n'
                        f'  esac\n'
@@ -839,7 +840,8 @@ def _backup_section(s: dict, conf: str, apply: bool) -> str:
     if not apply:
         out.append(f'info {q("an apply removes its copy under /run/storageforge/secrets once the key is in " + keyfile + ", so one copy stays on the host")}\n')
         if envs or files:
-            out.append(f'info {q("an apply removes the copies of its credentials under /run/storageforge/secrets once they are in the job's files, so one copy stays on the host")}\n')
+            credentials_note = "an apply removes the copies of its credentials under /run/storageforge/secrets once they are in the job's files, so one copy stays on the host"
+            out.append(f'info {q(credentials_note)}\n')
     if bk['append_only'] and not backuptools.keeps_all(bk):
         out.append(f'info {q("append-only, so the retention runs on " + s["repo_server"] + " as job " + jid + "-retain: it " + backuptools.retention_sentence(bk))}\n')
     else:
@@ -902,7 +904,8 @@ def _own_key_section(s: dict, conf: str, apply: bool) -> str:
                    f'    *) info {q("cannot tell whether a " + where + " is there: ")}"$(tail -n 1 <<<"$st")" ;;\n'
                    f'  esac\n'
                    f'else missing {q("would create a " + where + " unless one is there: the apply looks first and never makes one over another")}; fi\n')
-    out.append(f'info {q("the repository key stays in " + kf + ", this host's own file: StorageForge never brings it or reads it")}\n')
+    key_note = "the repository key stays in " + kf + ", this host's own file: StorageForge never brings it or reads it"
+    out.append(f'info {q(key_note)}\n')
     out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
     return ''.join(out)
 
@@ -926,7 +929,8 @@ def _run_section(s: dict, where: str, apply: bool) -> str:
         out.append(f'info {q("the " + where + " is made, when none is there, by the job test after every host of this plan is done, with the key released for it")}\n')
     else:
         out.append(f'for f in {" ".join(q(f) for f in left)}; do [[ -e $f ]] && missing "would remove $f: {why}"; done; true\n')
-        out.append(f'info {q("retention is checked at each run: run the job's dry run to see what it would delete")}\n')
+        retention_note = "retention is checked at each run: run the job's dry run to see what it would delete"
+        out.append(f'info {q(retention_note)}\n')
     out.append(f'info {q(backuptools.retention_sentence(bk))}\n')
     return ''.join(out)
 
@@ -1163,6 +1167,17 @@ def get(conn: Conn, jid: str) -> dict:
             'schedule': r[7], 'spec': json.loads(r[8] or '{}'), 'paused': bool(r[9]), 'deployed_at': r[10], 'removed_at': r[11]}
 
 
+def _mark_starting(conn: Conn, jid: str, started_at: int) -> None:
+    """Record an immediate starting state when triggering a run, without overwriting a real event already emitted for it."""
+    cur = conn.all('SELECT at FROM job_state WHERE job_id = :j', {'j': jid})
+    if cur and (cur[0][0] or 0) >= started_at:
+        return
+    latest_run = conn.scalar('SELECT max(coalesce(finished_at, started_at)) FROM job_runs WHERE job_id = :j', {'j': jid}) or 0
+    if latest_run >= started_at:
+        return
+    ingest_state(conn, {'job': jid, 'run': str(uuid.uuid4()), 'state': 'starting', 'at': started_at})
+
+
 def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
     j = get(conn, jid)
     if backadopt.is_import(j):         # a restic, Borg or Kopia backup the host runs as it set it up (BK-12)
@@ -1179,10 +1194,16 @@ def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
         raise ValueError('only a backup job checks a repository: verify compares a copy with its source')
     if j['method'] == 'backup' and verb == 'snapshots':
         return _backup_snapshots(db, j, actor)
+    started_at = int(time.time())
     if run_mode(j['spec']) and (verb in backupjobs.SCRIPTS or verb == 'check'):     # the key comes with each of these, released for this person's request
-        return backupjobs.start(db, conn, j, 'verify' if verb == 'check' else verb, actor, secretstore.presented_token())
+        res = backupjobs.start(db, conn, j, 'verify' if verb == 'check' else verb, actor, secretstore.presented_token())
+        if verb == 'run' and res.get('status') == 'ok':
+            _mark_starting(conn, jid, started_at)
+        return res
     res = deploy.run(db, j['runner'], ACTIONS[verb](jid), kind='job-action', ref=f'{jid}:{verb}', mode='apply',
                      actor=actor, timeout=600)
+    if verb == 'run' and res.get('status') == 'ok':
+        _mark_starting(conn, jid, started_at)
     snapjobs.after_action(conn, jid, verb, res)
     return res
 
@@ -1353,9 +1374,13 @@ def ingest_state(conn: Conn, r: dict) -> None:
         raise ValueError('state time is in the future')
     row = {'j': jid, 'u': run_uuid, 's': str(r.get('state') or '')[:20], 'p': pct, 'sp': str(r.get('speed') or '')[:20], 'd': ratio,
            'rt': str(r.get('route') or '')[:10], 'n': str(r.get('node') or '')[:255], 'a': at, 't': int(time.time())}
-    conn.execute('DELETE FROM job_state WHERE job_id = :j', row)
     conn.execute("""INSERT INTO job_state (job_id, run_uuid, state, percent, speed, dedup_ratio, route, node, at, received_at)
-                    VALUES (:j, :u, :s, :p, :sp, :d, :rt, :n, :a, :t)""", row)
+                    VALUES (:j, :u, :s, :p, :sp, :d, :rt, :n, :a, :t)
+                    ON CONFLICT (job_id) DO UPDATE SET run_uuid = excluded.run_uuid, state = excluded.state,
+                        percent = excluded.percent, speed = excluded.speed, dedup_ratio = excluded.dedup_ratio,
+                        route = excluded.route, node = excluded.node, at = excluded.at, received_at = excluded.received_at
+                    WHERE excluded.at > job_state.at OR (excluded.at = job_state.at AND
+                       (excluded.run_uuid <> job_state.run_uuid OR job_state.state NOT IN ('finished', 'failed')))""", row)
 
 
 def ingest_scan(conn: Conn, host: str, text: str) -> int:
@@ -1371,9 +1396,26 @@ def ingest_scan(conn: Conn, host: str, text: str) -> int:
     return n
 
 
+RUN_COLUMNS = 'run_uuid AS run, kind, level, started_at AS start, finished_at AS end, exit_code AS rc, bytes, files, message, via'
+
+
+def _latest_reports(conn: Conn) -> dict:
+    """Pick each active job's latest run, successful run and verification across its complete history."""
+    run = "kind = 'run' AND substr(coalesce(message, ''), 1, 7) <> 'skipped'"
+    queries = [f"""SELECT (SELECT run_uuid FROM job_runs r WHERE r.job_id = j.job_id AND {condition}
+                           ORDER BY started_at DESC, run_uuid DESC LIMIT 1)
+                   FROM jobs j WHERE removed_at IS NULL"""
+               for condition in (run, run + ' AND exit_code = 0', "kind = 'verify'")]
+    reports = {}
+    for row in conn.dicts(f"SELECT job_id, {RUN_COLUMNS} FROM job_runs WHERE run_uuid IN ({' UNION ALL '.join(queries)}) "
+                          "ORDER BY started_at DESC, run_uuid DESC"):
+        reports.setdefault(row.pop('job_id'), []).append(row)
+    return reports
+
+
 def runs(conn: Conn, jid: str, limit: int = 50) -> list[dict]:
-    return conn.dicts("""SELECT run_uuid AS run, kind, level, started_at AS start, finished_at AS end, exit_code AS rc, bytes, files, message, via
-                          FROM job_runs WHERE job_id = :j ORDER BY started_at DESC LIMIT :l""", {'j': jid, 'l': limit})
+    return conn.dicts(f'SELECT {RUN_COLUMNS} FROM job_runs WHERE job_id = :j ORDER BY started_at DESC LIMIT :l',
+                      {'j': jid, 'l': limit})
 
 
 def good(r: dict) -> bool:
@@ -1406,13 +1448,16 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
     """Every deployed job with its last runs and a state: ok, failed, stale, never-ran, paused, removed."""
     now = now or time.time()
     out = []
-    live = {r[0]: {'state': r[1], 'percent': r[2], 'speed': r[3], 'dedup_ratio': r[4], 'route': r[5], 'node': r[6], 'at': r[7]}
-            for r in conn.all('SELECT job_id, state, percent, speed, dedup_ratio, route, node, at FROM job_state')}
+    reports = _latest_reports(conn)
+    live = {r[0]: {'run': r[8], 'state': r[1], 'percent': r[2], 'speed': r[3], 'dedup_ratio': r[4], 'route': r[5], 'node': r[6], 'at': r[7]}
+            for r in conn.all('''SELECT s.job_id, s.state, s.percent, s.speed, s.dedup_ratio, s.route, s.node, s.at, s.run_uuid
+                                 FROM job_state s LEFT JOIN job_runs r ON r.run_uuid = s.run_uuid
+                                 WHERE r.run_uuid IS NULL''')}
     known = [tuple(r) for r in conn.all('SELECT hostname, ssh_host, ip_address FROM hosts')]
     for r in conn.all("""SELECT job_id, plan_id, name, method, runner_host, source_host, schedule, paused, deployed_at,
                                 spec_json FROM jobs WHERE removed_at IS NULL ORDER BY plan_id, job_id"""):
         jid, plan_id, name, method, runner, source, schedule, paused, deployed_at, spec = r
-        recent = runs(conn, jid, 30)
+        recent = reports.get(jid, ())
         last = next((x for x in recent if x['kind'] == 'run' and not str(x['message'] or '').startswith('skipped')), None)
         ok = next((x for x in recent if good(x)), None)
         verify = next((x for x in recent if x['kind'] == 'verify'), None)
@@ -1442,13 +1487,16 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
         else:
             sources = [p.rstrip('/') or '/' for p in s.get('sources') or ([s['src']] if s.get('src') else [])]
             places = [{'host': source or runner, 'path': p} for p in sources]
+        lv = live.get(jid)
+        if lv and (lv['state'] in ('finished', 'failed') or (last and ((last.get('end') or last.get('start') or 0) >= lv['at']))):
+            lv = None
         out.append({'id': jid, 'plan_id': plan_id, 'name': name, 'method': method, 'runner': runner, 'source': source,
                     'schedule': schedule, 'paused': bool(paused), 'deployed_at': deployed_at, 'state': state,
                     'last': last, 'last_ok': ok, 'verify': verify, 'period': per, 'src': s.get('src'), 'dst': s.get('dst'),
                     'snapshots': method in ('rsnapshot', 'snapper') or (method == 'backup' and (s.get('opens') if imported else not s.get('retain_of'))),
                     'tool': (s.get('backup') or {}).get('tool') or (s.get('tool') if imported and method == 'backup' else None), 'window': s.get('window'), 'verify_schedule': s.get('verify'),
                     'pre': s.get('pre') or [], 'post': s.get('post') or [], 'snapshot': s.get('snapshot'),
-                    'live': live.get(jid), 'routes': s.get('routes') or [], 'dedup': bool(s.get('dedup')),
+                    'live': lv, 'routes': s.get('routes') or [], 'dedup': bool(s.get('dedup')),
                     'transport': s.get('transport') or 'rsync', 'extent_dedup': s.get('extent_dedup'),
                     'imported': imported, 'sources': sources, 'places': places, 'config': s.get('config'), 'levels': s.get('levels'),
                     'backups': s.get('backups') or [], 'excludes': s.get('excludes') or [], 'root': s.get('root') or s.get('dst'),

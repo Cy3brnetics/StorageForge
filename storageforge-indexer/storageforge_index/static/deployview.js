@@ -4,8 +4,8 @@
    Loaded after dockerview.js; uses the shared helpers. */
 
 const DP = { data: null, group: null, poll: 0, job: null, err: '', setup: null, settingsForm: null, openRuns: new Set(), cancelRequested: false,
-  groupBox: null, rest: null, dismissed: new Set(), starting: false, pollTick: 0 };
-const JOB_STATE = { ok: 'protected', failed: 'broken', stale: 'local-only', 'never-ran': 'unknown', paused: 'unknown', unseen: 'unknown', missing: 'broken' };
+  groupBox: null, rest: null, dismissed: new Set(), starting: false, pollTick: 0, jobPoll: 0, jobFastUntil: 0 };
+const JOB_STATE = { ok: 'protected', failed: 'broken', stale: 'local-only', 'never-ran': 'unknown', paused: 'unknown', unseen: 'unknown', missing: 'broken', running: 'local-only' };
 const RUN_LINE = /^\s{2}(ok|missing|conflict|->|other)\s/;
 
 const when = (ts) => fmtAgo(ts);
@@ -255,7 +255,7 @@ function renderGroup() {
           button('Run dry run again', () => startDeploy(g.kind, g.ref, 'report', g.title, g.extra), 'btn pri sm')));
       }
       const missing = g.missingHosts || (g.error.match(/on: (.+)$/) || [])[1]?.split(', ');
-      if (missing?.length) {
+      if (missing?.length && (can('access.manage') || can('deploy.setup'))) {
         kids.push(el('div', { class: 'row wrap' }, ...missing.map((h) => button(`Set up ${h}…`, () => setupForm(h), 'btn sm'))));
       }
       if (g.blockers?.length) {
@@ -367,10 +367,6 @@ async function download(url, fallback, body) {   // body: POST it as JSON (for a
   } catch (err) { notify(err.message, 'error'); }
 }
 
-function removeAccess(host) {
-  setupForm(host, true);
-}
-
 /* ── system updates ─────────────────────────────────────────────── */
 function updatePill(u) {
   if (u.blocked) return text('span', 'cannot update', 'pill unknown');
@@ -401,6 +397,39 @@ function updatesSection(d) {
 }
 
 /* ── jobs ───────────────────────────────────────────────────────── */
+const jobActiveLive = (j) => Boolean(j.live && !['finished', 'failed'].includes(j.live.state) && Date.now() / 1000 - j.live.at <= 300);
+const jobSig = (j) => JSON.stringify([j.state, j.paused, j.last, j.last_ok, j.verify, j.live, jobActiveLive(j)]);
+
+async function refreshJobs() {
+  const fresh = latest('deployjobs');
+  if (!DP.data?.jobs?.length) return;
+  let list;
+  try { list = (await getJSON('/api/deploy/jobs')).jobs || []; } catch { return; }
+  if (!fresh() || !DP.data?.jobs) return;
+  const byId = new Map(list.map((u) => [u.id, u]));
+  for (const j of DP.data.jobs) {
+    const u = byId.get(j.id);
+    if (!u) continue;
+    const prevRun = JSON.stringify([j.last, j.verify]);
+    Object.assign(j, u);
+    const nextRun = JSON.stringify([j.last, j.verify]);
+    const elNode = document.querySelector(`.dpjob[data-jid="${CSS.escape(j.id)}"]`);
+    if (elNode && elNode._sig !== jobSig(j)) elNode.replaceWith(jobRow(j));
+    if (DP.job?.runs && DP.job.job?.id === j.id && prevRun !== nextRun) jobHistory(j);
+  }
+}
+
+function scheduleJobPoll() {
+  clearTimeout(DP.jobPoll);
+  DP.jobPoll = 0;
+  if (document.hidden || !DP.data?.jobs?.length) return;
+  const tab = $('#tab-deploy'), pane = $('#deploy-pane-deploy');
+  if (!tab || tab.hidden || (pane && pane.hidden)) return;
+  const fast = Date.now() < DP.jobFastUntil || DP.data.jobs.some(jobActiveLive);
+  DP.jobPoll = setTimeout(() => { refreshJobs().finally(scheduleJobPoll); }, fast ? 2000 : 8000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleJobPoll(); });
+
 async function jobAction(j, verb) {
   if (verb === 'cutover' && !(await confirmDialog({ title: `Cut over ${j.name}?`, body: 'The source is renamed to *.migrated-<date> after a clean verify.', confirm: 'Cut over', danger: true }))) return;
   toast(`${verb}: ${j.id}…`);
@@ -408,8 +437,10 @@ async function jobAction(j, verb) {
     const r = await (await postJSON(`/api/deploy/jobs/${j.id}/${verb}`, {})).json();
     if (verb === 'snapshots') { DP.job = { job: j, snapshots: r.snapshots || [], output: r.status === 'ok' ? '' : r.output }; renderJobPanel(); return; }
     if (['dryrun', 'log', 'cutover'].includes(verb) || r.status !== 'ok') { DP.job = { job: j, title: verb, output: r.output }; renderJobPanel(); }
-    toast(r.status === 'ok' ? `${verb}: done` : `${verb}: ${r.status}`);
-    if (['pause', 'resume', 'run', 'verify', 'check'].includes(verb)) setTimeout(loadDeploy, ['run', 'verify', 'check'].includes(verb) ? 4000 : 300);
+    const asyncVerb = ['run', 'verify', 'check', 'dedupe'].includes(verb);
+    toast(r.status === 'ok' ? `${verb}: ${asyncVerb ? 'started' : 'done'}` : `${verb}: ${r.status}`);
+    if (asyncVerb && r.status === 'ok') { DP.jobFastUntil = Date.now() + 30000; await refreshJobs(); scheduleJobPoll(); }
+    else if (['pause', 'resume', 'run', 'verify', 'check', 'dedupe'].includes(verb)) await refreshJobs();
   } catch (err) { notify(err.message, 'error'); }
 }
 async function jobHistory(j) {
@@ -434,8 +465,10 @@ function jobMenu(j) {
 }
 function jobRow(j) {
   const last = j.last, verify = j.verify;
-  const li = el('li', { class: 'card dpjob' },
-    el('div', { class: 'row' }, text('span', j.state, `pill ${JOB_STATE[j.state] || 'unknown'}`), el('b', {}, j.name),
+  const active = jobActiveLive(j);
+  const shownState = active && !j.paused && j.state !== 'missing' ? 'running' : j.state;
+  const li = el('li', { class: 'card dpjob', dataset: { jid: j.id } },
+    el('div', { class: 'row' }, text('span', shownState, `pill ${JOB_STATE[shownState] || 'unknown'}`), el('b', {}, j.name),
       j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while StorageForge is up') : '',
       el('span', { class: 'row tools' }, button('Run now', () => jobAction(j, 'run'), 'btn ghost sm'),
         button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm'),
@@ -457,10 +490,11 @@ function jobRow(j) {
       // a killed run never says it ended, and a stream says nothing while it sends: show how old this is, not that it is current
       Date.now() / 1000 - j.live.at > 300 ? `last heard ${when(j.live.at)}` : ''].filter(Boolean).join(' · '), Date.now() / 1000 - j.live.at > 300 ? 'muted small' : 'small') : '',
     last ? text('span', `last run ${when(last.end || last.start)}: ${last.rc === 0 ? 'ok' : 'exit ' + last.rc}${last.bytes ? ' · ' + fmtBytes(last.bytes) : ''}${last.files ? ` · ${last.files.toLocaleString()} files` : ''} · ${last.message || ''}`,
-      last.rc === 0 ? 'small' : 'st-failed small') : text('span', j.paused ? 'paused' : 'no run reported yet', 'muted small'),
+      last.rc === 0 ? 'small' : 'st-failed small') : active ? '' : text('span', j.paused ? 'paused' : 'no run reported yet', 'muted small'),
     j.last_ok && j.last_ok !== last ? text('span', `last good run ${when(j.last_ok.end)}`, 'muted small') : '',
     verify ? text('span', `verify ${when(verify.end)}: ${verify.message}`, verify.rc === 0 ? 'muted small' : 'st-failed small') : '',
     ...(j.fit || []).map(fitLine));
+  li._sig = jobSig(j);
   li._menu = () => jobMenu(j);
   return li;
 }
@@ -817,11 +851,12 @@ function renderDeploy() {
   parts.push(el('section', { class: 'stack' }, el('h3', {}, 'Deploy access'),
     text('p', 'A host set up here runs scripts StorageForge signed, as root, and nothing else. Every deploy shows a read-only report before it changes anything.', 'muted small'),
     el('ul', { class: 'dklist' }, ...d.access.map((a) => {
+      const actions = deployAccessActions(a, setupForm);
       const li = el('li', {}, el('div', { class: 'row' }, el('b', { class: 'mono' }, a.host),
         text('span', { ready: 'ready', failed: 'setup failed', removed: 'removed', none: 'not set up' }[a.state] || a.state, `pill ${a.state === 'ready' ? 'protected' : a.state === 'failed' ? 'broken' : 'unknown'}`),
-        el('span', { class: 'row tools' }, a.state === 'ready' ? button('Remove…', () => removeAccess(a.host), 'btn ghost sm') : button('Set up…', () => setupForm(a.host), 'btn sm'))),
+        el('span', { class: 'row tools' }, ...actions.map((action) => button(action.label, action.run, action.danger ? 'btn ghost sm danger' : 'btn sm')))),
         a.state === 'failed' && a.detail ? text('span', a.detail.split('\n').slice(-2).join(' '), 'st-failed small') : '');
-      li._menu = () => [{ heading: a.host }, a.state === 'ready' ? { label: 'Remove deploy access…', run: () => removeAccess(a.host), danger: true } : { label: 'Set up deploy access…', run: () => setupForm(a.host) },
+      li._menu = () => [{ heading: a.host }, ...actions,
         { label: 'Deploy history', run: () => showHistory(a.host) }, { label: 'Copy hostname', run: () => copyText(a.host) }];
       return li;
     }))));
@@ -899,6 +934,7 @@ function renderDeploy() {
   typing?.focus();
   renderGroup(); renderJobPanel(); renderSnapFound();
   if (scroller) scroller.scrollTop = top;
+  scheduleJobPoll();
 }
 
 async function showHistory(host) {

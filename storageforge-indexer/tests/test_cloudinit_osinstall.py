@@ -289,7 +289,7 @@ class Seed(Base):
         d = Path(self.tmp) / 'secrets'
         d.mkdir(mode=0o700)
         h = secretstore.sha512_crypt('correct horse')
-        (d / 'ops-pw.crypt').write_text(h + '\n')
+        (d / '.crypt.ops-pw').write_text(h + '\n')
         r, files, _ = self.run_seed(task, d)
         self.assertEqual(yaml.safe_load(files['user-data'].decode())['users'][1]['hashed_passwd'], h)
         self.assertNotIn(h, r.stdout)

@@ -1,10 +1,5 @@
 'use strict';
-/* The parts of the top bar that every page shares (UX-09 and UX-03 of the UI audit of 2026-11-04): the security chip, the links into the
-   other pages, and the person signed in with Sign out. The main page keeps its own header for what only it has (the views, the host filter,
-   the search box) and takes the chip from here; the planner, /manage and the search page mount the lot into the slot their layout leaves
-   (an element with data-sf-chrome and data-here). It also holds the Preferences dialog, and tells the command palette (Ctrl+K, in kernel.js)
-   which pages this person may go to. DOM APIs only, so a name a machine reports can never become markup. Loaded after kernel.js. */
-
+/* Navigation, account controls, status updates and the command palette shared by the signed-in workspaces. */
 const SF_CHIP = { secure: 'Security: nothing wrong found', warning: 'Security: needs a look', critical: 'Security: incident', unknown: 'Security: not known' };
 const sfSecDraws = [];
 const sfNotifDraws = [];
@@ -124,6 +119,7 @@ const SF_PAGES = [
 
 // the steps of a plan live in the main page's rail: one way in from here, under one name each
 const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', 'plans.view']];
+const SF_SEARCH_PAGE = ['search', '/search', 'File search', 'search.files'];
 
 /* Links to Host Logs (/logs), shared across Topology, Details, Notifications and /manage. */
 function hlUrlTime(secs) {
@@ -150,32 +146,73 @@ function hlDeviceLinkEl(host, kind, name) {
   return q ? hlLinkEl(host, 'Logs', { q, small: true }) : null;
 }
 
-/* The chrome of a page that has none of its own. A slot says which parts it wants in data-sf-chrome ("site pages chip user", the default),
-   so a page can put the chip at the top where it is seen and the rest further down. */
-async function sfMountChrome(slot) {
+/* A single sidebar for all workspaces. Each page supplies its own middle section in the HTML. */
+async function sfMountSidebar(sidebar) {
+  const here = sidebar.dataset.here;
+  const main = here === 'main';
+  const pages = sfNode('nav', { id: 'sf-pages', 'aria-label': 'Pages' });
+  const toggle = sfNode('button', { id: 'hmore', type: 'button', class: 'sf-btn ghost sf-menu-toggle',
+    'aria-expanded': 'false', 'aria-controls': 'sf-pages sf-account' }, 'Pages & account');
+  toggle.addEventListener('click', () => {
+    toggle.setAttribute('aria-expanded', String(sidebar.toggleAttribute('data-open')));
+  });
+  const brand = sfNode('div', { class: 'sf-brand brand' }, sfNode('img', { src: '/favicon.svg', alt: '', width: 22, height: 22 }),
+    sfNode('b', {}, 'StorageForge'), toggle);
+  sidebar.prepend(sfNode('div', { class: 'sf-global sf-chrome' }, brand, pages));
+  const chip = sfNode('button', { id: 'threatbanner', type: 'button', class: 'threat sec-unknown', hidden: true });
+  const bell = sfNode('button', { id: 'notifchip', type: 'button', class: 'threat nt-none', hidden: true });
+  const lock = sfNode('button', { id: 'lock', type: 'button', class: 'sf-btn ghost', onclick: sfSignOut }, 'Sign out');
+  const account = sfNode('div', { class: 'sf-user' },
+    sfNode('button', { id: 'prefs', type: 'button', class: 'sf-btn ghost', onclick: sfPreferences }, 'Preferences'),
+    lock);
+  sidebar.append(sfNode('div', { id: 'sf-account', class: 'sf-account sf-chrome' }, sfNode('div', { class: 'sf-status' }, chip, bell), account));
+
+  const renderLinks = (links) => {
+    const hostVal = main ? document.getElementById('host')?.value : '';
+    const resolved = links.map(([key, href, label]) => {
+      const target = main && key === 'planner' && hostVal ? `${href}#overview@${encodeURIComponent(hostVal)}` : href;
+      return [key, target, label];
+    });
+    const sig = JSON.stringify(resolved);
+    if (pages._sig === sig) return;
+    pages._sig = sig;
+    pages.replaceChildren(...resolved.map(([key, href, label]) => sfNode('a', {
+      id: main ? 'to' + key : null, class: 'sf-btn ghost', href, 'aria-current': key === here ? 'page' : null,
+    }, label)));
+  };
+  const setSite = (site) => {
+    const existing = brand.querySelector('.sf-site');
+    if (!site) { existing?.remove(); return; }
+    if (existing) { existing.textContent = site; existing.title = site; return; }
+    brand.firstElementChild.after(sfNode('span', { class: 'sf-site', title: site }, site));
+  };
+  try {
+    const cached = JSON.parse(sessionStorage.getItem('sf.sidebar.links') || 'null');
+    if (cached && Array.isArray(cached.links)) {
+      renderLinks(cached.links);
+      if (cached.user) lock.textContent = `Sign out ${cached.user}`;
+      if (cached.site) setSite(cached.site);
+    }
+  } catch { /* storage blocked */ }
+
   let me;
-  try { me = await sfMe(); } catch { return; }              // a 401 has already sent the page to /login
+  try { me = await sfMe(); } catch { return; }
   const perms = new Set(me.permissions || []);
-  const here = slot.dataset.here;
-  const want = new Set((slot.dataset.sfChrome || 'site pages chip user').split(/\s+/));
-  const links = [...SF_PAGES, ...SF_PLAN].filter(([, , , need]) => perms.has(need));          // the pages, then the way into the plan's steps on the main page
-  if (!perms.has('hosts.view')) links.push(['search', '/search', 'File search', null]);      // the one page an account with no hosts can use
-  const chip = sfNode('button', { type: 'button', class: 'threat sec-unknown', hidden: true });
-  const bell = sfNode('button', { type: 'button', class: 'threat nt-none', hidden: true });
-  const parts = [
-    want.has('site') && me.site ? sfNode('span', { class: 'sf-site' }, me.site) : null,
-    want.has('pages') ? sfNode('nav', { 'aria-label': 'Pages' }, links.map(([key, href, label]) => sfNode('a', { class: 'sf-btn ghost', href, 'aria-current': key === here ? 'page' : null }, label))) : null,
-    want.has('chip') ? chip : null,
-    want.has('chip') ? bell : null,
-    want.has('user') ? sfNode('div', { class: 'sf-user' }, sfNode('span', {}, me.username),
-      sfNode('button', { type: 'button', class: 'sf-btn ghost', onclick: sfPreferences }, 'Preferences'), sfNode('button', { type: 'button', class: 'sf-btn ghost', onclick: sfSignOut }, 'Sign out')) : null,
-  ].filter(Boolean);                                         // replaceChildren(null) would write the word "null"
-  slot.className = 'sf-chrome';
-  slot.replaceChildren(...parts);
-  if (want.has('chip')) sfSecurityChip(chip, () => { location.href = '/security'; }, () => perms.has('security.view'));
-  if (want.has('chip')) sfNotificationChip(bell, () => { location.href = '/#/topo/notifications'; }, () => perms.has('deploy.view'));
+  const links = [...SF_PAGES, ...SF_PLAN].filter(([, , , need]) => perms.has(need));
+  if (!perms.has('hosts.view') && perms.has('search.files')) links.push(SF_SEARCH_PAGE);
+  renderLinks(links);
+  lock.textContent = me.username ? `Sign out ${me.username}` : 'Sign out';
+  setSite(me.site || '');
+  try {
+    sessionStorage.setItem('sf.sidebar.links', JSON.stringify({ user: me.username || '', site: me.site || '', links }));
+  } catch { /* storage blocked */ }
+  if (!main) {
+    sfSecurityChip(chip, () => { location.href = '/security'; }, () => perms.has('security.view'));
+    sfNotificationChip(bell, () => { location.href = '/#/topo/notifications'; }, () => perms.has('deploy.view'));
+  }
 }
-document.querySelectorAll('[data-sf-chrome]').forEach(sfMountChrome);
+const sfSidebar = document.querySelector('.sf-sidebar');
+if (sfSidebar) sfMountSidebar(sfSidebar);
 
 /* ── Preferences: how this browser shows the page ──────────────────── */
 /* Theme, density and reduced motion, kept in this browser for the account (kernel.js: sfPrefsRead, sfPrefsApply, sfPrefsSave), and applied as
@@ -211,12 +248,10 @@ async function sfPreferences() {
   dlg.classList.add('sf-prefs');
   radios.values().next().value.focus();
 }
-document.getElementById('prefs')?.addEventListener('click', sfPreferences);          // the main page's header has its own button
 
 /* ── what the command palette offers besides the shortcuts ─────────── */
 let sfPerms = null;
 sfMe().then((me) => { sfPerms = new Set(me.permissions || []); }).catch(() => { /* a 401 has already sent the page to /login */ });
-const SF_SEARCH_PAGE = ['search', '/search', 'File search', 'search.files'];
 sfPaletteSource(() => {
   if (!sfPerms) return [];
   const mainHasPanels = !!document.querySelector('.tabs button[data-tab]');            // there the panels are offered by the page itself

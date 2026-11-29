@@ -18,7 +18,7 @@ try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import cli, vault
+from storageforge_index import cli, deploy, vault
 from storageforge_index.db import Database
 from storageforge_index.remote import Transport
 from storageforge_index.scanner import ScanOptions, scan_host
@@ -286,6 +286,17 @@ class Commands(unittest.TestCase):
         self.assertIn('cli-import', listing)
         self.assertNotIn('PRIVATE', listing)
         self.ok('vault', 'remove', '--name', 'cli-import')
+
+    def test_vault_unbind_and_key_removal_keep_signed_deploy_bindings(self):
+        with contextlib.closing(self.db.connect()) as conn, vault.Vault(self.db, conn).unlock() as v:
+            deploy.ensure_keys(v)
+            bid = v.bind(deploy.DEPLOY_KEY, self.host, deploy.DEPLOY_USER, actions='deploy')
+            for args in [('unbind', '--id', str(bid)), ('remove', '--name', deploy.DEPLOY_KEY)]:
+                code, _, err = self.run_cli('vault', *args)
+                self.assertEqual(code, 1)
+                self.assertIn('Connections', err)
+            self.assertIn(bid, [b['binding_id'] for b in v.bindings()])
+            v.unbind(bid)
 
     def test_host_keys_exit_1_for_an_unknown_key_and_rekey_needs_a_host(self):
         self.assertIn(self.run_cli('hosts', 'keys', self.host)[0], (0, 1))

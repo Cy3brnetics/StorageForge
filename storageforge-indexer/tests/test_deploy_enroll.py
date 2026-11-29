@@ -64,12 +64,18 @@ class Enroll(unittest.TestCase):
         self.assertEqual(self.audit(), [('deploy.setup', 'ok'), ('deploy.setup', 'ok')])
         self.assertTrue(deploy.ready(self.conn, 'nas'))
 
-    def test_a_probe_that_fails_leaves_the_host_failed_not_ready(self):
+    def test_access_can_be_removed_after_a_failed_signed_probe(self):
         self.probe = {'status': 'failed', 'output': 'storageforge-run: not found'}
         r = self.enroll()
         self.assertEqual(r['state'], 'failed')
         self.assertIn('not found', r['output'])
         self.assertFalse(deploy.ready(self.conn, 'nas'))
+        self.assertEqual(len(self.bindings()), 1)
+        self.assertEqual(self.enroll(remove=True)['state'], 'removed')
+        self.assertEqual(self.sudo[-1]['script'], deploy.remove_script())
+        self.assertEqual(self.bindings(), [])
+        self.assertEqual(deploy.access(self.conn)[0]['state'], 'removed')
+        self.assertEqual(self.audit()[-1], ('deploy.remove', 'ok'))
 
     def test_a_host_deploys_cannot_run_on_is_refused_before_the_password_goes_anywhere(self):
         self.host('rc', 'pm apk\ninit openrc\n')
@@ -103,6 +109,25 @@ class Enroll(unittest.TestCase):
         self.enroll()
         self.conn.execute("UPDATE hosts SET inventory_json = :i WHERE hostname = 'nas'", {'i': json.dumps({'packages': 'init openrc\n'})})
         self.assertEqual(self.enroll(remove=True)['state'], 'removed')
+
+    def test_signed_removal_recovers_a_ready_host_with_an_already_missing_binding(self):
+        self.enroll()
+        self.conn.execute('DELETE FROM key_bindings WHERE binding_id = :b', {'b': self.bindings()[0]['binding_id']})
+        self.assertEqual(self.enroll(remove=True)['state'], 'removed')
+        self.assertEqual(self.sudo[-1]['script'], deploy.remove_script())
+        self.assertFalse(deploy.ready(self.conn, 'nas'))
+        self.assertEqual(self.enroll()['state'], 'ready')
+        self.assertEqual(len(self.bindings()), 1)
+
+    def test_a_conflicting_manual_binding_is_refused_before_setup_and_survives_cleanup(self):
+        with vault.Vault(self.db, self.conn, SECRET).unlock() as v:
+            deploy.ensure_keys(v)
+            manual = v.bind(deploy.DEPLOY_KEY, '10.0.0.3', deploy.DEPLOY_USER, actions='scan')
+        with self.assertRaisesRegex(ValueError, f'Unbind SSH binding #{manual}'):
+            self.enroll()
+        self.assertEqual(self.sudo, [])
+        self.assertEqual(self.enroll(remove=True)['state'], 'removed')
+        self.assertEqual([b['binding_id'] for b in self.bindings()], [manual])
 
 
 if __name__ == '__main__':

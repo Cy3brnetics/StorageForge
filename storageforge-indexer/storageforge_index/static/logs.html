@@ -10,12 +10,9 @@
 <link rel="stylesheet" href="/window.css">
 </head>
 <body>
-<div class="win">
-  <aside class="win-rail">
-    <div class="win-brand">
-      <svg width="24" height="24" viewBox="0 0 28 28" aria-hidden="true"><rect x="2" y="3" width="24" height="6" rx="1.5" fill="var(--fast)"/><rect x="2" y="11" width="24" height="6" rx="1.5" fill="var(--mass)"/><rect x="2" y="19" width="24" height="6" rx="1.5" fill="var(--remote)"/></svg>
-      <div><b>StorageForge</b><small>Host Logs</small></div>
-    </div>
+<div class="win sf-shell">
+  <aside class="sf-sidebar" data-here="logs" aria-label="Workspace navigation">
+    <div class="sf-context">
     <div class="win-rail-sec">
       <span class="win-lbl">Sections</span>
       <nav class="win-nav" aria-label="Log sections">
@@ -27,8 +24,6 @@
         <a href="#hl-nc-box">Netconsole</a>
       </nav>
     </div>
-    <div class="win-rail-end">
-      <div data-sf-chrome data-here="logs"></div>
     </div>
   </aside>
   <main class="win-main">
@@ -37,7 +32,6 @@
         <h1>Host Logs &amp; Monitoring</h1>
         <p class="muted">What hosts' journals said as of each host's last scan or as its agent pushed them. Nothing here refreshes by itself.</p>
       </div>
-      <div data-sf-chrome="chip" data-here="logs"></div>
     </header>
     <div class="win-body" id="logs-root">
       <div id="hl-kpis" class="pve-kpis"></div>

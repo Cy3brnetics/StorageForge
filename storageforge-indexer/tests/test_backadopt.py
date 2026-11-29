@@ -2,6 +2,7 @@
 as jobs, their actions through the host's own setup, pausing a cron line the scan only saw redacted, and retention changed in place with
 a backup of the file and the put-back.
 Run with: python3 -m unittest tests.test_backadopt"""
+import datetime as dt
 import json
 import os
 import shlex
@@ -44,6 +45,7 @@ def found_text(kopia_password=True) -> str:
 BORGMATIC_LIST = json.dumps([{'repository': {'location': '/srv/borg/local'}, 'archives': [
     {'archive': 'nas-2026-11-26T02:00:01', 'time': '2026-11-26T02:00:01.000000'},
     {'archive': 'nas-2026-11-27T02:00:01', 'time': '2026-11-27T02:00:01.000000'}]}])
+AFTER_BORGMATIC_RUN = dt.datetime(2026, 11, 27, 12, tzinfo=dt.timezone.utc).timestamp()
 RESTIC_LIST = json.dumps([{'id': 'a' * 64, 'time': '2026-11-27T02:00:00Z', 'paths': ['/srv/photos']},
                           {'id': 'b' * 64, 'time': '2026-11-26T02:00:00Z', 'paths': ['/srv/photos']}])
 KOPIA_LIST = json.dumps([{'id': 'm1', 'source': {'host': 'nas01', 'userName': 'root', 'path': '/srv/data'}, 'startTime': '2026-11-27T02:00:00Z',
@@ -67,8 +69,8 @@ class Base(unittest.TestCase):
         else:
             self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES (:h, :h, 'scan', :i)", {'h': host, 'i': inv})
 
-    def job(self, jid):
-        return next(j for j in jobs.overview(self.conn) if j['id'] == jid)
+    def job(self, jid, now=None):
+        return next(j for j in jobs.overview(self.conn, now=now) if j['id'] == jid)
 
     def imp(self, key):
         return backadopt.import_job(self.conn, 'nas01', key, 't')
@@ -179,7 +181,7 @@ class Actions(Base):
             res = jobs.action(None, self.conn, jid, 'snapshots', 't')
         self.assertIn(f'borgmatic --config {BM} list --json', calls[0][1])
         self.assertEqual([s['name'] for s in res['snapshots']], ['nas-2026-11-27T02:00:01', 'nas-2026-11-26T02:00:01'])
-        j = self.job(jid)
+        j = self.job(jid, now=AFTER_BORGMATIC_RUN)
         self.assertEqual(j['state'], 'ok')
         self.assertIn('nas-2026-11-27T02:00:01', j['last_ok']['message'])
         with mock.patch.object(deploy, 'run', lambda *a, **k: {'status': 'ok', 'output': BORGMATIC_LIST}):
@@ -237,7 +239,7 @@ class Actions(Base):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]['mode'], 'report')
         self.assertNotIn('/srv/restic/home', calls[0][0], 'a job nothing here can open is not looked at')
-        self.assertEqual(self.job(jid)['state'], 'ok')
+        self.assertEqual(self.job(jid, now=AFTER_BORGMATIC_RUN)['state'], 'ok')
 
 
 class Retention(Base):

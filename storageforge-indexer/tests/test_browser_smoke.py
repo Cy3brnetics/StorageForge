@@ -77,6 +77,37 @@ class BrowserSmoke(unittest.TestCase):
         self.page.evaluate("Promise.all([loadGraph({background: true}), loadDesigns({background: true})])")
         self.assertEqual(dest.input_value(), '/backup/custom.tar.zst')
 
+    def test_exports_stay_visible_when_topology_links_are_folded(self):
+        doc = {'devices': [{'dev': 'sda', 'partitions': [{'id': 'sda1', 'fs': 'ext4', 'mount': '/srv'}]}],
+               'links': [{'kind': 'symlink', 'path': '/music', 'target': '/srv/music'}],
+               'exports': [{'name': 'archive', 'path': '/srv/archive', 'protocol': 'NFS'}]}
+        self.page.route('**/api/planner/design?*', lambda route: route.fulfill(json={'blueprint': doc, 'source': 'scan'}))
+        self.page.evaluate('loadDesigns()')
+        card = self.page.locator('.tt[data-fid="nas|shares"]')
+        export = card.locator('.k-export')
+        link = card.locator('.k-link')
+        export.wait_for()
+        self.assertFalse(link.is_visible())
+        self.assertEqual(self.page.locator('.tedges g[data-b="exp:0"]').count(), 1)
+        self.assertEqual(self.page.locator('.tedges g[data-b="link:0"]').count(), 0)
+        card.get_by_role('button', name='Expand links').click()
+        link.wait_for()
+        self.assertEqual(self.page.locator('.tedges g[data-b="link:0"]').count(), 1)
+        self.page.get_by_role('button', name='Collapse all', exact=True).click()
+        self.assertFalse(link.is_visible())
+        self.assertTrue(export.is_visible())
+        self.assertEqual(self.page.locator('.tedges g[data-b="exp:0"]').count(), 1)
+        find = self.page.get_by_role('searchbox', name='Find in the topology')
+        find.fill('/music')
+        find.press('Enter')
+        link.wait_for()
+        self.assertEqual(link.get_attribute('aria-pressed'), 'true')
+        doc['links'] = []
+        self.page.evaluate('loadDesigns()')
+        self.assertTrue(export.is_visible())
+        self.assertEqual(card.get_by_role('button', name='Collapse links').count(), 0)
+        self.assertEqual(self.errors, [])
+
     def test_every_tab_opens_without_a_script_error(self):
         found = self.page.eval_on_selector_all('.tabs button', 'bs => bs.map(b => b.dataset.tab)')
         self.assertGreaterEqual(len(found), len(TABS) - 1, found)
@@ -461,13 +492,15 @@ class BrowserSmoke(unittest.TestCase):
         """`/` moved focus to the search box from anywhere, so a path lost its first character and a password its tail."""
         searches = []
         self.page.on('request', lambda r: searches.append(r.url) if '/api/search' in r.url else None)
-        for tab, sel, typed in (('jobs', '#scanhost', '/mnt/x'), ('/admin#/keys', '#genname', 'a/b'), ('/admin#/keys', '#instpw', 'pa/ss'),
+        for tab, sel, typed in (('jobs', '#scanhost', '/mnt/x'), ('/admin#/keys', '#genname', 'a/b'), ('/admin#/connections', '#instpw', 'pa/ss'),
                                 ('/admin#/account', '#pwnew', 'pa/ss'), ('/logs', '#hl-q', '/var/log')):
             if tab.startswith('/'):
                 self.page.goto(self.base + tab)
                 self.page.wait_for_selector('html[data-route-ready]', state='attached')
             else:
                 self.open_tab(tab)
+            if sel == '#instpw':
+                self.page.click('#ad-install-key summary')
             self.page.wait_for_selector(sel, state='visible')
             self.page.fill(sel, '')
             self.page.focus(sel)
@@ -1204,19 +1237,71 @@ class BrowserSmoke(unittest.TestCase):
 
     # ── shared chrome: the security chip and the way between the pages: UX-09 and UX-03 ───────────────────────────────
     def test_every_page_shows_the_security_chip_and_the_way_to_the_others(self):     # UX-09, UX-03
-        """Only the main page had a line about security, though the changelog said "a line at the top of every page"."""
-        for path, here in (('/planner', '/planner'), ('/manage', '/manage'), ('/security', '/security'), ('/logs', '/logs'), ('/admin', '/admin')):
+        """Every workspace shares the 3-section sidebar (global, dynamic context, account/status) without jumping controls."""
+        for path, here in (('/', '/'), ('/workloads', '/workloads'), ('/planner', '/planner'), ('/manage', '/manage'),
+                           ('/security', '/security'), ('/logs', '/logs'), ('/admin', '/admin')):
             self.page.goto(self.base + path)
+            self.page.wait_for_selector('.sf-sidebar .sf-global #sf-pages a', timeout=9000)
             self.page.wait_for_selector('.sf-chrome .threat:not([hidden])', timeout=9000)
+            self.assertEqual(self.page.locator('.sf-sidebar > .sf-global').count(), 1, path)
+            self.assertEqual(self.page.locator('.sf-sidebar > .sf-context').count(), 1, path)
+            self.assertEqual(self.page.locator('.sf-sidebar > .sf-account').count(), 1, path)
             self.assertTrue(self.page.inner_text('.sf-chrome .threat').startswith('Security: '), path)
             self.assertIn('measured in the last day', self.page.inner_text('.sf-chrome .threat-detail'))
             self.assertEqual(self.page.eval_on_selector_all('.sf-chrome nav a', 'as => as.map((a) => a.textContent)'),
                              ['Topology and map', 'Storage planner', 'Network management', 'Security center', 'Workloads', 'Host logs', 'Admin & vault', 'Changes', 'Moves', 'Schedule'])
             self.assertEqual(self.page.get_attribute('.sf-chrome nav a[aria-current="page"]', 'href'), here)
             self.assertIn('admin', self.page.inner_text('.sf-user'))
+            before = self.page.evaluate('[document.querySelector("#sf-pages").getBoundingClientRect().top, document.querySelector(".sf-context").getBoundingClientRect().top]')
+            self.page.evaluate("""() => {
+              const b = document.querySelector('#notifchip');
+              b.hidden = false; b.className = 'threat nt-crit';
+              b.replaceChildren(Object.assign(document.createElement('b'), { textContent: '4 critical notifications' }),
+                Object.assign(document.createElement('span'), { className: 'threat-detail', textContent: '42 warnings, 1 for information' }));
+            }""")
+            after = self.page.evaluate('[document.querySelector("#sf-pages").getBoundingClientRect().top, document.querySelector(".sf-context").getBoundingClientRect().top]')
+            self.assertEqual(before, after, path)
         self.page.goto(self.base + '/search')
         self.page.wait_for_selector('.sf-chrome .threat:not([hidden])', timeout=9000)
+        self.assertEqual(self.page.locator('.sf-sidebar > .sf-context #sform').count(), 1)
         self.assertTrue(self.page.is_visible('.sf-user button:has-text("Sign out")'))
+        self.assertEqual(self.errors, [])
+
+    def test_job_card_updates_in_place_as_a_run_starts_and_finishes(self):
+        now = int(time.time())
+        base_job = {
+            'id': 'p1-music', 'plan_id': 1, 'name': 'musicArchive', 'method': 'archive', 'runner': 'nas', 'source': 'nas',
+            'schedule': '', 'paused': False, 'deployed_at': now - 60, 'state': 'never-ran', 'last': None, 'last_ok': None,
+            'verify': None, 'period': None, 'src': '/srv/music', 'dst': '/backup/music.tar.zst', 'snapshots': False,
+            'tool': None, 'window': None, 'verify_schedule': None, 'pre': [], 'post': [], 'snapshot': None, 'live': None,
+            'routes': [], 'dedup': False, 'transport': 'rsync', 'extent_dedup': None, 'imported': False,
+            'sources': ['/srv/music'], 'places': [{'host': 'nas', 'path': '/srv/music'}], 'config': None, 'levels': None,
+            'backups': [], 'excludes': [], 'root': '/backup/music.tar.zst', 'fstype': None, 'mount': None, 'fit': [],
+            'count': None, 'key_mode': None,
+        }
+        polls = [
+            {'id': 'p1-music', 'state': 'never-ran', 'paused': False, 'last': None, 'last_ok': None, 'verify': None,
+             'live': {'run': '12345678-1234-1234-1234-123456789012', 'state': 'transferring', 'percent': 45, 'speed': '12MB/s', 'dedup_ratio': 0, 'route': '', 'node': '', 'at': now}},
+            {'id': 'p1-music', 'state': 'ok', 'paused': False,
+             'last': {'run': '12345678-1234-1234-1234-123456789012', 'kind': 'run', 'level': None, 'start': now, 'end': now + 1, 'rc': 0, 'bytes': 4096, 'files': 3, 'message': 'archived -> /backup/music.tar.zst', 'via': 'report'},
+             'last_ok': {'run': '12345678-1234-1234-1234-123456789012', 'kind': 'run', 'level': None, 'start': now, 'end': now + 1, 'rc': 0, 'bytes': 4096, 'files': 3, 'message': 'archived -> /backup/music.tar.zst', 'via': 'report'},
+             'verify': None, 'live': None},
+        ]
+        self.page.route('**/api/deploy', lambda route: route.fulfill(json={
+            'access': [], 'jobs': [dict(base_job)], 'deployed': [], 'checks': [], 'groups': [], 'keys': [], 'alerts': [],
+            'drift': [], 'settings': {'report_url': '', 'alerts': {'ntfy': {}, 'gotify': {}, 'webhook': {}, 'notify_resolved': True}},
+            'runs': [], 'plans': [{'id': 1, 'name': 'musicArchive'}], 'updates': [], 'share_hosts': [],
+        }))
+        self.page.route('**/deploy/jobs/p1-music/run', lambda route: route.fulfill(json={'status': 'ok', 'output': 'started sf-job-p1-music.service'}))
+        self.page.route('**/api/deploy/jobs', lambda route: route.fulfill(json={'jobs': [polls.pop(0) if len(polls) > 1 else polls[0]]}))
+        self.page.click('.tabs button[data-tab="deploy"]')
+        card = self.page.locator('.dpjob[data-jid="p1-music"]')
+        card.get_by_text('never-ran', exact=True).wait_for()
+        card.get_by_role('button', name='Run now').click()
+        card.get_by_text('running', exact=True).wait_for()
+        card.get_by_text('transferring · 45% · 12MB/s').wait_for()
+        card.get_by_text('ok', exact=True).wait_for(timeout=6000)
+        card.get_by_text('archived -> /backup/music.tar.zst').wait_for()
         self.assertEqual(self.errors, [])
 
     def test_the_chip_on_another_page_opens_the_security_panel(self):                 # UX-09
@@ -1556,6 +1641,7 @@ class BrowserSmoke(unittest.TestCase):
         self.page.click('#pwide')
         self.assertTrue(self.wide())
         self.assertEqual(self.page.get_attribute('#pwide', 'aria-pressed'), 'true')
+        self.page.wait_for_url('**/#/topo/changes*')
         self.page.reload()
         self.page.wait_for_selector('.tabs button.on[data-tab="changes"]')               # the address brings the panel back; clicking its button now would hide it
         self.page.wait_for_selector('.layout.wide')                                       # applied a moment after the page is up

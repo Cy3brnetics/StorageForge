@@ -316,9 +316,17 @@ function tablesOf(doc) {       // → tables keyed by their head node, owner: ro
   }
   for (const n of m.nodes.values()) if (!owner.has(n.key) && n.kind !== 'link' && n.kind !== 'export') walk(loose, n.key, 0);
   if (loose.rows.length) tables.set(loose.id, loose);
-  const shares = { id: 'shares', title: 'Links & exports', sub: 'symlinks, binds and shares', rows: [], col: 2 };
-  for (const n of m.nodes.values()) if (n.kind === 'link' || n.kind === 'export') { owner.set(n.key, shares.id); shares.rows.push({ key: n.key, depth: 0 }); }
-  if (shares.rows.length) tables.set(shares.id, shares);
+  const shares = { id: 'shares', rows: [], exports: [], col: 2 };
+  for (const n of m.nodes.values()) if (n.kind === 'link' || n.kind === 'export') {
+    owner.set(n.key, shares.id);
+    (n.kind === 'export' ? shares.exports : shares.rows).push({ key: n.key, depth: 0 });
+  }
+  const links = shares.rows.length, exports = shares.exports.length;
+  if (links || exports) {
+    shares.title = links && exports ? 'Links & exports' : links ? 'Links' : 'Exports';
+    shares.sub = [exports && `${exports} export${exports === 1 ? '' : 's'}`, links && `${links} link${links === 1 ? '' : 's'}`].filter(Boolean).join(' · ');
+    tables.set(shares.id, shares);
+  }
   return { tables, owner, fk };
 }
 
@@ -358,9 +366,10 @@ function rowEl(doc, n, tb, cls, kids) {
 const healthDot = (n) => n.health ? el('i', { class: `dot ${n.health}`, title: HEALTH_TEXT[n.health] }) : null;
 function tableEl(doc, t, tb) {
   const fid = `${doc.host}|${t.id}`, shut = isShut(fid, t), h = t.head;
-  const chev = el('button', { type: 'button', class: 'tchev', 'aria-expanded': String(!shut), title: shut ? 'Expand' : 'Collapse',
-    onclick: (ev) => { ev.stopPropagation(); toggleTable(fid); } }, shut ? '▸' : '▾');
-  const cnt = el('span', { class: 'tcnt' }, String(t.rows.length));
+  const label = (shut ? 'Expand' : 'Collapse') + (t.id === 'shares' ? ' links' : '');
+  const chev = t.rows.length ? el('button', { type: 'button', class: 'tchev', 'aria-expanded': String(!shut), title: label, 'aria-label': label,
+    onclick: (ev) => { ev.stopPropagation(); toggleTable(fid); T.tables.get(fid)?.el.querySelector('.tchev')?.focus({ preventScroll: true }); } }, shut ? '▸' : '▾') : null;
+  const cnt = t.id === 'shares' ? null : el('span', { class: 'tcnt' }, String(t.rows.length));
   const head = h
     ? rowEl(doc, h, tb, 'tth', [el('span', { class: 'tk' }, glyph(h)),
       el('span', { class: 'tht' }, el('b', {}, healthDot(h), h.title), el('small', {}, h.sub)), ...badges(doc, h), cnt, chev])
@@ -368,7 +377,7 @@ function tableEl(doc, t, tb) {
       el('span', { class: 'tht' }, el('b', {}, t.title), el('small', {}, t.sub)), cnt, chev);
   if (!h) head._menu = () => t.id === 'shares' ? hostMenu(doc) : null;
   const pre = h && h.ref && h.ref.name ? h.ref.name + '/' : null;
-  const rows = t.rows.map((r) => {
+  const renderRow = (r) => {
     if (r.fk) {
       const f = el('div', { class: `tr fk${r.fk.cls === 'cache' ? ' cache' : ''}`, tabindex: '0', role: 'button', title: `${r.fk.sub}\nSelect to jump to ${r.fk.to.replace(/^pool:/, '')}`,
         dataset: { jump: r.fk.to, host: doc.host } },
@@ -385,9 +394,9 @@ function tableEl(doc, t, tb) {
     nm.style.backgroundPosition = `${r.depth * 14 - 10}px 50%`;
     if (r.depth) nm.classList.add('nest');
     return rowEl(doc, n, tb, `k-${n.kind}`, [el('span', { class: 'tk' }, glyph(n)), nm, ...badges(doc, n), el('span', { class: 'tn-t' }, n.sub || '')]);
-  });
+  };
   return el('div', { class: `tt ${h ? h.tier || '' : t.id === 'shares' ? 'exp' : ''}${shut ? ' shut' : ''}`, dataset: { fid } },
-    head, el('div', { class: 'tbody', hidden: shut }, ...rows));
+    head, ...(t.exports || []).map(renderRow), el('div', { class: 'tbody', hidden: shut }, ...t.rows.map(renderRow)));
 }
 function hostHead(doc) {
   const host = doc.host;
@@ -460,7 +469,9 @@ function renderTopo() {
     }
   }
   drawLines();
-  $('#tcollapse').textContent = [...T.tables].some(([k, tb]) => !isShut(k, tb.t)) ? 'Collapse all' : 'Expand all';
+  const collapse = $('#tcollapse');
+  collapse.disabled = ![...T.tables.values()].some((tb) => tb.t.rows.length);
+  collapse.textContent = anyTableOpen() ? 'Collapse all' : 'Expand all';
   if (T.fit && T.frames.size) { T.fit = false; fitView(); } else applyView();     // first visit: everything on screen
   if (typeof renderStageBar === 'function') renderStageBar();
   renderTopoTable();
@@ -604,6 +615,7 @@ function sizeFrame(f) {
 function anchor(host, key) {
   const r = T.rows.get(`${host}|${key}`);
   if (!r) return null;
+  if (r.tb.id === 'shares' && !r.el.offsetParent) return null;     // hidden links have no line on the canvas
   const row = r.el.offsetParent ? r.el : r.tb.el.firstChild;     // a collapsed table: its heading
   return { tb: r.tb, y: r.tb.y + row.offsetTop + row.offsetHeight / 2 };
 }
@@ -736,7 +748,7 @@ const centerOn = (x, y) => T.cv.centerOn(x, y, Math.max(T.view.k, T.view.k < 0.7
 function reveal(host, key) {          // un-collapse its table, select it and bring it into view
   const r = T.rows.get(`${host}|${key}`);
   if (!r) return;
-  if (isShut(`${host}|${r.tb.id}`, r.tb.t)) toggleTable(`${host}|${r.tb.id}`);
+  if (!r.el.offsetParent && isShut(`${host}|${r.tb.id}`, r.tb.t)) toggleTable(`${host}|${r.tb.id}`);
   const a = anchor(host, key);
   if (a) centerOn(a.tb.x + a.tb.w / 2, a.y);
 }
@@ -760,20 +772,22 @@ function findNext(back) {
   selectBox(r.tb.host, r.node);
   reveal(r.tb.host, r.node);
 }
-// a table with more than BIG rows starts collapsed; what the viewer opens or closes is remembered either way
-const isShut = (fid, t) => T.collapsed.has(fid) || (t.rows.length > BIG && !T.opened.has(fid));
+// Links start folded, as do large device tables. The export rows sit outside the fold.
+const isShut = (fid, t) => T.collapsed.has(fid) || ((t.id === 'shares' || t.rows.length > BIG) && !T.opened.has(fid));
+const anyTableOpen = () => [...T.tables].some(([fid, tb]) => tb.t.rows.length && !isShut(fid, tb.t));
 function setShut(fid, shut) {
   if (shut) { T.collapsed.add(fid); T.opened.delete(fid); } else { T.collapsed.delete(fid); T.opened.add(fid); }
 }
 function keepShut() { store.set('sf.topo.collapsed', [...T.collapsed]); store.set('sf.topo.opened', [...T.opened]); }
 function toggleTable(fid) {
   const tb = T.tables.get(fid);
-  setShut(fid, !(tb && isShut(fid, tb.t)));
+  if (!tb?.t.rows.length) return;
+  setShut(fid, !isShut(fid, tb.t));
   keepShut(); renderTopo();
 }
 function toggleAll() {
-  const open = [...T.tables].some(([k, tb]) => !isShut(k, tb.t));
-  for (const k of T.tables.keys()) setShut(k, open);
+  const open = anyTableOpen();
+  for (const [fid, tb] of T.tables) if (tb.t.rows.length) setShut(fid, open);
   keepShut(); renderTopo();
 }
 function autoLayout() {

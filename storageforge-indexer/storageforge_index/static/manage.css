@@ -8,6 +8,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
 .mg { display: grid; grid-template-columns: 210px minmax(0, 1fr); min-height: 100vh; }
+.mg.sf-shell { grid-template-columns: 256px minmax(0, 1fr); }
 .mg-rail { background: var(--panel); border-right: 1px solid var(--line); padding: 16px 12px; display: flex; flex-direction: column; gap: 14px; position: sticky; top: 0; height: 100vh; }
 .mg-brand b { display: block; } .mg-brand small { color: var(--muted); }
 #mgnav { display: flex; flex-direction: column; gap: 2px; }
@@ -64,4 +65,4 @@ pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 
 .mg-seg button:last-child { border-right: 0; }
 .mg-seg button:focus-visible { outline: 2px solid var(--pri); outline-offset: -2px; }
 .mg-seg button[aria-pressed="true"] { background: var(--raise); color: var(--text); font-weight: 600; }
-@media (max-width: 760px) { .mg { grid-template-columns: minmax(0, 1fr); } .mg-rail { position: static; height: auto; } #mgnav { flex-direction: row; flex-wrap: wrap; } .mg-main { padding: 14px; } }
+@media (max-width: 1000px) { .mg, .mg.sf-shell { grid-template-columns: minmax(0, 1fr); } .mg-rail { position: static; height: auto; } #mgnav { flex-direction: row; flex-wrap: wrap; } .mg-main { padding: 14px; } }

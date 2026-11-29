@@ -3,6 +3,7 @@ token, then the certificate; a cancelled certificate dialog sends nothing and do
 token is never on the page after it is sent; the connection is removed."""
 import threading
 import unittest
+from unittest import mock
 
 try:
     from test_apiconn import TOKEN, TOKEN_ID, Base
@@ -10,7 +11,7 @@ try:
 except ImportError:      # run as tests.test_x from the project folder
     from tests.test_apiconn import TOKEN, TOKEN_ID, Base
     from tests.test_apipve import pve_routes
-from storageforge_index import apiconn, server, users
+from storageforge_index import access, apiconn, deploy, server, users
 
 try:
     from playwright.sync_api import sync_playwright
@@ -22,9 +23,8 @@ PW = 'a long enough password'
 
 @unittest.skipUnless(sync_playwright, 'needs playwright (CI has it)')
 class BrowserPlatforms(Base):
-    def test_guide_then_token_then_certificate(self):
+    def signed_in_browser(self):
         from werkzeug.serving import make_server
-        self.fake.routes.update(pve_routes())
         users.create(self.conn, 'admin', PW, 'admin')
         self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('pve-lab', 'pve-lab', 'scan', '{}')")
         http = make_server('127.0.0.1', 0, server.create_app(server.App(self.db), 's' * 48), threaded=True)
@@ -43,6 +43,11 @@ class BrowserPlatforms(Base):
         page.press('input[type=password]', 'Enter')
         page.wait_for_url(base + '/**')
         page.wait_for_selector('html[data-route-ready]', state='attached')
+        return page, base, errors
+
+    def test_guide_then_token_then_certificate(self):
+        self.fake.routes.update(pve_routes())
+        page, base, errors = self.signed_in_browser()
         page.goto(base + '/admin#/keys')
         page.fill('#genname', 'fixture')
         page.click('#genform button[type=submit]')
@@ -101,6 +106,48 @@ class BrowserPlatforms(Base):
         page.click('dialog[open] button[type=submit]')
         page.wait_for_selector('#platformbox li:has-text("No platform connections yet.")')
         self.assertEqual(apiconn.listing(self.conn), [])
+        self.assertEqual(errors, [])
+
+    def test_failed_deploy_setup_can_be_removed_through_connections(self):
+        page, base, errors = self.signed_in_browser()
+        self.v.generate_key('scan-key')
+        self.v.bind('scan-key', 'pve-lab', 'scan', 22, actions='scan')
+        page.goto(base + '/admin#/connections')
+        row = page.locator('#ad-deploy-hosts li').filter(has_text='pve-lab')
+        form = page.locator('#ad-deploy-setup form')
+        sudo_result = {'output': 'fixture sudo completed', 'port': 22}
+        with mock.patch.object(access, 'sudo_run', return_value=sudo_result) as sudo, \
+                mock.patch.object(deploy, 'run', return_value={'status': 'failed', 'output': 'fixture probe failed'}):
+            row.get_by_role('button', name='Set up access').click()
+            form.locator('button[type=submit]').click()
+            row.get_by_text('setup failed', exact=True).wait_for()
+            binding = page.locator('#bindings li').filter(has_text=deploy.DEPLOY_KEY)
+            binding.get_by_text('Managed under Signed deploy access').wait_for()
+            self.assertEqual(binding.get_by_role('button', name='Unbind').count(), 0)
+            scan = page.locator('#bindings li').filter(has_text='scan-key')
+            self.assertTrue(scan.get_by_role('button', name='Unbind').is_visible())
+            row.get_by_role('button', name='Retry setup').click()
+            self.assertTrue(form.get_by_text('Set up deploy access on pve-lab', exact=True).is_visible())
+
+            page.goto(base + '/#/topo/deploy')
+            deploy_row = page.locator('#deploybox li').filter(has_text='setup failed').filter(has_text='pve-lab')
+            deploy_row.wait_for()
+            self.assertTrue(deploy_row.get_by_role('button', name='Retry setup').is_visible())
+            self.assertTrue(deploy_row.get_by_role('button', name='Remove access').is_visible())
+            deploy_row.get_by_text('pve-lab', exact=True).click(button='right')
+            self.assertTrue(page.get_by_role('menuitem', name='Retry setup').is_visible())
+            page.get_by_role('menuitem', name='Remove access').click()
+            page.locator('#dpsetup form').get_by_text('Remove deploy access from pve-lab', exact=True).wait_for()
+
+            page.goto(base + '/admin#/connections')
+            row.get_by_role('button', name='Remove access').click()
+            form.locator('button[type=submit]').click()
+            row.get_by_text('removed', exact=True).wait_for()
+            binding.wait_for(state='detached')
+            self.assertTrue(scan.get_by_role('button', name='Unbind').is_visible())
+            self.assertEqual(sudo.call_count, 2)
+            self.assertEqual(sudo.call_args.args[3]('admin'), deploy.remove_script())
+        self.assertEqual(deploy.access(self.conn)[0]['state'], 'removed')
         self.assertEqual(errors, [])
 
 

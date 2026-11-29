@@ -254,6 +254,21 @@ class Administration(Scanned):
         actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'vault.bind%' ORDER BY audit_id")]
         self.assertEqual(actions, ['vault.bind', 'vault.bind.actions', 'vault.bind'])
 
+    def test_generic_unbind_keeps_signed_deploy_access(self):
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            deploy.ensure_keys(v)
+            managed = v.bind(deploy.DEPLOY_KEY, self.name, deploy.DEPLOY_USER, actions='deploy')
+            manual = v.bind(deploy.DEPLOY_KEY, self.name, 'scan', actions='scan')
+        deploy.set_access(self.conn, self.name, 'ready', 'test probe passed', 'test')
+        bindings = self.client.get('/api/keys').get_json()['bindings']
+        self.assertEqual({b['binding_id']: b['deploy_managed'] for b in bindings}, {managed: True, manual: False})
+        denied = self.client.delete(f'/api/bindings/{managed}')
+        self.assertEqual(denied.status_code, 409)
+        self.assertIn('Connections', denied.get_json()['error'])
+        self.assertEqual(self.client.delete(f'/api/bindings/{manual}').status_code, 200)
+        self.assertEqual([b['binding_id'] for b in v.bindings()], [managed])
+        self.assertTrue(deploy.ready(self.conn, self.name))
+
     def test_backups_are_made_listed_and_keep_a_copy_target(self):
         made = self.client.post('/api/backups', json={}).get_json()
         self.assertTrue(Path(made['path']).exists())
