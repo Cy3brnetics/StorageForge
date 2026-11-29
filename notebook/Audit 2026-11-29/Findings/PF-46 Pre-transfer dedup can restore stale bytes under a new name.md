@@ -1,7 +1,7 @@
 ---
 severity: high
 effort: M
-status: open
+status: done
 verified: proven
 ---
 # PF-46 Pre-transfer dedup can restore stale bytes under a new name
@@ -25,3 +25,7 @@ Validate cached hashes against a reliable change indicator such as ctime and dev
 ## Done when
 
 Rewrite a source in place with the same length and timestamp. A remote-source mirror with dedup must copy the new bytes when another destination file contains the old bytes.
+
+## Resolution
+
+Source hash cache hits now require matching ctime and filesystem device as well as size, mtime, inode and algorithm. The helper adds both fields to existing indexes and recomputes older cached hashes on their next use. It rechecks the file metadata after hashing. The focused test passed against an older index and verified a new digest after a same-size rewrite that restored the old mtime.

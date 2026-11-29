@@ -12,6 +12,7 @@ Neither contains the vault secret, by design: a backup plus its secret would be 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import shlex
 import shutil
@@ -137,10 +138,18 @@ def create(db: Database, kind: str = 'essentials', dest: Path | None = None, kee
 
 
 def receive_script(path: str, directory: str, keep: int, suffix: str = '') -> str:
-    """Bash that writes its stdin into a folder as one backup, then keeps the newest few there."""
+    """Verify the transfer digest before publishing the backup or pruning older copies."""
     d, name = shlex.quote(directory.rstrip('/') or '/'), Path(path).name + suffix
     q = shlex.quote(name)
-    return (f'umask 077; mkdir -p {d} && cat > {d}/{q}.part && mv {d}/{q}.part {d}/{q} && '
+    return (f'umask 077; mkdir -p -- {d} || exit 1\n'
+            f'part=$(mktemp -- {d}/{q}.XXXXXX.part) || exit 1\n'
+            'trap \'rm -f -- "$part"\' EXIT\n'
+            'cat > "$part" || exit 1\n'
+            'expected=$(tail -c 64 -- "$part") || exit 1\n'
+            '[[ $expected =~ ^[0-9a-f]{64}$ ]] && truncate -s -64 -- "$part" || { echo "incomplete backup transfer" >&2; exit 1; }\n'
+            'actual=$(sha256sum < "$part") || exit 1\n'
+            '[[ ${actual%% *} == "$expected" ]] || { echo "backup transfer checksum mismatch" >&2; exit 1; }\n'
+            f'mv -T -- "$part" {d}/{q} || exit 1\n'
             f'ls -1t {d} | grep "^{PREFIX["essentials"]}" | grep -v "\\.part$" | tail -n +{keep + 1} | while read -r f; do rm -f -- {d}/"$f"; done')
 
 
@@ -186,13 +195,21 @@ def decrypt_file(source: str, target: str, secret: bytes) -> None:
             n += 1
 
 
+def _transfer(chunks):
+    digest = hashlib.sha256()
+    for chunk in chunks:
+        digest.update(chunk)
+        yield chunk
+    yield digest.hexdigest().encode('ascii')
+
+
 def copy_off(db: Database, conn, path: str, target: dict, keep: int) -> None:
     """Send a backup to target {"host", "path"}, encrypted, as a signed run with the file on its stdin: the deploy key can start
     only the runner, which refuses anything unsigned. No vault secret here means no copy, never a copy in the clear."""
     from . import deploy
     from .vault import secret_from_env
     res = deploy.run(db, target['host'], receive_script(path, target['path'], keep, ENC_SUFFIX), kind='backup_copy', ref=Path(path).name,
-                     mode='apply', actor='system', data=encrypted(path, secret_from_env()), timeout=3600)
+                     mode='apply', actor='system', data=_transfer(encrypted(path, secret_from_env())), timeout=3600)
     if res['status'] != 'ok':
         raise RuntimeError(res['output'].strip()[-300:] or f'copy to {target["host"]} failed')
 

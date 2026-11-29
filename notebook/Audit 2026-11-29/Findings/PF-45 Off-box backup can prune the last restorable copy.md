@@ -1,7 +1,7 @@
 ---
 severity: high
 effort: M
-status: open
+status: done
 verified: proven
 ---
 # PF-45 Off-box backup can prune the last restorable copy
@@ -25,3 +25,7 @@ Propagate producer errors and have the receiver validate a completion marker or 
 ## Done when
 
 Inject a read failure after the header and midway through a file. The copy must fail, and the previous restorable backup must survive.
+
+## Resolution
+
+Off-box transfers now append a SHA-256 digest only after the encrypted stream completes. The receiver verifies the digest in a temporary file before publishing or applying retention. The published encrypted backup keeps its existing format. Focused tests passed for a missing source, an interrupted stream, a corrupted transfer and successful decryption of the published backup.

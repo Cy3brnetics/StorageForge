@@ -1431,6 +1431,37 @@ class Step5Tests(SafetyCase):
             backup.copy_off(self.db, self.conn, str(src), {'host': 'x', 'path': '/y'}, 2)
         run.assert_not_called()
 
+    def test_incomplete_off_box_copy_keeps_the_previous_backup(self):
+        from unittest import mock
+        from storageforge_index import backup, deploy
+        src, _ = self.backup_file()
+        dst = Path(tempfile.mkdtemp(dir=self.tmp))
+        previous = dst / 'storageforge-essentials-0.db.enc'
+        previous.write_bytes(b'previous backup')
+        published = dst / (src.name + '.enc')
+
+        for failure in ('missing', 'interrupted', 'corrupt'):
+            def run(db, host, script, *a, **kw):
+                transfer = bytearray()
+                try:
+                    for chunk in kw['data']:
+                        transfer.extend(chunk)
+                        if failure == 'interrupted' and len(transfer) >= backup.ENC_CHUNK:
+                            break
+                except OSError:
+                    pass  # deploy.run closes stdin when the local producer fails
+                if failure == 'corrupt':
+                    transfer[0] ^= 1
+                done = subprocess.run(['bash', '-c', script], input=transfer, capture_output=True, timeout=30)
+                return {'status': 'ok' if done.returncode == 0 else 'failed', 'output': done.stderr.decode()}
+
+            path = src.with_name('storageforge-essentials-missing.db') if failure == 'missing' else src
+            with self.subTest(failure=failure), mock.patch.object(deploy, 'run', run), \
+                    mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': 'v' * 40}), self.assertRaises(RuntimeError):
+                backup.copy_off(self.db, self.conn, str(path), {'host': 'x', 'path': str(dst)}, 1)
+            self.assertEqual(list(dst.iterdir()), [previous])
+            self.assertFalse(published.exists())
+
     @unittest.skipIf(dbfactory.PG, 'backups are of SQLite databases')
     def test_restore_takes_an_encrypted_copy(self):          # SF-37
         from unittest import mock

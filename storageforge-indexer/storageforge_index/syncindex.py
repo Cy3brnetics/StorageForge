@@ -29,11 +29,17 @@ def opendb(path):
     db.executescript('''
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS files (path BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inode INTEGER,
-                                        algo TEXT, hash TEXT, seen INTEGER);
+                                        algo TEXT, hash TEXT, seen INTEGER, ctime_ns INTEGER, device INTEGER);
       CREATE INDEX IF NOT EXISTS files_size ON files (size);
       CREATE TABLE IF NOT EXISTS space_metrics (at INTEGER, kind TEXT, total INTEGER, exclusive INTEGER, shared INTEGER,
                                                 saved INTEGER, message TEXT);
     ''')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(files)')}
+        for column in ('ctime_ns', 'device'):
+            if column not in columns:
+                db.execute('ALTER TABLE files ADD COLUMN ' + column + ' INTEGER')
     return db
 
 
@@ -89,16 +95,19 @@ def open_file(root, rel):
     return fd
 
 
+def fingerprint(st):
+    return st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns, st.st_dev
+
+
 def cached_hash(db, rel, st, fd, algo):
-    row = db.execute('SELECT size, mtime_ns, inode, algo, hash FROM files WHERE path = ?', (rel,)).fetchone()
-    if row and row[:4] == (st.st_size, st.st_mtime_ns, st.st_ino, algo) and row[4]:
-        return row[4]
-    value = digest(fd, algo)
-    after = os.fstat(fd)
-    if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):      # changed under us: no claim about it
+    stamp = fingerprint(st)
+    row = db.execute('SELECT size, mtime_ns, inode, ctime_ns, device, algo, hash FROM files WHERE path = ?', (rel,)).fetchone()
+    value = row[6] if row and row[:6] == (*stamp, algo) and row[6] else digest(fd, algo)
+    if fingerprint(os.fstat(fd)) != stamp:      # changed under us: no claim about it
         return None
-    db.execute('INSERT OR REPLACE INTO files (path, size, mtime_ns, inode, algo, hash, seen) VALUES (?, ?, ?, ?, ?, ?, ?)',
-               (rel, st.st_size, st.st_mtime_ns, st.st_ino, algo, value, int(time.time())))
+    if not row or row != (*stamp, algo, value):
+        db.execute('INSERT OR REPLACE INTO files (path, size, mtime_ns, inode, ctime_ns, device, algo, hash, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                   (rel, *stamp, algo, value, int(time.time())))
     return value
 
 
@@ -271,10 +280,8 @@ def cmd_apply(dbpath, dst, manifest, algo, minsize, hardlink):
                 continue
             try:
                 st = os.fstat(fd)
-                if st.st_size != size or digest(fd, algo) != value:   # read now: never trust the index for what gets linked
+                if st.st_size != size or digest(fd, algo) != value or fingerprint(os.fstat(fd)) != fingerprint(st):
                     continue
-                db.execute('UPDATE files SET algo = ?, hash = ?, mtime_ns = ?, inode = ? WHERE path = ?',
-                           (algo, value, st.st_mtime_ns, st.st_ino, cand))
                 done = False
                 if reflink:
                     try:

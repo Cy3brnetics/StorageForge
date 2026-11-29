@@ -3,6 +3,7 @@ duperemove and the room check. The real program runs; ssh, btrfs and duperemove 
 second host or a real pool (the KVM lab is where those get proven)."""
 import ast
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -287,6 +289,29 @@ esac
         db = sqlite3.connect(self.var / 'index' / 'p1-a.source.db')
         self.assertEqual(db.execute('SELECT path, size, algo, hash FROM files').fetchall(), [(b'a', 100, 'sha256', rows[0]['hash'])])
         self.assertIsNotNone(db.execute('SELECT inode, mtime_ns FROM files').fetchone()[0])
+
+    def test_source_hash_changes_after_a_same_size_rewrite_with_original_mtime(self):
+        self.conf(dedup=True)
+        path = self.src / 'a'
+        path.write_bytes(b'old text')
+        stamp = path.stat()
+        index = self.var / 'index'
+        index.mkdir(exist_ok=True)
+        # A cache written by an older installed runner has no ctime or device fields.
+        with closing(sqlite3.connect(index / 'p1-a.source.db')) as db, db:
+            db.execute('CREATE TABLE files (path BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inode INTEGER, algo TEXT, hash TEXT, seen INTEGER)')
+            db.execute('INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)',
+                       (b'a', stamp.st_size, stamp.st_mtime_ns, stamp.st_ino, 'sha256', 'outdated', 1))
+
+        def source_hash():
+            got = subprocess.run(['bash', str(self.t / 'job'), '--serve', 'p1-a', 'hashes'], input='61\n',
+                                 capture_output=True, text=True, env=self.env, timeout=60, check=True)
+            return json.loads(got.stdout)['hash']
+
+        self.assertEqual(source_hash(), hashlib.sha256(b'old text').hexdigest())
+        path.write_bytes(b'new text')
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(source_hash(), hashlib.sha256(b'new text').hexdigest())
 
     def test_hashes_need_the_jobs_own_setting(self):
         self.conf()
