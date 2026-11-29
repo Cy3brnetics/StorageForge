@@ -1418,6 +1418,13 @@ def runs(conn: Conn, jid: str, limit: int = 50) -> list[dict]:
                       {'j': jid, 'l': limit})
 
 
+def recent_runs(conn: Conn, limit: int = 50, offset: int = 0) -> list[dict]:
+    return conn.dicts(f"""SELECT r.job_id, j.name, j.runner_host AS runner, {RUN_COLUMNS}
+                         FROM job_runs r LEFT JOIN jobs j ON j.job_id = r.job_id
+                         ORDER BY r.started_at DESC, r.run_uuid DESC LIMIT :limit OFFSET :offset""",
+                      {'limit': limit, 'offset': offset})
+
+
 def good(r: dict) -> bool:
     return r['rc'] == 0 and r['kind'] == 'run' and not str(r.get('message') or '').startswith('skipped')
 

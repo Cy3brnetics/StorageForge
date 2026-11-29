@@ -419,7 +419,14 @@ pre.script { background: var(--bg); border: 1px solid var(--line); border-radius
 .dpout .dl-do { color: var(--accent); } .dpout .dl-note { color: var(--muted); }
 .dptable { width: 100%; border-collapse: collapse; font-size: 12px; }
 .dptable th, .dptable td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
-.dpjob .tools { margin-left: auto; gap: 4px; }
+#deploy-subnav { position: sticky; top: -14px; z-index: 2; display: flex; flex-wrap: wrap; width: fit-content; background: var(--panel); }
+.dp-plan { min-width: 0; }
+.dpjob { display: grid; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+.dp-job-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.dp-job-name { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.dpjob .tools { margin-left: 0; flex-wrap: wrap; gap: 4px; }
+.dp-last { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.dp-list li { min-width: 0; overflow-wrap: anywhere; }
 #dpgroup .card { padding: 6px 8px; } #dpgroup summary { cursor: pointer; }
 .dpactions { position: sticky; bottom: -14px; z-index: 1; padding: 8px 0 14px; background: var(--panel); border-top: 1px solid var(--line); }
 .jobopts { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 4px; }

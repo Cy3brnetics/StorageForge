@@ -134,6 +134,7 @@ class BrowserMoves(unittest.TestCase):
         self.addCleanup(self.conn.execute, "DELETE FROM jobs WHERE job_id = 'p9-s1'")
         page = self.page
         page.click('.tabs button[data-tab="deploy"]')
+        page.click('#deploy-subnav button[data-sub="jobs"]')
         row = page.locator('.dpjob:has-text("p9-s1"), .dpjob:has-text("/srv/photos")').first
         row.wait_for(state='visible')
         self.assertIn('runs only while StorageForge is up', row.inner_text())
@@ -163,6 +164,7 @@ class BrowserMoves(unittest.TestCase):
                                                               'entries': [{'type': 'd', 'size': 0, 'mtime': 0, 'name': 'june'}]}))
         page.route(re.compile(r'/api/(~[0-9a-f]{8}/)?deploy/jobs/p8-s1/check$'), answer({'status': 'ok', 'output': 'started the repository check'}))
         page.click('.tabs button[data-tab="deploy"]')
+        page.click('#deploy-subnav button[data-sub="jobs"]')
         row = page.locator('.dpjob:has-text("/srv/photos -> restic")').first
         row.wait_for(state='visible')
         row.locator('button:has-text("⋯")').click()

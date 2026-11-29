@@ -4,7 +4,7 @@
    Loaded after dockerview.js; uses the shared helpers. */
 
 const DP = { data: null, group: null, poll: 0, job: null, err: '', setup: null, settingsForm: null, openRuns: new Set(), cancelRequested: false,
-  groupBox: null, rest: null, dismissed: new Set(), starting: false, pollTick: 0, jobPoll: 0, jobFastUntil: 0 };
+  groupBox: null, rest: null, dismissed: new Set(), starting: false, pollTick: 0, jobPoll: 0, jobFastUntil: 0, historyOffset: 0 };
 const JOB_STATE = { ok: 'protected', failed: 'broken', stale: 'local-only', 'never-ran': 'unknown', paused: 'unknown', unseen: 'unknown', missing: 'broken', running: 'local-only' };
 const RUN_LINE = /^\s{2}(ok|missing|conflict|->|other)\s/;
 
@@ -12,11 +12,16 @@ const when = (ts) => fmtAgo(ts);
 const stamp = (ts) => fmtTime(ts);
 
 async function loadDeploy() {
+  const fresh = latest('deploy');
   try {
-    DP.data = await getJSON('/api/deploy');
+    const data = await getJSON('/api/deploy');
+    if (!fresh()) return;
+    DP.data = data;
     DP.err = '';
-    getJSON('/api/deploy/snapjobs').then((r) => { DP.found = r.found; renderSnapFound(); }).catch(() => {});
-    getJSON('/api/deploy/backupjobs').then((r) => { DP.bfound = r.found; renderSnapFound(); }).catch(() => {});
+    if (DEPLOY_SUB === 'jobs') {
+      getJSON('/api/deploy/snapjobs').then((r) => { DP.found = r.found; renderSnapFound(); }).catch(() => {});
+      getJSON('/api/deploy/backupjobs').then((r) => { DP.bfound = r.found; renderSnapFound(); }).catch(() => {});
+    }
     // If no deploy panel is open, resume watching any active deploy from recent groups
     if (!DP.group && DP.data?.groups) {
       const active = DP.data.groups.find((g) => ['running', 'queued'].includes(g.state) && !DP.dismissed.has(g.group_id));
@@ -25,7 +30,10 @@ async function loadDeploy() {
         pollGroup();
       }
     }
-  } catch (err) { DP.err = err.message; }
+  } catch (err) {
+    if (!fresh()) return;
+    DP.err = err.message;
+  }
   renderDeploy();
 }
 
@@ -37,6 +45,7 @@ async function startDeploy(kind, ref, mode, title, extra = {}) {
   DP.cancelRequested = false;
   // on screen at once, in place of the button that was pressed; it also keeps loadDeploy from adopting this deploy as a stranger
   DP.group = { kind, ref, mode, title, extra, runs: [], done: false, starting: true };
+  if (DEPLOY_SUB === 'schedule') window.DEPLOY_LINK_SUB = 'deploy';
   showTab('deploy');
   deployBoxes();
   renderGroup();
@@ -319,6 +328,7 @@ function renderGroup() {
 function setupForm(host, remove = false) {
   const { form, password } = deployAccessForm(host, remove, loadDeploy, () => { DP.setup = null; });
   DP.setup = form;
+  window.DEPLOY_LINK_SUB = 'hosts';
   showTab('deploy');
   $('#dpsetup')?.replaceChildren(form);
   (can('access.manage') ? password : form.querySelector('button')).focus();
@@ -423,6 +433,7 @@ function scheduleJobPoll() {
   clearTimeout(DP.jobPoll);
   DP.jobPoll = 0;
   if (document.hidden || !DP.data?.jobs?.length) return;
+  if (DEPLOY_SUB !== 'jobs') return;
   const tab = $('#tab-deploy'), pane = $('#deploy-pane-deploy');
   if (!tab || tab.hidden || (pane && pane.hidden)) return;
   const fast = Date.now() < DP.jobFastUntil || DP.data.jobs.some(jobActiveLive);
@@ -467,8 +478,8 @@ function jobRow(j) {
   const last = j.last, verify = j.verify;
   const active = jobActiveLive(j);
   const shownState = active && !j.paused && j.state !== 'missing' ? 'running' : j.state;
-  const li = el('li', { class: 'card dpjob', dataset: { jid: j.id } },
-    el('div', { class: 'row' }, text('span', shownState, `pill ${JOB_STATE[shownState] || 'unknown'}`), el('b', {}, j.name),
+  const li = el('li', { class: 'dpjob', dataset: { jid: j.id } },
+    el('div', { class: 'dp-job-head' }, text('span', shownState, `pill ${JOB_STATE[shownState] || 'unknown'}`), el('b', { class: 'dp-job-name' }, j.name),
       j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while StorageForge is up') : '',
       el('span', { class: 'row tools' }, button('Run now', () => jobAction(j, 'run'), 'btn ghost sm'),
         button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm'),
@@ -489,8 +500,7 @@ function jobRow(j) {
       j.live.route ? `via ${j.live.route} ${j.live.node}` : '', j.live.dedup_ratio ? `dedup ${Math.round(j.live.dedup_ratio * 100)}%` : '',
       // a killed run never says it ended, and a stream says nothing while it sends: show how old this is, not that it is current
       Date.now() / 1000 - j.live.at > 300 ? `last heard ${when(j.live.at)}` : ''].filter(Boolean).join(' · '), Date.now() / 1000 - j.live.at > 300 ? 'muted small' : 'small') : '',
-    last ? text('span', `last run ${when(last.end || last.start)}: ${last.rc === 0 ? 'ok' : 'exit ' + last.rc}${last.bytes ? ' · ' + fmtBytes(last.bytes) : ''}${last.files ? ` · ${last.files.toLocaleString()} files` : ''} · ${last.message || ''}`,
-      last.rc === 0 ? 'small' : 'st-failed small') : active ? '' : text('span', j.paused ? 'paused' : 'no run reported yet', 'muted small'),
+    last ? el('span', { class: `dp-last ${last.rc === 0 ? 'small' : 'st-failed small'}`, title: last.message || '' }, `last run ${when(last.end || last.start)}: ${last.rc === 0 ? 'ok' : 'exit ' + last.rc}${last.bytes ? ' · ' + fmtBytes(last.bytes) : ''}${last.files ? ` · ${last.files.toLocaleString()} files` : ''} · ${last.message || ''}`) : active ? '' : text('span', j.paused ? 'paused' : 'no run reported yet', 'muted small'),
     j.last_ok && j.last_ok !== last ? text('span', `last good run ${when(j.last_ok.end)}`, 'muted small') : '',
     verify ? text('span', `verify ${when(verify.end)}: ${verify.message}`, verify.rc === 0 ? 'muted small' : 'st-failed small') : '',
     ...(j.fit || []).map(fitLine));
@@ -831,6 +841,36 @@ function deployBoxes() {
   }
   return DP.rest;
 }
+async function renderPastJobs(offset = DP.historyOffset) {
+  const box = $('#dppastjobs');
+  if (!box) return;
+  const fresh = latest('pastjobs');
+  DP.historyOffset = offset;
+  box.setAttribute('aria-busy', 'true');
+  try {
+    const { runs, more } = await getJSON(`/api/deploy/job-runs?offset=${offset}`);
+    if (!fresh() || !box.isConnected) return;
+    box.replaceChildren(el('div', { class: 'row wrap' }, el('h3', {}, 'Recent job runs'), el('span', { class: 'grow' }),
+      button('Refresh', () => renderPastJobs(0), 'btn ghost sm')),
+      runs.length ? el('ul', { class: 'dklist dp-list' }, ...runs.map((r) => {
+        const result = r.rc === 0 ? 'ok' : r.rc == null ? 'unknown' : `exit ${r.rc}`;
+        return el('li', {}, el('div', { class: 'row wrap' },
+          el('b', { class: 'dp-job-name' }, r.name || r.job_id),
+          text('span', result, `pill ${r.rc === 0 ? 'protected' : r.rc == null ? 'unknown' : 'broken'}`)),
+          el('span', { class: 'muted small', title: stamp(r.end || r.start) },
+            [when(r.end || r.start), r.kind, r.runner].filter(Boolean).join(' · ')),
+          r.message ? el('details', {}, el('summary', {}, 'Output'), outputBlock(r.message)) : '');
+      })) : text('p', 'No job runs reported yet.', 'muted'),
+      el('div', { class: 'row wrap' },
+        offset ? button('Newer runs', () => renderPastJobs(Math.max(0, offset - 50)), 'btn ghost sm') : '',
+        more ? button('Older runs', () => renderPastJobs(offset + 50), 'btn ghost sm') : ''));
+  } catch (err) {
+    if (fresh()) box.replaceChildren(text('p', err.message, 'st-failed'), button('Retry', () => renderPastJobs(offset), 'btn ghost sm'));
+  } finally {
+    if (fresh()) box.removeAttribute('aria-busy');
+  }
+}
+
 const foldKey = (d) => (d.querySelector(':scope > summary')?.textContent || '').replace(/\d+/g, '#');   // "Recent deploys (3)" stays itself at 4
 
 function renderDeploy() {
@@ -842,13 +882,24 @@ function renderDeploy() {
   const folds = new Map([...box.querySelectorAll('details')].map((x) => [foldKey(x), x.open]));
   const typing = DP.setup?.contains(document.activeElement) ? document.activeElement : null;
   const parts = [el('div', { id: 'dpsetup' }, DP.setup || ''), el('div', { id: 'dpjobpanel', class: 'card stack', hidden: true })];
-  if (d.alerts?.length) {
-    parts.push(el('section', { class: 'stack' }, el('h3', {}, `Alerts (${d.alerts.length})`), el('ul', { class: 'mvcheck' },
-      ...d.alerts.map((a) => el('li', { class: a.kind.includes('fail') ? 'lv-crit' : 'lv-warn' }, `${a.title}${a.message ? ': ' + a.message : ''} · since ${when(a.first_at)}`)))));
-  }
-  // hosts
-  const ready = new Set(d.access.filter((a) => a.state === 'ready').map((a) => a.host));
-  parts.push(el('section', { class: 'stack' }, el('h3', {}, 'Deploy access'),
+  const pending = new Map(d.drift.filter((x) => x.kind === 'pending').map((x) => [x.ref, x.text]));
+  const past = box.querySelector('#dppastjobs');
+  if (DEPLOY_SUB === 'jobs') parts.push(...deployJobs(d, pending));
+  else if (DEPLOY_SUB === 'history') parts.push(past || el('section', { id: 'dppastjobs', class: 'stack' }, text('p', 'Loading job runs…', 'muted')), recentDeploys(d));
+  else if (DEPLOY_SUB === 'hosts') parts.push(...deployHosts(d));
+  else parts.push(...deployOverview(d, pending));
+  box.replaceChildren(...parts);
+  if (DEPLOY_SUB === 'history' && !past) renderPastJobs();
+  for (const x of box.querySelectorAll('details')) if (folds.has(foldKey(x))) x.open = folds.get(foldKey(x));
+  typing?.focus();
+  renderGroup(); renderJobPanel(); renderSnapFound();
+  if (scroller) scroller.scrollTop = top;
+  scheduleJobPoll();
+}
+
+function deployHosts(d) {
+  const hosts = [];
+  hosts.push(el('section', { class: 'stack' }, el('h3', {}, 'Deploy access'),
     text('p', 'A host set up here runs scripts StorageForge signed, as root, and nothing else. Every deploy shows a read-only report before it changes anything.', 'muted small'),
     el('ul', { class: 'dklist' }, ...d.access.map((a) => {
       const actions = deployAccessActions(a, setupForm);
@@ -860,33 +911,47 @@ function renderDeploy() {
         { label: 'Deploy history', run: () => showHistory(a.host) }, { label: 'Copy hostname', run: () => copyText(a.host) }];
       return li;
     }))));
-  parts.push(updatesSection(d));
-  // jobs by plan
+  return [...hosts, updatesSection(d), remoteNodesCard()];
+}
+
+function deployJobs(d, pending) {
+  const ready = d.access.filter((a) => a.state === 'ready').map((a) => a.host);
   const byPlan = new Map();
   for (const j of d.jobs.filter((x) => !x.imported)) { if (!byPlan.has(j.plan_id)) byPlan.set(j.plan_id, []); byPlan.get(j.plan_id).push(j); }
-  const pending = new Map(d.drift.filter((x) => x.kind === 'pending').map((x) => [x.ref, x.text]));
   const planName = (id) => (d.plans.find((p) => p.id === id) || {}).name || `deleted plan ${id}`;
-  const jobsBox = el('section', { class: 'stack' }, el('h3', {}, 'Jobs (rsync, rsnapshot, git)'));
-  for (const p of d.plans) if (!byPlan.has(p.id)) byPlan.set(p.id, []);
+  const jobsBox = el('section', { class: 'stack' }, el('h3', {}, 'Managed jobs'));
   for (const [pid, js] of byPlan) {
     const name = planName(pid), title = `move plan "${name}"`;
     const pend = pending.get(`p${pid}`);
-    jobsBox.append(el('div', { class: 'card stack' },
-      el('div', { class: 'row wrap' }, el('b', {}, name), js.length ? text('span', `${js.length} job${js.length === 1 ? '' : 's'} deployed`, 'muted small') : text('span', 'not deployed', 'muted small'),
+    jobsBox.append(el('section', { class: 'dp-plan stack' },
+      el('div', { class: 'row wrap' }, el('b', { class: 'dp-job-name' }, name),
+        text('span', `${js.length} job${js.length === 1 ? '' : 's'} deployed`, 'muted small'),
         pend ? text('span', pend, 'pill local-only') : '',
         el('span', { class: 'row tools' }, button('Dry run', () => startDeploy('jobs', pid, 'report', title), 'btn sm'),
-          js.length ? button('Remove from hosts…', () => startDeploy('jobs', pid, 'report', `remove the jobs of "${name}"`, { remove: true }), 'btn ghost sm danger') : '')),
-      js.length ? el('ol', { class: 'chtasks' }, ...js.map(jobRow)) : ''));
+          button('Remove from hosts…', () => startDeploy('jobs', pid, 'report', `remove the jobs of "${name}"`, { remove: true }), 'btn ghost sm danger'))),
+      el('ol', { class: 'chtasks' }, ...js.map(jobRow))));
   }
-  if (!byPlan.size) jobsBox.append(text('p', 'No move plans yet. Plan rsync, rsnapshot or git steps in the Moves tab, then deploy them here.', 'muted'));
-  parts.push(jobsBox);
+  if (!byPlan.size) jobsBox.append(text('p', 'No managed jobs deployed yet.', 'muted'));
+  const undeployed = d.plans.filter((p) => !byPlan.has(p.id));
+  if (undeployed.length) jobsBox.append(el('details', { class: 'card' }, el('summary', {}, `Undeployed plans (${undeployed.length})`),
+    el('ul', { class: 'dklist dp-list' }, ...undeployed.map((p) => el('li', {}, el('div', { class: 'row wrap' },
+      el('b', { class: 'dp-job-name' }, p.name), button('Dry run', () => startDeploy('jobs', p.id, 'report', `move plan "${p.name}"`), 'btn sm')))))));
   const imported = d.jobs.filter((x) => x.imported);
-  parts.push(el('section', { class: 'stack' }, el('h3', {}, 'Existing snapshot jobs (rsnapshot, snapper)'),
-    text('p', 'Importing tracks a job and lets you run, pause and restore from it here. Its config, cron lines and timers stay where they are.', 'muted small'),
-    imported.length ? el('ol', { class: 'chtasks' }, ...imported.map(jobRow)) : '',
-    el('div', { id: 'dpsnapfound' }),
-    ready.size ? el('div', { class: 'row wrap' }, ...[...ready].map((h) => button(`Look on ${h} as root`, () => lookAsRoot(h), 'btn ghost sm'))) : '',
-    DP.newSnap || (DP.newSnap = newSnapForm(d))));
+  const importedJobs = el('section', { class: 'stack' }, el('h3', {}, 'Imported jobs'),
+    imported.length ? el('ol', { class: 'chtasks' }, ...imported.map(jobRow)) : text('p', 'No imported jobs yet.', 'muted'),
+    el('details', { class: 'card' }, el('summary', {}, 'Find or add a job'),
+      el('div', { id: 'dpsnapfound' }),
+      ready.length ? el('div', { class: 'row wrap' }, ...ready.map((h) => button(`Look on ${h} as root`, () => lookAsRoot(h), 'btn ghost sm'))) : '',
+      DP.newSnap || (DP.newSnap = newSnapForm(d))));
+  return [jobsBox, importedJobs];
+}
+
+function deployOverview(d, pending) {
+  const parts = [];
+  if (d.alerts?.length) {
+    parts.push(el('section', { class: 'stack' }, el('h3', {}, `Alerts (${d.alerts.length})`), el('ul', { class: 'mvcheck' },
+      ...d.alerts.map((a) => el('li', { class: a.kind.includes('fail') ? 'lv-crit' : 'lv-warn' }, `${a.title}${a.message ? ': ' + a.message : ''} · since ${when(a.first_at)}`)))));
+  }
   // shares
   const shareHosts = [...new Set([...d.deployed.filter((x) => x.kind === 'shares').map((x) => x.ref), ...(d.share_hosts || [])])].sort();
   parts.push(el('section', { class: 'stack' }, el('div', { class: 'row' }, el('h3', {}, 'Shares (NFS, SMB)'), el('span', { class: 'grow' }),
@@ -913,10 +978,13 @@ function renderDeploy() {
     changed.length ? el('ul', { class: 'mvcheck' }, ...changed.map((x) => el('li', { class: 'lv-warn' }, `${x.host}: ${x.text}`)))
       : text('p', 'Nothing deployed was changed by hand, as of each host\'s last scan.', 'muted small')));
 
-  parts.push(remoteNodesCard());
+  return [...parts, el('details', { class: 'card' }, el('summary', {}, 'Deploy settings'), settingsForm(d.settings))];
+}
+
+function recentDeploys(d) {
   // Recent deploys (groups from engine.py recent, with mode, state, hosts and click-to-view/retry)
   const groupsList = d.groups || [];
-  parts.push(el('details', { class: 'card' }, el('summary', {}, `Recent deploys (${groupsList.length})`),
+  return el('details', { class: 'card' }, el('summary', {}, `Recent deploys (${groupsList.length})`),
     groupsList.length ? el('ul', { class: 'dklist' }, ...groupsList.map((g) => {
       const statePill = text('span', g.state, `pill ${{ ok: 'protected', failed: 'broken', incomplete: 'local-only', running: 'local-only', cancelled: 'unknown', interrupted: 'broken' }[g.state] || 'unknown'}`);
       const hostPills = (g.hosts || []).map((h) => text('span', `${h.host}: ${h.status}`, `pill small ${{ ok: 'protected', failed: 'broken', incomplete: 'local-only', running: 'local-only', skipped: 'unknown' }[h.status] || 'unknown'}`));
@@ -926,15 +994,8 @@ function renderDeploy() {
           statePill,
           el('span', { class: 'row wrap' }, ...hostPills)));
       return item;
-    })) : text('p', 'No deploys yet.', 'muted small')));
+    })) : text('p', 'No deploys yet.', 'muted small'));
 
-  parts.push(settingsForm(d.settings));
-  box.replaceChildren(...parts);
-  for (const x of box.querySelectorAll('details')) if (folds.has(foldKey(x))) x.open = folds.get(foldKey(x));
-  typing?.focus();
-  renderGroup(); renderJobPanel(); renderSnapFound();
-  if (scroller) scroller.scrollTop = top;
-  scheduleJobPoll();
 }
 
 async function showHistory(host) {

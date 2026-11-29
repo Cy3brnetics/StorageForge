@@ -2555,6 +2555,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         fields = ('id', 'state', 'paused', 'last', 'last_ok', 'verify', 'live')
         return jsonify(jobs=[{key: j[key] for key in fields} for j in jobs.overview(conn())])
 
+    @web.get('/api/deploy/job-runs')
+    @login_required
+    def api_deploy_job_runs():
+        offset = min(2 ** 31 - 1, max(0, request.args.get('offset', 0, type=int)))
+        runs = jobs.recent_runs(conn(), limit=51, offset=offset)
+        return jsonify(runs=runs[:50], more=len(runs) > 50)
+
     @web.get('/api/deploy/jobs/<jid>')
     @login_required
     def api_deploy_job(jid):

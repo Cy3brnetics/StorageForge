@@ -44,7 +44,7 @@ function routeResolvePanel(r) {
     window.DEPLOY_LINK_SUB = 'schedule';
     return 'deploy';
   }
-  if (r.panel === 'deploy' && sub === 'deploy') window.DEPLOY_LINK_SUB = 'deploy';
+  if (r.panel === 'deploy') window.DEPLOY_LINK_SUB = sub || 'deploy';
   if (r.panel === 'access' || (r.panel === 'jobs' && sub === 'access')) {
     window.SCANS_LINK_SUB = 'access';
     return 'jobs';

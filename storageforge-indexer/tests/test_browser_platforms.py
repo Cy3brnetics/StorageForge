@@ -129,7 +129,7 @@ class BrowserPlatforms(Base):
             row.get_by_role('button', name='Retry setup').click()
             self.assertTrue(form.get_by_text('Set up deploy access on pve-lab', exact=True).is_visible())
 
-            page.goto(base + '/#/topo/deploy')
+            page.goto(base + '/#/topo/deploy?sub=hosts')
             deploy_row = page.locator('#deploybox li').filter(has_text='setup failed').filter(has_text='pve-lab')
             deploy_row.wait_for()
             self.assertTrue(deploy_row.get_by_role('button', name='Retry setup').is_visible())

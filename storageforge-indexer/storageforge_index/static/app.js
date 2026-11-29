@@ -560,8 +560,11 @@ function openMenu(items, x, y, from) {
   if (from && from !== canvas && from.tagName === 'BUTTON') {
     const r = from.getBoundingClientRect();
     const left = Math.abs(x - r.left) <= 4 ? r.left : r.right - w;
+    const below = innerHeight - r.bottom - 12, above = r.top - 12;
+    const placeAbove = h > below && above > below;
+    m.style.maxHeight = `${Math.max(0, placeAbove ? above : below)}px`;
     m.style.left = `${Math.max(8, Math.min(left, innerWidth - w - 8))}px`;
-    m.style.top = `${r.bottom + 4 + h > innerHeight - 8 ? Math.max(8, r.top - h - 4) : r.bottom + 4}px`;
+    m.style.top = `${placeAbove ? r.top - m.offsetHeight - 4 : r.bottom + 4}px`;
   } else {
     m.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
     m.style.top = `${y + h > innerHeight - 8 ? Math.max(8, y - h) : y}px`;
@@ -658,11 +661,15 @@ let SCANS_SUB = 'jobs';
 let REBUILD_SUB = 'configs';
 
 function deploySub(sub) {
-  DEPLOY_SUB = sub === 'schedule' && can('plans.view') ? 'schedule' : 'deploy';
+  const previous = DEPLOY_SUB;
+  const available = ['deploy', 'jobs', 'history', 'hosts'];
+  if (can('plans.view')) available.push('schedule');
+  DEPLOY_SUB = available.includes(sub) ? sub : 'deploy';
+  if (previous !== DEPLOY_SUB) $('#tab-deploy').scrollTop = 0;
   document.querySelectorAll('#deploy-subnav button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sub === DEPLOY_SUB)));
-  $('#deploy-pane-deploy').hidden = DEPLOY_SUB !== 'deploy';
+  $('#deploy-pane-deploy').hidden = DEPLOY_SUB === 'schedule';
   $('#deploy-pane-schedule').hidden = DEPLOY_SUB !== 'schedule';
-  if (DEPLOY_SUB === 'deploy') loadDeploy();
+  if (DEPLOY_SUB !== 'schedule') loadDeploy();
   else if (typeof loadScheduler === 'function') loadScheduler();
   routeSync();
 }

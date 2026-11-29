@@ -1107,6 +1107,7 @@ class BrowserSmoke(unittest.TestCase):
         self.json_route(re.compile(r'/api/deploy/snapjobs$'), body={'found': []})
         self.json_route(re.compile(r'/api/(~[0-9a-f]{8}/)?deploy/jobs/x-rs-1/edit$'), body={'status': 'ok', 'output': 'updated'}, seen=seen)
         self.open_tab('deploy')
+        self.page.click('#deploy-subnav button[data-sub="jobs"]')
         dots = self.page.locator('.dpjob button:has-text("⋯")')
         dots.wait_for(state='visible')
         dots.click()
@@ -1270,7 +1271,8 @@ class BrowserSmoke(unittest.TestCase):
     def test_job_card_updates_in_place_as_a_run_starts_and_finishes(self):
         now = int(time.time())
         base_job = {
-            'id': 'p1-music', 'plan_id': 1, 'name': 'musicArchive', 'method': 'archive', 'runner': 'nas', 'source': 'nas',
+            'id': 'p1-music', 'plan_id': 1, 'name': 'archive nas:/srv/music → nas:/backup/' + 'long-name-' * 15 + 'music.tar.zst',
+            'method': 'archive', 'runner': 'nas', 'source': 'nas',
             'schedule': '', 'paused': False, 'deployed_at': now - 60, 'state': 'never-ran', 'last': None, 'last_ok': None,
             'verify': None, 'period': None, 'src': '/srv/music', 'dst': '/backup/music.tar.zst', 'snapshots': False,
             'tool': None, 'window': None, 'verify_schedule': None, 'pre': [], 'post': [], 'snapshot': None, 'live': None,
@@ -1295,13 +1297,29 @@ class BrowserSmoke(unittest.TestCase):
         self.page.route('**/deploy/jobs/p1-music/run', lambda route: route.fulfill(json={'status': 'ok', 'output': 'started sf-job-p1-music.service'}))
         self.page.route('**/api/deploy/jobs', lambda route: route.fulfill(json={'jobs': [polls.pop(0) if len(polls) > 1 else polls[0]]}))
         self.page.click('.tabs button[data-tab="deploy"]')
+        self.page.click('#deploy-subnav button[data-sub="jobs"]')
         card = self.page.locator('.dpjob[data-jid="p1-music"]')
         card.get_by_text('never-ran', exact=True).wait_for()
+        viewport = self.page.viewport_size
+        for width in (375, 768, 1280, 1920):
+            self.page.set_viewport_size({'width': width, 'height': 800})
+            self.assertTrue(card.evaluate('(row) => row.scrollWidth <= row.clientWidth + 1'), width)
+        self.page.set_viewport_size(viewport)
         card.get_by_role('button', name='Run now').click()
         card.get_by_text('running', exact=True).wait_for()
         card.get_by_text('transferring · 45% · 12MB/s').wait_for()
         card.get_by_text('ok', exact=True).wait_for(timeout=6000)
         card.get_by_text('archived -> /backup/music.tar.zst').wait_for()
+        self.page.route('**/api/deploy/job-runs?offset=0', lambda route: route.fulfill(json={
+            'runs': [{**polls[-1]['last'], 'job_id': 'p1-music', 'name': 'musicArchive', 'runner': 'nas'}],
+            'more': False,
+        }))
+        self.page.get_by_role('button', name='Past jobs').click()
+        self.page.wait_for_url('**/*sub=history')
+        past = self.page.locator('#dppastjobs li').filter(has_text='musicArchive')
+        past.get_by_text('Output', exact=True).click()
+        self.assertTrue(past.get_by_text('archived -> /backup/music.tar.zst').is_visible())
+        self.assertEqual(card.count(), 0)
         self.assertEqual(self.errors, [])
 
     def test_the_chip_on_another_page_opens_the_security_panel(self):                 # UX-09

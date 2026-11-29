@@ -718,6 +718,7 @@ class Plans(unittest.TestCase):
                      VALUES ('p1-a', 1, 'a', 'music', 'archive', 'b', 'a', '{}', :t, 0, 1)""", {'t': jobs.token_hash('tok')})
         web = server.create_app(server.App(self.db), 's' * 48).test_client()
         self.assertEqual(web.get('/api/deploy/jobs').status_code, 401)
+        self.assertEqual(web.get('/api/deploy/job-runs').status_code, 401)
         self.assertEqual(web.post('/api/login', json={'username': 'admin', 'password': 'a very secure password for tests'}).status_code, 200)
         with mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': 'started sf-job-p1-a.service'}):
             res = web.post('/api/deploy/jobs/p1-a/run', json={})
@@ -733,6 +734,12 @@ class Plans(unittest.TestCase):
         self.assertEqual(after['state'], 'ok')
         self.assertIsNone(after['live'])
         self.assertEqual(after['last']['run'], run_id)
+        c.execute("UPDATE jobs SET removed_at = 1 WHERE job_id = 'p1-a'")
+        past = web.get('/api/deploy/job-runs').get_json()
+        self.assertFalse(past['more'])
+        self.assertEqual([(r['run'], r['name'], r['runner'], r['message']) for r in past['runs']],
+                         [(run_id, 'music', 'b', 'archived')])
+        self.assertEqual(web.get('/api/deploy/job-runs?offset=1').get_json()['runs'], [])
 
 
 if __name__ == '__main__':
