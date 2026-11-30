@@ -447,6 +447,15 @@ esac
         self.assertEqual((self.var / 'jobs/p1-a/state.json').read_text(), before)
 
     # ── room to receive ──
+    def test_default_copy_checks_changed_files_against_live_free_space(self):
+        (self.src / 'photo').write_bytes(b'x' * 2048)
+        self.conf(method='copy')
+        self.fake('df', '#!/bin/sh\necho "disk 100 99 1 99% /"\n')
+        result = self.job('run', 'p1-a')
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertIn('1024 bytes available, estimated 2048 bytes needed', self.last_run()['message'])
+        self.assertFalse((self.dst / 'photo').exists())
+
     def test_no_room_stops_before_anything_is_copied(self):
         (self.src / 'f').write_text('x')
         self.conf(preflight=True, reserve_gb=90000000)

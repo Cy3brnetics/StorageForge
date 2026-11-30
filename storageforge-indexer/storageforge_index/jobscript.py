@@ -35,7 +35,7 @@ Kopia) and to serve their sources. Deploys install and update it; it is static, 
 """
 
 from .backuptools import BASH as BACKUP_KIT
-from .scriptkit import COMPRESS_KIT, RECEIVE_KIT
+from .scriptkit import COMPRESS_KIT, RECEIVE_KIT, SPACE_KIT
 from .syncindex import SYNC_PY
 
 JOB_SCRIPT = r"""#!/bin/bash
@@ -311,7 +311,7 @@ load() {
   idok "$1"; [[ -f $ETC/jobs/$1.conf ]] || die "no job $1 on $(uname -n)"
   ID= NAME= METHOD= SRC_LOCAL=1 SRC_HOST= SRC_PORT=22 SRC= DST= DST_MOUNT=/ FLAGS= KEEP= LOWEST= WINDOW= BW_DAY= BW_NIGHT=
   SINGLE_FILE=0 COMPRESS= ARCHIVE_CODEC= COMPRESS_ON=source COMP_HOST= COMP_PORT=22 NIGHT= SNAP=0 HOOKS=0 REPORT_URL=; EXCLUDES=(); ONLY=(); ROUTES=()
-  DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
+  INDEXED_BYTES=0 DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
   TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME= KEY_FILE=
   KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0 RETAIN_OF=; KOPIA_STORAGE=()
   RUN_CREDS=() RUN_RCLONE_REMOTE=
@@ -548,11 +548,19 @@ headroom() { # folder bytes-needed -> 0, or why not on stdout
   esac
   ((${free:-0} >= need + reserve)) || { echo "$dir has ${free:-0} bytes free; this needs $need plus the $RESERVE_GB GiB kept in reserve"; return 1; }
 }
+@@SPACE_KIT@@
 preflight() { # bytes-needed -> reports and exits when there is no room
-  ((PREFLIGHT)) || return 0
-  local at=$DST
-  while [[ ! -e $at && $at == /?* ]]; do at=${at%/*}; at=${at:-/}; done      # an archive or file copy names a file the first run makes
-  local why; why=$(headroom "$at" "$1") && return 0
+  local free why at=$DST
+  if ((!PREFLIGHT)); then
+    case $METHOD in copy|move|mirror|archive) ;; *) return 0 ;; esac
+    if ! free=$(available_bytes "$DST"); then why="cannot read destination free space"
+    elif ((free > 0 && free >= $1)); then return 0
+    else why="$free bytes available, estimated $1 bytes needed"; fi
+  else
+    while [[ ! -e $at && $at == /?* ]]; do at=${at%/*}; at=${at:-/}; done      # an archive or file copy names a file the first run makes
+    why=$(headroom "$at" "$1") && return 0
+  fi
+  ((snapped)) && hook unsnap
   ((HOOKS && !posted)) && hook post
   report 6 "not enough room: $why"; exit 6
 }
@@ -583,7 +591,7 @@ dedup_stage() { # source path. Everything here only saves work: on any failure r
 }
 transfer_need() { # source path -> bytes rsync would send
   rsync_cmd "$1" -n --stats
-  "${RS[@]}" 2>/dev/null </dev/null | sed -n 's/^Total transferred file size: //p' | tail -1 | { read -r n _; num "${n:-0}"; }
+  "${RS[@]}" 2>/dev/null </dev/null | sed -n 's/^Total transferred file size: //p' | tail -1 | { read -r n _ && [[ $n =~ ^[0-9,]+$ ]] && num "$n"; }
 }
 
 # ── btrfs or ZFS snapshot streams instead of walking the tree ──
@@ -821,10 +829,12 @@ run_job() { # id [level]
       preflight 0
       ((DEDUP)) && emit starting null '' 0 "checking local blocks for dedup"
       dedup_stage "$src"
-      if ((PREFLIGHT)); then
-        RUN_TOTAL_BYTES=$(transfer_need "$src")
-        preflight "$RUN_TOTAL_BYTES"
+      if ! RUN_TOTAL_BYTES=$(transfer_need "$src"); then
+        ((snapped)) && hook unsnap
+        ((HOOKS && !posted)) && hook post
+        report 6 "cannot estimate transfer size before copy"; exit 6
       fi
+      preflight "$RUN_TOTAL_BYTES"
       local attempt=0
       while :; do
         rsync_cmd "$src" --stats --info=progress2 --no-inc-recursive
@@ -869,7 +879,7 @@ run_job() { # id [level]
     backup) backup_run ;;
     archive)
       mkdir -p -- "$(dirname -- "$DST")"
-      preflight 0
+      preflight "$INDEXED_BYTES"
       local part="$DST.sf-part.$$" codec=${ARCHIVE_CODEC:-zstd-ultra} comp_on=${COMPRESS_ON:-source} sum where_lbl part_bytes=0 tail_err
       if [[ -n $COMP_HOST ]]; then where_lbl="remote compression agent $COMP_HOST"
       elif [[ $comp_on == source ]] && ((!SRC_LOCAL)); then where_lbl="sender $SRC_HOST"
@@ -1399,4 +1409,4 @@ case ${1:-} in
   version) echo "storageforge-job 1" ;;
   *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|restore|restore-latest|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
 esac
-""".replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n'))
+""".replace('@@SPACE_KIT@@', SPACE_KIT).replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n'))

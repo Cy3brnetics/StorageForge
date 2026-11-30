@@ -825,6 +825,9 @@ if ! command -v falco >/dev/null; then
   # it comes from its vendor, not the distro. The key and the repository are what is written here, and nothing else
   export FALCO_FRONTEND=noninteractive FALCO_DRIVER_CHOICE=modern_ebpf
   m=$(pm)
+  case $m in apt-get|dnf|yum|zypper) ;; *) conflict "no Falco repository for $m"; exit 1 ;; esac
+  need_cmd curl curl curl curl curl curl
+  need_cmd gpg GnuPG gnupg gnupg2 gnupg gpg2
   @KEY_FETCH@
   case $m in
     apt-get)

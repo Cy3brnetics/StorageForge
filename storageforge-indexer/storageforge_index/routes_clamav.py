@@ -20,6 +20,14 @@ def register(web, ctx):
         host = request.args.get('host') or None
         return jsonify(hosts=clamav.hosts(conn(), host), detections=clamav.detections(conn(), host, request.args.get('closed') == '1'))
 
+    @web.get('/api/clamav/hosts/<host>/setup-script')
+    @login_required
+    def api_clamav_setup_script(host):
+        name = deploy.known(conn(), host)
+        if not name:
+            return jsonify(error='Unknown host'), 404
+        return ctx.download(clamav.install_script(clamav.get_config(conn(), name)), 'sf-setup-clamav.sh')
+
     @web.post('/api/clamav/hosts/<host>/config')
     @login_required
     @password_confirmed

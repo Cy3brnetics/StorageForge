@@ -370,6 +370,10 @@ class ClamavRoutes(Base):
         got = self.client.post('/api/clamav/hosts/nas/config', json={'schedule': 'daily', 'paths': ['/srv']}).get_json()
         self.assertEqual((got['schedule'], got['paths'], got['custom_paths']), ('daily', ['/srv'], True))
         host = self.client.get('/api/clamav?host=nas').get_json()['hosts'][0]
+        script = self.client.get('/api/clamav/hosts/nas/setup-script')
+        self.assertEqual(script.status_code, 200)
+        self.assertEqual(script.get_data(as_text=True), clamav.install_script(host['config']))
+        self.assertEqual(self.client.get('/api/clamav/hosts/unknown/setup-script').status_code, 404)
         self.assertEqual(host['config']['paths'], ['/srv'])
         self.assertFalse(host['installed'])
         for bad in ({'schedule': 'hourly'}, {'paths': ['relative']}, {'paths': ['/srv/../etc']}):

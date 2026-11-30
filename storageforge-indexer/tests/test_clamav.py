@@ -153,7 +153,8 @@ class Scripts(unittest.TestCase):
 
     def localize(self, text):
         for old, new in (('/var/lib/storageforge', self.t / 'var'), ('/etc/systemd/system', self.t / 'units'), ('/etc/storageforge', self.t / 'etc'),
-                         ('/usr/local/sbin', self.t / 'sbin')):
+                         ('/usr/local/sbin', self.t / 'sbin'), ('/etc/freshclam.conf', self.t / 'freshclam.conf'),
+                         ('/etc/clamav', self.t / 'clamav-conf'), ('/var/lib/clamav', self.t / 'signatures')):
             text = text.replace(old, str(new))
         return text
 
@@ -184,6 +185,26 @@ class Scripts(unittest.TestCase):
         r = self.run_script(clamav.install_script({'schedule': 'weekly', 'paths': [str(self.data)]}), '--apply')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
+
+    def test_new_host_installs_scanner_updater_and_schedules_updates(self):
+        self.stub('apt-get', r'''echo "$*" >>"$STUB_LOG"
+case "${!#}" in
+  clamav) cmd=clamscan ;;
+  clamav-freshclam) cmd=freshclam ;;
+  *) exit 1 ;;
+esac
+printf '#!/bin/sh\nexit 0\n' >"$(dirname "$0")/$cmd"
+chmod +x "$(dirname "$0")/$cmd"''')
+        (self.bin / 'freshclam').unlink()
+        script = clamav.install_script({'schedule': 'weekly', 'paths': ['/srv']})
+        for cmd in 'bash awk head dirname mkdir chmod install cat find grep id sha256sum'.split():
+            (self.bin / cmd).symlink_to(shutil.which(cmd))
+        script = script.replace('set -eu', f'PATH={self.bin}\nset -eu', 1)
+        result = self.run_script(script, '--apply')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('install -y -qq clamav-freshclam', self.calls())
+        self.assertTrue((self.t / 'sbin/storageforge-clamscan').is_file())
+        self.assertIn('enable --now sf-freshclam.timer', self.calls())
 
     def test_apply_installs_a_locked_down_scan_and_removing_keeps_quarantine(self):
         self.clam(0)

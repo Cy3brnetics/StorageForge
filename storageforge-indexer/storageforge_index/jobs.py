@@ -44,7 +44,7 @@ from .db import Conn
 from .jobscript import JOB_SCRIPT
 from .remote import known_host_entries
 from .runner import known_hosts_path
-from .scriptkit import HELPERS, PACKAGES, codec_tool, longest_gap, need_line, one_line
+from .scriptkit import HELPERS, PACKAGES, SPACE_KIT, codec_tool, longest_gap, need_line, one_line
 from .when import now_text
 
 SCHEDULED = ('mirror', 'rsnapshot', 'git', 'backup')
@@ -130,6 +130,8 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
         sh, dh = moves.find_host(hs, s['src']['host']), moves.find_host(hs, s['dst']['host'])
         if not sh or not dh:
             raise ValueError(f'step {s["id"]}: {s["src"]["host"] if not sh else s["dst"]["host"]} has not been scanned')
+        indexed = c.get('src') or {}
+        source_bytes = indexed.get('bytes') if indexed.get('entries') else None
         if s['method'] == 'backup':
             bk = _backup_spec(plan, s, c, sh, paused, hs)
             if s['options'].get('takeover'):      # the backup it takes over, as the person took it over into this plan (BK-13)
@@ -137,6 +139,7 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
                     bk['took_over'] = backtakeover.record(conn, plan['id'], s['id'], sh['name'], s['options']['takeover'])
                 except ValueError as exc:
                     raise ValueError(f'step {s["id"]}: {exc}') from None
+            bk['source_bytes'] = source_bytes
             out.append(bk)
             if bk['backup']['append_only'] and not backuptools.keeps_all(bk['backup']):
                 out.append(_retain_spec(plan, s, c, bk, paused))
@@ -157,7 +160,7 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
             'name': f'{s["method"]} {sh["name"]}:{s["src"]["path"]} -> {dh["name"]}:{dst_resolved}' + (f' (via {remote_worker["name"]})' if remote_worker else ''),
             'runner': dh['name'], 'source': sh['name'], 'local': sh['name'] == dh['name'],
             'src_host': sh['ssh_host'], 'src_port': sh['ssh_port'] or 22,
-            'src': s['src']['path'], 'dst': dst_resolved,
+            'src': s['src']['path'], 'dst': dst_resolved, 'source_bytes': source_bytes,
             'dst_mount': (c.get('dst') or {}).get('planned_mount') or (c.get('dst') or {}).get('mount') or '/',
             'flags': ' '.join(f for f, on in (('checksum', o['checksum']), ('delete', o['delete']), ('onefs', o['one_fs']),
                                                ('link', o['link_back']), ('dirsonly', o.get('dirs_only')), ('keepold', o.get('keep_replaced'))) if on),
@@ -289,7 +292,7 @@ def conf_text(spec: dict, report_url: str | None) -> str:
          'DEDUP': '1' if spec.get('dedup') else '0', 'DEDUP_HARDLINK': '1' if spec.get('dedup_hardlink') else '0',
          'DEDUP_MIN': str((spec.get('dedup_min_kb') or 1024) * 1024), 'HASH': spec.get('hash') or 'sha256',
          'TRANSPORT': spec.get('transport') or 'rsync', 'PREFLIGHT': '1' if spec.get('preflight') else '0',
-         'RESERVE_GB': str(spec.get('reserve_gb', 1))}
+         'INDEXED_BYTES': str(spec.get('source_bytes') or 0), 'RESERVE_GB': str(spec.get('reserve_gb', 1))}
     routes = [f'{r["via"]}|{r["address"]}|{r["iface"] or ""}' for r in spec.get('routes') or []] if not spec['local'] or spec.get('repo_server') else []
     return ('# StorageForge job: written by deploys, replaced by the next one\n'
             + ''.join(f'{k}={q(val)}\n' for k, val in v.items())
@@ -588,7 +591,7 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
     prefix = f'p{int(plan["id"])}-'
     bks = [s for s in runner_specs if s.get('backup')]
     parts = [HOST_HEAD.format(name=one_line(plan['name']), host=one_line(host), date=now_text(),
-                              prefix=q(prefix)), HOST_FUNCS] + ([BACKUP_HEAD] if bks else [])
+                              prefix=q(prefix)), HOST_FUNCS, SPACE_KIT] + ([BACKUP_HEAD] if bks else [])
     methods = {s['method'] for s in runner_specs}
     parts.append('section "tools"\n')
     def _runner_compresses(s: dict) -> bool:
@@ -659,6 +662,23 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
     timers, paused = [], []
     for s in runner_specs:
         parts.append(f'section {q("job " + s["id"] + ": " + s["name"])}\n')
+        if not s.get('retain_of'):
+            size = s.get('source_bytes')
+            preview = 'Transfer estimate unavailable from the last scan'
+            if size is not None:
+                preview = f'Transfer estimate: {_fmt_bytes(size)} of indexed source data'
+                if s['method'] == 'archive':
+                    preview += ' before archiving and compression'
+                else:
+                    preview += ' before exclusions or incremental savings'
+            parts.append(f'((APPLY)) || info {q(preview)}\n')
+        if s['method'] in ('copy', 'move', 'mirror', 'archive'):
+            parts.append(f'if ((!APPLY)) && {{ [[ {q(s["dst_mount"])} == / ]] || mountpoint -q {q(s["dst_mount"])}; }}; then\n'
+                         f'  if free=$(available_bytes {q(s["dst"])}); then\n'
+                         '    info "Destination free space: $((free / 1048576)) MiB"\n')
+            if size is not None:
+                parts.append(f'    ((free >= {int(size)})) || info "Available space is below the indexed source size"\n')
+            parts.append('  else info "Destination free space unavailable"; fi\nfi\n')
         # values only ever as quoted words: inside "..." a $(...) in a scanned or designed path would run as root
         parts.append(f'[[ {q(s["dst_mount"])} == / ]] || mountpoint -q {q(s["dst_mount"])} && ok {q("destination mount " + s["dst_mount"])} '
                      f'|| info {q(s["dst_mount"] + " is not mounted now: runs wait for it")}\n')

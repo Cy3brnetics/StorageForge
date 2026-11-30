@@ -1230,7 +1230,7 @@ fi
 
 def compliance_script(profile: str, host: str) -> str:
     from .scriptkit import one_line
-    needs = ''.join(need_line(w) for w in ('auditd', 'aide', 'lynis', 'nftables', 'chrony', 'inotify-tools'))
+    needs = ''.join(need_line(w) for w in ('auditd', 'aide', 'lynis', 'nftables', 'chrony', 'inotify-tools', 'yara'))
     sysctl = ''.join(f'{k} = {v}\n' for k, v in SYSCTLS.items())
     body = COMPLIANCE_BODY.replace('@NEEDS@', needs.rstrip()).replace('@SYSCTL@', sysctl)
     for section, name in (('Kernel settings', 'sysctl'), ('Default umask', 'umask'), ('Audit rules for storage configuration', 'auditd'), ('Mandatory access control', 'mac'), ('Quarantine table', 'fence'), ('File integrity baseline', 'aide')):

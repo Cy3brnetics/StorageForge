@@ -59,6 +59,16 @@ def comments(lines, empty: str) -> str:
     return '\n'.join(one_line(l) for l in lines) or empty
 
 
+# Available bytes on the filesystem containing a destination that may not exist yet.
+SPACE_KIT = r"""available_bytes() {
+  local path=$1 kib
+  while [[ ! -e $path && $path == /?* ]]; do path=${path%/*}; path=${path:-/}; done
+  kib=$(LC_ALL=C df -Pk "$path" | awk 'END {print $4}') || return 1
+  [[ $kib =~ ^[0-9]+$ ]] || return 1
+  echo $((kib * 1024))
+}
+"""
+
 HELPERS = r"""label_exec() { # label_exec <file>... for a script a systemd unit runs: under /usr/local/lib it is lib_t, which is not an entry point, so with SELinux enforcing the unit stays in init_t and cannot run ssh, btrfs or rsync (SF-48, found in the lab on Fedora). bin_t it is, and it is kept across a relabel when semanage is there
   [[ -d ${SF_SELINUX_FS:-/sys/fs/selinux} ]] && command -v chcon >/dev/null 2>&1 || return 0
   chcon -t bin_t -- "$@" 2>/dev/null || true

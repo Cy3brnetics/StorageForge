@@ -115,6 +115,10 @@ fi
 if ((REMOVE)); then
   section "Remove the ClamAV scan"
   systemctl disable --now sf-clamav.timer 2>/dev/null || true
+  if [[ -f $UNITS/sf-freshclam.timer ]]; then
+    systemctl disable --now sf-freshclam.timer
+    rm -f "$UNITS/sf-freshclam.timer" "$UNITS/sf-freshclam.service"
+  fi
   rm -f "$UNITS/sf-clamav.service" "$UNITS/sf-clamav.timer" "$SCANNER" "$PATHS" "$MANAGED/clamav.sha256" "$STATE/last.tsv"
   systemctl daemon-reload 2>/dev/null || true
   ok "scan removed; the ClamAV package stays installed"
@@ -131,7 +135,7 @@ if ((${mem:-0} > 0 && ${mem:-0} < 2048)); then
 else
   ok "${mem:-unknown} MiB of memory"
 fi
-if command -v clamscan >/dev/null; then
+if command -v clamscan >/dev/null && command -v freshclam >/dev/null; then
   ok "clamscan: $(clamscan --version | head -n 1)"
 elif ((APPLY)); then
   m=$(pm)
@@ -139,13 +143,20 @@ elif ((APPLY)); then
 @CASES@
     *) conflict "no package manager I know: install ClamAV by hand and deploy again"; exit 1 ;;
   esac
-  for p in $pkgs; do doing "install $p with $m"; install_pkg "$m" "$p"; done
+  for p in $pkgs; do
+    doing "install $p with $m"
+    if ! install_pkg "$m" "$p"; then
+      case "$m:$p" in dnf:clamav-update|yum:clamav-update) install_pkg "$m" clamav-freshclam ;; *) exit 1 ;; esac
+    fi
+  done
+  command -v clamscan >/dev/null && command -v freshclam >/dev/null || { conflict "ClamAV scanner or freshclam missing after install"; exit 1; }
   ok "clamscan installed"
 else
-  missing "ClamAV is not installed: --apply installs it"
+  missing "ClamAV scanner or updater missing: --apply installs it"
 fi
 
 for f in /etc/freshclam.conf /etc/clamav/freshclam.conf; do
+  if ((APPLY)) && [[ ! -e $f && -f $f.sample ]]; then install -m 0644 "$f.sample" "$f"; fi
   if ((APPLY)) && [[ -f $f ]] && grep -q '^Example' "$f"; then sed -i 's/^Example/#Example/' "$f"; fi
 done
 
@@ -159,7 +170,7 @@ if ((APPLY == 0)); then
 fi
 
 id "$U" >/dev/null 2>&1 || { doing "create the account $U"; useradd -r -M -s /usr/sbin/nologin "$U" 2>&1 || useradd -r -M -s /sbin/nologin "$U"; }
-mkdir -p "$STATE" "$MANAGED" "$(dirname "$PATHS")"
+mkdir -p "$STATE" "$MANAGED" "$(dirname "$PATHS")" "$(dirname "$SCANNER")" "$UNITS"
 chown "$U" "$STATE"; chmod 0755 "$STATE"
 install -m 0755 /dev/null "$SCANNER"
 cat >"$SCANNER" <<'SF_SCANNER'
@@ -174,20 +185,41 @@ sha256sum "$SCANNER" "$PATHS" "$UNITS/sf-clamav.service" "$UNITS/sf-clamav.timer
 chmod 0644 "$MANAGED/clamav.sha256"
 
 updater=
-for s in clamav-freshclam.service; do systemctl cat "$s" >/dev/null 2>&1 && updater=$s; done
+for s in clamav-freshclam.service freshclam.service freshclam.timer clamav-freshclam.timer; do systemctl cat "$s" >/dev/null 2>&1 && { updater=$s; break; }; done
 if [[ -n $updater ]]; then
-  systemctl enable --now "$updater" 2>&1 && ok "signature updates: $updater"
+  if [[ -f $UNITS/sf-freshclam.timer ]]; then
+    systemctl disable --now sf-freshclam.timer
+    rm -f "$UNITS/sf-freshclam.timer" "$UNITS/sf-freshclam.service"
+    systemctl daemon-reload
+  fi
+  systemctl enable --now "$updater"
+  ok "signature updates: $updater"
 else
-  conflict "no freshclam service here: signatures will not update until you set one up"
+  cat >"$UNITS/sf-freshclam.service" <<'SF_UPDATE'
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env freshclam --quiet
+SF_UPDATE
+  cat >"$UNITS/sf-freshclam.timer" <<'SF_UPDATE_TIMER'
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+SF_UPDATE_TIMER
+  systemctl daemon-reload
 fi
 db=$(find /var/lib/clamav -maxdepth 1 \( -name '*.cvd' -o -name '*.cld' \) 2>/dev/null | head -n 1)
-if [[ -z $db ]] && ! systemctl is-active -q "${updater:-none}" 2>/dev/null; then
-  doing "download signatures"; freshclam --quiet 2>&1 || missing "signatures did not download: scans fail until they do"
+if [[ -z $db ]] && { [[ $updater != *.service ]] || ! systemctl is-active -q "$updater"; }; then
+  doing "download signatures"; freshclam --quiet 2>&1 || { conflict "initial signature download failed"; exit 1; }
 elif [[ -z $db ]]; then
   info "the signature service is downloading them; scans fail until it has"
 fi
 systemctl daemon-reload
-systemctl enable --now sf-clamav.timer 2>&1 && ok "scan timer on"
+if [[ -z $updater ]]; then systemctl enable --now sf-freshclam.timer; fi
+systemctl enable --now sf-clamav.timer 2>&1
+ok "scan timer on"
 finished
 """
 
