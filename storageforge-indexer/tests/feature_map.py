@@ -43,7 +43,7 @@ CATALOGUE = {
     'Deploy access': {'unit': ['test_platform.ServerTests', 'test_cli_commands.Commands.test_deploy_status_setup_script_and_alerts'], 'lab': [(2, 'deploy-access'), (2, 'remove-access')]},
     'Signed deploys': {'unit': ['test_engine.EngineTests', 'test_feature_routes.EngineCancel'], 'lab': [(2, 'engine'), (4, 'signed-requests'), (13, 'deploy-actions')]},
     'Deployed jobs': {'unit': ['test_tasks.Fleet', 'test_backup_jobs.Program', 'test_backup_tieins.Protection', 'test_backup_tieins.RestoreTestOfAJob',
-                               'test_backup_tieins.Commands'], 'lab': [(2, 'job-run-mirror'), (2, 'job-result-mirror'), (2, 'job-verify-mirror')]},
+                               'test_backup_tieins.Commands', 'test_offline_resilience.OfflineAutonomyAndReconnectTests'], 'lab': [(2, 'job-run-mirror'), (2, 'job-result-mirror'), (2, 'job-verify-mirror')]},
     'Sync engine': {'unit': ['test_sync_engine.Engine'], 'lab': [(6, 'sync-dedup'), (6, 'sync-failover'), (6, 'sync-btrfs-stream')]},
     'Existing snapshot jobs': {'unit': ['test_snapjobs.Imported', 'test_snapjobs.Parse'], 'lab': [(13, 'snapjobs-rsnapshot'), (13, 'snapjobs-snapper')]},
     'Alerts': {'unit': ['test_storage_ops.Alerts', 'test_lab_findings.DiskAlerts'], 'lab': [(4, 'disk-full'), (4, 'pool-degraded'), (13, 'deploy-actions')]},

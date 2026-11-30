@@ -425,7 +425,18 @@ pre.script { background: var(--bg); border: 1px solid var(--line); border-radius
 .dp-job-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .dp-job-name { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
 .dpjob .tools { margin-left: 0; flex-wrap: wrap; gap: 4px; }
-.dp-last { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.dp-last { display: block; min-width: 0; overflow-wrap: anywhere; }
+.dp-live { display: grid; gap: 4px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); min-width: 0; overflow-wrap: anywhere; }
+.dp-live.stale { border-style: dashed; background: transparent; }
+.dp-prog { height: 5px; width: 100%; border-radius: 99px; background: var(--raise); overflow: hidden; }
+.dp-prog > span { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .3s ease; }
+.dp-prog.indet > span { width: 35%; animation: dp-slide 1.6s ease-in-out infinite; }
+@keyframes dp-slide { 0% { transform: translateX(-100%); } 50% { transform: translateX(185%); } 100% { transform: translateX(-100%); } }
+@media (prefers-reduced-motion: reduce) { .dp-prog.indet > span { width: 100%; opacity: .55; animation: none; } }
+.dp-err-box { display: grid; gap: 4px; padding: 6px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--broken) 35%, var(--line));
+  border-left: 3px solid var(--broken); background: var(--panel-2); min-width: 0; overflow-wrap: anywhere; }
+.dp-err-msg { margin: 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.4; color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9.5em; overflow: auto; }
+.dp-report-note { padding: 6px 8px; border: 1px dashed var(--line-2); border-radius: 6px; background: var(--panel-2); min-width: 0; overflow-wrap: anywhere; }
 .dp-list li { min-width: 0; overflow-wrap: anywhere; }
 #dpgroup .card { padding: 6px 8px; } #dpgroup summary { cursor: pointer; }
 .dpactions { position: sticky; bottom: -14px; z-index: 1; padding: 8px 0 14px; background: var(--panel); border-top: 1px solid var(--line); }

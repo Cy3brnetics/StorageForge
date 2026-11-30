@@ -4,7 +4,7 @@
    Loaded after dockerview.js; uses the shared helpers. */
 
 const DP = { data: null, group: null, poll: 0, job: null, err: '', setup: null, settingsForm: null, openRuns: new Set(), cancelRequested: false,
-  groupBox: null, rest: null, dismissed: new Set(), starting: false, pollTick: 0, jobPoll: 0, jobFastUntil: 0, historyOffset: 0 };
+  groupBox: null, rest: null, dismissed: new Set(), starting: false, pollTick: 0, jobPoll: 0, jobFastUntil: 0, historyOffset: 0, autoRefreshAt: 0 };
 const JOB_STATE = { ok: 'protected', failed: 'broken', stale: 'local-only', 'never-ran': 'unknown', paused: 'unknown', unseen: 'unknown', missing: 'broken', running: 'local-only' };
 const RUN_LINE = /^\s{2}(ok|missing|conflict|->|other)\s/;
 
@@ -408,14 +408,43 @@ function updatesSection(d) {
 
 /* ── jobs ───────────────────────────────────────────────────────── */
 const jobActiveLive = (j) => Boolean(j.live && !['finished', 'failed'].includes(j.live.state) && Date.now() / 1000 - j.live.at <= 300);
-const jobSig = (j) => JSON.stringify([j.state, j.paused, j.last, j.last_ok, j.verify, j.live, jobActiveLive(j)]);
+const jobLiveAgeBucket = (j) => (j.live ? Math.floor(Math.max(0, Date.now() / 1000 - (j.live.at || 0)) / 10) : -1);
+const jobSig = (j) => JSON.stringify([j.state, j.paused, j.last, j.last_ok, j.verify, j.live, jobActiveLive(j), jobLiveAgeBucket(j)]);
 
-async function refreshJobs() {
-  const fresh = latest('deployjobs');
-  if (!DP.data?.jobs?.length) return;
-  let list;
-  try { list = (await getJSON('/api/deploy/jobs')).jobs || []; } catch { return; }
-  if (!fresh() || !DP.data?.jobs) return;
+function elapsedText(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), remS = s % 60;
+  if (m < 60) return remS ? `${m}m ${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60), remM = m % 60;
+  return remM ? `${h}h ${remM}m` : `${h}h`;
+}
+
+function cleanRunMessage(rc, msg) {
+  let s = String(msg || '').trim();
+  if (!s) return '';
+  s = s.replace(/\(exit\s+\d+,\s*after writing\s+(\d+)\s+bytes\)/gi, (_, b) => `(after writing ${fmtBytes(Number(b))})`);
+  if (rc != null) s = s.replace(new RegExp(`\\s*\\(exit\\s+${Number(rc)}\\)`, 'gi'), '');
+  return s;
+}
+
+function exitHint(rc, msg) {
+  const m = String(msg || '');
+  if (rc === 255) {
+    if (/connection reset|broken pipe|connection timed out|client_loop/i.test(m)) return 'SSH connection dropped mid-transfer';
+    if (/permission denied/i.test(m)) return 'SSH key rejected — re-apply the plan';
+    if (/no route to host|connection refused|could not resolve/i.test(m)) return 'Host unreachable over SSH';
+    return 'SSH transport error';
+  }
+  if (rc === 3 && /not mounted/i.test(m)) return 'Destination mount missing';
+  if (rc === 6) return 'Insufficient disk or metadata headroom';
+  if (rc === 8) return 'No configured route answered';
+  if (rc === 75) return 'Destination volume busy';
+  return '';
+}
+
+function applyJobUpdates(list) {
+  if (!DP.data?.jobs || !Array.isArray(list)) return;
   const byId = new Map(list.map((u) => [u.id, u]));
   for (const j of DP.data.jobs) {
     const u = byId.get(j.id);
@@ -426,6 +455,31 @@ async function refreshJobs() {
     const elNode = document.querySelector(`.dpjob[data-jid="${CSS.escape(j.id)}"]`);
     if (elNode && elNode._sig !== jobSig(j)) elNode.replaceWith(jobRow(j));
     if (DP.job?.runs && DP.job.job?.id === j.id && prevRun !== nextRun) jobHistory(j);
+  }
+}
+
+async function refreshJobs() {
+  const fresh = latest('deployjobs');
+  if (!DP.data?.jobs?.length) return;
+  let list;
+  try { list = (await getJSON('/api/deploy/jobs')).jobs || []; } catch { return; }
+  if (!fresh() || !DP.data?.jobs) return;
+  applyJobUpdates(list);
+}
+
+async function refreshHostJobs(job = null, { quiet = false } = {}) {
+  if (!can('deploy.report')) return;
+  if (!quiet) toast(job ? `Checking ${job.id} on ${job.runner}…` : 'Refreshing live job status from hosts…');
+  try {
+    const r = await (await postJSON('/api/deploy/jobs/refresh', job ? { job: job.id } : {})).json();
+    applyJobUpdates(r.jobs || []);
+    if (!quiet) {
+      const checked = r.checked || [];
+      const extra = r.ingested ? ` · ${r.ingested} missed run(s) recovered` : '';
+      toast(checked.length ? `Checked ${checked.join(', ')}${extra}` : 'No ready runner hosts to query');
+    }
+  } catch (err) {
+    if (!quiet) notify(err.message, 'error');
   }
 }
 
@@ -446,11 +500,17 @@ async function jobAction(j, verb) {
   toast(`${verb}: ${j.id}…`);
   try {
     const r = await (await postJSON(`/api/deploy/jobs/${j.id}/${verb}`, {})).json();
+    if (r.job) applyJobUpdates([r.job]);
     if (verb === 'snapshots') { DP.job = { job: j, snapshots: r.snapshots || [], output: r.status === 'ok' ? '' : r.output }; renderJobPanel(); return; }
-    if (['dryrun', 'log', 'cutover'].includes(verb) || r.status !== 'ok') { DP.job = { job: j, title: verb, output: r.output }; renderJobPanel(); }
+    if (['dryrun', 'log', 'cutover', 'status'].includes(verb) || r.status !== 'ok') { DP.job = { job: j, title: verb, output: r.output }; renderJobPanel(); }
     const asyncVerb = ['run', 'verify', 'check', 'dedupe'].includes(verb);
     toast(r.status === 'ok' ? `${verb}: ${asyncVerb ? 'started' : 'done'}` : `${verb}: ${r.status}`);
-    if (asyncVerb && r.status === 'ok') { DP.jobFastUntil = Date.now() + 30000; await refreshJobs(); scheduleJobPoll(); }
+    if (asyncVerb && r.status === 'ok') {
+      DP.jobFastUntil = Date.now() + 30000;
+      await refreshJobs();
+      scheduleJobPoll();
+      if (verb === 'run' && !j.imported && can('deploy.report')) setTimeout(() => refreshHostJobs(j, { quiet: true }), 3500);
+    }
     else if (['pause', 'resume', 'run', 'verify', 'check', 'dedupe'].includes(verb)) await refreshJobs();
   } catch (err) { notify(err.message, 'error'); }
 }
@@ -468,11 +528,72 @@ function jobMenu(j) {
     a('Run now', 'run'), a(j.method === 'backup' ? 'Dry run (what it would read and delete)' : 'Dry run (what it would copy)', 'dryrun'),
     j.method === 'backup' ? a('Check the repository now', 'check') : j.method !== 'git' ? a('Verify checksums now', 'verify') : null,
     run ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'))
-      : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-', { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
+      : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-',
+    a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, j.extent_dedup ? a('Run duperemove now', 'dedupe') : null, j.method === 'move' ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
     j.took_over && !j.took_over.given_back ? { label: `Give back ${j.took_over.name}…`, run: () => giveBack(j, j.took_over.name) } : null,
     '-', { label: 'Open the plan in Moves', run: () => { showTab('moves'); loadMoves(j.plan_id); } },
     { label: 'Copy job id', run: () => copyText(j.id) }];
+}
+function renderLiveBlock(j, active) {
+  const lv = j.live;
+  if (!lv || ['finished', 'failed'].includes(lv.state)) return '';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const age = Math.max(0, nowSec - (lv.at || 0));
+  if (!active) {
+    return el('div', { class: 'dp-live stale' },
+      el('div', { class: 'row wrap' },
+        text('span', `Unconfirmed '${lv.state}' · last heard ${when(lv.at)} (runner has not reported since)`, 'muted small'),
+        !j.imported && can('deploy.report') ? button('Check host', () => refreshHostJobs(j), 'btn ghost sm') : ''));
+  }
+  const summary = [
+    lv.state,
+    lv.percent != null ? `${lv.percent}%` : '',
+    lv.bytes > 0 ? (lv.total_bytes > lv.bytes ? `${fmtBytes(lv.bytes)} / ${fmtBytes(lv.total_bytes)}` : `${fmtBytes(lv.bytes)} written`) : '',
+    lv.speed || '',
+    lv.started_at ? `elapsed ${elapsedText(Math.max(0, nowSec - lv.started_at))}` : '',
+    lv.route ? `via ${lv.route}${lv.node ? ' ' + lv.node : ''}` : '',
+    lv.dedup_ratio ? `dedup ${Math.round(lv.dedup_ratio * 100)}%` : '',
+  ].filter(Boolean).join(' · ');
+  const barFill = el('span', lv.percent != null ? { style: `width:${Math.max(2, Math.min(100, lv.percent))}%` } : {});
+  return el('div', { class: 'dp-live' },
+    el('div', { class: 'row wrap' },
+      text('span', summary, 'small'),
+      el('span', { class: 'grow' }),
+      !j.imported && can('deploy.report') && age >= 10 ? button('Refresh', () => refreshHostJobs(j), 'btn ghost sm') : ''),
+    el('div', { class: `dp-prog${lv.percent == null ? ' indet' : ''}`, role: 'progressbar',
+      ...(lv.percent != null ? { 'aria-valuenow': String(lv.percent), 'aria-valuemin': '0', 'aria-valuemax': '100' } : {}) }, barFill),
+    lv.detail ? text('span', lv.detail, 'muted small') : '');
+}
+function renderLastRun(j, last, active) {
+  if (!last) return active ? '' : text('span', j.paused ? 'paused' : 'no run reported yet', 'muted small');
+  const dur = last.end && last.start && last.end > last.start ? `in ${elapsedText(last.end - last.start)}` : '';
+  if (last.rc === 0) {
+    const bits = [
+      `last run ${when(last.end || last.start)}: ok`,
+      dur,
+      last.bytes ? fmtBytes(last.bytes) : '',
+      last.files ? `${last.files.toLocaleString()} file${last.files === 1 ? '' : 's'}` : '',
+      last.message || '',
+    ].filter(Boolean);
+    return el('span', { class: 'dp-last small', title: last.message || '' }, bits.join(' · '));
+  }
+  const hint = exitHint(last.rc, last.message);
+  const cleaned = cleanRunMessage(last.rc, last.message);
+  const headBits = [
+    `last run ${when(last.end || last.start)}: exit ${last.rc}`,
+    hint ? `(${hint})` : '',
+    dur ? `after ${elapsedText(last.end - last.start)}` : '',
+  ].filter(Boolean).join(' ');
+  return el('div', { class: 'dp-err-box' },
+    el('div', { class: 'row wrap' },
+      text('span', headBits, 'st-failed small'),
+      el('span', { class: 'grow' }),
+      el('span', { class: 'row tools' },
+        can('deploy.report') ? button('Status', () => jobAction(j, 'status'), 'btn ghost sm') : '',
+        can('deploy.report') ? button('Journal log', () => jobAction(j, 'log'), 'btn ghost sm') : '',
+        button('History', () => jobHistory(j), 'btn ghost sm'))),
+    cleaned ? el('pre', { class: 'dp-err-msg' }, cleaned) : '');
 }
 function jobRow(j) {
   const last = j.last, verify = j.verify;
@@ -496,11 +617,8 @@ function jobRow(j) {
     j.took_over ? text('span', j.took_over.given_back ? `took over ${j.took_over.name}, given back ${when(j.took_over.given_back.at)}: it runs as its host set it up`
       : `took over ${j.took_over.name}: its config is backed up and its cron lines or timer are off. Removing this job does not bring it back: Give back does.`, 'muted small') : '',
     j.taken_over ? text('span', j.taken_over.given_back ? `given back ${when(j.taken_over.given_back.at)}` : `taken over into Moves plan #${j.taken_over.plan}, whose jobs run in its place`, 'muted small') : '',
-    j.live && !['finished', 'failed'].includes(j.live.state) ? text('span', [j.live.state, j.live.percent != null ? `${j.live.percent}%` : '', j.live.speed,
-      j.live.route ? `via ${j.live.route} ${j.live.node}` : '', j.live.dedup_ratio ? `dedup ${Math.round(j.live.dedup_ratio * 100)}%` : '',
-      // a killed run never says it ended, and a stream says nothing while it sends: show how old this is, not that it is current
-      Date.now() / 1000 - j.live.at > 300 ? `last heard ${when(j.live.at)}` : ''].filter(Boolean).join(' · '), Date.now() / 1000 - j.live.at > 300 ? 'muted small' : 'small') : '',
-    last ? el('span', { class: `dp-last ${last.rc === 0 ? 'small' : 'st-failed small'}`, title: last.message || '' }, `last run ${when(last.end || last.start)}: ${last.rc === 0 ? 'ok' : 'exit ' + last.rc}${last.bytes ? ' · ' + fmtBytes(last.bytes) : ''}${last.files ? ` · ${last.files.toLocaleString()} files` : ''} · ${last.message || ''}`) : active ? '' : text('span', j.paused ? 'paused' : 'no run reported yet', 'muted small'),
+    renderLiveBlock(j, active),
+    renderLastRun(j, last, active),
     j.last_ok && j.last_ok !== last ? text('span', `last good run ${when(j.last_ok.end)}`, 'muted small') : '',
     verify ? text('span', `verify ${when(verify.end)}: ${verify.message}`, verify.rc === 0 ? 'muted small' : 'st-failed small') : '',
     ...(j.fit || []).map(fitLine));
@@ -565,7 +683,7 @@ function fitLine(f) { return text('span', f.text, f.level === 'crit' ? 'st-faile
 function snapJobMenu(j, a) {
   return [{ heading: j.name }, { label: 'Edit…', run: () => editJob(j) }, '-',
     a('Run now', 'run'), a(j.method === 'snapper' ? 'Show config and snapshots' : 'Dry run (what it would copy)', 'dryrun'),
-    j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'), a('Snapshots…', 'snapshots'),
+    j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'), a('Snapshots…', 'snapshots'),
     { label: 'Retention…', run: () => editRetention(j) }, '-',
     { label: 'Forget (leaves the host as it is)', run: () => forgetJob(j), danger: true }, { label: 'Copy job id', run: () => copyText(j.id) }];
 }
@@ -576,7 +694,7 @@ function backupImportMenu(j, a) {
     taken ? { label: 'Give back…', run: () => giveBack(j, j.name) } : { label: 'Take over…', run: () => takeOverBackup(j) },
     taken ? { label: `Open Moves plan #${j.taken_over.plan}`, run: () => { showTab('moves'); loadMoves(j.taken_over.plan); } } : null, '-',
     a('Run now', 'run'), j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
-    j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
+    j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, '-',
     { label: 'Forget (leaves the host as it is)', run: () => forgetJob(j), danger: true }, { label: 'Copy job id', run: () => copyText(j.id) }];
 }
@@ -916,10 +1034,32 @@ function deployHosts(d) {
 
 function deployJobs(d, pending) {
   const ready = d.access.filter((a) => a.state === 'ready').map((a) => a.host);
+  const readySet = new Set(ready);
+  const managed = d.jobs.filter((x) => !x.imported);
   const byPlan = new Map();
-  for (const j of d.jobs.filter((x) => !x.imported)) { if (!byPlan.has(j.plan_id)) byPlan.set(j.plan_id, []); byPlan.get(j.plan_id).push(j); }
+  for (const j of managed) { if (!byPlan.has(j.plan_id)) byPlan.set(j.plan_id, []); byPlan.get(j.plan_id).push(j); }
   const planName = (id) => (d.plans.find((p) => p.id === id) || {}).name || `deleted plan ${id}`;
-  const jobsBox = el('section', { class: 'stack' }, el('h3', {}, 'Managed jobs'));
+  const jobsBox = el('section', { class: 'stack' },
+    el('div', { class: 'row wrap' },
+      el('h3', {}, 'Managed jobs'),
+      el('span', { class: 'grow' }),
+      byPlan.size && ready.length && can('deploy.report') ? button('Refresh status', () => refreshHostJobs(null), 'btn ghost sm') : ''));
+  if (byPlan.size && d.settings && !d.settings.report_url) {
+    jobsBox.append(el('div', { class: 'dp-report-note small' },
+      text('span', 'No Report URL is configured — hosts cannot push live progress by themselves. Use Refresh status to pull live unit & byte progress, or ', 'muted'),
+      button('set Report URL in Overview', () => {
+        window.DEPLOY_LINK_SUB = 'deploy';
+        showTab('deploy');
+        const det = DP.settingsForm?.closest('details') || DP.settingsForm;
+        if (det) { det.open = true; det.scrollIntoView({ block: 'start', behavior: 'smooth' }); }
+      }, 'link bold')));
+  }
+  const needsReconcile = can('deploy.report') && Date.now() - DP.autoRefreshAt > 60000 && managed.some((j) =>
+    readySet.has(j.runner) && ((j.live && Date.now() / 1000 - (j.live.at || 0) > 60) || !d.settings?.report_url));
+  if (needsReconcile) {
+    DP.autoRefreshAt = Date.now();
+    setTimeout(() => refreshHostJobs(null, { quiet: true }), 150);
+  }
   for (const [pid, js] of byPlan) {
     const name = planName(pid), title = `move plan "${name}"`;
     const pend = pending.get(`p${pid}`);

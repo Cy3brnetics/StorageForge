@@ -139,7 +139,8 @@ class Transport:
     via: str | None = None             # the address the connection is made to instead (a private network carries it); host is still what is checked
 
     def __post_init__(self):
-        self._ctl_dir = None if self.local else tempfile.mkdtemp(prefix='sfidx-ssh-')
+        ctl_base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else None
+        self._ctl_dir = None if self.local else tempfile.mkdtemp(prefix='sfidx-ssh-', dir=ctl_base)
         if PATH_OF is not None and not self.local and self.via is None and self.known_hosts:
             try:
                 via = PATH_OF(self.host, self.port)
@@ -349,7 +350,7 @@ echo '@@df'; bounded df -B1 -P 2>/dev/null || df -B1 -P -l 2>/dev/null
 echo '@@mergerfs'; for p in $(pgrep -x mergerfs 2>/dev/null); do xargs -0 </proc/$p/cmdline; done; awk '$1 !~ /^#/ && $3 ~ /mergerfs/ {print $1, $2}' /etc/fstab 2>/dev/null
 echo '@@fstabverify'; command -v findmnt >/dev/null 2>&1 && LC_ALL=C findmnt --verify --tab-file /etc/fstab 2>&1 | head -n 200
 echo '@@btrfs'; for d in /sys/fs/btrfs/*-*/; do [ -d "$d" ] || continue; printf '%s\t%s\t%s\t%s\t%s\n' "$(basename "$d")" "$(ls -d "$d"allocation/data/*/ 2>/dev/null | xargs -rn1 basename | paste -sd, -)" "$(ls -d "$d"allocation/metadata/*/ 2>/dev/null | xargs -rn1 basename | paste -sd, -)" "$(cat "$d"label 2>/dev/null)" "$(a="$d"allocation; v() { cat "$@" 2>/dev/null | awk '{s+=$1} END {printf "%.0f", s}'; }; printf 'dev=%s alloc=%s datat=%s datau=%s metat=%s metau=%s rsv=%s missing=%s op=%s' "$(cat "$d"devices/*/size 2>/dev/null | awk '{s+=$1*512} END {printf "%.0f", s}')" "$(v "$a"/*/disk_total)" "$(v "$a"/data/total_bytes)" "$(v "$a"/data/bytes_used)" "$(v "$a"/metadata/total_bytes)" "$(v "$a"/metadata/bytes_used)" "$(v "$a"/global_rsv_size)" "$(v "$d"devinfo/*/missing)" "$(cat "$d"exclusive_operation 2>/dev/null)")"; done
-echo '@@jobs'; for f in /var/lib/storageforge/jobs/*/runs.jsonl; do [ -r "$f" ] && tail -n 50 "$f"; done
+echo '@@jobs'; for f in /var/lib/storageforge/jobs/*/runs.jsonl /var/lib/storageforge/jobs/*/state.json; do [ -r "$f" ] && tail -n 50 "$f"; done
 echo '@@clamav'; [ -r /var/lib/storageforge/clamav/last.tsv ] && head -n 5001 /var/lib/storageforge/clamav/last.tsv
 echo '@@secevents'; [ -r /var/lib/storageforge/security/events.tsv ] && tail -n 500 /var/lib/storageforge/security/events.tsv
 echo '@@tasks'; for f in /var/lib/storageforge/tasks/*.last /var/lib/storageforge/tasks/runs.jsonl; do [ -r "$f" ] && tail -n 50 "$f"; done

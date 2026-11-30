@@ -433,7 +433,9 @@ esac
         p = self.job('run', 'p1-a')
         ev = self.events(p.stdout)
         self.assertEqual((ev[0]['state'], ev[-1]['state'], ev[-1]['percent']), ('starting', 'finished', 100))
-        self.assertEqual(set(ev[0]), {'event', 'job', 'run', 'state', 'percent', 'speed', 'dedup_ratio', 'route', 'node', 'at'})
+        self.assertEqual(set(ev[0]), {'event', 'job', 'run', 'state', 'percent', 'speed', 'bytes', 'total_bytes', 'started_at', 'detail', 'dedup_ratio', 'route', 'node', 'at'})
+        self.assertGreater(ev[0]['started_at'], 0)
+        self.assertGreaterEqual(ev[-1]['bytes'], MB)
         self.assertEqual(json.loads((self.var / 'jobs/p1-a/state.json').read_text()), ev[-1])
         self.assertEqual(self.last_run()['files'], 1)    # the stats still come through the progress filter
 
@@ -740,6 +742,82 @@ class Plans(unittest.TestCase):
         self.assertEqual([(r['run'], r['name'], r['runner'], r['message']) for r in past['runs']],
                          [(run_id, 'music', 'b', 'archived')])
         self.assertEqual(web.get('/api/deploy/job-runs?offset=1').get_json()['runs'], [])
+
+    def test_host_status_refresh_reconciles_live_archive_bytes_and_stuck_starting_runs(self):
+        c = self.db.connect()
+        self.addCleanup(c.close)
+        self.db.migrate(c)
+        users.create(c, 'admin', 'a very secure password for tests', 'admin')
+        now = int(time.time())
+        c.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, spec_json, token_hash, paused, deployed_at)
+                     VALUES ('p1-music', 1, 'music', 'musicArchive', 'archive', 'rock01', 'cachy', '{}', :t, 0, :d)""",
+                  {'t': jobs.token_hash('tok'), 'd': now - 7200})
+        deploy.set_access(c, 'rock01', 'ready', '', 'admin')
+        # Seed a stale failed run from 12h ago + a stuck 'starting' row from 30m ago (exact production failure scenario)
+        old_fail = '11111111-1234-1234-1234-123456789012'
+        jobs.ingest(c, {'job': 'p1-music', 'run': old_fail, 'kind': 'run', 'start': now - 43200, 'end': now - 43100,
+                        'rc': 255, 'bytes': 0, 'files': 0,
+                        'message': 'archive failed (exit 255): Read from remote host 10.42.0.100: Connection reset by peer'}, 'scan')
+        stuck_uuid = '22222222-1234-1234-1234-123456789012'
+        jobs.ingest_state(c, {'job': 'p1-music', 'run': stuck_uuid, 'state': 'starting', 'started_at': now - 1800, 'at': now - 1800})
+
+        web = server.create_app(server.App(self.db), 's' * 48).test_client()
+        self.assertEqual(web.post('/api/login', json={'username': 'admin', 'password': 'a very secure password for tests'}).status_code, 200)
+
+        # Case 1: Runner host actually has sf-job-p1-music.service active and writing a 50 MiB .sf-part file, even without report_url!
+        active_out = 'SF-STATUS ' + json.dumps({
+            'job': 'p1-music', 'timer': 'none', 'active': 'none', 'next': '',
+            'unit_active': 'active', 'unit_sub': 'running', 'unit_pid': 4242, 'cli_pid': 0,
+            'unit_result': 'success', 'unit_exit': 0, 'unit_started': 'Sun 2026-11-29 14:40:00 PST',
+            'unit_started_epoch': now - 1800, 'part_bytes': 50 * 1048576, 'state': None,
+            'journal': '2026-11-29T14:40:00-0800 rock01 storageforge-job[4242]: musicArchive on rock01',
+        }) + '\n'
+        with mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': active_out}):
+            r1 = web.post('/api/deploy/jobs/refresh', json={}).get_json()
+        self.assertEqual(r1['checked'], ['rock01'])
+        lv1 = r1['jobs'][0]['live']
+        self.assertEqual(lv1['state'], 'archiving')
+        self.assertEqual(lv1['bytes'], 50 * 1048576)
+        self.assertIn('PID 4242', lv1['detail'])
+
+        # Case 2: Runner host finished and wrote runs.jsonl locally (report_url unset/unreachable) and unit is now inactive ->
+        # single-job status probe ingests the missed run and clears the live row!
+        new_ok = '33333333-1234-1234-1234-123456789012'
+        done_out = (
+            'SF-RUN ' + json.dumps({
+                'run': new_ok, 'job': 'p1-music', 'kind': 'run', 'level': '',
+                'start': now - 1800, 'end': now - 10, 'rc': 0, 'bytes': 120 * 1048576, 'files': 1,
+                'message': 'archived -> /mnt/data01/music.tar.zst',
+            }) + '\n' +
+            'SF-STATUS ' + json.dumps({
+                'job': 'p1-music', 'timer': 'none', 'active': 'none', 'next': '',
+                'unit_active': 'inactive', 'unit_sub': 'dead', 'unit_pid': 0, 'cli_pid': 0,
+                'unit_result': 'success', 'unit_exit': 0, 'unit_started': '', 'unit_started_epoch': now - 1800,
+                'part_bytes': 0, 'state': None, 'journal': 'done',
+            }) + '\n'
+        )
+        with mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': done_out}):
+            st_res = web.post('/api/deploy/jobs/p1-music/status', json={}).get_json()
+        self.assertEqual(st_res['ingested'], 1)
+        self.assertIn('musicArchive (p1-music) on rock01', st_res['output'])
+        self.assertEqual(st_res['job']['state'], 'ok')
+        self.assertIsNone(st_res['job']['live'])
+        self.assertEqual(st_res['job']['last']['run'], new_ok)
+
+        # Case 3: Unit was OOM-killed (SIGKILL, exit 137) before report() could write runs.jsonl -> synthesized failure!
+        jobs.ingest_state(c, {'job': 'p1-music', 'run': '44444444-1234-1234-1234-123456789012', 'state': 'archiving', 'at': now - 5})
+        oom_out = 'SF-STATUS ' + json.dumps({
+            'job': 'p1-music', 'timer': 'none', 'active': 'none', 'next': '',
+            'unit_active': 'failed', 'unit_sub': 'failed', 'unit_pid': 0, 'cli_pid': 0,
+            'unit_result': 'oom-kill', 'unit_exit': 137, 'unit_started': 'now', 'unit_started_epoch': now - 4,
+            'part_bytes': 0, 'state': None, 'journal': 'sf-job-p1-music.service: A process of this unit has been killed by the OOM killer.',
+        }) + '\n'
+        with mock.patch.object(deploy, 'run', return_value={'status': 'ok', 'output': oom_out}):
+            r3 = web.post('/api/deploy/jobs/refresh', json={'job': 'p1-music'}).get_json()
+        self.assertEqual(r3['ingested'], 1)
+        self.assertEqual(r3['jobs'][0]['state'], 'failed')
+        self.assertIsNone(r3['jobs'][0]['live'])
+        self.assertIn('oom-kill', r3['jobs'][0]['last']['message'])
 
 
 if __name__ == '__main__':

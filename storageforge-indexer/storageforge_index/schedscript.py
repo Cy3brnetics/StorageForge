@@ -107,7 +107,7 @@ if [[ -n $REPORT_URL && -r $TOKEN_FILE ]] && command -v curl >/dev/null; then
   } >"$body"
   printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$hdr"
   ca=(); [[ -r $ETC/report-ca.pem ]] && ca=(--cacert "$ETC/report-ca.pem")   # StorageForge's self-signed certificate
-  curl -fsS -m 30 ${ca[@]+"${ca[@]}"} -H @"$hdr" -H 'Content-Type: application/json' --data-binary @"$body" "$REPORT_URL/api/scheduler/report" >/dev/null 2>&1 \
+  curl -fsS --connect-timeout 3 -m 30 ${ca[@]+"${ca[@]}"} -H @"$hdr" -H 'Content-Type: application/json' --data-binary @"$body" "$REPORT_URL/api/scheduler/report" >/dev/null 2>&1 \
     || echo "could not report to $REPORT_URL; the next scan of this host picks the run up" >&2
 fi
 exit "$rc"

@@ -217,7 +217,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/deploy/start', 'deploy.report'),               # apply and destructive are checked in the route
     (('POST',), r'/api/deploy/check', 'deploy.report'),
     (('POST',), r'/api/deploy/groups/[^/]+/(cancel|retry)', 'deploy.apply'),
-    (('POST',), r'/api/deploy/jobs/[^/]+/(dryrun|log|snapshots|browse)', 'deploy.report'),
+    (('POST',), r'/api/deploy/jobs/refresh', 'deploy.report'),
+    (('POST',), r'/api/deploy/jobs/[^/]+/(dryrun|log|snapshots|browse|status)', 'deploy.report'),
     (('POST',), r'/api/deploy/jobs/[^/]+/(cutover|restore)', 'deploy.destructive'),
     (('POST',), r'/api/deploy/jobs/[^/]+/dedupe', 'deploy.apply'),
     (('POST',), r'/api/deploy/jobs/[^/]+/(run|verify|check|pause|resume)', 'deploy.apply'),

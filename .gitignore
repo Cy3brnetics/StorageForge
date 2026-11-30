@@ -44,6 +44,7 @@ data/
 .claude/
 
 # Build and tool caches
+build/
 __pycache__/
 *.pyc
 *.egg-info/

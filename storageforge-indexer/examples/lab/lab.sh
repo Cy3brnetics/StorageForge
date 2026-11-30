@@ -393,7 +393,7 @@ install_controller() {   # StorageForge from this tree, in the repo's own compos
   local root=$HERE/../.. ntfy compose='sudo -n docker compose -f docker-compose.yml -f compose.lab.yml' sf
   ntfy=$(sed -n 's/^ *image: //p' "$HERE/controller/compose.lab.yml")
   say 'building StorageForge images'
-  docker compose --project-directory "$root" -f "$root/docker-compose.yml" -f "$root/docker-compose.remote.yml" -f "$root/docker-compose.sfnet.yml" build -q storageforge proxy tunnel sfnet
+  docker compose --project-directory "$root" -f "$root/docker-compose.yml" -f "$root/docker-compose.remote.yml" -f "$root/docker-compose.sfnet.yml" build -q storageforge proxy tailscale tunnel sfnet
   docker image inspect "$ntfy" >/dev/null 2>&1 || docker pull -q "$ntfy" >/dev/null
   say 'loading images on sf-ctl'
   # shellcheck disable=SC2046
@@ -401,7 +401,7 @@ install_controller() {   # StorageForge from this tree, in the repo's own compos
   tar -C "$root" -c docker-compose.yml docker-compose.remote.yml docker-compose.sfnet.yml -C "$HERE/controller" compose.lab.yml | lab_pipe sf-ctl \
     'sudo -n mkdir -p /opt/storageforge/keys /opt/storageforge/secrets && sudo -n tar -x --no-same-owner -C /opt/storageforge'
   say 'starting StorageForge on sf-ctl'
-  lab_ssh sf-ctl "cd /opt/storageforge && $compose up -d --no-build --wait --quiet-pull" >"$STATE/controller.log" 2>&1 \
+  lab_ssh sf-ctl "cd /opt/storageforge && $compose up -d --no-build --quiet-pull && $compose up -d --no-build --wait storageforge proxy ntfy" >"$STATE/controller.log" 2>&1 \
     || { tail -20 "$STATE/controller.log"; return 1; }
   sf="cd /opt/storageforge && $compose exec -T storageforge storageforge-index"
   lab_ssh sf-ctl "$sf user list" | grep -q '^demo ' || lab_pipe sf-ctl "$sf user add demo" <"$STATE/ui-password" >/dev/null

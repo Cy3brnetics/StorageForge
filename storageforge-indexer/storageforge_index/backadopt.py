@@ -30,7 +30,7 @@ from .moves import host_slug
 from .snapjobs import _cron_file, _safe_path
 
 RUN_NS = uuid.UUID('0b5c6e0a-9f3d-4f6b-8a51-2c7e9d4b1a63')    # job ids, and so a snapshot seen twice is one run
-VERBS = ('run', 'dryrun', 'pause', 'resume', 'log', 'snapshots')
+VERBS = ('run', 'dryrun', 'pause', 'resume', 'log', 'snapshots', 'status')
 OPENS = ('borgmatic', 'resticprofile', 'kopia')               # what can open its repository with the host's own setup
 # a Borg archive name someone else chose ({hostname}-{now} and the like); never a leading dash, so it cannot pass for an option
 ARCHIVE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:+@-]{0,199}')
@@ -450,6 +450,15 @@ def script(j: dict, verb: str) -> str:
     if verb in ('pause', 'resume'):
         return HEAD + _schedule_lines(spec, verb == 'pause')
     units = _units(spec)
+    if verb == 'status':
+        svcs = ' '.join(q(e['unit'] + '.service') for e in units)
+        tmrs = ' '.join(q(e['unit'] + '.timer') for e in units if e.get('kind') == 'timer')
+        names = ' '.join('-u ' + q(e['unit'] + '.service') for e in units)
+        return (f'printf \'Imported %s via %s\\n\' {q(spec.get("tool") or "backup")} {q(spec.get("via") or "host schedule")}\n'
+                + (f'systemctl list-units --all --no-pager {svcs} {q("sf-import-" + jid + "-*")} 2>/dev/null || true\n' if svcs else
+                   f'systemctl list-units --all --no-pager {q("sf-import-" + jid + "-*")} 2>/dev/null || true\n')
+                + (f'systemctl list-timers --all --no-pager {tmrs} 2>/dev/null || true\n' if tmrs else '')
+                + f'journalctl {names} -u {q("sf-import-" + jid + "-*")} -n 25 --no-pager -o short-iso 2>&1 || true\n')
     if verb == 'log':
         names = ' '.join('-u ' + q(e['unit'] + '.service') for e in units)
         # never cron's own lines: cron logs each command it starts, and a command may hold a password

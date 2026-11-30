@@ -47,7 +47,7 @@ FRESH_PASSWORD = {
     ('POST', '/api/deploy/access'),
     ('POST', '/api/deploy/adopt'),
     ('POST', '/api/deploy/groups/<gid>/retry'),
-    ('POST', '/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe"):verb>'),
+    ('POST', '/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe", "status"):verb>'),
     ('POST', '/api/deploy/jobs/<jid>/restore'),
     ('POST', '/api/deploy/jobs/<jid>/retention'),
     ('POST', '/api/deploy/jobs/<jid>/edit'),
@@ -271,6 +271,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/toolbox/catalog/validate'),    # checks an entry and saves nothing
     ('POST', '/api/deploy/check'),
     ('POST', '/api/deploy/groups/<gid>/cancel'),
+    ('POST', '/api/deploy/jobs/refresh'),
     ('POST', '/api/deploy/jobs/<jid>/browse'),
     ('POST', '/api/deploy/jobs/<jid>/restore-test'),     # saves a change plan with a restore test of the job, as a Toolbox action does
     ('POST', '/api/deploy/settings/test'),
@@ -334,6 +335,7 @@ AUDITED_ELSEWHERE = {
     'api_deploy_adopt': 'deploy.adopt goes through deploy.run',
     'api_deploy_check': 'a signed probe: deploy.run writes the row',
     'api_deploy_job_action': 'jobs.action goes through deploy.run',
+    'api_deploy_jobs_refresh': 'jobs.refresh_status goes through deploy.run (or records skipped hosts when none are ready)',
     'api_deploy_job_browse': 'jobs.browse goes through deploy.run',
     'api_deploy_job_restore': 'jobs.restore goes through deploy.run',
     'api_roles': 'save_role writes role.add',

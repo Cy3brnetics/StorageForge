@@ -1322,6 +1322,59 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(card.count(), 0)
         self.assertEqual(self.errors, [])
 
+    def test_failed_and_unconfirmed_job_card_shows_full_error_and_reconciles_host_status(self):
+        now = int(time.time())
+        err_msg = 'archive failed (exit 255, after writing 52428800 bytes): Read from remote host 10.42.0.100: Connection reset by peer'
+        stale_job = {
+            'id': 'p1-music', 'plan_id': 1,
+            'name': 'archive cachyos-x8664:/mnt/coldStorage/Music → thinkingrock01.local:/mnt/data01/music.tar.zst',
+            'method': 'archive', 'runner': 'thinkingrock01.local', 'source': 'cachyos-x8664',
+            'schedule': '', 'paused': False, 'deployed_at': now - 86400, 'state': 'failed',
+            'last': {'run': '11111111-1234-1234-1234-123456789012', 'kind': 'run', 'level': None,
+                     'start': now - 43200, 'end': now - 42000, 'rc': 255, 'bytes': 0, 'files': 0, 'message': err_msg, 'via': 'scan'},
+            'last_ok': None, 'verify': None, 'period': None, 'src': '/mnt/coldStorage/Music', 'dst': '/mnt/data01/music.tar.zst',
+            'snapshots': False, 'tool': None, 'window': None, 'verify_schedule': None, 'pre': [], 'post': [], 'snapshot': None,
+            'live': {'run': '22222222-1234-1234-1234-123456789012', 'state': 'starting', 'percent': None, 'speed': '',
+                     'bytes': 0, 'total_bytes': None, 'started_at': now - 1800, 'detail': 'waiting for runner',
+                     'dedup_ratio': 0, 'route': '', 'node': '', 'at': now - 1800},
+            'routes': [], 'dedup': False, 'transport': 'rsync', 'extent_dedup': None, 'imported': False,
+            'sources': ['/mnt/coldStorage/Music'], 'places': [{'host': 'cachyos-x8664', 'path': '/mnt/coldStorage/Music'}],
+            'config': None, 'levels': None, 'backups': [], 'excludes': [], 'root': '/mnt/data01/music.tar.zst',
+            'fstype': None, 'mount': None, 'fit': [], 'count': None, 'key_mode': None,
+        }
+        reconciled = {
+            'id': 'p1-music', 'state': 'failed', 'paused': False,
+            'last': stale_job['last'], 'last_ok': None, 'verify': None,
+            'live': {'run': '22222222-1234-1234-1234-123456789012', 'state': 'archiving', 'percent': None, 'speed': '84.5 MB/s',
+                     'bytes': 1073741824, 'total_bytes': None, 'started_at': now - 600,
+                     'detail': 'compressing (zstd-ultra on sender cachyos-x8664)',
+                     'dedup_ratio': 0, 'route': '', 'node': '', 'at': now},
+        }
+        self.page.route('**/api/deploy', lambda route: route.fulfill(json={
+            'access': [{'host': 'thinkingrock01.local', 'state': 'ready'}],
+            'jobs': [dict(stale_job)], 'deployed': [], 'checks': [], 'groups': [], 'keys': [], 'alerts': [],
+            'drift': [], 'settings': {'report_url': '', 'alerts': {'ntfy': {}, 'gotify': {}, 'webhook': {}, 'notify_resolved': True}},
+            'runs': [], 'plans': [{'id': 1, 'name': 'musicArchive'}], 'updates': [], 'share_hosts': [],
+        }))
+        self.page.route('**/api/deploy/jobs', lambda route: route.fulfill(json={'jobs': [reconciled]}))
+        self.page.route('**/deploy/jobs/refresh', lambda route: route.fulfill(json={
+            'jobs': [reconciled], 'checked': ['thinkingrock01.local'], 'skipped': [], 'errors': {}, 'ingested': 0,
+        }))
+        self.page.click('.tabs button[data-tab="deploy"]')
+        self.page.click('#deploy-subnav button[data-sub="jobs"]')
+        card = self.page.locator('.dpjob[data-jid="p1-music"]')
+        # Auto-reconcile flips the stale 'starting' card to live 'running' with byte count, speed, elapsed time, and phase detail!
+        card.get_by_text('running', exact=True).wait_for(timeout=6000)
+        card.get_by_text('archiving').wait_for()
+        card.get_by_text('84.5 MB/s').wait_for()
+        card.get_by_text('compressing (zstd-ultra on sender cachyos-x8664)').wait_for()
+        # Full non-truncated error text without duplicate '(exit 255)' and with SSH hint + formatted byte count
+        err_box = card.locator('.dp-err-box')
+        self.assertIn('SSH connection dropped mid-transfer', err_box.inner_text())
+        self.assertIn('Connection reset by peer', err_box.inner_text())
+        self.assertNotIn('(exit 255)', err_box.inner_text())
+        self.assertEqual(self.errors, [])
+
     def test_the_chip_on_another_page_opens_the_security_panel(self):                 # UX-09
         self.page.goto(self.base + '/manage')
         self.page.wait_for_selector('.sf-chrome .threat:not([hidden])', timeout=9000)

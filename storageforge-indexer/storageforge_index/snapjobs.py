@@ -28,8 +28,8 @@ NO_HARD_LINKS = {'vfat', 'msdos', 'exfat', 'fuse.exfat', 'cifs', 'smb3', 'fusebl
 ORPHAN_LEVELS = ('hourly', 'daily', 'weekly', 'monthly', 'alpha', 'beta', 'gamma', 'delta')
 SNAPPER_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,30}')
 RUN_NS = uuid.UUID('6d1f0c3a-5a2e-4a39-9a55-0b5f4f6f7c11')    # so a snapshot seen by two scans is one run
-READ_ONLY = ('dryrun', 'log', 'snapshots')
-VERBS = ('run', 'dryrun', 'pause', 'resume', 'log', 'snapshots')
+READ_ONLY = ('dryrun', 'log', 'snapshots', 'status')
+VERBS = ('run', 'dryrun', 'pause', 'resume', 'log', 'snapshots', 'status')
 LEVEL_NAMES = ('hourly', 'daily', 'weekly', 'monthly', 'yearly', 'alpha', 'beta', 'gamma', 'delta', 'number')
 _DST_REL = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?')
 
@@ -413,6 +413,15 @@ def script(j: dict, verb: str) -> str:
             tail = f'[[ -r {q(spec["logfile"])} ]] && tail -n 200 {q(spec["logfile"])}\n' if spec.get('logfile') else 'echo "(its config sets no logfile)"\n'
             # the logfile is named by the config: only one that nobody but root could have written is followed as root
             return HEAD + f'journalctl -u {q(unit + "-*")} -n 100 --no-pager -o short-iso 2>&1 || true\n(conf_ok {q(conf)}) && {tail}'
+        if verb == 'status':
+            root = _safe_path(spec['root'], 'snapshot root')
+            timers = ' '.join(q(e['unit'] + '.timer') for e in (spec.get('schedule') or []) if e.get('kind') == 'timer' and re.fullmatch(r'[\w@.:-]+', e.get('unit') or ''))
+            tchk = f'systemctl list-timers --all --no-pager {timers} 2>/dev/null || true\n' if timers else ''
+            return (HEAD + f'printf \'Imported rsnapshot config: %s\\n\' {q(conf)}\n'
+                    f'systemctl list-units --all --no-pager {q(unit + "-*")} 2>/dev/null || true\n' + tchk +
+                    f'printf \'Snapshots in %s:\\n\' {q(root)}\n'
+                    f'find {q(root)} -mindepth 1 -maxdepth 1 -type d -printf \'%TY-%Tm-%Td %TH:%TM  %f\\n\' 2>/dev/null | sort -r | head -n 10\n'
+                    f'journalctl -u {q(unit + "-*")} -n 20 --no-pager -o short-iso 2>&1 || true\n')
         if verb == 'snapshots':
             root = _safe_path(spec['root'], 'snapshot root')
             return (f'find {q(root)} -mindepth 1 -maxdepth 1 -type d -printf \'%f\\t%T@\\n\' | while IFS=$\'\\t\' read -r n t; do '
@@ -425,6 +434,9 @@ def script(j: dict, verb: str) -> str:
             return HEAD + f'{sn} get-config\necho\n{sn} list\n'
         if verb == 'log':
             return 'journalctl -u snapper-timeline.service -u snapper-cleanup.service -n 200 --no-pager -o short-iso 2>&1 || true\n'
+        if verb == 'status':
+            return (HEAD + f'systemctl status --no-pager snapper-timeline.timer snapper-cleanup.timer 2>&1 | head -n 30 || true\n'
+                    f'echo\n{sn} list | tail -n 15\n')
         if verb == 'snapshots':
             root = _safe_path(spec['root'], 'subvolume')
             return (f'find {q(root.rstrip("/") + "/.snapshots")} -mindepth 1 -maxdepth 1 -type d -printf \'%f\\t%T@\\n\' | while IFS=$\'\\t\' read -r n t; do '

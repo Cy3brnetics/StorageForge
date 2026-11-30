@@ -328,7 +328,7 @@ load() {
 comp_ssh_options() {
   COMP_SSHO=()
   [[ -n $COMP_HOST ]] || return 0
-  COMP_SSHO=(-o BatchMode=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes -i "$COMP_KEY" -p "${COMP_PORT:-22}")
+  COMP_SSHO=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$COMP_KEY" -p "${COMP_PORT:-22}")
   if [[ -s $ETC/jobs/$ID.compress.hostkey ]]; then
     COMP_SSHO+=(-o HostKeyAlias=storageforge-source -o "UserKnownHostsFile=$ETC/jobs/$ID.compress.hostkey" -o StrictHostKeyChecking=yes)
   else
@@ -394,28 +394,97 @@ bwlimit() { # the LAN path runs unthrottled: a limit is there for the WAN link u
 }
 
 # ── what other tools can watch: one JSON line per state on stdout, state.json on disk, and the API ──
-EVENT_POSTED=0 EVENT_STATE= DEDUP_SAVED=0 DEDUP_FILES=0
+EVENT_POSTED=0 EVENT_STATE= DEDUP_SAVED=0 DEDUP_FILES=0 RUN_TOTAL_BYTES=0 WATCH_PID=
 dedup_ratio() { # transferred bytes -> 0.00-1.00 of the data this run did not have to send
   local total=$((DEDUP_SAVED + ${1:-0})) r=0
   ((total > 0)) && r=$((DEDUP_SAVED * 100 / total))
   ((r >= 100)) && echo 1.00 || printf '0.%02d' "$r"
 }
-emit() { # state [percent] [speed] [transferred bytes]
+fmt_rate() { # bytes_per_sec -> human speed ("48.2 MB/s")
+  local bps=${1:-0}
+  ((bps <= 0)) && return 0
+  if ((bps >= 1073741824)); then awk -v b="$bps" 'BEGIN { printf "%.2f GB/s", b / 1073741824 }'
+  elif ((bps >= 1048576)); then awk -v b="$bps" 'BEGIN { printf "%.1f MB/s", b / 1048576 }'
+  elif ((bps >= 1024)); then awk -v b="$bps" 'BEGIN { printf "%.0f KB/s", b / 1024 }'
+  else printf '%d B/s' "$bps"; fi
+}
+post_json() { # path payload timeout -> 0 when delivered, 1 otherwise (curl first, python3 fallback when curl is absent)
+  [[ -n $REPORT_URL && -r $ETC/jobs/$ID.token ]] || return 1
+  local url="${REPORT_URL%/}$1" line=$2 tm=${3:-10} tok hdr ok=1
+  if command -v curl >/dev/null; then
+    tok=$(<"$ETC/jobs/$ID.token"); hdr=$(mktemp) || return 1
+    printf 'Authorization: Bearer %s\n' "$tok" >"$hdr"
+    local ca=(); [[ -r $ETC/report-ca.pem ]] && ca=(--cacert "$ETC/report-ca.pem")
+    curl -fsS --connect-timeout 3 -m "$tm" ${ca[@]+"${ca[@]}"} -H @"$hdr" -H 'Content-Type: application/json' --data-binary "$line" "$url" >/dev/null 2>&1 && ok=0
+    rm -f "$hdr"
+    return "$((ok != 0))"
+  elif command -v python3 >/dev/null; then
+    TOKEN_FILE=$ETC/jobs/$ID.token CA_FILE=$ETC/report-ca.pem TIMEOUT_S=$tm python3 - "$url" "$line" <<'PY' >/dev/null 2>&1 && return 0
+import os, ssl, sys, urllib.request
+t = open(os.environ['TOKEN_FILE']).read().strip()
+ca = os.environ['CA_FILE'] if os.access(os.environ['CA_FILE'], os.R_OK) else None
+r = urllib.request.Request(sys.argv[1], sys.argv[2].encode(), {'Authorization': 'Bearer ' + t, 'Content-Type': 'application/json'})
+urllib.request.urlopen(r, timeout=int(os.environ.get('TIMEOUT_S', '10')), context=ssl.create_default_context(cafile=ca))
+PY
+  fi
+  return 1
+}
+emit() { # state [percent] [speed] [transferred bytes] [detail]
   [[ $RUN_KIND == run && -n $RUN_UUID ]] || return 0      # verifies and dry runs are not the state of the sync
-  local state=$1 pct=${2:-null} speed=${3:-} sent=${4:-0} now line tok hdr node=
+  local state=$1 pct=${2:-null} speed=${3:-} sent=${4:-0} det=${5:-} now line node= tb=null sb=null
+  [[ $pct =~ ^[0-9]+$ ]] || pct=null
+  [[ $sent =~ ^[0-9]+$ ]] || sent=0
+  ((RUN_TOTAL_BYTES > 0)) && tb=$RUN_TOTAL_BYTES
+  ((RUN_START > 0)) && sb=$RUN_START
   now=$(date +%s); ((SRC_LOCAL)) || node=$SRC_HOST
-  line=$(printf '{"event":"sync","job":"%s","run":"%s","state":"%s","percent":%s,"speed":"%s","dedup_ratio":%s,"route":"%s","node":"%s","at":%s}' \
-    "$ID" "$RUN_UUID" "$state" "$pct" "$(jesc "$speed")" "$(dedup_ratio "$sent")" "$ROUTE_VIA" "$(jesc "$node")" "$now")
+  line=$(printf '{"event":"sync","job":"%s","run":"%s","state":"%s","percent":%s,"speed":"%s","bytes":%s,"total_bytes":%s,"started_at":%s,"detail":"%s","dedup_ratio":%s,"route":"%s","node":"%s","at":%s}' \
+    "$ID" "$RUN_UUID" "$state" "$pct" "$(jesc "$speed")" "$sent" "$tb" "$sb" "$(jesc "${det:0:300}")" "$(dedup_ratio "$sent")" "$ROUTE_VIA" "$(jesc "$node")" "$now")
   printf '%s\n' "$line"
-  mkdir -p "$VAR/jobs/$ID" && printf '%s\n' "$line" >"$VAR/jobs/$ID/state.tmp" && mv "$VAR/jobs/$ID/state.tmp" "$VAR/jobs/$ID/state.json"
-  # at most every 30 seconds, and never for long: a run does not wait on StorageForge
-  [[ $state != "$EVENT_STATE" ]] || ((now - EVENT_POSTED >= 30)) || return 0
+  mkdir -p "$VAR/jobs/$ID" && chmod 0755 "$VAR/jobs/$ID" 2>/dev/null
+  if printf '%s\n' "$line" >"$VAR/jobs/$ID/state.tmp"; then
+    chmod 0644 "$VAR/jobs/$ID/state.tmp" 2>/dev/null
+    mv -f "$VAR/jobs/$ID/state.tmp" "$VAR/jobs/$ID/state.json"
+  fi
+  # at most every 15 seconds for identical state, and never for long: a run does not wait on StorageForge
+  [[ $state != "$EVENT_STATE" ]] || ((now - EVENT_POSTED >= 15)) || return 0
   EVENT_STATE=$state EVENT_POSTED=$now
-  [[ -n $REPORT_URL && -r $ETC/jobs/$ID.token ]] && command -v curl >/dev/null || return 0
-  tok=$(<"$ETC/jobs/$ID.token"); hdr=$(mktemp); printf 'Authorization: Bearer %s\n' "$tok" >"$hdr"
-  local ca=(); [[ -r $ETC/report-ca.pem ]] && ca=(--cacert "$ETC/report-ca.pem")
-  curl -fsS -m 5 ${ca[@]+"${ca[@]}"} -H @"$hdr" -H 'Content-Type: application/json' --data-binary "$line" "$REPORT_URL/api/jobs/state" >/dev/null 2>&1
-  rm -f "$hdr"; return 0
+  post_json /api/jobs/state "$line" 5 || true
+  return 0
+}
+start_watch() { # state detail [file_to_stat]
+  [[ $RUN_KIND == run && -n $RUN_UUID ]] || return 0
+  stop_watch
+  local st=$1 det=$2 file=${3:-}
+  (
+    local prev=0 prev_t=$SECONDS cur=0 now dt bps speed sp=
+    trap '[[ -n $sp ]] && kill "$sp" 2>/dev/null; exit 0' TERM INT EXIT
+    if [[ -n $file && -e $file ]]; then prev=$(stat -c %s -- "$file" 2>/dev/null || echo 0); fi
+    while :; do
+      sleep 5 </dev/null >/dev/null 2>&1 & sp=$!
+      wait "$sp" 2>/dev/null || exit 0
+      sp=
+      now=$SECONDS; dt=$((now - prev_t)); ((dt <= 0)) && dt=1
+      speed=
+      if [[ -n $file ]]; then
+        cur=$(stat -c %s -- "$file" 2>/dev/null || echo 0)
+        [[ $cur =~ ^[0-9]+$ ]] || cur=0
+        if ((cur > prev)); then
+          bps=$(( (cur - prev) / dt ))
+          speed=$(fmt_rate "$bps")
+        fi
+        prev=$cur; prev_t=$now
+      fi
+      emit "$st" null "$speed" "$cur" "$det"
+    done
+  ) </dev/null >/dev/null 2>&1 8>&- 9>&- &
+  WATCH_PID=$!
+}
+stop_watch() {
+  if [[ -n ${WATCH_PID:-} ]]; then
+    kill "$WATCH_PID" 2>/dev/null || true
+    wait "$WATCH_PID" 2>/dev/null || true
+    WATCH_PID=
+  fi
 }
 watch_rsync() { # log: rsync's output on stdin (--info=progress2 ends its lines in \r) -> progress events; the rest to the log and stdout
   local chunk line last=0 now sent
@@ -423,8 +492,12 @@ watch_rsync() { # log: rsync's output on stdin (--info=progress2 ends its lines 
     while IFS= read -r line; do
       if [[ $line =~ ^[[:space:]]*([0-9,]+)[[:space:]]+([0-9]+)%[[:space:]]+([0-9.]+[kKMGT]?B/s) ]]; then
         now=$SECONDS
-        if ((now - last >= 10)); then last=$now; sent=${BASH_REMATCH[1]//,/}; emit transferring "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$sent"; fi
-      elif [[ -n $line ]]; then printf '%s\n' "$line" | tee -a "$1"; fi
+        if ((now - last >= 10)); then last=$now; sent=${BASH_REMATCH[1]//,/}; emit transferring "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$sent" "transferring files"; fi
+      elif [[ -n $line ]]; then
+        printf '%s\n' "$line" | tee -a "$1"
+        now=$SECONDS
+        if ((now - last >= 15)); then last=$now; emit transferring null '' 0 "scanning source tree"; fi
+      fi
     done <<<"$chunk"
   done
 }
@@ -551,16 +624,19 @@ stream_run() { # -> rc, msg; pre and post are the caller's, the snapshot is take
   size=$(hook "stream-size $name ${parent:--}"); [[ $size =~ ^[0-9]+$ ]] || size=0
   # btrfs cannot price an incremental send in advance: twice the last one is the guide
   if [[ -n $parent && $size == 0 ]]; then size=$(($(cat "$VAR/jobs/$ID/stream.bytes" 2>/dev/null || echo 0) * 2)); fi
+  RUN_TOTAL_BYTES=$size
   preflight "$size"
   cnt=$(mktemp); local bw; bw=$(bwlimit); local limit=(cat)
   if [[ -n $bw ]]; then if command -v pv >/dev/null; then limit=(pv -q -L "${bw}k"); else echo "note: pv is not installed, so this stream is not limited to $bw KB/s"; fi; fi
   if [[ $TRANSPORT == btrfs ]]; then r=(btrfs receive -C "$STREAM_DIR"); else r=(zfs receive -u "$STREAM_DIR"); fi
   while :; do
-    emit streaming
+    emit streaming null '' 0 "receiving $TRANSPORT snapshot $name"
+    start_watch streaming "receiving $TRANSPORT snapshot $name"
     if ((SRC_LOCAL)); then "$SELF" --serve "$ID" "stream-send $name ${parent:--}"
     else ssh "${SSHO[@]}" "storageforge-deploy@$SRC_HOST" "stream-send $name ${parent:--}"; fi \
       | tee >(wc -c >"$cnt") | "${limit[@]}" | "${r[@]}"
     local st=("${PIPESTATUS[@]}"); rc=0; for n in "${st[@]}"; do ((n)) && rc=$n; done
+    stop_watch
     ((rc == 0)) && break
     # this attempt's copy never verified, however whole it looks: it must not become the next send's parent
     [[ $TRANSPORT == btrfs && -d $STREAM_DIR/$name ]] && btrfs subvolume delete "$STREAM_DIR/$name" >/dev/null
@@ -662,10 +738,11 @@ dst_guard() {
 
 RUN_KIND=run RUN_LEVEL= RUN_START=0 RUN_UUID= BYTES=0 FILES=0
 report() { # rc message
-  local rc=$1 msg=$2 end line tok hdr
+  stop_watch
+  local rc=$1 msg=$2 end line
   end=$(date +%s)
   ((DEDUP_SAVED)) && msg+=" · dedup kept $DEDUP_SAVED bytes off the network (ratio $(dedup_ratio "${BYTES:-0}"))"
-  emit "$( ((rc == 0)) && echo finished || echo failed)" "$( ((rc == 0)) && echo 100 || echo null)" '' "${BYTES:-0}"
+  emit "$( ((rc == 0)) && echo finished || echo failed)" "$( ((rc == 0)) && echo 100 || echo null)" '' "${BYTES:-0}" "${msg:0:240}"
   line=$(printf '{"run":"%s","job":"%s","kind":"%s","level":"%s","start":%s,"end":%s,"rc":%s,"bytes":%s,"files":%s,"dedup_bytes":%s,"host":"%s","message":"%s"}' \
     "$RUN_UUID" "$ID" "$RUN_KIND" "$RUN_LEVEL" "$RUN_START" "$end" "$rc" "${BYTES:-0}" "${FILES:-0}" "$DEDUP_SAVED" "$(jesc "$(uname -n)")" "$(jesc "${msg:0:2000}")")
   mkdir -p "$VAR/jobs/$ID" && chmod 0755 "$VAR/jobs/$ID"
@@ -673,21 +750,7 @@ report() { # rc message
   if (($(wc -l <"$VAR/jobs/$ID/runs.jsonl") > 600)); then tail -n 500 "$VAR/jobs/$ID/runs.jsonl" >"$VAR/jobs/$ID/runs.tmp" && mv "$VAR/jobs/$ID/runs.tmp" "$VAR/jobs/$ID/runs.jsonl"; fi
   echo "result: rc=$rc ${msg}"
   [[ -n $REPORT_URL && -r $ETC/jobs/$ID.token ]] || return 0
-  tok=$(<"$ETC/jobs/$ID.token")
-  if command -v curl >/dev/null; then
-    hdr=$(mktemp); printf 'Authorization: Bearer %s\n' "$tok" >"$hdr"
-    local ca=(); [[ -r $ETC/report-ca.pem ]] && ca=(--cacert "$ETC/report-ca.pem")   # StorageForge's self-signed certificate
-    curl -fsS -m 20 ${ca[@]+"${ca[@]}"} -H @"$hdr" -H 'Content-Type: application/json' --data-binary "$line" "$REPORT_URL/api/jobs/report" >/dev/null 2>&1; local ok=$?
-    rm -f "$hdr"; ((ok == 0)) && return 0
-  elif command -v python3 >/dev/null; then
-    TOKEN_FILE=$ETC/jobs/$ID.token CA_FILE=$ETC/report-ca.pem python3 - "$REPORT_URL/api/jobs/report" "$line" <<'PY' && return 0
-import os, ssl, sys, urllib.request
-t = open(os.environ['TOKEN_FILE']).read().strip()
-ca = os.environ['CA_FILE'] if os.access(os.environ['CA_FILE'], os.R_OK) else None
-r = urllib.request.Request(sys.argv[1], sys.argv[2].encode(), {'Authorization': 'Bearer ' + t, 'Content-Type': 'application/json'})
-urllib.request.urlopen(r, timeout=20, context=ssl.create_default_context(cafile=ca))
-PY
-  fi
+  post_json /api/jobs/report "$line" 20 && return 0
   echo "could not report to $REPORT_URL; the next scan of $(uname -n) picks this run up" >&2
 }
 transfer_stats() { # rsync --stats output file -> BYTES FILES
@@ -729,9 +792,10 @@ run_job() { # id [level]
   resolve_route || { report 8 "no route to the source answers: tried ${ROUTES[*]}"; exit 8; }
   local src=$SRC rc=0 msg= posted=0 snapped=0 log
   log=$(mktemp)
-  emit starting
+  emit starting null '' 0 "preparing $METHOD run"
   if ((HOOKS)); then
     echo "pre commands on the source"
+    emit starting null '' 0 "running pre commands on source"
     if ! hook pre; then hook post; report 4 "a pre command failed; post commands ran, nothing copied"; exit 4; fi
   fi
   if [[ $TRANSPORT != rsync ]]; then
@@ -743,6 +807,7 @@ run_job() { # id [level]
   fi
   if ((SNAP)); then
     echo "btrfs snapshot of the source"
+    emit starting null '' 0 "taking btrfs snapshot on source"
     if src=$(hook snap) && [[ -n $src ]]; then snapped=1; echo "copying from $src"
     else ((HOOKS)) && hook post; report 5 "the btrfs snapshot of the source failed"; exit 5; fi
     if ((HOOKS)); then hook post && posted=1; fi       # the stack is only stopped for the snapshot itself
@@ -754,13 +819,17 @@ run_job() { # id [level]
       if ((SINGLE_FILE)); then mkdir -p -- "$(dirname -- "$DST")"
       else mkdir -p "$DST"; fi
       preflight 0
+      ((DEDUP)) && emit starting null '' 0 "checking local blocks for dedup"
       dedup_stage "$src"
-      ((PREFLIGHT)) && preflight "$(transfer_need "$src")"
+      if ((PREFLIGHT)); then
+        RUN_TOTAL_BYTES=$(transfer_need "$src")
+        preflight "$RUN_TOTAL_BYTES"
+      fi
       local attempt=0
       while :; do
         rsync_cmd "$src" --stats --info=progress2 --no-inc-recursive
         echo "+ ${RS[*]}"
-        emit transferring 0
+        emit transferring 0 '' 0 "starting rsync"
         : >"$log"
         ((${#stop[@]})) && stop=(timeout --signal=TERM "$(until_end "$WINDOW")")
         "${stop[@]}" "${RS[@]}" 2>&1 | watch_rsync "$log"; rc=${PIPESTATUS[0]}
@@ -769,53 +838,63 @@ run_job() { # id [level]
         ((${#ROUTES[@]} && attempt < 5)) || break
         attempt=$((attempt + 1)); echo "connection lost (rsync exit $rc): looking for a route, try $attempt of 5"
         sleep $((attempt * 5))
-        if resolve_route; then emit failover; else echo "no route answers yet"; fi
+        if resolve_route; then emit failover null '' 0 "switching route (attempt $attempt)"; else echo "no route answers yet"; fi
       done
       transfer_stats "$log"
       case $rc in 0) msg="copied $FILES files" ;; 24) rc=0; msg="copied $FILES files (some vanished while copying)" ;;
-        124) msg="stopped at the end of the run window; the next run resumes" ;; *) msg="rsync failed (exit $rc): $(tail -3 "$log" | tr '\n' ' ')" ;; esac ;;
+        124) msg="stopped at the end of the run window; the next run resumes" ;; *) msg="rsync failed (exit $rc): $(grep -v '^[[:space:]]*$' "$log" | tail -5 | paste -sd' | ' -)" ;; esac ;;
     rsnapshot)
       mkdir -p "$DST"
       preflight 0
       local c; c=$(rsnapshot_conf "$src")
+      emit transferring null '' 0 "running rsnapshot ${RUN_LEVEL:-$LOWEST}"
+      start_watch transferring "running rsnapshot ${RUN_LEVEL:-$LOWEST}"
       "${stop[@]}" rsnapshot -c "$c" -V "${RUN_LEVEL:-$LOWEST}" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
+      stop_watch
       rm -f "$c"
       case $rc in 0) msg="snapshot ${RUN_LEVEL:-$LOWEST}.0 taken" ;; 2) rc=0; msg="snapshot taken with warnings" ;;
-        124) msg="stopped at the end of the run window" ;; *) msg="rsnapshot failed (exit $rc): $(tail -3 "$log" | tr '\n' ' ')" ;; esac ;;
+        124) msg="stopped at the end of the run window" ;; *) msg="rsnapshot failed (exit $rc): $(grep -v '^[[:space:]]*$' "$log" | tail -5 | paste -sd' | ' -)" ;; esac ;;
     git)
       local url; if ((SRC_LOCAL)); then url=$src; else url="ssh://storageforge-deploy@$(url_host):$SRC_PORT${src}"; fi
       export GIT_SSH_COMMAND="ssh ${SSHO[*]}"
       printf '[safe]\n\tdirectory = *\n' >"$VAR/git-safe.conf"; export GIT_CONFIG_GLOBAL=$VAR/git-safe.conf
       # the archive remembers the address of its first clone, and today's route may be another
       if [[ -d $DST ]] && ((${#ROUTES[@]})); then git -C "$DST" remote set-url origin "$url"; fi
+      emit transferring null '' 0 "syncing git mirror"
+      start_watch transferring "syncing git mirror"
       if [[ -d $DST ]]; then git -C "$DST" remote update --prune 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
       else mkdir -p "$(dirname "$DST")"; git clone --mirror "$url" "$DST" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}; fi
-      ((rc == 0)) && msg="archive up to date" || msg="git failed (exit $rc): $(tail -3 "$log" | tr '\n' ' ')" ;;
+      stop_watch
+      ((rc == 0)) && msg="archive up to date" || msg="git failed (exit $rc): $(grep -v '^[[:space:]]*$' "$log" | tail -5 | paste -sd' | ' -)" ;;
     backup) backup_run ;;
     archive)
       mkdir -p -- "$(dirname -- "$DST")"
       preflight 0
-      local part="$DST.sf-part.$$" codec=${ARCHIVE_CODEC:-zstd-ultra} comp_on=${COMPRESS_ON:-source} sum where_lbl
+      local part="$DST.sf-part.$$" codec=${ARCHIVE_CODEC:-zstd-ultra} comp_on=${COMPRESS_ON:-source} sum where_lbl part_bytes=0 tail_err
+      if [[ -n $COMP_HOST ]]; then where_lbl="remote compression agent $COMP_HOST"
+      elif [[ $comp_on == source ]] && ((!SRC_LOCAL)); then where_lbl="sender $SRC_HOST"
+      else where_lbl="receiver $(uname -n)"; fi
       rm -f -- "$part" "$part.sha"
-      emit transferring 0
+      emit archiving null '' 0 "compressing ($codec on $where_lbl)"
+      start_watch archiving "compressing ($codec on $where_lbl)" "$part"
       if [[ -n $COMP_HOST ]]; then
-        where_lbl="remote compression agent $COMP_HOST"
         ( set -o pipefail
           { if ((SRC_LOCAL)); then "$SELF" --serve "$ID" archive-raw; else ssh "${SSHO[@]}" "storageforge-deploy@$(url_host)" archive-raw; fi; } \
             | ssh "${COMP_SSHO[@]}" "storageforge-deploy@$COMP_HOST" compress \
             | tee "$part" | sha256sum | awk '{print $1}' >"$part.sha" ) 2>"$log"; rc=$?
       elif [[ $comp_on == source ]] && ((!SRC_LOCAL)); then
-        where_lbl="sender $SRC_HOST"
         ( set -o pipefail
           ssh "${SSHO[@]}" "storageforge-deploy@$(url_host)" archive \
             | tee "$part" | sha256sum | awk '{print $1}' >"$part.sha" ) 2>"$log"; rc=$?
       else
-        where_lbl="receiver $(uname -n)"
         ( set -o pipefail
           { if ((SRC_LOCAL)); then "$SELF" --serve "$ID" archive-raw; else ssh "${SSHO[@]}" "storageforge-deploy@$(url_host)" archive-raw; fi; } \
             | sf_compress_verified_stream "$codec" \
             | tee "$part" | sha256sum | awk '{print $1}' >"$part.sha" ) 2>"$log"; rc=$?
       fi
+      stop_watch
+      part_bytes=$(stat -c %s -- "$part" 2>/dev/null || echo 0)
+      [[ $part_bytes =~ ^[0-9]+$ ]] || part_bytes=0
       sum=$(cat "$part.sha" 2>/dev/null || true)
       rm -f -- "$part.sha"
       if ((rc == 0)) && [[ -s $part && -n $sum ]]; then
@@ -827,7 +906,12 @@ run_job() { # id [level]
       else
         ((rc == 0)) && rc=9
         rm -f -- "$part"
-        msg="archive failed (exit $rc): $(tail -3 "$log" | tr '\n' ' ')"
+        tail_err=$(grep -v '^[[:space:]]*$' "$log" 2>/dev/null | tail -n 6 | paste -sd' | ' - || true)
+        if ((part_bytes > 0)); then
+          msg="archive failed (exit $rc, after writing $part_bytes bytes)${tail_err:+: $tail_err}"
+        else
+          msg="archive failed (exit $rc)${tail_err:+: $tail_err}"
+        fi
       fi ;;
   esac
   ((snapped)) && hook unsnap
@@ -937,17 +1021,39 @@ cutover_job() {
     die "the source is on another host: rename $src there by hand (StorageForge keeps that host read-only)"
   fi
 }
+status_one() { # id [with_journal]
+  local id=$1 want_j=${2:-0} t u en act next uact usub upid ures uexit ustart st last runs_json jlines
+  idok "$id"; [[ -f $ETC/jobs/$id.conf ]] || die "no job $id on $(uname -n)"
+  t=sf-job-$id.timer u=sf-job-$id.service
+  en=$(systemctl is-enabled "$t" 2>/dev/null | head -1 || true); act=$(systemctl is-active "$t" 2>/dev/null | head -1 || true)
+  en=${en:-none} act=${act:-none}
+  next=$(systemctl show "$t" -p NextElapseUSecRealtime --value 2>/dev/null || true)
+  uact=$(systemctl is-active "$u" 2>/dev/null | head -1 || true); uact=${uact:-none}
+  usub=$(systemctl show "$u" -p SubState --value 2>/dev/null || true)
+  upid=$(systemctl show "$u" -p MainPID --value 2>/dev/null || true)
+  [[ $upid =~ ^[0-9]+$ ]] || upid=0
+  ures=$(systemctl show "$u" -p Result --value 2>/dev/null || true)
+  uexit=$(systemctl show "$u" -p ExecMainStatus --value 2>/dev/null || true)
+  [[ $uexit =~ ^[0-9]+$ ]] || uexit=0
+  ustart=$(systemctl show "$u" -p ExecMainStartTimestamp --value 2>/dev/null || true)
+  st=$(cat "$VAR/jobs/$id/state.json" 2>/dev/null | head -n 1 || true)
+  [[ $st == \{*\} ]] || st=null
+  last=$(tail -n 1 "$VAR/jobs/$id/runs.jsonl" 2>/dev/null || true)
+  [[ $last == \{*\} ]] || last=null
+  runs_json=$(tail -n 20 "$VAR/jobs/$id/runs.jsonl" 2>/dev/null | grep '^\{' | paste -sd',' - || true)
+  jlines=
+  if ((want_j)) || [[ $uact == active || $uact == activating || $uact == failed ]]; then
+    jlines=$(journalctl -u "$u" -n 15 --no-pager -o short-iso 2>/dev/null || true)
+  fi
+  printf '{"job":"%s","timer":"%s","active":"%s","next":"%s","unit_active":"%s","unit_sub":"%s","unit_pid":%s,"unit_result":"%s","unit_exit":%s,"unit_started":"%s","state":%s,"last":%s,"runs":[%s],"journal":"%s"}\n' \
+    "$id" "$(jesc "$en")" "$(jesc "$act")" "$(jesc "$next")" "$(jesc "$uact")" "$(jesc "$usub")" "$upid" "$(jesc "$ures")" "$uexit" "$(jesc "$ustart")" "$st" "$last" "$runs_json" "$(jesc "${jlines:0:4000}")"
+}
 status_all() {
-  local f id t en act next last
+  if [[ -n ${1:-} ]]; then status_one "$1" 1; return; fi
+  local f
   for f in "$ETC"/jobs/*.conf; do
     [[ -e $f ]] || continue
-    id=$(basename "$f" .conf)
-    t=sf-job-$id.timer
-    en=$(systemctl is-enabled "$t" 2>/dev/null | head -1); act=$(systemctl is-active "$t" 2>/dev/null | head -1)
-    en=${en:-none} act=${act:-none}
-    next=$(systemctl show "$t" -p NextElapseUSecRealtime --value 2>/dev/null || true)
-    last=$(tail -n 1 "$VAR/jobs/$id/runs.jsonl" 2>/dev/null || true)
-    printf '{"job":"%s","timer":"%s","active":"%s","next":"%s","last":%s}\n' "$id" "$en" "$act" "$(jesc "$next")" "${last:-null}"
+    status_one "$(basename "$f" .conf)" 0
   done
 }
 snap_ok() { [[ $1 =~ ^[a-z]+\.[0-9]+$ ]] || die "bad snapshot name"; }
@@ -1055,19 +1161,22 @@ backup_run() { # one run's backup and retention -> rc msg BYTES FILES (run_job d
   if ! backup_reach; then rc=8 msg=$BK_WHY; return 0; fi
   if ! msg=$(backup_connect); then rc=3; return; fi
   bw=$(bwlimit); err=$(mktemp)
-  emit transferring 0
+  emit transferring null '' 0 "running $TOOL backup"
+  start_watch transferring "running $TOOL backup"
   # a key released at each run goes to the backup's own process the way it came, on its stdin, never as a word or a file
   out=$(BK_BW=$bw BK_RUN_DIR=${BK_RUN:-} "${stop[@]}" "$SELF" bk-backup "$ID" "$( ((snapped)) && printf '%s' "$src")" ${kin[@]+"${kin[@]}"} 2>"$err" < <(bk_payload_out)); rc=$?
+  stop_watch
   bk_summary "$out"
   case $TOOL:$rc in
     *:0) msg="snapshot ${BK_SNAP:-} saved: $FILES files read, $BYTES bytes added" ;;
     restic:3) rc=0; msg="snapshot ${BK_SNAP:-} saved, without some files it could not read: $(tail -n 3 "$err" | tr '\n' ' ')" ;;
     borg:1) rc=0; msg="snapshot ${BK_SNAP:-} saved with warnings: $(tail -n 3 "$err" | tr '\n' ' ')" ;;
     *:124) msg="stopped at the end of the run window: no snapshot was saved, the next run starts again" ;;
-    *) msg="$TOOL backup failed (exit $rc): $(tail -n 3 "$err" | tr '\n' ' ')" ;;
+    *) msg="$TOOL backup failed (exit $rc): $(tail -n 5 "$err" | paste -sd' | ' -)" ;;
   esac
   rm -f "$err"
   ((rc == 0)) || return 0
+  emit pruning null '' "${BYTES:-0}" "applying $TOOL retention"
   backup_retention || rc=$?
 }
 backup_retention() { # after a saved snapshot: this job's retention, and the space given back when it is time. Adds to msg
@@ -1274,7 +1383,7 @@ case ${1:-} in
         if [[ -n $COMP_HOST ]]; then
           ssh "${COMP_SSHO[@]}" "storageforge-deploy@$COMP_HOST" ping >/dev/null && echo "reached compression agent $COMP_HOST with its job key" || { echo "cannot reach storageforge-deploy@$COMP_HOST with its job key" >&2; exit 1; }
         fi ;;
-  status) status_all ;;
+  status) status_all "${2:-}" ;;
   snapshots) snapshots "${2:?job id}" ;;
   ls) ls_snap "${2:?job id}" "${3:?snapshot}" "${4:-}" ;;
   pack) pack "${2:?job id}" "${3:?snapshot}" "${4:?path}" ;;

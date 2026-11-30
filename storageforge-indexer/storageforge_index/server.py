@@ -405,7 +405,16 @@ class App:
         _repeat(lambda: alerts.evaluate(self.db), _waiter(self.alerts_wake, ALERT_TICK), first=_waiter(self.alerts_wake, 30))
 
     def _security(self):
-        """Timelocks that have waited long enough, and hosts due for a reading. Each run on a host can take a while, so not on the alerts thread."""
+        """Timelocks that have waited long enough, hosts due for a reading, and post-downtime job/run catch-up."""
+        def startup_catchup():
+            time.sleep(2)
+            try:
+                if jobs.catchup(self.db, startup=True):
+                    self.alerts_wake.set()
+            except Exception:
+                errlog.trace()
+            time.sleep(58)
+
         def security_pass():
             done = security.tick(self.db)
             done['infra'] = inframeasure.tick(self.db)
@@ -415,9 +424,10 @@ class App:
             from . import apiread, backupjobs
             done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
             done['backups'] = backupjobs.tick(self.db)      # backup jobs whose key is released at each run: nothing on their host starts them
+            done['jobs'] = jobs.catchup(self.db, startup=False)
             if any(done.values()):
                 self.alerts_wake.set()
-        _repeat(security_pass, lambda: time.sleep(60), first=lambda: time.sleep(60))
+        _repeat(security_pass, lambda: time.sleep(60), first=startup_catchup)
 
     @staticmethod
     def canonical(conn, host: str) -> str:
@@ -2552,8 +2562,23 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/deploy/jobs')
     @login_required
     def api_deploy_jobs():
-        fields = ('id', 'state', 'paused', 'last', 'last_ok', 'verify', 'live')
-        return jsonify(jobs=[{key: j[key] for key in fields} for j in jobs.overview(conn())])
+        return jsonify(jobs=[{key: j[key] for key in jobs.STATUS_FIELDS} for j in jobs.overview(conn())])
+
+    @web.post('/api/deploy/jobs/refresh')
+    @login_required
+    def api_deploy_jobs_refresh():
+        body = json_body()
+        jid = str(body.get('job') or '').strip() or None
+        c = conn()
+        try:
+            res = jobs.refresh_status(db, c, actor(), jid=jid)
+        except LookupError as exc:
+            return jsonify(error=str(exc)), 404
+        if res.get('ingested'):
+            core.alerts_wake.set()
+        if not res.get('checked'):   # no ready runner was reached through deploy.run: record the read request in audit
+            core.audit(c, actor(), 'deploy.jobs-refresh', 'ok', None, {'job': jid, 'skipped': res.get('skipped') or []})
+        return jsonify(res)
 
     @web.get('/api/deploy/job-runs')
     @login_required
@@ -2570,17 +2595,20 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
 
-    @web.post('/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe"):verb>')
+    @web.post('/api/deploy/jobs/<jid>/<any("run", "dryrun", "verify", "check", "pause", "resume", "cutover", "log", "snapshots", "dedupe", "status"):verb>')
     @login_required
     def api_deploy_job_action(jid, verb):
-        if verb not in ('dryrun', 'log', 'snapshots'):   # these only read
+        if verb not in ('dryrun', 'log', 'snapshots', 'status'):   # these only read
             stale = password_stale()
             if stale:
                 return stale
         try:
-            return jsonify(jobs.action(db, conn(), jid, verb, actor()))
+            res = jobs.action(db, conn(), jid, verb, actor())
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
+        if res.get('ingested'):
+            core.alerts_wake.set()
+        return jsonify(res)
 
     def redraw_host(host: str):
         """The maps and the 3-2-1 matrix are built at scan time: after a job comes or goes they can't wait for the next scan."""

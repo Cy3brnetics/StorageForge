@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import shlex
+import threading
 import time
 import uuid
 
@@ -1083,7 +1084,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
             row = {'id': s['id'], 'p': plan['id'], 'st': s['step'], 'n': s['name'], 'm': s['method'], 'r': s['runner'],
                    'src': s['source'], 'sch': s['schedule'],
                    # a run job's scheduled starts act as whoever deployed it last (backupjobs.tick)
-                   'spec': json.dumps({**s, 'pub': sec[s['id']]['pub'], **({'deployed_by': actor} if run_mode(s) else {})}),
+                   'spec': json.dumps({**s, 'pub': sec[s['id']]['pub'], 'reports': bool(report_url),
+                                       **({'deployed_by': actor} if run_mode(s) else {})}),
                    'tok': token_hash(sec[s['id']]['token']), 't': now}
             conn.execute('DELETE FROM jobs WHERE job_id = :id', row)
             conn.execute("""INSERT INTO jobs (job_id, plan_id, step_id, name, method, runner_host, source_host, schedule,
@@ -1139,6 +1141,74 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
 
 
 # ── actions on one deployed job ─────────────────────────────────────
+STATUS_FIELDS = ('id', 'state', 'paused', 'last', 'last_ok', 'verify', 'live', 'reports')
+
+STATUS_PROBE_HEAD = r"""#!/bin/bash
+set -uo pipefail
+_ORIG_PATH=${PATH:-}
+export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ETC=/etc/storageforge VAR=/var/lib/storageforge
+if ((EUID != 0)); then
+  ETC=${STORAGEFORGE_JOB_ETC:-$ETC} VAR=${STORAGEFORGE_JOB_VAR:-$VAR}
+  [[ -n ${STORAGEFORGE_JOB_ETC:-} ]] && PATH="$_ORIG_PATH:$PATH"
+fi
+jesc() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/}; s=${s//$'\t'/ }; printf '%s' "$s"; }
+probe_one() {
+  local id=$1 want_j=${2:-0} f="$ETC/jobs/$1.conf"
+  [[ -f $f ]] || return 0
+  local t="sf-job-$id.timer" u="sf-job-$id.service"
+  local meta method= dst= en act next uact usub upid clipid ures uexit ustart ustart_ep=0 pbytes=0 pf b st rl jlines=
+  meta=$(METHOD= DST=; source "$f" 2>/dev/null; printf '%s\t%s\n' "$METHOD" "$DST") || true
+  IFS=$'\t' read -r method dst <<<"$meta"
+  en=$(systemctl is-enabled "$t" 2>/dev/null | head -1 || true); en=${en:-none}
+  act=$(systemctl is-active "$t" 2>/dev/null | head -1 || true); act=${act:-none}
+  next=$(systemctl show "$t" -p NextElapseUSecRealtime --value 2>/dev/null || true)
+  uact=$(systemctl is-active "$u" 2>/dev/null | head -1 || true); uact=${uact:-none}
+  usub=$(systemctl show "$u" -p SubState --value 2>/dev/null || true)
+  upid=$(systemctl show "$u" -p MainPID --value 2>/dev/null || true); [[ $upid =~ ^[0-9]+$ ]] || upid=0
+  ures=$(systemctl show "$u" -p Result --value 2>/dev/null || true)
+  uexit=$(systemctl show "$u" -p ExecMainStatus --value 2>/dev/null || true); [[ $uexit =~ ^[0-9]+$ ]] || uexit=0
+  ustart=$(systemctl show "$u" -p ExecMainStartTimestamp --value 2>/dev/null || true)
+  [[ -n $ustart && $ustart != n/a ]] && ustart_ep=$(date -d "$ustart" +%s 2>/dev/null || echo 0)
+  [[ $ustart_ep =~ ^[0-9]+$ ]] || ustart_ep=0
+  clipid=$(pgrep -f "storageforge-job (run|bk-backup) $id($| )" 2>/dev/null | head -1 || true)
+  [[ $clipid =~ ^[0-9]+$ ]] || clipid=0
+  if [[ $method == archive && -n $dst ]]; then
+    for pf in "$dst".sf-part.*; do
+      [[ -f $pf ]] || continue
+      b=$(stat -c %s -- "$pf" 2>/dev/null || echo 0)
+      [[ $b =~ ^[0-9]+$ ]] && ((b > pbytes)) && pbytes=$b
+    done
+  fi
+  if [[ -r "$VAR/jobs/$id/runs.jsonl" ]]; then
+    while IFS= read -r rl; do
+      [[ $rl == \{*\} ]] && printf 'SF-RUN %s\n' "$rl"
+    done < <(tail -n 25 "$VAR/jobs/$id/runs.jsonl" 2>/dev/null || true)
+  fi
+  st=$(head -n 1 "$VAR/jobs/$id/state.json" 2>/dev/null || true)
+  [[ $st == \{*\} ]] || st=null
+  if ((want_j)) || [[ $uact == active || $uact == activating || $uact == failed ]]; then
+    jlines=$(journalctl -u "$u" -n 25 --no-pager -o short-iso 2>/dev/null || true)
+  fi
+  printf 'SF-STATUS {"job":"%s","timer":"%s","active":"%s","next":"%s","unit_active":"%s","unit_sub":"%s","unit_pid":%s,"cli_pid":%s,"unit_result":"%s","unit_exit":%s,"unit_started":"%s","unit_started_epoch":%s,"part_bytes":%s,"state":%s,"journal":"%s"}\n' \
+    "$id" "$(jesc "$en")" "$(jesc "$act")" "$(jesc "$next")" "$(jesc "$uact")" "$(jesc "$usub")" "$upid" "$clipid" "$(jesc "$ures")" "$uexit" "$(jesc "$ustart")" "$ustart_ep" "$pbytes" "$st" "$(jesc "${jlines:0:4000}")"
+}
+"""
+
+
+def status_script(jids: list[str] | None = None, with_journal: bool = False) -> str:
+    want = '1' if with_journal else '0'
+    if jids is not None:
+        checked = []
+        for j in jids:
+            if not JOB_RE.fullmatch(j or ''):
+                raise ValueError('bad job id')
+            checked.append(f'probe_one {j} {want}\n')
+        return STATUS_PROBE_HEAD + ''.join(checked)
+    return (STATUS_PROBE_HEAD +
+            f'for cf in "$ETC"/jobs/*.conf; do [[ -e $cf ]] || continue; probe_one "$(basename "$cf" .conf)" {want}; done\n')
+
+
 ACTIONS = {
     'run': lambda j: f'systemctl start --no-block sf-job-{j}.service && echo "started sf-job-{j}.service"',
     'dryrun': lambda j: f'exec {deploy.JOBBIN} dryrun {j}',
@@ -1152,6 +1222,7 @@ ACTIONS = {
     'log': lambda j: f'journalctl -u "sf-job-{j}*" -n 300 --no-pager -o short-iso 2>&1 || true',
     'snapshots': lambda j: f'exec {deploy.JOBBIN} snapshots {j}',
     'dedupe': lambda j: f'systemctl start --no-block sf-job-{j}-dedupe.service && echo "started duperemove"',
+    'status': lambda j: status_script([j], with_journal=True),
 }
 
 
@@ -1175,7 +1246,8 @@ def _mark_starting(conn: Conn, jid: str, started_at: int) -> None:
     latest_run = conn.scalar('SELECT max(coalesce(finished_at, started_at)) FROM job_runs WHERE job_id = :j', {'j': jid}) or 0
     if latest_run >= started_at:
         return
-    ingest_state(conn, {'job': jid, 'run': str(uuid.uuid4()), 'state': 'starting', 'at': started_at})
+    ingest_state(conn, {'job': jid, 'run': str(uuid.uuid4()), 'state': 'starting', 'started_at': started_at,
+                        'detail': 'waiting for runner', 'at': started_at})
 
 
 def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
@@ -1186,6 +1258,17 @@ def action(db, conn: Conn, jid: str, verb: str, actor: str) -> dict:
         return snapjobs.action(db, conn, j, verb, actor)
     if verb not in ACTIONS:
         raise ValueError(f'unknown action {verb}')
+    if verb == 'status':
+        res = deploy.run(db, j['runner'], status_script([jid], with_journal=True), kind='job-action',
+                         ref=f'{jid}:status', mode='report', actor=actor, timeout=30)
+        if res.get('status') == 'ok':
+            rec = reconcile_host_status(conn, j['runner'], res.get('output') or '')
+            res['output'] = rec['formatted'].get(jid) or f'No configuration file /etc/storageforge/jobs/{jid}.conf found on {j["runner"]}.'
+            res['ingested'] = rec['ingested']
+            updated = next((x for x in overview(conn) if x['id'] == jid), None)
+            if updated:
+                res['job'] = {k: updated[k] for k in STATUS_FIELDS}
+        return res
     if verb == 'cutover' and j['method'] != 'move':
         raise ValueError('only move jobs cut over')
     if verb == 'dedupe' and not j['spec'].get('extent_dedup'):
@@ -1364,36 +1447,472 @@ def ingest_state(conn: Conn, r: dict) -> None:
     jid, run_uuid = str(r.get('job') or ''), str(r.get('run') or '')
     if not JOB_RE.fullmatch(jid) or not UUID_RE.fullmatch(run_uuid):
         raise ValueError('bad state event')
+
+    def opt_int(k: str) -> int | None:
+        v = r.get(k)
+        return None if v is None or v == '' else max(0, int(v))
+
     try:
         pct = None if r.get('percent') is None else max(0, min(int(r['percent']), 100))
         ratio = max(0.0, min(float(r.get('dedup_ratio') or 0), 1.0))
         at = int(r.get('at') or 0)
+        sent = opt_int('bytes')
+        total = opt_int('total_bytes')
+        if total is not None and total <= 0:
+            total = None
+        started = opt_int('started_at')
+        if started is not None and started <= 0:
+            started = None
     except (TypeError, ValueError, OverflowError):
         raise ValueError('bad state event') from None
-    if at > time.time() + 600:
+    now = int(time.time())
+    if at > now + 600 or (started and started > now + 600):
         raise ValueError('state time is in the future')
-    row = {'j': jid, 'u': run_uuid, 's': str(r.get('state') or '')[:20], 'p': pct, 'sp': str(r.get('speed') or '')[:20], 'd': ratio,
-           'rt': str(r.get('route') or '')[:10], 'n': str(r.get('node') or '')[:255], 'a': at, 't': int(time.time())}
-    conn.execute("""INSERT INTO job_state (job_id, run_uuid, state, percent, speed, dedup_ratio, route, node, at, received_at)
-                    VALUES (:j, :u, :s, :p, :sp, :d, :rt, :n, :a, :t)
+    row = {'j': jid, 'u': run_uuid, 's': str(r.get('state') or '')[:20], 'p': pct, 'sp': str(r.get('speed') or '')[:30],
+           'b': sent, 'tb': total, 'st': started, 'dt': str(r.get('detail') or '')[:400], 'd': ratio,
+           'rt': str(r.get('route') or '')[:10], 'n': str(r.get('node') or '')[:255], 'a': at, 't': now}
+    conn.execute("""INSERT INTO job_state (job_id, run_uuid, state, percent, speed, bytes, total_bytes, started_at, detail,
+                                           dedup_ratio, route, node, at, received_at)
+                    VALUES (:j, :u, :s, :p, :sp, :b, :tb, :st, :dt, :d, :rt, :n, :a, :t)
                     ON CONFLICT (job_id) DO UPDATE SET run_uuid = excluded.run_uuid, state = excluded.state,
-                        percent = excluded.percent, speed = excluded.speed, dedup_ratio = excluded.dedup_ratio,
+                        percent = excluded.percent, speed = excluded.speed, bytes = excluded.bytes,
+                        total_bytes = CASE WHEN excluded.run_uuid = job_state.run_uuid
+                                           THEN coalesce(excluded.total_bytes, job_state.total_bytes)
+                                           ELSE excluded.total_bytes END,
+                        started_at = CASE WHEN excluded.run_uuid = job_state.run_uuid
+                                          THEN coalesce(excluded.started_at, job_state.started_at)
+                                          ELSE excluded.started_at END,
+                        detail = excluded.detail, dedup_ratio = excluded.dedup_ratio,
                         route = excluded.route, node = excluded.node, at = excluded.at, received_at = excluded.received_at
                     WHERE excluded.at > job_state.at OR (excluded.at = job_state.at AND
                        (excluded.run_uuid <> job_state.run_uuid OR job_state.state NOT IN ('finished', 'failed')))""", row)
 
 
 def ingest_scan(conn: Conn, host: str, text: str) -> int:
-    """Run lines a scan read from /var/lib/storageforge/jobs/*/runs.jsonl: the fallback when reports could not post."""
+    """Run and state lines a scan read from /var/lib/storageforge/jobs/*/{runs.jsonl,state.json}: the fallback when reports could not post."""
     mine = {r[0] for r in conn.all('SELECT job_id FROM jobs WHERE lower(runner_host) = lower(:h)', {'h': host})}
     n = 0
     for r in jsonl_dicts(text):
         if isinstance(r.get('job'), str) and r['job'] in mine:
             try:
-                n += ingest(conn, r, 'scan')
+                if r.get('event') == 'sync':
+                    ingest_state(conn, r)
+                else:
+                    n += ingest(conn, r, 'scan')
             except ValueError:
                 pass
     return n
+
+
+def _fmt_bytes(n: int | None) -> str:
+    val = float(n or 0)
+    if val <= 0:
+        return '0 B'
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if val < 1024 or unit == 'TiB':
+            return f'{int(val)} B' if unit == 'B' else f'{val:.1f} {unit}'
+        val /= 1024
+    return f'{val:.1f} TiB'
+
+
+def _fmt_rate(bps: float) -> str:
+    if bps <= 0:
+        return ''
+    if bps >= 1 << 30:
+        return f'{bps / (1 << 30):.2f} GB/s'
+    if bps >= 1 << 20:
+        return f'{bps / (1 << 20):.1f} MB/s'
+    if bps >= 1 << 10:
+        return f'{bps / (1 << 10):.0f} KB/s'
+    return f'{int(bps)} B/s'
+
+
+def _format_status_report(st: dict, host: str, name: str, last_run: dict | None) -> str:
+    jid = st.get('job') or ''
+    uact = st.get('unit_active') or 'none'
+    usub = st.get('unit_sub') or ''
+    upid = int(st.get('unit_pid') or 0)
+    clipid = int(st.get('cli_pid') or 0)
+    pid = upid or clipid
+    ustart = st.get('unit_started') or ''
+    ures = st.get('unit_result') or ''
+    uexit = int(st.get('unit_exit') or 0)
+    lines = [f'{name} ({jid}) on {host}']
+    svc_bits = [uact + (f' ({usub})' if usub and usub != uact else '')]
+    if pid:
+        svc_bits.append(f'PID {pid}')
+    if ustart and ustart != 'n/a':
+        svc_bits.append(f'started {ustart}')
+    if uact not in ('active', 'activating') and (ures or uexit):
+        svc_bits.append(f'result={ures or "done"} (exit {uexit})')
+    lines.append('  service: ' + ' · '.join(svc_bits))
+    timer = st.get('timer') or 'none'
+    tact = st.get('active') or 'none'
+    tnext = st.get('next') or ''
+    lines.append(f'  timer:   {timer} ({tact})' + (f' · next {tnext}' if tnext and tnext != 'n/a' else ''))
+    raw_st = st.get('state') if isinstance(st.get('state'), dict) else {}
+    pbytes = int(st.get('part_bytes') or 0)
+    b = max(int(raw_st.get('bytes') or 0), pbytes)
+    if uact in ('active', 'activating') or clipid > 0:
+        prog = [raw_st.get('state') or 'running']
+        if raw_st.get('percent') is not None:
+            prog.append(f'{raw_st["percent"]}%')
+        if b > 0:
+            prog.append(f'{_fmt_bytes(b)} written')
+        if raw_st.get('speed'):
+            prog.append(str(raw_st['speed']))
+        if raw_st.get('detail'):
+            prog.append(str(raw_st['detail']))
+        lines.append('  live:    ' + ' · '.join(prog))
+    if last_run:
+        res_lbl = 'ok' if last_run['rc'] == 0 else f'exit {last_run["rc"]}'
+        lines.append(f'  last:    {res_lbl}' + (f' · {_fmt_bytes(last_run["bytes"])}' if last_run.get('bytes') else '') +
+                     (f' — {last_run["message"]}' if last_run.get('message') else ''))
+    journal = (st.get('journal') or '').strip()
+    if journal:
+        lines.append('\nRecent journal (sf-job-' + jid + '.service):')
+        lines.extend('  ' + ln for ln in journal.splitlines()[-25:])
+    return '\n'.join(lines)
+
+
+def reconcile_host_status(conn: Conn, host: str, output: str, now: int | None = None) -> dict:
+    """Ingest missed runs.jsonl rows and reconcile job_state with live systemd unit state on runner host."""
+    now = int(now or time.time())
+    mine = {r[0]: {'method': r[1], 'name': r[2]}
+            for r in conn.all('SELECT job_id, method, name FROM jobs WHERE lower(runner_host) = lower(:h) AND removed_at IS NULL', {'h': host})}
+    ingested = 0
+    statuses: list[dict] = []
+    for line in (output or '').splitlines():
+        if line.startswith('SF-RUN '):
+            try:
+                r = json.loads(line[7:])
+            except ValueError:
+                continue
+            if isinstance(r, dict) and r.get('job') in mine:
+                try:
+                    ingested += int(ingest(conn, r, 'status'))
+                except ValueError:
+                    pass
+        elif line.startswith('SF-STATUS '):
+            try:
+                st = json.loads(line[10:])
+            except ValueError:
+                continue
+            if isinstance(st, dict) and st.get('job') in mine:
+                statuses.append(st)
+
+    formatted: dict[str, str] = {}
+    for st in statuses:
+        jid = st['job']
+        info = mine[jid]
+        uact = str(st.get('unit_active') or 'none')
+        upid = int(st.get('unit_pid') or 0)
+        clipid = int(st.get('cli_pid') or 0)
+        running = uact in ('active', 'activating', 'reloading') or clipid > 0
+        cur_rows = conn.dicts('SELECT run_uuid, state, percent, speed, bytes, total_bytes, started_at, detail, at '
+                              'FROM job_state WHERE job_id = :j', {'j': jid})
+        cur = cur_rows[0] if cur_rows else None
+        if running:
+            raw_st = st.get('state') if isinstance(st.get('state'), dict) else {}
+            if raw_st.get('state') in ('finished', 'failed'):
+                raw_st = {}
+            cand_uuid = str(raw_st.get('run') or '')
+            if not UUID_RE.fullmatch(cand_uuid) or conn.scalar('SELECT count(*) FROM job_runs WHERE run_uuid = :u', {'u': cand_uuid}):
+                cand_uuid = (cur['run_uuid'] if cur and cur['state'] not in ('finished', 'failed')
+                             and not conn.scalar('SELECT count(*) FROM job_runs WHERE run_uuid = :u', {'u': cur['run_uuid']})
+                             else str(uuid.uuid4()))
+            pbytes = int(st.get('part_bytes') or 0)
+            bytes_now = max(int(raw_st.get('bytes') or 0), pbytes)
+            speed = str(raw_st.get('speed') or '')
+            if not speed and cur and cur['run_uuid'] == cand_uuid and bytes_now > int(cur.get('bytes') or 0):
+                dt = now - int(cur.get('at') or now)
+                if 0 < dt <= 600:
+                    speed = _fmt_rate((bytes_now - int(cur.get('bytes') or 0)) / dt)
+            ustart_ep = int(st.get('unit_started_epoch') or 0)
+            if ustart_ep > now + 600:
+                ustart_ep = 0
+            started_ep = (int(raw_st.get('started_at') or 0) or ustart_ep or
+                          (int(cur.get('started_at') or cur.get('at') or now) if cur and cur['run_uuid'] == cand_uuid else now))
+            pid = upid or clipid
+            state_name = str(raw_st.get('state') or ('archiving' if info['method'] == 'archive' else 'transferring' if pid else 'starting'))
+            detail = str(raw_st.get('detail') or (f'running on {host}' + (f' (PID {pid})' if pid else '')))
+            raw_st = {**raw_st, 'state': state_name, 'bytes': bytes_now, 'speed': speed, 'detail': detail}
+            st['state'] = raw_st
+            try:
+                ingest_state(conn, {
+                    'job': jid, 'run': cand_uuid, 'state': state_name,
+                    'percent': raw_st.get('percent'), 'speed': speed,
+                    'bytes': bytes_now, 'total_bytes': raw_st.get('total_bytes'),
+                    'started_at': started_ep, 'detail': detail,
+                    'dedup_ratio': raw_st.get('dedup_ratio') or 0,
+                    'route': raw_st.get('route') or '', 'node': raw_st.get('node') or '',
+                    'at': now,
+                })
+            except ValueError:
+                pass
+        else:
+            ustart_ep = int(st.get('unit_started_epoch') or 0)
+            uexit = int(st.get('unit_exit') or 0)
+            ures = str(st.get('unit_result') or '')
+            if (uact == 'failed' or uexit != 0 or ures not in ('', 'success')) and 0 < ustart_ep <= now + 60:
+                has_run = conn.scalar('SELECT count(*) FROM job_runs WHERE job_id = :j AND started_at >= :s',
+                                      {'j': jid, 's': ustart_ep - 10})
+                if not has_run:
+                    syn_uuid = str(uuid.uuid5(uuid.NAMESPACE_OID, f'sf-unit-fail:{jid}:{ustart_ep}:{uexit}:{ures}'))
+                    jtail = ' | '.join(ln.strip() for ln in (st.get('journal') or '').splitlines() if ln.strip())[-500:]
+                    msg = f'service stopped ({ures or uact}, exit {uexit or 1})' + (f': {jtail}' if jtail else '')
+                    try:
+                        ingested += int(ingest(conn, {'run': syn_uuid, 'job': jid, 'kind': 'run', 'start': ustart_ep,
+                                                      'end': max(ustart_ep, now), 'rc': uexit or 1, 'bytes': 0, 'files': 0,
+                                                      'message': msg}, 'status'))
+                    except ValueError:
+                        pass
+            if cur and (uact in ('inactive', 'failed', 'deactivating') or now - int(cur.get('at') or 0) >= 15):
+                conn.execute('DELETE FROM job_state WHERE job_id = :j', {'j': jid})
+
+        last_rows = runs(conn, jid, 1)
+        formatted[jid] = _format_status_report(st, host, info['name'], last_rows[0] if last_rows else None)
+
+    return {'ingested': ingested, 'statuses': statuses, 'formatted': formatted}
+
+
+def refresh_status(db, conn: Conn, actor: str, jid: str | None = None) -> dict:
+    """Poll ready runner host(s) for live unit state, partial archive bytes, and unposted runs.jsonl records."""
+    by_host: dict[str, list[str]] = {}
+    if jid:
+        j = get(conn, jid)
+        if not backadopt.is_import(j) and not snapjobs.is_imported(j):
+            by_host[j['runner']] = [jid]
+    else:
+        for row_jid, runner, spec_json in conn.all('SELECT job_id, runner_host, spec_json FROM jobs WHERE removed_at IS NULL ORDER BY job_id'):
+            s = json.loads(spec_json or '{}')
+            if not s.get('imported') and runner:
+                by_host.setdefault(runner, []).append(row_jid)
+    checked, skipped, errors = [], [], {}
+    total_ingested = 0
+    for host, host_jids in sorted(by_host.items()):
+        if not deploy.ready(conn, host):
+            skipped.append(host)
+            continue
+        res = deploy.run(db, host, status_script(host_jids, with_journal=bool(jid)), kind='job-action',
+                         ref=f'{jid}:status' if jid else 'jobs:refresh', mode='report', actor=actor, timeout=30)
+        if res.get('status') == 'ok':
+            checked.append(host)
+            rec = reconcile_host_status(conn, host, res.get('output') or '')
+            total_ingested += rec['ingested']
+        else:
+            errors[host] = (res.get('output') or res.get('status') or 'failed')[-300:]
+    return {'jobs': [{key: x[key] for key in STATUS_FIELDS} for x in overview(conn)],
+            'checked': checked, 'skipped': skipped, 'errors': errors, 'ingested': total_ingested}
+
+
+# ── controller startup & periodic catch-up after downtime ───────────
+_catchup_lock = threading.Lock()
+_startup_pending: set[str] = set()
+_last_catchup: dict[str, float] = {}
+CATCHUP_COOLDOWN = 300
+
+CATCHUP_TAIL = r"""echo '@@tasks'; for f in "$VAR"/tasks/*.last "$VAR"/tasks/runs.jsonl; do [[ -r $f ]] && tail -n 50 "$f"; done
+echo '@@schedules'; for f in "$VAR"/scheduler/*/runs.jsonl; do [[ -r $f ]] && tail -n 50 "$f"; done
+echo '@@runs'; [[ -r "$VAR/run/runs.jsonl" ]] && tail -n 100 "$VAR/run/runs.jsonl"
+echo '@@secevents'; [[ -r "$VAR/security/events.tsv" ]] && tail -n 200 "$VAR/security/events.tsv"
+true
+"""
+
+SCAN_CATCHUP_SH = r"""VAR=${STORAGEFORGE_JOB_VAR:-/var/lib/storageforge}
+echo '@@jobs'; for f in "$VAR"/jobs/*/runs.jsonl "$VAR"/jobs/*/state.json; do [ -r "$f" ] && tail -n 50 "$f"; done
+echo '@@units'; if command -v systemctl >/dev/null 2>&1; then
+  for d in "$VAR"/jobs/*/; do [ -d "$d" ] || continue; j=$(basename "$d")
+    printf '%s\t%s\n' "$j" "$(systemctl is-active "sf-job-$j.service" 2>/dev/null | head -n 1)"; done
+fi
+echo '@@tasks'; for f in "$VAR"/tasks/*.last "$VAR"/tasks/runs.jsonl; do [ -r "$f" ] && tail -n 50 "$f"; done
+echo '@@schedules'; for f in "$VAR"/scheduler/*/runs.jsonl; do [ -r "$f" ] && tail -n 50 "$f"; done
+echo '@@runs'; [ -r "$VAR/run/runs.jsonl" ] && tail -n 100 "$VAR/run/runs.jsonl"
+echo '@@secevents'; [ -r "$VAR/security/events.tsv" ] && tail -n 200 "$VAR/security/events.tsv"
+true
+"""
+
+
+def forget_catchup() -> None:
+    """Tests only: reset remembered catch-up timestamps and pending hosts."""
+    with _catchup_lock:
+        _startup_pending.clear()
+        _last_catchup.clear()
+
+
+def catchup_script(jids: list[str] | None = None) -> str:
+    return status_script(jids, with_journal=False) + CATCHUP_TAIL
+
+
+def _split_catchup_sections(text: str) -> dict[str, str]:
+    sections: dict[str, list[str]] = {'head': []}
+    cur = 'head'
+    for line in (text or '').splitlines():
+        if line in ('@@jobs', '@@units', '@@tasks', '@@schedules', '@@runs', '@@secevents'):
+            cur = line[2:]
+            sections.setdefault(cur, [])
+        else:
+            sections.setdefault(cur, []).append(line)
+    return {k: '\n'.join(v) for k, v in sections.items()}
+
+
+def _catchup_targets(conn: Conn, startup: bool, now: int) -> tuple[list[str], dict[str, list[str]]]:
+    """Hosts needing reconciliation after controller restart or when a job goes silent without report_url."""
+    from . import alerts
+    by_host: dict[str, list[str]] = {}
+    for row_jid, runner, spec_json in conn.all('SELECT job_id, runner_host, spec_json FROM jobs WHERE removed_at IS NULL ORDER BY job_id'):
+        if not runner:
+            continue
+        h = deploy.canonical(conn, runner)
+        s = json.loads(spec_json or '{}')
+        if not s.get('imported'):
+            by_host.setdefault(h, []).append(row_jid)
+
+    devices = {x.lower() for row in conn.all('SELECT name, address FROM network_devices') for x in row if x}
+    if startup:
+        raw_hosts = set(by_host.keys())
+        for (h,) in conn.all('SELECT DISTINCT runner_host FROM jobs WHERE removed_at IS NULL AND runner_host IS NOT NULL'):
+            raw_hosts.add(deploy.canonical(conn, h))
+        for (h,) in conn.all('SELECT DISTINCT host FROM schedules WHERE host IS NOT NULL'):
+            raw_hosts.add(deploy.canonical(conn, h))
+        for (h,) in conn.all("SELECT DISTINCT host FROM deployed WHERE kind = 'tasks' AND host IS NOT NULL"):
+            raw_hosts.add(deploy.canonical(conn, h))
+        for (h,) in conn.all("SELECT DISTINCT host FROM deploy_runs WHERE confirmed_at IS NULL AND status = 'failed' "
+                             "AND output LIKE '%interrupted by restart%' AND host IS NOT NULL"):
+            raw_hosts.add(deploy.canonical(conn, h))
+        with _catchup_lock:
+            for h in raw_hosts:
+                if h and h.lower() not in devices:
+                    _startup_pending.add(h)
+
+    periodic: set[str] = set()
+    for (runner,) in conn.all("""SELECT DISTINCT j.runner_host FROM job_state s JOIN jobs j ON j.job_id = s.job_id
+                                 WHERE j.removed_at IS NULL AND j.plan_id IS NOT NULL
+                                   AND s.state NOT IN ('finished', 'failed') AND s.at <= :cut""", {'cut': now - 90}):
+        if runner:
+            periodic.add(deploy.canonical(conn, runner))
+
+    report_url = alerts.get_setting(conn, 'report_url')
+    if not report_url:
+        for j in overview(conn, now=now):
+            if j['imported'] or j['paused'] or not j['period'] or not j['runner']:
+                continue
+            last_ts = ((j['last'] or {}).get('end') or (j['last'] or {}).get('start') or j['deployed_at'] or 0)
+            if now - last_ts >= j['period']:
+                periodic.add(deploy.canonical(conn, j['runner']))
+
+    with _catchup_lock:
+        targets = sorted(_startup_pending)
+        for h in sorted(periodic):
+            if h not in targets and h.lower() not in devices and now - _last_catchup.get(h, 0) >= CATCHUP_COOLDOWN:
+                targets.append(h)
+    return targets, by_host
+
+
+def _scan_catchup_host(db, conn: Conn, host: str, now: int) -> int:
+    """Lightweight read-only SSH catch-up when a host has scan access in the vault rather than root deploy access."""
+    from . import confirm, runner, scansign, security, sshcerts
+    from .remote import Transport
+    from .vault import AuditLog, NoBinding, Vault
+
+    addr = runner.connect_address(conn, host)
+    with Vault(db, conn).unlock() as vault:
+        try:
+            b = vault.resolve(addr, 'scan')
+        except NoBinding:
+            try:
+                b = vault.resolve(addr, 'checksum')
+            except NoBinding:
+                return -1
+        audit = AuditLog(db, conn, vault.audit_key)
+        t = None
+        try:
+            with sshcerts.login_options(vault, address=addr, binding=b, purpose='scan', actor='system', audit_log=audit) as cert, \
+                    runner.ephemeral_agent(runner._for_scans(vault.decrypt_key(b.key_id))) as sock:
+                t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, extra_opts=cert,
+                              known_hosts=str(runner.known_hosts_path()), isolated=True)
+                t.signing = scansign.for_scan(conn, addr, b.port, str(runner.known_hosts_path()))
+                out = t.run(SCAN_CATCHUP_SH, timeout=25)
+        except Exception as exc:
+            audit.append('system', 'ssh.catchup', 'failed', addr, b.fingerprint, {'error': str(exc)[:300]})
+            raise
+        finally:
+            if t:
+                t.close()
+        audit.append('system', 'ssh.catchup', 'ok', addr, b.fingerprint, {'host': host})
+
+    sec = _split_catchup_sections(out)
+    changed = ingest_scan(conn, host, sec.get('jobs', ''))
+    mine = {r[0] for r in conn.all('SELECT job_id FROM jobs WHERE lower(runner_host) = lower(:h) AND removed_at IS NULL', {'h': host})}
+    for ln in (sec.get('units') or '').splitlines():
+        parts = ln.split('\t')
+        if len(parts) != 2 or parts[0] not in mine:
+            continue
+        jid, uact = parts[0], parts[1].strip()
+        if uact in ('inactive', 'failed', 'deactivating'):
+            conn.execute('DELETE FROM job_state WHERE job_id = :j AND at <= :cut', {'j': jid, 'cut': now - 5})
+        elif uact in ('active', 'activating'):
+            conn.execute('UPDATE job_state SET at = :now, received_at = :now WHERE job_id = :j AND state NOT IN (\'finished\', \'failed\')',
+                         {'now': now, 'j': jid})
+    summary = confirm.ingest_scan(db, conn, host, sec.get('runs', ''), sec.get('tasks', ''), sec.get('schedules', ''))
+    changed += summary.get('confirmed', 0) + summary.get('tasks', 0) + summary.get('schedules', 0)
+    if sec.get('secevents', '').strip():
+        changed += security.ingest_events(conn, host, sec['secevents'], 'catchup')
+    return changed
+
+
+def catchup(db, startup: bool = False) -> int:
+    """Reconcile job runs, active job_state, tasks, schedules and interrupted deploy runs across hosts after downtime."""
+    from . import agentmonitor, confirm, errlog, security
+    from .vault import Vault, VaultError
+
+    now = int(time.time())
+    conn = db.connect()
+    total = 0
+    try:
+        targets, by_host = _catchup_targets(conn, startup=startup, now=now)
+        if not targets:
+            return 0
+        try:
+            with Vault(db, conn).unlock():
+                pass
+        except VaultError:
+            return 0   # vault/enclave locked: keep _startup_pending intact so catch-up runs once unlocked
+
+        for host in targets:
+            if agentmonitor.refusal(conn, host, 'catchup'):
+                with _catchup_lock:
+                    _startup_pending.discard(host)
+                    _last_catchup[host] = time.time()
+                continue
+            try:
+                if deploy.ready(conn, host):
+                    res = deploy.run(db, host, catchup_script(by_host.get(host)), kind='job-action',
+                                     ref='host:catchup', mode='report', actor='system', timeout=30)
+                    if res.get('status') != 'ok':
+                        with _catchup_lock:
+                            _last_catchup[host] = time.time()
+                        continue
+                    sec = _split_catchup_sections(res.get('output') or '')
+                    rec = reconcile_host_status(conn, host, sec.get('head', ''), now=now)
+                    summary = confirm.ingest_scan(db, conn, host, sec.get('runs', ''), sec.get('tasks', ''), sec.get('schedules', ''))
+                    total += rec['ingested'] + summary.get('confirmed', 0) + summary.get('tasks', 0) + summary.get('schedules', 0)
+                    if sec.get('secevents', '').strip():
+                        total += security.ingest_events(conn, host, sec['secevents'], 'catchup')
+                else:
+                    got = _scan_catchup_host(db, conn, host, now)
+                    if got > 0:
+                        total += got
+                with _catchup_lock:
+                    _startup_pending.discard(host)
+                    _last_catchup[host] = time.time()
+            except Exception:
+                with _catchup_lock:
+                    _last_catchup[host] = time.time()
+                errlog.trace()
+        return total
+    finally:
+        conn.close()
 
 
 RUN_COLUMNS = 'run_uuid AS run, kind, level, started_at AS start, finished_at AS end, exit_code AS rc, bytes, files, message, via'
@@ -1456,8 +1975,10 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
     now = now or time.time()
     out = []
     reports = _latest_reports(conn)
-    live = {r[0]: {'run': r[8], 'state': r[1], 'percent': r[2], 'speed': r[3], 'dedup_ratio': r[4], 'route': r[5], 'node': r[6], 'at': r[7]}
-            for r in conn.all('''SELECT s.job_id, s.state, s.percent, s.speed, s.dedup_ratio, s.route, s.node, s.at, s.run_uuid
+    live = {r[0]: {'run': r[8], 'state': r[1], 'percent': r[2], 'speed': r[3], 'dedup_ratio': r[4], 'route': r[5], 'node': r[6], 'at': r[7],
+                   'bytes': r[9], 'total_bytes': r[10], 'started_at': r[11], 'detail': r[12]}
+            for r in conn.all('''SELECT s.job_id, s.state, s.percent, s.speed, s.dedup_ratio, s.route, s.node, s.at, s.run_uuid,
+                                        s.bytes, s.total_bytes, s.started_at, s.detail
                                  FROM job_state s LEFT JOIN job_runs r ON r.run_uuid = s.run_uuid
                                  WHERE r.run_uuid IS NULL''')}
     known = [tuple(r) for r in conn.all('SELECT hostname, ssh_host, ip_address FROM hosts')]
@@ -1504,6 +2025,7 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
                     'tool': (s.get('backup') or {}).get('tool') or (s.get('tool') if imported and method == 'backup' else None), 'window': s.get('window'), 'verify_schedule': s.get('verify'),
                     'pre': s.get('pre') or [], 'post': s.get('post') or [], 'snapshot': s.get('snapshot'),
                     'live': lv, 'routes': s.get('routes') or [], 'dedup': bool(s.get('dedup')),
+                    'reports': s.get('reports'),
                     'transport': s.get('transport') or 'rsync', 'extent_dedup': s.get('extent_dedup'),
                     'imported': imported, 'sources': sources, 'places': places, 'config': s.get('config'), 'levels': s.get('levels'),
                     'backups': s.get('backups') or [], 'excludes': s.get('excludes') or [], 'root': s.get('root') or s.get('dst'),
