@@ -84,7 +84,8 @@ def public_settings(conn: Conn) -> dict:
 
 
 def save_settings(conn: Conn, body: dict, actor: str) -> dict:
-    url = str(body.get('report_url') or '').strip().rstrip('/')
+    has_url = 'report_url' in body
+    url = str(body.get('report_url') or '').strip().rstrip('/') if has_url else str(get_setting(conn, 'report_url') or '').strip().rstrip('/')
     if url and not REPORT_URL_RE.fullmatch(url):
         raise ValueError('the report URL must be http(s)://host:port (optionally /path), as the hosts reach StorageForge')
     cur, new = get_setting(conn, 'alerts'), body.get('alerts') or {}
@@ -268,10 +269,11 @@ def send(cfg: dict, title: str, message: str, level: str = 'warn', extra: dict |
     chosen = routed(cfg, level, (extra or {}).get('ref'), (extra or {}).get('host'))
     if chosen is not None:
         n, g, w, pd, sm = (x if name in chosen else {} for x, name in ((n, 'ntfy'), (g, 'gotify'), (w, 'webhook'), (pd, 'pagerduty'), (sm, 'sms')))
-    if pd.get('routing_key') and level != 'ok':
+    if pd.get('routing_key') and (level != 'ok' or (extra or {}).get('kind') == 'test'):
         try:
+            sev = 'info' if level == 'ok' else ('critical' if level == 'crit' else 'warning')
             _post(PAGERDUTY_URL, json.dumps({'routing_key': pd['routing_key'], 'event_action': 'trigger', 'dedup_key': str((extra or {}).get('key') or title)[:255],
-                                             'payload': {'summary': title[:1024], 'source': 'storageforge', 'severity': 'critical' if level == 'crit' else 'warning', 'custom_details': {'message': message[:2000]}}}).encode(),
+                                             'payload': {'summary': title[:1024], 'source': 'storageforge', 'severity': sev, 'custom_details': {'message': message[:2000]}}}).encode(),
                   {'Content-Type': 'application/json'})
             out.append('pagerduty: sent')
         except Exception as exc:
@@ -521,6 +523,48 @@ def cert_problems() -> dict:
     return {f'cert-{level}': (f'cert-{level}', 'tls', f'The HTTPS certificate {text}', 'See "Certificates" in docs/operations.md', level)}
 
 
+def nebula_cert_problems(conn: Conn) -> dict:
+    """Nebula CAs and issued host certificates near expiry or already expired."""
+    from . import overlaykeys
+    out = {}
+    now = time.time()
+    warn_s, crit_s = CERT_WARN_DAYS * 86400, CERT_CRIT_DAYS * 86400
+    for ca_name, rec in (overlaykeys.cas(conn) or {}).items():
+        ca_end = rec.get('not_after') or 0
+        if ca_end:
+            rem = ca_end - now
+            if rem <= 0:
+                out[f'nebula-ca-expired:{ca_name}'] = ('nebula-ca-expired', ca_name, f'Nebula CA {ca_name} has expired', 'Host certificates under this CA will be refused until a new CA is rolled out', 'crit')
+            elif rem <= crit_s:
+                out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', 'Roll a new Nebula CA before it expires', 'crit')
+            elif rem <= warn_s:
+                out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', 'Plan a Nebula CA rotation before expiry', 'warn')
+        for cert in rec.get('issued') or []:
+            if cert.get('revoked'):
+                continue
+            cname, cend = cert.get('name') or '?', cert.get('not_after') or 0
+            if not cend:
+                continue
+            rem = cend - now
+            if rem <= 0:
+                out[f'nebula-cert-expired:{ca_name}:{cname}'] = ('nebula-cert-expired', f'{ca_name}:{cname}', f'Nebula host cert {cname} ({ca_name}) has expired', 'Reissue the host certificate to restore overlay connectivity', 'crit')
+            elif rem <= crit_s:
+                out[f'nebula-cert-ending:{ca_name}:{cname}'] = ('nebula-cert-ending', f'{ca_name}:{cname}', f'Nebula host cert {cname} ({ca_name}) expires in {max(1, int(rem // 86400))} day(s)', 'Reissue the host certificate soon', 'crit')
+            elif rem <= warn_s:
+                out[f'nebula-cert-ending:{ca_name}:{cname}'] = ('nebula-cert-ending', f'{ca_name}:{cname}', f'Nebula host cert {cname} ({ca_name}) expires in {max(1, int(rem // 86400))} day(s)', 'Reissue the host certificate within 30 days', 'warn')
+    for host, data in conn.all("""SELECT h.hostname, m.data_json FROM security_measurements m
+                                  JOIN hosts h ON lower(h.hostname) = lower(m.host) WHERE m.kind = 'infra'"""):
+        r = loads(data) or {}
+        for o in (r.get('access') or {}).get('overlays') or []:
+            if o.get('network') == 'nebula' and isinstance(o.get('certificate'), dict):
+                cend = o['certificate'].get('not_after') or 0
+                if cend and cend - now <= warn_s:
+                    lvl = 'crit' if cend - now <= crit_s else 'warn'
+                    msg = 'expired' if cend <= now else f'expires in {max(1, int((cend - now) // 86400))} day(s)'
+                    out[f'nebula-host-cert:{host}'] = ('nebula-host-cert', host, f'Nebula certificate on {host} {msg}', 'Reissue host.crt for this host', lvl)
+    return out
+
+
 def openvpn_cert_problems(conn: Conn) -> dict:
     """OpenVPN certificates near expiry and CRLs past their next update."""
     from . import overlays
@@ -647,7 +691,7 @@ def _sources(now: dict) -> tuple:
     from . import agentwatch, authkeys, clamav, copies, enclave, loganomaly, logrules, netscan, pstore, rotate_keys, security, selfupdate, sfnetwork, site, sshcerts, tbfeeds, traffic
     return (('agentwatch', agentwatch.problems), ('enclave', lambda conn: enclave.problems()), ('rotate_keys', rotate_keys.problems), ('logrules', logrules.problems),
             ('loganomaly', loganomaly.problems), ('pstore', pstore.problems), ('scan', scan_problems), ('backup', backup_problems), ('cert', lambda conn: cert_problems()),
-            ('openvpn_cert', openvpn_cert_problems), ('selfupdate', lambda conn: selfupdate.problems()), ('sfnetwork', sfnetwork.problems), ('site', site.shared_problems),
+            ('openvpn_cert', openvpn_cert_problems), ('nebula_cert', nebula_cert_problems), ('selfupdate', lambda conn: selfupdate.problems()), ('sfnetwork', sfnetwork.problems), ('site', site.shared_problems),
             ('copies', copies.problems), ('authkeys', authkeys.problems), ('clamav', clamav.problems), ('security', security.problems), ('map', _map_problems),
             ('device', _device_problems), ('sshcerts', sshcerts.problems), ('tbfeeds', tbfeeds.problems), ('netscan', netscan.problems), ('traffic', traffic.problems),
             ('jobs', _job_problems), ('drift', lambda conn: _drift_problems(conn, now)), ('tasks', _task_problems), ('schedules', _schedule_problems))

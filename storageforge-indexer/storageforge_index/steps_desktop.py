@@ -86,10 +86,18 @@ t_desktop_profile() { local profile=$1 user=$2 compositor=$3 body=$4 home='' dir
     printf '\n%s\n' "$line" >>"$dir/$main"
   fi
   # where the compositor can check a configuration, one it refuses is taken out again
+  local check_cmd=()
   if [[ $compositor == niri ]] && command -v niri >/dev/null; then
-    if ! runuser -u "$user" -- niri validate -c "$dir/$main" >/dev/null 2>&1; then
+    check_cmd=(niri validate -c "$dir/$main")
+  elif [[ $compositor == hyprland ]] && command -v Hyprland >/dev/null && Hyprland --help 2>&1 | grep -q -- --verify-config; then
+    check_cmd=(Hyprland --verify-config -c "$dir/$main")
+  elif [[ $compositor == sway ]] && command -v sway >/dev/null; then
+    check_cmd=(sway -C -c "$dir/$main")
+  fi
+  if ((${#check_cmd[@]})); then
+    if ! runuser -u "$user" -- "${check_cmd[@]}" >/dev/null 2>&1; then
       if [[ -f $file.before ]]; then mv -f "$file.before" "$file"; else rm -f "$file"; grep -vxF "$line" "$dir/$main" >"$dir/$main.sf-new" && cat "$dir/$main.sf-new" >"$dir/$main"; rm -f "$dir/$main.sf-new"; fi
-      conflict "niri refuses the configuration with the profile in it: it was taken out again (niri validate -c $dir/$main says why)"; return 0
+      conflict "$compositor refuses the configuration with the profile in it: it was taken out again (${check_cmd[*]} says why)"; return 0
     fi
   fi
   rm -f "$file.before"

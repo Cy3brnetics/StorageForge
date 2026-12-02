@@ -286,7 +286,27 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
       return;
     }
     const pg = pages()[W.page - 1];
-    box.replaceChildren(el('h2', {}, pg.title), head, W.page === 1 ? text('p', `${W.entry.spec.label} on ${W.host}`, 'muted small') : null, el('div', { class: 'stack' }, ...wwSection(pg.items, W.entry.kind)),
+    const adviceBox = el('div', { class: 'stack' });
+    const pathField = W.page === 1 && pg.items.find((x) => x.f.kind === 'path' || ['disk', 'dir', 'data', 'path'].includes(x.f.name));
+    if (pathField && W.host && !W.host.startsWith('api:')) {
+      const ctrl = W.sf.controls[pathField.f.name];
+      const use = ['vm-create', 'vm-iso', 'vm', 'pve-vm', 'xo-vm'].includes(W.entry.kind) ? 'vm' : 'data';
+      const checkPlace = async () => {
+        const p = (ctrl && ctrl.value || '').trim();
+        if (!p || !p.startsWith('/')) { adviceBox.replaceChildren(); return; }
+        try {
+          const r = await getJSON(`/api/workloads/placement?host=${encodeURIComponent(W.host)}&path=${encodeURIComponent(p)}&use=${use}`);
+          if (!adviceBox.isConnected) return;
+          adviceBox.replaceChildren(...(r.advice || []).map((a) => text('p', a.text, a.level === 'crit' ? 'st-failed small' : a.level === 'warn' ? 'st-warn small' : 'muted small')));
+        } catch (_) { /* optional placement hint */ }
+      };
+      if (ctrl && !ctrl.dataset.placeWired) {
+        ctrl.dataset.placeWired = '1';
+        ctrl.addEventListener('change', checkPlace);
+      }
+      checkPlace();
+    }
+    box.replaceChildren(el('h2', {}, pg.title), head, W.page === 1 ? text('p', `${W.entry.spec.label} on ${W.host}`, 'muted small') : null, el('div', { class: 'stack' }, ...wwSection(pg.items, W.entry.kind)), adviceBox,
       W.msg ? text('p', W.msg, 'st-failed small') : null,
       nav(button('Next', () => {
         const gap = missing(pg.items);

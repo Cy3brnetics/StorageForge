@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import secrets
 import shutil
 import subprocess
@@ -43,21 +44,35 @@ from . import enclave
 
 PORT = 7000
 FILES = ('bzImage', 'initramfs.cpio.gz', 'vmlinux')          # QEMU boots the first, Firecracker the last; one digest covers what either would run
+FILES_ARM64 = ('Image', 'initramfs.cpio.gz')                 # arm64: both QEMU virt and Firecracker boot uncompressed Image
 MEMORY_MIB = 256                  # the kernel, the program, and Argon2id's 64 MiB at unlock
 BOOT_SECONDS = 20
 QEMU = 'qemu-system-x86_64'
+QEMU_ARM64 = 'qemu-system-aarch64'
 FIRECRACKER = 'firecracker'
 VMM_ENV = 'STORAGEFORGE_ENCLAVE_VMM'
 SIGNERS_ENV = 'STORAGEFORGE_ENCLAVE_SIGNERS'
 SIGN_NAMESPACE = 'storageforge-enclave'
 
 
+def arch() -> str:
+    return 'arm64' if platform.machine().lower() in ('aarch64', 'arm64') else 'x86_64'
+
+
+def files_for(arch_name: str | None = None) -> tuple[str, ...]:
+    return FILES_ARM64 if (arch_name or arch()) == 'arm64' else FILES
+
+
+def qemu_program(arch_name: str | None = None) -> str:
+    return QEMU_ARM64 if (arch_name or arch()) == 'arm64' else QEMU
+
+
 class EnclaveVMError(RuntimeError):
     pass
 
 
-def image_digest(folder) -> str:
-    """One digest for the image: the SHA-256 of its SHA256SUMS lines for the two kernel files and the initramfs, after each file has been
+def image_digest(folder, arch_name: str | None = None) -> str:
+    """One digest for the image: the SHA-256 of its SHA256SUMS lines for the kernel file(s) and initramfs, after each file has been
     checked against its line. This is the value to pin (STORAGEFORGE_ENCLAVE_IMAGE) and to compare with a build of one's own."""
     folder = Path(folder)
     try:
@@ -65,7 +80,7 @@ def image_digest(folder) -> str:
     except (OSError, ValueError):
         raise EnclaveVMError(f'{folder} has no readable SHA256SUMS: build the image with enclave/image/build.sh') from None
     lines = []
-    for name in FILES:
+    for name in files_for(arch_name):
         try:
             with open(folder / name, 'rb') as f:
                 actual = hashlib.file_digest(f, 'sha256').hexdigest()
@@ -103,11 +118,11 @@ def vmm() -> str:
     return asked or ('firecracker' if shutil.which(FIRECRACKER) else 'qemu')
 
 
-def missing(which: str | None = None) -> str | None:
+def missing(which: str | None = None, arch_name: str | None = None) -> str | None:
     """Why a micro VM cannot be started on this machine, or None. The caller says so and does not pretend: without the enclave
     the vault is what it was before, and is labelled that way."""
     which = which or vmm()
-    program = FIRECRACKER if which == 'firecracker' else QEMU
+    program = FIRECRACKER if which == 'firecracker' else qemu_program(arch_name)
     if not shutil.which(program):
         return f'{program} is not installed'
     for device in ('/dev/kvm',) if which == 'firecracker' else ('/dev/kvm', '/dev/vhost-vsock'):
@@ -155,10 +170,11 @@ def on_demand() -> str:
 
 
 class Supervisor:
-    def __init__(self, image_dir, expect: str | None = None, on_event=None, runtime_dir=None, memory_mib: int = MEMORY_MIB, vmm_name: str | None = None, signers: str | None = None):
+    def __init__(self, image_dir, expect: str | None = None, on_event=None, runtime_dir=None, memory_mib: int = MEMORY_MIB, vmm_name: str | None = None, signers: str | None = None, arch_name: str | None = None):
         """expect: the image digest to insist on (image_digest). on_event(kind, detail): 'up', 'down', 'failed'. vmm_name: 'firecracker' or 'qemu'.
         signers: an allowed-signers file; the image is started only if its SHA256SUMS is signed by a key in it."""
         self.vmm = vmm_name or vmm()
+        self.arch = arch_name or arch()
         self.signers = signers
         self._made = None
         self.image, self.expect, self.memory = Path(image_dir), expect, memory_mib
@@ -183,9 +199,13 @@ class Supervisor:
         # Firecracker's own seccomp filter, which is on unless asked off
         sock, conf = self.runtime / 'enclave-vsock.sock', self.runtime / 'enclave-vm.json'
         sock.unlink(missing_ok=True)                        # Firecracker makes it, and stops if it is there
+        arm = self.arch == 'arm64'
+        kernel = 'Image' if arm else 'vmlinux'
+        boot_args = 'console=ttyAMA0 panic=-1 quiet reboot=k' if arm else 'console=ttyS0 panic=-1 quiet reboot=k'
+        mcfg = {'vcpu_count': 1, 'mem_size_mib': self.memory} if arm else {'vcpu_count': 1, 'mem_size_mib': self.memory, 'smt': False}
         conf.write_text(json.dumps({
-            'boot-source': {'kernel_image_path': str(self.image / 'vmlinux'), 'initrd_path': str(self.image / 'initramfs.cpio.gz'), 'boot_args': 'console=ttyS0 panic=-1 quiet reboot=k'},
-            'drives': [], 'network-interfaces': [], 'machine-config': {'vcpu_count': 1, 'mem_size_mib': self.memory, 'smt': False},
+            'boot-source': {'kernel_image_path': str(self.image / kernel), 'initrd_path': str(self.image / 'initramfs.cpio.gz'), 'boot_args': boot_args},
+            'drives': [], 'network-interfaces': [], 'machine-config': mcfg,
             'vsock': {'guest_cid': cid, 'uds_path': str(sock)}}))
         return [FIRECRACKER, '--no-api', '--config-file', str(conf), '--id', 'storageforge-enclave', '--level', 'Warning']
 
@@ -195,6 +215,11 @@ class Supervisor:
         # No -netdev, no -drive, no -virtfs, no balloon, no monitor, no display. The serial port is the kernel's console and goes
         # nowhere it could be typed into; the program itself prints nothing there.
         serial = f'file:{self.runtime / "enclave-console.log"}' if self.runtime else 'null'
+        if self.arch == 'arm64':
+            return [qemu_program('arm64'), '-M', 'virt,gic-version=host,acpi=off', '-enable-kvm', '-cpu', 'host', '-m', str(self.memory), '-smp', '1', '-nodefaults', '-no-user-config',
+                    '-display', 'none', '-monitor', 'none', '-no-reboot', '-kernel', str(self.image / 'Image'), '-initrd', str(self.image / 'initramfs.cpio.gz'),
+                    '-append', 'console=ttyAMA0 panic=-1 quiet', '-serial', serial, '-device', f'vhost-vsock-pci,guest-cid={cid}',
+                    '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny']
         return [QEMU, '-M', 'microvm,rtc=off,pit=off,pic=off,acpi=off', '-enable-kvm', '-cpu', 'host', '-m', str(self.memory), '-smp', '1', '-nodefaults', '-no-user-config',
                 '-display', 'none', '-monitor', 'none', '-no-reboot', '-kernel', str(self.image / 'bzImage'), '-initrd', str(self.image / 'initramfs.cpio.gz'),
                 '-append', 'console=ttyS0 panic=-1 quiet', '-serial', serial, '-device', f'vhost-vsock-device,guest-cid={cid}',
@@ -254,10 +279,10 @@ class Supervisor:
 
     def start(self) -> str:
         """Check the image, boot it, and begin watching. Returns the address to put in STORAGEFORGE_ENCLAVE."""
-        why = missing(self.vmm)
+        why = missing(self.vmm, self.arch)
         if why:
             raise EnclaveVMError(f'no micro VM can be started here: {why}')
-        self.digest = image_digest(self.image)
+        self.digest = image_digest(self.image, self.arch)
         if self.expect and not secrets.compare_digest(self.digest, self.expect.strip().lower()):
             raise EnclaveVMError(f'the enclave image is not the one pinned: it is {self.digest}')
         if self.signers:
@@ -301,7 +326,7 @@ class Supervisor:
             delay = 1.0
             while not self._stop.is_set():
                 try:
-                    if image_digest(self.image) != self.digest:
+                    if image_digest(self.image, self.arch) != self.digest:
                         raise EnclaveVMError('the enclave image changed while it ran: it is not started from a different image')
                     if self.signers:
                         image_signed(self.image, self.signers)

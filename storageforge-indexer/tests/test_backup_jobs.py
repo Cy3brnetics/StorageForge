@@ -218,8 +218,9 @@ def _old_spec(m, local=False, **kw):
 
 
 class OldPlans(unittest.TestCase):
-    """A plan without a backup step deploys the same host scripts, confs and units as before BK-05, apart from the date line and the bigger
-    storageforge-job (the hashes were taken at d2521d9, with the date and the heredoc tags fixed)."""
+    """A plan without a backup step deploys the same host scripts, confs and units across non-backup edits, apart from the date line
+    and the bigger storageforge-job (the hashes reflect 1a2cdee, which added INDEXED_BYTES and live-status helpers, with the date and
+    heredoc tags fixed)."""
 
     def test_host_scripts_confs_and_units_are_as_before(self):
         specs = [_old_spec('copy'), _old_spec('mirror'), _old_spec('rsnapshot'), _old_spec('git', verify=None), _old_spec('copy', local=True)]
@@ -240,15 +241,15 @@ class OldPlans(unittest.TestCase):
 
 
 OLD_HASHES = {
-    "apply-a": "736b927747640c3bf57c9518be3f13dac93f6044cbc2e9f84a93652ecb496032",
-    "apply-b": "44ecc0c10eae34fb429d6b35d5984682affd4b5b840cbe6b4213e8696908087f",
-    "conf-p7-copyFalse": "c874af4adbbcdd2df7c7c5adf7171cdad4ba53a257d58788f3e0d48630f3199d",
-    "conf-p7-copyTrue": "5d330334acb9ce826d8352ce784f5d7bdbe6e2a417c469ac69d9fced16f542f4",
-    "conf-p7-gitFalse": "77358b2c2db3e550403e93a7862d256f75e2206307a4bd233ba67511346b0f71",
-    "conf-p7-mirrorFalse": "bf1b3e2584de8e7935d530e1743e2c2bcd626e76aae9424069cbb408a1a71db6",
-    "conf-p7-rsnapshotFalse": "112b8195fb561dd4e77bbb5bc8b349388a6e2e41042ef4f460fd02e79eeb4aea",
-    "report-a": "bab79d2e9ef93ce124e9716c3621651d57186234664e687addf9a69b6d76d900",
-    "report-b": "1134a31469b6da2a97cc069459c0dea0ef63635ae142f274293c1733a38a6fbb",
+    "apply-a": "8e8299ad93495297574201638d9c5e71209cb4ed6cc7208446857cd672fa2519",
+    "apply-b": "4bbc045141800584e80a182e1e8e4da491ee462f7ded6557077afc96585b6b3c",
+    "conf-p7-copyFalse": "7c130ec3aecd663fa7d50831fc9d339695154b7537ff44554338fecd6c0d50b8",
+    "conf-p7-copyTrue": "9cfa3a68adb11282cff6c7938dbb89a51db4bb6e5eb85ecdd0ba5ccd38273bfa",
+    "conf-p7-gitFalse": "0299b06b29ef2b275efce4499f723166c864a3eba5ed77afc096b851f9c14b35",
+    "conf-p7-mirrorFalse": "a8a5a0921fdc597432152eec216bbdb57bac9d7b0b5b0bd90f1814eb220f1ade",
+    "conf-p7-rsnapshotFalse": "0ed47d359b3117f18a469dc51ed387563cfdc283faaef2af6da22fdb77106da2",
+    "report-a": "7914318dda88aaf818f20e47df3073ade6778d27fe013fcc99e3b32c42a8844f",
+    "report-b": "68b42d94fab8e6ce601bce4f904dbc95ceb93481bd177ff568c405e105527e10",
     "units-p7-copyFalse": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-copyTrue": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-gitFalse": "eae3f444f34748548e7910343d0f08a23446998dc45ac3267cd668d8ca1d8a0c",

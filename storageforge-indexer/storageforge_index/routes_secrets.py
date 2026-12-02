@@ -39,15 +39,23 @@ def register(web, ctx):
     def api_secret_make():
         """The value is in this answer and in no other: not the list, not the audit log, not a later request."""
         body = json_body()
+        given = body.pop('value', None)
         try:
             policy = _policy(body)
             with Vault(db, conn()).unlock() as v:
-                row, value = secretstore.make(v, conn(), str(body.get('name') or ''), str(body.get('kind') or 'password'), body.get('length'), policy)
+                if isinstance(given, str) and given.strip():
+                    row = secretstore.put_given(v, conn(), str(body.get('name') or ''), given, policy=policy, lines='\n' in given.strip())
+                    value = None
+                else:
+                    row, value = secretstore.make(v, conn(), str(body.get('name') or ''), str(body.get('kind') or 'password'), body.get('length'), policy)
         except (secretstore.SecretError, VaultError) as exc:
             return jsonify(error=str(exc)), 400
-        core.audit(conn(), actor(), 'secret.generate', 'ok', None, {'name': row['name'], 'kind': row['kind'], 'length': row['length'], 'policy': row['policy']})
-        resp = jsonify(secret=row, value=value)
-        del value
+        finally:
+            given = None
+        core.audit(conn(), actor(), 'secret.generate' if value is not None else 'secret.add', 'ok', None,
+                   {'name': row['name'], 'kind': row['kind'], 'length': row['length'], 'policy': row['policy']})
+        resp = jsonify(secret=row, **({'value': value} if value is not None else {}))
+        value = None
         resp.headers['Cache-Control'] = 'no-store'
         return resp, 201
 
@@ -64,14 +72,20 @@ def register(web, ctx):
     @password_confirmed
     def api_secret_rotate(name):
         need('deploy.apply')            # a signed run as root on each host it went to
-        json_body()
+        body = json_body()
+        given = body.pop('value', None)
         try:
             with Vault(db, conn()).unlock() as v:
-                got = secretstore.rotate(db, conn(), v, name, actor())
+                if isinstance(given, str) and given.strip():
+                    got = secretstore.rotate(db, conn(), v, name, actor(), value=given, lines='\n' in given.strip())
+                else:
+                    got = secretstore.rotate(db, conn(), v, name, actor())
         except LookupError as exc:
             return jsonify(error=exc.args[0]), 404
         except (secretstore.SecretError, VaultError) as exc:
             return jsonify(error=str(exc)), 400
+        finally:
+            given = None
         core.audit(conn(), actor(), 'secret.rotate', 'ok' if got['rotated'] else 'failed', None,
                    {'name': name, 'hosts': [r['host'] for r in got.get('results', [])], 'why': got['why'][:200]})
         resp = jsonify(got if got['rotated'] else {**got, 'error': f'not rotated: {got["why"]}'})

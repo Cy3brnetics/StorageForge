@@ -1136,9 +1136,9 @@ sfPaletteSource(() => {
   const panels = [...document.querySelectorAll('.tabs button[data-tab]')].filter((b) => !b.hidden && (!TAB_NEEDS[b.dataset.tab] || can(TAB_NEEDS[b.dataset.tab])))
     .map((b) => ({ label: `Go to ${b.querySelector('.lbl').textContent}`, hint: `Panel, ${b.previousElementSibling?.classList.contains('rgroup') ? b.previousElementSibling.textContent : 'rail'}`, run: routeGo(T.mode, b.dataset.tab) }));
   const subpanels = [
-    ...(can('plans.view') ? [{ label: 'Go to Schedule', hint: 'Panel, Deploy', run: () => showTab('schedule') }] : []),
+    ...(can('plans.view') && can('deploy.view') ? [{ label: 'Go to Schedule', hint: 'Panel, Deploy', run: () => showTab('schedule') }] : []),
     ...(can('keys.view') ? [{ label: 'Go to Blocked folders', hint: 'Panel, Scans', run: () => showTab('access') }] : []),
-    ...(can('services.view') ? [{ label: 'Go to Containers', hint: 'Panel, Infra', run: () => showTab('docker') }] : []),
+    ...(can('workloads.view') ? [{ label: 'Go to Containers', hint: 'Panel, Infra', run: () => showTab('docker') }] : []),
     ...(can('workloads.view') ? [{ label: 'Go to Toolbox', hint: 'Panel, Infra', run: () => showTab('toolbox') }] : []),
   ];
   return [...views, ...panels, ...subpanels];

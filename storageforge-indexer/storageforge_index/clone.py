@@ -422,7 +422,10 @@ def build(conn: Conn, source: str, target: str, *, packages: bool = True, skip: 
     if fresh:
         risks.append({'level': 'warn', 'id': 'not-fresh', 'text': f'{tgt["name"]} is not freshly installed: it holds data on {", ".join(fresh[:6])}. The copy adds to it'})
     from . import workloads
-    is_vm = any(w.get('host') == tgt['name'] or w.get('name') == tgt['name'] for w in workloads.listing(conn).get('workloads') or [] if w.get('kind') == 'vm')
+    tgt_lc = tgt['name'].lower()
+    tgt_short = tgt_lc.split('.', 1)[0]
+    is_vm = any((w.get('name') or '').lower() in (tgt_lc, tgt_short)
+                for w in workloads.listing(conn).get('workloads') or [] if w.get('kind') == 'vm')
     isolation = {'sshd_authorized_keys': 'kept' if mode == 'test' else 'replaced',
                  'outward_services': 'excluded' if mode == 'test' else 'enabled',
                  'timers': 'excluded' if mode == 'test' else 'enabled',

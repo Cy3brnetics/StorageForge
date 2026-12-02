@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 import time
 
-from flask import Response, jsonify, request
+from flask import Response, abort, jsonify, request
 from flask_login import current_user, login_required
 
-from . import apiviews, changes, deploy, desktop, exposure, graph, infragraph, inframeasure, mapdesign, mapexport, netdevice, netfacts, osoffer, reach, security, sfnet, sfnetwork, whatif, workloads
+from . import alerts, apiviews, changes, deploy, desktop, exposure, graph, infragraph, inframeasure, mapdesign, mapexport, netdevice, netfacts, osoffer, reach, security, sfnet, sfnetwork, whatif, workloads
 from .vault import Vault
 
 
@@ -523,6 +523,15 @@ def register(web, ctx):
     @login_required
     def api_sfnet_directory():
         cached = sfnetwork.cached_directory(conn())
+        if request.args.get('script'):
+            if 'plans.scripts' not in current_user.permissions:
+                abort(403, description='needs plans.scripts')
+            if not cached or not cached.get('public_key'):
+                return jsonify(error='sign the directory first before downloading a roaming-peer pull script'), 400
+            raw_url = (request.args.get('url') or '').strip()
+            base = raw_url or (alerts.settings(conn()).get('report_url') or request.url_root).rstrip('/') + '/api/sfnet/directory'
+            script = sfnet.mirror_pull_script([base], [cached['public_key']], iface=sfnet.INTERFACE)
+            return ctx.download(script, 'sfnet-directory-pull.sh')
         if cached:
             return jsonify(cached)
         network = sfnetwork.load(conn())

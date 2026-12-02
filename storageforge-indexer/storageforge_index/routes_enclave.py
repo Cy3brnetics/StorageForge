@@ -91,6 +91,12 @@ def register(web, ctx):
         core.audit(conn(), actor(), 'enclave.stepup.ask', 'ok', None, {})
         return jsonify(challenge=challenge, rpId=rp()[0], timeout=60000, userVerification='discouraged', allowCredentials=[{'type': 'public-key', 'id': k['id']} for k in keys])
 
+    def _fido_payload(raw):
+        try:
+            return {'id': str(raw['id']), **{to: enclave.b64_of_url(str(raw[frm])) for to, frm in (('authenticator_data', 'authenticatorData'), ('client_data', 'clientDataJSON'), ('signature', 'signature'))}}
+        except (KeyError, ValueError):
+            raise ValueError('a security key answer has id, authenticatorData, clientDataJSON and signature') from None
+
     @web.post('/api/enclave/stepup')
     @login_required
     @limiter.limit(STEPUP_LIMIT, key_func=lambda: f'enclave-stepup:{current_user.get_id()}', deduct_when=lambda resp: resp.status_code == 403,
@@ -102,10 +108,7 @@ def register(web, ctx):
             return jsonify(error='this installation has no key enclave'), 400
         password, fido = body.get('password'), body.get('fido')
         if isinstance(fido, dict):          # as the browser sends an assertion; the enclave takes the bytes as base64
-            try:
-                fido = {'id': str(fido['id']), **{to: enclave.b64_of_url(str(fido[frm])) for to, frm in (('authenticator_data', 'authenticatorData'), ('client_data', 'clientDataJSON'), ('signature', 'signature'))}}
-            except (KeyError, ValueError):
-                raise ValueError('a security key answer has id, authenticatorData, clientDataJSON and signature') from None
+            fido = _fido_payload(fido)
         elif not isinstance(password, str) or not password:
             raise ValueError('a step-up is a password or a security key')
         try:
@@ -156,8 +159,12 @@ def register(web, ctx):
         body = json_body()
         secret, proof = str(body.get('secret') or ''), None
         record = enclave_stepup.record_of(conn(), current_user.username) if enclave.address() else None
-        if record is not None and body.get('password'):          # this person's own proof, which lifting a lock-down takes once step-up is on
-            proof = {'user': current_user.username, 'record': record, 'password': str(body['password'])}
+        if record is not None and (body.get('password') or isinstance(body.get('fido'), dict)):
+            proof = {'user': current_user.username, 'record': record}
+            if isinstance(body.get('fido'), dict):
+                proof['fido'] = _fido_payload(body['fido'])
+            elif body.get('password'):
+                proof['password'] = str(body['password'])
         try:
             state = enclave_start.typed(db, conn(), secret, proof)
         except StepUpNeeded as exc:

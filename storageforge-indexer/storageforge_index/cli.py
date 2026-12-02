@@ -1977,43 +1977,67 @@ def cmd_schedule(args) -> int:
             return 0
 
         elif cmd == 'run':
-            import subprocess
-            import tempfile
-            import time
-            sched = scheduler.get_schedule(conn, args.id)
-            script, sargs = scheduler.generate_task_script(conn, sched)
-            started = int(time.time())
-            with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as tf:
-                tf.write(script)
-                tmp_path = tf.name
-            try:
-                os.chmod(tmp_path, 0o750)
-                env = {**os.environ, **(sched['config'].get('env') or {})}
-                timeout = int(sched['config'].get('timeout_sec') or 3600) or None
-                proc = subprocess.run(['/bin/bash', tmp_path, *sargs], capture_output=True, text=True,
-                                      timeout=timeout, env=env)
-                rc = proc.returncode
-                out = (proc.stdout or '') + ('\n' + proc.stderr if proc.stderr else '')
-            except subprocess.TimeoutExpired:
-                rc, out = 124, 'Schedule execution timed out'
-            finally:
+            if getattr(args, 'local', False):
+                import subprocess
+                import tempfile
+                import time
+                sched = scheduler.get_schedule(conn, args.id)
+                script, sargs = scheduler.generate_task_script(conn, sched)
+                started = int(time.time())
+                with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as tf:
+                    tf.write(script)
+                    tmp_path = tf.name
                 try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            finished = int(time.time())
-            res = scheduler.ingest_report(conn, {
-                'schedule_id': args.id,
-                'started_at': started,
-                'finished_at': finished,
-                'exit_code': rc,
-                'output': out,
-            }, 'cli:run')
+                    os.chmod(tmp_path, 0o750)
+                    env = {**os.environ, **(sched['config'].get('env') or {})}
+                    timeout = int(sched['config'].get('timeout_sec') or 3600) or None
+                    proc = subprocess.run(['/bin/bash', tmp_path, *sargs], capture_output=True, text=True,
+                                          timeout=timeout, env=env)
+                    rc = proc.returncode
+                    out = (proc.stdout or '') + ('\n' + proc.stderr if proc.stderr else '')
+                except subprocess.TimeoutExpired:
+                    rc, out = 124, 'Schedule execution timed out'
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                finished = int(time.time())
+                res = scheduler.ingest_report(conn, {
+                    'schedule_id': args.id,
+                    'started_at': started,
+                    'finished_at': finished,
+                    'exit_code': rc,
+                    'output': out,
+                }, 'cli:run')
+                if args.json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    print(f"Run #{res['run_id']} finished with status={res['status']} (exit={rc}): {res['verify_result']['summary']}")
+                return 0 if res['status'] in ('verified', 'reported') else 1
+            from . import alerts, deploy, preflight
+            sched = scheduler.get_schedule(conn, args.id)
+            who = actor_name()
+            report_url = alerts.get_setting(conn, 'report_url')
+            items = scheduler.deploy_items(db, conn, sched, 'apply', report_url, who, run_now=True)
+            missing = sorted({it['host'] for it in items if not deploy.ready(conn, it['host'])})
+            if missing:
+                raise SystemExit('set up deploy access first on: ' + ', '.join(missing))
+            blocked = preflight.blockers(conn, [it['host'] for it in items], 'schedules')
+            if blocked:
+                raise SystemExit('; '.join(f'{b["host"]}: {b["text"]}' for b in blocked))
+            results = []
+            for it in items:
+                results.append(deploy.run(db, it['host'], it['script'], it.get('args', ()),
+                                          kind='schedules', ref=str(args.id), mode='apply', actor=who,
+                                          data=it.get('data'), timeout=it.get('timeout', 1800)))
+            ok_all = all(r.get('status') == 'ok' for r in results)
             if args.json:
-                print(json.dumps(res, indent=2))
+                print(json.dumps({'schedule_id': args.id, 'ok': ok_all, 'runs': results}, indent=2, default=str))
             else:
-                print(f"Run #{res['run_id']} finished with status={res['status']} (exit={rc}): {res['verify_result']['summary']}")
-            return 0 if res['status'] in ('verified', 'reported') else 1
+                for r in results:
+                    print(f"{r.get('host')}: {r.get('status')} (exit={r.get('exit_code')}, deploy run #{r.get('run_id')})")
+            return 0 if ok_all else 1
 
         elif cmd == 'verify':
             if args.run_id:
@@ -2787,7 +2811,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     scl = scs.add_parser('list', help='list schedules')
     scl.add_argument('--host')
-    scl.add_argument('--type', choices=['task', 'change', 'move', 'shares', 'scan', 'command'])
+    scl.add_argument('--type', choices=['task', 'change', 'move', 'shares', 'command'])
     scl.add_argument('--paused', action='store_true')
     scl.add_argument('--json', action='store_true')
 
@@ -2795,7 +2819,7 @@ def build_parser() -> argparse.ArgumentParser:
     sca.add_argument('--name', required=True)
     sca.add_argument('--host', required=True)
     sca.add_argument('--cron', required=True, help='cron expression e.g. "0 2 * * *" or "*/15 * * * *"')
-    sca.add_argument('--type', required=True, choices=['task', 'change', 'move', 'shares', 'scan', 'command'])
+    sca.add_argument('--type', required=True, choices=['task', 'change', 'move', 'shares', 'command'])
     sca.add_argument('--ref', required=True, help='task id/slug, plan id, host name, or command string')
     sca.add_argument('--config', help='JSON string with extra config options')
     sca.add_argument('--paused', action='store_true')
@@ -2829,8 +2853,9 @@ def build_parser() -> argparse.ArgumentParser:
     sci.add_argument('id', type=int)
     sci.add_argument('--report-url', help='StorageForge report endpoint URL')
 
-    scrun = scs.add_parser('run', help='execute a schedule immediately and verify the result')
+    scrun = scs.add_parser('run', help='execute a schedule immediately on its target host (or --local on this machine)')
     scrun.add_argument('id', type=int)
+    scrun.add_argument('--local', action='store_true', help='run the generated script locally on this controller instead of deploying to the target host')
     scrun.add_argument('--json', action='store_true')
 
     scver = scs.add_parser('verify', help='re-verify a schedule or specific run against the index')

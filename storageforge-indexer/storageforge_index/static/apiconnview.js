@@ -9,6 +9,13 @@ const vapiDo = async (fn) => { try { await fn(); } catch (err) { vapiMsg(err.mes
 let VAPI_KINDS = {};                 // kind -> what the connect screen says beside each field, from GET /api/keys/platforms
 const VAPI_STATE = { 'certificate-unaccepted': 'certificate not accepted yet: nothing has been sent', 'certificate-changed': 'the certificate changed: nothing is sent until you accept it',
   'not-read': 'not read yet', ok: 'read', failed: 'the last read failed' };
+const VAPI_ACTION_STEP = {
+  'pve:power': 'api-pve-power', 'pve:snapshot': 'api-pve-snapshot', 'pve:rollback': 'api-pve-rollback', 'pve:backup': 'api-pve-backup',
+  'pbs:restore-test': 'api-pbs-restore-test', 'pbs:backup': 'api-pbs-backup',
+  'truenas:snapshot': 'api-truenas-snapshot',
+  'xo:create-vm': 'xo-vm', 'xo:snapshot': 'api-xo-snapshot', 'xo:power': 'api-xo-power',
+  'dockhand:redeploy': 'api-stack-redeploy', 'portainer:redeploy': 'api-stack-redeploy', 'komodo:redeploy': 'api-stack-redeploy',
+};
 
 function vapiGuide(g) {
   const steps = sfNode('ol', { class: 'stack' }, g.steps.map((s) => sfNode('li', {}, sfNode('p', {}, s.say), sfNode('p', { class: 'muted' }, `Where: ${s.where}`),
@@ -71,6 +78,44 @@ async function vapiReplace(c) {
   if (li && !li.querySelector('#platreplace')) li.append(form);
 }
 
+async function vapiActions(c, avail) {
+  const li = $(`#platformlist li[data-platform="${c.name}"]`);
+  if (!li) return;
+  const prev = li.querySelector('.plat-actions');
+  if (prev) { prev.remove(); return; }
+  const cur = new Set(c.actions || []);
+  const boxes = avail.map((a) => {
+    const name = typeof a === 'string' ? a : a.action;
+    const label = typeof a === 'string' ? a : `${a.action} — ${a.title || (a.privs || []).join(', ')}`;
+    const cb = sfNode('input', { type: 'checkbox', value: name });
+    cb.checked = cur.has(name);
+    return { name, cb, node: sfNode('label', { class: 'check' }, cb, label) };
+  });
+  const guideOut = sfNode('div', { class: 'stack' });
+  const form = sfNode('form', { class: 'stack plat-actions' },
+    sfNode('p', { class: 'muted small' }, `Enable only the actions you want ${c.name} to carry out. Saving shows the exact permissions the token needs on the platform.`),
+    ...boxes.map((b) => b.node),
+    sfNode('div', { class: 'row end' }, sfNode('button', { class: 'btn pri sm', type: 'submit' }, 'Save actions')),
+    guideOut);
+  form.addEventListener('submit', (ev) => { ev.preventDefault(); vapiDo(async () => {
+    const chosen = boxes.filter((b) => b.cb.checked).map((b) => b.name);
+    const got = await (await api(`/api/keys/platforms/${c.conn_id}/actions`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actions: chosen }),
+    })).json();
+    vapiMsg(`${c.name}: actions updated (${chosen.length ? chosen.join(', ') : 'read-only'}).`, true);
+    const stepsNodes = [];
+    for (const [act, steps] of Object.entries(got.needs || {})) {
+      stepsNodes.push(sfNode('p', { class: 'small' }, sfNode('b', {}, `${act}:`)));
+      for (const s of steps || []) {
+        stepsNodes.push(sfNode('p', { class: 'muted small' }, s.say), (s.run || []).length ? sfNode('pre', {}, sfNode('code', {}, s.run.join('\n'))) : null);
+      }
+    }
+    guideOut.replaceChildren(...stepsNodes);
+    if (!stepsNodes.length) loadPlatforms(false);
+  }); });
+  li.append(form);
+}
+
 function vapiRow(c, manage) {
   const li = document.createElement('li');
   li.dataset.platform = c.name;
@@ -87,6 +132,14 @@ function vapiRow(c, manage) {
   if (rb) li.append(rb);
   if (!manage) return li;
   if (c.state !== 'certificate-unaccepted' && c.state !== 'certificate-changed') li.append(button('Replace the token', () => vapiDo(() => vapiReplace(c)), 'btn ghost sm'));
+  const availActions = (VAPI_KINDS[c.kind] || {}).actions || [];
+  if (availActions.length) li.append(button('Actions…', () => vapiDo(() => vapiActions(c, availActions)), 'btn ghost sm'));
+  const enabledSteps = (c.actions || []).map((a) => ({ action: a, step: VAPI_ACTION_STEP[`${c.kind}:${a}`] })).filter((x) => x.step);
+  if (enabledSteps.length && c.state !== 'certificate-unaccepted' && c.state !== 'certificate-changed' && typeof openTask === 'function') {
+    for (const { action, step } of enabledSteps) {
+      li.append(button(`Stage ${action}…`, () => vapiDo(() => openTask(step, `api:${c.name}`)), 'btn ghost sm'));
+    }
+  }
   if (c.token_previous) li.append(button('The old token is deleted', () => vapiDo(async () => {
     await postJSON(`/api/keys/platforms/${c.conn_id}/token/previous`, {});
     loadPlatforms(false);

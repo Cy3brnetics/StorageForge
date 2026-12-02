@@ -52,18 +52,27 @@ FMT_I = '{"id":"{{.Id}}","digests":{{json .RepoDigests}}}'
 FMT_N = '{"name":{{json .Name}},"driver":{{json .Driver}},"internal":{{json .Internal}}}'
 
 ENGINE = r"""
-D=; how=
+D=; how=; D_EMPTY=; how_empty=
 for e in docker podman; do
   command -v $e >/dev/null 2>&1 || continue
+  cand=; cand_how=
   if $e ps -q >/dev/null 2>&1; then
-    D=$e; how=direct
+    cand=$e; cand_how=direct
     # rootless podman answers for this user alone, with an empty list: root's containers are behind sudo
-    if [ -z "$($e ps -aq 2>/dev/null)" ] && [ -n "$(sudo -n $e ps -aq 2>/dev/null)" ]; then D="sudo -n $e"; how=sudo; fi
-    break
+    if [ -z "$($e ps -aq 2>/dev/null)" ] && [ -n "$(sudo -n $e ps -aq 2>/dev/null)" ]; then cand="sudo -n $e"; cand_how=sudo; fi
+  elif sudo -n $e ps -q >/dev/null 2>&1; then
+    cand="sudo -n $e"; cand_how=sudo
+  else
+    [ -z "$how" ] && how="no access to $e"
+    continue
   fi
-  if sudo -n $e ps -q >/dev/null 2>&1; then D="sudo -n $e"; how=sudo; break; fi
-  [ -z "$how" ] && how="no access to $e"
+  if [ -n "$($cand ps -aq 2>/dev/null)" ]; then
+    D=$cand; how=$cand_how; break
+  elif [ -z "$D_EMPTY" ]; then
+    D_EMPTY=$cand; how_empty=$cand_how
+  fi
 done
+if [ -z "$D" ] && [ -n "$D_EMPTY" ]; then D=$D_EMPTY; how=$how_empty; fi
 printf '@@engine\t%s\t%s\n' "${D##* }" "$how"
 [ -n "$D" ] || exit 0
 echo '@@root'; $D info --format '{{.DockerRootDir}}' 2>/dev/null || $D info --format '{{.Store.GraphRoot}}' 2>/dev/null

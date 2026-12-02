@@ -90,7 +90,7 @@ _WRITE = ('POST', 'PUT', 'DELETE', 'PATCH')
 # First match wins. See required() for a route that matches nothing.
 _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm in (
     (_ANY, r'/api/(users|invites)(/.*)?', 'users.manage'),
-    (READ, r'/api/roles', 'users.manage'),            # who can hand out roles needs to see them
+    (READ, r'/api/roles', 'users.manage'),                             # who manages users or roles needs to list them (see _ALSO_ALLOW below)
     (_ANY, r'/api/roles(/.*)?', 'roles.manage'),
     (_ANY, r'/api/deploy/settings(/.*)?', 'settings.manage'),
     (('PUT',), r'/api/console/settings', 'settings.manage'),
@@ -123,7 +123,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/security/compliance/script', 'plans.scripts'),
     (('POST',), r'/api/security/evidence', 'audit.verify'),                 # unlocks the vault, so not audit.view alone: the view checks that too
     (('POST',), r'/api/security/sentinel', 'security.sentinel'),
-    (('POST',), r'/api/security/(compliance/reconverge|integrity/stage|worm/preview/stage|mac/context/stage|firewall/shares/stage)', 'plans.edit'),
+    (('POST',), r'/api/security/(compliance/reconverge|integrity/stage|worm/preview/stage|mac/context/stage|mac/apparmor/stage|firewall/shares/stage)', 'plans.edit'),
     (('POST', 'DELETE'), r'/api/security/webauthn(/.*)?', 'security.emergency'),    # the touch only guards what this permission allows
     (_WRITE, r'/api/security/dash(/\d+)?', 'security.manage'),
     (('POST',), r'/api/security/(waivers|profiles|worm/policies/apply|worm/preview|integrity/aide/watch|mac/identity/deploy|mac/noise|mac/context|firewall/tiers|firewall/reconcile|behavior/thresholds|behavior/filters|behavior/falco|behavior/yara|behavior/yara/rules|malware/preview|packages/check|packages/bundle)', 'security.manage'),
@@ -244,6 +244,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/agents/([^/]+/setup|program/[^/]+)', 'keys.manage'),  # the setup of a monitoring-only host, run there by hand: public keys only
     (_WRITE, r'/api/agents(/.*)?', 'keys.manage'),                     # switching it on, enrolling it (which pins a key) and removing it
     (READ, r'/api/keys/ssh-ca', 'keys.view'),                          # the SSH CA: its public key, who is given certificates, what was issued
+    (READ, r'/api/keys/nebula(/.*)?', 'keys.view'),                    # Nebula CAs: public certs, issued hosts and revocation blocklist
     (('POST',), r'/api/keys/ssh-ca/plan', 'plans.edit'),               # saves a change plan and runs nothing. The rest of the CA is keys.manage, below
     (READ, r'/api/keys/secrets(/[^/]+/rotate)?', 'keys.view'),        # the secret store: names, kinds and where each went, never a value
     (READ, r'/api/keys/platforms(/.*)?', 'keys.view'),                 # platform API connections: names, token IDs, certificates, the guide; never a token
@@ -274,6 +275,18 @@ def required(method: str, path: str) -> str | None:
     return EVERYTHING
 
 
+_ALSO_ALLOW = {
+    ('GET', '/api/roles'): ('roles.manage',),
+    ('HEAD', '/api/roles'): ('roles.manage',),
+}
+
+
 def allows(held: frozenset[str], method: str, path: str) -> bool:
     need = required(method, path)
-    return need is None or (held >= ALL if need == EVERYTHING else need in held)
+    if need is None:
+        return True
+    if need == EVERYTHING:
+        return held >= ALL
+    if need in held:
+        return True
+    return any(p in held for p in _ALSO_ALLOW.get((method, path), ()))

@@ -198,8 +198,8 @@ def from_step(kind: str, params: dict) -> dict:
     each step). vm-create's guest agent becomes its package and start command, pve-vm's network DHCP on the first card, os-install's
     network dhcp DHCP, and its same and fixed the image's own, since those are copied on the host. No step holds an address, so no
     address parameter is ever made. Saves nothing."""
-    if kind not in ('vm-create', 'pve-vm', 'os-install'):
-        raise ValueError(f'a template is made from a vm-create, pve-vm or os-install step, not {kind}')
+    if kind not in ('vm-create', 'pve-vm', 'os-install', 'incus', 'xo-vm', 'truenas-seed'):
+        raise ValueError(f'a template is made from a vm-create, pve-vm, os-install, incus, xo-vm or truenas-seed step, not {kind}')
     if not isinstance(params, dict):
         raise ValueError('params is an object of the step\'s values')
     vm = re.sub(r'[^A-Za-z0-9._-]', '-', str(params.get('name') or '').strip()).lstrip('._-')[:59] or 'new-vm'

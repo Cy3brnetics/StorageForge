@@ -95,9 +95,12 @@ function os2HostPart(keep) {          // what changes with the host: its disks, 
 }
 
 function os2Body() {          // the form as the server takes it
-  const v = (id) => $(id).value.trim();
+  const v = (id) => ($(id)?.value || '').trim();
   const body = { kind: 'install', host: v('#os2-host'), name: v('#os2-name'), image: v('#os2-image'), disk: v('#os2-disk'), confirm: v('#os2-confirm'), size_gb: v('#os2-size'),
     user: v('#os2-user'), ssh_key: v('#os2-key'), sudo: v('#os2-sudo'), host_keys: v('#os2-hostkeys'), network: v('#os2-network'), carry: v('#os2-carry'), start: v('#os2-start') };
+  if (v('#os2-scratch')) body.scratch = v('#os2-scratch');
+  if (v('#os2-cloudinit')) body.cloudinit = v('#os2-cloudinit');
+  if (v('#os2-civals')) body.cloudinit_values = v('#os2-civals');
   if (body.image === 'custom') Object.assign(body, { image_url: v('#os2-url'), image_sha: v('#os2-sha') });
   const desk = {};
   if ($('#os2-dux').checked) Object.assign(desk, { dux: true, compositor: v('#os2-compositor'), terminal: v('#os2-terminal'), version: v('#os2-duxver'), installer_sha: v('#os2-duxsha') });
@@ -161,6 +164,9 @@ function os2Render() {
     os2Field('SSH host keys', choice('os2-hostkeys', 'host_keys')),
     os2Field('Network', choice('os2-network', 'network')),
     os2Field('Data filesystems of this system', choice('os2-carry', 'carry')),
+    os2Field('Cloud-init template (optional)', os2Select('os2-cloudinit', [['', 'Login account only'], ...((OS2.templates || []).map((t) => [t.name, t.name]))]), 'Applied on first boot via NoCloud seed.'),
+    os2Field('Cloud-init template parameters (optional)', os2Input('os2-civals', { placeholder: 'key=value, ...' })),
+    os2Field('Scratch folder for image download (optional)', os2Input('os2-scratch', { placeholder: '/var/tmp (empty: automatic)' })),
     os2Field('After it is installed', os2Select('os2-start', [['no', 'Leave it installed: start it from here later'], ['once', 'Start it once, at the next restart'], ['restart', 'Start it once, and restart the machine a minute after']])),
     sfNode('h4', {}, 'A desktop on it'),
     sfNode('p', { class: 'muted small' }, 'These become a second plan, for the new system under its own host name. Run it after the machine has been started into the new system and scanned: its first step stops it in any other.'),
@@ -175,7 +181,10 @@ function os2Render() {
     await withBusy(make, () => os2Stage(os2Body()));
   });
   box.replaceChildren(form);
-  $('#os2-compositor').addEventListener('change', (ev) => { if (d.desktop.profile_compositors.includes(ev.target.value)) $('#os2-profcomp').value = ev.target.value; });
+  $('#os2-compositor').addEventListener('change', (ev) => {
+    if (d.desktop.profile_compositors.includes(ev.target.value)) $('#os2-profcomp').value = ev.target.value;
+    else if ($('#os2-dux').checked) $('#os2-profile').value = '';
+  });
   showImage(); os2ProfileOptions(); os2HostPart();
 }
 
@@ -188,7 +197,10 @@ async function loadOsInstall() {
     return;
   }
   let d;
-  try { d = await getJSON('/api/os-install/offer'); }
+  try {
+    d = await getJSON('/api/os-install/offer');
+    OS2.templates = (await getJSON('/api/cloudinit/templates').catch(() => ({ templates: [] }))).templates || [];
+  }
   catch (err) { $('#os2box').replaceChildren(text('p', err.message, 'st-failed')); return; }
   // the panel was opened again: what is typed in the form stays, and only what a scan may have changed is drawn again
   const again = OS2.data && $('#os2-form') && d.hosts.some((h) => h.host === $('#os2-host').value);

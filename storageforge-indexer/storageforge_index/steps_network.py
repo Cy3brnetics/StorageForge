@@ -506,7 +506,7 @@ def _ansible(fn: str, args: tuple):
         helpers = changes.bash_fn(INFRA_BASH, 'net_is_ssh_path', 'net_guard')
         head = ('set -u; APPLY=1; STAMP=$(date +%Y%m%d-%H%M%S); ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }\n'
                 'info() { echo "$*"; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }; durable() { sync; }\n'
-                'fw_arm() { :; }; fw_tool() { :; }\n')
+                'fw_arm() { [[ -n $1 ]] || return 0; conflict "a rollback timer is not available from an Ansible export: leave the rollback empty"; }; fw_tool() { :; }\n')
         return changes.shell_task(t, head + helpers + BASH + f'\n{fn} {call}\n')
     return render
 

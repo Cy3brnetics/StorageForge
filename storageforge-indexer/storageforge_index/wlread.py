@@ -41,15 +41,15 @@ qfiles() {
   done
 }
 for d in /etc/containers/systemd /usr/share/containers/systemd; do qfiles root "$d"; done
+if [ -d /var/lib/systemd/linger ]; then
+  for u in /var/lib/systemd/linger/*; do u=${u##*/}; h=$(getent passwd "$u" 2>/dev/null | cut -d: -f6); [ -n "$h" ] && qfiles "$u" "$h/.config/containers/systemd"; done
+fi
 # the units that say something else runs workloads here: a container under a unit of its own, a panel, a config management agent. Names only
 sec wl_units
 has systemctl && try systemctl list-units --type=service --type=timer --all --no-legend --plain | awk '{print $1}' \
   | grep -aE '^(container-.+|pod-.+|docker-compose@.+|podman-compose@.+|komodo-periphery|periphery|portainer.*|dockhand.*|dockge.*|coolify.*|puppet|pxp-agent|chef-client|salt-minion|ansible-pull.*|cfengine3|pvedaemon|pve-cluster)\.(service|timer)$' | head -n 200
 [ -d /etc/pve ] && echo "marker:pve"
 [ -e /etc/puppetlabs/puppet/puppet.conf ] && echo "marker:puppet"
-if [ -d /var/lib/systemd/linger ]; then
-  for u in /var/lib/systemd/linger/*; do u=${u##*/}; h=$(getent passwd "$u" 2>/dev/null | cut -d: -f6); [ -n "$h" ] && qfiles "$u" "$h/.config/containers/systemd"; done
-fi
 """
 
 QUADLET_KINDS = ('container', 'pod', 'volume', 'network', 'kube', 'image', 'build')

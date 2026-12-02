@@ -118,7 +118,7 @@ pub fn verify_plugin(
 pub fn openssh_match_block(agentctl_exe: &str) -> Result<String, String> {
     validate_windows_local_path(agentctl_exe)?;
     Ok(format!(
-        "Match User {AGENTCTL_USER}\n    ForceCommand \"{agentctl_exe}\" --stdio\n    AllowTcpForwarding no\n    AllowAgentForwarding no\n    PermitTTY no\n    X11Forwarding no\n"
+        "Match User {AGENTCTL_USER}\n    ForceCommand \"{agentctl_exe}\"\n    AllowTcpForwarding no\n    AllowAgentForwarding no\n    PermitTTY no\n    X11Forwarding no\n"
     ))
 }
 

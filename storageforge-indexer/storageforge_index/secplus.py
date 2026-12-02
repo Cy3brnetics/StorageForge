@@ -1375,7 +1375,8 @@ def save_playbook(conn: Conn, body: dict, actor: str) -> dict:
     trigger = str(body.get('trigger') or '')
     if trigger not in TRIGGERS:
         raise ValueError('trigger is one of ' + ', '.join(TRIGGERS))
-    actions = [a for a in ACTIONS if a in (body.get('actions') or [])]
+    seen_act: set[str] = set()
+    actions = [a for a in (body.get('actions') or []) if a in ACTIONS and not (a in seen_act or seen_act.add(a))]
     if not actions:
         raise ValueError('a playbook has to do something')
     c = body.get('conditions') or {}
@@ -1399,15 +1400,30 @@ def delete_playbook(conn: Conn, playbook_id: int):
 
 def event_fields(detail: str) -> dict:
     """The k=v;k=v fields of an event's detail. Playbooks act on them (ban a client, kill a pid), so a value the host observed
-    (a file name, a process name) must not be able to add a field: a JSON detail (Falco) has none, the first of a key stands,
+    (a file name, a process name) must not be able to add a field: a JSON object detail (Falco) has none, the first of a key stands,
     and a client or pid that is not an address or a number is dropped."""
     out: dict = {}
-    if (detail or '').lstrip().startswith('{'):
+    s = (detail or '').lstrip()
+    if s.startswith('{'):
+        return out
+    if s.startswith('['):       # entropy_flagged stores a JSON list of flagged paths (never pid/client)
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list) and arr and isinstance(arr[0], str) and arr[0].startswith('/'):
+                out['path'] = arr[0]
+        except Exception:
+            pass
         return out
     for part in (detail or '').split(';'):
-        k, _, v = part.partition('=')
-        if k in ('path_b64', 'client', 'pid', 'event', 'comm', 'sig', 'severity', 'dest', 'signature_id') and k not in out:
+        k, sep, v = part.partition('=')
+        if sep and k in ('path_b64', 'client', 'pid', 'event', 'comm', 'sig', 'severity', 'dest', 'signature_id') and k not in out:
             out[k] = v
+    if not out:                  # aide_changed stores '; '-joined paths (e.g. 'changed: /etc/passwd; ...')
+        for part in (detail or '').split(';'):
+            cand = part.strip().split()[-1] if part.strip() else ''
+            if cand.startswith('/'):
+                out['path'] = cand
+                break
     if out.get('pid') and not out['pid'].isdigit():
         del out['pid']
     if out.get('client'):
@@ -1449,75 +1465,81 @@ def run_actions(db, conn: Conn, pb: dict, host: str, event: dict, fields: dict) 
     actor = f'playbook:{pb["name"]}'[:60]
     steps, failed = [], []
     actions = pb['actions']
-    brake = [BRAKE[a] for a in actions if a in BRAKE]
-    if brake:
-        client = _client_of(conn, host, event['id'], fields)
-        if client:
-            try:
-                security.clean_target(conn, host, client)
-            except ValueError as exc:       # an exempt, controller or odd address: the other brake steps still run, only the ban is left out
-                steps.append({'step': 'drop', 'status': 'skipped', 'detail': str(exc)[:200]})
-                client = ''
-        out = security.brake(db, conn, {'host': host, 'path': fields.get('path') or '', 'client_ip': client, 'actions': brake, 'mode': 'apply', 'reason': f'{pb["name"]}: {event["summary"]}'[:200], 'minutes': ban_minutes(conn, 2)}, actor)
-        steps += out.get('steps') or []
-        if out.get('error'):
-            failed.append(out['error'])
     handled_file = False
-    if 'kill_proc' in actions and fields.get('pid') and str(fields['pid']).isdigit() and int(fields['pid']) > 1:
-        want_q = 'quarantine_file' in actions and bool(fields.get('path'))
-        k = kill_threat(db, conn, {'host': host, 'pid': int(fields['pid']), 'comm': fields.get('comm') or '', 'path': fields.get('path') or '', 'quarantine': want_q, 'mode': 'apply'}, actor)
-        steps.append({'step': 'kill_proc', 'status': 'ok' if k.get('ok') else 'failed', 'detail': f'pid {fields["pid"]}' + (' + quarantined' if k.get('quarantined') else '')})
-        if not k.get('ok'):
-            failed.append(k.get('error') or 'kill_proc failed')
-        if k.get('quarantined'):
-            handled_file = True
-    if 'quarantine_file' in actions and fields.get('path') and not handled_file:
-        tpath = fields['path']
-        if clamav.is_system_path(tpath):
-            steps.append({'step': 'quarantine_file', 'status': 'skipped', 'detail': f'system path kept: {tpath}'})
-        else:
-            did = clamav.open_detection(conn, host, tpath, fields.get('sig') or 'THREAT:Playbook')
-            if did:
-                q = clamav.quarantine(db, conn, did, actor, allow_system=False, kill_open='kill_proc' in actions)
-                steps.append({'step': 'quarantine_file', 'status': 'ok' if q.get('ok') else 'failed', 'detail': tpath + (f' (killed {q["killed"]})' if q.get('killed') else '')})
-                if not q.get('ok'):
-                    failed.append(q.get('error') or 'quarantine_file failed')
-    if 'drop_fleet' in actions:
-        client = _client_of(conn, host, event['id'], fields)
-        if not client:
-            steps.append({'step': 'drop_fleet', 'status': 'skipped', 'detail': 'no client address known'})
-        else:
-            targets = sorted({r['host'] for r in deploy.access(conn) if r.get('state') == 'ready' and deploy.ready(conn, r['host'])}) or [host]
-            mins = ban_minutes(conn, 2) or 60
-            dropped, bad_hosts = [], []
-            for h in targets:
-                res = security.quarantine(db, conn, {'host': h, 'ip_address': client, 'minutes': mins, 'reason': f'{pb["name"]}: {event["summary"]}'[:200], 'mode': 'apply'}, actor)
-                (dropped if res.get('ok') else bad_hosts).append(h)
-            steps.append({'step': 'drop_fleet', 'status': 'failed' if bad_hosts and not dropped else 'ok', 'detail': f'{client} on {", ".join(dropped)}' if dropped else ', '.join(bad_hosts)})
-            if bad_hosts and not dropped:
-                failed.append(f'drop_fleet failed on {", ".join(bad_hosts)}')
-    if 'stop_workload' in actions:
-        tpath = fields.get('path') or ''
-        if not tpath:
-            steps.append({'step': 'stop_workload', 'status': 'skipped', 'detail': 'no path in event'})
-        else:
-            w = hostaction.run(db, host, sx.stop_workload_script(tpath), ['--apply'], ref='stop-workload', mode='apply', actor=actor, timeout=120)
-            stopped = re.findall(r'^STOPPED_CONTAINER \w+ (\S+)$', w.get('output') or '', re.M)
-            ok = w['status'] in deploy.FINISHED
-            steps.append({'step': 'stop_workload', 'status': 'ok' if ok else 'failed', 'detail': ', '.join(stopped) if stopped else 'no matching container'})
-            if not ok:
-                failed.append('stop_workload failed')
-    if 'airgap' in actions:
-        ag = security.airgap(db, conn, {'host': host, 'enabled': True, 'mode': 'apply'}, actor)
-        steps.append({'step': 'airgap', 'status': 'ok' if ag.get('ok') else 'failed', 'detail': ag.get('error') or 'engaged'})
-        if not ag.get('ok'):
-            failed.append(ag.get('error') or 'airgap failed')
-    if 'measure' in actions:
-        m = security.measure(db, conn, host, actor)
-        steps.append({'step': 'measure', 'status': 'ok' if m.get('ok') else 'failed', 'detail': m.get('error') or ''})
-    if 'notify' in actions:
-        res = alerts.send(alerts.get_setting(conn, 'alerts'), f'{pb["name"]}: {host}', event['summary'], 'crit', {'kind': 'playbook', 'ref': host})
-        steps.append({'step': 'notify', 'status': 'ok', 'detail': '; '.join(res)})
+    brake_done = False
+    for act in actions:
+        if act in BRAKE:
+            if brake_done:
+                continue
+            brake_done = True
+            brake = [BRAKE[a] for a in actions if a in BRAKE]
+            client = _client_of(conn, host, event['id'], fields)
+            if client:
+                try:
+                    security.clean_target(conn, host, client)
+                except ValueError as exc:       # an exempt, controller or odd address: the other brake steps still run, only the ban is left out
+                    steps.append({'step': 'drop', 'status': 'skipped', 'detail': str(exc)[:200]})
+                    client = ''
+            out = security.brake(db, conn, {'host': host, 'path': fields.get('path') or '', 'client_ip': client, 'actions': brake, 'mode': 'apply', 'reason': f'{pb["name"]}: {event["summary"]}'[:200], 'minutes': ban_minutes(conn, 2)}, actor)
+            steps += out.get('steps') or []
+            if out.get('error'):
+                failed.append(out['error'])
+        elif act == 'kill_proc' and fields.get('pid') and str(fields['pid']).isdigit() and int(fields['pid']) > 1:
+            want_q = 'quarantine_file' in actions and bool(fields.get('path')) and not handled_file
+            k = kill_threat(db, conn, {'host': host, 'pid': int(fields['pid']), 'comm': fields.get('comm') or '', 'path': fields.get('path') or '', 'quarantine': want_q, 'mode': 'apply'}, actor)
+            steps.append({'step': 'kill_proc', 'status': 'ok' if k.get('ok') else 'failed', 'detail': f'pid {fields["pid"]}' + (' + quarantined' if k.get('quarantined') else '')})
+            if not k.get('ok'):
+                failed.append(k.get('error') or 'kill_proc failed')
+            if k.get('quarantined'):
+                handled_file = True
+        elif act == 'quarantine_file' and fields.get('path') and not handled_file:
+            tpath = fields['path']
+            if clamav.is_system_path(tpath):
+                steps.append({'step': 'quarantine_file', 'status': 'skipped', 'detail': f'system path kept: {tpath}'})
+            else:
+                did = clamav.open_detection(conn, host, tpath, fields.get('sig') or 'THREAT:Playbook')
+                if did:
+                    q = clamav.quarantine(db, conn, did, actor, allow_system=False, kill_open='kill_proc' in actions)
+                    steps.append({'step': 'quarantine_file', 'status': 'ok' if q.get('ok') else 'failed', 'detail': tpath + (f' (killed {q["killed"]})' if q.get('killed') else '')})
+                    if not q.get('ok'):
+                        failed.append(q.get('error') or 'quarantine_file failed')
+                    handled_file = True
+        elif act == 'drop_fleet':
+            client = _client_of(conn, host, event['id'], fields)
+            if not client:
+                steps.append({'step': 'drop_fleet', 'status': 'skipped', 'detail': 'no client address known'})
+            else:
+                targets = sorted({r['host'] for r in deploy.access(conn) if r.get('state') == 'ready' and deploy.ready(conn, r['host'])}) or [host]
+                mins = ban_minutes(conn, 2) or 60
+                dropped, bad_hosts = [], []
+                for h in targets:
+                    res = security.quarantine(db, conn, {'host': h, 'ip_address': client, 'minutes': mins, 'reason': f'{pb["name"]}: {event["summary"]}'[:200], 'mode': 'apply'}, actor)
+                    (dropped if res.get('ok') else bad_hosts).append(h)
+                steps.append({'step': 'drop_fleet', 'status': 'failed' if bad_hosts and not dropped else 'ok', 'detail': f'{client} on {", ".join(dropped)}' if dropped else ', '.join(bad_hosts)})
+                if bad_hosts and not dropped:
+                    failed.append(f'drop_fleet failed on {", ".join(bad_hosts)}')
+        elif act == 'stop_workload':
+            tpath = fields.get('path') or ''
+            if not tpath:
+                steps.append({'step': 'stop_workload', 'status': 'skipped', 'detail': 'no path in event'})
+            else:
+                w = hostaction.run(db, host, sx.stop_workload_script(tpath), ['--apply'], ref='stop-workload', mode='apply', actor=actor, timeout=120)
+                stopped = re.findall(r'^STOPPED_CONTAINER \w+ (\S+)$', w.get('output') or '', re.M)
+                ok = w['status'] in deploy.FINISHED
+                steps.append({'step': 'stop_workload', 'status': 'ok' if ok else 'failed', 'detail': ', '.join(stopped) if stopped else 'no matching container'})
+                if not ok:
+                    failed.append('stop_workload failed')
+        elif act == 'airgap':
+            ag = security.airgap(db, conn, {'host': host, 'enabled': True, 'mode': 'apply'}, actor)
+            steps.append({'step': 'airgap', 'status': 'ok' if ag.get('ok') else 'failed', 'detail': ag.get('error') or 'engaged'})
+            if not ag.get('ok'):
+                failed.append(ag.get('error') or 'airgap failed')
+        elif act == 'measure':
+            m = security.measure(db, conn, host, actor)
+            steps.append({'step': 'measure', 'status': 'ok' if m.get('ok') else 'failed', 'detail': m.get('error') or ''})
+        elif act == 'notify':
+            res = alerts.send(alerts.get_setting(conn, 'alerts'), f'{pb["name"]}: {host}', event['summary'], 'crit', {'kind': 'playbook', 'ref': host})
+            steps.append({'step': 'notify', 'status': 'ok', 'detail': '; '.join(res)})
     return {'steps': steps, 'failed': failed}
 
 

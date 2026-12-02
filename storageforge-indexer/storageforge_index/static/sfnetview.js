@@ -144,8 +144,42 @@ async function sfnPlan(out) {
   } catch (err) { out.replaceChildren(sfNode('span', { class: 'st-failed' }, sfnErr(err))); }
 }
 
+function sfnDirectory(dir, may) {
+  const box = sfNode('section', { id: 'sfn-directory', class: 'stack', 'aria-labelledby': 'sfn-directory-h' },
+    sfNode('h3', { id: 'sfn-directory-h' }, 'Signed directory & roaming peers'));
+  const doc = dir && dir.directory;
+  const signed = !!(dir && dir.signature && dir.public_key);
+  if (signed && doc) {
+    box.append(sfNode('p', { class: 'small' },
+      `Signed directory seq ${doc.seq} · ${(doc.peers || []).length} peer${(doc.peers || []).length === 1 ? '' : 's'} · expires `,
+      timeEl(doc.expires)));
+  } else {
+    box.append(sfNode('p', { class: 'muted small' }, 'No signed directory yet. Sign the directory so roaming peers can verify and pull updated WireGuard endpoints.'));
+  }
+  const row = sfNode('div', { class: 'row wrap' });
+  if (may) {
+    row.append(sfnAct(signed ? 'Re-sign directory' : 'Sign directory', 'Sign the current peer directory with the controller signing key', async () => {
+      const f = await formDialog({ title: 'Sign SFNet peer directory', body: 'Signs the peer list with ssh-keygen -Y sign so roaming peers can verify endpoints offline.',
+        fields: [{ name: 'hours', label: 'Validity in hours (1–720)', value: '24', inputmode: 'numeric' }], confirm: 'Sign' });
+      if (!f) return false;
+      const ttl = Math.max(3600, Math.min(720 * 3600, (Number(f.hours) || 24) * 3600));
+      await postJSON('/api/sfnet/directory', { ttl });
+      notify('Signed SFNet peer directory.');
+    }, 'btn sm'));
+  }
+  if (signed && can('plans.scripts') && typeof download === 'function') {
+    row.append(button('Download roaming-peer pull script', () => download('/api/sfnet/directory?script=1', 'sfnet-directory-pull.sh'), 'btn ghost sm'));
+  }
+  if (row.childNodes.length) box.append(row);
+  return box;
+}
+
 async function sfnView(content) {
-  const [d, hosts] = await Promise.all([getJSON('/api/sfnet'), getJSON('/api/hosts').then((h) => h.indexed.map((x) => x.hostname).sort()).catch(() => [])]);
+  const [d, hosts, dir] = await Promise.all([
+    getJSON('/api/sfnet'),
+    getJSON('/api/hosts').then((h) => h.indexed.map((x) => x.hostname).sort()).catch(() => []),
+    getJSON('/api/sfnet/directory').catch(() => null),
+  ]);
   const may = can('security.manage');
   const intro = sfNode('p', { class: 'muted' }, 'A WireGuard network of StorageForge\'s own between the hosts you choose, so that what passes between them and the controller is encrypted even on the LAN. '
     + 'It needs no outside service. Each host makes its own key pair, and the private key never leaves it.');
@@ -176,5 +210,5 @@ async function sfnView(content) {
       live.length ? infTable(['Member', 'Address', 'State', 'Public key', 'Peers', 'Called at', 'Actions'], live.map((m) => sfnMemberRow(d, m, may)))
         : sfNode('p', { class: 'muted' }, 'No member yet.'),
       sfNode('p', { class: 'muted small' }, 'A state comes from the last reading of each host. A peer is confirmed when the host holds its key with the address it should carry.')),
-    plan, may ? sfnAdd(d, hosts) : null, sfnController(d, may));
+    plan, may ? sfnAdd(d, hosts) : null, sfnController(d, may), sfnDirectory(dir, may));
 }

@@ -591,7 +591,7 @@ class Client:
         if self.sent >= self.budget:
             raise ApiError(f'this read reached its limit of {self.budget} requests: the rest was not read')
         url = self.path_of(path, params if method == 'GET' else query)
-        body = json.dumps(params if params is not None else {}).encode() if method != 'GET' else None
+        body = json.dumps(params if params is not None else {}).encode() if (method != 'GET' and (params is not None or method != 'DELETE')) else None
         tries = RETRIES if reading else 0
         attempt = redirects = 0
         while attempt <= tries:
@@ -653,13 +653,16 @@ class Client:
     def get(self, path: str, **params) -> str:
         return self.request('GET', path, params)
 
-    def act(self, path: str, body: dict, action: str, query: dict | None = None) -> str:
-        """A POST that changes something on the platform, for one action a person turned on for this connection (set_actions, which
-        takes keys.manage). request() refuses it when the connection's action list does not hold that action, and sends it once: a write
-        is never retried, since a retry after an answer that was lost could make a second of what the first made."""
+    def act(self, path: str, body: dict | None, action: str, query: dict | None = None, *, method: str = 'POST') -> str:
+        """A write request (POST, PUT or DELETE) that changes something on the platform, for one action a person turned on for this
+        connection (set_actions, which takes keys.manage). request() refuses it when the connection's action list does not hold that
+        action, and sends it once: a write is never retried, since a retry after an answer that was lost could make a second of what
+        the first made."""
         if not action:
             raise ReadOnly(f'{self.row["name"]} is read-only: a write names the action it is for')
-        return self.request('POST', path, body, action=action, query=query)
+        if method not in ('POST', 'PUT', 'DELETE'):
+            raise ApiError(f'unsupported write method {method!r}')
+        return self.request(method, path, body, action=action, query=query)
 
     def post_read(self, path: str, params: dict | None = None) -> str:
         """A read the platform takes as a POST (Komodo): refused by request() unless the path is one of the platform's reading paths."""

@@ -308,7 +308,7 @@ t_disk_image() { local src=$1 dest=$2 fmt=${3:-qcow2} fix_boot=${4:-1} snap=""
   [[ -n $snap ]] && { lvremove -f -- "$snap" >/dev/null 2>&1 || true; }
   mv -f -- "$dest.sf-part" "$dest" || { conflict "could not move the finished image into place at $dest"; return 0; }
   if [[ $fix_boot == 1 ]] && command -v virt-customize >/dev/null; then
-    virt-customize -a "$dest" --run-command "command -v dracut >/dev/null && dracut -f --add-drivers virtio_blk || true" >/dev/null 2>&1 || true
+    virt-customize -a "$dest" --run-command 'if command -v dracut >/dev/null; then dracut -f --add-drivers "virtio_blk virtio_scsi"; elif command -v update-initramfs >/dev/null; then printf "%s\n" virtio_blk virtio_scsi >> /etc/initramfs-tools/modules && update-initramfs -u -k all; elif command -v mkinitcpio >/dev/null; then mkinitcpio -P; fi' >/dev/null 2>&1 || true
   fi
   ok "wrote $dest ($fmt)"
 }
@@ -330,7 +330,7 @@ def _check_disk_image(conn, c, h, p, say):
     if not dest.startswith('/'):
         say('crit', 'dest must be an absolute file path')
     elif p.get('fix_boot'):
-        say('note', 'reads from a snapshot when possible and updates virtio initramfs/fstab for VM boot')
+        say('note', 'reads from an LVM snapshot when possible and runs virt-customize to add virtio initramfs drivers (dracut, update-initramfs or mkinitcpio)')
 
 
 def _ansible_phase7(fn: str, args: tuple):

@@ -1051,8 +1051,11 @@ impl State {
     }
 
     /// A challenge for a FIDO2 assertion: random, good once and for CHALLENGE_SECS.
+    /// Allowed during lockdown so a security key can answer `unlock` with a fresh challenge.
     fn challenge(&mut self) -> Answer {
-        self.kek()?;
+        if !self.lockdown {
+            self.kek()?;
+        }
         let now = Instant::now();
         self.challenges.retain(|_, until| *until > now);
         if self.challenges.len() >= MAX_CHALLENGES {
@@ -1486,7 +1489,7 @@ impl State {
             op: String,
         }
         let Ok(Op { op }) = Op::deserialize(v) else { return bad("a request is an object with an op") };
-        if self.lockdown && op != "status" && op != "unlock" {
+        if self.lockdown && op != "status" && op != "unlock" && op != "challenge" {
             return no("lockdown", "the enclave is locked down after repeated bad requests: unlock it again");
         }
         match op.as_str() {

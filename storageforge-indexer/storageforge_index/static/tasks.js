@@ -139,9 +139,11 @@ function tkHead() {
       { label: 'Run now', run: async () => { if (await confirmDialog({ title: `Run “${t.name}” on ${t.host} now?`, body: 'This makes its changes for real.', confirm: 'Run now', danger: true })) go('apply', { run: true }, 'run'); } },
       '-', { label: 'Uninstall', danger: true, disabled: !inst.length, run: () => go('apply', { remove: true }, 'uninstall') }], r.left, r.bottom + 4, ev.currentTarget);
   };
+  const timeout = el('input', { type: 'number', min: 0, max: 14400, style: 'width:80px', 'aria-label': 'Timeout (minutes, 0=none)',
+    value: String(t.timeout_min || 0), onchange: () => tkEdit(() => { t.timeout_min = Math.max(0, Number(timeout.value) || 0); }, false) });
   return el('header', { class: 'tkhead' },
     el('div', { class: 'row' }, name,
-      field('Runs on', host), field('When', el('span', { class: 'row nowrap' }, sched, custom))),
+      field('Runs on', host), field('When', el('span', { class: 'row nowrap' }, sched, custom)), field('Timeout (min)', timeout)),
     el('div', { class: 'row' },
       el('span', { id: 'tkstate', class: 'small' }),
       el('span', { class: 'grow' }),

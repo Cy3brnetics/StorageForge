@@ -550,7 +550,9 @@ function fmPanZoom() {                     // pans and zooms as Topology and the
     pannable: (t) => !t.closest('.fmrow, .hit'),
     moved: () => { FM.moved = true; },
     tap: () => { if (FM.sel) { FM.sel = null; fmMark(); fmPanel(); } } });
-  new ResizeObserver(() => { if (fmActive() && !FM.moved && FM.size) fmFit(); }).observe(box);
+  if (FM.ro) FM.ro.disconnect();
+  FM.ro = new ResizeObserver(() => { if (fmActive() && !FM.moved && FM.size) fmFit(); });
+  FM.ro.observe(box);
 }
 function fmBar() {
   const choice = (label, value, options, fn) => {

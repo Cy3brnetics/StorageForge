@@ -283,23 +283,25 @@ function renderScheduler() {
     new Option('Storage Task (blocks)', 'task'),
     new Option('Change Plan (folders/mounts/drives)', 'change'),
     new Option('Move Plan (rsync data move)', 'move'),
-    new Option('Shares (NFS / SMB design)', 'shares'),
-    new Option('Host scan', 'scan'),
+    new Option('Shares (design)', 'shares'),
     new Option('Command (shell script/command)', 'command')
   );
-  typeSel.value = cur.task_type || 'task';
+  typeSel.value = cur.task_type === 'scan' ? 'task' : (cur.task_type || 'task');
 
   const refBox = el('div', { class: 'stack' });
   let getRefValue = () => cur.task_ref || '';
+  let syncCmdOnly = () => {};
 
   function renderRefPicker() {
     refBox.replaceChildren();
     const t = typeSel.value;
+    syncCmdOnly();
     if (t === 'task' && SCH.tasks.length) {
       const s = el('select', {});
       s.append(new Option('— Select a Storage Task —', ''));
-      for (const x of SCH.tasks) s.append(new Option(`${x.name} (${x.host || 'any host'})`, x.slug || String(x.id)));
-      s.value = cur.task_ref || '';
+      for (const x of SCH.tasks) s.append(new Option(`${x.name} (${x.host || 'any host'})`, String(x.id)));
+      const matched = SCH.tasks.find((x) => String(x.id) === String(cur.task_ref || '') || x.slug === cur.task_ref || x.name === cur.task_ref);
+      s.value = matched ? String(matched.id) : '';
       getRefValue = () => s.value.trim();
       refBox.append(el('label', { class: 'field col' }, text('span', 'Storage Task'), s));
     } else if (t === 'change' && SCH.changes.length) {
@@ -357,6 +359,15 @@ function renderScheduler() {
   const userIn = el('input', { type: 'text', value: cfg.user || 'root' });
   const envArea = el('textarea', { class: 'mono', rows: 2, placeholder: 'RESTIC_REPOSITORY=/srv/backup\nBORG_PASSPHRASE=...' });
   envArea.value = fmtEnvLines(cfg.env);
+  const userWrap = el('label', { class: 'field col grow' }, text('span', 'Run as User (Command only)'), userIn);
+  const envWrap = el('label', { class: 'field col' }, text('span', 'Environment Variables (Command only, KEY=VALUE per line)'), envArea);
+  syncCmdOnly = () => {
+    const isCmd = typeSel.value === 'command';
+    userWrap.hidden = !isCmd;
+    envWrap.hidden = !isCmd;
+    if (!isCmd) { userIn.value = 'root'; envArea.value = ''; }
+  };
+  syncCmdOnly();
 
   // Verification controls
   const vPolicySel = el('select', {},
@@ -488,7 +499,7 @@ function renderScheduler() {
         el('div', { class: 'row wrap' },
           el('label', { class: 'field col grow' }, text('span', 'Timeout (sec, 0=none)'), timeoutIn),
           el('label', { class: 'field col grow' }, text('span', 'Random Jitter (sec)'), jitterIn),
-          el('label', { class: 'field col grow' }, text('span', 'Run as User'), userIn)
+          userWrap
         ),
         el('div', { class: 'row wrap' },
           el('label', { class: 'field col grow' }, text('span', 'Retries on failure'), retriesIn),
@@ -500,7 +511,7 @@ function renderScheduler() {
           el('label', { class: 'field col grow' }, text('span', 'I/O Class'), ioniceSel),
           el('label', { class: 'field col grow' }, text('span', 'I/O Priority (0..7)'), ionicePrioIn)
         ),
-        el('label', { class: 'field col' }, text('span', 'Environment Variables (KEY=VALUE per line)'), envArea)
+        envWrap
       )
     ),
     el('div', { class: 'row end' },

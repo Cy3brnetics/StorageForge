@@ -205,8 +205,10 @@ async function hlSearch(more) {
     document.getElementById('hl-more').hidden = !hasMore;
     const shown = lines.querySelectorAll('li').length;
     document.getElementById('hl-count').textContent = rows.length || more ? `${hlPlural(shown, 'line')} shown, newest first${hasMore ? '. Older ones follow.' : ''}` : '';
-    const file = hlQuery(); file.set('format', 'csv');
-    document.getElementById('hl-export').href = `/api/hostlogs/export?${file}`;
+    for (const [id, fmt] of [['hl-export', 'csv'], ['hl-export-json', 'json'], ['hl-export-text', 'text']]) {
+      const a = document.getElementById(id);
+      if (a) { const file = hlQuery(); file.set('format', fmt); a.href = `/api/hostlogs/export?${file}`; }
+    }
   } catch (err) {
     if (!fresh()) return;
     lines.replaceChildren(hlEl('li', { class: 'muted' }, err.message));
@@ -562,11 +564,27 @@ async function hlRules() {
                    r.text !== '*' ? `text ${r.text}` : ''].filter(Boolean).join(' · ');
     const edit = hlEl('button', { type: 'button', class: 'btn ghost sm' }, 'Change');
     edit.addEventListener('click', async () => {
+      const baseFields = [
+        { name: 'threshold', label: 'Lines', value: r.threshold, inputmode: 'numeric', validate: hlNum(1, 1000000, 'Lines') },
+        { name: 'minutes', label: 'Within how many minutes', value: Math.round(r.window_secs / 60), inputmode: 'numeric', validate: hlNum(5, 10080, 'The window') },
+        { name: 'level', label: 'Raises: crit, warn or info', value: r.level, validate: (v) => (['crit', 'warn', 'info'].includes(v) ? '' : 'One of crit, warn, info') },
+      ];
+      const customFields = r.builtin ? [] : [
+        { name: 'name', label: 'Name', value: r.name, required: true, maxlength: 100 },
+        { name: 'host', label: 'Host pattern (* for all)', value: r.host || '*', maxlength: 200 },
+        { name: 'unit', label: 'Unit', value: r.unit || '*', maxlength: 600 },
+        { name: 'program', label: 'Program', value: r.program || '*', maxlength: 600 },
+        { name: 'min_level', label: 'Lowest level', value: r.min_level || 'warning', validate: (v) => (['emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug'].includes(v) ? '' : 'One of emerg, alert, crit, err, warning, notice, info, debug') },
+        { name: 'text', label: 'Text pattern', value: r.text || '*', maxlength: 600 },
+        { name: 'note', label: 'Note (optional)', value: r.note || '', maxlength: 500 },
+      ];
       const f = await formDialog({ title: r.name, body: r.builtin ? 'A built-in rule: what it matches is StorageForge\'s, and follows the release. How many lines, in how long, and how loud are yours.' : means,
-        fields: [{ name: 'threshold', label: 'Lines', value: r.threshold, inputmode: 'numeric', validate: hlNum(1, 1000000, 'Lines') },
-                 { name: 'minutes', label: 'Within how many minutes', value: Math.round(r.window_secs / 60), inputmode: 'numeric', validate: hlNum(5, 10080, 'The window') },
-                 { name: 'level', label: 'Raises: crit, warn or info', value: r.level, validate: (v) => (['crit', 'warn', 'info'].includes(v) ? '' : 'One of crit, warn, info') }] });
-      if (f) again(() => api(`/api/hostlogs/rules/${r.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...r, threshold: Number(f.threshold), window_secs: Number(f.minutes) * 60, level: f.level }) }));
+        fields: [...customFields, ...baseFields] });
+      if (f) again(() => api(`/api/hostlogs/rules/${r.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        ...r,
+        ...(r.builtin ? {} : { name: f.name, host: f.host || '*', unit: f.unit || '*', program: f.program || '*', min_level: f.min_level, text: f.text || '*', note: f.note || '' }),
+        threshold: Number(f.threshold), window_secs: Number(f.minutes) * 60, level: f.level,
+      }) }));
     });
     const del = hlEl('button', { type: 'button', class: 'btn ghost sm' }, 'Delete');
     del.addEventListener('click', async () => { if (await confirmDialog({ title: `Delete the rule "${r.name}"?`, confirm: 'Delete', danger: true })) again(() => api(`/api/hostlogs/rules/${r.id}`, { method: 'DELETE' })); });
@@ -580,14 +598,16 @@ async function hlRules() {
 document.getElementById('hl-rules-box').addEventListener('toggle', (ev) => { if (ev.target.open) hlRules(); });
 document.getElementById('hl-rule-new').addEventListener('click', async () => {
   const f = await formDialog({ title: 'New log rule', body: 'A pattern is text with * for anything and | between alternatives. Leave a field empty for any.',
-    fields: [{ name: 'name', label: 'Name', required: true, maxlength: 100 }, { name: 'text', label: 'Text in the line', placeholder: '*PANIC*|*assertion failed*', maxlength: 600 },
+    fields: [{ name: 'name', label: 'Name', required: true, maxlength: 100 }, { name: 'host', label: 'Host pattern (* for any)', value: '*', maxlength: 200 },
+             { name: 'text', label: 'Text in the line', placeholder: '*PANIC*|*assertion failed*', maxlength: 600 },
              { name: 'unit', label: 'Unit', placeholder: 'smbd', maxlength: 600 }, { name: 'program', label: 'Program, as journald saw it', placeholder: 'smbd', maxlength: 600 },
              { name: 'min_level', label: 'Lowest level', value: 'warning', validate: (v) => (['emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug'].includes(v) ? '' : 'One of emerg, alert, crit, err, warning, notice, info, debug') },
              { name: 'threshold', label: 'Lines', value: 1, inputmode: 'numeric', validate: hlNum(1, 1000000, 'Lines') },
              { name: 'minutes', label: 'Within how many minutes', value: 60, inputmode: 'numeric', validate: hlNum(5, 10080, 'The window') },
-             { name: 'level', label: 'Raises: crit, warn or info', value: 'warn', validate: (v) => (['crit', 'warn', 'info'].includes(v) ? '' : 'One of crit, warn, info') }], confirm: 'Add the rule' });
+             { name: 'level', label: 'Raises: crit, warn or info', value: 'warn', validate: (v) => (['crit', 'warn', 'info'].includes(v) ? '' : 'One of crit, warn, info') },
+             { name: 'note', label: 'Note (optional)', maxlength: 500 }], confirm: 'Add the rule' });
   if (!f) return;
-  try { await postJSON('/api/hostlogs/rules', { name: f.name, text: f.text || '*', unit: f.unit || '*', program: f.program || '*', min_level: f.min_level, threshold: Number(f.threshold), window_secs: Number(f.minutes) * 60, level: f.level }); }
+  try { await postJSON('/api/hostlogs/rules', { name: f.name, host: f.host || '*', text: f.text || '*', unit: f.unit || '*', program: f.program || '*', min_level: f.min_level, threshold: Number(f.threshold), window_secs: Number(f.minutes) * 60, level: f.level, note: f.note || '' }); }
   catch (e) { notify(e.message, 'error'); }
   hlRules();
 });
@@ -622,11 +642,13 @@ async function hlNcEdit(s = null) {
     body: 'Only packets from exactly this address and port are taken, and stored as the host\'s lines. UDP has no signature: anyone who can send from this address can write in the host\'s name.',
     fields: [...(s ? [] : [{ name: 'host', label: 'Host', required: true, maxlength: 200 }]),
              { name: 'address', label: 'The address it sends from', value: s ? s.address : '', required: true, maxlength: 64, placeholder: '10.42.0.7' },
-             { name: 'port', label: 'The port it sends from', value: String(s ? s.port : HL.ncDefault || 6665), inputmode: 'numeric', validate: hlNum(1, 65535, 'The port') }],
+             { name: 'port', label: 'The port it sends from', value: String(s ? s.port : HL.ncDefault || 6665), inputmode: 'numeric', validate: hlNum(1, 65535, 'The port') },
+             { name: 'enabled', label: 'Enabled (yes or no)', value: s && !s.enabled ? 'no' : 'yes', validate: (v) => (['yes', 'no'].includes(v.toLowerCase()) ? '' : 'yes or no') },
+             { name: 'note', label: 'Note (optional)', value: s ? (s.note || '') : '', maxlength: 300 }],
     confirm: s ? 'Save' : 'Add' });
   if (!f) return;                                  // cancelled: nothing changed, so nothing is drawn again
   const host = s ? s.host : f.host.trim();
-  try { await api(`/api/hostlogs/netconsole/${encodeURIComponent(host)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: f.address.trim(), port: Number(f.port), enabled: s ? s.enabled : true }) }); }
+  try { await api(`/api/hostlogs/netconsole/${encodeURIComponent(host)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: f.address.trim(), port: Number(f.port), enabled: f.enabled.toLowerCase() !== 'no', note: f.note || '' }) }); }
   catch (e) { notify(e.message, 'error'); return; }
   hlNetconsole();
 }

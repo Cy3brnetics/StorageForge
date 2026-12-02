@@ -194,10 +194,12 @@ def take_over(conn: Conn, jid: str, actor: str, *, key_secret: str | None = None
     if schedule not in moves.SCHEDULES and not moves.CALENDAR_RE.fullmatch(schedule):
         notes.append(f'its schedule "{schedule}" is not a systemd calendar time: the step runs daily')
         schedule = 'daily'
-    excludes = [x for x in spec.get('excludes') or [] if isinstance(x, str) and moves.EXCLUDE_RE.fullmatch(x)] if spec['tool'] == 'borg' else []
+    excludes = [x for x in spec.get('excludes') or [] if isinstance(x, str) and moves.EXCLUDE_RE.fullmatch(x)] if spec['tool'] in ('borg', 'restic') else []
     notes.append('the new jobs\' retention looks only at their own snapshots: what the old backup saved stays in the repository as it is')
     opts = {'tool': spec['tool'], 'repo_kind': target['repo_kind'], 'keep': keep, 'schedule': schedule, 'takeover': jid,
             **({'key_secret': key_secret} if key_secret else {}), **({'key_file': key_file} if key_file else {})}
+    if spec.get('compression') and spec['compression'] in backuptools.COMPRESS.get(spec['tool'], ()):
+        opts['compress'] = spec['compression']
     if target['repo_kind'] == 'backend':
         opts.update(backend=target['backend'], backend_where=target['backend_where'], credentials=list(credentials or []))
     steps = [{'id': f's{i}', 'method': 'backup', 'note': f'taken over from {host}: {j["name"]}', 'src': {'host': host, 'path': f},

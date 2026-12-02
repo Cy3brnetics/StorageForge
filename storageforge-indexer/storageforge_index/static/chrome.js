@@ -118,7 +118,7 @@ const SF_PAGES = [
 ];
 
 // the steps of a plan live in the main page's rail: one way in from here, under one name each
-const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', 'plans.view']];
+const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', 'deploy.view']];
 const SF_SEARCH_PAGE = ['search', '/search', 'File search', 'search.files'];
 
 /* Links to Host Logs (/logs), shared across Topology, Details, Notifications and /manage. */

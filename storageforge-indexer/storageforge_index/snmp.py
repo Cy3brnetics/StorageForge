@@ -183,10 +183,12 @@ def collect(host: str, port: int = 161, secret: dict | None = None, runner=None)
     community = str(s.get('community') or s.get('password') or 'public')
     target = f'{host}:{int(port)}' if port and int(port) != 161 else host
     base = [exe, '-v2c', '-c', community, '-On', '-t', '3', '-r', '1', target]
-    if s.get('username') and s.get('auth_pass'):
-        base = [exe, '-v3', '-u', str(s['username']), '-l', 'authPriv' if s.get('priv_pass') else 'authNoPriv',
-                '-a', str(s.get('auth_proto') or 'SHA'), '-A', str(s['auth_pass']),
-                *(['-x', str(s.get('priv_proto') or 'AES'), '-X', str(s['priv_pass'])] if s.get('priv_pass') else []),
+    auth_pass = s.get('auth_pass') or (s.get('password') if s.get('username') else None)
+    priv_pass = s.get('priv_pass') or s.get('enable') or None
+    if s.get('username') and auth_pass:
+        base = [exe, '-v3', '-u', str(s['username']), '-l', 'authPriv' if priv_pass else 'authNoPriv',
+                '-a', str(s.get('auth_proto') or 'SHA'), '-A', str(auth_pass),
+                *(['-x', str(s.get('priv_proto') or 'AES'), '-X', str(priv_pass)] if priv_pass else []),
                 '-On', '-t', '3', '-r', '1', target]
     sections = {}
     for key, oid in COMMANDS.items():

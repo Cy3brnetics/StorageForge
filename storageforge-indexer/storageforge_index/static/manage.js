@@ -132,22 +132,61 @@ async function viewDevices(box) {
     try { kids.push(await deviceCard(MG.device)); } catch (err) { kids.push(el('p', { class: 'bad' }, err.message)); }
   }
   kids.push(el('div', { class: 'mg-card' }, el('h2', {}, 'Devices'), list.devices.length ? table(['Name', 'System', 'Address', 'Through', 'Last read', ''], list.devices.map((d) => [d.name, d.label, `${d.address}:${d.port}`, el('span', {}, d.transport === 'telnet' ? el('span', { class: 'chip bad' }, 'Telnet, unencrypted') : 'SSH', d.legacy ? el('span', { class: 'chip warn' }, 'old ciphers') : null), d.last_error ? el('span', { class: 'bad' }, d.last_error.slice(0, 80)) : when(d.last_read_at), btn('Open', (ev) => { ev.stopPropagation(); MG.device = d.name; setView('devices'); })]), (i) => { MG.device = list.devices[i].name; setView('devices'); }) : el('p', { class: 'muted' }, 'No devices yet. Add one below.')));
-  if (can('devices.manage')) kids.push(addForm());
+  let credNames = [];
+  if (can('keys.view') || can('devices.manage')) {
+    try {
+      const cr = await call('/api/devices/credentials');
+      const creds = cr.credentials || [];
+      credNames = creds.map((c) => c.name);
+      kids.push(credentialsCard(creds));
+    } catch { /* no keys.view */ }
+  }
+  if (can('devices.manage')) kids.push(addForm(credNames));
   box.replaceChildren(...kids);
 }
 
-function addForm() {
+function credentialsCard(creds) {
+  const rows = creds.length ? table(['Name', 'Username', 'Enable / Priv', ''], creds.map((c) => [
+    c.name, c.username || '(community / none)', c.has_enable ? 'set' : '—',
+    can('keys.manage') ? btn('Remove', async () => {
+      if (!(await confirmDialog({ title: `Remove credential ${c.name}?`, confirm: 'Remove', danger: true, body: 'Devices naming this credential will stop using it until replaced.' }))) return;
+      await call(`/api/devices/credentials/${encodeURIComponent(c.name)}`, 'DELETE');
+      setView('devices');
+    }, 'danger') : null,
+  ])) : el('p', { class: 'muted small' }, 'No stored device credentials yet. Needed for password/Telnet/SNMP devices; SSH devices can use vault key bindings.');
+  const addBox = [];
+  if (can('keys.manage')) {
+    const cname = el('input', { placeholder: 'sw-read', 'aria-label': 'Credential name' });
+    const cuser = el('input', { placeholder: 'admin (blank for SNMPv2c)', 'aria-label': 'Username' });
+    const cpass = el('input', { type: 'password', placeholder: 'password or SNMP community', 'aria-label': 'Password' });
+    const cenable = el('input', { type: 'password', placeholder: 'optional (Cisco enable / SNMPv3 priv)', 'aria-label': 'Enable or priv password' });
+    const cmsg = el('p', { class: 'small muted' });
+    const fld = (label, input) => el('label', { class: 'fld' }, label, input);
+    addBox.push(el('div', { class: 'mg-row', style: 'margin-top:8px' }, fld('Name', cname), fld('Username', cuser), fld('Password / Community', cpass), fld('Enable / Priv', cenable),
+      btn('Save credential', async () => {
+        try {
+          await call('/api/devices/credentials', 'POST', { name: cname.value.trim(), username: cuser.value.trim(), password: cpass.value, enable: cenable.value || null });
+          cpass.value = ''; cenable.value = '';
+          setView('devices');
+        } catch (err) { cmsg.textContent = err.message; cmsg.className = 'small bad'; }
+      }, 'pri')), cmsg);
+  }
+  return el('details', { class: 'mg-card' }, el('summary', {}, el('b', {}, `Stored device credentials (${creds.length})`)), rows, ...addBox);
+}
+
+function addForm(credNames = []) {
   const name = el('input', { placeholder: 'gw-01', 'aria-label': 'Name' });
   const address = el('input', { placeholder: '10.0.0.1', 'aria-label': 'Address', value: MG.addAddress || '' });
   const platform = el('select', { 'aria-label': 'System' }, Object.entries(MG.platforms).map(([k, v]) => el('option', { value: k }, v)));
   const transport = el('select', { 'aria-label': 'Through' }, el('option', { value: 'default' }, 'SSH'), el('option', { value: 'cli' }, 'SSH terminal'), el('option', { value: 'telnet' }, 'Telnet'));
   const user = el('input', { placeholder: 'from the key binding', 'aria-label': 'Read as' });
-  const cred = el('input', { placeholder: 'none: use a key', 'aria-label': 'Stored credential' });
+  const cred = el('input', { placeholder: 'none: use a key', 'aria-label': 'Stored credential', list: 'mg-creds-dl' });
+  const credDl = el('datalist', { id: 'mg-creds-dl' }, credNames.map((n) => el('option', { value: n })));
   const wan = el('input', { placeholder: 'worked out from its default route', 'aria-label': 'WAN interfaces' });
   const legacy = el('input', { type: 'checkbox', 'aria-label': 'Old SSH ciphers' });
   const msg = el('p', { class: 'small muted' }, 'Reading uses the `scan` key binding for this address, changing uses the `deploy` one: bind a read-only account to the first.');
   const fld = (label, input) => el('label', { class: 'fld' }, label, input);
-  return el('div', { class: 'mg-card' }, el('h2', {}, 'Add a device'), el('div', { class: 'mg-row' }, fld('Name', name), fld('Address', address), fld('System', platform), fld('Through', transport), fld('Read as', user), fld('Stored credential', cred), fld('WAN interfaces', wan), fld('Old SSH ciphers', legacy),
+  return el('div', { class: 'mg-card' }, el('h2', {}, 'Add a device'), el('div', { class: 'mg-row' }, fld('Name', name), fld('Address', address), fld('System', platform), fld('Through', transport), fld('Read as', user), fld('Stored credential', cred), credDl, fld('WAN interfaces', wan), fld('Old SSH ciphers', legacy),
     btn('Add', async () => {
       try {
         const d = await call('/api/devices', 'POST', { name: name.value.trim(), address: address.value.trim(), platform: platform.value, transport: transport.value, username: user.value.trim() || null, credential: cred.value.trim() || null, wan: wan.value.split(/[\s,]+/).filter(Boolean), legacy: legacy.checked });

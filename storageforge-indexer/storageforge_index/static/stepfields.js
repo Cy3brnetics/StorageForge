@@ -32,9 +32,15 @@ function stepFields(spec, values, { type = '', host = '', preset = {}, pickPath 
       }
     } else if (f.kind === 'choice') {
       input = el('select', {}, ...f.options.map((o) => new Option(o || '(none)', o))); input.value = v || f.options[0];
+    } else if (f.kind === 'lines') {
+      input = el('textarea', { class: 'mono', rows: 6, placeholder: f.placeholder || '', autocomplete: 'off', spellcheck: 'false' });
+      input.value = v;
     } else {
       const defPh = f.kind === 'confirm' ? (preset[spec.confirm_of || 'device'] || preset.device || preset.disk || preset.partition || preset.path || 'e.g. /dev/sdc') : '';
-      input = el('input', { type: 'text', class: ['path', 'device', 'devices', 'dataset', 'zfs-snapshot', 'name', 'size', 'host', 'spec', 'options', 'confirm', 'vmname', 'url', 'sha', 'sizes', 'pubkey', 'names'].includes(f.kind) ? 'mono' : '',
+      const monoKinds = ['path', 'device', 'devices', 'dataset', 'zfs-snapshot', 'name', 'size', 'host', 'spec', 'options', 'confirm', 'vmname', 'url', 'sha', 'sizes', 'pubkey', 'names',
+        'cidr', 'cidrs', 'ipv4', 'iface', 'port', 'ports', 'endpoint', 'sysctl', 'wgkey', 'image', 'publish', 'binds', 'vmid', 'pveip', 'pvetemplate', 'pveiso', 'xouuid', 'truenasvm',
+        'cloudinit', 'tvalues', 'secret', 'unit', 'mkfs', 'btrfs-device', 'vmdisks', 'vmnics', 'dhcprange', 'osinfo', 'dockersize', 'httpsurls', 'job'];
+      input = el('input', { type: 'text', class: monoKinds.includes(f.kind) ? 'mono' : '',
                             placeholder: f.placeholder || defPh, autocomplete: 'off', spellcheck: 'false' });
       input.value = v;
     }

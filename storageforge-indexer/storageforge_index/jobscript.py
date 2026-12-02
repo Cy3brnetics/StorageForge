@@ -1200,10 +1200,14 @@ backup_retention() { # after a saved snapshot: this job's retention, and the spa
     msg+=", ${n:-0} snapshot(s) deleted by retention"
     [[ $PRUNE == weekly ]] || return 0  # forget --prune, or prune and compact, gave the space back already
   fi
-  [[ -n $(find "$BK_STATE/pruned" -mmin -10080 2>/dev/null) ]] && return 0
+  if [[ $TOOL == kopia && $PRUNE == with-retention ]]; then
+    :
+  else
+    [[ -n $(find "$BK_STATE/pruned" -mmin -10080 2>/dev/null) ]] && return 0
+  fi
   out=$(bk prune 2>&1) || rc=$?
   if ((rc == 0)); then mkdir -p -- "$BK_STATE" && touch -- "$BK_STATE/pruned"; msg+=", space given back"
-  elif [[ $TOOL == kopia ]]; then msg+=" (Kopia's full maintenance is left to the repository's owner)"; rc=0
+  elif [[ $TOOL == kopia && $out == *"maintenance must be run by"* ]]; then msg+=" (Kopia's full maintenance is left to the repository's owner)"; rc=0
   else msg+="; giving space back failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')"; fi
   return "$rc"
 }
@@ -1246,7 +1250,8 @@ backup_verify() { # the tool's check of the repository, as a verify run
   backup_reach || { report 8 "$BK_WHY"; exit 8; }
   why=$(backup_connect) || { report 3 "$why"; exit 3; }
   out=$(bk check 2>&1) || rc=$?
-  if ((rc == 0)); then report 0 "the $TOOL repository at $REPO checks out$( ((CHECK_DATA)) && printf ', with %s%% of its data read' "$CHECK_DATA")"
+  local pct=$CHECK_DATA; [[ $TOOL == borg && $CHECK_DATA -gt 0 ]] && pct=100
+  if ((rc == 0)); then report 0 "the $TOOL repository at $REPO checks out$( ((CHECK_DATA)) && printf ', with %s%% of its data read' "$pct")"
   else report "$rc" "$TOOL check failed (exit $rc): $(tail -n 3 <<<"$out" | tr '\n' ' ')"; fi
   exit "$rc"
 }

@@ -176,7 +176,13 @@ async function infWorkloads(content) {
     if (!captures.length) return text('p', 'No saved captures.', 'muted small');
     return infTable(['Host', 'Workload', 'Capture', 'Drift', 'Definition'], captures.map((c) => [
       c.host, `${c.runtime} · ${c.name}`, infWhen(c.captured_at), infCaptureDrift(c),
-      button('Download ' + c.format, () => download(`/api/workloads/captures/${c.id}?raw=1`, c.name + INF_CAPTURE_SUFFIX[c.format]), 'btn sm'),
+      el('div', { class: 'row wrap' },
+        button('Download ' + c.format, () => download(`/api/workloads/captures/${c.id}?raw=1`, c.name + INF_CAPTURE_SUFFIX[c.format]), 'btn sm'),
+        can('plans.edit') ? button('Forget', async () => {
+          if (!(await confirmDialog({ title: `Forget saved capture of ${c.name}?`, body: 'Removes the saved definition and stops tracking drift for it. Nothing on the host changes.', confirm: 'Forget', danger: true }))) return;
+          try { await api(`/api/workloads/captures/${c.id}`, { method: 'DELETE' }); notify(`Forgot capture of ${c.name}.`); loadInfra(); }
+          catch (err) { notify(err.message, 'error'); }
+        }, 'btn ghost sm danger') : null),
     ]));
   })];
   if (can('plans.view') && can('plans.scripts')) sections.push(infWorkloadSection('Export a change plan', async () => {
@@ -260,12 +266,19 @@ function infWorkloadApi(w) {
 
 /* Proxmox-style container / LXC guest summary & control card */
 function infGuest(panel, host, w) {
-  const edit = typeof openTask === 'function' && can('plans.edit') && host && w.source !== 'api' && ['docker', 'podman', 'incus'].includes(w.runtime);
+  const rootless = w.runtime === 'podman' && !!w.user;
+  const definedOnly = w.state === 'defined';
+  const edit = typeof openTask === 'function' && can('plans.edit') && host && w.source !== 'api' && !rootless && !definedOnly && ['docker', 'podman', 'incus'].includes(w.runtime);
   const stage = (label, action, cls = 'btn sm') => button(label, () => openTask('workload-action', host, { runtime: w.runtime, name: w.name, action }), cls);
   const head = el('div', { class: 'row wrap' }, el('b', { class: 'mono' }, w.name), text('span', w.state || '?', INF_VM_STATE[w.state] || ''),
     text('span', `${w.runtime} · ${w.kind}${w.user ? ` (${w.user})` : ''}`, 'muted small'),
     button('Close', () => panel.replaceChildren(), 'btn ghost sm'));
   const kids = [head, infWorkloadApi(w), infCaptureControls(w)];
+  if (rootless) {
+    kids.push(text('p', `Rootless Podman container owned by ${w.user}: root lifecycle steps cannot reach it. Manage it as ${w.user}.`, 'muted small'));
+  } else if (definedOnly) {
+    kids.push(text('p', 'Defined Quadlet unit file without an instantiated container yet: start or enable its systemd unit on the host.', 'muted small'));
+  }
   if (edit) {
     const acts = el('div', { class: 'row wrap', role: 'group', 'aria-label': `Plan a change to ${w.name}` });
     if (w.state !== 'running') acts.append(stage('Start', 'start'));

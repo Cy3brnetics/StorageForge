@@ -172,8 +172,8 @@ nbd_pick_dev() { # UNIT -> the /dev/nbdN this mount uses: the one recorded for i
   return 1
 }
 client_nbd() {
-  local i=$1 t=${C_TARGET[$1]} p=${C_PARAM[$1]} name fmt unit key dev helper body ca cert key opts args=() auto=${C_AUTO[$1]} changed=0 f
-  name=$(par name "$p"); fmt=$(par format "$p"); ca=$(par tls_ca "$p"); cert=$(par tls_cert "$p"); key=$(par tls_key "$p")
+  local i=$1 t=${C_TARGET[$1]} p=${C_PARAM[$1]} name fmt unit key dev helper body ca cert tls_key opts args=() auto=${C_AUTO[$1]} changed=0 f
+  name=$(par name "$p"); fmt=$(par format "$p"); ca=$(par tls_ca "$p"); cert=$(par tls_cert "$p"); tls_key=$(par tls_key "$p")
   unit=$(share_unit "$t").service; key=${unit%.service}; key=${key//\\/_}; helper=$NBD_CDIR/$key.sh   # systemd-escape makes backslashes: not in a file name a unit runs
   section "mount ${C_SOURCE[$i]} at $t (NBD)"
   need_cmd nbd-client "NBD client" nbd-client nbd nbd nbd || return 0
@@ -187,7 +187,7 @@ nbd" || true
   NBD_CLAIMED+=" $dev"
   if [[ -n $cert || -n $ca ]]; then args+=(-x); fi
   [[ -n $ca ]] && args+=(-C "$ca")
-  [[ -n $cert ]] && args+=(-F "$cert" -K "$key")
+  [[ -n $cert ]] && args+=(-F "$cert" -K "$tls_key")
   opts=${C_OPTS[$i]:-defaults}
   body="#!/bin/bash
 # Written by StorageForge: attaches the NBD export $name of $SERVER at $dev and mounts it at $t.

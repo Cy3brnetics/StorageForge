@@ -13,8 +13,8 @@
 const CI = { data: null, keys: null, secrets: null, seq: 0 };
 const CI_FOR = { 'vm-create': 'libvirt', 'os-install': 'OS install', incus: 'Incus', 'tf-libvirt': 'Terraform', 'pve-snippet': 'Proxmox VE (snippets)',
   'pve-native': 'Proxmox VE (no snippets)', xo: 'Xen Orchestra', truenas: 'TrueNAS' };
-const CI_MAKE_FROM = ['vm-create', 'pve-vm', 'os-install'];      // the steps POST /api/cloudinit/from-step makes a template from: an incus step says nothing beyond its template
-const CI_STEP_TARGET = { 'vm-create': 'vm-create', 'pve-vm': 'pve-snippet', 'xo-vm': 'xo' };       // the target a VM step's preview renders for; each item that delivers a template adds its own
+const CI_MAKE_FROM = ['vm-create', 'pve-vm', 'os-install', 'incus', 'xo-vm', 'truenas-seed'];
+const CI_STEP_TARGET = { 'vm-create': 'vm-create', 'pve-vm': 'pve-snippet', 'xo-vm': 'xo', 'truenas-seed': 'truenas', 'os-install': 'os-install', incus: 'incus' };
 const CI_SLOT = {
   randhash: () => 'a password nobody knows, made on the host',
   stamp: () => 'the time of the run, on the host',

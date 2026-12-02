@@ -30,13 +30,24 @@ function vsecRow(s, manage, apply) {
   li.append(text('span', s.name), text('span', `${made} · made `, 'm'), timeEl(s.created_at),
     ...(s.value_rotated_at ? [text('span', ' · rotated ', 'm'), timeEl(s.value_rotated_at)] : []),
     text('span', ` · for ${policy} · on ${went}`, 'm'));
-  if (manage && apply && s.origin === 'generated') li.append(button('Rotate', () => vsecDo(async () => {
+  if (manage && apply) li.append(button('Rotate', () => vsecDo(async () => {
     const plan = await getJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/rotate`);
     if (plan.blocked.length) { vsecMsg(`Not rotated: ${plan.blocked.join('; ')}`, false); return; }
-    if (!(await confirmDialog({ title: `Rotate ${s.name}?`, confirm: 'Rotate',
-      body: `A new value (${plan.note}) goes to each host below into a file beside the old one. Only when every host has it does the vault switch and each host move it over the old one; if one does not take it, nothing changes anywhere.\n\nA service that read the old value keeps using it until it reads the file again.`,
-      items: plan.hosts.length ? plan.hosts.map((h) => `${h.host} (${h.how}${h.step ? `, step ${h.step}` : ''})${h.sends === false ? ': holds only a hash, nothing is sent' : ''}`) : ['No host yet: only the vault changes.'] }))) return;
-    const got = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/rotate`, {})).json();     // a 409 throws, with why
+    const hostNote = (h) => h.how === 'run' ? ': released at each run' : h.sends === false ? ': holds only a hash, nothing is sent' : '';
+    let payload = {};
+    if (s.origin === 'generated') {
+      if (!(await confirmDialog({ title: `Rotate ${s.name}?`, confirm: 'Rotate',
+        body: `A new value (${plan.note}) goes to each host below into a file beside the old one. Only when every host has it does the vault switch and each host move it over the old one; if one does not take it, nothing changes anywhere.\n\nA service that read the old value keeps using it until it reads the file again.`,
+        items: plan.hosts.length ? plan.hosts.map((h) => `${h.host} (${h.how}${h.step ? `, step ${h.step}` : ''})${hostNote(h)}`) : ['No host yet: only the vault changes.'] }))) return;
+    } else {
+      const form = await formDialog({ title: `Rotate given secret ${s.name}?`, confirm: 'Rotate',
+        body: `Provide the new value for ${s.name}. Hosts: ${plan.hosts.length ? plan.hosts.map((h) => h.host).join(', ') : 'none yet (vault only)'}.`,
+        fields: [{ name: 'value', label: 'New secret value', type: 'password', required: true }] });
+      if (form === null) return;
+      payload = { value: form.value };
+    }
+    const got = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/rotate`, payload)).json();     // a 409 throws, with why
+    payload.value = '';
     vsecMsg(got.why ? `Rotated. ${got.why}` : `Rotated on ${got.results.length} host${got.results.length === 1 ? '' : 's'}.`, !got.why);
     if (got.value) vsecShowOnce(s.name, got.value, 'The new value of');
     loadSecrets(false);
@@ -63,22 +74,27 @@ function vsecForm(kinds) {
   const platforms = sfNode('input', { id: 'secplatforms', placeholder: 'pve-main truenas-01', autocomplete: 'off' });
   const sensitive = sfNode('input', { id: 'secsensitive', type: 'checkbox' });
   const field = (label, input, hint) => sfNode('label', { class: 'sf-field' }, sfNode('span', {}, label), input, hint ? sfNode('small', {}, hint) : null);
+  const given = sfNode('textarea', { id: 'secvalue', rows: 2, class: 'mono', placeholder: 'Leave empty to generate automatically, or paste a secret value (supports multi-line rclone/SMB creds)', autocomplete: 'off', spellcheck: false });
   const form = sfNode('form', { class: 'stack' },
-    field('Name', name), field('Kind', kind), field('Length', length),
+    field('Name', name), field('Kind (when generating)', kind), field('Length', length),
+    field('Or supply your own value (optional)', given, 'Stored sealed in the vault; never shown again.'),
     field('Only for these steps', steps, 'Step kinds, separated by spaces. Empty: any step.'),
     field('Only for these hosts', hosts, 'Empty: any host.'),
     field('Only for these platforms', platforms, 'Connected platform names, separated by spaces. Empty: any platform.'),
     sfNode('label', { class: 'check' }, sensitive, ' With the key enclave, each release takes a step-up'),
-    sfNode('div', { class: 'row end' }, sfNode('button', { class: 'btn pri', type: 'submit' }, 'Make it')));
+    sfNode('div', { class: 'row end' }, sfNode('button', { class: 'btn pri', type: 'submit' }, 'Save secret')));
   form.addEventListener('submit', (ev) => { ev.preventDefault(); vsecDo(async () => {
+    const val = given.value.trim();
+    given.value = '';
     const r = await (await postJSON('/api/keys/secrets', { name: name.value.trim(), kind: kind.value, length: length.disabled ? null : Number(length.value),
+      ...(val ? { value: val } : {}),
       steps: steps.value, hosts: hosts.value, platforms: platforms.value, sensitive: sensitive.checked })).json();
-    vsecShowOnce(r.secret.name, r.value, 'Made');
+    if (r.value) vsecShowOnce(r.secret.name, r.value, 'Made');
     vsecMsg(`${r.secret.name} is in the vault. A plan step that names it gets it on the host when the plan is applied.`, true);
     form.reset(); setLength();
     loadSecrets(false);
   }); });
-  return sfNode('details', {}, sfNode('summary', {}, 'Make a secret'), form);
+  return sfNode('details', {}, sfNode('summary', {}, 'Make or store a secret'), form);
 }
 
 async function loadSecrets(clearShown = true) {

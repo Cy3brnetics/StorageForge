@@ -421,7 +421,8 @@ class App:
             done['devices'] = netdevice.tick(self.db)
             done['netscan'] = netscan.tick(self.db)
             done['agents'] = agentguard.tick(self.db)      # wipe and stop: each agent checked from outside, over SSH
-            from . import apiread, backupjobs
+            from . import agentconsole, apiread, backupjobs
+            done['agent_console'] = agentconsole.sweep(self.db)
             done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
             done['backups'] = backupjobs.tick(self.db)      # backup jobs whose key is released at each run: nothing on their host starts them
             done['jobs'] = jobs.catchup(self.db, startup=False)
@@ -1322,13 +1323,25 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/search')
     @login_required
     def api_search():
+        from .cli import parse_age
         q = request.args
-        sq = SearchQuery(pattern=q.get('q') or None, hosts=[q['host']] if q.get('host') else [],
+        hosts_arg = [h.strip() for h in q.getlist('host') if h.strip()]
+        exts_raw = q.get('exts') or ''
+        exts = [e.strip().lstrip('.').lower() for e in exts_raw.split(',') if e.strip()]
+        sort = q.get('sort') if q.get('sort') in ('path', 'name', 'size', 'mtime', 'host') else 'path'
+        desc = str(q.get('desc') or '').lower() in ('1', 'true', 'yes', 'on')
+        sq = SearchQuery(pattern=q.get('q') or None, hosts=hosts_arg,
                          size_gt=parse_size(q['size_gt']) if q.get('size_gt') else None,
+                         size_lt=parse_size(q['size_lt']) if q.get('size_lt') else None,
                          ftype=q.get('type') if q.get('type') in ('f', 'd', 'l') else None,
-                         under=q.get('under') or None, limit=arg_num('limit', 100, 1, 500), sort='path')
-        if not (sq.pattern or sq.size_gt or sq.under):
-            raise ValueError('give q, size_gt or under')
+                         exts=exts,
+                         under=q.get('under') or None,
+                         path_contains=q.get('path_contains') or None,
+                         newer_than=parse_age(q['newer_than']) if q.get('newer_than') else None,
+                         older_than=parse_age(q['older_than']) if q.get('older_than') else None,
+                         limit=arg_num('limit', 100, 1, 500), sort=sort, desc=desc)
+        if not (sq.pattern or sq.size_gt or sq.size_lt or sq.under or sq.exts or sq.path_contains or sq.newer_than or sq.older_than):
+            raise ValueError('give q, size_gt, size_lt, exts, under, path_contains, newer_than or older_than')
         return Response(json.dumps({'results': run_search(db, conn(), sq)}, default=str), mimetype='application/json')
 
     @web.get('/api/search/hosts')
@@ -2969,6 +2982,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     @password_confirmed
     def api_backup_target():
+        if db.dialect != 'sqlite':
+            return jsonify(error='off-host SQLite backup copy targets do not apply to PostgreSQL: use pg_dump and copy the dump off-host'), 400
         body = json_body()
         host, path = str(body.get('host') or '').strip(), str(body.get('path') or '').strip()
         if bool(host) != bool(path):

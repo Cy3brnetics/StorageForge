@@ -13,7 +13,8 @@ const TIERS = ['fast', 'mass', 'remote'];
 const SYNC_STATES = ['None', 'Active Sync', 'Rsync Scheduled', 'Lagging', 'Disconnected'];
 const SNAP_TOOLS = ['none', 'sanoid', 'zfs-auto-snapshot', 'snapper', 'btrbk', 'timeshift', 'lvm'];
 const BACKUP_ENC = ['none', 'restic AES-256', 'borg repokey', 'age X25519', 'ZFS native aes-256-gcm', 'PBS AES-256-GCM'];
-const EXPORT_PROTOS = ['NFSv4.2', 'NFSv3', 'SMB3', 'SFTP', 'S3'];
+const EXPORT_PROTOS = ['NFSv4.2', 'NFSv3', 'SMB3', 'SFTP', 'S3', 'WebDAV', 'Rclone', 'virtiofs', 'GlusterFS', 'iSCSI', 'NVMe-oF', 'NBD'];
+const SHARE_PROTO_RE = /^(NFS|SMB|CIFS|SFTP|S3|WEBDAV|RCLONE|VIRTIOFS|GLUSTER|ISCSI|NVME|NBD)/i;
 const LINK_KINDS = ['symlink', 'bind', 'hardlink'];
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -977,7 +978,7 @@ const mountActions = (doc, n) => {
    open, or a protocol the wizard does not do, gets the details panel. */
 async function takeOverShare(doc, n) {
   if (doc.dirty) { toast(`Save or discard the edits on ${doc.host} first`); selectBox(doc.host, n.key); return; }
-  const managed = /^(NFS|SMB|CIFS)/i.test(n.ref.protocol || n.ref.proto || '');
+  const managed = SHARE_PROTO_RE.test(n.ref.protocol || n.ref.proto || '');
   if (managed && typeof openShareWizard === 'function' && await openShareWizard({ host: doc.host, index: n.i, share: n.ref, takeover: true })) return;
   selectBox(doc.host, n.key);
 }
@@ -1042,9 +1043,20 @@ async function editSchedule(host) {
   } catch (err) { notify(err.message, 'error'); }
 }
 async function retireHost(host) {
-  if (!(await confirmDialog({ title: `Retire ${host}?`, body: 'Its index, graph, scan history, bindings and design are removed, and a remote node’s tunnel is cut.\n\nThe audit log stays, and a new scan would add it back only with a new binding.', confirm: 'Retire host', danger: true, typed: host }))) return;
+  const f = await formDialog({
+    title: `Retire ${host}?`,
+    body: 'Its index, graph, scan history and bindings are removed, and a remote node’s tunnel is cut.\n\nThe audit log stays, and a new scan would add it back only with a new binding.',
+    fields: [
+      { name: 'keep_design', label: 'Keep saved storage design? (yes or no)', value: 'no', validate: (v) => (['yes', 'no'].includes(v.trim().toLowerCase()) ? '' : 'yes or no') },
+      { name: 'typed', label: `Type ${host} to confirm`, required: true, placeholder: host, validate: (v) => (v.trim() === host ? '' : `Type ${host} exactly`) },
+    ],
+    confirm: 'Retire host',
+    danger: true,
+  });
+  if (!f) return;
+  const keepDesign = f.keep_design.trim().toLowerCase() === 'yes';
   try {
-    const res = await (await api(`/api/hosts/${encodeURIComponent(host)}`, { method: 'DELETE' })).json().catch(() => ({}));    // api() gives the Response: the message below never showed
+    const res = await (await api(`/api/hosts/${encodeURIComponent(host)}${keepDesign ? '?keep_design=1' : ''}`, { method: 'DELETE' })).json().catch(() => ({}));    // api() gives the Response: the message below never showed
     if (res?.removed?.still_on_host) await noticeDialog({ title: `${host} is retired`, body: res.removed.still_on_host });
     location.reload();
   } catch (err) { notify(err.message, 'error'); }
@@ -1099,7 +1111,7 @@ function mountOnEditor(doc, e, key) {
   return el('div', { class: 'mounton' }, el('span', { class: 'muted' }, 'Mount on (clients get an automount fstab line)'), ...rows,
     el('div', { class: 'row' }, button('+ Client', () => { e.mounts.push({ host: '', path: '' }); touched(doc, key); }, 'btn ghost sm')));
 }
-const designedShares = (doc) => (doc.bp && doc.bp.exports || []).filter((e) => (e.designed || !e.fromScan) && /^(NFS|SMB|CIFS)/i.test(e.protocol || e.proto || ''));
+const designedShares = (doc) => (doc.bp && doc.bp.exports || []).filter((e) => (e.designed || !e.fromScan) && SHARE_PROTO_RE.test(e.protocol || e.proto || ''));
 const plannedShares = (doc) => (doc.sharesDeployed ? 0 : designedShares(doc).filter((e) => !e.fromScan).length);   // deployed, and the rescan has not said so yet: not planned any more
 async function deployShares(doc) {
   showTab('details');

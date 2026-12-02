@@ -13,8 +13,15 @@
   <aside class="sf-sidebar" data-here="search" aria-label="Workspace navigation">
     <div class="sf-context">
   <form id="sform" class="row wrap" role="search">
-    <input id="sq" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf" aria-label="Search files across hosts" autocomplete="off" required>
+    <input id="sq" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf" aria-label="Search files across hosts" autocomplete="off">
     <label class="field"><span>Host</span><select id="shost"><option value="">All hosts</option></select></label>
+    <label class="field"><span>Type</span><select id="stype"><option value="">Any</option><option value="f">Files</option><option value="d">Directories</option><option value="l">Symlinks</option></select></label>
+    <label class="field"><span>Extensions</span><input id="sexts" type="text" placeholder="mkv,iso" aria-label="Extensions"></label>
+    <label class="field"><span>Under path</span><input id="sunder" type="text" placeholder="/srv/media" aria-label="Under path"></label>
+    <label class="field"><span>Min size</span><input id="sgt" type="text" placeholder="100M" size="7" aria-label="Min size"></label>
+    <label class="field"><span>Max size</span><input id="slt" type="text" placeholder="10G" size="7" aria-label="Max size"></label>
+    <label class="field"><span>Sort</span><select id="ssort"><option value="path">Path</option><option value="name">Name</option><option value="size">Size</option><option value="mtime">Modified</option><option value="host">Host</option></select></label>
+    <label class="check"><input id="sdesc" type="checkbox"><span>Desc</span></label>
     <button class="btn pri" type="submit">Search</button>
   </form>
     </div>

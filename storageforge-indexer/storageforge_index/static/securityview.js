@@ -199,6 +199,7 @@ async function secIncident(host) {
       !b.incident_at ? text('p', 'No incident is recorded on this host.', 'muted') : el('div', { class: 'stack' },
         el('div', { class: 'stat-row' }, secStat('Incident', secWhen(b.incident_at)), secStat('Changed since', secVal(b.changed_since)), secStat('Unchanged', secVal(b.unchanged_files)), secStat('Named like ransomware', secVal(b.ransom_names), b.ransom_names ? 'st-failed' : ''),
           secStat('Extra extensions', secVal(b.appended_extensions)), secStat('Look encrypted', secVal(b.entropy_flagged)), secStat('Most data lost', b.rpo_seconds === null ? 'no hold from before' : secSpan(b.rpo_seconds))),
+        (b.affected_workloads || []).length ? secTable(['Affected workload', 'Runtime', 'Mount'], b.affected_workloads.map((w) => [w.name || '', w.runtime || '', w.mount || w.path || ''])) : '',
         text('p', b.scan_at ? `From the scan of ${secWhen(b.scan_at)}. A scan compares names, sizes and dates: "unchanged" means it saw no difference, not that the contents were checked.` : 'No scan since the incident, so there are no file counts. Freeze first, then scan.', 'muted small'))),
     secCan('security.emergency') ? secCard('Emergency brake',
       text('p', 'Runs on the host now, in this order, and reports each step: save what is only in memory, drop the client, snapshot and hold, make the filesystem read-only. A step that cannot run says so.', 'muted small'),
@@ -238,10 +239,14 @@ async function secWorm() {
       el('div', { class: 'stat-row' }, secStat('Off the controller', c.measured_at ? `${c.offset_seconds || 0} s` : NOT_MEASURED), secStat('Time source', c.chrony ? `${c.chrony.source} (${c.chrony.offset_ms} ms)` : c.ntp_synced === null ? NOT_MEASURED : c.ntp_synced ? 'synchronized' : 'not synchronized'), secStat('NTS sources', secVal(c.nts_sources)), secStat('Measured', secAgo(c.measured_at))),
       c.frozen ? el('div', { class: 'stack' }, text('p', `Releases on this host are stopped: ${c.reason}`, 'st-failed'), emergency ? button('I have looked: clear it', async () => redo(await secPost('/api/security/worm/clock/clear', { host: S.host }, out)), 'btn sm') : '') : text('p', 'A jump of over a minute against uptime or this machine stops all releases on this host until someone clears it. Holds expire on this machine\'s clock, so moving the host\'s cannot expire one.', 'muted small')));
   }
+  const coolHours = secInput('hours', String(q.cool_off_hours ?? 24));
   kids.push(secCard('Who can release a hold',
     el('div', { class: 'stat-row' }, secStat('Rule', q.label), secStat('Established admins', q.established_admins), secStat('Offline key', q.break_glass_armed ? 'made' : 'not made', q.break_glass_armed ? '' : 'st-warn')),
     text('p', 'An admin account counts only once it is older than the cool-off, so an attacker cannot make a second admin to approve themselves. Every pending release raises an alert through your channels.', 'muted small'),
-    emergency ? el('div', { class: 'row wrap' }, button(q.break_glass_armed ? 'Replace the offline key' : 'Make the offline key', async () => redo(await secPost('/api/security/worm/break-glass/key', {}, out)), 'btn sm')) : ''));
+    emergency ? el('div', { class: 'row wrap' },
+      button(q.break_glass_armed ? 'Replace the offline key' : 'Make the offline key', async () => redo(await secPost('/api/security/worm/break-glass/key', {}, out)), 'btn sm'),
+      secField('Cool-off hours', coolHours),
+      button('Save cool-off', async () => redo(await secPost('/api/security/worm/cool-off', { hours: Number(coolHours.value) }, out)), 'btn sm ghost')) : ''));
   if (d.pending.length) {
     kids.push(secCard('Waiting', secTable(['What', 'Host', 'Asked by', 'Asked', 'Runs', ''], d.pending.map((t) => {
       const key = secInput('offline key'), acts = el('div', { class: 'row wrap' });

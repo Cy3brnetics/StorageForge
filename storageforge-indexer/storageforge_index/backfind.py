@@ -40,6 +40,8 @@ FIELDS = {
                   'match_archives', 'compression'),
     'resticprofile': ('profiles', 'repository', 'password-file', 'source', 'host', 'tag', 'keep-[a-z]+', 'schedule', 'inherit', 'initialize',
                       'compression', 'version', 'RESTIC_REPOSITORY'),
+    'autorestic': ('version', 'locations', 'backends', 'from', 'to', 'type', 'path', 'cron', 'options', 'forget', 'backup',
+                   'keep-[a-z]+', 'exclude', 'rest', 's3', 'b2', 'azure', 'gs', 'sftp', 'rclone', 'local'),
     'kopia': ('type', 'bucket', 'prefix', 'endpoint', 'region', 'path', 'host', 'port', 'username', 'hostname', 'container', 'url', 'remotePath',
               'description'),
 }
@@ -51,6 +53,7 @@ REDACT = r"""
 BEGIN { q1 = sprintf("%c", 39); skip = -1; cur = ""; sd = 0
   if (m == "borgmatic") white = "^(@@borgmatic@@)$"
   else if (m == "resticprofile") white = "^(@@resticprofile@@)$"
+  else if (m == "autorestic") white = "^(@@autorestic@@)$"
   else if (m == "kopia") white = "^(@@kopia@@)$"
   safe = "^(@@safe@@)$" }
 function secretname(n) { n = tolower(n); return n ~ /pass|secret|token|key|credential|auth|private|cookie/ }
@@ -182,6 +185,7 @@ function cfg(line,   ind, s, k, v, item) {
 """
 REDACT = (REDACT.replace('@@safe@@', '|'.join(SAFE_NAMES))
           .replace('@@borgmatic@@', '|'.join(FIELDS['borgmatic'])).replace('@@resticprofile@@', '|'.join(FIELDS['resticprofile']))
+          .replace('@@autorestic@@', '|'.join(FIELDS['autorestic']))
           .replace('@@kopia@@', '|'.join(FIELDS['kopia'])))
 
 # POSIX sh, no exit (it runs inside the inventory script). ROOT is empty on a host; the tests point it at a sandbox. Our own jobs are left
@@ -229,9 +233,11 @@ conf() { tool=$1; shift; for c in "$@"; do [ -f "$c" ] || continue
 done; }
 conf borgmatic "$ROOT"/etc/borgmatic/config.yaml "$ROOT"/etc/borgmatic.d/*.yaml "$ROOT"/etc/borgmatic.d/*.yml
 conf resticprofile "$ROOT"/etc/resticprofile/profiles.* "$ROOT"/usr/local/etc/resticprofile/profiles.* "$ROOT"/etc/xdg/resticprofile/profiles.*
+conf autorestic "$ROOT"/etc/autorestic/.autorestic.yml "$ROOT"/etc/autorestic/.autorestic.yaml "$ROOT"/etc/autorestic.yml "$ROOT"/etc/autorestic.yaml
 for h in $HOMES; do
   conf borgmatic "$h"/.config/borgmatic/config.yaml "$h"/.config/borgmatic.d/*.yaml "$h"/.config/borgmatic.d/*.yml
   conf resticprofile "$h"/.config/resticprofile/profiles.*
+  conf autorestic "$h"/.autorestic.yml "$h"/.autorestic.yaml
   conf kopia "$h"/.config/kopia/*.config
 done
 ) 2>/dev/null | head -n 5000""".replace('@@REDACT@@', REDACT)
@@ -429,7 +435,89 @@ def _resticprofile(lines: list) -> dict[str, dict]:
             p['inherit'] = _unquote(val)
         elif val == 'set':
             p['secrets'].append(key)
+    for name, p in profiles.items():
+        seen, cur = {name}, p.get('inherit')
+        while cur and cur in profiles and cur not in seen:
+            seen.add(cur)
+            parent = profiles[cur]
+            if not p['repository'] and parent['repository']:
+                p['repository'] = parent['repository']
+            if not p['password_file'] and parent['password_file']:
+                p['password_file'] = parent['password_file']
+            if not p['sources'] and parent['sources']:
+                p['sources'] = list(parent['sources'])
+            for k, v in parent['keep'].items():
+                p['keep'].setdefault(k, v)
+            for k, v in parent['own_schedule'].items():
+                p['own_schedule'].setdefault(k, list(v))
+            for s in parent['secrets']:
+                if s not in p['secrets']:
+                    p['secrets'].append(s)
+            cur = parent.get('inherit')
     return profiles
+
+
+def _autorestic(lines: list) -> dict[str, dict]:
+    """autorestic's locations by name, resolving each location's `to` backends into restic repository specs."""
+    backends: dict[str, dict] = {}
+    locations: dict[str, dict] = {}
+    for path, key, val in _tree(lines):
+        if len(path) >= 2 and path[0] == 'backends':
+            b = backends.setdefault(path[1], {'type': 'local', 'path': None, 'secrets': []})
+            if val == 'set':
+                b['secrets'].append(key)
+            elif key == 'type' and val not in ('', '['):
+                b['type'] = _unquote(val)
+            elif key == 'path' and val not in ('', '['):
+                b['path'] = _unquote(val)
+        elif len(path) >= 2 and path[0] == 'locations':
+            loc = locations.setdefault(path[1], {'sources': [], 'to': [], 'keep': {}, 'excludes': [], 'own_schedule': {}, 'secrets': []})
+            top = path[-1]
+            if val == 'set':
+                loc['secrets'].append(key)
+            elif key == 'from' and val not in ('', '['):
+                loc['sources'] += _list(val)
+            elif key == '-' and top == 'from':
+                loc['sources'].append(_unquote(val))
+            elif key == 'to' and val not in ('', '['):
+                loc['to'] += _list(val)
+            elif key == '-' and top == 'to':
+                loc['to'].append(_unquote(val))
+            elif key == 'cron' and val not in ('', '['):
+                loc['own_schedule']['backup'] = [_unquote(val)]
+            elif key == 'exclude' and val not in ('', '['):
+                loc['excludes'] += _list(val)
+            elif key == '-' and top == 'exclude':
+                loc['excludes'].append(_unquote(val))
+            elif key.startswith('keep-') and key not in ('keep-tag', 'keep-within') and (n := _number(val)) is not None:
+                loc['keep'][key[5:]] = n
+    out: dict[str, dict] = {}
+    for name, loc in locations.items():
+        repos = []
+        secrets = list(loc['secrets'])
+        for bname in loc['to']:
+            b = backends.get(bname)
+            if not b:
+                continue
+            for s in b['secrets']:
+                if s not in secrets:
+                    secrets.append(s)
+            bpath, btype = b.get('path'), (b.get('type') or 'local').lower()
+            if bpath:
+                if btype == 'local' or bpath.startswith(f'{btype}:'):
+                    repos.append(bpath)
+                else:
+                    repos.append(f'{btype}:{bpath}')
+        out[name] = {
+            'repositories': repos,
+            'repository': repos[0] if repos else None,
+            'sources': loc['sources'],
+            'keep': loc['keep'],
+            'excludes': loc['excludes'],
+            'own_schedule': loc['own_schedule'],
+            'secrets': secrets,
+        }
+    return out
 
 
 def _kopia(lines: list) -> dict:
@@ -491,6 +579,12 @@ def parse(text: str) -> list[dict]:
         elif program == 'kopia':
             j = entry(f'kopia:{conf}', 'kopia', 'kopia', conf, **(_kopia(lines) if readable else {}))
             j.update(readable=readable, password_saved=conf in pwfiles)
+        elif program == 'autorestic':
+            if not readable:
+                entry(f'autorestic:{conf}', 'restic', 'autorestic', conf)['readable'] = False
+            else:
+                for name, p in _autorestic(lines).items():
+                    entry(f'autorestic:{conf}#{name}', 'restic', 'autorestic', conf, profile=name, name=f'{conf} ({name})', **p)
         elif not readable:
             entry(f'resticprofile:{conf}', 'restic', 'resticprofile', conf)['readable'] = False
         else:
@@ -530,6 +624,9 @@ def parse(text: str) -> list[dict]:
         elif program == 'resticprofile':
             mine = [j for j in found.values() if j['via'] == 'resticprofile' and (cmd['config'] in (None, j['config']))]
             targets = [j for j in mine if j.get('profile') == (cmd['profile'] or 'default')] or [j for j in mine if not j['readable']]
+        elif program == 'autorestic':
+            mine = [j for j in found.values() if j['via'] == 'autorestic' and (cmd['config'] in (None, j['config']))]
+            targets = [j for j in mine if cmd['profile'] in (None, 'all', j.get('profile'))] or [j for j in mine if not j['readable']]
         elif program == 'kopia':
             mine = [j for j in found.values() if j['via'] == 'kopia']
             targets = [j for j in mine if j['config'] == cmd['config']] if cmd['config'] else (mine if len(mine) == 1 else [])

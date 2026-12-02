@@ -358,10 +358,16 @@ async function loadBackups() {
           try { await api('/api/backups/target', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host: host.value.trim(), path: path.value.trim() }) }); msg.textContent = 'Saved. It uses the key bound to that host for deploys.'; }
           catch (err) { msg.textContent = err.message; }
         }, 'btn ghost sm'),
-        button('Back up now', async () => {
+        button('Back up now (essentials)', async () => {
           try { await postJSON('/api/backups', { kind: 'essentials' }); loadBackups(); }
           catch (err) { msg.textContent = err.message; }
-        }, 'btn sm'), msg));
+        }, 'btn sm'),
+        button('Full backup', async () => {
+          try { await postJSON('/api/backups', { kind: 'full' }); loadBackups(); }
+          catch (err) { msg.textContent = err.message; }
+        }, 'btn ghost sm'), msg),
+      b.backups.length > 1 ? el('details', { class: 'small' }, el('summary', {}, `Stored backups (${b.backups.length})`),
+        el('ul', { class: 'list' }, ...b.backups.slice(0, 20).map((x) => el('li', {}, text('span', `${x.kind} · ${fmtBytes(x.bytes)} · ${when_(x.created)}`, 'mono small'))))) : '');
   } catch (err) {
     box.replaceChildren(text('p', err.message, 'muted'));
   }
@@ -512,7 +518,7 @@ async function loadMaintenance() {
         new Option('Accept unsigned scans (default)', 'off'),
         new Option('Require signed scans on all hosts', 'on'));      // the server's switch is on or off (scansign.parse_switch)
       modeSel.value = sig.require ? 'on' : 'off';
-      const saveMode = can('settings.manage') ? button('Save policy', async () => {
+      const saveMode = can('keys.manage') ? button('Save policy', async () => {
         try {
           await api('/api/scans/signing', jsonOpts('PUT', { require: modeSel.value === 'on' }));
           toast('Scan signing policy saved');

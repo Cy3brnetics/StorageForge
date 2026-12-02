@@ -67,6 +67,12 @@ async function findRepos() {
 function renderGit() {
   const box = $('#gitbox');
   if (!box) return;
+  const mayScan = typeof can !== 'function' || can('scans.run');
+  const mayLive = typeof can !== 'function' || can('git.live');
+  const maySync = typeof can !== 'function' || can('git.sync');
+  const mayPlan = typeof can !== 'function' || can('plans.edit');
+  const findBtn = $('#git-find-btn');
+  if (findBtn) findBtn.hidden = !mayScan;
   if (!GITV.data || !GITV.data.repos.length) {
     box.replaceChildren(text('p', 'No repositories yet. Click "Find repos" above or scan a host to discover working copies and bare repositories.', 'muted'));
     return;
@@ -94,15 +100,16 @@ function renderGit() {
   const key = (r) => `${r.host}:${r.path}`;
   const target = el('select', { 'aria-label': 'Archive to host' }, new Option('host…', ''), ...(GITV.hosts || []).map((h) => new Option(h, h)));
   const singles = repos.filter((r) => r.state === 'single copy');
-  const bulk = el('div', { class: 'row wrap' },
+  const bulk = mayPlan ? el('div', { class: 'row wrap' },
     singles.length ? button(`Select ${singles.length} single-copy`, () => { singles.forEach((r) => GITV.picked.add(key(r))); renderGit(); }, 'btn ghost sm') : '',
     GITV.picked.size ? button('Clear', () => { GITV.picked.clear(); renderGit(); }, 'btn ghost sm') : '',
-    target, button(`Archive ${GITV.picked.size} selected`, () => archiveSelected(target.value), 'btn sm'));
+    target, button(`Archive ${GITV.picked.size} selected`, () => archiveSelected(target.value), 'btn sm')) : '';
 
   const listItems = shown.map((r) => {
-    const pick = el('input', { type: 'checkbox', 'aria-label': `Select ${r.name}`, onchange: () => {
+    const pick = mayPlan ? el('input', { type: 'checkbox', 'aria-label': `Select ${r.name}`, onchange: () => {
       if (pick.checked) GITV.picked.add(key(r)); else GITV.picked.delete(key(r)); renderGit();
-    } }); pick.checked = GITV.picked.has(key(r));
+    } }) : '';
+    if (pick) pick.checked = GITV.picked.has(key(r));
     const [cls, why] = GIT_STATE[r.state] || ['unknown', ''];
     const p = text('span', r.state, `pill ${cls}`); p.title = why;
     const meta = [
@@ -117,7 +124,7 @@ function renderGit() {
     const inspectBtn = button('▾ Inspect', () => openGitDrawer(r, 'status'), 'btn pri sm');
     inspectBtn.title = 'Open live status, commits, changelog and sync in bottom drawer';
 
-    const checkBtn = button('Check status', async () => {
+    const checkBtn = mayLive ? button('Check status', async () => {
       checkBtn.disabled = true;
       checkBtn.textContent = 'Checking...';
       try {
@@ -127,9 +134,9 @@ function renderGit() {
         checkBtn.disabled = false;
         checkBtn.textContent = 'Check status';
       }
-    }, 'btn ghost sm');
+    }, 'btn ghost sm') : null;
 
-    const canSync = (r.remotes && r.remotes.length) || r.upstream;
+    const canSync = maySync && ((r.remotes && r.remotes.length) || r.upstream);
     const syncBtn = canSync ? button('Sync', () => openGitDrawer(r, 'sync'), 'btn ghost sm') : null;
 
     return el('li', { class: 'card' },
@@ -144,12 +151,12 @@ function renderGit() {
         inspectBtn,
         checkBtn,
         syncBtn,
-        button('Archive to…', () => archiveRepo(r), 'btn ghost sm')
+        mayPlan ? button('Archive to…', () => archiveRepo(r), 'btn ghost sm') : null
       )
     );
   });
 
-  box.replaceChildren(chips, toggle, ignoreEditor(), bulk, el('ol', { class: 'gitlist' }, ...listItems));
+  box.replaceChildren(chips, toggle, mayScan ? ignoreEditor() : '', bulk, el('ol', { class: 'gitlist' }, ...listItems));
 }
 function ignoreEditor() {
   const host = S.host || '';
@@ -250,7 +257,7 @@ function updateDrawerRepoInfo() {
   }
 
   if (quickSync) {
-    const canSync = (r.remotes && r.remotes.length) || r.upstream;
+    const canSync = (typeof can !== 'function' || can('git.sync')) && ((r.remotes && r.remotes.length) || r.upstream);
     quickSync.hidden = !canSync;
   }
 }
@@ -282,8 +289,8 @@ function switchGitTab(tabName) {
 
   if (tabName === 'status') {
     renderDrawerStatus();
-    // Auto-fetch fresh live status if not checked yet
-    if (!GITD.status && !GITD.loadingStatus) {
+    // Auto-fetch fresh live status if not checked yet and user has git.live permission
+    if (!GITD.status && !GITD.loadingStatus && (typeof can !== 'function' || can('git.live'))) {
       GITD.loadingStatus = true;
       checkRepoStatus(GITD.repo.host, GITD.repo.path)
         .catch(() => {})
@@ -384,14 +391,17 @@ function renderDrawerStatus() {
     )
   );
 
+  const mayLive = typeof can !== 'function' || can('git.live');
+  const maySync = typeof can !== 'function' || can('git.sync');
+  const mayPlan = typeof can !== 'function' || can('plans.edit');
   const actions = el('div', { class: 'row' },
-    button('Check status now', async () => {
+    mayLive ? button('Check status now', async () => {
       pane.replaceChildren(text('p', 'Running git status check over SSH...', 'muted'));
       await checkRepoStatus(r.host, r.path).catch(() => {});
-    }, 'btn pri sm'),
-    button('Fast Sync', () => { switchGitTab('sync'); }, 'btn ghost sm'),
-    button('History & Commits', () => { switchGitTab('commits'); }, 'btn ghost sm'),
-    button('Archive to…', () => archiveRepo(r), 'btn ghost sm')
+    }, 'btn pri sm') : null,
+    maySync ? button('Fast Sync', () => { switchGitTab('sync'); }, 'btn ghost sm') : null,
+    mayLive ? button('History & Commits', () => { switchGitTab('commits'); }, 'btn ghost sm') : null,
+    mayPlan ? button('Archive to…', () => archiveRepo(r), 'btn ghost sm') : null
   );
 
   parts.push(cards, actions);
@@ -686,12 +696,13 @@ function renderDrawerSync() {
     el('div', { class: 'mono small muted', style: 'margin-top:4px' }, remotesList)
   );
 
-  const actions = el('div', { class: 'row' },
+  const maySync = typeof can !== 'function' || can('git.sync');
+  const actions = maySync ? el('div', { class: 'row' },
     button('Full Sync (Fetch + Pull)', () => syncRepo(r.host, r.path, 'sync'), 'btn pri sm'),
     button('Fetch All', () => syncRepo(r.host, r.path, 'fetch'), 'btn sm'),
     button('Fast-Forward Pull', () => syncRepo(r.host, r.path, 'pull'), 'btn sm'),
     button('Push Upstream', () => syncRepo(r.host, r.path, 'push'), 'btn ghost sm')
-  );
+  ) : text('p', 'You do not have permission (git.sync) to sync repositories.', 'muted small');
 
   const term = el('pre', { id: 'git-sync-term', class: 'git-term' },
     `Ready to sync ${r.host}:${r.path}.\nSelect an action above to fetch, pull or synchronize commits with configured remotes.`
@@ -721,23 +732,23 @@ async function openGitForPath(host, path) {
     return;
   }
 
-  // Exact match first, then nested under this path
+  // Exact match first, then nested under this path, then parent repo containing this path
   let r = repos.find((x) => x.host === host && norm(x.path) === target);
   if (!r) {
     r = repos.find((x) => x.host === host && norm(x.path).startsWith(target + '/'));
+  }
+  if (!r) {
+    r = repos.find((x) => x.host === host && target.startsWith(norm(x.path) + '/'));
   }
 
   if (r) {
     openGitDrawer(r, 'status');
   } else {
-    // If no indexed repo found, open drawer with on-demand candidate and check status
-    const repoCandidate = {
-      host,
-      path: target,
-      name: target.split('/').filter(Boolean).pop() || target,
-      state: 'unknown',
-    };
-    openGitDrawer(repoCandidate, 'status');
+    // Do not fabricate an unindexed path (live git endpoints 404 on unindexed repos): switch to Git tab and notify.
+    S.host = host;
+    if (typeof showTab === 'function') showTab('git');
+    await loadGit();
+    notify(`No indexed git repository found at ${host}:${target}. Run "Find repos" to discover repositories on ${host}.`, 'info');
   }
 }
 

@@ -162,7 +162,7 @@ def _ansible(t, conn):
     q = shlex.quote
     p = t['params']
     extra = _args(conn, t) if conn is not None else ['', '', '']
-    head = ('APPLY=1; ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; }; info() { :; }; skip() { :; }\n'
+    head = ('APPLY=1; ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { :; }; skip() { :; }\n'
             'act() { echo "changed: $*"; }\n')
     call = ' '.join(q(a) for a in [p['from_host'], '1' if p.get('timers') else '', *extra])
     return changes.shell_task(t, head + BASH + f'\nt_services {call}\n')
@@ -227,7 +227,7 @@ def _unit_check(conn, c, h, p, say):
 def _unit_ansible(t, conn=None):
     q = shlex.quote
     p = t['params']
-    head = ('APPLY=1; ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; }; info() { :; }; skip() { :; }\n'
+    head = ('APPLY=1; ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { :; }; skip() { :; }\n'
             'act() { echo "changed: $*"; }\n')
     return changes.shell_task(t, head + UNIT_BASH + f'\nt_unit_state {q(p["unit"])} {q(p["state"])}\n')
 

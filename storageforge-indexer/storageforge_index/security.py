@@ -392,6 +392,7 @@ def parse_measure(text: str) -> dict | None:
         'sessions': _secplus().parse_sessions(s.get('sessions', [])),
         'falco_alerts': _secplus().parse_falco(s.get('falco_alerts', [])),
         'threats': _secplus().parse_threats(s.get('threats', [])),
+        'runtime_cis': {k: (v == '1') for line in s.get('runtime_cis', []) if '=' in line for k, _, v in [line.strip().partition('=')]},
     }
 
 
@@ -1369,7 +1370,9 @@ def parse_entropy(text: str) -> list[dict]:
 def sample_entropy(db, conn: Conn, body: dict, actor: str) -> dict:
     """Reads the first 4 KiB of files the last scan saw change, on the host. It looks at contents, so it is asked for."""
     name = known_host(conn, body.get('host'))
-    paths = changed_paths(conn, name, skip_compressed=True)
+    f = _secplus().scan_filters(conn)
+    skip, deep = tuple(f.get('skip_ext') or ()), tuple(f.get('deep_ext') or ())
+    paths = [p for p in changed_paths(conn, name, skip_compressed=True) if p.lower().endswith(deep) or not p.lower().endswith(skip)]
     if not paths:
         return {'ok': False, 'host': name, 'error': 'the last scan saw no changed files to sample'}
     res = _run(db, name, sx.entropy_script(), ref='entropy', mode='report', actor=actor, timeout=600, data=''.join(sx.b64(p) + '\n' for p in paths).encode())
@@ -1397,7 +1400,7 @@ def diff_scan(db, conn: Conn, body: dict, actor: str) -> dict:
     nothing here closes one of them: a partial scan says nothing about the files it did not read."""
     from . import clamav
     name = known_host(conn, body.get('host'))
-    paths = changed_paths(conn, name, limit=5000)
+    paths = _secplus().filtered_paths(conn, name, limit=5000)
     if not paths:
         return {'ok': False, 'host': name, 'error': 'the last scan saw no changed files to scan'}
     res = _run(db, name, sx.DIFF_SCAN, ref='diff-scan', mode='report', actor=actor, timeout=1800, data=''.join(sx.b64(p) + '\n' for p in paths).encode())

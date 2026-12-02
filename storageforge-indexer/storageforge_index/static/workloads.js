@@ -249,6 +249,7 @@ const wlStep = (type, host, params) => ({ type, host, params });
 /* the actions of one workload as {label, step, danger}, by runtime. Steps carry only the fields that identify the target: the wizard fills the rest */
 function wlActions(w) {
   if (w.runtime === 'podman' && w.user) return [];      // a rootless container is the user's: the steps run as root and cannot see it
+  if (w.state === 'defined') return [];                 // a defined Quadlet unit file has no running container object for podman start/stop/remove
   const { host, runtime: rt, name } = w, act = (label, action) => ({ label, step: wlStep('workload-action', host, { runtime: rt, name, action }) });
   const rm = (type, runtime = rt) => ({ label: 'Remove…', danger: true, step: wlStep(type, host, { runtime, name }) });
   if (rt === 'docker' || rt === 'podman') {
@@ -321,7 +322,10 @@ function wlPanel() {
     const warn = d.runtime !== 'proxmox' && wlManagedWarn(d.items);
     if (warn) out.push(warn);
     if (d.items.some((w) => w.runtime === 'podman' && w.user)) out.push(text('p', `Rootless containers are managed by their user (${d.items.find((w) => w.user).user}): this page offers no actions on them.`, 'muted small'));
-    else out.push(wlButtons([{ label: 'Update images', step: wlStep('image-update', d.host, { runtime: d.runtime, stack: n.label }) }]));
+    else out.push(wlButtons([
+      { label: 'Update images', step: wlStep('image-update', d.host, { runtime: d.runtime, stack: n.label }) },
+      ...(d.runtime === 'docker' || d.runtime === 'podman' ? [{ label: 'Remove stack…', danger: true, step: wlStep('managed-workload-remove', d.host, { runtime: d.runtime, name: n.label }) }] : []),
+    ]));
   } else if (n.kind === 'note') {
     out.push(text('p', 'Nothing has read this host yet, so there is nothing to draw.', 'muted'), wlLink(wlScanHref(d.host), 'Scan it'));
   } else if (n.kind === 'connections') {
@@ -360,6 +364,7 @@ function wlWorkloadPanel(n, out) {
   const warn = w.runtime !== 'proxmox' && wlManagedWarn([w]);
   if (warn) out.push(warn);
   if (w.runtime === 'podman' && w.user) { out.push(text('p', `A rootless container is managed by its user (${w.user}), not by root: this page offers no actions on it. Use podman as ${w.user}.`, 'muted small')); return; }
+  if (w.state === 'defined') { out.push(text('p', 'Defined Quadlet unit file only (not yet started as a container): manage its systemd unit on the host.', 'muted small')); return; }
   out.push(wlButtons(wlActions(w)));
 }
 

@@ -796,6 +796,12 @@ def share_secrets(conn: Conn, c: dict, hs: dict | None = None) -> dict[str, list
     for e in c['exports']:
         drv = netshares.driver(e['proto'])
         if not drv:
+            if e['proto'] == 'SMB':
+                for mt in e['mounts']:
+                    ch = find_host(hs, mt['host'])
+                    sec = (mt.get('params') or {}).get('secret') or (e.get('params') or {}).get('secret')
+                    if ch and sec:
+                        want(ch['name'], [sec], 'share-smb')
             continue
         step = f'share-{drv.key.lower()}'
         want(c['host'], drv.server_secrets(e), step)
@@ -1026,7 +1032,8 @@ server_nfs() {
   need_cmd exportfs "NFS server" nfs-kernel-server nfs-utils nfs-utils nfs-kernel-server || return 0
   if own_file /etc/exports.d/storageforge.exports "$body" || ((TOOK_NFS)); then ((APPLY)) && reexport; fi
   service_on nfs-server nfs-kernel-server
-  open_fw NFS "2049 111" "$(printf '%s ' "${E_CLIENTS[@]}")" nfs mountd rpc-bind
+  local nclients=(); for i in "${!E_PROTO[@]}"; do [[ ${E_PROTO[$i]} == NFS ]] && nclients+=("${E_CLIENTS[$i]}"); done
+  open_fw NFS "2049 111" "${nclients[*]}" nfs mountd rpc-bind
   if command -v exportfs >/dev/null; then
     for i in "${!E_PROTO[@]}"; do [[ ${E_PROTO[$i]} == NFS ]] || continue
       if exportfs -s 2>/dev/null | grep -F "${E_PATH[$i]}" >/dev/null; then ok "exported: ${E_PATH[$i]}"; elif ((!APPLY)); then missing "not exported yet: ${E_PATH[$i]}"; else conflict "${E_PATH[$i]} is not exported after exportfs -ra"; fi
@@ -1078,7 +1085,8 @@ server_smb() {
   fi
   service_on smb smbd
   ((APPLY && changed)) && systemctl reload "$(unit_of smb smbd)" 2>/dev/null || true
-  open_fw SMB "445 139" "$(printf '%s ' "${E_CLIENTS[@]}")" samba
+  local sclients=(); for i in "${!E_PROTO[@]}"; do [[ ${E_PROTO[$i]} == SMB ]] && sclients+=("${E_CLIENTS[$i]}"); done
+  open_fw SMB "445 139" "${sclients[*]}" samba
   if command -v pdbedit >/dev/null; then
     local known u; known=$(pdbedit -L 2>/dev/null | cut -d: -f1)
     for i in "${!E_PROTO[@]}"; do [[ ${E_PROTO[$i]} == SMB ]] || continue
@@ -1143,13 +1151,22 @@ client_mount() { # index into C_*
   else
     need_cmd mount.cifs "SMB client" cifs-utils cifs-utils cifs-utils cifs-utils || return 0
     cifs_kernel || return 0
-    local cred=/etc/samba/credentials/$SERVER-${C_NAME[$i]} who=${SUDO_USER:-root}
+    local cred=/etc/samba/credentials/$SERVER-${C_NAME[$i]} who=${SUDO_USER:-root} ssec=$(par secret "${C_PARAM[$i]}") suser=$(par user "${C_PARAM[$i]}")
     if [[ -s $cred ]]; then ok "credentials $cred"
+    elif ((APPLY)) && [[ -n $ssec && -r /run/storageforge/secrets/$ssec ]]; then
+      mkdir -p /etc/samba/credentials; chmod 700 /etc/samba/credentials
+      if grep -q '^username=' "/run/storageforge/secrets/$ssec" && grep -q '^password=' "/run/storageforge/secrets/$ssec"; then
+        ( umask 077; cat "/run/storageforge/secrets/$ssec" >"$cred" ); doing "wrote $cred (0600) from vault secret $ssec"
+      elif [[ -n $suser ]]; then
+        ( umask 077; printf 'username=%s\npassword=%s\n' "$suser" "$(cat "/run/storageforge/secrets/$ssec")" >"$cred" ); doing "wrote $cred (0600) from vault secret $ssec"
+      else
+        conflict "vault secret $ssec needs username=/password= lines (or a share user param) for $cred"; return 0
+      fi
     elif ((APPLY)) && [[ -t 0 ]]; then
       local u p; read -r -p "  Samba user for ${C_SOURCE[$i]}: " u; read -r -s -p "  password: " p; echo
       mkdir -p /etc/samba/credentials; chmod 700 /etc/samba/credentials
       ( umask 077; printf 'username=%s\npassword=%s\n' "$u" "$p" >"$cred" ); unset p; doing "wrote $cred (0600)"
-    else missing "credentials $cred (--apply asks for them; or write username=/password= lines, chmod 600)"; return 0; fi
+    else missing "credentials $cred (--apply asks for them, or attach a vault secret / write username=/password= lines, chmod 600)"; return 0; fi
     line="${C_SOURCE[$i]// /\\040} ${t// /\\040} cifs credentials=$cred,uid=$(id -u "$who"),gid=$(id -g "$who"),iocharset=utf8,_netdev,nofail$auto$extra 0 0"
   fi
   # rec: the line /etc/fstab holds for this share after the run, which later scans look for (drift)
@@ -1197,6 +1214,7 @@ client_cleanup() { # StorageForge's fstab lines for this server that the design 
     awk -v m="$marker" 'skip { skip = 0; next } $0 == m { skip = 1; next } { print }' /etc/fstab >/etc/fstab.storageforge-new \
       && cat /etc/fstab.storageforge-new >/etc/fstab && rm -f /etc/fstab.storageforge-new && durable /etc/fstab
     reload_systemd
+    if [[ $line =~ credentials=(/etc/samba/credentials/[^,[:space:]]+) ]]; then rm -f -- "${BASH_REMATCH[1]}"; fi
     rmdir -- "$t" 2>/dev/null || true
     doing "unmounted $t and removed its fstab line (backup: /etc/fstab.storageforge-$STAMP)"
   done < <(grep -F "# storageforge share $SERVER:" /etc/fstab 2>/dev/null || true)

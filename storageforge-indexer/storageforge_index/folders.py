@@ -224,11 +224,12 @@ _FLEET: list = []                 # [(key, the mount indexes it was made from, r
 _FLEET_LOCK = threading.Lock()
 
 
-def _fleet_groups(index: dict, mounts: dict, min_files: int, min_bytes: int, include_system: bool) -> tuple[dict, int]:
+def _fleet_groups(index: dict, mounts: dict, min_files: int, min_bytes: int, include_system: bool, ignore: dict | None = None) -> tuple[dict, int]:
     """Every folder that has a copy, across the fleet: what each host's view of duplicate folders filters. It was made again for each host,
     the same fleet-wide work each time (3.5 s per host at two million files, found by tests/stress/hammer.py). Kept for the same mount indexes,
     held by reference and compared by identity, so an index rebuilt after a scan is never mistaken for the old one."""
-    key = (tuple(sorted(mounts.items())), min_files, min_bytes, include_system)
+    ig_key = tuple(sorted((k, tuple(v)) for k, v in (ignore or {}).items()))
+    key = (tuple(sorted(mounts.items())), min_files, min_bytes, include_system, ig_key)
     used = tuple(sorted(((mid, md) for mid, md in index.items() if mid in mounts), key=lambda x: x[0])) if index else ()
     with _FLEET_LOCK:
         for k, held, result in _FLEET:
@@ -239,9 +240,10 @@ def _fleet_groups(index: dict, mounts: dict, min_files: int, min_bytes: int, inc
     for mid, md in used:
         checked += len(md.prints)
         files, size, fps = md.files, md.size, md.fp
+        hn, mp = mounts[mid]
         for i, path in enumerate(md.prints):
-            if (files[i] >= min_files and size[i] >= min_bytes and is_under(path, mounts[mid][1])
-                    and (include_system or not _noise(path))):
+            if (files[i] >= min_files and size[i] >= min_bytes and is_under(path, mp)
+                    and not is_ignored(hn, path, ignore, system=not include_system)):
                 groups.setdefault(fps[i], []).append((mid, path, files[i], size[i]))
     result = ({fp: ks for fp, ks in groups.items() if len(ks) > 1}, checked)
     with _FLEET_LOCK:
@@ -268,7 +270,11 @@ def duplicate_folders(conn: Conn, host: str | None = None, min_files: int = 3, m
                                           WHERE m.scan_state = 'indexed' AND (h.hostname = :host OR h.ip_address = :host)""", {'host': host})}
     if index is None:
         index = dir_index(conn)
-    groups, checked = _fleet_groups(index, mounts, min_files, min_bytes, include_system)
+    try:
+        ignore = ignore_lists(conn)
+    except Exception:
+        ignore = {}
+    groups, checked = _fleet_groups(index, mounts, min_files, min_bytes, include_system, ignore)
     dup_keys = {(k[0], k[1]) for ks in groups.values() for k in ks}
 
     def nested(key, among):
@@ -340,12 +346,17 @@ def cold_folders(conn: Conn, host: str | None = None, years: float = 2.0, min_by
                 parent[1] += acc[1]
                 parent[2] += acc[2]
 
+    try:
+        ignore = ignore_lists(conn)
+    except Exception:
+        ignore = {}
+
     def cold(key):
         newest, files, size = tree[key]
         return files and newest and newest < cutoff and is_under(key[1], mounts[key[0]][1])
     out = []
     for key, (newest, files, size) in tree.items():
-        if size < min_bytes or not cold(key) or (not include_system and _noise(key[1])):
+        if size < min_bytes or not cold(key) or is_ignored(mounts[key[0]][0], key[1], ignore, system=not include_system):
             continue
         mid, path = key
         parent = (mid, posixpath.dirname(path))

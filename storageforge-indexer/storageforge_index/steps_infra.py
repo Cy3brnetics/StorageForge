@@ -1250,6 +1250,8 @@ def _rule_id(p: dict) -> str:
 
 def _ansible_fw_rule(t):
     p = t['params']
+    if p.get('rollback'):
+        return changes.shell_task(t, 'echo "conflict: a rollback timer is not available from an Ansible export: leave the rollback empty" >&2; exit 1')
     args = ' '.join(shlex.quote(x) for x in (_rule_id(p), p['action'], p['proto'], p['port'], p['source'] or '-', p['iface'] or '-', p['hook'] or 'input'))
     if p['state'] == 'absent':
         body = f'if storageforge-fwrules has {args}; then storageforge-fwrules remove {args} && echo changed; fi'
@@ -1260,6 +1262,8 @@ def _ansible_fw_rule(t):
 
 def _ansible_fw_fence(t):
     p = t['params']
+    if p.get('rollback'):
+        return changes.shell_task(t, 'echo "conflict: a rollback timer is not available from an Ansible export: leave the rollback empty" >&2; exit 1')
     ports = SERVICE_PORTS.get(p['service']) or p['ports']
     q = shlex.quote
     if p['state'] == 'absent':

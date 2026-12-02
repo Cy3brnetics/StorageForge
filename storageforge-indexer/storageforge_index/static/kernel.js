@@ -576,7 +576,7 @@ function confirmHostKey(hk) {
 /* A request that changes keys, the enclave, deploys, consoles or host access carries a code that changes every 30 seconds, in its path:
    POST /api/keys goes out as POST /api/~1a2b3c4d/keys. The code is HMAC-SHA256 of the method, the route and the half minute under this
    session's route key, which the sign-in gave this browser. SHA-256 is written out here because crypto.subtle is only there over https. */
-const SF_SENSITIVE = /^\/api\/(keys|bindings|enclave|deploy|console|access|security\/webauthn)(\/.*)?$/;
+const SF_SENSITIVE = /^\/api\/(keys|bindings|enclave|deploy|console|access|agents|security\/webauthn)(\/.*)?$/;
 const sfPrimes = (n) => { const out = []; for (let c = 2; out.length < n; c++) if (out.every((p) => c % p)) out.push(c); return out; };
 const SF_K = Uint32Array.from(sfPrimes(64), (p) => Math.floor((Math.cbrt(p) % 1) * 4294967296));
 function sfSha256(msg) {            // Uint8Array → Uint8Array(32)

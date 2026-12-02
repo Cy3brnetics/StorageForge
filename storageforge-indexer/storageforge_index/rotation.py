@@ -29,7 +29,7 @@ from .keyinstall import key_session
 from .remote import RemoteError
 from .vault import NoBinding, Vault, VaultError
 
-ACTIONS = ('scan', 'checksum', 'deploy')
+ACTIONS = ('scan', 'checksum', 'deploy', 'console')
 NEXT = '{name}.rotating'              # the new key's name while it is being installed
 
 
@@ -183,6 +183,9 @@ MANUAL = [
     ('device passwords', 'Router and switch passwords are in the vault as credentials. Change each on the device, then store the new one.'),
     ('alert addresses', 'ntfy topics, Gotify tokens and webhook URLs are secrets to whoever holds them. Make new ones where they are hosted and '
                         'set them under Settings, Alerts.'),
+    ('agent keys', 'The agent signing key (storageforge-agent-signing) and per-host storageforge-agentctl keys are rotated from Admin → Agents.'),
+    ('SSH CA key', 'Rotate the SSH certificate authority from Admin → Keys → SSH CA, distribute the new CA public key, and re-issue host/user certificates.'),
+    ('enclave step-up records', 'After rotating the vault secret, re-enroll enclave step-up accounts (Keys → Key enclave or storageforge-index vault stepup-enroll).'),
 ]
 
 

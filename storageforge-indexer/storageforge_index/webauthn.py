@@ -132,14 +132,15 @@ def assert_options(rp_id: str, credentials: list[str], verify: bool = False) -> 
 
 def assert_finish(body: dict, challenge: str, origin: str, rp_id: str, public_key: str, sign_count: int, verified: bool = False) -> int:
     """The new counter, or ValueError. A counter that did not go up means the key was copied, for tokens that keep one."""
-    client = _client_data(body['clientDataJSON'], 'webauthn.get', challenge, origin)
-    auth = unb64u(body['authenticatorData'])
+    src = body['response'] if isinstance(body.get('response'), dict) else body
+    client = _client_data(src['clientDataJSON'], 'webauthn.get', challenge, origin)
+    auth = unb64u(src['authenticatorData'])
     flags, count = _check_auth_data(auth, rp_id)
     if verified and not flags & 0x04:        # UV: the key checked its owner's PIN or fingerprint, not only a touch
         raise ValueError('the key did not check its PIN or fingerprint: set a PIN on the key to sign in with it alone')
     key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), unb64u(public_key))
     try:
-        key.verify(unb64u(body['signature']), auth + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
+        key.verify(unb64u(src['signature']), auth + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
     except InvalidSignature:
         raise ValueError('the signature does not check out') from None
     if count and sign_count and count <= sign_count:

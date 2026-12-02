@@ -34,7 +34,8 @@ HOST_TABLES = (
 # Settings kept per host: the key is the prefix and the host's name. Most are stored in lowercase, the last two as the name was
 # given, so the key is compared without regard to case.
 HOST_SETTINGS = ('clamav.host:', 'security.host:', 'security.clock:', 'security.profile:', 'security.persistence:', 'security.aide.last:',
-                 'security.autoscan:', 'security.drift.', 'security.identity.')
+                 'security.autoscan:', 'security.drift.', 'security.identity.',
+                 'snapjobs.probe.', 'backupjobs.probe.', 'backupjobs.look.')
 # Tables that name a host and that retire leaves alone, each with why. 'Not decided' marks what is left behind because nobody
 # has ruled on it yet, not because it should stay: retiring can't be undone, so each of those moves to HOST_TABLES by a decision.
 _HANDLED, _AGENT, _HISTORY, _STATE = (

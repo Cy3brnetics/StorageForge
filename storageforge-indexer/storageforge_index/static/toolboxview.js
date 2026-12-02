@@ -164,6 +164,24 @@ async function tbToolView(id) {
       }), 'btn ghost sm danger'));
     }
   } catch (err) { box.append(sfNode('p', { class: 'st-failed' }, err.message)); }
+  try {
+    const ov = await getJSON(`/api/toolbox/overrides/${encodeURIComponent(host)}/${encodeURIComponent(id)}`);
+    const ovArea = sfNode('textarea', { id: 'tbovyaml', rows: 5, spellcheck: false, placeholder: 'ports:\n  3001: 3911\n' });
+    ovArea.value = ov.override ? (ov.override.text || '') : '';
+    const canOv = typeof can === 'function' ? can('plans.edit') : true;
+    const ovBox = sfNode('details', { id: 'tboverride' },
+      sfNode('summary', {}, `Host override for ${host}${ov.override ? ' (active)' : ''}`),
+      sfNode('p', { class: 'muted' }, `Allowed keys: ${(ov.keys || []).join(', ')}. Kept separate from the catalog entry across catalog updates. Clear the text and save to remove it.`),
+      tbField('Override YAML', ovArea),
+      canOv ? button('Save override', () => tbDo(async () => {
+        const got = await (await api(`/api/toolbox/overrides/${encodeURIComponent(host)}/${encodeURIComponent(id)}`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ yaml: ovArea.value }),
+        })).json();
+        tbMsg(got.override ? `Saved override for ${id} on ${host}.` : `Cleared override for ${id} on ${host}.`, true);
+        loadToolbox();
+      }), 'btn sm') : null);
+    box.append(ovBox);
+  } catch (_) {}
   if (e.trust !== 'refused') box.append(tbInstallForm(e, host));
   return box;
 }
@@ -331,17 +349,66 @@ function tbDashboardTile(summary) {
   return box;
 }
 
+function tbUpdates(upd) {
+  const items = (upd && upd.updates) || [];
+  const cve = (upd && upd.cve) || {};
+  const shown = S.host ? items.filter((u) => u.host === S.host) : items;
+  const cveHosts = S.host ? (cve.hosts || []).filter((h) => h.host === S.host) : (cve.hosts || []);
+  const box = sfNode('details', { id: 'tbupdates' },
+    sfNode('summary', {}, `Updates & CVEs (${shown.length} update${shown.length === 1 ? '' : 's'}${cve.images_scanned ? ` · ${cve.fixable_critical || 0} crit / ${cve.fixable_high || 0} high fixable` : ''})`));
+  if (shown.length) {
+    box.append(sfNode('ul', { class: 'list' }, shown.map((u) => {
+      const cls = u.state === 'refused' || u.state === 'gone' ? 'st-failed' : 'st-warn';
+      const cveTxt = u.cve ? ` · CVE delta: ${u.cve.summary || JSON.stringify(u.cve)}` : '';
+      return sfNode('li', {}, sfNode('b', {}, `${u.tool} on ${u.host}`), ' ', sfNode('span', { class: cls }, u.state),
+        sfNode('span', { class: 'm' }, ` · ${u.why}${u.app_version ? ` (${u.app_version})` : ''}${cveTxt}`),
+        ' ', button('Open', () => tbOpen(u.tool, u.host), 'btn ghost sm'));
+    })));
+  } else {
+    box.append(sfNode('p', { class: 'muted' }, 'All staged tools match the current catalog revision.'));
+  }
+  if (cveHosts.length) {
+    box.append(sfNode('h4', {}, 'Container image scans (Trivy / Grype)'),
+      sfNode('ul', { class: 'list' }, cveHosts.map((h) => sfNode('li', {},
+        sfNode('b', {}, h.host), sfNode('span', { class: 'm' }, ` · ${h.images} image(s) · ${h.fixable_critical} fixable critical, ${h.fixable_high} fixable high`)))));
+  }
+  return box;
+}
+
+function tbExposure(exp) {
+  if (!exp) return null;
+  const rows = S.host ? (exp.exposure || []).filter((x) => x.host === S.host) : (exp.exposure || []);
+  const wider = rows.filter((x) => x.wider_than_staged).length;
+  const box = sfNode('details', { id: 'tbexposure' },
+    sfNode('summary', {}, `Exposure (${rows.length} tool${rows.length === 1 ? '' : 's'}${wider ? ` · ${wider} wider than staged` : ''})`));
+  if (!rows.length) {
+    box.append(sfNode('p', { class: 'muted' }, 'No managed tool exposure data yet.'));
+    return box;
+  }
+  box.append(sfNode('ul', { class: 'list' }, rows.map((x) => {
+    const ls = (x.listening || []).map((l) => `${l.addr}:${l.port}/${l.proto}${l.scope ? ` (${l.scope})` : ''}`).join(', ') || (x.read ? 'none seen' : 'not read yet');
+    return sfNode('li', {}, sfNode('b', {}, `${x.tool} on ${x.host}`),
+      sfNode('span', { class: 'm' }, ` · staged ${x.staged} · listening: ${ls}`),
+      x.wider_than_staged ? sfNode('span', { class: 'st-warn' }, ' · ! wider than staged') : null,
+      ' ', button('Open', () => tbOpen(x.tool, x.host), 'btn ghost sm'));
+  })));
+  return box;
+}
+
 async function loadToolbox() {
   const fresh = latest('toolbox');
   const box = $('#toolboxbox');
   try {
     const dashUrl = `/api/toolbox/dash/tile/toolbox${S.host ? `?host=${encodeURIComponent(S.host)}` : ''}`;
-    const [cat, inst, bund, prof, summary] = await Promise.all([
+    const mayExp = typeof can !== 'function' || can('security.view');
+    const [cat, inst, bund, prof, summary, upd, exp] = await Promise.all([
       getJSON('/api/toolbox/catalog'),
       getJSON('/api/toolbox/installed'),
       getJSON('/api/toolbox/bundles'),
       getJSON('/api/toolbox/profiles'),
       getJSON(dashUrl),
+      getJSON('/api/toolbox/updates').catch(() => null),
+      mayExp ? getJSON('/api/toolbox/exposure').catch(() => null) : Promise.resolve(null),
     ]);
     if (!fresh()) return;
     TB.cat = cat; TB.inst = inst; TB.may = cat.may_write;
@@ -356,6 +423,9 @@ async function loadToolbox() {
     parts.push(sfNode('section', { id: 'tbhosts', 'aria-labelledby': 'tbhoststitle' }, sfNode('h3', { id: 'tbhoststitle' }, 'Hosts'),
       shown.length ? sfNode('ul', { class: 'tbcards' }, shown.map((h) => tbHostCard(h, [...(hosts[h] || new Map()).values()])))
         : sfNode('p', { class: 'muted' }, 'No tool from the catalog is installed or found on any host yet. Open one below to install it.')));
+    if (upd) parts.push(tbUpdates(upd));
+    const expEl = tbExposure(exp);
+    if (expEl) parts.push(expEl);
     parts.push(tbBundles(bund.bundles), tbProfiles(prof), tbCatalogList(), tbEditor());
     const signers = await tbSigners();
     if (!fresh()) return;

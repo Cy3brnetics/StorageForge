@@ -88,7 +88,7 @@ function taskTitle(t) {
     'tool-data-remove': () => `Remove data of Toolbox entry ${p.tool}`,
     'runtime-install': () => `Install runtime ${p.runtime}`,
     'secret-file': () => `Write secret ${p.secret} to ${p.path}`,
-    stack: () => `Deploy compose stack ${p.name} at ${p.folder || p.path || ''}`,
+    stack: () => `Deploy compose stack ${p.name} at ${p.dir || p.folder || p.path || ''}`,
     lxc: () => `Configure LXC container ${p.name}`,
     incus: () => `Configure Incus instance ${p.name}`,
     'vm-iso': () => `Create VM ${p.name} from ISO`,
@@ -99,6 +99,17 @@ function taskTitle(t) {
     'wg-rotate': () => `Rotate WireGuard key (${p.phase || 'prepare'})`,
     'ssh-ca-trust': () => `${p.state === 'absent' ? 'Remove' : 'Configure'} SSH CA trust`,
     'ssh-ca-krl': () => `Update SSH CA revoked keys list`,
+    'xo-vm': () => `Xen Orchestra VM ${p.name} from template ${(p.template || '').slice(0, 13)}`,
+    'api-pve-power': () => `Proxmox VE ${p.op} guest ${p.vmid}`,
+    'api-pve-snapshot': () => `Proxmox VE ${p.op} snapshot ${p.snapshot} of guest ${p.vmid}`,
+    'api-pve-rollback': () => `Proxmox VE rollback guest ${p.vmid} to ${p.snapshot}`,
+    'api-pve-backup': () => `Proxmox VE backup guest ${p.vmid} to ${p.storage}`,
+    'api-pbs-restore-test': () => `PBS verify ${p.backup_type}/${p.backup_id} in ${p.datastore}`,
+    'api-pbs-backup': () => (p.sync_job ? `PBS sync ${p.sync_job}` : `PBS pull ${p.remote}:${p.remote_store} → ${p.datastore}`),
+    'api-truenas-snapshot': () => (p.op === 'replicate' ? `TrueNAS run replication task ${p.task_id}` : `TrueNAS ${p.op} snapshot ${p.dataset}@${p.snapshot}`),
+    'api-xo-snapshot': () => `Xen Orchestra snapshot VM ${(p.vm || '').slice(0, 13)} as ${p.name}`,
+    'api-xo-power': () => `Xen Orchestra ${p.op} VM ${(p.vm || '').slice(0, 13)}`,
+    'api-stack-redeploy': () => `Redeploy ${p.resource || 'stack'} ${p.stack}`,
   }[t.type] || (() => CH.types?.[t.type]?.label || t.type))();
 }
 const tasksOn = (host) => (CH.plan.ran_at && !CH.dirty) ? [] : CH.plan.tasks.filter((t) => t.host === host);
@@ -472,14 +483,19 @@ async function cloneForm(source) {
   const target = el('select', {}, new Option('(choose)', ''), ...hosts.map((h) => new Option(h, h)));
   const files = el('select', {}, new Option('No user files', 'none'), new Option('Folders only: owners and modes, no files', 'structure'), new Option('Everything', 'all'));
   const folders = el('input', { type: 'text', class: 'mono', placeholder: '/srv/data,/home/ana (instead of the choice above)', autocomplete: 'off', spellcheck: 'false' });
+  const mapIn = el('input', { type: 'text', class: 'mono', placeholder: '/srv/old=/srv/new, /data=/mnt/data', autocomplete: 'off', spellcheck: 'false' });
+  const skipIn = el('input', { type: 'text', class: 'mono', placeholder: 'e.g. /srv/cache, docker', autocomplete: 'off', spellcheck: 'false' });
   const mode = el('select', {}, new Option('Test copy: its own name, nothing it can write to', 'test'), new Option('Migration: it takes over later', 'migrate'));
   const tick = (label, on = true) => { const i = el('input', { type: 'checkbox' }); i.checked = on; return [i, el('label', { class: 'check' }, i, label)]; };
-  const [pk, pkL] = tick('Packages'), [ac, acL] = tick('Accounts'), [sh, shL] = tick('Share files'), [sn, snL] = tick('Snapshot before and after');
+  const [pk, pkL] = tick('Packages'), [ac, acL] = tick('Accounts'), [sh, shL] = tick('Share files'), [sn, snL] = tick('Snapshot before and after'), [sv, svL] = tick('Systemd services', false);
   const out = el('div', { class: 'stack' });
+  const parseMap = () => Object.fromEntries(mapIn.value.split(',').map((x) => x.trim()).filter(Boolean).map((p) => p.split('=').map((s) => s.trim())).filter(([a, b]) => a && b));
   const go = async (save, accept = []) => {
     if (!target.value) { out.replaceChildren(text('p', 'Choose the host to copy onto.', 'st-failed')); return null; }
     const list = folders.value.split(',').map((x) => x.trim()).filter(Boolean);
-    const body = { source, target: target.value, files: list.length ? list : files.value, mode: mode.value, packages: pk.checked, accounts: ac.checked, shares: sh.checked, snapshots: sn.checked, accept };
+    const skip = skipIn.value.split(',').map((x) => x.trim()).filter(Boolean);
+    const map = parseMap();
+    const body = { source, target: target.value, files: list.length ? list : files.value, mode: mode.value, packages: pk.checked, accounts: ac.checked, shares: sh.checked, snapshots: sn.checked, services: sv.checked, ...(Object.keys(map).length ? { map } : {}), ...(skip.length ? { skip } : {}), accept };
     return (await postJSON(save ? '/api/clone' : '/api/clone/preview', body)).json();
   };
   const show = (b) => {
@@ -511,14 +527,49 @@ async function cloneForm(source) {
       el('div', { class: 'row end' }, save));
     ready();
   };
-  const preview = el('button', { type: 'button', class: 'btn sm' }, 'Preview');
+  const preview = el('button', { type: 'button', class: 'btn pri sm' }, 'Preview');
   preview.addEventListener('click', async () => { try { const b = await go(false); if (b) show(b); } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); } });
+  const compareBtn = button('Compare hosts', async () => {
+    if (!target.value) { out.replaceChildren(text('p', 'Choose a target host first.', 'st-failed')); return; }
+    try {
+      const r = await getJSON(`/api/clone/report?source=${encodeURIComponent(source)}&target=${encodeURIComponent(target.value)}`);
+      const rows = (r.sections || []).map((s) => el('li', {}, el('b', {}, `${s.name}: `), text('span', s.summary || (s.ok ? 'matches' : 'differs'), s.ok ? 'st-ok' : 'st-warn')));
+      out.replaceChildren(el('h3', {}, `Comparison: ${source} → ${target.value}`),
+        rows.length ? el('ul', { class: 'stack' }, ...rows) : el('pre', { class: 'small mono' }, JSON.stringify(r, null, 2)));
+    } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
+  }, 'btn ghost sm');
+  const cutoverBtn = button('Stage cutover…', async () => {
+    if (!target.value) { out.replaceChildren(text('p', 'Choose a target host first.', 'st-failed')); return; }
+    if (!(await confirmDialog({ title: `Stage migration cutover ${source} → ${target.value}?`, confirm: 'Save cutover plan', body: 'Builds a change plan to switch services and shares over to the target host. Nothing runs until you deploy it from Changes.' }))) return;
+    try {
+      const r = await (await postJSON('/api/clone/cutover', { source, target: target.value })).json();
+      out.replaceChildren(text('p', `Saved cutover change plan #${r.plan_id}. Open it in Changes to review and deploy.`, 'st-ok'));
+    } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
+  }, 'btn ghost sm');
+  const imageBtn = button('Disk image…', async () => {
+    const f = await formDialog({ title: `Image ${source} disk into a VM image`, body: 'Builds a change plan running qemu-img convert (from an LVM snapshot when possible).',
+      fields: [
+        { name: 'source_dev', label: 'Source block device or LV', value: '/dev/vda', required: true },
+        { name: 'dest', label: 'Output image path', value: `/var/lib/libvirt/images/${source}.qcow2`, required: true },
+        { name: 'format', label: 'Format (qcow2 or raw)', value: 'qcow2', validate: (v) => (['qcow2', 'raw'].includes(v.trim()) ? '' : 'qcow2 or raw') },
+        { name: 'fix_boot', label: 'Add virtio initramfs drivers (yes or no)', value: 'yes', validate: (v) => (['yes', 'no'].includes(v.trim().toLowerCase()) ? '' : 'yes or no') },
+      ], confirm: 'Save image plan' });
+    if (!f) return;
+    try {
+      const r = await (await postJSON('/api/clone/image', { source, source_dev: f.source_dev.trim(), dest: f.dest.trim(), format: f.format.trim(), fix_boot: f.fix_boot.trim().toLowerCase() !== 'no' })).json();
+      out.replaceChildren(text('p', `Saved disk-image change plan #${r.plan_id} (${r.dest}). Open it in Changes to review and deploy.`, 'st-ok'));
+    } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
+  }, 'btn ghost sm');
   $('#summary').replaceChildren(el('div', { class: 'stack card stageform' },
     el('div', { class: 'row' }, el('b', {}, `Copy ${source} onto another host`)),
     text('p', 'Builds ordinary plans: nothing runs until you run them, and each reports first. The target must be scanned: a new VM from "Create a VM here", or a freshly installed machine.', 'muted small'),
     el('label', { class: 'field col' }, el('span', {}, 'Onto'), target), el('label', { class: 'field col' }, el('span', {}, 'User files'), files),
-    el('label', { class: 'field col' }, el('span', {}, 'Or these folders'), folders), el('label', { class: 'field col' }, el('span', {}, 'For'), mode),
-    el('div', { class: 'row wrap' }, pkL, acL, shL, snL), el('div', { class: 'row end' }, preview), out));
+    el('label', { class: 'field col' }, el('span', {}, 'Or these folders'), folders),
+    el('label', { class: 'field col' }, el('span', {}, 'Remap paths (optional)'), mapIn),
+    el('label', { class: 'field col' }, el('span', {}, 'Skip items (optional)'), skipIn),
+    el('label', { class: 'field col' }, el('span', {}, 'For'), mode),
+    el('div', { class: 'row wrap' }, pkL, acL, shL, snL, svL),
+    el('div', { class: 'row wrap end' }, compareBtn, cutoverBtn, imageBtn, preview), out));
   target.focus();
 }
 

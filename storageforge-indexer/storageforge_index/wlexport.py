@@ -23,7 +23,7 @@ from . import changes, cloudinit
 from .steps_workloads import compose_model, incus_ports, labels_of, parse_publish
 from .when import now_text
 
-KINDS = ('container', 'stack', 'incus', 'lxc', 'vm-create', 'vm-iso', 'vm', 'pve-vm')
+KINDS = ('container', 'stack', 'incus', 'lxc', 'vm-create', 'vm-iso', 'vm', 'pve-vm', 'pve-ct', 'xo-vm', 'libvirt-network', 'libvirt-pool')
 TARGETS = ('terraform', 'opentofu', 'puppet')
 
 
@@ -91,8 +91,14 @@ def model(plan: dict) -> list[dict]:
         elif k == 'lxc':
             out.append({**base, 'distro': p['distro'], 'release': p['release'], 'arch': p['arch'] or 'amd64', 'network': p['network'], 'bridge': p['bridge'],
                         'autostart': bool(p['autostart'])})
-        elif k == 'pve-vm':     # Puppet has no counterpart, and lists it as it lists a skipped step
-            out.append({**base, 'params': p, 'step': k, 'title': changes.title(t)})
+        elif k in ('pve-vm', 'pve-ct', 'xo-vm'):     # Puppet has no counterpart, and lists it as it lists a skipped step
+            out.append({**base, 'name': p.get('name') or p.get('hostname') or '', 'params': p, 'step': k, 'title': changes.title(t)})
+        elif k == 'libvirt-network':
+            out.append({**base, 'mode': p.get('mode') or 'nat', 'bridge': p.get('bridge') or '', 'address': p.get('address') or '',
+                        'dhcp': p.get('dhcp') or '', 'autostart': bool(p.get('autostart', True)), 'state': p.get('state') or 'present'})
+        elif k == 'libvirt-pool':
+            out.append({**base, 'pool_type': p.get('type') or 'dir', 'path': p.get('path') or '', 'source': p.get('source') or '',
+                        'autostart': bool(p.get('autostart', True)), 'state': p.get('state') or 'present'})
         else:
             from . import steps_vm, steps_vmiso
             vm = {**base, 'vcpus': int(p.get('vcpus') or 2), 'memory_mb': int(p.get('ram_mb') or (4096 if k == 'vm-iso' else 2048)),
@@ -212,10 +218,12 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
         providers.append(('docker', 'kreuzwerker/docker', '~> 3.0'))
     if 'incus' in used:
         providers.append(('incus', 'lxc/incus', '~> 0.3'))
-    if used & {'vm-create', 'vm-iso', 'vm'}:
+    if used & {'vm-create', 'vm-iso', 'vm', 'libvirt-network', 'libvirt-pool'}:
         providers.append(('libvirt', 'dmacvicar/libvirt', '~> 0.8'))
-    if 'pve-vm' in used:
+    if used & {'pve-vm', 'pve-ct'}:
         providers.append(('proxmox', 'telmate/proxmox', PROXMOX_VERSION))
+    if 'xo-vm' in used:
+        providers.append(('xenorchestra', 'vatesfr/xenorchestra', '~> 0.30'))
     tool = 'OpenTofu' if target == 'opentofu' else 'Terraform'
     cmd = 'tofu' if target == 'opentofu' else 'terraform'
     out = [f'# {tool} for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
@@ -223,14 +231,16 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
            '# One provider block per kind: each points at the host its steps are on (docker over ssh://, an incus remote, qemu+ssh:// for libvirt).']
     if providers:
         out.append(_block('terraform', [('block', 'required_providers', [('attr', n, {'source': s, 'version': v}) for n, s, v in providers])]))
-        of = {'docker': {'container', 'stack'}, 'incus': {'incus'}, 'libvirt': {'vm-create', 'vm-iso', 'vm'}, 'proxmox': {'pve-vm'}}
+        of = {'docker': {'container', 'stack'}, 'incus': {'incus'}, 'libvirt': {'vm-create', 'vm-iso', 'vm', 'libvirt-network', 'libvirt-pool'},
+              'proxmox': {'pve-vm', 'pve-ct'}, 'xenorchestra': {'xo-vm'}}
         for n, _, _ in providers:
             hosts = sorted({i['host'] for i in items if i['kind'] in of[n]})
             conf = {'docker': [('attr', 'host', f'ssh://root@{hosts[0]}')], 'libvirt': [('attr', 'uri', f'qemu+ssh://root@{hosts[0]}/system')],
                     'incus': [('comment', f'the default remote must be {hosts[0]} (incus remote add, then incus remote switch)')],
                     'proxmox': [('attr', 'pm_api_url', f'https://{hosts[0]}:8006/api2/json'),
                                 ('comment', f'its API token comes from PM_API_TOKEN_ID and PM_API_TOKEN_SECRET in the environment; written for '
-                                            f'telmate/proxmox {PROXMOX_VERSION}, whose attributes later releases rename')]}[n]
+                                            f'telmate/proxmox {PROXMOX_VERSION}, whose attributes later releases rename')],
+                    'xenorchestra': [('comment', f'set XOA_URL and XOA_TOKEN in the environment for connection {hosts[0]}')]}[n]
             if len(hosts) > 1:
                 conf.append(('comment', f'its steps are on {", ".join(hosts)}: add an aliased provider for each host after the first, and a provider line to its resources'))
             out.append(_block(f'provider "{n}"', conf))
@@ -272,6 +282,32 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
             out.append(f'# LXC container {i["name"]} on {i["host"]}: plain LXC has no provider. Use the Bash export, or Incus')
         elif i['kind'] == 'pve-vm':
             out += _proxmox(rid, i, conn, lambda u, sid=i['step_id']: hashed(sid, u))
+        elif i['kind'] == 'pve-ct':
+            out += _proxmox_ct(rid, i)
+        elif i['kind'] == 'xo-vm':
+            out += _xo_vm(rid, i, conn, lambda u, sid=i['step_id']: hashed(sid, u))
+        elif i['kind'] == 'libvirt-network':
+            if i['state'] == 'absent':
+                out.append(f'# libvirt network {i["name"]} on {i["host"]}: state=absent removes a network; destroy it with Terraform state or use the Bash export')
+            else:
+                body = [('attr', 'name', i['name']), ('attr', 'mode', i['mode']), ('attr', 'autostart', i['autostart'])]
+                if i['bridge']:
+                    body.append(('attr', 'bridge', i['bridge']))
+                if i['address']:
+                    body.append(('attr', 'addresses', [i['address']]))
+                if i['dhcp']:
+                    body.append(('block', 'dhcp', [('attr', 'enabled', True)]))
+                out.append(_block(f'resource "libvirt_network" "{rid}"', body))
+        elif i['kind'] == 'libvirt-pool':
+            if i['state'] == 'absent':
+                out.append(f'# libvirt pool {i["name"]} on {i["host"]}: state=absent removes a pool; destroy it with Terraform state or use the Bash export')
+            else:
+                body = [('attr', 'name', i['name']), ('attr', 'type', i['pool_type'])]
+                if i['path']:
+                    body.append(('attr', 'path', i['path']))
+                if i['source']:
+                    body.append(('comment', f'source {i["source"]}: configure the provider source block for {i["pool_type"]} pools'))
+                out.append(_block(f'resource "libvirt_pool" "{rid}"', body))
         else:
             out += _libvirt(rid, i, conn, lambda u, sid=i['step_id']: hashed(sid, u))
     return _refs('\n\n'.join(out)) + '\n'
@@ -410,6 +446,45 @@ def _proxmox(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
     return out
 
 
+def _proxmox_ct(rid: str, i: dict) -> list[str]:
+    p = i['params']
+    attrs = [('attr', 'hostname', p.get('hostname') or i['name']), ('attr', 'target_node', i['host']),
+             ('attr', 'ostemplate', p.get('template') or ''), ('attr', 'cores', int(p.get('cores') or 2)),
+             ('attr', 'memory', int(p.get('memory_mb') or 1024)), ('attr', 'unprivileged', bool(p.get('unprivileged', True))),
+             ('attr', 'onboot', bool(p.get('onboot'))), ('attr', 'start', bool(p.get('start', True)))]
+    if str(p.get('vmid') or '').isdigit():
+        attrs.append(('attr', 'vmid', int(p['vmid'])))
+    if p.get('ssh_key'):
+        attrs.append(('attr', 'ssh_public_keys', p['ssh_key']))
+    said = [('comment', f'root password comes from vault secret {p["password_secret"]} (not exported here)')] if p.get('password_secret') else []
+    net = [('attr', 'name', 'eth0'), ('attr', 'bridge', p.get('bridge') or 'vmbr0'), ('attr', 'ip', p.get('ip') or 'dhcp')]
+    if p.get('gateway'):
+        net.append(('attr', 'gw', p['gateway']))
+    blocks = [('block', 'rootfs', [('attr', 'storage', p.get('storage') or 'local-lvm'), ('attr', 'size', f'{int(p.get("disk_gb") or 8)}G')]),
+              ('block', 'network', net)]
+    return [_block(f'resource "proxmox_lxc" "{rid}"', said + attrs + blocks)]
+
+
+def _xo_vm(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
+    p = i['params']
+    said = [('comment', f'pool {p.get("pool") or "(default)"} on {i["host"]}: look up template/network/SR UUIDs via xenorchestra data sources')]
+    attrs = [('attr', 'name_label', i['name']), ('attr', 'template', p.get('template') or ''),
+             ('attr', 'memory_max', 2147483648), ('attr', 'cpus', 2)]
+    if _templated(i):
+        t = _rendered(conn, i, 'xo', hashed)
+        if 'files' in t:
+            said += t['notes']
+            attrs.append(('attr', 'cloud_config', t['files']['user-data']))
+            if t['files']['network-config'] is not None:
+                attrs.append(('attr', 'cloud_network_config', t['files']['network-config']))
+        else:
+            said += _cannot(i, t, 'This VM gets no cloud-init from it')
+    else:
+        ud = cloudinit.render(None, {'name': i['name'], 'user': p.get('user') or 'admin', 'ssh_key': p.get('ssh_key') or '', 'sudo': p.get('sudo') or 'nopasswd'}, 'xo')
+        attrs.append(('attr', 'cloud_config', cloudinit.fill(ud.files['user-data'], {f'randhash:{p.get("user") or "admin"}': hashed(p.get('user') or 'admin')}).decode()))
+    return [_block(f'resource "xenorchestra_vm" "{rid}"', said + attrs)]
+
+
 # ── Puppet ──────────────────────────────────────────────────────────
 def _pq(s) -> str:
     return "'" + str(s).replace('\\', '\\\\').replace("'", "\\'") + "'"
@@ -432,7 +507,7 @@ def _resource(rtype: str, title: str, attrs: dict) -> str:
 
 
 def puppet(plan: dict) -> str:
-    items = [{'kind': 'skipped', 'step': i['step'], 'host': i['host'], 'title': i['title']} if i['kind'] == 'pve-vm' else i for i in model(plan)]
+    items = [{'kind': 'skipped', 'step': i['step'], 'host': i['host'], 'title': i['title']} if i['kind'] in ('pve-vm', 'pve-ct', 'xo-vm') else i for i in model(plan)]
     out = [f'# Puppet manifest for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
            '# Needs the puppetlabs-docker module for containers and stacks. Incus, LXC and libvirt use exec with an unless guard: a second run changes nothing.\n'
            '#   puppet apply --noop this.pp        # read it first; StorageForge itself applies through its signed runner, not this']
@@ -469,6 +544,28 @@ def puppet(plan: dict) -> str:
             elif i['kind'] == 'lxc':
                 body.append(_resource('exec', f'lxc {i["name"]}', {'command': f'lxc-create -n {i["name"]} -t download -- --dist {i["distro"]} --release {i["release"]} --arch {i["arch"]}',
                                                                    'unless': f'lxc-info -n {i["name"]}', 'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
+            elif i['kind'] == 'libvirt-network':
+                if i['state'] == 'absent':
+                    body.append(_resource('exec', f'libvirt-net-absent {i["name"]}', {
+                        'command': f'virsh -c qemu:///system net-destroy {i["name"]} || true; virsh -c qemu:///system net-undefine {i["name"]}',
+                        'onlyif': f'virsh -c qemu:///system net-info {i["name"]}', 'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
+                else:
+                    body.append(f'# libvirt network {i["name"]} ({i["mode"]}{", " + i["address"] if i["address"] else ""}): define its XML on {host} or use the Bash/Terraform export')
+                    body.append(_resource('exec', f'libvirt-net-start {i["name"]}', {
+                        'command': f'virsh -c qemu:///system net-start {i["name"]}' + (f' && virsh -c qemu:///system net-autostart {i["name"]}' if i['autostart'] else ''),
+                        'unless': f'virsh -c qemu:///system net-info {i["name"]} | grep -q "Active:.*yes"',
+                        'onlyif': f'virsh -c qemu:///system net-info {i["name"]}', 'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
+            elif i['kind'] == 'libvirt-pool':
+                if i['state'] == 'absent':
+                    body.append(_resource('exec', f'libvirt-pool-absent {i["name"]}', {
+                        'command': f'virsh -c qemu:///system pool-destroy {i["name"]} || true; virsh -c qemu:///system pool-undefine {i["name"]}',
+                        'onlyif': f'virsh -c qemu:///system pool-info {i["name"]}', 'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
+                else:
+                    target_arg = f' --target {i["path"]}' if i['path'] else ''
+                    body.append(_resource('exec', f'libvirt-pool {i["name"]}', {
+                        'command': f'virsh -c qemu:///system pool-define-as {i["name"]} {i["pool_type"]}{target_arg} && virsh -c qemu:///system pool-start {i["name"]}'
+                                   + (f' && virsh -c qemu:///system pool-autostart {i["name"]}' if i['autostart'] else ''),
+                        'unless': f'virsh -c qemu:///system pool-info {i["name"]}', 'path': ['/usr/bin', '/usr/sbin', '/bin', '/sbin']}))
             else:
                 net = f'bridge={i["bridge"]}' if i['bridge'] else f'network={i["network"]}'
                 disk = (f'--disk path={i["disk"]},bus=virtio --import' if i['kind'] == 'vm'

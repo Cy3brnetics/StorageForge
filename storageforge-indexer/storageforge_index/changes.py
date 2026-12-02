@@ -371,13 +371,13 @@ def normalize(body: dict) -> dict:
             params[f['name']] = v
         if kind in VALIDATE:
             VALIDATE[kind](params, f'task {i} ({spec["label"]})')
-        if spec.get('destructive'):
+        if spec.get('destructive') and (spec.get('confirm_of') or any(f['kind'] == 'confirm' for f in spec['fields'])):
             if params.get('devices'):
                 params['devices'] = ' '.join(params['devices'].split())
                 params['confirm'] = ' '.join(params.get('confirm', '').split())
             dev = params.get('partition') or params.get('device') or params.get('disk') or params.get('devices') or params.get(spec.get('confirm_of', ''))   # confirm_of: md-grow with no devices, secure-delete path
-            if params.get('confirm') != dev:
-                raise ValueError(f'task {i} ({spec["label"]}): type {dev} again in the confirm field')
+            if not dev or params.get('confirm') != dev:
+                raise ValueError(f'task {i} ({spec["label"]}): type {dev or "the target"} again in the confirm field')
         tasks.append({'id': str(t.get('id') or f't{i}'), 'type': kind, 'host': host, 'params': params,
                       'note': one_line(t.get('note') or '')[:300]})
     out = {'name': name, 'notes': str(body.get('notes') or '')[:2000], 'tasks': tasks}
@@ -1149,6 +1149,10 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
 
     def item(r):
         if isinstance(r, dict):          # a step the controller carries out: its own run, recorded and audited as a script's is
+            if mode == 'apply' and TYPES[r['type']].get('destructive') and not destructive:
+                return {'host': r['host'],
+                        'work': lambda c, out, t=r: (out.append(f'\n{title(t)}\n  skipped   destructive, skipped (enable destructive deploys to run)\n'), 0)[1],
+                        'kind': 'changes', 'ref': plan['name'], 'mode': mode}
             return {'host': r['host'], 'work': lambda c, out, t=r: CONTROLLER[t['type']](db, c, plan, t, mode, actor, out), 'kind': 'changes', 'ref': plan['name'],
                     'mode': mode, **({'on_ok': mark(r['host'])} if mode == 'apply' and plan_id else {})}
         return {'host': r, 'script': text, 'args': args + (['--secrets-stdin'] if r in carried else []), 'kind': 'changes', 'ref': plan['name'],
@@ -2209,6 +2213,7 @@ from . import steps_secretfile  # noqa: E402,F401  (a vault secret written to a 
 from . import steps_workloads  # noqa: E402,F401  (compose stacks, LXC containers and Incus instances, after steps_infra, whose firewall tool they use)
 from . import steps_proxmox  # noqa: E402,F401  (Proxmox VE guests through qm and pct)
 from . import steps_xo  # noqa: E402,F401  (a VM made through Xen Orchestra's API, in the controller: CONTROLLER)
+from . import steps_platform  # noqa: E402,F401  (platform API write actions across PVE, PBS, TrueNAS, XO, Dockhand, Portainer, Komodo: CONTROLLER)
 from . import steps_truenas  # noqa: E402,F401  (a cloud-init seed on a TrueNAS appliance, over SSH from the controller: CONTROLLER)
 from . import steps_dockerd  # noqa: E402,F401  (docker-daemon: the engine's daemon.json and its data directory, after steps_proxmox, whose export head it uses)
 from . import steps_vmiso  # noqa: E402,F401  (VMs from installer ISOs)

@@ -122,6 +122,7 @@ SEC_MORE.identity = async function secIdentity() {
       secActions('/api/security/mac/identity/deploy', () => ({ host, enabled: true, max_shares: max.value.trim(), off_from: a.value.trim(), off_to: b.value.trim() }), out, { apply: 'Turn on', after: () => secRender() }),
       c.enabled && secCan('security.manage') ? button('Turn off, and delete what it recorded', () => secSave('/api/security/mac/identity/deploy', { host, enabled: false, mode: 'apply' }, out, () => secRender()), 'btn sm ghost') : '', out),
     secCard('Flagged', d.events.length ? secTable(['When', 'What', ''], d.events.map((e) => [secWhen(e.occurred_at), e.summary, ''])) : text('p', d.sampled_at ? 'Nothing flagged.' : 'Nothing to go on yet.', 'muted')),
+    (d.offhours_reads || []).length ? secCard('Off-hours file reads (from agent)', secTable(['When', 'Path', 'Reads'], d.offhours_reads.map((r) => [secWhen(r.at || r.bucket), r.path || '', String(r.count ?? r.reads ?? '')]))) : '',
     secCard('Connected at the last sample', d.sessions.length ? secTable(['User', 'From', 'Share'], d.sessions.map((s) => [s.user, s.client, s.share])) : text('p', 'Nobody, or not read.', 'muted')));
 };
 
@@ -150,8 +151,9 @@ SEC_MORE.detect = async function secDetect() {
       secField('Rules', rules),
       el('div', { class: 'sec-form' }, secField('Test evt.type', simEvt), secField('Test proc.name', simProc), secField('Test path', simPath), secField('Test proc.args', simArgs)),
       el('div', { class: 'row wrap sec-acts' }, secActions('/api/security/behavior/falco', () => ({ host, rules: rules.value }), out, { apply: 'Install with these rules', after: () => secRender() }),
-        button('Simulate recorded events', () => runSim(false), 'btn sm'),
-        button('Test with attack scenarios', () => runSim(true), 'btn sm pri')),
+        secCan('security.manage') && d.falco?.installed ? button('Disable / Remove Falco', async () => { if (await secPost('/api/security/behavior/falco', { host, enabled: false, mode: 'apply' }, out)) secRender(); }, 'btn sm ghost danger') : '',
+        secCan('security.manage') ? button('Simulate recorded events', () => runSim(false), 'btn sm') : '',
+        secCan('security.manage') ? button('Test with attack scenarios', () => runSim(true), 'btn sm pri') : ''),
       simOut,
       d.falco_events.length ? secTable(['When', 'Rule', ''], d.falco_events.map((e) => [secWhen(e.occurred_at), e.summary, secPill(e.severity, e.severity === 'crit' ? 'critical' : 'warning')])) : ''),
     secCard('YARA', text('p', 'Rules are data here, and YARA on the host checks them first. They run on what the last scan saw change, and matches join the Malware panel, where they can be quarantined. Test runs one on the changed files and records nothing.', 'muted small'),
@@ -210,7 +212,7 @@ async function secRoutesCard(out) {
   if (!secCan('settings.manage')) return '';
   const cfg = (await getJSON('/api/deploy/settings')).alerts || {};
   const routes = secArea('crit nas-* pagerduty,ntfy', (cfg.routes || []).map((r) => `${r.level} ${r.host} ${r.channels.join(',')}`).join('\n')), key = secInput('routing key', cfg.pagerduty?.routing_key || '');
-  return secCard('Where alerts go', text('p', 'By severity and host. Level is crit, warn or any, and channels are ntfy, gotify, webhook and pagerduty. With no route matching, an alert goes to every channel: one too many is better than one nobody gets. SMS goes through a webhook to your provider.', 'muted small'),
+  return secCard('Where alerts go', text('p', 'By severity and host. Level is crit, warn or any, and channels are ntfy, gotify, webhook, pagerduty and sms. With no route matching, an alert goes to every channel: one too many is better than one nobody gets.', 'muted small'),
     secField('Routes, one a line', routes), secField('PagerDuty routing key', key),
     button('Save', async () => { try { await api('/api/deploy/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ alerts: { pagerduty: { routing_key: key.value.trim() }, routes: secLines(routes).map((l) => { const [level, host, channels] = l.split(/\s+/); return { level, host, channels: (channels || '').split(',') }; }) } }) }); out.replaceChildren(text('p', 'Saved.', 'st-ok')); } catch (err) { out.replaceChildren(text('p', err.body?.error || err.message, 'st-failed')); } }, 'btn sm'));
 }
@@ -238,7 +240,9 @@ SEC_MORE.dash = async function secDash() {
   pick.addEventListener('change', () => { current = dashboards.find((d) => String(d.id) === pick.value); name.value = current.name; draw(); });
   draw();
   return el('div', { class: 'stack' }, secCard('Dashboard', text('p', 'Yours alone. Drag a tile to move it. Every number was read from a host, and what nobody read says so.', 'muted small'),
-    el('div', { class: 'row wrap' }, dashboards.length ? pick : '', add, button('Add', () => { current.layout.push({ kind: add.value, w: 1, h: 1 }); draw(); }, 'btn sm'), name, button('Save', () => secSave('/api/security/dash', { name: name.value.trim(), layout: current.layout }, out, () => secRender()), 'btn sm pri'))), grid, out);
+    el('div', { class: 'row wrap' }, dashboards.length ? pick : '', add, button('Add', () => { current.layout.push({ kind: add.value, w: 1, h: 1 }); draw(); }, 'btn sm'), name,
+      button('Save', () => secSave('/api/security/dash', { name: name.value.trim(), layout: current.layout }, out, () => secRender()), 'btn sm pri'),
+      dashboards.length && current?.id && secCan('security.manage') ? button('Delete', async () => { if (await secPost(`/api/security/dash/${current.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost danger') : '')), grid, out);
 };
 
 function secTile(v) {
@@ -296,8 +300,8 @@ SEC_MORE.seckeys = async function secKeys() {
   const d = await getJSON('/api/security/webauthn'), out = el('div', { class: 'stack' }), name = secInput('Name', 'security key');
   const say = (fn, done) => async () => { try { await fn(); out.replaceChildren(text('p', done, 'st-ok')); secRender(); } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); } };
   return el('div', { class: 'stack' }, secCard('Hardware keys', text('p', 'With a key enrolled, releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost. If the key is lost, the offline key still works on the holds it covers, once a touch is off the account.', 'muted small'),
-    d.keys.length ? secTable(['Key', 'Added', ''], d.keys.map((k) => [k.name, secWhen(k.created_at), button('Remove', async () => { if (await secPost(`/api/security/webauthn/${k.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost')])) : text('p', 'None enrolled.', 'muted'),
-    el('div', { class: 'row wrap sec-acts' }, name, button('Enroll a key', say(() => secEnrollKey(name.value.trim()), 'Enrolled.'), 'btn sm pri'), d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', say(secTouchKey, 'Good for 5 minutes.'), 'btn sm') : ''), out));
+    d.keys.length ? secTable(['Key', 'Added', ''], d.keys.map((k) => [k.name, secWhen(k.created_at), secCan('security.emergency') ? button('Remove', async () => { if (await secPost(`/api/security/webauthn/${k.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost') : ''])) : text('p', 'None enrolled.', 'muted'),
+    secCan('security.emergency') ? el('div', { class: 'row wrap sec-acts' }, name, button('Enroll a key', say(() => secEnrollKey(name.value.trim()), 'Enrolled.'), 'btn sm pri'), d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', say(secTouchKey, 'Good for 5 minutes.'), 'btn sm') : '') : text('p', 'Enrolling hardware keys requires the security.emergency permission.', 'muted small'), out));
 };
 
 /* ── what the other panels gain ───────────────────────────────────── */
@@ -307,13 +311,19 @@ SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
   list();
   const name = secInput('Name of the profile'), base = el('select', { 'aria-label': 'Based on' }, ...standards.map((s) => new Option(s.name, s.id))), target = secInput('Lynis target'), worm = secInput('Hold days');
   const pk = el('div', { class: 'stack' });
+  const dlLink = el('a', { class: 'btn sm', href: `/api/security/compliance/script?host=${encodeURIComponent(host)}&profile=${encodeURIComponent(pick.value)}` }, 'Download sf-init-compliance.sh');
+  const syncDl = () => { dlLink.href = `/api/security/compliance/script?host=${encodeURIComponent(host)}&profile=${encodeURIComponent(pick.value)}`; };
+  pick.addEventListener('change', syncDl);
+  setTimeout(syncDl, 0);
+  const customProfs = standards.filter((s) => s.custom && s.id);
   return el('div', { class: 'stack' },
     secCard('Re-converge', text('p', 'Stages a plan for what can be fixed by a step, and lists what needs a person. Nothing changes until you apply it in Changes.', 'muted small'),
       el('div', { class: 'row wrap sec-acts' }, secCan('plans.edit') ? button('Stage a plan', async () => { const r = await secPost('/api/security/compliance/reconverge', { host, profile: pick.value }, out); secChanges(r, out); if (r?.by_hand?.length) out.append(secTable(['For a person'], r.by_hand.map((x) => [x]))); }, 'btn sm') : '',
-        el('a', { class: 'btn sm', href: `/api/security/compliance/script?host=${encodeURIComponent(host)}&profile=${encodeURIComponent(pick.value)}` }, 'Download sf-init-compliance.sh')), out),
+        dlLink), out),
     secCard('Waivers', text('p', 'Says a failing check does not apply here, who said so, and until when. It still shows, and does not count against the host.', 'muted small'), waivers,
       secCan('security.manage') ? el('div', { class: 'stack' }, el('div', { class: 'sec-form' }, secField('Finding', finding), secField('Why', why), secField('Days', days)), button('Add', async () => { if (await secPost('/api/security/waivers', { host, finding: finding.value.trim(), reason: why.value.trim(), days: days.value.trim() }, out)) { list(); secRender(); } }, 'btn sm')) : ''),
     secCard('Your own profile', text('p', 'A standard with your numbers. The targets are StorageForge\'s suggestions either way: no standard sets them.', 'muted small'),
+      customProfs.length ? secTable(['Custom profile', 'Base', ''], customProfs.map((cp) => [cp.name, cp.base || '', secCan('security.manage') && cp.profile_id ? button('Remove', async () => { if (await secPost(`/api/security/profiles/${cp.profile_id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost danger') : ''])) : '',
       el('div', { class: 'sec-form' }, secField('Name', name), secField('Based on', base), secField('Lynis target', target), secField('Hold days', worm)),
       secCan('security.manage') ? button('Save', () => secSave('/api/security/profiles', { name: name.value.trim(), base: base.value, overrides: { target_lynis: target.value.trim(), min_worm_days: worm.value.trim() } }, out, () => secRender()), 'btn sm') : ''),
     secCard('What is on this host', text('p', 'Present, installable from its package lists, or blocked: for a host with no mirror, make a bundle on an online host of the same distro, and pass it to the script with --offline-bundle.', 'muted small'), pk,

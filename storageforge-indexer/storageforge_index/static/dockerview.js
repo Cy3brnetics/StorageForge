@@ -82,40 +82,42 @@ function renderDocker() {
       }
       kids.push(trows.length ? infTable(['Host', 'Stack', 'Container', 'State', 'Image', 'Mounts', ''], trows)
         : text('p', 'No containers match the current filters.', 'muted small'));
+    } else {
+      kids.push(...DK.hosts.map((h) => {
+        const vols = Object.fromEntries(h.volumes.map((v) => [v.name, v]));
+        const unusedBytes = h.unused_volumes.reduce((a, v) => a + (v.size || 0), 0);
+        const eng = h.engine || 'docker';
+        const head = el('div', { class: 'row' }, el('b', { class: 'mono' }, h.host),
+          text('span', h.engine ? `${h.engine} · ${h.running}/${h.containers} running` : 'no engine reachable', 'muted'));
+        const stacks = h.stacks.filter((s) => matchStack(h, s)).map((s) => {
+          const pill = text('span', s.state, `pill ${DK_STATE[s.state] || 'unknown'}`);
+          const skids = [el('div', { class: 'row' }, el('b', {}, s.project || 'Standalone containers'), pill,
+            s.manager !== 'compose' ? text('span', s.manager, 'chip') : '', s.socket ? text('span', 'docker socket', 'pill broken') : '')];
+          if (s.socket) skids.push(text('span', 'A container here mounts the Docker socket: it can control every container on the host (root-equivalent).', 'muted small'));
+          if (s.dir) skids.push(el('span', { class: 'mono small' }, s.dir));
+          if (s.error) skids.push(text('span', s.error, 'st-failed small'));
+          if (s.containers.length) {
+            skids.push(el('ul', { class: 'dklist' }, ...s.containers.map((c) => el('li', {},
+              el('span', {}, el('b', {}, c.name), text('span', ` ${c.state} · ${c.image || ''}`, 'muted')),
+              ...c.mounts.filter((m) => m.source || m.name).map((m) => el('span', { class: 'mono small' }, mountText(m, vols)))))));
+          } else if (s.services.length) {
+            skids.push(text('span', 'Not deployed. Services in the compose file:', 'muted small'),
+              el('ul', { class: 'dklist' }, ...s.services.map((sv) => el('li', {}, el('span', {}, el('b', {}, sv.name), text('span', ` ${sv.image || ''}`, 'muted')),
+                ...sv.volumes.filter((v) => v.source).map((v) => el('span', { class: 'mono small' },
+                  `${v.source} → ${v.dest}${v.rw ? '' : ' (read-only)'}${v.unresolved ? ' (uses a variable)' : ''}`))))));
+          }
+          if (s.dir) skids.push(el('div', { class: 'row end' }, button('Move…', () => moveFrom(h.host, s.dir), 'btn ghost sm')));
+          return el('details', { class: 'card dkstack', open: s.state === 'running' && DK.hosts.length === 1 && h.stacks.length < 6 },
+            el('summary', {}, `${s.project || 'standalone'} · ${s.state}${s.containers.length ? ` · ${s.running}/${s.containers.length}` : ''}`), ...skids);
+        });
+        const unused = h.unused_volumes.length ? el('details', { class: 'card' },
+          el('summary', {}, `${h.unused_volumes.length} unused volume${h.unused_volumes.length === 1 ? '' : 's'}${unusedBytes ? ` · ${fmtBytes(unusedBytes)}` : ''}`),
+          text('p', `No container uses these. Remove one with ${eng} volume rm <name> on the host once you are sure (or ${eng} volume prune).`, 'muted small'),
+          el('ul', { class: 'dklist' }, ...h.unused_volumes.sort((a, b) => (b.size || 0) - (a.size || 0)).map((v) =>
+            el('li', {}, el('span', { class: 'mono small' }, `${v.name}${v.size ? ` · ${fmtBytes(v.size)}` : ''}${v.project ? ` · from ${v.project}` : ''}`))))) : '';
+        return el('section', { class: 'stack dkhost' }, head, ...stacks, unused);
+      }));
     }
-    kids.push(...DK.hosts.map((h) => {
-      const vols = Object.fromEntries(h.volumes.map((v) => [v.name, v]));
-      const unusedBytes = h.unused_volumes.reduce((a, v) => a + (v.size || 0), 0);
-      const head = el('div', { class: 'row' }, el('b', { class: 'mono' }, h.host),
-        text('span', h.engine ? `${h.engine} · ${h.running}/${h.containers} running` : 'no engine reachable', 'muted'));
-      const stacks = h.stacks.filter((s) => matchStack(h, s)).map((s) => {
-        const pill = text('span', s.state, `pill ${DK_STATE[s.state] || 'unknown'}`);
-        const skids = [el('div', { class: 'row' }, el('b', {}, s.project || 'Standalone containers'), pill,
-          s.manager !== 'compose' ? text('span', s.manager, 'chip') : '', s.socket ? text('span', 'docker socket', 'pill broken') : '')];
-        if (s.socket) skids.push(text('span', 'A container here mounts the Docker socket: it can control every container on the host (root-equivalent).', 'muted small'));
-        if (s.dir) skids.push(el('span', { class: 'mono small' }, s.dir));
-        if (s.error) skids.push(text('span', s.error, 'st-failed small'));
-        if (s.containers.length) {
-          skids.push(el('ul', { class: 'dklist' }, ...s.containers.map((c) => el('li', {},
-            el('span', {}, el('b', {}, c.name), text('span', ` ${c.state} · ${c.image || ''}`, 'muted')),
-            ...c.mounts.filter((m) => m.source || m.name).map((m) => el('span', { class: 'mono small' }, mountText(m, vols)))))));
-        } else if (s.services.length) {
-          skids.push(text('span', 'Not deployed. Services in the compose file:', 'muted small'),
-            el('ul', { class: 'dklist' }, ...s.services.map((sv) => el('li', {}, el('span', {}, el('b', {}, sv.name), text('span', ` ${sv.image || ''}`, 'muted')),
-              ...sv.volumes.filter((v) => v.source).map((v) => el('span', { class: 'mono small' },
-                `${v.source} → ${v.dest}${v.rw ? '' : ' (read-only)'}${v.unresolved ? ' (uses a variable)' : ''}`))))));
-        }
-        if (s.dir) skids.push(el('div', { class: 'row end' }, button('Move…', () => moveFrom(h.host, s.dir), 'btn ghost sm')));
-        return el('details', { class: 'card dkstack', open: s.state === 'running' && DK.hosts.length === 1 && h.stacks.length < 6 },
-          el('summary', {}, `${s.project || 'standalone'} · ${s.state}${s.containers.length ? ` · ${s.running}/${s.containers.length}` : ''}`), ...skids);
-      });
-      const unused = h.unused_volumes.length ? el('details', { class: 'card' },
-        el('summary', {}, `${h.unused_volumes.length} unused volume${h.unused_volumes.length === 1 ? '' : 's'}${unusedBytes ? ` · ${fmtBytes(unusedBytes)}` : ''}`),
-        text('p', 'No container uses these. Remove one with docker volume rm <name> on the host once you are sure (or docker volume prune).', 'muted small'),
-        el('ul', { class: 'dklist' }, ...h.unused_volumes.sort((a, b) => (b.size || 0) - (a.size || 0)).map((v) =>
-          el('li', {}, el('span', { class: 'mono small' }, `${v.name}${v.size ? ` · ${fmtBytes(v.size)}` : ''}${v.project ? ` · from ${v.project}` : ''}`))))) : '';
-      return el('section', { class: 'stack dkhost' }, head, ...stacks, unused);
-    }));
     listBox.replaceChildren(...kids);
   }
   drawDockerList();

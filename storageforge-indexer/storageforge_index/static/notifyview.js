@@ -3,9 +3,9 @@
    Each can be acknowledged; what can be ignored can be snoozed or muted, and what cannot says so in place of the buttons. Text from hosts
    reaches the page through textContent only. Loaded after kernel.js and chrome.js. */
 
-const NT = { host: '', kind: '', level: '', offset: 0, q: '', data: null };
+const NT = { host: '', kind: '', level: '', event: '', offset: 0, q: '', data: null };
 const NT_LEVEL = { crit: 'Critical', warn: 'Warning', info: 'Information' };
-const NT_EVENT = { opened: 'opened', escalated: 'became critical', resolved: 'resolved', acknowledged: 'acknowledged', unacknowledged: 'no longer acknowledged', snoozed: 'snoozed', unsnoozed: 'snooze ended' };
+const NT_EVENT = { opened: 'opened', escalated: 'became critical', resolved: 'resolved', acknowledged: 'acknowledged', unacknowledged: 'no longer acknowledged', snoozed: 'snoozed', unsnoozed: 'snooze ended', 'fix-prepared': 'fix prepared', 'undo-prepared': 'undo prepared' };
 const NT_WHY = 'Cannot be snoozed or muted: it leaves when it is resolved.';
 
 const ntNotifChip = sfNotificationChip(document.getElementById('notifchip'), () => { showTab('notifications'); }, () => can('deploy.view'), 1800);
@@ -32,7 +32,12 @@ function ntItem(x) {
       }));
     if (x.ignorable && !x.quiet) {
       const hours = sfNode('select', { 'aria-label': `Snooze ${x.title} for` }, [['1', '1 hour'], ['8', '8 hours'], ['24', '1 day'], ['168', '7 days'], ['720', '30 days']].map(([v, t]) => sfNode('option', { value: v }, t)));
-      acts.push(hours, ntAct('Snooze', 'Hide it and do not push it for this long. A snooze ends if it becomes critical', () => postJSON(`/api/notifications/snooze/${key}`, { hours: Number(hours.value) })));
+      acts.push(hours, ntAct('Snooze', 'Hide it and do not push it for this long. A snooze ends if it becomes critical', async () => {
+        const f = await formDialog({ title: `Snooze for ${hours.options[hours.selectedIndex].text}`, body: x.title,
+          fields: [{ name: 'note', label: 'Note (optional)', maxlength: 500 }], confirm: 'Snooze' });
+        if (!f) return false;
+        await postJSON(`/api/notifications/snooze/${key}`, { hours: Number(hours.value), ...(f.note ? { note: f.note } : {}) });
+      }));
       acts.push(ntAct('Mute…', 'Mute this kind on this host', async () => {
         const f = await formDialog({ title: `Mute ${x.kind} on ${x.host || 'every host'}`, body: 'New notifications of this kind are listed apart and not pushed. A critical one is never muted.',
           fields: [{ name: 'note', label: 'Why', maxlength: 500 }, { name: 'days', label: 'For how many days (empty: until removed)', inputmode: 'numeric' }], confirm: 'Mute' });
@@ -110,6 +115,8 @@ async function ntHistory(more) {
   const q = new URLSearchParams({ limit: '50', offset: String(NT.offset) });
   if (NT.q) q.set('q', NT.q);
   if (NT.host) q.set('host', NT.host);
+  if (NT.kind) q.set('kind', NT.kind);
+  if (NT.event) q.set('event', NT.event);
   const list = document.getElementById('nt-history');
   try {
     const d = await getJSON(`/api/notifications/history?${q}`);
@@ -121,6 +128,7 @@ async function ntHistory(more) {
 }
 
 for (const k of ['host', 'kind', 'level']) document.getElementById(`nt-${k}`).addEventListener('change', (ev) => { NT[k] = ev.target.value; loadNotifications(); });
+document.getElementById('nt-hevent')?.addEventListener('change', (ev) => { NT.event = ev.target.value; ntHistory(false); });
 document.getElementById('nt-history-box').addEventListener('toggle', (ev) => { if (ev.target.open) ntHistory(false); });
 document.getElementById('nt-older').addEventListener('click', () => ntHistory(true));
 let ntTyping = 0;

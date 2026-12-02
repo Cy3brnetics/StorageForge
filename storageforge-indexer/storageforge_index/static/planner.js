@@ -506,8 +506,12 @@ const byId=d=>`/dev/disk/by-id/${d.bus.startsWith('NVMe')?'nvme':d.bus.startsWit
 function blueprint(){
   return {apiVersion:'storageforge/v1',kind:'StorageBlueprint',metadata:{host:S.host,generated:today(),identifiers:S.idMode},
     devices:S.disks.map(d=>({dev:'/dev/'+d.dev,model:d.model,serial:d.serial,bus:d.bus,media:d.media,tier:d.tier,sizeBytes:d.size,sector:{logical:d.lbs,physical:d.pbs},table:d.table,member:d.member,
-      partitions:d.parts.map(p=>({id:p.id,num:p.num,uuid:p.uuid,startBytes:p.start,startMiB:+(p.start/MiB).toFixed(3),sizeBytes:p.size,fs:p.fs,label:p.label,mount:p.mount,options:p.opts,member:p.member,role:p.role,subvolumes:p.subvols}))})),
-    pools:S.pools.map(p=>({name:p.name,type:p.type,level:p.level,tier:p.tier,ashift:p.ashift,fs:p.fs,mount:p.mount,encryption:p.encryption,members:poolMembers(p).data.map(x=>x.id),log:poolMembers(p).log.map(x=>x.id),cache:poolMembers(p).cache.map(x=>x.id),datasets:p.datasets,label:p.label,options:p.opts,vg:p.vg,lv:p.lv,levelSource:p.levelSource,usableBytes:Math.round(calcEngine(poolCalc(p)).usable)})),
+      ...(d.tune?{tune:d.tune}:{}),
+      partitions:d.parts.map(p=>({id:p.id,num:p.num,uuid:p.uuid,startBytes:p.start,startMiB:+(p.start/MiB).toFixed(3),sizeBytes:p.size,fs:p.fs,label:p.label,mount:p.mount,options:p.opts,member:p.member,role:p.role,subvolumes:p.subvols,
+        ...(p.flag?{flag:p.flag}:{}),...(p.mkfs?{mkfs:p.mkfs}:{}),...(p.pass!==undefined?{pass:p.pass}:{}),...(p.encrypted?{encrypted:p.encrypted}:{})}))})),
+    pools:S.pools.map(p=>({name:p.name,type:p.type,level:p.level,tier:p.tier,ashift:p.ashift,fs:p.fs,mount:p.mount,encryption:p.encryption,members:poolMembers(p).data.map(x=>x.id),log:poolMembers(p).log.map(x=>x.id),cache:poolMembers(p).cache.map(x=>x.id),datasets:p.datasets,label:p.label,options:p.opts,vg:p.vg,lv:p.lv,levelSource:p.levelSource,
+      ...(p.metaLevel?{metaLevel:p.metaLevel}:{}),...(p.fsProperties?{fsProperties:p.fsProperties}:{}),...(p.properties?{properties:p.properties}:{}),...(p.btrfsProfile?{btrfsProfile:p.btrfsProfile}:{}),...(p.lvs?{lvs:p.lvs}:{}),
+      usableBytes:Math.round(calcEngine(poolCalc(p)).usable)})),
     mounts:collectMounts().map(m=>({target:m.target,kind:m.kind,fs:m.fs,spec:m.spec,options:m.opts,tier:m.tier,source:m.dev})),
     remotes:S.remotes.map(r=>({...(r.raw||{}),id:r.id,capacity:r.capacity,name:r.name,protocol:r.proto,endpoint:r.endpoint,via:r.via,mount:r.mount,status:r.status,options:r.opts})),
     links:S.links.map(l=>({kind:l.kind,path:l.path,target:l.target,health:linkHealth(l).state,fromScan:l.fromScan||undefined})),
@@ -802,7 +806,7 @@ function vDevices(){
     <div class="fields">
       <label class="f">Pool name<input type="text" class="mono" id="np-name" placeholder="tank2" required></label>
       <label class="f">Engine / type<select id="np-type"><option value="zfs">OpenZFS</option><option value="mdadm">mdadm</option><option value="btrfs">Btrfs</option><option value="lvm">LVM</option></select></label>
-      <label class="f">RAID level<select id="np-level"><option value="mirror">mirror</option><option value="raidz1">raidz1</option><option value="raidz2">raidz2</option><option value="raidz3">raidz3</option><option value="stripe">stripe</option><option value="raid1">raid1</option><option value="raid5">raid5</option><option value="raid6">raid6</option><option value="raid10">raid10</option><option value="linear">linear</option></select></label>
+      <label class="f">RAID level<select id="np-level"><option value="mirror">mirror</option><option value="raidz1">raidz1</option><option value="raidz2">raidz2</option><option value="raidz3">raidz3</option><option value="stripe">stripe</option><option value="single">single (Btrfs)</option><option value="dup">dup (Btrfs)</option><option value="raid0">raid0</option><option value="raid1">raid1</option><option value="raid1c3">raid1c3 (Btrfs)</option><option value="raid1c4">raid1c4 (Btrfs)</option><option value="raid5">raid5</option><option value="raid6">raid6</option><option value="raid10">raid10</option><option value="linear">linear</option></select></label>
       <label class="f">Tier<select id="np-tier"><option value="mass">mass</option><option value="fast">fast</option></select></label>
       <label class="f">Encryption (ZFS)<select id="np-enc"><option value="aes-256-gcm">aes-256-gcm</option><option value="aes-128-gcm">aes-128-gcm</option><option value="off">off</option></select></label>
       <label class="f">Mountpoint<input type="text" class="mono" id="np-mount" value="/mnt/tank2" required></label>
@@ -939,8 +943,9 @@ function vRaid(){
   const LAYOUTS=[['OpenZFS',['zfs-stripe','zfs-mirror','zfs-raidz1','zfs-raidz2','zfs-raidz3']],['mdadm',['md-raid0','md-raid1','md-raid5','md-raid6','md-raid10']],['Btrfs profiles',['btrfs-single','btrfs-raid1','btrfs-raid1c3','btrfs-raid10']],['LVM',['lvm-linear','lvm-thin']]];
   const sizesTB=c.sizes.map(x=>+(x/1e12).toFixed(2));
   const fsSel=fam==='md'||fam==='lvm';
+  const poolBtns=(S.pools.length?S.pools.slice(0,4).map(p=>`<button type="button" class="btn sm" data-act="cload" data-id="${esc(p.name)}">Load ${esc(p.name)}</button>`):[]).join('');
   return `<div class="calc">
-  <section class="panel"><div class="ph"><h2>Inputs</h2><div class="row"><button type="button" class="btn sm" data-act="cload" data-id="tank">Load tank</button><button type="button" class="btn sm" data-act="cload" data-id="md0">Load md0</button><button type="button" class="btn sm" data-act="cload" data-id="mixed">Mixed sizes</button></div></div><div class="pb stack">
+  <section class="panel"><div class="ph"><h2>Inputs</h2><div class="row">${poolBtns}<button type="button" class="btn sm" data-act="cload" data-id="mixed">Mixed sizes</button></div></div><div class="pb stack">
     <label class="f">Layout<select id="c-layout" data-c="layout">${LAYOUTS.map(([g,ls])=>`<optgroup label="${g}">${ls.map(l=>`<option value="${l}" ${l===c.layout?'selected':''}>${l.replace('-',' · ')}</option>`).join('')}</optgroup>`).join('')}</select></label>
     <div><div class="eyebrow" style="margin-bottom:6px">Drives (decimal TB, as labelled)</div><div class="drv">${sizesTB.map((t,i)=>`<span class="d"><input type="number" step="0.01" min="0.1" id="c-d-${i}" value="${t}" data-c="drive" data-i="${i}" aria-label="Drive ${i+1} size in TB">TB<button type="button" class="xbtn" data-act="cdel" data-i="${i}" aria-label="Remove drive ${i+1}">×</button></span>`).join('')}</div>
       <div class="row" style="margin-top:8px"><input type="number" id="c-addn" value="1" min="1" max="24" style="width:60px" aria-label="Number of drives to add">×<input type="number" id="c-addtb" value="${sizesTB[sizesTB.length-1]||20}" step="0.01" style="width:80px" aria-label="Size in TB">TB<button type="button" class="btn sm" data-act="cadd">Add drives</button></div></div>
@@ -1018,7 +1023,8 @@ function vDesignChanges(){
   if(d.loading){ return `<div class="pb muted">Comparing the design with the last scan of ${esc(DOC.host)}…</div>` }
   if(d.error) return `<div class="pb"><div class="note crit">${esc(d.error)}</div></div>`;
   const r=d.r,pl=(n,w)=>`${n} ${w}${n===1?'':'s'}`;
-  const tasks=r.tasks.map((t,i)=>`<div class="titem"><span class="n">${i+1}. ${esc(taskLabel(t))}</span><span class="r">${t.type==='partition'||t.type==='format'||t.type==='btrfs-add'?'Destroys data on the device: in Changes, open it with Edit and type the device again before it can be saved.':''}</span><span class="z"><span class="pill ${['partition','format','btrfs-add'].includes(t.type)?'crit':'info'}">${esc(t.type)}</span></span></div>`).join('');
+  const DESTRUCTIVE_DESIGN=new Set(['partition','partition-add','format','btrfs-add','md-array','zfs-pool','lvm-vg','lvm-vg-extend']);
+  const tasks=r.tasks.map((t,i)=>`<div class="titem"><span class="n">${i+1}. ${esc(taskLabel(t))}</span><span class="r">${DESTRUCTIVE_DESIGN.has(t.type)?'Destroys data on the device: in Changes, open it with Edit and type the device again before it can be saved.':''}</span><span class="z"><span class="pill ${DESTRUCTIVE_DESIGN.has(t.type)?'crit':'info'}">${esc(t.type)}</span></span></div>`).join('');
   const manual=r.manual.map(m=>`<li><b>${esc(m.what)}</b>: ${esc(m.why)}</li>`).join('');
   const left=r.left.map(x=>`<li>${esc(x)}</li>`).join('');
   return `<div class="pb stack">
@@ -1028,12 +1034,27 @@ function vDesignChanges(){
     ${left?`<div><h3 style="font-size:13px;margin:6px 0">Left alone</h3><p class="muted" style="font-size:12px;margin:0 0 6px">On the host but not in the design. The plan never removes anything: stage an Unmount yourself if you mean it.</p><ul style="font-size:12px;margin:0;padding-left:18px">${left}</ul></div>`:''}
   </div>`;
 }
-function taskLabel(t){ const p=t.params;
-  return ({partition:()=>`Partition ${p.disk}${p.fstype?' and format it '+p.fstype:''}`,format:()=>`Format ${p.device} as ${p.fstype}`,
-    'btrfs-add':()=>`Add ${p.device} to the btrfs pool at ${p.target}`,label:()=>`Label ${p.target} "${p.label}"`,
-    'btrfs-balance':()=>`Convert ${p.target} to ${p.data}/${p.metadata}`,subvolume:()=>`Create subvolume ${p.path}`,
-    mount:()=>`Mount ${p.source}${p.subvol?'['+p.subvol+']':''} at ${p.target}`,'mount-options':()=>`Mount options of ${p.target}: ${p.options}`,
-    symlink:()=>`Link ${p.path} → ${p.target}`}[t.type]||(()=>t.type))() }
+function taskLabel(t){ const p=t.params||{};
+  return ({
+    'drive-tune':()=>`Tune ${p.device}${p.scheduler?' ('+p.scheduler+')':''}`,
+    partition:()=>`Partition ${p.disk}${p.fstype?' and format it '+p.fstype:''}`,
+    'partition-add':()=>`Add partition ${p.name||''} on ${p.disk}${p.size?' ('+p.size+')':''}`,
+    format:()=>`Format ${p.device} as ${p.fstype}`,
+    'btrfs-add':()=>`Add ${p.device} to the btrfs pool at ${p.target}`,
+    label:()=>`Label ${p.target} "${p.label}"`,
+    'btrfs-balance':()=>`Convert ${p.target} to ${p.data}/${p.metadata}`,
+    subvolume:()=>`Create subvolume ${p.path}`,
+    mount:()=>`Mount ${p.source}${p.subvol?'['+p.subvol+']':''} at ${p.target}`,
+    'mount-options':()=>`Mount options of ${p.target}: ${p.options}`,
+    unmount:()=>`Unmount ${p.target}`,
+    'lvm-vg':()=>`Create LVM volume group ${p.vg} on ${p.devices}`,
+    'lvm-vg-extend':()=>`Extend LVM volume group ${p.vg} with ${p.device}`,
+    'lvm-lv':()=>`Create LVM logical volume ${p.vg}/${p.lv}${p.size?' ('+p.size+')':''}`,
+    'md-array':()=>`Create mdadm ${p.level} array ${p.name} on ${p.devices}`,
+    'zfs-pool':()=>`Create ZFS pool ${p.pool} (${p.level}) on ${p.devices}`,
+    'zfs-dataset':()=>`ZFS dataset ${p.dataset}${p.mountpoint?' at '+p.mountpoint:''}`,
+    symlink:()=>`Link ${p.path} → ${p.target}`,
+  }[t.type]||(()=>t.type))() }
 function stageDesignChanges(){
   const r=UI.diff&&UI.diff.r;if(!r||!r.tasks.length) return;
   let draft=sfRecall(CH_DRAFT,null,USER);
@@ -1064,12 +1085,15 @@ function fromBlueprint(bp){
   const md=bp.metadata||{};const bare=x=>String(x||'').replace(/^\/dev\//,'');
   const s={host:md.host||'host',idMode:md.identifiers==='LABEL'?'LABEL':'UUID',
     disks:(bp.devices||[]).map(d=>({dev:bare(d.dev),model:d.model||'unknown model',serial:d.serial||'—',bus:d.bus||'unknown bus',media:d.media||'hdd',
-      size:d.sizeBytes||0,lbs:(d.sector||{}).logical||512,pbs:(d.sector||{}).physical||4096,table:d.table||'gpt',tier:d.tier||'mass',member:d.member||undefined,
+      size:d.sizeBytes||0,lbs:(d.sector||{}).logical||512,pbs:(d.sector||{}).physical||4096,table:d.table||'gpt',tier:d.tier||'mass',member:d.member||undefined,tune:d.tune||undefined,
       parts:(d.partitions||[]).map((p,i)=>({id:p.id,num:p.num||i+1,uuid:p.uuid||undefined,start:p.startBytes!=null?p.startBytes:Math.round((p.startMiB||0)*MiB),size:p.sizeBytes||0,
         fs:p.fs||'none',label:p.label||'',mount:p.mount||undefined,opts:p.options||[],member:p.member||undefined,role:p.role||undefined,
+        flag:p.flag||undefined,mkfs:p.mkfs||undefined,pass:p.pass,encrypted:p.encrypted||undefined,
         subvols:p.subvolumes&&p.subvolumes.length?p.subvolumes.map(v=>({name:v.name,mount:v.mount||undefined})):undefined}))})),
     pools:(bp.pools||[]).map(p=>({name:p.name,type:p.type||'mdadm',level:p.level||'stripe',ashift:p.ashift||12,tier:p.tier||'mass',encryption:p.encryption||undefined,
-      mount:p.mount||undefined,fs:p.fs||undefined,label:p.label||undefined,opts:p.options||undefined,vg:p.vg||undefined,lv:p.lv||undefined,levelSource:p.levelSource||undefined,datasets:(p.datasets||[]).map(ds=>({...ds}))})),
+      mount:p.mount||undefined,fs:p.fs||undefined,label:p.label||undefined,opts:p.options||undefined,vg:p.vg||undefined,lv:p.lv||undefined,levelSource:p.levelSource||undefined,
+      metaLevel:p.metaLevel||undefined,fsProperties:p.fsProperties||undefined,properties:p.properties||undefined,btrfsProfile:p.btrfsProfile||undefined,lvs:p.lvs||undefined,
+      datasets:(p.datasets||[]).map(ds=>({...ds}))})),
     remotes:(bp.remotes||[]).map((r,i)=>({id:r.id||'r'+i,name:r.name||r.endpoint,proto:r.protocol||'NFSv4.2',endpoint:r.endpoint||'',via:r.via||'network',
       mount:r.mount||undefined,status:r.status||'connected',capacity:r.capacity??null,opts:r.options||['_netdev','nofail'],raw:r})),
     links:(bp.links||[]).map((l,i)=>({id:'L'+i,kind:l.kind,path:l.path,target:l.target,fromScan:l.fromScan||undefined})),
@@ -1475,7 +1499,7 @@ view.addEventListener('submit',e=>{
     if(!name||poolBy(name)) return;
     const picked=[...e.target.querySelectorAll('input[name="npdisk"]:checked')].map(x=>x.value);
     picked.forEach(dev=>{const d=diskBy(dev);if(d&&!d.member&&!d.parts.length)d.member=name});
-    S.pools.push({name,type,level,ashift:12,tier,encryption:type==='zfs'?enc:undefined,fs:type==='zfs'?undefined:'ext4',mount:mount.startsWith('/')?mount:'/mnt/'+name,datasets:type==='zfs'?[{name:'data',mount:(mount.startsWith('/')?mount:'/mnt/'+name)+'/data',recordsize:'128K',compression:'zstd',sync:'standard'}]:[]});
+    S.pools.push({name,type,level,ashift:12,tier,encryption:type==='zfs'?enc:undefined,vg:type==='lvm'?name:undefined,fs:type==='zfs'?undefined:type==='btrfs'?'btrfs':'ext4',mount:mount.startsWith('/')?mount:'/mnt/'+name,datasets:type==='zfs'?[{name:'data',mount:(mount.startsWith('/')?mount:'/mnt/'+name)+'/data',recordsize:'128K',compression:'zstd',sync:'standard'}]:[]});
     UI.poolAddOpen=false;UI.sel={type:'pool',id:name};commit();
     return;
   }

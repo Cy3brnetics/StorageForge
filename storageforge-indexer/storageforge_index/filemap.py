@@ -171,7 +171,7 @@ def build(conn: Conn, host: str | None, min_size: int, system: bool = False, twi
             'reclaimable': sum(g['reclaimable'] for g in groups) + sum(t['reclaimable'] for t in folder_copies),
             'across_hosts': {'sets': sum(g['scope'] != 'same host' for g in groups) + sum(t['scope'] != 'same host' for t in folder_copies),
                              'bytes': sum(g['elsewhere'] for g in groups) + sum(t['elsewhere'] for t in folder_copies)},
-            'hidden': hidden, 'checksummed': checksummed or 0, 'broken_links': broken_links(conn, host, ignore),
+            'hidden': hidden, 'checksummed': checksummed or 0, 'broken_links': broken_links(conn, host, ignore, system),
             'relations': relations(conn, host, ignore, system), 'ignore': ignore}
 
 
@@ -217,12 +217,12 @@ def relations(conn: Conn, host: str | None, ignore: dict, system: bool = False) 
     return out
 
 
-def broken_links(conn: Conn, host: str | None, ignore: dict) -> list[dict]:
+def broken_links(conn: Conn, host: str | None, ignore: dict, system: bool = False) -> list[dict]:
     rows = conn.all(f"""SELECT host, label, props_json FROM graph_nodes WHERE kind = 'Symlink' AND health = 'broken'
                         {'AND host = :host' if host else ''} ORDER BY host, label""", {'host': host})
     out = []
     for h, path, props in rows:
-        if is_ignored(h, path, ignore):
+        if is_ignored(h, path, ignore, system=not system):
             continue
         p = json.loads(props or '{}')
         out.append({'host': h, 'path': path, 'target': p.get('target'), 'note': p.get('note')})

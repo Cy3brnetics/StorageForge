@@ -224,6 +224,11 @@ for f in "$ETC_ROOT/etc/crontab" "$ETC_ROOT/etc/rc.local" "$ETC_ROOT/root/.ssh/a
   rel=${f#"$ETC_ROOT"}
   printf 'persist\t%s\t%s\n' "$sha" "$(printf %s "$rel" | base64 -w0)"
 done 2>/dev/null | head -n 200
+sec runtime_cis
+if has ss; then
+  ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq ':(2375)$' && echo "docker_tcp_unauth=1" || echo "docker_tcp_unauth=0"
+  ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq ':(16509)$' && echo "libvirt_tcp_unauth=1" || echo "libvirt_tcp_unauth=0"
+fi
 sec end
 """
 
@@ -1093,6 +1098,12 @@ APPLY=0 REMOVE=0
 for a in "$@"; do case $a in --apply) APPLY=1 ;; --remove) APPLY=1 REMOVE=1 ;; *) echo "unknown option: $a" >&2; exit 2 ;; esac; done
 section "Clean room at $MNT"
 if ((REMOVE)); then
+  for rt in docker podman; do
+    command -v "$rt" >/dev/null 2>&1 || continue
+    for cid in $("$rt" ps -a --filter "name=sf-cleanroom-" --format '{{.Names}}' 2>/dev/null || true); do
+      "$rt" rm -f "$cid" >/dev/null 2>&1 || true
+    done
+  done
   if mountpoint -q -- "$MNT"; then umount -- "$MNT"; doing "unmounted"; fi
   rmdir -- "$MNT" 2>/dev/null || :
   ok "no clean room here"; finished; exit 0
@@ -1229,16 +1240,56 @@ fi
 
 
 def compliance_script(profile: str, host: str) -> str:
+    from . import security as _sec
     from .scriptkit import one_line
-    needs = ''.join(need_line(w) for w in ('auditd', 'aide', 'lynis', 'nftables', 'chrony', 'inotify-tools', 'yara'))
+    std = _sec.STANDARDS.get(profile)
+    controls = set(std['controls']) if std else {'sysctl', 'umask', 'auditd', 'mac', 'fence', 'aide', 'time', 'lynis', 'decoys'}
+    pkg_map = {
+        'auditd': 'auditd', 'runtime_audit': 'auditd', 'aide': 'aide', 'lynis': 'lynis',
+        'fence': 'nftables', 'time': 'chrony', 'decoys': 'inotify-tools', 'malware': 'yara',
+    }
+    want_pkgs = []
+    for ctrl, pkg in pkg_map.items():
+        if ctrl in controls and pkg not in want_pkgs:
+            want_pkgs.append(pkg)
+    if not want_pkgs:
+        want_pkgs = ['auditd', 'aide', 'lynis', 'nftables', 'chrony', 'inotify-tools', 'yara']
+    needs = ''.join(need_line(w) for w in want_pkgs)
     sysctl = ''.join(f'{k} = {v}\n' for k, v in SYSCTLS.items())
     body = COMPLIANCE_BODY.replace('@NEEDS@', needs.rstrip()).replace('@SYSCTL@', sysctl)
+    # Profile-specific runtime hardening check for cis-runtime
+    if 'runtime_cis' in controls:
+        runtime_sec = (
+            'section "Container & virtualization runtime hardening"\n'
+            'if [[ -f /etc/docker/daemon.json ]]; then\n'
+            '  grep -q \'"no-new-privileges"[[:space:]]*:[[:space:]]*true\' /etc/docker/daemon.json && ok "docker no-new-privileges enabled" || missing "docker daemon.json: set no-new-privileges: true"\n'
+            '  grep -q \'"icc"[[:space:]]*:[[:space:]]*false\' /etc/docker/daemon.json && ok "docker icc disabled" || missing "docker daemon.json: set icc: false"\n'
+            'elif command -v docker >/dev/null; then\n'
+            '  missing "/etc/docker/daemon.json missing: set no-new-privileges: true and icc: false"\n'
+            'fi\n'
+            'if [[ -f /etc/libvirt/libvirtd.conf ]]; then\n'
+            '  grep -Eq \'^[[:space:]]*listen_tcp[[:space:]]*=[[:space:]]*1\' /etc/libvirt/libvirtd.conf && conflict "libvirtd listen_tcp=1 is enabled" || ok "libvirtd listen_tcp disabled"\n'
+            'fi\n'
+        )
+        body = body.replace('echo "Not touched by this script', runtime_sec + 'echo "Not touched by this script', 1)
+    # Skip sections not in the chosen profile's controls by pre-waiving them unless explicitly run for a custom/unknown profile.
+    section_ctrl = {
+        'sysctl': 'sysctl', 'umask': 'umask', 'auditd': ('auditd', 'runtime_audit'),
+        'mac': 'mac', 'fence': 'fence', 'aide': 'aide',
+    }
+    auto_waive = []
+    if std:
+        for sec_name, req in section_ctrl.items():
+            reqs = req if isinstance(req, tuple) else (req,)
+            if not any(r in controls for r in reqs):
+                auto_waive.append(sec_name)
     for section, name in (('Kernel settings', 'sysctl'), ('Default umask', 'umask'), ('Audit rules for storage configuration', 'auditd'), ('Mandatory access control', 'mac'), ('Quarantine table', 'fence'), ('File integrity baseline', 'aide')):
-        body = body.replace(f'section "{section}"\n', f'section "{section}"\nif waived {name}; then info "waived on the command line"; else\n', 1)
-    for start, end in (('section "Default umask"', None), ('section "Audit rules for storage configuration"', None), ('section "Mandatory access control"', None), ('section "Quarantine table"', None), ('section "File integrity baseline"', None), ('echo "Not touched by this script', None)):
+        body = body.replace(f'section "{section}"\n', f'section "{section}"\nif waived {name}; then info "waived for profile or command line"; else\n', 1)
+    for start in ('section "Default umask"', 'section "Audit rules for storage configuration"', 'section "Mandatory access control"', 'section "Quarantine table"', 'section "File integrity baseline"', 'section "Container & virtualization runtime hardening"' if 'runtime_cis' in controls else 'echo "Not touched by this script'):
         body = body.replace(start, 'fi\n' + start, 1)
     usage = ('# Usage: sf-init-compliance.sh [--apply] [--dry-run] [--offline-bundle PATH] [--waive SECTION]...\n'
              '#   With no flags it only reports. --waive skips a section: sysctl, umask, auditd, mac, fence or aide.\n'
              '#   --offline-bundle installs from a bundle made by StorageForge, for a host with no route to a mirror.\n\n')
+    waive_init = f'WAIVE="$WAIVE {" ".join(auto_waive)}"\n' if auto_waive else ''
     return (head(FENCE_LIB) + usage + PACKAGES + f'# sf-init-compliance.sh for {one_line(host)}: {one_line(profile)}. Sets a baseline; the score comes from measuring afterwards.\n'
-            + COMPLIANCE_ARGS + f'PROFILE={shlex.quote(profile)} UMASK_VALUE={UMASK}\n' + body)
+            + COMPLIANCE_ARGS + waive_init + f'PROFILE={shlex.quote(profile)} UMASK_VALUE={UMASK}\n' + body)

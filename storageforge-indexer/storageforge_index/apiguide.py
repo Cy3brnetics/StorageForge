@@ -229,7 +229,8 @@ def kinds() -> list[dict]:
         hint, placeholder = g.get('scope_hint') or SCOPE_HINTS.get(k, ('', ''))
         out.append({'kind': k, 'title': g['title'], 'least': g['least'], 'port': spec['port'], 'token_id_hint': spec['token_id'][1],
                     'token_id_placeholder': g.get('token_id_placeholder') or f'storageforge@{k}!storageforge', 'cert_file': spec['cert_file'],
-                    'scope_hint': hint, 'scope_placeholder': placeholder})
+                    'scope_hint': hint, 'scope_placeholder': placeholder,
+                    'actions': [{'action': a, 'title': v['title'], 'privs': v['privs']} for a, v in g['actions'].items()]})
     return out
 
 

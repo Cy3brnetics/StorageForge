@@ -501,6 +501,10 @@ async function jobAction(j, verb) {
   try {
     const r = await (await postJSON(`/api/deploy/jobs/${j.id}/${verb}`, {})).json();
     if (r.job) applyJobUpdates([r.job]);
+    if (r.group) {
+      DP.group = { gid: r.group, kind: 'jobs', ref: j.id, mode: 'apply', title: `${verb} ${j.name}`, extra: {}, runs: [], done: false };
+      renderGroup(); pollGroup();
+    }
     if (verb === 'snapshots') { DP.job = { job: j, snapshots: r.snapshots || [], output: r.status === 'ok' ? '' : r.output }; renderJobPanel(); return; }
     if (['dryrun', 'log', 'cutover', 'status'].includes(verb) || r.status !== 'ok') { DP.job = { job: j, title: verb, output: r.output }; renderJobPanel(); }
     const asyncVerb = ['run', 'verify', 'check', 'dedupe'].includes(verb);
@@ -530,7 +534,10 @@ function jobMenu(j) {
     run ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'))
       : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-',
     a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
-    j.snapshots ? a('Snapshots…', 'snapshots') : null, j.extent_dedup ? a('Run duperemove now', 'dedupe') : null, j.method === 'move' ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
+    j.snapshots ? a('Snapshots…', 'snapshots') : null,
+    j.method === 'backup' && !run && can('plans.edit') ? { label: 'Add a restore test…', run: () => addRestoreTest(j) } : null,
+    j.extent_dedup ? a('Run duperemove now', 'dedupe') : null,
+    j.method === 'move' && (!j.src_host || !j.dst_host || j.src_host === j.dst_host) ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
     j.took_over && !j.took_over.given_back ? { label: `Give back ${j.took_over.name}…`, run: () => giveBack(j, j.took_over.name) } : null,
     '-', { label: 'Open the plan in Moves', run: () => { showTab('moves'); loadMoves(j.plan_id); } },
     { label: 'Copy job id', run: () => copyText(j.id) }];
@@ -599,12 +606,15 @@ function jobRow(j) {
   const last = j.last, verify = j.verify;
   const active = jobActiveLive(j);
   const shownState = active && !j.paused && j.state !== 'missing' ? 'running' : j.state;
+  const taken = j.imported && j.taken_over && !j.taken_over.given_back;
+  const canOpen = !j.imported || j.method !== 'backup' || !!j.snapshots;
   const li = el('li', { class: 'dpjob', dataset: { jid: j.id } },
     el('div', { class: 'dp-job-head' }, text('span', shownState, `pill ${JOB_STATE[shownState] || 'unknown'}`), el('b', { class: 'dp-job-name' }, j.name),
       j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while StorageForge is up') : '',
-      el('span', { class: 'row tools' }, button('Run now', () => jobAction(j, 'run'), 'btn ghost sm'),
-        button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm'),
-        button('Edit…', () => editJob(j), 'btn ghost sm'),
+      el('span', { class: 'row tools' },
+        !taken ? button('Run now', () => jobAction(j, 'run'), 'btn ghost sm') : '',
+        canOpen ? button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm') : '',
+        canOpen ? button('Edit…', () => editJob(j), 'btn ghost sm') : '',
         button('⋯', (ev) => { const r = ev.currentTarget.getBoundingClientRect(); openMenu(jobMenu(j), r.right, r.bottom + 4, ev.currentTarget); }, 'btn ghost sm'))),
     text('span', [j.method, j.imported ? 'imported' : '', j.schedule ? `on "${j.schedule}"` : j.imported ? 'no schedule found' : 'run on demand',
       j.imported && j.backups && j.backups.length > 1 ? `backs up ${j.backups.map((b) => b.src).join(', ')}` : '',
@@ -690,13 +700,34 @@ function snapJobMenu(j, a) {
 // a restic, Borg or Kopia backup StorageForge did not deploy: its host's own setup runs it, and only its retention changes in place
 function backupImportMenu(j, a) {
   const taken = j.taken_over && !j.taken_over.given_back;
-  return [{ heading: j.name }, { label: 'Retention…', run: () => editRetention(j) },
+  return [{ heading: j.name }, j.snapshots ? { label: 'Retention…', run: () => editRetention(j) } : null,
     taken ? { label: 'Give back…', run: () => giveBack(j, j.name) } : { label: 'Take over…', run: () => takeOverBackup(j) },
     taken ? { label: `Open Moves plan #${j.taken_over.plan}`, run: () => { showTab('moves'); loadMoves(j.taken_over.plan); } } : null, '-',
-    a('Run now', 'run'), j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
-    j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause'), '-', a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
+    !taken ? a('Run now', 'run') : null, j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
+    !taken ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause')) : null, '-', a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, '-',
     { label: 'Forget (leaves the host as it is)', run: () => forgetJob(j), danger: true }, { label: 'Copy job id', run: () => copyText(j.id) }];
+}
+async function addRestoreTest(j) {
+  const form = await formDialog({
+    title: `Add a restore test for ${j.name}`,
+    body: `Stages a change plan with a restore-test step for job ${j.id} on ${j.runner}. Deploy the plan to run or schedule the restore test.`,
+    confirm: 'Stage restore test',
+    fields: [
+      { name: 'schedule', label: 'Schedule (optional systemd OnCalendar)', placeholder: 'monthly (empty: run once)' },
+      { name: 'expect', label: 'Expected file path inside backup (optional)', placeholder: '/etc/hostname' },
+    ],
+  });
+  if (form === null) return;
+  try {
+    const r = await (await postJSON(`/api/deploy/jobs/${j.id}/restore-test`, {
+      ...(form.schedule ? { schedule: form.schedule } : {}),
+      ...(form.expect ? { expect: form.expect } : {}),
+    })).json();
+    toast(`Change plan #${r.plan_id} staged: deploy it from Changes`);
+    showTab('changes');
+    if (typeof loadChanges === 'function') loadChanges(r.plan_id);
+  } catch (err) { notify(err.message, 'error'); }
 }
 function snapMapsChanged() {       // the graphs and the Files map hold what they last loaded
   FM.data = null;
@@ -848,20 +879,33 @@ async function editRetention(j) {
 }
 // Take over: backup steps in a new Moves plan, filled from what was found; its apply backs up the config and turns the old schedule off
 async function takeOverBackup(j) {
+  const fields = [
+    { name: 'key_secret', label: 'Repository key, as a vault secret', placeholder: 'RESTIC-PHOTOS' },
+    { name: 'key_file', label: 'or the host\'s own password file', value: j.password_file || '', placeholder: '/etc/restic/password' },
+    { name: 'sources', label: 'Folders to back up', value: (j.sources || []).join(', '), placeholder: '/srv/photos, /home', hint: 'Absolute paths, a comma between them.',
+      validate: (v) => (v && v.split(',').every((p) => p.trim().startsWith('/')) ? '' : 'Name at least one folder, each an absolute path.') },
+  ];
+  if ((j.repositories || []).length > 1) {
+    fields.push({ name: 'repository', label: 'Repository (when config has several)', value: j.repositories[0] || '', placeholder: j.repositories.join(', ') });
+  }
+  fields.push({ name: 'credentials', label: 'Cloud backend credentials (optional, NAME=vault-secret)', placeholder: 'AWS_ACCESS_KEY_ID=s3-key, AWS_SECRET_ACCESS_KEY=s3-sec', hint: 'Comma-separated NAME=secret pairs for cloud backends.' });
   const form = await formDialog({
     title: `Take over ${j.name}?`,
     body: `This makes a Moves plan with a backup step for each folder, filled from what was found on ${j.runner}. Nothing changes on the host until you deploy it: then its config is copied to <config>.sf-takeover-<time>, its cron lines are commented out (#sf-taken-over) or its timer disabled, and nothing is deleted. Give back puts them back.\n\nThe repository key: a vault secret (add it under Keys > Secrets first), or the host's own root-only password file, named by its path, which StorageForge never reads.`,
     confirm: 'Make the plan',
-    fields: [{ name: 'key_secret', label: 'Repository key, as a vault secret', placeholder: 'RESTIC-PHOTOS' },
-             { name: 'key_file', label: 'or the host\'s own password file', value: j.password_file || '', placeholder: '/etc/restic/password' },
-             { name: 'sources', label: 'Folders to back up', value: (j.sources || []).join(', '), placeholder: '/srv/photos, /home', hint: 'Absolute paths, a comma between them.',
-               validate: (v) => (v && v.split(',').every((p) => p.trim().startsWith('/')) ? '' : 'Name at least one folder, each an absolute path.') }],
+    fields,
   });
   if (form === null) return;
   if (!form.key_secret === !form.key_file) { notify('Name the repository key once: a vault secret, or the host\'s own password file.', 'error'); return; }
+  const creds = (form.credentials || '').split(',').map((s) => s.trim()).filter(Boolean).map((pair) => {
+    const i = pair.indexOf('=');
+    return i > 0 ? { env: pair.slice(0, i).trim(), secret: pair.slice(i + 1).trim() } : null;
+  }).filter(Boolean);
   try {
     const r = await (await postJSON('/api/deploy/backupjobs/take-over', {
       job: j.id, ...(form.key_secret ? { key_secret: form.key_secret } : { key_file: form.key_file }),
+      ...(form.repository ? { repository: form.repository } : {}),
+      ...(creds.length ? { credentials: creds } : {}),
       sources: form.sources.split(',').map((p) => p.trim()).filter(Boolean) })).json();
     toast(`Moves plan #${r.plan} made: deploy it to take ${j.name} over`);
     for (const n of r.notes || []) notify(n, 'info');
@@ -906,8 +950,16 @@ function backupFoundRow(f, ready) {
 }
 async function lookAsRoot(host) {
   toast(`Looking on ${host} as root…`);
-  try { const r = await (await postJSON('/api/deploy/snapjobs/probe', { host })).json(); DP.found = r.found; renderSnapFound(); loadDeploy(); snapMapsChanged(); toast('Done'); }
-  catch (err) { notify(err.message, 'error'); }
+  try {
+    const [rs, rb] = await Promise.allSettled([
+      postJSON('/api/deploy/snapjobs/probe', { host }).then((x) => x.json()),
+      postJSON('/api/deploy/backupjobs/probe', { host }).then((x) => x.json()),
+    ]);
+    if (rs.status === 'fulfilled') DP.found = rs.value.found;
+    if (rb.status === 'fulfilled') DP.bfound = rb.value.found;
+    if (rs.status === 'rejected' && rb.status === 'rejected') throw rs.reason;
+    renderSnapFound(); loadDeploy(); snapMapsChanged(); toast('Done');
+  } catch (err) { notify(err.message, 'error'); }
 }
 function foundRow(f, ready) {
   const levels = Object.entries(f.levels || {}).map(([k, v]) => (v === null ? k : `${k} ${v}`)).join(', ');
@@ -1094,7 +1146,7 @@ function deployOverview(d, pending) {
   }
   // shares
   const shareHosts = [...new Set([...d.deployed.filter((x) => x.kind === 'shares').map((x) => x.ref), ...(d.share_hosts || [])])].sort();
-  parts.push(el('section', { class: 'stack' }, el('div', { class: 'row' }, el('h3', {}, 'Shares (NFS, SMB)'), el('span', { class: 'grow' }),
+  parts.push(el('section', { class: 'stack' }, el('div', { class: 'row' }, el('h3', {}, 'Shares'), el('span', { class: 'grow' }),
     button('+ New share', () => openShareWizard({}), 'btn ghost sm')),
     shareHosts.length ? el('ul', { class: 'dklist' }, ...shareHosts.map((h) => {
       const dep = d.deployed.find((x) => x.kind === 'shares' && x.host === h && x.ref === h);
@@ -1154,10 +1206,14 @@ function settingsForm(s) {
   const nUrl = f(a.ntfy.url, { placeholder: 'https://ntfy.sh' }), nTopic = f(a.ntfy.topic, { placeholder: 'topic' }), nTok = f(a.ntfy.token, { placeholder: 'token (optional)', type: 'password' });
   const gUrl = f(a.gotify.url, { placeholder: 'https://gotify.example' }), gTok = f(a.gotify.token, { placeholder: 'app token', type: 'password' });
   const wUrl = f(a.webhook.url, { placeholder: 'https://… (JSON POST)' });
+  const sm = a.sms || {};
+  const sUrl = f(sm.url, { placeholder: 'https://sms-gateway.example/send' }), sTok = f(sm.token, { placeholder: 'bearer token (optional)', type: 'password' });
+  const sFrom = f(sm.from_number, { placeholder: 'from (+15551234567)' }), sTo = f(sm.to_number, { placeholder: 'to (+15557654321)' });
   const res = el('input', { type: 'checkbox' }); res.checked = a.notify_resolved !== false;
   const msg = el('p', { class: 'muted small', hidden: true });
   const body = () => ({ report_url: url.value.trim(), alerts: { ntfy: { url: nUrl.value.trim(), topic: nTopic.value.trim(), token: nTok.value },
-    gotify: { url: gUrl.value.trim(), token: gTok.value }, webhook: { url: wUrl.value.trim() }, notify_resolved: res.checked } });
+    gotify: { url: gUrl.value.trim(), token: gTok.value }, webhook: { url: wUrl.value.trim() },
+    sms: { url: sUrl.value.trim(), token: sTok.value, from_number: sFrom.value.trim(), to_number: sTo.value.trim() }, notify_resolved: res.checked } });
   const save = async () => {
     try { await api('/api/deploy/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body()) }); msg.hidden = false; msg.className = 'st-ok small'; msg.textContent = 'Saved.'; return true; }
     catch (err) { msg.hidden = false; msg.className = 'st-failed small'; msg.textContent = err.message; return false; }
@@ -1167,7 +1223,7 @@ function settingsForm(s) {
     row('Report URL: jobs post each run here', url),
     !s.report_url && !/^(localhost|127\.)/.test(location.hostname) ? button(`Use ${location.origin}`, () => { url.value = location.origin; }, 'btn ghost sm') : '',
     text('p', 'Without it, runs still reach StorageForge with the next scan of each host. Alerts (failed or stale jobs, verify differences, drift) always show here; they can also be pushed:', 'muted small'),
-    row('ntfy', nUrl, nTopic, nTok), row('Gotify', gUrl, gTok), row('Webhook', wUrl),
+    row('ntfy', nUrl, nTopic, nTok), row('Gotify', gUrl, gTok), row('Webhook', wUrl), row('SMS', sUrl, sTok, sFrom, sTo),
     el('label', { class: 'check' }, res, 'also notify when an alert resolves'),
     el('div', { class: 'row end' }, button('Send a test', async () => {
       if (!(await save())) return;

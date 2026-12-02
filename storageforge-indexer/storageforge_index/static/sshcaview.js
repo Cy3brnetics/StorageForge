@@ -38,18 +38,45 @@ function caHostRow(h, manage) {
 
 function caCertRow(c, manage) {
   const li = document.createElement('li');
-  const state = c.revoked_at ? `revoked by ${c.revoked_by}` : c.ended ? 'ended' : 'valid';
+  const state = c.revoked_at ? `revoked by ${c.revoked_by}${c.revoked_reason ? ` (${c.revoked_reason})` : ''}` : c.ended ? 'ended' : 'valid';
   li.append(text('span', `${c.kind === 'host' ? 'host' : c.purpose} · ${c.host} · ${c.principals.join(', ')}`),
     text('span', `serial ${c.serial} · issued by ${c.issued_by} `, 'm'), timeEl(c.issued_at), text('span', ' · ends ', 'm'), timeEl(c.expires_at),
     text('span', state, c.revoked_at ? 'st-failed' : c.ended ? 'muted' : 'st-ok'));
   if (manage && !c.revoked_at && !c.ended) li.append(button('Revoke', () => caDo(async () => {
-    if (!(await confirmDialog({ title: `Revoke certificate ${c.serial}?`, confirm: 'Revoke', danger: true,
-      body: `It stops logging in to ${c.host} once the revocation list has been installed there: stage the list afterwards. It cannot be taken back.` }))) return;
-    const r = await (await postJSON(`/api/keys/ssh-ca/certificates/${c.serial}/revoke`, {})).json();
+    const form = await formDialog({ title: `Revoke certificate ${c.serial}?`, confirm: 'Revoke', danger: true,
+      body: `It stops logging in to ${c.host} once the revocation list has been installed there: stage the list afterwards. It cannot be taken back.`,
+      fields: [{ name: 'reason', label: 'Reason (optional)', placeholder: 'compromised key / host retired' }] });
+    if (form === null) return;
+    const r = await (await postJSON(`/api/keys/ssh-ca/certificates/${c.serial}/revoke`, form.reason ? { reason: form.reason } : {})).json();
     caMsg(`Revoked. The revocation list is now version ${r.krl_version}: stage it for the hosts.`, true);
     loadSshCa();
   }), 'btn ghost sm danger'));
   return li;
+}
+
+function caUserCertForm() {
+  const pubkey = sfNode('input', { required: true, class: 'mono', placeholder: 'ssh-ed25519 AAAA… you@laptop', autocomplete: 'off', spellcheck: false });
+  const principals = sfNode('input', { required: true, class: 'mono', placeholder: 'admin, root', autocomplete: 'off', spellcheck: false });
+  const host = sfNode('input', { class: 'mono', placeholder: '* (any host, or one host name)', autocomplete: 'off', spellcheck: false });
+  const hours = sfNode('input', { type: 'number', min: 1, max: 168, value: 8 });
+  const out = sfNode('pre', { class: 'pub', hidden: true });
+  const fld = (label, input) => sfNode('label', { class: 'sf-field' }, sfNode('span', {}, label), input);
+  const form = sfNode('form', { class: 'stack' },
+    fld('User SSH public key', pubkey), fld('Principals (comma-separated Linux users)', principals),
+    fld('Host label (for audit)', host), fld('Valid for (hours)', hours),
+    sfNode('div', { class: 'row end' }, sfNode('button', { class: 'btn pri sm', type: 'submit' }, 'Issue user certificate')), out);
+  form.addEventListener('submit', (ev) => { ev.preventDefault(); caDo(async () => {
+    const r = await (await postJSON('/api/keys/ssh-ca/user-certificate', {
+      public_key: pubkey.value.trim(),
+      principals: principals.value.split(/[,\s]+/).filter(Boolean),
+      host: host.value.trim() || '*',
+      seconds: Math.max(300, Math.min(7 * 86400, Number(hours.value || 8) * 3600)),
+    })).json();
+    out.textContent = r.certificate;
+    out.hidden = false;
+    caMsg(`User certificate serial ${r.serial} issued for ${(r.principals || []).join(', ')}.`, true);
+  }); });
+  return sfNode('details', {}, sfNode('summary', {}, 'Issue a user SSH certificate'), form);
 }
 
 async function loadSshCa() {
@@ -63,7 +90,7 @@ async function loadSshCa() {
         const r = await (await postJSON('/api/keys/ssh-ca', {})).json();
         caMsg(`The SSH CA was made in the vault (${r.fingerprint}).`, true);
         await Promise.all([loadKeys(), loadSshCa()]);
-      }), 'btn sm') : '');
+      }), 'btn sm') : '', await nebulaCaSection(manage));
       return;
     }
     const pub = text('code', d.ca.public_key, 'pub');
@@ -76,14 +103,108 @@ async function loadSshCa() {
     const krl = document.createElement('p'); krl.className = 'muted';
     krl.append(`Revocation list version ${d.krl_version}, naming ${d.revoked} certificate${d.revoked === 1 ? '' : 's'}. `);
     if (can('plans.edit')) krl.append(button('Stage the list for the hosts', () => caStage({ kind: 'krl' }, 'Revocation list'), 'btn ghost sm'));
+    const kh = d.known_hosts ? [text('p', 'Add to ~/.ssh/known_hosts to trust host certificates signed by this CA:', 'muted small'), text('code', d.known_hosts, 'pub')] : [];
     box.replaceChildren(
       text('p', `CA key ${d.ca.key} · ${d.ca.fingerprint}`, 'm'), pub,
       button('Copy public key', async (ev) => {
         try { await navigator.clipboard.writeText(d.ca.public_key); ev.target.textContent = 'Copied'; }
         catch { getSelection().selectAllChildren(pub); }
       }, 'btn ghost sm'),
+      ...kh,
       text('h4', 'Hosts'),
       text('p', `Console and Scans: StorageForge logs in with a certificate made for that one login (${Math.round(d.seconds.console / 60)} minutes for a console, ${Math.round(d.seconds.scan / 60)} for a scan). The host has to trust the CA first: Stage trust writes the plan step. A host that does not trust it yet is still reached with the key, as before.`, 'muted'),
-      hosts, text('h4', 'Certificates'), certs, krl);
+      hosts, manage ? caUserCertForm() : '', text('h4', 'Certificates'), certs, krl,
+      await nebulaCaSection(manage));
   } catch (err) { box.replaceChildren(text('p', err.message, 'muted')); }
+}
+
+async function nebulaCaSection(manage) {
+  const wrap = document.createElement('section');
+  wrap.className = 'stack';
+  wrap.append(text('h4', 'Nebula Certificate Authorities'));
+  let data;
+  try { data = await getJSON('/api/keys/nebula'); } catch (err) { wrap.append(text('p', err.message, 'muted small')); return wrap; }
+  const cas = data.cas || [];
+  if (manage) {
+    wrap.append(button('Create Nebula CA…', () => caDo(async () => {
+      const f = await formDialog({
+        title: 'Create Nebula CA',
+        body: 'Generates an Ed25519 CA key in the vault and signs a self-signed Nebula v1 CA certificate.',
+        fields: [
+          { name: 'name', label: 'CA name', required: true, placeholder: 'home' },
+          { name: 'networks', label: 'Allowed CIDR(s) (comma-separated, optional)', placeholder: '10.9.0.0/24' },
+          { name: 'days', label: 'Validity in days (1–3660)', value: '730', inputmode: 'numeric' },
+        ],
+        confirm: 'Create CA',
+      });
+      if (!f) return;
+      const r = await (await postJSON('/api/keys/nebula', { name: f.name.trim(), networks: f.networks.trim(), days: Number(f.days) || 730 })).json();
+      caMsg(`Created Nebula CA ${r.name} (${r.fingerprint.slice(0, 12)}…).`, true);
+      await Promise.all([loadKeys(), loadSshCa()]);
+    }), 'btn sm'));
+  }
+  if (!cas.length) {
+    wrap.append(text('p', 'No Nebula CAs yet.', 'muted small'));
+    return wrap;
+  }
+  const list = document.createElement('ol');
+  list.className = 'list';
+  for (const ca of cas) {
+    const li = document.createElement('li');
+    li.className = 'stack';
+    const nets = (ca.networks || []).length ? ` · nets ${(ca.networks || []).join(', ')}` : '';
+    const exp = ca.not_after ? ` · expires ${fmtTime(ca.not_after)}` : '';
+    const hdr = document.createElement('div');
+    hdr.className = 'row wrap';
+    hdr.append(text('b', ca.name), text('span', `${(ca.fingerprint || '').slice(0, 16)}…${nets}${exp} · ${(ca.blocklist || []).length} revoked`, 'm'));
+    if (manage) {
+      hdr.append(button('Sign host key…', () => caDo(async () => {
+        const f = await formDialog({
+          title: `Sign host key under Nebula CA ${ca.name}`,
+          body: 'Paste the host X25519 public key PEM (from nebula-cert keygen). The private key stays on the host.',
+          fields: [
+            { name: 'name', label: 'Host cert name', required: true, placeholder: 'nas' },
+            { name: 'address', label: 'Overlay IP/CIDR', required: true, placeholder: '10.9.0.5/24' },
+            { name: 'groups', label: 'Groups (comma-separated, optional)', placeholder: 'servers,storage' },
+            { name: 'days', label: 'Validity in days (optional)' },
+            { name: 'public_key', label: 'NEBULA X25519 PUBLIC KEY PEM', required: true, multiline: true },
+          ],
+          confirm: 'Issue certificate',
+        });
+        if (!f) return;
+        const r = await (await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/issue`, {
+          name: f.name.trim(), address: f.address.trim(), groups: f.groups.trim(),
+          ...(f.days ? { days: Number(f.days) } : {}), public_key: f.public_key.trim(),
+        })).json();
+        caMsg(`Issued Nebula host certificate for ${r.name} (${r.address}).`, true);
+        await noticeDialog({ title: `Nebula certificate for ${r.name}`, body: r.certificate });
+        await loadSshCa();
+      }), 'btn ghost sm'));
+    }
+    li.append(hdr);
+    const issued = ca.issued || [];
+    if (issued.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'list';
+      for (const c of issued) {
+        const cli = document.createElement('li');
+        const st = c.revoked ? 'revoked' : c.not_after && c.not_after * 1000 < Date.now() ? 'expired' : 'active';
+        cli.append(text('span', `${c.name} (${c.address})`),
+          text('span', ` · ${st}${c.groups && c.groups.length ? ` · ${c.groups.join(', ')}` : ''}${c.not_after ? ` · ends ${fmtTime(c.not_after)}` : ''}`, 'm'));
+        if (manage && !c.revoked) {
+          cli.append(button('Revoke', () => caDo(async () => {
+            if (!(await confirmDialog({ title: `Revoke Nebula certificate ${c.name}?`, body: 'Adds its fingerprint to the CA blocklist.', confirm: 'Revoke', danger: true }))) return;
+            await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/revoke`, { name: c.name });
+            caMsg(`Revoked Nebula certificate ${c.name}.`, true);
+            await loadSshCa();
+          }), 'btn ghost sm danger'));
+        }
+        ul.append(cli);
+      }
+      li.append(ul);
+    }
+    list.append(li);
+  }
+  wrap.append(list);
+  return wrap;
 }

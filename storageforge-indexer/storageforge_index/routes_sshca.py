@@ -6,8 +6,25 @@ from __future__ import annotations
 from flask import jsonify
 from flask_login import login_required
 
-from . import sshcerts
+from . import overlaykeys, sshcerts
 from .vault import Vault
+
+
+def _nebula_summary(c) -> list[dict]:
+    out = []
+    for name, rec in sorted((overlaykeys.cas(c) or {}).items()):
+        out.append({
+            'name': name,
+            'key': rec.get('key'),
+            'fingerprint': rec.get('fingerprint'),
+            'networks': rec.get('networks') or [],
+            'not_after': rec.get('not_after'),
+            'made': rec.get('made'),
+            'certificate': rec.get('certificate'),
+            'blocklist': overlaykeys.blocklist(c, name),
+            'issued': rec.get('issued') or [],
+        })
+    return out
 
 
 def register(web, ctx):
@@ -79,3 +96,53 @@ def register(web, ctx):
         made = sshcerts.plan(conn(), json_body(), actor())
         core.audit(conn(), actor(), 'sshca.plan', 'ok', None, {'plan_id': made['plan_id'], 'tasks': made['tasks'], 'name': made['name']})
         return jsonify(made)
+
+    # Nebula Certificate Authorities (overlaykeys.py / nebulaca.py)
+    @web.get('/api/keys/nebula')
+    @login_required
+    def api_nebula_cas():
+        return jsonify(cas=_nebula_summary(conn()))
+
+    @web.post('/api/keys/nebula')
+    @login_required
+    @password_confirmed
+    def api_nebula_ca_create():
+        body = json_body()
+        name = str(body.get('name') or '').strip()
+        days = int(body.get('days') or 730)
+        nets = [n.strip() for n in (body.get('networks') or '').split(',') if n.strip()] if isinstance(body.get('networks'), str) else (body.get('networks') or None)
+        with Vault(db, conn()).unlock() as v:
+            made = overlaykeys.ca_create(conn(), v, name, actor(), days=days, networks=nets)
+        core.audit(conn(), actor(), 'nebula.ca.create', 'ok', name, {'fingerprint': made['fingerprint'], 'not_after': made['not_after']})
+        core.alerts_wake.set()
+        return jsonify(name=name, fingerprint=made['fingerprint'], networks=made['networks'], not_after=made['not_after'], certificate=made['certificate']), 201
+
+    @web.post('/api/keys/nebula/<ca>/issue')
+    @login_required
+    @password_confirmed
+    def api_nebula_issue(ca):
+        body = json_body()
+        name = str(body.get('name') or '').strip()
+        address = str(body.get('address') or '').strip()
+        public_pem = str(body.get('public_key') or '').strip()
+        groups = [g.strip() for g in (body.get('groups') or '').split(',') if g.strip()] if isinstance(body.get('groups'), str) else (body.get('groups') or None)
+        days = int(body['days']) if body.get('days') else None
+        host = str(body.get('host') or '').strip() or None
+        with Vault(db, conn()).unlock() as v:
+            cert = overlaykeys.issue(conn(), v, ca, actor(), name=name, address=address, public_pem=public_pem, host=host, groups=groups, days=days)
+        core.audit(conn(), actor(), 'nebula.cert.issue', 'ok', host or name, {'ca': ca, 'name': name, 'address': address})
+        core.alerts_wake.set()
+        return jsonify(ca=ca, name=name, address=address, certificate=cert), 201
+
+    @web.post('/api/keys/nebula/<ca>/revoke')
+    @login_required
+    @password_confirmed
+    def api_nebula_revoke(ca):
+        body = json_body()
+        name = str(body.get('name') or '').strip()
+        if not name:
+            raise ValueError('name is required')
+        fps = overlaykeys.revoke(conn(), ca, name, actor())
+        core.audit(conn(), actor(), 'nebula.cert.revoke', 'ok', name, {'ca': ca, 'fingerprints': fps})
+        core.alerts_wake.set()
+        return jsonify(ca=ca, name=name, revoked=fps)

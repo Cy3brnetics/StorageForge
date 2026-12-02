@@ -9,8 +9,11 @@ call('/api/search/hosts').then(({ hosts }) => $id('shost').append(...hosts.map((
 
 $id('sform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const q = new URLSearchParams({ q: $id('sq').value.trim(), limit: '200' });
-  if ($id('shost').value) q.set('host', $id('shost').value);
+  const q = new URLSearchParams({ limit: '200' });
+  const set = (k, id) => { const v = ($id(id)?.value || '').trim(); if (v) q.set(k, v); };
+  set('q', 'sq'); set('host', 'shost'); set('type', 'stype'); set('exts', 'sexts');
+  set('under', 'sunder'); set('size_gt', 'sgt'); set('size_lt', 'slt'); set('sort', 'ssort');
+  if ($id('sdesc')?.checked) q.set('desc', '1');
   const msg = $id('smsg');
   msg.textContent = 'Searching…';
   try {

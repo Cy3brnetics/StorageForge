@@ -217,7 +217,21 @@ storageforge-index graph import --blueprint atlas.json</pre>
       <div id="nt-groups"></div>
       <details id="nt-quiet-box" hidden><summary id="nt-quiet-sum">Snoozed and muted</summary><div id="nt-quiet"></div><div id="nt-mutes"></div></details>
       <details id="nt-history-box"><summary>History</summary>
-        <input id="nt-hq" type="search" placeholder="Find in the history" aria-label="Find in the history" autocomplete="off">
+        <div class="row wrap">
+          <input id="nt-hq" type="search" placeholder="Find in the history" aria-label="Find in the history" autocomplete="off">
+          <select id="nt-hevent" aria-label="History event">
+            <option value="">Every event</option>
+            <option value="opened">Opened</option>
+            <option value="escalated">Became critical</option>
+            <option value="resolved">Resolved</option>
+            <option value="acknowledged">Acknowledged</option>
+            <option value="unacknowledged">Unacknowledged</option>
+            <option value="snoozed">Snoozed</option>
+            <option value="unsnoozed">Snooze ended</option>
+            <option value="fix-prepared">Fix prepared</option>
+            <option value="undo-prepared">Undo prepared</option>
+          </select>
+        </div>
         <ul id="nt-history" class="list"></ul>
         <button type="button" id="nt-older" class="btn ghost sm" hidden>Older</button>
       </details>

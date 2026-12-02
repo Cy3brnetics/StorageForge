@@ -77,9 +77,25 @@ function enclaveUnlockForm(d) {
   const secret = sfNode('input', { type: 'password', autocomplete: 'off', required: true, minlength: 32, 'aria-label': 'Vault secret', placeholder: 'the vault secret',
     'data-1p-ignore': '', 'data-lpignore': 'true', 'data-bwignore': 'true' });
   const go = sfNode('button', { type: 'submit', class: 'btn pri' }, 'Unlock');
-  // after a lock-down, an enclave with step-up on lifts it only for a person it checks: the account password goes with the secret
+  // after a lock-down, an enclave with step-up on lifts it only for a person it checks: the account password or a security key goes with the secret
   const pw = d.state === 'lockdown' ? sfNode('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Your account password', placeholder: 'your account password, if you enrolled' }) : null;
-  const form = sfNode('form', { class: 'row' }, secret, pw, go);
+  const fidoBtn = d.state === 'lockdown' && (d.stepup || {}).security_keys > 0 && navigator.credentials
+    ? sfNode('button', { type: 'button', class: 'btn' }, 'Unlock with security key') : null;
+  const form = sfNode('form', { class: 'row' }, secret, pw, go, fidoBtn);
+  if (fidoBtn) sfOnClick(fidoBtn, async () => {
+    const typed = secret.value;
+    if (typed.length < 32) { notify('Type the vault secret first.', 'error'); secret.focus(); return; }
+    secret.value = '';
+    if (pw) pw.value = '';
+    try {
+      const o = await (await postJSON('/api/enclave/stepup/begin', {})).json();
+      const got = await navigator.credentials.get({ publicKey: { ...o, challenge: sfUnB64u(o.challenge), allowCredentials: (o.allowCredentials || []).map((c) => ({ ...c, id: sfUnB64u(c.id) })) } });
+      const fido = { id: sfB64u(got.rawId), clientDataJSON: sfB64u(got.response.clientDataJSON), authenticatorData: sfB64u(got.response.authenticatorData), signature: sfB64u(got.response.signature) };
+      const now = await (await postJSON('/api/enclave/unlock', { secret: typed, fido }, { busy: fidoBtn })).json();
+      notify(now.state === 'unlocked' ? 'The key enclave is unlocked.' : now.label, now.state === 'unlocked' ? 'info' : 'error');
+    } catch (err) { notify(err.message, 'error'); }
+    loadEnclave();
+  });
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const typed = secret.value, password = pw ? pw.value : '';

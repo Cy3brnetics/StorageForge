@@ -1,0 +1,42 @@
+# PostgreSQL overlay for StorageForge production stack.
+# Usage:
+#   POSTGRES_PASSWORD='...' docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+# Backups of PostgreSQL use pg_dump (not the built-in SQLite backup button):
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec postgres pg_dump -U storageforge -Fc storageforge > storageforge.dump
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-storageforge}
+      POSTGRES_USER: ${POSTGRES_USER:-storageforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - sf-pgdata:/var/lib/postgresql/data
+    networks: [sf]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-storageforge} -d ${POSTGRES_DB:-storageforge}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  storageforge:
+    depends_on:
+      init-secrets: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    environment:
+      STORAGEFORGE_DATABASE_URL: "postgresql://${POSTGRES_USER:-storageforge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-storageforge}"
+
+  admin:
+    depends_on:
+      init-secrets: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    networks: [sf]
+    environment:
+      STORAGEFORGE_DATABASE_URL: "postgresql://${POSTGRES_USER:-storageforge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-storageforge}"
+
+volumes:
+  sf-pgdata:

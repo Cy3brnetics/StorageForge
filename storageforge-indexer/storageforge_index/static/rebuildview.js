@@ -51,11 +51,42 @@ function rbHostView() {
   pick.value = String(RB.version);
   const q = `?host=${encodeURIComponent(RB.host)}&id=${RB.version}`;
   const live = d.mounts.filter((m) => !['system', 'rootfs'].includes(m.kind));
+  const pkgsBox = el('div', { class: 'stack' });
+  const loadPkgs = async () => {
+    pkgsBox.replaceChildren(text('p', 'Loading captured packages…', 'muted small'));
+    try {
+      const pk = await getJSON(`/api/hostconfigs/packages?host=${encodeURIComponent(RB.host)}`);
+      const list = pk.packages || [];
+      const others = (RB.list?.versions || []).map((v) => v.host).filter((h) => h !== RB.host);
+      const cmpBox = el('div', { class: 'stack' });
+      const cmpSel = others.length ? el('select', { 'aria-label': 'Compare packages against host' },
+        new Option('Compare against host…', ''), ...others.map((h) => new Option(h, h))) : null;
+      if (cmpSel) cmpSel.addEventListener('change', async () => {
+        if (!cmpSel.value) { cmpBox.replaceChildren(); return; }
+        try {
+          const diff = await getJSON(`/api/hostconfigs/packages?host=${encodeURIComponent(RB.host)}&against=${encodeURIComponent(cmpSel.value)}`);
+          const onlyA = diff.only_a || [], onlyB = diff.only_b || [];
+          cmpBox.replaceChildren(
+            el('p', { class: 'small' }, `Only on ${diff.a} (${onlyA.length}): ${onlyA.slice(0, 40).join(', ') || 'none'}${onlyA.length > 40 ? '…' : ''}`),
+            el('p', { class: 'small' }, `Only on ${diff.b} (${onlyB.length}): ${onlyB.slice(0, 40).join(', ') || 'none'}${onlyB.length > 40 ? '…' : ''}`));
+        } catch (err) { cmpBox.replaceChildren(text('p', err.message, 'st-failed small')); }
+      });
+      pkgsBox.replaceChildren(
+        el('div', { class: 'row wrap' },
+          el('span', { class: 'small' }, `${list.length} explicitly installed package${list.length === 1 ? '' : 's'}${pk.manager ? ` (${pk.manager})` : ''}`),
+          cmpSel),
+        cmpBox,
+        list.length ? el('pre', { class: 'small mono' }, list.slice(0, 200).join('\n') + (list.length > 200 ? `\n… ${list.length - 200} more` : '')) : text('p', 'No packages recorded.', 'muted small'));
+    } catch (err) { pkgsBox.replaceChildren(text('p', err.message, 'st-failed small')); }
+  };
   const out = [
     el('div', { class: 'row' }, back, el('b', {}, d.host)),
-    el('div', { class: 'row' }, el('label', { class: 'field' }, text('span', 'Version'), pick),
+    el('div', { class: 'row wrap' }, el('label', { class: 'field' }, text('span', 'Version'), pick),
       button('Reinstall script', () => download(`/api/hostconfigs/script${q}`, 'reinstall.sh'), 'btn pri sm'),
+      button('Packages script', () => download(`/api/hostconfigs/packages/script?host=${encodeURIComponent(RB.host)}`, 'packages.sh'), 'btn sm'),
+      button('View packages', loadPkgs, 'btn ghost sm'),
       button('Bundle (.tar.gz)', () => download(`/api/hostconfigs/bundle${q}`, 'hostconfig.tar.gz'), 'btn sm')),
+    pkgsBox,
     el('p', { class: 'muted small' }, 'After reinstalling: bash reinstall.sh reports what is missing, and sudo bash reinstall.sh --apply mounts it all. Passwords and keys are not saved, so the script tells you what to set.'),
     el('p', { class: 'small' }, rbCounts(d.summary)),
   ];
@@ -66,6 +97,11 @@ function rbHostView() {
     el('div', { class: 'row' }, el('b', { class: 'mono small' }, m.target), text('span', RB_KIND[m.kind] || m.kind, 'pill unknown'),
       m.origin === 'live' ? text('span', 'not in fstab', 'pill local-only') : '', m.blocked ? text('span', 'needs credentials', 'pill broken') : ''),
     el('span', { class: 'muted small mono' }, `${m.spec}  ${m.fstype}  ${m.options}`)))));
+  if ((d.crypt || []).length) {
+    out.push(text('h3', `Encrypted volumes / LUKS (${d.crypt.length})`));
+    out.push(el('ul', { class: 'copies small mono' }, ...d.crypt.map((x) => el('li', {},
+      `${x.name || '?'}  ${x.spec || ''}${x.key ? `  key:${x.key}` : ''}${x.in_crypttab === false ? '  (not in crypttab)' : ''}`))));
+  }
   if (d.datasets.length) {
     out.push(text('h3', `ZFS datasets (${d.datasets.length})`));
     out.push(el('ul', { class: 'copies small mono' }, ...d.datasets.map((x) => el('li', {}, `${x.target}  ${x.name}`))));

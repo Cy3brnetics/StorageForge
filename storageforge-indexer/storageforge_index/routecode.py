@@ -35,7 +35,7 @@ from flask_login import current_user, login_required
 from . import users
 
 WINDOW = 30
-SENSITIVE = re.compile(r'/api/(keys|bindings|enclave|deploy|console|access|security/webauthn)(/.*)?')
+SENSITIVE = re.compile(r'/api/(keys|bindings|enclave|deploy|console|access|agents|security/webauthn)(/.*)?')
 RIDES = re.compile(r'/api/~([0-9a-f]{8})(/.*)')
 ENV = 'storageforge.route_code'
 

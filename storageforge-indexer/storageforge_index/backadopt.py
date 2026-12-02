@@ -125,8 +125,12 @@ def _fit(found: dict) -> list[dict]:
         out.append({'level': 'note', 'text': f'started by a {what} that holds its repository password where StorageForge only sees it hidden: '
                                              'it can be run, paused and resumed, but its snapshots are not listed here. Take it over to have them'})
     elif not _opens(found):
-        out.append({'level': 'note', 'text': 'Kopia keeps no password beside this connection file, so StorageForge cannot open the repository: '
-                                             'its snapshots are not listed here'})
+        if found.get('via') == 'kopia':
+            out.append({'level': 'note', 'text': 'Kopia keeps no password beside this connection file, so StorageForge cannot open the repository: '
+                                                 'its snapshots are not listed here'})
+        else:
+            out.append({'level': 'note', 'text': f'{found.get("via") or "this backup"} has no readable repository in its configuration, so StorageForge cannot open it: '
+                                                 'its snapshots are not listed here'})
     hidden = _hidden(found)
     if hidden:
         out.append({'level': 'warn', 'text': f'its cron line or unit holds {", ".join(hidden)}: whoever can read that file can read the secret'})
@@ -352,7 +356,9 @@ def _opened(spec: dict) -> tuple[str, str]:
     """_tool, for what opens the repository: refused where the host's own setup does not."""
     out = _tool(spec)
     if not spec.get('opens'):
-        raise ValueError('Kopia keeps no password beside this connection file, so StorageForge cannot open its repository')
+        if spec.get('via') == 'kopia':
+            raise ValueError('Kopia keeps no password beside this connection file, so StorageForge cannot open its repository')
+        raise ValueError(f'{spec.get("via") or "this backup"} has no readable repository in its configuration, so StorageForge cannot open it')
     return out
 
 
