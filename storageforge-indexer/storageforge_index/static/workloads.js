@@ -9,9 +9,14 @@ const WL_RUNTIMES = ['docker', 'podman', 'libvirt', 'incus', 'lxc', 'proxmox'];
 const WL_COL = 240, WL_ROW = 44, WL_W = 200, WL_H = 36, WL_MANY_HOSTS = 12;
 
 const WL = {
-  listing: null, root: null, index: new Map(), folded: new Set(), pinned: new Set(), q: '', sel: '', focus: '', view: { x: 0, y: 0, k: 1 }, cv: null, fitted: false,
+  mode: 'tree', listing: null, root: null, index: new Map(), folded: new Set(), pinned: new Set(), q: '', sel: '', focus: '', view: { x: 0, y: 0, k: 1 }, cv: null, fitted: false,
   onAction: () => notify('Making a change from here comes with the review step of this page.', 'info'),      // Task 7 fills these two
   onNew: () => notify('Creating a workload from here comes with the wizard of this page.', 'info'),
+};
+const WL_SUBTITLES = {
+  tree: 'Every container and VM of the fleet, as the last scan of each host read it. Nothing here refreshes by itself.',
+  map: 'Networks, listeners, firewalls, peers and workloads across hosts — and who can reach what.',
+  scan: 'What the opt-in network scanner found, linked back to what StorageForge manages.',
 };
 
 /* ── the tree ─────────────────────────────────────────────────────── */
@@ -179,13 +184,49 @@ function wlPaint(v) {
 }
 const wlFit = () => WL.cv.fit(WL.bounds, { most: 1, least: 0.3, centre: false });
 
-/* ── fold, focus, select, and the URL ─────────────────────────────── */
+/* ── fold, focus, select, view mode, and the URL ──────────────────── */
+function wlSetMode(mode, sync = true) {
+  WL.mode = ['tree', 'map', 'scan'].includes(mode) ? mode : 'tree';
+  document.querySelectorAll('#wl-viewmode button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.wlmode === WL.mode)));
+  const body = document.querySelector('.wl-body'), mv = $('#mapview'), sv = $('#netscanview'), bar = document.querySelector('.wl-bar'), sub = $('#wl-subtitle');
+  if (body) body.hidden = WL.mode !== 'tree';
+  if (mv) mv.hidden = WL.mode !== 'map';
+  if (sv) sv.hidden = WL.mode !== 'scan';
+  if (bar) bar.hidden = WL.mode !== 'tree';
+  if (sub) sub.textContent = WL_SUBTITLES[WL.mode] || WL_SUBTITLES.tree;
+  if (WL.mode === 'map' && typeof loadMap === 'function') loadMap();
+  if (WL.mode === 'scan' && typeof loadNetScan === 'function') loadNetScan();
+  if (WL.mode === 'tree' && WL.listing && !WL.fitted) { WL.fitted = true; wlFit(); }
+  if (sync) wlHashSync();
+}
 function wlHashSync() {
+  if (WL.mode === 'map') {
+    const params = typeof mapRouteParams === 'function' ? mapRouteParams() : {};
+    sfReplaceHash(sfFormatHash(['map'], params));
+    return;
+  }
+  if (WL.mode === 'scan') {
+    sfReplaceHash(sfFormatHash(['scan']));
+    return;
+  }
   const folded = [...WL.folded].filter((id) => WL.index.has(id)).join('|');
   sfReplaceHash(sfFormatHash([], { folded: folded || '-', q: WL.q.trim(), sel: WL.sel }));
 }
 function wlFromHash() {
-  const p = sfParseHash().q;
+  const parsed = sfParseHash();
+  const p = parsed.q;
+  const rawMode = (parsed.parts && ['map', 'scan', 'tree'].includes(parsed.parts[0])) ? parsed.parts[0]
+    : (['map', 'scan', 'tree'].includes(p.get('view')) ? p.get('view') : 'tree');
+  WL.mode = rawMode;
+  if (WL.mode === 'map' && typeof mapTakeLink === 'function') {
+    if (p.get('layers')) MP.layers = new Set(p.get('layers').split(','));
+    if (p.get('mode') && typeof MP_MODES !== 'undefined' && MP_MODES[p.get('mode')]) {
+      MP.mode = p.get('mode');
+      if (MP_MODES[MP.mode].layers) MP.layers = new Set(MP_MODES[MP.mode].layers);
+      MP.exposed = !!MP_MODES[MP.mode].exposed;
+    }
+    if (p.get('filter') || p.get('host')) MP.filter = (p.get('filter') || p.get('host') || '').trim().toLowerCase();
+  }
   WL.q = p.get('q') || '';
   WL.sel = WL.index.has(p.get('sel')) ? p.get('sel') : '';
   if (p.has('folded')) WL.folded = new Set(p.get('folded') === '-' ? [] : p.get('folded').split('|'));
@@ -378,10 +419,12 @@ function wlLoad(listing) {
   if (WL.sel) WL.focus = WL.sel;
   wlDraw();
   wlPanel();
-  if (!WL.fitted) { WL.fitted = true; wlFit(); }
+  if (WL.mode === 'tree' && !WL.fitted) { WL.fitted = true; wlFit(); }
+  wlSetMode(WL.mode, false);
 }
 
 function wlWire() {
+  document.querySelectorAll('#wl-viewmode button').forEach((b) => b.addEventListener('click', () => wlSetMode(b.dataset.wlmode)));
   const canvas = $('#wl-canvas');
   WL.cv = sfCanvas(canvas, { view: WL.view, min: 0.2, max: 2.5, apply: wlPaint, ignore: '.wl-node', pannable: (t) => !t.closest('.wl-node') });
   $('#wl-nodes').addEventListener('keydown', wlKey);
@@ -399,7 +442,7 @@ function wlWire() {
   $('#wl-in').addEventListener('click', () => WL.cv.zoomBy(1.25));
   $('#wl-out').addEventListener('click', () => WL.cv.zoomBy(1 / 1.25));
   $('#wl-fit').addEventListener('click', wlFit);
-  window.addEventListener('hashchange', () => { if (WL.listing) { WL.pinned.clear(); wlFromHash(); wlDraw(); wlPanel(); } });
+  window.addEventListener('hashchange', () => { if (WL.listing) { WL.pinned.clear(); wlFromHash(); wlDraw(); wlPanel(); wlSetMode(WL.mode, false); } });
 }
 
 (async function wlBoot() {

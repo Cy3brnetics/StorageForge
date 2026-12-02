@@ -10,7 +10,20 @@ const routeHasTab = (name) => !!name && !!document.querySelector(`.tabs button[d
 
 /* Standalone windows and combined workspace panels mapped from legacy tab names. */
 function routeWindowRedirect(r) {
-  if (!r || !r.panel) return false;
+  if (!r) return false;
+  if (r.view === 'map' || r.view === 'scan') {
+    const p = {};
+    if (r.view === 'map') {
+      for (const k of ['mode', 'layers', 'filter', 'host']) {
+        const v = r.q?.get(k);
+        if (v) p[k] = v;
+      }
+      if (!p.filter && r.host) p.filter = r.host;
+    }
+    location.replace(`/workloads${sfFormatHash([r.view], p)}`);
+    return true;
+  }
+  if (!r.panel) return false;
   const hostQ = r.host ? { host: r.host } : {};
   if (r.panel === 'security') {
     const sub = r.sec || 'overview';

@@ -14,7 +14,11 @@ function mapToggleFrame(h) {
 const MP_LAYERS = [['storage', 'Storage'], ['network', 'Network'], ['services', 'Services'], ['firewall', 'Firewall'], ['workloads', 'Workloads'], ['access', 'Access'], ['scan', 'Scanned'], ['manual', 'Placed by hand']];
 const MP_MODES = { network: { label: 'Network', layers: ['network', 'manual'] }, flow: { label: 'Flow', layers: ['network', 'services', 'firewall', 'access'] }, workloads: { label: 'Workloads', layers: ['workloads', 'services'] }, storage: { label: 'Storage only', layers: ['storage'] },
                    security: { label: 'Security', layers: ['services', 'firewall', 'workloads', 'storage'], exposed: true }, custom: { label: 'Custom', layers: null } };
-const MP_LEVEL = { any: 'Any address', lan: 'Private networks', vpn: 'VPN only', blocked: 'Blocked', loopback: 'This machine only', unknown: 'Unknown' };
+const MAP_LEVEL = { any: 'Any address', lan: 'Private networks', vpn: 'VPN only', blocked: 'Blocked', loopback: 'This machine only', unknown: 'Unknown' };
+function _mapRouteSync(replace = false) {
+  if (typeof routeSync === 'function') routeSync(replace);
+  else if (typeof wlHashSync === 'function') wlHashSync(replace);
+}
 const SVGNS = 'http://www.w3.org/2000/svg';
 const MP_TAG = { any: 'ANY', lan: 'LAN', vpn: 'VPN', blocked: 'BLOCKED', loopback: 'LOCAL', unknown: 'UNKNOWN' };
 const MP_ROW = 24, MP_W = 330, MP_GAP = 44;
@@ -88,7 +92,7 @@ function mapSetMode(mode) {
   $('#mapview').replaceChildren();
   MP.fitted = false;
   loadMap();
-  routeSync();
+  _mapRouteSync();
 }
 
 function mapShell(box) {
@@ -103,7 +107,7 @@ function mapShell(box) {
       MP.mode = 'custom'; if (c.checked) MP.layers.add(id); else MP.layers.delete(id);
       bar.querySelectorAll('.mpmodes button').forEach((m) => m.setAttribute('aria-pressed', String(m.dataset.mode === 'custom')));   // the preset no longer describes what is drawn
       loadMap();
-      routeSync();
+      _mapRouteSync();
     });
     layers.append(el('label', { class: 'small' }, c, ' ' + label));
   }
@@ -120,7 +124,7 @@ function mapShell(box) {
   bar.append(group, layoutSel, scope);
   const search = el('input', { type: 'search', placeholder: 'Filter by name, address or port', 'aria-label': 'Filter the map', id: 'mpfilter' });
   search.value = MP.filter || '';           // the shell is rebuilt when the mode or a view changes: show what MP still holds
-  search.addEventListener('input', () => { MP.filter = search.value.trim().toLowerCase(); mapDraw(); routeSync(true); });
+  search.addEventListener('input', () => { MP.filter = search.value.trim().toLowerCase(); mapDraw(); _mapRouteSync(true); });
   const exposed = el('input', { type: 'checkbox' }); exposed.checked = MP.exposed;
   exposed.addEventListener('change', () => { MP.exposed = exposed.checked; mapDraw(); });
   const redact = el('input', { type: 'checkbox' }); redact.checked = !!MP.redact;
@@ -296,10 +300,14 @@ function mapDraw() {
     const accentCls = b && b.quarantined ? 'mpaccent bad' : b && b.selinux ? 'mpaccent ok' : 'mpaccent';
     const accent = sv('path', { d: `M${f.x + 10} ${f.y + 1.5} H${f.x + f.w - 10}`, class: accentCls });
     const dot = sv('circle', { cx: f.x + 16, cy: f.y + 19, r: 4, class: dotCls });
-    const head = sv('text', { x: f.x + 26, y: f.y + 23, class: 'mphost' }); head.textContent = t.join('  ');
+    const bw = countLabel ? Math.max(58, countLabel.length * 6.5 + 14) : 0;
+    const maxTitlePx = f.w - 36 - (bw ? bw + 12 : 0);
+    const maxChars = Math.max(12, Math.floor(maxTitlePx / 7.4));
+    let headText = t.join(' · ');
+    if (headText.length > maxChars) headText = headText.slice(0, maxChars - 1) + '…';
+    const head = sv('text', { x: f.x + 26, y: f.y + 23, class: 'mphost' }); head.textContent = headText;
     const kids = [sv('rect', { x: f.x, y: f.y, width: f.w, height: f.h, rx: 10, class: `mpframe${f.shut ? ' shut' : ''}` }), accent, dot, head];
     if (countLabel) {
-      const bw = Math.max(56, countLabel.length * 6.6 + 14);
       const bx = f.x + f.w - bw - 10, by = f.y + 10;
       kids.push(sv('rect', { x: bx, y: by, width: bw, height: 18, rx: 9, class: 'mpcntbox' }));
       const bt = sv('text', { x: bx + bw / 2, y: by + 12.5, class: 'mpcnttxt', 'text-anchor': 'middle' });
@@ -339,7 +347,7 @@ function mapDraw() {
     const tag = MP_TAG[n.props.exposure];          // the second cue beside the colour: who can reach it, in a word at the right end
     const word = tag ? sv('text', { x: r.x + r.w - 6, y: r.y + r.h / 2 + 4, class: 'mplabel mptag', 'text-anchor': 'end' }) : null;
     if (word) word.textContent = tag;
-    const said = n.props.exposure ? `, ${MP_LEVEL[n.props.exposure]}` : '';
+    const said = n.props.exposure ? `, ${MAP_LEVEL[n.props.exposure]}` : '';
     const box = sv('rect', { x: r.x, y: r.y, width: r.w, height: r.h, rx: 4 });
     if (rule?.color) box.style.stroke = rule.color;
     return sv('g', { class: mapClass(n) + (dim ? ' dim' : ''), 'data-id': n.id, tabindex: '0', role: 'button', 'aria-label': `${n.kind}: ${n.label}${said}` }, box, tagBox, tagWord, label, ...(word ? [word] : []));
@@ -502,7 +510,7 @@ function mapLegend() {
   };
   const l = el('details', { class: 'mplegend small', ...(MP.legendOpen ? { open: '' } : {}) }, el('summary', {}, 'Legend'),      // shut until asked for, as Topology's is: open, it covers a third of the map
     el('p', { class: 'muted' }, 'Who can reach a port, per configuration. The same word is at the right end of the port.'),
-    el('div', { class: 'mpchips' }, ...Object.entries(MP_LEVEL).map(([k, v]) => el('span', { class: `mpchip x-${k}` }, v))),
+    el('div', { class: 'mpchips' }, ...Object.entries(MAP_LEVEL).map(([k, v]) => el('span', { class: `mpchip x-${k}` }, v))),
     el('ul', { class: 'mpstyles' }, ...MP_STYLES.map((x) => el('li', {}, swatch(x), ' ' + x[2]))),
     el('p', { class: 'muted' }, 'Per configuration: nothing here was probed.'));
   l.addEventListener('toggle', () => { MP.legendOpen = l.open; });
@@ -516,7 +524,7 @@ function mapDetail() {
   if (!n) { box.replaceChildren(text('p', 'Select something to see what it is and how we know.', 'muted small')); return; }
   const rows = [text('h4', `${n.kind}: ${n.label}`)];
   rows.push(text('p', { certain: 'Read on the host.', confirmed: 'Confirmed across hosts.', inferred: 'Inferred, not confirmed.', manual: 'Placed by hand, not verified.' }[n.confidence] || '', 'muted small'));
-  if (n.props.exposure) rows.push(text('p', `Who can reach it, per configuration: ${MP_LEVEL[n.props.exposure]}`, n.props.exposure === 'any' ? 'st-failed' : ''));
+  if (n.props.exposure) rows.push(text('p', `Who can reach it, per configuration: ${MAP_LEVEL[n.props.exposure]}`, n.props.exposure === 'any' ? 'st-failed' : ''));
   if (n.props.rule) rows.push(text('p', `Decided by: ${n.props.rule}`, 'small'));
   for (const w of n.props.why || []) rows.push(text('p', w, 'st-warn small'));
   for (const f of n.props.findings || []) rows.push(text('p', f, 'st-warn small'));
@@ -763,6 +771,9 @@ function mapActions(n) {
         button('Create LXC…', () => openTask('lxc', host, {}), 'btn small'),
         button('Install catalog tool…', () => openTask('tool-install', host, {}), 'btn small'),
         button('Create a VM…', () => openTask('vm-create', host, {}), 'btn small')));
+    } else if (typeof WL !== 'undefined' && typeof WL.onNew === 'function') {
+      acts.push(el('div', { class: 'row wrap small' },
+        button('+ New workload…', () => WL.onNew({ host }), 'btn small pri')));
     }
   }
   if (n.kind === 'FirewallPolicy') {
@@ -805,7 +816,7 @@ async function mapWhatIf() {
     const words = el('div', { class: 'mpsay', role: 'group', 'aria-label': 'What this would do, in words', tabindex: '0' },
       sfMoreList(said, (s) => el('li', { class: `mpsay-${s.level}` }, s.text), { limit: 8, label: 'sentences', tag: 'ul', className: 'mpsay-list' }));
     const details = el('details', { class: 'mpdetails' }, el('summary', {}, 'Details'),
-      ...res.exposure.flatMap((h) => h.changes.map((c) => text('p', `${h.host} ${c.port}/${c.proto}: ${MP_LEVEL[c.before] || 'nothing'} to ${MP_LEVEL[c.after] || 'nothing'}${c.rule ? `, by ${c.rule}` : ''}`, c.wider ? 'st-warn small' : 'small'))),
+      ...res.exposure.flatMap((h) => h.changes.map((c) => text('p', `${h.host} ${c.port}/${c.proto}: ${MAP_LEVEL[c.before] || 'nothing'} to ${MAP_LEVEL[c.after] || 'nothing'}${c.rule ? `, by ${c.rule}` : ''}`, c.wider ? 'st-warn small' : 'small'))),
       ...res.conflicts.map((c) => text('p', `${c.level === 'crit' ? 'Stops the change' : 'Warning'}: ${c.text}`, 'small')),
       ...res.not_modelled.map((b) => text('p', `Not shown: ${b}`, 'muted small')), text('p', res.caveat, 'muted small'));
     details.open = !!MP.detailsOpen;

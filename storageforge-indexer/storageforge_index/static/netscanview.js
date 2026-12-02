@@ -97,7 +97,7 @@ async function pollNetScan() {
     if (running) { NS.timer = setTimeout(pollNetScan, 4000); return; }
     NS.scan = null;
     if (!$('#netscanview').hidden) loadNetScan();
-    if (typeof T !== 'undefined' && T.mode === 'map' && typeof loadMap === 'function') loadMap();
+    if (((typeof T !== 'undefined' && T.mode === 'map') || (typeof WL !== 'undefined' && WL.mode === 'map')) && typeof loadMap === 'function') loadMap();
     if (typeof ntNotifChip === 'function') ntNotifChip();
     if (typeof curTab === 'function' && curTab() === 'notifications' && typeof loadNotifications === 'function') loadNotifications();
   } catch { /* the next look */ }

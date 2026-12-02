@@ -276,9 +276,14 @@ sfMe().then((me) => { sfPerms = new Set(me.permissions || []); }).catch(() => { 
 sfPaletteSource(() => {
   if (!sfPerms) return [];
   const mainHasPanels = !!document.querySelector('.tabs button[data-tab]');            // there the panels are offered by the page itself
-  return [...SF_PAGES, SF_SEARCH_PAGE, ...(mainHasPanels ? [] : SF_PLAN)]
+  const items = [...SF_PAGES, SF_SEARCH_PAGE, ...(mainHasPanels ? [] : SF_PLAN)]
     .filter(([, href, , need]) => sfPerms.has(need) && href !== location.pathname)
     .map(([, href, label]) => ({ label: `Go to ${label}`, hint: 'Page', run: () => { location.href = href; } }));
+  if (sfPerms.has('workloads.view')) {
+    items.push({ label: 'Go to Workloads Map', hint: 'Map', run: () => { if (location.pathname === '/workloads' && typeof wlSetMode === 'function') wlSetMode('map'); else location.href = '/workloads#/map'; } });
+    items.push({ label: 'Go to Network scan', hint: 'Scan', run: () => { if (location.pathname === '/workloads' && typeof wlSetMode === 'function') wlSetMode('scan'); else location.href = '/workloads#/scan'; } });
+  }
+  return items;
 });
 sfPaletteSource(() => [{ label: 'Preferences', hint: 'Theme, density, motion', run: sfPreferences }, { label: 'Sign out', hint: 'Session', run: sfSignOut }]);
 

@@ -1310,7 +1310,7 @@ function setMode(mode, load = true) {
   routeSync();
 }
 document.querySelectorAll('#viewmode button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
-try { T.mode = ['graph', 'tasks', 'map', 'scan'].includes(localStorage.getItem('sf.view')) ? localStorage.getItem('sf.view') : 'topo'; } catch { /* default */ }
+try { T.mode = ['graph', 'tasks'].includes(localStorage.getItem('sf.view')) ? localStorage.getItem('sf.view') : 'topo'; } catch { /* default */ }
 
 T.bootMode = T.mode;
 setMode(T.mode, false);

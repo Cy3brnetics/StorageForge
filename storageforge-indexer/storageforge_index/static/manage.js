@@ -203,7 +203,7 @@ async function deviceCard(name) {
     el('b', {}, d.name), el('span', { class: 'chip' }, d.label), facts.version ? el('span', { class: 'chip' }, facts.version) : null, !d.encrypted ? el('span', { class: 'chip bad' }, 'Telnet: unencrypted') : null,
     can('devices.manage') ? btn('Read now', async () => { out.textContent = 'Reading…'; try { await call(`/api/devices/${encodeURIComponent(d.name)}/read`, 'POST', {}); setView('devices'); } catch (err) { out.textContent = err.message; out.className = 'small bad'; } }, 'pri') : null,
     btn('Compose', () => { MG.target = d.name; setView('compose'); }),
-    el('a', { class: 'mg-btn', href: `/#view=map&host=${encodeURIComponent(d.name)}` }, 'On the map'),
+    el('a', { class: 'mg-btn', href: `/workloads#/map?filter=${encodeURIComponent(d.name)}` }, 'On the map'),
     can('devices.manage') ? btn('Remove', async () => { await call(`/api/devices/${encodeURIComponent(d.name)}`, 'DELETE'); MG.device = null; setView('devices'); }, 'danger') : null);
   const nonLo = (net.interfaces || []).filter((i) => i.kind !== 'loopback');
   const portsGrid = nonLo.length ? el('div', { class: 'pve-ports' }, ...nonLo.map((i) => {
