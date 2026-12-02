@@ -26,9 +26,28 @@ HOST_TABLES = (
     ('security_retention_policies', 'host', 'retention_policies'),
     ('security_waivers', 'host', 'waivers'),
     ('security_timelock_queue', 'host', None),
+    ('security_playbook_runs', 'host', None),
     ('host_log_lines', 'host', 'log_lines'),
     ('host_log_status', 'host', None),
+    ('host_log_counts', 'host', None),
+    ('host_log_kinds', 'host', None),
+    ('host_logs', 'host', None),
+    ('log_rule_hits', 'host', None),
+    ('alerts', 'host', None),
+    ('notification_events', 'host', None),
+    ('traffic_samples', 'host', None),
+    ('task_runs', 'host', None),
     ('scan_jobs', 'host', 'scan_jobs'),
+    ('scan_signatures', 'host', None),
+    ('host_checks', 'host', None),
+    ('netconsole_sources', 'host', None),
+    ('secret_deliveries', 'host', None),
+    ('ssh_ca_hosts', 'host', None),
+    ('workload_captures', 'host', 'workload_captures'),
+    ('toolbox_installs', 'host', None),
+    ('toolbox_overrides', 'host', None),
+    ('toolbox_host_roles', 'host', None),
+    ('toolbox_status', 'host', None),
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
 )
 # Settings kept per host: the key is the prefix and the host's name. Most are stored in lowercase, the last two as the name was
@@ -36,11 +55,11 @@ HOST_TABLES = (
 HOST_SETTINGS = ('clamav.host:', 'security.host:', 'security.clock:', 'security.profile:', 'security.persistence:', 'security.aide.last:',
                  'security.autoscan:', 'security.drift.', 'security.identity.',
                  'snapjobs.probe.', 'backupjobs.probe.', 'backupjobs.look.')
-# Tables that name a host and that retire leaves alone, each with why. 'Not decided' marks what is left behind because nobody
-# has ruled on it yet, not because it should stay: retiring can't be undone, so each of those moves to HOST_TABLES by a decision.
-_HANDLED, _AGENT, _HISTORY, _STATE = (
-    'handled in retire() itself: ', 'not decided: part of the agent, which is kept apart from the rest (roadmap 11.2); ',
-    'not decided: history that is left behind; ', 'not decided: state that is left behind; ')
+# Tables that name a host and that retire leaves alone, each with why.
+_HANDLED, _AGENT = (
+    'handled in retire() itself: ',
+    'kept on purpose: part of the agent, which stays apart from host retirement so replay counters and revocations cannot reset (roadmap 11.2); ',
+)
 KEPT = {
     'hosts': _HANDLED + 'the row itself, deleted last, and its mounts, scans and files go with it by foreign key',
     'key_bindings': _HANDLED + 'bindings whose pattern is the host name or its SSH address go, one for an IP it only reported stays',
@@ -52,11 +71,11 @@ KEPT = {
     'deploy_runs': 'kept on purpose: deploy history stays',
     'design_versions': 'kept on purpose: the versions of a design are its history, and a design can be kept past its host',
     'blueprint_archive_v1': 'kept on purpose: the archive of designs from before they were stored by section, which nothing writes',
+    'host_configs': 'kept on purpose: versions of the host configuration stay so a retired host can be rebuilt after reinstall',
     'ssh_certificates': 'kept on purpose: the revocation list is made from the certificates that were issued',
     'log_rules': 'a rule belongs to the operator: its host is a pattern, * by default, and may match other hosts',
     'notification_mutes': 'a mute belongs to the operator: its host is a shell pattern, * by default, and may match other hosts',
     'platform_connections': 'a connection is to a platform, which is not the host: the column says which scanned host it runs on',
-    'alerts': _HISTORY + 'an open alert is resolved by the next pass, when what raised it is gone',
     'agents': _AGENT + 'the pinned key and the manifest counter, which must not start again from 1 if the host comes back',
     'agent_peers': _AGENT + 'the last batch counter taken from the agent, which guards against a replayed batch',
     'agent_deliveries': _AGENT + 'the manifest signed for the host, with its counter',
@@ -68,25 +87,6 @@ KEPT = {
     'agent_file_events': _AGENT + 'file events made of what the agent said',
     'agent_file_reads': _AGENT + 'read counts made of what the agent said, pruned by age',
     'agent_inventory': _AGENT + 'the inventory made of what the agent said',
-    'host_logs': _HISTORY + 'logs fetched from the host for a problem a scan found, and the output deploy history shows',
-    'host_configs': _HISTORY + 'the versions of the host\'s configuration, kept to rebuild it after a reinstall',
-    'task_runs': _HISTORY + 'when the host\'s tasks ran',
-    'host_log_counts': _HISTORY + 'log line counts per interval, pruned by age only when the host sends lines',
-    'host_log_kinds': _HISTORY + 'the kinds of log line the host has sent',
-    'log_rule_hits': _HISTORY + 'matches per rule and host, pruned by age',
-    'notification_events': _HISTORY + 'what was notified about the host',
-    'security_playbook_runs': _HISTORY + 'what a playbook did on the host',
-    'traffic_samples': _HISTORY + 'traffic readings, pruned by age only when the host is read',
-    'scan_signatures': _STATE + 'the signature of the host\'s last scan',
-    'host_checks': _STATE + 'the result of the last check before a deploy',
-    'netconsole_sources': _STATE + 'the address and port the host\'s kernel messages come from',
-    'secret_deliveries': _STATE + 'where a secret was delivered, which is where a rotation would send the new value',
-    'ssh_ca_hosts': _STATE + 'the host\'s opt in to SSH certificates',
-    'workload_captures': _STATE + 'the definitions of workloads adopted on the host',
-    'toolbox_installs': _STATE + 'which tools were staged on the host',
-    'toolbox_overrides': _STATE + 'the host\'s Toolbox overrides',
-    'toolbox_host_roles': _STATE + 'the host\'s Toolbox roles and exclusions',
-    'toolbox_status': _STATE + 'each tool\'s last status on the host',
 }
 
 

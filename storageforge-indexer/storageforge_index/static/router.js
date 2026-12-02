@@ -20,7 +20,7 @@ function routeWindowRedirect(r) {
       }
       if (!p.filter && r.host) p.filter = r.host;
     }
-    location.replace(`/workloads${sfFormatHash([r.view], p)}`);
+    location.replace(`/manage${sfFormatHash([r.view], p)}`);
     return true;
   }
   if (!r.panel) return false;

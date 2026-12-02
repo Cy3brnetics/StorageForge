@@ -17,9 +17,11 @@ import os
 import shlex
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -73,16 +75,77 @@ def backup_dir() -> Path:
     return d
 
 
+def pg_available() -> bool:
+    """True when pg_dump is installed on the controller host."""
+    return bool(shutil.which('pg_dump'))
+
+
+def supported(db: Database) -> bool:
+    """True when StorageForge can create backups of this database directly."""
+    return db.dialect == 'sqlite' or pg_available()
+
+
+def _pg_dsn_env(url: str) -> tuple[str, dict]:
+    """Strip any password out of a PostgreSQL URL and pass it via PGPASSWORD so it never appears in process argv."""
+    env = dict(os.environ)
+    p = urllib.parse.urlparse(url)
+    if p.password:
+        env['PGPASSWORD'] = urllib.parse.unquote(p.password)
+        host = p.hostname or ''
+        if ':' in host and not host.startswith('['):
+            host = f'[{host}]'
+        netloc = f'{urllib.parse.quote(p.username or "", safe="")}@{host}' if p.username else host
+        if p.port:
+            netloc += f':{p.port}'
+        url = urllib.parse.urlunparse(p._replace(netloc=netloc))
+    return url, env
+
+
 def _sqlite_path(db: Database) -> str:
     if db.dialect != 'sqlite':
         raise SystemExit('backups of a PostgreSQL database are pg_dump\'s job: pg_dump -Fc storageforge > storageforge.dump')
     return db.path
 
 
+def _create_pg(db: Database, kind: str, dest: Path, keep: int | None) -> dict:
+    pg_dump = shutil.which('pg_dump')
+    if not pg_dump:
+        raise SystemExit('pg_dump not found in PATH: install postgresql-client to back up PostgreSQL')
+    stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
+    with _names:
+        for extra in ('', *'bcdefghijklmnopqrstuvwxyz'):
+            out = dest / f'{PREFIX[kind]}{stamp}{extra}.dump'
+            part = out.with_suffix('.dump.part')
+            if not out.exists() and not part.exists():
+                part.touch(mode=0o600)
+                break
+    started = time.time()
+    dsn, env = _pg_dsn_env(db.url)
+    argv = [pg_dump, '-Fc', '--no-owner', '--no-privileges', '-f', str(part)]
+    if kind != 'full':
+        for t in ESSENTIAL:
+            argv += ['-t', t]
+    argv.append(dsn)
+    try:
+        res = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=3600)
+        if res.returncode != 0:
+            raise SystemExit(f'pg_dump failed: {(res.stderr or res.stdout).strip()[-300:]}')
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+    os.chmod(part, 0o600)
+    part.rename(out)
+    removed = prune(dest, kind, keep) if keep else []
+    return {'path': str(out), 'kind': kind, 'dialect': 'postgresql', 'bytes': out.stat().st_size,
+            'seconds': round(time.time() - started, 1), 'removed': removed}
+
+
 def create(db: Database, kind: str = 'essentials', dest: Path | None = None, keep: int | None = None) -> dict:
     """Write one backup; with keep, delete the oldest of that kind beyond it. Returns path, size and seconds."""
-    src = _sqlite_path(db)
     dest = dest or backup_dir()
+    if db.dialect == 'postgresql':
+        return _create_pg(db, kind, dest, keep)
+    src = _sqlite_path(db)
     stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
     with _names:      # two backups in the same second (the button and the nightly one) get their own files
         for extra in ('', *'bcdefghijklmnopqrstuvwxyz'):     # a letter sorts after the plain name: still newest first
@@ -218,22 +281,55 @@ def listing(dest: Path | None = None) -> list[dict]:
     dest = dest or backup_dir()
     out = []
     for kind, pre in PREFIX.items():
-        for f in sorted(dest.glob(pre + '*.db'), reverse=True):
-            out.append({'kind': kind, 'path': str(f), 'bytes': f.stat().st_size, 'created': int(f.stat().st_mtime)})
+        for ext in ('*.db', '*.dump'):
+            for f in sorted(dest.glob(pre + ext), reverse=True):
+                out.append({'kind': kind, 'path': str(f), 'bytes': f.stat().st_size, 'created': int(f.stat().st_mtime)})
     return sorted(out, key=lambda b: -b['created'])
 
 
 def prune(dest: Path, kind: str, keep: int) -> list[str]:
-    old = sorted(dest.glob(PREFIX[kind] + '*.db'), reverse=True)[keep:]
+    files = sorted([*dest.glob(PREFIX[kind] + '*.db'), *dest.glob(PREFIX[kind] + '*.dump')], key=lambda p: p.name, reverse=True)
+    old = files[keep:]
     for f in old:
         f.unlink()
     return [str(f) for f in old]
+
+
+def _restore_pg(db: Database, source: str) -> dict:
+    src = Path(source)
+    with open(src, 'rb') as f:
+        sealed = f.read(len(ENC_MAGIC)) == ENC_MAGIC
+    if sealed:
+        from .vault import secret_from_env
+        with tempfile.TemporaryDirectory(dir=backup_dir(), prefix='.restore-') as folder:
+            plain = Path(folder) / 'backup.dump'
+            decrypt_file(str(src), str(plain), secret_from_env())
+            return _restore_pg(db, str(plain))
+    pg_restore = shutil.which('pg_restore')
+    if not pg_restore:
+        raise SystemExit('pg_restore not found in PATH: install postgresql-client to restore PostgreSQL')
+    dsn, env = _pg_dsn_env(db.url)
+    chk = subprocess.run([pg_restore, '--list', str(src)], env=env, capture_output=True, text=True, timeout=120)
+    if chk.returncode != 0:
+        raise SystemExit(f'{src} is not a valid pg_dump custom archive: {(chk.stderr or chk.stdout).strip()[-200:]}')
+    res = subprocess.run([pg_restore, '--clean', '--if-exists', '--no-owner', '--no-privileges', '-d', dsn, str(src)],
+                         env=env, capture_output=True, text=True, timeout=3600)
+    if res.returncode != 0:
+        raise SystemExit(f'pg_restore failed: {(res.stderr or res.stdout).strip()[-300:]}')
+    c = db.connect()
+    try:
+        db.migrate(c)
+    finally:
+        c.close()
+    return {'restored': str(src), 'dialect': 'postgresql', 'previous': None, 'warning': None}
 
 
 def restore(db: Database, source: str) -> dict:
     """Replace the database with a backup. The current one is kept beside it as index.db.pre-restore-<time>.
     Stop the server first: restoring under a running server would be overwritten by its next write, so the server
     lock that reset takes is taken here too, and a running server makes this refuse."""
+    if db.dialect == 'postgresql':
+        return _restore_pg(db, source)
     from .reset import hold_server_lock      # reset imports this module, so it is imported here
     lock = hold_server_lock(db)
     try:

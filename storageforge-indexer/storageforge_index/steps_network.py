@@ -371,6 +371,173 @@ t_net_bond() { local name=$1 ports=$2 mode=${3:-active-backup} address=$4 dhcp=$
   esac
   ok "bond $name"
 }
+
+# ── firewall NAT rules and address lists (nftables / iptables / ipset) ─
+nw_fw_dir() { echo "${SF_FW_DIR:-/etc/storageforge}"; }
+nw_nat_rebuild() {
+  local fwdir f chain action proto dport to_addr to_port iface src
+  fwdir=$(nw_fw_dir)
+  {
+    echo "table ip storageforge_nat {"
+    echo "  chain prerouting {"
+    echo "    type nat hook prerouting priority dstnat; policy accept;"
+    for f in "$fwdir"/nat/*; do
+      [[ -e $f ]] || continue
+      read -r chain action proto dport to_addr to_port iface src <"$f"
+      [[ $chain == dstnat ]] || continue
+      local rule="    "
+      [[ $iface != - ]] && rule+="iifname \"$iface\" "
+      [[ $src != - ]] && rule+="ip saddr $src "
+      [[ $proto != - ]] && rule+="$proto "
+      [[ $dport != - ]] && rule+="dport ${dport/:/-} "
+      rule+="dnat to $to_addr"
+      [[ $to_port != - ]] && rule+=":$to_port"
+      echo "$rule"
+    done
+    echo "  }"
+    echo "  chain postrouting {"
+    echo "    type nat hook postrouting priority srcnat; policy accept;"
+    for f in "$fwdir"/nat/*; do
+      [[ -e $f ]] || continue
+      read -r chain action proto dport to_addr to_port iface src <"$f"
+      [[ $chain == srcnat ]] || continue
+      local rule="    "
+      [[ $iface != - ]] && rule+="oifname \"$iface\" "
+      [[ $src != - ]] && rule+="ip saddr $src "
+      [[ $proto != - ]] && rule+="$proto "
+      [[ $dport != - ]] && rule+="dport ${dport/:/-} "
+      rule+="snat to $to_addr"
+      [[ $to_port != - ]] && rule+=":$to_port"
+      echo "$rule"
+    done
+    echo "  }"
+    echo "}"
+  } >"$fwdir/nat.nft.new"
+  nft -c -f "$fwdir/nat.nft.new" || { rm -f "$fwdir/nat.nft.new"; return 1; }
+  mv -f "$fwdir/nat.nft.new" "$fwdir/nat.nft"
+  { echo "table ip storageforge_nat {}"; echo "delete table ip storageforge_nat"; cat "$fwdir/nat.nft"; } | nft -f -
+}
+
+t_fw_nat() {
+  local chain=$1 action=$2 proto=${3:--} dport=${4:--} to_addr=$5 to_port=${6:--} iface=${7:--} src=${8:--} state=${9:-present} roll=${10:-}
+  [[ -z $proto ]] && proto=-; [[ -z $dport ]] && dport=-; [[ -z $to_port ]] && to_port=-; [[ -z $iface ]] && iface=-; [[ -z $src ]] && src=-
+  local fwdir; fwdir=$(nw_fw_dir)
+  local key; key="nat-$(nw_tag "${chain}-${action}-${proto}-${dport}-${to_addr}-${to_port}-${iface}-${src}")"
+  local f="$fwdir/nat/$key"
+  if command -v nft >/dev/null; then
+    if [[ $state == absent ]]; then
+      [[ -e $f ]] || { ok "NAT rule $key already absent"; return 0; }
+      act "remove NAT rule $key" || return 0
+      fw_tool; cp -a "$f" "$f.bak-$STAMP"
+      fw_arm "$roll" "mv -f $f.bak-$STAMP $f; nft -f $fwdir/nat.nft"
+      rm -f "$f"; try nw_nat_rebuild || return 0
+      ok "NAT rule $key removed"; return 0
+    fi
+    local spec="$chain $action $proto $dport $to_addr $to_port $iface $src"
+    if [[ -r $f && $(cat "$f") == "$spec" ]] && nft list table ip storageforge_nat >/dev/null 2>&1; then
+      ok "NAT rule $key already present"; return 0
+    fi
+    act "add NAT rule $chain $action -> $to_addr" || return 0
+    fw_tool; install -d -m 0755 "$fwdir/nat"
+    fw_arm "$roll" "rm -f $f; nft delete table ip storageforge_nat 2>/dev/null || true"
+    printf "%s\n" "$spec" >"$f"
+    try nw_nat_rebuild || { rm -f "$f"; return 0; }
+    durable "$fwdir/nat.nft"; ok "NAT rule $key"
+  elif command -v iptables >/dev/null; then
+    local ic=PREROUTING it=DNAT to_dest="$to_addr" args=()
+    [[ $chain == srcnat ]] && { ic=POSTROUTING; it=SNAT; }
+    [[ $to_port != - ]] && to_dest+=":$to_port"
+    [[ $iface != - && $chain == dstnat ]] && args+=(-i "$iface")
+    [[ $iface != - && $chain == srcnat ]] && args+=(-o "$iface")
+    [[ $src != - ]] && args+=(-s "$src")
+    [[ $proto != - ]] && args+=(-p "$proto")
+    [[ $dport != - ]] && args+=(--dport "$dport")
+    args+=(-m comment --comment "$key" -j "$it" --to-destination "$to_dest")
+    [[ $it == SNAT ]] && args[${#args[@]}-2]=--to-source
+    if [[ $state == absent ]]; then
+      iptables -t nat -C "$ic" "${args[@]}" 2>/dev/null || { ok "NAT rule $key already absent"; return 0; }
+      act "remove iptables NAT rule $key" || return 0
+      fw_tool; fw_arm "$roll" "iptables -t nat -A $ic ${args[*]}"
+      try iptables -t nat -D "$ic" "${args[@]}" || return 0
+      ok "NAT rule $key removed"
+    else
+      iptables -t nat -C "$ic" "${args[@]}" 2>/dev/null && { ok "NAT rule $key already present"; return 0; }
+      act "add iptables NAT rule $key" || return 0
+      fw_tool; fw_arm "$roll" "iptables -t nat -D $ic ${args[*]}"
+      try iptables -t nat -A "$ic" "${args[@]}" || return 0
+      ok "NAT rule $key"
+    fi
+  else
+    conflict "neither nft nor iptables is installed on this host"
+  fi
+}
+
+nw_sets_rebuild() {
+  local fwdir d name fam
+  fwdir=$(nw_fw_dir)
+  {
+    echo "table inet storageforge_sets {"
+    for d in "$fwdir"/sets/*; do
+      [[ -d $d ]] || continue
+      name=$(basename "$d")
+      local v4=() v6=() line
+      while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        if [[ $line == *:* ]]; then v6+=("$line"); else v4+=("$line"); fi
+      done < <(sort -u "$d"/* 2>/dev/null || true)
+      if ((${#v4[@]})); then
+        echo "  set ${name}_v4 { type ipv4_addr; flags interval; elements = { $(IFS=,; echo "${v4[*]}" | sed "s/,/, /g") }; }"
+      fi
+      if ((${#v6[@]})); then
+        echo "  set ${name}_v6 { type ipv6_addr; flags interval; elements = { $(IFS=,; echo "${v6[*]}" | sed "s/,/, /g") }; }"
+      fi
+    done
+    echo "}"
+  } >"$fwdir/sets.nft.new"
+  nft -c -f "$fwdir/sets.nft.new" || { rm -f "$fwdir/sets.nft.new"; return 1; }
+  mv -f "$fwdir/sets.nft.new" "$fwdir/sets.nft"
+  { echo "table inet storageforge_sets {}"; echo "delete table inet storageforge_sets"; cat "$fwdir/sets.nft"; } | nft -f -
+}
+
+t_fw_set() {
+  local name=$1 addr=$2 state=${3:-present}
+  [[ $name =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { conflict "address-list name must be 1..32 letters, digits, _ or -"; return 0; }
+  local fwdir; fwdir=$(nw_fw_dir)
+  local key; key=$(nw_tag "$addr")
+  local f="$fwdir/sets/$name/$key"
+  if command -v nft >/dev/null; then
+    if [[ $state == absent ]]; then
+      [[ -e $f ]] || { ok "$addr already absent from $name"; return 0; }
+      act "remove $addr from address list $name" || return 0
+      rm -f "$f"; try nw_sets_rebuild || return 0
+      ok "removed $addr from $name"; return 0
+    fi
+    if [[ -r $f && $(cat "$f") == "$addr" ]] && nft list table inet storageforge_sets >/dev/null 2>&1; then
+      ok "$addr already in $name"; return 0
+    fi
+    act "add $addr to address list $name" || return 0
+    install -d -m 0755 "$fwdir/sets/$name"
+    printf "%s\n" "$addr" >"$f"
+    try nw_sets_rebuild || { rm -f "$f"; return 0; }
+    durable "$fwdir/sets.nft"; ok "$addr in $name"
+  elif command -v ipset >/dev/null; then
+    local fam=inet; [[ $addr == *:* ]] && fam=inet6
+    if [[ $state == absent ]]; then
+      ipset test "$name" "$addr" 2>/dev/null || { ok "$addr already absent from $name"; return 0; }
+      act "remove $addr from ipset $name" || return 0
+      try ipset del "$name" "$addr" || return 0
+      ok "removed $addr from $name"
+    else
+      ipset test "$name" "$addr" 2>/dev/null && { ok "$addr already in $name"; return 0; }
+      act "add $addr to ipset $name" || return 0
+      ipset create "$name" hash:net family "$fam" -exist || { conflict "ipset create failed for $name"; return 0; }
+      try ipset add "$name" "$addr" -exist || return 0
+      ok "$addr in $name"
+    fi
+  else
+    conflict "neither nft nor ipset is installed on this host"
+  fi
+}
 """
 
 
@@ -535,10 +702,64 @@ _reg('net-route', {'group': 'Network', 'label': 'Add or remove a route', 'fields
     ('dst', 'via', 'iface', 'metric', 'state', 'rollback'),
     lambda p: f'{"Remove the route" if p["state"] == "absent" else "Route"} {p["dst"]} via {p["via"]}' + (f' on {p["iface"]}' if p['iface'] else ''), _check_net_route)
 
+def _check_fw_nat(conn, c, h, p, say):
+    a = _ip(p['to_addr'])
+    if not a or '/' in p['to_addr']:
+        say('crit', f'{p["to_addr"]} is not a destination IP address')
+        return
+    if a.version != 4:
+        say('crit', 'fw-nat currently supports IPv4 addresses only')
+        return
+    if p.get('iface'):
+        _check_iface(conn, h, p['iface'], say)
+    if p.get('source') and not _ip(p['source']):
+        say('crit', f'{p["source"]} is not a valid source IP or CIDR')
+        return
+    for fld in ('dport', 'to_port'):
+        val = str(p.get(fld) or '').strip()
+        if val and not re.fullmatch(r'\d{1,5}([-:]\d{1,5})?', val):
+            say('crit', f'{val} is not a valid port or range for {fld}')
+            return
+    if not p.get('rollback'):
+        say('note', 'consider setting a rollback timer when changing NAT rules on a gateway')
+
+
+def _check_fw_set(conn, c, h, p, say):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', p.get('list_name') or ''):
+        say('crit', 'address-list name must be 1–32 letters, digits, _ or -')
+        return
+    if not _ip(p.get('address') or ''):
+        say('crit', f'{p.get("address")} is not a valid IP address or CIDR')
+
+
 _reg('net-dhcp', {'group': 'Network', 'label': 'DHCP on an interface', 'fields': [
     F('iface', 'iface', 'Interface', required=True), F('family', 'choice', 'For', options=['ipv4', 'ipv6', 'both'], default='ipv4'),
     F('state', 'choice', 'On or off', options=['on', 'off'], default='on'), ROLLBACK],
     'help': 'The address can change, so the interface StorageForge comes in on needs a rollback timer. With systemd-networkd, on for one family sets DHCP= to that family only.'},
     ('iface', 'family', 'state', 'rollback'), lambda p: f'DHCP {p["state"]} for {p["family"]} on {p["iface"]}', _check_net_dhcp)
+
+_reg('fw-nat', {'group': 'Network', 'label': 'Add or remove a NAT rule', 'fields': [
+    F('chain', 'choice', 'Chain', options=['dstnat', 'srcnat'], default='dstnat'),
+    F('action', 'choice', 'Action', options=['dst-nat', 'src-nat'], default='dst-nat'),
+    F('proto', 'choice', 'Protocol', options=['tcp', 'udp'], default='tcp'),
+    F('dport', 'word', 'Outside port', placeholder='443'),
+    F('to_addr', 'cidr', 'To IP address', required=True, placeholder='10.42.0.20'),
+    F('to_port', 'word', 'To port', placeholder='443'),
+    F('iface', 'iface', 'Interface'),
+    F('source', 'cidr', 'Source CIDR', placeholder='optional'),
+    STATE, ROLLBACK],
+    'help': 'Configures a persistent DNAT port forward or SNAT rule in nftables (table ip storageforge_nat) or iptables.'},
+    ('chain', 'action', 'proto', 'dport', 'to_addr', 'to_port', 'iface', 'source', 'state', 'rollback'),
+    lambda p: f'{"Remove" if p["state"] == "absent" else "NAT"} {p["chain"]} {p["proto"]}/{p["dport"] or "*"} -> {p["to_addr"]}' + (f':{p["to_port"]}' if p.get('to_port') else ''),
+    _check_fw_nat)
+
+_reg('fw-set', {'group': 'Network', 'label': 'Add or remove an address-list entry', 'fields': [
+    F('list_name', 'word', 'Address list name', required=True, placeholder='mgmt-lan'),
+    F('address', 'cidr', 'Address or CIDR', required=True, placeholder='10.42.0.0/24'),
+    STATE],
+    'help': 'Maintains named IPv4/IPv6 sets in nftables (table inet storageforge_sets) or ipset.'},
+    ('list_name', 'address', 'state'),
+    lambda p: f'{"Remove" if p["state"] == "absent" else "Add"} {p["address"]} {"from" if p["state"] == "absent" else "to"} list {p["list_name"]}',
+    _check_fw_set)
 
 changes.EXTRA_BASH.append(BASH)

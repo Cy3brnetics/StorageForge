@@ -14,6 +14,7 @@
   <aside class="sf-sidebar" data-here="manage" aria-label="Workspace navigation">
     <div class="sf-context">
     <nav id="mgnav" aria-label="Views"></nav>
+    <nav id="wbnav" aria-label="WinBox network stack"></nav>
     <div id="mg-tree" class="mg-tree" aria-label="Managed nodes and devices"></div>
     </div>
   </aside>
@@ -23,11 +24,18 @@
       <div id="mg-quick" class="mg-row"></div>
     </header>
     <div id="mgview"></div>
+    <div id="mapview" class="mapview mg-mapview" hidden aria-label="Infrastructure map: hosts, networks, services and workloads, derived from what hosts report"></div>
+    <div id="netscanview" class="netscanview mg-netscanview" hidden aria-label="Network scan: what the opt-in nmap scanner found, linked back to what StorageForge manages"></div>
   </main>
 </div>
 <script src="/session.js"></script>
 <script src="/kernel.js"></script>
 <script src="/chrome.js"></script>
+<script src="/ui.js"></script>
+<script src="/canvas.js"></script>
 <script src="/manage.js"></script>
+<script src="/winbox.js"></script>
+<script src="/mapview.js"></script>
+<script src="/netscanview.js"></script>
 </body>
 </html>

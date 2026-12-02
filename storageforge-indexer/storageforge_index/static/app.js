@@ -500,7 +500,7 @@ function renderSummary() {
         el('div', { class: 'row wrap small' }, text('b', `${t.hosts} hosts · ${t.subnets} subnets · ${t.nodes} nodes`),
           t.exposed ? text('span', `${t.exposed} internet-exposed`, 'st-warn') : text('span', '0 exposed', 'st-ok'),
           t.placeholders ? text('span', `${t.placeholders} placeholders`, 'muted') : ''),
-        button('Open Fleet Map', () => { location.href = '/workloads#/map'; }, 'btn ghost sm'));
+        button('Open Fleet Map', () => { location.href = '/manage#/map'; }, 'btn ghost sm'));
     }).catch(() => { tile.hidden = true; });
   } else {
     tile.hidden = true;

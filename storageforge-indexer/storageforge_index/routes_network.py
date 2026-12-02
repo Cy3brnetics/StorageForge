@@ -45,16 +45,52 @@ def rostranspiler_target(device: dict | None, fw: dict) -> str:
 
 
 def tasks_of(stmts: list) -> tuple[list, list]:
-    """What's expressible as the plan steps a Linux host deploys through: its firewall rules, each as an fw_rule step with its own checks and rollback. The rest goes back to say so."""
+    """What's expressible as the plan steps a Linux host deploys through: firewall rules, bridges, VLANs, bonds, addresses, routes,
+    DHCP clients and WireGuard peers, each with its own checks and rollback. The rest goes back in `left` to say so."""
     tasks, left = [], []
     for s in stmts:
-        action = {'accept': 'allow', 'drop': 'deny', 'reject': 'deny'}.get(s.get('action')) if s.path == rostranspiler.FILTER else None
-        plain = action and s['chain'] in ('input', 'forward') and s.get('protocol') in ('tcp', 'udp') and s.get('dst-port') and not (set(s.attrs) - {'chain', 'action', 'protocol', 'dst-port', 'src-address', 'in-interface', 'comment', 'place-before'})
-        if plain and s.get('place-before') in (None, '0') and not str(s.get('src-address', '')).startswith('!') and not str(s.get('in-interface', '')).startswith('!') and '-' not in s.get('src-address', '') and not s['dst-port'].startswith('!'):
-            for port in s['dst-port'].split(','):       # a step takes one port or range, so a list is several steps
-                tasks.append({'type': 'fw-rule', 'params': {'hook': s['chain'], 'action': action, 'proto': s['protocol'], 'port': port, 'source': s.get('src-address', ''), 'iface': s.get('in-interface', ''), 'state': 'present'}})
-        else:
-            left.append(s.text())
+        if s.path == rostranspiler.FILTER:
+            action = {'accept': 'allow', 'drop': 'deny', 'reject': 'deny'}.get(s.get('action'))
+            plain = action and s['chain'] in ('input', 'forward') and s.get('protocol') in ('tcp', 'udp') and s.get('dst-port') and not (set(s.attrs) - {'chain', 'action', 'protocol', 'dst-port', 'src-address', 'in-interface', 'comment', 'place-before'})
+            if plain and s.get('place-before') in (None, '0') and not str(s.get('src-address', '')).startswith('!') and not str(s.get('in-interface', '')).startswith('!') and '-' not in s.get('src-address', '') and not s['dst-port'].startswith('!'):
+                for port in s['dst-port'].split(','):       # a step takes one port or range, so a list is several steps
+                    tasks.append({'type': 'fw-rule', 'params': {'hook': s['chain'], 'action': action, 'proto': s['protocol'], 'port': port, 'source': s.get('src-address', ''), 'iface': s.get('in-interface', ''), 'state': 'present'}})
+                continue
+        elif s.path == rostranspiler.NAT and s.get('action') in ('dst-nat', 'src-nat') and s.get('to-addresses') and s.get('disabled') not in ('yes', 'true'):
+            ch = s.get('chain') or ('dstnat' if s.get('action') == 'dst-nat' else 'srcnat')
+            if ch in ('dstnat', 'srcnat'):
+                iface = s.get('in-interface') if ch == 'dstnat' else s.get('out-interface')
+                tasks.append({'type': 'fw-nat', 'params': {'chain': ch, 'action': s['action'], 'proto': s.get('protocol', 'tcp'), 'dport': str(s.get('dst-port') or ''), 'to_addr': s['to-addresses'], 'to_port': str(s.get('to-ports') or ''), 'iface': iface or '', 'source': s.get('src-address', ''), 'state': 'present', 'rollback': '10'}})
+                continue
+        elif s.path == rostranspiler.ALIST and s.get('list') and s.get('address') and s.get('disabled') not in ('yes', 'true'):
+            tasks.append({'type': 'fw-set', 'params': {'list_name': s['list'], 'address': s['address'], 'state': 'present'}})
+            continue
+        elif s.path == ('interface', 'bridge') and s.get('name'):
+            tasks.append({'type': 'net-bridge', 'params': {'name': s['name'], 'ports': '', 'address': '', 'rollback': '10'}})
+            continue
+        elif s.path == ('interface', 'vlan') and s.get('interface') and s.get('vlan-id'):
+            tasks.append({'type': 'net-vlan', 'params': {'parent': s['interface'], 'vlan_id': str(s['vlan-id']), 'address': '', 'rollback': '10'}})
+            continue
+        elif s.path == ('interface', 'bonding') and s.get('name') and s.get('slaves'):
+            tasks.append({'type': 'net-bond', 'params': {'name': s['name'], 'ports': s['slaves'], 'mode': s.get('mode', 'active-backup'), 'address': '', 'dhcp': False, 'rollback': '10'}})
+            continue
+        elif s.path in (('ip', 'address'), ('ipv6', 'address')) and s.get('interface') and s.get('address'):
+            tasks.append({'type': 'net-address', 'params': {'iface': s['interface'], 'address': s['address'], 'state': 'present', 'rollback': '10'}})
+            continue
+        elif s.path in (('ip', 'route'), ('ipv6', 'route')) and s.get('dst-address') and s.get('gateway'):
+            tasks.append({'type': 'net-route', 'params': {'dst': s['dst-address'], 'via': s['gateway'], 'iface': '', 'metric': str(s.get('distance') or ''), 'state': 'present', 'rollback': '10'}})
+            continue
+        elif s.path == ('ip', 'dhcp-client') and s.get('interface'):
+            state = 'off' if s.get('disabled') in ('yes', 'true') else 'on'
+            tasks.append({'type': 'net-dhcp', 'params': {'iface': s['interface'], 'family': 'ipv4', 'state': state, 'rollback': '10'}})
+            continue
+        elif s.path == ('interface', 'wireguard', 'peers') and s.get('interface') and s.get('public-key'):
+            ep = s.get('endpoint-address', '')
+            if ep and ':' not in ep and s.get('endpoint-port'):
+                ep = f'{ep}:{s["endpoint-port"]}'
+            tasks.append({'type': 'wg-peer', 'params': {'iface': s['interface'], 'pubkey': s['public-key'], 'allowed': s.get('allowed-address', ''), 'state': 'present', 'endpoint': ep, 'keepalive': str(s.get('persistent-keepalive') or '')}})
+            continue
+        left.append(s.text())
     return tasks, left
 
 

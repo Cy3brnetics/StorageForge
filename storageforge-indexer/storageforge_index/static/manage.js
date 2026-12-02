@@ -2,25 +2,10 @@
 /* Management planner: every machine StorageForge manages, hosts and network devices alike, and one way to change them. Write in the one network language, see what it becomes on the
    target, ask what it would do to a path, and then report and apply: a device through its rollback timer, a Linux host through Changes and a signed deploy. DOM APIs only. */
 
-const $ = (s) => document.querySelector(s);
 const MG = { view: 'fleet', me: null, device: null, draft: '', target: null, platforms: {}, fleetKind: '', fleetFind: '', devSec: 'all', devFwFind: '', trafficFind: '' };
 const VIEWS = [['fleet', 'Fleet'], ['devices', 'Devices'], ['compose', 'Compose'], ['changes', 'Changes'], ['traffic', 'Traffic']];
-const WANT = { fleet: 'devices.view', devices: 'devices.view', compose: 'devices.view', changes: 'devices.view', traffic: 'netscan.view' };
+const WANT = { fleet: 'devices.view', devices: 'devices.view', compose: 'devices.view', changes: 'devices.view', traffic: 'netscan.view', map: 'devices.view', scan: 'netscan.view' };
 const TARGETS = ['routeros', 'nftables', 'iptables', 'firewalld', 'ufw', 'openwrt', 'pfsense', 'cisco', 'networkd', 'networkmanager'];
-const can = (p) => (MG.me?.permissions || []).includes(p);
-
-function el(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v === null || v === undefined || v === false) continue;
-    if (k === 'class') e.className = v;
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else if (k in e && k !== 'list') e[k] = v;
-    else e.setAttribute(k, v);
-  }
-  e.append(...kids.flat().filter((x) => x !== null && x !== undefined && x !== false));
-  return e;
-}
 const btn = (label, fn, cls = '') => sfOnClick(el('button', { type: 'button', class: `mg-btn ${cls}` }, label), fn);      // busy while an async handler runs
 const when = (t) => (t ? fmtTime(t) : 'not yet');
 sfUnsaved({ id: 'compose', label: 'the network language you were writing', kept: true, dirty: () => !!MG.draft && MG.draft !== EXAMPLE });      // and it is kept in this browser as it is typed
@@ -37,21 +22,69 @@ function table(heads, rows, onpick) {
     el('tbody', {}, rows.map((r, i) => el('tr', onpick ? { class: 'pick', onclick: () => onpick(i) } : {}, r.map((c) => el('td', {}, c ?? '')))))));
 }
 
-/* /manage's place is in its URL (UX-08): #/compose, or #/devices?device=gw. The old #device=gw and #add=10.0.0.1 are still read. */
-const manageHash = () => sfFormatHash([MG.view], { device: MG.view === 'devices' ? MG.device : '' });
+/* /manage's place is in its URL (UX-08): #/compose, #/devices?device=gw, #/map, #/scan, or #/winbox/firewall?host=nas. The old #device=gw and #add=10.0.0.1 are still read. */
+function manageHash() {
+  if (MG.view === 'winbox' && typeof WB !== 'undefined') return sfFormatHash(['winbox', WB.section || 'firewall'], { host: MG.target || '', q: (WB.find || '').trim() });
+  if (MG.view === 'map') return sfFormatHash(['map'], typeof mapRouteParams === 'function' ? mapRouteParams() : {});
+  if (MG.view === 'scan') return sfFormatHash(['scan']);
+  return sfFormatHash([MG.view], { device: MG.view === 'devices' ? MG.device : '' });
+}
+function mgMapRouteSync(replace = false) {
+  if (MG.view !== 'map') return;
+  if (replace) sfReplaceHash(manageHash());
+  else sfPushHash(manageHash());
+}
 function manageRead() {
   const p = sfParseHash();
-  if (!p.legacy && p.parts.length) return { view: VIEWS.some(([id]) => id === p.parts[0] && can(WANT[id])) ? p.parts[0] : null, device: p.q.get('device') || null, add: null };
-  return { view: p.q.get('device') || p.q.get('add') ? 'devices' : null, device: p.q.get('device'), add: p.q.get('add') };
+  if (!p.legacy && p.parts.length) {
+    if (p.parts[0] === 'winbox' && can('devices.view')) {
+      return { view: 'winbox', wb: p.parts[1] || 'firewall', host: p.q.get('host') || null, wbq: p.q.get('q') || '', device: null, add: null, q: p.q };
+    }
+    if ((p.parts[0] === 'map' || p.parts[0] === 'scan') && can(WANT[p.parts[0]])) {
+      return { view: p.parts[0], device: null, add: null, q: p.q };
+    }
+    return { view: VIEWS.some(([id]) => id === p.parts[0] && can(WANT[id])) ? p.parts[0] : null, device: p.q.get('device') || null, add: null, q: p.q };
+  }
+  return { view: p.q.get('device') || p.q.get('add') ? 'devices' : null, device: p.q.get('device'), add: p.q.get('add'), q: p.q };
+}
+
+function mgShowStage(kind) {
+  const real = $('#mgview'), mv = $('#mapview'), sv = $('#netscanview');
+  if (real) real.hidden = kind !== 'mg';
+  if (mv) mv.hidden = kind !== 'map';
+  if (sv) sv.hidden = kind !== 'scan';
+  document.querySelector('.mg-main')?.classList.toggle('is-map', kind === 'map');
 }
 
 function setView(view) {
+  if (view === 'winbox' && typeof openWinBox === 'function') { openWinBox(WB.section || 'firewall', !MG.applying); return; }
   MG.view = view;
   if (!MG.applying) sfPushHash(manageHash());
-  const sub = { fleet: 'Every machine StorageForge knows, and how it stands.', devices: 'Routers, switches and firewalls.', compose: 'One language for every target. Nothing goes anywhere until you apply it.', changes: 'What was reported, applied, confirmed and rolled back.', traffic: 'Interface counters over time, from readings only.' };
-  $('#mgtitle').textContent = VIEWS.find((v) => v[0] === view)[1];
-  $('#mgsub').textContent = sub[view];
+  const titles = { fleet: 'Fleet', devices: 'Devices', compose: 'Compose', changes: 'Changes', traffic: 'Traffic', map: 'Network Map', scan: 'Network Scan' };
+  const sub = {
+    fleet: 'Every machine StorageForge knows, and how it stands.',
+    devices: 'Routers, switches and firewalls.',
+    compose: 'One language for every target. Nothing goes anywhere until you apply it.',
+    changes: 'What was reported, applied, confirmed and rolled back.',
+    traffic: 'Interface counters over time, from readings only.',
+    map: 'Networks, listeners, firewalls, peers and workloads across hosts — and who can reach what.',
+    scan: 'What the opt-in network scanner found, linked back to what StorageForge manages.',
+  };
+  $('#mgtitle').textContent = titles[view] || view;
+  $('#mgsub').textContent = sub[view] || '';
   document.querySelectorAll('#mgnav button').forEach((b) => (b.dataset.v === view ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
+  if (typeof wbSyncNavActive === 'function') wbSyncNavActive();
+  if (view === 'map') {
+    mgShowStage('map');
+    if (typeof loadMap === 'function') loadMap();
+    return;
+  }
+  if (view === 'scan') {
+    mgShowStage('scan');
+    if (typeof loadNetScan === 'function') loadNetScan();
+    return;
+  }
+  mgShowStage('mg');
   const real = $('#mgview'), fresh = latest('manage');
   real.replaceChildren(el('p', { class: 'muted' }, 'Loading…'));
   const box = { replaceChildren: (...kids) => { if (fresh()) real.replaceChildren(...kids); } };      // a slow view never lands on top of the view chosen after it
@@ -64,10 +97,15 @@ function renderTree(machines) {
   const devs = (machines || []).filter((m) => m.kind === 'device');
   const hosts = (machines || []).filter((m) => m.kind !== 'device');
   const item = (m, isDev) => {
-    const active = isDev ? (MG.view === 'devices' && MG.device === m.name) : (MG.view === 'compose' && MG.target === m.name);
+    const active = MG.view === 'winbox'
+      ? MG.target === m.name
+      : isDev ? (MG.view === 'devices' && MG.device === m.name) : (MG.view === 'compose' && MG.target === m.name);
     const badge = m.error ? el('span', { class: 'bad small' }, 'err') : m.exposed ? el('span', { class: 'warn small' }, String(m.exposed)) : textNode(m.backends?.[0] || '');
     return el('button', { type: 'button', 'aria-current': active ? 'true' : null, title: `${m.name} (${m.label})`, onclick: () => {
-      if (isDev) { MG.device = m.name; setView('devices'); } else { MG.target = m.name; setView('compose'); }
+      if (MG.view === 'winbox' && typeof openWinBox === 'function') { MG.target = m.name; openWinBox(WB.section); }
+      else if (isDev) { MG.device = m.name; setView('devices'); }
+      else if (typeof openWinBox === 'function') { MG.target = m.name; openWinBox('firewall'); }
+      else { MG.target = m.name; setView('compose'); }
     } }, el('span', { class: 'mono' }, m.name), badge);
   };
   const textNode = (s) => el('span', { class: 'muted small' }, s);
@@ -97,7 +135,8 @@ async function viewFleet(box) {
   const qIn = el('input', { type: 'search', value: MG.fleetFind, placeholder: 'Filter name, OS, IP, backend…', 'aria-label': 'Filter fleet', oninput: () => { MG.fleetFind = qIn.value; drawMachines(); } });
   const bar = el('div', { class: 'pve-toolbar' }, kSel, qIn,
     can('devices.manage') ? btn('+ Add device', () => setView('devices'), 'sm') : null,
-    el('a', { class: 'mg-btn', href: '/#view=scan' }, 'Network scan'),
+    can('devices.view') ? el('a', { class: 'mg-btn', href: '#/map' }, 'Network map') : null,
+    can('netscan.view') ? el('a', { class: 'mg-btn', href: '#/scan' }, 'Network scan') : null,
     el('a', { class: 'mg-btn', href: '/#tab=infra' }, 'Infra & VMs'));
   function drawMachines() {
     const q = MG.fleetFind.trim().toLowerCase();
@@ -110,7 +149,10 @@ async function viewFleet(box) {
     });
     tableHost.replaceChildren(table(['Name', 'Kind', 'System', 'Address', 'Firewall', 'Rules', 'Forwards', 'Exposed', 'Read', ''], list.map((m) => [
       m.name, m.label, m.os || '', m.address || '', m.firewall_read ? (m.backends.join(', ') || 'none') : el('span', { class: 'warn' }, 'not read'), String(m.rules), String(m.nat), String(m.exposed ?? '-'), m.error ? el('span', { class: 'bad', title: m.error }, 'failed') : when(m.read_at),
-      el('span', { class: 'mg-row' }, m.kind === 'device' ? btn('Open', (ev) => { ev.stopPropagation(); MG.device = m.name; setView('devices'); }) : el('a', { class: 'mg-btn', href: `/#host=${encodeURIComponent(m.name)}&tab=rebuild` }, 'Config'), btn('Compose', (ev) => { ev.stopPropagation(); MG.target = m.name; setView('compose'); })),
+      el('span', { class: 'mg-row' },
+        btn('WinBox', (ev) => { ev.stopPropagation(); MG.target = m.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }, 'pri sm'),
+        m.kind === 'device' ? btn('Open', (ev) => { ev.stopPropagation(); MG.device = m.name; setView('devices'); }) : el('a', { class: 'mg-btn', href: `/#host=${encodeURIComponent(m.name)}&tab=rebuild` }, 'Config'),
+        btn('Compose', (ev) => { ev.stopPropagation(); MG.target = m.name; setView('compose'); })),
     ])));
   }
   drawMachines();
@@ -202,8 +244,9 @@ async function deviceCard(name) {
   const head = el('div', { class: 'mg-row' },
     el('b', {}, d.name), el('span', { class: 'chip' }, d.label), facts.version ? el('span', { class: 'chip' }, facts.version) : null, !d.encrypted ? el('span', { class: 'chip bad' }, 'Telnet: unencrypted') : null,
     can('devices.manage') ? btn('Read now', async () => { out.textContent = 'Reading…'; try { await call(`/api/devices/${encodeURIComponent(d.name)}/read`, 'POST', {}); setView('devices'); } catch (err) { out.textContent = err.message; out.className = 'small bad'; } }, 'pri') : null,
+    btn('WinBox', () => { MG.target = d.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }),
     btn('Compose', () => { MG.target = d.name; setView('compose'); }),
-    el('a', { class: 'mg-btn', href: `/workloads#/map?filter=${encodeURIComponent(d.name)}` }, 'On the map'),
+    el('a', { class: 'mg-btn', href: `#/map?filter=${encodeURIComponent(d.name)}` }, 'On the map'),
     can('devices.manage') ? btn('Remove', async () => { await call(`/api/devices/${encodeURIComponent(d.name)}`, 'DELETE'); MG.device = null; setView('devices'); }, 'danger') : null);
   const nonLo = (net.interfaces || []).filter((i) => i.kind !== 'loopback');
   const portsGrid = nonLo.length ? el('div', { class: 'pve-ports' }, ...nonLo.map((i) => {
@@ -412,7 +455,7 @@ async function viewTraffic(box) {
       kpi(rate(rxTotal) || '0 KiB/s', 'Total Inbound'),
       kpi(rate(txTotal) || '0 KiB/s', 'Total Outbound'),
       kpi(String(errs), 'With Errors / Drops', errs ? 'warn' : 'ok')),
-    el('div', { class: 'mg-card' }, el('div', { class: 'mg-row' }, el('b', {}, t.enabled ? 'Monitoring is on' : 'Monitoring is off'), toggle), el('p', { class: 'small muted' }, 'Sends nothing. Each number comes from a device’s own counters at an ordinary reading, every 5 minutes while this is on.'), el('p', { class: 'small muted' }, 'Looking for what else is on the network? The network scanner is a separate opt-in on the main page, and it does send packets. ', el('a', { class: 'mg-btn', href: '/#view=scan' }, 'Open Scan'))),
+    el('div', { class: 'mg-card' }, el('div', { class: 'mg-row' }, el('b', {}, t.enabled ? 'Monitoring is on' : 'Monitoring is off'), toggle), el('p', { class: 'small muted' }, 'Sends nothing. Each number comes from a device’s own counters at an ordinary reading, every 5 minutes while this is on.'), el('p', { class: 'small muted' }, 'Looking for what else is on the network? The network scanner is a separate opt-in tool in this workspace, and it does send packets. ', el('a', { class: 'mg-btn', href: '#/scan' }, 'Open Scan'))),
   ];
   if (t.anomalies.length) kids.push(el('div', { class: 'mg-card' }, el('h2', {}, 'Out of the ordinary'), t.anomalies.map((a) => el('p', { class: 'warn' }, `${a.host} ${a.iface}: ${a.text}`))));
   if (t.interfaces.length) {
@@ -429,18 +472,33 @@ async function viewTraffic(box) {
   box.replaceChildren(...kids);
 }
 
+function mgApplyMapQuery(q) {
+  if (!q || typeof MP === 'undefined') return;
+  if (q.get('layers')) MP.layers = new Set(q.get('layers').split(','));
+  if (q.get('mode') && typeof MP_MODES !== 'undefined' && MP_MODES[q.get('mode')]) {
+    MP.mode = q.get('mode');
+    if (MP_MODES[MP.mode].layers) MP.layers = new Set(MP_MODES[MP.mode].layers);
+    MP.exposed = !!MP_MODES[MP.mode].exposed;
+  }
+  if (q.get('filter') || q.get('host')) MP.filter = (q.get('filter') || q.get('host') || '').trim().toLowerCase();
+}
+
 // ── start ───────────────────────────────────────────────────────────
 (async function start() {
   MG.me = await call('/api/me');
-  sfUserName = MG.me.username || '';
+  setMe(MG.me);
   const nav = $('#mgnav');
   for (const [id, label] of VIEWS) if (can(WANT[id])) { const b = el('button', { type: 'button', onclick: () => setView(id) }, label); b.dataset.v = id; nav.append(b); }
+  if (typeof wbMountMenu === 'function') wbMountMenu();
   if (!VIEWS.some(([id]) => can(WANT[id]))) { $('#mgview').replaceChildren(el('p', { class: 'muted' }, 'This account has no network access.')); return; }
   if (can('devices.view')) call('/api/fleet').then((f) => renderTree(f.machines || [])).catch(() => {});
   const at = manageRead();
   MG.applying = true;                                           // opening on what the URL says is not a step in the history
   if (at.device) MG.device = at.device;
   if (at.add) MG.addAddress = at.add;
+  if (at.host) MG.target = at.host;
+  if (at.wb && typeof WB !== 'undefined') { WB.section = at.wb; if (at.wbq != null) WB.find = at.wbq; }
+  if (at.view === 'map') mgApplyMapQuery(at.q);
   setView(at.view || VIEWS.find(([id]) => can(WANT[id]))[0]);
   MG.applying = false;
   sfReplaceHash(manageHash());
@@ -450,6 +508,9 @@ async function viewTraffic(box) {
     MG.applying = true;
     MG.device = r.device;
     if (r.add) MG.addAddress = r.add;
+    if (r.host) MG.target = r.host;
+    if (r.wb && typeof WB !== 'undefined') { WB.section = r.wb; if (r.wbq != null) WB.find = r.wbq; }
+    if (r.view === 'map') mgApplyMapQuery(r.q);
     setView(r.view);
     MG.applying = false;
     sfReplaceHash(manageHash());

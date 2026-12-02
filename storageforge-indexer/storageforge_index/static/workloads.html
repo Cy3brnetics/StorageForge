@@ -30,16 +30,9 @@
     </div>
   </aside>
   <main class="win-main wl-main">
-    <header class="win-head wl-head">
-      <div>
-        <h1>Workloads &amp; Network Map</h1>
-        <p id="wl-subtitle" class="muted">Every container and VM of the fleet, as the last scan of each host read it. Nothing here refreshes by itself.</p>
-      </div>
-      <div id="wl-viewmode" class="seg" role="group" aria-label="Workloads view">
-        <button type="button" data-wlmode="tree" aria-pressed="true">Fleet tree</button>
-        <button type="button" data-wlmode="map" aria-pressed="false">Map</button>
-        <button type="button" data-wlmode="scan" aria-pressed="false">Network scan</button>
-      </div>
+    <header class="win-head">
+      <h1>Workloads</h1>
+      <p class="muted">Every container and VM of the fleet, as the last scan of each host read it. Nothing here refreshes by itself.</p>
     </header>
     <div id="wl-root" class="wl-root">
       <div class="wl-body">
@@ -51,8 +44,6 @@
         </div>
         <aside id="wl-panel" class="wl-panel" aria-label="Selected item"></aside>
       </div>
-      <div id="mapview" class="mapview wl-mapview" hidden aria-label="Infrastructure map: hosts, networks, services and workloads, derived from what hosts report"></div>
-      <div id="netscanview" class="netscanview wl-netscanview" hidden aria-label="Network scan: what the opt-in nmap scanner found, linked back to what StorageForge manages"></div>
     </div>
   </main>
 </div>
@@ -65,7 +56,5 @@
 <script src="/stepfields.js"></script>
 <script src="/workloadwiz.js"></script>
 <script src="/cloudinitwiz.js"></script>
-<script src="/mapview.js"></script>
-<script src="/netscanview.js"></script>
 </body>
 </html>

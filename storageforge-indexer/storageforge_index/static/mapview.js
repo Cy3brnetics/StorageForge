@@ -17,7 +17,7 @@ const MP_MODES = { network: { label: 'Network', layers: ['network', 'manual'] },
 const MAP_LEVEL = { any: 'Any address', lan: 'Private networks', vpn: 'VPN only', blocked: 'Blocked', loopback: 'This machine only', unknown: 'Unknown' };
 function _mapRouteSync(replace = false) {
   if (typeof routeSync === 'function') routeSync(replace);
-  else if (typeof wlHashSync === 'function') wlHashSync(replace);
+  else if (typeof mgMapRouteSync === 'function') mgMapRouteSync(replace);
 }
 const SVGNS = 'http://www.w3.org/2000/svg';
 const MP_TAG = { any: 'ANY', lan: 'LAN', vpn: 'VPN', blocked: 'BLOCKED', loopback: 'LOCAL', unknown: 'UNKNOWN' };
@@ -548,6 +548,30 @@ function mapDetail() {
     rows.push(el('div', { class: 'row small' }, t, button('Add', async () => { await postJSON('/api/map/annotations', { target: n.id, text: t.value }); loadMap(); }, 'btn small')));
   }
   if (!MP.at && !MP.redact) rows.push(...mapActions(n));
+  if (!MP.redact && n.host && can('devices.view')) {
+    const wbJump = (sec, q = '') => {
+      if (typeof openWinBox === 'function' && typeof MG !== 'undefined') {
+        MG.target = n.host;
+        openWinBox(sec, true, q);
+      } else {
+        location.href = `/manage${sfFormatHash(['winbox', sec], { host: n.host, q })}`;
+      }
+    };
+    const wbBtns = [];
+    if (n.kind === 'Host') {
+      wbBtns.push(button('WinBox: Firewall', () => wbJump('firewall'), 'btn small pri'));
+      wbBtns.push(button('WinBox: Interfaces', () => wbJump('interfaces'), 'btn small'));
+      wbBtns.push(button('WinBox: Routes', () => wbJump('routes'), 'btn small'));
+    } else if (['NIC', 'Bridge', 'VLAN', 'Bond', 'VPNInterface'].includes(n.kind)) {
+      wbBtns.push(button(`WinBox: ${n.label}`, () => wbJump('interfaces', n.props.name || n.label), 'btn small pri'));
+      wbBtns.push(button('WinBox: Addresses', () => wbJump('addresses'), 'btn small'));
+    } else if (n.kind === 'Listener') {
+      wbBtns.push(button(`WinBox: Firewall (${n.props.port || n.label})`, () => wbJump('firewall', String(n.props.port || '')), 'btn small pri'));
+    } else if (n.kind === 'FirewallPolicy') {
+      wbBtns.push(button('WinBox: Firewall', () => wbJump('firewall'), 'btn small pri'));
+    }
+    if (wbBtns.length) rows.push(text('h4', 'Open in WinBox'), el('div', { class: 'row wrap small' }, ...wbBtns));
+  }
   box.replaceChildren(...rows);
 }
 

@@ -279,9 +279,12 @@ sfPaletteSource(() => {
   const items = [...SF_PAGES, SF_SEARCH_PAGE, ...(mainHasPanels ? [] : SF_PLAN)]
     .filter(([, href, , need]) => sfPerms.has(need) && href !== location.pathname)
     .map(([, href, label]) => ({ label: `Go to ${label}`, hint: 'Page', run: () => { location.href = href; } }));
-  if (sfPerms.has('workloads.view')) {
-    items.push({ label: 'Go to Workloads Map', hint: 'Map', run: () => { if (location.pathname === '/workloads' && typeof wlSetMode === 'function') wlSetMode('map'); else location.href = '/workloads#/map'; } });
-    items.push({ label: 'Go to Network scan', hint: 'Scan', run: () => { if (location.pathname === '/workloads' && typeof wlSetMode === 'function') wlSetMode('scan'); else location.href = '/workloads#/scan'; } });
+  if (sfPerms.has('devices.view')) {
+    items.push({ label: 'Go to Network Map', hint: 'Map', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('map'); else location.href = '/manage#/map'; } });
+    items.push({ label: 'Go to WinBox Firewall', hint: 'WinBox', run: () => { if (location.pathname === '/manage' && typeof openWinBox === 'function') openWinBox('firewall'); else location.href = '/manage#/winbox/firewall'; } });
+  }
+  if (sfPerms.has('netscan.view')) {
+    items.push({ label: 'Go to Network Scan', hint: 'Scan', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('scan'); else location.href = '/manage#/scan'; } });
   }
   return items;
 });

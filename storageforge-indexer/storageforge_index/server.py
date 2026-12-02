@@ -558,7 +558,7 @@ class App:
         conn = self.db.connect()
         out = {}
         try:
-            if self.db.dialect == 'sqlite':       # a PostgreSQL database is pg_dump's job: the rest of the night still runs
+            if backup.supported(self.db):
                 try:
                     out['backup'] = backup.create(self.db, 'essentials', keep=BACKUP_KEEP)
                     if BACKUP_FULL:
@@ -607,8 +607,8 @@ class App:
             time.sleep(120)                          # let start-up and any first scan settle
             try:
                 newest = backup.listing()
-                if self.db.dialect == 'sqlite' and (not [b for b in newest if b['kind'] == 'essentials']
-                                                    or time.time() - newest[0]['created'] > 86400):
+                if backup.supported(self.db) and (not [b for b in newest if b['kind'] == 'essentials']
+                                                  or time.time() - newest[0]['created'] > 86400):
                     self.nightly_once()
             except Exception:
                 errlog.trace()
@@ -1002,7 +1002,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         resp.headers['Cache-Control'] = 'no-cache'
         return resp
 
-    @web.get('/<any("session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "mapview.js", "netscanview.js", "manage.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "adminview.js", "adminpage.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js"):name>')
+    @web.get('/<any("session.js", "kernel.js", "chrome.js", "ui.js", "router.js", "canvas.js", "search.js", "app.js", "topology.js", "checks.js", "copiesview.js", "moves.js", "changes.js", "filemap.js", "gitview.js", "rebuildview.js", "osinstallview.js", "desktopview.js", "dockerview.js", "infraview.js", "toolboxview.js", "sfnetview.js", "mapview.js", "netscanview.js", "manage.js", "winbox.js", "manage.css", "securitymore.js", "sshcaview.js", "secretsview.js", "apiconnview.js", "deployaccess.js", "deployview.js", "sharewiz.js", "tasks.js", "scheduler.js", "planner.js", "planner.css", "securityview.js", "malwareview.js", "securitypage.js", "hostlogsview.js", "logspage.js", "adminview.js", "adminpage.js", "commandforms.js", "notifyview.js", "enclaveview.js", "agentview.js", "consoleview.js", "xterm.js", "xterm.css", "addon-fit.js", "fsbrowse.js", "workloads.js", "workloads.css", "stepfields.js", "workloadwiz.js", "cloudinitwiz.js"):name>')
     @login_required
     def static(name):
         resp = send_from_directory(STATIC, name, max_age=0)
@@ -2973,8 +2973,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         last = conn().all("""SELECT action, outcome, ts_us, detail_json FROM audit_log WHERE actor = 'system' AND action = 'backup.create'
                                ORDER BY audit_id DESC LIMIT 1""")
         copied = conn().all("""SELECT outcome, ts_us, detail_json FROM audit_log WHERE action = 'backup.copy' ORDER BY audit_id DESC LIMIT 1""")
-        return jsonify(backups=backup.listing() if db.dialect == 'sqlite' else [], hour=BACKUP_HOUR, keep=BACKUP_KEEP,
-                       full_keep=BACKUP_FULL, external=db.dialect != 'sqlite', target=alerts.get_setting(conn(), 'backup.target'),
+        return jsonify(backups=backup.listing() if backup.supported(db) else [], hour=BACKUP_HOUR, keep=BACKUP_KEEP,
+                       full_keep=BACKUP_FULL, external=not backup.supported(db), target=alerts.get_setting(conn(), 'backup.target'),
                        nightly={'outcome': last[0][1], 'at': last[0][2] // 1000000} if last else None,
                        copy={'outcome': copied[0][0], 'at': copied[0][1] // 1000000, 'detail': json.loads(copied[0][2] or '{}')} if copied else None)
 
@@ -2982,8 +2982,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     @password_confirmed
     def api_backup_target():
-        if db.dialect != 'sqlite':
-            return jsonify(error='off-host SQLite backup copy targets do not apply to PostgreSQL: use pg_dump and copy the dump off-host'), 400
+        from . import backup
+        if not backup.supported(db):
+            return jsonify(error='pg_dump is not installed on the controller: install postgresql-client or copy pg_dump archives off-host externally'), 400
         body = json_body()
         host, path = str(body.get('host') or '').strip(), str(body.get('path') or '').strip()
         if bool(host) != bool(path):
@@ -2999,8 +3000,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @limiter.limit('6 per hour', key_func=lambda: f'backup:{current_user.get_id()}')
     def api_backup_now():
         from . import backup
-        if db.dialect != 'sqlite':
-            return jsonify(error='backups of a PostgreSQL database are pg_dump\'s job: pg_dump -Fc storageforge > storageforge.dump'), 400
+        if not backup.supported(db):
+            return jsonify(error='pg_dump is not installed on the controller: install postgresql-client to back up PostgreSQL'), 400
         kind = 'full' if (json_body().get('kind') == 'full') else 'essentials'
         res = backup.create(db, kind, keep=BACKUP_KEEP if kind == 'essentials' else max(BACKUP_FULL, 2))
         core.audit(conn(), actor(), 'backup.create', 'ok', None, {'path': res['path'], 'bytes': res['bytes']})

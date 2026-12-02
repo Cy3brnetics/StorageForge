@@ -225,15 +225,19 @@ class Phase3And4Fixes(FreshDB):
         self.assertIn('sway -C', b)
 
     def test_hf32_backup_target_refused_on_postgres(self):
+        from storageforge_index import backup
         core = server.App(self.db)
         app = server.create_app(core, session_secret='test-secret')
         app.config['TESTING'] = True
         users.create(self.conn, 'admin', 'StrongPass123!', role='admin')
         c = app.test_client()
         self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': 'StrongPass123!'}).status_code, 200)
-        with mock.patch.object(self.db, 'dialect', 'postgresql'):
+        with mock.patch.object(self.db, 'dialect', 'postgresql'), mock.patch.object(backup, 'pg_available', return_value=False):
             r = c.put('/api/backups/target', json={'host': 'nas', 'path': '/srv/bk', 'password': 'StrongPass123!'})
             self.assertEqual(r.status_code, 400)
+        with mock.patch.object(self.db, 'dialect', 'postgresql'), mock.patch.object(backup, 'pg_available', return_value=True):
+            r = c.put('/api/backups/target', json={'host': 'nas', 'path': '/srv/bk', 'password': 'StrongPass123!'})
+            self.assertEqual(r.status_code, 200)
 
     def test_hf33_agentmonitor_no_cert_authority_option(self):
         self.assertNotIn('cert-authority,', Path(agentmonitor.__file__).read_text())
@@ -347,6 +351,82 @@ class Phase3And4Fixes(FreshDB):
         pp = wlexport.puppet(plan)
         self.assertIn('libvirt-pool images', pp)
         self.assertIn('libvirt-net-start labnet', pp)
+
+    def test_winbox_dsl_staging_and_static_serving(self):
+        from storageforge_index import rostranspiler, routes_network
+        script = '\n'.join([
+            '/ip firewall filter add chain=input protocol=tcp dst-port=443 action=accept comment="HTTPS"',
+            '/ip firewall nat add chain=dstnat in-interface=eth0 protocol=tcp dst-port=443 action=dst-nat to-addresses=10.42.0.20 to-ports=443',
+            '/ip firewall address-list add list=mgmt-lan address=10.42.0.0/24',
+            '/interface bridge add name=br0 vlan-filtering=yes mtu=1500',
+            '/interface vlan add name=vlan20 vlan-id=20 interface=eth0',
+            '/interface bonding add name=bond0 slaves=eth0,eth1 mode=802.3ad',
+            '/ip address add address=10.42.0.10/24 interface=br0',
+            '/ip route add dst-address=10.90.0.0/16 gateway=10.42.0.1 distance=10',
+            '/ip dhcp-client add interface=eth0 add-default-route=yes',
+            '/interface wireguard peers add interface=wg0 public-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= allowed-address=10.8.0.2/32',
+            '/ip firewall nat add chain=srcnat out-interface=eth0 action=masquerade',
+        ])
+        stmts = rostranspiler.parse(script)
+        tasks, left = routes_network.tasks_of(stmts)
+        types = [t['type'] for t in tasks]
+        self.assertEqual(types, ['fw-rule', 'fw-nat', 'fw-set', 'net-bridge', 'net-vlan', 'net-bond', 'net-address', 'net-route', 'net-dhcp', 'wg-peer'])
+        self.assertEqual(len(left), 1)
+        self.assertIn('masquerade', left[0])
+
+        core = server.App(self.db)
+        app = server.create_app(core, session_secret='test-secret')
+        app.config['TESTING'] = True
+        users.create(self.conn, 'admin', 'StrongPass123!', role='admin')
+        c = app.test_client()
+        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': 'StrongPass123!'}).status_code, 200)
+        with c.get('/winbox.js') as resp:
+            self.assertEqual(resp.status_code, 200)
+        with c.get('/manage') as resp:
+            html = resp.get_data(as_text=True)
+        self.assertIn('id="wbnav"', html)
+        self.assertIn('id="mapview"', html)
+        self.assertIn('id="netscanview"', html)
+        self.assertIn('/winbox.js', html)
+
+    def test_hf39_retire_no_undecided_tables_left(self):
+        undecided = [t for t, why in retire.KEPT.items() if 'not decided' in why]
+        self.assertEqual(undecided, [])
+        self.assertIn('toolbox_status', {t for t, _, _ in retire.HOST_TABLES})
+        self.assertIn('traffic_samples', {t for t, _, _ in retire.HOST_TABLES})
+
+    def test_hf40_postgres_pg_dump_and_pg_restore(self):
+        from storageforge_index import backup
+        dsn, env = backup._pg_dsn_env('postgresql://sfuser:SuperSecret!@db.internal:5432/storageforge')
+        self.assertNotIn('SuperSecret', dsn)
+        self.assertEqual(env['PGPASSWORD'], 'SuperSecret!')
+
+        pg_db = mock.Mock()
+        pg_db.dialect = 'postgresql'
+        pg_db.url = 'postgresql://sfuser:SuperSecret!@db.internal:5432/storageforge'
+        pg_db.connect.return_value = mock.Mock()
+
+        def fake_run(argv, env=None, **kwargs):
+            if argv[0] == '/usr/bin/pg_dump':
+                out_path = Path(argv[argv.index('-f') + 1])
+                out_path.write_bytes(b'PGDMP-fake-custom-archive')
+            return mock.Mock(returncode=0, stdout='TABLE public users\n', stderr='')
+
+        with mock.patch('shutil.which', side_effect=lambda x: f'/usr/bin/{x}'), mock.patch('subprocess.run', side_effect=fake_run) as run_mock:
+            res = backup.create(pg_db, 'essentials', dest=self.tmp, keep=5)
+            self.assertEqual(res['dialect'], 'postgresql')
+            self.assertTrue(res['path'].endswith('.dump'))
+            self.assertTrue(Path(res['path']).exists())
+            argv = run_mock.call_args.args[0]
+            self.assertIn('-Fc', argv)
+            self.assertIn('-t', argv)
+            self.assertNotIn('SuperSecret', ' '.join(argv))
+            listed = backup.listing(self.tmp)
+            self.assertEqual(len(listed), 1)
+
+            restored = backup.restore(pg_db, res['path'])
+            self.assertEqual(restored['dialect'], 'postgresql')
+            self.assertEqual(pg_db.migrate.call_count, 1)
 
 
 if __name__ == '__main__':
