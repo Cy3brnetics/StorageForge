@@ -108,14 +108,34 @@ document.addEventListener('visibilitychange', () => {
 
 // [key, href, label, the permission it needs]
 const SF_PAGES = [
-  ['main', '/', 'Topology and map', 'hosts.view'],
-  ['planner', '/planner', 'Storage planner', 'hosts.view'],
-  ['manage', '/manage', 'Network management', 'devices.view'],
-  ['security', '/security', 'Security center', 'security.view'],
+  ['main', '/', 'Topology', 'hosts.view'],
+  ['planner', '/planner', 'Planner', 'hosts.view'],
+  ['manage', '/manage', 'Network', 'devices.view'],
+  ['security', '/security', 'Security', 'security.view'],
   ['workloads', '/workloads', 'Workloads', 'workloads.view'],
   ['logs', '/logs', 'Host logs', 'hostlogs.view'],
   ['admin', '/admin', 'Admin & vault', 'hosts.view'],
 ];
+const SF_PAGE_ICONS = {
+  main: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.2 10.8 15.8M15.8 7.2 13.2 15.8M8.5 6h7"/>',
+  planner: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/>',
+  manage: '<rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/><path d="M10 7h5a2 2 0 0 1 2 2v5"/>',
+  security: '<path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/>',
+  workloads: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
+  logs: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  admin: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .67.4 1.28 1.02 1.53.16.06.33.1.49.1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  changes: '<path d="M10 6h10M10 12h10M10 18h10M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/>',
+  moves: '<path d="M4 8h14l-3-3M20 16H6l3 3"/>',
+  schedule: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  search: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>',
+};
+function sfPageIcon(key) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('aria-hidden', 'true');
+  s.innerHTML = SF_PAGE_ICONS[key] || '<circle cx="12" cy="12" r="4"/>';
+  return s;
+}
 
 // the steps of a plan live in the main page's rail: one way in from here, under one name each
 const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', 'deploy.view']];
@@ -177,8 +197,8 @@ async function sfMountSidebar(sidebar) {
     if (pages._sig === sig) return;
     pages._sig = sig;
     pages.replaceChildren(...resolved.map(([key, href, label]) => sfNode('a', {
-      id: main ? 'to' + key : null, class: 'sf-btn ghost', href, 'aria-current': key === here ? 'page' : null,
-    }, label)));
+      id: main ? 'to' + key : null, class: 'sf-btn ghost', href, 'aria-current': key === here ? 'page' : null, title: label,
+    }, sfPageIcon(key), sfNode('span', {}, label))));
   };
   const setSite = (site) => {
     const existing = brand.querySelector('.sf-site');
@@ -189,7 +209,8 @@ async function sfMountSidebar(sidebar) {
   try {
     const cached = JSON.parse(sessionStorage.getItem('sf.sidebar.links') || 'null');
     if (cached && Array.isArray(cached.links)) {
-      renderLinks(cached.links);
+      const planKeys = new Set(SF_PLAN.map(([k]) => k));
+      renderLinks(main ? cached.links.filter(([k]) => !planKeys.has(k)) : cached.links);
       if (cached.user) lock.textContent = `Sign out ${cached.user}`;
       if (cached.site) setSite(cached.site);
     }
@@ -198,13 +219,13 @@ async function sfMountSidebar(sidebar) {
   let me;
   try { me = await sfMe(); } catch { return; }
   const perms = new Set(me.permissions || []);
-  const links = [...SF_PAGES, ...SF_PLAN].filter(([, , , need]) => perms.has(need));
+  const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter(([, , , need]) => perms.has(need));
   if (!perms.has('hosts.view') && perms.has('search.files')) links.push(SF_SEARCH_PAGE);
   renderLinks(links);
   lock.textContent = me.username ? `Sign out ${me.username}` : 'Sign out';
   setSite(me.site || '');
   try {
-    sessionStorage.setItem('sf.sidebar.links', JSON.stringify({ user: me.username || '', site: me.site || '', links }));
+    if (!main) sessionStorage.setItem('sf.sidebar.links', JSON.stringify({ user: me.username || '', site: me.site || '', links }));
   } catch { /* storage blocked */ }
   if (!main) {
     sfSecurityChip(chip, () => { location.href = '/security'; }, () => perms.has('security.view'));

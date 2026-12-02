@@ -3,14 +3,14 @@
    data-theme="dark" (the planner's toggle does), and data-theme="light" forces it. tests/test_ui_contrast.py holds every text colour
    here to 4.5 to 1 on the surfaces it sits on, in both themes. */
 :root {
-  --sf-bg: #0d1015; --sf-panel: #141921; --sf-panel-2: #1a2029; --sf-raise: #212835; --sf-line: #262e3b; --sf-line-2: #323c4c;
-  --sf-text: #d9dfe9; --sf-muted: #8a95a8; --sf-faint: #7f8aa0;
-  --sf-accent: #6aa5ff; --sf-accent-ink: #0b1730;
-  --sf-ok: #43d17f; --sf-warn: #f2b632; --sf-bad: #ff6464; --sf-bad-ink: #2a0a0a; --sf-info: #6aa5ff; --sf-unknown: #6b7586;
-  --sf-fast: #b592ff; --sf-mass: #41c3c9; --sf-remote: #e3b46c;
+  --sf-bg: #0d1017; --sf-panel: #141923; --sf-panel-2: #19202e; --sf-raise: #202838; --sf-line: #232b3b; --sf-line-2: #313c52;
+  --sf-text: #e2e8f2; --sf-muted: #93a0b6; --sf-faint: #8491a8;
+  --sf-accent: #6ea8ff; --sf-accent-ink: #0a1428;
+  --sf-ok: #3fd28a; --sf-warn: #f2ba3e; --sf-bad: #ff6b72; --sf-bad-ink: #2a0a0d; --sf-info: #6ea8ff; --sf-unknown: #6b768b;
+  --sf-fast: #a58bff; --sf-mass: #3ecad0; --sf-remote: #e6b86a;
   --sf-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
-  --sf-sans: system-ui, -apple-system, "Segoe UI", "IBM Plex Sans", Roboto, sans-serif;
-  --sf-radius: 6px;
+  --sf-sans: Inter, system-ui, -apple-system, "Segoe UI", "IBM Plex Sans", Roboto, sans-serif;
+  --sf-radius: 7px;
   --sf-s1: 4px; --sf-s2: 8px; --sf-s3: 12px; --sf-s4: 16px; --sf-s5: 24px; --sf-s6: 32px;
   --sf-t1: 11px; --sf-t2: 12px; --sf-t3: 13px; --sf-t4: 14px; --sf-t5: 16px; --sf-t6: 22px;
   color-scheme: dark;

@@ -982,9 +982,13 @@ async function loadJobs() {
     } else if (msg.querySelector('.scanprog')) { msg.hidden = true; msg.replaceChildren(); }
     $('#jobs').replaceChildren(...jobs.map((j) => {
       const li = document.createElement('li');
+      li.className = `job-card job-${j.status}`;
       const r = j.result || {};
       const summary = r.error ? r.error : r.entries != null ? `${r.entries.toLocaleString()} entries · +${r.added} ~${r.modified} -${r.deleted}` : '';
-      li.append(text('span', `#${j.job_id} ${j.host} · ${j.status}`, `st-${j.status}`),
+      const head = el('div', { class: 'job-head' },
+        text('span', `#${j.job_id} ${j.host}`, 'job-title'),
+        text('span', ` · ${j.status}`, `job-pill st-${j.status}`));
+      li.append(head,
         text('span', `${j.requested_by} · ${fmtTime(j.queued_at)}${summary ? ' · ' + summary : ''}`, 'm'));
       if (j.status === 'running') { const p = j.progress ? scanProgress(j.progress) : { fraction: null, words: 'Running' }; li.append(progressBar(p.fraction, p.words)); }
       else if (j.status === 'queued') li.append(text('span', j.ahead ? `Waiting: ${j.ahead} scan${j.ahead === 1 ? '' : 's'} before it` : 'Next to start', 'm'));
@@ -1079,7 +1083,69 @@ async function loadHosts() {
   const stale = (n) => (age.get(n) >= STALE_DAYS ? ` (not scanned for ${age.get(n)} days)` : '');
   sel.replaceChildren(new Option('All hosts', ''), ...names.map((n) => new Option(n + stale(n), n)));
   sel.value = S.host;
+  renderFleetTree(indexed, names, age);
 }
+function renderFleetTree(indexed, names, age) {
+  const box = $('#fleet-tree'), cnt = $('#fleet-cnt');
+  if (cnt) cnt.textContent = names.length ? String(names.length) : '';
+  if (!box) return;
+  const byName = new Map(indexed.map((h) => [h.hostname, h]));
+  const pickHost = (h) => {
+    const sel = $('#host');
+    if (sel) { sel.value = h; sel.dispatchEvent(new Event('change')); }
+    if (typeof T !== 'undefined' && T.mode === 'map' && typeof MP !== 'undefined' && h) {
+      const target = (MP.graph?.nodes || []).find((n) => n.kind === 'Host' && n.label === h);
+      if (target) { MP.sel = target.id; if (typeof mapDetail === 'function') mapDetail(); if (typeof mapHighlight === 'function') mapHighlight(MP.sel); }
+    }
+    renderFleetTree(indexed, names, age);
+  };
+  const groups = [
+    ['Hypervisors & Clusters', []],
+    ['Containers & Edge', []],
+    ['Workstations & Hosts', []],
+  ];
+  for (const n of names) {
+    const lo = n.toLowerCase();
+    if (/^(pve|proxmox|xo|xcp|esxi|kvm|hv)/.test(lo)) groups[0][1].push(n);
+    else if (/(docker|rpi|k8s|k3s|podman|swarm|container)/.test(lo)) groups[1][1].push(n);
+    else groups[2][1].push(n);
+  }
+  const allBtn = el('button', { type: 'button', class: `fleet-item${!S.host ? ' on' : ''}` },
+    el('span', { class: 'fleet-dot ok' }), el('span', { class: 'fleet-lbl' }, 'All hosts'), el('span', { class: 'fleet-badge' }, String(names.length)));
+  allBtn.addEventListener('click', () => pickHost(''));
+  const nodes = [allBtn];
+  for (const [label, list] of groups) {
+    if (!list.length) continue;
+    const det = el('details', { class: 'fleet-group', open: '' }, el('summary', {}, label));
+    for (const n of list) {
+      const h = byName.get(n);
+      const d = age.get(n) || 0;
+      const st = !h || !h.last_scanned_at ? 'unknown' : d >= STALE_DAYS ? 'warn' : 'ok';
+      const sub = h && h.entries != null ? (h.entries >= 1e6 ? `${(h.entries / 1e6).toFixed(1)}M` : h.entries >= 1e3 ? `${Math.round(h.entries / 1e3)}k` : String(h.entries)) : '—';
+      const btn = el('button', { type: 'button', class: `fleet-item${S.host === n ? ' on' : ''}`, title: d >= STALE_DAYS ? `${n} (not scanned for ${d} days)` : n },
+        el('span', { class: `fleet-dot ${st}` }), el('span', { class: 'fleet-lbl' }, n), el('span', { class: 'fleet-badge' }, sub));
+      btn.addEventListener('click', () => pickHost(n));
+      det.append(btn);
+    }
+    nodes.push(det);
+  }
+  box.replaceChildren(...nodes);
+}
+document.querySelectorAll('.sf-ctx-tabs button').forEach((b) => b.addEventListener('click', () => {
+  const mode = b.dataset.ctx;
+  document.querySelectorAll('.sf-ctx-tabs button').forEach((x) => {
+    const on = x.dataset.ctx === mode;
+    x.classList.toggle('on', on);
+    x.setAttribute('aria-selected', String(on));
+  });
+  const rail = document.querySelector('.sf-sidebar .rail');
+  const tree = $('#fleet-tree');
+  const more = $('#railmore');
+  if (rail) rail.hidden = mode !== 'panels';
+  if (tree) tree.hidden = mode !== 'fleet';
+  if (more && mode !== 'panels') more.hidden = true;
+  if (mode === 'panels' && typeof railOverflow === 'function') railOverflow();
+}));
 document.addEventListener('sf:scan', () => { afterScanRefresh(false); });
 $('#host').addEventListener('change', () => { const link = $('#toplanner'); if (link) link.href = '/planner' + ($('#host').value ? `#overview@${encodeURIComponent($('#host').value)}` : ''); });
 $('#host').addEventListener('change', async () => { S.host = $('#host').value; S.focus = null; S.selected = null; S.byId = new Map(); T.sel = null; routeSync(); await Promise.all([loadGraph(), loadDesigns()]); });

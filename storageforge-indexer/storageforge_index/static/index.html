@@ -13,6 +13,10 @@
 <a class="skip" href="#stage" data-skip="stage">Skip to the view</a><a class="skip" href="#panel" data-skip="panel">Skip to the panel</a>
   <aside class="sf-sidebar" data-here="main" aria-label="Workspace navigation">
     <div class="sf-context">
+    <div class="sf-ctx-tabs" role="tablist" aria-label="Sidebar explorer">
+      <button type="button" id="ctx-btn-panels" class="on" role="tab" data-ctx="panels" aria-selected="true">Panels</button>
+      <button type="button" id="ctx-btn-fleet" role="tab" data-ctx="fleet" aria-selected="false">Fleet <span id="fleet-cnt" class="cnt"></span></button>
+    </div>
     <nav class="tabs rail" role="tablist" aria-label="Panels" aria-orientation="vertical">
       <span class="rgroup" aria-hidden="true">Inspect</span>
       <button type="button" role="tab" data-tab="details" id="tabbtn-details" aria-controls="tab-details" title="Details of the selection" aria-label="Details of the selection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span class="lbl">Details</span></button>
@@ -30,6 +34,7 @@
       <button type="button" role="tab" data-tab="copies" id="tabbtn-copies" aria-controls="tab-copies" title="Likely copies and cold data" aria-label="Likely copies and cold data"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg><span class="lbl">Cleanup</span></button>
     </nav>
     <button type="button" id="railmore" class="railmore" aria-hidden="true" tabindex="-1" title="More panels below: scroll the list" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+    <div id="fleet-tree" class="fleet-tree" hidden aria-label="Infrastructure fleet explorer"></div>
     </div>
   </aside>
 <div class="sf-workspace">

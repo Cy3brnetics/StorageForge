@@ -5,7 +5,7 @@
 
 const MP = { layers: new Set(['network', 'services', 'workloads', 'firewall', 'access', 'manual', 'scan']), redact: false, filter: '', graph: null, sel: null, hover: null, mode: 'custom', at: null, group: 'host', layout: 'grid', scope: 'all', ghost: null, notes: [], coverage: null, trace: new Set(), collapsed: new Set(), expanded: new Set(), shutNow: new Set(),   // expanded: frames opened by hand on a large fleet, where they start shut
              view: { x: 0, y: 0, k: 1 }, positions: {}, styleRules: [], defaultApplied: false, exposed: false, loopback: false, neighbours: false, bridges: false, fitted: false, drag: null, rects: new Map(),
-             open: {} };      // which cut lists are showing all their rows (see mapMore)
+             sideOpen: true, open: {} };      // which cut lists are showing all their rows (see mapMore)
 // Open a shut host frame, or shut an open one. On a large fleet frames start shut, so opening one is remembered in MP.expanded.
 function mapToggleFrame(h) {
   const shut = MP.shutNow.has(h);
@@ -125,8 +125,9 @@ function mapShell(box) {
   exposed.addEventListener('change', () => { MP.exposed = exposed.checked; mapDraw(); });
   const redact = el('input', { type: 'checkbox' }); redact.checked = !!MP.redact;
   redact.addEventListener('change', () => { MP.redact = redact.checked; loadMap(); });
-  const toggle = (key, label) => { const c = el('input', { type: 'checkbox' }); c.checked = !!MP[key]; c.addEventListener('change', () => { MP[key] = c.checked; MP.fitted = false; mapDraw(); }); return el('label', { class: 'small' }, c, label); };
-  bar.append(search, toggle('loopback', ' This-machine-only ports'), toggle('bridges', ' Container networks'), toggle('neighbours', ' Devices nearby'), el('label', { class: 'small' }, exposed, ' Only what others can reach'), el('label', { class: 'small' }, redact, ' Hide names and addresses'));
+  const toggle = (key, label) => { const c = el('input', { type: 'checkbox' }); c.checked = !!MP[key]; c.addEventListener('change', () => { MP[key] = c.checked; MP.fitted = false; mapDraw(); }); return el('label', { class: 'small mpchip-tog' }, c, label); };
+  const filters = el('div', { class: 'mpfilters' }, search, toggle('loopback', ' This-machine-only ports'), toggle('bridges', ' Container networks'), toggle('neighbours', ' Devices nearby'), el('label', { class: 'small mpchip-tog' }, exposed, ' Only what others can reach'), el('label', { class: 'small mpchip-tog' }, redact, ' Hide names and addresses'));
+  bar.append(filters);
   const fmts = el('select', { 'aria-label': 'Export as' }, new Option('Export…', ''), ...['json', 'mermaid', 'dot', 'svg', 'drawio', 'canvas', 'netbox', 'grafana'].map((f) => new Option(f.toUpperCase(), f)), new Option('PNG, as drawn', 'png'), new Option('SVG, as drawn', 'drawn'), new Option('PDF: print this', 'pdf'));
   fmts.addEventListener('change', () => {
     const f = fmts.value; fmts.value = '';
@@ -135,12 +136,28 @@ function mapShell(box) {
     else if (f === 'pdf') window.print();
     else if (f) location.href = `/api/map/export?format=${f}&layers=${[...MP.layers].join(',')}${MP.redact ? '&redact=1' : ''}`;
   });
-  bar.append(fmts, button('Clear pins', () => { MP.positions = {}; mapDraw(); }, 'btn small'));
+  const sideToggle = button(MP.sideOpen ? 'Hide inspector' : 'Inspector', () => {
+    MP.sideOpen = !MP.sideOpen;
+    body.classList.toggle('side-collapsed', !MP.sideOpen);
+    sideToggle.setAttribute('aria-pressed', String(MP.sideOpen));
+    sideToggle.textContent = MP.sideOpen ? 'Hide inspector' : 'Inspector';
+  }, 'btn small');
+  sideToggle.setAttribute('aria-pressed', String(MP.sideOpen));
+  bar.append(el('div', { class: 'mpend' }, fmts, button('Clear pins', () => { MP.positions = {}; mapDraw(); }, 'btn small'), sideToggle));
   const canvas = el('div', { id: 'mpcanvas', class: 'mpcanvas' });
   MP.cv = sfCanvas(canvas, { view: MP.view, min: 0.2, max: 3, step: 1.25, apply: mapPaint, ignore: '.mptools, .mplegend',      // canvas.js: pans and zooms as Topology does
     pannable: (t) => !!t.closest('svg') && !t.closest('[data-id], [data-frame]') });
-  const side = el('aside', { class: 'mpside' }, el('div', { id: 'mpdetail' }), el('div', { id: 'mpreach' }), el('div', { id: 'mpwhatif' }), el('div', { id: 'mpcover' }), el('div', { id: 'mpmanual' }), el('div', { id: 'mpdesigns' }), el('div', { id: 'mpviews' }), el('div', { id: 'mpchanges' }));
-  box.append(bar, el('div', { class: 'mpbody' }, canvas, side));
+  const side = el('aside', { class: 'mpside' },
+    el('div', { id: 'mpdetail', class: 'mpcard' }),
+    el('div', { id: 'mpchanges', class: 'mpcard' }),
+    el('div', { id: 'mpreach', class: 'mpcard' }),
+    el('div', { id: 'mpwhatif', class: 'mpcard' }),
+    el('div', { id: 'mpcover', class: 'mpcard' }),
+    el('div', { id: 'mpmanual', class: 'mpcard' }),
+    el('div', { id: 'mpdesigns', class: 'mpcard' }),
+    el('div', { id: 'mpviews', class: 'mpcard' }));
+  const body = el('div', { class: `mpbody${MP.sideOpen ? '' : ' side-collapsed'}` }, canvas, side);
+  box.append(bar, body);
   mapViews();
   mapReachPanel();
   mapWhatIfPanel();
@@ -274,9 +291,22 @@ function mapDraw() {
     const b = (f.node && f.node.props.security) || null;
     const t = [f.host];
     if (b) { if (b.holds) t.push(`🔒${b.holds}`); if (b.decoys) t.push(`🎯${b.decoys}`); if (b.quarantined) t.push(`⛔${b.quarantined}`); if (b.selinux) t.push(`SELinux ${b.selinux}`); }
-    if (f.shut) t.push(`(${f.count} inside)`);
-    const head = sv('text', { x: f.x + 12, y: f.y + 24, class: 'mphost' }); head.textContent = t.join('  ');
-    const box = sv('g', {}, sv('rect', { x: f.x, y: f.y, width: f.w, height: f.h, rx: 12, class: 'mpframe' }), head);
+    const countLabel = f.shut ? `${f.count} inside` : '';
+    const dotCls = b && b.quarantined ? 'mpdot bad' : b && b.holds ? 'mpdot warn' : 'mpdot ok';
+    const accentCls = b && b.quarantined ? 'mpaccent bad' : b && b.selinux ? 'mpaccent ok' : 'mpaccent';
+    const accent = sv('path', { d: `M${f.x + 10} ${f.y + 1.5} H${f.x + f.w - 10}`, class: accentCls });
+    const dot = sv('circle', { cx: f.x + 16, cy: f.y + 19, r: 4, class: dotCls });
+    const head = sv('text', { x: f.x + 26, y: f.y + 23, class: 'mphost' }); head.textContent = t.join('  ');
+    const kids = [sv('rect', { x: f.x, y: f.y, width: f.w, height: f.h, rx: 10, class: `mpframe${f.shut ? ' shut' : ''}` }), accent, dot, head];
+    if (countLabel) {
+      const bw = Math.max(56, countLabel.length * 6.6 + 14);
+      const bx = f.x + f.w - bw - 10, by = f.y + 10;
+      kids.push(sv('rect', { x: bx, y: by, width: bw, height: 18, rx: 9, class: 'mpcntbox' }));
+      const bt = sv('text', { x: bx + bw / 2, y: by + 12.5, class: 'mpcnttxt', 'text-anchor': 'middle' });
+      bt.textContent = countLabel;
+      kids.push(bt);
+    }
+    const box = sv('g', {}, ...kids);
     if (!f.shut && f.h > 40) box.append(sv('path', { d: `M${f.x} ${f.y + 36} H${f.x + f.w}`, class: 'mprule' }));
     MP.frameEls.set(f.host, [box]);
     root.append(box);
@@ -519,20 +549,30 @@ async function mapChanges() {
   try {
     const { changes } = await getJSON('/api/map/snapshots');
     if (!fresh()) return;
-    const rows = [text('h4', 'What changed')];
+    const rows = [text('h4', 'Recent drift & diffs')];
     const real = changes.filter((c) => !c.first);
     if (changes.length) {
       const times = [...new Set(changes.map((c) => c.taken_at))].sort((a, b) => a - b);
       const slider = el('input', { type: 'range', class: 'mptime', min: '0', max: String(times.length), 'aria-label': 'Go back in time' }); slider.value = MP.at ? String(times.findIndex((t) => t >= MP.at)) : String(times.length);
-      const when = text('span', MP.at ? fmtTime(MP.at) : 'Now', 'small');
+      const when = text('span', MP.at ? fmtTime(MP.at) : 'Now', 'small mono');
       slider.addEventListener('input', () => { when.textContent = Number(slider.value) >= times.length ? 'Now' : fmtTime(times[Number(slider.value)]); });
       slider.addEventListener('change', () => { MP.at = Number(slider.value) >= times.length ? null : times[Number(slider.value)]; MP.fitted = true; loadMap(); });
-      rows.push(el('div', { class: 'stack small' }, text('span', 'Go back to an earlier reading. Storage is not kept: this shows the other layers as they stood.', 'muted'), slider, when));
+      rows.push(el('div', { class: 'stack small mpchg-time' }, el('div', { class: 'row', style: 'justify-content:space-between' }, text('span', 'Timeline snapshot', 'muted'), when), slider));
     }
     if (!real.length) rows.push(text('p', 'Nothing since the first reading.', 'muted small'));
     for (const c of real.slice(0, MP.open.changes ? real.length : MP_SHOWN.changes)) {
       const short = (ids) => ids.map((i) => (MP.redact ? '…' : i.split(':').slice(2).join(':') || i)).join(', ');
-      rows.push(text('p', `${MP.redact ? 'a host' : c.host}, ${fmtTime(c.taken_at)}: ${[c.added.length ? `new ${short(c.added)}` : '', c.removed.length ? `gone ${short(c.removed)}` : '', c.changed.length ? `changed ${short(c.changed)}` : ''].filter(Boolean).join('; ')}`, 'small'));
+      const hostLbl = MP.redact ? 'a host' : c.host;
+      const badges = [];
+      if (c.added.length) badges.push(el('span', { class: 'mpchg-b add' }, `+${c.added.length}`));
+      if (c.removed.length) badges.push(el('span', { class: 'mpchg-b del' }, `-${c.removed.length}`));
+      if (c.changed.length) badges.push(el('span', { class: 'mpchg-b mod' }, `~${c.changed.length}`));
+      const fullText = [c.added.length ? `new ${short(c.added)}` : '', c.removed.length ? `gone ${short(c.removed)}` : '', c.changed.length ? `changed ${short(c.changed)}` : ''].filter(Boolean).join('; ');
+      const sum = el('summary', { class: 'mpchg-sum' },
+        el('span', { class: 'mpchg-host' }, hostLbl),
+        el('span', { class: 'mpchg-badges' }, ...badges),
+        el('span', { class: 'mpchg-at muted' }, fmtTime(c.taken_at)));
+      rows.push(el('details', { class: 'mpchg-card' }, sum, text('p', `${hostLbl}, ${fmtTime(c.taken_at)}: ${fullText}`, 'small mpchg-detail mono')));
     }
     rows.push(...mapMore('changes', real.length, MP_SHOWN.changes, mapChanges));
     box.replaceChildren(...rows);

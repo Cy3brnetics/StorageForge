@@ -53,15 +53,16 @@ button[aria-busy="true"]::after { content: ""; display: inline-block; width: .8e
 :root[data-density="compact"] .sf-btn { padding: 3px var(--sf-s2); }
 :root[data-density="compact"] .sf-dialog { padding: var(--sf-s4); }
 
-/* The security chip, on every page (UX-09): where the posture of every host adds up to, always "Security: …", with the reason under it. */
-.threat { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 26em; border: 1px solid var(--sf-line); border-radius: 4px; padding: 2px 8px; font: var(--sf-t2)/1.25 var(--sf-sans); text-align: left; cursor: pointer; background: var(--sf-panel); color: inherit; }
-.threat b { font-weight: 600; }
-.threat-detail { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-size: var(--sf-t1); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-.threat.sec-critical { background: #7a1f1f; color: #fff; border-color: #a33; }
-.threat.sec-warning { background: #7a5a1f; color: #fff; border-color: #a83; }
-.threat.sec-secure { color: var(--sf-ok); }
-.threat.nt-crit { background: #7a1f1f; color: #fff; border-color: #a33; }
-.threat.nt-warn { background: #7a5a1f; color: #fff; border-color: #a83; }
+/* The security chip, on every page (UX-09): sleek dark-tinted studio status pill with left accent stripe and AA contrast. */
+.threat { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 26em; border: 1px solid var(--sf-line); border-left-width: 3px; border-radius: 7px; padding: 5px 9px; font: var(--sf-t2)/1.25 var(--sf-sans); text-align: left; cursor: pointer; background: var(--sf-panel-2); color: inherit; transition: border-color .15s, background .15s; }
+.threat:hover { border-color: var(--sf-line-2); }
+.threat b { font-weight: 600; font-size: 11.5px; }
+.threat-detail { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-size: 10.5px; opacity: .88; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.threat.sec-critical { background: #47161d; color: #ffffff; border-color: #7d2532; border-left-color: #ff6b72; }
+.threat.sec-warning { background: #42300d; color: #ffffff; border-color: #7a5b18; border-left-color: #f2ba3e; }
+.threat.sec-secure { color: var(--sf-ok); border-left-color: var(--sf-ok); }
+.threat.nt-crit { background: #47161d; color: #ffffff; border-color: #7d2532; border-left-color: #ff6b72; }
+.threat.nt-warn { background: #42300d; color: #ffffff; border-color: #7a5b18; border-left-color: #f2ba3e; }
 .threat:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 2px; }
 
 /* The chrome a page without a header of its own mounts (chrome.js): the site, the other pages, the chip, and who is signed in. */
@@ -102,25 +103,30 @@ kbd { font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf
 .sf-prefs label { display: flex; align-items: center; gap: var(--sf-s2); cursor: pointer; }
 .sf-prefs input { accent-color: var(--sf-accent); margin: 0; }
 
-/* Unified 3-section sidebar shared across all signed-in workspaces: global links (top), page controls (middle), account/status (bottom). */
+/* Unified 3-section Studio IDE sidebar shared across all signed-in workspaces: workspaces (top), page/fleet explorer (middle), account/status (bottom). */
 .sf-shell { display: grid; grid-template-columns: 256px minmax(0, 1fr); min-height: 100vh; }
 .sf-sidebar { background: var(--sf-panel); color: var(--sf-text); border-right: 1px solid var(--sf-line); position: sticky; top: 0; height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; overflow: hidden; font-family: var(--sf-sans); z-index: 6; }
-.sf-global { padding: 10px 10px 8px; border-bottom: 1px solid var(--sf-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.sf-brand { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.sf-brand img { flex: none; }
-.sf-brand b { font-size: 15px; white-space: nowrap; }
-.sf-brand .sf-site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-global { padding: 0 10px 8px; border-bottom: 1px solid var(--sf-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sf-brand { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 46px; padding: 6px 2px 4px; border-bottom: 1px solid color-mix(in srgb, var(--sf-line) 65%, transparent); margin-bottom: 2px; }
+.sf-brand img { flex: none; filter: drop-shadow(0 0 8px color-mix(in srgb, var(--sf-accent) 30%, transparent)); }
+.sf-brand b { font-size: 14.5px; font-weight: 650; letter-spacing: -.015em; white-space: nowrap; }
+.sf-brand .sf-site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--sf-panel-2); border: 1px solid var(--sf-line); }
 .sf-menu-toggle { display: none; margin-left: auto; }
-#sf-pages { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
-#sf-pages .sf-btn { display: block; padding: 4px 7px; font-size: 11.5px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sf-pages { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; }
+#sf-pages .sf-btn { display: flex; align-items: center; gap: 6px; padding: 4px 7px; font-size: 11.5px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--sf-muted); border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background .12s, color .12s, border-color .12s; }
+#sf-pages .sf-btn svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; opacity: .82; }
+#sf-pages .sf-btn:hover { background: var(--sf-panel-2); color: var(--sf-text); border-color: var(--sf-line); }
+#sf-pages .sf-btn[aria-current="page"] { background: color-mix(in srgb, var(--sf-accent) 14%, var(--sf-panel-2)); color: var(--sf-text); border-color: color-mix(in srgb, var(--sf-accent) 42%, var(--sf-line)); font-weight: 600; }
+#sf-pages .sf-btn[aria-current="page"] svg { color: var(--sf-accent); opacity: 1; }
 .sf-context { min-height: 0; min-width: 0; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
-.sf-sidebar[data-here="main"] .sf-context { padding: 0; overflow: hidden; position: relative; }
-.sf-account { padding: 8px 10px 10px; border-top: 1px solid var(--sf-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; background: var(--sf-panel); }
-.sf-status { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sf-sidebar[data-here="main"] .sf-context { padding: 0; overflow: hidden; position: relative; display: flex; flex-direction: column; }
+.sf-account { padding: 8px 10px 10px; border-top: 1px solid var(--sf-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; background: color-mix(in srgb, var(--sf-panel-2) 55%, var(--sf-panel)); }
+.sf-status { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .sf-status:not(:has(:not([hidden]))) { display: none; }
 .sf-account .threat { width: 100%; max-width: none; box-sizing: border-box; overflow: hidden; }
 .sf-account .sf-user { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; align-items: center; min-width: 0; }
-.sf-account .sf-user .sf-btn { padding: 4px 8px; font-size: 12px; text-align: center; overflow: hidden; text-overflow: ellipsis; }
+.sf-account .sf-user .sf-btn { padding: 4px 8px; font-size: 11.5px; text-align: center; border-color: var(--sf-line); background: var(--sf-panel); color: var(--sf-muted); overflow: hidden; text-overflow: ellipsis; }
+.sf-account .sf-user .sf-btn:hover { color: var(--sf-text); border-color: var(--sf-line-2); background: var(--sf-raise); }
 @media (max-width: 1000px) {
   .sf-shell { grid-template-columns: minmax(0, 1fr); min-height: 100vh; }
   .sf-sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--sf-line); grid-template-rows: auto; overflow: visible; }
