@@ -2,7 +2,8 @@
 /* WinBox / WebFig Network & Firewall Stack GUI for /manage.
    Wraps StorageForge's unified RouterOS DSL, /api/network, /api/firewall, /api/exposure, /api/devices, /api/traffic,
    /api/dsl/compile, /api/dsl/whatif and /api/dsl/stage into dense, flag-annotated WinBox/WebFig tables and dialogs.
-   Loaded after manage.js; shares $, el, btn, call, can, MG, TARGETS, setView, table, when, spark, rate. */
+   Loaded after manage.js; shares $, el, btn, call, can, MG, TARGETS, setView, table, when, spark, rate.
+   Nothing here stages or reports by itself: Stage in Changes and Check & Apply post once, when clicked, and the drawer shows that answer. */
 
 const WB = {
   section: 'firewall',     // interfaces | addresses | routes | firewall | dhcpdns | neighbors
@@ -11,6 +12,8 @@ const WB = {
   fwChain: '',
   fwAction: '',
   drawer: '',              // '' | 'preview' | 'whatif' | 'apply'
+  applyResult: null,       // { target, kind, draft, res, err }: the one answer a click on Stage or Check & Apply got
+  shownTarget: null,       // the machine the view was last drawn for: another one closes the apply drawer
   previewTarget: '',
   fleet: null,
   cache: {},               // host -> { net, fw, exp, dev, traffic, at }
@@ -26,13 +29,13 @@ const WB_NAV = [
     ['neighbors', 'IP → Neighbors', 'ARP / NDP & LLDP / CDP discovery', 'devices.view'],
   ] },
   { group: 'Topology & Discovery', items: [
-    ['map', 'Network Map', 'Interactive host, subnet, firewall & flow map', 'devices.view'],
+    ['map', 'Network Map', 'Interactive host, subnet, firewall & flow map', 'map.view'],
     ['scan', 'Network Scan', 'Opt-in nmap discovery linked to fleet', 'netscan.view'],
   ] },
 ];
 
 const WB_TITLES = {
-  interfaces: ['Interfaces', 'Physical NICs, bridges, VLANs, bonds, WireGuard and live interface counters.'],
+  interfaces: ['Interfaces', 'Physical NICs, bridges, VLANs, bonds, WireGuard and interface rates from the last reading.'],
   addresses: ['IP → Addresses', 'IPv4 and IPv6 addresses assigned per interface.'],
   routes: ['IP → Routes', 'Kernel and device routing table, gateways and metrics.'],
   firewall: ['IP → Firewall', 'Filter rules, NAT / port forwards, address lists and live port exposure.'],
@@ -138,6 +141,72 @@ function wbStagedControls(idx, disabled, onEdit) {
     btn('✕', () => wbRemoveStaged(idx), 'danger sm'));
 }
 
+/* ── From a live rule to the language ──────────────────────────────── */
+// What COMMENT in rostranspiler.py refuses, taken out, so a copied comment never makes the whole draft fail to parse.
+function wbCleanComment(c) {
+  return String(c || '').replace(/[\x00-\x1f\x7f"'`$\\<>;&|[\]{}]/g, '').trim().slice(0, 120);
+}
+function wbPorts(dports) {
+  return (dports || []).map((p) => (Array.isArray(p) ? p.join('-') : p)).join(',');
+}
+// A backend's chain as the language names it: FORWARD and DOCKER-USER are forward, prerouting is dstnat. Anything else stays as it is,
+// and the modal then shows it as the live value instead of quietly picking its first option.
+function wbDslChain(r, nat) {
+  const c = String(r.hook || r.chain || '').toLowerCase();
+  if (nat) return { prerouting: 'dstnat', dstnat: 'dstnat', postrouting: 'srcnat', srcnat: 'srcnat' }[c] || (r.action === 'dnat' ? 'dstnat' : 'srcnat');
+  return { input: 'input', forward: 'forward', 'docker-user': 'forward', output: 'output' }[c] || c;
+}
+function wbAddrAttrs(value, plain, list) {
+  const v = String(value || '');
+  if (!v) return {};
+  const neg = v.startsWith('!') ? '!' : '';
+  const bare = v.replace(/^!/, '');
+  return bare.startsWith('@') ? { [list]: neg + bare.slice(1) } : { [plain]: v };
+}
+// A live value the language takes one of per rule (a list of sources or interfaces) cannot be copied into one statement
+function wbListValued(r) {
+  return ['saddr', 'not_saddr', 'daddr', 'iif', 'not_iif', 'oif'].some((k) => String(r[k] || '').includes(','));
+}
+function wbFilterPreset(r) {
+  const act = r.action ? (String(r.action).startsWith('jump:') ? { action: 'jump', 'jump-target': r.action.slice(5) } : { action: r.action }) : { action: 'passthrough' };
+  return {
+    chain: wbDslChain(r, false), ...act, protocol: r.proto || '', 'dst-port': wbPorts(r.dports),
+    ...wbAddrAttrs(r.saddr || (r.not_saddr ? `!${r.not_saddr}` : ''), 'src-address', 'src-address-list'),
+    ...wbAddrAttrs(r.daddr, 'dst-address', 'dst-address-list'),
+    'in-interface': r.iif || (r.not_iif ? `!${r.not_iif}` : ''), 'out-interface': r.oif || '', comment: wbCleanComment(r.comment),
+  };
+}
+function wbNatPreset(r) {
+  const action = r.action === 'dnat' ? 'dst-nat' : r.to_addr ? 'src-nat' : 'masquerade';
+  return {
+    chain: wbDslChain(r, true), action, protocol: r.proto || '', 'dst-port': wbPorts(r.dports),
+    ...wbAddrAttrs(r.saddr, 'src-address', 'src-address-list'), ...wbAddrAttrs(r.daddr, 'dst-address', 'dst-address-list'),
+    'in-interface': r.iif || '', 'out-interface': r.oif || '', 'to-addresses': r.to_addr || '', 'to-ports': r.to_port ? String(r.to_port) : '', comment: wbCleanComment(r.comment),
+  };
+}
+// The private IPv4 networks this machine has an address in, from its last reading, leaving out what Docker, libvirt and the like make.
+function wbLanPrefixes(net) {
+  const out = [];
+  for (const i of net?.interfaces || []) {
+    if (i.kind === 'loopback' || /^(docker|br-|veth|virbr|cni|flannel|podman|lxc|incus)/.test(i.name || '')) continue;
+    for (const a of i.addresses || []) {
+      const m = String(a.ip || '').match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+      if (!m || a.scope === 'link' || a.prefix == null) continue;
+      const n = m.slice(1).map(Number);
+      if (!(n[0] === 10 || (n[0] === 172 && n[1] >= 16 && n[1] < 32) || (n[0] === 192 && n[1] === 168))) continue;
+      const len = Number(a.prefix);
+      const mask = len === 0 ? 0 : (0xFFFFFFFF << (32 - len)) >>> 0;
+      const v = ((((n[0] << 24) >>> 0) + (n[1] << 16) + (n[2] << 8) + n[3]) & mask) >>> 0;
+      const cidr = `${v >>> 24}.${(v >>> 16) & 255}.${(v >>> 8) & 255}.${v & 255}/${len}`;
+      if (!out.includes(cidr)) out.push(cidr);
+    }
+  }
+  return out;
+}
+function wbHasCounts(rules) {
+  return (rules || []).some((r) => r && (r.packets != null || r.bytes != null));
+}
+
 /* ── Flags & badges ────────────────────────────────────────────────── */
 function wbFlags(...codes) {
   const map = { R: ['ok', 'Running'], A: ['ok', 'Active'], D: ['info', 'Dynamic'], S: ['pri', 'Slave'], STG: ['stg', 'Staged in WinBox draft'], U: ['warn', 'Partially modelled'], X: ['bad', 'Down / Disabled'], C: ['muted', 'Connected'] };
@@ -229,10 +298,10 @@ function wbTopBar(fleet, data) {
     WB.drawer = WB.drawer === 'whatif' ? '' : 'whatif';
     openWinBox(WB.section, false);
   }, WB.drawer === 'whatif' ? 'pri sm' : 'sm');
-  const applyBtn = m && staged.length ? btn(m.kind === 'device' ? 'Check & Apply (Rollback)' : 'Stage in Changes', () => {
-    WB.drawer = 'apply';
-    openWinBox(WB.section, false);
-  }, 'pri sm') : null;
+  // /api/dsl/stage needs plans.edit and a device report needs devices.apply: without them the button is not offered
+  const mayApply = m && (m.kind === 'device' ? can('devices.apply') : can('plans.edit'));
+  const applyBtn = mayApply && staged.length ? btn(m.kind === 'device' ? 'Check & Apply (Rollback)' : 'Stage in Changes', () => wbApply(m), 'pri sm') : null;
+  if (applyBtn && WB.applyBusy) applyBtn.disabled = true;
   const termBtn = btn('DSL Terminal', () => { MG.target = m?.name || MG.target; setView('compose'); }, 'sm');
   const refreshBtn = m && m.kind === 'device' && can('devices.manage')
     ? btn('Read Device', async () => { await call(`/api/devices/${encodeURIComponent(m.name)}/read`, 'POST', {}); delete WB.cache[m.name]; openWinBox(WB.section, false); }, 'sm')
@@ -241,6 +310,7 @@ function wbTopBar(fleet, data) {
     if (!(await confirmDialog({ title: 'Discard staged WinBox changes?', confirm: 'Discard', danger: true, body: `Clears all ${staged.length} staged RouterOS statements from the current draft.` }))) return;
     wbSetDraft('');
     WB.drawer = '';
+    WB.applyResult = null;
     openWinBox(WB.section, false);
   }, 'danger sm') : null;
 
@@ -318,45 +388,69 @@ function wbActionDrawer(data) {
   }
 
   if (WB.drawer === 'apply' && m) {
-    const out = el('div', { class: 'stack' }, el('p', { class: 'muted small' }, 'Checking staged draft…'));
-    if (m.kind !== 'device') {
-      call('/api/dsl/stage', 'POST', { host: m.name, dsl: wbDraftText() }).then((res) => {
-        out.replaceChildren(
-          el('p', { class: res.ok ? 'ok' : 'warn' }, res.ok ? `Staged ${res.tasks} step(s) in Change Plan "Network: ${m.name}" (#${res.plan_id}).` : (res.message || 'Nothing stageable.')),
-          ...(res.left || []).map((x) => el('p', { class: 'warn small' }, `Not auto-staged (apply manually or via dialect export): ${x}`)),
-          el('div', { class: 'mg-row' },
-            res.ok ? el('a', { class: 'mg-btn pri', href: `/#/topo/changes?host=${encodeURIComponent(m.name)}&plan=${res.plan_id}` }, 'Open in Changes →') : null,
-            res.ok ? btn('Clear Draft', () => { wbSetDraft(''); WB.drawer = ''; openWinBox(WB.section, false); }, 'sm') : null));
-      }).catch((err) => out.replaceChildren(el('p', { class: 'bad small' }, err.message)));
+    const r = WB.applyResult && WB.applyResult.target === m.name ? WB.applyResult : null;
+    const out = el('div', { class: 'stack' });
+    if (!r) out.append(el('p', { class: 'muted small' }, 'Nothing has been sent for this machine yet: use the button above.'));
+    else if (!r.res && !r.err) out.append(el('p', { class: 'muted small' }, m.kind === 'device' ? 'Checking the draft against the device…' : 'Staging the draft in Changes…'));
+    else if (r.err) out.append(el('p', { class: 'bad small' }, r.err));
+    else if (m.kind !== 'device') {
+      const res = r.res;
+      out.append(
+        el('p', { class: res.ok ? 'ok' : 'warn' }, res.ok ? `Staged ${res.tasks} step(s) in Change Plan "Network: ${m.name}" (#${res.plan_id}).` : (res.message || 'Nothing stageable.')),
+        ...(res.left || []).map((x) => el('p', { class: 'warn small' }, `Not staged: ${x}`)),
+        el('div', { class: 'mg-row' },
+          res.ok ? el('a', { class: 'mg-btn pri', href: `/#/topo/changes?host=${encodeURIComponent(m.name)}&plan=${res.plan_id}` }, 'Open in Changes →') : null,
+          res.ok ? btn('Clear Draft', () => { wbSetDraft(''); WB.drawer = ''; WB.applyResult = null; openWinBox(WB.section, false); }, 'sm') : null));
     } else {
-      call(`/api/devices/${encodeURIComponent(m.name)}/report`, 'POST', { dsl: wbDraftText() }).then((rep) => {
-        const secs = el('input', { type: 'number', min: 60, max: 3600, value: 180, size: 6, 'aria-label': 'Rollback seconds' });
-        const hold = el('input', { type: 'checkbox' });
-        const st = el('p', { class: 'small muted' });
-        const parts = [el('pre', {}, rep.native || '(empty)')];
-        if (rep.cuts_off?.cuts) parts.push(el('p', { class: 'bad' }, `WARNING: blocks StorageForge SSH (${rep.cuts_off.rule}). Rollback timer will revert it.`));
-        parts.push(...(rep.unsupported || []).map((u) => el('p', { class: 'bad small' }, `${u.statement}: ${u.why}`)));
-        if (rep.can_apply && can('devices.apply')) {
-          parts.push(el('div', { class: 'mg-row' },
-            el('label', { class: 'fld' }, 'Safe-Mode Rollback (sec)', secs),
-            el('label', { class: 'mg-row small' }, hold, 'Require manual confirmation'),
-            btn('Apply with Rollback Timer', async () => {
-              st.textContent = 'Planting rollback timer & applying…';
-              try {
-                const r = await call(`/api/devices/changes/${rep.id}/apply`, 'POST', { rollback: Number(secs.value), hold: hold.checked });
-                follow(rep.id, st);
-                st.textContent = r.message || `Applied. Auto-reverts at ${fmtClock(r.rollback_at)} unless confirmed.`;
-              } catch (err) { st.className = 'small bad'; st.textContent = err.message; }
-            }, rep.cuts_off?.cuts ? 'danger' : 'pri')), st);
-        }
-        out.replaceChildren(...parts);
-      }).catch((err) => out.replaceChildren(el('p', { class: 'bad small' }, err.message)));
+      const rep = r.res;
+      const secs = el('input', { type: 'number', min: 60, max: 3600, value: 180, size: 6, 'aria-label': 'Rollback seconds' });
+      const hold = el('input', { type: 'checkbox' });
+      const st = el('p', { class: 'small muted' });
+      out.append(el('pre', {}, rep.native || '(empty)'));
+      if (rep.cuts_off?.cuts) out.append(el('p', { class: 'bad' }, `WARNING: blocks StorageForge SSH (${rep.cuts_off.rule}). Rollback timer will revert it.`));
+      out.append(...(rep.unsupported || []).map((u) => el('p', { class: 'bad small' }, `${u.statement}: ${u.why}`)));
+      out.append(...(rep.notes || []).map((n) => el('p', { class: 'muted small' }, n)));
+      if (rep.can_apply && can('devices.apply')) {
+        out.append(el('div', { class: 'mg-row' },
+          el('label', { class: 'fld' }, 'Safe-Mode Rollback (sec)', secs),
+          el('label', { class: 'mg-row small' }, hold, 'Require manual confirmation'),
+          btn('Apply with Rollback Timer', async () => {
+            st.textContent = 'Planting rollback timer & applying…';
+            try {
+              const done = await call(`/api/devices/changes/${rep.id}/apply`, 'POST', { rollback: Number(secs.value), hold: hold.checked });
+              follow(rep.id, st);
+              st.textContent = done.message || `Applied. Auto-reverts at ${fmtClock(done.rollback_at)} unless confirmed.`;
+            } catch (err) { st.className = 'small bad'; st.textContent = err.message; }
+          }, rep.cuts_off?.cuts ? 'danger' : 'pri')), st);
+      }
     }
+    // the answer is for the draft as it was sent: one changed since is not in it
+    if (r && (r.res || r.err) && r.draft !== wbDraftText()) out.append(el('p', { class: 'warn small' }, 'The draft has changed since this was sent: use the button above again to send it as it is now.'));
     return el('div', { class: 'mg-card wb-drawer' },
       el('div', { class: 'wb-drawer-hd' }, el('b', {}, m.kind === 'device' ? `Safe-Mode Check & Apply: ${m.name}` : `Stage Network Plan: ${m.name}`), close),
       out);
   }
   return null;
+}
+
+// One post per click: the drawer shows what came back, and drawing the view again (a tab, Refresh, another rule) sends nothing.
+async function wbApply(m) {
+  if (WB.applyBusy) return;
+  const r = { target: m.name, kind: m.kind, draft: wbDraftText(), res: null, err: null };
+  WB.applyBusy = true;
+  WB.applyResult = r;
+  WB.drawer = 'apply';
+  openWinBox(WB.section, false);
+  try {
+    r.res = m.kind === 'device'
+      ? await call(`/api/devices/${encodeURIComponent(m.name)}/report`, 'POST', { dsl: r.draft })
+      : await call('/api/dsl/stage', 'POST', { host: m.name, dsl: r.draft });
+  } catch (err) {
+    r.err = err.message;
+  } finally {
+    WB.applyBusy = false;
+  }
+  if (WB.applyResult === r) openWinBox(WB.section, false);
 }
 
 /* ── WinBox Modal Builders ─────────────────────────────────────────── */
@@ -368,7 +462,9 @@ function wbModalForm(title, fields, onSave, previewFn) {
   const controls = fields.map((f) => {
     let inp;
     if (f.options) {
-      inp = el('select', { 'aria-label': f.label }, ...f.options.map((o) => {
+      const listed = f.options.some((o) => (Array.isArray(o) ? o[0] : o) === (f.value ?? ''));
+      const opts = listed || f.value == null || f.value === '' ? f.options : [...f.options, [f.value, `${f.value} (live)`]];
+      inp = el('select', { 'aria-label': f.label }, ...opts.map((o) => {
         const [v, l] = Array.isArray(o) ? o : [o, o];
         return el('option', { value: v, selected: v === (f.value ?? '') }, l);
       }));
@@ -399,7 +495,8 @@ function wbModalForm(title, fields, onSave, previewFn) {
 function wbModalFilterRule(preset = {}, editIdx = null) {
   const fields = [
     { name: 'chain', label: 'Chain', options: ['input', 'forward', 'output'], value: preset.chain || 'input' },
-    { name: 'action', label: 'Action', options: ['accept', 'drop', 'reject', 'log', 'jump', 'fasttrack-connection'], value: preset.action || 'accept' },
+    { name: 'action', label: 'Action', options: ['accept', 'drop', 'reject', 'log', 'jump', 'passthrough', 'fasttrack-connection'], value: preset.action || 'accept' },
+    { name: 'jump-target', label: 'Jump Target (jump only)', placeholder: 'chain name', value: preset['jump-target'] || '' },
     { name: 'protocol', label: 'Protocol', options: [['', '(any)'], 'tcp', 'udp', 'icmp', 'icmpv6', 'gre', 'esp'], value: preset.protocol ?? 'tcp' },
     { name: 'dst-port', label: 'Dst. Port', placeholder: '443 or 80,443 or 8000-8090', value: preset['dst-port'] || '' },
     { name: 'src-address', label: 'Src. Address / CIDR', placeholder: '10.0.0.0/8 or !192.168.1.0/24', value: preset['src-address'] || '' },
@@ -408,6 +505,7 @@ function wbModalFilterRule(preset = {}, editIdx = null) {
     { name: 'out-interface', label: 'Out. Interface', placeholder: 'optional', value: preset['out-interface'] || '' },
     { name: 'connection-state', label: 'Connection State', placeholder: 'established,related', value: preset['connection-state'] || '' },
     { name: 'src-address-list', label: 'Src. Address List', placeholder: 'optional list name', value: preset['src-address-list'] || '' },
+    { name: 'dst-address-list', label: 'Dst. Address List', placeholder: 'optional list name', value: preset['dst-address-list'] || '' },
     { name: 'place-before', label: 'Place Before (index)', placeholder: '0 (top) or blank (append)', value: preset['place-before'] || '' },
     { name: 'disabled', label: 'Disabled', options: [['', 'no (enabled)'], ['yes', 'yes (disabled)']], value: preset.disabled || '' },
     { name: 'comment', label: 'Comment', placeholder: 'Allow HTTPS from LAN', value: preset.comment || '' },
@@ -428,6 +526,9 @@ function wbModalNatRule(preset = {}, editIdx = null) {
     { name: 'to-addresses', label: 'To Address', placeholder: '10.42.0.20', value: preset['to-addresses'] || '' },
     { name: 'to-ports', label: 'To Port', placeholder: '443', value: preset['to-ports'] || '' },
     { name: 'src-address', label: 'Src. Address', placeholder: 'optional', value: preset['src-address'] || '' },
+    { name: 'dst-address', label: 'Dst. Address', placeholder: 'optional (the outside address)', value: preset['dst-address'] || '' },
+    { name: 'src-address-list', label: 'Src. Address List', placeholder: 'optional list name', value: preset['src-address-list'] || '' },
+    { name: 'dst-address-list', label: 'Dst. Address List', placeholder: 'optional list name', value: preset['dst-address-list'] || '' },
     { name: 'disabled', label: 'Disabled', options: [['', 'no (enabled)'], ['yes', 'yes (disabled)']], value: preset.disabled || '' },
     { name: 'comment', label: 'Comment', placeholder: 'Reverse proxy HTTPS', value: preset.comment || '' },
   ];
@@ -484,18 +585,21 @@ function wbRenderFirewall(data) {
       new Option('All actions', ''), new Option('accept', 'accept'), new Option('drop', 'drop'), new Option('reject', 'reject'), new Option('jump', 'jump'), new Option('log', 'log'));
     actSel.value = WB.fwAction;
     const qIn = el('input', { type: 'search', value: WB.find, placeholder: 'Filter port, IP, interface, comment…', 'aria-label': 'Filter firewall rules', oninput: () => { WB.find = qIn.value; drawRules(); } });
+    const lans = wbLanPrefixes(data.net);
     const presets = el('select', { 'aria-label': 'Quick rule preset', onchange: () => {
       const p = presets.value; presets.value = '';
-      if (p === 'ssh') wbAppendStmt('ip firewall filter', 'add', { chain: 'input', 'src-address': '10.0.0.0/8', protocol: 'tcp', 'dst-port': '22', action: 'accept', comment: 'Admin SSH from LAN' });
+      if (p === 'ssh') lans.forEach((lan) => wbAppendStmt('ip firewall filter', 'add', { chain: 'input', 'src-address': lan, protocol: 'tcp', 'dst-port': '22', action: 'accept', comment: 'Admin SSH from LAN' }));
       else if (p === 'https') wbAppendStmt('ip firewall filter', 'add', { chain: 'input', protocol: 'tcp', 'dst-port': '443', action: 'accept', comment: 'HTTPS' });
       else if (p === 'wg') wbAppendStmt('ip firewall filter', 'add', { chain: 'input', protocol: 'udp', 'dst-port': '51820', action: 'accept', comment: 'WireGuard VPN' });
       else if (p === 'smb') wbAppendStmt('ip firewall filter', 'add', { chain: 'input', protocol: 'tcp', 'dst-port': '445', action: 'drop', comment: 'Drop SMB' });
-    } }, new Option('+ Quick Preset…', ''), new Option('Allow LAN SSH (22/tcp)', 'ssh'), new Option('Allow HTTPS (443/tcp)', 'https'), new Option('Allow WireGuard (51820/udp)', 'wg'), new Option('Drop SMB (445/tcp)', 'smb'));
+    } }, new Option('+ Quick Preset…', ''), ...(lans.length ? [new Option(`Allow SSH (22/tcp) from ${lans.join(', ')}`, 'ssh')] : []), new Option('Allow HTTPS (443/tcp)', 'https'), new Option('Allow WireGuard (51820/udp)', 'wg'), new Option('Drop SMB (445/tcp)', 'smb'));
 
     const baseRows = [
       ...stgFilter.map((s, i) => ({ staged: true, idx: s.idx, num: `S${i + 1}`, disabled: s.attrs.disabled === 'yes', flags: s.attrs.disabled === 'yes' ? ['STG', 'X'] : ['STG'], chain: s.attrs.chain || '', action: s.attrs.action || '', proto: s.attrs.protocol || '', saddr: s.attrs['src-address'] || s.attrs['src-address-list'] || '', daddr: s.attrs['dst-address'] || s.attrs['dst-address-list'] || '', dport: s.attrs['dst-port'] || '', iif: s.attrs['in-interface'] || '', oif: s.attrs['out-interface'] || '', hits: '—', comment: s.attrs.comment || '', raw: s.attrs })),
-      ...rules.map((r, i) => ({ staged: false, liveIdx: i, num: String(i), disabled: !!r.disabled, flags: [r.disabled ? 'X' : 'A', (r.unmodelled || []).length ? 'U' : ''].filter(Boolean), chain: r.chain || '', action: r.action || '', proto: r.proto || '', saddr: r.saddr || (r.not_saddr ? `!${r.not_saddr}` : ''), daddr: r.daddr || '', dport: (r.dports || []).map((p) => (Array.isArray(p) ? p.join('-') : p)).join(','), iif: r.iif || '', oif: r.oif || '', hits: wbFmtCount(r), comment: r.comment || '' })),
+      ...rules.map((r, i) => ({ staged: false, live: r, liveIdx: i, num: String(i), disabled: !!r.disabled, flags: [r.disabled ? 'X' : 'A', (r.unmodelled || []).length ? 'U' : ''].filter(Boolean), chain: r.chain || '', action: r.action || '', proto: r.proto || '', saddr: r.saddr || (r.not_saddr ? `!${r.not_saddr}` : ''), daddr: r.daddr || '', dport: wbPorts(r.dports), iif: r.iif || '', oif: r.oif || '', hits: wbFmtCount(r), comment: r.comment || '' })),
     ];
+    // the counters a backend reads (nft counter, RouterOS bytes and packets): with none, there is no Hits column at all
+    const hits = wbHasCounts(rules);
     function drawRules() {
       const q = WB.find.trim().toLowerCase();
       const filtered = baseRows.filter((r) => {
@@ -503,18 +607,24 @@ function wbRenderFirewall(data) {
         if (WB.fwAction && r.action !== WB.fwAction) return false;
         return !q || `${r.chain} ${r.action} ${r.proto} ${r.saddr} ${r.daddr} ${r.dport} ${r.iif} ${r.oif} ${r.comment}`.toLowerCase().includes(q);
       });
+      const liveActs = (r) => {
+        if (wbListValued(r.live)) return el('span', { class: 'small muted', title: 'This rule matches a list of addresses or interfaces; the language takes one per rule' }, 'list');
+        const acts = [btn('Clone', () => wbModalFilterRule(wbFilterPreset(r.live)), 'sm')];
+        // an override is the opposite verdict at the top of the same chain: only an accept, a drop or a reject has one
+        if (['accept', 'drop', 'reject'].includes(r.live.action)) {
+          acts.push(btn('Override', () => wbModalFilterRule({ ...wbFilterPreset(r.live), action: r.live.action === 'accept' ? 'drop' : 'accept', 'place-before': '0',
+            comment: wbCleanComment(`Override #${r.liveIdx}: ${r.comment || r.dport || r.chain}`) }), 'sm'));
+        }
+        return el('span', { class: 'wb-row-acts' }, ...acts);
+      };
       tblHost.replaceChildren(filtered.length ? table(
-        ['#', 'Flags', 'Chain', 'Action', 'Proto', 'Src. Address', 'Dst. Address', 'Dst. Port', 'In. Iface', 'Out. Iface', 'Hits', 'Comment', ''],
+        ['#', 'Flags', 'Chain', 'Action', 'Proto', 'Src. Address', 'Dst. Address', 'Dst. Port', 'In. Iface', 'Out. Iface', ...(hits ? ['Hits'] : []), 'Comment', ''],
         filtered.map((r) => [
           el('span', { class: 'mono muted' }, r.num), wbFlags(...r.flags), el('span', { class: 'mono' }, r.chain), wbActionPill(r.action),
           el('span', { class: 'mono' }, r.proto || 'any'), el('span', { class: 'mono' }, r.saddr), el('span', { class: 'mono' }, r.daddr),
           el('span', { class: 'mono' }, r.dport), el('span', { class: 'mono' }, r.iif), el('span', { class: 'mono' }, r.oif),
-          el('span', { class: 'mono small muted' }, r.hits), r.comment,
-          r.staged
-            ? wbStagedControls(r.idx, r.disabled, () => wbModalFilterRule(r.raw, r.idx))
-            : el('span', { class: 'wb-row-acts' },
-                btn('Clone', () => wbModalFilterRule({ chain: r.chain, action: r.action, protocol: r.proto, 'src-address': r.saddr, 'dst-address': r.daddr, 'dst-port': r.dport, 'in-interface': r.iif, 'out-interface': r.oif, comment: r.comment }), 'sm'),
-                btn('Override', () => wbModalFilterRule({ chain: r.chain, action: r.action === 'accept' ? 'drop' : 'accept', protocol: r.proto, 'src-address': r.saddr, 'dst-address': r.daddr, 'dst-port': r.dport, 'in-interface': r.iif, 'out-interface': r.oif, 'place-before': '0', comment: `Override #${r.liveIdx}: ${r.comment || r.dport || r.chain}` }), 'sm')),
+          ...(hits ? [el('span', { class: 'mono small muted' }, r.hits)] : []), r.comment,
+          r.staged ? wbStagedControls(r.idx, r.disabled, () => wbModalFilterRule(r.raw, r.idx)) : liveActs(r),
         ])) : el('p', { class: 'muted small' }, fw.readable === false ? 'Firewall rules have not been read yet (requires deploy access / Measure now). You can still click "+ Add Rule" to stage rules.' : 'No firewall filter rules match.'));
     }
     drawRules();
@@ -523,14 +633,17 @@ function wbRenderFirewall(data) {
     body = el('div', { class: 'wb-pane' }, toolbar, tblHost);
   } else if (sub === 'nat') {
     const fwds = (WB.fleet?.forwards || []).filter((x) => x.device === data.m?.name);
+    const hits = wbHasCounts(nat);
+    const hitCell = (txt) => (hits ? [el('span', { class: 'mono small muted' }, txt)] : []);
     const rows = [
-      ...stgNat.map((s, i) => [el('span', { class: 'mono muted' }, `S${i + 1}`), wbFlags(...(s.attrs.disabled === 'yes' ? ['STG', 'X'] : ['STG'])), el('span', { class: 'mono' }, s.attrs.chain || ''), wbActionPill(s.attrs.action || ''), el('span', { class: 'mono' }, s.attrs.protocol || ''), el('span', { class: 'mono' }, s.attrs['in-interface'] || s.attrs['out-interface'] || ''), el('span', { class: 'mono' }, s.attrs['dst-port'] || ''), el('span', { class: 'mono' }, `${s.attrs['to-addresses'] || ''}${s.attrs['to-ports'] ? ':' + s.attrs['to-ports'] : ''}`), el('span', { class: 'mono small muted' }, '—'), s.attrs.comment || '', wbStagedControls(s.idx, s.attrs.disabled === 'yes', () => wbModalNatRule(s.attrs, s.idx))]),
-      ...nat.map((r, i) => [el('span', { class: 'mono muted' }, String(i)), wbFlags(r.disabled ? 'X' : 'A'), el('span', { class: 'mono' }, r.chain || ''), wbActionPill(r.action || ''), el('span', { class: 'mono' }, r.proto || ''), el('span', { class: 'mono' }, r.iif || r.oif || ''), el('span', { class: 'mono' }, (r.dports || []).join(',')), el('span', { class: 'mono' }, `${r.to_addr || ''}${r.to_port ? ':' + r.to_port : ''}`), el('span', { class: 'mono small muted' }, wbFmtCount(r)), r.comment || '', btn('Clone', () => wbModalNatRule({ chain: r.chain, action: r.action, protocol: r.proto, 'in-interface': r.iif, 'out-interface': r.oif, 'dst-port': (r.dports || []).join(','), 'to-addresses': r.to_addr || '', 'to-ports': r.to_port ? String(r.to_port) : '', comment: r.comment || '' }), 'sm')]),
-      ...fwds.map((x, i) => [el('span', { class: 'mono muted' }, `F${i}`), wbFlags('D'), el('span', { class: 'mono' }, 'dstnat'), wbActionPill('dst-nat'), el('span', { class: 'mono' }, x.proto), el('span', { class: 'mono' }, x.from_wan ? 'WAN' : ''), el('span', { class: 'mono' }, String(x.outside_port)), el('span', { class: 'mono' }, `${x.to_addr}:${x.to_port}`), el('span', { class: 'mono small muted' }, '—'), x.nat_rule || '', '']),
+      ...stgNat.map((s, i) => [el('span', { class: 'mono muted' }, `S${i + 1}`), wbFlags(...(s.attrs.disabled === 'yes' ? ['STG', 'X'] : ['STG'])), el('span', { class: 'mono' }, s.attrs.chain || ''), wbActionPill(s.attrs.action || ''), el('span', { class: 'mono' }, s.attrs.protocol || ''), el('span', { class: 'mono' }, s.attrs['in-interface'] || s.attrs['out-interface'] || ''), el('span', { class: 'mono' }, s.attrs['dst-port'] || ''), el('span', { class: 'mono' }, `${s.attrs['to-addresses'] || ''}${s.attrs['to-ports'] ? ':' + s.attrs['to-ports'] : ''}`), ...hitCell('—'), s.attrs.comment || '', wbStagedControls(s.idx, s.attrs.disabled === 'yes', () => wbModalNatRule(s.attrs, s.idx))]),
+      ...nat.map((r, i) => [el('span', { class: 'mono muted' }, String(i)), wbFlags(r.disabled ? 'X' : 'A'), el('span', { class: 'mono' }, r.chain || ''), wbActionPill(r.action || ''), el('span', { class: 'mono' }, r.proto || ''), el('span', { class: 'mono' }, r.iif || r.oif || ''), el('span', { class: 'mono' }, wbPorts(r.dports)), el('span', { class: 'mono' }, `${r.to_addr || ''}${r.to_port ? ':' + r.to_port : ''}`), ...hitCell(wbFmtCount(r)), r.comment || '',
+        wbListValued(r) ? el('span', { class: 'small muted', title: 'This rule matches a list of addresses or interfaces; the language takes one per rule' }, 'list') : btn('Clone', () => wbModalNatRule(wbNatPreset(r)), 'sm')]),
+      ...fwds.map((x, i) => [el('span', { class: 'mono muted' }, `F${i}`), wbFlags('D'), el('span', { class: 'mono' }, 'dstnat'), wbActionPill('dst-nat'), el('span', { class: 'mono' }, x.proto), el('span', { class: 'mono' }, x.from_wan ? 'WAN' : ''), el('span', { class: 'mono' }, String(x.outside_port)), el('span', { class: 'mono' }, `${x.to_addr}:${x.to_port}`), ...hitCell('—'), x.nat_rule || '', '']),
     ];
     body = el('div', { class: 'wb-pane' },
       el('div', { class: 'wb-toolbar' }, btn('+ Add NAT Rule', () => wbModalNatRule(), 'pri sm'), btn('+ Masquerade WAN', () => wbModalNatRule({ chain: 'srcnat', action: 'masquerade', 'out-interface': 'eth0', comment: 'NAT Masquerade' }), 'sm')),
-      rows.length ? table(['#', 'Flags', 'Chain', 'Action', 'Proto', 'Interface', 'Dst. Port', 'To Address:Port', 'Hits', 'Comment', ''], rows)
+      rows.length ? table(['#', 'Flags', 'Chain', 'Action', 'Proto', 'Interface', 'Dst. Port', 'To Address:Port', ...(hits ? ['Hits'] : []), 'Comment', ''], rows)
         : el('p', { class: 'muted small' }, 'No NAT or port-forward rules on this machine yet.'));
   } else if (sub === 'addrlist') {
     body = el('div', { class: 'wb-pane' },
@@ -540,16 +653,22 @@ function wbRenderFirewall(data) {
   } else {
     const items = expItems;
     const tunnels = exp?.tunnels || [];
+    const lans = wbLanPrefixes(data.net);
+    // A published container port is reached through FORWARD after Docker's DNAT, so only a forward rule stops it (fw-rule writes it in
+    // DOCKER-USER). LAN Only is an accept from each LAN this machine is on, then a drop for everyone else, in that order.
+    const chainOf = (i) => (i.kind === 'published' ? 'forward' : 'input');
+    const lanOnly = (i) => {
+      for (const lan of lans) wbAppendStmt('ip firewall filter', 'add', { chain: chainOf(i), protocol: i.proto, 'dst-port': String(i.port), 'src-address': lan, action: 'accept', comment: `LAN ${i.port}/${i.proto}` });
+      wbAppendStmt('ip firewall filter', 'add', { chain: chainOf(i), protocol: i.proto, 'dst-port': String(i.port), action: 'drop', comment: `Only LAN ${i.port}/${i.proto}` });
+    };
     body = el('div', { class: 'wb-pane' },
       items.length ? table(['Exposure', 'Port / Proto', 'Bound', 'Service / Container', 'Reason', 'Quick Firewall'], items.map((i) => [
         wbExpPill(i.level), el('span', { class: 'mono' }, `${i.port}/${i.proto}`), el('span', { class: 'mono' }, i.addr || '*'),
         i.kind === 'published' ? `container ${i.container}` : (i.process || []).join(', '),
         [i.rule, ...(i.why || [])].filter(Boolean).join('; '),
         el('span', { class: 'mg-row' },
-          btn('Drop', () => wbAppendStmt('ip firewall filter', 'add', { chain: 'input', protocol: i.proto, 'dst-port': String(i.port), action: 'drop', comment: `Block ${i.port}/${i.proto}` }), 'danger sm'),
-          btn('LAN Only', () => {
-            wbAppendStmt('ip firewall filter', 'add', { chain: 'input', protocol: i.proto, 'dst-port': String(i.port), 'src-address': '10.0.0.0/8', action: 'accept', comment: `LAN ${i.port}/${i.proto}` });
-          }, 'sm')),
+          btn('Drop', () => wbAppendStmt('ip firewall filter', 'add', { chain: chainOf(i), protocol: i.proto, 'dst-port': String(i.port), action: 'drop', comment: `Block ${i.port}/${i.proto}` }), 'danger sm'),
+          lans.length ? btn(`Only ${lans.join(', ')}`, () => lanOnly(i), 'sm') : el('span', { class: 'small muted', title: 'No private network address was read on this machine' }, 'no LAN read')),
       ])) : el('p', { class: 'muted small' }, 'No listener exposure data for this target.'),
       tunnels.length ? el('div', { style: 'margin-top:12px' }, el('h3', { class: 'wb-h3' }, 'Outbound Tunnels'), table(['Exposure', 'Public', 'Local', 'Through'], tunnels.map((t) => [wbExpPill(t.level), t.public || '?', t.local || '', t.label || '']))) : null);
   }
@@ -592,7 +711,7 @@ function wbRenderInterfaces(data) {
     function drawIfaces() {
       const q = WB.find.trim().toLowerCase();
       const rows = ifaces.filter((i) => !q || `${i.name} ${i.kind} ${i.mac || ''} ${i.master || ''} ${(i.addresses || []).map((a) => a.ip).join(' ')}`.toLowerCase().includes(q));
-      tblHost.replaceChildren(rows.length ? table(['Flags', 'Name', 'Type', 'MTU', 'Master', 'Addresses', 'MAC', 'RX / TX'], rows.map((i) => {
+      tblHost.replaceChildren(rows.length ? table(['Flags', 'Name', 'Type', 'MTU', 'Master', 'Addresses', 'MAC', 'RX / TX (last read)'], rows.map((i) => {
         const up = String(i.state).toLowerCase() === 'up';
         const tr = trByName.get(i.name);
         const addrs = (i.addresses || []).filter((a) => a.scope !== 'link').map((a) => `${a.ip}/${a.prefix}`).join(', ');
@@ -604,9 +723,11 @@ function wbRenderInterfaces(data) {
           el('span', { class: 'mono muted' }, i.master || ''),
           el('span', { class: 'mono' }, addrs || '—'),
           el('span', { class: 'mono muted small' }, i.mac || ''),
-          tr ? el('span', { class: 'wb-traffic-cell' },
+          // rates between the last readings (a scan or a device read, with traffic monitoring on), not a live feed
+          tr ? el('span', { class: 'wb-traffic-cell', title: `Read at ${tr.latest?.at ? fmtClock(tr.latest.at) : 'no reading'}; updated when the machine is read again` },
             el('span', { class: 'mono small' }, `${rate(tr.latest?.rx_rate) || '0'} / ${rate(tr.latest?.tx_rate) || '0'}`),
-            typeof spark === 'function' && (tr.series || []).length > 1 ? spark(tr.series, 'rx_rate') : null) : '—',
+            typeof spark === 'function' && (tr.series || []).length > 1 ? el('span', { class: 'wb-sparks' }, spark(tr.series, 'rx_rate'), spark(tr.series, 'tx_rate')) : null,
+            tr.latest?.at ? el('span', { class: 'small muted' }, `at ${fmtClock(tr.latest.at)}`) : null) : '—',
         ];
       })) : el('p', { class: 'muted small' }, 'No interfaces read for this target yet.'));
     }
@@ -852,6 +973,11 @@ async function openWinBox(section = 'firewall', push = true, filterText = undefi
     renderTree(fleet.machines);
     const machines = fleet.machines || [];
     if (!MG.target || !machines.some((m) => m.name === MG.target)) MG.target = machines[0]?.name || null;
+    if (WB.shownTarget !== MG.target) {
+      if (WB.drawer === 'apply') WB.drawer = '';
+      WB.applyResult = null;
+      WB.shownTarget = MG.target;
+    }
     if (!MG.target) {
       real.replaceChildren(el('div', { class: 'mg-card' }, el('p', { class: 'muted' }, 'No scanned hosts or network devices yet. Scan a host or add a device under Devices.')));
       return;

@@ -141,6 +141,9 @@ pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 
 .wb-row-acts { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 3px; }
 .wb-traffic-cell { display: inline-flex; align-items: center; gap: 8px; }
 .wb-traffic-cell .spark { width: 72px; height: 20px; flex: none; }
+.wb-sparks { display: inline-flex; flex-direction: column; gap: 1px; }
+.wb-sparks .spark { height: 10px; }
+.wb-sparks .spark + .spark path { stroke: var(--warn, var(--pri)); }      /* the second is TX */
 .wb-h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .wb-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
 .wb-form-grid .sf-field select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 8px; }

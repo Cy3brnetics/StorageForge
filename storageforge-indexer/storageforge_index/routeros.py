@@ -237,6 +237,9 @@ def _row_to_rule(row: dict, table: str, order: int, lists: dict, members: dict) 
     if state:
         rule['ct'] = state
     rule['unmodelled'] += [f'{k}={_text(v)}' for k, v in row.items() if k not in KNOWN and v not in (None, '', False) and not k.startswith('.')]
+    for k in ('packets', 'bytes'):           # what the rule has matched since the counters were last reset: the WinBox view's Hits column
+        if str(row.get(k) or '').isdigit():
+            rule[k] = int(row[k])
     return rule
 
 

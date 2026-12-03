@@ -463,3 +463,249 @@ class StageRoute(RouteBase):
         self.assertEqual((got['ok'], got['tasks']), (False, 0))
         self.assertIn('disabled, so not staged', got['left'][0])
         self.assertFalse(self.conn.scalar("SELECT count(*) FROM change_plans WHERE name = 'Network: nas'"))
+
+    def test_the_page_loads_winbox_and_it_is_served(self):
+        with self.client.get('/manage') as got:
+            page = got.get_data(as_text=True)
+        self.assertIn('/winbox.js', page)
+        self.assertIn('id="wbnav"', page)
+        with self.client.get('/winbox.js') as got:
+            self.assertEqual(got.status_code, 200)
+            self.assertIn('async function wbApply(m)', got.get_data(as_text=True))
+
+
+STATIC = Path(steps_network.__file__).parent / 'static'
+# A stand-in for the DOM and the page kernel, enough for manage.js and winbox.js to run in node: elements keep their children and
+# attributes, buttons keep their handlers, api() answers from RESP and writes down every call, and sfModal hands the form back.
+HARNESS_JS = r'''
+const vm = require('vm'), fs = require('fs');
+class N {
+  constructor(tag, attrs) { this.tag = tag; this.attrs = attrs || {}; this.kids = []; this.dataset = {}; this.hidden = false; this.disabled = false;
+    this.classList = { toggle() {}, add() {}, remove() {} }; if (this.attrs.onclick) this.onclick = this.attrs.onclick; }
+  append(...k) { for (const x of k.flat(Infinity)) if (x != null && x !== false && x !== '') this.kids.push(typeof x === 'object' ? x : String(x)); }
+  replaceChildren(...k) { this.kids = []; this._text = undefined; this.append(...k); }
+  addEventListener() {}
+  setAttribute(k, v) { this.attrs[k] = v; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  get textContent() { return this._text !== undefined ? this._text : this.kids.map((k) => (typeof k === 'string' ? k : k.textContent)).join(' '); }
+  set textContent(v) { this._text = String(v); this.kids = []; }
+  get value() { if (this._value !== undefined) return this._value; if (this.tag === 'select') { const o = this.all('option'); const s = o.find((x) => x.attrs.selected) || o[0]; return s ? String(s.attrs.value ?? '') : ''; } return String(this.attrs.value ?? ''); }
+  set value(v) { this._value = v; }
+  all(tag) { const out = []; const walk = (n) => { for (const k of n.kids) if (typeof k === 'object') { if (!tag || k.tag === tag) out.push(k); walk(k); } }; walk(this); return out; }
+  buttons(text) { return this.all('button').filter((b) => !text || b.textContent.includes(text)); }
+}
+const nodes = {};
+const ctx = {
+  console, setTimeout, Promise, URLSearchParams, JSON,
+  RESP: () => ({}), PERMS: new Set(), HASH: { legacy: false, parts: [], q: new URLSearchParams() }, CALLS: [], MODAL: null, LOADED: [],
+  el: (tag, attrs, ...kids) => { const n = new N(tag, attrs); n.append(...kids); return n; },
+  Option: function (text, value) { const n = new N('option', { value: value === undefined ? text : value }); n.append(text); return n; },
+  $: (sel) => (nodes[sel] = nodes[sel] || new N('div', { id: sel })),
+  document: { querySelectorAll: () => [], querySelector: () => null, createElementNS: (ns, tag) => new N(tag) },
+  addEventListener() {}, sfOnClick: (b, fn) => { b.onclick = fn; return b; }, sfUnsaved() {}, setMe() {}, toast() {},
+  sfRecall: () => '', sfStash() {}, sfParseHash: () => ctx.HASH, sfFormatHash: () => '', sfPushHash() {}, sfReplaceHash() {},
+  latest: () => () => true, fmtTime: String, fmtClock: (t) => `T${t}`, follow() {}, confirmDialog: async () => true,
+  sfModal: (form) => { ctx.MODAL = form; return { close() {} }; },
+  loadMap: () => ctx.LOADED.push('map'), loadNetScan: () => ctx.LOADED.push('scan'),
+  MP: { layers: new Set() }, MP_MODES: {},
+  api: async (path, opts) => { const body = opts && opts.body ? JSON.parse(opts.body) : undefined; ctx.CALLS.push({ path, method: (opts && opts.method) || 'GET', body });
+    const got = ctx.RESP(path, (opts && opts.method) || 'GET', body); return { json: async () => got }; },
+};
+ctx.can = (p) => ctx.PERMS.has(p);
+ctx.globalThis = ctx;
+vm.createContext(ctx);
+const settle = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0)); };
+ctx.settle = settle;
+const submit = (vals) => { const f = ctx.MODAL; ctx.MODAL = null; f.attrs.onsubmit({ preventDefault() {} }); };
+ctx.submit = submit;
+(async () => {
+  vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx, { filename: 'scenario.js' });   // PERMS, HASH and RESP before the page starts
+  vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), ctx, { filename: 'manage.js' });
+  vm.runInContext(fs.readFileSync(process.argv[4], 'utf8'), ctx, { filename: 'winbox.js' });
+  vm.runInContext(fs.readFileSync(process.argv[5], 'utf8'), ctx, { filename: 'setup.js' });    // before the page's first await returns
+  await settle(20);
+  const out = await vm.runInContext('(async () => { ' + fs.readFileSync(process.argv[6], 'utf8') + ' })()', ctx, { filename: 'steps.js' });
+  process.stdout.write(JSON.stringify(out));
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+'''
+
+FLEET = {'machines': [{'name': 'nas', 'kind': 'host', 'target': 'nftables', 'label': 'Linux host'},
+                      {'name': 'db', 'kind': 'host', 'target': 'nftables', 'label': 'Linux host'},
+                      {'name': 'gw', 'kind': 'device', 'target': 'routeros', 'label': 'MikroTik'}], 'pending': [], 'forwards': []}
+
+
+@unittest.skipUnless(shutil.which('node'), 'needs node (CI has it)')
+class WinBoxInNode(unittest.TestCase):
+    """winbox.js and manage.js as a browser runs them, with the page's kernel stood in for."""
+
+    def page(self, perms, setup, steps, hash_parts=('winbox', 'firewall'), host='nas', net=None, fw=None, exp=None, stage=None):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        resp = {'fleet': FLEET, 'network': {'network': net or {'interfaces': []}}, 'firewall': {'firewall': fw or {'readable': True, 'rules': [], 'nat': []}},
+                'exposure': {'hosts': [exp] if exp else []}, 'stage': stage or {'ok': True, 'plan_id': 7, 'tasks': 1, 'left': []}}
+        (d / 'scenario.js').write_text(f'''
+PERMS = new Set({json.dumps(sorted(perms))});
+HASH = {{ legacy: false, parts: {json.dumps(list(hash_parts))}, q: new URLSearchParams({json.dumps('host=' + host)}) }};
+const R = {json.dumps(resp)};
+RESP = (path, method) => {{
+  if (path === '/api/me') return {{ username: 'u', permissions: [...PERMS] }};
+  if (path === '/api/fleet') return R.fleet;
+  if (path.startsWith('/api/network')) return R.network;
+  if (path.startsWith('/api/firewall')) return R.firewall;
+  if (path.startsWith('/api/exposure')) return R.exposure;
+  if (path === '/api/dsl/stage') return R.stage;
+  if (path.endsWith('/report')) return {{ id: 3, native: '/ip firewall filter add', unsupported: [], notes: [], can_apply: true }};
+  return {{}};
+}};
+''')
+        (d / 'setup.js').write_text(setup)
+        (d / 'steps.js').write_text(steps)
+        (d / 'h.js').write_text(HARNESS_JS)
+        r = subprocess.run(['node', str(d / 'h.js'), str(d / 'scenario.js'), str(STATIC / 'manage.js'), str(STATIC / 'winbox.js'), str(d / 'setup.js'), str(d / 'steps.js')],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    ALL = {'devices.view', 'devices.apply', 'plans.edit', 'security.view', 'map.view', 'netscan.view'}
+
+    def test_stage_posts_once_per_click_and_another_machine_closes_the_answer(self):
+        got = self.page(self.ALL, "MG.draft = '/ip firewall filter add chain=input protocol=tcp dst-port=443 action=accept\\n';", r'''
+const posts = () => CALLS.filter((c) => c.path === '/api/dsl/stage').length;
+const view = $('#mgview');
+const before = posts();
+await view.buttons('Stage in Changes')[0].onclick();
+await settle();
+const once = posts();
+const drawn = view.textContent;
+WB.sub.firewall = 'nat'; await openWinBox('firewall', false);
+await openWinBox('interfaces', false);
+await view.buttons('Refresh')[0].onclick(); await settle();
+wbAppendStmt('ip firewall filter', 'add', { chain: 'input', protocol: 'tcp', 'dst-port': '80', action: 'accept' }); await settle();
+const stale = view.textContent;
+MG.target = 'db'; await openWinBox('firewall', false); await settle();
+return { before, once, after: posts(), drawn, stale, drawer: WB.drawer, bodies: CALLS.filter((c) => c.path === '/api/dsl/stage').map((c) => c.body), left: view.textContent };
+''', stage={'ok': True, 'plan_id': 7, 'tasks': 1, 'left': ['/ip firewall nat add action=masquerade  (masquerade and redirect are not plan steps)']})
+        self.assertEqual((got['before'], got['once'], got['after']), (0, 1, 1), 'opening the view, tabs, Refresh, a new rule or another target staged the draft again')
+        self.assertEqual(got['bodies'], [{'host': 'nas', 'dsl': '/ip firewall filter add chain=input protocol=tcp dst-port=443 action=accept\n'}])
+        self.assertIn('Staged 1 step(s) in Change Plan "Network: nas" (#7)', got['drawn'])
+        self.assertIn('Not staged: /ip firewall nat add action=masquerade  (masquerade and redirect are not plan steps)', got['drawn'])
+        self.assertIn('The draft has changed since this was sent', got['stale'])
+        self.assertEqual(got['drawer'], '')
+        self.assertNotIn('Staged 1 step', got['left'])
+
+    def test_stage_and_apply_are_offered_only_with_the_permission_their_route_needs(self):
+        steps = "return { host: $('#mgview').buttons('Stage in Changes').length, dev: (MG.target = 'gw', await openWinBox('firewall', false), $('#mgview').buttons('Check & Apply').length) };"
+        setup = "MG.draft = '/ip firewall filter add chain=input protocol=tcp dst-port=443 action=accept\\n';"
+        self.assertEqual(self.page({'devices.view', 'security.view'}, setup, steps), {'host': 0, 'dev': 0})
+        self.assertEqual(self.page({'devices.view', 'security.view', 'plans.edit', 'devices.apply'}, setup, steps), {'host': 1, 'dev': 1})
+
+    def test_the_map_follows_map_view(self):
+        steps = "return { loaded: LOADED, nav: $('#wbnav').textContent, view: MG.view };"
+        only_map = self.page({'map.view'}, '', steps, hash_parts=('map',))
+        self.assertEqual(only_map['loaded'], ['map'], 'a role with map.view and nothing else does not reach the map')
+        self.assertIn('Network Map', only_map['nav'])
+        no_map = self.page({'devices.view'}, '', steps, hash_parts=('map',))
+        self.assertEqual(no_map['loaded'], [])
+        self.assertNotIn('Network Map', no_map['nav'])
+
+    def test_quick_firewall_stops_a_published_port_in_forward_and_lan_only_drops_the_rest(self):
+        net = {'interfaces': [{'name': 'eth0', 'kind': 'ethernet', 'addresses': [{'ip': '192.168.1.10', 'prefix': 24, 'scope': 'global'}]},
+                              {'name': 'docker0', 'kind': 'bridge', 'addresses': [{'ip': '172.17.0.1', 'prefix': 16, 'scope': 'global'}]}]}
+        exp = {'host': 'nas', 'items': [{'kind': 'published', 'port': 8080, 'proto': 'tcp', 'container': 'web', 'level': 'any', 'addr': '0.0.0.0'},
+                                        {'kind': 'listener', 'port': 5432, 'proto': 'tcp', 'level': 'any', 'process': ['postgres']}]}
+        got = self.page(self.ALL, "WB.sub.firewall = 'exposure';", r'''
+const view = $('#mgview');
+const drops = view.buttons('Drop'), lan = view.buttons('Only 192.168.1.0/24');
+await drops[0].onclick(); await settle();
+await lan[1].onclick(); await settle();
+return { draft: MG.draft, lanButtons: lan.length };
+''', net=net, exp=exp)
+        self.assertEqual(got['lanButtons'], 2)
+        self.assertNotIn('172.17', got['draft'])
+        tasks, left = staged(got['draft'])
+        self.assertEqual(left, [])
+        self.assertEqual([(t['params']['hook'], t['params']['action'], t['params']['port'], t['params']['source']) for t in tasks],
+                         [('forward', 'deny', '8080', ''), ('input', 'allow', '5432', '192.168.1.0/24'), ('input', 'deny', '5432', '')])
+
+    def test_clone_and_override_keep_the_live_rule_and_parse(self):
+        fw = {'readable': True, 'backends': ['iptables'],
+              'rules': [{'chain': 'DOCKER-USER', 'hook': None, 'action': 'drop', 'proto': 'tcp', 'dports': [8080], 'comment': "it's; [bad]"},
+                        {'chain': 'INPUT', 'hook': 'input', 'action': 'jump:ufw-user-input', 'proto': None, 'dports': []},
+                        {'chain': 'INPUT', 'hook': 'input', 'action': None, 'proto': 'tcp', 'dports': [22]},
+                        {'chain': 'INPUT', 'hook': 'input', 'action': 'accept', 'proto': 'tcp', 'dports': [22], 'saddr': '10.0.0.0/8,192.168.0.0/16'},
+                        {'chain': 'input', 'hook': 'input', 'action': 'accept', 'proto': 'tcp', 'dports': [9090], 'saddr': '@admins'}],
+              'nat': [{'chain': 'prerouting', 'hook': 'prerouting', 'action': 'dnat', 'proto': 'tcp', 'dports': [[8000, 8100]], 'to_addr': '10.0.0.5', 'to_port': 80, 'packets': 12, 'bytes': 3400},
+                      {'chain': 'postrouting', 'hook': 'postrouting', 'action': 'snat', 'to_addr': None, 'oif': 'wan0', 'dports': []}]}
+        got = self.page(self.ALL, '', r'''
+const view = $('#mgview');
+const rows = view.all('tbody')[0].all('tr').map((tr) => tr.buttons().map((b) => b.textContent));
+const filterHeads = view.all('thead')[0].textContent;
+const bodyRows = view.all('tbody')[0].all('tr');
+await bodyRows[0].buttons('Override')[0].onclick(); submit(); await settle();
+await bodyRows[1].buttons('Clone')[0].onclick(); submit(); await settle();
+await bodyRows[4].buttons('Clone')[0].onclick(); submit(); await settle();
+WB.sub.firewall = 'nat'; await openWinBox('firewall', false);
+const natHeads = $('#mgview').all('thead')[0].textContent, natText = $('#mgview').textContent;
+const natRows = $('#mgview').all('tbody')[0].all('tr').filter((tr) => tr.buttons('Clone').length);
+await natRows[0].buttons('Clone')[0].onclick(); submit(); await settle();
+await natRows[1].buttons('Clone')[0].onclick(); submit(); await settle();
+return { rows, filterHeads, natHeads, natText, draft: MG.draft };
+''', fw=fw)
+        self.assertEqual(got['rows'], [['Clone', 'Override'], ['Clone'], ['Clone'], [], ['Clone', 'Override']])
+        self.assertNotIn('Hits', got['filterHeads'], 'no filter rule has a counter, so there is no Hits column')
+        self.assertIn('Hits', got['natHeads'])
+        self.assertIn('12 pkt', got['natText'])
+        lines = got['draft'].strip().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertRegex(lines[0], r'chain=forward action=accept protocol=tcp dst-port=8080 .*place-before=0')
+        self.assertIn('comment="Override #0: its bad"', lines[0])
+        self.assertIn('chain=input action=jump jump-target=ufw-user-input', lines[1])
+        self.assertIn('src-address-list=admins', lines[2])
+        self.assertRegex(lines[3], r'chain=dstnat action=dst-nat protocol=tcp .*dst-port=8000-8100 to-addresses=10\.0\.0\.5 to-ports=80')
+        self.assertRegex(lines[4], r'chain=srcnat action=masquerade .*out-interface=wan0')
+        from storageforge_index import rostranspiler
+        self.assertEqual(len(rostranspiler.parse(got['draft'])), 5)
+
+    def test_the_dis_button_leaves_a_draft_that_parses(self):
+        got = self.page(self.ALL, "MG.draft = '/ip firewall filter add chain=input protocol=tcp dst-port=443 action=accept\\n/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept\\n';", r'''
+await $('#mgview').all('button').filter((b) => b.textContent === 'Dis')[1].onclick(); await settle();
+return { draft: MG.draft };
+''')
+        from storageforge_index import rostranspiler
+        stmts = rostranspiler.parse(got['draft'])
+        self.assertEqual([s.get('disabled') for s in stmts], [None, 'yes'])
+        tasks, left = staged(got['draft'])
+        self.assertEqual(([t['params']['port'] for t in tasks], len(left)), (['443'], 1))
+
+
+class RuleCounters(unittest.TestCase):
+    """The Hits column shows what the backend counted: nft's counter statement and RouterOS's bytes and packets."""
+
+    def test_nft_counters_are_carried_and_a_rule_without_one_has_none(self):
+        from storageforge_index import firewall
+        doc = {'nftables': [
+            {'chain': {'family': 'inet', 'table': 'f', 'name': 'input', 'type': 'filter', 'hook': 'input', 'prio': 0, 'policy': 'drop'}},
+            {'rule': {'family': 'inet', 'table': 'f', 'chain': 'input', 'expr': [
+                {'match': {'op': '==', 'left': {'payload': {'protocol': 'tcp', 'field': 'dport'}}, 'right': 22}},
+                {'counter': {'packets': 12, 'bytes': 3400}}, {'accept': None}]}},
+            {'rule': {'family': 'inet', 'table': 'f', 'chain': 'input', 'expr': [
+                {'match': {'op': '==', 'left': {'payload': {'protocol': 'tcp', 'field': 'dport'}}, 'right': 80}}, {'counter': 'named'}, {'accept': None}]}}]}
+        rules = firewall.parse_nft(json.dumps(doc))['rules']
+        self.assertEqual([(r['dports'], r['action'], r.get('packets'), r.get('bytes')) for r in rules], [([22], 'accept', 12, 3400), ([80], 'accept', None, None)])
+
+    @unittest.skipUnless(shutil.which('nft') and NS_OK, 'needs nft in a user namespace')
+    def test_a_real_nft_counter_reads_back(self):
+        from storageforge_index import firewall
+        out = subprocess.run(['unshare', '-rn', 'bash', '-c', "nft add table inet f; nft add chain inet f input '{ type filter hook input priority 0; }'; "
+                              "nft add rule inet f input tcp dport 22 counter accept; nft -j list ruleset"], capture_output=True, text=True).stdout
+        rule = firewall.parse_nft(out)['rules'][0]
+        self.assertEqual((rule['dports'], rule['packets'], rule['bytes']), ([22], 0, 0))
+
+    def test_routeros_bytes_and_packets(self):
+        from storageforge_index import routeros
+        fw = routeros.firewall({'filter': [{'.id': '*1', 'chain': 'input', 'action': 'accept', 'protocol': 'tcp', 'dst-port': '22', 'bytes': '5000', 'packets': '40'},
+                                           {'.id': '*2', 'chain': 'input', 'action': 'drop'}],
+                                'nat': [{'.id': '*3', 'chain': 'dstnat', 'action': 'dst-nat', 'to-addresses': '10.0.0.5', 'bytes': '7', 'packets': '1'}]})
+        self.assertEqual([(r.get('packets'), r.get('bytes')) for r in fw['rules']], [(40, 5000), (None, None)])
+        self.assertEqual((fw['nat'][0]['packets'], fw['nat'][0]['bytes']), (1, 7))
+        self.assertEqual(fw['rules'][0]['unmodelled'], [])

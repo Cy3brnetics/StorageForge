@@ -4,7 +4,7 @@
 
 const MG = { view: 'fleet', me: null, device: null, draft: '', target: null, platforms: {}, fleetKind: '', fleetFind: '', devSec: 'all', devFwFind: '', trafficFind: '' };
 const VIEWS = [['fleet', 'Fleet'], ['devices', 'Devices'], ['compose', 'Compose'], ['changes', 'Changes'], ['traffic', 'Traffic']];
-const WANT = { fleet: 'devices.view', devices: 'devices.view', compose: 'devices.view', changes: 'devices.view', traffic: 'netscan.view', map: 'devices.view', scan: 'netscan.view' };
+const WANT = { fleet: 'devices.view', devices: 'devices.view', compose: 'devices.view', changes: 'devices.view', traffic: 'netscan.view', map: 'map.view', scan: 'netscan.view' };      // the map's own APIs ask for map.view
 const TARGETS = ['routeros', 'nftables', 'iptables', 'firewalld', 'ufw', 'openwrt', 'pfsense', 'cisco', 'networkd', 'networkmanager'];
 const btn = (label, fn, cls = '') => sfOnClick(el('button', { type: 'button', class: `mg-btn ${cls}` }, label), fn);      // busy while an async handler runs
 const when = (t) => (t ? fmtTime(t) : 'not yet');
@@ -490,7 +490,9 @@ function mgApplyMapQuery(q) {
   const nav = $('#mgnav');
   for (const [id, label] of VIEWS) if (can(WANT[id])) { const b = el('button', { type: 'button', onclick: () => setView(id) }, label); b.dataset.v = id; nav.append(b); }
   if (typeof wbMountMenu === 'function') wbMountMenu();
-  if (!VIEWS.some(([id]) => can(WANT[id]))) { $('#mgview').replaceChildren(el('p', { class: 'muted' }, 'This account has no network access.')); return; }
+  // the map and the scan are views of this page too, so a role with only map.view (the home tile, #/map) still lands somewhere
+  const first = VIEWS.find(([id]) => can(WANT[id]))?.[0] || ['map', 'scan'].find((id) => can(WANT[id]));
+  if (!first) { $('#mgview').replaceChildren(el('p', { class: 'muted' }, 'This account has no network access.')); return; }
   if (can('devices.view')) call('/api/fleet').then((f) => renderTree(f.machines || [])).catch(() => {});
   const at = manageRead();
   MG.applying = true;                                           // opening on what the URL says is not a step in the history
@@ -499,7 +501,7 @@ function mgApplyMapQuery(q) {
   if (at.host) MG.target = at.host;
   if (at.wb && typeof WB !== 'undefined') { WB.section = at.wb; if (at.wbq != null) WB.find = at.wbq; }
   if (at.view === 'map') mgApplyMapQuery(at.q);
-  setView(at.view || VIEWS.find(([id]) => can(WANT[id]))[0]);
+  setView(at.view || first);
   MG.applying = false;
   sfReplaceHash(manageHash());
   addEventListener('hashchange', () => {                        // Back, Forward, a typed URL
