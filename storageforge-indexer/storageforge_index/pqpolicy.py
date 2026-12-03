@@ -70,6 +70,11 @@ _local: dict[str, frozenset] = {}
 _local_lock = threading.Lock()
 
 
+# subprocess.run as it was when this module loaded. local_kex asks the real ssh what it knows; code that stands in for other commands
+# by replacing subprocess.run (tests do) must not decide the policy's list for the rest of the process.
+_RUN = subprocess.run
+
+
 def local_kex(ssh: str = 'ssh') -> frozenset:
     """The key exchange algorithms the local OpenSSH client knows (`ssh -Q kex`), read once per process for each ssh binary (found on
     PATH), so a client upgraded in place is read again only by a new process. Empty when ssh cannot be run or says nothing usable."""
@@ -78,7 +83,7 @@ def local_kex(ssh: str = 'ssh') -> frozenset:
         if path in _local:
             return _local[path]
     try:
-        out = subprocess.run([path, '-Q', 'kex'], capture_output=True, text=True, timeout=10, env=child_env(), stdin=subprocess.DEVNULL).stdout
+        out = _RUN([path, '-Q', 'kex'], capture_output=True, text=True, timeout=10, env=child_env(), stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.TimeoutExpired):
         out = ''
     got = frozenset(_clean(out.split()[:MAX_NAMES * 2]))
