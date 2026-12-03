@@ -144,10 +144,10 @@ trap 'exit 129' HUP
 trap 'exit 143' TERM
 printf '%s' "$payload" >"$work/payload"
 printf '%s' "$sig" >"$work/sigs"
-# ssh-keygen is given the SSH signature alone: an older OpenSSH never meets the ML-DSA block
-[[ $(grep -c -x -- '-----BEGIN SSH SIGNATURE-----' "$work/sigs") == 1 ]] || die "the request carries no SSH signature, or more than one"
-sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/p' "$work/sigs" >"$work/sig"
-ssh-keygen -Y verify -f "$ETC/allowed_signers" -I storageforge -n storageforge-deploy -s "$work/sig" \
+# the shape of the signature text first, as every verifier checks it (pqsign.py); then ssh-keygen is given the SSH signature alone,
+# armored again: an older OpenSSH never meets the ML-DSA block, and reads nothing the shape check did not
+why=$(sf_sig_split "$work/sigs" "$work") || die "the signature text $why"
+ssh-keygen -Y verify -f "$ETC/allowed_signers" -I storageforge -n storageforge-deploy -s "$work/sig.ssh" \
   <"$work/payload" >/dev/null 2>&1 || die "the signature does not verify"
 pq=none
 if [[ -n $pinned ]]; then

@@ -11,6 +11,20 @@
     a signer of a signers file, next to the ssh-ed25519 lines:
         <principal> namespaces="<ns>[,<ns>...]" mldsa87 <base64 of the 2592-byte public key> [comment]
 
+The shape of a signature text, the one grammar every verifier keeps (this module, agent/src/sig.rs, BASH_VERIFY's sf_sig_split, which
+storageforge-run and the sfnet-directory step use, and the roaming peer's pull script, which runs SHAPE_PY itself):
+
+    - at most 16 KiB, and only printable ASCII, space, tab, CR and LF: anything else refuses the text
+    - lines end in LF; space, tab and CR at either end of a line are not read, so CRLF and indented lines are taken
+    - blank lines, then the SSH armor (its BEGIN line, base64 lines, its END line), then blank lines, then at most one ML-DSA armor
+      (its BEGIN line, base64 lines, its END line), then blank lines, and nothing else: no line of anything else before, between or
+      after, no block before the SSH one, no second SSH block or ML-DSA block, and a marker alone on its line
+    - each body is base64 once its spaces, tabs and CRs are taken out: the standard alphabet, padded with = at its end only, with
+      nothing after the last whole byte (it encodes back to the same text), and not empty
+
+The shape is checked first, whatever the signers name, so a text one verifier takes is one every verifier takes. Only what is inside
+the ML-DSA block is not read where no mldsa87 signer is pinned for the namespace.
+
 The rule a verifier keeps: the SSHSIG block verifies as it always did. When the signers name one or more mldsa87 keys for the
 namespace, exactly one ML-DSA block must be there too, for that namespace, with a public key byte-equal to one of those keys,
 verifying over M'. When they name none, an ML-DSA block is ignored. The whole text is at most 16 KiB. Either half alone is not
@@ -40,7 +54,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import mldsa
@@ -118,41 +132,91 @@ def decode_block(body: str) -> tuple[str, bytes, bytes]:
     return namespace, fields[1], fields[2]
 
 
+# The grammar of a signature text (the module doc), as Python source: this module runs it, and the roaming peer's pull script carries
+# it word for word (sfnet.mirror_pull_script), so the two cannot drift. Standard library only. sig_shape(text) gives the SSH body and
+# the ML-DSA body (None where there is no block), each base64 with its whitespace taken out, or raises ValueError with the reason.
+SHAPE_PY = r'''
+def sig_shape(text):
+    import base64
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("latin-1")
+    marks = {"ssh": ("-----BEGIN SSH SIGNATURE-----", "-----END SSH SIGNATURE-----", "the SSH signature"),
+             "pq": ("-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----", "-----END STORAGEFORGE MLDSA87 SIGNATURE-----", "the ML-DSA-87 block")}
+    if len(text.encode("utf-8", "replace")) > 16384:
+        raise ValueError("the signature text is over 16 KiB")
+    if any(not (" " <= c <= "~" or c in "\t\r\n") for c in text):
+        raise ValueError("the signature text holds a character that is not printable ASCII")
+    alphabet = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+    state, bodies = "before", {"ssh": [], "pq": []}
+    for line in text.split("\n"):
+        s = line.strip(" \t\r")
+        if state in ("ssh", "pq"):
+            if s == marks[state][1]:
+                state = "between" if state == "ssh" else "after"
+                continue
+            body = s.replace(" ", "").replace("\t", "").replace("\r", "")
+            if not set(body) <= alphabet:
+                raise ValueError(f"a line inside {marks[state][2]} is not base64")
+            bodies[state].append(body)
+        elif not s:
+            continue
+        elif state == "before" and s == marks["ssh"][0]:
+            state = "ssh"
+        elif state == "between" and s == marks["pq"][0]:
+            state = "pq"
+        elif state == "before":
+            raise ValueError("the ML-DSA-87 block comes before the SSH signature" if s == marks["pq"][0] else "there is something before the SSH signature")
+        elif state == "between":
+            raise ValueError("the signature text holds more than one SSH signature" if s == marks["ssh"][0]
+                             else "there is something after the SSH signature that is not an ML-DSA-87 block")
+        else:
+            raise ValueError("the signature text holds more than one ML-DSA-87 block" if s == marks["pq"][0]
+                             else "there is something after the ML-DSA-87 block")
+    if state == "before":
+        raise ValueError("the signature text holds no SSH signature")
+    if state in ("ssh", "pq"):
+        raise ValueError(f"{marks[state][2]} has no END line")
+    out = []
+    for kind in ("ssh", "pq"):
+        body = "".join(bodies[kind])
+        if kind == "pq" and state != "after":
+            out.append(None)
+            continue
+        try:
+            raw = base64.b64decode(body, validate=True)
+        except ValueError:
+            raw = b""
+        if not raw or base64.b64encode(raw).decode() != body:
+            raise ValueError(f"{marks[kind][2]} is not base64 (canonical: padded once, at its end)")
+        out.append(body)
+    return out[0], out[1]
+'''
+_shape_ns: dict = {}
+exec(compile(SHAPE_PY, f'{__file__}:SHAPE_PY', 'exec'), _shape_ns)
+sig_shape = _shape_ns['sig_shape']
+
+
+def armor_ssh(body: str) -> str:
+    """The SSH armor of a base64 body, wrapped at 70 columns, as ssh-keygen writes it: what ssh-keygen is given, so that it reads the
+    signature this module checked the shape of and nothing else."""
+    return SSH_BEGIN + '\n' + ''.join(body[i:i + 70] + '\n' for i in range(0, len(body), 70)) + SSH_END + '\n'
+
+
 @dataclass
 class Parts:
-    """What a signature text holds: its SSHSIG block (the markers included), how many there were, the base64 body of each ML-DSA
-    block, and whether the ML-DSA armor was broken (a marker without its pair, or one block inside another)."""
-    ssh: str | None = None
-    ssh_count: int = 0
-    blocks: list[str] = field(default_factory=list)
-    broken: bool = False
+    """What a signature text holds, once its shape passed: the SSH signature armored again (for ssh-keygen), and the base64 body of
+    the ML-DSA block, or None where there is none."""
+    ssh: str
+    pq: str | None = None
 
 
-def split(text: str) -> Parts:
-    """The blocks of a signature text. Never raises: what it holds is judged by the verifier, which may ignore the ML-DSA part."""
-    out, cur, kind = Parts(), [], None
-    for line in str(text or '').splitlines():
-        s = line.strip()
-        if s == SSH_BEGIN:
-            out.ssh_count += 1
-        if s in (SSH_BEGIN, BEGIN, SSH_END, END):
-            if kind == 'pq' and s != END:
-                out.broken = True                   # anything but its end inside an ML-DSA block
-            elif kind is None and s == END:
-                out.broken = True                   # an end with no beginning
-            elif kind == 'ssh' and s in (BEGIN, END):
-                out.broken = True
-            if kind == 'ssh' and s == SSH_END and out.ssh is None:
-                out.ssh = '\n'.join(cur + [s]) + '\n'
-            elif kind == 'pq' and s == END:
-                out.blocks.append(''.join(cur))
-            kind = {SSH_BEGIN: 'ssh', BEGIN: 'pq'}.get(s)
-            cur = [s] if s == SSH_BEGIN else []
-        elif kind is not None:
-            cur.append(s)
-    if kind == 'pq':
-        out.broken = True                           # a beginning with no end
-    return out
+def split(text) -> Parts:
+    """The two blocks of a signature text, by the grammar (sig_shape). PQSignError says why the shape is refused."""
+    try:
+        ssh, pq = sig_shape(str(text or '') if not isinstance(text, (bytes, bytearray)) else text)
+    except ValueError as exc:
+        raise PQSignError(str(exc)) from None
+    return Parts(armor_ssh(ssh), pq)
 
 
 # ── keys and signer lines ───────────────────────────────────────────
@@ -315,25 +379,23 @@ def load_seed(path) -> LocalSigner:
 
 
 # ── verifying ───────────────────────────────────────────────────────
-def verify_mldsa(data: bytes, text: str, signers, namespace: str, principal: str | None = None) -> str | None:
-    """The ML-DSA half of the rule. None: the signers name no mldsa87 key for namespace, and any block is ignored. Otherwise the
-    principal of the signer whose key made the one block, or PQSignError. principal: only that signer's keys are taken."""
+def verify_mldsa(data: bytes, text: str, signers, namespace: str) -> str | None:
+    """The ML-DSA half of the rule, after the shape of the text (split). None: the signers name no mldsa87 key for namespace, and
+    what is inside the block is not read. Otherwise the principal of the signer whose key made the one block, or PQSignError. Any
+    mldsa87 signer of the namespace may have made it, whatever principal the SSH half was checked for: the rule, and the agent, are so."""
     if len(str(text or '').encode()) > MAX_TEXT:
         raise PQSignError('the signature text is over 16 KiB')
+    parts = split(text)
     sig = signers if isinstance(signers, Signers) else parse_signers(signers)
     mine = sig.for_namespace(namespace)
     if not mine:
         return None
-    parts = split(text)
-    if parts.broken:
-        raise PQSignError('the ML-DSA block is broken: a marker without its pair')
-    if len(parts.blocks) != 1:
-        raise PQSignError('a post-quantum (ML-DSA-87) signature is required here, and there is none' if not parts.blocks
-                          else f'the signature text holds {len(parts.blocks)} ML-DSA blocks, and may hold one')
-    ns, public, signature = decode_block(parts.blocks[0])
+    if parts.pq is None:
+        raise PQSignError('a post-quantum (ML-DSA-87) signature is required here, and there is none')
+    ns, public, signature = decode_block(parts.pq)
     if ns != namespace:
         raise PQSignError(f'the ML-DSA signature is for {ns}, not {namespace}')
-    match = [s for s in mine if s.public == public and (principal is None or s.principal == principal)]
+    match = [s for s in mine if s.public == public]
     if not match:
         raise PQSignError('the ML-DSA signature is by a key that is not among the signers')
     try:
@@ -376,14 +438,12 @@ def verify(data: bytes, text: str, signers_text: str, namespace: str, principal:
     for it. PQSignError says why not."""
     if not text or len(str(text).encode()) > MAX_TEXT:
         raise PQSignError('no signature' if not text else 'the signature text is over 16 KiB')
+    parts = split(text)                    # the shape first, whatever the signers name: as the agent and the hosts check it
     sig = parse_signers(signers_text)
-    parts = split(text)
-    if parts.ssh is None or parts.ssh_count != 1:
-        raise PQSignError('the signature text holds no SSH signature' if parts.ssh is None else 'the signature text holds more than one SSH signature')
     who = ssh_verify(bytes(data), parts.ssh, sig.ssh, namespace, principal)
     if who is None:
         raise PQSignError('the Ed25519 (SSH) signature does not verify with any of the signers')
-    verify_mldsa(bytes(data), text, sig, namespace, principal)
+    verify_mldsa(bytes(data), text, sig, namespace)
     return who
 
 
@@ -466,19 +526,62 @@ def verifiers(conn) -> list[dict]:
 
 
 # ── the same check in bash, for hosts ───────────────────────────────
+# sf_sig_split SIGS DIR: the shape of the signature text in the file SIGS, by the grammar in the module doc, as sig_shape checks it.
+# 0: DIR/sig.ssh holds the SSH signature armored again (what ssh-keygen is given, so it reads nothing this did not check), and
+# DIR/sig.pq the base64 of the ML-DSA block, when there is one. 1: the shape is refused, and why is on stdout.
 # sf_mldsa_verify SIGS DATA PUB NS DIR [OPENSSL]: the one ML-DSA-87 block of the signature text in the file SIGS, checked over the file
 # DATA for the namespace NS against the key pinned in the file PUB (base64 of the raw key, one line). DIR is a private folder for
 # its work files. 0: it verifies. 1: it does not, and why is on stdout. 2: this openssl cannot verify ML-DSA-87 (3.5 or later can).
 # M' is built in a file, since bash cannot hold a NUL, with openssl dgst. The header the block must start with is built from the
 # pinned key, so one comparison checks the namespace and the key. It holds no apostrophe, as no change-plan text may.
 BASH_VERIFY = r"""
-sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} n e head
+sf_sig_split() { local sigs=$1 d=$2 at=before line t body ssh="" pq=""
+  local sb="-----BEGIN SSH SIGNATURE-----" se="-----END SSH SIGNATURE-----"
+  local pb="-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----" pe="-----END STORAGEFORGE MLDSA87 SIGNATURE-----"
+  rm -f -- "$d/sig.ssh" "$d/sig.pq"
+  if [[ $(wc -c <"$sigs") -gt 16384 ]]; then echo "is over 16 KiB"; return 1; fi
+  if [[ $(LC_ALL=C tr -d "\t\r\n -~" <"$sigs" | wc -c) -ne 0 ]]; then echo "holds a character that is not printable ASCII"; return 1; fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    t=${line#"${line%%[![:space:]]*}"}; t=${t%"${t##*[![:space:]]}"}
+    case $at in
+      ssh|pq)
+        if [[ $at == ssh && $t == "$se" ]]; then at=between; continue; fi
+        if [[ $at == pq && $t == "$pe" ]]; then at=after; continue; fi
+        body=${t//[[:space:]]/}
+        if [[ ! $body =~ ^[A-Za-z0-9+/=]*$ ]]; then echo "has a line inside a block that is not base64"; return 1; fi
+        if [[ $at == ssh ]]; then ssh+=$body; else pq+=$body; fi ;;
+      *)
+        [[ -z $t ]] && continue
+        if [[ $at == before && $t == "$sb" ]]; then at=ssh
+        elif [[ $at == between && $t == "$pb" ]]; then at=pq
+        elif [[ $at == before && $t == "$pb" ]]; then echo "has the ML-DSA-87 block before the SSH signature"; return 1
+        elif [[ $at == before ]]; then echo "has something before the SSH signature"; return 1
+        elif [[ $at == between && $t == "$sb" ]]; then echo "holds more than one SSH signature"; return 1
+        elif [[ $at == between ]]; then echo "has something after the SSH signature that is not an ML-DSA-87 block"; return 1
+        elif [[ $t == "$pb" ]]; then echo "holds more than one ML-DSA-87 block"; return 1
+        else echo "has something after the ML-DSA-87 block"; return 1; fi ;;
+    esac
+  done <"$sigs"
+  case $at in
+    before) echo "holds no SSH signature"; return 1 ;;
+    ssh|pq) echo "has a block with no END line"; return 1 ;;
+  esac
+  for body in "$ssh" ${pq:+"$pq"}; do
+    if [[ -z $body || $((${#body} % 4)) -ne 0 || $(printf "%s" "$body" | base64 -d 2>/dev/null | base64 -w0) != "$body" ]]; then
+      echo "has a block that is not base64 (canonical: padded once, at its end)"; return 1
+    fi
+  done
+  if [[ $at == after && -z $pq ]]; then echo "has a block that is not base64 (canonical: padded once, at its end)"; return 1; fi
+  printf "%s\n%s\n%s\n" "$sb" "$ssh" "$se" >"$d/sig.ssh"
+  if [[ $at == after ]]; then printf "%s" "$pq" >"$d/sig.pq"; fi
+  return 0
+}
+sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} head why
   "$ossl" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
   if [[ ! $ns =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$ ]]; then echo "names no namespace"; return 1; fi
-  n=$(grep -c -x -- "-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----" "$sigs" || true)
-  e=$(grep -c -x -- "-----END STORAGEFORGE MLDSA87 SIGNATURE-----" "$sigs" || true)
-  if [[ $n != 1 || $e != 1 ]]; then echo "is missing: the text holds ${n:-0} ML-DSA-87 blocks, and must hold one"; return 1; fi
-  if ! sed -n "/^-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----$/,/^-----END STORAGEFORGE MLDSA87 SIGNATURE-----$/p" "$sigs" | sed "1d;\$d" | tr -d "\n\r" | base64 -d >"$d/pq.blk" 2>/dev/null; then
+  if ! why=$(sf_sig_split "$sigs" "$d"); then echo "is refused: the signature text $why"; return 1; fi
+  if [[ ! -f $d/sig.pq ]]; then echo "is missing: the text holds no ML-DSA-87 block, and must hold one"; return 1; fi
+  if ! base64 -d <"$d/sig.pq" >"$d/pq.blk" 2>/dev/null; then
     echo "does not decode"; return 1
   fi
   if ! base64 -d <"$pub" >"$d/pq.raw" 2>/dev/null || [[ $(wc -c <"$d/pq.raw") -ne 2592 ]]; then echo "cannot be checked: the pinned key is not an ML-DSA-87 key"; return 1; fi
@@ -537,7 +640,7 @@ def _verify(args) -> int:
         data = f.read()
     try:
         who = verify(data, text, signers, args.namespace, args.principal)
-        pq = verify_mldsa(data, text, signers, args.namespace, args.principal)
+        pq = verify_mldsa(data, text, signers, args.namespace)
     except PQSignError as exc:
         print(f'refused: {exc}', file=sys.stderr)
         return 1

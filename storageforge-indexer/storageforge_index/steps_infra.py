@@ -1539,10 +1539,12 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
   if ! { printf "%s" "$rec" | base64 -d >"$w/rec" && printf "%s" "$payload" | base64 -d >"$w/payload" && printf "%s" "$sig" | base64 -d >"$w/sig"; }; then
     rm -rf -- "$w"; conflict "the signed directory did not decode: nothing is written"; return 0
   fi
+  if ! why=$(sf_sig_split "$w/sig" "$w"); then
+    rm -rf -- "$w"; conflict "the signature text of the directory $why: nothing is written"; return 0
+  fi
   if command -v ssh-keygen >/dev/null; then
     printf "sfnet %s\n" "$signer" >"$w/allowed"
-    sed -n "/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/p" "$w/sig" >"$w/ssh.sig"
-    if ! ssh-keygen -Y verify -f "$w/allowed" -I sfnet -n storageforge-sfnet-directory -s "$w/ssh.sig" <"$w/payload" >/dev/null 2>&1; then
+    if ! ssh-keygen -Y verify -f "$w/allowed" -I sfnet -n storageforge-sfnet-directory -s "$w/sig.ssh" <"$w/payload" >/dev/null 2>&1; then
       rm -rf -- "$w"; conflict "the directory does not verify with the controller signing key: nothing is written"; return 0
     fi
   else info "ssh-keygen is not here, so the copy is not checked on this host: a roaming peer checks it when it reads it"; fi

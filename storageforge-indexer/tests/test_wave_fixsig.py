@@ -1,0 +1,165 @@
+"""The signature fixes of the post-quantum re-audit (package fixsig): one grammar for the signature text, kept the same by every
+verifier, and the findings about signatures around it.
+
+Real crypto throughout: Python's cryptography, the agent's verifier built with cargo (the sigcheck example), the real ssh-keygen and
+the real openssl (4.1.1 here) for the bash of the hosts, beside a stand-in openssl with no ML-DSA where a host cannot check one."""
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import test_wave_pqsign as wpq  # noqa: E402  (the vector builder, the keys and the stand-in openssl)
+import test_wave_pqsign_rs as wrs  # noqa: E402  (the agent's verifier, built once)
+from storageforge_index import pqsign, sfnet  # noqa: E402
+
+PY_VECTORS = HERE / 'vectors' / 'pqsign'
+RS_VECTORS = HERE / 'vectors' / 'pqsign-rs'
+CARGO = shutil.which('cargo')
+
+
+def vector_cases() -> list[dict]:
+    """Every committed case of both vector sets, as (name, signers, namespace, message, signature bytes, expected)."""
+    out = []
+    for name in json.loads((PY_VECTORS / 'index.json').read_text())['cases']:
+        c = json.loads((PY_VECTORS / f'{name}.json').read_text())
+        out.append({'name': f'pqsign/{name}', 'signers': c['signers'], 'namespace': c['namespace'], 'message': base64.b64decode(c['message_b64']),
+                    'signature': c['signature'].encode('utf-8'), 'expected': c['verdict'], 'signers_grammar': bool(c.get('signers_grammar'))})
+    for d in sorted(p for p in RS_VECTORS.iterdir() if p.is_dir()):
+        out.append({'name': f'pqsign-rs/{d.name}', 'signers': (d / 'signers').read_text(), 'namespace': (d / 'namespace').read_text(),
+                    'message': (d / 'message').read_bytes(), 'signature': (d / 'signature').read_bytes(),
+                    'expected': (d / 'expected').read_text().strip(), 'signers_grammar': False})
+    return out
+
+
+def host_pins(signers: str, namespace: str) -> tuple[str, list[str]]:
+    """What a host pins, read from a well-formed signers file without pqsign: its ssh-ed25519 lines (allowed_signers) and the base64
+    of each mldsa87 key for the namespace (mldsa87.pub). Hosts never read a signers file; their setup writes these two."""
+    ssh, pq = [], []
+    for line in signers.splitlines():
+        w = line.split()
+        if len(w) >= 4 and w[2] == 'ssh-ed25519':
+            ssh.append(line + '\n')
+        elif len(w) >= 4 and w[2] == 'mldsa87' and namespace in w[1].removeprefix('namespaces="').rstrip('"').split(','):
+            pq.append(w[3])
+    return ''.join(ssh), pq
+
+
+BASH_HARNESS = pqsign.BASH_VERIFY + r"""
+# the runner's order: the shape, the SSH signature with ssh-keygen, then the ML-DSA block against each key pinned for the namespace
+c=$1 w=$2 ossl=${3:-openssl}
+why=$(sf_sig_split "$c/signature" "$w") || { echo "shape: $why"; exit 1; }
+names=$(ssh-keygen -Y find-principals -f "$c/allowed" -n "$(cat "$c/namespace")" -s "$w/sig.ssh" 2>/dev/null) || { echo "no principal"; exit 1; }
+ok=
+for n in $names; do
+  if ssh-keygen -Y verify -f "$c/allowed" -I "$n" -n "$(cat "$c/namespace")" -s "$w/sig.ssh" <"$c/message" >/dev/null 2>&1; then ok=$n; break; fi
+done
+[[ -n $ok ]] || { echo "ssh: does not verify"; exit 1; }
+shopt -s nullglob
+pubs=("$c"/pub.*)
+((${#pubs[@]})) || { echo "accept $ok"; exit 0; }
+for p in "${pubs[@]}"; do
+  why=$(sf_mldsa_verify "$c/signature" "$c/message" "$p" "$(cat "$c/namespace")" "$w" "$ossl"); rc=$?
+  ((rc == 0)) && { echo "accept $ok"; exit 0; }
+  ((rc == 2)) && { echo "openssl cannot"; exit 2; }
+done
+echo "mldsa: $why"; exit 1
+"""
+
+
+def write_case(d: Path, case: dict) -> None:
+    d.mkdir(parents=True)
+    ssh, pq = host_pins(case['signers'], case['namespace'])
+    (d / 'signers').write_text(case['signers'])
+    (d / 'allowed').write_text(ssh)
+    (d / 'namespace').write_text(case['namespace'])
+    (d / 'message').write_bytes(case['message'])
+    (d / 'signature').write_bytes(case['signature'])
+    for i, k in enumerate(pq):
+        (d / f'pub.{i}').write_text(k + '\n')
+
+
+def python_verdict(case: dict) -> str:
+    try:
+        pqsign.verify(case['message'], case['signature'].decode('utf-8'), case['signers'], case['namespace'])
+        return 'accept'
+    except pqsign.PQSignError:
+        return 'refuse'
+
+
+def rust_verdict(d: Path) -> str:
+    p = subprocess.run([str(wrs.sigcheck()), str(d / 'signers'), (d / 'namespace').read_text(), str(d / 'message'), str(d / 'signature')],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode in (0, 1), p.stderr
+    return 'accept' if p.returncode == 0 else 'refuse'
+
+
+def bash_verdict(d: Path, work: Path) -> str:
+    work.mkdir()
+    p = subprocess.run(['bash', '-c', BASH_HARNESS, 'harness', str(d), str(work)], capture_output=True, text=True, timeout=60)
+    assert p.returncode in (0, 1), p.stdout + p.stderr
+    return 'accept' if p.returncode == 0 else 'refuse'
+
+
+def pull_verdict(case: dict, d: Path, work: Path) -> str:
+    """The roaming peer's check: the grammar and mldsa_ok the pull script carries, run as it runs them, with ssh-keygen between."""
+    work.mkdir()
+    g: dict = {}
+    exec('import subprocess, sys\n' + pqsign.SHAPE_PY + sfnet._PULL_MLDSA, g)        # noqa: S102  (the script's own text)
+    _, pins = host_pins(case['signers'], case['namespace'])
+    try:
+        ssh_b64, pq_b64 = g['sig_shape'](case['signature'].decode('utf-8'))
+    except ValueError:
+        return 'refuse'
+    (work / 'ssh.sig').write_text(pqsign.SSH_BEGIN + '\n' + ssh_b64 + '\n' + pqsign.SSH_END + '\n')
+    found = subprocess.run(['ssh-keygen', '-Y', 'find-principals', '-f', str(d / 'allowed'), '-n', case['namespace'], '-s', str(work / 'ssh.sig')],
+                           capture_output=True, text=True)
+    if found.returncode != 0 or not any(subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(d / 'allowed'), '-I', n, '-n', case['namespace'],
+                                                        '-s', str(work / 'ssh.sig')], input=case['message'], capture_output=True).returncode == 0
+                                        for n in found.stdout.split()):
+        return 'refuse'
+    try:
+        g['mldsa_ok'](pq_b64, case['message'].decode('latin-1'), pins, case['namespace'], work)
+    except SystemExit:
+        return 'refuse'
+    return 'accept'
+
+
+@unittest.skipUnless(CARGO and wpq.MLDSA_OPENSSL, 'needs cargo for the agent and openssl 3.5 or later for the hosts')
+class OneGrammar(unittest.TestCase):
+    """sig-2 and block-before-ssh: every case of both vector sets gets the same verdict from Python, the agent, the bash a host runs
+    (storageforge-run's order: sf_sig_split, ssh-keygen, sf_mldsa_verify) and a roaming peer's pull script."""
+
+    def setUp(self):
+        wrs.sigcheck()
+        self.tmp = Path(tempfile.mkdtemp(prefix='fixsig-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_every_vector_gets_one_verdict_from_every_verifier(self):
+        cases = vector_cases()
+        self.assertGreater(len([c for c in cases if c['name'].startswith('pqsign/shape-')]), 15)
+        for i, case in enumerate(cases):
+            with self.subTest(case['name']):
+                d = self.tmp / f'c{i}'
+                write_case(d, case)
+                got = {'python': python_verdict(case), 'rust': rust_verdict(d)}
+                if not case['signers_grammar']:          # hosts and peers pin keys their setup wrote, and read no signers file
+                    got['bash'] = bash_verdict(d, self.tmp / f'b{i}')
+                    if case['message'].isascii():        # the pull script signs a directory's JSON text
+                        got['pull'] = pull_verdict(case, d, self.tmp / f'p{i}')
+                self.assertEqual(set(got.values()), {case['expected']}, got)
+
+    def test_the_pull_script_carries_the_grammar_word_for_word(self):
+        script = sfnet.mirror_pull_script(['https://c.example/sfnet/directory.json'], ['ssh-ed25519 AAAA'], mldsa_signers=[pqsign.public_line(b'\x01' * 2592)])
+        self.assertIn(pqsign.SHAPE_PY.strip(), script)
+        self.assertIn(sfnet._PULL_MLDSA.strip(), script)
+
+
+if __name__ == '__main__':
+    unittest.main()

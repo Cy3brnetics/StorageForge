@@ -12,6 +12,17 @@
 //! one is listed for a namespace, a signature for it is the SSH signature and, after it, exactly one ML-DSA-87 block by one of those
 //! keys, and both have to verify: a flaw in the young lattice maths or in ed25519 alone then lets nobody sign. Where none is listed,
 //! an ML-DSA-87 block is not read, so a host set up before them goes on working as it did.
+//!
+//! The shape of a signature text is one grammar, kept the same by every verifier (here, storageforge_index/pqsign.py, the bash of
+//! storageforge-run and the sfnet-directory step, the roaming peer's pull script; docs/security.md, "Post-quantum signatures"):
+//! - at most MAX_SIGNATURE bytes, and only printable ASCII, space, tab, CR and LF;
+//! - lines end in LF, and space, tab and CR at either end of a line are not read (so CRLF and indented lines are taken);
+//! - blank lines, the SSH armor, blank lines, at most one ML-DSA-87 armor, blank lines, and nothing else: each marker alone on its
+//!   line, no block before the SSH one, no second block of either kind, no other line before, between or after;
+//! - each body is base64 once its spaces, tabs and CRs are taken out: the standard alphabet, padded once at its end, nothing after
+//!   the last whole byte (it encodes back to the same text), not empty.
+//!
+//! The shape is checked first, whatever the signers name; what is inside the ML-DSA-87 block is read only where a key is pinned.
 
 use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NOPAD};
 use base64::Engine;
@@ -238,24 +249,64 @@ fn signed_data(namespace: &str, hash_name: &[u8], digest: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The SSH signature's armored body and the body of the ML-DSA-87 block after it, if there is one. Nothing else may be in the text:
-/// no block before the SSH signature, no second ML-DSA-87 block (no honest signer makes one), and nothing between or after them.
-fn split(armored: &str) -> Result<(&str, Option<&str>), Refused> {
-    let rest = armored.trim().strip_prefix(BEGIN).ok_or(Refused("it is not an SSH signature"))?;
-    let end = rest.find(END).ok_or(Refused("it is not an SSH signature"))?;
-    let (body, rest) = (&rest[..end], rest[end + END.len()..].trim());
-    if rest.is_empty() {
-        return Ok((body, None));
+/// The base64 of a block's body, its spaces, tabs and CRs taken out, when it is canonical: what it decodes to encodes back to it.
+fn canonical(lines: &[&str], what: &'static str) -> Result<String, Refused> {
+    let body: String = lines.concat().chars().filter(|c| !matches!(c, ' ' | '\t' | '\r')).collect();
+    match B64.decode(&body) {
+        Ok(raw) if !raw.is_empty() && B64.encode(&raw) == body => Ok(body),
+        _ => Err(Refused(what)),
     }
-    let after = rest.strip_prefix(PQ_BEGIN).ok_or(Refused("there is something after the SSH signature that is not an ML-DSA-87 signature"))?;
-    let end = after.find(PQ_END).ok_or(Refused("the ML-DSA-87 signature is malformed"))?;
-    if after[end + PQ_END.len()..].trim().starts_with(PQ_BEGIN) {
-        return Err(Refused("there is more than one ML-DSA-87 signature"));
+}
+
+/// The SSH signature's base64 and the ML-DSA-87 block's after it, if there is one, by the grammar in the module docs. Nothing else
+/// may be in the text: no block before the SSH signature, no second block of either kind (no honest signer makes one), and nothing
+/// between or after them.
+fn split(armored: &str) -> Result<(String, Option<String>), Refused> {
+    if armored.bytes().any(|b| !(b == b'\t' || b == b'\r' || b == b'\n' || (b' '..=b'~').contains(&b))) {
+        return Err(Refused("the signature holds a character that is not printable ASCII"));
     }
-    if !after[end + PQ_END.len()..].trim().is_empty() {
-        return Err(Refused("there is something after the ML-DSA-87 signature"));
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Before,
+        Ssh,
+        Between,
+        Pq,
+        After,
     }
-    Ok((body, Some(&after[..end])))
+    let (mut at, mut ssh, mut pq) = (At::Before, Vec::new(), Vec::new());
+    for line in armored.split('\n') {
+        let s = line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+        match at {
+            At::Ssh | At::Pq => {
+                let end = if at == At::Ssh { END } else { PQ_END };
+                if s == end {
+                    at = if at == At::Ssh { At::Between } else { At::After };
+                } else if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/= \t\r".contains(&b)) {
+                    return Err(Refused(if at == At::Ssh { "a line inside the SSH signature is not base64" } else { "a line inside the ML-DSA-87 signature is not base64" }));
+                } else if at == At::Ssh {
+                    ssh.push(s);
+                } else {
+                    pq.push(s);
+                }
+            }
+            _ if s.is_empty() => {}
+            At::Before if s == BEGIN => at = At::Ssh,
+            At::Between if s == PQ_BEGIN => at = At::Pq,
+            At::Before if s == PQ_BEGIN => return Err(Refused("the ML-DSA-87 signature comes before the SSH signature")),
+            At::Before => return Err(Refused("there is something before the SSH signature")),
+            At::Between if s == BEGIN => return Err(Refused("there is more than one SSH signature")),
+            At::Between => return Err(Refused("there is something after the SSH signature that is not an ML-DSA-87 signature")),
+            At::After if s == PQ_BEGIN => return Err(Refused("there is more than one ML-DSA-87 signature")),
+            At::After => return Err(Refused("there is something after the ML-DSA-87 signature")),
+        }
+    }
+    match at {
+        At::Before => Err(Refused("it is not an SSH signature")),
+        At::Ssh => Err(Refused("the SSH signature has no END line")),
+        At::Pq => Err(Refused("the ML-DSA-87 signature is malformed")),
+        At::Between => Ok((canonical(&ssh, "the signature is not base64")?, None)),
+        At::After => Ok((canonical(&ssh, "the signature is not base64")?, Some(canonical(&pq, "the ML-DSA-87 signature is not base64")?))),
+    }
 }
 
 /// The ML-DSA-87 half: when `signers` hold an ML-DSA-87 key for `namespace`, the block must be there, be for this namespace, carry
@@ -266,8 +317,7 @@ fn verify_pq(signers: &Signers, namespace: &str, message: &[u8], block: Option<&
         return Ok(());
     }
     let block = block.ok_or(Refused("the ML-DSA-87 signature this needs is missing"))?;
-    let b64: String = block.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let raw = B64.decode(b64).map_err(|_| Refused("the ML-DSA-87 signature is not base64"))?;
+    let raw = B64.decode(block).map_err(|_| Refused("the ML-DSA-87 signature is not base64"))?;
     let bad = Refused("the ML-DSA-87 signature is malformed");
     let mut b = Blob(&raw);
     if b.take(PQ_MAGIC.len()) != Some(PQ_MAGIC) {
@@ -298,8 +348,7 @@ pub fn verify<'a>(signers: &'a Signers, namespace: &str, message: &[u8], armored
         return Err(Refused("the signature is too large"));
     }
     let (body, pq_block) = split(armored)?;
-    let b64: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let raw = B64.decode(b64).map_err(|_| Refused("the signature is not base64"))?;
+    let raw = B64.decode(body).map_err(|_| Refused("the signature is not base64"))?;
     let mut b = Blob(&raw);
     let bad = Refused("the signature is malformed");
     if b.take(6) != Some(b"SSHSIG") || b.take(4) != Some(&[0, 0, 0, 1]) {
@@ -333,7 +382,7 @@ pub fn verify<'a>(signers: &'a Signers, namespace: &str, message: &[u8], armored
     verifying
         .verify_strict(&signed_data(namespace, hash_name, &digest), &Signature::from_bytes(&sig))
         .map_err(|_| Refused("the signature does not verify"))?;
-    verify_pq(signers, namespace, message, pq_block)?;
+    verify_pq(signers, namespace, message, pq_block.as_deref())?;
     Ok(signer)
 }
 
@@ -574,6 +623,60 @@ mod tests {
         // the cap is on the whole text
         let padded = format!("{ssh}{block}{}", " ".repeat(MAX_SIGNATURE));
         assert_eq!(verify(&trusted, NS_PLUGIN, b"m", &padded), Err(Refused("the signature is too large")));
+    }
+
+    #[test]
+    fn the_shape_of_the_text_is_the_one_grammar() {
+        let (ed, pq) = (key(15), PqKey::from_seed(7));
+        let trusted = both(&ed, &pq, NS_PLUGIN);
+        let ed_only = signers(&ed, NS_PLUGIN);
+        let ssh = sign(&ed, NS_PLUGIN, b"m");
+        let block = pq.block(NS_PLUGIN, b"m");
+        let good = format!("{ssh}{block}");
+        let ok = |text: &str| verify(&trusted, NS_PLUGIN, b"m", text).is_ok() && verify(&ed_only, NS_PLUGIN, b"m", text).is_ok();
+        // taken: CRLF, indented markers and lines, blank lines around and between, no newline at the end, spaces inside a body line
+        assert!(ok(&good));
+        assert!(ok(&good.replace('\n', "\r\n")));
+        assert!(ok(&good.lines().map(|l| format!("  {l}\t")).collect::<Vec<_>>().join("\n")));
+        assert!(ok(&format!("\n\n{ssh}\n \n{block}\n\n")));
+        assert!(ok(good.trim_end()));
+        let spaced = good.replacen(&good.lines().nth(1).unwrap()[..8], &format!("{} {}", &good.lines().nth(1).unwrap()[..4], &good.lines().nth(1).unwrap()[4..8]), 1);
+        assert!(ok(&spaced));
+        // refused, whatever the signers name: each is a reformatted good signature, never a forgery, and every verifier refuses it
+        let ssh_end = ssh.trim_end().strip_suffix(END).unwrap();
+        let pq_b64: String = block.lines().filter(|l| !l.starts_with("-----")).collect();
+        let tail = pq_b64.trim_end_matches('=');
+        let last = tail.chars().last().unwrap();
+        // the low bit of the last character before the padding is one of the bits after the last whole byte: the same bytes, not canonical
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let flipped = ALPHABET[ALPHABET.iter().position(|&c| c as char == last).unwrap() ^ 1] as char;
+        assert!(pq_b64.ends_with('='), "this block is padded");
+        let bumped = format!("{}{}{}", &tail[..tail.len() - 1], flipped, &pq_b64[tail.len()..]);
+        let lenient = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true));
+        assert_eq!(lenient.decode(&bumped).ok(), B64.decode(&pq_b64).ok(), "the same bytes");
+        let non_canonical = format!("{ssh}{PQ_BEGIN}\n{bumped}\n{PQ_END}\n");
+        let raw = B64.decode(&pq_b64).unwrap();
+        let mid_padded = format!("{ssh}{PQ_BEGIN}\n{}\n{}\n{PQ_END}\n", B64.encode(&raw[..1000]), B64.encode(&raw[1000..]));
+        for (name, bad) in [
+            ("junk between", format!("{ssh}hello\n{block}")),
+            ("junk after", format!("{good}hello\n")),
+            ("a second block", format!("{ssh}{block}  {PQ_BEGIN}\nAAAA\n  {PQ_END}\n")),
+            ("the block first", format!("{block}{ssh}")),
+            ("two ssh blocks", format!("{ssh}{ssh}{block}")),
+            ("ssh end and block begin on one line", format!("{ssh_end}{END}{PQ_BEGIN}\n{}", block.split_once('\n').unwrap().1)),
+            ("a marker with text after it", good.replace(PQ_END, &format!("{PQ_END} x"))),
+            ("a vertical tab", good.replacen('\n', "\u{b}\n", 3)),
+            ("a no-break space", good.replacen('\n', "\u{a0}\n", 3)),
+            ("a line separator", good.replacen('\n', "\u{2028}\n", 3)),
+            ("a form feed", good.replacen('\n', "\u{c}\n", 3)),
+            ("a non-canonical last character", non_canonical),
+            ("padding in the middle", mid_padded),
+            ("an empty block", format!("{ssh}{PQ_BEGIN}\n{PQ_END}\n")),
+            ("no end", format!("{ssh}{PQ_BEGIN}\n{}", &pq_b64[..80])),
+        ] {
+            assert!(verify(&ed_only, NS_PLUGIN, b"m", &bad).is_err(), "{name}");
+            assert!(verify(&trusted, NS_PLUGIN, b"m", &bad).is_err(), "{name}");
+        }
     }
 
     #[test]

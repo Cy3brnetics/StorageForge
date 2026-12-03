@@ -433,10 +433,11 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
 
 
 # The ML-DSA half of a directory's signature, checked by a roaming peer's pull script (mirror_pull_script) with the Python and
-# openssl it has: the block read apart with the standard library, the namespace and the key compared with the pinned ones, and the
-# signature over M' verified by openssl pkeyutl (OpenSSL 3.5 or later). An openssl without ML-DSA-87 leaves it unchecked, said so.
+# openssl it has: the block, as pqsign.sig_shape gave it, read apart with the standard library, the namespace and the key compared with
+# the pinned ones, and the signature over M' verified by openssl pkeyutl (OpenSSL 3.5 or later). An openssl without ML-DSA-87 leaves
+# it unchecked, said so.
 _PULL_MLDSA = r'''
-def mldsa_ok(sig, payload, pinned, ns, tmp):
+def mldsa_ok(pq, payload, pinned, ns, tmp):
     import base64, hashlib, struct
     if not pinned:
         return True
@@ -444,14 +445,9 @@ def mldsa_ok(sig, payload, pinned, ns, tmp):
     if have.returncode != 0 or "ML-DSA-87" not in have.stdout:
         print("openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can): the post-quantum signature is not checked", file=sys.stderr)
         return True
-    lines = [x.strip() for x in sig.splitlines()]
-    b, e = "-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----", "-----END STORAGEFORGE MLDSA87 SIGNATURE-----"
-    if lines.count(b) != 1 or lines.count(e) != 1 or lines.index(b) > lines.index(e):
-        sys.exit("the directory has no single post-quantum (ML-DSA-87) signature, and one is required")
-    try:
-        raw = base64.b64decode("".join(lines[lines.index(b) + 1:lines.index(e)]), validate=True)
-    except ValueError:
-        sys.exit("the post-quantum signature does not decode")
+    if pq is None:
+        sys.exit("the directory has no post-quantum (ML-DSA-87) signature, and one is required")
+    raw = base64.b64decode(pq)
     nsb = ns.encode()
     head = b"SFSIG1" + struct.pack(">I", len(nsb)) + nsb + struct.pack(">I", 2592)
     key = raw[len(head):len(head) + 2592]
@@ -512,12 +508,17 @@ def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTE
         '    sys.exit("not a StorageForge network directory")\n'
         'if doc["seq"] < min_seq or doc.get("expires", 0) <= time.time():\n'
         '    sys.exit("an expired directory, or one older than the last one taken")\n'
-        '# ssh-keygen is given the SSH signature alone\n'
-        'ssh_part = sig[sig.find("-----BEGIN SSH SIGNATURE-----"):sig.find("-----END SSH SIGNATURE-----") + 27] + "\\n"\n'
-        '(tmp / "dir.ssh.sig").write_text(ssh_part)\n'
+        '# the shape of the signature text first, by the grammar every verifier keeps (pqsign.SHAPE_PY, carried here word for word);\n'
+        '# then ssh-keygen is given the SSH signature alone, armored again\n'
+        + pqsign.SHAPE_PY.lstrip('\n')
+        + 'try:\n'
+        '    ssh_b64, pq_b64 = sig_shape(sig)\n'
+        'except ValueError as exc:\n'
+        '    sys.exit(f"the directory signature is refused: {exc}")\n'
+        '(tmp / "dir.ssh.sig").write_text("-----BEGIN SSH SIGNATURE-----\\n" + ssh_b64 + "\\n-----END SSH SIGNATURE-----\\n")\n'
         f'subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(tmp / "allowed"), "-I", "sfnet", "-n", {DIRECTORY_NS!r}, "-s", str(tmp / "dir.ssh.sig")], input=payload.encode(), check=True, stdout=subprocess.DEVNULL)\n'
         + _PULL_MLDSA.lstrip('\n')
-        + f'mldsa_ok(sig, payload, {pinned_pq!r}, {DIRECTORY_NS!r}, tmp)\n'
+        + f'mldsa_ok(pq_b64, payload, {pinned_pq!r}, {DIRECTORY_NS!r}, tmp)\n'
         'for p in doc.get("peers") or []:\n'
         '    if p.get("public_key") and p.get("endpoint"):\n'
         '        subprocess.run(["wg", "set", iface, "peer", p["public_key"], "endpoint", p["endpoint"]], check=False)\n'
