@@ -285,18 +285,79 @@ t_zfs_hold() { local snap=$1 tag=$2
   act "zfs hold $tag $snap" && try zfs hold -- "$tag" "$snap" && ok "held $snap with $tag"
 }
 
-t_disk_image() { local src=$1 dest=$2 fmt=${3:-qcow2} fix_boot=${4:-1} snap=""
+# The commands virt-customize runs inside the image, in the guest's /bin/sh. fstab first: a source that names a device (/dev/sda1,
+# /dev/nvme0n1p2) is not there under virtio, where disks are /dev/vdX, so each one this host can name by UUID becomes UUID=, when the
+# image holds that UUID. Then every installed kernel's initramfs gets the virtio drivers, whatever the appliance it is built in has:
+# dracut without hostonly, initramfs-tools through its modules file, mkinitcpio through MODULES, which autodetect never drops.
+sf_image_fix() { local fstab=$1 spec rest uuid pairs=""
+  if [[ -r $fstab ]]; then
+    while read -r spec rest; do
+      [[ $spec =~ ^/dev/(sd|hd|xvd|nvme)[A-Za-z0-9/_-]*$ ]] || continue
+      uuid=$(blkid -s UUID -o value -- "$spec" 2>/dev/null) || uuid=""
+      [[ $uuid =~ ^[A-Za-z0-9-]+$ ]] && pairs+="${pairs:+ }$spec=$uuid"
+    done <"$fstab"
+  fi
+  printf "pairs='%s'\n" "$pairs"
+  cat <<'FIX'
+for p in $pairs; do d=${p%%=*} u=${p#*=}
+  if blkid -U "$u" >/dev/null 2>&1; then sed -i -E "s#^([[:space:]]*)$d([[:space:]])#\1UUID=$u\2#" /etc/fstab && echo "sf-fstab: $d UUID=$u"; fi
+done
+[ -r /etc/fstab ] && awk '$1 ~ /^\/dev\/(sd|hd|xvd|nvme)/ {print "sf-fstab-left: " $1}' /etc/fstab
+if command -v dracut >/dev/null; then
+  dracut --regenerate-all -f --no-hostonly --add-drivers "virtio_blk virtio_scsi virtio_pci" || exit 4
+elif command -v update-initramfs >/dev/null; then
+  for m in virtio_blk virtio_scsi virtio_pci; do grep -qx "$m" /etc/initramfs-tools/modules 2>/dev/null || echo "$m" >>/etc/initramfs-tools/modules; done
+  update-initramfs -u -k all || exit 4
+elif command -v mkinitcpio >/dev/null; then
+  mkdir -p /etc/mkinitcpio.conf.d && echo "MODULES=(virtio_blk virtio_scsi virtio_pci)" >/etc/mkinitcpio.conf.d/sf-virtio.conf && mkinitcpio -P || exit 4
+else
+  echo "sf-no-initramfs-tool"; exit 3
+fi
+FIX
+}
+
+t_disk_image() { local src=$1 dest=$2 fmt=${3:-qcow2} fix_boot=${4:-1} snap="" ext="" thin=0
   [[ $src == /dev/* ]] || { conflict "source device must be a /dev/ path: $src"; return 0; }
   [[ -e $dest ]] && { ok "disk image $dest already exists"; return 0; }
   command -v qemu-img >/dev/null || { conflict "qemu-img is not installed"; return 0; }
-  if ((!APPLY)); then missing "would image snapshot of $src into $dest ($fmt, fix_boot=$fix_boot)"; return 0; fi
-  act "capture $src into $dest ($fmt)" || return 0
+  if [[ $fix_boot == 1 ]] && ! command -v virt-customize >/dev/null; then
+    missing "virt-customize (guestfs-tools; libguestfs-tools on Debian and Ubuntu), which fixes the image up to boot as a VM: install it, or image without the fix"
+    return 0
+  fi
   if command -v lvs >/dev/null && lvs --noheadings -o lv_name -- "$src" >/dev/null 2>&1; then
     # the snapshot lives in the volume group of the source, whatever path (/dev/mapper/...) it was named by
-    local vg lv
-    read -r vg lv < <(lvs --noheadings -o vg_name,lv_name -- "$src")
+    local vg lv size pool esize efree want floor
+    read -r vg lv size pool < <(lvs --noheadings --units b --nosuffix -o vg_name,lv_name,lv_size,pool_lv -- "$src")
     snap="/dev/$vg/${lv}-sf-img-$STAMP"
-    try lvcreate -s -L 1G -n "${snap##*/}" -- "$src" >/dev/null || return 0
+    if [[ -n $pool ]]; then
+      thin=1
+      info "a thin snapshot of $vg/$lv, in its pool $pool"
+    else
+      # a copy-on-write snapshot holds what is written to the volume while it is read: a fifth of the volume, at least 1 GiB,
+      # at most what the volume group has free. A snapshot that fills up is dropped and the copy fails, so less than 1 GiB is refused
+      read -r esize efree < <(vgs --noheadings --units b --nosuffix -o vg_extent_size,vg_free_count -- "$vg")
+      size=${size%%.*} esize=${esize%%.*} efree=${efree%%.*}
+      [[ $size =~ ^[0-9]+$ && $esize =~ ^[1-9][0-9]*$ && $efree =~ ^[0-9]+$ ]] || { conflict "could not read the size of $vg/$lv or the room in $vg"; return 0; }
+      floor=$(( (1073741824 + esize - 1) / esize ))
+      want=$(( (size / 5 + esize - 1) / esize ))
+      ((want < floor)) && want=$floor
+      if ((efree < floor)); then
+        conflict "volume group $vg has $(human $((efree * esize))) free: a snapshot of $lv needs at least 1 GiB while it is read. Free room in $vg, or image the volume while nothing uses it"
+        return 0
+      fi
+      ((want > efree)) && want=$efree
+      ext=$want
+      info "snapshot of $(human $((want * esize))) for $vg/$lv ($(human "$size")), of $(human $((efree * esize))) free in $vg"
+    fi
+  fi
+  if ((!APPLY)); then missing "would image ${snap:+a snapshot of }$src into $dest ($fmt, fix_boot=$fix_boot)"; return 0; fi
+  act "capture $src into $dest ($fmt)" || return 0
+  if [[ -n $snap ]]; then
+    if ((thin)); then
+      try lvcreate -s -kn -n "${snap##*/}" -- "$src" >/dev/null || return 0
+    else
+      try lvcreate -s -l "$ext" -n "${snap##*/}" -- "$src" >/dev/null || return 0
+    fi
     src=$snap
   fi
   mkdir -p "$(dirname -- "$dest")"
@@ -307,8 +368,24 @@ t_disk_image() { local src=$1 dest=$2 fmt=${3:-qcow2} fix_boot=${4:-1} snap=""
   fi
   [[ -n $snap ]] && { lvremove -f -- "$snap" >/dev/null 2>&1 || true; }
   mv -f -- "$dest.sf-part" "$dest" || { conflict "could not move the finished image into place at $dest"; return 0; }
-  if [[ $fix_boot == 1 ]] && command -v virt-customize >/dev/null; then
-    virt-customize -a "$dest" --run-command 'if command -v dracut >/dev/null; then dracut -f --add-drivers "virtio_blk virtio_scsi"; elif command -v update-initramfs >/dev/null; then printf "%s\n" virtio_blk virtio_scsi >> /etc/initramfs-tools/modules && update-initramfs -u -k all; elif command -v mkinitcpio >/dev/null; then mkinitcpio -P; fi' >/dev/null 2>&1 || true
+  if [[ $fix_boot == 1 ]]; then
+    local out rc line
+    out=$(virt-customize -a "$dest" --run-command "$(sf_image_fix /etc/fstab)" 2>&1) && rc=0 || rc=$?
+    while IFS= read -r line; do
+      case $line in
+        sf-fstab:\ *) info "fstab of the image: ${line#sf-fstab: } in place of the device name" ;;
+        sf-fstab-left:\ *) missing "fstab of the image still names ${line#sf-fstab-left: }, which is not there under virtio: change it to its UUID= by hand" ;;
+      esac
+    done <<<"$out"
+    if [[ $out == *sf-no-initramfs-tool* ]]; then
+      conflict "wrote $dest, but the image has no dracut, update-initramfs or mkinitcpio: add the virtio drivers to its initramfs by hand before it boots as a VM"
+      return 0
+    fi
+    if ((rc)); then
+      conflict "wrote $dest, but virt-customize could not fix it up to boot (exit $rc): $(grep -v '^sf-' <<<"$out" | tail -n 1)"
+      return 0
+    fi
+    info "virtio drivers added to the initramfs of every kernel in the image"
   fi
   ok "wrote $dest ($fmt)"
 }
@@ -329,8 +406,13 @@ def _check_disk_image(conn, c, h, p, say):
         say('crit', 'source_dev must be a block device under /dev/')
     if not dest.startswith('/'):
         say('crit', 'dest must be an absolute file path')
-    elif p.get('fix_boot'):
-        say('note', 'reads from an LVM snapshot when possible and runs virt-customize to add virtio initramfs drivers (dracut, update-initramfs or mkinitcpio)')
+    else:
+        say('note', 'an LV is read from a snapshot: a thin one in its pool, or a copy-on-write one of a fifth of the volume, at least 1 GiB and at most '
+                    'what its volume group has free. The script refuses when the group has less than 1 GiB free')
+    if dest.startswith('/') and p.get('fix_boot'):
+        say('note', 'virt-customize (guestfs-tools) then adds the virtio drivers to the initramfs of every kernel in the image (dracut, update-initramfs or '
+                    'mkinitcpio) and turns fstab entries that name a device into UUID=, for the UUIDs this host can name and the image holds. '
+                    'An entry it cannot turn is listed as left to do; an image without one of those initramfs tools is a conflict')
 
 
 def _ansible_phase7(fn: str, args: tuple):
@@ -338,7 +420,9 @@ def _ansible_phase7(fn: str, args: tuple):
         q = shlex.quote
         p = t['params']
         call = ' '.join(q(w) for w in changes.words_of(p, args))
-        head = 'APPLY=1; STAMP=$(date +%Y%m%d-%H%M%S); ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }\n'
+        head = ('APPLY=1; STAMP=$(date +%Y%m%d-%H%M%S); ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; '
+                'info() { echo "$*"; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; later() { conflict "$*"; }; '
+                'human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "$1 B"; }\n')
         return changes.shell_task(t, head + PHASE7_BASH + f'\n{fn} {call}\n')
     return render
 

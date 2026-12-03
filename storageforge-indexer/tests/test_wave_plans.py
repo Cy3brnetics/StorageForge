@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -567,6 +568,174 @@ class Cutover(CloneBase):
         self.assertIn('Stop the services on web-01 by hand first', r['plan']['notes'])
         self.assertIn('No files plan of a copy from web-01 to web-copy was found', r['plan']['notes'])
 
+
+SHELLCHECK = (shutil.which('shellcheck') or shutil.which('shellcheck', path=str(Path(sys.executable).parent))
+              or next((str(p / '.venv' / 'bin' / 'shellcheck') for p in Path(__file__).resolve().parents if (p / '.venv' / 'bin' / 'shellcheck').exists()), None))
+TOOLS = ('bash', 'sh', 'mkdir', 'dirname', 'mv', 'rm', 'cat', 'grep', 'sed', 'awk', 'tail', 'head', 'numfmt', 'touch', 'tr', 'env')
+DISK_HARNESS = r"""
+set -u
+ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*"; }; info() { echo "info: $*"; }
+act() { echo "act: $*"; ((APPLY)); }; try() { "$@" || { conflict "failed: $*"; return 1; }; }
+human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "$1 B"; }
+STAMP=20261203-120000
+"""
+
+
+class DiskImage(unittest.TestCase):
+    """The disk-image step under stand-ins for lvs, vgs, lvcreate, qemu-img, virt-customize and the image's own tools: the snapshot is
+    sized from the volume and the room in its group, a failed or impossible fix-up is said, and fstab moves to UUID=."""
+
+    def setUp(self):
+        from storageforge_index import steps_clone
+        self.steps_clone = steps_clone
+        self.d = Path(tempfile.mkdtemp(prefix='sf-img-'))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.bin, self.guest, self.log = self.d / 'bin', self.d / 'guest', self.d / 'calls'
+        self.bin.mkdir()
+        (self.guest / 'etc').mkdir(parents=True)
+        self.log.write_text('')
+        for t in TOOLS:          # nothing of this machine's own lvm, qemu or guestfs tools is ever found
+            real = shutil.which(t)
+            if real:
+                (self.bin / t).symlink_to(real)
+        self.stub('qemu-img', f'echo "qemu-img $*" >>{self.log}; for a; do last=$a; done; touch -- "$last"')
+        self.stub('lvremove', f'echo "lvremove $*" >>{self.log}')
+        self.stub('lvcreate', f'echo "lvcreate $*" >>{self.log}')
+
+    def stub(self, name, body):
+        p = self.bin / name
+        p.write_text('#!/bin/bash\n' + body + '\n')
+        p.chmod(0o755)
+
+    def lvm(self, size, extent=4 << 20, free_extents=25600, pool=''):
+        self.stub('lvs', f'case "$*" in *vg_name,lv_name,lv_size,pool_lv*) echo "  vg0 root {size} {pool}" ;; *) echo "  root" ;; esac')
+        self.stub('vgs', f'echo "  {extent} {free_extents}"')
+
+    def guest_tools(self, *tools, uuids=('1111-aaaa',)):
+        """virt-customize as the image would run it: the command in sh, with /etc/ inside the image, and the image's own tools."""
+        gbin = self.d / 'gbin'
+        gbin.mkdir(exist_ok=True)
+        for t in tools:
+            (gbin / t).write_text(f'#!/bin/bash\necho "{t} $*" >>{self.log}\n')
+            (gbin / t).chmod(0o755)
+        known = ' '.join(uuids)
+        (gbin / 'blkid').write_text(f'#!/bin/bash\nfor u in {known}; do [[ $1 == -U && $2 == "$u" ]] && {{ echo /dev/sda1; exit 0; }}; done\nexit 2\n')
+        (gbin / 'blkid').chmod(0o755)
+        body = (f'echo "virt-customize $1 $2 $3" >>{self.log}\n'
+                'cmd=${4//\\/etc\\//' + str(self.guest) + '/etc/}\n'
+                f'PATH={gbin}:{self.bin} sh -c "$cmd"')
+        self.stub('virt-customize', body)
+
+    def run_step(self, src='/dev/vg0/root', fix_boot='1', apply=True):
+        dest = self.d / 'out' / 'img.qcow2'
+        script = DISK_HARNESS + f'APPLY={int(apply)}\n' + self.steps_clone.PHASE7_BASH + f'\nt_disk_image {src} {dest} qcow2 {fix_boot}\n'
+        r = subprocess.run([str(self.bin / 'bash'), '-c', script], capture_output=True, text=True, timeout=60, env={'PATH': str(self.bin)})
+        return r.stdout + r.stderr, self.log.read_text(), dest
+
+    def test_the_snapshot_is_a_fifth_of_the_volume_within_the_room_of_its_group(self):
+        for size, free, want, said in ((50 << 30, 25600, 2560, '10GiB'),        # 50 GiB: 10 GiB of 4 MiB extents
+                                       (2 << 30, 25600, 256, '1.0GiB'),         # 2 GiB: the 1 GiB floor
+                                       (50 << 30, 1000, 1000, '4.0GiB')):       # only 3.9 GiB free: all of it
+            with self.subTest(size=size, free=free):
+                self.log.write_text('')
+                self.lvm(size, free_extents=free)
+                out, calls, dest = self.run_step(fix_boot='0')
+                self.assertIn(f'lvcreate -s -l {want} -n root-sf-img-20261203-120000 -- /dev/vg0/root', calls)
+                self.assertIn('qemu-img convert -f raw -O qcow2 -- /dev/vg0/root-sf-img-20261203-120000', calls)
+                self.assertIn('lvremove -f -- /dev/vg0/root-sf-img-20261203-120000', calls)
+                self.assertIn(f'info: snapshot of {said} for vg0/root', out)
+                self.assertTrue(dest.exists())
+                dest.unlink()
+        # too little room: refused before anything is made, and the report says so first
+        self.lvm(50 << 30, free_extents=100)
+        for apply in (False, True):
+            self.log.write_text('')
+            out, calls, dest = self.run_step(fix_boot='0', apply=apply)
+            self.assertIn('conflict: volume group vg0 has 400MiB free: a snapshot of root needs at least 1 GiB', out)
+            self.assertEqual(calls, '')
+            self.assertFalse(dest.exists())
+
+    def test_a_thin_volume_gets_a_thin_snapshot(self):
+        self.lvm(50 << 30, pool='pool0')
+        out, calls, _ = self.run_step(fix_boot='0')
+        self.assertIn('lvcreate -s -kn -n root-sf-img-20261203-120000 -- /dev/vg0/root', calls)
+        self.assertNotIn(' -l ', calls)
+        self.assertIn('info: a thin snapshot of vg0/root, in its pool pool0', out)
+
+    def test_no_virt_customize_is_missing_and_nothing_is_copied(self):
+        out, calls, dest = self.run_step(src='/dev/sdb')
+        self.assertIn('missing: virt-customize (guestfs-tools', out)
+        self.assertNotIn('ok: wrote', out)
+        self.assertEqual(calls, '')
+        out, calls, dest = self.run_step(src='/dev/sdb', fix_boot='0')
+        self.assertIn(f'ok: wrote {dest} (qcow2)', out)
+
+    def test_a_failed_fix_up_is_a_conflict_not_ok(self):
+        self.stub('virt-customize', 'echo "virt-customize: error: no operating systems were found in the guest image" >&2; exit 1')
+        out, _, dest = self.run_step(src='/dev/sdb')
+        self.assertTrue(dest.exists(), 'the image was written')
+        self.assertIn(f'conflict: wrote {dest}, but virt-customize could not fix it up to boot (exit 1): virt-customize: error: no operating systems', out)
+        self.assertNotIn('ok: wrote', out)
+        dest.unlink()
+        self.guest_tools()          # an image with no initramfs tool at all
+        out, _, _ = self.run_step(src='/dev/sdc')
+        self.assertIn('the image has no dracut, update-initramfs or mkinitcpio', out)
+        self.assertNotIn('ok: wrote', out)
+
+    def test_each_initramfs_tool_builds_for_every_kernel_with_virtio(self):
+        self.guest_tools('dracut')
+        out, calls, dest = self.run_step(src='/dev/sdb')
+        self.assertIn('dracut --regenerate-all -f --no-hostonly --add-drivers virtio_blk virtio_scsi virtio_pci', calls)
+        self.assertIn('info: virtio drivers added to the initramfs of every kernel in the image', out)
+        self.assertIn(f'ok: wrote {dest}', out)
+        for tool in ('mkinitcpio', 'update-initramfs'):
+            shutil.rmtree(self.d / 'gbin')
+            dest.unlink()
+            self.log.write_text('')
+            self.guest_tools(tool)
+            if tool == 'update-initramfs':
+                (self.guest / 'etc' / 'initramfs-tools').mkdir()
+                (self.guest / 'etc' / 'initramfs-tools' / 'modules').write_text('virtio_blk\n')
+            out, calls, dest = self.run_step(src='/dev/sdb')
+            self.assertIn(f'ok: wrote {dest}', out)
+            if tool == 'mkinitcpio':
+                self.assertIn('mkinitcpio -P', calls)
+                self.assertEqual((self.guest / 'etc' / 'mkinitcpio.conf.d' / 'sf-virtio.conf').read_text(), 'MODULES=(virtio_blk virtio_scsi virtio_pci)\n')
+            else:
+                self.assertIn('update-initramfs -u -k all', calls)
+                self.assertEqual((self.guest / 'etc' / 'initramfs-tools' / 'modules').read_text(), 'virtio_blk\nvirtio_scsi\nvirtio_pci\n')
+
+    def test_fstab_entries_that_name_a_device_become_uuids_the_image_holds(self):
+        host_fstab = self.d / 'host-fstab'
+        lines = '/dev/sda1 / ext4 defaults 0 1\n/dev/sdb1 /data ext4 nofail 0 2\nUUID=bbbb /boot ext4 defaults 0 2\n'
+        host_fstab.write_text(lines)
+        (self.guest / 'etc' / 'fstab').write_text(lines)
+        self.stub('blkid', 'case ${@: -1} in /dev/sda1) echo 1111-aaaa ;; /dev/sdb1) echo 2222-bbbb ;; *) exit 2 ;; esac')
+        script = DISK_HARNESS + 'APPLY=1\n' + self.steps_clone.PHASE7_BASH + f'\nsf_image_fix {host_fstab}\n'
+        fix = subprocess.run([str(self.bin / 'bash'), '-c', script], capture_output=True, text=True, timeout=30, env={'PATH': str(self.bin)}).stdout
+        self.assertTrue(fix.startswith("pairs='/dev/sda1=1111-aaaa /dev/sdb1=2222-bbbb'\n"), fix)
+        self.guest_tools('dracut')              # the image holds 1111-aaaa (its root), not the data disk's 2222-bbbb
+        r = subprocess.run([str(self.bin / 'virt-customize'), '-a', 'img', '--run-command', fix], capture_output=True, text=True, timeout=30, env={'PATH': str(self.bin)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.guest / 'etc' / 'fstab').read_text(), 'UUID=1111-aaaa / ext4 defaults 0 1\n/dev/sdb1 /data ext4 nofail 0 2\nUUID=bbbb /boot ext4 defaults 0 2\n')
+        self.assertEqual(r.stdout.splitlines()[:2], ['sf-fstab: /dev/sda1 UUID=1111-aaaa', 'sf-fstab-left: /dev/sdb1'])
+        # in the step, each line is said: the one done, and the one left to do by hand
+        self.stub('virt-customize', 'printf "%s\\n" "sf-fstab: /dev/sda1 UUID=1111-aaaa" "sf-fstab-left: /dev/sdb1"')
+        out, _, _ = self.run_step(src='/dev/sdb')
+        self.assertIn('info: fstab of the image: /dev/sda1 UUID=1111-aaaa in place of the device name', out)
+        self.assertIn('missing: fstab of the image still names /dev/sdb1, which is not there under virtio', out)
+
+    def test_the_step_and_its_playbook_task_pass_bash_and_shellcheck(self):
+        task = {'type': 'disk-image', 'host': 'nas', 'params': {'source_dev': '/dev/vg0/root', 'dest': '/srv/vm/nas.qcow2', 'format': 'qcow2', 'fix_boot': True}}
+        f = self.d / 'step.sh'
+        f.write_text('#!/usr/bin/env bash\n' + DISK_HARNESS + 'APPLY=0\n' + self.steps_clone.PHASE7_BASH + '\nt_disk_image /dev/vg0/root /srv/vm/nas.qcow2 qcow2 1\n')
+        self.assertEqual(subprocess.run(['bash', '-n', str(f)], capture_output=True, text=True).stderr, '')
+        if SHELLCHECK:
+            r = subprocess.run([SHELLCHECK, '-S', 'warning', '-s', 'bash', str(f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+        cmd = self.steps_clone._ansible_phase7('t_disk_image', ('source_dev', 'dest', 'format', 'fix_boot'))(task)['ansible.builtin.shell']['cmd']
+        f.write_text(cmd)
+        self.assertEqual(subprocess.run(['bash', '-n', str(f)], capture_output=True, text=True).stderr, '')
 
 if __name__ == '__main__':
     unittest.main()
