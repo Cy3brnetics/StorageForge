@@ -76,7 +76,7 @@ Every read checks again, so an entry changed in the database or in the package i
 
 The release key has two halves since 0.6.11: the Ed25519 key that signs with `ssh-keygen`, and an ML-DSA-87 key whose block is appended after that signature (format in [Security: post-quantum signatures](security.md#post-quantum-signatures)). Once a signers file names an `mldsa87` key for a namespace, a signature without a good ML-DSA block by it is refused there; until then the block is ignored. The owner's steps, once:
 
-1. **Make the ML-DSA key**, kept where the Ed25519 release key is kept. It is never overwritten:
+1. **Make the ML-DSA key**, kept where the Ed25519 release key is kept. It is never overwritten: when `release.mldsa87` or `release.mldsa87.pub` is there already (even a `.pub` whose seed was moved away, or a symlink), keygen makes nothing and exits 2, and it never writes through a symlink:
    ```sh
    python -m storageforge_index.pqsign keygen --out release.mldsa87    # writes the seed (0600) and release.mldsa87.pub, and prints the signer line
    ```

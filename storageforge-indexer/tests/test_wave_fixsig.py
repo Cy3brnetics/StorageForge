@@ -246,5 +246,42 @@ class SignShVerify(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
+class Keygen(unittest.TestCase):
+    """upgrade-7: pqsign keygen never overwrites the seed or its .pub, and never writes through a symlink."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='fixsig-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def keygen(self, out: Path):
+        return subprocess.run([sys.executable, '-m', 'storageforge_index.pqsign', 'keygen', '--out', str(out)], capture_output=True, text=True,
+                              env={**os.environ, 'PYTHONPATH': str(HERE.parent)})
+
+    def test_a_stale_pub_a_symlink_and_a_dangling_symlink_are_refused_and_nothing_is_made(self):
+        first = self.keygen(self.tmp / 'rel.key')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        old_line = (self.tmp / 'rel.key.pub').read_text()
+        (self.tmp / 'rel.key').rename(self.tmp / 'offline.key')         # the seed moved to offline storage, its .pub kept
+        again = self.keygen(self.tmp / 'rel.key')
+        self.assertEqual(again.returncode, 2)
+        self.assertIn('never overwritten', again.stderr)
+        self.assertEqual((self.tmp / 'rel.key.pub').read_text(), old_line)
+        self.assertFalse((self.tmp / 'rel.key').exists(), 'no seed without its line')
+        victim = self.tmp / 'victim'
+        victim.write_text('mine\n')
+        (self.tmp / 'new.key.pub').symlink_to(victim)
+        self.assertEqual(self.keygen(self.tmp / 'new.key').returncode, 2)
+        self.assertEqual(victim.read_text(), 'mine\n')
+        self.assertFalse((self.tmp / 'new.key').exists())
+        (self.tmp / 'dangling.key.pub').symlink_to(self.tmp / 'nowhere')
+        self.assertEqual(self.keygen(self.tmp / 'dangling.key').returncode, 2)
+        self.assertFalse((self.tmp / 'nowhere').exists(), 'nothing is created through a dangling symlink')
+        self.assertFalse((self.tmp / 'dangling.key').exists())
+        (self.tmp / 'seedlink.key').symlink_to(self.tmp / 'elsewhere')
+        self.assertEqual(self.keygen(self.tmp / 'seedlink.key').returncode, 2)
+        self.assertFalse((self.tmp / 'elsewhere').exists())
+        self.assertFalse((self.tmp / 'seedlink.key.pub').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

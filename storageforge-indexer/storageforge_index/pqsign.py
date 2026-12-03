@@ -620,22 +620,38 @@ sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} h
 
 # ── owner tools ─────────────────────────────────────────────────────
 def _keygen(args) -> int:
+    """The seed (0600) and its signer line in <out>.pub (0644). Neither file is ever overwritten, nor written through a symlink: both
+    are made with O_CREAT|O_EXCL|O_NOFOLLOW, and when either is there already nothing is made at all."""
+    pub = args.out + '.pub'
+    for path in (args.out, pub):
+        if os.path.lexists(path):
+            print(f'{path} is there already: a release key is never overwritten', file=sys.stderr)
+            return 2
     seed = bytearray(os.urandom(SEED_LEN))
+    made = []
     try:
         signer = LocalSigner.from_seed(seed)
+        line = signer_line(args.principal, args.namespaces.split(','), signer.public, args.comment or '')
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         try:
-            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            print(f'{args.out} is there already: a release key is never overwritten', file=sys.stderr)
-            return 2
-        with os.fdopen(fd, 'wb') as f:
-            f.write(SEED_HEADER.encode() + b' ' + base64.b64encode(bytes(seed)) + b'\n')
+            for path, mode, text in ((pub, 0o644, line.encode() + b'\n'),
+                                     (args.out, 0o600, SEED_HEADER.encode() + b' ' + base64.b64encode(bytes(seed)) + b'\n')):
+                fd = os.open(path, flags, mode)
+                made.append(path)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+        except OSError as exc:
+            for path in made:            # never half a pair: a seed without its line, or a line without its seed
+                os.unlink(path)
+            if isinstance(exc, FileExistsError):
+                print(f'{exc.filename} is there already: a release key is never overwritten', file=sys.stderr)
+                return 2
+            raise
     finally:
         seed[:] = bytes(SEED_LEN)
-    line = signer_line(args.principal, args.namespaces.split(','), signer.public, args.comment or '')
-    with open(args.out + '.pub', 'w') as f:
-        f.write(line + '\n')
-    print(f'wrote {args.out} (keep it where the release Ed25519 key is kept) and {args.out}.pub. Add this line to the release signers:', file=sys.stderr)
+    print(f'wrote {args.out} (keep it where the release Ed25519 key is kept) and {pub}. Add this line to the release signers:', file=sys.stderr)
     print(line)
     return 0
 
