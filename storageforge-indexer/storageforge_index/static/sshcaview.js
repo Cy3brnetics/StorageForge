@@ -200,7 +200,7 @@ async function nebulaCaSection(manage) {
       ul.className = 'list';
       for (const c of issued) {
         const cli = document.createElement('li');
-        const st = c.revoked ? 'revoked' : c.not_after && c.not_after * 1000 < Date.now() ? 'expired' : 'active';
+        const st = c.revoked ? 'revoked' : c.superseded ? 'replaced by a newer one' : c.not_after && c.not_after * 1000 < Date.now() ? 'expired' : 'active';
         cli.append(text('span', `${c.name} (${c.address})`),
           text('span', ` · ${st}${c.groups && c.groups.length ? ` · ${c.groups.join(', ')}` : ''}${c.not_after ? ` · ends ${fmtTime(c.not_after)}` : ''}`, 'm'));
         if (manage && !c.revoked) {

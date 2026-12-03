@@ -24,6 +24,7 @@ from . import alerts, names, nebulaca
 from .secretstore import NAME as SECRET_NAME
 
 SETTING = 'nebula_cas'
+KEEP_ENDED = 90 * 86400                 # how long the record of a certificate that ended is kept, as sshcerts keeps the row of one
 DIR = nebulaca.DIR
 CA_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
 HOST = re.compile(r'[A-Za-z0-9_.:-]{1,253}')
@@ -133,6 +134,12 @@ def issue(conn, v, ca: str, actor: str, *, name: str, address: str, public_pem: 
     cert = nebulaca.host_certificate(record['certificate'], sign, name=name, address=address, public=nebulaca.public_key(public_pem), groups=groups,
                                      unsafe_networks=behind, seconds=days * 86400 if days else None, now=now)
     said = nebulaca.verify(cert, record['certificate'], at)          # what was just signed is read back before it goes anywhere
+    # the new certificate replaces this name's earlier ones: they are marked, so an old one running out is not taken for this name's
+    # certificate ending, and records that ended long ago go (a revoked one is on the blocklist only until it ends)
+    for i in record['issued']:
+        if i['name'] == name and not i.get('revoked') and not i.get('superseded'):
+            i['superseded'] = at
+    record['issued'] = [i for i in record['issued'] if i['not_after'] > at - KEEP_ENDED]
     record['issued'].append({'name': name, 'address': address, 'groups': said['groups'], 'fingerprint': said['fingerprint'], 'not_after': said['not_after'],
                              'host': host, 'at': at, 'revoked': None})
     alerts.set_setting(conn, SETTING, known, actor[:60])
@@ -140,15 +147,27 @@ def issue(conn, v, ca: str, actor: str, *, name: str, address: str, public_pem: 
 
 
 def revoke(conn, ca: str, name: str, actor: str, now: float | None = None) -> list[str]:
-    """Every certificate of this name that still runs goes on the CA's blocklist. The fingerprints, for the audit log."""
+    """Every certificate of this name that still runs goes on the CA's blocklist, and one that has ended is marked revoked too, so
+    nothing of this name is left to warn about. The fingerprints of those that still ran, for the audit log."""
     known, record = _ca(conn, ca)
     at = int(now if now is not None else time.time())
-    hit = [i for i in record['issued'] if i['name'] == name and not i.get('revoked') and i['not_after'] > at]
+    hit = [i for i in record['issued'] if i['name'] == name and not i.get('revoked')]
     for i in hit:
         i['revoked'] = at
     if hit:
         alerts.set_setting(conn, SETTING, known, actor[:60])
-    return [i['fingerprint'] for i in hit]
+    return [i['fingerprint'] for i in hit if i['not_after'] > at]
+
+
+def current(issued: list[dict]) -> dict[str, dict]:
+    """name -> the certificate that name runs on: the newest issued (by when, and of two in one second the one issued after, as the
+    list keeps them). An older one was replaced by it, and a revoked newest one means the name has none."""
+    out: dict[str, dict] = {}
+    for i in issued:
+        have = out.get(i.get('name'))
+        if have is None or (i.get('at') or 0) >= (have.get('at') or 0):
+            out[i.get('name')] = i
+    return out
 
 
 def blocklist(conn, ca: str, now: float | None = None) -> list[str]:

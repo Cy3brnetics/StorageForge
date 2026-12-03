@@ -728,5 +728,56 @@ class SecretFileRotation(FakeHosts, PageCase):
         self.assertFalse(any(self.etc.iterdir()))
 
 
+class NebulaExpiry(PageCase):
+    """4.2: Nebula certificate expiry is judged by the certificate each name runs on now. A routine reissue no longer leaves the old,
+    expired certificate raising a critical alert for good, and revoking a name clears every certificate it had."""
+
+    def host_key(self):
+        from storageforge_index import nebulaca
+        return nebulaca._pem(nebulaca.PUBLIC_BANNER, os.urandom(32))
+
+    def problems(self):
+        from storageforge_index import alerts
+        return {k: v[4] for k, v in alerts.nebula_cert_problems(self.conn).items() if ':nas' in k or ':pi' in k}
+
+    def test_reissue_supersedes_revoke_clears_and_old_records_are_judged_by_the_newest(self):
+        from storageforge_index import alerts, overlaykeys
+        t0 = int(time.time())
+        overlaykeys.ca_create(self.conn, self.v, 'home', 'admin', days=365, networks=['10.9.0.0/24'], now=t0 - 10 * 86400)
+        overlaykeys.issue(self.conn, self.v, 'home', 'admin', name='nas', address='10.9.0.2/24', public_pem=self.host_key(), days=1, now=t0 - 3 * 86400)
+        self.assertEqual(self.problems(), {'nebula-cert-expired:home:nas': 'crit'})
+        overlaykeys.issue(self.conn, self.v, 'home', 'admin', name='nas', address='10.9.0.2/24', public_pem=self.host_key())
+        self.assertEqual(self.problems(), {}, 'the reissue replaced the expired one')
+        issued = overlaykeys.cas(self.conn)['home']['issued']
+        self.assertEqual([bool(i.get('superseded')) for i in issued], [True, False])
+        listed = self.client().get('/api/keys/nebula').get_json()['cas'][0]['issued']
+        self.assertTrue(listed[0]['superseded'])
+        # revoking the name revokes both, and lists only the one that still ran
+        fps = overlaykeys.revoke(self.conn, 'home', 'nas', 'admin')
+        self.assertEqual(fps, [issued[1]['fingerprint']])
+        self.assertTrue(all(i['revoked'] for i in overlaykeys.cas(self.conn)['home']['issued']))
+        self.assertEqual(overlaykeys.blocklist(self.conn, 'home'), [issued[1]['fingerprint']])
+        self.assertEqual(self.problems(), {})
+        overlaykeys.issue(self.conn, self.v, 'home', 'admin', name='nas', address='10.9.0.2/24', public_pem=self.host_key(), days=10)
+        self.assertEqual(self.problems(), {'nebula-cert-ending:home:nas': 'warn'}, 'the new one is watched')
+
+    def test_records_written_before_superseded_existed(self):
+        from storageforge_index import alerts, overlaykeys
+        t0 = int(time.time())
+        rec = lambda name, at, end, revoked=None: {'name': name, 'address': '10.9.0.2/24', 'groups': [], 'fingerprint': os.urandom(8).hex(), 'not_after': end, 'at': at, 'revoked': revoked}
+        alerts.set_setting(self.conn, overlaykeys.SETTING, {'home': {'key': 'k', 'certificate': '', 'fingerprint': 'a' * 64, 'networks': [], 'not_after': t0 + 400 * 86400,
+                           'made': t0 - 400 * 86400, 'issued': [rec('nas', t0 - 100 * 86400, t0 - 5), rec('nas', t0 - 86400, t0 + 300 * 86400),
+                                                                 rec('pi', t0 - 100 * 86400, t0 - 5), rec('pi', t0 - 86400, t0 + 300 * 86400, revoked=t0 - 60)]}}, 'admin')
+        self.assertEqual(self.problems(), {}, 'nas runs on its newer one; pi\'s newest was revoked')
+
+    def test_a_record_that_ended_long_ago_goes_at_the_next_issue(self):
+        from storageforge_index import overlaykeys
+        t0 = int(time.time())
+        overlaykeys.ca_create(self.conn, self.v, 'home', 'admin', days=365, now=t0 - 200 * 86400)
+        overlaykeys.issue(self.conn, self.v, 'home', 'admin', name='pi', address='10.9.0.7/24', public_pem=self.host_key(), days=1, now=t0 - 150 * 86400)
+        overlaykeys.issue(self.conn, self.v, 'home', 'admin', name='nas', address='10.9.0.2/24', public_pem=self.host_key(), days=30)
+        self.assertEqual([i['name'] for i in overlaykeys.cas(self.conn)['home']['issued']], ['nas'])
+
+
 if __name__ == '__main__':
     unittest.main()
