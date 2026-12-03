@@ -864,8 +864,6 @@ def _validate_fw_nat(p, where):
             raise ValueError(f'{where}: {p[k]!r} is not a port or a range of ports')
     if (p['dport'] or p['to_port']) and p['proto'] not in ('tcp', 'udp'):
         raise ValueError(f'{where}: a port needs the protocol tcp or udp')
-    if p['chain'] == 'srcnat' and p['dport']:
-        raise ValueError(f'{where}: a source NAT here matches no port: leave the outside port empty')
     for k in ('to_addr', 'source', 'dst_addr'):
         a = _ip(p[k]) if p[k] else None
         if p[k] and (a is None or a.version != 4):
@@ -931,7 +929,7 @@ _reg_net('fw-nat', {'group': 'Network', 'label': 'Add or remove a NAT rule', 'fi
     F('chain', 'choice', 'Chain', options=['dstnat', 'srcnat'], default='dstnat'),
     F('action', 'choice', 'Action (dst-nat in dstnat, src-nat in srcnat)', options=['dst-nat', 'src-nat'], default='dst-nat'),
     F('proto', 'choice', 'Protocol (none: every protocol, no port)', options=['tcp', 'udp', ''], default='tcp'),
-    F('dport', 'port', 'Outside port or range (dstnat)', placeholder='443'),
+    F('dport', 'port', 'Port or range it matches (the outside port of a forward)', placeholder='443'),
     F('to_addr', 'ipv4', 'To IPv4 address', required=True, placeholder='10.42.0.20'),
     F('to_port', 'port', 'To port or range', placeholder='443'),
     F('iface', 'iface', 'In interface (dstnat) or out interface (srcnat)'),

@@ -352,43 +352,6 @@ class Phase3And4Fixes(FreshDB):
         self.assertIn('libvirt-pool images', pp)
         self.assertIn('libvirt-net-start labnet', pp)
 
-    def test_winbox_dsl_staging_and_static_serving(self):
-        from storageforge_index import rostranspiler, routes_network
-        script = '\n'.join([
-            '/ip firewall filter add chain=input protocol=tcp dst-port=443 action=accept comment="HTTPS"',
-            '/ip firewall nat add chain=dstnat in-interface=eth0 protocol=tcp dst-port=443 action=dst-nat to-addresses=10.42.0.20 to-ports=443',
-            '/ip firewall address-list add list=mgmt-lan address=10.42.0.0/24',
-            '/interface bridge add name=br0 vlan-filtering=yes mtu=1500',
-            '/interface vlan add name=vlan20 vlan-id=20 interface=eth0',
-            '/interface bonding add name=bond0 slaves=eth0,eth1 mode=802.3ad',
-            '/ip address add address=10.42.0.10/24 interface=br0',
-            '/ip route add dst-address=10.90.0.0/16 gateway=10.42.0.1 distance=10',
-            '/ip dhcp-client add interface=eth0 add-default-route=yes',
-            '/interface wireguard peers add interface=wg0 public-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= allowed-address=10.8.0.2/32',
-            '/ip firewall nat add chain=srcnat out-interface=eth0 action=masquerade',
-        ])
-        stmts = rostranspiler.parse(script)
-        tasks, left = routes_network.tasks_of(stmts)
-        types = [t['type'] for t in tasks]
-        self.assertEqual(types, ['fw-rule', 'fw-nat', 'fw-set', 'net-bridge', 'net-vlan', 'net-bond', 'net-address', 'net-route', 'net-dhcp', 'wg-peer'])
-        self.assertEqual(len(left), 1)
-        self.assertIn('masquerade', left[0])
-
-        core = server.App(self.db)
-        app = server.create_app(core, session_secret='test-secret')
-        app.config['TESTING'] = True
-        users.create(self.conn, 'admin', 'StrongPass123!', role='admin')
-        c = app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': 'StrongPass123!'}).status_code, 200)
-        with c.get('/winbox.js') as resp:
-            self.assertEqual(resp.status_code, 200)
-        with c.get('/manage') as resp:
-            html = resp.get_data(as_text=True)
-        self.assertIn('id="wbnav"', html)
-        self.assertIn('id="mapview"', html)
-        self.assertIn('id="netscanview"', html)
-        self.assertIn('/winbox.js', html)
-
     def test_hf39_retire_follows_the_owners_ruling(self):
         """The owner ruled on 2026-12-02: a host's counters and caches go with it, and its history, audit trail and what an
         operator wrote for it stay. The agent's tables and the saved host configurations are still not ruled on, so they stay too."""

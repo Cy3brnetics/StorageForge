@@ -332,3 +332,134 @@ class Steps(Db):
         cmd = [t for t in yaml.safe_load(changes.ansible(self.conn, plan))[0]['tasks'] if 'ansible.builtin.shell' in t][-1]['ansible.builtin.shell']['cmd']
         r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, env={**os.environ, 'SF_FW_DIR': tempfile.mkdtemp()})
         self.assertIn('a rollback timer is not available from an Ansible export', r.stderr)
+
+
+def staged(text):
+    from storageforge_index import rostranspiler, routes_network
+    return routes_network.tasks_of(rostranspiler.parse(text))
+
+
+class DslDisabled(unittest.TestCase):
+    """disabled=yes is RouterOS's own way to keep a rule and not use it, and the WinBox view's Dis button writes it."""
+
+    def test_a_disabled_rule_parses_and_only_routeros_keeps_it(self):
+        from storageforge_index import rostranspiler
+        text = ('/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept\n'
+                '/ip firewall filter add chain=input protocol=tcp dst-port=23 action=drop disabled=yes\n'
+                '/ip firewall nat add chain=dstnat protocol=tcp dst-port=80 action=dst-nat to-addresses=10.0.0.5 disabled=yes\n'
+                '/ip firewall address-list add list=blocked address=198.51.100.0/24 disabled=yes\n')
+        stmts = rostranspiler.parse(text)
+        self.assertEqual(len(stmts), 4)
+        ros = rostranspiler.emit(stmts, 'routeros')
+        self.assertEqual(ros['text'].count('disabled=yes'), 3)
+        for target in ('nftables', 'iptables', 'openwrt', 'ufw'):
+            got = rostranspiler.emit(stmts, target)
+            blob = got['text'] + json.dumps(got['files'])
+            self.assertIn('22', blob, target)
+            self.assertNotIn('dport 23', blob, target)
+            self.assertNotIn('198.51.100', blob, target)
+            self.assertNotIn('10.0.0.5', blob, target)
+            self.assertEqual([n for n in got['notes'] if 'disabled' in n], ['line 2 is disabled, so it is left out', 'line 3 is disabled, so it is left out', 'line 4 is disabled, so it is left out'], target)
+        model = rostranspiler.to_model_rules(stmts)
+        self.assertEqual([r['dports'] for r in model['rules']], [[22]])
+        self.assertEqual(model['nat'], [])
+
+    def test_a_disabled_rule_is_not_staged_and_the_rest_is(self):
+        tasks, left = staged('/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept\n'
+                             '/ip firewall filter add chain=input protocol=tcp dst-port=23 action=drop disabled=yes\n')
+        self.assertEqual([(t['type'], t['params']['port']) for t in tasks], [('fw-rule', '22')])
+        self.assertEqual(len(left), 1)
+        self.assertIn('dst-port=23', left[0])
+        self.assertIn('disabled, so not staged', left[0])
+
+
+class DslStaging(unittest.TestCase):
+    """Each statement becomes the steps that say all of it, or none, and then `left` says why."""
+
+    def test_nat_keeps_every_match_or_is_not_staged(self):
+        tasks, left = staged('/ip firewall nat add chain=dstnat dst-address=203.0.113.5 protocol=tcp dst-port=80,443 action=dst-nat to-addresses=10.0.0.5\n'
+                             '/ip firewall nat add chain=dstnat src-address-list=admins protocol=tcp dst-port=22 action=dst-nat to-addresses=10.0.0.6\n'
+                             '/ip firewall nat add chain=srcnat src-address=10.0.0.0/24 action=src-nat to-addresses=203.0.113.5\n'
+                             '/ip firewall nat add chain=srcnat out-interface=wan action=masquerade\n'
+                             '/ip firewall nat add chain=dstnat out-interface=wan protocol=tcp dst-port=81 action=dst-nat to-addresses=10.0.0.7\n'
+                             '/ip firewall nat add chain=dstnat protocol=tcp dst-port=82 src-address=!10.0.0.0/8 action=dst-nat to-addresses=10.0.0.7\n')
+        nat = [t['params'] for t in tasks]
+        self.assertEqual([(p['dst_addr'], p['dport']) for p in nat[:2]], [('203.0.113.5', '80'), ('203.0.113.5', '443')])
+        self.assertEqual((nat[2]['src_list'], nat[2]['dport']), ('admins', '22'))
+        self.assertEqual((nat[3]['proto'], nat[3]['dport'], nat[3]['source']), ('', '', '10.0.0.0/24'))
+        self.assertEqual(len(nat), 4)
+        self.assertEqual(len(left), 3)
+        self.assertIn('masquerade', left[0])
+        self.assertIn('takes in-interface in chain dstnat', left[1])
+        self.assertIn('cannot match "not" (src-address)', left[2])
+
+    def test_lists_and_drops_by_list(self):
+        tasks, left = staged('/ip firewall address-list add list=blocked address=198.51.100.0/24\n'
+                             '/ip firewall address-list add list=mgmt-lan address=10.0.0.10-10.0.0.20\n'
+                             '/ip firewall filter add chain=input src-address-list=blocked action=drop\n'
+                             '/ip firewall filter add chain=forward src-address-list=blocked protocol=tcp dst-port=8080 action=drop\n'
+                             '/ip firewall filter add chain=input src-address-list=mgmt-lan protocol=tcp dst-port=22 action=accept\n'
+                             '/ip firewall filter add chain=input dst-address=10.0.0.1 protocol=tcp dst-port=22 action=accept\n')
+        self.assertEqual([t['type'] for t in tasks], ['fw-set', 'fw-set', 'fw-list', 'fw-list'])
+        self.assertEqual(tasks[1]['params']['address'], '10.0.0.10-10.0.0.20')
+        self.assertEqual((tasks[3]['params']['hook'], tasks[3]['params']['port']), ('forward', '8080'))
+        self.assertEqual(len(left), 2)
+        self.assertIn('an address list is staged only in a drop', left[0])
+        self.assertIn('the plan step has no dst-address', left[1])
+
+    def test_interfaces_routes_and_dhcp_say_all_or_nothing(self):
+        tasks, left = staged('/interface bridge add name=br0 mtu=9000\n'
+                             '/interface bridge port add bridge=br0 interface=eth1\n'
+                             '/interface bridge port add bridge=br0 interface=eth2\n'
+                             '/interface bridge add name=br1 vlan-filtering=yes\n'
+                             '/interface bridge port add bridge=br1 interface=eth3\n'
+                             '/interface vlan add name=mgmt interface=eth0 vlan-id=20\n'
+                             '/ip address add interface=mgmt address=10.20.0.2/24\n'
+                             '/interface vlan add name=eth0.30 interface=eth0 vlan-id=30\n'
+                             '/ip route add dst-address=10.9.0.0/16 gateway=10.0.0.1 routing-table=vpn\n'
+                             '/ip route add dst-address=10.8.0.0/16 gateway=10.0.0.1 distance=5\n'
+                             '/ip dhcp-client add interface=eth4 add-default-route=no\n'
+                             '/ip dhcp-client add interface=eth5\n'
+                             f'/interface wireguard peers add interface=wg0 public-key={"B" * 43}= endpoint-address=2001:db8::1 endpoint-port=51820 persistent-keepalive=25s\n')
+        by = [(t['type'], t['params']) for t in tasks]
+        self.assertEqual([k for k, _ in by], ['net-bridge', 'net-mtu', 'net-vlan', 'net-route', 'net-dhcp', 'wg-peer'])
+        self.assertEqual((by[0][1]['ports'], by[1][1]['iface'], by[1][1]['mtu']), ('eth1,eth2', 'br0', '9000'))
+        self.assertEqual(by[2][1]['vlan_id'], '30')
+        self.assertEqual(by[3][1]['metric'], '5')
+        self.assertEqual((by[5][1]['endpoint'], by[5][1]['keepalive']), ('[2001:db8::1]:51820', '25'))
+        reasons = [re.search(r'\((.*)\)$', x)[1] for x in left]
+        self.assertEqual(reasons, ['net-bridge makes a bridge without VLAN filtering', 'br1 is not staged, so nothing on it is',
+                                   'net-vlan names the VLAN eth0.20: write name=eth0.20 to stage it', 'mgmt is not staged, so nothing on it is',
+                                   'net-route writes the main table, not vpn',
+                                   'net-dhcp takes the default route and the DNS servers DHCP gives: add-default-route=no and use-peer-dns=no are not plan steps'])
+
+    def test_every_staged_step_passes_the_plans_own_checks(self):
+        tasks, left = staged(f'/interface wireguard peers add interface=wg0 public-key={"B" * 43}= persistent-keepalive=soon\n')
+        self.assertEqual(tasks, [])
+        self.assertIn('WireGuard peer: Keepalive, seconds', left[0])
+
+
+try:
+    from test_security import Base as RouteBase
+except ImportError:
+    from tests.test_security import Base as RouteBase
+
+
+class StageRoute(RouteBase):
+    """/api/dsl/stage, as the WinBox view's Stage in Changes button calls it."""
+
+    def test_the_plan_holds_every_match_and_the_answer_says_what_is_left(self):
+        dsl = ('/ip firewall nat add chain=dstnat dst-address=203.0.113.5 protocol=tcp dst-port=80 action=dst-nat to-addresses=10.0.0.5\n'
+               '/ip firewall nat add chain=srcnat out-interface=wan action=masquerade\n')
+        got = self.client.post('/api/dsl/stage', json={'host': 'nas', 'dsl': dsl}).get_json()
+        self.assertTrue(got['ok'], got)
+        self.assertEqual(got['tasks'], 1)
+        self.assertIn('masquerade and redirect are not plan steps', got['left'][0])
+        task = changes.get_plan(self.conn, got['plan_id'])['tasks'][0]
+        self.assertEqual((task['type'], task['params']['dst_addr'], task['params']['dport'], task['params']['rollback']), ('fw-nat', '203.0.113.5', '80', '10'))
+
+    def test_a_draft_with_nothing_a_step_writes_stages_nothing_and_says_why(self):
+        got = self.client.post('/api/dsl/stage', json={'host': 'nas', 'dsl': '/ip firewall filter add chain=input protocol=tcp dst-port=22 action=accept disabled=yes'}).get_json()
+        self.assertEqual((got['ok'], got['tasks']), (False, 0))
+        self.assertIn('disabled, so not staged', got['left'][0])
+        self.assertFalse(self.conn.scalar("SELECT count(*) FROM change_plans WHERE name = 'Network: nas'"))
