@@ -15,10 +15,11 @@ from pathlib import Path
 import yaml
 
 try:
+    import test_sfcontroller
     import test_sfnetwork
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import test_sfnetwork, test_wave_pqnet as pqnet
+    from tests import test_sfcontroller, test_sfnetwork, test_wave_pqnet as pqnet
 from storageforge_index import changes, steps_infra
 
 key = pqnet.key
@@ -187,3 +188,97 @@ class WgInterfacePskLine(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PskProof(pqnet.PskStepBase):
+    """A pair key counts as held only once the host proved wg took it: the wg-peer step's line, kept from the apply's output whatever
+    the run's end. A release onto the runner's stdin (secret_deliveries) happens before any step runs, and is not proof."""
+
+    def test_the_step_says_so_only_once_wg_has_the_key(self):
+        out = self.apply()
+        self.assertIn(f'storageforge-psk-set {self.name}', out.splitlines())
+        (self.t / 'psks').write_text(f'{key(1)}\t{self.psk}\n')
+        self.assertIn(f'storageforge-psk-set {self.name}', self.apply().splitlines(), 'an apply that finds it in place proves it too')
+        self.assertNotIn('storageforge-psk-set', self.apply(apply=False, deliver=False), 'a report reads no key, and proves nothing')
+        (self.t / 'psks').write_text(f'{key(1)}\t(none)\n')
+        (self.t / 'bin' / 'wg').write_text(pqnet.WG_STANDIN.replace('if [ "$1" = set ]; then', 'if [ "$1" = set ]; then exit 1; fi; if false; then'))
+        out = self.apply()
+        self.assertIn('failed: wg set', out)
+        self.assertNotIn('storageforge-psk-set', out, 'a set that failed proves nothing')
+
+    def test_a_release_without_the_line_leaves_the_pair_pending_and_restaged(self):
+        names = {h: dict(peers) for h, peers in pqnet.sfnetwork._psk_of(self.conn).items()}
+        # the apply released every key (stream records that) and the readings show a key on each peer: pi's step failed, so pi kept
+        # the keys it had and never said it took the new ones
+        for host, peers in names.items():
+            for name in peers.values():
+                pqnet.secretstore.delivered(self.conn, name, host, 'wg-peer', 'plan')
+                if host != 'pi':
+                    pqnet.sfnetwork.record_installs(self.db, host, [name], f'noise\nstorageforge-psk-set {name}\n')
+        self.settled(psk={1: True, 2: True, 3: True})
+        pairs = self.pairs()
+        self.assertTrue(pairs[('ctl', 'nas')]['ok'])
+        self.assertEqual(pairs[('ctl', 'pi')]['ends'], {'ctl': True, 'pi': False})
+        self.assertFalse(pairs[('nas', 'pi')]['ok'])
+        self.assertEqual(sorted(tuple(p['hosts']) for p in pqnet.sfnetwork.pairs_without_psk(self.conn)), [('ctl', 'pi'), ('nas', 'pi')])
+        again = self.plan()
+        self.assertIsNotNone(again, 'the next plan sets pi again')
+        self.assertEqual(sorted((t['host'], t['params']['pubkey']) for t in again['tasks'] if t['type'] == 'wg-peer'),
+                         [('pi', key(1)), ('pi', key(2))])
+        for name in names['pi'].values():
+            pqnet.sfnetwork.record_installs(self.db, 'pi', [name], f'storageforge-psk-set {name}\n')
+        self.assertTrue(all(p['ok'] for p in self.pairs().values()))
+        self.assertIsNone(self.plan())
+
+    def test_the_apply_keeps_the_line_whatever_the_run_ended_with_and_only_for_its_own_keys(self):
+        items = changes.deploy_items(self.db, self.conn, self.plan_, 'apply', 'gabe')
+        nas = next(it for it in items if it.get('host') == 'nas' and 'script' in it)
+        other = pqnet.sfnetwork.psk_secret_name('a\nb', 7)
+        nas['on_fail']({'status': 'failed', 'output': f'storageforge-psk-set {self.name}\nstorageforge-psk-set {other}\n'
+                                                      f'  conflict: a later step failed\n'})
+        self.assertEqual(self.conn.all("SELECT name, host, step FROM secret_installs"), [(self.name, 'nas', 'wg-peer')])
+        report = changes.deploy_items(self.db, self.conn, self.plan_, 'check', 'gabe')
+        self.assertFalse(any('on_fail' in it for it in report), 'a report proves nothing')
+
+    def test_a_pair_made_again_under_its_old_name_is_not_proved_by_the_old_line(self):
+        pair = next(iter(pqnet.sfnetwork._psk_state(self.conn)['pairs'].values()))
+        self.conn.execute("INSERT INTO secret_installs (name, host, step, installed_at) VALUES (:n, 'nas', 'wg-peer', :t)",
+                          {'n': pair['secret'], 't': pair['made_at'] - 3600})
+        self.assertNotIn((pair['secret'], 'nas'), pqnet.sfnetwork._psk_given(self.conn))
+
+
+class LinkProof(test_sfcontroller.Base):
+    """The controller's end of a pair holds the current key once controller/apply has asked its link for it, not before."""
+
+    def setUp(self):
+        super().setUp()
+        from storageforge_index import sfnetwork
+        sfnetwork.create(self.conn, 'gabe')
+        for i, (host, _) in enumerate(self.HOSTS, 2):
+            sfnetwork.join(self.conn, host, 'gabe')
+        sfnetwork.join_controller(self.conn, 'gabe')
+        self.said(f'i\tsf0\t{key(1)}\t51903')
+        sfnetwork.observe(self.conn)
+
+    def test_a_new_key_waits_for_controller_apply(self):
+        from storageforge_index import sfcontroller, sfnet, sfnetwork
+        NAME = sfcontroller.NAME
+        mine = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == NAME)
+        self.assertEqual(mine['public_key'], key(1))
+        for i, (host, _) in enumerate(self.HOSTS, 2):
+            pqnet.store(self.conn, host, [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903,
+                                           'peers': [{'public_key': key(1), 'allowed_ips': [mine['address'] + '/32'], 'psk': True}]}])
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        self.said(f'i\tsf0\t{key(1)}\t51903', *(f'p\tsf0\t{key(i)}\t\t' for i in (2, 3)), *(f'k\tsf0\t{key(i)}\t1' for i in (2, 3)))
+        pair = frozenset((NAME, 'nas'))
+        ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
+        self.assertIs(ends[pair][NAME], True)
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        sfnetwork._ensure_psk(self.conn, sfnetwork.load(self.conn), 'gabe', self.open_vault)     # as the next plan does
+        ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
+        self.assertIs(ends[pair][NAME], False, 'the link still has the old key: pending until controller/apply')
+        self.assertTrue(sfnetwork.controller(self.conn)['pending'])
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        self.assertIn(sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2), sfnetwork._link_refs())
+        ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
+        self.assertIs(ends[pair][NAME], True)

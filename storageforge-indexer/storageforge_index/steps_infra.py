@@ -688,6 +688,8 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
     # A peer that is there with the right addresses (and its preshared key) is left as it is: its endpoint moves as it roams, and is
     # not put back. A report cannot read the key it would set, so a peer that has one already is taken as settled there
     if ((have)) && [[ $now == "$allowed" ]] && { [[ -z $psk ]] || { [[ -n $have_psk ]] && { ((!${APPLY:-0})) || [[ $have_psk == "$want_psk" ]]; }; }; }; then
+      # an apply that finds the key in place has proved this host holds it, as a set does below (sfnetwork.record_installs)
+      if [[ -n $psk && -n $want_psk && $have_psk == "$want_psk" ]]; then echo "storageforge-psk-set $psk"; fi
       have_psk=; want_psk=
       ok "that peer is on $iface with ${allowed:-no addresses}${psk:+ and its preshared key}"
       if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
@@ -705,6 +707,8 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
     fi
     try wg set "$iface" peer "$key" "${more[@]}" || rc=1
     [[ -n $tmpd ]] && rm -rf -- "$tmpd"
+    # the proof the controller takes that this end holds the pair's key: a release alone is not, as this step can fail after it
+    if ((rc == 0)) && [[ -n $psk ]]; then echo "storageforge-psk-set $psk"; fi
     if ((rc == 0)) && [[ -n $psk && -e $dir/$iface.storageforge ]]; then
       (umask 077; mkdir -p "$dir/$iface.psk" && printf '%s\n' "$want_psk" >"$kept") || info "could not keep the preshared key for restarts: it lasts until $iface next restarts"
       durable "$kept"
@@ -1515,6 +1519,17 @@ changes.register('wg-peer', {'group': 'Network', 'label': 'WireGuard peer', 'fie
     lambda t, conn=None: _ansible_bash('t_wg_peer', ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive', 'psk'))(t),
     # the preshared key's name is a seventh word only when there is one, so a plan saved before the field keeps its words and hash
     args_of=lambda conn, t: [str(t['params']['psk'])] if (t.get('params') or {}).get('psk') else [])
+
+
+def _psk_heard(db, host, tasks, output):
+    """After an apply on host: the preshared keys its wg-peer steps said wg took (storageforge-psk-set NAME), kept as proof."""
+    from . import sfnetwork
+    names = {str(t['params'].get('psk')) for t in tasks if (t.get('params') or {}).get('psk') and t['params'].get('state') != 'absent'}
+    if names:
+        sfnetwork.record_installs(db, host, names, output)
+
+
+changes.EXTRA['wg-peer']['on_output'] = _psk_heard
 
 changes.register('wg-interface', {'group': 'Network', 'label': 'WireGuard interface', 'fields': [
     F('iface', 'iface', 'Interface', required=True, placeholder='sf0'), F('address', 'cidr', 'This host\'s address and range', required=True, placeholder='10.203.0.2/20'),

@@ -381,10 +381,12 @@ class PskBase(unittest.TestCase):
             return v.credential(name, host=host, step=step)['password']
 
     def delivered_everywhere(self):
-        """As an apply does: each host given the keys its steps name (secretstore.stream records them), and readings that show them."""
+        """As an apply does: each host given the keys its steps name (secretstore.stream records them), each wg-peer step saying
+        wg took its key (the line sfnetwork.record_installs keeps), and readings that show them."""
         for host, peers in sfnetwork._psk_of(self.conn).items():
             for name in peers.values():
                 secretstore.delivered(self.conn, name, host, 'wg-peer', 'plan')
+                sfnetwork.record_installs(self.db, host, [name], f'storageforge-psk-set {name}\n')
         self.settled(psk={1: True, 2: True, 3: True})
 
     def pairs(self):
