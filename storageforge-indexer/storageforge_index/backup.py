@@ -6,6 +6,9 @@ log, the host list and each host's configuration history. An essentials backup i
 fresh database with the full schema holding just those tables (a few MB), so it restores into a working instance
 that then rescans. A full backup is SQLite's online backup of everything, consistent while the server runs.
 
+On PostgreSQL both are pg_dump custom archives (.dump): essentials hold the whole schema with the data of the same tables, a full
+one everything. A restore replaces StorageForge's objects in one transaction, after a full dump of what was there.
+
 Neither contains the vault secret, by design: a backup plus its secret would be the keys. Back the secret
 (secrets/vault_secret) up separately, somewhere else.
 """
@@ -13,7 +16,9 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -21,7 +26,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -75,6 +79,11 @@ def backup_dir() -> Path:
     return d
 
 
+class BackupError(RuntimeError):
+    """A backup or a restore that could not be made. The web routes answer with its message and the command line prints it:
+    SystemExit, which the command line uses elsewhere, is not an Exception, so a request that met one got no answer at all."""
+
+
 def pg_available() -> bool:
     """True when pg_dump is installed on the controller host."""
     return bool(shutil.which('pg_dump'))
@@ -85,76 +94,100 @@ def supported(db: Database) -> bool:
     return db.dialect == 'sqlite' or pg_available()
 
 
+def _pg_tool(name: str) -> str:
+    found = shutil.which(name)
+    if not found:
+        raise BackupError(f'{name} not found in PATH: install the PostgreSQL client (postgresql-client) on the controller')
+    return found
+
+
 def _pg_dsn_env(url: str) -> tuple[str, dict]:
-    """Strip any password out of a PostgreSQL URL and pass it via PGPASSWORD so it never appears in process argv."""
+    """The connection string for pg_dump, pg_restore and psql, with any password moved into PGPASSWORD so it never appears in
+    their argv, which ps shows to everyone. A URL or a keyword string, a password in the URL's query too. libpq parses it, so a
+    URL's percent-encoding is decoded once: a user written svc%40corp reaches the server as svc@corp."""
+    from psycopg import conninfo
     env = dict(os.environ)
-    p = urllib.parse.urlparse(url)
-    if p.password:
-        env['PGPASSWORD'] = urllib.parse.unquote(p.password)
-        host = p.hostname or ''
-        if ':' in host and not host.startswith('['):
-            host = f'[{host}]'
-        netloc = f'{urllib.parse.quote(p.username or "", safe="")}@{host}' if p.username else host
-        if p.port:
-            netloc += f':{p.port}'
-        url = urllib.parse.urlunparse(p._replace(netloc=netloc))
-    return url, env
+    params = conninfo.conninfo_to_dict(url)
+    password = params.pop('password', None)
+    if password:
+        env['PGPASSWORD'] = str(password)
+    return conninfo.make_conninfo('', **params), env
 
 
 def _sqlite_path(db: Database) -> str:
     if db.dialect != 'sqlite':
-        raise SystemExit('backups of a PostgreSQL database are pg_dump\'s job: pg_dump -Fc storageforge > storageforge.dump')
+        raise BackupError('that is a SQLite database\'s operation; this database is PostgreSQL')
     return db.path
 
 
-def _create_pg(db: Database, kind: str, dest: Path, keep: int | None) -> dict:
-    pg_dump = shutil.which('pg_dump')
-    if not pg_dump:
-        raise SystemExit('pg_dump not found in PATH: install postgresql-client to back up PostgreSQL')
+def _claim(dest: Path, prefix: str, ext: str) -> tuple[Path, Path]:
+    """A new backup's name and its .part file, made now. Two backups in the same second (the button and the nightly one) get
+    their own files: a letter sorts after the plain name, so the list is still newest first."""
     stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
     with _names:
         for extra in ('', *'bcdefghijklmnopqrstuvwxyz'):
-            out = dest / f'{PREFIX[kind]}{stamp}{extra}.dump'
-            part = out.with_suffix('.dump.part')
+            out = dest / f'{prefix}{stamp}{extra}{ext}'
+            part = out.with_name(out.name + '.part')
             if not out.exists() and not part.exists():
                 part.touch(mode=0o600)
-                break
+                return out, part
+    raise BackupError(f'too many backups in one second in {dest}')
+
+
+def _create_pg(db: Database, kind: str, dest: Path, keep: int | None, prefix: str | None = None) -> dict:
+    pg_dump = _pg_tool('pg_dump')
+    out, part = _claim(dest, prefix or PREFIX[kind], '.dump')
     started = time.time()
     dsn, env = _pg_dsn_env(db.url)
     argv = [pg_dump, '-Fc', '--no-owner', '--no-privileges', '-f', str(part)]
     if kind != 'full':
-        for t in ESSENTIAL:
-            argv += ['-t', t]
+        # The whole schema, so the backup restores into a working database as an SQLite essentials backup does, with the data
+        # of every table but those a rescan rebuilds. schema_version keeps its rows: they say the schema is there.
+        for t in REBUILDABLE:
+            if t != 'schema_version':
+                argv.append(f'--exclude-table-data={t}')
     argv.append(dsn)
     try:
-        res = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=3600)
+        try:
+            res = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=3600)
+        except subprocess.TimeoutExpired:
+            raise BackupError('pg_dump took longer than an hour and was stopped') from None
+        except OSError as exc:
+            raise BackupError(f'pg_dump could not run: {exc}') from None
         if res.returncode != 0:
-            raise SystemExit(f'pg_dump failed: {(res.stderr or res.stdout).strip()[-300:]}')
-    except Exception:
-        part.unlink(missing_ok=True)
+            raise BackupError(f'pg_dump failed: {(res.stderr or res.stdout).strip()[-300:]}')
+        os.chmod(part, 0o600)
+        part.rename(out)
+    except BaseException:
+        part.unlink(missing_ok=True)       # a failed dump of a large database must not keep the disk full
         raise
-    os.chmod(part, 0o600)
-    part.rename(out)
     removed = prune(dest, kind, keep) if keep else []
-    return {'path': str(out), 'kind': kind, 'dialect': 'postgresql', 'bytes': out.stat().st_size,
+    return {'path': str(out), 'kind': kind, 'dialect': 'postgres', 'bytes': out.stat().st_size,
             'seconds': round(time.time() - started, 1), 'removed': removed}
 
 
 def create(db: Database, kind: str = 'essentials', dest: Path | None = None, keep: int | None = None) -> dict:
     """Write one backup; with keep, delete the oldest of that kind beyond it. Returns path, size and seconds."""
     dest = dest or backup_dir()
-    if db.dialect == 'postgresql':
+    if db.dialect == 'postgres':
         return _create_pg(db, kind, dest, keep)
     src = _sqlite_path(db)
-    stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
-    with _names:      # two backups in the same second (the button and the nightly one) get their own files
-        for extra in ('', *'bcdefghijklmnopqrstuvwxyz'):     # a letter sorts after the plain name: still newest first
-            out = dest / f'{PREFIX[kind]}{stamp}{extra}.db'
-            part = out.with_suffix('.db.part')
-            if not out.exists() and not part.exists():
-                part.touch(mode=0o600)
-                break
+    out, part = _claim(dest, PREFIX[kind], '.db')
     started = time.time()
+    try:
+        _write_sqlite(src, kind, part)
+        os.chmod(part, 0o600)
+        part.rename(out)
+    except BaseException:
+        for side in ('', '-wal', '-shm'):
+            Path(f'{part}{side}').unlink(missing_ok=True)
+        raise
+    removed = prune(dest, kind, keep) if keep else []
+    return {'path': str(out), 'kind': kind, 'bytes': out.stat().st_size, 'seconds': round(time.time() - started, 1),
+            'removed': removed}
+
+
+def _write_sqlite(src: str, kind: str, part: Path) -> None:
     if kind == 'full':
         s, d = sqlite3.connect(f'file:{src}?mode=ro', uri=True), sqlite3.connect(part)
         try:
@@ -193,11 +226,6 @@ def create(db: Database, kind: str = 'essentials', dest: Path | None = None, kee
             d.execute('VACUUM')
         finally:
             d.close()
-    os.chmod(part, 0o600)
-    part.rename(out)
-    removed = prune(dest, kind, keep) if keep else []
-    return {'path': str(out), 'kind': kind, 'bytes': out.stat().st_size, 'seconds': round(time.time() - started, 1),
-            'removed': removed}
 
 
 def receive_script(path: str, directory: str, keep: int, suffix: str = '') -> str:
@@ -287,12 +315,126 @@ def listing(dest: Path | None = None) -> list[dict]:
     return sorted(out, key=lambda b: -b['created'])
 
 
+PART_STALE = 2 * 3600       # a .part file this old belongs to a backup that died: pg_dump is stopped after an hour
+
+
 def prune(dest: Path, kind: str, keep: int) -> list[str]:
     files = sorted([*dest.glob(PREFIX[kind] + '*.db'), *dest.glob(PREFIX[kind] + '*.dump')], key=lambda p: p.name, reverse=True)
     old = files[keep:]
+    # and what a backup killed with its process left half written, which nothing lists and which could fill the disk
+    old += [f for f in dest.glob(PREFIX[kind] + '*.part') if time.time() - f.stat().st_mtime > PART_STALE]
     for f in old:
-        f.unlink()
+        f.unlink(missing_ok=True)
     return [str(f) for f in old]
+
+
+# What a SQL script from pg_restore says, line by line: where table data starts, and a setting it sets at the top.
+_COPY = re.compile(rb'^COPY (?:"?[\w$]+"?\.)?"?([\w$]+)"? \((.*)\) FROM stdin;$')
+_SET = re.compile(rb'^SET ([\w.]+) = .*;$')
+_ESCAPES = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v'}
+
+
+def _copy_field(raw: str) -> str | None:
+    """One field of COPY's text format: a backslash and N is NULL, and a backslash escapes the rest."""
+    if raw == '\\N':
+        return None
+
+    def one(m):
+        e = m.group(1)
+        if e[0] == 'x':
+            return chr(int(e[1:], 16))
+        if e[0] in '01234567':
+            return chr(int(e, 8))
+        return _ESCAPES.get(e, e)
+    return re.sub(r'\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)', one, raw)
+
+
+def _copy_rows(lines, tables: set[str]) -> dict[str, list[dict]]:
+    """The rows of these tables in a SQL script from pg_restore, as dicts of text."""
+    out: dict[str, list[dict]] = {t: [] for t in tables}
+    table, cols = None, []
+    for line in lines:
+        line = line.rstrip(b'\n')
+        if table is None:
+            m = _COPY.match(line)
+            if m and m.group(1).decode() in tables:
+                table = m.group(1).decode()
+                cols = [c.strip().strip('"') for c in m.group(2).decode().split(',')]
+            continue
+        if line == b'\\.':
+            table = None
+            continue
+        out[table].append(dict(zip(cols, (_copy_field(f) for f in line.decode('utf-8', 'replace').split('\t')))))
+    return out
+
+
+def _dump_site(pg_restore: str, src: Path, env: dict) -> dict:
+    """What a pg_dump archive says about its site, as site.read_file says it of an SQLite file, read without restoring it."""
+    res = subprocess.run([pg_restore, '--data-only', '-t', 'settings', '-t', 'hosts', '-t', 'ssh_keys', '-f', '-', str(src)],
+                         env=env, capture_output=True, timeout=600)
+    if res.returncode != 0:
+        raise BackupError(f'{src} cannot be read: {res.stderr.decode(errors="replace").strip()[-200:]}')
+    rows = _copy_rows(res.stdout.splitlines(), {'settings', 'hosts', 'ssh_keys'})
+    found = {r.get('key'): r.get('value_json') for r in rows['settings']}
+    value = lambda k: json.loads(found[k]) if found.get(k) else None     # noqa: E731
+    return {'id': value(site.ID_KEY), 'name': value(site.NAME_KEY), 'policy': value('vault.policy'),
+            'hosts': len(rows['hosts']), 'keys': len(rows['ssh_keys'])}
+
+
+def _live_site(conn) -> dict | None:
+    """The same of the live PostgreSQL database; None when it holds no StorageForge schema yet."""
+    if not conn.scalar("SELECT to_regclass('settings') IS NOT NULL AND to_regclass('hosts') IS NOT NULL AND to_regclass('ssh_keys') IS NOT NULL"):
+        return None
+    found = dict(conn.all("SELECT key, value_json FROM settings WHERE key IN ('site.id', 'site.name', 'vault.policy')"))
+    value = lambda k: json.loads(found[k]) if found.get(k) else None     # noqa: E731
+    return {'id': value(site.ID_KEY), 'name': value(site.NAME_KEY), 'policy': value('vault.policy'),
+            'hosts': conn.scalar('SELECT count(*) FROM hosts'), 'keys': conn.scalar('SELECT count(*) FROM ssh_keys')}
+
+
+_PG_OBJECT = re.compile(r'CREATE\s+(?:OR\s+REPLACE\s+)?(?:UNIQUE\s+)?(?:TABLE|VIEW|FUNCTION|SEQUENCE)\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?', re.I)
+
+
+def pg_objects() -> set[str]:
+    """The names of StorageForge's own tables, views, sequences and functions on PostgreSQL: both backup lists and what the
+    migrations create. A restore or a reset replaces these and leaves anything else in the schema alone."""
+    from .db import MIGRATIONS
+    names = {*ESSENTIAL, *REBUILDABLE, 'schema_version'}
+    for f in (Path(MIGRATIONS) / 'postgres').glob('*.sql'):
+        names.update(m.group(1) for m in _PG_OBJECT.finditer(f.read_text()))
+    return names
+
+
+def pg_drop_statements(conn, extra: set[str] = frozenset()) -> list[str]:
+    """DROP statements for StorageForge's objects as they stand in the live schema, views before tables: one name was a table
+    once and is a view now, so each is dropped as what it is. A function an extension owns (pg_trgm's) is left to the extension."""
+    names = sorted(pg_objects() | set(extra))
+    schema = conn.scalar('SELECT current_schema()')
+    q = lambda n: '"' + n.replace('"', '""') + '"'      # noqa: E731
+    kinds = {'v': 'VIEW', 'm': 'MATERIALIZED VIEW', 'r': 'TABLE', 'p': 'TABLE', 'S': 'SEQUENCE'}
+    rels = conn.all("""SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = current_schema() AND c.relname = ANY(:names) AND c.relkind IN ('v', 'm', 'r', 'p', 'S')
+                         AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')""",
+                    {'names': names})
+    order = {'v': 0, 'm': 0, 'r': 1, 'p': 1, 'S': 2}
+    out = [f'DROP {kinds[k]} IF EXISTS {q(schema)}.{q(n)} CASCADE;' for n, k in sorted(rels, key=lambda r: (order[r[1]], r[0]))]
+    funcs = conn.all("""SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                        WHERE n.nspname = current_schema() AND p.proname = ANY(:names)
+                          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')""",
+                     {'names': names})
+    out += [f'DROP FUNCTION IF EXISTS {q(schema)}.{sig} CASCADE;' for (sig,) in sorted(funcs)]
+    return out
+
+
+def _archive_names(toc: str) -> tuple[set[str], set[str]]:
+    """(the tables with data, every table, view, sequence and function) a pg_restore --list names."""
+    data, objects = set(), set()
+    for line in toc.splitlines():
+        m = re.match(r'^\d+;\s+\d+\s+\d+\s+(TABLE DATA|TABLE|VIEW|SEQUENCE|FUNCTION)\s+(\S+)\s+([^\s(]+)', line)
+        if m:
+            objects.add(m.group(3))
+            if m.group(1) == 'TABLE DATA':
+                data.add(m.group(3))
+    return data, objects
 
 
 def _restore_pg(db: Database, source: str) -> dict:
@@ -305,35 +447,81 @@ def _restore_pg(db: Database, source: str) -> dict:
             plain = Path(folder) / 'backup.dump'
             decrypt_file(str(src), str(plain), secret_from_env())
             return _restore_pg(db, str(plain))
-    pg_restore = shutil.which('pg_restore')
-    if not pg_restore:
-        raise SystemExit('pg_restore not found in PATH: install postgresql-client to restore PostgreSQL')
+    pg_restore, psql = _pg_tool('pg_restore'), _pg_tool('psql')
+    _pg_tool('pg_dump')               # for the copy of what is there now, made before anything changes
     dsn, env = _pg_dsn_env(db.url)
     chk = subprocess.run([pg_restore, '--list', str(src)], env=env, capture_output=True, text=True, timeout=120)
     if chk.returncode != 0:
-        raise SystemExit(f'{src} is not a valid pg_dump custom archive: {(chk.stderr or chk.stdout).strip()[-200:]}')
-    res = subprocess.run([pg_restore, '--clean', '--if-exists', '--no-owner', '--no-privileges', '-d', dsn, str(src)],
-                         env=env, capture_output=True, text=True, timeout=3600)
+        raise BackupError(f'{src} is not a pg_dump archive, so it does not restore into PostgreSQL (a .db backup restores into '
+                          f'SQLite): {(chk.stderr or chk.stdout).strip()[-200:]}')
+    data, objects = _archive_names(chk.stdout)
+    if not {'vault_meta', 'ssh_keys', 'schema_version'} <= data:
+        raise BackupError(f'{src} is not a StorageForge backup')
+    theirs = _dump_site(pg_restore, src, env)
+    conn = db.connect()
+    try:
+        mine = _live_site(conn)
+        refused, warning = site.restore_problem(mine, theirs)
+        if refused:
+            raise BackupError(refused)
+        drops = pg_drop_statements(conn, objects)
+        known = {r[0].lower() for r in conn.all('SELECT name FROM pg_settings')}
+    finally:
+        conn.close()
+    kept = _create_pg(db, 'full', backup_dir(), None, prefix='storageforge-pre-restore-')['path'] if mine else None
+    with tempfile.TemporaryDirectory(dir=backup_dir(), prefix='.restore-') as folder:
+        script = Path(folder) / 'restore.sql'
+        _restore_script(pg_restore, src, env, drops, known, script)
+        # One transaction: StorageForge's objects are dropped and the backup's made in it, so a failure anywhere leaves the
+        # database as it was. ON_ERROR_STOP makes psql stop at the first error instead of going on without it.
+        res = subprocess.run([psql, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '--single-transaction', '-f', str(script), '-d', dsn],
+                             env=env, capture_output=True, text=True, timeout=3600)
     if res.returncode != 0:
-        raise SystemExit(f'pg_restore failed: {(res.stderr or res.stdout).strip()[-300:]}')
+        raise BackupError(f'the restore failed and was rolled back, so the database is as it was: {(res.stderr or res.stdout).strip()[-300:]}')
     c = db.connect()
     try:
-        db.migrate(c)
+        db.migrate(c)                     # bring an older backup up to this schema
+        keys, files = c.scalar('SELECT count(*) FROM ssh_keys'), c.scalar('SELECT count(*) FROM file_records')
     finally:
         c.close()
-    return {'restored': str(src), 'dialect': 'postgresql', 'previous': None, 'warning': None}
+    return {'restored': str(src), 'dialect': 'postgres', 'keys': keys, 'files': files, 'previous': kept, 'warning': warning}
+
+
+def _restore_script(pg_restore: str, src: Path, env: dict, drops: list[str], known: set[str], script: Path) -> None:
+    """The drops, then the archive as SQL. A pg_restore newer than the server writes settings the server has never heard of
+    (transaction_timeout, from 17 on), which would stop the whole restore: those lines are left out."""
+    fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as out:
+        out.write(('\n'.join(drops) + '\n').encode())
+        errors = tempfile.TemporaryFile()       # not a pipe: one left unread while stdout is read could fill and stall pg_restore
+        proc = subprocess.Popen([pg_restore, '--no-owner', '--no-privileges', '--no-comments', '-f', '-', str(src)], env=env,
+                                stdout=subprocess.PIPE, stderr=errors)
+        in_copy = False
+        for line in proc.stdout:
+            if in_copy:
+                in_copy = line.rstrip(b'\n') != b'\\.'
+            elif _COPY.match(line.rstrip(b'\n')):
+                in_copy = True
+            elif (m := _SET.match(line.rstrip(b'\n'))) and m.group(1).decode().lower() not in known:
+                continue
+            out.write(line)
+        proc.stdout.close()
+        errors.seek(0)
+        err = errors.read()
+        errors.close()
+        if proc.wait() != 0:
+            raise BackupError(f'{src} cannot be read: {err.decode(errors="replace").strip()[-200:]}')
 
 
 def restore(db: Database, source: str) -> dict:
-    """Replace the database with a backup. The current one is kept beside it as index.db.pre-restore-<time>.
+    """Replace the database with a backup. On SQLite the current file is kept beside it as index.db.pre-restore-<time>, on
+    PostgreSQL a full dump of it goes in the backup folder as storageforge-pre-restore-<time>.dump.
     Stop the server first: restoring under a running server would be overwritten by its next write, so the server
     lock that reset takes is taken here too, and a running server makes this refuse."""
-    if db.dialect == 'postgresql':
-        return _restore_pg(db, source)
     from .reset import hold_server_lock      # reset imports this module, so it is imported here
     lock = hold_server_lock(db)
     try:
-        return _restore(db, source)
+        return _restore_pg(db, source) if db.dialect == 'postgres' else _restore(db, source)
     finally:
         if lock:
             lock.close()

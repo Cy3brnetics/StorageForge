@@ -298,7 +298,14 @@ For hosts StorageForge cannot reach directly, such as one behind NAT, a node the
 
 ### PostgreSQL
 
-SQLite is the default and suits most sites. For very large indexes, build with `--build-arg EXTRAS=postgres` and set `STORAGEFORGE_DB=postgresql://user@host/storageforge`. See [Operations → PostgreSQL](operations.md#postgresql).
+SQLite is the default and suits most sites. For very large indexes, build with `--build-arg EXTRAS=postgres` and set `STORAGEFORGE_DB=postgresql://user@host/storageforge`. With Docker, the overlay does both and adds a PostgreSQL container:
+
+```bash
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+```
+
+Give both files to every `docker compose` command afterwards. See [Operations → PostgreSQL](operations.md#postgresql).
 
 ## 5. Without Docker
 

@@ -1,8 +1,11 @@
-# PostgreSQL overlay for StorageForge production stack.
-# Usage:
-#   POSTGRES_PASSWORD='...' docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
-# Backups of PostgreSQL use pg_dump (not the built-in SQLite backup button):
-#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec postgres pg_dump -U storageforge -Fc storageforge > storageforge.dump
+# PostgreSQL instead of SQLite, for very large indexes (docs/operations.md, "PostgreSQL"). On a new stack:
+#   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+# Give every docker compose command both files from then on, the admin ones too:
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml run --rm admin backup
+# The controller's image is built with EXTRAS=postgres (psycopg and the PostgreSQL client), under its own name so the SQLite
+# image of the same version stays as it is. Backups, restore, archive and reset work as on SQLite, with pg_dump archives.
+# An existing SQLite stack does not move over by itself: its data stays in sf-data, and this starts an empty site.
 services:
   postgres:
     image: postgres:16-alpine
@@ -14,6 +17,7 @@ services:
     volumes:
       - sf-pgdata:/var/lib/postgresql/data
     networks: [sf]
+    shm_size: 256m                 # parallel queries want more than Docker's 64 MiB of /dev/shm (docs/database.md)
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-storageforge} -d ${POSTGRES_DB:-storageforge}"]
       interval: 10s
@@ -23,20 +27,37 @@ services:
       driver: json-file
       options: { max-size: 10m, max-file: "3" }
 
-  storageforge:
-    depends_on:
-      init-secrets: { condition: service_completed_successfully }
-      postgres: { condition: service_healthy }
-    environment:
-      STORAGEFORGE_DATABASE_URL: "postgresql://${POSTGRES_USER:-storageforge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-storageforge}"
+  init-secrets:
+    build: &pg-build
+      context: .
+      target: runtime
+      args: { EXTRAS: postgres }
+    image: storageforge-pg:0.6.11
 
-  admin:
+  # The password travels as PGPASSWORD, which libpq reads, not inside the URL: a password with / or @ in it would need
+  # percent-encoding there, and the URL is what the logs and error messages show.
+  storageforge:
+    build: *pg-build
+    image: storageforge-pg:0.6.11
     depends_on:
       init-secrets: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
-    networks: [sf]
     environment:
-      STORAGEFORGE_DATABASE_URL: "postgresql://${POSTGRES_USER:-storageforge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-storageforge}"
+      STORAGEFORGE_DB: "postgresql://${POSTGRES_USER:-storageforge}@postgres:5432/${POSTGRES_DB:-storageforge}"
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+
+  # The admin service has no network of its own (network_mode: none in docker-compose.yml). Here it shares the postgres
+  # container's, and reaches it on 127.0.0.1, which reaches nothing else of the stack's.
+  admin:
+    build: *pg-build
+    image: storageforge-pg:0.6.11
+    depends_on:
+      init-secrets: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    network_mode: "service:postgres"
+    environment:
+      STORAGEFORGE_DB: "postgresql://${POSTGRES_USER:-storageforge}@127.0.0.1:5432/${POSTGRES_DB:-storageforge}"
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
 
 volumes:
   sf-pgdata:

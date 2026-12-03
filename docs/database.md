@@ -63,7 +63,7 @@ SELECT full_path, file_size_bytes FROM v_files WHERE hostname = 'nas-02' ORDER B
 | `jobs`, `job_runs` | deployed move steps (token hashes, not tokens) and their runs |
 | `alerts`, `settings` | open problems; key/value settings (report URL, alert channels, planner options) |
 
-The PostgreSQL DDL mirrors SQLite's; the test suite runs against both (`STORAGEFORGE_TEST_PG`, see operations).
+The PostgreSQL DDL mirrors SQLite's; the test suite runs against both (`STORAGEFORGE_TEST_PG`, see operations). Backups of a PostgreSQL database are `pg_dump` archives, and a restore or a reset drops and remakes only StorageForge's own objects: the tables in `backup.ESSENTIAL` and `backup.REBUILDABLE` and what the migrations create (`backup.pg_objects`). A server holds an advisory lock on its database (`reset.SERVER_LOCK`) while it runs.
 
 **PostgreSQL in a container needs more shared memory.** Docker gives a container 64 MiB of `/dev/shm`, and PostgreSQL's parallel queries
 pass their data through it. Searches across a large index (two million files in the stress runs) ran out of it when several ran at once:

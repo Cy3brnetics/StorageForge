@@ -1,7 +1,10 @@
 """Start a new environment on this install: archive everything of the old site, then a new database and a new vault.
 
 Nothing is deleted until the archive is complete. A new database rather than emptied tables, because the audit log's
-triggers refuse DELETE, and the old log stays whole in the archive. The vault secret always changes and the archive
+triggers refuse DELETE, and the old log stays whole in the archive. On SQLite the new file is built beside the old one and
+moved over it. On PostgreSQL, where STORAGEFORGE_DB names a database this command cannot repoint, StorageForge's objects are
+dropped and made again in that same database, in one transaction with the new site's first rows, so a failure leaves the old
+site as it was. The vault secret always changes and the archive
 holds the old one, so the archive belongs outside anything the new site's server can read: --archive may not be in its
 data or backup folders. The new site only takes keys generated in its own vault.
 """
@@ -9,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -34,22 +38,35 @@ README = """StorageForge archive of {name} (site {id}), made {when}.
 The database plus vault_secret are that client's SSH keys. Keep them apart, off this machine, or destroy them when the
 contract says so.
 
-To read it: storageforge-index --db database/<file> with STORAGEFORGE_VAULT_SECRET_FILE set to vault_secret.
+To read it: {read}
 """
+READ = {'sqlite': 'storageforge-index --db database/<file> with STORAGEFORGE_VAULT_SECRET_FILE set to vault_secret.',
+        'postgres': 'pg_restore --no-owner -d <an empty database> database/<file>, then storageforge-index --db <that database\'s URL>\n'
+                    'with STORAGEFORGE_VAULT_SECRET_FILE set to vault_secret.'}
+
+
+# The advisory lock a server holds on a PostgreSQL database. Advisory locks belong to one database, so one number does for all.
+SERVER_LOCK = int.from_bytes(hashlib.sha256(b'storageforge server lock').digest()[:8], 'big', signed=True)
+RUNNING = 'a server is running on this database; stop it first (docker compose stop storageforge)'
 
 
 def hold_server_lock(db: Database):
-    """Held while a server runs on this database, across containers too (same volume, same kernel). Keep the returned
-    file open; the lock goes with the process however it ends. PostgreSQL has no file to lock."""
-    if db.dialect != 'sqlite':
-        return None
+    """Held while a server runs on this database, across containers too. Keep the returned object open: the lock goes with it,
+    and with the process however it ends. On SQLite a lock on a file beside the database (same volume, same kernel); on
+    PostgreSQL an advisory lock held by a connection of its own, so a server on another machine counts too."""
+    if db.dialect == 'postgres':
+        import psycopg
+        c = psycopg.connect(db.url, autocommit=True)
+        if not c.execute('SELECT pg_try_advisory_lock(%s)', (SERVER_LOCK,)).fetchone()[0]:
+            c.close()
+            raise SystemExit(RUNNING)
+        return c
     f = open(f'{db.path}.serverlock', 'a')    # noqa: SIM115
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         f.close()
-        raise SystemExit('a server is running on this database; stop it first '
-                         '(docker compose stop storageforge)') from None
+        raise SystemExit(RUNNING) from None
     return f
 
 
@@ -135,12 +152,12 @@ def _install_secret(path: Path, part: Path) -> None:
         folder.chmod(was)
 
 
-def _check_archive(root: str | None, db_path: Path, backups: Path) -> Path:
+def _check_archive(root: str | None, db_path: Path | None, backups: Path) -> Path:
     if not root:
         raise SystemExit('say where the archive goes: --archive DIR or $STORAGEFORGE_ARCHIVE_DIR. It holds the old '
                          'keys and their secret, so outside the data and backup folders.')
     out = Path(root).expanduser().resolve()
-    for inside in (data_dir().resolve(), db_path.parent.resolve(), backups.resolve()):
+    for inside in (data_dir().resolve(), *((db_path.parent.resolve(),) if db_path else ()), backups.resolve()):
         if out == inside or inside in out.parents:
             raise SystemExit(f'{out} is inside {inside}, where the new site could read the old keys and their secret')
     if not (out.is_dir() and os.access(out, os.W_OK | os.X_OK)):
@@ -184,29 +201,53 @@ def _build(path: Path, new_name: str, secret: str, previous: str | None, actor: 
     fresh = Database(str(path))
     conn = fresh.connect()
     try:
-        fresh.migrate(conn)
-        site.ensure(conn)
-        site.rename(conn, new_name, actor)
-        set_setting(conn, POLICY_KEY, 'generate-only', actor)
-        v = Vault(fresh, conn, secret.encode())
-        v.init()
-        with v.unlock():
-            AuditLog(fresh, conn, v.audit_key).append(actor, 'site.created', 'ok', None, None,
-                                                      {'name': new_name, 'replaces': previous})
-        return users.create_invite(conn, 'admin', 'reset', hours=72, note='first admin')[1]
+        return _build_in(fresh, conn, new_name, secret, previous, actor)
     finally:
         conn.close()
 
 
-def _old_files(target: Path, backups: Path) -> tuple[list[Path], list[Path]]:
-    # console recordings hold what was typed, passwords too: they go into the archive and leave the new site with the rest
-    kept = [p for p in (data_dir() / d for d in ('ssh', 'home', 'console-recordings')) if p.exists()] + sorted(
-        target.parent.glob(f'{target.name}.pre-restore-*'))
+def _build_in(fresh: Database, conn: Conn, new_name: str, secret: str, previous: str | None, actor: str) -> str:
+    fresh.migrate(conn)
+    site.ensure(conn)
+    site.rename(conn, new_name, actor)
+    set_setting(conn, POLICY_KEY, 'generate-only', actor)
+    v = Vault(fresh, conn, secret.encode())
+    v.init()
+    with v.unlock():
+        AuditLog(fresh, conn, v.audit_key).append(actor, 'site.created', 'ok', None, None,
+                                                  {'name': new_name, 'replaces': previous})
+    return users.create_invite(conn, 'admin', 'reset', hours=72, note='first admin')[1]
+
+
+def _rebuild_pg(db: Database, conn: Conn, new_name: str, secret: str, previous: str | None, actor: str, part: Path, final: Path) -> str:
+    """The new site in the same PostgreSQL database: the old site's objects dropped (DROP, which the audit log's triggers do not
+    refuse, unlike DELETE) and the schema and the new site's first rows made, all in one transaction. The archive gets its name
+    inside it, last: if that fails nothing is committed, and if the commit fails the old site is still there."""
+    with conn.tx():
+        for statement in backup.pg_drop_statements(conn):
+            conn.execute(statement)
+        token = _build_in(db, conn, new_name, secret, previous, actor)
+        part.rename(final)
+    return token
+
+
+def _old_files(target: Path | None, backups: Path) -> tuple[list[Path], list[Path]]:
+    # console recordings hold what was typed, passwords too: they go into the archive and leave the new site with the rest.
+    # On PostgreSQL the copies earlier restores kept are dumps in the backup folder, which the second list takes.
+    kept = [p for p in (data_dir() / d for d in ('ssh', 'home', 'console-recordings')) if p.exists()] + (sorted(
+        target.parent.glob(f'{target.name}.pre-restore-*')) if target else [])
     return kept, sorted(backups.glob('storageforge-*'))
 
 
-def _check_space(root: Path, target: Path, old_backups: list[Path]) -> None:
-    need = target.stat().st_size + sum(p.stat().st_size for p in old_backups if p.is_file())
+def _db_size(db: Database, conn: Conn) -> int:
+    """What the database takes: the file, or what PostgreSQL reports, which a compressed dump stays under."""
+    if db.dialect == 'postgres':
+        return int(conn.scalar('SELECT pg_database_size(current_database())'))
+    return Path(db.path).stat().st_size
+
+
+def _check_space(root: Path, size: int, old_backups: list[Path]) -> None:
+    need = size + sum(p.stat().st_size for p in old_backups if p.is_file())
     if shutil.disk_usage(root).free < need * 1.1:
         raise SystemExit(f'{root} has too little free space for the archive ({need:,} bytes)')
 
@@ -222,14 +263,21 @@ def _write_archive(db: Database, part: Path, secret: bytes, old_backups, kept_da
         f.write(secret)
     (part / 'left-behind.json').write_text(json.dumps(left, indent=2) + '\n')
     (part / 'README.txt').write_text(README.format(name=old_name or 'an unnamed site', id=old_id,
-                                                   when=now_text()))
+                                                   when=now_text(), read=READ[db.dialect]))
+
+
+def _archive_name(root: Path, old_name: str | None) -> str:
+    """A name no archive in root has yet: an archive and a reset in the same second would otherwise meet."""
+    stamp = f'{site.slug(old_name)}-{dt.datetime.now():%Y%m%d-%H%M%S}'
+    for extra in ('', *(f'-{n}' for n in range(2, 100))):
+        if not (root / f'{stamp}{extra}').exists() and not (root / f'.{stamp}{extra}.part').exists():
+            return stamp + extra
+    raise SystemExit(f'{root} already holds archives of {stamp}')
 
 
 def archive(db: Database, archive_root: str | None) -> dict:
     """The same archive reset makes, leaving the site as it is. A site that is leaving, before its volumes go."""
-    if db.dialect != 'sqlite':
-        raise SystemExit('archives are of SQLite databases (PostgreSQL: pg_dump -Fc)')
-    target, backups = Path(db.path), backup.backup_dir()
+    target, backups = (Path(db.path) if db.dialect == 'sqlite' else None), backup.backup_dir()
     archive_root = _check_archive(archive_root, target, backups)
     lock = hold_server_lock(db)
     conn = db.connect()
@@ -239,9 +287,9 @@ def archive(db: Database, archive_root: str | None) -> dict:
         v = Vault(db, conn, current)
         audit_key = v.unlock().audit_key if v.initialized else None     # a wrong secret stops here: the archive would be unreadable
         kept_data, old_backups = _old_files(target, backups)
-        _check_space(archive_root, target, old_backups)
+        _check_space(archive_root, _db_size(db, conn), old_backups)
         left, old_id, old_name = left_behind(conn), site.ensure(conn), site.name(conn)
-        name = f'{site.slug(old_name)}-{dt.datetime.now():%Y%m%d-%H%M%S}'
+        name = _archive_name(archive_root, old_name)
         AuditLog(db, conn, audit_key).append(actor_name(), 'site.archive', 'ok', None, None, {'archive': name})
         if v.initialized:
             v.close()
@@ -256,11 +304,9 @@ def archive(db: Database, archive_root: str | None) -> dict:
 
 
 def run(db: Database, new_name: str, archive_root: str | None, abandon_deployed: bool) -> dict:
-    if db.dialect != 'sqlite':
-        raise SystemExit('reset works on SQLite. For PostgreSQL: pg_dump -Fc the database, create a new one, point '
-                         'STORAGEFORGE_DB at it, and change the vault secret.')
     new_name = site.clean_name(new_name)
-    target, backups = Path(db.path), backup.backup_dir()
+    pg = db.dialect == 'postgres'
+    target, backups = (None if pg else Path(db.path)), backup.backup_dir()
     archive_root = _check_archive(archive_root, target, backups)
     lock = hold_server_lock(db)
     conn = db.connect()
@@ -279,8 +325,8 @@ def run(db: Database, new_name: str, archive_root: str | None, abandon_deployed:
                              'the list goes in the archive.')
         old_id, old_name = site.ensure(conn), site.name(conn)
         kept_data, old_backups = _old_files(target, backups)
-        _check_space(archive_root, target, old_backups)
-        name = f'{site.slug(old_name)}-{dt.datetime.now():%Y%m%d-%H%M%S}'
+        _check_space(archive_root, _db_size(db, conn), old_backups)
+        name = _archive_name(archive_root, old_name)
         final, part = archive_root / name, archive_root / f'.{name}.part'
         actor = actor_name()
         AuditLog(db, conn, audit_key).append(actor, 'site.reset', 'ok', None, None, {'archive': name, 'new_name': new_name})
@@ -290,18 +336,23 @@ def run(db: Database, new_name: str, archive_root: str | None, abandon_deployed:
         staged = _stage_secret(Path(os.environ['STORAGEFORGE_VAULT_SECRET_FILE']), new_secret) if installs else None
         # the archive, whole, before anything goes
         _write_archive(db, part, current, old_backups, kept_data, left, old_name, old_id)
-        conn.close()
-        conn = None
+        if pg:
+            # from the commit on the old site only exists in the archive
+            token = _rebuild_pg(db, conn, new_name, new_secret, old_id, actor, part, final)
+            conn.close()
+            conn = None
+        else:
+            conn.close()
+            conn = None
+            side = target.with_name(f'{target.name}.new')
+            _remove(side.with_name(side.name + s) for s in ('', '-wal', '-shm'))
+            token = _build(side, new_name, new_secret, old_id, actor)
+            part.rename(final)
 
-        side = target.with_name(f'{target.name}.new')
-        _remove(side.with_name(side.name + s) for s in ('', '-wal', '-shm'))
-        token = _build(side, new_name, new_secret, old_id, actor)
-        part.rename(final)
-
-        # from here on the old site only exists in the archive
-        _remove(target.with_name(target.name + s) for s in ('', '-wal', '-shm'))
-        os.replace(side, target)
-        os.chmod(target, 0o600)
+            # from here on the old site only exists in the archive
+            _remove(target.with_name(target.name + s) for s in ('', '-wal', '-shm'))
+            os.replace(side, target)
+            os.chmod(target, 0o600)
         if staged:
             _install_secret(Path(os.environ['STORAGEFORGE_VAULT_SECRET_FILE']), staged)
         _remove([*old_backups, *kept_data])

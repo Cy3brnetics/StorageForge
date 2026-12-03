@@ -541,7 +541,10 @@ def cmd_backup(args) -> int:
     _, conn = open_db(args)
     site.ensure(conn)      # so this backup can be told from another client's
     conn.close()
-    r = backup.create(db, 'full' if args.full else 'essentials', Path(args.dir) if args.dir else None, args.keep)
+    try:
+        r = backup.create(db, 'full' if args.full else 'essentials', Path(args.dir) if args.dir else None, args.keep)
+    except backup.BackupError as exc:
+        raise SystemExit(f'error: {exc}') from None
     print(f'wrote {r["path"]} ({fmt_bin(r["bytes"])}, {r["seconds"]} s)' + (f'; removed {len(r["removed"])} old' if r['removed'] else ''))
     print('the vault secret is not in it, on purpose: back up secrets/vault_secret separately', file=sys.stderr)
     return 0
@@ -616,11 +619,14 @@ def cmd_sfnet(args) -> int:
 
 
 def cmd_site(args) -> int:
-    from . import reset, site, users
+    from . import backup, reset, site, users
     from .alerts import set_setting
     from .vault import POLICY_KEY, actor_name
     if args.site_cmd == 'archive':
-        r = reset.archive(Database(args.db), args.archive or os.environ.get('STORAGEFORGE_ARCHIVE_DIR'))
+        try:
+            r = reset.archive(Database(args.db), args.archive or os.environ.get('STORAGEFORGE_ARCHIVE_DIR'))
+        except backup.BackupError as exc:
+            raise SystemExit(f'error: {exc}') from None
         print(f'{r["archive"]}: it holds the keys and their secret, so move it off this machine')
         return 0
     db, conn = open_db(args)
@@ -654,14 +660,17 @@ def cmd_site(args) -> int:
 
 
 def cmd_reset(args) -> int:
-    from . import reset
+    from . import backup, reset
     if not args.yes:
         print(f'This archives everything of the current site and starts "{args.site_name}" with an empty database, a '
               'new vault and a new vault secret. Stop the server first (docker compose stop storageforge proxy), then '
               'rerun with --yes.', file=sys.stderr)
         return 2
-    r = reset.run(Database(args.db), args.site_name, args.archive or os.environ.get('STORAGEFORGE_ARCHIVE_DIR'),
-                  args.abandon_deployed)
+    try:
+        r = reset.run(Database(args.db), args.site_name, args.archive or os.environ.get('STORAGEFORGE_ARCHIVE_DIR'),
+                      args.abandon_deployed)
+    except backup.BackupError as exc:
+        raise SystemExit(f'error: {exc}') from None
     print(f'{r["name"]} is ready. The old site is in {r["archive"]}: it holds the old keys and their secret, so move it '
           'off this machine.')
     if r['abandoned']:
@@ -685,10 +694,14 @@ def cmd_restore(args) -> int:
         print(f'This replaces the database with {args.file}. Stop the server first '
               '(docker compose stop storageforge), then rerun with --yes.', file=sys.stderr)
         return 2
-    r = backup.restore(Database(args.db), args.file)
+    try:
+        r = backup.restore(Database(args.db), args.file)
+    except backup.BackupError as exc:
+        raise SystemExit(f'error: {exc}') from None
     if r['warning']:
         print(f'warning: {r["warning"]}', file=sys.stderr)
-    print(f'restored {r["restored"]}: {r["keys"]} key(s), {r["files"]:,} indexed files. Previous database kept as {r["previous"]}')
+    print(f'restored {r["restored"]}: {r["keys"]} key(s), {r["files"]:,} indexed files.'
+          + (f' Previous database kept as {r["previous"]}' if r['previous'] else ''))
     if not r['files']:
         print('an essentials backup: start the server and the next scans rebuild the file index', file=sys.stderr)
     return 0

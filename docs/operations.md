@@ -109,13 +109,15 @@ An essentials backup is a fresh database holding everything a rescan cannot rebu
 
 `backup.ESSENTIAL` and `backup.REBUILDABLE` name every table, and `tests/test_consistency.py` fails when a migration adds a table to neither. A **full** backup is SQLite's online copy of everything, as large as the database.
 
+On [PostgreSQL](#postgresql) both kinds are `pg_dump` custom archives (`.dump`), which need the PostgreSQL client on the controller (the image built with `EXTRAS=postgres` has it). An essentials dump holds the whole schema with the data of the same tables; a full one holds everything. Without `pg_dump` the **Audit** tab says so and offers neither the buttons nor a copy target.
+
 ```bash
 docker compose exec storageforge storageforge-index backup            # essentials now
 docker compose exec storageforge storageforge-index backup --full     # everything
 docker compose exec storageforge storageforge-index backup list
 ```
 
-`POST /api/backups` makes one over HTTP, up to 6 per hour; the **Audit** tab shows the newest backup and can make one. Set a host and folder there (or `PUT /api/backups/target`) to copy each backup off this machine, using the key bound to that host for deploys; a failed copy raises an alert. Backups are SQLite only; with PostgreSQL use its own tools. To rebuild on another machine, see [Disaster recovery](disaster-recovery.md).
+`POST /api/backups` makes one over HTTP, up to 6 per hour; the **Audit** tab shows the newest backup and can make one. Set a host and folder there (or `PUT /api/backups/target`) to copy each backup off this machine, using the key bound to that host for deploys; a failed copy raises an alert. A backup that fails (`pg_dump` refused, a full disk) answers with the reason and is recorded in the audit log; the half-written file is deleted, and the nightly pass sweeps any `.part` file older than two hours. To rebuild on another machine, see [Disaster recovery](disaster-recovery.md).
 
 ### Restore
 
@@ -128,6 +130,18 @@ docker compose start storageforge
 ```
 
 Images built before 2026-10-29 don't recognise `restore` and the other newer subcommands in `docker compose run` (see the [audit](audit-2026-10-29.md#container)). Rebuild the image, or add `--entrypoint storageforge-index` after `--rm`. A restore keeps the current database beside it as `index.db.pre-restore-<time>`. After restoring an essentials backup, rescan to rebuild the index.
+
+A restore refuses while a server runs on the database, and refuses a backup of another site (a backup holds its site's keys, so it goes back on that site or on a blank one).
+
+On PostgreSQL, restore a `.dump` (or its encrypted `.dump.enc` copy) the same way, through the `admin` service of the [overlay](#postgresql):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml stop storageforge
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml run --rm admin restore /app/backups/storageforge-essentials-20261027-030000.dump --yes
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml start storageforge
+```
+
+It first writes a full dump of what is there to the backup folder as `storageforge-pre-restore-<time>.dump`, then drops StorageForge's tables, views and functions and makes the backup's in one transaction: if anything fails, nothing has changed. Other tables in the same schema are left alone. A `.db` file does not restore into PostgreSQL, nor a `.dump` into SQLite.
 
 Backups live in the `sf-backups` volume on this machine. To keep copies elsewhere, add a Moves **mirror** step from `/var/lib/docker/volumes/storageforge_sf-backups/_data` to another host.
 
@@ -144,7 +158,7 @@ docker compose up -d
 
 The command prints a one-time link for the first admin, valid for 3 days. Replace `https://<this machine>` in it with the address you use, including the port.
 
-**The archive** (`./archive/<old site>-<time>/`) holds a full backup, the old backups, `known_hosts` and the old vault secret. Together those are the old client's SSH keys, so move it off this machine. Only the `admin` service mounts that folder, and without Docker `--archive` must be outside the data and backup folders.
+**The archive** (`./archive/<old site>-<time>/`) holds a full backup, the old backups, `known_hosts` and the old vault secret. On PostgreSQL the full backup is a `pg_dump` archive, and the new site is made in the same database: StorageForge's objects are dropped and made again in one transaction with the new site's first rows, so `STORAGEFORGE_DB` stays as it is and a failure leaves the old site in place. `storageforge-index site archive` writes the same archive and changes nothing. Together those are the old client's SSH keys, so move it off this machine. Only the `admin` service mounts that folder, and without Docker `--archive` must be outside the data and backup folders.
 
 **What `reset` refuses:**
 
@@ -152,7 +166,6 @@ The command prints a one-time link for the first admin, valid for 3 days. Replac
 - Deploys, jobs, schedules or deploy access are still recorded. They would keep running as root with nothing managing them: remove them first, or pass `--abandon-deployed`.
 - `./keys` still holds keys. They belong to the old client.
 - The current vault secret does not unlock the vault, since the archive would be unreadable.
-- The database is PostgreSQL: `pg_dump` it, create a new database, point `STORAGEFORGE_DB` at it and change the vault secret.
 
 **What it can't do for you:**
 
@@ -233,9 +246,9 @@ To use your own, put `tls_cert` and `tls_key` in `./secrets` before that second 
 ## Retiring a host
 
 1. Remove what you deployed to it, from the **Deploy** tab. Retiring is refused while anything is deployed there or a scan is running.
-2. Choose **Retire…** on the host's menu in the topology, or run `storageforge-index hosts remove NAME`. Add `--keep-design` to keep its design.
+2. Choose **Retire…** on the host's menu in the topology, or run `storageforge-index hosts remove NAME`. Add `--keep-design` to keep its design and leave it in the group designs.
 
-The host leaves search, the graph, the scheduler and the alerts. What was kept for that host alone goes with it: its security events, readings and ban history, its quarantine list, its waivers and retention policies (one made for every host stays), the map's history of it, and its security settings. The audit log, deploy history and the versions of its design stay. Retiring can't be undone.
+The host leaves search, the graph, the scheduler and the alerts. What was kept for that host alone goes with it: its security events, readings and ban history, its quarantine list, its waivers and retention policies (one made for every host stays), the map's history of it, and its security settings. Its storage design goes, and it is taken out of every group (map) design, so the planner no longer lists it as a planned host. What the snapshot and backup-job probes found on it goes too, unless another host has the same short name (`nas.lan` and `nas.office` share those). The audit log, deploy history and the versions of its design stay. Retiring can't be undone.
 
 ## Retention
 
@@ -307,7 +320,20 @@ The runtime is Wolfi, whose security feed Trivy and Grype both read. A finding w
 
 ## PostgreSQL
 
-Build with `--build-arg EXTRAS=postgres` and set `STORAGEFORGE_DB=postgresql://user@host/storageforge`. With PostgreSQL the scanner uses up to 8 writers and `COPY`.
+Build with `--build-arg EXTRAS=postgres` and set `STORAGEFORGE_DB=postgresql://user@host/storageforge`. With PostgreSQL the scanner uses up to 8 writers and `COPY`. The `EXTRAS=postgres` image also has the PostgreSQL client (17), which backups, restore, archive and reset use; its major version must be at least the server's.
+
+With Docker, `docker-compose.postgres.yml` adds a PostgreSQL 16 container and switches the controller to it:
+
+```bash
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+```
+
+Give both files to every `docker compose` command from then on. The overlay builds the image as `storageforge-pg:<version>`, sets `STORAGEFORGE_DB` for the server and the `admin` service, and passes the password as `PGPASSWORD` rather than in the URL. The `admin` service, which has no network otherwise, shares the postgres container's and reaches it on `127.0.0.1`. An existing SQLite stack does not move over by itself: with the overlay it starts an empty site, and its old database stays in `sf-data`.
+
+A server holds a PostgreSQL advisory lock on its database while it runs, as it holds a lock file beside an SQLite database, so restore, archive and reset refuse while it runs, from any machine.
+
+A password in the URL (or in its `?password=`) is handed to `pg_dump`, `pg_restore` and `psql` as `PGPASSWORD`, never on their command line, and a percent-encoded user name (`svc%40corp`) reaches the server decoded once.
 
 ## Tests
 
@@ -330,7 +356,7 @@ zizmor itself is pinned (1.32.0), so a release with new audits can't fail an unc
 
 `tests/test_platform.py` covers the vault, bindings, the audit chain, a real ephemeral `ssh-agent`, the graph and canvas, and the HTTP API with auth and CSP. `tests/test_indexer.py` covers units, patterns, the stream parser, pool math, mount planning, payload parsers, reports and real local scans. `tests/test_tasks.py` covers storage tasks and their scripts.
 
-The same suite runs against PostgreSQL when `STORAGEFORGE_TEST_PG` names a server it may create databases on (each test gets a fresh one, copied from a template that already holds the migrations, and dropped afterwards). The backup tests are skipped there, since backups are of SQLite databases:
+The same suite runs against PostgreSQL when `STORAGEFORGE_TEST_PG` names a server it may create databases on (each test gets a fresh one, copied from a template that already holds the migrations, and dropped afterwards). The SQLite backup tests are skipped there, and `tests/test_wave_pg.py` runs PostgreSQL backups, restores, archive and reset against that server (it needs `pg_dump`, `pg_restore` and `psql` on the machine running the tests):
 
 ```bash
 docker run -d --rm --name sf-test-pg --shm-size=256m -e POSTGRES_USER=sf -e POSTGRES_PASSWORD=sftest -p 127.0.0.1:55432:5432 postgres:16-alpine
