@@ -247,7 +247,7 @@ The algorithms, in the order they are offered: `mlkem768x25519-sha256`, `sntrup7
 | `strict` (the default) | post-quantum only. A host or device with an exception: post-quantum first, then classical |
 | `prefer` | post-quantum first, then classical, for every host. A host that answers with classical only is still shown as *classical only* and flagged |
 
-Under `strict`, a controller whose own OpenSSH knows none of the post-quantum algorithms refuses to connect at all and says it needs OpenSSH 9.0 or later; the image ships 10.6p1.
+Under `strict`, a controller whose own OpenSSH knows none of the post-quantum algorithms refuses to connect at all and says it needs OpenSSH 9.0 or later; the image ships 10.6p1. A controller that could not run `ssh -Q kex` at all (a timeout, an error exit) refuses too, and says that instead of blaming its OpenSSH version; it asks again a few seconds later, so a moment of load at start-up does not last until a restart.
 
 **Exceptions** are for one host or one network device, named exactly: there is no wildcard. Each has a reason, which is required, who granted it and when, and an expiry if you gave one (1 to 3650 days); an expired one counts as none. Grant one with **Grant exception** on the host's details or the device's card, under **Admin → Controller maintenance**, `POST /api/crypto/ssh/exceptions`, or `storageforge-index crypto exceptions add HOST --reason TEXT [--days N]`. Granting again replaces it. Changing the policy and granting or removing an exception take `settings.manage`, the password typed in the last 5 minutes and, for an account with a hardware key, a touch on it; each is in the audit log (`crypto.ssh_kex.policy`, `crypto.ssh_kex.exception`, `crypto.ssh_kex.exception_removed`) with the reason.
 

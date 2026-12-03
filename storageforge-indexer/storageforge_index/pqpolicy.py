@@ -67,7 +67,9 @@ def _clean(names) -> list[str]:
 
 # ── what this machine's own ssh supports ────────────────────────────
 _local: dict[str, frozenset] = {}
+_local_failed: dict[str, tuple[float, str]] = {}      # ssh path -> (when, why) of the last `ssh -Q kex` that did not answer
 _local_lock = threading.Lock()
+LOCAL_RETRY = 5.0       # seconds a failed `ssh -Q kex` is remembered, so a burst of callers does not each start ssh
 
 
 # subprocess.run as it was when this module loaded. local_kex asks the real ssh what it knows; code that stands in for other commands
@@ -77,25 +79,61 @@ _RUN = subprocess.run
 
 def local_kex(ssh: str = 'ssh') -> frozenset:
     """The key exchange algorithms the local OpenSSH client knows (`ssh -Q kex`), read once per process for each ssh binary (found on
-    PATH), so a client upgraded in place is read again only by a new process. Empty when ssh cannot be run or says nothing usable."""
+    PATH), so a client upgraded in place is read again only by a new process. Only an answer is kept: exit 0 with at least one algorithm
+    StorageForge knows. A failure (ssh missing, a timeout, an error exit, nothing usable) is empty, remembered for LOCAL_RETRY seconds and
+    then asked again, so one bad moment at start-up does not refuse every connection until a restart; local_error() says why."""
     path = shutil.which(ssh) or ssh
     with _local_lock:
         if path in _local:
             return _local[path]
+        failed = _local_failed.get(path)
+        if failed and time.monotonic() - failed[0] < LOCAL_RETRY:
+            return frozenset()
+    why = None
     try:
-        out = _RUN([path, '-Q', 'kex'], capture_output=True, text=True, timeout=10, env=child_env(), stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        out = ''
-    got = frozenset(_clean(out.split()[:MAX_NAMES * 2]))
+        p = _RUN([path, '-Q', 'kex'], capture_output=True, text=True, timeout=10, env=child_env(), stdin=subprocess.DEVNULL)
+        got = frozenset(_clean((p.stdout or '').split()[:MAX_NAMES * 2]))
+        if p.returncode != 0:
+            why = f'it exited with {p.returncode}'
+        elif not got & frozenset(PQ_KEX + CLASSICAL_KEX):
+            why = 'it listed no key exchange algorithm'
+    except subprocess.TimeoutExpired:
+        why = 'it did not answer within 10 s'
+    except OSError as exc:
+        why = exc.strerror or type(exc).__name__
     with _local_lock:
+        if why:
+            _local_failed[path] = (time.monotonic(), why)
+            return frozenset()
+        _local_failed.pop(path, None)
         _local[path] = got
     return got
+
+
+def local_error(ssh: str = 'ssh') -> str | None:
+    """Why the last `ssh -Q kex` gave no answer, while that is remembered; None once ssh has answered."""
+    path = shutil.which(ssh) or ssh
+    with _local_lock:
+        if path in _local:
+            return None
+        failed = _local_failed.get(path)
+    return failed[1] if failed else None
 
 
 def forget_local() -> None:
     """Read `ssh -Q kex` again on next use (after the image's OpenSSH changed, and in tests)."""
     with _local_lock:
         _local.clear()
+        _local_failed.clear()
+
+
+def _no_local(have) -> None:
+    """Raises NoPQKex when this controller could not ask its own ssh at all: a different fault from an OpenSSH without post-quantum
+    key exchange, and just as closed."""
+    why = None if have else local_error()
+    if why:
+        raise NoPQKex(f"this controller could not run `ssh -Q kex` ({why}), so it cannot tell which key exchange its OpenSSH offers: "
+                      'no connection is made. It is asked again in a few seconds')
 
 
 def kex_list(mode: str, local=None, extra: tuple = ()) -> list[str]:
@@ -105,6 +143,8 @@ def kex_list(mode: str, local=None, extra: tuple = ()) -> list[str]:
     if mode not in MODES:
         raise ValueError(f'unknown SSH key exchange mode {mode!r}')
     have = local_kex() if local is None else frozenset(local)
+    if local is None:
+        _no_local(have)
     pq = [k for k in PQ_KEX if k in have]
     if mode == 'strict':
         if not pq:
