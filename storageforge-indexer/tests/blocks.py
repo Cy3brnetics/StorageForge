@@ -225,6 +225,7 @@ MEDIUM = {
     'test_wave_keys.GivenSecretWeb',
     'test_wave_keys.SecretPolicy',
     'test_wave_keys.SendSecret',
+    'test_wave_keys.SecretFileRotation',     # and bash running the secret-file step and the rotation script
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

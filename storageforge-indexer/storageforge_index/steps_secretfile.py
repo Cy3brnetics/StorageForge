@@ -7,6 +7,9 @@ folder and a rename, and only when what is there differs. The value is on no com
 printed. The report has no value to compare with, so it says what an apply would look at.
 
 The file holds the secret in the clear for whoever can read it: the mode and owner are what protect it, 0600 and root unless said.
+
+An apply records where the file is (secretstore.secret_files), so a rotation of the secret replaces it with the same owner and mode,
+beside the copy under /run, and the service does not go on reading the old value until the plan is applied again.
 """
 from __future__ import annotations
 

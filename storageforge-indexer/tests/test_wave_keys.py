@@ -619,5 +619,114 @@ done({ host, step });
             secretstore.ssh_write_command("x'; rm -rf /; '")
 
 
+STEP_HARNESS = r"""
+set -u
+ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*"; PROBLEMS=$((PROBLEMS + 1)); }
+info() { echo "info: $*"; }; doing() { echo "doing: $*"; }; durable() { :; }
+act() { if ((APPLY)); then echo "doing: $*"; return 0; else echo "would: $*"; return 1; fi; }
+try() { "$@" || { conflict "failed: $*"; return 1; }; }
+PROBLEMS=0
+"""
+
+
+class SecretFileRotation(FakeHosts, PageCase):
+    """4.3: a rotation replaces the file a secret-file step copied the secret to, with that file's owner and mode, beside the copy
+    under /run, and only once every host has the new value; the apply that wrote the file is what records where it is."""
+
+    def setUp(self):
+        import getpass
+        import grp
+        super().setUp()
+        self.fake_hosts('web', 'nas', 'zz')
+        self.me, self.group = getpass.getuser(), grp.getgrgid(os.getgid()).gr_name
+        _, self.old = secretstore.make(self.v, self.conn, 'app', 'token', 32)
+        self.etc = self.tmp / 'etc-app'
+        self.etc.mkdir()
+        self.target = self.etc / 'db-password'
+
+    def apply(self, host, state='present', target=None):
+        """A plan with a secret-file step applied on host: its stdin made by deploy_items, run in bash with the step, as storageforge-run would."""
+        from storageforge_index import changes
+        target = target or self.target
+        plan = {'name': 'app', 'tasks': [{'host': host, 'type': 'secret-file', 'params': {'secret': 'app', 'path': str(target), 'owner': self.me, 'mode': '0640', 'state': state}}]}
+        with mock.patch('storageforge_index.receiving.items', return_value=([], [])):
+            item = changes.deploy_items(self.db, self.conn, plan, 'apply', 'gabe')[0]
+        from storageforge_index import steps_secretfile
+        data = b''.join(item['data']) if item.get('data') else b''
+        call = f'\nt_secret_file app {target} {self.me} "" 0640 {state}\n'
+        p = subprocess.run(['bash', '-c', STEP_HARNESS + 'APPLY=1; SECRETS_STDIN=1\n' + secretstore.BASH + steps_secretfile.BASH + call], input=data,
+                           capture_output=True, timeout=60, env={**os.environ, 'SF_SECRET_DIR': str(self.dirs[host])})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.decode()
+
+    def test_the_apply_records_the_file_and_the_rotation_replaces_it_with_its_owner_and_mode(self):
+        out = self.apply('web')
+        self.assertIn(f'ok: {self.target} holds the secret app', out)
+        self.assertEqual(self.target.read_text(), self.old + '\n')
+        self.assertEqual(secretstore.files_of(self.conn, 'app'), {'web': [{'path': str(self.target), 'owner': self.me, 'group': '', 'mode': '0640'}]})
+        plan = secretstore.rotate_plan(self.conn, 'app')
+        self.assertEqual([(h['host'], [f['path'] for f in h['files']]) for h in plan['hosts']], [('web', [str(self.target)])])
+        got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+        self.assertTrue(got['rotated'], got)
+        new = got['value']
+        self.assertEqual(self.target.read_text(), new + '\n')
+        self.assertEqual((self.dirs['web'] / 'app').read_text(), new + '\n')
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o640)
+        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ['db-password'], 'no .sf-next left')
+        self.assertEqual(got['results'][0]['files'], [str(self.target)])
+        stage_args = next(a for h, a, _ in self.runs if a[1] == 'stage')
+        self.assertEqual(stage_args, ['app', 'stage', '', str(self.target), self.me, '', '0640'])
+        self.assertNotIn(new, ' '.join(' '.join(a) for _, a, _ in self.runs))
+        self.assertNotIn(new, ''.join(self.outputs))
+        again = self.apply('web')                                     # the next apply finds the file as it should be: nothing to do
+        self.assertIn(f'ok: {self.target} holds the secret app ({self.me}:{self.group}, mode 0640)', again)
+
+    def test_a_host_that_does_not_take_it_leaves_every_file_as_it_was(self):
+        self.apply('web')
+        secretstore.delivered(self.conn, 'app', 'zz', 'tailscale', 'plan')          # after web: web has staged its file when zz fails
+        (self.dirs['zz'] / 'app').write_text(self.old + '\n')
+        self.fail_on.add(('zz', 'stage'))
+        got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+        self.assertFalse(got['rotated'])
+        self.assertEqual(self.target.read_text(), self.old + '\n')
+        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ['db-password'], 'the staged file was discarded')
+        discard = [a for h, a, _ in self.runs if a[1] == 'discard']
+        self.assertEqual(discard, [['app', 'discard', '', str(self.target), self.me, '', '0640']])
+
+    def test_a_file_that_is_gone_is_said_and_not_made_and_a_removing_step_forgets_it(self):
+        self.apply('web')
+        self.target.unlink()
+        got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+        self.assertTrue(got['rotated'], got)
+        self.assertEqual(got['results'][0].get('gone'), [str(self.target)])
+        self.assertFalse(self.target.exists())
+        self.assertEqual((self.dirs['web'] / 'app').read_text(), got['value'] + '\n')
+        self.apply('web', 'absent')
+        self.assertEqual(secretstore.files_of(self.conn, 'app'), {})
+        self.assertEqual(secretstore.rotate_plan(self.conn, 'app')['hosts'][0]['files'], [])
+
+    def test_a_host_whose_run_copy_is_gone_still_has_its_file_replaced(self):
+        self.apply('web')
+        (self.dirs['web'] / 'app').unlink()                             # a reboot emptied /run; the file the service reads is still there
+        got = secretstore.rotate(self.db, self.conn, self.v, 'app', 'gabe')
+        self.assertTrue(got['rotated'], got)
+        self.assertEqual(self.target.read_text(), got['value'] + '\n')
+        self.assertFalse((self.dirs['web'] / 'app').exists(), 'nothing is put back under /run that was not there')
+        secretstore.remove(self.conn, 'app')
+        self.assertEqual(secretstore.files_of(self.conn, 'app'), {})
+
+    def test_the_script_checks_its_file_words(self):
+        script = self.tmp / 'rotate.sh'
+        script.write_text(secretstore.ROTATE_SCRIPT)
+        self.assertEqual(subprocess.run(['bash', '-n', str(script)]).returncode, 0)
+        data = secretstore.payload([('app', 'v')])
+        (self.dirs['web'] / 'app').write_text('old\n')
+        p = subprocess.run(['bash', str(script), 'app', 'stage', '', 'relative/path', self.me, '', '0640', str(self.target), 'Bad User', '', '0640'],
+                           input=data, capture_output=True, env={**os.environ, 'SF_SECRET_DIR': str(self.dirs['web'])})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.decode().count('SF-FILE skipped'), 2)
+        self.assertFalse(any(self.etc.iterdir()))
+
+
 if __name__ == '__main__':
     unittest.main()
