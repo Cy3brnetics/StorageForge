@@ -252,7 +252,7 @@ fn a_receiver_from_before_the_post_quantum_tunnel_gets_no_classical_handshake() 
     });
     let (over, _) = session(&w, address, &Outbox::new(4), &mut Link::new());
     let (first, nothing_more) = server.join().unwrap();
-    assert_eq!(first.len(), 32 + 1568 + 48 + 16, "e, e1 in clear, s sealed, an empty payload sealed");
+    assert_eq!(first.len(), 32 + 1584 + 48 + 16, "e, then e1 and s sealed after es, an empty payload sealed");
     assert!(nothing_more);
     assert_eq!(tunnel::PROLOGUE, b"storageforge-agent-tunnel-v2");
     assert!(matches!(over, Over::Again(ref why) if why.contains("post-quantum")), "{over:?}");

@@ -67,6 +67,21 @@ def bad_kem_key(ek: bytes) -> bytes:
     return b'\xff' + bytes([ek[1] | 0x0f]) + ek[2:]
 
 
+def first_carrying(ek: bytes) -> bytes:
+    """The vector's first message built step by step with `ek` sent as the ML-KEM key, sealed properly whatever it is, so that the
+    responder's own check of the key is what is tested."""
+    s = t._Symmetric()
+    rs = t.public_of(IK['responder_static'])
+    s.mix_hash(rs)
+    out = t.public_of(IK['initiator_ephemeral'])
+    s.mix_hash(out)
+    s.mix_key(t._dh(IK['initiator_ephemeral'], rs))
+    out += s.encrypt_and_hash(ek)
+    out += s.encrypt_and_hash(t.public_of(IK['initiator_static']))
+    s.mix_key(t._dh(IK['initiator_static'], rs))
+    return out + s.encrypt_and_hash(IK['initiator_payload'])
+
+
 class TunnelVector(unittest.TestCase):
     """The Python side of the tunnel replays the Rust vector: the roles it can replay with fixed randomness."""
 
@@ -80,14 +95,15 @@ class TunnelVector(unittest.TestCase):
 
     def test_a_python_kem_seed_gives_the_rust_key(self):
         ek = MLKEM1024PrivateKey.from_seed_bytes(IK['kem_seed']).public_key().public_bytes_raw()
-        self.assertEqual(ek, IK['message_1'][32:32 + 1568], 'e1 is in clear in the first message')
+        self.assertEqual(first_carrying(ek), IK['message_1'], 'the key the Rust code sent, sealed after es')
+        self.assertNotIn(ek[:64], IK['message_1'], 'e1 is not in clear in the first message')
 
     def test_the_initiator_makes_message_1_and_ends_with_the_vectors_hash_and_keys(self):
         w = Wire(IK['message_2'])
         s, theirs = t.initiate(w, IK['initiator_static'], t.public_of(IK['responder_static']), IK['initiator_payload'],
                                ephemeral=IK['initiator_ephemeral'], kem_seed=IK['kem_seed'])
         self.assertEqual(w.frame(), IK['message_1'])
-        self.assertEqual(len(IK['message_1']), 32 + 1568 + 48 + len(IK['initiator_payload']) + 16)
+        self.assertEqual(len(IK['message_1']), 32 + 1584 + 48 + len(IK['initiator_payload']) + 16)
         self.assertEqual(len(IK['message_2']), 32 + 1584 + len(IK['responder_payload']) + 16)
         self.assertEqual(theirs, IK['responder_payload'])
         self.assertEqual(s.hash, IK['handshake_hash'])
@@ -137,21 +153,39 @@ class TunnelRefusals(unittest.TestCase):
 
     def test_a_changed_or_invalid_kem_key_is_refused(self):
         m1 = IK['message_1']
+        ek = MLKEM1024PrivateKey.from_seed_bytes(IK['kem_seed']).public_key().public_bytes_raw()
         with self.assertRaisesRegex(t.HandshakeFailed, 'ML-KEM key that is not valid'):
-            self.respond(m1[:32] + bad_kem_key(m1[32:1600]) + m1[1600:])
-        changed = bytearray(m1)
-        changed[32 + 1567] ^= 0x80                       # in rho, so the key is still valid: it went into h, and s no longer opens
-        with self.assertRaises(t.HandshakeFailed) as cm:
-            self.respond(bytes(changed))
-        self.assertIn('an agent from before the post-quantum tunnel, which must be upgraded', str(cm.exception))
+            self.respond(first_carrying(bad_kem_key(ek)))
+        for at in (32 + 1567, 32 + 1583):               # in the sealed key, and in its tag: it does not open
+            changed = bytearray(m1)
+            changed[at] ^= 0x80
+            with self.assertRaises(t.HandshakeFailed) as cm:
+                self.respond(bytes(changed))
+            self.assertIn('an agent from before the post-quantum tunnel, which must be upgraded', str(cm.exception))
 
     def test_the_classical_first_message_of_an_old_agent_is_refused_for_its_size(self):
         old = t.public_of(os.urandom(32)) + os.urandom(48 + 16)      # Noise_IK_25519's e, s sealed, an empty payload sealed
         with self.assertRaises(t.OldHandshake) as cm:
             self.respond(old)
         self.assertIn('must be upgraded', str(cm.exception))
-        with self.assertRaises(t.HandshakeFailed):
+        with self.assertRaises(t.HandshakeFailed) as cm:
             self.respond(old + bytes(t.FIRST_LEAST - len(old)))     # padded to the new size, it does not open
+        self.assertNotIsInstance(cm.exception, t.OldHandshake)
+
+    def test_only_the_one_size_old_agents_sent_is_taken_for_an_old_agent(self):
+        """Every agent before the post-quantum tunnel sent 96 bytes: Noise_IK_25519 with an empty payload. Nothing else is one."""
+        self.assertEqual(t.CLASSICAL_FIRST, 96)
+        for n in (97, 500, 1000, t.FIRST_LEAST - 1):
+            with self.assertRaises(t.HandshakeFailed, msg=n) as cm:
+                self.respond(os.urandom(n))
+            self.assertNotIsInstance(cm.exception, t.OldHandshake, n)
+            self.assertIn('not what an old agent sent', str(cm.exception))
+        for n in (0, 10, 95, t.FIRST_LEAST + t.MAX_HANDSHAKE_PAYLOAD + 1):
+            with self.assertRaises(t.TunnelError, msg=n) as cm:
+                self.respond(raw=struct.pack('>I', n) + bytes(min(n, 100)))
+            self.assertNotIsInstance(cm.exception, t.HandshakeFailed, n)
+        with self.assertRaises(ConnectionError):
+            self.respond(raw=struct.pack('>I', 96))      # a bare length of 96 with nothing after it is not an old agent either
 
     def test_cut_short_too_long_and_not_admitted(self):
         m1 = IK['message_1']

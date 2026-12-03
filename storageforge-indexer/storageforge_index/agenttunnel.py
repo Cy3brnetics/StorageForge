@@ -7,10 +7,13 @@
 
 The same primitives as the key enclave's channel (enclave.py): X25519, ML-KEM-1024, AES-256-GCM, SHA-256 and its HKDF, here in the IK
 pattern so that both ends prove their keys, with the hybrid forward secrecy tokens of the Noise HFS extension: the agent sends a fresh
-ML-KEM-1024 key beside its ephemeral X25519 key (e1), the receiver answers with a ciphertext to it (ekem1), and the shared secret is
-mixed into the session keys. Recorded traffic stays unreadable to whoever later breaks X25519 ("harvest now, decrypt later"), and a
-flaw in ML-KEM alone exposes nothing either. There is no classical handshake beside it: an agent from before it sends a first message
-of 96 bytes, refused for its size as OldHandshake, and the receiver records that it must be upgraded. What goes through it is in tunnel.rs's header: the agent's hello, then the delivery (the manifest
+ML-KEM-1024 key after its ephemeral X25519 key and the first DH (e1, sealed under the es key, as the extension's IKhfs has it:
+-> e, es, e1, s, ss / <- e, ee, ekem1, se), the receiver answers with a ciphertext to it (ekem1), and the shared secret is mixed into
+the session keys. Recorded traffic stays unreadable to whoever later breaks X25519 ("harvest now, decrypt later"), and a flaw in ML-KEM
+alone exposes nothing either. There is no classical handshake beside it: an agent from before it sends a first message of exactly 96
+bytes (the classical IK message with the empty payload every old agent sent), refused as OldHandshake, and the receiver records that it
+must be upgraded; a first message of any other size the tunnel does not take is a HandshakeFailed or a plain TunnelError, never an old
+agent. What goes through it is in tunnel.rs's header: the agent's hello, then the delivery (the manifest
 the controller signed for the host and the plugin files it names, none of it secret, all of it checked by the agent), then signed
 batches and their answers.
 
@@ -42,9 +45,11 @@ TAG = 16
 MAX_FRAME = 1 << 20
 MAX_HANDSHAKE_PAYLOAD = 4096
 KEM_PUBLIC = KEM_CIPHERTEXT = 1568                  # ML-KEM-1024's encapsulation key and ciphertext
-FIRST_LEAST = 32 + KEM_PUBLIC + 32 + TAG + TAG      # e, e1 in clear, s sealed, an empty payload sealed: 1664
+FIRST_LEAST = 32 + KEM_PUBLIC + TAG + 32 + TAG + TAG     # e, e1 sealed, s sealed, an empty payload sealed: 1680
 ANSWER_LEAST = 32 + KEM_CIPHERTEXT + TAG + TAG      # e, ekem1 sealed, an empty payload sealed: 1632
-CLASSICAL_FIRST = (32 + 48 + TAG, 32 + 48 + TAG + MAX_HANDSHAKE_PAYLOAD)    # what Noise_IK_25519 sent, from agents before v2
+# What Noise_IK_25519 sent, from agents before v2: e, s sealed, and the empty payload every one of them passed sealed (agent/src/tunnel.rs
+# called noise::initiate with b"" in every revision before the post-quantum tunnel). No other size ever came from an old agent.
+CLASSICAL_FIRST = 32 + 48 + TAG
 OLD_AGENT = 'a wrong key, or an agent from before the post-quantum tunnel, which must be upgraded'
 CHUNK = 512 << 10
 KEY_FILE, PUBLIC_FILE = 'receiver_key', 'receiver_key.pub'
@@ -62,7 +67,8 @@ class HandshakeFailed(TunnelError):
 
 
 class OldHandshake(HandshakeFailed):
-    """A first message of the size the classical Noise IK handshake had: an agent from before the post-quantum tunnel."""
+    """A first message of exactly the size an old agent's classical Noise IK handshake had (96 bytes): an agent from before the
+    post-quantum tunnel, or something that sends what one sent. A heuristic, said and never decided on."""
 
 
 # ── keys ────────────────────────────────────────────────────────────
@@ -262,9 +268,9 @@ def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral:
     eph = ephemeral or os.urandom(32)
     e_pub = public_of(eph)
     s.mix_hash(e_pub)                                    # -> e
-    dk = MLKEM1024PrivateKey.from_seed_bytes(kem_seed or os.urandom(64))
-    first = e_pub + s.encrypt_and_hash(dk.public_key().public_bytes_raw())     # e1: no key yet, so in clear and into h
     s.mix_key(_dh(eph, remote))                          # es
+    dk = MLKEM1024PrivateKey.from_seed_bytes(kem_seed or os.urandom(64))
+    first = e_pub + s.encrypt_and_hash(dk.public_key().public_bytes_raw())     # e1: sealed under the es key
     first += s.encrypt_and_hash(public_of(local))        # s
     s.mix_key(_dh(local, remote))                        # ss
     first += s.encrypt_and_hash(payload)
@@ -285,22 +291,29 @@ def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral:
 
 def respond(sock, local: bytes, admit, answer) -> tuple[Session, bytes]:
     """The receiver's side. admit(static key) is asked as soon as the initiator's static key is known, after one DH and before any
-    more work; answer(static key, payload) gives what goes back. OldHandshake for the first message of an agent from before the
-    post-quantum tunnel, HandshakeFailed for one that does not open before the key is known, TunnelError for a key not admitted or
-    anything else no honest agent sends."""
+    more work; answer(static key, payload) gives what goes back. OldHandshake for a first message of the one size an agent from
+    before the post-quantum tunnel sent, HandshakeFailed for one too short for this tunnel or that does not open before the key is
+    known, TunnelError for a key not admitted or anything else no honest agent sends."""
     n = struct.unpack('>I', read_exact(sock, 4))[0]
     if not FIRST_LEAST <= n <= FIRST_LEAST + MAX_HANDSHAKE_PAYLOAD:
-        if CLASSICAL_FIRST[0] <= n < FIRST_LEAST:
+        if n == CLASSICAL_FIRST:
+            read_exact(sock, n)     # the whole message, so that a bare length is not taken for an old agent
             raise OldHandshake(f'a first message of {n} bytes, as the classical handshake sent: {OLD_AGENT}')
+        if CLASSICAL_FIRST < n < FIRST_LEAST:
+            raise HandshakeFailed(f'a first message of {n} bytes, too short for the post-quantum tunnel and not what an old agent sent')
         raise TunnelError(f'a frame of {n} bytes is outside what is accepted')
     first = read_exact(sock, n)
     s = _Symmetric()
     s.mix_hash(public_of(local))                         # <- s
     re = first[:32]
     s.mix_hash(re)                                       # -> e
-    at = 32 + KEM_PUBLIC
-    ek = kem_key(s.decrypt_and_hash(first[32:at]))       # e1
     s.mix_key(_dh(local, re))                            # es
+    at = 32 + KEM_PUBLIC + TAG
+    try:
+        raw_ek = s.decrypt_and_hash(first[32:at])        # e1
+    except TunnelError:
+        raise HandshakeFailed(f'a first message whose ML-KEM key does not open: {OLD_AGENT}') from None
+    ek = kem_key(raw_ek)
     try:
         rs = s.decrypt_and_hash(first[at:at + 32 + TAG])     # s
     except TunnelError:
