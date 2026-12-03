@@ -33,6 +33,20 @@ from .vault import NoBinding, Vault
 GROUP = 'storageforge-scan'
 TIMEOUT = 300       # the setup may install a package first, on a small VM with stale metadata
 
+# The ML-DSA-87 twin of the scan signing key, where openssl is 3.5 or later: the scans then sign with both (pqsign.BASH_SIGN). Run
+# inside SETUP, as root, with D the folder and G the scan group. The raw public key it prints is the DER SubjectPublicKeyInfo minus
+# its 22-byte header (pqsign.SPKI_PREFIX). Readable by the scan group, as scan-sign is, since the scan account signs with it. An older
+# openssl leaves the host on Ed25519 alone, and the line it prints says so.
+MLDSA_SETUP = r"""  if command -v openssl >/dev/null 2>&1 && openssl list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" \
+     && { [ -f "$D/scan-sign-mldsa87" ] || (umask 077; openssl genpkey -algorithm ML-DSA-87 -out "$D/scan-sign-mldsa87") >/dev/null 2>&1; } \
+     && pq=$(openssl pkey -in "$D/scan-sign-mldsa87" -pubout -outform DER 2>/dev/null | tail -c +23 | base64 | tr -d '\n') && [ ${#pq} -eq 3456 ]; then
+    chown root:"$G" "$D/scan-sign-mldsa87"
+    chmod 0640 "$D/scan-sign-mldsa87"
+    echo "SFSIGNMLDSA $pq"
+  else
+    echo "SFSIGNMLDSA0 the openssl here is older than 3.5 (or missing), so this host signs its scans with Ed25519 alone: upgrade it and run this setup again"
+  fi"""
+
 SETUP = r"""set -eu
 U=%(user)s
 D=%(dir)s
@@ -80,6 +94,7 @@ if command -v ssh-keygen >/dev/null 2>&1; then
   chmod 0640 "$D/scan-sign"
   chmod 0644 "$D/scan-sign.pub"
   echo "SFSIGNKEY $(cut -d' ' -f1,2 "$D/scan-sign.pub")"
+%(mldsa)s
 else
   echo "ssh-keygen is not installed here, so this host cannot sign its scans" >&2
 fi
@@ -98,7 +113,8 @@ echo "read-only scan access removed"
 def setup_script(user: str) -> str:
     validate('localhost', user, 22)
     ready = 'echo "read-only scan access is ready for $U"\n'
-    return SETUP.replace(ready, health.install_script(GROUP).replace('%', '%%') + ready) % {'user': shlex.quote(user), 'dir': READONLY_DIR, 'group': GROUP}
+    return SETUP.replace(ready, health.install_script(GROUP).replace('%', '%%') + ready) % {'user': shlex.quote(user), 'dir': READONLY_DIR, 'group': GROUP,
+                                                                                          'mldsa': MLDSA_SETUP}
 
 
 def remove_script(user: str) -> str:
@@ -146,9 +162,12 @@ def _no_password_warning(host: str, login: str, how: str) -> str:
 def _finish(p: subprocess.CompletedProcess, password: str, host: str, login: str, how: str) -> dict:
     lines = (p.stdout or '').splitlines()
     passwordless = NO_PASSWORD_MARK in lines
-    out = _clean('\n'.join(l for l in lines if l != NO_PASSWORD_MARK) + '\n' + (p.stderr or ''), password)
+    # the scan signing keys the setup printed, read whole before the output is cut to its tail; the ML-DSA-87 key's 3456 characters
+    # are pinned (grant), not shown
+    signing = [l for l in lines if l.startswith('SFSIGN')]
+    out = _clean('\n'.join(l for l in lines if l != NO_PASSWORD_MARK and not l.startswith('SFSIGNMLDSA ')) + '\n' + (p.stderr or ''), password)
     if p.returncode == 0:
-        res = {'ok': True, 'output': out, 'passwordless': passwordless}
+        res = {'ok': True, 'output': out, 'passwordless': passwordless, **({'signing': signing} if signing else {})}
         return {**res, 'warning': _no_password_warning(host, login, how)} if passwordless else res
     if re.search(r'incorrect password|Sorry, try again|no password was provided|a password is required', out, re.I):
         raise RemoteError('sudo did not accept that password (openSUSE\'s default sudo asks for root\'s password, not the user\'s)')
@@ -174,10 +193,27 @@ def grant(db, conn, host: str, password: str, admin_user: str | None = None, rem
     if remove:
         scansign.forget(conn, res['host'], res['port'])
     elif res.get('ok'):
-        m = re.search(r'^SFSIGNKEY (ssh-ed25519 [A-Za-z0-9+/=]+)$', res.get('output') or '', re.M)
+        out = '\n'.join(res.pop('signing', None) or [])
+        m = re.search(r'^SFSIGNKEY (ssh-ed25519 [A-Za-z0-9+/=]+)$', out, re.M)
         if m:                  # it came over a connection bound to the confirmed host key: the strongest pin there is
-            scansign.pin(conn, res['host'], res['port'], m.group(1), 'scan access setup, host key confirmed')
+            from . import pqsign
+            pq = re.search(r'^SFSIGNMLDSA ([A-Za-z0-9+/=]+)$', out, re.M)
+            why = re.search(r'^SFSIGNMLDSA0 (.+)$', out, re.M)
+            try:
+                raw = pqsign.public_raw(f'{pqsign.KIND} {pq.group(1)}') if pq else None
+            except pqsign.PQSignError as exc:
+                raw, why = None, None
+                res['warning'] = ' '.join(filter(None, [res.get('warning'), f'The ML-DSA-87 key the setup printed is refused ({exc}).']))
+            held = scansign.pinned_mldsa(conn, res['host'], res['port'])
+            scansign.pin(conn, res['host'], res['port'], m.group(1), 'scan access setup, host key confirmed', mldsa=raw,
+                         note=why.group(1) if why else 'the setup made no ML-DSA-87 key')
             res['scan_signing_key'] = scansign.fingerprint(m.group(1))
+            if raw is not None:
+                res['scan_signing_mldsa87'] = pqsign.fingerprint(raw)
+            elif held is not None:          # pinned before, and kept: its scans are refused until it signs with both again
+                res['warning'] = ' '.join(filter(None, [res.get('warning'), (
+                    f'This host signed its scans with ML-DSA-87 before, and the setup made no ML-DSA-87 key now: its scans are refused until '
+                    f'it signs with both again. If that cannot be, forget its scan signing key ({why.group(1) if why else "no reason given"}).')]))
     return res
 
 

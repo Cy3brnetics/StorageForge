@@ -3256,7 +3256,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_scans_signing():
         from . import scansign
-        pinned = conn().dicts('SELECT address, fingerprint, pinned_at, how FROM scan_signers ORDER BY address')
+        pinned = scansign.pinned_list(conn())             # each with its ML-DSA-87 key, or why it signs with Ed25519 alone
         return jsonify(require=scansign.required(conn()), hosts=scansign.status(conn()), pinned=pinned)
 
     @web.put('/api/scans/signing')
