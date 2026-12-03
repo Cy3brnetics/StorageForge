@@ -232,10 +232,12 @@ def _head(prefix: str, title: str, host: str, role: str) -> str:
 REPORT_ONLY = 'if ((APPLY)); then echo "this copy was made for a report and holds no keys: deploy it from StorageForge" >&2; exit 2; fi\n'
 
 
-def receive_script(prefix: str, title: str, host: str, sends: list[dict], secrets_: dict | None, expires: int = 0) -> str:
-    """The signed run on a receiving host: what each send may do here, and its key's forced command. With no flags it only reports."""
+def receive_script(prefix: str, title: str, host: str, sends: list[dict], secrets_: dict | None, expires: int = 0,
+                   others: list[dict] | None = None) -> str:
+    """The signed run on a receiving host: what each send may do here, and its key's forced command. With no flags it only reports.
+    others: the jobs that run here (jobs.other_jobs), whose confs come again with storageforge-job, which reads them all."""
     from .deploy import JOBBIN
-    from .jobs import _heredoc
+    from .jobs import _heredoc, _other_jobs_section
     from .jobscript import JOB_SCRIPT
     q = shlex.quote
     parts = [_head(prefix, title, host, 'receiving'), '' if secrets_ is not None else REPORT_ONLY, 'section "tools"\n']
@@ -246,7 +248,7 @@ def receive_script(prefix: str, title: str, host: str, sends: list[dict], secret
     parts.append('if [[ ! -e /etc/sudoers.d/storageforge-deploy ]] || grep -Fq -- "--serve" /etc/sudoers.d/storageforge-deploy; then ok "job keys may start storageforge-job --serve"\n'
                  'else conflict "the sudoers file here lets no job key start storageforge-job --serve: run Set up again on this host"; fi\n')
     if sends:
-        parts.append('section "storageforge-job"\n' + _heredoc(f'want_file {JOBBIN} 0755', JOB_SCRIPT))
+        parts.append('section "storageforge-job"\n' + _heredoc(f'want_file {JOBBIN} 0755', JOB_SCRIPT) + _other_jobs_section(others or []))
     keylines = []
     for s in sends:
         parts.append(f'section {q("receives for " + s["sender"] + " into " + s["root"] + " (" + s["id"] + ")")}\n')
@@ -333,7 +335,11 @@ def items(db, conn, sends: list[dict], owner: str, mode: str, actor: str, title:
             raise NotEnrolled(' '.join(enrol_steps(s['receiver'], s['known']) for s in missing), sorted({s['receiver'] for s in missing}))
     else:                # a report runs where it can, and the sender's script says the rest
         sends = [s for s in sends if s['enrolled']]
-        return [_item(conn, h, receive_script(prefix, title, h, [s for s in sends if s['receiver'] == h], None), [], prefix, mode) for h in sorted({s['receiver'] for s in sends})] + \
+        from . import jobs as jobs_
+        from .alerts import get_setting
+        return [_item(conn, h, receive_script(prefix, title, h, [s for s in sends if s['receiver'] == h], None,
+                                              others=jobs_.other_jobs(conn, h, report_url=get_setting(conn, 'report_url'))), [], prefix, mode)
+                for h in sorted({s['receiver'] for s in sends})] + \
             [_item(conn, h, send_script(prefix, title, h, [s for s in sends if s['sender'] == h], None, {}, pqpolicy.shell_vars(conn)), [], prefix, mode) for h in sorted({s['sender'] for s in sends})], []
     gone = _removals(db, conn, sorted(before_hosts - used), prefix, actor, title)            # hosts this owner no longer uses
     if not sends:
@@ -342,17 +348,23 @@ def items(db, conn, sends: list[dict], owner: str, mode: str, actor: str, title:
     expires = int(time.time()) + ONE_OFF_SECONDS if one_off else 0
     digest = hashlib.sha256(json.dumps([[s[k] for k in ('id', 'tool', 'root', 'prefix', 'keep', 'recursive')] for s in sends]).encode()).hexdigest()[:16]
 
+    # a receiving host gets storageforge-job, which reads every job conf there: they come again with it, decided now (jobs.other_jobs)
+    from . import jobs as jobs_
+    from .alerts import get_setting
+    others = {h: jobs_.other_jobs(conn, h, report_url=get_setting(conn, 'report_url')) for h in {s['receiver'] for s in sends}}
+
     def mark(host):        # a plan's send ends with it: only what stays on a host is remembered as being there
         def hook(_res):
             c = db.connect()
             try:
                 deploy.mark_deployed(c, host, KIND, prefix, digest, {'name': title, 'sends': [s['id'] for s in sends if host in (s['sender'], s['receiver'])]}, actor)
+                jobs_.record_confs(c, host, [], others.get(host) or [])
             finally:
                 c.close()
         return hook
     extra = (lambda host: {}) if one_off else (lambda host: {'on_ok': mark(host)})
     # a host of this owner's before that has only one role now also runs the other's script, which takes off what is left of it
-    first = [{**_item(conn, h, receive_script(prefix, title, h, [s for s in sends if s['receiver'] == h], secrets_, expires), ['--apply'], prefix, mode), **extra(h)}
+    first = [{**_item(conn, h, receive_script(prefix, title, h, [s for s in sends if s['receiver'] == h], secrets_, expires, others.get(h)), ['--apply'], prefix, mode), **extra(h)}
              for h in sorted({s['receiver'] for s in sends} | (before_hosts & used))]
     then = [{**_item(conn, h, send_script(prefix, title, h, [s for s in sends if s['sender'] == h], secrets_, pins, pqpolicy.shell_vars(conn)), ['--apply'], prefix, mode), **extra(h)}
             for h in sorted({s['sender'] for s in sends} | (before_hosts & used))]

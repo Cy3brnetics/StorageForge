@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, pkglist, pqallow, pqpolicy, reinstall
+from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, pkglist, pqallow, pqpolicy, receiving, reinstall
 from test_wave_pqssh import OPENSSH_10, PREFER, SHELLCHECK, STRICT, Db, calls, kex_of, stand_ins
 
 
@@ -283,6 +283,14 @@ class OtherJobs(Jobs):
         self.assertIn('runs post-quantum only (strict) until its plan is deployed again', script)
         warns = [it['text'] for st in moves.check(self.conn, plan)['steps'] for it in st['items'] if it['level'] == 'warn']
         self.assertTrue(any(t.startswith(f'job {old_job["id"]} on nas will run strict') for t in warns), warns)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True).returncode, 0)
+
+    def test_a_receive_setup_writes_them_too(self):
+        old_job = self.deployed(mirror_plan(9))
+        pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
+        send = {'id': 's1', 'tool': 'btrfs', 'sender': 'pc', 'root': '/srv/in', 'prefix': 'd-', 'keep': 3, 'recursive': False}
+        script = receiving.receive_script('r1-', 'sends', 'nas', [send], None, others=jobs.other_jobs(self.conn, 'nas'))
+        self.assertIn("SRC_KEX=prefer\nSRC_KEX_UNTIL=''\n", self.conf_in(script, old_job['id']))
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True).returncode, 0)
 
 
