@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import cli, netdevice, permissions, secretstore, users, vault
+from storageforge_index import alerts, cli, netdevice, permissions, secretstore, users, vault
 from test_security import PW, Base
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -382,6 +382,58 @@ class DeviceCredentialCli(VaultBase):
         self.assertEqual(self.run_cli('credential-remove', 'sw')[0], 1)
         self.assertIsNone(secretstore.held_as(self.conn, 'sw'))
         self.assertEqual(self.audits('device.credential.remove'), [('failed',), ('failed',), ('failed',), ('ok',)])
+
+
+class PagerDutyTest(Base):
+    """1.10-pagerduty-test: the Deploy tab's Send a test reaches PagerDuty, and resolves what it triggered under the same key."""
+
+    KEY = 'rk1234567890abcdef1234567890'
+
+    def setUp(self):
+        super().setUp()
+        self.posts = []
+        self.fail = set()
+
+        def post(url, data, headers):
+            body = json.loads(data)
+            self.posts.append((url, body))
+            if body.get('event_action') in self.fail:
+                raise alerts.urllib.error.HTTPError(url, 503, 'busy', {}, None)
+        p = mock.patch.object(alerts, '_post', post)
+        p.start()
+        self.addCleanup(p.stop)
+        got = self.client.put('/api/deploy/settings', json={'alerts': {'pagerduty': {'routing_key': self.KEY}}})
+        self.assertEqual(got.status_code, 200, got.get_data(as_text=True))
+
+    def test_the_test_button_triggers_and_resolves(self):
+        got = self.client.post('/api/deploy/settings/test', json={})
+        self.assertEqual(got.status_code, 200, got.get_data(as_text=True))
+        self.assertEqual(got.get_json()['sent'], ['pagerduty: sent', 'pagerduty: test incident resolved at once'])
+        (u1, trigger), (u2, resolve) = self.posts
+        self.assertEqual({u1, u2}, {alerts.PAGERDUTY_URL})
+        self.assertEqual((trigger['event_action'], trigger['routing_key'], trigger['payload']['severity'], trigger['payload']['summary']),
+                         ('trigger', self.KEY, 'info', 'StorageForge test alert'))
+        self.assertEqual(resolve, {'routing_key': self.KEY, 'event_action': 'resolve', 'dedup_key': trigger['dedup_key']})
+        self.assertEqual(trigger['dedup_key'], 'storageforge-test')
+
+    def test_a_resolve_that_fails_says_the_incident_is_open(self):
+        self.fail = {'resolve'}
+        sent = self.client.post('/api/deploy/settings/test', json={}).get_json()['sent']
+        self.assertEqual(sent[0], 'pagerduty: sent')
+        self.assertIn('the test incident is still open', sent[1])
+        self.assertIn('HTTP 503', sent[1])
+
+    def test_a_trigger_that_fails_sends_no_resolve(self):
+        self.fail = {'trigger'}
+        sent = self.client.post('/api/deploy/settings/test', json={}).get_json()['sent']
+        self.assertEqual(sent, ['pagerduty: the server answered HTTP 503'])
+        self.assertEqual([b['event_action'] for _, b in self.posts], ['trigger'])
+
+    def test_other_ok_alerts_still_stay_off_pagerduty(self):
+        cfg = alerts.settings(self.conn, reveal=True)['alerts']
+        self.assertEqual(alerts.send(cfg, 'Resolved: disk', 'Resolved: disk', 'ok', {'state': 'resolved', 'key': 'disk:nas'}), ['no channel is set up'])
+        self.assertEqual(alerts.send(cfg, 'disk', 'full', 'crit', {'state': 'open'}), ['pagerduty: sent'])
+        self.assertEqual([b['event_action'] for _, b in self.posts], ['trigger'])
 
 
 if __name__ == '__main__':

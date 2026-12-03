@@ -269,15 +269,27 @@ def send(cfg: dict, title: str, message: str, level: str = 'warn', extra: dict |
     chosen = routed(cfg, level, (extra or {}).get('ref'), (extra or {}).get('host'))
     if chosen is not None:
         n, g, w, pd, sm = (x if name in chosen else {} for x, name in ((n, 'ntfy'), (g, 'gotify'), (w, 'webhook'), (pd, 'pagerduty'), (sm, 'sms')))
-    if pd.get('routing_key') and (level != 'ok' or (extra or {}).get('kind') == 'test'):
+    # PagerDuty takes no level 'ok' (an incident is something to act on), except the test button's. A test is a real trigger, so
+    # it is resolved straight after under the same dedup key: it shows that the key works and leaves no incident open on anyone's pager.
+    test = (extra or {}).get('kind') == 'test' or (extra or {}).get('state') == 'test'
+    if pd.get('routing_key') and (level != 'ok' or test):
+        dedup = str((extra or {}).get('key') or title)[:255]
         try:
             sev = 'info' if level == 'ok' else ('critical' if level == 'crit' else 'warning')
-            _post(PAGERDUTY_URL, json.dumps({'routing_key': pd['routing_key'], 'event_action': 'trigger', 'dedup_key': str((extra or {}).get('key') or title)[:255],
+            _post(PAGERDUTY_URL, json.dumps({'routing_key': pd['routing_key'], 'event_action': 'trigger', 'dedup_key': dedup,
                                              'payload': {'summary': title[:1024], 'source': 'storageforge', 'severity': sev, 'custom_details': {'message': message[:2000]}}}).encode(),
                   {'Content-Type': 'application/json'})
             out.append('pagerduty: sent')
         except Exception as exc:
             out.append(f'pagerduty: {_why(exc)}')
+        else:
+            if test:
+                try:
+                    _post(PAGERDUTY_URL, json.dumps({'routing_key': pd['routing_key'], 'event_action': 'resolve', 'dedup_key': dedup}).encode(),
+                          {'Content-Type': 'application/json'})
+                    out.append('pagerduty: test incident resolved at once')
+                except Exception as exc:
+                    out.append(f'pagerduty: the test incident is still open, resolve it in PagerDuty ({_why(exc)})')
     if n.get('url') and n.get('topic'):
         try:
             h = {'Title': title.encode('ascii', 'replace').decode(), 'Priority': str(prio),
