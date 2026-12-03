@@ -270,7 +270,7 @@ def _ssh(conn) -> list[dict]:
         else:
             err = offer.get('error')
             out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, 'not known', 'needs-action',
-                           f'Not probed yet.' if not err else f'The last probe failed: {err}',
+                           'Not probed yet.' if not err else f'The last probe failed: {err}',
                            f'Probe it: Check now on its {"page" if t == "host" else "card"}, or storageforge-index crypto probe {name}{" --device" if t == "device" else ""}.', **where))
         if t == 'host':
             verdict, why = security.ssh_pq_kex(conn, name)
