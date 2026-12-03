@@ -40,7 +40,13 @@ SEC_MORE.policy = async function secPolicy() {
       el('div', { class: 'sec-form' }, secField('Snapshot', snap), secField('Live folder', live)),
       el('div', { class: 'row wrap sec-acts' },
         button('Compare', async () => { const r = await secPost('/api/security/worm/preview', { host, snapshot: snap.value.trim(), live: live.value.trim() }, pv); if (r) pv.replaceChildren(el('div', { class: 'stat-row' }, ...Object.entries(r.counts).map(([k, v]) => secStat({ M: 'Changed', '+': 'Added since', '-': 'Gone since', R: 'Renamed' }[k] || k, v))), r.samples.length ? secTable(['Path', 'What'], r.samples.map((x) => [x.path, x.what]), 20) : text('p', 'No differences.', 'st-ok')); }, 'btn sm'),
-        button('Stage the rollback', async () => { const r = await secPost('/api/security/worm/preview/stage', { host, snapshot: snap.value.trim(), live: live.value.trim() }, pv); secChanges(r, pv); }, 'btn sm')), pv));
+        button('Stage the rollback', async () => {
+          // a ZFS rollback destroys what changed since the snapshot, so its name is typed again, as the step form asks
+          const s = snap.value.trim(), name = s.includes('@') ? s.slice(s.indexOf('@') + 1) : '';
+          if (name && !(await confirmDialog({ title: `Roll ${s.split('@')[0]} back to @${name}?`, confirm: 'Stage it', danger: true, typed: name,
+            body: 'Running the plan destroys everything written since the snapshot, and the snapshots taken after it.' }))) return;
+          const r = await secPost('/api/security/worm/preview/stage', { host, snapshot: s, live: live.value.trim(), confirm: name }, pv); secChanges(r, pv);
+        }, 'btn sm')), pv));
   }
   const from = secInput('days back', '90'), ev = el('div', { class: 'stack' });
   kids.push(secCard('Expiry', secHeatmap(w.holds), text('p', 'One square a day for the next 90 days. Darker means more holds expire that day.', 'muted small')));

@@ -180,5 +180,93 @@ class MoveScheduleWithBackups(BackupBase):
         self.assertEqual(listed[copy], ['copy'])
 
 
+
+try:
+    from test_backup_step import _host
+    from test_platform import sample_params
+except ImportError:
+    from tests.test_backup_step import _host
+    from tests.test_platform import sample_params
+
+FOUR = {'os-remove': ({'name': 'nas-fedora'}, 'nas-fedora'),
+        'vm-revert': ({'name': 'web01', 'snapshot': 'before', 'start': False}, 'web01'),
+        'workload-remove': ({'runtime': 'docker', 'name': 'web'}, 'web'),
+        'zfs-rollback': ({'dataset': 'tank/data', 'snapshot': 'before'}, 'before')}
+
+
+class DestructiveConfirmOnSave(unittest.TestCase):
+    """os-remove, vm-revert, workload-remove and zfs-rollback saved with no typed confirmation. Now every destructive step needs
+    its target typed again when a plan is saved, and a plan saved before (with none) still deploys, scripts and keeps its hash."""
+
+    def setUp(self):
+        from storageforge_index import changes
+        self.changes = changes
+        self.tmp = Path(tempfile.mkdtemp(prefix='sf-wave-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        _host(self.conn, 'nas', '10.0.0.5')
+
+    def plan(self, kind, params, name='p'):
+        return {'name': name, 'tasks': [{'type': kind, 'host': 'nas', 'params': params}]}
+
+    def test_the_four_are_refused_without_their_target_typed_and_saved_with_it(self):
+        for kind, (params, target) in FOUR.items():
+            with self.subTest(kind):
+                self.assertTrue(self.changes.TYPES[kind]['destructive'])
+                for confirm in (None, '', 'something else'):
+                    p = dict(params, **({} if confirm is None else {'confirm': confirm}))
+                    with self.assertRaisesRegex(ValueError, f'type {target} again in the confirm field'):
+                        self.changes.save_plan(self.conn, self.plan(kind, p, f'{kind} {confirm}'), 'test')
+                pid = self.changes.save_plan(self.conn, self.plan(kind, dict(params, confirm=target), kind), 'test')
+                self.assertEqual(self.changes.get_plan(self.conn, pid)['tasks'][0]['params']['confirm'], target)
+
+    def test_no_destructive_step_saves_without_a_confirmation(self):
+        kinds = sorted(k for k, spec in self.changes.TYPES.items() if spec.get('destructive'))
+        self.assertTrue(set(FOUR) <= set(kinds))
+        for kind in kinds:
+            with self.subTest(kind):
+                params = sample_params(self.changes.TYPES[kind])
+                params.pop('confirm', None)
+                with self.assertRaisesRegex(ValueError, 'confirm|again'):
+                    self.changes.normalize(self.plan(kind, params), saving=True)
+
+    def test_a_plan_saved_before_still_deploys_scripts_and_keeps_its_hash(self):
+        for kind, (params, _) in FOUR.items():
+            with self.subTest(kind):
+                body = self.plan(kind, params, f'old {kind}')
+                hash_before = self.changes.plan_hash(body)
+                self.conn.execute('INSERT INTO change_plans (name, body_json, created_at, updated_at) VALUES (:n, :b, 1, 1)',
+                                  {'n': body['name'], 'b': json.dumps(body)})
+                pid = self.conn.scalar('SELECT plan_id FROM change_plans WHERE name = :n', {'n': body['name']})
+                stored = self.changes.get_plan(self.conn, pid)
+                self.assertEqual(self.changes.plan_hash(stored), hash_before)
+                # the confirm field is newer than the plan: left empty it is not part of the hash, so a deploy is not "changed"
+                normalized = self.changes.normalize(stored)
+                self.assertEqual(normalized['tasks'][0]['params']['confirm'], '')
+                without = {**normalized, 'tasks': [{**t, 'params': {k: v for k, v in t['params'].items() if k != 'confirm'}} for t in normalized['tasks']]}
+                self.assertEqual(self.changes.plan_hash(normalized), self.changes.plan_hash(without))
+                script = self.changes.script(self.conn, stored)
+                self.assertIn(f't_{kind.replace("-", "_")}', script)
+                self.assertEqual(subprocess.run(['bash', '-n'], input=script.encode(), capture_output=True).returncode, 0)
+                items = self.changes.deploy_items(self.db, self.conn, stored, 'report', 'test')
+                self.assertEqual([it['host'] for it in items], ['nas'])
+                self.assertIn('tasks', self.changes.ansible(self.conn, stored))
+
+    def test_the_os_page_and_the_rollback_stager_pass_the_typed_value(self):
+        from storageforge_index import osoffer, secplus
+        with self.assertRaisesRegex(ValueError, 'type nas-fedora again'):
+            osoffer.stage(self.conn, {'kind': 'remove', 'host': 'nas', 'name': 'nas-fedora'}, 'test')
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM change_plans'), 0, 'a refusal saves nothing')
+        osoffer.stage(self.conn, {'kind': 'remove', 'host': 'nas', 'name': 'nas-fedora', 'confirm': 'nas-fedora'}, 'test')
+        with self.assertRaisesRegex(ValueError, 'type before again'):
+            secplus.stage_rollback(self.conn, {'host': 'nas', 'snapshot': 'tank/data@before'}, 'test')
+        got = secplus.stage_rollback(self.conn, {'host': 'nas', 'snapshot': 'tank/data@before', 'confirm': 'before'}, 'test')
+        task = self.changes.get_plan(self.conn, got['plan_id'])['tasks'][0]
+        self.assertEqual((task['type'], task['params']), ('zfs-rollback', {'dataset': 'tank/data', 'snapshot': 'before', 'confirm': 'before'}))
+
+
 if __name__ == '__main__':
     unittest.main()

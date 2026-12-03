@@ -336,7 +336,10 @@ def bash_fn(text: str, *names: str) -> str:
     return ''.join(out)
 
 
-def normalize(body: dict) -> dict:
+def normalize(body: dict, saving: bool = False) -> dict:
+    """saving: the plan is being saved, so every destructive step needs its target typed again. Steps whose spec says
+    confirm_on_save gained that confirmation after plans holding them were saved, so a stored plan without it still
+    normalizes for its deploy, script and playbook; only a save asks for it."""
     name = str(body.get('name') or '').strip()
     if not name or len(name) > 80 or '\n' in name:
         raise ValueError('give the plan a name (up to 80 characters)')
@@ -371,7 +374,8 @@ def normalize(body: dict) -> dict:
             params[f['name']] = v
         if kind in VALIDATE:
             VALIDATE[kind](params, f'task {i} ({spec["label"]})')
-        if spec.get('destructive') and (spec.get('confirm_of') or any(f['kind'] == 'confirm' for f in spec['fields'])):
+        if spec.get('destructive') and (spec.get('confirm_of') or any(f['kind'] == 'confirm' for f in spec['fields'])) \
+                and (saving or not spec.get('confirm_on_save')):
             if params.get('devices'):
                 params['devices'] = ' '.join(params['devices'].split())
                 params['confirm'] = ' '.join(params.get('confirm', '').split())
@@ -1021,7 +1025,7 @@ def get_plan(conn: Conn, plan_id: int) -> dict:
 def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
     from .cloudinit_store import lock_plan_versions
 
-    plan = normalize(prepare(conn, body))
+    plan = normalize(prepare(conn, body), saving=True)
     with conn.tx():
         lock_plan_versions(conn, plan)
         return planstore.save(conn, 'change_plans', plan, actor, plan_id,

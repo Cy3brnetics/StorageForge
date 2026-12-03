@@ -1435,8 +1435,9 @@ changes.register('workload-action', {'group': 'Workloads', 'label': 'Start, stop
     F('runtime', 'choice', 'Runtime', options=ACTION_RUNTIMES, required=True), F('name', 'name', 'Name', required=True), F('action', 'choice', 'Action', options=['start', 'stop', 'restart', 'force-off', 'snapshot'], required=True)]},
     ('runtime', 'name', 'action'), lambda p: f'{p["action"].capitalize()} {p["runtime"]} {p["name"]}', _check_workload_action, _ansible_bash('t_workload_action', ('runtime', 'name', 'action')))
 
-changes.register('workload-remove', {'group': 'Workloads', 'label': 'Remove a workload', 'destructive': True, 'fields': [
-    F('runtime', 'choice', 'Runtime', options=REMOVE_RUNTIMES, required=True), F('name', 'name', 'Name', required=True)],
+changes.register('workload-remove', {'group': 'Workloads', 'label': 'Remove a workload', 'destructive': True, 'confirm_of': 'name', 'confirm_on_save': True, 'fields': [
+    F('runtime', 'choice', 'Runtime', options=REMOVE_RUNTIMES, required=True), F('name', 'name', 'Name', required=True),
+    F('confirm', 'confirm', 'Type its name again to confirm', added=True)],
     'help': 'Takes away the container or VM definition. Volumes and disks stay.'},
     ('runtime', 'name'), lambda p: f'Remove {p["runtime"]} {p["name"]}', _check_workload_remove, _ansible_bash('t_workload_remove', ('runtime', 'name')))
 
@@ -1452,7 +1453,8 @@ changes.register('vm', {'group': 'Workloads', 'label': 'Define a VM from a disk'
     'help': 'virt-install --import, with the console on loopback. For a new VM from a cloud image, use Create a VM from a cloud image.'},
     ('name', 'disk', 'vcpus', 'ram_mb', 'network', 'os_variant', 'bridge'), lambda p: f'VM {p["name"]} from {p["disk"]}', _check_vm, _ansible_vm)
 
-changes.register('zfs-rollback', {'group': 'ZFS', 'label': 'Roll back to a snapshot', 'destructive': True, 'fields': [F('dataset', 'dataset', 'Dataset', required=True), F('snapshot', 'name', 'Snapshot', required=True)]},
+changes.register('zfs-rollback', {'group': 'ZFS', 'label': 'Roll back to a snapshot', 'destructive': True, 'confirm_of': 'snapshot', 'confirm_on_save': True, 'fields': [
+    F('dataset', 'dataset', 'Dataset', required=True), F('snapshot', 'name', 'Snapshot', required=True), F('confirm', 'confirm', 'Type the snapshot again to confirm', added=True)]},
     ('dataset', 'snapshot'), lambda p: f'Roll {p["dataset"]} back to @{p["snapshot"]}', _check_zfs_rollback, _ansible_bash('t_zfs_rollback', ('dataset', 'snapshot')))
 
 changes.EXTRA_BASH[:] = [BASH]

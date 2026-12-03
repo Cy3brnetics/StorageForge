@@ -128,7 +128,8 @@ def _plans(body: dict) -> list[dict]:
         when = body.get('when') or 'once'
         return [{'name': f'{host}: start {name} {when}', 'tasks': [{'type': 'os-boot', 'host': host, 'params': {'name': name, 'when': when, 'restart': body.get('restart') or 'no'}}]}]
     if kind == 'remove':
-        return [{'name': f'{host}: remove {name}', 'tasks': [{'type': 'os-remove', 'host': host, 'params': {'name': name}}]}]
+        # the page asks for the system's name typed again before it sends this, and the plan's save checks it
+        return [{'name': f'{host}: remove {name}', 'tasks': [{'type': 'os-remove', 'host': host, 'params': {'name': name, 'confirm': str(body.get('confirm') or '').strip()}}]}]
     if kind != 'install':
         raise ValueError('kind is install, boot or remove')
     disk = str(body.get('disk') or '').strip()
@@ -164,7 +165,7 @@ def stage(conn: Conn, body: dict, actor: str) -> dict:
         raise ValueError('the body is an object')
     plans = _plans(body)
     for p in plans:
-        changes.normalize(changes.prepare(conn, p))
+        changes.normalize(changes.prepare(conn, p), saving=True)
         if conn.scalar('SELECT 1 FROM change_plans WHERE lower(name) = lower(:n)', {'n': p['name']}):
             raise ValueError(f'a plan named "{p["name"]}" already exists: run it or delete it in Changes first')
     saved = [{'plan_id': changes.save_plan(conn, p, actor), 'name': p['name'], 'tasks': len(p['tasks'])} for p in plans]

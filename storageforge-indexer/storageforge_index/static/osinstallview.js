@@ -64,7 +64,7 @@ function os2SystemRow(h, s, edit) {
   if (!s.running) {
     row.append(ask('Remove', 'btn ghost sm danger', { title: `Remove ${s.name} from ${h.host}?`, confirm: 'Make the plan', danger: true, typed: s.name,
       body: `Running the plan deletes the ${s.partitions} partition${s.partitions === 1 ? '' : 's'} of ${s.name} on ${s.disk} with everything on them, and its boot entry. It cannot be taken back.` },
-    { kind: 'remove' }));
+    { kind: 'remove', confirm: s.name }));          // the dialog only lets this through once the name was typed
   }
   li.append(row);
   return li;

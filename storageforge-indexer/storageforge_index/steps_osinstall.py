@@ -586,7 +586,8 @@ changes.register('os-boot', {'group': 'Systems', 'label': 'Choose which system s
     ('name', 'when', 'restart'), lambda p: f'Start {p["name"]} {p.get("when") or "once"}' + (', and restart' if p.get('restart') == 'yes' else ''), _check_boot,
     _ansible('t_os_boot', ('name', 'when', 'restart')))
 
-changes.register('os-remove', {'group': 'Systems', 'label': 'Remove a second system', 'destructive': True, 'fields': [F('name', 'vmname', 'System', required=True)],
+changes.register('os-remove', {'group': 'Systems', 'label': 'Remove a second system', 'destructive': True, 'confirm_of': 'name', 'confirm_on_save': True,
+    'fields': [F('name', 'vmname', 'System', required=True), F('confirm', 'confirm', 'Type the system again to confirm', added=True)],
     'help': 'Deletes the partitions os-install made for it and its boot entry. Not the system that is running.'},
     ('name',), lambda p: f'Remove the system {p["name"]}', _check_remove, _ansible('t_os_remove', ('name',)))
 

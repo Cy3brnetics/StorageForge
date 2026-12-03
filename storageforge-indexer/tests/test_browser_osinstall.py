@@ -208,7 +208,7 @@ class BrowserOsInstall(unittest.TestCase):
         page.wait_for_function("() => document.querySelector('#os2msg').textContent.includes('remove nas-fedora')")
         got = {n: [(t['type'], t['params']) for t in p['tasks']] for n, p in self.plans().items()}
         self.assertEqual(got, {'nas: start nas-fedora once': [('os-boot', {'name': 'nas-fedora', 'when': 'once', 'restart': 'no'})],
-                               'nas: remove nas-fedora': [('os-remove', {'name': 'nas-fedora'})]})
+                               'nas: remove nas-fedora': [('os-remove', {'name': 'nas-fedora', 'confirm': 'nas-fedora'})]})
 
     def test_a_profile_is_made_shown_saved_edited_and_deleted(self):
         self.sign_in()
