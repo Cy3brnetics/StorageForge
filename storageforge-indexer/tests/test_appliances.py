@@ -97,7 +97,7 @@ class Scripts(unittest.TestCase):
 
     def test_setup_scripts_stop_on_an_appliance_before_changing_anything(self):
         from storageforge_index import deploy
-        script = deploy.setup_script('ssh-ed25519 AAAA signer', 'ssh-ed25519 AAAA deploy')
+        script = deploy.setup_script('ssh-ed25519 AAAA signer', 'ssh-ed25519 AAAA deploy', mldsa_pub='mldsa87 ' + 'A' * 3456)
         self.assertLess(script.index('nothing can be deployed'), script.index('useradd'))
 
     def test_scan_access_says_why_not_on_truenas(self):

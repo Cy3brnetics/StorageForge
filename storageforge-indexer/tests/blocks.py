@@ -246,6 +246,9 @@ MEDIUM = {
     'test_wave_keys.SecretFileRotation',     # and bash running the secret-file step and the rotation script
     'test_wave_keys.SfnetDirectoryOnAHost',  # bash running the sfnet-directory step and the roaming peer's pull script, with ssh-keygen
     'test_wave_keys.SfnetDirectoryPage',
+    'test_wave_pqsign.DeployFlow',          # the real runner behind a stand-in ssh, with ssh-keygen and openssl, per deploy
+    'test_wave_pqsign.AgentSignatures',     # the agent setup in bash on a stand-in host, and ML-DSA signing per request
+    'test_wave_pqsign.SfnetDirectory',      # bash running the sfnet-directory step and the pull script, with ssh-keygen and openssl
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

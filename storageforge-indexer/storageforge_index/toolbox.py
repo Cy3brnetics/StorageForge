@@ -599,29 +599,21 @@ def risks(e: dict, method: str | None = None, exposure: str | None = None) -> li
 # ── signatures ──────────────────────────────────────────────────────
 @functools.lru_cache(maxsize=512)
 def _verify_cached(data: bytes, armored: str, signers: str) -> str | None:
-    """The principal of `signers` (an allowed-signers text) whose key made `armored` over `data` in NAMESPACE, or None."""
+    """The principal of `signers` (an allowed-signers text) whose Ed25519 key made the SSH signature in `armored` over `data` in
+    NAMESPACE, or None. Where the signers name an mldsa87 key for NAMESPACE (the release signers, once the owner adds one), the
+    ML-DSA-87 block after it is required too, by the rule of pqsign.py; where they name none, such a block is ignored."""
+    from . import pqsign
     if not armored.strip() or not signers.strip():
         return None
-    with tempfile.TemporaryDirectory(prefix='sftb-') as d:
-        sf, sig = os.path.join(d, 'signers'), os.path.join(d, 'm.sig')
-        Path(sf).write_text(signers)
-        Path(sig).write_text(armored)
-        try:
-            found = subprocess.run(['ssh-keygen', '-Y', 'find-principals', '-f', sf, '-s', sig, '-n', NAMESPACE], capture_output=True, text=True, timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        for principal in found.stdout.split():
-            try:
-                ok = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', sf, '-I', principal, '-n', NAMESPACE, '-s', sig], input=data, capture_output=True, timeout=15)
-            except (OSError, subprocess.TimeoutExpired):
-                return None
-            if ok.returncode == 0:
-                return principal
-    return None
+    try:
+        return pqsign.verify(data, armored, signers, NAMESPACE)
+    except pqsign.PQSignError:
+        return None
 
 
 def verify(data: str | bytes, armored: str | None, signers: str) -> str | None:
-    if not armored or len(armored) > 8192 or '-----BEGIN SSH SIGNATURE-----' not in armored:
+    from .pqsign import MAX_TEXT
+    if not armored or len(armored) > MAX_TEXT or '-----BEGIN SSH SIGNATURE-----' not in armored:
         return None
     return _verify_cached(data.encode() if isinstance(data, str) else data, armored.strip() + '\n', signers)
 

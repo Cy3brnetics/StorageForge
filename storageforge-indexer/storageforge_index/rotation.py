@@ -183,16 +183,17 @@ MANUAL = [
     ('device passwords', 'Router and switch passwords are in the vault as credentials. Change each on the device, then store the new one.'),
     ('alert addresses', 'ntfy topics, Gotify tokens and webhook URLs are secrets to whoever holds them. Make new ones where they are hosted and '
                         'set them under Settings, Alerts.'),
-    ('agent keys', 'The agent signing key (storageforge-agent-signing) and its login key (storageforge-agentctl) have no rotation of their own: every '
-                   'agent pins them. To replace them, Remove the agent from each host (Admin → Agents), remove both keys under Keys (or vault '
-                   'remove NAME), then Install each host again (Enroll again where it was wiped): the first install makes new keys and its setup pins them.'),
+    ('agent keys', 'The agent signing key (storageforge-agent-signing), its ML-DSA-87 twin (storageforge-agent-signing-mldsa87) and its login key '
+                   '(storageforge-agentctl) have no rotation of their own: every agent pins them. To replace them, Remove the agent from each host '
+                   '(Admin → Agents), remove the three keys under Keys (or vault remove NAME), then Install each host again (Enroll again where it '
+                   'was wiped): the first install makes new keys and its setup pins them.'),
     ('SSH CA key', 'The SSH certificate authority (storageforge-ssh-ca) has no rotation of its own. To replace it, remove the key under Keys (or vault '
                    'remove storageforge-ssh-ca), Make the SSH CA again (Keys → SSH certificates), Stage trust on each host and apply the plan, '
                    'which puts the new CA in place of the old one, then issue host and user certificates again. Until a host has the new CA, '
                    'its certificates do not log in there; its key still does.'),
-    ('deploy signing key', 'Every host set up for deploys pins the signing key (storageforge-signing) as the only signer storageforge-run takes. '
-                           'To replace it, remove the key under Keys and Set up deploy access on each host again (Admin → Connections, or '
-                           'Deploy), which makes a new one and pins it.'),
+    ('deploy signing key', 'Every host set up for deploys pins the signing key (storageforge-signing) and its ML-DSA-87 twin '
+                           '(storageforge-signing-mldsa87) as the only signers storageforge-run takes. To replace them, remove both keys under '
+                           'Keys and Set up deploy access on each host again (Admin → Connections, or Deploy), which makes new ones and pins them.'),
     ('Nebula CA keys', 'A Nebula CA key (nebula-ca-NAME) signs that network\'s certificates and cannot be changed under it: make a new CA (Keys → SSH '
                        'certificates → Create Nebula CA, or vault nebula-ca), issue every host a certificate under it, and apply the nebula steps.'),
     ('enclave step-up records', 'After rotating the vault secret, re-enroll enclave step-up accounts (Keys → Key enclave or storageforge-index vault stepup-enroll).'),
@@ -204,11 +205,11 @@ def managed(conn, name: str) -> str | None:
     which hosts pin or certificates carry. None for any other key. A rotation leaves these alone and never calls them unneeded:
     deleting one stops every deploy, agent, certificate or Nebula host that trusts it."""
     from . import deploy, overlaykeys, sfagent, sshcerts
-    if name in (sfagent.SIGNING_KEY, sfagent.LOGIN_KEY):
+    if name in (sfagent.SIGNING_KEY, sfagent.LOGIN_KEY, sfagent.PQ_KEY):       # PQ_KEY: the signing key's ML-DSA-87 twin, pinned beside it
         return 'agent keys'
     if name == sshcerts.CA_KEY:
         return 'SSH CA key'
-    if name == deploy.SIGNING_KEY:
+    if name in (deploy.SIGNING_KEY, deploy.PQ_KEY):
         return 'deploy signing key'
     if name in {overlaykeys.key_name(ca) for ca in (overlaykeys.cas(conn) or {})}:
         return 'Nebula CA keys'

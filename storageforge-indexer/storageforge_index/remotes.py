@@ -253,7 +253,7 @@ systemctl is-active --quiet storageforge-remote.service && echo "the tunnel is u
 
 
 def install_script(name: str, node_id: int, endpoint: tuple[str, int], tunnel_host_key: str, private: str, scan_pub: str,
-                   signer_pub: str, deploy_pub: str, expires_at: int) -> str:
+                   signer_pub: str, deploy_pub: str, expires_at: int, mldsa_pub: str) -> str:
     q = shlex.quote
     host, port = endpoint
     known = f'{known_hosts_name(host, port)} {tunnel_host_key}'
@@ -262,7 +262,7 @@ def install_script(name: str, node_id: int, endpoint: tuple[str, int], tunnel_ho
               '@TAG@': 'SF_' + os.urandom(6).hex().upper(), '@PRIVATE@': private.strip(), '@KNOWN@': known,
               '@SCAN_KEY@': ' '.join(scan_pub.split()[:2]) + ' storageforge:scan',
               '@SETUP_ACCESS@': access.setup_script(SCAN_USER), '@REMOVE_ACCESS@': access.remove_script(SCAN_USER),
-              '@SETUP_DEPLOY@': deploy.setup_script(signer_pub, deploy_pub), '@REMOVE_DEPLOY@': deploy.remove_script()}
+              '@SETUP_DEPLOY@': deploy.setup_script(signer_pub, deploy_pub, mldsa_pub=mldsa_pub), '@REMOVE_DEPLOY@': deploy.remove_script()}
     return re.sub('|'.join(map(re.escape, values)), lambda m: values[m[0]], INSTALL)
 
 
@@ -285,6 +285,7 @@ def add(db, conn: Conn, name: str, endpoint: str | None, actor: str) -> dict:
     expires = now + INVITE_SECONDS
     with Vault(db, conn).unlock() as v:
         signer_pub, deploy_pub = deploy.ensure_keys(v)
+        mldsa_pub = deploy.ensure_pq_key(v)
         if not any(x['name'] == SCAN_KEY for x in v.list_keys()):
             v.generate_key(SCAN_KEY, comment='remote node scans')
         scan_pub = v.public_key(SCAN_KEY)
@@ -296,7 +297,7 @@ def add(db, conn: Conn, name: str, endpoint: str | None, actor: str) -> dict:
     set_setting(conn, ENDPOINT_KEY, text, actor)
     sync(conn)
     return {'id': node_id, 'name': name, 'address': address(node_id), 'expires_at': expires,
-            'script': install_script(name, node_id, where, tunnel_key, private, scan_pub, signer_pub, deploy_pub, expires)}
+            'script': install_script(name, node_id, where, tunnel_key, private, scan_pub, signer_pub, deploy_pub, expires, mldsa_pub)}
 
 
 def get(conn: Conn, node_id: int) -> dict:

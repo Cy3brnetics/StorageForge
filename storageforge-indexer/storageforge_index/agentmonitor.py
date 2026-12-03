@@ -156,8 +156,9 @@ def setup(db: Database, name: str) -> dict:
         from .vault import Vault
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = sfagent.ensure_keys(v)
+            mldsa_pub = sfagent.ensure_pq_key(v)
         sha = hashlib.sha256(program).hexdigest()
-        return {'host': name, 'platform': 'linux', 'script': sfagent.setup_script(signing_pub, login_pub, program), 'arch': arch,
+        return {'host': name, 'platform': 'linux', 'script': sfagent.setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub), 'arch': arch,
                 'program_sha256': sha, 'program_size': len(program),
                 'how': 'Copy storageforge-agentctl and this script to the host, then as root: bash storageforge-agent-setup.sh ./storageforge-agentctl. '
                        'It checks the program by size and sha256, makes the two accounts and the one sudoers line, and prints a line '
@@ -205,6 +206,7 @@ def adopt(db: Database, name: str, line: str, actor: str, install_podman: bool =
         import json
         conn.execute('UPDATE hosts SET machine_id = :m, host_keys = :k WHERE hostname = :h', {'m': machine, 'k': json.dumps([fp]), 'h': name})
         sfagent._save(conn, name, actor, host_key=f'ssh-ed25519 {key}', detail='')
+        sfagent.record_pq(conn, name, line, actor)       # the line names the ML-DSA key the setup pinned, when it pinned one
         image, image_sig = sfagent.agent_image(), sfagent.image_signature()
         try:
             got = sfagent.enroll_set_up(db, conn, name, row, actor, image, image_sig, install_podman=install_podman)

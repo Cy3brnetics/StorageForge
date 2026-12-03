@@ -1666,7 +1666,7 @@ class ServerTests(DBCase):
         r = self.client.post('/api/deploy/setup-script', json={})
         self.assertEqual(r.status_code, 200)
         self.assertIn('storageforge-deploy', r.get_data(as_text=True))
-        self.assertEqual(keys(), 2)
+        self.assertEqual(keys(), 3)       # the signing key, the deploy key, and the signing key's ML-DSA-87 twin (pqsign.py)
 
     def test_folder_results_are_not_kept_from_a_running_scan(self):
         """GM-25: the cache key was max(scan_id), which a scan sets when it starts: a result computed mid-scan was kept

@@ -70,7 +70,8 @@ def _versions(conn, tid: int) -> list[dict]:
 
 
 def vault_key_names(conn) -> set[str]:
-    return {r[0] for r in conn.all('SELECT name FROM ssh_keys')}
+    # an ML-DSA-87 key (pqsign.py) signs StorageForge's own signatures and logs in nowhere: no VM is given it as a login key
+    return {r[0] for r in conn.all("SELECT name FROM ssh_keys WHERE key_type <> 'mldsa87'")}
 
 
 def public_keys(conn, names) -> dict:
@@ -78,7 +79,7 @@ def public_keys(conn, names) -> dict:
     read without unlocking the vault."""
     out = {}
     for n in sorted(set(names)):
-        pub = conn.scalar('SELECT public_key FROM ssh_keys WHERE name = :n', {'n': n})
+        pub = conn.scalar("SELECT public_key FROM ssh_keys WHERE name = :n AND key_type <> 'mldsa87'", {'n': n})
         if pub:
             out[n] = ' '.join(pub.split()[:2])
     return out

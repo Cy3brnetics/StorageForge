@@ -1,0 +1,575 @@
+"""Dual signatures: Ed25519 (OpenSSH SSHSIG, as before) and ML-DSA-87 (FIPS 204), in the SFSIG-MLDSA87 v1 format.
+
+    message ──SHA-512──► M' = b"STORAGEFORGE-MLDSA87-V1\\0" + namespace + b"\\0" + SHA-512(message)
+    ML-DSA-87, pure, empty context, hedged ──► the signature over M'
+    the signature text = the SSHSIG armored block as ssh-keygen -Y sign writes it, then
+
+        -----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----
+        base64 of b"SFSIG1" || u32be(len(ns)) || ns || u32be(2592) || public key || u32be(4627) || signature, 70 columns
+        -----END STORAGEFORGE MLDSA87 SIGNATURE-----
+
+    a signer of a signers file, next to the ssh-ed25519 lines:
+        <principal> namespaces="<ns>[,<ns>...]" mldsa87 <base64 of the 2592-byte public key> [comment]
+
+The rule a verifier keeps: the SSHSIG block verifies as it always did. When the signers name one or more mldsa87 keys for the
+namespace, exactly one ML-DSA block must be there too, for that namespace, with a public key byte-equal to one of those keys,
+verifying over M'. When they name none, an ML-DSA block is ignored. The whole text is at most 16 KiB. Either half alone is not
+enough where both keys are pinned: a flaw found in the young lattice maths, or a quantum computer that breaks Ed25519, opens nothing
+by itself. The agent (agent/src/sig.rs) keeps the same rule in Rust, and tests/vectors/pqsign/ holds cases both are checked against.
+
+Only verifiers that pinned an ML-DSA key are sent the hybrid text: a verifier set up before this change reads a signature of at most
+4 KiB (the agent) or does not know the new request version (storageforge-run), and refuses it. Those keep getting Ed25519 alone, and
+verifiers() lists them for the inventory, as hosts to set up again.
+
+The ML-DSA twin of a signing key in the vault is named <name>-mldsa87 and made next to it the first time it is needed (ensure_twin).
+Owner tools, for the release key, which never comes near the controller:
+
+    python -m storageforge_index.pqsign keygen --out FILE        the seed, 0600, and the signer line to add to the release signers
+    python -m storageforge_index.pqsign sign --key FILE --namespace NS DATA          the block to append to DATA's ssh-keygen signature
+    python -m storageforge_index.pqsign verify --signers FILE --namespace NS --signature SIG DATA
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
+KIND = 'mldsa87'                       # the key kind in the vault, the enclave and a signers line
+PUBLIC_LEN, SIGNATURE_LEN, SEED_LEN = 2592, 4627, 32
+PREFIX = b'STORAGEFORGE-MLDSA87-V1\x00'
+MAGIC = b'SFSIG1'
+BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'
+END = '-----END STORAGEFORGE MLDSA87 SIGNATURE-----'
+SSH_BEGIN = '-----BEGIN SSH SIGNATURE-----'
+SSH_END = '-----END SSH SIGNATURE-----'
+MAX_TEXT = 16 * 1024                   # the whole signature text, both blocks
+TWIN = '-mldsa87'                      # the suffix of a signing key's ML-DSA twin in the vault
+SEED_HEADER = 'storageforge-mldsa87-seed'
+RELEASE_NAMESPACES = ('storageforge-catalog', 'storageforge-plugin', 'storageforge-agent-image', 'storageforge-enclave')
+# The SubjectPublicKeyInfo header of an ML-DSA-87 key (RFC 9881): with the raw key after it, the DER openssl reads with -keyform DER
+SPKI_PREFIX = bytes.fromhex('30820a32300b060960864801650304031303820a2100')
+NAMESPACE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}')
+_SIGNER_RE = re.compile(r'(?P<principal>[^\s"]+)\s+namespaces="(?P<ns>[^"\s]+)"\s+mldsa87\s+(?P<key>[A-Za-z0-9+/]+={0,2})(?:\s+(?P<comment>.*))?')
+
+
+class PQSignError(ValueError):
+    """A signature, a signer line or a key that is refused. The text says why, for a person."""
+
+
+# ── the format ──────────────────────────────────────────────────────
+def _namespace(namespace: str) -> bytes:
+    if not isinstance(namespace, str) or not NAMESPACE_RE.fullmatch(namespace):
+        raise PQSignError(f'{str(namespace)[:40]!r} is not a namespace: ASCII letters, digits and . _ @ + -')
+    return namespace.encode('ascii')
+
+
+def message(namespace: str, data: bytes) -> bytes:
+    """M', what ML-DSA-87 signs: the prefix, the namespace, a NUL and the 64 raw bytes of SHA-512(data)."""
+    return PREFIX + _namespace(namespace) + b'\x00' + hashlib.sha512(bytes(data)).digest()
+
+
+def _u32(b: bytes) -> bytes:
+    return struct.pack('>I', len(b)) + b
+
+
+def encode_block(namespace: str, public: bytes, signature: bytes) -> str:
+    """The armored ML-DSA block, ending in a newline, to append after the SSHSIG block."""
+    if len(public) != PUBLIC_LEN or len(signature) != SIGNATURE_LEN:
+        raise PQSignError('an ML-DSA-87 block holds a 2592-byte public key and a 4627-byte signature')
+    b64 = base64.b64encode(MAGIC + _u32(_namespace(namespace)) + _u32(bytes(public)) + _u32(bytes(signature))).decode()
+    return BEGIN + '\n' + '\n'.join(b64[i:i + 70] for i in range(0, len(b64), 70)) + '\n' + END + '\n'
+
+
+def decode_block(body: str) -> tuple[str, bytes, bytes]:
+    """(namespace, public key, signature) from the base64 between the markers. Every length is checked, nothing may follow."""
+    try:
+        raw = base64.b64decode(''.join(body.split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise PQSignError('the ML-DSA block is not base64') from None
+    if raw[:6] != MAGIC:
+        raise PQSignError('the ML-DSA block does not start SFSIG1')
+    at, fields = 6, []
+    for want in (None, PUBLIC_LEN, SIGNATURE_LEN):
+        if len(raw) < at + 4:
+            raise PQSignError('the ML-DSA block is cut short')
+        (n,) = struct.unpack('>I', raw[at:at + 4])
+        if (want is not None and n != want) or (want is None and not 0 < n <= 100) or len(raw) < at + 4 + n:
+            raise PQSignError('the ML-DSA block is cut short, or a length in it is wrong')
+        fields.append(raw[at + 4:at + 4 + n])
+        at += 4 + n
+    if at != len(raw):
+        raise PQSignError('the ML-DSA block has bytes after its signature')
+    try:
+        namespace = fields[0].decode('ascii')
+        _namespace(namespace)
+    except (UnicodeDecodeError, PQSignError):
+        raise PQSignError('the ML-DSA block names no namespace a verifier knows') from None
+    return namespace, fields[1], fields[2]
+
+
+@dataclass
+class Parts:
+    """What a signature text holds: its SSHSIG block (the markers included), how many there were, the base64 body of each ML-DSA
+    block, and whether the ML-DSA armor was broken (a marker without its pair, or one block inside another)."""
+    ssh: str | None = None
+    ssh_count: int = 0
+    blocks: list[str] = field(default_factory=list)
+    broken: bool = False
+
+
+def split(text: str) -> Parts:
+    """The blocks of a signature text. Never raises: what it holds is judged by the verifier, which may ignore the ML-DSA part."""
+    out, cur, kind = Parts(), [], None
+    for line in str(text or '').splitlines():
+        s = line.strip()
+        if s == SSH_BEGIN:
+            out.ssh_count += 1
+        if s in (SSH_BEGIN, BEGIN, SSH_END, END):
+            if kind == 'pq' and s != END:
+                out.broken = True                   # anything but its end inside an ML-DSA block
+            elif kind is None and s == END:
+                out.broken = True                   # an end with no beginning
+            elif kind == 'ssh' and s in (BEGIN, END):
+                out.broken = True
+            if kind == 'ssh' and s == SSH_END and out.ssh is None:
+                out.ssh = '\n'.join(cur + [s]) + '\n'
+            elif kind == 'pq' and s == END:
+                out.blocks.append(''.join(cur))
+            kind = {SSH_BEGIN: 'ssh', BEGIN: 'pq'}.get(s)
+            cur = [s] if s == SSH_BEGIN else []
+        elif kind is not None:
+            cur.append(s)
+    if kind == 'pq':
+        out.broken = True                           # a beginning with no end
+    return out
+
+
+# ── keys and signer lines ───────────────────────────────────────────
+def public_raw(line: str) -> bytes:
+    """The raw public key of a 'mldsa87 <base64> [comment]' line, as the vault and the enclave give it."""
+    parts = str(line or '').split()
+    if len(parts) < 2 or parts[0] != KIND:
+        raise PQSignError('not an ML-DSA-87 public key line (mldsa87 <base64> [comment])')
+    try:
+        raw = base64.b64decode(parts[1], validate=True)
+    except (binascii.Error, ValueError):
+        raise PQSignError('the ML-DSA-87 public key is not base64') from None
+    if len(raw) != PUBLIC_LEN:
+        raise PQSignError(f'an ML-DSA-87 public key is {PUBLIC_LEN} bytes, and this one is {len(raw)}')
+    return raw
+
+
+def public_line(public: bytes, comment: str = '') -> str:
+    return f'{KIND} {base64.b64encode(bytes(public)).decode()}' + (f' {comment}' if comment else '')
+
+
+def public_b64(line_or_raw) -> str:
+    """The base64 of the raw key, one word, as a host pins it."""
+    raw = line_or_raw if isinstance(line_or_raw, (bytes, bytearray)) else public_raw(line_or_raw)
+    return base64.b64encode(bytes(raw)).decode()
+
+
+def fingerprint(line_or_raw) -> str:
+    """SHA256:base64 of the raw public key, as the vault shows every key's fingerprint."""
+    raw = line_or_raw if isinstance(line_or_raw, (bytes, bytearray)) else public_raw(line_or_raw)
+    return 'SHA256:' + base64.b64encode(hashlib.sha256(bytes(raw)).digest()).decode().rstrip('=')
+
+
+def sha256_hex(line_or_raw) -> str:
+    """The hex SHA-256 of the raw public key: what a host reports of the key it pinned (sha256sum), and what is recorded of it."""
+    raw = line_or_raw if isinstance(line_or_raw, (bytes, bytearray)) else public_raw(line_or_raw)
+    return hashlib.sha256(bytes(raw)).hexdigest()
+
+
+def spki_der(public: bytes) -> bytes:
+    return SPKI_PREFIX + bytes(public)
+
+
+def signer_line(principal: str, namespaces, public, comment: str = '') -> str:
+    """One mldsa87 line of a signers file. public: the raw key or its 'mldsa87 ...' line."""
+    raw = public if isinstance(public, (bytes, bytearray)) else public_raw(public)
+    names = [namespaces] if isinstance(namespaces, str) else list(namespaces)
+    for n in names:
+        _namespace(n)
+    if not principal or not re.fullmatch(r'[^\s"]+', principal):
+        raise PQSignError('a signer is named in one word')
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in comment):
+        raise PQSignError('a signer line comment is printable text')
+    return f'{principal} namespaces="{",".join(names)}" {public_line(raw, comment)}'.rstrip()
+
+
+@dataclass
+class Signer:
+    principal: str
+    namespaces: tuple
+    public: bytes
+
+
+@dataclass
+class Signers:
+    """A signers file read apart: its SSH lines as they were (for ssh-keygen), and its mldsa87 signers."""
+    ssh: str
+    mldsa: list
+
+    def for_namespace(self, namespace: str) -> list[Signer]:
+        return [s for s in self.mldsa if namespace in s.namespaces]
+
+
+def parse_signers(text: str) -> Signers:
+    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines. A malformed mldsa87 line is refused, not skipped, so
+    that a typo can never quietly turn a required ML-DSA signature into an optional one."""
+    ssh, pq = [], []
+    for no, line in enumerate(str(text or '').splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        # Quoted options are read as one word, so that namespaces="a b" cannot move the key type out of its place.
+        words = re.sub(r'"[^"]*"', '""', s).split()
+        if KIND not in words[1:3]:
+            ssh.append(s + '\n')
+            continue
+        m = _SIGNER_RE.fullmatch(s)
+        if not m:
+            raise PQSignError(f'signers line {no} is not: principal namespaces="..." mldsa87 KEY [comment]')
+        try:
+            raw = public_raw(f'{KIND} {m["key"]}')
+            names = tuple(m['ns'].split(','))
+            for n in names:
+                _namespace(n)
+        except PQSignError as exc:
+            raise PQSignError(f'signers line {no}: {exc}') from None
+        pq.append(Signer(m['principal'], names, raw))
+    return Signers(''.join(ssh), pq)
+
+
+# ── signing ─────────────────────────────────────────────────────────
+class LocalSigner:
+    """An ML-DSA-87 key held in this process (the vault without the enclave, an owner tool, a test). sign_mldsa gives what the
+    enclave's sign gives for an mldsa87 key: (raw signature, raw public key)."""
+
+    def __init__(self, key: mldsa.MLDSA87PrivateKey):
+        self._key = key
+        self.public = key.public_key().public_bytes_raw()
+
+    @classmethod
+    def from_seed(cls, seed) -> 'LocalSigner':
+        if len(seed) != SEED_LEN:
+            raise PQSignError('an ML-DSA-87 seed is 32 bytes')
+        return cls(mldsa.MLDSA87PrivateKey.from_seed_bytes(bytes(seed)))
+
+    def sign_mldsa(self, data: bytes) -> tuple[bytes, bytes]:
+        return self._key.sign(bytes(data)), self.public          # OpenSSL signs hedged: fresh randomness in every signature
+
+
+def _as_signer(signer):
+    return LocalSigner(signer) if isinstance(signer, mldsa.MLDSA87PrivateKey) else signer
+
+
+def sign(signer, namespace: str, data: bytes, expect: bytes | None = None) -> str:
+    """The armored ML-DSA block for data in namespace. signer: anything with sign_mldsa (LocalSigner, the vault's keys) or an
+    MLDSA87PrivateKey. The signature is checked before it is given out, so a signer that answers wrongly (a fault, an enclave of
+    another version) stops here rather than locking a host out. expect: the public key the caller pinned, which must be the one used."""
+    m = message(namespace, data)
+    sig, public = _as_signer(signer).sign_mldsa(m)
+    if len(public) != PUBLIC_LEN or len(sig) != SIGNATURE_LEN or (expect is not None and bytes(public) != bytes(expect)):
+        raise PQSignError('the ML-DSA-87 signer answered with another key, or not with one signature')
+    try:
+        mldsa.MLDSA87PublicKey.from_public_bytes(bytes(public)).verify(bytes(sig), m)
+    except (InvalidSignature, ValueError):
+        raise PQSignError('the ML-DSA-87 signer gave a signature that does not verify') from None
+    return encode_block(namespace, public, sig)
+
+
+def hybrid(ed_signer, pq_signer, data: bytes, namespace: str, expect: bytes | None = None) -> str:
+    """The SSHSIG block by the Ed25519 key, then the ML-DSA block by its twin: the text sent to a verifier that pinned both."""
+    from .deploy import sshsig
+    return sshsig(ed_signer, data, namespace) + sign(pq_signer, namespace, data, expect)
+
+
+def load_seed(path) -> LocalSigner:
+    """An owner's key from the file keygen wrote."""
+    with open(path, 'rb') as f:
+        raw = f.read(4096)
+    words = raw.split()
+    try:
+        if len(words) != 2 or words[0] != SEED_HEADER.encode():
+            raise ValueError
+        seed = bytearray(base64.b64decode(words[1], validate=True))
+    except (binascii.Error, ValueError):
+        raise PQSignError(f'{path} is not an ML-DSA-87 key that keygen wrote') from None
+    try:
+        return LocalSigner.from_seed(seed)
+    finally:
+        seed[:] = bytes(len(seed))
+
+
+# ── verifying ───────────────────────────────────────────────────────
+def verify_mldsa(data: bytes, text: str, signers, namespace: str, principal: str | None = None) -> str | None:
+    """The ML-DSA half of the rule. None: the signers name no mldsa87 key for namespace, and any block is ignored. Otherwise the
+    principal of the signer whose key made the one block, or PQSignError. principal: only that signer's keys are taken."""
+    if len(str(text or '').encode()) > MAX_TEXT:
+        raise PQSignError('the signature text is over 16 KiB')
+    sig = signers if isinstance(signers, Signers) else parse_signers(signers)
+    mine = sig.for_namespace(namespace)
+    if not mine:
+        return None
+    parts = split(text)
+    if parts.broken:
+        raise PQSignError('the ML-DSA block is broken: a marker without its pair')
+    if len(parts.blocks) != 1:
+        raise PQSignError('a post-quantum (ML-DSA-87) signature is required here, and there is none' if not parts.blocks
+                          else f'the signature text holds {len(parts.blocks)} ML-DSA blocks, and may hold one')
+    ns, public, signature = decode_block(parts.blocks[0])
+    if ns != namespace:
+        raise PQSignError(f'the ML-DSA signature is for {ns}, not {namespace}')
+    match = [s for s in mine if s.public == public and (principal is None or s.principal == principal)]
+    if not match:
+        raise PQSignError('the ML-DSA signature is by a key that is not among the signers')
+    try:
+        mldsa.MLDSA87PublicKey.from_public_bytes(public).verify(signature, message(namespace, data))
+    except (InvalidSignature, ValueError):
+        raise PQSignError('the ML-DSA signature does not verify') from None
+    return match[0].principal
+
+
+def ssh_verify(data: bytes, sshsig: str, ssh_signers: str, namespace: str, principal: str | None = None) -> str | None:
+    """The principal of ssh_signers (allowed-signers text) whose key made the SSHSIG block over data, or None. ssh-keygen is given
+    the SSH block and the SSH lines alone, so that an older OpenSSH never meets text it does not know."""
+    if not sshsig or not ssh_signers.strip():
+        return None
+    with tempfile.TemporaryDirectory(prefix='sfpq-') as d:
+        sf, sp = os.path.join(d, 'signers'), os.path.join(d, 'm.sig')
+        with open(sf, 'w') as f:
+            f.write(ssh_signers)
+        with open(sp, 'w') as f:
+            f.write(sshsig)
+        try:
+            if principal is None:
+                found = subprocess.run(['ssh-keygen', '-Y', 'find-principals', '-f', sf, '-s', sp, '-n', namespace],
+                                       capture_output=True, text=True, timeout=15)
+                names = found.stdout.split() if found.returncode == 0 else []
+            else:
+                names = [principal]
+            for name in names:
+                ok = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', sf, '-I', name, '-n', namespace, '-s', sp],
+                                    input=bytes(data), capture_output=True, timeout=15)
+                if ok.returncode == 0:
+                    return name
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
+
+
+def verify(data: bytes, text: str, signers_text: str, namespace: str, principal: str | None = None) -> str:
+    """The whole rule: the principal whose Ed25519 key made the SSHSIG block, after the ML-DSA half passed where the signers ask
+    for it. PQSignError says why not."""
+    if not text or len(str(text).encode()) > MAX_TEXT:
+        raise PQSignError('no signature' if not text else 'the signature text is over 16 KiB')
+    sig = parse_signers(signers_text)
+    parts = split(text)
+    if parts.ssh is None or parts.ssh_count != 1:
+        raise PQSignError('the signature text holds no SSH signature' if parts.ssh is None else 'the signature text holds more than one SSH signature')
+    who = ssh_verify(bytes(data), parts.ssh, sig.ssh, namespace, principal)
+    if who is None:
+        raise PQSignError('the Ed25519 (SSH) signature does not verify with any of the signers')
+    verify_mldsa(bytes(data), text, sig, namespace, principal)
+    return who
+
+
+# ── the vault's twins ───────────────────────────────────────────────
+def twin_name(name: str) -> str:
+    return name + TWIN
+
+
+def ensure_twin(vault, name: str, comment: str | None = None) -> str:
+    """The public line of the ML-DSA twin of the vault's signing key `name`, made the first time it is asked for."""
+    twin = twin_name(name)
+    if not vault.conn.scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': twin}):
+        vault.generate_key(twin, KIND, comment=comment or f'storageforge:{twin}')
+    line = vault.public_key(twin)
+    public_raw(line)
+    return line
+
+
+def twin_public(conn, name: str) -> str | None:
+    """The public line of the twin, or None while there is none. Reads the table only: no vault, no key."""
+    return conn.scalar('SELECT public_key FROM ssh_keys WHERE name = :n AND key_type = :t', {'n': twin_name(name), 't': KIND})
+
+
+def twin_signer(vault, name: str):
+    """The twin's signer (sign_mldsa), in the enclave or in this process. A pinned host refuses a request without it, so its absence
+    is an error, not a reason to send less."""
+    kid = vault.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n AND key_type = :t', {'n': twin_name(name), 't': KIND})
+    if kid is None:
+        raise PQSignError(f'the ML-DSA-87 key {twin_name(name)} is not in the vault, and hosts that pinned it take nothing signed without it: '
+                          'set them up again to pin a new one')
+    return vault.signing_key(kid)
+
+
+# ── who verifies what (for the inventory) ───────────────────────────
+VERIFIER_KINDS = {'deploy': 'storageforge-run (signed deploys)', 'agent': 'storageforge-agentctl (agent requests and manifests)'}
+SETUP_AGAIN = {'deploy': 'set up deploy access again to get post-quantum signatures',
+               'agent': 'set the agent up again to get post-quantum signatures'}
+
+
+def record(conn, kind: str, host: str, *, mode: str | None, public=None, capable: bool | None = None,
+           runner_version: int | None = None, actor: str = 'system') -> None:
+    """What a host's verifier pinned: mode 'required' or 'preferred' with the ML-DSA key (its raw public half, its line, or the hex
+    SHA-256 the host reported), or None for both when it pinned Ed25519 alone. One row per (kind, host); a newer setup replaces it."""
+    import time
+    if kind not in VERIFIER_KINDS or mode not in (None, 'required', 'preferred') or (mode is None) != (public is None):
+        raise ValueError('a verifier is deploy or agent, and an ML-DSA key goes with required or preferred')
+    digest = public if isinstance(public, str) and re.fullmatch(r'[0-9a-f]{64}', public) else (sha256_hex(public) if public is not None else None)
+    conn.execute('DELETE FROM pq_verifiers WHERE kind = :k AND host = :h', {'k': kind, 'h': host})
+    conn.execute("""INSERT INTO pq_verifiers (kind, host, runner_version, mode, mldsa_sha256, mldsa_capable, updated_at, updated_by)
+                    VALUES (:k, :h, :r, :m, :s, :c, :t, :a)""",
+                 {'k': kind, 'h': host, 'r': runner_version, 'm': mode, 's': digest,
+                  'c': None if capable is None else int(bool(capable)), 't': int(time.time()), 'a': actor[:60]})
+
+
+def forget(conn, kind: str, host: str) -> None:
+    conn.execute('DELETE FROM pq_verifiers WHERE kind = :k AND host = :h', {'k': kind, 'h': host})
+
+
+def pinned(conn, kind: str, host: str) -> dict | None:
+    """The row of a host whose verifier pinned an ML-DSA key, or None: then it is sent Ed25519 alone."""
+    row = conn.one("""SELECT kind, host, runner_version, mode, mldsa_sha256, mldsa_capable, updated_at, updated_by FROM pq_verifiers
+                      WHERE kind = :k AND host = :h AND mode IS NOT NULL AND mldsa_sha256 IS NOT NULL""", {'k': kind, 'h': host})
+    return row or None
+
+
+def verifiers(conn) -> list[dict]:
+    """Every host's signature verifiers and what each pinned: the crypto inventory's view. A deploy host or an agent host with no row,
+    or a row without an ML-DSA key, was set up before this change and gets Ed25519 signatures alone ('setup_again' says what to do)."""
+    rows = {(r['kind'], r['host']): r for r in conn.dicts('SELECT kind, host, runner_version, mode, mldsa_sha256, mldsa_capable, updated_at FROM pq_verifiers')}
+    hosts = [('deploy', h) for (h,) in conn.all("SELECT host FROM deploy_access WHERE state = 'ready' ORDER BY host")]
+    hosts += [('agent', h) for (h,) in conn.all("SELECT host FROM agents WHERE fingerprint IS NOT NULL AND state NOT IN ('removed', 'wiped') ORDER BY host")]
+    out = []
+    for kind, host in hosts:
+        r = rows.get((kind, host)) or {}
+        pq = bool(r.get('mode') and r.get('mldsa_sha256'))
+        out.append({'kind': kind, 'verifier': VERIFIER_KINDS[kind], 'host': host, 'signatures': 'ed25519+mldsa87' if pq else 'ed25519',
+                    'mode': r.get('mode'), 'mldsa_sha256': r.get('mldsa_sha256'), 'openssl_mldsa': None if r.get('mldsa_capable') is None else bool(r['mldsa_capable']),
+                    'runner_version': r.get('runner_version'), 'updated_at': r.get('updated_at'), 'setup_again': None if pq else SETUP_AGAIN[kind]})
+    return out
+
+
+# ── the same check in bash, for hosts ───────────────────────────────
+# sf_mldsa_verify SIGS DATA PUB NS DIR [OPENSSL]: the one ML-DSA-87 block of the signature text in the file SIGS, checked over the file
+# DATA for the namespace NS against the key pinned in the file PUB (base64 of the raw key, one line). DIR is a private folder for
+# its work files. 0: it verifies. 1: it does not, and why is on stdout. 2: this openssl cannot verify ML-DSA-87 (3.5 or later can).
+# M' is built in a file, since bash cannot hold a NUL, with openssl dgst. The header the block must start with is built from the
+# pinned key, so one comparison checks the namespace and the key. It holds no apostrophe, as no change-plan text may.
+BASH_VERIFY = r"""
+sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} n e head
+  "$ossl" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
+  if [[ ! $ns =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$ ]]; then echo "names no namespace"; return 1; fi
+  n=$(grep -c -x -- "-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----" "$sigs" || true)
+  e=$(grep -c -x -- "-----END STORAGEFORGE MLDSA87 SIGNATURE-----" "$sigs" || true)
+  if [[ $n != 1 || $e != 1 ]]; then echo "is missing: the text holds ${n:-0} ML-DSA-87 blocks, and must hold one"; return 1; fi
+  if ! sed -n "/^-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----$/,/^-----END STORAGEFORGE MLDSA87 SIGNATURE-----$/p" "$sigs" | sed "1d;\$d" | tr -d "\n\r" | base64 -d >"$d/pq.blk" 2>/dev/null; then
+    echo "does not decode"; return 1
+  fi
+  if ! base64 -d <"$pub" >"$d/pq.raw" 2>/dev/null || [[ $(wc -c <"$d/pq.raw") -ne 2592 ]]; then echo "cannot be checked: the pinned key is not an ML-DSA-87 key"; return 1; fi
+  head=$((6 + 4 + ${#ns} + 4 + 2592 + 4))
+  if [[ $(wc -c <"$d/pq.blk") -ne $((head + 4627)) ]]; then echo "is not one ML-DSA-87 signature for $ns"; return 1; fi
+  { printf "SFSIG1\x00\x00\x00"; printf "%b" "\\0$(printf %o "${#ns}")"; printf "%s" "$ns"; printf "\x00\x00\x0a\x20"; cat "$d/pq.raw"; printf "\x00\x00\x12\x13"; } >"$d/pq.want"
+  if ! cmp -s -n "$head" "$d/pq.want" "$d/pq.blk"; then echo "is not for $ns, or not by the key pinned here"; return 1; fi
+  tail -c 4627 "$d/pq.blk" >"$d/pq.sig"
+  { printf "\x30\x82\x0a\x32\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x03\x82\x0a\x21\x00"; cat "$d/pq.raw"; } >"$d/pq.der"
+  { printf "STORAGEFORGE-MLDSA87-V1\x00%s\x00" "$ns"; "$ossl" dgst -sha512 -binary <"$data"; } >"$d/pq.msg"
+  if [[ $(wc -c <"$d/pq.msg") -ne $((24 + ${#ns} + 1 + 64)) ]]; then echo "cannot be checked: openssl did not hash the message"; return 1; fi
+  if ! "$ossl" pkeyutl -verify -pubin -keyform DER -inkey "$d/pq.der" -rawin -in "$d/pq.msg" -sigfile "$d/pq.sig" >/dev/null 2>&1; then
+    echo "does not verify"; return 1
+  fi
+  return 0
+}
+"""
+
+
+# ── owner tools ─────────────────────────────────────────────────────
+def _keygen(args) -> int:
+    seed = bytearray(os.urandom(SEED_LEN))
+    try:
+        signer = LocalSigner.from_seed(seed)
+        try:
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            print(f'{args.out} is there already: a release key is never overwritten', file=sys.stderr)
+            return 2
+        with os.fdopen(fd, 'wb') as f:
+            f.write(SEED_HEADER.encode() + b' ' + base64.b64encode(bytes(seed)) + b'\n')
+    finally:
+        seed[:] = bytes(SEED_LEN)
+    line = signer_line(args.principal, args.namespaces.split(','), signer.public, args.comment or '')
+    with open(args.out + '.pub', 'w') as f:
+        f.write(line + '\n')
+    print(f'wrote {args.out} (keep it where the release Ed25519 key is kept) and {args.out}.pub. Add this line to the release signers:', file=sys.stderr)
+    print(line)
+    return 0
+
+
+def _sign(args) -> int:
+    signer = load_seed(args.key)
+    with open(args.file, 'rb') as f:
+        data = f.read()
+    sys.stdout.write(sign(signer, args.namespace, data))
+    return 0
+
+
+def _verify(args) -> int:
+    with open(args.signers) as f:
+        signers = f.read()
+    with open(args.signature) as f:
+        text = f.read(MAX_TEXT + 1)
+    with open(args.file, 'rb') as f:
+        data = f.read()
+    try:
+        who = verify(data, text, signers, args.namespace, args.principal)
+        pq = verify_mldsa(data, text, signers, args.namespace, args.principal)
+    except PQSignError as exc:
+        print(f'refused: {exc}', file=sys.stderr)
+        return 1
+    print(f'Good "{args.namespace}" signature for {who}: Ed25519' + (' and ML-DSA-87' if pq else ' (the signers name no ML-DSA-87 key for it)'))
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog='python -m storageforge_index.pqsign', description='ML-DSA-87 release signatures, next to ssh-keygen -Y sign')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    k = sub.add_parser('keygen', help='make an ML-DSA-87 key: the seed, 0600, and its signer line')
+    k.add_argument('--out', required=True)
+    k.add_argument('--principal', default='storageforge')
+    k.add_argument('--namespaces', default=','.join(RELEASE_NAMESPACES))
+    k.add_argument('--comment', default='')
+    s = sub.add_parser('sign', help='print the ML-DSA block to append to an ssh-keygen -Y sign signature of FILE')
+    s.add_argument('--key', required=True)
+    s.add_argument('--namespace', required=True)
+    s.add_argument('file')
+    v = sub.add_parser('verify', help='check both signatures of FILE, as the controller and the agent do')
+    v.add_argument('--signers', required=True)
+    v.add_argument('--namespace', required=True)
+    v.add_argument('--signature', required=True)
+    v.add_argument('--principal')
+    v.add_argument('file')
+    args = p.parse_args(argv)
+    try:
+        return {'keygen': _keygen, 'sign': _sign, 'verify': _verify}[args.cmd](args)
+    except (PQSignError, OSError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

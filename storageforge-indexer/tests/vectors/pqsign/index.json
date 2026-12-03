@@ -1,0 +1,19 @@
+{
+ "format": "SFSIG-MLDSA87 v1 cases (docs/security.md, storageforge_index/pqsign.py). Each case file: namespace, message_b64 (the signed bytes), signers (an allowed-signers text with ssh-ed25519 and mldsa87 lines), signature (the whole signature text), verdict (accept or refuse) and why. A verifier accepts a case only when the SSHSIG block verifies with an ssh-ed25519 signer and the ML-DSA rule holds; any principal may sign. Keys come from fixed seeds (tests/test_wave_pqsign.py fixed_keys); the ML-DSA signatures are hedged, so writing the cases again gives other bytes and the same verdicts.",
+ "cases": [
+  "good",
+  "ignored-without-mldsa-signers",
+  "ignored-mldsa-signer-of-another-namespace",
+  "ed25519-only-text-with-ed25519-only-signers",
+  "missing-block",
+  "wrong-namespace",
+  "key-not-among-signers",
+  "flipped-signature-byte",
+  "truncated-block",
+  "unterminated-block",
+  "two-blocks",
+  "oversized",
+  "ed25519-fails-mldsa-good",
+  "mldsa-over-other-message"
+ ]
+}

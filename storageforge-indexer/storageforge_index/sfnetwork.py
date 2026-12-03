@@ -489,12 +489,13 @@ def cached_directory(conn: Conn) -> dict | None:
 TTL = (3600, 720 * 3600)                # how long a signed directory lasts: an hour to 30 days
 
 
-def sign_directory(conn: Conn, signer, signer_public: str, *, ttl: int = 86400, now: int | None = None, actor: str = 'system',
-                   public: bool = False) -> dict:
-    """Build and sshsig-sign the management network head/route directory with a monotonic sequence number. public: anyone may fetch
-    its signed fields from /sfnet/directory.json without signing in, which is how a roaming peer pulls it (public_record)."""
+def sign_directory(conn: Conn, signer, signer_public: str, *, pq, pq_public: str, ttl: int = 86400, now: int | None = None,
+                   actor: str = 'system', public: bool = False) -> dict:
+    """Build and sign the management network head/route directory with a monotonic sequence number, with the Ed25519 key and its
+    ML-DSA-87 twin (pq, whose public line is pq_public): the signature is the SSHSIG block, then the ML-DSA block (pqsign.py). public:
+    anyone may fetch its signed fields from /sfnet/directory.json without signing in, which is how a roaming peer pulls it."""
     import json
-    from . import deploy
+    from . import pqsign
     observe(conn)
     network = _network(conn)
     with conn.tx():
@@ -502,12 +503,13 @@ def sign_directory(conn: Conn, signer, signer_public: str, *, ttl: int = 86400, 
         alerts.set_setting(conn, DIR_SEQ_KEY, {'seq': cur_seq}, actor[:60])
     payload = sfnet.directory_payload(network, seq=cur_seq, issued=now, ttl=ttl)
     text = json.dumps(payload, separators=(',', ':'), sort_keys=True)
-    sig = deploy.sshsig(signer, text.encode(), sfnet.DIRECTORY_NS)
+    sig = pqsign.hybrid(signer, pq, text.encode(), sfnet.DIRECTORY_NS, pqsign.public_raw(pq_public))
     record = {
         'directory': payload,
         'directory_json': text,
         'signature': sig,
         'signer_public': signer_public,
+        'signer_mldsa87': pq_public,
         'namespace': sfnet.DIRECTORY_NS,
         'signed': True,
         'public': bool(public),
