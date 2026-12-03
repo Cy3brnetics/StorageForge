@@ -1,5 +1,5 @@
 'use strict';
-/* Post-quantum SSH key exchange (routes_pq.py, pqpolicy.py): the policy and its exceptions under Admin → Maintenance, and a key-exchange
+/* Post-quantum SSH key exchange (routes_pq.py, pqpolicy.py): the policy and its exceptions under Admin → Controller maintenance, and a key-exchange
    line with Check now and Grant exception on a host's panel and a network device's card. Loaded by /admin, the main page and /manage, each
    with its own el()/text(), so this builds with the kernel's sfNode only: DOM APIs, never innerHTML with data. */
 
@@ -93,7 +93,7 @@ function pqKexLine(type, name) {
   return box;
 }
 
-/* Admin → Maintenance: the policy, every exception (remove), and adding one. Returns a card, or null without security.view. */
+/* Admin → Controller maintenance: the policy, every exception (remove), and adding one. Returns a card, or null without security.view. */
 async function pqPolicyCard(reload) {
   if (!pqCan('security.view')) return null;
   let o;
