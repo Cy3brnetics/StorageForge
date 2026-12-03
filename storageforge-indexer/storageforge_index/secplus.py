@@ -26,6 +26,7 @@ from .scriptkit import HELPERS, PACKAGES, need_line
 
 NOW = lambda: int(time.time())  # noqa: E731
 DRIFT = 'security.drift.'
+RECONVERGE_AUTO = 'security.reconverge_auto.'      # per host: a drift stages its own re-converge plan, which a person still applies
 THRESHOLDS = 'security.thresholds'
 AVC_NOISE = 'security.avc_noise'
 CONTEXT_MAP = 'security.context_map'
@@ -301,7 +302,29 @@ def after_measure(conn: Conn, host: str, data: dict, at: int):
         return
     new = sorted(set(failing) - set(was.get('baseline') or []))
     healed = sorted(set(was.get('baseline') or []) - set(failing))
-    alerts.set_setting(conn, DRIFT + host, {'profile': profile, 'baseline': sorted((set(was.get('baseline') or []) - set(healed))), 'new': new, 'at': at}, 'measure')
+    # One plan for one drift: the same checks failing at the next measurement keep the plan already staged, and new ones get another.
+    plan = was.get('plan_id') if new and new == was.get('new') else None
+    if new and plan is None and (alerts.get_setting(conn, RECONVERGE_AUTO + host) or {}).get('enabled'):
+        tasks, _ = reconverge_tasks(conn, host, profile, only=set(new))
+        if tasks:
+            plan = stage_plan(conn, f'Re-converge drift: {host}'[:80], tasks, 'system:reconverge')
+    alerts.set_setting(conn, DRIFT + host, {'profile': profile, 'baseline': sorted((set(was.get('baseline') or []) - set(healed))), 'new': new, 'at': at,
+                                            **({'plan_id': plan} if plan else {})}, 'measure')
+
+
+def reconverge_auto(conn: Conn, host: str) -> dict:
+    host = hostaction.known_host(conn, host)
+    cfg = alerts.get_setting(conn, RECONVERGE_AUTO + host) or {}
+    return {'host': host, 'enabled': bool(cfg.get('enabled')), 'by': cfg.get('by'), 'at': cfg.get('at'), 'plan_id': drift_of(conn, host).get('plan_id')}
+
+
+def set_reconverge_auto(conn: Conn, body: dict, actor: str) -> dict:
+    """Whether a drift on this host stages its own re-converge plan. It stages and never applies: the plan waits in Changes."""
+    host = hostaction.known_host(conn, body.get('host'))
+    if not isinstance(body.get('enabled'), bool):
+        raise ValueError('enabled is true or false')
+    alerts.set_setting(conn, RECONVERGE_AUTO + host, {'enabled': body['enabled'], 'by': actor, 'at': NOW()}, actor)
+    return {'ok': True, **reconverge_auto(conn, host)}
 
 
 def drift_of(conn: Conn, host: str) -> dict:
@@ -314,7 +337,9 @@ def problems(conn: Conn) -> dict:
         d = drift_of(conn, name)
         if d.get('new'):
             labels = ', '.join(security.CHECKS.get(c, c) for c in d['new'])
-            out[f'security-drift:{name}'] = ('security-drift', name, f'{name} has drifted from {d.get("profile")}', f'Passed before and fails now: {labels}. Re-converge staged a plan if you asked for one.', 'warn')
+            then = (f'Re-converge plan {d["plan_id"]} is staged in Changes: nothing changes until someone applies it.' if d.get('plan_id')
+                    else 'Stage a re-converge plan from Security > Compliance.')
+            out[f'security-drift:{name}'] = ('security-drift', name, f'{name} has drifted from {d.get("profile")}', f'Passed before and fails now: {labels}. {then}', 'warn')
     for r in pending_runs(conn):
         out[f'security-playbook:{r["id"]}'] = ('security-playbook', r['host'], f'A playbook is waiting on {r["host"]}: {r["playbook"]}', f'It wants to: {", ".join(r["actions"])}. Confirm or dismiss it in Security.', 'crit')
     return out
@@ -367,12 +392,44 @@ def stage_lynis(conn: Conn, body: dict, actor: str) -> dict:
     return {'ok': True, 'host': host, 'plan_id': stage_plan(conn, f'Hardening: {host}'[:80], tasks, actor), 'tasks': len(tasks), 'by_hand': by_hand}
 
 
-def reconverge_tasks(conn: Conn, host: str, profile: str) -> tuple[list[dict], list[str]]:
+# Why a failing check is left to a person: each has a way of its own, or is a call a step should not make.
+BY_HAND = {
+    'auditd': 'Set the baseline (above) installs auditd and loads the StorageForge rules',
+    'runtime_audit': 'Set the baseline (above) loads the sf_runtime audit rules',
+    'fence': 'Set the baseline (above) adds the quarantine table',
+    'mac': 'Turning SELinux or AppArmor on is your call: it can stop services, and SELinux needs a relabel and a reboot',
+    'aide': 'Integrity makes the AIDE baseline and runs a check; changes a check found are for a person to read',
+    'lynis': 'Integrity stages the fixes Lynis found; audit again afterwards',
+    'decoys': 'Decoys arms them and starts the sentinel',
+    'worm': 'Holds sets a retention hold: it takes security.emergency and is recorded and verified as a hold, which a ZFS hold made by a plan step is not',
+    'malware': 'Malware deploys ClamAV',
+    'runtime_cis': 'A privileged container, a writable mount of / or of the Docker socket, or a runtime socket open without a login is changed where the workload or service sets it',
+    'time': 'Set the baseline (above) installs chrony; a tripped clock guard is cleared in Holds once the clock is checked',
+    'nts': 'Set the baseline (above) installs chrony, and a re-converge then sets its NTS sources',
+}
+NTS_SERVERS = 'time.cloudflare.com,nts.netnod.se'
+
+
+def _docker_hardening(conn: Conn, host: str, profile: str) -> dict | None:
+    """The CIS daemon settings (no-new-privileges on, icc off) as a docker-daemon step, when the last scan read a daemon.json that
+    lacks them. None for a host without Docker, a daemon.json the scan could not read, or one that has them already."""
+    from .runtimes import docker
+    view = next(iter(docker.listing(conn, host)), None) or {}
+    st = view.get('engine_settings') or {}
+    if view.get('engine') != 'docker' or not st.get('daemon_json_read') or not isinstance(st.get('daemon_json'), dict):
+        return None
+    dj = st['daemon_json']
+    params = {k: v for k, v, ok in (('no_new_privileges', 'on', dj.get('no-new-privileges') is True), ('icc', 'off', dj.get('icc') is False)) if not ok}
+    return {'type': 'docker-daemon', 'host': host, 'params': params, 'note': f'{profile}: runtime_cis'} if params else None
+
+
+def reconverge_tasks(conn: Conn, host: str, profile: str, only: set[str] | None = None) -> tuple[list[dict], list[str]]:
+    """(steps, what a person does and why) for the failing checks of a profile, or only those named in `only` (a drift)."""
     status = security.compliance_status(conn, host, profile)
     m = security.measurement(conn, host) or {}
     tasks, by_hand = [], []
     for c in status['checks']:
-        if c['result'] != 'fail':
+        if c['result'] != 'fail' or (only is not None and c['id'] not in only):
             continue
         if c['id'] == 'sysctl':
             tasks += [{'type': 'sysctl-set', 'host': host, 'params': {'key': k, 'value': v}, 'note': f'{profile}: sysctl'} for k, v in sx.SYSCTLS.items() if (m.get('sysctl') or {}).get(k) not in (None, v)]
@@ -380,10 +437,19 @@ def reconverge_tasks(conn: Conn, host: str, profile: str) -> tuple[list[dict], l
             tasks.append({'type': 'umask-set', 'host': host, 'params': {'value': sx.UMASK}, 'note': f'{profile}: umask'})
         elif c['id'] == 'booleans':
             tasks += [{'type': 'selinux-boolean', 'host': host, 'params': {'name': b['name'], 'value': b['expected']}, 'note': f'{profile}: booleans'} for b in m.get('booleans') or [] if b.get('ok') is False]
-        elif c['id'] == 'nts':
-            tasks.append({'type': 'chrony-nts', 'host': host, 'params': {'servers': 'time.cloudflare.com,nts.netnod.se'}, 'note': f'{profile}: nts'})
+        elif c['id'] in ('nts', 'time') and 'chronyc' in (m.get('tools') or []) and not (c['id'] == 'time' and security.clock_frozen(conn, host)):
+            # a clock chrony does not keep in sync is what NTS sources fix, and one step serves both checks. Without chrony, the step
+            # has nothing to configure: that is the baseline's (BY_HAND)
+            if not any(t['type'] == 'chrony-nts' for t in tasks):
+                tasks.append({'type': 'chrony-nts', 'host': host, 'params': {'servers': NTS_SERVERS}, 'note': f'{profile}: {c["id"]}'})
+        elif c['id'] == 'runtime_cis':
+            hard = _docker_hardening(conn, host, profile)
+            if hard:
+                tasks.append(hard)
+            by_hand.append(f'{c["label"]}: {c["detail"]}. {BY_HAND["runtime_cis"]}')
         else:
-            by_hand.append(f'{c["label"]}: {c["detail"]}')
+            why = BY_HAND.get(c['id'])
+            by_hand.append(f'{c["label"]}: {c["detail"]}' + (f'. {why}' if why else ''))
     return tasks, by_hand
 
 

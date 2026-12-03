@@ -168,7 +168,7 @@ def _details(c: dict, d: dict, digests: dict) -> dict:
     return c
 
 
-DAEMON_KEYS = ('data-root', 'storage-driver', 'log-driver', 'log-opts', 'registry-mirrors', 'live-restore', 'default-address-pools')
+DAEMON_KEYS = ('data-root', 'storage-driver', 'log-driver', 'log-opts', 'registry-mirrors', 'live-restore', 'default-address-pools', 'no-new-privileges', 'icc')
 
 
 SECRET_KEY = re.compile(r'token|secret|passw|key', re.I)

@@ -4,13 +4,16 @@ import hashlib
 import json
 import time
 import unittest
+from unittest import mock
 
 import test_platform_more as P
 import test_security as T
+import test_steps_dockerd as D
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from storageforge_index import permissions, secplus, security, users, webauthn
+from storageforge_index import alerts, changes, permissions, secplus, security, users, webauthn
+from storageforge_index.runtimes import docker
 
 PW = T.PW
 
@@ -228,6 +231,174 @@ class PlaybooksActOnTheRightPath(T.Base):
         run = self.runs()[0]
         self.assertEqual(self.step(run, 'kill_proc')['status'], 'skipped')
         self.assertNotIn('10.9.9.9', self.asked())
+
+
+class DriftReconverge(T.Base):
+    """2.6-drift-auto-reconverge: the drift alert says what to do, and a host that opted in has its re-converge plan staged, never
+    applied."""
+
+    def drifted(self):
+        """A measurement, then the baseline emptied: every failing check now reads as one that passed before."""
+        self.measure()
+        self.measured_calls = len(self.calls)
+        m = security.measurement(self.conn, 'nas')
+        secplus.after_measure(self.conn, 'nas', m, int(time.time()))
+        was = alerts.get_setting(self.conn, secplus.DRIFT + 'nas')
+        self.assertTrue(was['baseline'], 'the stand-in host fails some checks')
+        alerts.set_setting(self.conn, secplus.DRIFT + 'nas', {**was, 'baseline': []}, 'test')
+        secplus.after_measure(self.conn, 'nas', m, int(time.time()))
+        return m, was['baseline']
+
+    def plans(self):
+        return [r[0] for r in self.conn.all('SELECT plan_id FROM change_plans ORDER BY plan_id')]
+
+    def test_without_the_opt_in_it_says_where_to_stage_one(self):
+        before = self.plans()
+        self.drifted()
+        message = secplus.problems(self.conn)['security-drift:nas'][3]
+        self.assertIn('Stage a re-converge plan from Security > Compliance.', message)
+        self.assertNotIn('if you asked for one', message)
+        self.assertEqual(self.plans(), before)
+        self.assertNotIn('plan_id', secplus.drift_of(self.conn, 'nas'))
+
+    def test_with_the_opt_in_a_drift_stages_one_plan_for_what_drifted(self):
+        r = self.post('/api/security/compliance/reconverge/auto', host='nas', enabled=True)
+        self.assertEqual((r.status_code, r.get_json()['enabled']), (200, True), r.get_json())
+        m, failing = self.drifted()
+        drift = secplus.drift_of(self.conn, 'nas')
+        plan = changes.get_plan(self.conn, drift['plan_id'])
+        self.assertEqual(plan['name'], 'Re-converge drift: nas')
+        changes.normalize(plan)
+        self.assertTrue(all(t['note'].split(': ')[-1] in drift['new'] for t in plan['tasks']), plan['tasks'])
+        self.assertIn(f'Re-converge plan {drift["plan_id"]} is staged in Changes', secplus.problems(self.conn)['security-drift:nas'][3])
+        self.assertEqual(len(self.calls), self.measured_calls, 'staged, never run on the host')
+        n = len(self.plans())
+        secplus.after_measure(self.conn, 'nas', m, int(time.time()))     # the same drift at the next measurement: the same plan
+        self.assertEqual((len(self.plans()), secplus.drift_of(self.conn, 'nas')['plan_id']), (n, drift['plan_id']))
+        self.assertEqual(self.client.get('/api/security/compliance/reconverge/auto?host=nas').get_json()['plan_id'], drift['plan_id'])
+
+    def test_the_opt_in_takes_plans_edit_and_a_fresh_password(self):
+        users.create(self.conn, 'vic', PW, 'viewer')
+        self.login('vic')
+        self.assertEqual(self.post('/api/security/compliance/reconverge/auto', host='nas', enabled=True).status_code, 403)
+        users.save_role(self.conn, 'secman', 'test', ['hosts.view', 'security.view', 'security.manage'], 'admin1', True)
+        users.create(self.conn, 'sec', PW, 'secman')
+        self.login('sec')
+        r = self.post('/api/security/compliance/reconverge/auto', host='nas', enabled=True)
+        self.assertEqual(r.status_code, 403, 'it stages plans, so security.manage alone is not enough')
+        self.login('admin1')
+        with self.client.session_transaction() as s:
+            s['auth_at'] = 0
+        self.assertEqual(self.post('/api/security/compliance/reconverge/auto', host='nas', enabled=True).get_json().get('reauth'), True)
+        self.assertFalse(secplus.reconverge_auto(self.conn, 'nas')['enabled'])
+        self.login('admin1')
+        self.assertEqual(self.post('/api/security/compliance/reconverge/auto', host='nas', enabled='yes').status_code, 400)
+
+
+class ReconvergeCoverage(T.Base):
+    """2.6-reconverge-coverage: what a step can fix is staged, and each line left for a person says why."""
+
+    def reading(self, **over):
+        m = {'tools': ['chronyc'], 'sysctl': {}, 'umask': secplus.sx.UMASK, 'chrony': {'source': 'pool', 'stratum': 3, 'offset_ms': 900.0, 'leap': 'Not synchronised', 'synced': False},
+             'nts_sources': 0, 'auditd': {'active': False}, 'fence': False, **over}
+        security._save_measurement(self.conn, 'nas', 'host', int(time.time()), 'test', m)
+
+    def docker_scan(self, daemon='{}'):
+        c = json.dumps({'id': 'a' * 12, 'name': '/web', 'image': 'nginx', 'state': 'running', 'started': '', 'labels': {}, 'restart': 'always',
+                        'mounts': [{'Destination': '/var/run/docker.sock', 'RW': True}]})
+        text = '\n'.join(['@@engine\tdocker\tdirect', '@@root', '/var/lib/docker', '@@settings', json.dumps(D.SETTINGS), '@@daemonjson', daemon, '@@containers', c, '@@end']) + '\n'
+        hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'nas'")
+        with mock.patch.object(docker, '_stream', return_value=text), mock.patch.object(docker, 'compose_candidates', return_value=[]):
+            docker.survey(self.db, self.conn, None, hid, 1)
+
+    def staged(self, profile):
+        r = self.post('/api/security/compliance/reconverge', host='nas', profile=profile)
+        self.assertEqual(r.status_code, 200, r.get_json())
+        got = r.get_json()
+        plan = changes.get_plan(self.conn, got['plan_id']) if got['plan_id'] else {'tasks': []}
+        if got['plan_id']:
+            changes.normalize(plan)
+            text = changes.script(self.conn, plan)
+            self.assertEqual(D.subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        return plan['tasks'], got['by_hand']
+
+    def test_a_clock_out_of_sync_gets_nts_sources_once_for_both_checks(self):
+        self.reading()
+        tasks, by_hand = self.staged('nist-800-53')
+        self.assertEqual([t['type'] for t in tasks if t['type'] == 'chrony-nts'], ['chrony-nts'])
+        self.assertFalse(any(line.startswith(security.CHECKS['time']) for line in by_hand))
+
+    def test_without_chrony_or_with_the_clock_guard_tripped_time_is_for_a_person_and_says_why(self):
+        self.reading(tools=[], chrony=None, ntp_synced=False)
+        tasks, by_hand = self.staged('nist-800-53')
+        self.assertNotIn('chrony-nts', [t['type'] for t in tasks])
+        self.assertTrue(any(line.startswith(security.CHECKS['time']) and 'installs chrony' in line for line in by_hand), by_hand)
+        self.reading()
+        alerts.set_setting(self.conn, security.clock_key('nas'), {'frozen': True}, 'test')
+        tasks, by_hand = self.staged('cis-l1')
+        self.assertNotIn('chrony-nts', [t['type'] for t in tasks])
+        self.assertTrue(any(line.startswith(security.CHECKS['time']) and 'clock guard' in line for line in by_hand), by_hand)
+
+    def test_every_line_for_a_person_says_why(self):
+        self.reading()
+        _, by_hand = self.staged('nist-800-53')
+        self.assertTrue(by_hand)
+        for line in by_hand:
+            check = next(k for k, v in security.CHECKS.items() if line.startswith(v))
+            self.assertIn(secplus.BY_HAND[check], line)
+        worm = next(line for line in by_hand if line.startswith(security.CHECKS['worm']))
+        self.assertIn('security.emergency', worm)
+
+    def test_runtime_cis_stages_the_docker_daemon_settings_and_lists_the_container(self):
+        self.reading(runtime_cis={'docker_tcp_unauth': True})
+        self.docker_scan(daemon=json.dumps({'log-driver': 'json-file', 'icc': False}))
+        tasks, by_hand = self.staged('cis-runtime')
+        dd = [t for t in tasks if t['type'] == 'docker-daemon']
+        self.assertEqual(len(dd), 1)
+        self.assertEqual((dd[0]['params']['no_new_privileges'], dd[0]['params']['icc']), ('on', ''), 'icc is off already: only what is missing')
+        line = next(line for line in by_hand if line.startswith(security.CHECKS['runtime_cis']))
+        self.assertIn('unauthenticated Docker TCP socket', line)
+        self.assertIn(secplus.BY_HAND['runtime_cis'], line)
+
+    def test_a_daemon_json_that_has_them_or_cannot_be_read_stages_nothing_for_docker(self):
+        self.reading(runtime_cis={'docker_tcp_unauth': True})
+        self.docker_scan(daemon=json.dumps({'no-new-privileges': True, 'icc': False}))
+        self.assertNotIn('docker-daemon', [t['type'] for t in self.staged('cis-runtime')[0]])
+        self.docker_scan(daemon='{not json')
+        self.assertNotIn('docker-daemon', [t['type'] for t in self.staged('cis-runtime')[0]])
+
+
+class DockerDaemonHardening(D.Script):
+    """The docker-daemon step's no-new-privileges and icc, run through the Ansible export against the stand-in docker of
+    test_steps_dockerd.Script (whose own tests are not run again here)."""
+
+    def test_both_settings_are_merged_and_the_other_keys_kept(self):
+        self.assertRegex(self.report(log_max_size='', no_new_privileges='on', icc='off'), r'no-new-privileges: \(not set\) \u2192 true[\s\S]*icc: \(not set\) \u2192 false')
+        self.assertEqual(self.daemon(), self.OLD_DAEMON, 'a report changes nothing')
+        r = self.export(log_max_size='', no_new_privileges='on', icc='off')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.daemon(), {**self.OLD_DAEMON, 'no-new-privileges': True, 'icc': False})
+        self.assertTrue(self.calls('systemctl restart docker'))
+
+    def test_jq_merges_them_too_when_python3_is_not_there(self):
+        import shutil
+        if not shutil.which('jq'):
+            self.skipTest('jq is not installed here')
+        r = self.export(self.tools_only('jq'), log_max_size='', no_new_privileges='off', icc='on')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.daemon(), {**self.OLD_DAEMON, 'no-new-privileges': False, 'icc': True})
+
+    def test_settings_already_there_restart_nothing(self):
+        (self.etc / 'daemon.json').write_text(json.dumps({**self.OLD_DAEMON, 'no-new-privileges': True, 'icc': False}))
+        r = self.export(log_max_size='', no_new_privileges='on', icc='off')
+        self.assertIn('already holds these values', r.stdout + r.stderr)
+        self.assertEqual(self.calls('systemctl'), [])
+
+
+# Only the tests above: those DockerDaemonHardening inherits from test_steps_dockerd.Script run in their own module.
+for _name in dir(D.Script):
+    if _name.startswith('test_') and _name not in DockerDaemonHardening.__dict__:
+        setattr(DockerDaemonHardening, _name, None)
 
 
 if __name__ == '__main__':

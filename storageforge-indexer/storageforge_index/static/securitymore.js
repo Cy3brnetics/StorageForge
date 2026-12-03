@@ -323,10 +323,16 @@ SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
   pick.addEventListener('change', syncDl);
   setTimeout(syncDl, 0);
   const customProfs = standards.filter((s) => s.custom && s.id);
+  // A drift (a check that passed and fails now) can stage its own plan: saved, never applied, as the button does.
+  const autoBox = el('input', { type: 'checkbox', disabled: true }), autoNote = el('span', { class: 'muted small' });
+  const showAuto = (a) => { autoBox.checked = a.enabled; autoNote.textContent = a.plan_id ? ` Plan ${a.plan_id} is staged for the last drift.` : ''; };
+  getJSON(`/api/security/compliance/reconverge/auto${secQ(host)}`).then((a) => { showAuto(a); autoBox.disabled = !(secCan('security.manage') && secCan('plans.edit')); }).catch(() => {});
+  autoBox.addEventListener('change', async () => { const r = await secPost('/api/security/compliance/reconverge/auto', { host, enabled: autoBox.checked }, out); if (r) showAuto(r); else autoBox.checked = !autoBox.checked; });
   return el('div', { class: 'stack' },
-    secCard('Re-converge', text('p', 'Stages a plan for what can be fixed by a step, and lists what needs a person. Nothing changes until you apply it in Changes.', 'muted small'),
+    secCard('Re-converge', text('p', 'Stages a plan for what can be fixed by a step, and lists what needs a person, with why. Nothing changes until you apply it in Changes.', 'muted small'),
       el('div', { class: 'row wrap sec-acts' }, secCan('plans.edit') ? button('Stage a plan', async () => { const r = await secPost('/api/security/compliance/reconverge', { host, profile: pick.value }, out); secChanges(r, out); if (r?.by_hand?.length) out.append(secTable(['For a person'], r.by_hand.map((x) => [x]))); }, 'btn sm') : '',
-        dlLink), out),
+        dlLink),
+      el('label', { class: 'small' }, autoBox, ' When a check that passed starts failing, stage a plan for it by itself', autoNote), out),
     secCard('Waivers', text('p', 'Says a failing check does not apply here, who said so, and until when. It still shows, and does not count against the host.', 'muted small'), waivers,
       secCan('security.manage') ? el('div', { class: 'stack' }, el('div', { class: 'sec-form' }, secField('Finding', finding), secField('Why', why), secField('Days', days)), button('Add', async () => { if (await secPost('/api/security/waivers', { host, finding: finding.value.trim(), reason: why.value.trim(), days: days.value.trim() }, out)) { list(); secRender(); } }, 'btn sm')) : ''),
     secCard('Your own profile', text('p', 'A standard with your numbers. The targets are StorageForge\'s suggestions either way: no standard sets them.', 'muted small'),

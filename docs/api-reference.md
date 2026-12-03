@@ -328,7 +328,8 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | :--- | :--- | :--- | :--- |
 | GET, POST 🔑 | `/api/security/waivers` | `{"host", "finding", "reason", "days"}` | `security.manage`; a host may be `*` |
 | GET, POST 🔑 | `/api/security/profiles` | `{"name", "base", "overrides": {"target_lynis", "min_worm_days", "add", "drop"}}` | use as `custom:<name>` |
-| POST | `/api/security/compliance/reconverge` | `{"host", "profile"}` | stages a plan: `plans.edit` |
+| POST | `/api/security/compliance/reconverge` | `{"host", "profile"}` | stages a plan: `plans.edit`. `by_hand` lists the rest, each with why |
+| GET, POST 🔑 | `/api/security/compliance/reconverge/auto` | `?host=` / `{"host", "enabled"}` | whether a drift on the host stages its own re-converge plan, and the plan staged for the last drift (`plan_id`). Changing it: `security.manage` and `plans.edit` |
 | GET | `/api/security/compliance/script` | `?host=&profile=` | `sf-init-compliance.sh`: `plans.scripts` |
 | POST | `/api/security/integrity/stage` | `{"host"}` | Lynis findings as a plan |
 | GET, POST 🔑 | `/api/security/worm/policies` | `{"host", "pattern", "days", "legal", "auto"}` | saving and removing: `security.emergency` |

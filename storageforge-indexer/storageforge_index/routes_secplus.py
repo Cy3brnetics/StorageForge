@@ -160,6 +160,20 @@ def register(web, ctx):
         res = secplus.reconverge(conn(), json_body(), actor())
         return note_audit('security.compliance.reconverge', res, plan=res['plan_id'])
 
+    @web.get('/api/security/compliance/reconverge/auto')
+    @login_required
+    def api_reconverge_auto():
+        return jsonify(secplus.reconverge_auto(conn(), request.args.get('host')))
+
+    # What it stages is a plan, as the button above saves one, so it takes plans.edit as well as the security setting
+    @web.post('/api/security/compliance/reconverge/auto')
+    @login_required
+    @password_confirmed
+    def api_reconverge_auto_save():
+        need('plans.edit')
+        res = secplus.set_reconverge_auto(conn(), json_body(), actor())
+        return note_audit('security.compliance.reconverge_auto', res, enabled=res['enabled'])
+
     @web.get('/api/security/compliance/script')
     @login_required
     def api_compliance_script():
