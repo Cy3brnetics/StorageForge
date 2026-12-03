@@ -5,7 +5,7 @@ from functools import lru_cache
 GROUPS = {
     'Discovery and files': 'scan search changes dupes folders copies archive hosts export-markdown report graph canvas',
     'Planning and transfers': 'moves tasks shares plan deploy jobs blueprint clone schedule',
-    'Infrastructure': 'docker git vm cloudinit sfnet site remote',
+    'Infrastructure': 'docker git vm cloudinit sfnet site remote platforms',
     'Security and access': 'clamav access rotate vault user audit',
     'Monitoring': 'log hostlogs healthcheck',
     'Controller maintenance': 'backup config restore reset prune migrate serve',
