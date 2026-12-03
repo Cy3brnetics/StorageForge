@@ -2,8 +2,12 @@
 alert's re-converge, what a re-converge can fix, custom profiles, and the off-hours reads card."""
 import hashlib
 import json
+import shutil
+import subprocess
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import test_platform_more as P
@@ -399,6 +403,216 @@ class DockerDaemonHardening(D.Script):
 for _name in dir(D.Script):
     if _name.startswith('test_') and _name not in DockerDaemonHardening.__dict__:
         setattr(DockerDaemonHardening, _name, None)
+
+
+# The Security page's own scripts, run in node against a small stand-in DOM: el() and button() come from ui.js, sfNode and sfOnClick
+# from kernel.js, as the page loads them. getJSON answers with what the real routes answered (input.routes); every write is recorded.
+UI_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const [, , dir, inputPath] = process.argv;
+const input = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+class T { constructor(s) { this.s = String(s); } get textContent() { return this.s; } }
+class N {
+  constructor(tag) { Object.assign(this, { tagName: tag.toUpperCase(), kids: [], attrs: {}, on: {}, own: '', value: '', checked: false, disabled: false, className: '', type: '', href: '', placeholder: '', id: '', rows: '' }); }
+  append(...k) { for (const x of k) this.kids.push(x instanceof N || x instanceof T ? x : new T(x)); }
+  prepend(...k) { this.kids.unshift(...k.map((x) => (x instanceof N || x instanceof T ? x : new T(x)))); }
+  replaceChildren(...k) { this.kids = []; this.own = ''; this.append(...k); }
+  addEventListener(ev, fn) { (this.on[ev] = this.on[ev] || []).push(fn); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  get firstChild() { return this.kids[0] || null; }
+  get childNodes() { return this.kids; }
+  get children() { return this.kids.filter((k) => k instanceof N); }
+  get textContent() { return this.own + this.kids.map((k) => k.textContent).join(''); }
+  set textContent(v) { this.own = String(v); this.kids = []; }
+  fire(ev) { return Promise.all((this.on[ev] || []).map((fn) => fn({ target: this, preventDefault() {} }))); }
+  all(pred, out = []) { if (pred(this)) out.push(this); for (const k of this.kids) if (k instanceof N) k.all(pred, out); return out; }
+}
+const calls = [], missing = [];
+const reply = (body) => ({ ok: true, json: async () => body });
+const ctx = {
+  console, setTimeout, clearTimeout, Promise, encodeURIComponent, btoa, atob, process, input, calls, missing, Node: N,
+  document: { createElement: (t) => new N(t), getElementById: () => null, querySelector: () => null, body: new N('body') },
+  Option: function Option(label, value) { const o = new N('option'); o.own = label; o.value = value; return o; },
+  ME: { permissions: input.permissions },
+  getJSON: async (path) => { if (path in input.routes) return JSON.parse(JSON.stringify(input.routes[path])); missing.push(path); return new Promise(() => {}); },
+  postJSON: async (path, body) => { calls.push({ method: 'POST', path, body }); return reply((input.posts || {})[path] || { ok: true }); },
+  api: async (path, opts = {}) => { calls.push({ method: opts.method || 'GET', path }); return reply({ ok: true }); },
+  fmtTime: (t) => `at ${t}`, fmtAgo: (t) => `${t} ago`, busy: () => {}, sfMoreList: () => new N('div'),
+};
+vm.createContext(ctx);
+const kernel = fs.readFileSync(`${dir}/kernel.js`, 'utf8');
+const pick = (name) => kernel.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n}\\n`))[0];
+const src = [pick('sfNode'), pick('sfOnClick'), ...['ui.js', 'securityview.js', 'securitymore.js'].map((f) => fs.readFileSync(`${dir}/${f}`, 'utf8'))].join('\n');
+const scenario = `
+secRender = () => { calls.push({ method: 'RENDER' }); };
+ME = { permissions: input.permissions };
+const tick = () => new Promise((ok) => setTimeout(ok, 0));
+const rows = (root) => root.all((n) => n.className === 'sec-row').map((r) => r.all((n) => n.className === 'sec-v' || n.className === 'sec-row-head').map((c) => c.textContent));
+(async () => {
+  const got = {};
+  S.host = 'nas';
+  const c = input.routes['/api/security/compliance/standards'];
+  const sel = el('select', {}, ...c.standards.map((s) => new Option(s.name, s.id)));
+  sel.value = c.standards[0].id;
+  const extra = SEC_MORE.complianceExtra('nas', sel, c.standards, c.custom);
+  await tick();
+  const card = extra.all((n) => n.tagName === 'SECTION' && n.kids[0] && n.kids[0].textContent === 'Your own profile')[0];
+  got.profiles = rows(card);
+  for (const b of card.all((n) => n.tagName === 'BUTTON' && n.textContent === 'Remove')) await b.fire('click');
+  const auto = extra.all((n) => n.tagName === 'INPUT' && n.type === 'checkbox')[0];
+  got.auto = { checked: auto.checked, disabled: auto.disabled };
+  if (!auto.disabled) { auto.checked = !auto.checked; await auto.fire('change'); }
+  const idv = await SEC_MORE.identity();
+  const off = idv.all((n) => n.tagName === 'SECTION' && n.kids[0] && n.kids[0].textContent.startsWith('Off-hours'))[0];
+  got.offhours = off ? rows(off) : null;
+  const keys = await SEC_MORE.seckeys();
+  got.keys = { buttons: keys.all((n) => n.tagName === 'BUTTON').map((b) => b.textContent), text: keys.textContent };
+  await tick();
+  got.calls = calls;
+  got.missing = missing;
+  console.log(JSON.stringify(got));
+})().catch((e) => { console.error(e.stack); process.exit(1); });
+`;
+vm.runInContext(src + scenario, ctx);
+"""
+
+
+class SecurityPageUi(T.Base):
+    """2.6-hf24-custom-profile-delete, 4.6-profile-delete, 4.6-offhours-reads and the hardware-key panel, as the Security page's own
+    scripts draw them from what the routes really answer."""
+
+    def run_ui(self, permissions, routes):
+        if not shutil.which('node'):
+            self.skipTest('needs node')
+        d = Path(tempfile.mkdtemp(dir=self.tmp))
+        (d / 'harness.js').write_text(UI_HARNESS)
+        (d / 'input.json').write_text(json.dumps({'permissions': permissions, 'routes': {p: self.client.get(p).get_json() for p in routes}}))
+        static = Path(security.__file__).parent / 'static'
+        r = subprocess.run(['node', str(d / 'harness.js'), str(static), str(d / 'input.json')], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got['missing'], [])
+        return got
+
+    ROUTES = ('/api/security/compliance/standards', '/api/security/waivers?host=nas', '/api/security/compliance/reconverge/auto?host=nas',
+              '/api/security/mac/identity-anomalies?host=nas', '/api/security/webauthn')
+
+    def seed_reads(self):
+        alerts.set_setting(self.conn, secplus.IDENTITY + 'nas', {'enabled': True, 'max_shares': 10, 'off_from': 20, 'off_to': 6}, 'test')
+        day = time.localtime(time.time() - 86400)[:3]
+        at = lambda h: int(time.mktime(day + (h, 0, 0, 0, 0, -1)))       # noqa: E731
+        for minute, user, reads in ((at(23) // 60, 'alice', 40), (at(2) // 60, 'alice', 2), (at(11) // 60, 'alice', 500), (at(14) // 60, 'bob', 300),
+                                    ((int(time.time()) - 30 * 86400) // 60, 'carol', 900)):
+            self.conn.execute("INSERT INTO agent_file_reads (host, minute, uid, user_name, reads, folders_json) VALUES ('nas', :m, 1000, :u, :r, '{}')", {'m': minute, 'u': user, 'r': reads})
+        return at
+
+    def test_a_custom_profile_is_listed_with_its_numbers_and_removed_by_its_row_id(self):
+        r = self.post('/api/security/profiles', name='Lab', base='cis-l1', overrides={'target_lynis': 70})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        pk = self.client.get('/api/security/compliance/standards').get_json()['custom'][0]['pk']
+        got = self.run_ui(sorted(permissions.ALL), self.ROUTES)
+        self.assertEqual(got['profiles'], [['Lab', 'CIS Linux Level 1', '70', 'as the base', 'Remove']])
+        deletes = [c for c in got['calls'] if c['method'] == 'DELETE']
+        self.assertEqual(deletes, [{'method': 'DELETE', 'path': f'/api/security/profiles/{pk}'}])
+        self.assertEqual(self.client.delete(deletes[0]['path']).status_code, 200)       # the request the page made, against the real route
+        self.assertEqual(self.client.get('/api/security/compliance/standards').get_json()['custom'], [])
+
+    def test_without_security_manage_the_list_shows_and_offers_no_remove(self):
+        self.post('/api/security/profiles', name='Lab', base='cis-l1', overrides={})
+        got = self.run_ui(sorted(permissions.BUILTIN['viewer'][1]), self.ROUTES)
+        self.assertEqual([row[0] for row in got['profiles']], ['Lab'])
+        self.assertNotIn('Remove', sum(got['profiles'], []))
+        self.assertEqual([c for c in got['calls'] if c['method'] == 'DELETE'], [])
+        self.assertTrue(got['auto']['disabled'])
+
+    def test_the_drift_box_shows_and_sets_the_opt_in(self):
+        got = self.run_ui(sorted(permissions.ALL), self.ROUTES)
+        self.assertEqual(got['auto'], {'checked': False, 'disabled': False})
+        self.assertIn({'method': 'POST', 'path': '/api/security/compliance/reconverge/auto', 'body': {'host': 'nas', 'enabled': True}}, got['calls'])
+
+    def test_the_off_hours_card_shows_user_reads_and_source(self):
+        at = self.seed_reads()
+        got = self.run_ui(sorted(permissions.ALL), self.ROUTES)
+        self.assertEqual(got['offhours'], [['alice', '42', f'at {at(23)}', 'the agent']])
+
+    def test_an_operator_sees_the_key_controls(self):
+        users.create(self.conn, 'opal', PW, 'operator')
+        self.login('opal')
+        got = self.run_ui(sorted(permissions.BUILTIN['operator'][1]), self.ROUTES)
+        self.assertIn('Enroll a key', got['keys']['buttons'])
+        self.assertNotIn('security.emergency', got['keys']['text'])
+
+
+class OffHoursReads(T.Base):
+    """4.6-offhours-reads: only reads out of hours, and only recent ones, count."""
+
+    def seed(self, rows, cfg=None):
+        if cfg is not None:
+            alerts.set_setting(self.conn, secplus.IDENTITY + 'nas', {'enabled': True, 'max_shares': 10, **cfg}, 'test')
+        for minute, user, reads in rows:
+            self.conn.execute("INSERT INTO agent_file_reads (host, minute, uid, user_name, reads, folders_json) VALUES ('nas', :m, 1000, :u, :r, '{}')", {'m': minute, 'u': user, 'r': reads})
+
+    def at(self, hour, days_ago=1):
+        return int(time.mktime(time.localtime(time.time() - days_ago * 86400)[:3] + (hour, 0, 0, 0, 0, -1)))
+
+    def test_the_identity_hours_decide_and_old_reads_are_left_out(self):
+        self.seed([(self.at(23) // 60, 'alice', 40), (self.at(23) // 60 + 5, 'alice', 1), (self.at(3) // 60, 'alice', 2), (self.at(12) // 60, 'alice', 500),
+                   (self.at(13) // 60, 'bob', 300), (self.at(23, days_ago=9) // 60, 'carol', 900)], {'off_from': 20, 'off_to': 6})
+        got = self.client.get('/api/security/mac/identity-anomalies?host=nas').get_json()['offhours_reads']
+        self.assertEqual(got, [{'user': 'alice', 'reads': 43, 'last': max(self.at(23), self.at(3)) // 3600 * 3600, 'source': 'agent'}])
+
+    def test_hours_within_a_day_work_too(self):
+        self.seed([(self.at(12) // 60, 'alice', 5), (self.at(23) // 60, 'alice', 7)], {'off_from': 11, 'off_to': 14})
+        self.assertEqual([(r['user'], r['reads']) for r in secplus._offhours_reads(self.conn, 'nas')], [('alice', 5)])
+
+    def test_without_identity_hours_the_agents_working_hours_decide(self):
+        from storageforge_index import agentfiles
+        self.seed([(self.at(3) // 60, 'alice', 4), (self.at(12) // 60, 'alice', 500)])
+        work = agentfiles.settings(self.conn)
+        want = sum(n for when, n in ((self.at(3), 4), (self.at(12), 500)) if agentfiles.offhours(when, work))
+        got = secplus._offhours_reads(self.conn, 'nas')
+        self.assertEqual(sum(r['reads'] for r in got), want)
+        self.assertTrue(want < 504, 'a working hour of a working day, or a weekend, but never all of them')
+
+    def test_samba_audit_lines_count_out_of_hours_and_recent_only(self):
+        alerts.set_setting(self.conn, secplus.IDENTITY + 'nas', {'enabled': True, 'max_shares': 10, 'off_from': 20, 'off_to': 6}, 'test')
+        for key, at, line in (('k1', self.at(23), 'smbd_audit: alice|10.0.0.9|nas|pread|ok|/tank/data/f'),          # %u|%I|%m
+                              ('k4', self.at(1), 'smbd_audit: alice|10.0.0.9|pc1|finance|openat|ok|r|/tank/data/g'),  # %u|%I|%m|%S
+                              ('k5', self.at(22), 'smbd_audit: bob|10.0.0.7|pwrite|ok|/tank/data/h'),               # a write is not a read
+                              ('k2', self.at(12), 'smbd_audit: alice|10.0.0.9|nas|pread|ok|/tank/data/f'),
+                              ('k3', self.at(23, days_ago=9), 'smbd_audit: alice|10.0.0.9|nas|pread|ok|/tank/data/f')):
+            self.conn.execute("""INSERT INTO host_log_lines (host, line_key, at_us, priority, message, collected_at)
+                                 VALUES ('nas', :k, :u, 6, :m, :c)""", {'k': key, 'u': at * 1_000_000, 'c': at, 'm': line})
+        self.assertEqual(secplus._offhours_reads(self.conn, 'nas'), [{'user': 'alice', 'reads': 2, 'last': max(self.at(23), self.at(1)), 'source': 'vfs_full_audit'}])
+
+
+class CustomProfiles(T.Base):
+    """The DELETE route the Your own profile card calls."""
+
+    def test_a_profile_in_use_is_kept_and_says_where(self):
+        self.post('/api/security/profiles', name='Lab', base='cis-l1', overrides={})
+        pk = self.client.get('/api/security/compliance/standards').get_json()['custom'][0]['pk']
+        alerts.set_setting(self.conn, security.profile_key('nas'), 'custom:Lab', 'test')
+        r = self.client.delete(f'/api/security/profiles/{pk}')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('nas', r.get_json()['error'])
+        self.assertEqual(len(secplus.list_profiles(self.conn)), 1)
+        alerts.set_setting(self.conn, security.profile_key('nas'), 'cis-l1', 'test')
+        self.assertEqual(self.client.delete(f'/api/security/profiles/{pk}').status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/security/profiles/{pk}').status_code, 404)
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'security.profile.delete'"), 1)
+
+    def test_an_operator_may_remove_one_and_a_viewer_may_not(self):
+        self.post('/api/security/profiles', name='Lab', base='cis-l1', overrides={})
+        pk = secplus.list_profiles(self.conn)[0]['id']
+        users.create(self.conn, 'vic', PW, 'viewer')
+        self.login('vic')
+        self.assertEqual(self.client.delete(f'/api/security/profiles/{pk}').status_code, 403)
+        users.create(self.conn, 'opal', PW, 'operator')
+        self.login('opal')
+        self.assertEqual(self.client.delete(f'/api/security/profiles/{pk}').status_code, 200)
 
 
 if __name__ == '__main__':

@@ -62,7 +62,7 @@ A **measurement** is a read-only signed run. It happens when you ask, and every 
 | **Firewall** | Quarantine, the exempt list, the airgap |
 | **Behaviour** | Change rate against the host's own past, ransom names, renamed files, entropy of changed files, ClamAV on changed files |
 | **Integrity** | AIDE and Lynis, run in the background and read by the next measurement |
-| **Compliance** | Readings against a chosen standard or your own profile, waivers, drift, a plan to re-converge, and the baseline script |
+| **Compliance** | Readings against a chosen standard or your own profile (listed with its numbers under **Your own profile**, and removed there unless a host is measured against it), waivers, drift, a plan to re-converge, and the baseline script |
 | **Retention** | Tier policies, a legal freeze, what a rollback would change, expiry days, signed evidence |
 | **Fencing** | Each share's declared clients, what the firewall allows, who is connected, and how long a client stays dropped |
 | **Identity** | Who is connected to Samba, sampled each minute. Off until you turn it on |
@@ -120,7 +120,7 @@ These have unit tests and no run against a real device or service. A physical FI
 - **FIDO2 at sign-in:** a security key can sign in (`/api/login/webauthn/begin` and `finish`), as well as confirm guarded actions. It asks the key for its PIN or fingerprint, and the session it opens is not a fresh password: commands on hosts ask for the password as before.
 - **SMS** is a channel of its own in the alert settings (a gateway URL, token and numbers), not only a webhook.
 - **A Falco simulator:** a rule is tried against sample events before it is installed (`POST /api/security/behavior/falco/simulate`).
-- **Off-hours reads by user** from Samba's `vfs_full_audit`, where it is on.
+- **Off-hours reads by user** over the last 7 days, under **Identity**: from the [agent](agent.md)'s files plugin where it reports reads, else from Samba's `vfs_full_audit` lines (its prefix starting with `%u`), where it is on. Off hours are the hours set on the Identity panel, or the agent's working hours when none are set; each user's row says how many reads, the latest, and where they were counted from.
 - **An interactive subnet matrix and a visual builder for playbook steps** in the Security Center.
 - **Local mirror discovery:** `GET /api/security/packages/mirrors`.
 - **The shadow-copy tripwire on Windows clients,** through the optional [agent](agent.md): it drops only the address pinned for the reporting client at enrollment, and needs an independent witness before it acts.

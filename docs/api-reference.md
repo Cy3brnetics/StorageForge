@@ -328,6 +328,7 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | :--- | :--- | :--- | :--- |
 | GET, POST 🔑 | `/api/security/waivers` | `{"host", "finding", "reason", "days"}` | `security.manage`; a host may be `*` |
 | GET, POST 🔑 | `/api/security/profiles` | `{"name", "base", "overrides": {"target_lynis", "min_worm_days", "add", "drop"}}` | use as `custom:<name>` |
+| DELETE 🔑 | `/api/security/profiles/<id>` | | the `pk` of a profile in the `custom` list of `/api/security/compliance/standards`. `400` while a host is measured against it, `404` when there is none |
 | POST | `/api/security/compliance/reconverge` | `{"host", "profile"}` | stages a plan: `plans.edit`. `by_hand` lists the rest, each with why |
 | GET, POST 🔑 | `/api/security/compliance/reconverge/auto` | `?host=` / `{"host", "enabled"}` | whether a drift on the host stages its own re-converge plan, and the plan staged for the last drift (`plan_id`). Changing it: `security.manage` and `plans.edit` |
 | GET | `/api/security/compliance/script` | `?host=&profile=` | `sf-init-compliance.sh`: `plans.scripts` |
@@ -338,7 +339,7 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | POST 🔑 | `/api/security/worm/preview` | `{"host", "snapshot", "live"}` | what a rollback would change. Only reads |
 | POST | `/api/security/worm/preview/stage` | same | |
 | POST | `/api/security/evidence` | `{"host"?, "from"?, "to"?}` | signed record: `audit.view` and `audit.verify`, 10 a minute |
-| GET | `/api/security/mac/identity-anomalies` | `?host=` | sessions and flags |
+| GET | `/api/security/mac/identity-anomalies` | `?host=` | sessions, flags and `offhours_reads`: `[{"user", "reads", "last", "source"}]` over the last 7 days |
 | POST 🔑 | `/api/security/mac/identity/deploy` | `{"host", "enabled", "max_shares", "off_from", "off_to", "mode"}` | |
 | GET | `/api/security/firewall/shares` | `?host=` | declared clients, what the firewall allows, who is connected |
 | POST | `/api/security/firewall/shares/stage` | `{"host", "name", "service", "clients", "iface"}` | stages a fence |

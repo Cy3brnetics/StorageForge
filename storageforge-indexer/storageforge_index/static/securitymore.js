@@ -122,7 +122,8 @@ SEC_MORE.identity = async function secIdentity() {
       secActions('/api/security/mac/identity/deploy', () => ({ host, enabled: true, max_shares: max.value.trim(), off_from: a.value.trim(), off_to: b.value.trim() }), out, { apply: 'Turn on', after: () => secRender() }),
       c.enabled && secCan('security.manage') ? button('Turn off, and delete what it recorded', () => secSave('/api/security/mac/identity/deploy', { host, enabled: false, mode: 'apply' }, out, () => secRender()), 'btn sm ghost') : '', out),
     secCard('Flagged', d.events.length ? secTable(['When', 'What', ''], d.events.map((e) => [secWhen(e.occurred_at), e.summary, ''])) : text('p', d.sampled_at ? 'Nothing flagged.' : 'Nothing to go on yet.', 'muted')),
-    (d.offhours_reads || []).length ? secCard('Off-hours file reads (from agent)', secTable(['When', 'Path', 'Reads'], d.offhours_reads.map((r) => [secWhen(r.at || r.bucket), r.path || '', String(r.count ?? r.reads ?? '')]))) : '',
+    (d.offhours_reads || []).length ? secCard('Off-hours file reads, last 7 days', text('p', 'Off hours are the hours set above, or the agent\'s working hours when none are.', 'muted small'),
+      secTable(['User', 'Reads', 'Last', 'From'], d.offhours_reads.map((r) => [r.user, String(r.reads), secWhen(r.last), r.source === 'agent' ? 'the agent' : 'Samba audit log']))) : '',
     secCard('Connected at the last sample', d.sessions.length ? secTable(['User', 'From', 'Share'], d.sessions.map((s) => [s.user, s.client, s.share])) : text('p', 'Nobody, or not read.', 'muted')));
 };
 
@@ -312,7 +313,7 @@ SEC_MORE.seckeys = async function secKeys() {
 };
 
 /* ── what the other panels gain ───────────────────────────────────── */
-SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
+SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards, custom = []) {
   const out = el('div', { class: 'stack' }), waivers = el('div', { class: 'stack' }), finding = secInput('a check, such as sysctl, or a Lynis id'), why = secInput('why this does not apply'), days = secInput('days', '90');
   const list = async () => { const { waivers: w } = await getJSON(`/api/security/waivers${secQ(host)}`); waivers.replaceChildren(w.length ? secTable(['Finding', 'Hosts', 'Why', 'By', 'Until', ''], w.map((x) => [x.finding, x.host === '*' ? 'every host' : x.host, x.reason, x.approver, x.expired ? 'expired' : secWhen(x.expires_at), secCan('security.manage') ? button('Remove', async () => { await secPost(`/api/security/waivers/${x.id}`, null, out, 'DELETE'); list(); }, 'btn sm ghost') : ''])) : text('p', 'No waivers.', 'muted small')); };
   list();
@@ -322,7 +323,6 @@ SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
   const syncDl = () => { dlLink.href = `/api/security/compliance/script?host=${encodeURIComponent(host)}&profile=${encodeURIComponent(pick.value)}`; };
   pick.addEventListener('change', syncDl);
   setTimeout(syncDl, 0);
-  const customProfs = standards.filter((s) => s.custom && s.id);
   // A drift (a check that passed and fails now) can stage its own plan: saved, never applied, as the button does.
   const autoBox = el('input', { type: 'checkbox', disabled: true }), autoNote = el('span', { class: 'muted small' });
   const showAuto = (a) => { autoBox.checked = a.enabled; autoNote.textContent = a.plan_id ? ` Plan ${a.plan_id} is staged for the last drift.` : ''; };
@@ -336,7 +336,9 @@ SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
     secCard('Waivers', text('p', 'Says a failing check does not apply here, who said so, and until when. It still shows, and does not count against the host.', 'muted small'), waivers,
       secCan('security.manage') ? el('div', { class: 'stack' }, el('div', { class: 'sec-form' }, secField('Finding', finding), secField('Why', why), secField('Days', days)), button('Add', async () => { if (await secPost('/api/security/waivers', { host, finding: finding.value.trim(), reason: why.value.trim(), days: days.value.trim() }, out)) { list(); secRender(); } }, 'btn sm')) : ''),
     secCard('Your own profile', text('p', 'A standard with your numbers. The targets are StorageForge\'s suggestions either way: no standard sets them.', 'muted small'),
-      customProfs.length ? secTable(['Custom profile', 'Base', ''], customProfs.map((cp) => [cp.name, cp.base || '', secCan('security.manage') && cp.profile_id ? button('Remove', async () => { if (await secPost(`/api/security/profiles/${cp.profile_id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost danger') : ''])) : '',
+      // the compliance payload lists custom profiles apart from the standards, each with its row id (pk) for the DELETE
+      custom.length ? secTable(['Custom profile', 'Base', 'Lynis target', 'Hold days', ''], custom.map((cp) => [cp.name, (standards.find((s) => s.id === cp.base) || {}).name || cp.base, String(cp.overrides?.target_lynis ?? 'as the base'), String(cp.overrides?.min_worm_days ?? 'as the base'),
+        secCan('security.manage') ? button('Remove', async () => { if (await secPost(`/api/security/profiles/${cp.pk}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost danger') : ''])) : text('p', 'No profile of your own yet.', 'muted small'),
       el('div', { class: 'sec-form' }, secField('Name', name), secField('Based on', base), secField('Lynis target', target), secField('Hold days', worm)),
       secCan('security.manage') ? button('Save', () => secSave('/api/security/profiles', { name: name.value.trim(), base: base.value, overrides: { target_lynis: target.value.trim(), min_worm_days: worm.value.trim() } }, out, () => secRender()), 'btn sm') : ''),
     secCard('What is on this host', text('p', 'Present, installable from its package lists, or blocked: for a host with no mirror, make a bundle on an online host of the same distro, and pass it to the script with --offline-bundle.', 'muted small'), pk,

@@ -151,8 +151,8 @@ def register(web, ctx):
     @login_required
     @password_confirmed
     def api_profiles_delete(profile_id):
-        secplus.delete_profile(conn(), profile_id)
-        return note_audit('security.profile.delete', {'ok': True}, id=profile_id)
+        res = secplus.delete_profile(conn(), profile_id)
+        return note_audit('security.profile.delete', res, id=profile_id, name=res['name'])
 
     @web.post('/api/security/compliance/reconverge')
     @login_required

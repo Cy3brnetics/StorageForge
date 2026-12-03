@@ -118,8 +118,16 @@ def save_profile(conn: Conn, body: dict, actor: str) -> dict:
     return {'ok': True, 'name': name, 'id': f'custom:{name}'}
 
 
-def delete_profile(conn: Conn, profile_id: int):
+def delete_profile(conn: Conn, profile_id: int) -> dict:
+    """Refused while a host is measured against it: that host's compliance and drift would stop with 'no such profile'."""
+    name = conn.scalar('SELECT name FROM security_profiles WHERE id = :i', {'i': profile_id})
+    if name is None:
+        raise LookupError('no such profile')
+    using = sorted(k.split(':', 1)[1] for k, v in conn.all("SELECT key, value_json FROM settings WHERE key LIKE 'security.profile:%'") if loads(v) == f'custom:{name}')
+    if using:
+        raise ValueError(f'{name} is the profile of {", ".join(using[:5])}: set the baseline there with another standard first')
     conn.execute('DELETE FROM security_profiles WHERE id = :i', {'i': profile_id})
+    return {'ok': True, 'name': name}
 
 
 def std_for(conn: Conn, profile: str) -> dict:
@@ -791,30 +799,57 @@ def identity_deploy(db, conn: Conn, body: dict, actor: str) -> dict:
     return out
 
 
-def _offhours_reads(conn: Conn, host: str) -> list[dict]:
-    """Off-hours file read volume by user, from the agent's files plugin or Samba vfs_full_audit logs when no agent runs."""
-    rows = conn.all("""SELECT COALESCE(user_name, CAST(uid AS TEXT)), sum(reads) FROM agent_file_reads WHERE lower(host) = lower(:h)
-                       GROUP BY COALESCE(user_name, CAST(uid AS TEXT)) ORDER BY sum(reads) DESC LIMIT 100""", {'h': host})
-    if rows:
-        return [{'user': r[0], 'reads': int(r[1] or 0), 'source': 'agent'} for r in rows]
+OFFHOURS_WINDOW = 7 * 86400
+
+
+def _is_off_hours(conn: Conn, host: str):
+    """When counts as off hours for a host: the Identity panel's hours when set there, else the agent's working hours (agentfiles),
+    which its own off-hours notification uses."""
+    from . import agentfiles
     cfg = identity_config(conn, host)
     off_from, off_to = cfg.get('off_from'), cfg.get('off_to')
-    counts: dict[str, int] = {}
-    logs = conn.all("""SELECT at_us, message FROM host_log_lines WHERE lower(host) = lower(:h)
-                       AND (message LIKE '%smbd_audit%' OR message LIKE '%full_audit%')
-                       ORDER BY at_us DESC LIMIT 1000""", {'h': host})
-    import datetime as dt
-    for at_us, msg in logs:
-        if off_from is not None and off_to is not None:
-            hr = dt.datetime.fromtimestamp((at_us or 0) / 1_000_000).hour
-            in_off = (hr >= off_from or hr < off_to) if off_from > off_to else (off_from <= hr < off_to)
-            if not in_off:
+    if off_from is None or off_to is None:
+        work = agentfiles.settings(conn)
+        return lambda when: agentfiles.offhours(when, work)
+
+    def off(when: int) -> bool:
+        hr = time.localtime(when).tm_hour
+        return (hr >= off_from or hr < off_to) if off_from > off_to else (off_from <= hr < off_to)
+    return off
+
+
+def _offhours_reads(conn: Conn, host: str, now: int | None = None) -> list[dict]:
+    """Files read out of hours in the last OFFHOURS_WINDOW, by user: from the agent's files plugin, or from Samba's vfs_full_audit
+    log lines when no agent reported reads. Each row: user, reads, last (the latest off-hours hour or line), source."""
+    now = now or NOW()
+    off, since = _is_off_hours(conn, host), now - OFFHOURS_WINDOW
+    # an hour at a time, so a week of minutes is a few hundred rows a user; hours start on the hour in UTC, which is the local hour
+    # wherever the offset is whole hours
+    hours = conn.all("""SELECT COALESCE(user_name, CAST(uid AS TEXT)), minute / 60, sum(reads) FROM agent_file_reads
+                        WHERE lower(host) = lower(:h) AND minute >= :m GROUP BY COALESCE(user_name, CAST(uid AS TEXT)), minute / 60""", {'h': host, 'm': since // 60})
+    counts: dict[str, list[int]] = {}
+    if hours:
+        for user, hour, reads in hours:
+            if off(int(hour) * 3600) and reads:
+                c = counts.setdefault(user, [0, 0])
+                c[0], c[1] = c[0] + int(reads), max(c[1], int(hour) * 3600)
+        source = 'agent'
+    else:
+        logs = conn.all("""SELECT at_us, message FROM host_log_lines WHERE lower(host) = lower(:h) AND at_us >= :t
+                           AND (message LIKE '%smbd_audit%' OR message LIKE '%full_audit%')
+                           ORDER BY at_us DESC LIMIT 1000""", {'h': host, 't': since * 1_000_000})
+        for at_us, msg in logs:
+            at = int((at_us or 0) // 1_000_000)
+            if not off(at):
                 continue
-        m = re.search(r'\b(?:smbd_audit|full_audit)\b[^|]*\|([^|\s]+)\|[^|]*\|(?:pread|open|read)\b', str(msg or ''))
-        if m:
-            user = hostaction.clean_text(m.group(1), 64)
-            counts[user] = counts.get(user, 0) + 1
-    return [{'user': u, 'reads': n, 'source': 'vfs_full_audit'} for u, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+            # the prefix starts with %u (full_audit:prefix = %u|%I|%m|%S, or the default %u|%I): the user is the first field, and
+            # however many fields the prefix has, the operation is one of the rest
+            m = re.search(r'\b(?:smbd_audit|full_audit)\b:?\s*([^|\s]+)\|(.*)', str(msg or ''))
+            if m and {'pread', 'read', 'open', 'openat'} & set(m.group(2).split('|')):
+                c = counts.setdefault(hostaction.clean_text(m.group(1), 64), [0, 0])
+                c[0], c[1] = c[0] + 1, max(c[1], at)
+        source = 'vfs_full_audit'
+    return [{'user': u, 'reads': n, 'last': last, 'source': source} for u, (n, last) in sorted(counts.items(), key=lambda kv: -kv[1][0])][:100]
 
 
 def identity_view(conn: Conn, host: str) -> dict:
