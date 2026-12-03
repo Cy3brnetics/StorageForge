@@ -238,6 +238,25 @@ class Base(unittest.TestCase):
         with vault.Vault(self.db, self.conn, SECRET).unlock() as v:
             return sfagent._signer(v)
 
+    def pq(self):
+        """(signer, raw public key) of the ML-DSA twin, which the setup pins where the program reads mldsa87 lines, else (None, None):
+        a host that pinned it takes nothing signed without it, so requests made here carry it as sfagent's own do (_pq_signer)."""
+        if not sfagent.knows_mldsa(self.program):
+            return None, None
+        line = self.pq_key()
+        with vault.Vault(self.db, self.conn, SECRET).unlock() as v:
+            return pqsign.twin_signer(v, sfagent.SIGNING_KEY), pqsign.public_raw(line)
+
+    def manifest(self, signer, *args, **kw):
+        """sfagent.manifest, with the ML-DSA block where the host pinned the twin, as sfagent.apply signs one."""
+        pq, pub = self.pq()
+        return sfagent.manifest(signer, *args, pq=pq, pq_public=pub, **kw)
+
+    def signed(self, signer, payload, namespace):
+        """The controller's signature text over payload, with the ML-DSA block where the host pinned the twin."""
+        pq, pub = self.pq()
+        return deploy.sshsig(signer, payload, namespace) if pq is None else pqsign.hybrid(signer, pq, payload, namespace, pub)
+
     def setup_host(self):
         signing, login = self.keys()
         p = self.host.run_setup(sfagent.setup_script(signing, login, self.program, mldsa_pub=self.pq_key()), self.program)
@@ -246,7 +265,8 @@ class Base(unittest.TestCase):
 
     def ask(self, op, signer=None, **fields):
         """One request straight to the program, signed here: (exit code, answer)."""
-        req = sfagent.request(signer or self.signer(), op, fields.pop('machine', MACHINE), **fields)
+        pq, pub = self.pq() if signer is None else (None, None)
+        req = sfagent.request(signer or self.signer(), op, fields.pop('machine', MACHINE), pq=pq, pq_public=pub, **fields)
         p = self.host.send(req)
         return p.returncode, json.loads(p.stdout.decode().splitlines()[-1]) if p.stdout.strip() else {}
 
@@ -393,7 +413,8 @@ class Requests(Base):
             self.assertEqual(subprocess.run([ctl, *words], input=b'', capture_output=True, env=self.host.env()).returncode, 97)
         # run by someone who is not root, on a real host: it has nothing to act with and says so
         bare = {'PATH': str(self.host.bin)}
-        p = subprocess.run([ctl], input=sfagent.request(self.signer(), 'status', MACHINE), capture_output=True, env=bare)
+        pq, pub = self.pq()
+        p = subprocess.run([ctl], input=sfagent.request(self.signer(), 'status', MACHINE, pq=pq, pq_public=pub), capture_output=True, env=bare)
         self.assertEqual(p.returncode, 97)
         self.assertIn('runs as root, through sudo', p.stderr.decode())
         for junk in (b'', b'hello\n', b'STORAGEFORGE-RUN 1\n2\n2\n{}{}', b'STORAGEFORGE-AGENTCTL 1\n99999999\n10\n', b'\x00' * 4096):
@@ -404,16 +425,17 @@ class Requests(Base):
 
     def test_only_this_controller_this_machine_now_and_once(self):
         signer = self.signer()
+        pq, pub = self.pq()
         other = ed25519.Ed25519PrivateKey.generate()
         self.assertEqual(self.ask('status', signer=other)[0], 97)
         rc, got = self.ask('status', machine='f' * 32)
         self.assertEqual((rc, got['error']), (97, 'request'))
         self.assertIn('another machine', got['why'])
         for when in (time.time() - 3600, time.time() + 3600):
-            p = self.host.send(sfagent.request(signer, 'status', MACHINE, now=when))
+            p = self.host.send(sfagent.request(signer, 'status', MACHINE, now=when, pq=pq, pq_public=pub))
             self.assertEqual(p.returncode, 97)
             self.assertIn('too old, or the clocks differ', p.stderr.decode())
-        req = sfagent.request(signer, 'status', MACHINE)
+        req = sfagent.request(signer, 'status', MACHINE, pq=pq, pq_public=pub)
         self.assertEqual(self.host.send(req).returncode, 0)
         again = self.host.send(req)
         self.assertEqual(again.returncode, 97)
@@ -421,7 +443,7 @@ class Requests(Base):
         # a signature of the controller's made for something else: a manifest, a deploy
         payload = json.dumps({'op': 'status', 'machine': MACHINE, 'issued': int(time.time()), 'nonce': 'ab' * 16}, separators=(',', ':')).encode()
         for namespace in (sfagent.NS_MANIFEST, deploy.NAMESPACE):
-            sig = deploy.sshsig(signer, payload, namespace).encode()
+            sig = self.signed(signer, payload, namespace).encode()
             p = self.host.send(f'STORAGEFORGE-AGENTCTL 1\n{len(payload)}\n{len(sig)}\n'.encode() + payload + sig)
             self.assertEqual(p.returncode, 97, namespace)
             self.assertIn('not signed by this host\'s controller', p.stderr.decode())
@@ -431,7 +453,7 @@ class Requests(Base):
 
         def signed(body):
             payload = json.dumps({'machine': MACHINE, 'issued': int(time.time()), 'nonce': os.urandom(16).hex(), **body}, separators=(',', ':')).encode()
-            sig = deploy.sshsig(signer, payload, sfagent.NS_REQUEST).encode()
+            sig = self.signed(signer, payload, sfagent.NS_REQUEST).encode()
             p = self.host.send(f'STORAGEFORGE-AGENTCTL 1\n{len(payload)}\n{len(sig)}\n'.encode() + payload + sig)
             return p.returncode, json.loads(p.stdout)
         for body in ({'op': 'exec', 'argv': ['id']}, {'op': 'run'}, {'op': 'shell'}, {'op': 'status', 'command': 'id'}, {'op': 'status', 'script': 'id'},
@@ -566,7 +588,7 @@ class Lifecycle(Base):
         n = len(self.host.calls('docker run'))
 
         def apply(entries, sent, counter=5):
-            text, sig = sfagent.manifest(signer, row['fingerprint'], MACHINE, counter, IMAGE, entries)
+            text, sig = self.manifest(signer, row['fingerprint'], MACHINE, counter, IMAGE, entries)
             return self.ask('apply', manifest=text, manifest_signature=sig, image_signature=self.sign_image(IMAGE), plugins=sent)
         descriptor, signature, _ = self.plugin(needs='{"mounts":["/srv"]}')
         entry = sfagent.plugin_entry(descriptor, 'release')
@@ -615,7 +637,7 @@ class Lifecycle(Base):
         image_sig = self.sign_image(IMAGE)
 
         def apply(counter, fp=row['fingerprint'], machine=MACHINE, now=None):
-            text, sig = sfagent.manifest(signer, fp, machine, counter, IMAGE, [], now=now)
+            text, sig = self.manifest(signer, fp, machine, counter, IMAGE, [], now=now)
             return self.ask('apply', manifest=text, manifest_signature=sig, image_signature=image_sig), (text, sig)
         (rc, got), third = apply(3)
         self.assertEqual((rc, got['counter']), (0, 3))
@@ -635,7 +657,7 @@ class Lifecycle(Base):
         (rc, got), _ = apply(9, fp='SHA256:' + 'A' * 43)
         self.assertIn('another agent\'s key', got['why'])
         other = '1' * 32
-        text, sig = sfagent.manifest(signer, row['fingerprint'], other, 9, IMAGE, [])
+        text, sig = self.manifest(signer, row['fingerprint'], other, 9, IMAGE, [])
         rc, got = self.ask('apply', manifest=text, manifest_signature=sig, image_signature=image_sig)
         self.assertIn('another machine', got['why'])
         self.assertEqual(self.ask('status')[1]['counter'], 4)

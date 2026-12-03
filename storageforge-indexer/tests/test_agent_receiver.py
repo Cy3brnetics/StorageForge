@@ -493,6 +493,7 @@ class Delivery(test_agent.Base):
             row = sfagent.get(self.conn, 'nas')
             self.conn.execute("UPDATE agents SET counter = counter + 1 WHERE host = 'nas'")
             counter = sfagent.get(self.conn, 'nas')['counter']
-            text, sig = sfagent.manifest(sfagent._signer(v), row['fingerprint'], MACHINE, counter, test_agent.IMAGE, [])
+            signer = sfagent._signer(v)
+        text, sig = self.manifest(signer, row['fingerprint'], MACHINE, counter, test_agent.IMAGE, [])
         return {'manifest': text, 'manifest_signature': sig, 'image_signature': (self.tmp / 'agentdir/image.sig').read_text(),
                 'tunnel': sfagent.tunnel_for(self.conn, 'nas'), 'accept_new_tunnel_key': accept}

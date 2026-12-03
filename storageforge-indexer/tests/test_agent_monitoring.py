@@ -16,7 +16,7 @@ from unittest import mock
 
 import dbfactory
 import test_agent
-from storageforge_index import agentmonitor, deploy, server, sfagent, users
+from storageforge_index import agentmonitor, deploy, pqsign, server, sfagent, users
 from storageforge_index.db import Database
 from storageforge_index.remote import known_host_keys
 from storageforge_index.runner import known_hosts_path
@@ -42,7 +42,9 @@ class Adopt(test_agent.Base):
         p = self.host.run_setup(bundle['script'], self.program)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         line = next(l for l in p.stdout.decode().splitlines() if l.startswith('storageforge-agent-adopt '))
-        self.assertEqual(line, f'storageforge-agent-adopt {test_agent.MACHINE} ssh-ed25519 {self.host_key}')
+        # the setup names the ML-DSA twin it pinned, where the program reads mldsa87 lines (sfagent.knows_mldsa)
+        mark = f' mldsa87={pqsign.sha256_hex(self.pq_key())}' if sfagent.knows_mldsa(self.program) else ''
+        self.assertEqual(line, f'storageforge-agent-adopt {test_agent.MACHINE} ssh-ed25519 {self.host_key}{mark}')
         got = agentmonitor.adopt(self.db, 'nas', line, 'test')
         self.assertEqual((got['state'], got['mode']), ('running', 'monitoring'))
         row = sfagent.get(self.conn, 'nas')

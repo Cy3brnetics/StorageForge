@@ -33,7 +33,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 import dbfactory
-from storageforge_index import (access, changes, cli, console, hostkeys, keyinstall, moves, nettransport, overlaykeys, pqpolicy, preflight,
+from storageforge_index import (access, changes, cli, console, hostkeys, keyinstall, moves, nettransport, overlaykeys, pqpolicy, pqsign, preflight,
                                 remote, remotes, secplus, security, steps_pqssh, users, vault, webauthn)
 from storageforge_index.remote import RemoteError
 from test_security import PW, Base
@@ -496,7 +496,8 @@ class HostScripts(Db):
 
     def test_the_remote_node_tunnel_needs_post_quantum(self):
         text = remotes.install_script('n1', 1, ('sf.example', 2222), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOe', 'PRIVATE', 'ssh-ed25519 AAAAC3Nz x',
-                                      'ssh-ed25519 AAAAC3Nz s', 'ssh-ed25519 AAAAC3Nz d', 1900000000)
+                                      'ssh-ed25519 AAAAC3Nz s', 'ssh-ed25519 AAAAC3Nz d', 1900000000,
+                                      pqsign.public_line(pqsign.LocalSigner.from_seed(bytes(32)).public, 'storageforge:deploy-signing-mldsa87'))
         self.assertEqual(text.count('sf_kex_opt() {'), 1)
         self.assertIn('if KEX=$(sf_kex_opt strict); then', text)
         self.assertRegex(text, r'exec \$\(command -v ssh\) .* \$KEX -o BatchMode=yes')
