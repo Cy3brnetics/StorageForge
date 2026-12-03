@@ -161,5 +161,43 @@ class OneGrammar(unittest.TestCase):
         self.assertIn(sfnet._PULL_MLDSA.strip(), script)
 
 
+class Principals(unittest.TestCase):
+    """sig-5: the ML-DSA half takes any mldsa87 signer of the namespace, as the rule and the agent do; the SSH half keeps its principal."""
+
+    def setUp(self):
+        self.ed, _, self.pq, self.other_pq = wpq.fixed_keys()
+        self.tmp = Path(tempfile.mkdtemp(prefix='fixsig-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_an_mldsa87_line_under_another_principal_counts(self):
+        from storageforge_index import enclave_vm
+        ns = enclave_vm.SIGN_NAMESPACE
+        data = b'abc  vmlinux\n'
+        text = pqsign.hybrid(self.ed, self.pq, data, ns)
+        signers = wpq.signers_text(self.ed, namespaces=ns) + pqsign.signer_line('release', ns, wpq.pq_raw(self.pq)) + '\n'
+        self.assertEqual(pqsign.verify(data, text, signers, ns, principal='storageforge'), 'storageforge')
+        self.assertEqual(pqsign.verify_mldsa(data, text, signers, ns), 'release')
+        # the SSH half still binds the principal it is asked for
+        with self.assertRaisesRegex(pqsign.PQSignError, 'Ed25519'):
+            pqsign.verify(data, text, signers, ns, principal='release')
+        # and the ML-DSA half still needs a pinned key: another key under the asked principal is refused
+        other = wpq.signers_text(self.ed, namespaces=ns) + pqsign.signer_line('storageforge', ns, wpq.pq_raw(self.other_pq)) + '\n'
+        with self.assertRaisesRegex(pqsign.PQSignError, 'not among the signers'):
+            pqsign.verify(data, text, other, ns, principal='storageforge')
+        # the server's check before it starts the enclave image, as sign.sh signs one
+        img = self.tmp / 'img'
+        img.mkdir()
+        (img / 'SHA256SUMS').write_bytes(data)
+        (img / 'SHA256SUMS.sig').write_text(text)
+        (self.tmp / 'signers').write_text(signers)
+        enclave_vm.image_signed(img, self.tmp / 'signers', 'storageforge')
+        # the owner tool
+        p = subprocess.run([sys.executable, '-m', 'storageforge_index.pqsign', 'verify', '--signers', str(self.tmp / 'signers'), '--namespace', ns,
+                            '--principal', 'storageforge', '--signature', str(img / 'SHA256SUMS.sig'), str(img / 'SHA256SUMS')],
+                           capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(HERE.parent)})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('Ed25519 and ML-DSA-87', p.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()
