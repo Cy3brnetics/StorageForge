@@ -779,5 +779,59 @@ class NebulaExpiry(PageCase):
         self.assertEqual([i['name'] for i in overlaykeys.cas(self.conn)['home']['issued']], ['nas'])
 
 
+class RotationManual(PageCase):
+    """4.6: the rotation manual says what can be done today, and a rotation never calls a key StorageForge depends on unneeded."""
+
+    def vault_commands(self):
+        import argparse
+        from storageforge_index import cli
+        sub = lambda p: next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+        return set(sub(sub(cli.build_parser()).choices['vault']).choices)
+
+    def test_managed_keys_are_left_alone_and_never_called_unneeded(self):
+        from storageforge_index import deploy, overlaykeys, rotation, sfagent, sshcerts
+        self.conn.execute('DELETE FROM hosts')            # no host to look up by name: the keys are all that is asked about
+        sfagent.ensure_keys(self.v)
+        for name in (sfagent.SIGNING_KEY, sfagent.LOGIN_KEY, deploy.SIGNING_KEY):
+            if self.conn.scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}) is None:
+                self.v.generate_key(name)
+        sshcerts.ensure_ca(self.v)
+        overlaykeys.ca_create(self.conn, self.v, 'home', 'admin', days=30)
+        self.v.generate_key('spare')                                     # a key of the person's own that nothing uses
+        plan = rotation.plan(self.db, self.conn)
+        marked = {k['key']: k['managed'] for k in plan['keys']}
+        self.assertEqual(marked, {sfagent.SIGNING_KEY: 'agent keys', sfagent.LOGIN_KEY: 'agent keys', deploy.SIGNING_KEY: 'deploy signing key',
+                                  sshcerts.CA_KEY: 'SSH CA key', 'nebula-ca-home': 'Nebula CA keys', 'spare': None})
+        manual = {m['what'] for m in plan['manual']}
+        self.assertTrue(set(v for v in marked.values() if v) <= manual, 'each managed key has its manual entry')
+        got = rotation.apply(self.db, self.conn, 'admin')
+        steps = {r['key']: ' '.join(r['steps']) for r in got['results']}
+        for name, entry in marked.items():
+            if entry:
+                self.assertNotIn('delete it', steps[name])
+                self.assertIn('not to be deleted', steps[name])
+                self.assertIn(entry, steps[name])
+            else:
+                self.assertIn('delete it if it is not needed', steps[name])
+        self.assertEqual({k['name'] for k in self.v.list_keys()}, set(marked), 'nothing was rotated or removed')
+
+    def test_every_command_and_page_the_manual_names_exists(self):
+        import re
+        from storageforge_index import rotation
+        commands = self.vault_commands()
+        named = [c for _, how in rotation.MANUAL for c in re.findall(r'(?:\bor|\brun|storageforge-index) vault ([a-z][a-z-]+)', how)]
+        self.assertTrue(named)
+        self.assertEqual([c for c in named if c not in commands], [])
+        pages = {'agent keys': ('agentview.js', ('Remove', 'Install / Enroll')), 'SSH CA key': ('sshcaview.js', ('Make the SSH CA', 'Stage trust')),
+                 'Nebula CA keys': ('sshcaview.js', ('Create Nebula CA',)), 'deploy signing key': ('deployaccess.js', ('Set up',))}
+        for what, how in rotation.MANUAL:
+            self.assertNotIn('rotated from Admin', how)
+            if what in pages:
+                js = (STATIC / pages[what][0]).read_text()
+                for label in pages[what][1]:
+                    self.assertIn(label, how, what)
+                    self.assertIn(f"'{label}", js.replace('`', "'"), f'{what}: the page has no {label} control')
+
+
 if __name__ == '__main__':
     unittest.main()

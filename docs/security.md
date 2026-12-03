@@ -456,7 +456,7 @@ With `--apply`, for each SSH key that a scan, checksum or deploy uses on a host:
 2. Its public half is added to that account's `authorized_keys` over the old key, and a login with the new key is tried on every host.
 3. Only when every host takes it: the bindings move to the new key, the old key's line is taken out of each `authorized_keys` over the new key (with any options in front of it, and nothing else touched), and the old key is deleted. The new key takes the old one's name.
 
-If one host does not take the new key, nothing moves for that key: the new line is taken back off the hosts that had it, and the old key stays bound and working. The run says which host and why, and exits 1. A key no scanned host uses is left alone; delete it with `vault remove` if it is not needed. `--key K` limits the run to named keys.
+If one host does not take the new key, nothing moves for that key: the new line is taken back off the hosts that had it, and the old key stays bound and working. The run says which host and why, and exits 1. A key no scanned host uses is left alone; delete it with `vault remove` if it is not needed. The keys StorageForge itself depends on with no binding to show for it (the deploy signing key, the two agent keys, the SSH CA and each Nebula CA's key) are left alone too, and the run says they are not to be deleted and points at the table below: deleting one stops every deploy, agent, certificate or Nebula host that trusts it. `--key K` limits the run to named keys.
 
 It also ends every web session (everyone signs in again) and revokes every invite not yet used. With `STORAGEFORGE_VAULT_NEW_SECRET` set (32 characters or more) it wraps every key under that new vault secret; put it in `secrets/vault_secret` and restart straight after. Each step is in the audit log.
 
@@ -471,6 +471,11 @@ What it cannot change from here, and lists with what to do:
 | A host's scan signing key | delete `/usr/local/lib/storageforge/scan-sign*` on the host, run the scan access script again, then `access signing --forget <address>` |
 | Router and switch passwords | change each on the device, then store the new one |
 | Alert addresses (ntfy topics, Gotify tokens, webhook URLs) | make new ones where they are hosted and set them under Settings, Alerts |
+| The agent keys (`storageforge-agent-signing`, `storageforge-agentctl`) | no rotation of their own: **Remove** the agent from each host (Admin → Agents), remove both keys under Keys (or `vault remove NAME`), then **Install / Enroll** each host again, which makes new keys and pins them |
+| The SSH CA (`storageforge-ssh-ca`) | no rotation of its own: remove the key, **Make the SSH CA** again, **Stage trust** on each host and apply the plan, then issue host and user certificates again. Until a host has the new CA its certificates do not log in there; its key still does |
+| The deploy signing key (`storageforge-signing`) | remove the key under Keys and **Set up** deploy access on each host again, which makes a new one and pins it |
+| A Nebula CA's key (`nebula-ca-NAME`) | make a new CA (**Create Nebula CA**, or `vault nebula-ca`), issue each host a certificate under it, and apply the `nebula` steps |
+| Key enclave step-up records | after a new vault secret, enroll the step-up accounts again (Keys → Key enclave, or `vault stepup-enroll`) |
 
 Nothing secret is in the git repository: the folders that hold secrets (`secrets/`, `keys/`, `data/`) and `.env` are ignored, and a scan of every commit for private keys, tokens and passwords found only placeholders and test values (2026-11-07).
 
