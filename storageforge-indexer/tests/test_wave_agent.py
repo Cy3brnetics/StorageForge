@@ -679,5 +679,49 @@ class WiderActions(trust.Base):
         self.assertIn('was not touched', agentaction.recent(self.conn, 'files1')[0]['detail'])
 
 
+
+class WindowsLeftovers(unittest.TestCase):
+    """The Windows path nobody can reach while agentmonitor.NO_WINDOWS stands, made safe for the day it is lifted."""
+
+    def test_no_linux_program_stands_in_for_the_windows_one(self):
+        from storageforge_index import agentmonitor
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / 'x86_64').mkdir()
+        (tmp / 'x86_64' / 'storageforge-agentctl').write_bytes(b'\x7fELF' + b'\0' * 64)      # the Linux program, which used to be handed out
+        for env in ({}, {'STORAGEFORGE_AGENT_DIR': ''}, {'STORAGEFORGE_AGENT_DIR': str(tmp)}):
+            with mock.patch.dict(os.environ, env), self.assertRaisesRegex(agentmonitor.MonitoringError, 'no storageforge-agentctl.exe for x86_64'):
+                agentmonitor._windows_agentctl('x86_64')
+        (tmp / 'x86_64' / 'storageforge-agentctl.exe').write_bytes(b'\x7fELF')
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_AGENT_DIR': str(tmp)}):
+            with self.assertRaisesRegex(agentmonitor.MonitoringError, 'not a Windows executable'):
+                agentmonitor._windows_agentctl('x86_64')
+            with self.assertRaisesRegex(agentmonitor.MonitoringError, 'x86_64 and arm64'):
+                agentmonitor._windows_agentctl('../x86_64')
+            (tmp / 'x86_64' / 'storageforge-agentctl.exe').write_bytes(b'MZ' + b'\0' * 62)
+            self.assertTrue(agentmonitor._windows_agentctl('x86_64').startswith(b'MZ'))
+
+    def test_the_windows_script_pins_the_signer_as_the_agent_reads_it_and_keeps_other_admin_keys(self):
+        import base64
+        import re
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from storageforge_index import agentmonitor
+        pub = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode() + ' a comment'
+        script = agentmonitor.windows_setup_script(pub, pub, 'ab' * 32, 10)
+        line = re.search(r"^\$SignerLine = '([^']*)'$", script, re.M).group(1)
+        self.assertEqual(line, sfagent.signers_line(pub))
+        # agent/src/sig.rs Signers::parse: name, namespaces="..." of lowercase words, ssh-ed25519, a key of 32 bytes
+        name, namespaces, kind, key = line.split(' ')
+        listed = re.fullmatch(r'namespaces="([^"]*)"', namespaces).group(1).split(',')
+        self.assertTrue(name and all(re.fullmatch(r'[a-z0-9-]+', n) for n in listed))
+        self.assertEqual((kind, listed), ('ssh-ed25519', [sfagent.NS_REQUEST, sfagent.NS_MANIFEST]))
+        blob = base64.b64decode(key)
+        self.assertEqual((blob[4:15], len(blob)), (b'ssh-ed25519', 51))
+        auth = [x for x in script.splitlines() if ('administrators_authorized_keys' in x or '$AuthFile' in x) and not x.lstrip().startswith(('#', 'icacls'))]
+        self.assertFalse([x for x in auth if 'Set-Content' in x], 'every other administrator\'s key stays')
+        self.assertTrue(any('-notcontains $AuthLine' in x and 'Add-Content' in x for x in auth))
+
+
 if __name__ == '__main__':
     unittest.main()

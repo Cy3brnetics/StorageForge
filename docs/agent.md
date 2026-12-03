@@ -439,7 +439,7 @@ Stated here so that nobody takes more from the above than is there.
 - **The agent's state folder has no size limit.**
 - **Under Podman without root there is no memory or process limit** on the container, since not every host lets a user set one.
 - **`cargo audit` and `cargo deny` do not run in CI.** The workspace's `Cargo.lock` is scanned by Trivy in the enclave job.
-- **Windows** has a native `StorageForgeAgent` service for monitoring only, managed over OpenSSH for Windows, with the same signed manifests and plugin descriptors. Built, not lab-tested: no Windows host has run it.
+- **Windows is not offered.** A native `StorageForgeAgent` service for monitoring only is written on the agent's side (`agent/src/windows.rs`), but registering, setting up or adopting a Windows host is refused until a Windows build of the agent is shipped: the controller does not deliver `storageforge-agent.exe`, and its setup script has yet to take the agent's one lockdown (`windows.rs`'s `Match User` block). There is no fallback to the Linux program, and the script adds its key to `administrators_authorized_keys` without dropping the keys already there.
 
 ## Building and testing
 
