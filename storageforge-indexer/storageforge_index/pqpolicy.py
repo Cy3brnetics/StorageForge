@@ -599,11 +599,34 @@ def target_of(conn, subject_type: str, subject: str) -> tuple[str, str, int]:
     return name, r.get('address') or name, int(r.get('port') or 22)
 
 
+def current_offer(conn, subject_type: str, subject: str, rows=None) -> dict | None:
+    """The one stored probe row that stands for a host or device now: the row on the port StorageForge reaches it at (target_of), else
+    the newest. A subject keeps rows for other ports (an old ssh_port, a refusal or preflight on another port), and none of those may
+    pass or fail it."""
+    rows = offers(conn, subject_type, subject) if rows is None else rows
+    if not rows:
+        return None
+    port = None
+    if subject_type in SUBJECT_TYPES:
+        try:
+            port = target_of(conn, subject_type, subject)[2]
+        except Exception:
+            port = None
+    for r in rows:
+        if port is not None and int(r.get('port') or 22) == port:
+            return r
+    return max(rows, key=lambda r: r.get('probed_at') or 0)
+
+
 def probe_subject(conn, subject_type: str, subject: str, timeout: float = PROBE_TIMEOUT) -> dict:
-    """Probes one known host or device where it is reached, and stores what it offered."""
+    """Probes one known host or device where it is reached, and stores what it offered. A probe that read an offer on the port in use
+    takes away the subject's rows for other ports, which can only be stale now."""
     name, addr, port = target_of(conn, subject_type, subject)
     got = probe(addr, port, timeout)
     record(conn, subject_type, name, port, addr, got['offered'], got['banner'], got['error'])
+    if got['offered'] and not got['error']:
+        conn.execute('DELETE FROM host_kex WHERE subject_type = :t AND lower(subject) = lower(:s) AND port <> :p',
+                     {'t': subject_type, 's': name, 'p': port})
     return state(conn, subject_type, name) | {'probe': got}
 
 
@@ -627,7 +650,7 @@ def subject_state(conn, subject_type: str, subject: str, offers_rows=None, mode:
     rows = offers(conn, subject_type, subject) if offers_rows is None else offers_rows
     mode = mode or policy_mode(conn)
     ex = exception_of(conn, subject_type, subject)
-    r = rows[0] if rows else None
+    r = current_offer(conn, subject_type, subject, rows)
     out = {'subject_type': subject_type, 'subject': subject, 'policy': mode, 'exception': ex, 'offer': r}
     if not r or not (r['pq'] or r['classical']):
         out |= {'status': 'unknown', 'kex': None}

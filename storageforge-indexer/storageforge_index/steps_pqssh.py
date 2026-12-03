@@ -127,8 +127,7 @@ def _check(conn, c, h, p, say):
     if p['state'] == 'absent':
         say('note', 'removes the drop-in: sshd offers its default key exchange again, classical included')
         return
-    rows = pqpolicy.offers(conn, 'host', h['name'])
-    r = rows[0] if rows else None
+    r = pqpolicy.current_offer(conn, 'host', h['name'])
     if r and r['offered'] and not r['pq']:
         banner = r.get('banner') or 'its OpenSSH'
         say('warn', f'{h["name"]} offered no post-quantum key exchange when it was last probed ({banner}): if its OpenSSH has none (before 8.5), the step refuses and changes nothing')

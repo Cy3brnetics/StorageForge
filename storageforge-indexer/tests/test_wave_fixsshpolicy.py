@@ -11,8 +11,11 @@ import time
 import unittest
 from unittest import mock
 
-from storageforge_index import pqpolicy
-from test_wave_pqssh import OPENSSH_10, STRICT, Db, calls
+from storageforge_index import pqpolicy, security, steps_pqssh
+from test_wave_pqssh import OPENSSH_10, STRICT, Db, FakeServer, calls, kexinit_packet
+
+CLASSICAL = ['curve25519-sha256', 'ecdh-sha2-nistp256']
+PQ = ['mlkem768x25519-sha256', 'curve25519-sha256']
 
 
 class LocalClient(Db):
@@ -70,6 +73,56 @@ class LocalClient(Db):
         with self.assertRaisesRegex(pqpolicy.NoPQKex, 'needs OpenSSH 9.0 or later'):
             pqpolicy.kex_list('strict')
         self.assertIsNone(pqpolicy.local_error())
+
+
+
+class CurrentPort(Db):
+    """ssh-9: the state, the security check, the step's plan check and the plan item read the row on the port in use, not the lowest."""
+
+    def step_says(self, name='nas'):
+        said = []
+        steps_pqssh._check(self.conn, None, {'name': name}, {'mode': 'pq-first', 'state': 'present', 'rollback': ''},
+                           lambda lvl, t: said.append((lvl, t)))
+        return said
+
+    def moved(self, old_offer, new_offer):
+        pqpolicy.record(self.conn, 'host', 'nas', 22, '10.0.0.5', old_offer, 'SSH-2.0-OpenSSH_old', now=1000)
+        self.conn.execute("UPDATE hosts SET ssh_port = 2222 WHERE hostname = 'nas'")
+        pqpolicy.record(self.conn, 'host', 'nas', 2222, '10.0.0.5', new_offer, 'SSH-2.0-OpenSSH_new', now=900)
+
+    def test_a_stale_classical_row_on_a_lower_port_does_not_fail_the_host(self):
+        self.moved(CLASSICAL, PQ)
+        self.assertEqual(pqpolicy.current_offer(self.conn, 'host', 'nas')['port'], 2222, 'the port in use, though older')
+        self.assertEqual(pqpolicy.subject_state(self.conn, 'host', 'nas')['status'], 'pq')
+        self.assertEqual(security.ssh_pq_kex(self.conn, 'nas')[0], 'fail', 'strict: it still offers classical too')
+        self.assertIn('classical key exchange too', security.ssh_pq_kex(self.conn, 'nas')[1])
+        self.assertIsNone(pqpolicy.plan_item(self.conn, 'nas', 'the source'))
+        self.assertFalse([t for _, t in self.step_says() if 'offered no post-quantum' in t])
+
+    def test_a_stale_post_quantum_row_on_a_lower_port_does_not_pass_it(self):
+        self.moved(PQ, CLASSICAL)
+        self.assertEqual(pqpolicy.subject_state(self.conn, 'host', 'nas')['status'], 'refused')
+        self.assertEqual(security.ssh_pq_kex(self.conn, 'nas')[0], 'fail')
+        self.assertIn('offers only classical', security.ssh_pq_kex(self.conn, 'nas')[1])
+        self.assertEqual(pqpolicy.plan_item(self.conn, 'nas', 'the source')[0], 'crit')
+        self.assertTrue([t for _, t in self.step_says() if 'offered no post-quantum' in t])
+
+    def test_no_row_on_the_port_in_use_falls_back_to_the_newest(self):
+        pqpolicy.record(self.conn, 'host', 'nas', 2200, '10.0.0.5', PQ, now=1000)
+        pqpolicy.record(self.conn, 'host', 'nas', 2300, '10.0.0.5', CLASSICAL, now=2000)
+        self.assertEqual(pqpolicy.current_offer(self.conn, 'host', 'nas')['port'], 2300)
+
+    def test_a_probe_on_the_port_in_use_takes_the_other_ports_away(self):
+        pqpolicy.record(self.conn, 'host', 'nas', 22, '10.0.0.5', PQ, now=1000)
+        with FakeServer(b'SSH-2.0-OpenSSH_8.7\r\n' + kexinit_packet(CLASSICAL)) as s:
+            self.conn.execute("UPDATE hosts SET ssh_host = '127.0.0.1', ssh_port = :p WHERE hostname = 'nas'", {'p': s.port})
+            st = pqpolicy.probe_subject(self.conn, 'host', 'nas', timeout=2)
+        self.assertEqual(st['status'], 'refused')
+        self.assertEqual([r['port'] for r in pqpolicy.offers(self.conn, 'host', 'nas')], [s.port])
+        # a failed probe takes nothing away: what was read before stays until something better is known
+        pqpolicy.record(self.conn, 'host', 'nas', 22, '10.0.0.5', PQ, now=1000)
+        pqpolicy.probe_subject(self.conn, 'host', 'nas', timeout=1)
+        self.assertEqual(sorted(r['port'] for r in pqpolicy.offers(self.conn, 'host', 'nas')), sorted([22, s.port]))
 
 
 if __name__ == '__main__':
