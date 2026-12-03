@@ -317,5 +317,67 @@ class ComplianceProfiles(Base):
         self.assertEqual(self.post('/api/security/compliance/init', host='nas', profile='custom:nobody', mode='report').status_code, 400)
 
 
+# Two btrfs filesystems: U1 has @ at / and @home at /home, U2 is mounted whole at /data (and at a folder with a space in its name).
+FINDMNT = r"""printf '%s\n' '/ /@ U1' '/home /@home U1' '/data / U2' '/srv/with\x20space / U2'"""
+BTRFS = r"""args=(); for a in "$@"; do [[ $a == -- ]] || args+=("$a"); done; set -- "${args[@]}"
+echo "btrfs $*" >>"$STUB_LOG"
+ro=$STUB_LOG.ro; touch "$ro"
+case "$*" in
+  "subvolume list -u /") printf '%s\n' 'ID 256 gen 9 top level 5 uuid A path @' 'ID 257 gen 9 top level 5 uuid B path @home' \
+      'ID 300 gen 12 top level 5 uuid S1 path @/.snapshots/1/snapshot' 'ID 301 gen 13 top level 5 uuid S2 path @home/.snaps/h1' ;;
+  "subvolume list -s -q -u /") printf '%s\n' 'ID 300 gen 12 cgen 12 top level 5 otime 2026-11-30 10:00:00 parent_uuid A uuid S1 path @/.snapshots/1/snapshot' \
+      'ID 301 gen 13 cgen 13 top level 5 otime 2026-11-30 11:00:00 parent_uuid B uuid S2 path @home/.snaps/h1' ;;
+  "subvolume list -u /data") printf '%s\n' 'ID 256 gen 5 top level 5 uuid L path live' 'ID 260 gen 6 top level 5 uuid X1 path snaps/live-1' \
+      'ID 261 gen 7 top level 5 uuid X2 path snaps/live-2' 'ID 262 gen 8 top level 5 uuid X3 path snaps/.sf-incident-20261130' ;;
+  "subvolume list -s -q -u /data") printf '%s\n' 'ID 260 gen 6 cgen 6 top level 5 otime 2026-11-01 01:00:00 parent_uuid L uuid X1 path snaps/live-1' \
+      'ID 261 gen 7 cgen 7 top level 5 otime 2026-11-02 01:00:00 parent_uuid L uuid X2 path snaps/live-2' \
+      'ID 262 gen 8 cgen 8 top level 5 otime 2026-11-03 01:00:00 parent_uuid - uuid X3 path snaps/.sf-incident-20261130' ;;
+  "subvolume show "*) exit 0 ;;
+  "property get -ts "*" ro") if grep -qxF -- "$4" "$ro"; then echo ro=true; else echo ro=false; fi ;;
+  "property set -ts "*" ro true") echo "$4" >>"$ro" ;;
+esac
+exit 0"""
+
+
+class BtrfsRetention(Base):
+    """A /path retention policy holds btrfs snapshots: the measurement lists them with what each was taken of, and the hold makes the newest read-only."""
+
+    def setUp(self):
+        super().setUp()
+        for name, body in (('findmnt', FINDMNT), ('btrfs', BTRFS)):
+            (self.bin / name).write_text('#!/bin/bash\n' + body + '\n')
+            (self.bin / name).chmod(0o755)
+
+    def test_the_measurement_lists_btrfs_snapshots_with_absolute_paths_and_parents(self):
+        self.measure()
+        got = {b['path']: b for b in security.measurement(self.conn, 'nas')['btrfs_snapshots']}
+        self.assertEqual(got['/.snapshots/1/snapshot']['parent'], '/', '@ is mounted at /')
+        self.assertEqual(got['/home/.snaps/h1']['parent'], '/home')
+        self.assertEqual(got['/data/snaps/live-2']['parent'], '/data/live')
+        self.assertLess(got['/data/snaps/live-1']['created'], got['/data/snaps/live-2']['created'])
+        self.assertIsNone(got['/data/snaps/.sf-incident-20261130']['parent'])
+        self.assertEqual(sum(1 for c in self.log.read_text().splitlines() if c == 'btrfs subvolume list -u /data'), 1, 'a filesystem mounted twice is listed once')
+
+    def test_a_path_policy_holds_the_newest_btrfs_snapshot_by_making_it_read_only(self):
+        self.measure()
+        r = self.post('/api/security/worm/policies', host='nas', pattern='/data/*', days=30)
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        got = self.post('/api/security/worm/policies/apply', host='nas', mode='preview').get_json()
+        self.assertEqual([(t['snapshot'], t['dataset']) for t in got['targets']], [('/data/snaps/live-2', '/data/live')])
+        r = self.post('/api/security/worm/policies/apply', host='nas', mode='apply')
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertTrue(r.get_json()['ok'], r.get_json())
+        self.assertEqual(self.conn.all('SELECT snapshot, filesystem FROM security_retention_holds'), [('/data/snaps/live-2', 'btrfs')])
+        self.assertIn('/data/snaps/live-2', Path(str(self.log) + '.ro').read_text().splitlines(), 'made read-only on the host')
+        self.assertEqual(self.post('/api/security/worm/policies/apply', host='nas', mode='preview').get_json()['targets'], [], 'held once')
+
+    def test_a_zfs_pattern_does_not_reach_btrfs_and_a_path_pattern_matches_only_what_it_names(self):
+        self.measure()
+        self.post('/api/security/worm/policies', host='nas', pattern='tank/*', days=30)
+        self.post('/api/security/worm/policies', host='nas', pattern='/home', days=7)
+        got = self.post('/api/security/worm/policies/apply', host='nas', mode='preview').get_json()
+        self.assertEqual([t['snapshot'] for t in got['targets']], ['/home/.snaps/h1'])
+
+
 if __name__ == '__main__':
     unittest.main()

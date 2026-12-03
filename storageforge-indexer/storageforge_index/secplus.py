@@ -410,7 +410,9 @@ def _held_names(conn: Conn, host: str) -> set:
 
 
 def policy_targets(conn: Conn, host: str) -> list[dict]:
-    """The newest snapshot of each dataset a policy names that has no hold yet. From the last measurement: unread is nothing to do, not done."""
+    """The newest snapshot of each dataset a policy names that has no hold yet. From the last measurement: unread is nothing to do, not done.
+    A pattern that starts with / also names btrfs subvolumes by where they are mounted, and its target is the newest snapshot taken of
+    each: btrfs has no hold, so holding it makes it read-only (security.apply_hold)."""
     m = security.measurement(conn, host) or {}
     snaps = m.get('snapshots') or []
     held = _held_names(conn, host)
@@ -419,6 +421,10 @@ def policy_targets(conn: Conn, host: str) -> list[dict]:
         ds, _, name = s.partition('@')
         if name:
             newest[ds] = s
+    newest_btrfs = {}
+    for b in m.get('btrfs_snapshots') or []:      # listed oldest first; otime breaks ties the listing order cannot
+        if b.get('parent') and (b['parent'] not in newest_btrfs or (b.get('created') or 0) >= (newest_btrfs[b['parent']].get('created') or 0)):
+            newest_btrfs[b['parent']] = b
     out = []
     for p in list_policies(conn):
         if p['host'] not in ('*', host):
@@ -427,6 +433,11 @@ def policy_targets(conn: Conn, host: str) -> list[dict]:
             if fnmatch.fnmatch(ds, p['pattern']) or fnmatch.fnmatch('/' + ds, p['pattern']):
                 if snap not in held and not snap.split('@')[1].startswith('sf-incident'):
                     out.append({'policy': p['id'], 'dataset': ds, 'snapshot': snap, 'days': p['days'], 'legal': p['legal']})
+        if not p['pattern'].startswith('/'):
+            continue
+        for parent, b in newest_btrfs.items():
+            if fnmatch.fnmatch(parent, p['pattern']) and b['path'] not in held and not b['path'].rsplit('/', 1)[-1].lstrip('.').startswith('sf-incident'):
+                out.append({'policy': p['id'], 'dataset': parent, 'snapshot': b['path'], 'days': p['days'], 'legal': p['legal'], 'filesystem': 'btrfs'})
     return out
 
 

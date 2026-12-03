@@ -79,6 +79,7 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_wave_secscripts.BtrfsRetention',   # bash running the security measurement against stand-in findmnt and btrfs, then the hold
     'test_toolbox_steps.Steps',      # bash running the Toolbox steps against stand-in podman, systemctl, apt and curl
     'test_toolbox_catalog_a.Socket',  # bash running a panel install against the same stand-ins
     'test_toolbox_catalog_a.Probes',  # the adapter probes of the 0.5.13 entries as bash, against stand-ins that print what the real tools print

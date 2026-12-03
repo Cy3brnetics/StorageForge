@@ -179,6 +179,23 @@ sec samba; has testparm && try testparm -sl | grep -aEc 'shadow_copy2' || :
 sec events; [[ -r $STATE/events.tsv ]] && tail -n 500 "$STATE/events.tsv"
 sec audit_rules; has auditctl && try auditctl -l | grep -a 'sf_' | head -n 60
 sec snapshots; has zfs && try zfs list -H -t snapshot -o name -s creation | tail -n 500
+# btrfs names a subvolume from the top of its filesystem, which need not be what is mounted: each mount says where it sits (FSROOT),
+# so the controller can make every path absolute. A snapshot's parent_uuid names what it was taken of, which a /path retention policy matches.
+sec snapshots_btrfs
+if has btrfs && has findmnt; then
+  seen=" "
+  while read -r target fsroot fsid; do
+    target=$(printf '%b' "$target"); fsroot=$(printf '%b' "$fsroot"); fsid=${fsid:-$target}
+    printf 'm\t%s\t%s\t%s\n' "$fsid" "$(printf %s "$target" | base64 -w0)" "$(printf %s "$fsroot" | base64 -w0)"
+    [[ $seen == *" $fsid "* ]] && continue
+    seen="$seen$fsid "
+    for kind in v s; do
+      if [[ $kind == v ]]; then try btrfs subvolume list -u "$target" | tail -n 2000; else try btrfs subvolume list -s -q -u "$target" | tail -n 1000; fi | while IFS= read -r l; do
+        [[ $l == *' path '* ]] && printf '%s\t%s\t%s\t%s\n' "$kind" "$fsid" "$(printf %s "${l#* path }" | base64 -w0)" "${l%% path *}"
+      done
+    done
+  done < <(findmnt -rn -t btrfs -o TARGET,FSROOT,UUID 2>/dev/null)
+fi
 sec sessions; [[ -r $STATE/sessions.tsv ]] && tail -n 200 "$STATE/sessions.tsv"
 sec falco_alerts
 # named fields only: a rule's output text can hold a command line, and everything printed here lands in deploy_runs
