@@ -1969,7 +1969,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.post('/api/changes')
     @login_required
     def api_changes_create():
-        pid = changes.save_plan(conn(), json_body(), actor())
+        pid = changes.save_plan(conn(), json_body(), actor(), typed=True)
         core.audit(conn(), actor(), 'changes.save', 'ok', None, {'plan': pid})
         return jsonify(changes.get_plan(conn(), pid)), 201
 
@@ -1978,7 +1978,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def api_change(plan_id):
         try:
             if request.method == 'PUT':
-                changes.save_plan(conn(), json_body(), actor(), plan_id)
+                changes.save_plan(conn(), json_body(), actor(), plan_id, typed=True)
                 core.audit(conn(), actor(), 'changes.save', 'ok', None, {'plan': plan_id})
             elif request.method == 'DELETE':
                 changes.get_plan(conn(), plan_id)

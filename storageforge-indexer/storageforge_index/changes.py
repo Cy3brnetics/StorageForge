@@ -347,10 +347,16 @@ def titled(plan: dict) -> dict:
     return {**plan, 'tasks': [{**t, 'title': one(t)} for t in plan.get('tasks') or []]}
 
 
-def normalize(body: dict, saving: bool = False) -> dict:
-    """saving: the plan is being saved, so every destructive step needs its target typed again. Steps whose spec says
+def _same_task_key(kind: str, host: str, params: dict) -> str:
+    """A task as a saved plan holds it, without empty fields: a field added since (an empty confirm) does not make it another."""
+    return json.dumps([kind, host, {k: v for k, v in params.items() if v != ''}], sort_keys=True)
+
+
+def normalize(body: dict, saving: bool = False, kept: frozenset = frozenset()) -> dict:
+    """saving: a person is saving the plan, so every destructive step needs its target typed again. Steps whose spec says
     confirm_on_save gained that confirmation after plans holding them were saved, so a stored plan without it still
-    normalizes for its deploy, script and playbook; only a save asks for it."""
+    normalizes for its deploy, script and playbook, and saving it again from code keeps it (and its hash) as it was.
+    kept: such tasks as the stored plan already holds them (_same_task_key), which an edit of its other tasks leaves alone."""
     name = str(body.get('name') or '').strip()
     if not name or len(name) > 80 or '\n' in name:
         raise ValueError('give the plan a name (up to 80 characters)')
@@ -385,8 +391,8 @@ def normalize(body: dict, saving: bool = False) -> dict:
             params[f['name']] = v
         if kind in VALIDATE:
             VALIDATE[kind](params, f'task {i} ({spec["label"]})')
-        if spec.get('destructive') and (spec.get('confirm_of') or any(f['kind'] == 'confirm' for f in spec['fields'])) \
-                and (saving or not spec.get('confirm_on_save')):
+        later = spec.get('confirm_on_save') and (not saving or _same_task_key(kind, host, params) in kept)
+        if spec.get('destructive') and (spec.get('confirm_of') or any(f['kind'] == 'confirm' for f in spec['fields'])) and not later:
             if params.get('devices'):
                 params['devices'] = ' '.join(params['devices'].split())
                 params['confirm'] = ' '.join(params.get('confirm', '').split())
@@ -1033,17 +1039,25 @@ def get_plan(conn: Conn, plan_id: int) -> dict:
             'ran_at': _ran_at(deploy.deployed(conn, kind='changes'), rows[0][0], body)}
 
 
-def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
+def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None, typed: bool = False) -> int:
+    """typed: a person saves it (the web routes, the OS page, the rollback stager), so each destructive step needs its target
+    typed again; a confirm_on_save step the stored plan already holds unchanged keeps going without one."""
     from .cloudinit_store import lock_plan_versions
 
-    plan = normalize(prepare(conn, body), saving=True)
+    kept = frozenset()
+    if typed and plan_id is not None:
+        try:
+            kept = frozenset(_same_task_key(t['type'], t['host'], t.get('params') or {}) for t in get_plan(conn, plan_id).get('tasks') or [])
+        except LookupError:
+            pass
+    plan = normalize(prepare(conn, body), saving=typed, kept=kept)
     with conn.tx():
         lock_plan_versions(conn, plan)
         return planstore.save(conn, 'change_plans', plan, actor, plan_id,
                               exists='a plan named "{name}" already exists', missing='no change plan #{id}')
 
 
-def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 'replace') -> int:
+def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 'replace', typed: bool = False) -> int:
     """Tasks staged as the plan called name (any case), made when there is none; returns its id. on_clash says what
     happens to a plan already there: 'replace' swaps its tasks for these, 'append' adds these after its own."""
     if on_clash not in ('replace', 'append'):
@@ -1051,7 +1065,7 @@ def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 
     pid = conn.scalar('SELECT plan_id FROM change_plans WHERE lower(name) = lower(:n)', {'n': name})
     if pid and on_clash == 'append':
         tasks = (get_plan(conn, pid).get('tasks') or []) + list(tasks)
-    return save_plan(conn, {'name': name, 'tasks': tasks}, actor, pid)
+    return save_plan(conn, {'name': name, 'tasks': tasks}, actor, pid, typed=typed)
 
 
 def delete_plan(conn: Conn, plan_id: int):

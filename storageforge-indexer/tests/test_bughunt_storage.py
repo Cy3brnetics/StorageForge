@@ -233,13 +233,14 @@ class DiskImage(Stubs):
     def run_fn(self, extra=''):
         fn = func(steps_clone.PHASE7_BASH, 't_disk_image')
         dest = self.tmp / 'out.qcow2'
-        script = ('APPLY=1; STAMP=S; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; }; missing() { :; }; info() { :; }; act() { :; }\n'
+        script = ('APPLY=1; STAMP=S; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; }; missing() { :; }; info() { :; }; act() { :; }; human() { echo "$1"; }\n'
                   'try() { "$@" || { conflict "failed: $*"; return 1; }; }\n' + fn + f'\nt_disk_image /dev/vg0/data {dest} qcow2 0\n')
         return bash(script, self.env()), dest
 
     def test_a_failed_convert_leaves_no_image_and_says_so(self):
         self.stub('qemu-img', 'echo "qemu-img $*" >>"$STUB_LOG"; echo partial >"${@: -1}"; exit 1')
-        self.stub('lvs', 'echo "  vg0 data"')
+        self.stub('lvs', 'echo "  vg0 data 10737418240 "')      # the snapshot is sized from the volume and the room in its group
+        self.stub('vgs', 'echo "  4194304 25600"')
         self.stub('lvcreate', 'echo "lvcreate $*" >>"$STUB_LOG"')
         self.stub('lvremove', 'echo "lvremove $*" >>"$STUB_LOG"')
         r, dest = self.run_fn()
@@ -250,7 +251,8 @@ class DiskImage(Stubs):
 
     def test_a_failed_snapshot_stops_before_the_copy(self):
         self.stub('qemu-img', 'echo "qemu-img $*" >>"$STUB_LOG"')
-        self.stub('lvs', 'echo "  vg0 data"')
+        self.stub('lvs', 'echo "  vg0 data 10737418240 "')
+        self.stub('vgs', 'echo "  4194304 25600"')
         self.stub('lvcreate', 'exit 5')
         r, dest = self.run_fn()
         self.assertNotIn('ok: wrote', r.stdout)

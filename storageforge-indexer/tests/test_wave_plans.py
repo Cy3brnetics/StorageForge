@@ -220,8 +220,8 @@ class DestructiveConfirmOnSave(unittest.TestCase):
                 for confirm in (None, '', 'something else'):
                     p = dict(params, **({} if confirm is None else {'confirm': confirm}))
                     with self.assertRaisesRegex(ValueError, f'type {target} again in the confirm field'):
-                        self.changes.save_plan(self.conn, self.plan(kind, p, f'{kind} {confirm}'), 'test')
-                pid = self.changes.save_plan(self.conn, self.plan(kind, dict(params, confirm=target), kind), 'test')
+                        self.changes.save_plan(self.conn, self.plan(kind, p, f'{kind} {confirm}'), 'test', typed=True)
+                pid = self.changes.save_plan(self.conn, self.plan(kind, dict(params, confirm=target), kind), 'test', typed=True)
                 self.assertEqual(self.changes.get_plan(self.conn, pid)['tasks'][0]['params']['confirm'], target)
 
     def test_no_destructive_step_saves_without_a_confirmation(self):
@@ -258,6 +258,29 @@ class DestructiveConfirmOnSave(unittest.TestCase):
                 items = self.changes.deploy_items(self.db, self.conn, stored, 'report', 'test')
                 self.assertEqual([it['host'] for it in items], ['nas'])
                 self.assertIn('tasks', self.changes.ansible(self.conn, stored))
+
+    def test_the_routes_ask_for_it_and_an_old_plan_keeps_its_unchanged_step(self):
+        from storageforge_index import server, users
+        users.create(self.conn, 'alice', 'a long enough password')
+        client = server.create_app(server.App(self.db), 's' * 48).test_client()
+        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        params, target = FOUR['zfs-rollback']
+        r = client.post('/api/changes', json=self.plan('zfs-rollback', params, 'new'))
+        self.assertEqual(r.status_code, 400)
+        self.assertIn(f'type {target} again', r.json['error'])
+        self.assertEqual(client.post('/api/changes', json=self.plan('zfs-rollback', dict(params, confirm=target), 'new')).status_code, 201)
+        # a plan saved before the four asked: saved again from code it keeps its tasks; edited through the page, only a changed step asks
+        old = self.plan('zfs-rollback', params, 'old')
+        self.conn.execute('INSERT INTO change_plans (name, body_json, created_at, updated_at) VALUES (:n, :b, 1, 1)', {'n': 'old', 'b': json.dumps(old)})
+        pid = self.conn.scalar("SELECT plan_id FROM change_plans WHERE name = 'old'")
+        self.changes.save_plan(self.conn, old, 'test', pid)
+        stored = self.changes.get_plan(self.conn, pid)
+        more = {**stored, 'tasks': stored['tasks'] + [{'type': 'dir', 'host': 'nas', 'params': {'path': '/srv/new'}}]}
+        self.assertEqual(client.put(f'/api/changes/{pid}', json=more).status_code, 200, 'another step added: the old one is left as it is')
+        changed = {**more, 'tasks': [{**more['tasks'][0], 'params': {'dataset': 'tank/data', 'snapshot': 'other'}}] + more['tasks'][1:]}
+        r = client.put(f'/api/changes/{pid}', json=changed)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('type other again', r.json['error'])
 
     def test_the_os_page_and_the_rollback_stager_pass_the_typed_value(self):
         from storageforge_index import osoffer, secplus

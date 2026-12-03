@@ -220,6 +220,9 @@ MEDIUM = {
     'test_scheduler.Step5Tests',
     # reads every file in the repository
     'test_source_hygiene.SourceHygiene',
+    # node running the Clone form, and bash checking a script of each of the four confirmed steps
+    'test_wave_plans.CloneForm',
+    'test_wave_plans.DestructiveConfirmOnSave',
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

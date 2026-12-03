@@ -168,5 +168,5 @@ def stage(conn: Conn, body: dict, actor: str) -> dict:
         changes.normalize(changes.prepare(conn, p), saving=True)
         if conn.scalar('SELECT 1 FROM change_plans WHERE lower(name) = lower(:n)', {'n': p['name']}):
             raise ValueError(f'a plan named "{p["name"]}" already exists: run it or delete it in Changes first')
-    saved = [{'plan_id': changes.save_plan(conn, p, actor), 'name': p['name'], 'tasks': len(p['tasks'])} for p in plans]
+    saved = [{'plan_id': changes.save_plan(conn, p, actor, typed=True), 'name': p['name'], 'tasks': len(p['tasks'])} for p in plans]
     return {'plans': saved}
