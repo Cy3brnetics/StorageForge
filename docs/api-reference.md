@@ -408,6 +408,10 @@ See [Infrastructure map](infrastructure-map.md). Reads need `map.view`; exposure
 | POST 🔑 | `/api/sfnet/controller` | `{"endpoint"?, "hub"?}` or `{"on": host}` | `security.manage`. The controller as a member through its link (`docker-compose.sfnet.yml`), or: the controller runs on that member. `{"on": null}` takes the second back |
 | POST 🔑 | `/api/sfnet/controller/apply` | | `security.manage`. Hand the link what the controller's interface should be; `changed` says whether anything new was asked |
 | POST | `/api/sfnet/plan` | | `plans.edit`. Save the change plan that brings every member to what it should be; `plan_id` is null when there is nothing to do |
+| GET | `/api/sfnet/directory` | | `hosts.view`. The signed directory record: `directory`, `directory_json`, `signature`, `signer_public`, `namespace`, `public`. `?script=1` (`plans.scripts`) downloads a roaming peer's pull script with `signer_public` pinned in it; `?mirror=<url>` adds a mirror and `?url=<url>` replaces the controller's `/sfnet/directory.json` |
+| POST 🔑 | `/api/sfnet/directory` | `{"ttl"?, "public"?}` | `security.manage`. Sign the directory for `ttl` seconds, held to 3600 to 2592000 (default 86400). `public: true` publishes it at `/sfnet/directory.json` |
+| POST | `/api/sfnet/directory/plan` | | `plans.edit`. Save a change plan with an `sfnet-directory` step for each active member, which writes the signed directory to `/var/lib/storageforge-sfnet/directory.json`. 400 before the directory is signed; `plan_id` is null when there is no active member |
+| GET | `/sfnet/directory.json` | | No session. `{directory_json, signature, namespace}` of the last signing when it was published, else 404. Limited to 30 a minute |
 | GET | `/api/desktop/profiles` | | `plans.view`. The desktop profiles kept here, and the compositors they can be rendered for |
 | PUT | `/api/desktop/profiles/<name>` | a profile: `{"mod", "binds", "rules", "displays", "hosts"}` | `plans.edit`. Save one; every value is checked |
 | DELETE | `/api/desktop/profiles/<name>` | | `plans.edit` |

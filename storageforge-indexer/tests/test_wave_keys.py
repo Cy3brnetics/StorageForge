@@ -835,3 +835,209 @@ class RotationManual(PageCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SfnetDirectoryCase(PageCase):
+    """A StorageForge network of web and nas, each with its key read, and the deploy signing key that signs the directory."""
+
+    def setUp(self):
+        super().setUp()
+        from storageforge_index import sfnetwork
+        from test_sfnet import key
+        sfnetwork.create(self.conn, 'admin', topology='mesh')
+        for i, (h, ip) in enumerate((('web', '10.42.0.10'), ('nas', '10.42.0.20')), 1):
+            sfnetwork.join(self.conn, h, 'admin', endpoint=ip)
+            self.conn.execute("INSERT INTO security_measurements (host, kind, measured_at, via, data_json) VALUES (:h, 'infra', :t, 'controller', :d)",
+                              {'h': h, 't': int(time.time()), 'd': json.dumps({'access': {'wireguard': [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903, 'peers': []}]}})})
+        sfnetwork.observe(self.conn)
+        self.signer, _ = deploy.ensure_keys(self.v)
+
+    def sign(self, client, **body):
+        r = client.post('/api/sfnet/directory', json=body)
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        return r.get_json()
+
+
+class SfnetDirectoryRoutes(SfnetDirectoryCase):
+    """2.8: the page knows a signed directory by the key the record keeps (signer_public), the pull script downloads for it, a roaming
+    peer can fetch a published directory without a session, and the members can be given a copy by a plan."""
+
+    def test_the_record_names_its_signer_and_the_pull_script_downloads(self):
+        admin = self.client()
+        self.assertEqual(admin.get('/api/sfnet/directory?script=1').status_code, 400, 'nothing signed yet')
+        rec = self.sign(admin, ttl=5)
+        self.assertEqual(rec['directory']['expires'] - rec['directory']['issued'], 3600, 'a ttl under an hour is taken as an hour')
+        self.assertEqual(self.sign(admin, ttl=10 ** 9)['directory']['expires'] - int(time.time()), 720 * 3600, 30)
+        self.assertEqual(admin.post('/api/sfnet/directory', json={'ttl': 'soon'}).status_code, 400)
+        got = admin.get('/api/sfnet/directory').get_json()
+        self.assertEqual(got['signer_public'], self.signer)
+        self.assertNotIn('public_key', got)
+        r = admin.get('/api/sfnet/directory?script=1')
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        script = r.get_data(as_text=True)
+        self.assertIn(f'sfnet {self.signer}', script)
+        self.assertIn('http://localhost/sfnet/directory.json', script)
+        self.assertIn('"file://$STATE/directory.json"', script)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=script, capture_output=True, text=True).returncode, 0)
+        mirrored = admin.get('/api/sfnet/directory?script=1&mirror=https://nas.example/sfnet/directory.json').get_data(as_text=True)
+        self.assertIn('http://localhost/sfnet/directory.json https://nas.example/sfnet/directory.json', mirrored)
+        self.assertEqual(admin.get('/api/sfnet/directory?script=1&mirror=$(reboot)').status_code, 400)
+        self.assertEqual(self.client('viewer').get('/api/sfnet/directory?script=1').status_code, 403)
+
+    def test_a_directory_is_public_only_when_it_was_signed_to_be(self):
+        from storageforge_index import sfnet
+        admin = self.client()
+        anyone = self.app.test_client()
+        self.assertEqual(anyone.get('/sfnet/directory.json').status_code, 404)
+        self.sign(admin)
+        self.assertEqual(anyone.get('/sfnet/directory.json').status_code, 404, 'signed, but not to be published')
+        rec = self.sign(admin, public=True)
+        r = anyone.get('/sfnet/directory.json')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers['Cache-Control'], 'no-cache')
+        got = r.get_json()
+        self.assertEqual(set(got), {'directory_json', 'signature', 'namespace'})
+        self.assertEqual(sfnet.verify_directory(got['directory_json'], got['signature'], [self.signer])['seq'], rec['directory']['seq'])
+        self.sign(admin, public='yes')
+        self.assertEqual(anyone.get('/sfnet/directory.json').status_code, 404, 'only true publishes it')
+        audit = [json.loads(r[0]) for r in self.conn.all("SELECT detail_json FROM audit_log WHERE action = 'sfnet.directory.sign' ORDER BY rowid")]
+        self.assertEqual([a['public'] for a in audit], [False, True, False])
+
+    def test_the_members_are_given_a_copy_by_a_plan(self):
+        admin = self.client()
+        self.assertEqual(admin.post('/api/sfnet/directory/plan', json={}).status_code, 400, 'nothing to give yet')
+        self.sign(admin)
+        got = admin.post('/api/sfnet/directory/plan', json={}).get_json()
+        self.assertEqual((got['tasks'], got['hosts']), (2, ['nas', 'web']))
+        body = json.loads(self.conn.scalar('SELECT body_json FROM change_plans WHERE plan_id = :p', {'p': got['plan_id']}))
+        self.assertEqual([(t['type'], t['host'], t['params']) for t in body['tasks']],
+                         [('sfnet-directory', 'nas', {'state': 'present'}), ('sfnet-directory', 'web', {'state': 'present'})])
+        self.assertEqual(self.client('viewer').post('/api/sfnet/directory/plan', json={}).status_code, 403)
+
+
+class SfnetDirectoryOnAHost(SfnetDirectoryCase):
+    """2.8: the sfnet-directory step writes the signed directory where a roaming peer's pull script falls back on it, and the pull
+    script takes it from there when no mirror answers, checks it with ssh-keygen, and sets the WireGuard endpoints it lists."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / 'state'
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        self.wg_log = self.tmp / 'wg.log'
+        (self.bin / 'wg').write_text(f'#!/bin/bash\necho "$*" >> {self.wg_log}\n')
+        (self.bin / 'wg').chmod(0o755)
+        self.env = {**os.environ, 'SFNET_STATE': str(self.state), 'PATH': f'{self.bin}:{os.environ["PATH"]}'}
+
+    def step(self, *words):
+        import shlex
+        from storageforge_index import steps_infra
+        script = STEP_HARNESS + 'APPLY=1\n' + steps_infra.SFNET_DIR_BASH + '\nt_sfnet_directory ' + ' '.join(shlex.quote(w) for w in words) + '\n'
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=self.env, timeout=30).stdout
+
+    def words(self):
+        from storageforge_index import steps_infra
+        return ['present', *steps_infra._sfnet_directory_args(self.conn, {'params': {'state': 'present'}})]
+
+    def pull(self):
+        from storageforge_index import sfnet
+        script = sfnet.mirror_pull_script(['http://127.0.0.1:9/sfnet/directory.json'], [self.signer])
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=self.env, timeout=60)
+
+    def test_the_step_writes_the_copy_and_the_pull_script_takes_it(self):
+        from storageforge_index import sfnet
+        admin = self.client()
+        self.assertIn('conflict: there is no signed SFNet directory yet', self.step(*self.words()))
+        rec = self.sign(admin)
+        first = self.words()
+        out = self.step(*first)
+        self.assertIn('directory.json holds the signed directory, seq 1', out)
+        held = json.loads((self.state / 'directory.json').read_text())
+        self.assertEqual(sfnet.verify_directory(held['directory_json'], held['signature'], [self.signer])['seq'], 1)
+        self.assertEqual(oct((self.state / 'directory.json').stat().st_mode & 0o777), '0o644')
+        self.assertIn('ok: holds the signed directory, seq 1', self.step(*first))
+        # a newer one replaces it, an older one never does
+        self.sign(admin)
+        self.assertIn('seq 2', self.step(*self.words()))
+        self.assertIn('holds a newer signed directory (seq 2)', self.step(*first))
+        # one signed by another key is refused before anything is written
+        before = (self.state / 'directory.json').read_text()
+        forged = first[:4] + [' '.join(ed25519_line().split()[:2]), '3']
+        self.assertIn('does not verify with the controller signing key', self.step(*forged))
+        self.assertEqual((self.state / 'directory.json').read_text(), before)
+        # the pull script: no mirror answers, so it reads the copy the step wrote
+        ran = self.pull()
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn('took the signed directory, seq 2', ran.stdout)
+        peers = {p['public_key']: p['endpoint'] for p in rec['directory']['peers']}
+        self.assertEqual(sorted(self.wg_log.read_text().split('\n')[:-1]), sorted(f'set sf0 peer {k} endpoint {e}' for k, e in peers.items()))
+        self.assertEqual((self.state / 'seq').read_text().strip(), '2')
+        # a copy changed on the host is refused, and no endpoint is set from it
+        self.wg_log.unlink()
+        held = json.loads((self.state / 'directory.json').read_text())
+        held['directory_json'] = held['directory_json'].replace('10.42.0.20', '10.42.0.99')
+        (self.state / 'directory.json').write_text(json.dumps(held))
+        ran = self.pull()
+        self.assertEqual(ran.returncode, 1)
+        self.assertIn('no mirror gave a signed directory', ran.stderr)
+        self.assertFalse(self.wg_log.exists())
+        self.assertIn('ok: removed the copy', self.step('absent'))
+        self.assertFalse((self.state / 'directory.json').exists())
+
+
+class SfnetDirectoryPage(SfnetDirectoryCase):
+    """2.8: the page shows a signed directory as signed, says whether it is published, signs with Publish ticked, and saves the plan
+    that gives the members a copy."""
+
+    def test_sign_publish_and_give_the_members_a_copy(self):
+        admin = self.client()
+        script = ADMIN_PAGE + r"""
+globalThis.loadInfra = async () => {};
+const draw = async () => { document.body.replaceChildren(sfnDirectory(await getJSON('/api/sfnet/directory').catch(() => null), true)); };
+await draw();
+const before = document.querySelector('#sfn-directory-state').textContent;
+const offered = !!byText('button', 'Give the members a copy');
+byText('button', 'Sign directory').click();
+const dlg = await until(openDialog, 'the sign dialog');
+field(dlg, 'Validity in hours').value = '48';
+field(dlg, 'Publish it').checked = true;
+dlg.querySelector('button[type=submit]').click();
+await until(() => REQUESTS.some((r) => r.path === '/api/sfnet/directory' && r.method === 'POST'), 'the signing');
+await sleep(20);
+await draw();
+const after = document.querySelector('#sfn-directory-state').textContent;
+const published = document.querySelector('#sfn-directory-public').textContent;
+const scriptOffered = !!byText('button', 'Download roaming-peer pull script');
+byText('button', 'Give the members a copy').click();
+await until(() => /Saved/.test(document.querySelector('#sfn-directory-out').textContent), 'the saved plan');
+done({ before, offered, after, published, scriptOffered, out: document.querySelector('#sfn-directory-out').textContent });
+"""
+        got, seen = self.page(admin, script, ('sfnetview.js',))
+        self.assertIn('No signed directory yet', got['before'])
+        self.assertFalse(got['offered'], 'nothing to give before it is signed')
+        self.assertEqual(self.sent(seen, 'POST', '/api/sfnet/directory'), [{'ttl': 48 * 3600, 'public': True}])
+        self.assertIn('Signed directory seq 1 · 2 peers', got['after'])
+        self.assertIn('Published', got['published'])
+        self.assertTrue(got['scriptOffered'])
+        self.assertIn('with 2 steps', got['out'])
+        self.assertEqual(self.app.test_client().get('/sfnet/directory.json').status_code, 200)
+
+
+class SfnetDirectoryStep(SfnetDirectoryCase):
+    """2.8: the sfnet-directory step is checked, written into the plan's script with the record of the day, and exported to Ansible."""
+
+    def test_check_script_and_ansible(self):
+        from storageforge_index import changes
+        plan = {'name': 'p', 'tasks': [{'type': 'sfnet-directory', 'host': 'nas', 'params': {'state': 'present'}}]}
+        said = json.dumps(changes.check(self.conn, plan))
+        self.assertIn('there is no signed SFNet directory yet', said)
+        self.sign(self.client())
+        said = json.dumps(changes.check(self.conn, plan))
+        self.assertNotIn('no signed SFNet directory', said)
+        self.assertIn('now seq 1', said)
+        script = changes.script(self.conn, plan)
+        self.assertIn("run 1 nas sfnet-directory 'SFNet signed directory' present ", script)
+        self.assertIn(self.signer.split()[1], script)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=script, capture_output=True, text=True).returncode, 0)
+        exported = changes.ansible(self.conn, plan)
+        self.assertIn('t_sfnet_directory present ', exported)

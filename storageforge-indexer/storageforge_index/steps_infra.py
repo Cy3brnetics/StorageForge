@@ -1455,4 +1455,80 @@ changes.register('vm', {'group': 'Workloads', 'label': 'Define a VM from a disk'
 changes.register('zfs-rollback', {'group': 'ZFS', 'label': 'Roll back to a snapshot', 'destructive': True, 'fields': [F('dataset', 'dataset', 'Dataset', required=True), F('snapshot', 'name', 'Snapshot', required=True)]},
     ('dataset', 'snapshot'), lambda p: f'Roll {p["dataset"]} back to @{p["snapshot"]}', _check_zfs_rollback, _ansible_bash('t_zfs_rollback', ('dataset', 'snapshot')))
 
-changes.EXTRA_BASH[:] = [BASH]
+# ── sfnet-directory: the signed SFNet directory, copied to a member ──
+# A roaming peer pulls the signed directory with the script GET /api/sfnet/directory?script=1 gives (sfnet.mirror_pull_script). This
+# step gives each member a copy at /var/lib/storageforge-sfnet/directory.json, in the form the controller publishes it: the peer's
+# own script falls back on it, and a member that serves the file over HTTP is a mirror. The record comes from the controller when the
+# script is written (args_of), so a plan saved last week writes today's directory. It is checked against the signing key before it is
+# written where ssh-keygen is there, and an older directory never replaces a newer one. It holds no apostrophe, as no change-plan text may.
+SFNET_DIR_BASH = r"""
+t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} w have
+  if [[ $state == absent ]]; then
+    [[ -e $d/directory.json ]] || { ok "there is no copy of the signed directory here"; return 0; }
+    act "remove $d/directory.json" && try rm -f -- "$d/directory.json" && ok "removed the copy of the signed directory"
+    return 0
+  fi
+  if [[ -z $rec || -z $payload || -z $sig || ! $seq =~ ^[0-9]+$ ]]; then conflict "there is no signed SFNet directory yet: sign it on the StorageForge network page"; return 0; fi
+  have=$(cat -- "$d/seq" 2>/dev/null || true); [[ $have =~ ^[0-9]+$ ]] || have=0
+  if ((have > seq)); then ok "holds a newer signed directory (seq $have) than this plan brings (seq $seq): left as it is"; return 0; fi
+  if ((have == seq)) && [[ -f $d/directory.json ]]; then ok "holds the signed directory, seq $seq"; return 0; fi
+  act "write the signed directory, seq $seq, to $d/directory.json" || return 0
+  w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
+  if ! { printf "%s" "$rec" | base64 -d >"$w/rec" && printf "%s" "$payload" | base64 -d >"$w/payload" && printf "%s" "$sig" | base64 -d >"$w/sig"; }; then
+    rm -rf -- "$w"; conflict "the signed directory did not decode: nothing is written"; return 0
+  fi
+  if command -v ssh-keygen >/dev/null; then
+    printf "sfnet %s\n" "$signer" >"$w/allowed"
+    if ! ssh-keygen -Y verify -f "$w/allowed" -I sfnet -n storageforge-sfnet-directory -s "$w/sig" <"$w/payload" >/dev/null 2>&1; then
+      rm -rf -- "$w"; conflict "the directory does not verify with the controller signing key: nothing is written"; return 0
+    fi
+  else info "ssh-keygen is not here, so the copy is not checked on this host: a roaming peer checks it when it reads it"; fi
+  if mkdir -p -- "$d" && cp -- "$w/rec" "$d/.directory.json.part" && chmod 0644 -- "$d/.directory.json.part" && mv -f -- "$d/.directory.json.part" "$d/directory.json" \
+     && printf "%s\n" "$seq" >"$d/seq"; then ok "$d/directory.json holds the signed directory, seq $seq"
+  else rm -f -- "$d/.directory.json.part"; conflict "could not write $d/directory.json"; fi
+  rm -rf -- "$w"
+}
+"""
+
+
+def _sfnet_directory_args(conn, t) -> list[str]:
+    """The published record, the signed text and its signature (each base64, as one word each), the signer key and the seq: all
+    public, read from the controller when the script is written."""
+    import base64
+    import json
+    from . import sfnetwork
+    rec = sfnetwork.cached_directory(conn) if conn is not None else None
+    if not rec or not rec.get('directory_json') or not rec.get('signature'):
+        return ['', '', '', '', '']
+    b64 = lambda text: base64.b64encode(text.encode()).decode()
+    public = {'directory_json': rec['directory_json'], 'signature': rec['signature'], 'namespace': rec.get('namespace')}
+    return [b64(json.dumps(public)), b64(rec['directory_json']), b64(rec['signature']), ' '.join(str(rec.get('signer_public') or '').split()[:2]),
+            str(int(rec['directory']['seq']))]
+
+
+def _check_sfnet_directory(conn, c, h, p, say):
+    from . import sfnetwork
+    if p.get('state') == 'absent':
+        say('note', 'removes the copy of the signed directory')
+        return
+    rec = sfnetwork.cached_directory(conn)
+    if not rec:
+        say('crit', 'there is no signed SFNet directory yet: sign it on the StorageForge network page')
+        return
+    say('note', f'writes the signed directory as it is when the plan runs (now seq {rec["directory"]["seq"]}) to /var/lib/storageforge-sfnet/directory.json, '
+                'checked against the signing key where ssh-keygen is there. A newer copy on the host is left as it is')
+
+
+def _ansible_sfnet_directory(t, conn=None):
+    head = ('APPLY=1; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { :; }; act() { echo "changed: $*"; }; '
+            'try() { "$@" || { conflict "failed: $*"; return 1; }; }\n')
+    words = changes.words_of(t['params'], ('state',)) + _sfnet_directory_args(conn, t)
+    return changes.shell_task(t, head + SFNET_DIR_BASH + '\nt_sfnet_directory ' + ' '.join(shlex.quote(w) for w in words) + '\n')
+
+
+changes.register('sfnet-directory', {'group': 'Network', 'label': 'SFNet signed directory', 'fields': [
+    F('state', 'choice', 'Write or remove', options=['present', 'absent'], default='present')],
+    'help': 'Copies the signed directory of StorageForge\'s own network to the host, where a roaming peer falls back on it and a member can serve it as a mirror.'},
+    ('state',), lambda p: _when(p['state'], 'SFNet signed directory'), _check_sfnet_directory, _ansible_sfnet_directory, args_of=_sfnet_directory_args)
+
+changes.EXTRA_BASH[:] = [BASH, SFNET_DIR_BASH]

@@ -225,6 +225,18 @@ By default the controller calls the hosts and keeps each path open, so no port n
 
 `storageforge-index sfnet` prints the members and what the readings confirm.
 
+### Signed directory and roaming peers
+
+A roaming peer, such as a laptop that joins from wherever it is, has to learn where the members are now. The controller signs a directory of the members for it: each one's address, public key and endpoint, a sequence number that only goes up, and an expiry. It is signed with the controller's deploy signing key (`ssh-keygen -Y sign`, namespace `storageforge-sfnet-directory`), and the peer checks that signature against the key pinned in its own script, so whoever hands it the directory cannot change it.
+
+On **Infrastructure → StorageForge network**, under **Signed directory & roaming peers**:
+
+1. **Sign directory** signs the directory as it stands, for 1 to 720 hours (the server holds any other value to that range). Tick **Publish it** to let anyone fetch it, without signing in, from `/sfnet/directory.json`. That address gives the signed text, its signature and the namespace and nothing else, at most 30 times a minute per address, and only while the last signing was published: otherwise it answers 404. The directory names the members' public keys, addresses and endpoints, which a roaming peer needs and an outsider could map the network with, so publishing is a choice, and signing again without the tick withdraws it. The panel says which it is.
+2. **Download roaming-peer pull script** (needs the right to download scripts) gives a script with the signer key pinned in it. Run it as root on the roaming peer, by hand or from a timer. It tries `/sfnet/directory.json` on the controller first (the report URL in Settings, or the address the page is open at), then any mirror named with `?mirror=` on the download (an `http://` or `https://` URL, several allowed; `?url=` replaces the controller's address), then the copy the peer took last time. It takes the first directory that verifies, has not expired and is not older than the last one it took; sets the WireGuard endpoint of each member it lists (`wg set sf0 peer … endpoint …`); and keeps the directory in `/var/lib/storageforge-sfnet` (`SFNET_STATE` names another folder).
+3. **Give the members a copy** (needs `plans.edit`) saves a change plan with an `sfnet-directory` step for each active member. The step writes the signed directory, as it is when the plan runs, to `/var/lib/storageforge-sfnet/directory.json` on the host, after checking it against the signing key where `ssh-keygen` is there. A host that holds a newer one keeps it. A member that serves that file over HTTP is a mirror to name with `?mirror=`; StorageForge does not run a web server on the members for this. The step with `state: absent` removes the copy.
+
+The same through the API: `POST /api/sfnet/directory` with `{"ttl": seconds, "public": true}`, `GET /api/sfnet/directory?script=1`, and `POST /api/sfnet/directory/plan`.
+
 ### What goes over it
 
 Once the controller is a member, its own SSH connections to a host go over the network: scans, readings, deploys, key installs and rotations, plan runs and the console. This happens per connection, and only where the controller and the host are both active members and the readings confirm each as the other's peer by the key on record, with the right address. Then the host's SSH port is tried at its network address for two seconds; if nothing answers, the connection goes to the normal address as before, and the network is not tried again for that host for a minute. A host that is no member, is pending or revoked, or shows a key that is not the one on record is always reached at its normal address.

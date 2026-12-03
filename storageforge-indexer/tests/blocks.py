@@ -226,6 +226,8 @@ MEDIUM = {
     'test_wave_keys.SecretPolicy',
     'test_wave_keys.SendSecret',
     'test_wave_keys.SecretFileRotation',     # and bash running the secret-file step and the rotation script
+    'test_wave_keys.SfnetDirectoryOnAHost',  # bash running the sfnet-directory step and the roaming peer's pull script, with ssh-keygen
+    'test_wave_keys.SfnetDirectoryPage',
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

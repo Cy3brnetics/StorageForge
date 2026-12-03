@@ -89,6 +89,8 @@ FRESH_PASSWORD = {
     ('POST', '/api/keys/nebula/<ca>/revoke'),
     ('POST', '/api/keys/secrets'),                # makes a secret, and shows its value this once
     ('POST', '/api/keys/secrets/<name>/rotate'),  # a signed run on every host the secret went to
+    ('PUT', '/api/keys/secrets/<name>/policy'),   # says how the next rotation makes the value
+    ('POST', '/api/keys/secrets/<name>/send'),    # a signed run that writes the secret on a host
     ('DELETE', '/api/keys/secrets/<name>'),
     ('POST', '/api/keys/platforms'),                         # takes a platform token into the vault
     ('POST', '/api/keys/platforms/<int:conn_id>/certificate'),  # which certificate the token may be sent to
@@ -191,6 +193,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/desktop/render'),              # a profile in, the text of a configuration out
     ('POST', '/api/os-install/plan'),             # saves plans and runs nothing
     ('POST', '/api/sfnet/plan'),                  # saves a plan and runs nothing
+    ('POST', '/api/sfnet/directory/plan'),        # likewise
     ('POST', '/api/enclave/stepup'),              # the password itself, checked inside the key enclave: it is the step-up
     ('POST', '/api/enclave/stepup/begin'),        # a challenge for a security key
     ('POST', '/api/keys/ssh-ca/plan'),            # likewise

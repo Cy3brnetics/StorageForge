@@ -486,8 +486,13 @@ def cached_directory(conn: Conn) -> dict | None:
     return alerts.get_setting(conn, DIR_KEY) or None
 
 
-def sign_directory(conn: Conn, signer, signer_public: str, *, ttl: int = 86400, now: int | None = None, actor: str = 'system') -> dict:
-    """Build and sshsig-sign the management network head/route directory with a monotonic sequence number."""
+TTL = (3600, 720 * 3600)                # how long a signed directory lasts: an hour to 30 days
+
+
+def sign_directory(conn: Conn, signer, signer_public: str, *, ttl: int = 86400, now: int | None = None, actor: str = 'system',
+                   public: bool = False) -> dict:
+    """Build and sshsig-sign the management network head/route directory with a monotonic sequence number. public: anyone may fetch
+    its signed fields from /sfnet/directory.json without signing in, which is how a roaming peer pulls it (public_record)."""
     import json
     from . import deploy
     observe(conn)
@@ -505,7 +510,32 @@ def sign_directory(conn: Conn, signer, signer_public: str, *, ttl: int = 86400, 
         'signer_public': signer_public,
         'namespace': sfnet.DIRECTORY_NS,
         'signed': True,
+        'public': bool(public),
     }
     with conn.tx():
         alerts.set_setting(conn, DIR_KEY, record, actor[:60])
     return record
+
+
+def public_record(conn: Conn) -> dict | None:
+    """What /sfnet/directory.json gives anyone who asks: the signed text, its signature and the namespace, and nothing else, and only
+    when the directory was signed to be published. It holds public keys, addresses and endpoints, which a roaming peer needs and
+    an outsider could map the network with: so it is a choice made when signing, not the default."""
+    rec = cached_directory(conn)
+    if not rec or not rec.get('public') or not rec.get('directory_json') or not rec.get('signature'):
+        return None
+    return {'directory_json': rec['directory_json'], 'signature': rec['signature'], 'namespace': rec.get('namespace') or sfnet.DIRECTORY_NS}
+
+
+def directory_plan(conn: Conn, actor: str) -> dict:
+    """Save a plan with an sfnet-directory step for each active member, which writes the signed directory, as it is when the plan
+    runs, to /var/lib/storageforge-sfnet/directory.json there: the copy a roaming peer falls back on, and a member serves as a mirror."""
+    if not cached_directory(conn):
+        raise sfnet.NetworkError('sign the directory first: there is nothing to give the members yet')
+    network = _network(conn)
+    hosts = sorted(m['host'] for m in network.get('members') or [] if m.get('state') == 'active')
+    if not hosts:
+        return {'plan_id': None, 'tasks': 0, 'name': None}
+    name = f'SFNet signed directory {now_text(seconds=True)}'
+    tasks = [{'type': 'sfnet-directory', 'host': h, 'params': {'state': 'present'}} for h in hosts]
+    return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': tasks}, actor), 'tasks': len(tasks), 'name': name, 'hosts': hosts}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 
 from flask import Response, abort, jsonify, request
@@ -526,11 +527,17 @@ def register(web, ctx):
         if request.args.get('script'):
             if 'plans.scripts' not in current_user.permissions:
                 abort(403, description='needs plans.scripts')
-            if not cached or not cached.get('public_key'):
+            if not cached or not cached.get('signer_public'):
                 return jsonify(error='sign the directory first before downloading a roaming-peer pull script'), 400
-            raw_url = (request.args.get('url') or '').strip()
-            base = raw_url or (alerts.settings(conn()).get('report_url') or request.url_root).rstrip('/') + '/api/sfnet/directory'
-            script = sfnet.mirror_pull_script([base], [cached['public_key']], iface=sfnet.INTERFACE)
+            # the controller's public copy first (a roaming peer has no session), then any mirror named with ?mirror=, then the
+            # copy the peer holds (the script adds that itself). The signer key is pinned in the script, so a mirror can lie only by
+            # not answering
+            raw = [request.args.get('url') or ''] + request.args.getlist('mirror')
+            mirrors = [u.strip() for u in raw if u.strip()]
+            if any(not re.fullmatch(r'https?://[^\s\'"`$\\]{1,500}', u) for u in mirrors):
+                raise ValueError('a mirror is an http:// or https:// URL')
+            base = (alerts.settings(conn()).get('report_url') or request.url_root).rstrip('/') + '/sfnet/directory.json'
+            script = sfnet.mirror_pull_script(mirrors if request.args.get('url') else [base] + mirrors, [cached['signer_public']], iface=sfnet.INTERFACE)
             return ctx.download(script, 'sfnet-directory-pull.sh')
         if cached:
             return jsonify(cached)
@@ -543,15 +550,40 @@ def register(web, ctx):
     @login_required
     @password_confirmed
     def api_sfnet_directory_sign():
+        """{ttl: seconds, public: bool}: sign the directory as it stands, for an hour to 30 days. public lets anyone fetch its signed
+        fields from /sfnet/directory.json, which a roaming peer's pull script reads."""
         c = conn()
         body = json_body()
-        ttl = int(body.get('ttl') or 86400)
+        try:
+            ttl = int(body.get('ttl') or 86400)
+        except (TypeError, ValueError):
+            raise ValueError('ttl is a number of seconds') from None
+        ttl = max(sfnetwork.TTL[0], min(sfnetwork.TTL[1], ttl))
         with Vault(db, c).unlock() as v:
             signer = deploy._signer(v)
             pub = v.public_key(deploy.SIGNING_KEY)
-            rec = sfnetwork.sign_directory(c, signer, pub, ttl=ttl, actor=actor())
-        core.audit(c, actor(), 'sfnet.directory.sign', 'ok', str(rec['directory']['seq']), {'expires': rec['directory']['expires']})
+            rec = sfnetwork.sign_directory(c, signer, pub, ttl=ttl, actor=actor(), public=body.get('public') is True)
+        core.audit(c, actor(), 'sfnet.directory.sign', 'ok', str(rec['directory']['seq']), {'expires': rec['directory']['expires'], 'public': rec['public']})
         return jsonify(rec)
+
+    @web.post('/api/sfnet/directory/plan')
+    @login_required
+    def api_sfnet_directory_plan():
+        made = sfnetwork.directory_plan(conn(), actor())
+        core.audit(conn(), actor(), 'sfnet.directory.plan', 'ok', str(made['plan_id'] or ''), {'tasks': made['tasks']})
+        return jsonify(made)
+
+    # No session: a roaming peer fetches this with curl. Only the signed text, its signature and the namespace, and only when the
+    # directory was signed to be published; the peer checks the signature against the key pinned in its pull script.
+    @web.get('/sfnet/directory.json')
+    @ctx.limiter.limit('30 per minute')
+    def sfnet_directory_public():
+        rec = sfnetwork.public_record(conn())
+        if rec is None:
+            return jsonify(error='no published SFNet directory'), 404
+        resp = jsonify(rec)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
 
     # Desktop profiles (desktop.py): kept here, written to hosts by the desktop-profile plan step and by nothing else
     @web.get('/api/desktop/profiles')
