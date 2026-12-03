@@ -130,6 +130,11 @@ def _check(conn, c, h, p, say):
     r = pqpolicy.current_offer(conn, 'host', h['name'])
     if r and r['offered'] and not r['pq']:
         banner = r.get('banner') or 'its OpenSSH'
+        if pqpolicy.mode_for(conn, subject_type='host', subject=h['name']) == 'strict':
+            # the step is delivered over SSH like any other: under strict, a host that offers classical only is not reached at all
+            say('crit', f'{h["name"]} offered no post-quantum key exchange when it was last probed ({banner}), and the policy is strict with no '
+                        'exception for it, so StorageForge cannot reach it to run this step: grant it a temporary exception first, and remove '
+                        'it once the step has run')
         say('warn', f'{h["name"]} offered no post-quantum key exchange when it was last probed ({banner}): if its OpenSSH has none (before 8.5), the step refuses and changes nothing')
     if p['mode'] == 'pq-only':
         say('warn', 'pq-only refuses every client without post-quantum key exchange: paramiko-based tools, PuTTY before 0.78, OpenSSH clients before 9.0 '

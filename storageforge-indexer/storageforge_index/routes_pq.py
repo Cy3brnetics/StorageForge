@@ -20,7 +20,7 @@ def register(web, ctx):
     def subject_type(value) -> str:
         t = str(value or 'host')
         if t not in pqpolicy.SUBJECT_TYPES:
-            raise ValueError('type is host or device')
+            raise ValueError('type is host or device, or address for a host not scanned yet')
         return t
 
     @web.get('/api/crypto/ssh')

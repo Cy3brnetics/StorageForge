@@ -139,6 +139,8 @@ class Transport:
     via: str | None = None             # the address the connection is made to instead (a private network carries it); host is still what is checked
     kex: list[str] | None = None       # ['-o', 'KexAlgorithms=...'] a caller decided; None: pqpolicy decides for host (the bound database)
     kex_extra: tuple = ()              # classical algorithms beyond pqpolicy.CLASSICAL_KEX this destination may use in prefer mode
+    subject_type: str | None = None    # host or device: the machine this is, when the caller knows it, so its own exception decides
+    subject: str | None = None         # (else pqpolicy matches host and port to the machines there)
 
     def __post_init__(self):
         ctl_base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else None
@@ -163,7 +165,7 @@ class Transport:
         an exception). Raises pqpolicy.NoPQKex, a RemoteError, rather than connect with less."""
         if self.kex is None:
             from . import pqpolicy
-            self.kex = pqpolicy.kex_args(None, self.host, self.port, extra=self.kex_extra)
+            self.kex = pqpolicy.kex_args(None, self.host, self.port, subject_type=self.subject_type, subject=self.subject, extra=self.kex_extra)
         return list(self.kex)
 
     def argv(self, script: str) -> list[str]:
@@ -227,7 +229,8 @@ class Transport:
         if rc == 255 and not self.local:
             said = " ".join(err.tail).strip()
             from . import pqpolicy             # a refusal over key exchange says what to do, and the host's offer is recorded
-            raise RemoteError(pqpolicy.note_refusal(said, self.host, self.port) or f'ssh {self.target}: {said or "connection failed"}')
+            raise RemoteError(pqpolicy.note_refusal(said, self.host, self.port, subject_type=self.subject_type, subject=self.subject)
+                              or f'ssh {self.target}: {said or "connection failed"}')
         if sig:                                       # before any of it is used: a payload that fails this raises
             sig.check(nonce, hashlib.sha256(out).hexdigest(), err.tail, f'a scan command on {self.target}')
         return out.decode('utf-8', 'replace')

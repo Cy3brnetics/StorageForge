@@ -375,7 +375,7 @@ class SiteGuard(unittest.TestCase):
                        r"""|(?<![\w./-])(ssh|scp|sshfs|ssh-copy-id)\s+(-[a-zA-Z]|"\$|\$\w|\$\{|\$\()"""
                        r"""|command -v ssh\)|/usr/bin/sshfs\s""")
     COVERED = {
-        'access.py': [r"\['ssh', .*\*pqpolicy\.kex_args\(conn, host, port\)"],
+        'access.py': [r"\['ssh', .*\*kex, "],                                                  # kex = pqpolicy.kex_args(conn, host, port, ...)
         'backuptools.py': [r"\['ssh'\] \+ \(\[word\(job\.get\('repo_kex'\)",                   # the Python mirror of BK_SSH
                            r"\['sftp', '--path=/'",                                             # Kopia: its ssh program (below) adds BK_KEX
                            r'rclone\.program=ssh -o "rclone\.args=\$\{BK_SSH\[\*\]:1\}',
@@ -620,7 +620,9 @@ class Refusals(Db):
         msg = pqpolicy.note_refusal(REFUSAL.format(addr='10.0.0.6'), '10.0.0.6', 22, self.conn)
         self.assertEqual(msg, '10.0.0.6 offers no post-quantum key exchange (offer: curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,'
                               'diffie-hellman-group14-sha256). Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, '
-                              '9.9+ mlkem768x25519; on RHEL 9 the ssh-pq-kex step can enable sntrup761), or grant an exception for it.')
+                              '9.9+ mlkem768x25519), or grant an exception for it (by its address, for a host not scanned yet). On RHEL 9 '
+                              'the ssh-pq-kex step can enable sntrup761: grant a temporary exception first so the step can reach it, and '
+                              'remove it once the step has run.')
         row, = pqpolicy.offers(self.conn, 'host', 'old')
         self.assertEqual((row['source'], row['classical'][:2], row['pq']), ('ssh', ['curve25519-sha256', 'curve25519-sha256@libssh.org'], []))
         self.assertEqual(pqpolicy.subject_state(self.conn, 'host', 'old')['status'], 'refused')

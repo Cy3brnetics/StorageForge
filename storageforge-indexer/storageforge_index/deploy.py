@@ -618,7 +618,7 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
             try:
                 with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy'), ttl=timeout + 60) as sock:
                     t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                                  isolated=True)
+                                  isolated=True, subject_type='host', subject=name)
                     p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, env=child_env())
                     if live:
@@ -764,7 +764,7 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
             req = request(_signer(v), name, RUNNER_UPDATE + script, machine=_machine(conn, name), nonce=nonce, pq=pq_signer, pq_public=pq_public)
             with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy')) as sock:
                 t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                              isolated=True)
+                              isolated=True, subject_type='host', subject=name)
                 p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, env=child_env())
                 p.stdin.write(req)

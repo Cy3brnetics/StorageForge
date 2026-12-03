@@ -200,11 +200,12 @@ def _ssh(d: dict, spec: dict, cli: bool, host: str, user: str | None, port: int,
     """(transport, run) for a device over SSH. cli: NetworkTransport, for a device that only gives a shell; else DirectTransport,
     which runs the command it is given. auth: password and enable_password, or agent_sock. A password goes only to a pinned key."""
     if cli:
-        t = NetworkTransport(host, user, profile=spec['profile'], port=port, known_hosts=known, legacy=d['legacy'], command_timeout=timeout, **auth)
+        t = NetworkTransport(host, user, profile=spec['profile'], port=port, known_hosts=known, legacy=d['legacy'], command_timeout=timeout,
+                             subject=d.get('name'), **auth)
         return t, t.run
     auth.pop('enable_password', None)
     t = DirectTransport(host=host, user=_login(user, spec), port=port, known_hosts=known, isolated=True, strict='password' in auth, legacy=d['legacy'],
-                        posix=spec['transport'] == 'sh', **auth)
+                        posix=spec['transport'] == 'sh', subject_type='device' if d.get('name') else None, subject=d.get('name'), **auth)
     return t, lambda c, timeout=timeout: t.run(c, timeout=timeout)
 
 

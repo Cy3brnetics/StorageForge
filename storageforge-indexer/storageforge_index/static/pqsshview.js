@@ -33,12 +33,17 @@ async function pqStepped(path, opts) {
   }
 }
 
+/* An exception whose address other machines without one share does not reach a script that runs on a host: such a script cannot see the port. */
+const pqSharedText = (shared) => (shared && shared.length
+  ? `Its address is shared with ${shared.join(', ')}, which has no exception: a script that runs on a host and reaches that address stays post-quantum only.` : '');
+
 /* What a line says: "Key exchange: post-quantum (mlkem768x25519-sha256)", "classical only: exception granted by … on …: reason", … */
 function pqLineText(st) {
   if (!st) return 'Key exchange: not checked yet';
   const ex = st.exception;
   if (st.status === 'pq') return `Key exchange: post-quantum (${st.kex})${st.still_classical && st.policy === 'strict' ? ' · still offers classical too' : ''}`;
-  if (st.status === 'exception' && ex) return `Key exchange: classical only (${st.kex}): exception granted by ${ex.granted_by} on ${pqDay(ex.granted_at)}${ex.expires_at ? `, until ${pqDay(ex.expires_at)}` : ''}: ${ex.reason}`;
+  if (st.status === 'exception' && ex) return `Key exchange: classical only (${st.kex}): exception granted by ${ex.granted_by} on ${pqDay(ex.granted_at)}${ex.expires_at ? `, until ${pqDay(ex.expires_at)}` : ''}: ${ex.reason}`
+    + (st.shared_with && st.shared_with.length ? ` · ${pqSharedText(st.shared_with)}` : '');
   if (st.status === 'classical') return `Key exchange: classical only (${st.kex}): allowed by the prefer policy, and flagged`;
   if (st.status === 'refused') return 'Key exchange: classical only: refused (no exception)';
   const err = st.offer && st.offer.error;
@@ -112,7 +117,8 @@ async function pqPolicyCard(reload) {
     try { await pqStepped('/api/crypto/ssh/policy', pqJSON('PUT', { mode: modeSel.value })); again(); } catch (err) { fail(err); }
   }, 'btn sm pri') : null;
   const exRows = (o.exceptions || []).map((ex) => sfNode('tr', {},
-    sfNode('td', {}, ex.subject_type), sfNode('td', {}, sfNode('code', {}, ex.subject)), sfNode('td', {}, ex.reason),
+    sfNode('td', {}, ex.subject_type), sfNode('td', {}, sfNode('code', {}, ex.subject)),
+    sfNode('td', {}, ex.reason, ex.shared_with && ex.shared_with.length ? pqT('div', pqSharedText(ex.shared_with), 'st-warn small') : ''),
     sfNode('td', {}, `${ex.granted_by}, ${pqDay(ex.granted_at)}`),
     sfNode('td', ex.expired ? { class: 'st-failed' } : {}, ex.expires_at ? `${ex.expired ? 'expired ' : ''}${pqDay(ex.expires_at)}` : 'no expiry'),
     sfNode('td', {}, manage ? pqBtn('Remove', async () => {
@@ -127,10 +133,11 @@ async function pqPolicyCard(reload) {
   const summary = Object.entries(counts).map(([k, n]) => `${n} ${PQ_STATUS[k] || k}`).join(' · ');
   let add = null;
   if (manage) {
-    const type = sfNode('select', { 'aria-label': 'Kind' }, new Option('Host', 'host'), new Option('Network device', 'device'));
-    const name = sfNode('input', { type: 'text', placeholder: 'host or device name', 'aria-label': 'Host or device name' });
+    const type = sfNode('select', { 'aria-label': 'Kind' }, new Option('Host', 'host'), new Option('Network device', 'device'),
+      new Option('Address of a host not scanned yet', 'address'));
+    const name = sfNode('input', { type: 'text', placeholder: 'host or device name, or an IP or DNS name', 'aria-label': 'Host or device name, or address' });
     add = sfNode('div', { class: 'row wrap' }, type, name, pqBtn('Grant exception…', () => {
-      if (!name.value.trim()) { fail(new Error('name a host or device')); return; }
+      if (!name.value.trim()) { fail(new Error('name a host or device, or give an address')); return; }
       add.after(pqGrantForm(type.value, name.value.trim(), again));
     }, 'btn sm'));
   }
@@ -141,7 +148,9 @@ async function pqPolicyCard(reload) {
     sfNode('div', { class: 'row wrap' }, modeSel, save, msg),
     summary ? pqT('p', summary, 'small') : null,
     pqT('h4', 'Exceptions'),
-    pqT('p', 'A host or device with an exception is reached with post-quantum key exchange first, then classical. A reason is required.', 'muted small'),
+    pqT('p', 'A host or device with an exception is reached with post-quantum key exchange first, then classical. A reason is required. '
+      + 'A host StorageForge has not scanned yet takes one for its address, which becomes the host\'s at its first scan. Where machines share an '
+      + 'address and port, an exception widens it only when every one of them has one.', 'muted small'),
     exTable, add);
 }
 

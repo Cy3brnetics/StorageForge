@@ -195,6 +195,8 @@ def sudo_run(db, conn, host: str, make_script, password: str, admin_user: str | 
     with, for hosts that take no SSH passwords: the password is then only sudo's."""
     if not password:
         raise ValueError('a sudo password is required')
+    from .pqpolicy import host_named
+    named = host_named(conn, host)        # the host's own exception decides its key exchange, not whatever shares its address
     host = connect_address(conn, host)
     with Vault(db, conn).unlock() as v:
         try:
@@ -232,7 +234,8 @@ def sudo_run(db, conn, host: str, make_script, password: str, admin_user: str | 
     work = Path(tempfile.mkdtemp(prefix='grant-', dir=runtime_dir()))
     try:
         from . import pqpolicy
-        argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), *pqpolicy.kex_args(conn, host, port), '-o', 'StrictHostKeyChecking=yes',
+        kex = pqpolicy.kex_args(conn, host, port, subject_type='host' if named else None, subject=named)
+        argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), *kex, '-o', 'StrictHostKeyChecking=yes',
                 '-o', f'UserKnownHostsFile={known_hosts_path()}', '-o', 'GlobalKnownHostsFile=/dev/null',
                 *PASSWORD_AUTH_OPTS, '-o', 'ConnectTimeout=10', f'{admin_user}@{host}', sudo]
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(work), **askpass_env(password)}

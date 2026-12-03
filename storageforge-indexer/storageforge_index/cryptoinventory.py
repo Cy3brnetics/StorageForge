@@ -245,11 +245,15 @@ def _ssh(conn) -> list[dict]:
     for ex in o['exceptions']:
         if ex['expired']:
             continue
-        who = 'host' if ex['subject_type'] == 'host' else 'device'
-        out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH', f'{who} {ex["subject"]}: key exchange exception',
+        who = ex['subject_type']
+        shared = (f' Its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that runs on a host and '
+                  'reaches that address stays post-quantum only.' if ex.get('shared_with') else '')
+        out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
+                       f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
                        'classical after post-quantum', 'classical-exception',
-                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}',
-                       **{who: ex['subject']}))
+                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
+                       + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
+                       **({who: ex['subject']} if who in ('host', 'device') else {})))
     remedy = pqpolicy.REMEDY
     for st in o['subjects']:
         t, name = st['subject_type'], st['subject']

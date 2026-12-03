@@ -179,7 +179,8 @@ class CliSession:
                 said = self.scrub(self._clean(bytes(raw))).strip()[-300:]
                 from . import pqpolicy      # ssh refused over key exchange: say what to do, and record the device's offer
                 # all of what ssh said, not the 300 characters shown: a legacy device's offer is longer, and the refusal starts before it
-                pq = pqpolicy.note_refusal(self.scrub(self._clean(bytes(raw)))[-8000:], self.host, getattr(self, 'port', None))
+                pq = pqpolicy.note_refusal(self.scrub(self._clean(bytes(raw)))[-8000:], self.host, getattr(self, 'port', None),
+                                           subject_type='device' if getattr(self, 'subject', None) else None, subject=getattr(self, 'subject', None))
                 raise RemoteError(pq or f'{self.host}: the connection ended during {self.scrub(what)}' + (f': {said}' if said else '')) from None
             if not chunk:
                 continue
@@ -265,11 +266,13 @@ class NetworkTransport(CliSession):
     """ssh -tt, for a device that gives a shell and no way to run a single command. A password goes through SSH_ASKPASS and only to a host key already pinned."""
 
     def __init__(self, host: str, user: str, profile: str = 'generic', port: int = 22, password: str | None = None, agent_sock: str | None = None, key: str | None = None,
-                 known_hosts: str | None = None, legacy: bool = False, connect_timeout: int = 10, command_timeout: int = 120, enable_password: str | None = None):
+                 known_hosts: str | None = None, legacy: bool = False, connect_timeout: int = 10, command_timeout: int = 120, enable_password: str | None = None,
+                 subject: str | None = None):
         super().__init__(host, profile, (password, enable_password), command_timeout)
         self.user, self.port, self.known_hosts, self.legacy = user, port, known_hosts, legacy
         from . import pqpolicy          # the key exchange this device may use: post-quantum, or classical too with an exception
-        kex = pqpolicy.kex_args(None, host, port, extra=LEGACY_KEX if legacy else ())
+        self.subject = subject          # the device's name, when the caller knows it: its own exception decides
+        kex = pqpolicy.kex_args(None, host, port, subject_type='device' if subject else None, subject=subject, extra=LEGACY_KEX if legacy else ())
         self._work = tempfile.mkdtemp(prefix='sfnet-ssh-')
         argv = ['ssh', '-F', '/dev/null', '-tt', '-p', str(port), '-o', f'ConnectTimeout={connect_timeout}', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
                 '-o', 'StrictHostKeyChecking=' + ('yes' if password else 'accept-new'), '-o', 'LogLevel=ERROR']

@@ -11,8 +11,9 @@ import time
 import unittest
 from unittest import mock
 
-from storageforge_index import pqpolicy, security, steps_pqssh
-from test_wave_pqssh import OPENSSH_10, STRICT, Db, FakeServer, calls, kexinit_packet
+from storageforge_index import cryptoinventory, pqpolicy, remote, security, steps_pqssh
+from storageforge_index.scanner import ScanOptions, scan_host
+from test_wave_pqssh import OPENSSH_10, PREFER, REFUSAL, STRICT, Db, FakeServer, calls, kexinit_packet
 
 CLASSICAL = ['curve25519-sha256', 'ecdh-sha2-nistp256']
 PQ = ['mlkem768x25519-sha256', 'curve25519-sha256']
@@ -123,6 +124,168 @@ class CurrentPort(Db):
         pqpolicy.record(self.conn, 'host', 'nas', 22, '10.0.0.5', PQ, now=1000)
         pqpolicy.probe_subject(self.conn, 'host', 'nas', timeout=1)
         self.assertEqual(sorted(r['port'] for r in pqpolicy.offers(self.conn, 'host', 'nas')), sorted([22, s.port]))
+
+
+
+class SharedAddress(Db):
+    """downgrade-2, ssh-1: one exception covers one machine. Two hosts behind one address on different ports (a and b at gw.example), and a
+    host and a device at one address and port (nas and the device dev at 10.0.0.5:22)."""
+
+    def setUp(self):
+        super().setUp()
+        self.use()
+        for name, port in (('a', 2201), ('b', 2202)):
+            self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES (:n, 'gw.example', :p, 'scan', '{}')",
+                              {'n': name, 'p': port})
+        self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                             VALUES ('dev', 'routeros', '10.0.0.5', 22, 'default', 'admin', 0, 'test', 1)""")
+
+    def transport(self, host, port, **kw):
+        t = remote.Transport(host=host, port=port, **kw)
+        self.addCleanup(t.close)
+        return t.kex_opts()
+
+    def test_an_exception_for_one_host_leaves_the_other_port_strict(self):
+        pqpolicy.grant(self.conn, 'host', 'a', 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.kex_args(None, 'gw.example', 2201), ['-o', PREFER])
+        self.assertEqual(pqpolicy.kex_args(None, 'gw.example', 2202), ['-o', STRICT])
+        self.assertEqual(self.transport('gw.example', 2202), ['-o', STRICT])
+        self.assertEqual(self.transport('gw.example', 2201), ['-o', PREFER])
+        # a script cannot see the port: the shared address stays out of SF_KEX_PREFER, the name goes in
+        self.assertEqual(pqpolicy.prefer_names(self.conn), ['a'])
+        d = pqpolicy.decision_for(self.conn, 'gw.example')
+        self.assertEqual((d['mode'], d['why'], d['without']), ('strict', 'shared', ['host b']))
+        ex, = pqpolicy.exceptions(self.conn)
+        self.assertEqual(ex['shared_with'], ['host b'])
+        self.assertEqual(pqpolicy.subject_state(self.conn, 'host', 'a')['shared_with'], ['host b'])
+        self.assertIsNone(pqpolicy.subject_state(self.conn, 'host', 'b')['exception'])
+
+    def test_both_with_an_exception_widen_the_address_until_the_earliest_expiry(self):
+        now = int(time.time())
+        pqpolicy.grant(self.conn, 'host', 'a', 'old appliance', 'gabe', days=10, now=now)
+        pqpolicy.grant(self.conn, 'host', 'b', 'old appliance too', 'gabe', days=30, now=now)
+        self.assertEqual(dict(pqpolicy.prefer_entries(self.conn)), {'a': now + 10 * 86400, 'b': now + 30 * 86400, 'gw.example': now + 10 * 86400})
+        d = pqpolicy.decision_for(self.conn, 'gw.example')
+        self.assertEqual((d['mode'], d['why'], d['until']), ('prefer', 'exception', now + 10 * 86400))
+        pqpolicy.revoke(self.conn, 'host', 'a')
+        pqpolicy.grant(self.conn, 'host', 'a', 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.decision_for(self.conn, 'gw.example')['until'], now + 30 * 86400, 'None only when none has an expiry')
+        self.assertEqual(pqpolicy.exceptions(self.conn)[0]['shared_with'], [])
+
+    def test_a_host_and_a_device_on_one_address_and_port(self):
+        pqpolicy.grant(self.conn, 'host', 'nas', 'QNAP firmware 5.1', 'gabe')
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.5', 22), ['-o', STRICT], 'the device at the same address has no exception')
+        d = pqpolicy.decision_for(self.conn, '10.0.0.5', port=22)
+        self.assertEqual((d['why'], d['without']), ('shared', ['device dev']))
+        # a caller that knows the machine names it, and its own exception decides
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.5', 22, subject_type='host', subject='nas'), ['-o', PREFER])
+        self.assertEqual(self.transport('10.0.0.5', 22, subject_type='host', subject='nas'), ['-o', PREFER])
+        self.assertEqual(self.transport('10.0.0.5', 22, subject_type='device', subject='dev'), ['-o', STRICT])
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.9', 22), ['-o', STRICT], 'another machine keeps strict')
+        st = pqpolicy.subject_state(self.conn, 'host', 'nas')
+        self.assertEqual((st['shared'], st['shared_with']), (['device dev'], ['device dev']))
+        self.assertNotIn('10.0.0.5', pqpolicy.prefer_names(self.conn))
+        msg = pqpolicy.note_refusal(REFUSAL.format(addr='10.0.0.5'), '10.0.0.5', 22, self.conn)
+        self.assertIn('10.0.0.5 port 22 is also where device dev is reached, with no exception', msg)
+        # the plan check says the exception cannot reach a host-run script
+        level, text = pqpolicy.plan_item(self.conn, 'nas', 'the source')
+        self.assertEqual(level, 'crit')
+        self.assertIn('shared with device dev', text)
+
+    def test_the_named_callers_pass_the_machine(self):
+        """runner and deploy name the host they reach: with a device at its address, the host's own exception still decides."""
+        from storageforge_index import deploy, runner
+        pqpolicy.grant(self.conn, 'host', 'nas', 'QNAP firmware 5.1', 'gabe')
+        seen = []
+
+        class Seen(remote.Transport):
+            def __post_init__(inner):
+                super().__post_init__()
+                seen.append((inner.subject_type, inner.subject, inner.kex_opts()))
+                raise RuntimeError('stop here')
+        for mod in (runner, deploy):
+            self.assertIs(getattr(mod, 'Transport'), remote.Transport)
+        with mock.patch.object(runner, 'Transport', Seen), mock.patch.object(runner, 'Vault') as v:
+            v.return_value.unlock.return_value.__enter__.return_value.resolve.return_value = mock.Mock(user='scan', port=22, key_id=1, fingerprint='f')
+            with mock.patch.object(runner, 'ephemeral_agent'), mock.patch.object(runner, 'AuditLog'), \
+                    mock.patch('storageforge_index.sshcerts.login_options'), self.assertRaises(RuntimeError):
+                runner.scan_via_vault(self.db, 'nas', ScanOptions(), actor='test')
+        self.assertEqual(seen, [('host', 'nas', ['-o', PREFER])])
+
+
+class AddressException(Db):
+    """ssh-6, upgrade-5: a host StorageForge has not scanned yet takes an exception for its address, which becomes the host's at its first
+    scan, with who, when, why and until kept."""
+
+    def test_an_unknown_address_takes_an_exception_and_a_known_one_does_not(self):
+        self.use()
+        with self.assertRaisesRegex(ValueError, 'type address'):
+            pqpolicy.grant(self.conn, 'host', '10.0.0.20', 'Debian 11 NAS', 'gabe')
+        with self.assertRaisesRegex(ValueError, 'host nas is reached: grant the exception to it by name'):
+            pqpolicy.grant(self.conn, 'address', '10.0.0.5', 'nas again', 'gabe')
+        with self.assertRaisesRegex(ValueError, 'device sw is reached'):
+            pqpolicy.grant(self.conn, 'address', '10.0.0.9', 'the switch', 'gabe')
+        for bad in ('10.0.0.*', '10.0.0.0/24', 'two names'):
+            with self.assertRaisesRegex(ValueError, 'no wildcard'):
+                pqpolicy.grant(self.conn, 'address', bad, 'a range', 'gabe')
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.20', 22), ['-o', STRICT])
+        ex = pqpolicy.grant(self.conn, 'address', '[10.0.0.20]', 'Debian 11 NAS, upgrade booked', 'gabe', days=7)
+        self.assertEqual((ex['subject_type'], ex['subject']), ('address', '10.0.0.20'))
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.20', 22), ['-o', PREFER])
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.21', 22), ['-o', STRICT])
+        self.assertEqual(pqpolicy.prefer_names(self.conn), ['10.0.0.20'])
+        r, = [r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'] == 'ssh-kex-exception:address:10.0.0.20']
+        self.assertEqual(r['status'], 'classical-exception')
+        self.assertIn('becomes the host', r['detail'])
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', '10.0.0.20')['reason'], 'Debian 11 NAS, upgrade booked')
+
+    def test_the_first_scan_makes_it_the_hosts(self):
+        self.use()
+        with FakeServer(b'SSH-2.0-OpenSSH_8.4\r\n' + kexinit_packet(CLASSICAL)) as srv:
+            pqpolicy.note_refusal(REFUSAL.format(addr='127.0.0.1').replace('port 22', f'port {srv.port}'), '127.0.0.1', srv.port, self.conn)
+            self.assertEqual([r['subject_type'] for r in pqpolicy.overview(self.conn)['unmatched']], ['address'])
+            granted = pqpolicy.grant(self.conn, 'address', '127.0.0.1', 'Debian 11 NAS, upgrade booked', 'gabe', days=7)
+            self.assertEqual(pqpolicy.kex_args(None, '127.0.0.1', srv.port), ['-o', PREFER])
+
+            class Here(remote.Transport):          # a scan of this machine, as if over SSH to 127.0.0.1
+                def argv(inner, script):
+                    return ['/bin/sh', '-c', script]
+            root = self.tmp / 'tree'
+            root.mkdir()
+            (root / 'f').write_text('x')
+            t = Here(host='127.0.0.1', port=srv.port)
+            self.addCleanup(t.close)
+            result = scan_host(self.db, t, ScanOptions(roots=[str(root)], include_tmpfs=True), log=lambda _: None)
+        name = result['host']
+        moved = result['kex_exception_moved']
+        self.assertEqual((moved['address'], moved['host'], moved['kept_own']), ('127.0.0.1', name, False))
+        ex = pqpolicy.exception_of(self.conn, 'host', name)
+        self.assertEqual({k: ex[k] for k in ('reason', 'granted_by', 'granted_at', 'expires_at')},
+                         {k: granted[k] for k in ('reason', 'granted_by', 'granted_at', 'expires_at')})
+        self.assertEqual([e['subject_type'] for e in pqpolicy.exceptions(self.conn)], ['host'])
+        self.assertEqual(pqpolicy.moved_detail(moved)['granted_by'], 'gabe')
+        self.assertEqual(pqpolicy.kex_args(None, '127.0.0.1', srv.port), ['-o', PREFER], 'still reached, now under the host')
+        self.assertEqual(pqpolicy.subject_state(self.conn, 'host', name)['status'], 'exception')
+        self.assertEqual(pqpolicy.overview(self.conn)['unmatched'], [])
+
+    def test_the_step_check_says_to_grant_a_temporary_exception_first(self):
+        said = []
+
+        def check():
+            said.clear()
+            steps_pqssh._check(self.conn, None, {'name': 'old'}, {'mode': 'pq-only', 'state': 'present', 'rollback': '10'},
+                               lambda lvl, t: said.append((lvl, t)))
+            return [t for lvl, t in said if lvl == 'crit']
+        self.assertEqual(check(), [], 'never probed: nothing to say')
+        pqpolicy.record(self.conn, 'host', 'old', 22, '10.0.0.6', CLASSICAL, 'SSH-2.0-OpenSSH_8.7')
+        crit, = check()
+        self.assertIn('grant it a temporary exception first, and remove it once the step has run', crit)
+        pqpolicy.grant(self.conn, 'host', 'old', 'until the ssh-pq-kex step has run', 'gabe', days=1)
+        self.assertEqual(check(), [])
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
+        self.assertEqual(check(), [])
+        self.assertIn('grant a temporary exception first', pqpolicy.REMEDY)
 
 
 if __name__ == '__main__':

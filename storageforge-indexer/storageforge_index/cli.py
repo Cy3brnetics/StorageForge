@@ -122,6 +122,8 @@ def _audit_plain_scan(db, host, key, result):
     """Scans with --key or --local still land in the audit log (HMAC-chained when the vault unlocks)."""
     from .graph import rebuild_host
     from .vault import AuditLog, Vault, VaultError, actor_name
+    from .pqpolicy import moved_detail
+    moved = result.get('kex_exception_moved')
     conn = db.connect()
     try:
         try:
@@ -129,9 +131,13 @@ def _audit_plain_scan(db, host, key, result):
                 AuditLog(db, conn, v.audit_key).append(actor_name(), 'ssh.scan', 'ok' if result['status'] == 'ok' else 'failed',
                                                        host, None, {'key_file': key, 'scan_id': result['scan_id'],
                                                                     'entries': result['entries']})
+                if moved:
+                    AuditLog(db, conn, v.audit_key).append(actor_name(), 'crypto.ssh_kex.exception_moved', 'ok', result['host'], None, moved_detail(moved))
         except VaultError:
             AuditLog(db, conn, None).append(actor_name(), 'ssh.scan', 'ok' if result['status'] == 'ok' else 'failed',
                                             host, None, {'key_file': key, 'scan_id': result['scan_id'], 'entries': result['entries']})
+            if moved:
+                AuditLog(db, conn, None).append(actor_name(), 'crypto.ssh_kex.exception_moved', 'ok', result['host'], None, moved_detail(moved))
         rebuild_host(db, conn, result['host'])
     finally:
         conn.close()
@@ -262,7 +268,13 @@ def _pq_line(st: dict) -> str:
             'refused': 'classical only: refused (no exception)', 'classical': f'classical only, allowed by the prefer policy ({st.get("kex")})',
             'unknown': 'unknown (not probed, or the probe failed)'}[st['status']]
     err = (st.get('offer') or {}).get('error')
-    return f'{st["subject_type"]:<6} {st["subject"]:<28} {what}  [checked {when}]' + (f'  {err}' if err and st['status'] == 'unknown' else '')
+    shared = f'  {_pq_shared(st)}' if st.get('exception') and st.get('shared_with') else ''
+    return f'{st["subject_type"]:<6} {st["subject"]:<28} {what}  [checked {when}]' + (f'  {err}' if err and st['status'] == 'unknown' else '') + shared
+
+
+def _pq_shared(ex: dict) -> str:
+    return (f'its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that runs on a host and '
+            'reaches that address stays post-quantum only')
 
 
 def _inventory_text(inv: dict) -> str:
@@ -305,13 +317,15 @@ def cmd_crypto(args) -> int:
                     print(f'SSH key exchange policy: {before}')
                 return 0
             if c == 'exceptions':
-                t = 'device' if args.device else 'host'
+                t = 'device' if args.device else 'address' if getattr(args, 'address', False) else 'host'
                 if args.ex_cmd == 'add':
                     ex = pqpolicy.grant(conn, t, args.subject, args.reason, actor_name(), args.days)
                     _pq_audit(db, conn, 'crypto.ssh_kex.exception', ex['subject'] if t == 'host' else None,
                               {'type': t, 'subject': ex['subject'], 'reason': ex['reason'], 'expires_at': ex['expires_at']})
                     until = time.strftime('%Y-%m-%d', time.localtime(ex['expires_at'])) if ex['expires_at'] else 'no expiry'
                     print(f'{t} {ex["subject"]}: classical key exchange allowed ({until}): {ex["reason"]}')
+                    if ex.get('shared_with'):
+                        print(_pq_shared(ex), file=sys.stderr)
                     return 0
                 if args.ex_cmd == 'remove':
                     gone = pqpolicy.revoke(conn, t, args.subject)
@@ -327,8 +341,10 @@ def cmd_crypto(args) -> int:
                     print('No key exchange exceptions.', file=sys.stderr)
                 for ex in rows:
                     until = time.strftime('%Y-%m-%d', time.localtime(ex['expires_at'])) if ex['expires_at'] else 'no expiry'
-                    print(f'{ex["subject_type"]:<6} {ex["subject"]:<28} {"EXPIRED " if ex["expired"] else ""}{until}  '
+                    print(f'{ex["subject_type"]:<7} {ex["subject"]:<28} {"EXPIRED " if ex["expired"] else ""}{until}  '
                           f'by {ex["granted_by"]} on {time.strftime("%Y-%m-%d", time.localtime(ex["granted_at"]))}: {ex["reason"]}')
+                    if ex.get('shared_with'):
+                        print(f'{"":<8}{_pq_shared(ex)}')
                 return 0
             if c == 'probe':
                 t = 'device' if args.device else 'host'
@@ -2586,7 +2602,7 @@ def build_parser() -> argparse.ArgumentParser:
     c1 = crs.add_parser('ssh-policy', help='show or set the policy: strict (post-quantum only, the default) or prefer (post-quantum first)')
     c1.add_argument('mode', nargs='?', choices=('strict', 'prefer'))
     c2 = crs.add_parser('exceptions', help='hosts and devices allowed classical key exchange under the strict policy')
-    c2.set_defaults(ex_cmd='list', device=False)
+    c2.set_defaults(ex_cmd='list', device=False, address=False)
     c2s = c2.add_subparsers(dest='ex_cmd')
     c2s.add_parser('list', help='every exception, with who granted it, when and why (the default)')
     c2a = c2s.add_parser('add', help='allow classical key exchange to one host or device, after post-quantum')
@@ -2594,9 +2610,12 @@ def build_parser() -> argparse.ArgumentParser:
     c2a.add_argument('--reason', required=True, help='why: kept with the exception and in the audit log')
     c2a.add_argument('--days', type=int, help='the exception ends after this many days (default: no expiry)')
     c2a.add_argument('--device', action='store_true', help='HOST names a network device')
+    c2a.add_argument('--address', action='store_true', help='HOST is the IP or DNS name of a host not scanned yet: the exception becomes '
+                                                              "that host's at its first scan")
     c2r = c2s.add_parser('remove', help='remove the exception of one host or device')
     c2r.add_argument('subject', metavar='HOST')
     c2r.add_argument('--device', action='store_true', help='HOST names a network device')
+    c2r.add_argument('--address', action='store_true', help='HOST is an address exception (a host not scanned yet)')
     c3 = crs.add_parser('probe', help="read each host's key exchange offer from its SSH server, without logging in; exit 1 if one is refused")
     c3.add_argument('subjects', nargs='*', metavar='HOST')
     c3.add_argument('--all', action='store_true', help='every host and network device')

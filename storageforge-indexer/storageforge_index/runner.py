@@ -152,7 +152,7 @@ def checksum_catchup(db: Database, host_id: int, hostname: str, opts: ScanOption
                     with sshcerts.login_options(vault, address=address, binding=b, purpose='scan', actor=actor, audit_log=audit) as cert, \
                             ephemeral_agent(_for_scans(vault.decrypt_key(b.key_id))) as sock:
                         t = Transport(host=address, user=b.user, port=b.port, agent_sock=sock, extra_opts=cert,
-                                      known_hosts=str(known_hosts_path()), isolated=True)
+                                      known_hosts=str(known_hosts_path()), isolated=True, subject_type='host', subject=other)
                         t.signing = for_scan(conn, address, b.port, str(known_hosts_path()))
                         n = checksum_pass(db, conn, t, other_id, opts.checksum_min_size, opts.nice, like_host=host_id)
                 except Exception as exc:
@@ -184,6 +184,8 @@ def scan_via_vault(db: Database, host: str, opts: ScanOptions, actor: str | None
     try:
         if conn.scalar('SELECT count(*) FROM network_devices WHERE lower(name) = lower(:h) OR address = :h', {'h': host}):
             raise ValueError(f'{host} is a network device: it has no filesystem to scan. Read it from the management planner')
+        from .pqpolicy import host_named
+        named = host_named(conn, host)          # a host StorageForge knows: its own exception decides, not its address's
         host = connect_address(conn, host)
         with Vault(db, conn).unlock() as vault:
             audit = AuditLog(db, conn, vault.audit_key)
@@ -208,7 +210,7 @@ def scan_via_vault(db: Database, host: str, opts: ScanOptions, actor: str | None
                 with sshcerts.login_options(vault, address=host, binding=b, purpose='scan', actor=actor, audit_log=audit) as cert, \
                         ephemeral_agent(_for_scans(vault.decrypt_key(b.key_id))) as sock:
                     t = Transport(host=host, user=b.user, port=b.port, agent_sock=sock, extra_opts=cert,
-                                  known_hosts=str(known_hosts_path()), isolated=True)
+                                  known_hosts=str(known_hosts_path()), isolated=True, subject_type='host' if named else None, subject=named)
                     from .scansign import for_scan
                     t.signing = for_scan(conn, host, b.port, str(known_hosts_path()))      # every payload signed on the host, checked here
                     kw = {'log': log} if log else {}
@@ -224,6 +226,9 @@ def scan_via_vault(db: Database, host: str, opts: ScanOptions, actor: str | None
                 audit.append(actor, f'ssh.{action}', 'ok' if result['status'] == 'ok' else 'failed', host, b.fingerprint,
                              {k: result[k] for k in ('scan_id', 'status', 'entries', 'added', 'modified', 'deleted',
                                                     'read_errors', 'failed')} | {'seconds': round(time.time() - started, 1)})
+                if result.get('kex_exception_moved'):
+                    from .pqpolicy import moved_detail
+                    audit.append(actor, 'crypto.ssh_kex.exception_moved', 'ok', result['host'], None, moved_detail(result['kex_exception_moved']))
                 if rebuild_graph:
                     from .graph import rebuild_host
                     rebuild_host(db, conn, result['host'])

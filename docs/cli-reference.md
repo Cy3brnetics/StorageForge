@@ -172,9 +172,9 @@ Both report commands also take `--title`, `--as-of YYYY-MM-DD`, `--kwh-price`, `
 | :--- | :--- |
 | `crypto [status]` | the policy, the key exchange this controller's ssh offers, and each host's and device's state from its last probe; exit 1 when one is refused |
 | `crypto ssh-policy [strict\|prefer]` | show or set the policy. `strict` (the default): post-quantum key exchange only, except to a host or device with an exception. `prefer`: post-quantum first, then classical, for every host |
-| `crypto exceptions [list]` | every exception, with who granted it, when, until when and why |
-| `crypto exceptions add HOST --reason TEXT [--days N] [--device]` | allow classical key exchange to one host (or network device, with `--device`), after post-quantum, under the strict policy. The reason is required; without `--days` it does not expire. Granting again replaces it |
-| `crypto exceptions remove HOST [--device]` | remove it; exit 1 when there was none |
+| `crypto exceptions [list]` | every exception, with who granted it, when, until when and why, and a line under one whose address machines without an exception share (a script that runs on a host then stays post-quantum only to that address) |
+| `crypto exceptions add HOST --reason TEXT [--days N] [--device\|--address]` | allow classical key exchange to one host (or network device, with `--device`), after post-quantum, under the strict policy. `--address`: HOST is the IP or DNS name of a host not scanned yet; refused for an address a known host or device is reached at, and it becomes the host's exception at its first scan. The reason is required; without `--days` it does not expire. Granting again replaces it |
+| `crypto exceptions remove HOST [--device\|--address]` | remove it; exit 1 when there was none |
 | `crypto probe HOST... [--device]`, `crypto probe --all` | read each SSH server's key exchange offer now, without logging in, and store it; exit 1 when one is refused or could not be read |
 | `crypto inventory [--json]` | the crypto inventory: every use of public-key crypto and the symmetric crypto beside it, each `pq`, `hybrid`, `classical-exception`, `classical-no-pq` or `needs-action`, the counts first and the fix under each row that needs action. `--json` prints what `GET /api/crypto/inventory` gives. It reads what is recorded and opens no connection to a host. See [Crypto inventory](security.md#crypto-inventory) |
 
