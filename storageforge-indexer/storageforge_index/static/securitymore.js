@@ -175,6 +175,11 @@ SEC_MORE.playbooks = async function secPlaybooks() {
   const name = secInput('Name'), trig = el('select', { 'aria-label': 'When' }, ...Object.entries(d.triggers).map(([k, v]) => new Option(v, k))), host = secInput('every host, or nas-*'), path = secInput('under this path');
   const mode = el('select', { 'aria-label': 'How' }, new Option('Say what it would do, and do nothing', 'dry_run'), new Option('Ask a person first', 'confirm'), new Option('Do it by itself', 'live'));
   const acts = Object.entries(d.actions).map(([k, v]) => { const c = el('input', { type: 'checkbox' }); c.value = k; return el('label', { class: 'small' }, c, ` ${v}`); });
+  // These events name files and nothing else (secplus.event_fields), so a pid or a client is never taken from what the host saw.
+  const fileOnly = ['falco_crit', 'falco_warn', 'aide_changed', 'entropy_flagged'], trigHint = text('p', '', 'muted small');
+  const syncHint = () => { trigHint.textContent = fileOnly.includes(trig.value) ? 'This event names files only: a path condition matches any of them, and stopping a process or dropping a client has nothing to act on.' : ''; };
+  trig.addEventListener('change', syncHint);
+  syncHint();
   const flow = [];
   const builderPreview = el('div', { class: 'row wrap' });
   const renderFlow = () => {
@@ -192,6 +197,7 @@ SEC_MORE.playbooks = async function secPlaybooks() {
     if (!t) return;
     name.value = t.name;
     trig.value = t.trigger;
+    syncHint();
     mode.value = t.mode;
     flow.length = 0; flow.push(...t.actions);
     acts.forEach((l) => { l.firstChild.checked = t.actions.includes(l.firstChild.value); });
@@ -202,7 +208,7 @@ SEC_MORE.playbooks = async function secPlaybooks() {
     d.pending.length ? secCard('Waiting for you', secTable(['Playbook', 'Host', 'Why', 'It would', ''], d.pending.map((r) => [r.playbook, r.host, r.summary, (r.actions || []).join(', '), emergency ? el('div', { class: 'row wrap' }, button('Do it', () => secSave(`/api/security/playbooks/runs/${r.id}`, { confirm: true }, out, () => secRender()), 'btn sm danger'), button('Dismiss', () => secSave(`/api/security/playbooks/runs/${r.id}`, { confirm: false }, out, () => secRender()), 'btn sm ghost')) : '']))) : '',
     secCard('Playbooks', text('p', 'If this happens, do that. New ones say what they would do and do nothing: watch one for a while before letting it act. These run from StorageForge, so they need it up and the host reachable. An armed sentinel acts on the host by itself, with neither.', 'muted small'),
       d.playbooks.length ? secTable(['Name', 'When', 'Then', 'How', ''], d.playbooks.map((p) => [p.name, d.triggers[p.trigger], p.actions.map((a) => d.actions[a]).join(', '), p.dry_run ? 'only says' : p.conditions.confirm ? 'asks first' : 'by itself', emergency ? button('Remove', async () => { if (await secPost(`/api/security/playbooks/${p.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost') : ''])) : text('p', 'None.', 'muted'),
-      emergency ? el('div', { class: 'stack' }, (d.templates || []).length ? secField('Template', tpl) : '', el('div', { class: 'sec-form' }, secField('Name', name), secField('When', trig), secField('On which hosts', host), secField('Under which path', path), secField('How', mode)), builderPreview, el('div', { class: 'row wrap' }, ...acts),
+      emergency ? el('div', { class: 'stack' }, (d.templates || []).length ? secField('Template', tpl) : '', el('div', { class: 'sec-form' }, secField('Name', name), secField('When', trig), secField('On which hosts', host), secField('Under which path', path), secField('How', mode)), trigHint, builderPreview, el('div', { class: 'row wrap' }, ...acts),
         button('Save', () => secSave('/api/security/playbooks', { name: name.value.trim(), trigger: trig.value, mode: mode.value === 'confirm' ? 'confirm' : mode.value, conditions: { host: host.value.trim(), path: path.value.trim() }, actions: flow.length ? flow : acts.map((l) => l.firstChild).filter((c) => c.checked).map((c) => c.value) }, out, () => secRender()), 'btn sm pri')) : ''),
     await secRoutesCard(out),
     secCard('What they have done', d.runs.length ? secTable(['When', 'Playbook', 'Host', 'Outcome', 'Why'], d.runs.map((r) => [secWhen(r.at), r.playbook, r.host, secPill(r.outcome, r.outcome === 'failed' ? 'critical' : r.outcome === 'ran' ? 'secure' : 'unknown'), r.detail.summary]), 20) : text('p', 'Nothing yet.', 'muted')), out);

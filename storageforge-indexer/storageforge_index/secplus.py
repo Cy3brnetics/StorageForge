@@ -223,7 +223,9 @@ def _evaluate_threats(conn: Conn, host: str, data: dict, at: int):
                 parts.append(f'{len(sus_deleted)} deleted suspicious binary(ies)')
             summary = f'Live threat signs on {host}: ' + '; '.join(parts)
             top = (tmp_exe or sus_deleted)[0] if (tmp_exe or sus_deleted) else None
-            detail = f'path_b64={sx.b64(top["path"])};pid={top["pid"]};comm={top["comm"].replace(";", "_").replace("=", "_")}' if top else ';'.join(preload[:2] + uid0[:2])
+            # the preload lines and user names are what the host holds: escaped, they cannot pose as a pid, client or path field
+            detail = f'path_b64={sx.b64(top["path"])};pid={top["pid"]};comm={top["comm"].replace(";", "_").replace("=", "_")}' if top else \
+                ', '.join(str(x).replace(';', ',').replace('=', ':') for x in preload[:2] + uid0[:2])
             recent = conn.scalar(
                 "SELECT 1 FROM security_events WHERE lower(host) = lower(:h) AND kind = 'rootkit_suspect' AND acknowledged_at IS NULL AND summary = :s AND occurred_at > :t LIMIT 1",
                 {'h': host, 's': hostaction.clean_text(summary), 't': at - 3600},
@@ -238,7 +240,18 @@ def _evaluate_threats(conn: Conn, host: str, data: dict, at: int):
             alerts.set_setting(conn, akey, aide['last_at'], 'measure')
             uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'aide:{host.lower()}:{aide["last_at"]}'))
             security.record_event(conn, host, 'aide_changed', f'AIDE found filesystem changes on {host} (exit {aide["exit_code"]})',
-                                  '; '.join(aide.get('entries') or [])[:500], 'measure', aide['last_at'], uid)
+                                  aide_detail(aide.get('entries') or []), 'measure', aide['last_at'], uid)
+
+
+def aide_detail(entries: list[str], room: int = 4000) -> str:
+    """AIDE's report lines as a JSON list, as many whole lines as fit: a file name can hold '; ', so a joined string could not be
+    split back into the files it names (aide_paths)."""
+    kept: list[str] = []
+    for e in entries:
+        if len(json.dumps(kept + [e])) > room:
+            break
+        kept.append(e)
+    return json.dumps(kept)
 
 
 def kill_threat(db, conn: Conn, body: dict, actor: str) -> dict:
@@ -1398,32 +1411,56 @@ def delete_playbook(conn: Conn, playbook_id: int):
     conn.execute('DELETE FROM security_playbooks WHERE id = :i', {'i': playbook_id})
 
 
-def event_fields(detail: str) -> dict:
-    """The k=v;k=v fields of an event's detail. Playbooks act on them (ban a client, kill a pid), so a value the host observed
-    (a file name, a process name) must not be able to add a field: a JSON object detail (Falco) has none, the first of a key stands,
-    and a client or pid that is not an address or a number is dropped."""
-    out: dict = {}
+EVENT_KEYS = ('path_b64', 'client', 'pid', 'event', 'comm', 'sig', 'severity', 'dest', 'signature_id')
+
+
+def _only_paths(paths) -> dict:
+    """Absolute paths, each taken whole, as the only fields: a list of what the host saw can name files and nothing else."""
+    found = [p for p in (paths if isinstance(paths, list) else []) if isinstance(p, str) and p.startswith('/')][:100]
+    return {'path': found[0], 'paths': found} if found else {}
+
+
+def _json(s: str):
+    try:
+        return json.loads(s)
+    except ValueError:
+        return None
+
+
+def aide_paths(detail: str) -> list[str]:
+    """The paths of an aide_changed event. Its entries are AIDE report lines ('f   +  : /srv/x', 'changed: /etc/passwd'), and the
+    path is everything after the first ': /', spaces and all. Since 0.6.11 the entries are a JSON list; before, they were joined
+    with '; ', which a file name can hold too, so those are split as well as they can be."""
+    s = (detail or '').strip()
+    entries = _json(s) if s.startswith('[') else s.split('; ')
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        at = e.find(': /') if isinstance(e, str) else -1
+        if at >= 0:
+            out.append(e[at + 2:])
+    return out
+
+
+def event_fields(detail: str, kind: str = '') -> dict:
+    """The fields a playbook acts on (ban a client, kill a pid, quarantine a path), from an event's detail. A value the host observed
+    (a file name, a process name, an AIDE report line) must not be able to add a field. So the k=v;k=v pass only reads details
+    StorageForge wrote itself, with observed text base64'd or escaped, and there the first of a key stands and a client or pid that
+    is not an address or a number is dropped. What a host saw as plain text gives paths only, each taken whole: an aide_changed
+    report, a Falco alert (a JSON object, whose path alone is read) and entropy_flagged (a JSON list of flagged paths). 'paths' holds
+    every path an event names, and 'path' the first."""
     s = (detail or '').lstrip()
+    if kind == 'aide_changed':
+        return _only_paths(aide_paths(s))
     if s.startswith('{'):
-        return out
-    if s.startswith('['):       # entropy_flagged stores a JSON list of flagged paths (never pid/client)
-        try:
-            arr = json.loads(s)
-            if isinstance(arr, list) and arr and isinstance(arr[0], str) and arr[0].startswith('/'):
-                out['path'] = arr[0]
-        except Exception:
-            pass
-        return out
-    for part in (detail or '').split(';'):
+        d = _json(s)
+        return _only_paths([d.get('path')]) if isinstance(d, dict) else {}
+    if s.startswith('['):
+        return _only_paths(_json(s))
+    out: dict = {}
+    for part in s.split(';'):
         k, sep, v = part.partition('=')
-        if sep and k in ('path_b64', 'client', 'pid', 'event', 'comm', 'sig', 'severity', 'dest', 'signature_id') and k not in out:
+        if sep and k in EVENT_KEYS and k not in out:
             out[k] = v
-    if not out:                  # aide_changed stores '; '-joined paths (e.g. 'changed: /etc/passwd; ...')
-        for part in (detail or '').split(';'):
-            cand = part.strip().split()[-1] if part.strip() else ''
-            if cand.startswith('/'):
-                out['path'] = cand
-                break
     if out.get('pid') and not out['pid'].isdigit():
         del out['pid']
     if out.get('client'):
@@ -1436,13 +1473,16 @@ def event_fields(detail: str) -> dict:
     return out
 
 
-def _matches(pb: dict, host: str, fields: dict) -> bool:
+def _fields_for(pb: dict, host: str, fields: dict) -> dict | None:
+    """What this playbook acts on, or None when its conditions leave the event out. A path condition passes when any path the event
+    names is under it, and that path is the one acted on: an encrypted file under /srv/finance is not the first of the flagged ones."""
     c = pb['conditions']
     if c.get('host') and not fnmatch.fnmatch(host, c['host']):
-        return False
-    if c.get('path') and not (fields.get('path') or '').startswith(c['path']):
-        return False
-    return True
+        return None
+    if c.get('path'):
+        hit = next((p for p in (fields.get('paths') or [fields.get('path') or '']) if p.startswith(c['path'])), None)
+        return None if hit is None else {**fields, 'path': hit}
+    return fields
 
 
 def _client_of(conn: Conn, host: str, event_id: int, fields: dict) -> str:
@@ -1453,7 +1493,7 @@ def _client_of(conn: Conn, host: str, event_id: int, fields: dict) -> str:
     if not path:
         return ''
     for detail in (r[0] for r in conn.all("SELECT detail FROM security_events WHERE lower(host) = lower(:h) AND kind = 'canary_source' AND event_id >= :e ORDER BY event_id LIMIT 20", {'h': host, 'e': event_id})):
-        f = event_fields(detail)
+        f = event_fields(detail, 'canary_source')
         if f.get('path_b64') == path and f.get('client'):
             return f['client']
     return ''
@@ -1484,7 +1524,11 @@ def run_actions(db, conn: Conn, pb: dict, host: str, event: dict, fields: dict) 
             steps += out.get('steps') or []
             if out.get('error'):
                 failed.append(out['error'])
-        elif act == 'kill_proc' and fields.get('pid') and str(fields['pid']).isdigit() and int(fields['pid']) > 1:
+        elif act == 'kill_proc' and not (fields.get('pid') and str(fields['pid']).isdigit() and int(fields['pid']) > 1):
+            # Falco, AIDE and entropy events name files only; a run that says nothing here would look as if it had stopped something
+            if not ('quarantine_file' in actions and fields.get('path')):
+                steps.append({'step': 'kill_proc', 'status': 'skipped', 'detail': 'the event names no process'})
+        elif act == 'kill_proc':
             want_q = 'quarantine_file' in actions and bool(fields.get('path')) and not handled_file
             k = kill_threat(db, conn, {'host': host, 'pid': int(fields['pid']), 'comm': fields.get('comm') or '', 'path': fields.get('path') or '', 'quarantine': want_q, 'mode': 'apply'}, actor)
             steps.append({'step': 'kill_proc', 'status': 'ok' if k.get('ok') else 'failed', 'detail': f'pid {fields["pid"]}' + (' + quarantined' if k.get('quarantined') else '')})
@@ -1549,10 +1593,11 @@ def _record_run(conn: Conn, pb: dict, host: str, event_id, outcome: str, detail:
 
 
 def fire(db, conn: Conn, trigger: str, host: str, event: dict) -> list[int]:
-    fields = event_fields(event.get('detail') or '')
+    seen = event_fields(event.get('detail') or '', trigger)
     runs = []
     for pb in list_playbooks(conn):
-        if not pb['enabled'] or pb['trigger'] != trigger or not _matches(pb, host, fields):
+        fields = _fields_for(pb, host, seen) if pb['enabled'] and pb['trigger'] == trigger else None
+        if fields is None:
             continue
         if pb['dry_run']:
             runs.append(_record_run(conn, pb, host, event['id'], 'would', {'actions': pb['actions'], 'summary': event['summary']}))
