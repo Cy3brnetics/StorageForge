@@ -12,6 +12,7 @@ StorageForge reads routers, switches and firewalls and can change them, with a t
 | OPNsense | SSH and a POSIX shell: `config.xml`, `pfctl` | **KVM lab**, a real 26.7: read, a change kept, and the firewall putting itself back after being cut off |
 | pfSense | The same adapter as OPNsense | Unit tests only, against its format. Its image needs an account to download, so it is not in the lab. **It has not met a real pfSense: check what it reports before you rely on it** |
 | Cisco IOS, IOS-XE | SSH terminal or Telnet, `show` commands | Unit tests only. There's no free image. **It has never met a real device: check what it reports before you rely on it** |
+| Anything that answers SNMP | `snmpwalk`, read-only: system, interfaces, addresses, ARP and LLDP neighbours | Unit tests only, against `snmpwalk`'s output and a stand-in for it. Nothing is ever written over SNMP, and firewall rules aren't read |
 
 A real device of an untested kind may well behave differently. Start with one you can reach by another route.
 
@@ -36,11 +37,37 @@ A real device of an untested kind may well behave differently. Start with one yo
 
 ### With a password
 
-Telnet has no keys, and some old gear has none either. Store the password as a credential: `POST /api/devices/credentials`. It's sealed in the vault like a key, and nothing returns it. Storing under the same name again replaces the credential, which is how a password changes. A name that a secret for plan steps or an API connection's token holds is refused with a 400, and so is removing one of those through `DELETE /api/devices/credentials/<name>`: remove them under Keys.
+Telnet has no keys, and some old gear has none either. Store the password as a credential, under **Devices**, **Stored device credentials**, or with `POST /api/devices/credentials`. It's sealed in the vault like a key, and nothing returns it. Storing under the same name again replaces the credential, which is how a password changes. Then name the credential when adding the device. Storing and removing one takes `devices.manage`, like adding a device; the list takes `devices.view`, and shows names, user names and when each was stored, never a password, nor whether an enable password is set, since that's sealed with it.
+
+Plan steps' secrets and API connections' tokens live in the same part of the vault, but they aren't device credentials: the list leaves them out, and a name one of them holds is refused with a 400 when storing a credential, removing one through `DELETE /api/devices/credentials/<name>`, or naming it as a device's credential. Remove them under Keys.
 
 RouterOS refuses a password for an account that has an SSH key, so use an account with none, or a key and no credential.
 
 Before a password goes over SSH, someone has to compare the device's host key: `POST /api/devices/<name>/hostkey`. Telnet has no way to prove who answered, and **Fleet** warns about any device managed over it, because everything including the password crosses the network in the clear.
+
+### Over SNMP
+
+A switch, access point, printer or PDU with no SSH can be added with the system **SNMP (read-only)**, on port 161 unless you say otherwise. StorageForge runs `snmpwalk`, which the Docker image ships; on a server installed without Docker, install your distribution's net-snmp tools (`snmp` on Debian and Ubuntu, `net-snmp-utils` on Fedora). Without it, a read fails with `snmpwalk is not installed on this server`.
+
+What it's read with is a stored credential:
+
+| Credential | Read as |
+| :--- | :--- |
+| None | SNMPv2c, community `public` |
+| No user name, the community as the password | SNMPv2c with that community |
+| A user name and a password | SNMPv3 `authNoPriv`: the password is the auth passphrase |
+| A user name, a password and an enable password | SNMPv3 `authPriv`: the password is the auth passphrase, the enable password the privacy one |
+
+The device's own **Read as** names the SNMPv3 user before the credential's, as it names the login of a device read over SSH. So one credential holding a community can't be shared with a device that has **Read as** set: that device is read over SNMPv3.
+
+SNMPv3 agents are set to one auth and one privacy protocol, and the device says which, as **SNMPv3 auth** and **SNMPv3 privacy** when adding it (`snmp_auth` and `snmp_priv` through `POST /api/devices`). They aren't secrets, so they're kept with the device, not in the vault. Left out, they're SHA and AES.
+
+| | Takes |
+| :--- | :--- |
+| Auth | `MD5`, `SHA`, `SHA-224`, `SHA-256`, `SHA-384`, `SHA-512` |
+| Privacy | `DES`, `AES`, `AES-192`, `AES-256`, `AES-192C`, `AES-256C` |
+
+`AES-192C` and `AES-256C` are Cisco's way of making the longer AES keys; a Cisco agent set to AES-256 wants `AES-256C`.
 
 ## The network language
 

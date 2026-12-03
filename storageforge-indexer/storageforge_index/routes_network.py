@@ -118,7 +118,8 @@ def register(web, ctx):
     @web.get('/api/devices')
     @login_required
     def api_devices():
-        return jsonify(devices=netdevice.list_devices(conn()), platforms={k: v['label'] for k, v in netdevice.PLATFORMS.items()}, warnings=netdevice.warnings(conn()))
+        return jsonify(devices=netdevice.list_devices(conn()), platforms={k: v['label'] for k, v in netdevice.PLATFORMS.items()}, warnings=netdevice.warnings(conn()),
+                       snmp={'auth': list(netdevice.SNMP_AUTH), 'priv': list(netdevice.SNMP_PRIV)})
 
     @web.post('/api/devices')
     @login_required
@@ -131,8 +132,10 @@ def register(web, ctx):
     @web.get('/api/devices/credentials')
     @login_required
     def api_device_credentials():
+        """Device logins only: plan steps' secrets and API tokens share the vault's table, and are listed and removed under Keys."""
         with Vault(db, conn()).unlock() as v:
-            return jsonify(credentials=v.list_credentials())
+            rows = v.list_credentials()
+        return jsonify(credentials=[r for r in rows if secretstore.held_as(conn(), r['name']) == 'device'])
 
     @web.post('/api/devices/credentials')
     @login_required
