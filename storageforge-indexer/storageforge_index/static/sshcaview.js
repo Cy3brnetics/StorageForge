@@ -32,7 +32,19 @@ function caHostRow(h, manage) {
     caMsg(`Host certificate for ${r.principals.join(', ')} issued. The trust step installs it on ${r.host}.`, true);
     loadSshCa();
   }), 'btn ghost sm'));
-  if (can('plans.edit')) li.append(button('Stage trust', () => caStage({ kind: 'trust', hosts: [h.host], host_cert: !!cert }, `Trust the CA on ${h.host}`), 'btn ghost sm'));
+  if (can('plans.edit')) li.append(button('Stage trust', () => caDo(async () => {
+    const minutes = (v) => (v === '' || (/^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 120) ? '' : 'Give 1 to 120 minutes, or leave it empty for no timer.');
+    const accounts = (v) => (v === '' || /^[A-Za-z_][A-Za-z0-9_.-]{0,31}(\s*,\s*[A-Za-z_][A-Za-z0-9_.-]{0,31})*$/.test(v) ? '' : 'Account names, separated by commas, such as root,backup.');
+    const form = await formDialog({ title: `Trust the SSH CA on ${h.host}?`, confirm: 'Stage trust',
+      body: `Saves a change plan with the ssh-ca-trust step for ${h.host}; nothing runs until it is applied from Changes. Keys in authorized_keys go on working.`,
+      fields: [
+        { name: 'users', label: 'Accounts a certificate may log in as (comma-separated, blank = the ones StorageForge logs in as)', placeholder: 'root,backup', validate: accounts },
+        { name: 'rollback', label: 'Roll back after minutes unless confirmed (1-120, blank = none)', value: '10', inputmode: 'numeric', validate: minutes },
+      ] });
+    if (form === null) return;
+    await caStage({ kind: 'trust', hosts: [h.host], host_cert: !!cert, ...(form.users ? { users: form.users.replace(/\s+/g, '') } : {}),
+      rollback: form.rollback === '' ? '' : Number(form.rollback) }, `Trust the CA on ${h.host}`);
+  }), 'btn ghost sm'));
   return li;
 }
 
@@ -54,32 +66,32 @@ function caCertRow(c, manage) {
   return li;
 }
 
-function caUserCertForm() {
-  const pubkey = sfNode('input', { required: true, class: 'mono', placeholder: 'ssh-ed25519 AAAA… you@laptop', autocomplete: 'off', spellcheck: false });
-  const principals = sfNode('input', { required: true, class: 'mono', placeholder: 'admin, root', autocomplete: 'off', spellcheck: false });
-  const host = sfNode('input', { class: 'mono', placeholder: '* (any host, or one host name)', autocomplete: 'off', spellcheck: false });
+function caUserCertForm(hosts, issued = null) {
+  // a key the person holds: only its public half is pasted, and the certificate opens the accounts named on the one host chosen
+  const pubkey = sfNode('textarea', { required: true, rows: 2, class: 'mono', placeholder: 'ssh-ed25519 AAAA… you@laptop', autocomplete: 'off', spellcheck: false });
+  const host = sfNode('select', { required: true }, hosts.map((h) => sfNode('option', { value: h.host }, h.host)));
+  const accounts = sfNode('input', { required: true, class: 'mono', placeholder: 'admin, backup', autocomplete: 'off', spellcheck: false });
   const hours = sfNode('input', { type: 'number', min: 1, max: 168, value: 8 });
-  const out = sfNode('pre', { class: 'pub', hidden: true });
+  // the certificate just issued stays on show when the list is drawn again: it is public, and the person still has to copy it
+  const out = sfNode('pre', { class: 'pub user-cert', hidden: !issued }, issued ? issued.certificate : '');
   const fld = (label, input) => sfNode('label', { class: 'sf-field' }, sfNode('span', {}, label), input);
   const form = sfNode('form', { class: 'stack' },
-    fld('User SSH public key', pubkey), fld('Principals (comma-separated Linux users)', principals),
-    fld('Host label (for audit)', host), fld('Valid for (hours)', hours),
+    fld('User SSH public key', pubkey), fld('Host', host), fld('Accounts on that host (comma-separated)', accounts), fld('Valid for (hours, up to 168)', hours),
     sfNode('div', { class: 'row end' }, sfNode('button', { class: 'btn pri sm', type: 'submit' }, 'Issue user certificate')), out);
   form.addEventListener('submit', (ev) => { ev.preventDefault(); caDo(async () => {
     const r = await (await postJSON('/api/keys/ssh-ca/user-certificate', {
       public_key: pubkey.value.trim(),
-      principals: principals.value.split(/[,\s]+/).filter(Boolean),
-      host: host.value.trim() || '*',
-      seconds: Math.max(300, Math.min(7 * 86400, Number(hours.value || 8) * 3600)),
+      host: host.value,
+      users: accounts.value.split(/[,\s]+/).filter(Boolean),
+      seconds: Math.max(300, Math.min(7 * 86400, Math.round(Number(hours.value || 8) * 3600))),
     })).json();
-    out.textContent = r.certificate;
-    out.hidden = false;
-    caMsg(`User certificate serial ${r.serial} issued for ${(r.principals || []).join(', ')}.`, true);
+    await loadSshCa({ issued: r });
+    caMsg(`User certificate serial ${r.serial} issued for ${r.principals.join(', ')} until ${fmtTime(r.expires_at)}. Save it beside the key as NAME-cert.pub; ${r.host} accepts it once it trusts the CA.`, true);
   }); });
-  return sfNode('details', {}, sfNode('summary', {}, 'Issue a user SSH certificate'), form);
+  return sfNode('details', { open: !!issued }, sfNode('summary', {}, 'Issue a user SSH certificate'), form);
 }
 
-async function loadSshCa() {
+async function loadSshCa({ issued = null } = {}) {
   const box = $('#sshcabox');
   if (!box) return;
   try {
@@ -103,7 +115,7 @@ async function loadSshCa() {
     const krl = document.createElement('p'); krl.className = 'muted';
     krl.append(`Revocation list version ${d.krl_version}, naming ${d.revoked} certificate${d.revoked === 1 ? '' : 's'}. `);
     if (can('plans.edit')) krl.append(button('Stage the list for the hosts', () => caStage({ kind: 'krl' }, 'Revocation list'), 'btn ghost sm'));
-    const kh = d.known_hosts ? [text('p', 'Add to ~/.ssh/known_hosts to trust host certificates signed by this CA:', 'muted small'), text('code', d.known_hosts, 'pub')] : [];
+    const kh = d.ca.known_hosts ? [text('p', 'Add to ~/.ssh/known_hosts to trust host certificates signed by this CA:', 'muted small'), text('code', d.ca.known_hosts, 'pub known-hosts')] : [];
     box.replaceChildren(
       text('p', `CA key ${d.ca.key} · ${d.ca.fingerprint}`, 'm'), pub,
       button('Copy public key', async (ev) => {
@@ -113,7 +125,7 @@ async function loadSshCa() {
       ...kh,
       text('h4', 'Hosts'),
       text('p', `Console and Scans: StorageForge logs in with a certificate made for that one login (${Math.round(d.seconds.console / 60)} minutes for a console, ${Math.round(d.seconds.scan / 60)} for a scan). The host has to trust the CA first: Stage trust writes the plan step. A host that does not trust it yet is still reached with the key, as before.`, 'muted'),
-      hosts, manage ? caUserCertForm() : '', text('h4', 'Certificates'), certs, krl,
+      hosts, manage && d.hosts.length ? caUserCertForm(d.hosts, issued) : '', text('h4', 'Certificates'), certs, krl,
       await nebulaCaSection(manage));
   } catch (err) { box.replaceChildren(text('p', err.message, 'muted')); }
 }
@@ -188,7 +200,7 @@ async function nebulaCaSection(manage) {
       ul.className = 'list';
       for (const c of issued) {
         const cli = document.createElement('li');
-        const st = c.revoked ? 'revoked' : c.not_after && c.not_after * 1000 < Date.now() ? 'expired' : 'active';
+        const st = c.revoked ? 'revoked' : c.superseded ? 'replaced by a newer one' : c.not_after && c.not_after * 1000 < Date.now() ? 'expired' : 'active';
         cli.append(text('span', `${c.name} (${c.address})`),
           text('span', ` · ${st}${c.groups && c.groups.length ? ` · ${c.groups.join(', ')}` : ''}${c.not_after ? ` · ends ${fmtTime(c.not_after)}` : ''}`, 'm'));
         if (manage && !c.revoked) {

@@ -148,29 +148,46 @@ function sfnDirectory(dir, may) {
   const box = sfNode('section', { id: 'sfn-directory', class: 'stack', 'aria-labelledby': 'sfn-directory-h' },
     sfNode('h3', { id: 'sfn-directory-h' }, 'Signed directory & roaming peers'));
   const doc = dir && dir.directory;
-  const signed = !!(dir && dir.signature && dir.public_key);
+  // the record keeps the key that signed it as signer_public: a roaming peer pins that key in its pull script
+  const signed = !!(dir && dir.signature && dir.signer_public);
   if (signed && doc) {
-    box.append(sfNode('p', { class: 'small' },
+    box.append(sfNode('p', { id: 'sfn-directory-state', class: 'small' },
       `Signed directory seq ${doc.seq} · ${(doc.peers || []).length} peer${(doc.peers || []).length === 1 ? '' : 's'} · expires `,
       timeEl(doc.expires)));
+    box.append(sfNode('p', { id: 'sfn-directory-public', class: 'muted small' }, dir.public
+      ? 'Published: anyone can fetch its signed text from /sfnet/directory.json, which is what a roaming peer pulls. It lists the members\' public keys, addresses and endpoints.'
+      : 'Not published: a roaming peer cannot fetch it from the controller, only from a member that holds a copy. Sign it again and tick Publish to let peers pull it.'));
   } else {
-    box.append(sfNode('p', { class: 'muted small' }, 'No signed directory yet. Sign the directory so roaming peers can verify and pull updated WireGuard endpoints.'));
+    box.append(sfNode('p', { id: 'sfn-directory-state', class: 'muted small' }, 'No signed directory yet. Sign the directory so roaming peers can verify and pull updated WireGuard endpoints.'));
   }
   const row = sfNode('div', { class: 'row wrap' });
   if (may) {
     row.append(sfnAct(signed ? 'Re-sign directory' : 'Sign directory', 'Sign the current peer directory with the controller signing key', async () => {
       const f = await formDialog({ title: 'Sign SFNet peer directory', body: 'Signs the peer list with ssh-keygen -Y sign so roaming peers can verify endpoints offline.',
-        fields: [{ name: 'hours', label: 'Validity in hours (1–720)', value: '24', inputmode: 'numeric' }], confirm: 'Sign' });
+        fields: [{ name: 'hours', label: 'Validity in hours (1–720)', value: '24', inputmode: 'numeric' },
+          { name: 'public', type: 'checkbox', label: 'Publish it at /sfnet/directory.json, without signing in, for roaming peers', value: !!(dir && dir.public) }],
+        confirm: 'Sign' });
       if (!f) return false;
       const ttl = Math.max(3600, Math.min(720 * 3600, (Number(f.hours) || 24) * 3600));
-      await postJSON('/api/sfnet/directory', { ttl });
+      await postJSON('/api/sfnet/directory', { ttl, public: f.public === true });
       notify('Signed SFNet peer directory.');
     }, 'btn sm'));
+  }
+  const out = sfNode('span', { id: 'sfn-directory-out', role: 'status' });
+  if (signed && can('plans.edit')) {
+    row.append(button('Give the members a copy', async () => {
+      try {
+        const r = await (await postJSON('/api/sfnet/directory/plan', {})).json();
+        if (!r.plan_id) { out.replaceChildren(sfNode('span', { class: 'muted' }, 'There is no active member to give it to.')); return; }
+        out.replaceChildren(sfNode('span', {}, `Saved "${r.name}" with ${r.tasks} step${r.tasks === 1 ? '' : 's'}: run it from Changes. `),
+          typeof loadChanges === 'function' ? button('Open it in Changes', () => { showTab('changes'); loadChanges(r.plan_id); }, 'btn sm') : '');
+      } catch (err) { out.replaceChildren(sfNode('span', { class: 'st-failed' }, sfnErr(err))); }
+    }, 'btn ghost sm'));
   }
   if (signed && can('plans.scripts') && typeof download === 'function') {
     row.append(button('Download roaming-peer pull script', () => download('/api/sfnet/directory?script=1', 'sfnet-directory-pull.sh'), 'btn ghost sm'));
   }
-  if (row.childNodes.length) box.append(row);
+  if (row.childNodes.length) box.append(row, out);
   return box;
 }
 

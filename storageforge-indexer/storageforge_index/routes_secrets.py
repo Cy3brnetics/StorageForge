@@ -1,7 +1,7 @@
 """Web routes: the secret store (secretstore.py), under Keys. Listing and a rotation's dry run take keys.view and give no value.
-Making a secret, rotating it and removing it take keys.manage and a fresh password, and each is in the audit log; rotating also takes
-deploy.apply, since it is a signed run as root on every host the secret went to. A value leaves the server twice only: in the answer to
-the request that made it, and in the answer to the rotation that replaced it."""
+Making a secret, rotating it, changing its policy, sending it to a host and removing it take keys.manage and a fresh password, and each
+is in the audit log; rotating and sending also take deploy.apply, since each is a signed run as root on a host. A value leaves the
+server twice only: in the answer to the request that made it, and in the answer to the rotation that replaced it."""
 from __future__ import annotations
 
 from flask import jsonify
@@ -44,7 +44,7 @@ def register(web, ctx):
             policy = _policy(body)
             with Vault(db, conn()).unlock() as v:
                 if isinstance(given, str) and given.strip():
-                    row = secretstore.put_given(v, conn(), str(body.get('name') or ''), given, policy=policy, lines='\n' in given.strip())
+                    row = secretstore.put_given(v, conn(), str(body.get('name') or ''), given, policy)      # one line, or several: put_given tells
                     value = None
                 else:
                     row, value = secretstore.make(v, conn(), str(body.get('name') or ''), str(body.get('kind') or 'password'), body.get('length'), policy)
@@ -77,7 +77,9 @@ def register(web, ctx):
         try:
             with Vault(db, conn()).unlock() as v:
                 if isinstance(given, str) and given.strip():
-                    got = secretstore.rotate(db, conn(), v, name, actor(), value=given, lines='\n' in given.strip())
+                    # lines: said by the page ("several lines"), or seen in the value. A secret given with lines refuses one line without it
+                    lines = body.get('lines') is True or '\n' in given.strip()
+                    got = secretstore.rotate(db, conn(), v, name, actor(), value=given, lines=lines)
                 else:
                     got = secretstore.rotate(db, conn(), v, name, actor())
         except LookupError as exc:
@@ -92,6 +94,49 @@ def register(web, ctx):
         got.pop('value', None)
         resp.headers['Cache-Control'] = 'no-store'
         return resp, 200 if got['rotated'] else 409
+
+    @web.put('/api/keys/secrets/<name>/policy')
+    @login_required
+    @password_confirmed
+    def api_secret_policy(name):
+        """{steps, hosts, platforms, sensitive}, as when it was made, or {none: true} to take the policy off. The value is released
+        once, under the policy it had, and sealed again under the new one; it is in no answer."""
+        body = json_body()
+        if not secretstore.meta(conn(), name):
+            return jsonify(error=f'no secret named {name}'), 404
+        secretstore.free_for(conn(), name, 'secret')          # an API token whose user is called secret: its own page sets what it is for
+        policy = None if body.get('none') is True else _policy(body)
+        if policy is None and body.get('none') is not True:
+            return jsonify(error='name the steps, hosts or platforms it is for, or give none: true to take the policy off'), 400
+        try:
+            with Vault(db, conn()).unlock() as v:
+                secretstore.set_policy(v, conn(), name, policy)
+        except (secretstore.SecretError, VaultError) as exc:
+            core.audit(conn(), actor(), 'secret.policy', 'failed', None, {'name': name, 'error': str(exc)[:200]})
+            return jsonify(error=f'not changed: {exc}'), 400
+        core.audit(conn(), actor(), 'secret.policy', 'ok', None, {'name': name, 'policy': policy})
+        return jsonify(secret=secretstore.meta(conn(), name))
+
+    @web.post('/api/keys/secrets/<name>/send')
+    @login_required
+    @password_confirmed
+    def api_secret_send(name):
+        """{host, step}: the secret written to /run/storageforge/secrets/NAME on that host, for a script run there on its own, as
+        vault send-secret does. A signed run as root, so it takes deploy.apply as rotating does. The value is in no answer."""
+        need('deploy.apply')
+        body = json_body()
+        try:
+            with Vault(db, conn()).unlock() as v:
+                got = secretstore.send(db, conn(), v, name, str(body.get('host') or ''), actor(), str(body.get('step') or '') or None)
+        except LookupError as exc:
+            return jsonify(error=exc.args[0]), 404
+        except (secretstore.SecretError, VaultError) as exc:
+            core.audit(conn(), actor(), 'secret.send', 'failed', str(body.get('host') or '')[:255] or None, {'name': name, 'error': str(exc)[:200]})
+            return jsonify(error=f'not sent: {exc}'), 400
+        core.audit(conn(), actor(), 'secret.send', 'ok' if got['sent'] else 'failed', got['host'], {'name': name, 'step': got['step'], 'run_id': got['run_id']})
+        if not got['sent']:
+            return jsonify({**got, 'error': f'{got["host"]} did not take it: see deploy run {got["run_id"]}'}), 409
+        return jsonify(got)
 
     @web.delete('/api/keys/secrets/<name>')
     @login_required

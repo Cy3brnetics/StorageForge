@@ -1400,8 +1400,7 @@ def _send_secret(db, conn, v, args) -> int:
     except Exception as exc:          # VaultError: no such secret
         print(exc, file=sys.stderr)
         return 1
-    remote = (f'sudo -n sh -c \'umask 077; mkdir -p {d} && chmod 700 {d} && cat > {d}/{args.name}.part '
-              f'&& mv -f {d}/{args.name}.part {d}/{args.name}\'')
+    remote = secretstore.ssh_write_command(args.name)          # the web sends through a signed run instead (secretstore.send)
     p = subprocess.run(argv + [remote], input=(cred['password'] + '\n').encode(), capture_output=True, timeout=60)
     del cred
     ok = p.returncode == 0
@@ -1678,16 +1677,12 @@ def cmd_vault(args) -> int:
             if not args.none and policy is None:
                 print(json.dumps(row['policy']) if row['policy'] else 'no policy: released for any named request')
                 return 0
-            said = row['policy'] or {}
+            from . import secretstore
             try:
-                got = v.credential(args.name, host=(said.get('hosts') or [None])[0], step=(said.get('steps') or ['secret-policy'])[0], platform=(said.get('platforms') or [None])[0])
-                from . import secretstore
-                v.store_credential(args.name, got['username'], got['password'], got.get('enable'), policy=policy,
-                                   made=secretstore.made_of(secretstore.meta(conn, args.name)) if got['username'] == secretstore.USERNAME else None)
+                secretstore.set_policy(v, conn, args.name, policy)          # released once under the old policy, sealed again under the new
             except VaultError as exc:
                 print(f'not changed: {exc}', file=sys.stderr)
                 return 1
-            del got
             _audit(db, conn, v, 'vault.secret_policy', name=args.name, policy=policy)
             print(f'{args.name}: ' + ('no policy now' if policy is None else json.dumps(policy)))
             return 0

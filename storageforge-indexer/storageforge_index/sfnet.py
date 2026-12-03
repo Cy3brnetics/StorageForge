@@ -404,8 +404,10 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
 
 
 def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTERFACE) -> str:
-    """Render an outbound roaming peer shell script that fetches /api/sfnet/directory from mirrors,
-    verifies the sshsig signature and monotonic seq, and updates WireGuard peer endpoints."""
+    """A shell script for a roaming peer, run by hand or from a timer: it fetches the signed directory from the first mirror that
+    answers (the controller's public /sfnet/directory.json, a member that serves its copy, then the copy this peer holds), checks the
+    sshsig signature against the signer keys pinned in it, refuses an expired directory or one older than the last it took, sets the
+    WireGuard endpoint of each peer it lists, and keeps the directory as the copy a later run, or a mirror, reads."""
     import shlex
     clean_mirrors = [str(m).strip() for m in mirrors if str(m).strip()]
     clean_signers = [str(k).strip() for k in signers if str(k).strip()]
@@ -415,19 +417,20 @@ def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTE
     mirror_args = ' '.join(shlex.quote(u) for u in clean_mirrors)
     return (
         '#!/usr/bin/env bash\n'
+        '# Written by StorageForge: pulls the signed SFNet directory and sets the WireGuard endpoints it lists. Run as root.\n'
         'set -euo pipefail\n'
         f'IFACE={shlex.quote(iface)}\n'
-        'STATE=/var/lib/storageforge-sfnet\n'
+        'STATE=${SFNET_STATE:-/var/lib/storageforge-sfnet}\n'
         'mkdir -p "$STATE"\n'
         'TMP=$(mktemp -d)\n'
-        'trap "rm -rf $TMP" EXIT\n'
+        'trap \'rm -rf "$TMP"\' EXIT\n'
         'cat > "$TMP/allowed" <<\\ALLOWED\n'
         f'{signer_lines}'
         'ALLOWED\n'
-        f'for url in {mirror_args}; do\n'
+        f'for url in {mirror_args} "file://$STATE/directory.json"; do\n'
         '  if curl -fsSL --max-time 10 "$url" > "$TMP/resp.json" 2>/dev/null; then\n'
         '    if python3 - "$TMP" "$STATE" "$IFACE" <<\\PY\n'
-        'import json, pathlib, subprocess, sys, time\n'
+        'import json, os, pathlib, subprocess, sys, time\n'
         'tmp, state, iface = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]\n'
         'resp = json.loads((tmp / "resp.json").read_text())\n'
         '# the exact text that was signed: re-serialising the parsed directory would give other bytes\n'
@@ -436,17 +439,24 @@ def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTE
         '(tmp / "dir.sig").write_text(sig)\n'
         'doc = json.loads(payload)\n'
         'seq_file = state / "seq"\n'
-        'min_seq = int(seq_file.read_text().strip()) if seq_file.exists() else 0\n'
-        'if doc.get("seq", 0) < min_seq or doc.get("expires", 0) <= time.time():\n'
-        '    sys.exit(1)\n'
-        f'subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(tmp / "allowed"), "-I", "sfnet", "-n", {DIRECTORY_NS!r}, "-s", str(tmp / "dir.sig")], input=payload.encode(), check=True)\n'
+        'min_seq = int(seq_file.read_text().strip() or 0) if seq_file.exists() else 0\n'
+        'if doc.get("format") != 1 or doc.get("network") != iface or not isinstance(doc.get("seq"), int):\n'
+        '    sys.exit("not a StorageForge network directory")\n'
+        'if doc["seq"] < min_seq or doc.get("expires", 0) <= time.time():\n'
+        '    sys.exit("an expired directory, or one older than the last one taken")\n'
+        f'subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(tmp / "allowed"), "-I", "sfnet", "-n", {DIRECTORY_NS!r}, "-s", str(tmp / "dir.sig")], input=payload.encode(), check=True, stdout=subprocess.DEVNULL)\n'
         'for p in doc.get("peers") or []:\n'
         '    if p.get("public_key") and p.get("endpoint"):\n'
         '        subprocess.run(["wg", "set", iface, "peer", p["public_key"], "endpoint", p["endpoint"]], check=False)\n'
+        'part = state / ".directory.json.part"\n'
+        'part.write_text(json.dumps({"directory_json": payload, "signature": sig, "namespace": resp.get("namespace")}))\n'
+        'os.replace(part, state / "directory.json")\n'
         'seq_file.write_text(str(doc["seq"]))\n'
+        'print("took the signed directory, seq", doc["seq"])\n'
         'PY\n'
         '    then exit 0; fi\n'
         '  fi\n'
         'done\n'
+        'echo "no mirror gave a signed directory newer than the last one taken" >&2\n'
         'exit 1\n'
     )

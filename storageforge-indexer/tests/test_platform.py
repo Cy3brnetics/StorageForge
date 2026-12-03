@@ -1481,6 +1481,7 @@ class ServerTests(DBCase):
         public = {('GET', '/login'), ('GET', '/healthz'), ('POST', '/api/logout'), ('POST', '/api/login'),
                   ('POST', '/api/login/webauthn/begin'), ('POST', '/api/login/webauthn/finish'),
                   ('GET', '/enroll'), ('POST', '/api/enroll'), ('POST', '/api/enroll/check'),
+                  ('GET', '/sfnet/directory.json'),       # the signed SFNet directory a roaming peer pulls, and only once it was signed to be published
                   ('GET', '/<any("login.js", "enroll.js", "style.css", "tokens.css", "components.css", "window.css", "favicon.svg"):name>')}
         answered = []
         for rule in self.web.url_map.iter_rules():

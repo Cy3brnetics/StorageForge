@@ -69,7 +69,17 @@ def register(web, ctx):
     @login_required
     @password_confirmed
     def api_sshca_user_certificate():
+        """Two forms. {public_key, users, host, seconds}: a key a person holds, for those accounts on that host (the page's form).
+        {key_name, user, host}: a vault key, for one account on that host."""
         body = json_body()
+        if body.get('public_key'):
+            seconds = body.get('seconds', 8 * 3600)
+            with Vault(db, conn()).unlock() as v:
+                made = sshcerts.issue_for_public_key(v, public_key=str(body['public_key']), users=body.get('users'), host=str(body.get('host') or ''),
+                                                     seconds=seconds, actor=actor())
+            core.audit(conn(), actor(), 'sshca.issue', 'ok', made['host'], {'kind': 'user', 'serial': str(made['serial']), 'principals': made['principals'],
+                                                                            'seconds': made['seconds']})
+            return jsonify(made | {'serial': str(made['serial'])}), 201
         user = str(body.get('user') or '').strip()
         host = str(body.get('host') or '').strip()
         key_name = str(body.get('key_name') or '').strip()
@@ -79,7 +89,7 @@ def register(web, ctx):
         with Vault(db, conn()).unlock() as v:
             made = sshcerts.issue_user(v, host=host, user=user, key_name=key_name, purpose='user', actor=actor())
         core.audit(conn(), actor(), 'sshca.issue', 'ok', host, {'kind': 'user', 'serial': str(made['serial']), 'principal': made['principal']})
-        return jsonify(made | {'serial': str(made['serial'])}), 201
+        return jsonify(made | {'serial': str(made['serial']), 'principals': [made['principal']]}), 201
 
     @web.post('/api/keys/ssh-ca/certificates/<int:serial>/revoke')
     @login_required

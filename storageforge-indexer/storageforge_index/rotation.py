@@ -183,10 +183,36 @@ MANUAL = [
     ('device passwords', 'Router and switch passwords are in the vault as credentials. Change each on the device, then store the new one.'),
     ('alert addresses', 'ntfy topics, Gotify tokens and webhook URLs are secrets to whoever holds them. Make new ones where they are hosted and '
                         'set them under Settings, Alerts.'),
-    ('agent keys', 'The agent signing key (storageforge-agent-signing) and per-host storageforge-agentctl keys are rotated from Admin → Agents.'),
-    ('SSH CA key', 'Rotate the SSH certificate authority from Admin → Keys → SSH CA, distribute the new CA public key, and re-issue host/user certificates.'),
+    ('agent keys', 'The agent signing key (storageforge-agent-signing) and its login key (storageforge-agentctl) have no rotation of their own: every '
+                   'agent pins them. To replace them, Remove the agent from each host (Admin → Agents), remove both keys under Keys (or vault '
+                   'remove NAME), then Install / Enroll each host again: the first install makes new keys and its setup pins them.'),
+    ('SSH CA key', 'The SSH certificate authority (storageforge-ssh-ca) has no rotation of its own. To replace it, remove the key under Keys (or vault '
+                   'remove storageforge-ssh-ca), Make the SSH CA again (Keys → SSH certificates), Stage trust on each host and apply the plan, '
+                   'which puts the new CA in place of the old one, then issue host and user certificates again. Until a host has the new CA, '
+                   'its certificates do not log in there; its key still does.'),
+    ('deploy signing key', 'Every host set up for deploys pins the signing key (storageforge-signing) as the only signer storageforge-run takes. '
+                           'To replace it, remove the key under Keys and Set up deploy access on each host again (Admin → Connections, or '
+                           'Deploy), which makes a new one and pins it.'),
+    ('Nebula CA keys', 'A Nebula CA key (nebula-ca-NAME) signs that network\'s certificates and cannot be changed under it: make a new CA (Keys → SSH '
+                       'certificates → Create Nebula CA, or vault nebula-ca), issue every host a certificate under it, and apply the nebula steps.'),
     ('enclave step-up records', 'After rotating the vault secret, re-enroll enclave step-up accounts (Keys → Key enclave or storageforge-index vault stepup-enroll).'),
 ]
+
+
+def managed(conn, name: str) -> str | None:
+    """The MANUAL entry for a vault key StorageForge makes and depends on with no binding to show for it: the CA and signing keys,
+    which hosts pin or certificates carry. None for any other key. A rotation leaves these alone and never calls them unneeded:
+    deleting one stops every deploy, agent, certificate or Nebula host that trusts it."""
+    from . import deploy, overlaykeys, sfagent, sshcerts
+    if name in (sfagent.SIGNING_KEY, sfagent.LOGIN_KEY):
+        return 'agent keys'
+    if name == sshcerts.CA_KEY:
+        return 'SSH CA key'
+    if name == deploy.SIGNING_KEY:
+        return 'deploy signing key'
+    if name in {overlaykeys.key_name(ca) for ca in (overlaykeys.cas(conn) or {})}:
+        return 'Nebula CA keys'
+    return None
 
 
 def installed(conn) -> dict[str, list[str]]:
@@ -210,7 +236,7 @@ def plan(db, conn) -> dict:
                 continue
             used = {f'{h["user"]}@{h["host"]}' for h in hosts.get(k['name'], [])}
             keys.append({'key': k['name'], 'fingerprint': k['fingerprint'], 'hosts': hosts.get(k['name'], []),
-                         'elsewhere': sorted(set(seen.get(k['fingerprint'], [])) - used)})
+                         'elsewhere': sorted(set(seen.get(k['fingerprint'], [])) - used), 'managed': managed(conn, k['name'])})
         creds = len(v.list_credentials())
     return {'keys': keys,
             'sessions': conn.scalar('SELECT count(*) FROM web_sessions'),
@@ -233,6 +259,11 @@ def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set
                 continue
             left = [f'it is also in authorized_keys of {", ".join(k["elsewhere"])}, where no binding uses it, so it is still there. '
                     f'Take it out by hand (its fingerprint is {k["fingerprint"]}), or bind it to those accounts and run this again'] if k['elsewhere'] else []
+            if k['managed'] and not k['hosts']:
+                results.append({'key': k['key'], 'hosts': [], 'ok': None, 'managed': k['managed'],
+                                'steps': [f'StorageForge depends on it ({k["managed"]}): left alone, and not to be deleted. '
+                                          f'To replace it, see "{k["managed"]}" under what to do by hand'] + left})
+                continue
             if not k['hosts']:
                 results.append({'key': k['key'], 'hosts': [], 'ok': None,
                                 'steps': ['no binding uses it on a scanned host: left alone (delete it if it is not needed)'] + left})

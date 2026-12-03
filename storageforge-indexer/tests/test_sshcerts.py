@@ -631,6 +631,8 @@ class BrowserSshCa(Kept):
         page.wait_for_selector(f'{row} button:has-text("Scans: on")')
         self.assertEqual(sshcerts.host_setting(self.conn, 'nas')['scan'], True)
         page.click(f'{row} button:has-text("Stage trust")')
+        page.fill('dialog[open] label:has-text("Roll back after minutes") input', '20')      # the accounts left blank: the ones StorageForge logs in as
+        page.click('dialog[open] button[type=submit]')
         page.wait_for_selector('#sshcamsg:has-text("1 step staged in plan")')
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM change_plans WHERE name LIKE 'Trust the SSH CA%'"), 1)
         made = sshcerts.issue_user(self.vault, host='nas', user=ME, key_name='scan-key', purpose='scan', actor='scheduler')

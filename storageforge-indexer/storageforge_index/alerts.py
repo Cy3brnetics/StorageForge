@@ -539,8 +539,10 @@ def nebula_cert_problems(conn: Conn) -> dict:
                 out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', 'Roll a new Nebula CA before it expires', 'crit')
             elif rem <= warn_s:
                 out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', 'Plan a Nebula CA rotation before expiry', 'warn')
-        for cert in rec.get('issued') or []:
-            if cert.get('revoked'):
+        # each name is judged by the certificate it runs on now: the newest issued. One that a reissue replaced (superseded) is left to
+        # run out unwatched, and a revoked newest one means the name has none to warn about
+        for cert in overlaykeys.current(rec.get('issued') or []).values():
+            if cert.get('revoked') or cert.get('superseded'):
                 continue
             cname, cend = cert.get('name') or '?', cert.get('not_after') or 0
             if not cend:

@@ -339,13 +339,19 @@ function noticeDialog({ title, body = '', close = 'OK' }) {
 }
 
 /* formDialog({ title, body, fields, confirm, cancel }) → Promise<{name: value}|null>. A field is { name, label, value, placeholder, hint,
-   type, required, maxlength, inputmode, validate(value) → a message to refuse it with, or '' }. */
+   type, required, maxlength, inputmode, multiline, rows, validate(value) → a message to refuse it with, or '' }. multiline makes it a
+   <textarea>, for a value of several lines (a PEM key, rclone config lines): an <input> drops the line breaks of what is pasted into it.
+   type 'checkbox' gives true or false, and value: true ticks it. */
 function formDialog({ title, body = '', fields = [], confirm = 'Save', cancel = 'Cancel' }) {
   return new Promise((resolve) => {
     const id = `sf-dlg-${++sfSeq}`;
     let answer = null;
-    const inputs = fields.map((f) => sfNode('input', { type: f.type || 'text', value: f.value ?? '', placeholder: f.placeholder, required: !!f.required,
-                                                       maxlength: f.maxlength, inputmode: f.inputmode, autocomplete: 'off', spellcheck: false }));
+    const inputs = fields.map((f) => f.multiline
+      ? sfNode('textarea', { value: f.value ?? '', placeholder: f.placeholder, required: !!f.required, maxlength: f.maxlength, rows: f.rows || 4,
+                             class: 'mono', autocomplete: 'off', spellcheck: false })
+      : f.type === 'checkbox' ? sfNode('input', { type: 'checkbox', checked: f.value === true })
+        : sfNode('input', { type: f.type || 'text', value: f.value ?? '', placeholder: f.placeholder, required: !!f.required,
+                            maxlength: f.maxlength, inputmode: f.inputmode, autocomplete: 'off', spellcheck: false }));
     const err = sfNode('p', { class: 'sf-err', role: 'alert', hidden: true });
     const no = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, cancel);
     const form = sfNode('form', { method: 'dialog' },
@@ -359,6 +365,7 @@ function formDialog({ title, body = '', fields = [], confirm = 'Save', cancel = 
       ev.preventDefault();
       const values = {};
       for (const [i, f] of fields.entries()) {
+        if (f.type === 'checkbox') { values[f.name] = inputs[i].checked; continue; }
         const v = inputs[i].value.trim();
         const bad = f.validate ? f.validate(v) : '';
         if (bad) { err.textContent = bad; err.hidden = false; inputs[i].focus(); return; }

@@ -162,6 +162,41 @@ def issue_user(vault, *, host: str, user: str, key_name: str, purpose: str, acto
     return {'serial': serial, 'certificate': line, 'principal': who, 'seconds': seconds, 'key_id': key_id}
 
 
+PERSON_SECONDS = (300, 7 * 24 * 3600)   # a certificate for a person's own key: five minutes to a week
+
+
+def issue_for_public_key(vault, *, public_key: str, users, host: str, seconds: int, actor: str) -> dict:
+    """A certificate for a key a person holds (pasted, public half only) to log in as each of users on one host (its StorageForge name).
+    Each principal is `<user>@<host>`, the line the trust step writes there, so it opens that host and no other: there is no
+    certificate for every host, since a lost laptop would then open them all until it ended. It is recorded, so it can be revoked."""
+    conn = vault.conn
+    ca = ca_public(conn)
+    if not ca:
+        raise CAError('there is no SSH CA yet: make it under Keys')
+    if isinstance(users, str):
+        users = [u for u in users.replace(',', ' ').split() if u]
+    if not isinstance(users, list) or not users or len(users) > 16 or not all(isinstance(u, str) for u in users):
+        raise CAError('name the accounts the certificate logs in as: up to 16, separated by commas')
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or not PERSON_SECONDS[0] <= seconds <= PERSON_SECONDS[1]:
+        raise CAError('a person\'s certificate lasts five minutes to a week')
+    name = _known_host(conn, host)
+    principals = list(dict.fromkeys(principal(u, name) for u in users))
+    line = ' '.join(str(public_key or '').split()[:3])
+    try:
+        sshca._public(line, 'the public key')
+    except ValueError:            # a certificate, a private key or anything else: only the line of a .pub file
+        raise CAError(f'paste an SSH public key ({", ".join(sshca.KEY_TYPES)}): the line from a .pub file') from None
+    subject = ' '.join(line.split()[:2])
+    key_id = f'storageforge user {name} {actor}'[:200]
+    key_id = key_id if sshca.KEY_ID.fullmatch(key_id) else f'storageforge user {name}'
+    sign = signer(vault)
+    serial, cert = _record(conn, 'user', 'user', name, key_id, principals, subject, seconds, actor,
+                           lambda serial, now: sshca.issue(subject, ca, sign, key_id=key_id, principals=principals, serial=serial, seconds=seconds, now=now,
+                                                           extensions=('permit-pty',)))
+    return {'serial': serial, 'certificate': cert, 'principals': principals, 'host': name, 'seconds': seconds, 'key_id': key_id,
+            'expires_at': int(time.time()) + seconds}
+
+
 def host_public_key(address: str, port: int | None, known_hosts: str) -> str | None:
     """The host key StorageForge already holds for this address (known_hosts, pinned by a scan), ed25519 first. `type base64`."""
     from .remote import known_host_entries
@@ -333,7 +368,8 @@ def plan(conn: Conn, body: dict, actor: str) -> dict:
                 raise CAError(f'no key is bound to {n} for the console or for scans, so name the users a certificate may log in as')
             tasks.append({'type': 'ssh-ca-trust', 'host': n, 'params': {'users': users, 'principals': '', 'host_cert': body.get('host_cert') is True and bool(host_certificate(conn, n)),
                                                                         'state': 'present', 'rollback': str(rollback or '')}})
-        title = f'Trust the SSH CA {stamp}'
+        # the hosts are in the name: two hosts staged within one second would otherwise ask for the same name, and the second is refused
+        title = f'Trust the SSH CA on {", ".join(names[:3])}{" …" if len(names) > 3 else ""} {stamp}'
     if not tasks:
         return {'plan_id': None, 'tasks': 0, 'name': None}
     return {'plan_id': changes.save_plan(conn, {'name': title, 'tasks': tasks}, actor), 'tasks': len(tasks), 'name': title, 'hosts': names}

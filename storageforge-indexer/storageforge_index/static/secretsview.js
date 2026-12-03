@@ -23,7 +23,7 @@ function vsecShowOnce(name, value, what) {
 
 function vsecRow(s, manage, apply) {
   const li = document.createElement('li');
-  const made = s.origin === 'generated' ? `${s.kind}, ${s.length} characters` : 'given by a person';
+  const made = s.origin === 'generated' ? `${s.kind}, ${s.length} characters` : s.kind === 'lines' ? 'given by a person, several lines' : 'given by a person';
   const policy = s.policy ? [s.policy.steps.length ? `steps ${s.policy.steps.join(', ')}` : '', s.policy.hosts.length ? `hosts ${s.policy.hosts.join(', ')}` : '',
     s.policy.platforms.length ? `platforms ${s.policy.platforms.join(', ')}` : '', s.policy.sensitive ? 'step-up to release' : ''].filter(Boolean).join(' · ') : 'any named step or host';
   const went = s.delivered.length ? s.delivered.map((d) => d.host).join(', ') : 'not delivered yet';
@@ -40,16 +40,47 @@ function vsecRow(s, manage, apply) {
         body: `A new value (${plan.note}) goes to each host below into a file beside the old one. Only when every host has it does the vault switch and each host move it over the old one; if one does not take it, nothing changes anywhere.\n\nA service that read the old value keeps using it until it reads the file again.`,
         items: plan.hosts.length ? plan.hosts.map((h) => `${h.host} (${h.how}${h.step ? `, step ${h.step}` : ''})${hostNote(h)}`) : ['No host yet: only the vault changes.'] }))) return;
     } else {
+      // a textarea, since an <input> drops the line breaks of rclone config lines pasted into it; "several lines" is sent as said
       const form = await formDialog({ title: `Rotate given secret ${s.name}?`, confirm: 'Rotate',
         body: `Provide the new value for ${s.name}. Hosts: ${plan.hosts.length ? plan.hosts.map((h) => h.host).join(', ') : 'none yet (vault only)'}.`,
-        fields: [{ name: 'value', label: 'New secret value', type: 'password', required: true }] });
+        fields: [{ name: 'value', label: 'New secret value', multiline: true, rows: s.kind === 'lines' ? 6 : 2, required: true },
+          { name: 'lines', label: 'The value has several lines (up to 32 lines and 4096 bytes)', type: 'checkbox', value: s.kind === 'lines' }] });
       if (form === null) return;
-      payload = { value: form.value };
+      payload = { value: form.value, lines: form.lines };
     }
     const got = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/rotate`, payload)).json();     // a 409 throws, with why
     payload.value = '';
     vsecMsg(got.why ? `Rotated. ${got.why}` : `Rotated on ${got.results.length} host${got.results.length === 1 ? '' : 's'}.`, !got.why);
     if (got.value) vsecShowOnce(s.name, got.value, 'The new value of');
+    loadSecrets(false);
+  }), 'btn ghost sm'));
+  if (manage && apply) li.append(button('Send to host…', () => vsecDo(async () => {
+    const form = await formDialog({ title: `Send ${s.name} to a host?`, confirm: 'Send',
+      body: `Writes it to /run/storageforge/secrets/${s.name} on the host (mode 600, in memory: gone at reboot), for a script you run there yourself. A plan applied from StorageForge brings it by itself.\n\nA signed run with the host's deploy key, so the host must be set up for deploys. Its policy must allow that host and step.`,
+      fields: [
+        { name: 'host', label: 'Host', required: true, placeholder: 'nas-01', value: s.policy && s.policy.hosts.length === 1 ? s.policy.hosts[0] : '' },
+        { name: 'step', label: 'The step that will read it there (blank = send-secret)', placeholder: 'secret-file',
+          value: s.policy && s.policy.steps.length === 1 ? s.policy.steps[0] : '' },
+      ] });
+    if (form === null) return;
+    const r = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/send`, { host: form.host, ...(form.step ? { step: form.step } : {}) })).json();
+    vsecMsg(`${s.name} is in /run/storageforge/secrets on ${r.host} (deploy run ${r.run_id}).`, true);
+    loadSecrets(false);
+  }), 'btn ghost sm'));
+  if (manage) li.append(button('Policy…', () => vsecDo(async () => {
+    const p = s.policy || { steps: [], hosts: [], platforms: [], sensitive: false };
+    const form = await formDialog({ title: `What may ${s.name} be released for?`, confirm: 'Save policy',
+      body: 'Names separated by spaces. Leave all three empty and the box unticked to take the policy off: it is then released for any named step or host.\n\nThe value is released once, under the policy it has now, and sealed again under the new one.',
+      fields: [
+        { name: 'steps', label: 'Only for these steps', value: p.steps.join(' '), placeholder: 'tailscale secret-file' },
+        { name: 'hosts', label: 'Only for these hosts', value: p.hosts.join(' '), placeholder: 'nas-01 web-02' },
+        { name: 'platforms', label: 'Only for these platforms', value: p.platforms.join(' '), placeholder: 'pve-main' },
+        { name: 'sensitive', label: 'With the key enclave, each release takes a step-up', type: 'checkbox', value: !!p.sensitive },
+      ] });
+    if (form === null) return;
+    const none = !form.steps && !form.hosts && !form.platforms && !form.sensitive;
+    const r = await (await api(`/api/keys/secrets/${encodeURIComponent(s.name)}/policy`, jsonOpts('PUT', none ? { none: true } : form))).json();
+    vsecMsg(r.secret.policy ? `${s.name} is now released only as its policy says.` : `${s.name} has no policy now: it is released for any named step or host.`, true);
     loadSecrets(false);
   }), 'btn ghost sm'));
   if (manage) li.append(button('Remove', () => vsecDo(async () => {

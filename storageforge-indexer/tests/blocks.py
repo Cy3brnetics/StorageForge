@@ -238,6 +238,14 @@ MEDIUM = {
     # node running the Clone form, and bash checking a script of each of the four confirmed steps
     'test_wave_plans.CloneForm',
     'test_wave_plans.DestructiveConfirmOnSave',
+    # node running a page's own script against a small DOM, its requests answered by the real routes (test_wave_keys)
+    'test_wave_keys.SshCaPage',
+    'test_wave_keys.GivenSecretWeb',
+    'test_wave_keys.SecretPolicy',
+    'test_wave_keys.SendSecret',
+    'test_wave_keys.SecretFileRotation',     # and bash running the secret-file step and the rotation script
+    'test_wave_keys.SfnetDirectoryOnAHost',  # bash running the sfnet-directory step and the roaming peer's pull script, with ssh-keygen
+    'test_wave_keys.SfnetDirectoryPage',
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

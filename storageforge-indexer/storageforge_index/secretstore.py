@@ -174,6 +174,7 @@ def removable_as(conn, name: str, kind: str) -> None:
 
 
 MAX_LINES, MAX_BYTES = 32, 4096          # a given secret of several lines (vault secret-add --lines): rclone config lines, a Drive token
+LINES = 'lines'                         # the kind a given secret is stored with when it has several lines, so its rotation can ask for them again
 
 
 def given_value(text: str, lines: bool = False) -> str:
@@ -204,8 +205,28 @@ def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     free_for(conn, name, 'secret')
     row = _row(conn, name)
     made = {'origin': 'given', 'created_at': row['created_at'], 'rotated_at': int(time.time())} if row else {'origin': 'given'}
+    made['kind'] = LINES if '\n' in value else None
     v.store_credential(name, USERNAME, value, policy=(row or {}).get('policy') if policy is KEEP else policy, made=made)
     return _row(conn, name)
+
+
+def set_policy(v, conn, name: str, policy: dict | None) -> dict:
+    """What a stored credential may be released for, changed: None takes the policy off. The policy is sealed with the value (the
+    associated data), so changing it means sealing the value again: it is released once, under the policy it has, for what that
+    policy names, and stored under the new one. A step's secret keeps how and when it was made and last rotated. With the key enclave
+    that release is written up like any other, and a sensitive secret takes a step-up. Returns {'name', 'policy'}."""
+    rows = conn.all('SELECT policy_json FROM device_credentials WHERE name = :n', {'n': name})
+    if not rows:
+        raise LookupError(f'no secret named {name}')
+    said = json.loads(rows[0][0]) if rows[0][0] else {}
+    got = v.credential(name, host=(said.get('hosts') or [None])[0], step=(said.get('steps') or ['secret-policy'])[0],
+                       platform=(said.get('platforms') or [None])[0])
+    try:
+        v.store_credential(name, got['username'], got['password'], got.get('enable'), policy=policy,
+                           made=made_of(meta(conn, name)) if got['username'] == USERNAME else None)
+    finally:
+        got = None
+    return {'name': name, 'policy': policy}
 
 
 def remove(conn, name: str) -> int:
@@ -215,6 +236,7 @@ def remove(conn, name: str) -> int:
     removable_as(conn, name, 'secret')      # an API token whose user is called 'secret' looks like one by its row alone
     with conn.tx():
         conn.execute('DELETE FROM secret_deliveries WHERE name = :n', {'n': name})
+        conn.execute('DELETE FROM settings WHERE key = :k', {'k': FILES_KEY + name})
         n = conn.execute('DELETE FROM device_credentials WHERE name = :n AND username = :u', {'n': name, 'u': USERNAME}).rowcount
     return n
 
@@ -377,14 +399,15 @@ class Refused:
         self.why = why
 
 
-def stream(db, host: str, wants: list[tuple], token: str | None = None):
+def stream(db, host: str, wants: list[tuple], token: str | None = None, files: dict | None = None):
     """deploy.run's data for one host: a generator, so nothing is released until the run starts and the signed request has gone
     first. wants: (secret, step) or (secret, step, how), how 'file' when not given. Each secret is released once for this host and its
     step, which the enclave checks against the secret's policy and writes up. 'file' sends the value as itself under its name, and so
     does 'repokey', which is recorded as plan-repokey so that rotate_plan leaves it alone, and so do 'run-repokey' and 'run', a backup
     job's key and credentials released for one run (BK-09), recorded as such at most once a day;
     'pwhash' hashes it here with sha512-crypt and a fresh salt and sends only the hash, under .crypt.NAME, so the cleartext of a
-    password a cloud-init template names never leaves the controller unless the same name is also wanted as a file."""
+    password a cloud-init template names never leaves the controller unless the same name is also wanted as a file.
+    files: {secret: [destination]} of the plan's secret-file steps on this host, recorded once the secret is released for them."""
     from .vault import Vault
     order: list[tuple[str, str]] = []
     hows: dict[tuple[str, str], set] = {}
@@ -419,6 +442,8 @@ def stream(db, host: str, wants: list[tuple], token: str | None = None):
                         value = None
                         delivered(conn, name, host, step, 'plan-repokey' if 'repokey' in how else 'plan' if 'file' in how else
                                   'run-repokey' if 'run-repokey' in how else 'run' if 'run' in how else 'plan-hash')
+                        if step == 'secret-file' and (files or {}).get(name):
+                            _record_files(conn, name, host, [d for d in files[name] if d['state'] == 'present'])
             data = payload(pairs)
             pairs.clear()
             yield data
@@ -429,11 +454,80 @@ def stream(db, host: str, wants: list[tuple], token: str | None = None):
 
 
 def items_data(db, conn, plan: dict, mode: str) -> dict[str, dict]:
-    """host -> {'data': ...} for changes.deploy_items: an apply carries the secrets its steps name, a report carries none."""
+    """host -> {'data': ...} for changes.deploy_items: an apply carries the secrets its steps name, a report carries none. The
+    files its secret-file steps write are recorded with each release (stream), and a step that removes one is forgotten here."""
     if mode != 'apply':
         return {}
     token = presented_token()
-    return {h: {'data': stream(db, h, wants, token)} for h, wants in plan_secrets(conn, plan).items()}
+    files = secret_files(conn, plan)
+    for h, by_name in files.items():
+        for name, dests in by_name.items():
+            gone = [d for d in dests if d['state'] == 'absent']
+            if gone:
+                _record_files(conn, name, h, gone)
+    return {h: {'data': stream(db, h, wants, token, files.get(h))} for h, wants in plan_secrets(conn, plan).items()}
+
+
+# ── the files a secret-file step copied a secret to ──────────────────
+# A secret-file step (steps_secretfile.py) copies /run/storageforge/secrets/NAME to a file a service reads. A rotation replaces the
+# copy under /run, so it has to replace that file too, or the service reads the old value until the plan is applied again. Where each
+# went is kept in settings under FILES_KEY + NAME as {host: [{path, owner, group, mode}]}: written at the release of an apply that has
+# the step, a path dropped by an apply whose step removes it, and the whole entry by removing the secret.
+FILES_KEY = 'secret_files:'
+_PATH = re.compile(r'/[^\0\n\t]{1,4095}')
+_ACCOUNT = re.compile(r'([A-Za-z_][A-Za-z0-9_.-]{0,31}|[0-9]{1,10})')
+_MODE = re.compile(r'0?[0-7]{3}')
+
+
+def _dest_ok(d: dict) -> bool:
+    """A destination as the step's check takes it: an absolute path written out in full, an account or a uid, three octal digits."""
+    import posixpath
+    path = d.get('path') or ''
+    return bool(_PATH.fullmatch(path) and posixpath.normpath(path) == path and not path.startswith('/run/storageforge/')
+                and _ACCOUNT.fullmatch(d.get('owner') or '') and (not d.get('group') or _ACCOUNT.fullmatch(d['group'])) and _MODE.fullmatch(d.get('mode') or ''))
+
+
+def secret_files(conn, plan: dict) -> dict[str, dict[str, list[dict]]]:
+    """host -> {secret: [{'path', 'owner', 'group', 'mode', 'state'}]} for the secret-file steps of a plan, as the step fills its defaults."""
+    from . import changes
+    from .moves import find_host, hosts
+    hs, out = hosts(conn), {}
+    for t in changes.normalize(plan)['tasks']:
+        p = t['params']
+        if t['type'] != 'secret-file' or not NAME.fullmatch(str(p.get('secret') or '')):
+            continue
+        d = {'path': str(p.get('path') or ''), 'owner': str(p.get('owner') or 'root'), 'group': str(p.get('group') or ''),
+             'mode': str(p.get('mode') or '0600'), 'state': 'absent' if p.get('state') == 'absent' else 'present'}
+        if _dest_ok(d):
+            h = find_host(hs, t['host'])
+            out.setdefault(h['name'] if h else t['host'], {}).setdefault(p['secret'], []).append(d)
+    return out
+
+
+def files_of(conn, name: str) -> dict[str, list[dict]]:
+    """host -> [{'path', 'owner', 'group', 'mode'}]: where secret-file steps copied this secret."""
+    v = conn.scalar('SELECT value_json FROM settings WHERE key = :k', {'k': FILES_KEY + name})
+    return json.loads(v) if v else {}
+
+
+def _record_files(conn, name: str, host: str, dests: list[dict]) -> None:
+    from . import alerts
+    with conn.tx():
+        have = files_of(conn, name)
+        kept = {d['path']: d for d in have.get(host, [])}
+        for d in dests:
+            if d['state'] == 'absent':
+                kept.pop(d['path'], None)
+            else:
+                kept[d['path']] = {k: d[k] for k in ('path', 'owner', 'group', 'mode')}
+        if kept:
+            have[host] = sorted(kept.values(), key=lambda d: d['path'])
+        else:
+            have.pop(host, None)
+        if have:
+            alerts.set_setting(conn, FILES_KEY + name, have, 'secretstore')
+        else:
+            conn.execute('DELETE FROM settings WHERE key = :k', {'k': FILES_KEY + name})
 
 
 # Read before the first step of a plan script, in an apply that a signed run started with --secrets-stdin: a downloaded script never
@@ -469,35 +563,74 @@ sf_secrets_in() { local line name b64 part d=/run/storageforge/secrets n=0
 # One signed run per host and phase. stage: the new value from stdin into NAME.next, only where NAME is (a step that removed it after
 # use, as tailscale does, has nothing to replace), or with held where a backup job holds it as a storage credential (its deploy removed
 # NAME once the job had it; the reload-secrets phase takes it from there, jobs.reload_script). commit: NAME.next over NAME. discard:
-# NAME.next removed.
+# NAME.next removed. send: the value from stdin into NAME whether or not it was there (send, from the web, as vault send-secret does).
+# Each file written goes through a part file and a rename under umask 077, so a reader sees the old value or the new one.
+# After name, phase and held come the files secret-file steps copied NAME to, four words each (path owner group mode): stage writes
+# PATH.sf-next beside each with that owner and mode, commit moves it over PATH, discard removes it. A file that is gone is said, not made.
 ROTATE_SCRIPT = r"""#!/bin/bash
-# Written by StorageForge: one phase of a secret rotation. The new value comes on stdin; it is on no command line and in no output.
+# Written by StorageForge: one phase of a secret rotation, or a secret sent. The value comes on stdin; it is on no command line and in no output.
 set -euo pipefail
 name=${1:-} phase=${2:-} held=${3:-} d=/run/storageforge/secrets
+shift "$(($# < 3 ? $# : 3))"
+dests=("$@")
 ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
 [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { echo "not a secret name"; exit 2; }
 f=$d/$name
+account_re="^([A-Za-z_][A-Za-z0-9_.-]{0,31}|[0-9]{1,10})$"
+stage_files() { local i p o g m
+  for ((i = 0; i + 3 < ${#dests[@]}; i += 4)); do
+    p=${dests[i]} o=${dests[i + 1]} g=${dests[i + 2]} m=${dests[i + 3]}
+    if [[ $p != /* || $p == */../* || ! $o =~ $account_re || ( -n $g && ! $g =~ $account_re ) || ! $m =~ ^0?[0-7]{3}$ ]]; then
+      echo "not a file, owner and mode a secret-file step writes, so left as it is:"; echo "SF-FILE skipped $p"; continue
+    fi
+    if [[ ! -f $p ]]; then echo "SF-FILE gone $p"; continue; fi
+    [[ -n $g ]] || g=$(id -gn "$o" 2>/dev/null || { [[ $o =~ ^[0-9]+$ ]] && echo "$o" || echo root; })
+    if (umask 077; printf "%s\n" "$b64" | base64 -d >"$p.sf-next") && chmod "$m" "$p.sf-next" && chown "$o:$g" "$p.sf-next"; then echo "SF-FILE staged $p"
+    else rm -f -- "$p.sf-next"; echo "could not stage the new value beside $p"; return 1; fi
+  done
+}
+drop_files() { local i; for ((i = 0; i + 3 < ${#dests[@]}; i += 4)); do rm -f -- "${dests[i]}.sf-next"; done; }
+take() { IFS= read -r line || { echo "nothing on stdin"; exit 1; }
+  [[ $line == "SF-SECRETS 1" ]] || { echo "stdin is not a secret from StorageForge"; exit 1; }
+  IFS=" " read -r got b64 || { echo "no secret on stdin"; exit 1; }
+  [[ $got == "$name" && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "the secret on stdin is not $name"; exit 1; }
+}
 case $phase in
-  stage)
-    IFS= read -r line || { echo "nothing on stdin"; exit 1; }
-    [[ $line == "SF-SECRETS 1" ]] || { echo "stdin is not a secret from StorageForge"; exit 1; }
-    IFS=" " read -r got b64 || { echo "no secret on stdin"; exit 1; }
-    [[ $got == "$name" && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "the secret on stdin is not $name"; exit 1; }
-    if [[ ! -e $f && $held != held ]]; then b64=; echo "SF-SECRET absent: $f is not on this host, so there is nothing to replace"; exit 0; fi
-    was=staged; [[ -e $f ]] || was=held
+  send)
+    take
     (umask 077; mkdir -p "$d") && chmod 700 "$d"
-    (umask 077; printf "%s\n" "$b64" | base64 -d >"$f.next")
+    part=$(umask 077; mktemp "$d/.sf-secret-part.XXXXXXXX")
+    if (umask 077; printf "%s\n" "$b64" | base64 -d >"$part") && mv -fT -- "$part" "$f"; then b64=; echo "SF-SECRET sent: $f holds it (mode 600, in memory: gone at reboot)"
+    else b64=; rm -f -- "$part"; echo "could not write $f"; exit 1; fi ;;
+  stage)
+    take
+    if [[ ! -e $f && $held != held ]] && ((${#dests[@]} == 0)); then b64=; echo "SF-SECRET absent: $f is not on this host, so there is nothing to replace"; exit 0; fi
+    was=files
+    if [[ -e $f || $held == held ]]; then
+      was=staged; [[ -e $f ]] || was=held
+      (umask 077; mkdir -p "$d") && chmod 700 "$d"
+      (umask 077; printf "%s\n" "$b64" | base64 -d >"$f.next")
+    fi
+    if ! stage_files; then b64=; rm -f -- "$f.next"; drop_files; exit 1; fi
     b64=
-    if [[ $was == held ]]; then echo "SF-SECRET held: the new value is in $f.next, for the backup jobs here that hold it"
-    else echo "SF-SECRET staged: the new value is in $f.next"; fi ;;
+    case $was in
+      held) echo "SF-SECRET held: the new value is in $f.next, for the backup jobs here that hold it" ;;
+      staged) echo "SF-SECRET staged: the new value is in $f.next" ;;
+      *) echo "SF-SECRET staged: $f is not on this host, and the files a secret-file step wrote have the new value beside them" ;;
+    esac ;;
   commit)
-    if [[ ! -e $f.next ]]; then echo "SF-SECRET nothing staged"; exit 0; fi
-    mv -f -- "$f.next" "$f"
-    echo "SF-SECRET switched: $f holds the new value" ;;
+    n=0
+    if [[ -e $f.next ]]; then mv -f -- "$f.next" "$f"; n=1; fi
+    for ((i = 0; i + 3 < ${#dests[@]}; i += 4)); do
+      if [[ -e ${dests[i]}.sf-next ]]; then mv -f -- "${dests[i]}.sf-next" "${dests[i]}"; echo "SF-FILE switched ${dests[i]}"; n=$((n + 1)); fi
+    done
+    if ((n == 0)); then echo "SF-SECRET nothing staged"; exit 0; fi
+    echo "SF-SECRET switched: the new value is in place" ;;
   discard)
     rm -f -- "$f.next"
+    drop_files
     echo "SF-SECRET discarded" ;;
-  *) echo "the phase is stage, commit or discard"; exit 2 ;;
+  *) echo "the phase is send, stage, commit or discard"; exit 2 ;;
 esac
 """
 
@@ -518,11 +651,13 @@ def rotate_plan(conn, name: str) -> dict:
     """What a rotation would do, changing nothing: the hosts it sends the new value to, and whether each can be reached by a signed run.
     A repository key (plan-repokey, or a restore test's key recorded as plan before that name existed) blocks the rotation: the
     repository keeps accepting only the old password, so a new vault value would open nothing. reloads: the backup jobs on that host
-    that hold it as a storage credential, which the reload-secrets phase gives the new value (BK-07)."""
+    that hold it as a storage credential, which the reload-secrets phase gives the new value (BK-07). files: the files secret-file
+    steps copied it to on that host, which the rotation replaces beside /run (files_of)."""
     from . import deploy, jobs
     row = _row(conn, name)
     if not row:
         raise LookupError(f'no secret named {name}')
+    copies = files_of(conn, name)
     hosts = []
     for d in conn.all('SELECT host, step, how, last_at FROM secret_deliveries WHERE name = :n ORDER BY host', {'n': name}):
         if d[2] in ('plan-repokey', 'run-repokey') or (d[2] == 'plan' and d[1] in REPOKEY_STEPS):
@@ -539,7 +674,7 @@ def rotate_plan(conn, name: str) -> dict:
         except Exception:
             ready = False
         hosts.append({'host': d[0], 'step': d[1], 'how': d[2], 'last_at': d[3], 'ready': bool(ready), 'sends': True,
-                      'reloads': [s['id'] for s in jobs.credential_jobs(conn, d[0], name)],
+                      'reloads': [s['id'] for s in jobs.credential_jobs(conn, d[0], name)], 'files': copies.get(d[0], []),
                       'why': '' if ready else f'{d[0]} is not set up for deploys, so a signed run cannot bring it the new value'})
     blocked = [h['why'] for h in hosts if not h['ready']] + [f'{h["host"]}: {h["why"]}' for h in hosts if h['why'] == REPOKEY]
     if row['origin'] != 'generated':
@@ -550,19 +685,66 @@ def rotate_plan(conn, name: str) -> dict:
 
 
 def _phase(db, host: str, name: str, phase: str, actor: str, data=None, held: bool = False, script: str | None = None,
-           args: list | None = None) -> dict:
+           args: list | None = None, files: list | None = None) -> dict:
+    """One signed run of ROTATE_SCRIPT (or script). files: the destinations of secret-file steps on this host (files_of), which
+    stage, commit and discard handle beside NAME. Back come what the script said, and per file what became of it."""
     from . import deploy
-    res = deploy.run(db, host, script or ROTATE_SCRIPT, args or [name, phase] + (['held'] if held else []), kind='secrets',
-                     ref=f'rotate {name}: {phase}', mode='apply', actor=actor, data=data, timeout=120)
+    words = [w for d in files or [] for w in (d['path'], d['owner'], d['group'] or '', d['mode'])]
+    args = args or [name, phase] + (['held' if held else ''] + words if words else ['held'] if held else [])
+    res = deploy.run(db, host, script or ROTATE_SCRIPT, args, kind='secrets', ref=f'rotate {name}: {phase}', mode='apply', actor=actor, data=data, timeout=120)
     out = res.get('output') or ''
     said = next((line.split(':', 1)[0].split(' ', 1)[1] for line in out.splitlines() if line.startswith('SF-SECRET ')), '')
-    return {'ok': res['status'] in deploy.FINISHED and bool(said), 'said': said, 'run_id': res.get('run_id')}
+    seen: dict[str, list] = {}
+    for line in out.splitlines():
+        if line.startswith('SF-FILE '):
+            what, _, path = line[8:].partition(' ')
+            seen.setdefault(what, []).append(path)
+    return {'ok': res['status'] in deploy.FINISHED and bool(said), 'said': said, 'run_id': res.get('run_id'), 'files': seen}
+
+
+STEP = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')      # a step kind, as a policy names it
+
+
+def ssh_write_command(name: str) -> str:
+    """What `vault send-secret` runs over the operator's own ssh: the value on its stdin into SECRET_DIR/NAME, through a part file
+    and a rename under umask 077, as the send phase of ROTATE_SCRIPT does in a signed run. sudo -n: the login needs sudo without a
+    password, as deploys do. name: NAME already, so it is one word with nothing a shell reads."""
+    if not NAME.fullmatch(name or ''):
+        raise SecretError('not a secret name')
+    d = SECRET_DIR
+    return f"sudo -n sh -c 'umask 077; mkdir -p {d} && chmod 700 {d} && cat > {d}/{name}.part && mv -f {d}/{name}.part {d}/{name}'"
+
+
+def send(db, conn, v, name: str, host: str, actor: str, step: str | None = None) -> dict:
+    """The secret written to /run/storageforge/secrets/NAME on one host, as `vault send-secret` writes it, for a script run there on its
+    own: through a signed run with the host's deploy key, so it needs a host set up for deploys and no operator login. It is
+    released for that host and step (send-secret unless named), so a policy that names others refuses it before anything is sent,
+    and travels on the runner's stdin, never on a command line. The delivery is recorded, so a rotation sends the next value there."""
+    from . import deploy
+    if not _row(conn, name):
+        raise LookupError(f'no secret named {name}')
+    step = step or 'send-secret'
+    if not STEP.fullmatch(step):
+        raise SecretError('a step is named by its kind, such as secret-file or tailscale')
+    h = deploy.known(conn, host)
+    if not h:
+        raise LookupError(f'no host named {host!r}')
+    if not deploy.ready(conn, h):
+        raise SecretError(f'{h} is not set up for deploys, so a signed run cannot bring it the secret: set it up under Deploy, '
+                          f'or send it over your own SSH with  storageforge-index vault send-secret {name} --host {h}')
+    data = payload([(name, v.credential(name, host=h, step=step)['password'])])      # NotReleased: its policy names other hosts or steps
+    got = _phase(db, h, name, 'send', actor, data)
+    del data
+    if got['ok'] and got['said'] == 'sent':
+        delivered(conn, name, h, step, 'send-secret')
+    return {'name': name, 'host': h, 'step': step, 'sent': got['ok'] and got['said'] == 'sent', 'run_id': got['run_id']}
 
 
 def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: bool = False) -> dict:
     """A new value for this secret, everywhere it went, or nowhere. Back comes what happened on each host and, when it rotated, the new
     value, once. value: a person's new value for a secret they gave, one line or, with lines, several (given_value); a generated one
-    gets a new value made here."""
+    gets a new value made here. A secret that was given with several lines (kind LINES) takes a new value of one line only with
+    lines said: a value whose line breaks were lost on the way (a one-line form field) would otherwise reach every host as one line."""
     plan = rotate_plan(conn, name)
     row = _row(conn, name)
     if plan['blocked']:
@@ -571,37 +753,45 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: 
         if value is not None:
             raise SecretError('a generated secret gets its new value here: give none')
         new = generate(row['kind'], row['length'])
+        made = {**made_of(row), 'rotated_at': int(time.time())}
     else:
         if not value:
             raise SecretError(plan['note'])
         new = given_value(value, lines=lines)
+        if row['kind'] == LINES and not lines:
+            raise SecretError(f'{name} was given with several lines, and this value is one line: give it with its lines '
+                              '(--lines, or "several lines" on the page), which also takes one line when that is what it is now')
+        made = {**made_of(row), 'kind': LINES if lines else None, 'rotated_at': int(time.time())}
     data = payload([(name, new)])
     staged, results = [], []
+    files = {h['host']: h.get('files') or [] for h in plan['hosts']}
     for h in plan['hosts']:
         if not h['sends']:
             results.append({'host': h['host'], 'stage': 'released at each run, nothing sent' if h['how'] == 'run' else 'hash only, nothing sent',
                             'run_id': None})
             continue
-        got = _phase(db, h['host'], name, 'stage', actor, data, held=bool(h.get('reloads')))
-        results.append({'host': h['host'], 'stage': got['said'] or 'failed', 'run_id': got['run_id']})
+        got = _phase(db, h['host'], name, 'stage', actor, data, held=bool(h.get('reloads')), files=h.get('files'))
+        results.append({'host': h['host'], 'stage': got['said'] or 'failed', 'run_id': got['run_id'], **({'gone': got['files']['gone']} if got['files'].get('gone') else {})})
         if not got['ok']:
-            for back in staged:
-                _phase(db, back, name, 'discard', actor)
+            for back in staged:                       # the host that failed cleaned up after itself, or never ran
+                _phase(db, back, name, 'discard', actor, files=files.get(back))
             return {**plan, 'rotated': False, 'results': results,
                     'why': f'{h["host"]} did not take the new value: nothing changed, and the old value stays everywhere'}
         if got['said'] in ('staged', 'held'):
             staged.append(h['host'])
     del data
     try:
-        v.store_credential(name, USERNAME, new, policy=row['policy'], made={**made_of(row), 'rotated_at': int(time.time())})
+        v.store_credential(name, USERNAME, new, policy=row['policy'], made=made)
     except Exception:
         for back in staged:
-            _phase(db, back, name, 'discard', actor)
+            _phase(db, back, name, 'discard', actor, files=files.get(back))
         raise
     for r in results:
         if r['host'] in staged:
-            got = _phase(db, r['host'], name, 'commit', actor)
+            got = _phase(db, r['host'], name, 'commit', actor, files=files.get(r['host']))
             r['commit'] = (got['said'] or 'failed') if got['ok'] else 'failed'
+            if got['files'].get('switched'):
+                r['files'] = got['files']['switched']
             if r['commit'] == 'switched':
                 h = next(h for h in plan['hosts'] if h['host'] == r['host'])
                 delivered(conn, name, r['host'], h['step'], 'rotate')
