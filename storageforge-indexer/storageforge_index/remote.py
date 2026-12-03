@@ -137,6 +137,8 @@ class Transport:
     strict: bool = False               # only a host key already in known_hosts (password flows); else trust on first use
     signing: object = None             # scansign.Signing: every payload signed on the host and checked before it is used
     via: str | None = None             # the address the connection is made to instead (a private network carries it); host is still what is checked
+    kex: list[str] | None = None       # ['-o', 'KexAlgorithms=...'] a caller decided; None: pqpolicy decides for host (the bound database)
+    kex_extra: tuple = ()              # classical algorithms beyond pqpolicy.CLASSICAL_KEX this destination may use in prefer mode
 
     def __post_init__(self):
         ctl_base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else None
@@ -156,10 +158,18 @@ class Transport:
     def _base(self) -> list[str]:
         return ['ssh', '-p', str(self.port), '-o', f'ControlPath={self._ctl_dir}/%C']
 
+    def kex_opts(self) -> list[str]:
+        """The key exchange this connection may use, decided once per Transport by pqpolicy (strict: post-quantum only, unless host has
+        an exception). Raises pqpolicy.NoPQKex, a RemoteError, rather than connect with less."""
+        if self.kex is None:
+            from . import pqpolicy
+            self.kex = pqpolicy.kex_args(None, self.host, self.port, extra=self.kex_extra)
+        return list(self.kex)
+
     def argv(self, script: str) -> list[str]:
         if self.local:
             return ['/bin/sh', '-c', script]
-        argv = self._base() + [
+        argv = self._base() + self.kex_opts() + [
             '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={self.connect_timeout}',
             '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
             '-o', 'StrictHostKeyChecking=' + ('yes' if self.strict else 'accept-new'),
@@ -215,7 +225,9 @@ class Transport:
         if expired.is_set():
             raise subprocess.TimeoutExpired(self.argv(script), timeout)
         if rc == 255 and not self.local:
-            raise RemoteError(f'ssh {self.target}: {" ".join(err.tail).strip() or "connection failed"}')
+            said = " ".join(err.tail).strip()
+            from . import pqpolicy             # a refusal over key exchange says what to do, and the host's offer is recorded
+            raise RemoteError(pqpolicy.note_refusal(said, self.host, self.port) or f'ssh {self.target}: {said or "connection failed"}')
         if sig:                                       # before any of it is used: a payload that fails this raises
             sig.check(nonce, hashlib.sha256(out).hexdigest(), err.tail, f'a scan command on {self.target}')
         return out.decode('utf-8', 'replace')

@@ -23,6 +23,7 @@ import re
 import shlex
 import time
 
+from . import pqpolicy
 from .moves import find_host
 from .scriptkit import SEND_KIT, need_line, one_line
 from .when import now_text
@@ -280,7 +281,7 @@ def receive_script(prefix: str, title: str, host: str, sends: list[dict], secret
     return ''.join(parts)
 
 
-def send_script(prefix: str, title: str, host: str, sends: list[dict], secrets_: dict | None, pins: dict) -> str:
+def send_script(prefix: str, title: str, host: str, sends: list[dict], secrets_: dict | None, pins: dict, kex_vars: str = '') -> str:
     """The signed run on a sending host: each send's key and the receiver's pinned host key. Apart from the plan's or task's script, because a
     task copies itself to disk when it is installed, and a private key must not go with it. pins: {send id: known_hosts lines}."""
     from .jobs import _heredoc
@@ -299,7 +300,8 @@ def send_script(prefix: str, title: str, host: str, sends: list[dict], secrets_:
     probes = ''.join(f'  send_to {q(s["tool"])} {q(s["id"])} {q(s["address"])} {int(s["port"])} {q(s["root"])}\n'
                      f'  if out=$(there recv-probe 2>&1); then ok {q("this key reaches " + s["receiver"])}\n'
                      f'  else conflict {q("this key does not reach " + s["receiver"] + ": ")}"$(send_why "$out")"; fi\n' for s in sends)
-    parts.append(SEND_KIT + 'if ((APPLY)); then\n  section "does each key work?"\n' + probes + 'fi\n' + ENDING)
+    # kex_vars: pqpolicy.shell_vars, which receivers the probe's ssh may reach with classical key exchange too (unset: none)
+    parts.append(kex_vars + SEND_KIT + 'if ((APPLY)); then\n  section "does each key work?"\n' + probes + 'fi\n' + ENDING)
     return ''.join(parts)
 
 
@@ -332,7 +334,7 @@ def items(db, conn, sends: list[dict], owner: str, mode: str, actor: str, title:
     else:                # a report runs where it can, and the sender's script says the rest
         sends = [s for s in sends if s['enrolled']]
         return [_item(conn, h, receive_script(prefix, title, h, [s for s in sends if s['receiver'] == h], None), [], prefix, mode) for h in sorted({s['receiver'] for s in sends})] + \
-            [_item(conn, h, send_script(prefix, title, h, [s for s in sends if s['sender'] == h], None, {}), [], prefix, mode) for h in sorted({s['sender'] for s in sends})], []
+            [_item(conn, h, send_script(prefix, title, h, [s for s in sends if s['sender'] == h], None, {}, pqpolicy.shell_vars(conn)), [], prefix, mode) for h in sorted({s['sender'] for s in sends})], []
     gone = _removals(db, conn, sorted(before_hosts - used), prefix, actor, title)            # hosts this owner no longer uses
     if not sends:
         return gone, []
@@ -352,7 +354,7 @@ def items(db, conn, sends: list[dict], owner: str, mode: str, actor: str, title:
     # a host of this owner's before that has only one role now also runs the other's script, which takes off what is left of it
     first = [{**_item(conn, h, receive_script(prefix, title, h, [s for s in sends if s['receiver'] == h], secrets_, expires), ['--apply'], prefix, mode), **extra(h)}
              for h in sorted({s['receiver'] for s in sends} | (before_hosts & used))]
-    then = [{**_item(conn, h, send_script(prefix, title, h, [s for s in sends if s['sender'] == h], secrets_, pins), ['--apply'], prefix, mode), **extra(h)}
+    then = [{**_item(conn, h, send_script(prefix, title, h, [s for s in sends if s['sender'] == h], secrets_, pins, pqpolicy.shell_vars(conn)), ['--apply'], prefix, mode), **extra(h)}
             for h in sorted({s['sender'] for s in sends} | (before_hosts & used))]
     return gone + first + then, _removals(db, conn, sorted(used), prefix, actor, title) if one_off else []
 

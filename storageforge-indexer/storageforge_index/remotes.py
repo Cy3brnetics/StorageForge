@@ -23,7 +23,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from . import access, deploy
+from . import access, deploy, pqpolicy
 from .alerts import get_setting, set_setting
 from .db import Conn
 from .remote import known_hosts_name
@@ -178,6 +178,9 @@ fi
 
 command -v systemctl >/dev/null && ok "systemd" || conflict "systemd runs the tunnel, and this machine has none"
 command -v ssh >/dev/null && ok "ssh client: $(command -v ssh)" || conflict "the OpenSSH client is not installed"
+@KEX_FN@
+# The tunnel ends at StorageForge's own sshd, which offers post-quantum key exchange: this end must too, and there is no exception for it
+if KEX=$(sf_kex_opt strict); then ok "post-quantum key exchange: ${KEX#-oKexAlgorithms=}"; else conflict "this OpenSSH has no post-quantum key exchange: the tunnel needs OpenSSH 9.0 or later"; fi
 command -v sshd >/dev/null && ok "sshd" || conflict "the OpenSSH server is not installed: StorageForge reaches this machine through it"
 LOCAL=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" { print $2; exit }'); LOCAL=${LOCAL:-22}
 timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$LOCAL" 2>/dev/null && ok "sshd answers on 127.0.0.1:$LOCAL" \
@@ -207,7 +210,7 @@ chmod 0644 "$DIR/known_hosts"
 # ones (Permission denied on Rocky 10). NoNewPrivileges is left out for the same reason: it blocks the step into ssh's domain.
 cat >"$BIN" <<EOF
 #!/bin/sh
-exec $(command -v ssh) -F /dev/null -N -T -i $DIR/key -p $PORT -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$DIR/known_hosts -o GlobalKnownHostsFile=/dev/null -R $LISTEN:127.0.0.1:$LOCAL @LOGIN@@$HOST
+exec $(command -v ssh) -F /dev/null -N -T -i $DIR/key -p $PORT $KEX -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$DIR/known_hosts -o GlobalKnownHostsFile=/dev/null -R $LISTEN:127.0.0.1:$LOCAL @LOGIN@@$HOST
 EOF
 chmod 0755 "$BIN"
 command -v restorecon >/dev/null && restorecon "$BIN" 2>/dev/null
@@ -262,7 +265,8 @@ def install_script(name: str, node_id: int, endpoint: tuple[str, int], tunnel_ho
               '@TAG@': 'SF_' + os.urandom(6).hex().upper(), '@PRIVATE@': private.strip(), '@KNOWN@': known,
               '@SCAN_KEY@': ' '.join(scan_pub.split()[:2]) + ' storageforge:scan',
               '@SETUP_ACCESS@': access.setup_script(SCAN_USER), '@REMOVE_ACCESS@': access.remove_script(SCAN_USER),
-              '@SETUP_DEPLOY@': deploy.setup_script(signer_pub, deploy_pub), '@REMOVE_DEPLOY@': deploy.remove_script()}
+              '@SETUP_DEPLOY@': deploy.setup_script(signer_pub, deploy_pub), '@REMOVE_DEPLOY@': deploy.remove_script(),
+              '@KEX_FN@': pqpolicy.SHELL_FN.rstrip('\n')}
     return re.sub('|'.join(map(re.escape, values)), lambda m: values[m[0]], INSTALL)
 
 

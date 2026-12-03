@@ -208,6 +208,7 @@ class ArchiveStepsAndOffloadTests(unittest.TestCase):
         real_path = os.environ['PATH']
         (bin_dir / 'ssh').write_text(
             f'#!/bin/bash\n'
+            f'[[ $* == "-Q kex" ]] && {{ echo mlkem768x25519-sha256; exit 0; }}\n'     # as a current OpenSSH: the scripts ask it for the key exchange (pqpolicy)
             f'while [[ $# -gt 0 ]]; do\n'
             f'  case $1 in -o|-p|-i) shift 2 ;; -*) shift ;; *) host=$1; shift; break ;; esac\n'
             f'done\n'
@@ -292,6 +293,7 @@ class ArchiveStepsAndOffloadTests(unittest.TestCase):
         ssh_calls = self.tmp / 'job-ssh.log'
         (mock_bin / 'ssh').write_text(
             f'#!/bin/bash\n'
+            f'[[ $* == "-Q kex" ]] && {{ echo mlkem768x25519-sha256; exit 0; }}\n'     # as a current OpenSSH: the scripts ask it for the key exchange (pqpolicy)
             f'while [[ $# -gt 0 ]]; do\n'
             f'  case $1 in -o|-p|-i) shift 2 ;; -*) shift ;; *) target=$1; shift; break ;; esac\n'
             f'done\n'

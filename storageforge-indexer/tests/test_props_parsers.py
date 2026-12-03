@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from props import HAVE, given, settings, st, scaled
-from storageforge_index import (apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pvenode,
+from storageforge_index import (apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pvenode,
                                 pfsense, pkglist, preflight, pstore, remote, routeros, secplus, security, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
 
 FIX = Path(__file__).parent / 'fixtures'
@@ -119,7 +119,8 @@ READS = {
 }
 SECTIONED_READS = {'netfacts.parse': (netfacts.parse, netfacts.SECTIONS), 'inframeasure.parse': (inframeasure.parse, inframeasure.SECTIONS),
                    'remote.parse_sections': (remote.parse_sections, remote.SECTIONS), 'security.parse_measure': (security.parse_measure, getattr(security, 'SECTIONS', ('end',)))}
-REFUSES = {'netscan.parse_xml': netscan.parse_xml, 'pfsense.load_xml': pfsense.load_xml}
+REFUSES = {'netscan.parse_xml': netscan.parse_xml, 'pfsense.load_xml': pfsense.load_xml,
+           'pqpolicy.parse_kexinit': lambda t: pqpolicy.parse_kexinit(t.encode('utf-8', 'surrogatepass'))}     # an SSH server's KEXINIT payload, as bytes
 SECTIONED_REFUSES = {'openwrt.parse': (openwrt.parse, openwrt.ALL_SECTIONS), 'pfsense.parse': (pfsense.parse, pfsense.SECTIONS)}
 
 

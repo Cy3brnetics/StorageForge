@@ -1984,6 +1984,8 @@ class HostAccessTests(DBCase):
         self.addCleanup(os.environ.pop, 'STORAGEFORGE_VAULT_SECRET', None)
         vault.Vault(self.db, self.conn, SECRET).init()
         self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, inventory_json) VALUES ('nas', '10.0.0.5', 2222, '{}')")
+        from storageforge_index import pqpolicy
+        pqpolicy.local_kex()    # the real ssh -Q kex, read (and kept) before these tests replace subprocess.run: the key exchange policy asks it
 
     def test_sudo_run_needs_no_scan_key_with_an_admin_account(self):
         from unittest import mock

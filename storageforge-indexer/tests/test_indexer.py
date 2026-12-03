@@ -452,10 +452,12 @@ C_TARGET=(/mnt/media); C_SOURCE=(nas:/srv/media); C_PROTO=(NFS); C_FS=(nfs4); C_
         again and ran what they held; a host starting with - reached ssh as an option. GM-08: tasks refuse those too."""
         from storageforge_index import tasks
         from storageforge_index.scriptkit import REMOTE
+        from storageforge_index import pqpolicy
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / 'bin').mkdir()
-        for name, body in (('ssh', f'for a; do last=$a; done\ncase $* in *mktemp*) cat "{tmp}/where" ;; *" -O "*) ;; '
+        # the stand-in ssh answers -Q kex as a current OpenSSH does, and REMOTE runs after the shared helpers it uses (pqpolicy.SHELL_FN)
+        for name, body in (('ssh', f'[ "$*" = "-Q kex" ] && {{ echo mlkem768x25519-sha256; exit 0; }}\nfor a; do last=$a; done\ncase $* in *mktemp*) cat "{tmp}/where" ;; *" -O "*) ;; '
                                    f'*) printf %s "$last" >"{tmp}/cmd" ;; esac\n'),
                            ('scp', ':\n'), ('sudo', 'shift; exec "$@"\n')):
             (tmp / 'bin' / name).write_text('#!/bin/bash\n' + body)
@@ -464,7 +466,7 @@ C_TARGET=(/mnt/media); C_SOURCE=(nas:/srv/media); C_PROTO=(NFS); C_FS=(nfs4); C_
         def run(host):
             return self.bash(f"""set -euo pipefail; PATH={tmp}/bin:$PATH
 ARGS=(--step '1; touch {tmp}/PWNED' --host {host} --apply); HOST={host}
-{REMOTE}""")
+{pqpolicy.SHELL_FN}{REMOTE}""")
         for where in (tmp / 'plain', tmp / 'with space'):   # the remote command removes it at the end
             where.mkdir()
             (where / 'move.sh').write_text('for a; do printf "ARG<%s>\\n" "$a"; done\n')

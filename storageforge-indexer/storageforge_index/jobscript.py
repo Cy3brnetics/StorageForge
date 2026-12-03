@@ -35,6 +35,7 @@ Kopia) and to serve their sources. Deploys install and update it; it is static, 
 """
 
 from .backuptools import BASH as BACKUP_KIT
+from .pqpolicy import KEX_FOR, SHELL_FN
 from .scriptkit import COMPRESS_KIT, RECEIVE_KIT, SPACE_KIT
 from .syncindex import SYNC_PY
 
@@ -49,6 +50,7 @@ if ((EUID != 0)); then   # tests only: root ignores these
 fi
 SELF=$(readlink -f "$0")
 die() { echo "storageforge-job: $*" >&2; exit 2; }
+@@KEX_FN@@
 idok() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad job id: $1"; }
 jesc() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/}; s=${s//$'\t'/ }; printf '%s' "$s"; }
 mins() { local h=${1%%:*} m=${1##*:}; echo $((10#$h * 60 + 10#$m)); }
@@ -314,12 +316,16 @@ load() {
   INDEXED_BYTES=0 DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
   TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME= KEY_FILE=
   KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0 RETAIN_OF=; KOPIA_STORAGE=()
-  RUN_CREDS=() RUN_RCLONE_REMOTE=
+  RUN_CREDS=() RUN_RCLONE_REMOTE= SRC_KEX=strict COMP_KEX=strict REPO_KEX=strict
   # shellcheck disable=SC1090
   source "$ETC/jobs/$1.conf"
   KEY=$ETC/jobs/$ID.key
   COMP_KEY=$ETC/jobs/$ID.compress.key
   ROUTE_VIA= ROUTE_IFACE=
+  # the key exchange of each destination, as StorageForge decided it when it wrote the conf (SRC_KEX, COMP_KEX), on this host's OpenSSH
+  KEX_SRC= KEX_COMP=
+  ((SRC_LOCAL)) || KEX_SRC=$(kex_for "$SRC_KEX")
+  [[ -z $COMP_HOST ]] || KEX_COMP=$(kex_for "$COMP_KEX")
   ssh_options
   comp_ssh_options
   # a backup job whose key is released at each run takes it from stdin now, before any pre command could read it there
@@ -328,7 +334,7 @@ load() {
 comp_ssh_options() {
   COMP_SSHO=()
   [[ -n $COMP_HOST ]] || return 0
-  COMP_SSHO=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$COMP_KEY" -p "${COMP_PORT:-22}")
+  COMP_SSHO=("$KEX_COMP" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$COMP_KEY" -p "${COMP_PORT:-22}")
   if [[ -s $ETC/jobs/$ID.compress.hostkey ]]; then
     COMP_SSHO+=(-o HostKeyAlias=storageforge-source -o "UserKnownHostsFile=$ETC/jobs/$ID.compress.hostkey" -o StrictHostKeyChecking=yes)
   else
@@ -337,7 +343,7 @@ comp_ssh_options() {
 }
 ssh_options() { # SSHO for the current route
   local wait=15; [[ $ROUTE_VIA == lan ]] && wait=4     # ssh keeps the first value of an option it is given twice
-  SSHO=(-o BatchMode=yes -o "ConnectTimeout=$wait" -o IdentitiesOnly=yes -i "$KEY" -p "$SRC_PORT")
+  SSHO=(${KEX_SRC:+"$KEX_SRC"} -o BatchMode=yes -o "ConnectTimeout=$wait" -o IdentitiesOnly=yes -i "$KEY" -p "$SRC_PORT")
   # The key StorageForge pinned when it scanned the source, when it has one. Deploying again after a rekey brings the new
   # key, so a source that was reinstalled needs no cleanup here. Without one, the job trusts its first connection.
   if [[ -s $ETC/jobs/$ID.hostkey ]]; then
@@ -1414,4 +1420,4 @@ case ${1:-} in
   version) echo "storageforge-job 1" ;;
   *) echo "usage: storageforge-job run|verify|cutover|test|status|snapshots|ls|pack|unpack|restore|restore-latest|dedupe|init|forget|with-lock|version ..." >&2; exit 2 ;;
 esac
-""".replace('@@SPACE_KIT@@', SPACE_KIT).replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n'))
+""".replace('@@SPACE_KIT@@', SPACE_KIT).replace('@@SYNC_PY@@', SYNC_PY.strip('\n')).replace('@@RECEIVE_KIT@@', RECEIVE_KIT.rstrip('\n')).replace('@@COMPRESS_KIT@@', COMPRESS_KIT.rstrip('\n')).replace('@@BACKUP_KIT@@', BACKUP_KIT.strip('\n')).replace('@@KEX_FN@@', (SHELL_FN + KEX_FOR).rstrip('\n'))

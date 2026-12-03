@@ -1516,6 +1516,7 @@ CHECKS = {
     'malware': 'ClamAV deployed and reporting',
     'runtime_audit': 'auditd rules for container and libvirt sockets and config',
     'runtime_cis': 'CIS Docker, Podman and libvirt runtime hardening',
+    'ssh_pq_kex': 'SSH server offers post-quantum key exchange, and under a strict policy nothing else',
 }
 STANDARDS = {
     'cis-l1': {'name': 'CIS Linux Level 1', 'target_lynis': 78, 'min_worm_days': 7, 'controls': {
@@ -1526,7 +1527,8 @@ STANDARDS = {
     'cis-runtime': {'name': 'CIS Container and Virtualization (Docker, Podman, libvirt)', 'target_lynis': 82, 'min_worm_days': 7, 'controls': {
         'runtime_audit': 'CIS Docker 1.1 / Podman / libvirt auditd', 'runtime_cis': 'CIS Docker 2.x / 5.x and libvirt daemon isolation', 'mac': 'Mandatory access control', 'auditd': 'System auditing', 'fence': 'Host firewall'}},
     'nist-800-53': {'name': 'NIST SP 800-53 Rev 5', 'target_lynis': 85, 'min_worm_days': 30, 'controls': {
-        'auditd': 'AU-2, AU-12', 'decoys': 'SI-4', 'malware': 'SI-3', 'aide': 'SI-7', 'fence': 'SC-7', 'worm': 'CP-9, CP-10', 'mac': 'AC-3', 'time': 'AU-8', 'nts': 'AU-8', 'sysctl': 'CM-6'}},
+        'auditd': 'AU-2, AU-12', 'decoys': 'SI-4', 'malware': 'SI-3', 'aide': 'SI-7', 'fence': 'SC-7', 'worm': 'CP-9, CP-10', 'mac': 'AC-3', 'time': 'AU-8', 'nts': 'AU-8', 'sysctl': 'CM-6',
+        'ssh_pq_kex': 'SC-8(1), SC-13'}},
     'hipaa': {'name': 'HIPAA Security Rule, technical safeguards', 'target_lynis': 84, 'min_worm_days': 30, 'controls': {
         'mac': '§164.312(a)(1)', 'auditd': '§164.312(b)', 'decoys': '§164.312(b)', 'aide': '§164.312(c)(1)', 'worm': '§164.308(a)(7)'}},
     'pci-dss': {'name': 'PCI-DSS v4.0', 'target_lynis': 86, 'min_worm_days': 90, 'controls': {
@@ -1536,7 +1538,8 @@ STANDARDS = {
     'iso-27001': {'name': 'ISO/IEC 27001:2022 Annex A', 'target_lynis': 84, 'min_worm_days': 30, 'controls': {
         'malware': 'A.8.7', 'auditd': 'A.8.15', 'decoys': 'A.8.16', 'time': 'A.8.17', 'fence': 'A.8.20', 'worm': 'A.8.13'}},
     'cmmc-l2': {'name': 'CMMC 2.0 Level 2', 'target_lynis': 88, 'min_worm_days': 60, 'controls': {
-        'auditd': 'AU.L2-3.3.1', 'malware': 'SI.L2-3.14.2', 'fence': 'SC.L2-3.13.1', 'mac': 'AC.L2-3.1.1', 'worm': 'MP.L2-3.8.9', 'time': 'AU.L2-3.3.7'}},
+        'auditd': 'AU.L2-3.3.1', 'malware': 'SI.L2-3.14.2', 'fence': 'SC.L2-3.13.1', 'mac': 'AC.L2-3.1.1', 'worm': 'MP.L2-3.8.9', 'time': 'AU.L2-3.3.7',
+        'ssh_pq_kex': 'SC.L2-3.13.11'}},
 }
 
 
@@ -1632,7 +1635,24 @@ def _check(conn: Conn, host: str, m: dict, check: str, std: dict) -> tuple[str, 
         if rc.get('libvirt_tcp_unauth'):
             bad.append('unauthenticated libvirt TCP listener')
         return ('fail', '; '.join(bad[:5])) if bad else ('pass', 'no privileged containers or exposed runtime sockets')
+    if check == 'ssh_pq_kex':
+        return ssh_pq_kex(conn, host)
     raise KeyError(check)
+
+
+def ssh_pq_kex(conn: Conn, host: str) -> tuple[str, str]:
+    """The ssh_pq_kex check, from what the host's sshd offered when it was last probed (pqpolicy.probe, which never logs in): fail when
+    it offers no post-quantum key exchange, or, under the strict policy, still offers classical too. The fix is the ssh-pq-kex step."""
+    from . import pqpolicy
+    rows = pqpolicy.offers(conn, 'host', host)
+    r = rows[0] if rows else None
+    if not r or not (r['pq'] or r['classical']):
+        return 'unknown', (f'the last probe failed: {r["error"]}' if r and r.get('error') else 'not probed yet: Check now on the host page, or storageforge-index crypto probe')
+    if not r['pq']:
+        return 'fail', f'offers only classical key exchange ({", ".join(r["classical"][:4])}): upgrade OpenSSH and stage the ssh-pq-kex step'
+    if pqpolicy.policy_mode(conn) == 'strict' and r['classical']:
+        return 'fail', f'offers {r["pq"][0]}, and classical key exchange too ({", ".join(r["classical"][:3])}): the ssh-pq-kex step (pq-only) takes it off'
+    return 'pass', f'offers {", ".join(r["pq"])}'
 
 
 def compliance_standards(conn: Conn | None = None) -> dict:

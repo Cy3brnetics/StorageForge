@@ -56,7 +56,8 @@ def _ssh(conn, args) -> list[str]:
     user = args.user or conn.scalar('SELECT ssh_user FROM hosts WHERE lower(hostname) = lower(:h) OR ssh_host = :h', {'h': args.host})
     if user and not LOGIN.fullmatch(user):
         raise KeyError_(f'{user} is not a login name')
-    argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+    from . import pqpolicy          # first, so an --ssh-option KexAlgorithms cannot widen it: ssh keeps the first value
+    argv = ['ssh', *pqpolicy.kex_args(conn, args.host, None), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
     for o in args.ssh_option or []:
         argv += ['-o', o]
     if args.key:

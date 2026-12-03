@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import deploy, preflight
+from storageforge_index import deploy, pqpolicy, preflight
 
 
 def texts(items, level=None):
@@ -82,7 +82,8 @@ class AuthMethods(unittest.TestCase):
     def ssh(self, stderr, code=255):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        (d / 'ssh').write_text(f'#!/bin/bash\nprintf %s "$*" > {d}/argv\necho {stderr!r} >&2\nexit {code}\n')
+        # -Q kex as a current OpenSSH answers it: the key exchange policy asks before it connects (pqpolicy)
+        (d / 'ssh').write_text(f'#!/bin/bash\n[[ $* == "-Q kex" ]] && {{ echo mlkem768x25519-sha256; exit 0; }}\nprintf %s "$*" > {d}/argv\necho {stderr!r} >&2\nexit {code}\n')
         (d / 'ssh').chmod(0o755)
         p = mock.patch.dict(os.environ, {'PATH': f'{d}:{os.environ["PATH"]}'})
         p.start()
@@ -144,9 +145,12 @@ class FromTheDatabase(unittest.TestCase):
 
     def test_a_host_not_set_up_is_checked_from_its_scan_and_its_ssh_server(self):
         self.host('nas', 'pm apt-get\nprobed 1\nhave bash\nhave sudo\n')    # one tool a line, as the scan writes them
-        with mock.patch.object(preflight, 'auth_methods', return_value=['publickey']):
+        # its SSH server's answers: the login methods, and (pqssh) the key exchange offer the probe reads without logging in
+        offer = {'banner': 'SSH-2.0-OpenSSH_10.0', 'offered': ['mlkem768x25519-sha256', 'curve25519-sha256'], 'pq': ['mlkem768x25519-sha256'], 'error': None}
+        with mock.patch.object(preflight, 'auth_methods', return_value=['publickey']), mock.patch.object(pqpolicy, 'probe', return_value=offer):
             r = preflight.host_report(self.db, self.conn, 'nas', 'test')
         self.assertEqual((r['source'], r['ssh_logins'], r['deployable']), ('scan', ['publickey'], True))
+        self.assertEqual((r['ssh_kex']['status'], r['ssh_kex']['kex']), ('pq', 'mlkem768x25519-sha256'))
         self.assertIn('takes no SSH passwords', texts(r['items'], 'note')[0])
         self.assertEqual(preflight.stored(self.conn)['nas']['source'], 'scan')
 

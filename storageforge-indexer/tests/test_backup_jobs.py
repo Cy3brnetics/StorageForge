@@ -220,7 +220,8 @@ def _old_spec(m, local=False, **kw):
 class OldPlans(unittest.TestCase):
     """A plan without a backup step deploys the same host scripts, confs and units across non-backup edits, apart from the date line
     and the bigger storageforge-job (the hashes reflect 1a2cdee, which added INDEXED_BYTES and live-status helpers, with the date and
-    heredoc tags fixed)."""
+    heredoc tags fixed). The host scripts' hashes changed again with pqssh: the shared helpers gained sf_kex_opt and sf_kex_for (pqpolicy.SHELL_FN),
+    nothing else; the confs are as before, as a strict key exchange writes no line."""
 
     def test_host_scripts_confs_and_units_are_as_before(self):
         specs = [_old_spec('copy'), _old_spec('mirror'), _old_spec('rsnapshot'), _old_spec('git', verify=None), _old_spec('copy', local=True)]
@@ -241,15 +242,15 @@ class OldPlans(unittest.TestCase):
 
 
 OLD_HASHES = {
-    "apply-a": "8e8299ad93495297574201638d9c5e71209cb4ed6cc7208446857cd672fa2519",
-    "apply-b": "4bbc045141800584e80a182e1e8e4da491ee462f7ded6557077afc96585b6b3c",
+    "apply-a": "74c16d288fdb12db17aabb31edb27237672ab02180a5f2c593164cc6ee5b15dc",
+    "apply-b": "604430cade030fe5b1dd940524b1038689daa7c8d65284b91181e84714e58af2",
     "conf-p7-copyFalse": "7c130ec3aecd663fa7d50831fc9d339695154b7537ff44554338fecd6c0d50b8",
     "conf-p7-copyTrue": "9cfa3a68adb11282cff6c7938dbb89a51db4bb6e5eb85ecdd0ba5ccd38273bfa",
     "conf-p7-gitFalse": "0299b06b29ef2b275efce4499f723166c864a3eba5ed77afc096b851f9c14b35",
     "conf-p7-mirrorFalse": "a8a5a0921fdc597432152eec216bbdb57bac9d7b0b5b0bd90f1814eb220f1ade",
     "conf-p7-rsnapshotFalse": "0ed47d359b3117f18a469dc51ed387563cfdc283faaef2af6da22fdb77106da2",
-    "report-a": "7914318dda88aaf818f20e47df3073ade6778d27fe013fcc99e3b32c42a8844f",
-    "report-b": "68b42d94fab8e6ce601bce4f904dbc95ceb93481bd177ff568c405e105527e10",
+    "report-a": "d6a7b7dbb935419a11295b3fb86024566246c952a84adaf6c634ee64be1d661d",
+    "report-b": "deb1c29e9e2f268fc7761402d0bb2591760c18ce727b2fc27bae9c2e906ae44c",
     "units-p7-copyFalse": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-copyTrue": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-gitFalse": "eae3f444f34748548e7910343d0f08a23446998dc45ac3267cd668d8ca1d8a0c",

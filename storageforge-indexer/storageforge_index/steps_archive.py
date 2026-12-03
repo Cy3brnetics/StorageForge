@@ -132,7 +132,7 @@ t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5
   [[ -e $src ]] || { later "$src must exist"; return 0; }
   [[ -L $src ]] && { conflict "$src is a symbolic link: archive its target instead"; return 0; }
   mountpoint -q -- "$src" && { conflict "$src is a mount point: archive a folder inside it or unmount first"; return 0; }
-  local abs_src abs_dst_parent abs_dst parent base part before_bytes after_bytes saved sum seven tool rc=0
+  local abs_src abs_dst_parent abs_dst parent base part before_bytes after_bytes saved sum seven tool kex= rc=0
   abs_src=$(realpath -m -- "$src")
   abs_dst=$(realpath -m -- "$dst") || { conflict "cannot resolve $dst"; return 0; }
   if [[ $abs_dst == "$abs_src" || $abs_dst == "${abs_src%/}"/* ]]; then
@@ -143,7 +143,8 @@ t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5
     [[ $codec == 7z-ultra ]] && { conflict "7z-ultra writes a seekable solid archive and cannot stream to remote compressor $comp_login; use zstd-ultra, xz-extreme or zstd-high"; return 0; }
     need tar tar || return 0
     tool=zstd; [[ $codec == xz-extreme ]] && tool=xz
-    if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${comp_port:-22}" "$comp_login" "command -v tar >/dev/null && command -v $tool >/dev/null" 2>/dev/null; then
+    kex=$(sf_kex_opt "$(sf_kex_for "$comp_login")") || { conflict "no post-quantum SSH key exchange to $comp_login from here"; return 0; }
+    if ! ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${comp_port:-22}" "$comp_login" "command -v tar >/dev/null && command -v $tool >/dev/null" 2>/dev/null; then
       conflict "cannot reach remote compression host $comp_login over SSH or $tool/tar is not installed there"
       return 0
     fi
@@ -171,7 +172,7 @@ t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5
   if [[ -n $comp_login ]]; then
     ( set -o pipefail
       sf_idle tar -C "$parent" "${TAR_CREATE_FLAGS[@]}" -cf - -- "$base" \
-        | ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${comp_port:-22}" "$comp_login" "$(sf_remote_compress_cmd "$codec")" \
+        | ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${comp_port:-22}" "$comp_login" "$(sf_remote_compress_cmd "$codec")" \
         | tee "$part" | sha256sum | awk "{print \$1}" >"$part.sha" ) || rc=$?
     sum=$(cat "$part.sha" 2>/dev/null || true)
     rm -f -- "$part.sha"

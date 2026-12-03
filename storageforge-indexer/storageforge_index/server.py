@@ -205,6 +205,7 @@ from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice,
                folderwork, fromdesign, fsmap, hostconfig, hostkeys, hostlogs, keyinstall, moves, permissions, pkglist, reinstall, reset, retire, routes_accounts, routes_agent, routes_clamav, routes_copies, routes_git, routes_logrules, routes_notifications, routes_infra, routes_network, routes_apiconn, routes_scheduler, routes_secplus, routes_secrets, routes_security, routes_sshca, routes_toolbox, routes_cloudinit, scheduler, security, shares, site, snapjobs, tasks, updates, users, routes_workloads)
 from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
+from . import pqpolicy, routes_pq
 from .runtimes import docker
 from .capacity import parse_size, trends
 from .db import Database, epoch
@@ -1832,6 +1833,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_workloads.register(web, ctx)    # placement, captures and drift, exports (0.5.11)
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
+    routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
 
     @web.get('/api/shares/protocols')
     @login_required
@@ -3461,6 +3463,7 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
             errlog.say('key enclave: locked, and this server was given no vault secret: the starter or a person unlocks it')
     except VaultError as exc:
         errlog.say(f'key enclave: not unlocked at start: {exc}')
+    pqpolicy.bind(db)      # every ssh this process starts takes its key exchange from the policy in this database
     web_core = App(db, scan_interval, parallel, timers=True)
     holder.append(web_core)
     session_master = session_secret_from_env()

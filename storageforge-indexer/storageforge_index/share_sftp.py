@@ -94,15 +94,19 @@ sftp_keys() { # share index -> each client mount public key in its account autho
   done
 }
 client_sftp() {
-  local i=$1 t=${C_TARGET[$1]} u key kh unit dir=/etc/storageforge/sftp opts body
+  local i=$1 t=${C_TARGET[$1]} u key kh unit dir=/etc/storageforge/sftp opts body kex
   u=$(par user "${C_PARAM[$i]}"); key=$(par key_secret "${C_PARAM[$i]}"); unit=$(share_unit "$t").service
   section "mount ${C_SOURCE[$i]} at $t (sshfs)"
   need_cmd sshfs "sshfs" sshfs fuse-sshfs sshfs sshfs || return 0
+  # the key exchange the policy allows to the server, worked out with this host's OpenSSH. It goes in an ssh config file of the
+  # mount's own (sshfs -F): sshfs splits its -o options at commas, and the list has them
+  kex=$(sf_kex_opt "$(sf_kex_for "$SERVER_ADDR")") || { conflict "no post-quantum SSH key exchange to $SERVER_ADDR from here: the mount would be refused"; return 0; }
   if ((APPLY)); then
     local src; src=$(secret "$key")
     [[ -n $src ]] || { conflict "the vault secret $key (the private key for $u) is not on this host: deploy from StorageForge, which brings it"; return 0; }
     (umask 077; mkdir -p "$dir") && install -m 600 -- "$src" "$dir/$SERVER-$u.key"
     (umask 022; par known_hosts "${C_PARAM[$i]}" | tr "|" "\n" >"$dir/$SERVER.known_hosts")
+    (umask 022; printf "# Written by StorageForge: the key exchange this mount may use (its policy)\nKexAlgorithms %s\n" "${kex#-oKexAlgorithms=}" >"$dir/$SERVER-$u.ssh_config")
   fi
   opts="allow_other,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,IdentityFile=$dir/$SERVER-$u.key,UserKnownHostsFile=$dir/$SERVER.known_hosts,StrictHostKeyChecking=yes,Port=$(par port "${C_PARAM[$i]}")"
   [[ -z ${C_OPTS[$i]} ]] || opts+=,${C_OPTS[$i]}
@@ -115,7 +119,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/mkdir -p \"$t\"
-ExecStart=/usr/bin/sshfs -f -o $opts $u@$SERVER_ADDR:/${C_NAME[$i]} \"$t\"
+ExecStart=/usr/bin/sshfs -f -F $dir/$SERVER-$u.ssh_config -o $opts $u@$SERVER_ADDR:/${C_NAME[$i]} \"$t\"
 ExecStop=/bin/sh -c \"fusermount3 -uz \\\"$t\\\" 2>/dev/null || fusermount -uz \\\"$t\\\"\"
 Restart=on-failure
 RestartSec=15

@@ -56,6 +56,7 @@ esac
 """
 # sshd, and the forced command of the line that holds this key: the same quoting a real sshd puts it through
 SSH = r"""#!/bin/bash
+[ "$*" = "-Q kex" ] && { echo mlkem768x25519-sha256; exit 0; }     # as a current OpenSSH: the scripts ask it for the key exchange (pqpolicy)
 while [ "$1" != -- ]; do [ "$1" = -i ] && key=$2; [ "$1" = -o ] && case $2 in UserKnownHostsFile=*) known=${2#*=} ;; esac; shift; done
 echo "ssh $2 $3" >>"$STUB_LOG"
 [ -s "$known" ] || { echo "Host key verification failed." >&2; exit 255; }

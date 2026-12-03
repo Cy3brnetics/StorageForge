@@ -19,7 +19,7 @@ import posixpath
 import re
 import shlex
 
-from . import planstore, receiving, site
+from . import planstore, pqpolicy, receiving, site
 from .db import Conn
 from .moves import _fmt, _path, find_host, host_slug, hosts, mount_of, slug, subtree
 from .secretstore import NAME as _SECRET_NAME
@@ -1218,6 +1218,7 @@ def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
                                problems=comments(problems, '#   none'))
             + f'PLAN={q(slug(plan["name"]))}\n'
             + f'REQUIRED_ACCEPTS={q(",".join(sorted(str(x) for x in (plan.get("require_accept") or []))))}\n'
+            + pqpolicy.shell_vars(conn)      # which destinations an ssh from the host may reach with classical key exchange too
             + CHANGE_BODY_1 + HELPERS + RECEIVE_KIT + SEND_KIT + CHANGE_BODY_2 + REMOTE
             + CHANGE_BODY_3.replace('@@FSTAB_ERRORS@@\n', FSTAB_ERRORS).replace('@DESTRUCTIVE@', '|'.join(k for k, v in EXTRA.items() if TYPES[k].get('destructive')) or 'zfs-pool') + ''.join(EXTRA_BASH)
             + '\n'.join(calls) + CHANGE_TAIL)
@@ -2233,6 +2234,7 @@ from . import steps_services  # noqa: E402,F401  (services of another host)
 from . import steps_tailscale  # noqa: E402,F401  (joining a tailnet)
 from . import rclone  # noqa: E402,F401  (rclone-mount: any rclone backend mounted, rclone crypt on top)
 from . import steps_sshca  # noqa: E402,F401  (trusting the SSH CA, and its revocation list)
+from . import steps_pqssh  # noqa: E402,F401  (ssh-pq-kex: sshd offers post-quantum key exchange)
 from . import steps_tunnels  # noqa: E402,F401  (a Cloudflare Tunnel and a Pangolin site, from a token in the vault)
 from . import steps_overlay  # noqa: E402,F401  (joining and leaving NetBird, ZeroTier, Nebula and OpenZiti, after steps_tunnels, whose helpers it uses)
 from . import steps_kvm  # noqa: E402,F401  (libvirt: snapshots, VM changes, networks, pools, copies)

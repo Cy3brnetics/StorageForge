@@ -289,6 +289,7 @@ class Session:
         threading.Thread(target=self._pump, name=f'console-{self.id[:6]}', daemon=True).start()
 
     def _pump(self):
+        head = bytearray()          # the start of what ssh said: where a refusal to connect is
         while True:
             try:
                 data = os.read(self.fd, 65536)
@@ -296,8 +297,17 @@ class Session:
                 data = b''
             if not data:
                 break
+            if len(head) < 4096:
+                head += data[:4096 - len(head)]
             self._push(data)
         code = self.proc.wait() if self.proc else None
+        if code == 255 and self.kind in ('ssh', 'serial'):
+            from . import pqpolicy          # ssh refused over key exchange: the terminal says what to do, and the offer is recorded
+            msg = pqpolicy.note_refusal(head.decode('utf-8', 'replace'), self.address, getattr(self, 'kex_port', None))
+            if msg:
+                self._push(f'\r\n{msg}\r\n'.encode())
+                self.close(msg[:300])
+                return
         self.close('ended' if code == 0 else f'ended (exit {code})')
 
     def close(self, reason: str):
@@ -340,9 +350,13 @@ class Session:
                 'started': int(self.started), 'recording': self.rec_name, 'closed': self.closed}
 
 
-def _ssh_argv(sock: str, user: str, address: str, port: int, alias: str, remote: list[str] | None = None, options: list[str] | None = None) -> list[str]:
+def _ssh_argv(sock: str, user: str, address: str, port: int, alias: str, remote: list[str] | None = None, options: list[str] | None = None,
+              kex: list[str] | None = None) -> list[str]:
     from .runner import known_hosts_path
-    argv = ['ssh', '-F', '/dev/null', '-tt', '-p', str(port),
+    if kex is None:                         # the policy's key exchange for the address (pqpolicy.kex_args): never classical by default
+        from . import pqpolicy
+        kex = pqpolicy.kex_args(None, address, port)
+    argv = ['ssh', '-F', '/dev/null', '-tt', '-p', str(port), *kex,
             '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
             # only a host key a scan already confirmed; over Tailscale, the key of the LAN address is the one checked
             '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known_hosts_path()}', '-o', 'GlobalKnownHostsFile=/dev/null',
@@ -438,13 +452,21 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
             s._audit = None
             s.close('vault locked')
             raise ConsoleError(str(exc)) from None
+        from . import pqpolicy
+        try:      # decided for the host the console is for (or the libvirt host a serial console goes through), with its exception
+            kex = pqpolicy.kex_args(conn, host if kind == 'ssh' else via['host'], port)
+        except pqpolicy.NoPQKex as exc:
+            s._audit = None
+            s.close('no post-quantum key exchange')
+            raise ConsoleError(str(exc)) from None
+        s.kex_port = b.port or port
         started = threading.Event()
         failed: list = []
 
         def hold_agent():
             try:
                 with sshcerts.certificate_file(cert) as option, ephemeral_agent(key, ttl=AGENT_HOLD) as sock:
-                    s.spawn(_ssh_argv(str(sock), b.user, target, b.port or port, alias, remote_cmd, [option] if option else None), env)
+                    s.spawn(_ssh_argv(str(sock), b.user, target, b.port or port, alias, remote_cmd, [option] if option else None, kex), env)
                     started.set()
                     deadline = time.time() + AGENT_HOLD
                     while time.time() < deadline and not s.closed:

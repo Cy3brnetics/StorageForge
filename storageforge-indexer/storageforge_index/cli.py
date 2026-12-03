@@ -3111,6 +3111,8 @@ def main(argv=None) -> int:
         if getattr(args, 'db', None) and getattr(args, 'cmd', None) not in ('serve', 'restore', 'reset', 'migrate', 'healthcheck'):
             from . import sfnetwork
             sfnetwork.carry(Database(args.db))      # a scan or a deploy from the command line takes the StorageForge network as the server does
+            from . import pqpolicy
+            pqpolicy.bind(Database(args.db))        # and its SSH key exchange policy and exceptions
         return args.fn(args)
     except KeyboardInterrupt:
         return 130

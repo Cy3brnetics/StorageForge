@@ -435,6 +435,13 @@ def scan_host(db: Database, t: Transport, opts: ScanOptions, log=log_err) -> dic
             return None
 
         host_id = db.upsert_host(conn, inv, t, t.host_keys())   # refuses a machine claiming another host's name
+        if not t.local:                                # what its SSH server offers for key exchange, without logging in (pqpolicy)
+            try:
+                from .pqpolicy import probe_subject
+                got = probe_subject(conn, 'host', inv.hostname)
+                log(f'  key exchange: {got["status"]}' + (f' ({got["kex"]})' if got.get('kex') else ''))
+            except Exception as exc:
+                log(f'  key exchange probe: {exc}')
         at_stage(opts, 'preparing')
         try:
             from .hostlogs import collect as collect_logs

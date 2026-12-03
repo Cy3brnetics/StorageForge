@@ -29,7 +29,7 @@ except ImportError:
     from tests.test_backup_step import _host, _mount, step
     from tests.test_backuptools import STAND_IN
 
-from storageforge_index import backuptools, jobs, jobscript, moves, readings, secretstore
+from storageforge_index import backuptools, jobs, jobscript, moves, pqpolicy, readings, secretstore
 
 GiB = 1 << 30
 KEY, RESTIC_FORGET, RESTIC_SUMMARY, BORG_PRUNE = bj.KEY, bj.RESTIC_FORGET, bj.RESTIC_SUMMARY, bj.BORG_PRUNE
@@ -325,7 +325,9 @@ class HostProgram(unittest.TestCase):
     def setUp(self):
         bj.Program.setUp(self)
         self.sshlog = self.tmp / 'ssh.log'
-        (self.bin / 'ssh').write_text('#!/bin/bash\nprintf "%s\\n" "$*" >>' + shlex.quote(str(self.sshlog)) + '\n'
+        # it answers -Q kex as a current OpenSSH does, unlogged: storageforge-job asks it which key exchange to use (pqpolicy)
+        (self.bin / 'ssh').write_text('#!/bin/bash\n[ "$*" = "-Q kex" ] && { printf "%s\\n" ' + ' '.join(pqpolicy.PQ_KEX + pqpolicy.CLASSICAL_KEX) + '; exit 0; }\n'
+                                      'printf "%s\\n" "$*" >>' + shlex.quote(str(self.sshlog)) + '\n'
                                       'case " $* " in *" HostName=192.0.2.1 "*) exit 255 ;; esac\nexit 0\n')
         (self.bin / 'ssh').chmod(0o755)
 
@@ -344,7 +346,7 @@ class HostProgram(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([c['argv'] for c in calls], self.words(s, 'backup') + self.words(s, 'forget'))
         args = calls[0]['argv'][4]
-        self.assertTrue(args.startswith('rclone.args=-o BatchMode=yes'), args)
+        self.assertTrue(args.startswith(f"rclone.args={pqpolicy.word('strict')} -o BatchMode=yes"), args)   # the policy's word first (pqpolicy)
         for w in (f'-i {self.etc}/jobs/p1-s1.key', 'HostKeyAlias=storageforge-repo', f'UserKnownHostsFile={self.etc}/jobs/p1-s1.hostkey',
                   'StrictHostKeyChecking=yes', 'storageforge-deploy@10.0.0.6'):
             self.assertIn(w, args)
@@ -390,13 +392,17 @@ class HostProgram(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             return self.sshlog.read_text().split()
 
+        # first the key exchange the run worked out (pqpolicy: the stand-in ssh offers every algorithm), then the route
         got = through({k: v for k, v in calls[0]['env'].items() if k.startswith('BK_')})
+        self.assertEqual(got[0], pqpolicy.word('strict'))
+        got = got[1:]
         self.assertEqual(got[:8], ['-o', 'ConnectTimeout=15', '-o', 'HostName=100.64.0.6', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3'])
         self.assertEqual(got[8:], ['-o', 'BatchMode=yes', '-s', 'storageforge-deploy@10.0.0.6', 'sftp'], "then Kopia's own words")
-        got = through({'BK_ADDR': '10.0.0.6', 'BK_IFACE': 'eth0', 'BK_VIA': 'lan'})
+        got = through({'BK_ADDR': '10.0.0.6', 'BK_IFACE': 'eth0', 'BK_VIA': 'lan', 'BK_KEX': pqpolicy.word('strict')})[1:]
         self.assertEqual(got[:2] + got[8:10], ['-o', 'ConnectTimeout=4', '-o', 'BindInterface=eth0'])
         self.assertIn('HostName=10.0.0.6', got, 'a later run that found the LAN answering again goes by the LAN')
-        self.assertEqual(through({}), ['-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', '-s', 'storageforge-deploy@10.0.0.6', 'sftp'])
+        self.assertEqual(through({}), ['-oKexAlgorithms=refused-by-storageforge-policy', '-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', '-s',
+                                       'storageforge-deploy@10.0.0.6', 'sftp'], 'without the word of a run, ssh is given one that refuses: never classical')
 
     def test_no_route_answering_fails_the_run_and_says_which(self):
         s = self.host_spec(routes=[{'via': 'lan', 'address': '192.0.2.1', 'iface': None}])

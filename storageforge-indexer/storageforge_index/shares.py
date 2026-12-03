@@ -21,7 +21,7 @@ import json
 import re
 import shlex
 
-from . import netshares, site
+from . import netshares, pqpolicy, site
 from .db import Conn, loads
 from .moves import _subtree_sql, find_host, host_slug, hosts, mount_of
 from .payloads import is_designed, share_key
@@ -695,6 +695,7 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
             + f'SERVER={q(host_slug(c["host"]))}\nSERVER_ADDR={q(c["address"])}\n{decl}\n'
             + f'PREV_CLIENTS=({" ".join(q(host_slug(h)) for h in prev_clients or [])})\n'
             + f'P_HOST=({" ".join(q(h) for h, _ in peers)})\nP_IDX=({" ".join(q(i) for _, i in peers)})\n'
+            + pqpolicy.shell_vars(conn)      # which servers an sshfs client may reach with classical key exchange too
             + SHARES_BODY_1 + HELPERS + SHARES_BODY_2 + REMOTE
             + SHARES_BODY_3.replace('@@PACKAGES@@\n', PACKAGES + CIFS_KERNEL)
                            .replace('@@SECRETS@@\n', secretstore.BASH)
