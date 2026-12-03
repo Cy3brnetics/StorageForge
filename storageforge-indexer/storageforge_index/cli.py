@@ -358,6 +358,93 @@ def cmd_git(args) -> int:
     return 0
 
 
+AGENT_WAIT_SECS = 1.0          # how often `agent install` looks whether the install has finished
+
+
+def _agent_wait(db, gid: str) -> None:
+    """Until no run of the install's job group is running: start_task keeps a row of its own running until install() returns."""
+    import time
+    conn = db.connect()
+    try:
+        while conn.scalar("SELECT count(*) FROM deploy_runs WHERE group_id = :g AND status IN ('running', 'queued')", {'g': gid}):
+            time.sleep(AGENT_WAIT_SECS)
+    finally:
+        conn.close()
+
+
+def cmd_agent(args) -> int:
+    """`agent list|on|off|install|start|stop|restart|status|check|remove` (docs/agent.md): the routes of Keys → Agents from a shell, each
+    in the audit log under the shell's user. They refuse what the routes refuse, through the same functions; enrolling an agent again
+    where one was wiped takes --after-wipe, as it takes agent.privilege on the web."""
+    from . import agentguard, sfagent
+    from .vault import actor_name
+    db, conn = open_db(args)
+    with closing(conn):
+        a, who = args.agent_cmd, actor_name()
+        if a == 'list':
+            for r in sfagent.view(conn):
+                print(f'{r["host"]:<24} {r["state"]:<13} {r["mode"]:<10} {r.get("runtime") or "-":<16} {r.get("fingerprint") or ""}')
+            return 0
+        try:
+            if a in ('on', 'off'):
+                got = sfagent.switch(conn, args.host, a == 'on', who)
+                sfagent._audit(db, conn, who, 'agent.switch', 'ok', got['host'], None, {'enabled': a == 'on'})
+                print(f'{got["host"]}: agent switched {a} ({got["state"]})')
+                return 0
+            if a == 'install':
+                try:
+                    name = sfagent.install_precheck(conn, args.host, after_wipe_ok=args.after_wipe)
+                except sfagent.AgentError as exc:
+                    if exc.code == 'privilege':
+                        sfagent._audit(db, conn, who, 'agent.install', 'denied', deploy_name(conn, args.host), None, {'after_wipe': True})
+                        raise sfagent.AgentError(f'{exc}. From a shell: install it again with --after-wipe, once you have looked at the host') from None
+                    raise
+                gid = sfagent.start_install(db, name, who, install_podman=args.install_podman, accept_new_key=args.accept_new_key)
+                print(f'{name}: install started (job group {gid})', file=sys.stderr)
+                _agent_wait(db, gid)
+                row = sfagent.get(conn, name) or {}
+                print(f'{name}: {row.get("state")}' + (f': {row["detail"]}' if row.get('detail') else ''))
+                return 0 if row.get('state') == 'running' else 1
+            if a == 'check':
+                got = agentguard.check(db, args.host, who)
+                sfagent._audit(db, conn, who, 'agent.check', 'ok' if got.get('checked') else 'failed', got['host'], None,
+                               {'clean': got.get('clean'), 'findings': len(got.get('findings') or []), 'why': got.get('why')})
+                if not got.get('checked'):
+                    print(f'{got["host"]}: not checked: {got.get("why")}')
+                    return 1
+                print(f'{got["host"]}: ' + ('clean' if got['clean'] else f'{len(got["findings"])} finding(s)' + ('; the agent was wiped' if got.get('wiped') else '')))
+                for f in got.get('findings') or []:
+                    print(f'  {f}')
+                return 0 if got['clean'] else 1
+            if a == 'remove':
+                got = sfagent.remove(db, args.host, who)
+                print(f'{got["host"]}: removed' + ('' if not got['problems'] else ', with problems on the host:'))
+                for problem in got['problems']:
+                    print(f'  {problem}')
+                return 1 if got['problems'] else 0
+            try:      # start, stop, restart, status
+                got = sfagent.lifecycle(db, args.host, a, who)
+            except (LookupError, sfagent.AgentError) as exc:
+                sfagent._audit(db, conn, who, f'agent.{a}', 'failed', deploy_name(conn, args.host), None, {'error': str(exc)[:300]})
+                raise
+            if a == 'status':
+                sfagent._audit(db, conn, who, 'agent.status', 'ok', got['host'], None, {'running': got['running'], 'key_matches': got['key_matches']})
+                print(f'{got["host"]}: ' + ', '.join([got['state'], 'running' if got['running'] else 'not running',
+                                                      'key matches' if got['key_matches'] else 'KEY DOES NOT MATCH the pinned one',
+                                                      'enrolled there' if got['enrolled_there'] else 'the host says it is not enrolled']))
+                return 0 if got['running'] and got['key_matches'] and got['enrolled_there'] else 1
+            print(f'{got["host"]}: {got["state"]}')
+            return 0
+        except (LookupError, sfagent.AgentError) as exc:
+            print(f'error: {exc}', file=sys.stderr)
+            return 2
+
+
+def deploy_name(conn, host: str) -> str:
+    from . import deploy
+    return deploy.canonical(conn, host)
+
+
 def cmd_shares(args) -> int:
     from . import shares
     _, conn = open_db(args)
@@ -2334,6 +2421,22 @@ def build_parser() -> argparse.ArgumentParser:
     gi.add_argument('--host')
     gi.add_argument('--format', choices=['table', 'json'], default='table')
     gi.set_defaults(fn=cmd_git)
+
+    ag = sub.add_parser('agent', help='the optional agent on a host: switch it, install it, start, stop, check and remove it (docs/agent.md)')
+    ags = ag.add_subparsers(dest='agent_cmd', required=True)
+    ags.add_parser('list', help='every host with its agent\'s state')
+    for verb, what in (('on', 'allow the agent on this host (nothing happens there yet)'), ('off', 'switch it off again (not while one is enrolled)'),
+                       ('start', 'start a stopped agent'), ('stop', 'stop it; it stays stopped across reboots'), ('restart', 'restart it'),
+                       ('status', 'ask the host: running, and whether its key is the pinned one'),
+                       ('check', 'the check from outside, now; any finding wipes the agent'),
+                       ('remove', 'forget its key here, then take it off the host')):
+        ags.add_parser(verb, help=what).add_argument('host')
+    ai = ags.add_parser('install', help='set it up through deploy access and enroll it; waits for the install to finish')
+    ai.add_argument('host')
+    ai.add_argument('--install-podman', action='store_true', help='install Podman with the host\'s package manager if it has no runtime')
+    ai.add_argument('--accept-new-key', action='store_true', help='let the host take a controller key other than the one it pinned')
+    ai.add_argument('--after-wipe', action='store_true', help='enroll an agent again on a host whose agent was wiped, having looked at the host')
+    ag.set_defaults(fn=cmd_agent)
 
     sh = sub.add_parser('shares', help="deploy the NFS/SMB shares in a host's design")
     shs = sh.add_subparsers(dest='shares_cmd', required=True)

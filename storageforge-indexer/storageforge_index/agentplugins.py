@@ -1,5 +1,5 @@
-"""The agent's plugins past the first four, taken from what the receiver stored, on agentingest's background thread (roadmap section
-11.4; docs/agent.md). Each reading is handed to the module for its plugin and kind, under the host the receiver stored it under (from
+"""The agent's readings past the heartbeat and the logs, taken from what the receiver stored, on agentingest's background thread
+(roadmap section 11.4; docs/agent.md). Each reading is handed to the module for its plugin and kind, under the host the receiver stored it under (from
 the key that signed the batch, never one a reading names), then deleted: what was made of it is kept in that module's tables.
 
     take(db, now)        the readings waiting, oldest first, at most RECORDS_PER_TICK: {plugin: readings taken}
@@ -12,7 +12,7 @@ import json
 import sqlite3
 import time
 
-from . import agentaction, agentdisks, agentfiles, agentscan, errlog
+from . import agentaction, agentdisks, agentfiles, agentnetwork, agentscan, agentwatch, errlog
 
 
 def _sentinel_events(conn, host: str, body: dict, at: int) -> int:
@@ -85,7 +85,9 @@ def _takers() -> dict:
     return {('disks', 'smart'): agentdisks.take_smart, ('disks', 'errors'): agentdisks.take_errors,
             ('files', 'changes'): agentfiles.take_changes, ('files', 'reads'): agentfiles.take_reads, ('files', 'watching'): agentfiles.take_watching,
             ('scan', 'inventory'): agentscan.take_inventory, ('sentinel', 'events'): _sentinel_events,
-            ('tripwire', 'shadow_copy'): take_tripwire, ('toolbox', 'status'): take_toolbox_status}
+            ('tripwire', 'shadow_copy'): take_tripwire, ('toolbox', 'status'): take_toolbox_status,
+            ('health', 'health'): agentwatch.take_health, ('health', 'ssh'): agentwatch.take_ssh,
+            ('network', 'traffic'): agentnetwork.take_traffic, ('network', 'shares'): agentnetwork.take_shares}
 
 
 def take(db: Database, now: float | None = None) -> dict:
@@ -131,7 +133,7 @@ def take(db: Database, now: float | None = None) -> dict:
 
 def problems(conn, now: float | None = None) -> dict:
     out = {}
-    for module in (agentdisks, agentfiles, agentscan):
+    for module in (agentdisks, agentfiles, agentscan, agentnetwork):
         try:
             out.update(module.problems(conn, now))
         except Exception:

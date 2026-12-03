@@ -163,6 +163,20 @@ Both report commands also take `--title`, `--as-of YYYY-MM-DD`, `--kwh-price`, `
 | `audit tail [--limit N] [--format table\|json]` | newest entries |
 | `audit verify` | check the HMAC chain |
 
+## The agent
+
+| Command | Does |
+| :--- | :--- |
+| `agent list` | every host with its agent's state, mode, runtime and pinned key |
+| `agent on HOST`, `agent off HOST` | allow the agent on a host, or switch it off again (refused while one is enrolled) |
+| `agent install HOST [--install-podman] [--accept-new-key] [--after-wipe]` | set it up through deploy access and enroll it; waits for the install and exits 1 unless it ends `running`. `--after-wipe` is needed where the agent was wiped |
+| `agent start\|stop\|restart HOST` | through `storageforge-agentctl` |
+| `agent status HOST` | running, and whether its key is the pinned one; exit 1 when not |
+| `agent check HOST` | the check from outside, now; exit 1 when it found anything (the agent is then wiped) or could not check |
+| `agent remove HOST` | forget its key here, then take it off the host; exit 1 when something was left there |
+
+A refusal exits 2. Each is in the audit log. See [The agent](agent.md#switching-it-on-for-a-host).
+
 ## Remote nodes
 
 ```bash

@@ -763,6 +763,27 @@ def remove(db: Database, host: str, actor: str | None = None, group_id: str | No
         conn.close()
 
 
+def install_precheck(conn, host: str, after_wipe_ok: bool) -> str:
+    """What an install is refused for without touching the host, for the web route and the command line alike, so that both refuse
+    the same way and at once: the agent switched off, an agent enrolled already, a host whose agent was wiped (enrolling one there again
+    is a person's decision: agent.privilege on the web, --after-wipe on the command line; code 'privilege'), no deploy access, or a
+    release missing the image, its signature or storageforge-agentctl for the host's kind of machine. Returns the host's name."""
+    name = deploy.canonical(conn, host)
+    row = get(conn, name)
+    if not row or not row['enabled']:
+        raise AgentError(f'the agent is switched off for {name}: switch it on for this host first')
+    if row['state'] in ('running', 'stopped'):
+        raise AgentError(f'{name} has an agent enrolled already: remove it before enrolling another')
+    if (row['state'] == 'wiped' or row.get('wiped_at')) and not after_wipe_ok:
+        raise AgentError(f'the agent on {name} was wiped: enrolling one there again takes agent.privilege, which admins hold', 'privilege')
+    if not deploy.ready(conn, name):
+        raise AgentError(f'{name} has no deploy access yet, and the agent is set up through it: set up deploy access first')
+    agent_image()
+    image_signature()
+    agentctl_program(host_arch(conn, name))
+    return name
+
+
 def start_install(db: Database, host: str, actor: str, install_podman: bool = False, accept_new_key: bool = False) -> str:
     """install() in a background thread: pulling an image, or installing Podman, takes longer than a web request should. Returns the
     group id, which the UI polls as it polls a deploy."""

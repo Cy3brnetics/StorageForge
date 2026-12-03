@@ -38,7 +38,34 @@ The agent is off for every host. Nothing on this page happens to a host until so
 
 6. **Plugins.** `POST /api/agents/<host>/plugins` with the names of plugins of the release. A plugin that declares any privilege on the host takes an admin: the `agent.privilege` permission, as well as `keys.manage` and a fresh password.
 
-Keys → Agents lists the hosts that run the agent, in which mode, and lets someone with `keys.manage` choose each one's plugins; the files plugin is shown there as root on the host in effect, and ticking it asks again. Switching the agent on, installing and adopting have no page yet: the routes are in the [API reference](api-reference.md#the-agent).
+Keys → Agents lists the hosts that run the agent, in which mode, and lets someone with `keys.manage` choose each one's plugins; the files plugin is shown there as root on the host in effect, and ticking it asks again. The rest of the lifecycle is there too, each control only in the states where the route takes it:
+
+| Control | Offered when | What it does |
+| :--- | :--- | :--- |
+| Switch on | the host's agent is off (the list of SSH hosts with the agent off) | `PUT /api/agents/<host>` `{"enabled": true}` |
+| Install | `on`, `needs-podman`, `failed` or `removed`, on a host with deploy access | asks two questions first: whether Podman may be installed where the host has no runtime (ticked already for `needs-podman`), and whether the host may take a controller key other than the one it pinned. Then `POST /api/agents/<host>/install`; the page says the job started and follows it until the agent's state says how it ended: `running`, or `needs-podman` or `failed` with the reason |
+| Enroll again | `wiped`, shown only to an admin (`agent.privilege`) | the same install, after a wipe (roadmap 11.3) |
+| Switch off | `on`, `needs-podman`, `failed` or `removed` | `PUT /api/agents/<host>` `{"enabled": false}`. Refused while an agent is enrolled: remove it first |
+| Start, Stop, Restart | `stopped`; `running` | the verb, through `storageforge-agentctl` |
+| Status | `running`, `stopped` or `failed`, with a key pinned | asks the host whether the agent runs and whether its key is the pinned one, and says so; a key that does not match is shown as an error |
+| Check | `running` or `stopped` | the check from outside, now. Says clean, or lists its findings under the host's line and that the agent was wiped, or why it could not check |
+| Remove | every state but `removed` | `DELETE /api/agents/<host>`, after a confirmation. What could not be undone on the host (a container left, no deploy access any more) is shown as an error |
+
+Agent records, for anyone with `hosts.view`, shows what the host's agent reported, labelled as its claim: when the receiver last heard from it and its count of batches, records, gaps, lost, repeated, malformed and over-quota batches (in red when any were missing), the newest health reading and what is wrong in it, who is on the shares, the disks with SMART and the SSH scan's word beside it, the files plugin's watched and refused filesystems and recent file events, the scan plugin's inventory, the console sessions opened on the host (who, as which account, when opened and closed, and why), and the actions its reports asked for.
+
+The same lifecycle from a shell, each in the audit log under the shell's user, refused for the same reasons as the routes (they share `sfagent.install_precheck`):
+
+```bash
+storageforge-index agent list
+storageforge-index agent on|off HOST
+storageforge-index agent install HOST [--install-podman] [--accept-new-key] [--after-wipe]   # waits for the install; exit 1 unless it ends running
+storageforge-index agent start|stop|restart HOST
+storageforge-index agent status HOST     # exit 1 when it is not running, or its key is not the pinned one
+storageforge-index agent check HOST      # exit 1 when it found anything (and wiped the agent) or could not check
+storageforge-index agent remove HOST     # exit 1 when something was left on the host
+```
+
+A refusal exits 2. Enrolling an agent again on a host whose agent was wiped takes `--after-wipe`, as it takes `agent.privilege` on the web.
 
 `POST /api/agents/<host>/stop`, `start`, `restart` and `status`, and `DELETE /api/agents/<host>`, do what they say. A stopped agent stays stopped: its restart policy is taken off first, and under Podman its container is removed, because Podman starts containers with a restart policy again at boot. Removing forgets the pinned key on the controller first, then takes the container, the key, both accounts, the sudoers line and the program off the host.
 
@@ -134,8 +161,8 @@ Built from the same Cargo workspace (`src/bin/plugin-*.rs`). `agent/plugins.sh l
 | :--- | :--- | :--- |
 | `heartbeat` | nothing | `beat` every 10 seconds. While the tunnel is down beats wait in the outbox with their own times, so afterwards the controller sees the agent was alive and cut off. While it is up, its silence is a notification within seconds |
 | `logs` | `/etc/machine-id`, `/run/log/journal`, `/var/log/journal` read-only; the `systemd-journal` group | `lines`: the journal as it is written, read from the journal files themselves (regular or compact, zstd or LZ4), up to 200 lines a reading, with the fields a scan collects (never `_CMDLINE`) and journalctl's own cursor, so a line pushed and the same line scanned are one. Debug lines are left out and said, so they are not taken for lines deleted on the host. See [host logs](web-ui.md) |
-| `health` | `/proc` and `/sys` read-only; the host's process table | `health` every minute: CPU, load, memory, pressure, disk latency and how busy each disk is, md arrays with their rebuilds, ZFS pool states, btrfs allocation, uptime. `ssh` within ten seconds of a change: whether sshd runs and the ports the host listens on, so the agent says when SSH is down |
-| `network` | the host's network | `shares` within five seconds of a change and every minute: who is connected to SMB (139, 445) and NFS (2049), who came and who went. `traffic` every minute: each interface's counters and rates |
+| `health` | `/proc` and `/sys` read-only; the host's process table | `health` every minute: CPU, load, memory, pressure, disk latency and how busy each disk is, md arrays with their rebuilds, ZFS pool states, btrfs allocation, uptime. `ssh` within ten seconds of a change: whether sshd runs and the ports the host listens on, so the agent says when SSH is down. The controller keeps the newest reading of each host (Agent records shows it) and, while it is fresh, notifies of a degraded md array, a ZFS pool that is not `ONLINE` (beside what the SSH scan's `zpool status` last said of that pool), and a host short of memory (tasks waiting for memory 20% of the time, or under 5% of it available) |
+| `network` | the host's network | `shares` within five seconds of a change and every minute: who is connected to SMB (139, 445) and NFS (2049), who came and who went. `traffic` every minute: each interface's counters and rates. The controller puts the counters into the same traffic history a reading over SSH fills (kept only while traffic monitoring is on), keeps each host's current share clients (Agent records shows them), and notifies for a day of a client address the host had not had on its shares before; the clients there at the first reading are where counting begins |
 | `disks` | the whole disks read-only, `SYS_RAWIO`, `/sys`, the journal folders and `/etc/machine-id` read-only, the `systemd-journal` group | `smart` at start and hourly: each disk's health, asked of the disk itself with the ioctls smartctl uses (ATA pass-through, the NVMe health log) and written in the shape `smartctl -j -a` prints, so the controller reads it with the SSH collector's own parser (PF-04) and compares the two. `errors` as they happen: the kernel's count of a disk's failed commands, md's errors per member, and the kernel's lines that say a disk failed |
 | `files` | **root on the host in effect:** `SYS_ADMIN`, `SYS_PTRACE`, `DAC_READ_SEARCH`, the host's process table, `/proc` read-only | `changes` every five seconds: each file created, written, moved or deleted on the host's local filesystems, with the process and account that did it, and its size and time where it is still there. `reads` every minute: files read per account and the folders they were in. `watching`: which filesystems it watches and which it could not. See [The files plugin](#the-files-plugin-root-in-effect) |
 | `scan` | the host's root, `/proc` and `/sys` read-only, the process table; no capability | `inventory` at start and every fifteen minutes: the read-only scan it carries, in parts. See [Scans carried in the plugin](#scans-carried-in-the-plugin) |
