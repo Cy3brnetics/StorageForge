@@ -336,6 +336,17 @@ def bash_fn(text: str, *names: str) -> str:
     return ''.join(out)
 
 
+def titled(plan: dict) -> dict:
+    """The plan with each task's title, for a page to show: the step's own words, which the UI does not hold for every type.
+    A copy, since a stored plan's hash covers its tasks; a task whose params no longer fit its title gets the type's label."""
+    def one(t):
+        try:
+            return title(t)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return TYPES.get(t.get('type'), {}).get('label') or str(t.get('type'))
+    return {**plan, 'tasks': [{**t, 'title': one(t)} for t in plan.get('tasks') or []]}
+
+
 def normalize(body: dict, saving: bool = False) -> dict:
     """saving: the plan is being saved, so every destructive step needs its target typed again. Steps whose spec says
     confirm_on_save gained that confirmation after plans holding them were saved, so a stored plan without it still

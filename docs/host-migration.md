@@ -90,6 +90,8 @@ The account check also names every user whose ID differs on the target; no ID is
 **API:** `POST /api/clone` refuses (409) until every risk is named in `accept`, and the audit log records what was accepted.
 **CLI:** prints the list.
 
+**The form** (**Copy this host to…**) has the same choices as the command line: **Put mounts on target disks** is `--map`, a source mount and the target disk it goes on (`/srv=/dev/sdb`), and that disk is partitioned and formatted; a path on the right is refused, since a copy keeps its paths. **Leave out packages** is `--skip`, names separated by commas or spaces. **Systemd services** starts ticked, as `--no-services` is the command line's way out. The API takes `skip` as one text or a list of names. **Compare hosts** shows the packages each host has that the other lacks, the target's configuration changes between its first and latest record, and the services a copy starts and the ones it leaves out, with why.
+
 At run time, formatting still needs `--apply --destructive` and the device typed in the plan.
 
 ## Directions

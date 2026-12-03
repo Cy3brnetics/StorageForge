@@ -1985,7 +1985,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                 changes.delete_plan(conn(), plan_id)
                 core.audit(conn(), actor(), 'changes.delete', 'ok', None, {'plan': plan_id})
                 return jsonify(deleted=plan_id)
-            return jsonify(changes.get_plan(conn(), plan_id))
+            return jsonify(changes.titled(changes.get_plan(conn(), plan_id)))
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
 
@@ -2062,7 +2062,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         mapping = b.get('map') or 'auto'
         if mapping != 'auto' and (not isinstance(mapping, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in mapping.items())):
             raise ValueError('map is {"/dev/source-disk": "/dev/target-disk"}, {"/source/mount": "/dev/target-disk"} or "auto"')
-        return dict(packages=b.get('packages', True) is not False, skip=str(b.get('skip') or ''), accounts=b.get('accounts', True) is not False,
+        return dict(packages=b.get('packages', True) is not False, skip=b.get('skip') or '', accounts=b.get('accounts', True) is not False,
                     shares=b.get('shares', True) is not False, storage=mapping, files=files if isinstance(files, (str, list)) else 'none',
                     mode=b.get('mode') or 'test', snapshots=b.get('snapshots', True) is not False,
                     services=b.get('services', True) is not False)
@@ -2073,9 +2073,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         from . import clone
         b = json_body()
         try:
-            return jsonify(clone.build(conn(), str(b.get('source') or ''), str(b.get('target') or ''), **_clone_args(b)))
+            built = clone.build(conn(), str(b.get('source') or ''), str(b.get('target') or ''), **_clone_args(b))
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
+        # each step with its own title, which the page shows as the list of what the copy does
+        built['plans'] = {k: (p if k == 'files' else changes.titled(p)) for k, p in built['plans'].items()}
+        return jsonify(built)
 
     @web.post('/api/clone')
     @login_required

@@ -323,8 +323,21 @@ def _storage(conn: Conn, src: dict, tgt: dict, mapping: dict | str, notes: list,
     return tasks
 
 
-def build(conn: Conn, source: str, target: str, *, packages: bool = True, skip: str = '', accounts: bool = True, shares: bool = True,
+def skip_names(value) -> str:
+    """The packages to leave out, as the packages step takes them: names joined by commas. The form sends what was typed
+    ("vim, docker-ce") or a list, the command line a comma list."""
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        value = re.split(r'[,\s]+', value)
+    if not isinstance(value, (list, tuple)) or not all(isinstance(x, str) for x in value):
+        raise ValueError('skip is a list of package names, or one text of names separated by commas')
+    return ','.join(x.strip() for x in value if x.strip())
+
+
+def build(conn: Conn, source: str, target: str, *, packages: bool = True, skip: str | list = '', accounts: bool = True, shares: bool = True,
           storage: dict | str = 'auto', files: str | list = 'none', mode: str = 'test', snapshots: bool = True, services: bool = True) -> dict:
+    skip = skip_names(skip)
     if mode not in MODES:
         raise ValueError(f'mode is test or migrate, not {mode}')
     if isinstance(files, str) and files not in LEVELS:

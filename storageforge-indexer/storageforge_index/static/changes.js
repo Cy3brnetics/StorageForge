@@ -110,7 +110,14 @@ function taskTitle(t) {
     'api-xo-snapshot': () => `Xen Orchestra snapshot VM ${(p.vm || '').slice(0, 13)} as ${p.name}`,
     'api-xo-power': () => `Xen Orchestra ${p.op} VM ${(p.vm || '').slice(0, 13)}`,
     'api-stack-redeploy': () => `Redeploy ${p.resource || 'stack'} ${p.stack}`,
-  }[t.type] || (() => CH.types?.[t.type]?.label || t.type))();
+  }[t.type] || (() => CH.titles.get(chTitleKey(t)) || t.title || CH.types?.[t.type]?.label || t.type))();
+}
+/* The server titles every step type (changes.title); this page writes its own for many of them. A plan read from the server and a
+   check bring the server's, kept here by type and params, so an edit (new params) never shows the title of what was there before. */
+CH.titles = new Map();
+const chTitleKey = (t) => `${t.type}\n${JSON.stringify(t.params || {})}`;
+function chLearnTitles(tasks, titles) {
+  tasks.forEach((t, i) => { if (titles[i]) CH.titles.set(chTitleKey(t), titles[i]); });
 }
 const tasksOn = (host) => (CH.plan.ran_at && !CH.dirty) ? [] : CH.plan.tasks.filter((t) => t.host === host);
 function mountFor(host, path) {      // the mount a path is on, from the topology (the path itself when unknown)
@@ -328,7 +335,11 @@ async function loadChanges(selectId) {
     await chTypes();
     CH.plans = (await getJSON('/api/changes')).plans;
     if (selectId) {
-      CH.plan = await getJSON(`/api/changes/${selectId}`);
+      const got = await getJSON(`/api/changes/${selectId}`);
+      const titles = (got.tasks || []).map((t) => t.title);
+      got.tasks = (got.tasks || []).map(({ title, ...t }) => t);     // the title belongs to these params: kept apart, not saved back
+      chLearnTitles(got.tasks, titles);
+      CH.plan = got;
       CH.dirty = false;
       chKeep();
     } else if (CH.plan.id) {
@@ -442,7 +453,11 @@ function renderChanges() {
 }
 function chMsg(text_, cls = 'st-failed') { const m = $('#chmsg'); if (m) { m.hidden = false; m.textContent = text_; m.className = cls; } }
 async function chCheck() {
-  try { CH.result = await (await postJSON('/api/changes/check', { ...CH.plan, name: CH.plan.name || 'unnamed' })).json(); renderChanges(); }
+  try {
+    CH.result = await (await postJSON('/api/changes/check', { ...CH.plan, name: CH.plan.name || 'unnamed' })).json();
+    chLearnTitles(CH.plan.tasks, (CH.result.tasks || []).map((r) => r.title));
+    renderChanges();
+  }
   catch (err) { chMsg(err.message); }
 }
 async function chSave() {
@@ -483,19 +498,20 @@ async function cloneForm(source) {
   const target = el('select', {}, new Option('(choose)', ''), ...hosts.map((h) => new Option(h, h)));
   const files = el('select', {}, new Option('No user files', 'none'), new Option('Folders only: owners and modes, no files', 'structure'), new Option('Everything', 'all'));
   const folders = el('input', { type: 'text', class: 'mono', placeholder: '/srv/data,/home/ana (instead of the choice above)', autocomplete: 'off', spellcheck: 'false' });
-  const mapIn = el('input', { type: 'text', class: 'mono', placeholder: '/srv/old=/srv/new, /data=/mnt/data', autocomplete: 'off', spellcheck: 'false' });
-  const skipIn = el('input', { type: 'text', class: 'mono', placeholder: 'e.g. /srv/cache, docker', autocomplete: 'off', spellcheck: 'false' });
+  // map puts a source mount on a disk of the target (clone._storage), which it partitions and formats: it is not a path rename
+  const mapIn = el('input', { type: 'text', class: 'mono', placeholder: '/srv=/dev/sdb, /data=/dev/nvme1n1', autocomplete: 'off', spellcheck: 'false' });
+  const skipIn = el('input', { type: 'text', class: 'mono', placeholder: 'e.g. vim, docker-ce', autocomplete: 'off', spellcheck: 'false' });
   const mode = el('select', {}, new Option('Test copy: its own name, nothing it can write to', 'test'), new Option('Migration: it takes over later', 'migrate'));
   const tick = (label, on = true) => { const i = el('input', { type: 'checkbox' }); i.checked = on; return [i, el('label', { class: 'check' }, i, label)]; };
-  const [pk, pkL] = tick('Packages'), [ac, acL] = tick('Accounts'), [sh, shL] = tick('Share files'), [sn, snL] = tick('Snapshot before and after'), [sv, svL] = tick('Systemd services', false);
+  const [pk, pkL] = tick('Packages'), [ac, acL] = tick('Accounts'), [sh, shL] = tick('Share files'), [sn, snL] = tick('Snapshot before and after'), [sv, svL] = tick('Systemd services');     // on, as the API and the command line default
   const out = el('div', { class: 'stack' });
   const parseMap = () => Object.fromEntries(mapIn.value.split(',').map((x) => x.trim()).filter(Boolean).map((p) => p.split('=').map((s) => s.trim())).filter(([a, b]) => a && b));
   const go = async (save, accept = []) => {
     if (!target.value) { out.replaceChildren(text('p', 'Choose the host to copy onto.', 'st-failed')); return null; }
     const list = folders.value.split(',').map((x) => x.trim()).filter(Boolean);
-    const skip = skipIn.value.split(',').map((x) => x.trim()).filter(Boolean);
+    const skip = skipIn.value.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean).join(',');
     const map = parseMap();
-    const body = { source, target: target.value, files: list.length ? list : files.value, mode: mode.value, packages: pk.checked, accounts: ac.checked, shares: sh.checked, snapshots: sn.checked, services: sv.checked, ...(Object.keys(map).length ? { map } : {}), ...(skip.length ? { skip } : {}), accept };
+    const body = { source, target: target.value, files: list.length ? list : files.value, mode: mode.value, packages: pk.checked, accounts: ac.checked, shares: sh.checked, snapshots: sn.checked, services: sv.checked, ...(Object.keys(map).length ? { map } : {}), ...(skip ? { skip } : {}), accept };
     return (await postJSON(save ? '/api/clone' : '/api/clone/preview', body)).json();
   };
   const show = (b) => {
@@ -533,9 +549,7 @@ async function cloneForm(source) {
     if (!target.value) { out.replaceChildren(text('p', 'Choose a target host first.', 'st-failed')); return; }
     try {
       const r = await getJSON(`/api/clone/report?source=${encodeURIComponent(source)}&target=${encodeURIComponent(target.value)}`);
-      const rows = (r.sections || []).map((s) => el('li', {}, el('b', {}, `${s.name}: `), text('span', s.summary || (s.ok ? 'matches' : 'differs'), s.ok ? 'st-ok' : 'st-warn')));
-      out.replaceChildren(el('h3', {}, `Comparison: ${source} → ${target.value}`),
-        rows.length ? el('ul', { class: 'stack' }, ...rows) : el('pre', { class: 'small mono' }, JSON.stringify(r, null, 2)));
+      out.replaceChildren(el('h3', {}, `Comparison: ${r.source} → ${r.target}`), ...cloneReportView(r));
     } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
   }, 'btn ghost sm');
   const cutoverBtn = button('Stage cutover…', async () => {
@@ -565,12 +579,44 @@ async function cloneForm(source) {
     text('p', 'Builds ordinary plans: nothing runs until you run them, and each reports first. The target must be scanned: a new VM from "Create a VM here", or a freshly installed machine.', 'muted small'),
     el('label', { class: 'field col' }, el('span', {}, 'Onto'), target), el('label', { class: 'field col' }, el('span', {}, 'User files'), files),
     el('label', { class: 'field col' }, el('span', {}, 'Or these folders'), folders),
-    el('label', { class: 'field col' }, el('span', {}, 'Remap paths (optional)'), mapIn),
-    el('label', { class: 'field col' }, el('span', {}, 'Skip items (optional)'), skipIn),
+    el('label', { class: 'field col' }, el('span', {}, 'Put mounts on target disks (optional; each disk is partitioned and formatted)'), mapIn),
+    el('label', { class: 'field col' }, el('span', {}, 'Leave out packages (optional)'), skipIn),
     el('label', { class: 'field col' }, el('span', {}, 'For'), mode),
     el('div', { class: 'row wrap' }, pkL, acL, shL, snL, svL),
     el('div', { class: 'row wrap end' }, compareBtn, cutoverBtn, imageBtn, preview), out));
   target.focus();
+}
+
+/* What clone.report returns, in words: the packages one host has and the other lacks, what changed in the target's
+   configuration between its first and latest record, and which services a copy starts and which it leaves out. */
+function cloneReportView(r) {
+  const names = (xs, max = 40) => (xs.length > max ? `${xs.slice(0, max).join(', ')} and ${xs.length - max} more` : xs.join(', '));
+  const pk = r.packages, parts = [el('h4', {}, 'Packages')];
+  if (!pk) parts.push(text('p', 'One of the hosts has no package list: scan it again with this version.', 'muted small'));
+  else {
+    const rows = [];
+    if (!pk.comparable) rows.push(text('li', 'Different package managers: their package names cannot be compared.', 'muted'));
+    else {
+      rows.push(text('li', pk.only_a.length ? `Only on ${r.source} (${pk.only_a.length}): ${names(pk.only_a)}` : `Everything on ${r.source} is on ${r.target} too (${pk.both} packages).`, pk.only_a.length ? 'st-running' : 'st-ok'));
+      if (pk.only_b.length) rows.push(text('li', `Only on ${r.target} (${pk.only_b.length}): ${names(pk.only_b)}`));
+    }
+    if (!pk.same_distro) rows.push(text('li', 'The two hosts run different distributions or releases.', 'st-running'));
+    for (const [k, what] of [['flatpak_only_a', 'Flatpak apps'], ['snap_only_a', 'Snaps'], ['repos_only_a', 'Repositories']]) {
+      if ((pk[k] || []).length) rows.push(text('li', `${what} only on ${r.source}: ${names(pk[k])}`, 'st-running'));
+    }
+    parts.push(el('ul', { class: 'small' }, ...rows));
+  }
+  parts.push(el('h4', {}, `Configuration changes on ${r.target}`));
+  parts.push((r.config_diffs || []).length
+    ? el('div', { class: 'stack' }, ...r.config_diffs.map((d) => el('details', {}, el('summary', {}, `${d.name} (${d.lines.length + (d.more || 0)} lines)`),
+      text('pre', d.lines.join('\n') + (d.more ? `\n… ${d.more} more lines` : ''), 'small mono'))))
+    : text('p', `No change recorded: ${r.target} has fewer than two configuration records.`, 'muted small'));
+  parts.push(el('h4', {}, 'Services'));
+  const expected = r.services_expected || [], excluded = r.services_excluded || [];
+  parts.push(el('ul', { class: 'small' },
+    text('li', expected.length ? `The copy starts (${expected.length}): ${names(expected)}` : `The copy starts no services of ${r.source}.`),
+    ...excluded.map((s) => text('li', `Left out: ${s.unit}, ${s.why}`, 'muted'))));
+  return parts;
 }
 
 /* ── Partition manager, secure format, drive wipe and file secure delete ── */

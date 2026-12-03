@@ -19,7 +19,7 @@ try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import cli, deploy, moves, preflight, receiving, scheduler, vault
+from storageforge_index import changes, cli, deploy, moves, preflight, receiving, scheduler, vault
 from storageforge_index.db import Database
 
 SECRET = 'wave plans tests secret, thrown away with its database'
@@ -228,7 +228,10 @@ class DestructiveConfirmOnSave(unittest.TestCase):
         self.assertTrue(set(FOUR) <= set(kinds))
         for kind in kinds:
             with self.subTest(kind):
-                params = sample_params(self.changes.TYPES[kind])
+                try:
+                    params = sample_params(self.changes.TYPES[kind])
+                except KeyError:      # a field kind test_platform has no sample for yet
+                    params = {f['name']: 'a1' for f in self.changes.TYPES[kind]['fields']}
                 params.pop('confirm', None)
                 with self.assertRaisesRegex(ValueError, 'confirm|again'):
                     self.changes.normalize(self.plan(kind, params), saving=True)
@@ -266,6 +269,251 @@ class DestructiveConfirmOnSave(unittest.TestCase):
         got = secplus.stage_rollback(self.conn, {'host': 'nas', 'snapshot': 'tank/data@before', 'confirm': 'before'}, 'test')
         task = self.changes.get_plan(self.conn, got['plan_id'])['tasks'][0]
         self.assertEqual((task['type'], task['params']), ('zfs-rollback', {'dataset': 'tank/data', 'snapshot': 'before', 'confirm': 'before'}))
+
+
+
+try:
+    import test_clone
+except ImportError:
+    from tests import test_clone
+
+STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
+# The Clone form of changes.js, run by node against a small DOM: the real sfNode, taskTitle, cloneForm and cloneReportView,
+# cut out of the shipped files, with the requests answered from what the real API returned.
+CLONE_HARNESS = r"""
+const fs = require('fs');
+const [kernel, changes, scenario] = [fs.readFileSync(process.argv[2], 'utf8'), fs.readFileSync(process.argv[3], 'utf8'), JSON.parse(fs.readFileSync(process.argv[4], 'utf8'))];
+const cut = (src, start, end) => { const i = src.indexOf(start); const j = src.indexOf(end, i + start.length); if (i < 0 || j < 0) throw new Error('not found: ' + start); return src.slice(i, j); };
+class E {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.dataset = {}; this.className = ''; this._text = null;
+    this.checked = false; this.disabled = false; this.type = ''; this.hidden = false; this.spellcheck = true; this._value = undefined; }
+  append(...k) { this._text = null; for (const x of k) this.children.push(x); }
+  prepend(...k) { this.children.unshift(...k); }
+  replaceChildren(...k) { this.children = []; this._text = null; this.append(...k); }
+  get textContent() { return this._text != null ? this._text : this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join(''); }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get value() { return this._value !== undefined ? this._value : this.tagName === 'SELECT' ? (this.options[0] || {}).value || '' : ''; }
+  set value(v) { this._value = String(v); }
+  get options() { return this.children.filter((c) => c.tagName === 'OPTION' || c.tagName === 'OPTGROUP'); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+  async fire(t) { for (const f of this.listeners[t] || []) await f({ preventDefault() {}, target: this }); }
+  focus() {}
+}
+const all = (e) => [e, ...e.children.filter((c) => typeof c !== 'string').flatMap(all)];
+global.document = { createElement: (t) => new E(t) };
+global.Option = function (label, value) { const o = new E('option'); o.append(label); o.value = value === undefined ? label : value; return o; };
+const host = new E('select'); host.append(new Option('', ''), new Option('web-01', 'web-01'), new Option('web-copy', 'web-copy'));
+const summary = new E('div');
+global.$ = (sel) => ({ '#host': host, '#summary': summary })[sel];
+global.showTab = () => {};
+global.text = (tag, s, cls) => { const e = document.createElement(tag); e.textContent = s; if (cls) e.className = cls; return e; };
+global.button = (label, fn, cls) => { const b = text('button', label, cls); b.type = 'button'; b.addEventListener('click', fn); return b; };
+global.confirmDialog = async () => false; global.formDialog = async () => null;
+const posts = [];
+global.postJSON = async (url, body) => { posts.push({ url, body }); const r = scenario.answers[url]; if (!r) throw new Error('no answer for ' + url); return { json: async () => r }; };
+global.getJSON = async (url) => { posts.push({ url }); return scenario.answers[url.split('?')[0]]; };
+global.CH = { types: {} };
+eval(cut(kernel, 'function sfNode(', '\nlet sfSeq') + '\nglobal.el = sfNode;\n'
+  + cut(changes, 'function taskTitle(t) {', '\nconst tasksOn') + '\nglobal.taskTitle = taskTitle;\n'
+  + cut(changes, 'async function cloneForm(source) {', '\n/* What clone.report') + '\nglobal.cloneForm = cloneForm;\n'
+  + cut(changes, 'function cloneReportView(r) {', '\n/* ── Partition manager') + '\nglobal.cloneReportView = cloneReportView;\n');
+(async () => {
+  await cloneForm('web-01');
+  const labels = all(summary).filter((e) => e.tagName === 'LABEL');
+  const field = (start) => { const l = labels.find((x) => x.children[0] && x.children[0].tagName === 'SPAN' && x.children[0].textContent.startsWith(start)); if (!l) throw new Error('no field ' + start); return l.children[1]; };
+  const btn = (name) => all(summary).find((e) => e.tagName === 'BUTTON' && e.textContent === name);
+  field('Onto').value = 'web-copy';
+  for (const [k, v] of Object.entries(scenario.fill || {})) field(k).value = v;
+  await btn(scenario.click || 'Preview').fire('click');
+  const out = summary.children[0].children[summary.children[0].children.length - 1];
+  console.log(JSON.stringify({
+    posts,
+    fields: labels.filter((l) => l.children[0] && l.children[0].tagName === 'SPAN').map((l) => [l.children[0].textContent, l.children[1].getAttribute('placeholder') || '']),
+    ticks: labels.filter((l) => l.className === 'check').map((l) => [l.textContent, l.children[0].checked]),
+    tags: all(out).map((e) => e.tagName), headings: all(out).filter((e) => /^H[34]$/.test(e.tagName)).map((e) => e.textContent),
+    items: all(out).filter((e) => e.tagName === 'LI').map((e) => e.textContent), pre: all(out).filter((e) => e.tagName === 'PRE').map((e) => e.textContent),
+    out: out.textContent,
+  }));
+})().catch((e) => { console.error(e.stack); process.exit(1); });
+"""
+
+
+class CloneForm(test_clone.Db):
+    """The Clone form's map, skip and services controls, and its host comparison: what the page sends, what the API makes of it,
+    and what the page shows from the answer."""
+
+    def setUp(self):
+        super().setUp()
+        from storageforge_index import server, users
+        users.create(self.conn, 'alice', 'a long enough password')
+        self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
+        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'web-01'")
+        inv = test_clone.loads(self.conn.scalar('SELECT inventory_json FROM hosts WHERE host_id = :h', {'h': hid}))
+        inv['services'] = {'init': 'systemd', 'enabled': [{'unit': 'borgmatic.timer', 'preset': 'enabled'}, {'unit': 'nginx.service', 'preset': 'enabled'}]}
+        self.conn.execute('UPDATE hosts SET inventory_json = :i WHERE host_id = :h', {'i': json.dumps(inv), 'h': hid})
+
+    def page(self, answers, fill=None, click='Preview'):
+        d = Path(self.tmp)
+        (d / 'scenario.json').write_text(json.dumps({'answers': answers, 'fill': fill or {}, 'click': click}))
+        (d / 'harness.js').write_text(CLONE_HARNESS)
+        r = subprocess.run(['node', str(d / 'harness.js'), str(STATIC / 'kernel.js'), str(STATIC / 'changes.js'), str(d / 'scenario.json')],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def preview(self, body):
+        r = self.client.post('/api/clone/preview', json=body)
+        self.assertEqual(r.status_code, 200, r.json)
+        return r.json
+
+    def kinds(self, built):
+        return [t['type'] for t in built['plans']['changes']['tasks']]
+
+    def test_the_defaults_carry_services_and_the_labels_say_what_the_fields_do(self):
+        got = self.page({})
+        body = got['posts'][0]['body']
+        self.assertIs(body['services'], True, 'the box starts ticked, as the API and the command line default')
+        self.assertNotIn('skip', body)
+        self.assertIn(['Systemd services', True], got['ticks'])
+        fields = dict(got['fields'])
+        self.assertEqual(fields['Leave out packages (optional)'], 'e.g. vim, docker-ce')
+        mount_label = next(k for k in fields if k.startswith('Put mounts on target disks'))
+        self.assertEqual(fields[mount_label], '/srv=/dev/sdb, /data=/dev/nvme1n1')
+        self.assertFalse(any('Remap paths' in k or 'Skip items' in k for k in fields))
+        # what the API makes of that body: the services step is there, and it is not without the box
+        self.assertIn('services', self.kinds(self.preview(body)))
+        self.assertNotIn('services', self.kinds(self.preview({**body, 'services': False})))
+        self.assertIn('services', self.kinds(self.preview({k: v for k, v in body.items() if k != 'services'})))
+
+    def test_skip_and_map_as_typed_reach_a_plan_that_saves(self):
+        got = self.page({}, fill={'Leave out packages': 'vim,  nfs-kernel-server', 'Put mounts on target disks': '/srv/data=/dev/vdb'})
+        body = got['posts'][0]['body']
+        self.assertEqual(body['skip'], 'vim,nfs-kernel-server')
+        self.assertEqual(body['map'], {'/srv/data': '/dev/vdb'})
+        built = self.preview(body)
+        pk = next(t for t in built['plans']['changes']['tasks'] if t['type'] == 'packages')
+        self.assertEqual(pk['params']['skip'], 'vim,nfs-kernel-server')
+        # the page lists the steps with the server's titles, the ones it has no words of its own for too
+        shown = self.page({'/api/clone/preview': built}, fill={'Leave out packages': 'vim,  nfs-kernel-server', 'Put mounts on target disks': '/srv/data=/dev/vdb'})
+        for t in built['plans']['changes']['tasks']:
+            self.assertEqual(t['title'], changes.title(t))
+            self.assertTrue(any(item.startswith(t['title']) for item in shown['items']), (t['title'], shown['items']))
+        ids = sorted({r['id'] for r in built['risks'] if r['level'] in ('crit', 'warn')})
+        for skip, want in ((['vim'], 'vim'), ('vim', 'vim'), ('vim, docker-ce', 'vim,docker-ce')):
+            with self.subTest(skip=skip):
+                r = self.client.post('/api/clone', json={**body, 'skip': skip, 'accept': ids})
+                self.assertEqual(r.status_code, 201, r.json)
+                saved = changes.get_plan(self.conn, r.json['saved']['changes'])
+                self.assertEqual(next(t for t in saved['tasks'] if t['type'] == 'packages')['params']['skip'], want)
+                for pid in r.json['saved'].values():
+                    self.conn.execute('DELETE FROM change_plans WHERE plan_id = :p', {'p': pid})
+                    self.conn.execute('DELETE FROM move_plans WHERE plan_id = :p', {'p': pid})
+        self.assertEqual(self.client.post('/api/clone/preview', json={**body, 'skip': {'vim': 1}}).status_code, 400)
+
+    def test_map_takes_a_disk_and_says_so_when_given_a_path(self):
+        base = {'source': 'web-01', 'target': 'web-copy'}
+        self.assertEqual(self.client.post('/api/clone/preview', json={**base, 'map': {'/srv/data': '/dev/vdb'}}).status_code, 200)
+        r = self.client.post('/api/clone/preview', json={**base, 'map': {'/srv/data': '/srv/new'}})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('no disk /srv/new', r.json['error'])
+
+    def test_compare_hosts_shows_what_the_report_holds(self):
+        rep = self.client.get('/api/clone/report?source=web-01&target=web-copy')
+        self.assertEqual(rep.status_code, 200)
+        self.assertEqual(sorted(rep.json), ['config_diffs', 'packages', 'services_excluded', 'services_expected', 'source', 'target'])
+        got = self.page({'/api/clone/report': rep.json}, click='Compare hosts')
+        self.assertEqual(got['headings'], ['Comparison: web-01 → web-copy', 'Packages', 'Configuration changes on web-copy', 'Services'])
+        self.assertEqual(got['pre'], [], 'no raw dump of the answer')
+        self.assertTrue(any('The copy starts (2): borgmatic.timer, nginx.service' == i for i in got['items']), got['items'])
+        # a report with packages to compare and a config change lists them by name
+        fake = {**rep.json, 'packages': {'comparable': True, 'same_distro': True, 'only_a': ['mydeb', 'vim'], 'only_b': [], 'both': 3,
+                                         'flatpak_only_a': ['org.gimp.GIMP'], 'snap_only_a': [], 'repos_only_a': []},
+                'config_diffs': [{'name': '/etc/exports', 'lines': ['-/old *(ro)', '+/srv/data 10.0.0.0/24(rw)'], 'more': 0}],
+                'services_excluded': [{'unit': 'getty@tty1.service', 'why': 'the machine\'s own'}]}
+        got = self.page({'/api/clone/report': fake}, click='Compare hosts')
+        self.assertIn('Only on web-01 (2): mydeb, vim', got['items'])
+        self.assertIn('Flatpak apps only on web-01: org.gimp.GIMP', got['items'])
+        self.assertIn("Left out: getty@tty1.service, the machine's own", got['items'])
+        self.assertEqual(got['pre'], ['-/old *(ro)\n+/srv/data 10.0.0.0/24(rw)'])
+
+
+
+TITLE_HARNESS = r"""
+const fs = require('fs');
+const [changes, scenario] = [fs.readFileSync(process.argv[2], 'utf8'), JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))];
+const cut = (src, start, end) => { const i = src.indexOf(start); const j = src.indexOf(end, i + start.length); if (i < 0 || j < 0) throw new Error('not found: ' + start); return src.slice(i, j); };
+global.CH = { types: scenario.types };
+eval(cut(changes, 'function taskTitle(t) {', '\nconst tasksOn').replace('CH.titles = new Map();', 'CH.titles = new Map(); global.chLearnTitles = chLearnTitles;') + '\nglobal.taskTitle = taskTitle;\n');
+// what loadChanges does with GET /api/changes/<id>, then a check's answer for an edited task
+const got = scenario.plan;
+const titles = got.tasks.map((t) => t.title);
+got.tasks = got.tasks.map(({ title, ...t }) => t);
+const before = got.tasks.map(taskTitle);
+chLearnTitles(got.tasks, titles);
+const loaded = got.tasks.map(taskTitle);
+const edited = { ...got.tasks[0], params: { ...got.tasks[0].params, snapshot: 'other' } };
+const afterEdit = taskTitle(edited);
+chLearnTitles([edited], [scenario.checked]);
+console.log(JSON.stringify({ before, loaded, afterEdit, afterCheck: taskTitle(edited), saved_back: Object.keys(got.tasks[0]) }));
+"""
+
+
+class StepTitles(unittest.TestCase):
+    """73 step types had no title in the page's own map, so plan cards showed only the type's label. The plan read from the server
+    and a check's answer now carry each step's title, and the page shows it for the params it was made for."""
+
+    def setUp(self):
+        from storageforge_index import server, users
+        self.tmp = Path(tempfile.mkdtemp(prefix='sf-wave-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        users.create(self.conn, 'alice', 'a long enough password')
+        self.client = server.create_app(server.App(self.db), 's' * 48).test_client()
+        self.client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+
+    def test_every_step_type_has_its_own_title_from_the_server(self):
+        for kind, spec in changes.TYPES.items():
+            with self.subTest(kind):
+                try:
+                    params = sample_params(spec)
+                except KeyError:      # a field kind test_platform has no sample for yet: any word gives a title
+                    params = {f['name']: 'a1' for f in spec['fields']}
+                t = {'type': kind, 'host': 'nas', 'params': params}
+                got = changes.titled({'name': 'p', 'tasks': [t]})['tasks'][0]['title']
+                self.assertEqual(got, changes.title(t))
+                self.assertTrue(got)
+
+    def test_the_plan_route_titles_each_task_and_the_page_shows_it(self):
+        pid = changes.save_plan(self.conn, {'name': 'roll back', 'tasks': [
+            {'type': 'zfs-rollback', 'host': 'nas', 'params': {'dataset': 'tank/data', 'snapshot': 'before', 'confirm': 'before'}},
+            {'type': 'dir', 'host': 'nas', 'params': {'path': '/srv/new'}}]}, 'test')
+        stored = changes.get_plan(self.conn, pid)
+        r = self.client.get(f'/api/changes/{pid}')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([t['title'] for t in r.json['tasks']], ['Roll tank/data back to @before', 'Create folder /srv/new'])
+        self.assertNotIn('title', stored['tasks'][0], 'the stored plan, whose hash covers its tasks, is not changed')
+        self.assertEqual(changes.plan_hash(stored), changes.plan_hash(changes.get_plan(self.conn, pid)))
+        # a check answers with the same words
+        check = self.client.post('/api/changes/check', json={'name': 'c', 'tasks': [{'type': 'zfs-rollback', 'host': 'nas', 'params': {'dataset': 'tank/data', 'snapshot': 'other', 'confirm': 'other'}}]})
+        checked = check.json['tasks'][0]['title']
+        self.assertEqual(checked, 'Roll tank/data back to @other')
+        types = self.client.get('/api/changes/types').json['types']
+        (self.tmp / 'scenario.json').write_text(json.dumps({'types': types, 'plan': r.json, 'checked': checked}))
+        (self.tmp / 'titles.js').write_text(TITLE_HARNESS)
+        out = subprocess.run(['node', str(self.tmp / 'titles.js'), str(STATIC / 'changes.js'), str(self.tmp / 'scenario.json')], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(got['before'][0], 'Roll back to a snapshot', 'zfs-rollback has no words in the page: only the label, before')
+        self.assertEqual(got['loaded'], ['Roll tank/data back to @before', 'Create folder /srv/new'])
+        self.assertEqual(got['afterEdit'], 'Roll back to a snapshot', 'an edited step never shows the title of what was there before')
+        self.assertEqual(got['afterCheck'], 'Roll tank/data back to @other')
+        self.assertNotIn('title', got['saved_back'])
 
 
 if __name__ == '__main__':
