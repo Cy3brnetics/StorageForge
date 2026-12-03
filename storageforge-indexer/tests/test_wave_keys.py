@@ -1,0 +1,346 @@
+"""Keys and secrets, finished end to end (re-audit package `keys`): the SSH CA page, the secret store's page, its rotation and policy,
+Nebula certificate expiry, the rotation manual, and the SFNet signed directory.
+
+The pages are driven for real without a browser: node loads kernel.js, ui.js and the page's own script against a small DOM, and every
+request the page makes goes through Flask's test client to the real routes, so a body the page builds is the body the route takes."""
+import base64
+import json
+import os
+import select
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import dbfactory
+from storageforge_index import secretstore, server, users, vault
+
+NODE = shutil.which('node')
+STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
+SECRET = 's' * 48
+PW = 'a long enough password'
+
+# A DOM with what the pages use: elements, text, events that bubble, forms that submit, dialogs that open and close, and a selector
+# engine for tag, #id, .class and [attr] with descendants. Requests leave through sfCodedFetch, as the kernel's one way out, and come
+# back from Python on stdin as {id, status, body}.
+HARNESS = r"""
+'use strict';
+const vm = require('vm');
+const fs = require('fs');
+const readline = require('readline');
+class Ev { constructor(type, init = {}) { this.type = type; this.defaultPrevented = false; this.bubbles = true; Object.assign(this, init); }
+  preventDefault() { this.defaultPrevented = true; } stopPropagation() { this.bubbles = false; } }
+class Txt { constructor(s) { this.nodeType = 3; this.data = String(s); this.parentNode = null; }
+  get textContent() { return this.data; } set textContent(v) { this.data = String(v); }
+  remove() { if (this.parentNode) this.parentNode._drop(this); } get isConnected() { return !!this.parentNode && this.parentNode.isConnected; } }
+const PROPS = ['id', 'type', 'value', 'placeholder', 'required', 'min', 'max', 'name', 'checked', 'rows', 'pattern', 'autocomplete',
+               'inputmode', 'title', 'href', 'step', 'multiple', 'selected', 'readOnly', 'dateTime', 'open', 'maxLength', 'spellcheck'];
+class El {
+  constructor(tag) {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.localName = tag.toLowerCase(); this.childNodes = []; this.parentNode = null;
+    this.attrs = {}; this._l = {}; this.style = {}; this.dataset = {}; this.className = ''; this.hidden = false; this.disabled = false;
+    for (const p of PROPS) if (!(p in this)) this[p] = p === 'value' || p === 'type' || p === 'id' ? '' : undefined;
+    this._value = undefined;
+    if (this.localName === 'input') this.type = 'text';
+  }
+  get value() { if (this.localName === 'select') { const o = this.options; const s = o.find((x) => x.selected) || o[0]; return this._value ?? (s ? s.value : ''); } return this._value ?? ''; }
+  set value(v) { this._value = String(v); if (this.localName === 'select') for (const o of this.options) o.selected = o.value === this._value; }
+  get options() { return this.querySelectorAll('option'); }
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get firstChild() { return this.childNodes[0] || null; }
+  get textContent() { return this.childNodes.map((n) => n.textContent).join(''); }
+  set textContent(v) { this.replaceChildren(String(v)); }
+  get innerText() { return this.textContent; }
+  get classList() { const el = this; const list = () => el.className.split(/\s+/).filter(Boolean);
+    return { add: (...c) => { el.className = [...new Set([...list(), ...c])].join(' '); }, remove: (...c) => { el.className = list().filter((x) => !c.includes(x)).join(' '); },
+      contains: (c) => list().includes(c), toggle: (c, on) => { const has = list().includes(c); if (on ?? !has) el.classList.add(c); else el.classList.remove(c); } }; }
+  get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === document.documentElement; }
+  _adopt(k) { if (typeof k === 'string' || typeof k === 'number') k = new Txt(k); if (k.parentNode) k.parentNode._drop(k); k.parentNode = this; return k; }
+  _drop(k) { const i = this.childNodes.indexOf(k); if (i >= 0) this.childNodes.splice(i, 1); k.parentNode = null; }
+  append(...kids) { for (const k of kids) if (k != null) this.childNodes.push(this._adopt(k)); }
+  appendChild(k) { this.append(k); return k; }
+  prepend(...kids) { this.childNodes.unshift(...kids.filter((k) => k != null).map((k) => this._adopt(k))); }
+  replaceChildren(...kids) { for (const k of [...this.childNodes]) this._drop(k); this.append(...kids); }
+  remove() { if (this.parentNode) this.parentNode._drop(this); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'open') this.open = true; if (k === 'id') this.id = String(v); }
+  getAttribute(k) { return k === 'id' ? (this.id || null) : k in this.attrs ? this.attrs[k] : null; }
+  hasAttribute(k) { return this.getAttribute(k) !== null; }
+  removeAttribute(k) { delete this.attrs[k]; if (k === 'open') this.open = false; }
+  addEventListener(t, fn) { (this._l[t] = this._l[t] || []).push(fn); }
+  removeEventListener(t, fn) { this._l[t] = (this._l[t] || []).filter((f) => f !== fn); }
+  dispatchEvent(ev) { if (!ev.target) ev.target = this; ev.currentTarget = this; for (const fn of [...(this._l[ev.type] || [])]) fn.call(this, ev);
+    if (ev.bubbles && this.parentNode && this.parentNode.dispatchEvent) this.parentNode.dispatchEvent(ev); return !ev.defaultPrevented; }
+  click() { if (this.disabled) return; const ev = new Ev('click'); this.dispatchEvent(ev);
+    if (!ev.defaultPrevented && this.localName === 'button' && (this.type || 'submit') === 'submit') { const f = this.closest('form'); if (f) f.requestSubmit(); }
+    if (this.localName === 'input' && this.type === 'checkbox') { this.checked = !this.checked; this.dispatchEvent(new Ev('change')); } }
+  requestSubmit() { const ev = new Ev('submit'); this.dispatchEvent(ev); if (!ev.defaultPrevented && this.attrs.method === 'dialog') { const d = this.closest('dialog'); if (d) d.close(); } }
+  reset() { for (const e of this.querySelectorAll('input, textarea, select')) { if (e.type === 'checkbox') e.checked = false; else e._value = undefined; } }
+  focus() { document.activeElement = this; } blur() {} select() {} scrollIntoView() {}
+  showModal() { this.open = true; this.attrs.open = ''; } show() { this.showModal(); }
+  close() { if (!this.open) return; this.open = false; delete this.attrs.open; this.dispatchEvent(Object.assign(new Ev('close'), { bubbles: false })); }
+  closest(sel) { let n = this; while (n && n.nodeType === 1) { if (n.matches(sel)) return n; n = n.parentNode; } return null; }
+  matches(sel) { return sel.split(',').some((g) => matchChain(this, g.trim().split(/\s+/))); }
+  querySelectorAll(sel) { const out = []; const walk = (n) => { for (const k of n.childNodes) if (k.nodeType === 1) { if (k.matches(sel)) out.push(k); walk(k); } }; walk(this); return out; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; }
+}
+function matchOne(el, c) {
+  const re = /([#.]?[\w-]+|\[[^\]]+\])/g; let m;
+  while ((m = re.exec(c))) {
+    const t = m[1];
+    if (t[0] === '#') { if (el.id !== t.slice(1)) return false; }
+    else if (t[0] === '.') { if (!el.className.split(/\s+/).includes(t.slice(1))) return false; }
+    else if (t[0] === '[') { const [k, v] = t.slice(1, -1).split('='); const have = k === 'open' ? (el.open ? '' : null) : el.getAttribute(k) ?? (el[k] != null && el[k] !== false && el[k] !== '' ? String(el[k]) : null);
+      if (have === null || (v !== undefined && have !== v.replace(/^["']|["']$/g, ''))) return false; }
+    else if (el.localName !== t.toLowerCase()) return false;
+  }
+  return true;
+}
+function matchChain(el, parts) {
+  if (!matchOne(el, parts[parts.length - 1])) return false;
+  let rest = parts.slice(0, -1), n = el.parentNode;
+  while (rest.length && n && n.nodeType === 1) { if (matchOne(n, rest[rest.length - 1])) rest = rest.slice(0, -1); n = n.parentNode; }
+  return !rest.length;
+}
+const html = new El('html'); const body = new El('body'); html.append(body);
+globalThis.document = { documentElement: html, body, activeElement: body, createElement: (t) => new El(t), createTextNode: (s) => new Txt(s),
+  querySelector: (s) => html.querySelector(s), querySelectorAll: (s) => html.querySelectorAll(s), getElementById: (id) => html.querySelector('#' + id),
+  addEventListener() {}, removeEventListener() {} };
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.location = { href: 'http://sf.test/admin', pathname: '/admin', search: '', hash: '', origin: 'http://sf.test', assign() {}, replace() {} };
+globalThis.history = { pushState() {}, replaceState() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+globalThis.sessionStorage = globalThis.localStorage;
+globalThis.CLIPBOARD = [];
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async (s) => { CLIPBOARD.push(s); } }, userAgent: 'node' }, configurable: true });
+globalThis.getSelection = () => ({ selectAllChildren() {} });
+globalThis.requestAnimationFrame = (f) => setTimeout(f, 0);
+globalThis.sfSignedOut = Object.assign(() => {}, { gone: false });
+// the bridge to Python
+let seq = 0; const waiting = new Map();
+const say = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => { const r = JSON.parse(line); const ok = waiting.get(r.id); waiting.delete(r.id); ok(r); });
+globalThis.REQUESTS = [];
+globalThis.BRIDGE = (path, init = {}) => new Promise((ok) => { const id = ++seq; waiting.set(id, ok);
+  const req = { id, path, method: (init.method || 'GET').toUpperCase(), body: init.body ?? null }; REQUESTS.push(req); say({ req }); })
+  .then((r) => new Response(r.status === 204 ? null : r.body, { status: r.status, headers: { 'Content-Type': r.ctype || 'application/json' } }));
+globalThis.fetch = (path, init) => BRIDGE(String(path), init);       // what the kernel sends before the line below takes over
+globalThis.done = (result) => { say({ done: result === undefined ? null : result }); process.exit(0); };
+const fail = (err) => { say({ error: String(err && err.stack || err) }); process.exit(1); };
+process.on('unhandledRejection', fail); process.on('uncaughtException', fail);
+// helpers for the test's own script
+globalThis.sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+globalThis.until = async (fn, what = 'a condition', ms = 5000) => { const end = Date.now() + ms; for (;;) { const v = fn(); if (v) return v; if (Date.now() > end) throw new Error('timed out waiting for ' + what + '\n' + body.textContent.slice(0, 3000)); await sleep(5); } };
+globalThis.byText = (sel, t, root = document) => (root.querySelectorAll ? root : document).querySelectorAll(sel).find((e) => e.textContent.includes(t)) || null;
+globalThis.openDialog = () => document.querySelectorAll('dialog').find((d) => d.open) || null;
+globalThis.field = (root, label) => { const l = root.querySelectorAll('label').find((x) => x.textContent.includes(label)); if (!l) throw new Error('no field ' + label); return l.querySelector('input, textarea, select'); };
+const files = JSON.parse(process.argv[2]);
+for (const f of files) vm.runInThisContext(fs.readFileSync(f, 'utf8'), { filename: f });
+vm.runInThisContext('sfCodedFetch = (path, init) => BRIDGE(path, init);', { filename: 'bridge' });
+for (const [name, fn] of Object.entries({ showTab: () => {}, loadKeys: async () => {}, loadChanges: () => {} })) if (typeof globalThis[name] === 'undefined') globalThis[name] = fn;
+vm.runInThisContext('(async () => {\n' + fs.readFileSync(process.argv[3], 'utf8') + '\n})().catch((e) => { throw e; });', { filename: 'test-script' });
+"""
+
+
+@unittest.skipUnless(NODE, 'needs node')
+class PageCase(unittest.TestCase):
+    """A database with two hosts and an unlocked vault, an admin signed in through the test client, and a way to run a page's script."""
+    PAGES = ('kernel.js', 'ui.js')
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': SECRET, 'XDG_RUNTIME_DIR': str(self.tmp), 'STORAGEFORGE_RUNTIME_DIR': str(self.tmp)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ('STORAGEFORGE_ENCLAVE', 'STORAGEFORGE_VAULT_SECRET_FILE'):
+            os.environ.pop(name, None)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        vault.Vault(self.db, self.conn, SECRET.encode()).init()
+        self.v = vault.Vault(self.db, self.conn).unlock()
+        self.addCleanup(self.v.close)
+        for host in ('web', 'nas'):
+            self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES (:h, :h, 'scan', '{}')", {'h': host})
+        self.app = server.create_app(server.App(self.db), 's' * 48)
+
+    def client(self, role='admin'):
+        users.create(self.conn, role, PW, role)
+        c = self.app.test_client()
+        self.assertEqual(c.post('/api/login', json={'username': role, 'password': PW}).status_code, 200)
+        return c
+
+    def page(self, client, script: str, files=(), timeout=30):
+        """Runs script (the body of an async function) after the page's files, answering its requests from client. Returns
+        (what the script passed to done(), the requests the page made, each with the reply it got)."""
+        harness, test = self.tmp / 'harness.js', self.tmp / 'script.js'
+        harness.write_text(HARNESS)
+        test.write_text(script)
+        paths = [str(STATIC / f) for f in (*self.PAGES, *files)]
+        p = subprocess.Popen([NODE, str(harness), json.dumps(paths), str(test)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: [p.poll() is None and p.kill(), p.wait(), p.stdin.close(), p.stdout.close(), p.stderr.close()])
+        seen, end, buf = [], time.monotonic() + timeout, b''
+        while True:
+            ready, _, _ = select.select([p.stdout], [], [], max(0.0, end - time.monotonic()))
+            if not ready:
+                p.kill()
+                self.fail(f'the page did not finish: {p.stderr.read().decode()[-2000:]}')
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                p.wait()
+                self.fail(f'node ended without an answer: {p.stderr.read().decode()[-3000:]}')
+            buf += chunk
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                msg = json.loads(line)
+                if 'error' in msg:
+                    p.wait()
+                    self.fail(f'the page failed: {msg["error"]}')
+                if 'done' in msg:
+                    p.wait(timeout=10)
+                    return msg['done'], seen
+                req = msg['req']
+                res = client.open(req['path'], method=req['method'], data=req['body'], content_type='application/json' if req['body'] is not None else None)
+                body = res.get_data(as_text=True)
+                seen.append({**req, 'json': json.loads(req['body']) if req['body'] else None, 'status': res.status_code, 'reply': body})
+                p.stdin.write((json.dumps({'id': req['id'], 'status': res.status_code, 'body': body, 'ctype': res.content_type}) + '\n').encode())
+                p.stdin.flush()
+
+    def sent(self, seen, method, path):
+        """The JSON bodies the page sent to one route."""
+        return [s['json'] for s in seen if s['method'] == method and s['path'].split('?')[0] == path]
+
+
+def ed25519_line(comment='you@laptop') -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    pub = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    return f'{pub} {comment}'
+
+
+def read_cert(line: str):
+    from cryptography.hazmat.primitives import serialization
+    cert = serialization.load_ssh_public_identity(line.encode())
+    cert.verify_cert_signature()
+    return cert
+
+
+ADMIN_PAGE = r"""
+for (const id of ['sshcabox', 'sshcamsg', 'secretbox', 'secretmsg', 'secretonce']) document.body.append(Object.assign(document.createElement('div'), { id }));
+setMe(await sfMe());
+"""
+
+
+class SshCaPage(PageCase):
+    """4.2: Keys, SSH certificates. The page makes the CA, shows the @cert-authority line, stages trust with the accounts and the
+    rollback timer chosen, and issues a user certificate for a pasted key, each through the real routes."""
+
+    def test_make_the_ca_see_known_hosts_stage_trust_and_issue_a_user_certificate(self):
+        from storageforge_index import sshcerts
+        admin = self.client()
+        key = ed25519_line()
+        script = ADMIN_PAGE + r"""
+await loadSshCa();
+byText('#sshcabox button', 'Make the SSH CA').click();
+await until(() => document.querySelector('#sshcabox code.known-hosts'), 'the known_hosts line');
+const knownHosts = document.querySelector('#sshcabox code.known-hosts').textContent;
+// trust on nas, for two accounts, with a 15 minute timer
+const nas = document.querySelectorAll('#sshcabox li').find((li) => li.firstChild.textContent === 'nas');
+byText('button', 'Stage trust', nas).click();
+let dlg = await until(openDialog, 'the trust dialog');
+field(dlg, 'Accounts a certificate may log in as').value = 'root, backup';
+field(dlg, 'Roll back after minutes').value = '15';
+dlg.querySelector('button[type=submit]').click();
+await until(() => /staged in plan #\d+/.test(document.querySelector('#sshcamsg').textContent), 'the staged plan');
+const staged = document.querySelector('#sshcamsg').textContent;
+// a bad rollback is refused in the dialog and nothing is sent
+const web = document.querySelectorAll('#sshcabox li').find((li) => li.firstChild.textContent === 'web');
+byText('button', 'Stage trust', web).click();
+dlg = await until(openDialog, 'the second trust dialog');
+field(dlg, 'Roll back after minutes').value = '500';
+dlg.querySelector('button[type=submit]').click();
+const refused = dlg.querySelector('.sf-err').textContent;
+field(dlg, 'Roll back after minutes').value = '';
+field(dlg, 'Accounts a certificate may log in as').value = 'deploy';
+dlg.querySelector('button[type=submit]').click();
+await until(() => !openDialog(), 'the dialog to close');
+await until(() => REQUESTS.filter((r) => r.path === '/api/keys/ssh-ca/plan').length === 2, 'the second plan');
+await sleep(20);
+// a user certificate for a pasted key
+const form = byText('#sshcabox details', 'Issue a user SSH certificate');
+field(form, 'User SSH public key').value = KEY;
+field(form, 'Host').value = 'nas';
+field(form, 'Accounts on that host').value = 'alice, bob';
+field(form, 'Valid for').value = '2';
+form.querySelector('button[type=submit]').click();
+await until(() => document.querySelector('#sshcabox pre.user-cert') && !document.querySelector('#sshcabox pre.user-cert').hidden, 'the certificate');
+done({ knownHosts, staged, refused, cert: document.querySelector('#sshcabox pre.user-cert').textContent, msg: document.querySelector('#sshcamsg').textContent,
+       listed: document.querySelector('#sshcabox').textContent.includes('alice@nas, bob@nas') });
+""".replace('KEY', json.dumps(key))
+        got, seen = self.page(admin, script, ('sshcaview.js',))
+        ca = sshcerts.ca_public(self.conn)
+        self.assertEqual(got['knownHosts'], f'@cert-authority * {ca}')
+        self.assertIn('1 step staged in plan', got['staged'])
+        self.assertIn('1 to 120 minutes', got['refused'])
+        plans = self.sent(seen, 'POST', '/api/keys/ssh-ca/plan')
+        self.assertEqual(plans, [{'kind': 'trust', 'hosts': ['nas'], 'host_cert': False, 'users': 'root,backup', 'rollback': 15},
+                                 {'kind': 'trust', 'hosts': ['web'], 'host_cert': False, 'users': 'deploy', 'rollback': ''}])
+        tasks = [json.loads(r[0]) for r in self.conn.all("SELECT body_json FROM change_plans WHERE name LIKE 'Trust the SSH CA%' ORDER BY plan_id")]
+        params = [(t['tasks'][0]['host'], t['tasks'][0]['params']['users'], t['tasks'][0]['params']['rollback']) for t in tasks]
+        self.assertEqual(params, [('nas', 'root,backup', '15'), ('web', 'deploy', '')])
+        body = self.sent(seen, 'POST', '/api/keys/ssh-ca/user-certificate')
+        self.assertEqual(body, [{'public_key': key, 'host': 'nas', 'users': ['alice', 'bob'], 'seconds': 7200}])
+        cert = read_cert(got['cert'])
+        self.assertEqual(cert.valid_principals, [b'alice@nas', b'bob@nas'])
+        self.assertAlmostEqual(cert.valid_before - time.time(), 7200, delta=30)          # valid_after is a minute early, for clocks that are behind
+        self.assertEqual(cert.extensions, {b'permit-pty': b''})
+        from cryptography.hazmat.primitives import serialization
+        self.assertEqual(' '.join(key.split()[:2]), cert.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode())
+        self.assertIn('alice@nas, bob@nas', got['msg'])
+        self.assertTrue(got['listed'], 'the new certificate is in the list drawn again')
+        row = self.conn.one("SELECT kind, purpose, host, principals FROM ssh_certificates WHERE purpose = 'user'")
+        self.assertEqual(row, {'kind': 'user', 'purpose': 'user', 'host': 'nas', 'principals': 'alice@nas,bob@nas'})
+        audit = [json.loads(r[0]) for r in self.conn.all("SELECT detail_json FROM audit_log WHERE action = 'sshca.issue'")]
+        self.assertEqual(audit[0]['principals'], ['alice@nas', 'bob@nas'])
+
+
+class SshCaUserCertificateRoute(PageCase):
+    """4.2: POST /api/keys/ssh-ca/user-certificate takes the body the page builds, and refuses what would open more than one host."""
+
+    def setUp(self):
+        super().setUp()
+        from storageforge_index import sshcerts
+        sshcerts.ensure_ca(self.v)
+
+    def test_the_page_body_and_its_refusals(self):
+        admin, key = self.client(), ed25519_line()
+        ok = admin.post('/api/keys/ssh-ca/user-certificate', json={'public_key': key, 'host': 'web', 'users': ['root'], 'seconds': 3600})
+        self.assertEqual(ok.status_code, 201, ok.get_json())
+        self.assertEqual(ok.get_json()['principals'], ['root@web'])
+        self.assertEqual(read_cert(ok.get_json()['certificate']).valid_principals, [b'root@web'])
+        for body, code in (({'host': '*'}, 404), ({'host': 'ghost'}, 404), ({'users': []}, 400), ({'users': ['Bad Name!']}, 400),
+                           ({'seconds': 60}, 400), ({'seconds': 8 * 86400}, 400), ({'seconds': '3600'}, 400),
+                           ({'public_key': 'ssh-ed25519 notbase64!'}, 400), ({'public_key': '-----BEGIN OPENSSH PRIVATE KEY-----'}, 400),
+                           ({'public_key': ok.get_json()['certificate']}, 400)):
+            r = admin.post('/api/keys/ssh-ca/user-certificate', json={'public_key': key, 'host': 'web', 'users': ['root'], 'seconds': 3600, **body})
+            self.assertEqual(r.status_code, code, (body, r.get_json()))
+        self.assertEqual(self.conn.scalar("SELECT COUNT(*) FROM ssh_certificates WHERE purpose = 'user'"), 1)
+        viewer = self.client('viewer')
+        self.assertEqual(viewer.post('/api/keys/ssh-ca/user-certificate', json={'public_key': key, 'host': 'web', 'users': ['root'], 'seconds': 3600}).status_code, 403)
+        # the vault-key form still works, and now says its principal as a list too
+        self.v.generate_key('ops')
+        vk = admin.post('/api/keys/ssh-ca/user-certificate', json={'key_name': 'ops', 'user': 'alice', 'host': 'nas'})
+        self.assertEqual((vk.status_code, vk.get_json()['principals']), (201, ['alice@nas']))
+
+
+if __name__ == '__main__':
+    unittest.main()
