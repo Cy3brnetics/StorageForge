@@ -1,7 +1,8 @@
 //! The agent's tunnel to the controller (roadmap section 11.1, "Delivery", and 11.2).
 //!
-//! One TCP connection to the one address it was given, encrypted and authenticated both ways with Noise IK (`storageforge_wire::
-//! noise`): the agent's static key is its own key, the ed25519 key it made at enrollment, used as X25519 (the same scalar, as `age`
+//! One TCP connection to the one address it was given, encrypted and authenticated both ways with hybrid post-quantum Noise IK,
+//! `Noise_IKhfs_25519+MLKEM1024_AESGCM_SHA256` (`storageforge_wire::noise`), with no classical handshake to fall back to: the
+//! agent's static key is its own key, the ed25519 key it made at enrollment, used as X25519 (the same scalar, as `age`
 //! uses SSH keys), and the controller's is the receiver's key, pinned on this host by storageforge-agentctl from a signed request.
 //! The controller knows the agent by that key alone. The agent refuses a controller that does not hold the pinned key before it
 //! says a word.
@@ -53,7 +54,8 @@ use crate::runner;
 use crate::sig;
 use crate::supervise::{self, Outbox, Paths, Record, MANIFEST_FILE};
 
-pub const PROLOGUE: &[u8] = b"storageforge-agent-tunnel-v1";
+/// Bound into every handshake: v2 is the post-quantum tunnel, so a later change of it cannot be taken for this one.
+pub const PROLOGUE: &[u8] = b"storageforge-agent-tunnel-v2";
 pub const TUNNEL_FILE: &str = "tunnel";
 pub const COUNTER_FILE: &str = "batch.counter";
 /// The most a batch's body may be, and the most records it holds.
@@ -311,7 +313,9 @@ pub fn session(paths: &Paths, key: &SigningKey, address: SocketAddr, pinned: &[u
     let _ = conn.set_nodelay(true);
     let (mut s, welcome) = match noise::initiate(&mut conn, PROLOGUE, &static_secret(key), pinned, b"") {
         Ok(x) => x,
-        Err(NoiseError::Io(e)) => return Over::Again(format!("the controller ended the handshake: {e}")),
+        Err(NoiseError::Io(e)) => {
+            return Over::Again(format!("the controller ended the handshake: {e} (a receiver from before the post-quantum tunnel ends it here too: upgrade the controller)"))
+        }
         Err(e) => return Over::Refused(format!("the controller at {address} did not prove it holds the pinned key: {e}")),
     };
     let welcome: Value = serde_json::from_slice(&welcome).unwrap_or(Value::Null);

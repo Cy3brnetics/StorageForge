@@ -24,6 +24,9 @@ host through a person.
         agent-md-degraded:HOST:MD   the health plugin says an md array is degraded
         agent-zfs:HOST:POOL         the health plugin says a ZFS pool is not ONLINE, beside what the SSH scan last read of it
         agent-memory:HOST           the health plugin says the host is short of memory: pressure, or little left available
+        agent-old-tunnel:HOST       the agent predates the post-quantum tunnel: its last session used the classical one, or handshakes
+                                    from its address failed as an old agent's do. The host is reached over SSH until its new image
+                                    is installed
 
 The health plugin's readings are taken (take_health, take_ssh, from agentplugins) into the newest reading per host, health(conn, host),
 which is what the host's agent panel shows and what these notifications are made of.
@@ -37,7 +40,7 @@ import json
 import re
 import time
 
-from . import agentaction
+from . import agentaction, agenttunnel
 from .db import Conn
 from .when import moment
 
@@ -51,6 +54,9 @@ ZFS_BAD = ('FAULTED', 'UNAVAIL', 'SUSPENDED', 'REMOVED')     # a pool that serve
 GAP_SECS = 86400
 RECENT_SECS = 86400
 LABEL = 'reported by agent'      # the one definition: agentdisks, agentfiles, agentscan and agentmonitor take it from here
+PQ_TUNNEL = agenttunnel.PROTOCOL_NAME.decode()     # the one tunnel the receiver speaks; the inventory reads it from here too
+OLD_TUNNEL = ('old-tunnel', 'handshake-failed')     # the receiver's events for a handshake that failed before a key was known
+NEEDS_PQ = 'needs the post-quantum tunnel: install the new agent image'
 
 
 def _loads(text):
@@ -83,7 +89,37 @@ def peer(conn: Conn, host: str) -> dict | None:
     if not d:
         return {'fingerprint': fp, 'heard': False, 'label': LABEL}
     d['claims'] = _loads(d.pop('claims_json'))
-    return d | {'heard': True, 'label': LABEL}
+    return d | tunnel_state(conn, d['claims'], d.get('last_address')) | {'heard': True, 'label': LABEL}
+
+
+def tunnel_state(conn: Conn, claims, address: str | None, now: float | None = None) -> dict:
+    """Which tunnel a heard agent last used, and whether it predates the post-quantum one: its last session was recorded without the
+    tunnel's name, which the receiver records since the change. Beside it, how many handshakes from its last address failed in the
+    last day as an old agent's do: the receiver cannot name the key of a handshake that failed, so the address is how the two are put
+    together, and it is said, never decided on (several hosts can share an address)."""
+    tunnel = claims.get('tunnel') if isinstance(claims, dict) else None
+    failed = 0
+    if address:
+        # the receiver writes the address into the event's detail, "N handshake(s) from ADDRESS ..."
+        failed = int(conn.scalar(f"""SELECT sum(count) FROM agent_events WHERE host IS NULL AND kind IN ('{OLD_TUNNEL[0]}', '{OLD_TUNNEL[1]}')
+                                     AND at >= :t AND detail LIKE :d""",
+                                 {'t': int(now or time.time()) - RECENT_SECS, 'd': f'% from {address} %'}) or 0)
+    return {'tunnel': tunnel, 'pq_tunnel': tunnel == PQ_TUNNEL, 'failed_handshakes': failed,
+            'needs_pq_tunnel': tunnel != PQ_TUNNEL}
+
+
+def old_tunnels(conn: Conn, now: float | None = None) -> dict:
+    """{host: why} for each enrolled, running agent with a tunnel that predates the post-quantum one (tunnel_state). An agent never
+    heard is not in it: nothing says which tunnel it speaks. What the agent list shows on the agent's line and the notification says."""
+    out = {}
+    for host, claims_json, address in conn.all("""SELECT a.host, p.claims_json, p.last_address FROM agents a JOIN agent_peers p ON p.fingerprint = a.fingerprint
+                                                  WHERE a.enabled = 1 AND a.state = 'running' AND a.fingerprint IS NOT NULL
+                                                  AND a.endpoint IS NOT NULL AND p.last_seen IS NOT NULL"""):
+        pq = tunnel_state(conn, _loads(claims_json), address, now)
+        if pq['needs_pq_tunnel']:
+            failed = f', and {pq["failed_handshakes"]} handshake(s) from its address {address} failed in the last day' if pq['failed_handshakes'] else ''
+            out[host] = f'{NEEDS_PQ} (its last session used the classical tunnel{failed})'
+    return out
 
 
 def events(conn: Conn, host: str, since: int, kinds: tuple) -> dict:
@@ -296,6 +332,10 @@ def problems(conn: Conn, now: float | None = None) -> dict:
         if failing or now - checked_at > UNCHECKED_SECS:
             said = f'the last try said: {str(last.get("error") or "")[:300]}' if not last.get('ok') else f'no check has run since {moment(checked_at)}'
             out[f'agent-unchecked:{host}'] = ('agent-unchecked', host, f'The agent on {host} could not be checked from outside', said, 'warn')
+    for host, why in old_tunnels(conn, now).items():
+        out[f'agent-old-tunnel:{host}'] = ('agent-old-tunnel', host, f'The agent on {host} needs the post-quantum tunnel',
+                                           f'{why}. The image needs the release key\'s signature first; until it is installed the receiver '
+                                           'refuses the agent, and scans, deploys and the console go over SSH', 'warn')
     rows = conn.all("""SELECT a.host, a.fingerprint, a.manifest_sha, a.updated_at, a.endpoint, h.machine_id, p.last_seen, p.claims_json
                        FROM agents a LEFT JOIN hosts h ON h.hostname = a.host LEFT JOIN agent_peers p ON p.fingerprint = a.fingerprint
                        WHERE a.enabled = 1 AND a.state = 'running' AND a.fingerprint IS NOT NULL""")

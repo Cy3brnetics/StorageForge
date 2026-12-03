@@ -30,7 +30,8 @@ def register(web, ctx):
             image = sfagent.agent_image()
         except sfagent.AgentError:
             pass
-        return jsonify(agents=sfagent.view(conn()), image=image, manager=sfagent.MANAGER, agent_user=sfagent.AGENT_USER, plugins=sfagent.release_plugins())
+        return jsonify(agents=sfagent.view(conn()), image=image, manager=sfagent.MANAGER, agent_user=sfagent.AGENT_USER, plugins=sfagent.release_plugins(),
+                       old_tunnels=agentwatch.old_tunnels(conn()))
 
     @web.put('/api/agents/<host>')
     @login_required

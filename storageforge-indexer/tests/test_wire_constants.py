@@ -26,6 +26,8 @@ PAIRS = [
     (agenttunnel, 'PROTOCOL_NAME', 'wire/src/noise.rs', 'PROTOCOL_NAME', False),
     (agenttunnel, 'TAG', 'wire/src/noise.rs', 'TAG', False),
     (agenttunnel, 'MAX_HANDSHAKE_PAYLOAD', 'wire/src/noise.rs', 'MAX_HANDSHAKE_PAYLOAD', False),
+    (agenttunnel, 'KEM_PUBLIC', 'wire/src/noise.rs', 'KEM_PUBLIC', False),
+    (agenttunnel, 'KEM_CIPHERTEXT', 'wire/src/noise.rs', 'KEM_CIPHERTEXT', False),
     (agenttunnel, 'PROLOGUE', 'agent/src/tunnel.rs', 'PROLOGUE', False),
     (agenttunnel, 'CHUNK', 'agent/src/tunnel.rs', 'CHUNK', False),
     # the agent's batches
@@ -42,6 +44,8 @@ PAIRS = [
     # the enclave
     (enclave, 'NOISE_NAME', 'enclave/src/main.rs', 'NOISE_NAME', False),
     (enclave, 'NOISE_PROLOGUE', 'enclave/src/main.rs', 'NOISE_PROLOGUE', False),
+    (enclave, 'PROTOCOL', 'enclave/src/main.rs', 'PROTOCOL', False),
+    (enclave, 'KEM_PUBLIC', 'enclave/src/main.rs', 'KEM_PUBLIC', False),
     (enclave_vm, 'PORT', 'enclave/src/main.rs', 'VSOCK_PORT', False),
 ]
 
