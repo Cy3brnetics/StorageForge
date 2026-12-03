@@ -28,6 +28,8 @@ function sfnFindings(d) {
     if ((m.unknown || []).length) add('warn', m.host, `${m.host} has ${m.unknown.length} peer${m.unknown.length === 1 ? '' : 's'} nobody asked for. The next plan revokes ${m.unknown.length === 1 ? 'it' : 'them'}.`);
     if (m.state === 'revoked' && m.still_up) add('warn', m.host, `${m.host} was removed and its interface is still up. The next plan takes it down.`);
   }
+  const bare = ((d.psk || {}).pairs || []).filter((p) => !p.ok);
+  if (bare.length) add('warn', '', `${bare.length} pair${bare.length === 1 ? '' : 's'} of members ${bare.length === 1 ? 'has' : 'have'} no preshared key in place yet. The next plan gives ${bare.length === 1 ? 'it one' : 'them one each'}.`);
   const c = d.controller || {};
   if (c.link && c.error) add('crit', SFN_LINK_NAME, `The controller's link reports: ${c.error}.`);
   if (c.link && c.configured && !c.running) add('warn', SFN_LINK_NAME, 'The controller\'s link is not running: nothing has been heard from it for a minute. With Docker, start the sfnet service.');
@@ -135,6 +137,32 @@ function sfnAdd(d, hosts) {
   return box;
 }
 
+/* The preshared key of each pair: whether both ends hold the current one, never the key. */
+function sfnPsk(d, may) {
+  const pairs = (d.psk || {}).pairs || [], renew = new Set((d.psk || {}).renew || []);
+  const box = sfNode('section', { id: 'sfn-psk', class: 'stack', 'aria-labelledby': 'sfn-psk-h' }, sfNode('h3', { id: 'sfn-psk-h' }, 'Preshared keys'),
+    sfNode('p', { class: 'muted' }, 'Each pair of members shares a key of its own, which WireGuard mixes into every handshake beside X25519: traffic recorded today stays sealed '
+      + 'to someone who later breaks X25519 with a quantum computer. The keys are made and kept in the vault, sent with the plan to the two ends of their pair only, and never shown.'));
+  if (!pairs.length) { box.append(sfNode('p', { class: 'muted' }, 'No pair yet.')); return box; }
+  const ends = (p) => p.hosts.map((h) => {
+    const v = (p.ends || {})[h];
+    return sfNode('span', { class: v === true ? 'st-ok' : v === false ? 'st-warn' : 'muted' }, `${h}: ${v === true ? 'holds it' : v === false ? 'does not hold it yet' : 'not seen yet'}`);
+  });
+  box.append(infTable(['Pair', 'Key', 'Ends'], pairs.map((p) => [p.hosts.join(' and '),
+    p.secret ? sfNode('span', {}, renew.has(p.hosts.join('\n')) ? 'a new key at the next plan' : `made ${new Date(p.made_at * 1000).toLocaleString()}`)
+      : sfNode('span', { class: 'st-warn' }, 'none yet: the next plan makes it'),
+    sfNode('span', { class: 'stack' }, ends(p))])));
+  if (may) {
+    box.append(sfNode('div', { class: 'row wrap' }, sfnAct('New preshared keys', 'Make a new key for every pair at the next plan', async () => {
+      const yes = await confirmDialog({ title: 'New preshared keys for every pair', confirm: 'Make new keys',
+        body: 'The next plan makes a new key for each pair and sends it to both ends; the old keys are removed from the vault. A pair\'s link is down from when one end has the new key until the other has it too, within the same run.' });
+      if (!yes) return false;
+      await postJSON('/api/sfnet/psk', {});
+    })));
+  }
+  return box;
+}
+
 async function sfnPlan(out) {
   try {
     const r = await (await postJSON('/api/sfnet/plan', {})).json();
@@ -227,5 +255,5 @@ async function sfnView(content) {
       live.length ? infTable(['Member', 'Address', 'State', 'Public key', 'Peers', 'Called at', 'Actions'], live.map((m) => sfnMemberRow(d, m, may)))
         : sfNode('p', { class: 'muted' }, 'No member yet.'),
       sfNode('p', { class: 'muted small' }, 'A state comes from the last reading of each host. A peer is confirmed when the host holds its key with the address it should carry.')),
-    plan, may ? sfnAdd(d, hosts) : null, sfnController(d, may), sfnDirectory(dir, may));
+    plan, may ? sfnAdd(d, hosts) : null, sfnPsk(d, may), sfnController(d, may), sfnDirectory(dir, may));
 }

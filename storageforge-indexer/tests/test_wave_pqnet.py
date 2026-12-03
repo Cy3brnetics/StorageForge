@@ -908,5 +908,63 @@ class DevicePsk(test_toolbox.Base):
         self.assertNotIn('PresharedKey', configs['C' * 43 + '='])
 
 
+try:
+    import test_wave_keys
+except ImportError:
+    from tests import test_wave_keys
+
+
+class SfnetPskPage(test_wave_keys.SfnetDirectoryCase):
+    """The network page's preshared key panel, run as the browser runs sfnetview.js against the real routes: each pair and whether
+    its ends hold the key, the request for new keys, and never the key itself."""
+
+    def test_the_panel_shows_each_pair_asks_for_new_keys_and_never_holds_a_key(self):
+        admin = self.client()
+        script = r"""
+globalThis.loadInfra = async () => {};
+// infTable asks whether a cell is a DOM node: the harness's elements and text nodes are
+globalThis.Node ??= class { static [Symbol.hasInstance](x) { return !!x && typeof x === 'object' && 'nodeType' in x; } };
+const draw = async () => { document.body.replaceChildren(sfnPsk(await getJSON('/api/sfnet'), true)); return document.querySelector('#sfn-psk').textContent; };
+const before = await draw();
+done({ before });
+"""
+        got, _ = self.page(admin, script, ('infraview.js', 'sfnetview.js'))
+        self.assertIn('Preshared keys', got['before'])
+        self.assertIn('nas and web', got['before'])
+        self.assertIn('none yet: the next plan makes it', got['before'])
+        plan = admin.post('/api/sfnet/plan', json={})
+        self.assertEqual(plan.status_code, 200, plan.get_data(as_text=True))
+        name = sfnetwork._psk_state(self.conn)['pairs']['nas\nweb']['secret']
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            value = v.credential(name, host='nas', step='wg-peer')['password']
+        self.assertEqual(len(base64.b64decode(value)), 32)
+        script = r"""
+globalThis.loadInfra = async () => {};
+// infTable asks whether a cell is a DOM node: the harness's elements and text nodes are
+globalThis.Node ??= class { static [Symbol.hasInstance](x) { return !!x && typeof x === 'object' && 'nodeType' in x; } };
+const draw = async () => { document.body.replaceChildren(sfnPsk(await getJSON('/api/sfnet'), true)); return document.querySelector('#sfn-psk').textContent; };
+const made = await draw();
+byText('button', 'New preshared keys').click();
+const dlg = await until(openDialog, 'the confirmation');
+const asked = dlg.textContent;
+dlg.querySelector('button[type=submit]').click();
+await until(() => REQUESTS.some((r) => r.path === '/api/sfnet/psk' && r.method === 'POST'), 'the request for new keys');
+await sleep(20);
+const after = await draw();
+done({ made, asked, after });
+"""
+        got, seen = self.page(admin, script, ('infraview.js', 'sfnetview.js'))
+        self.assertIn('made ', got['made'])
+        self.assertIn('nas: not seen yet', got['made'], 'no reading has shown the peer, or its key, on either end')
+        self.assertNotIn('holds it', got['made'])
+        self.assertIn('old keys are removed from the vault', got['asked'])
+        self.assertEqual(self.sent(seen, 'POST', '/api/sfnet/psk'), [{}])
+        self.assertEqual([s['status'] for s in seen if s['path'] == '/api/sfnet/psk'], [200])
+        self.assertIn('a new key at the next plan', got['after'])
+        self.assertEqual(sfnetwork._psk_state(self.conn)['renew'], ['nas\nweb'])
+        for s in seen:
+            self.assertNotIn(value, s['reply'], s['path'])
+
+
 if __name__ == '__main__':
     unittest.main()
