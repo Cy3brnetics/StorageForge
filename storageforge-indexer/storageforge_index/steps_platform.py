@@ -856,7 +856,7 @@ changes.register('api-stack-redeploy', {
     'group': 'Platform APIs', 'label': 'Redeploy stack (Dockhand / Portainer / Komodo)',
     'fields': [
         F('stack', 'name', 'Stack or deployment name / ID', required=True, placeholder='media'),
-        F('environment', 'name', 'Environment / endpoint (optional, Dockhand or Portainer)', placeholder='1'),
+        F('environment', 'name', 'Environment (Dockhand: its name or ID, needed when it has several) or endpoint ID (Portainer)', placeholder='1'),
         F('resource', 'choice', 'Resource kind (Komodo)', options=['stack', 'deployment'], required=True, default='stack'),
         F('mode', 'choice', 'Portainer mode', options=['redeploy', 'start'], required=True, default='redeploy'),
         F('pull', 'bool', 'Pull latest images', default=True),
