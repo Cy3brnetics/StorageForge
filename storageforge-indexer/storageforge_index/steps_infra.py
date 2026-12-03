@@ -610,32 +610,73 @@ t_chrony_nts() { local servers=$1 dir file line all
   if systemctl restart chronyd 2>/dev/null || systemctl restart chrony 2>/dev/null; then ok "chrony restarted with NTS sources"; else conflict "chrony did not restart"; fi
 }
 
-t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:-} keepalive=${6:-}
+# psk: the vault secret holding the pair's preshared key, which the apply of a plan run from StorageForge wrote to
+# /run/storageforge/secrets. wg reads it from a file in a private folder of its own, removed straight after, so the key is on no
+# command line. On an interface StorageForge made, the key is kept for restarts as the private key is: in a file of its own
+# ($iface.psk/, one per peer, named by its public key), which a PostUp line of the configuration hands to wg, and never in the
+# configuration itself.
+t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:-} keepalive=${6:-} psk=${7:-}
   command -v wg >/dev/null || { conflict "this host has no wg command"; return 0; }
   wg show "$iface" public-key >/dev/null 2>&1 || { conflict "no WireGuard interface named $iface"; return 0; }
-  local have now; have=$(wg show "$iface" peers | grep -cxF "$key" || true)
+  local have now dir=${SF_WG_DIR:-/etc/wireguard} kept; have=$(wg show "$iface" peers | grep -cxF "$key" || true)
   now=$(wg show "$iface" allowed-ips | awk -v k="$key" '$1 == k {$1 = ""; sub(/^ /, ""); print}' | tr ' ' ',')
   [[ $now == "(none)" ]] && now=
+  kept=${key//\//_}; kept=$dir/$iface.psk/${kept//+/-}
   if [[ $state == absent ]]; then
-    if ((have == 0)); then ok "that peer is not on $iface"; return 0; fi
+    if ((have == 0)); then ok "that peer is not on $iface"; if ((${APPLY:-0})); then rm -f -- "$kept"; fi; return 0; fi
     act "revoke the peer on $iface" || return 0
     try wg set "$iface" peer "$key" remove
+    rm -f -- "$kept"
   else
-    # A peer that is there with the right addresses is left as it is: its endpoint moves as it roams, and is not put back
-    if ((have)) && [[ $now == "$allowed" ]]; then ok "that peer is on $iface with ${allowed:-no addresses}"; return 0; fi
-    act "peer on $iface allowed ${allowed:-no addresses}${endpoint:+, called at $endpoint}" || return 0
+    local want_psk="" have_psk="" sd=/run/storageforge/secrets tmpd="" rc=0
+    if [[ -n $psk ]]; then
+      ((EUID != 0)) && sd=${SF_SECRET_DIR:-$sd}
+      have_psk=$(wg show "$iface" preshared-keys | awk -v k="$key" '$1 == k && $2 != "(none)" {print $2}')
+      if ((${APPLY:-0})); then
+        [[ -f $sd/$psk && ! -L $sd/$psk ]] || { conflict "the preshared key $psk was not delivered here: run the plan from StorageForge, which sends it"; return 0; }
+        IFS= read -r want_psk <"$sd/$psk" || :
+        [[ $want_psk =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]] || { want_psk=; conflict "the preshared key $psk is not a WireGuard key: nothing is set"; return 0; }
+      fi
+    fi
+    # A peer that is there with the right addresses (and its preshared key) is left as it is: its endpoint moves as it roams, and is
+    # not put back. A report cannot read the key it would set, so a peer that has one already is taken as settled there
+    if ((have)) && [[ $now == "$allowed" ]] && { [[ -z $psk ]] || { [[ -n $have_psk ]] && { ((!${APPLY:-0})) || [[ $have_psk == "$want_psk" ]]; }; }; }; then
+      have_psk=; want_psk=
+      ok "that peer is on $iface with ${allowed:-no addresses}${psk:+ and its preshared key}"; return 0
+    fi
+    have_psk=
+    act "peer on $iface allowed ${allowed:-no addresses}${endpoint:+, called at $endpoint}${psk:+, with the preshared key $psk}" || return 0
     # with no addresses it is known and carries nothing: the first half of a key rotation
     local -a more=(allowed-ips "$allowed")
     [[ -n $endpoint ]] && more+=(endpoint "$endpoint")
     [[ -n $keepalive && $keepalive != 0 ]] && more+=(persistent-keepalive "$keepalive")
-    try wg set "$iface" peer "$key" "${more[@]}"
+    if [[ -n $psk ]]; then
+      tmpd=$(mktemp -d) || { want_psk=; conflict "could not make a private folder for the preshared key"; return 0; }
+      (umask 077; printf '%s\n' "$want_psk" >"$tmpd/psk") && more+=(preshared-key "$tmpd/psk")
+    fi
+    try wg set "$iface" peer "$key" "${more[@]}" || rc=1
+    [[ -n $tmpd ]] && rm -rf -- "$tmpd"
+    if ((rc == 0)) && [[ -n $psk && -e $dir/$iface.storageforge ]]; then
+      (umask 077; mkdir -p "$dir/$iface.psk" && printf '%s\n' "$want_psk" >"$kept") || info "could not keep the preshared key for restarts: it lasts until $iface next restarts"
+      durable "$kept"
+    fi
+    want_psk=
+    ((rc == 0)) || return 0
   fi
-  local dir=${SF_WG_DIR:-/etc/wireguard}
   if command -v wg-quick >/dev/null && [[ -e $dir/$iface.conf ]]; then
     wg-quick save "$iface" >/dev/null 2>&1 || info "could not save $dir/$iface.conf: this lasts until the interface next restarts"
-    # wg-quick save writes the private key into the file. An interface StorageForge made keeps its key in a file of its own,
-    # which a rotation replaces, so no second copy is left here to outlive it
-    if [[ -e $dir/$iface.storageforge ]]; then sed -i "/^PrivateKey[[:space:]]*=/d" "$dir/$iface.conf"; fi
+    # wg-quick save writes the private key and the preshared keys into the file. An interface StorageForge made keeps each in a
+    # file of its own, which a rotation replaces, so no second copy is left here to outlive it. The PostUp line gives wg the kept
+    # preshared keys of the peers that are there when the interface comes up, and adds no peer
+    if [[ -e $dir/$iface.storageforge ]]; then
+      sed -i -e "/^PrivateKey[[:space:]]*=/d" -e "/^PresharedKey[[:space:]]*=/d" "$dir/$iface.conf"
+      if [[ -d $dir/$iface.psk ]] && ! grep -qF "%i.psk/" "$dir/$iface.conf"; then
+        local post="PostUp = for f in $dir/%i.psk/*; do [ -f \"\$f\" ] || continue; k=\${f##*/}; k=\${k//_//}; k=\${k//-/+}; wg show %i peers | grep -qxF -- \"\$k\" && wg set %i peer \"\$k\" preshared-key \"\$f\"; done; true"
+        (umask 077; awk -v line="$post" '{ print } /^\[Interface\]/ && !done { print line; done = 1 }' "$dir/$iface.conf" >"$dir/$iface.conf.sf-part") \
+          && cat "$dir/$iface.conf.sf-part" >"$dir/$iface.conf"
+        rm -f -- "$dir/$iface.conf.sf-part"
+      fi
+    fi
   fi
   ok "done: $iface"
 }
@@ -653,7 +694,7 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
     if ((!up)) && [[ ! -e $mark ]]; then ok "there is no $iface"; return 0; fi
     act "take $iface down and remove its key" || return 0
     systemctl disable --now "wg-quick@$iface" >/dev/null 2>&1 || wg-quick down "$iface" >/dev/null 2>&1 || :
-    rm -f "$conf" "$key" "$mark"
+    rm -f "$conf" "$key" "$mark"; rm -rf -- "$dir/$iface.psk"
     if wg show "$iface" public-key >/dev/null 2>&1; then conflict "$iface is still up"; else ok "$iface is gone, and its key with it"; fi
     return 0
   fi
@@ -668,8 +709,11 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
   fi
   install -d -m 0700 "$dir"
   if [[ ! -s $key ]]; then (umask 077; wg genkey >"$key") || { conflict "could not make a key"; rm -f "$key"; return 0; }; fi
-  # the peers a rewritten file would lose are put back by the peer steps of the plan, from what the index holds
-  (umask 077; printf '[Interface]\nAddress = %s\nListenPort = %s\nPostUp = wg set %%i private-key %s\n' "$address" "$port" "$key" >"$conf"; : >"$mark")
+  # the peers a rewritten file would lose are put back by the peer steps of the plan, from what the index holds; the line that hands
+  # wg the kept preshared keys (t_wg_peer) stays
+  local psk_up=""; [[ -r $conf ]] && psk_up=$(grep -F "%i.psk/" "$conf" | head -n 1)
+  (umask 077; printf '[Interface]\nAddress = %s\nListenPort = %s\nPostUp = wg set %%i private-key %s\n' "$address" "$port" "$key" >"$conf"
+   if [[ -n $psk_up ]]; then printf '%s\n' "$psk_up" >>"$conf"; fi; : >"$mark")
   durable "$conf" "$key" "$mark"
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; then try systemctl enable --now "wg-quick@$iface" >/dev/null || return 0
   else try wg-quick up "$iface" >/dev/null || return 0; info "no systemd here: start $iface at boot with wg-quick up $iface"; fi
@@ -1111,6 +1155,13 @@ def _check_wg(conn, c, h, p, say):
         say('crit', 'a keepalive is between 1 and 65535 seconds')
     if p.get('state') != 'absent' and not p.get('allowed'):
         say('note', 'with no allowed addresses this peer is known and carries no traffic')
+    if p.get('psk') and p.get('state') != 'absent':
+        from . import secretstore
+        if secretstore.secret_ok(p, say, 'psk'):
+            if conn is not None and not secretstore.meta(conn, p['psk']):
+                say('crit', f'the vault holds no secret named {p["psk"]}: there is no preshared key to send')
+            else:
+                say('note', 'the preshared key is sent from the vault when the plan runs from StorageForge; a downloaded script has none to set')
     m = _infra(conn, h)
     if m and p['iface'] not in {w['name'] for w in (m.get('access') or {}).get('wireguard') or []} and (m.get('access') or {}).get('wireguard') is not None:
         say('warn', f'{p["iface"]} was not seen at the last reading')
@@ -1407,10 +1458,12 @@ changes.register('chrony-nts', {'group': 'Hardening', 'label': 'NTS time sources
 changes.register('wg-peer', {'group': 'Network', 'label': 'WireGuard peer', 'fields': [
     F('iface', 'iface', 'Interface', required=True, placeholder='wg0'), F('pubkey', 'wgkey', 'Public key', required=True), F('allowed', 'cidrs', 'Allowed addresses', placeholder='10.8.0.2/32'),
     F('state', 'choice', 'Add or revoke', options=['present', 'absent'], default='present'),
-    F('endpoint', 'endpoint', 'Where to call it (if it can be called)', placeholder='10.0.0.5:51820'), F('keepalive', 'number', 'Keepalive, seconds (if it cannot call back)', placeholder='25')],
-    'help': 'With no allowed addresses the peer is known and carries nothing. A peer already there with the right addresses is left alone, so an endpoint that has moved is not put back.'},
-    ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive'), lambda p: _when(p['state'], f'WireGuard peer on {p["iface"]}: {p["pubkey"][:8]}…'), _check_wg,
-    _ansible_bash('t_wg_peer', ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive')))
+    F('endpoint', 'endpoint', 'Where to call it (if it can be called)', placeholder='10.0.0.5:51820'), F('keepalive', 'number', 'Keepalive, seconds (if it cannot call back)', placeholder='25'),
+    F('psk', 'secret', 'Preshared key (a vault secret, sent with the plan)', placeholder='sfnet-psk-…')],
+    'help': 'With no allowed addresses the peer is known and carries nothing. A peer already there with the right addresses is left alone, so an endpoint that has moved is not put back. '
+            'A preshared key is mixed into the handshake against later decryption by a quantum computer: the plan sends it from the vault when it runs, and it is in no plan or script.'},
+    ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive', 'psk'), lambda p: _when(p['state'], f'WireGuard peer on {p["iface"]}: {p["pubkey"][:8]}…'), _check_wg,
+    _ansible_bash('t_wg_peer', ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive', 'psk')))
 
 changes.register('wg-interface', {'group': 'Network', 'label': 'WireGuard interface', 'fields': [
     F('iface', 'iface', 'Interface', required=True, placeholder='sf0'), F('address', 'cidr', 'This host\'s address and range', required=True, placeholder='10.203.0.2/20'),

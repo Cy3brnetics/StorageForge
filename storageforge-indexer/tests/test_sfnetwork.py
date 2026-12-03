@@ -4,6 +4,7 @@ once and never replaced by another; an interface StorageForge did not make is ne
 engine takes."""
 import json
 import os
+from unittest import mock
 import re
 import shlex
 import shutil
@@ -15,10 +16,11 @@ import unittest
 from pathlib import Path
 
 import dbfactory
-from storageforge_index import alerts, changes, server, sfnet, sfnetwork, steps_infra, users
+from storageforge_index import alerts, changes, server, sfnet, sfnetwork, steps_infra, users, vault
 from test_sfnet import key
 
 PW = 'correct horse battery staple 9'
+VAULT_SECRET = 'v' * 48
 
 
 class Kept(unittest.TestCase):
@@ -31,6 +33,12 @@ class Kept(unittest.TestCase):
         self.db.migrate(self.conn)
         for name, address in (('ctl', '10.42.0.2'), ('nas', '10.42.0.10'), ('pi', '10.42.0.20')):
             self.conn.execute('INSERT INTO hosts (hostname, ip_address, ssh_host) VALUES (:h, :a, :a)', {'h': name, 'a': address})
+        # the pairs' WireGuard preshared keys are made and kept in the vault (test_wave_pqnet has them)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': VAULT_SECRET})
+        env.start()
+        self.addCleanup(env.stop)
+        vault.Vault(self.db, self.conn, VAULT_SECRET.encode()).init()
+        self.open_vault = lambda: vault.Vault(self.db, self.conn).unlock()
 
     def read(self, host, own=None, peers=None, others=()):
         """Store an infrastructure reading for the host: its sf0 with this key and these peers ({key number: [addresses]}), or none."""
@@ -83,7 +91,7 @@ class Kept(unittest.TestCase):
         self.assertEqual(self.kinds(), [('ctl', 'wg-interface', 'present', '10.203.0.1/20'), ('nas', 'wg-interface', 'present', '10.203.0.2/20'), ('pi', 'wg-interface', 'present', '10.203.0.3/20')],
                          'first the interfaces: nobody has a key yet, so nobody is anybody\'s peer')
         first = sfnetwork.plan(self.conn, 'gabe')
-        self.assertEqual((first['tasks'], len(changes.get_plan(self.conn, first['plan_id'])['tasks'])), (3, 3), 'the change engine takes it')
+        self.assertEqual((first['tasks'], len(changes.get_plan(self.conn, first['plan_id'])['tasks'])), (3, 3), 'the change engine takes it, with no vault: no pair yet')
         for i, host in enumerate(('ctl', 'nas', 'pi'), 1):
             self.read(host, own=i)
         self.assertEqual(sfnetwork.observe(self.conn), ['ctl', 'nas', 'pi'])
@@ -98,9 +106,13 @@ class Kept(unittest.TestCase):
         self.read('ctl', 1, {2: ['10.203.0.2/32'], 3: ['10.203.0.3/32']})
         self.read('nas', 2, {1: ['10.203.0.1/32'], 3: ['10.203.0.3/32']})
         self.read('pi', 3, {1: ['10.203.0.1/32'], 2: ['10.203.0.2/32']})
-        self.assertEqual(sfnetwork.plan(self.conn, 'gabe'), {'plan_id': None, 'tasks': 0})
         self.assertEqual([(m['host'], m['state'], m['missing'], m['unknown']) for m in sfnetwork.status(self.conn)['members']], [(h, 'ok', [], []) for h in ('ctl', 'nas', 'pi')])
-        self.assertEqual(sfnetwork.problems(self.conn), {})
+        # every peer is in place, and no pair has its preshared key yet: that is the one finding left, and the next plan gives them
+        self.assertEqual(list(sfnetwork.problems(self.conn)), ['sfnet-psk'])
+        with mock.patch.object(sfnetwork, 'now_text', return_value='third'):       # a plan's name holds the second it was made in
+            third = sfnetwork.plan(self.conn, 'gabe', self.open_vault)
+        self.assertEqual(sorted((t['host'], t['params']['pubkey'], t['params']['psk'][:10]) for t in changes.get_plan(self.conn, third['plan_id'])['tasks']),
+                         sorted((h, key(k), 'sfnet-psk-') for h, ks in (('ctl', (2, 3)), ('nas', (1, 3)), ('pi', (1, 2))) for k in ks))
 
     def test_a_different_key_on_a_member_is_a_finding_and_is_never_taken(self):
         self.up()
@@ -126,7 +138,7 @@ class Kept(unittest.TestCase):
     def test_a_peer_nobody_asked_for_is_reported_and_revoked_by_the_plan(self):
         self.up()
         self.read('nas', 2, {1: ['10.203.0.1/32'], 3: ['10.203.0.3/32'], 77: ['0.0.0.0/0']})
-        self.assertEqual([k for k in sfnetwork.problems(self.conn)], ['sfnet-peer:nas'])
+        self.assertEqual([k for k in sfnetwork.problems(self.conn) if k != 'sfnet-psk'], ['sfnet-peer:nas'])
         self.assertIn(('nas', 'wg-peer', 'absent', key(77)), self.kinds())
 
     def test_a_host_that_leaves_comes_off_every_member_and_loses_its_interface(self):

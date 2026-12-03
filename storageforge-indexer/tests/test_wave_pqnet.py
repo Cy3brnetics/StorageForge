@@ -19,9 +19,10 @@ from unittest import mock
 
 try:
     import dbfactory
+    import test_sfcontroller
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import dbfactory
-from storageforge_index import alerts, pqtls, server, users, vault
+    from tests import dbfactory, test_sfcontroller
+from storageforge_index import alerts, changes, inframeasure, pqtls, secretstore, server, sfcontroller, sfnet, sfnetwork, steps_infra, users, vault
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKER = ROOT / 'docker'
@@ -307,6 +308,505 @@ class Badge(unittest.TestCase):
     def test_the_text_goes_in_as_text(self):
         got = self.js('(() => { const b = sfTlsBadge({ kind: "classical", text: "<img src=x onerror=alert(1)>" }); return { kids: b.kids, html: b.innerHTML || null }; })()')
         self.assertEqual(got, {'kids': ['Classical key exchange'], 'html': None})
+
+
+
+# ── WireGuard preshared keys ─────────────────────────────────────────
+def key(n: int) -> str:
+    return base64.b64encode(bytes([n]) * 32).decode()
+
+
+HOSTS = (('ctl', '10.42.0.2'), ('nas', '10.42.0.10'), ('pi', '10.42.0.20'))
+ADDR = {1: '10.203.0.1/32', 2: '10.203.0.2/32', 3: '10.203.0.3/32'}
+VSECRET = 'v' * 48
+PRELUDE = ('ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*"; }; info() { echo "info: $*"; }; act() { if ((!APPLY)); then echo "would: $*"; return 1; fi; echo "changed: $*"; }; '
+           'try() { "$@" || { echo "failed: $*"; return 1; }; }; durable() { :; }\n')
+
+
+def store(conn, host, wireguard):
+    conn.execute("DELETE FROM security_measurements WHERE host = :h AND kind = 'infra'", {'h': host})
+    conn.execute("INSERT INTO security_measurements (host, kind, measured_at, via, data_json) VALUES (:h, 'infra', :t, 'controller', :d)",
+                 {'h': host, 't': int(time.time()), 'd': json.dumps({'access': {'wireguard': wireguard}})})
+
+
+class PskBase(unittest.TestCase):
+    """ctl (key 1), nas (key 2) and pi (key 3), every peer in place and no preshared key yet; a vault to make them in."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='pqnet-psk-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.db = dbfactory.make(self, self.tmp / 'idx.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': VSECRET})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ('STORAGEFORGE_ENCLAVE', 'STORAGEFORGE_VAULT_SECRET_FILE'):
+            os.environ.pop(name, None)
+        vault.Vault(self.db, self.conn, VSECRET.encode()).init()
+        for name, address in HOSTS:
+            self.conn.execute('INSERT INTO hosts (hostname, ip_address, ssh_host) VALUES (:h, :a, :a)', {'h': name, 'a': address})
+        sfnetwork.create(self.conn, 'gabe')
+        for i, (host, _) in enumerate(HOSTS, 1):
+            sfnetwork.join(self.conn, host, 'gabe')
+            self.read(host, i, {})
+        sfnetwork.observe(self.conn)
+        self.settled()
+        self.plans = 0
+
+    def open_vault(self):
+        return vault.Vault(self.db, self.conn).unlock()
+
+    def read(self, host, own, peers, psk=None):
+        """psk: {peer key number: whether the reading shows a preshared key on it}; peers it does not name have no word."""
+        iface = {'name': 'sf0', 'public_key': key(own), 'listen_port': 51903,
+                 'peers': [{'public_key': key(k), 'allowed_ips': a, **({'psk': psk[k]} if psk and k in psk else {})} for k, a in peers.items()]}
+        store(self.conn, host, [iface])
+
+    def settled(self, psk=None):
+        self.read('ctl', 1, {2: [ADDR[2]], 3: [ADDR[3]]}, psk)
+        self.read('nas', 2, {1: [ADDR[1]], 3: [ADDR[3]]}, psk)
+        self.read('pi', 3, {1: [ADDR[1]], 2: [ADDR[2]]}, psk)
+
+    def plan(self):
+        self.plans += 1
+        with mock.patch.object(sfnetwork, 'now_text', return_value=f'plan {self.plans}'):
+            made = sfnetwork.plan(self.conn, 'gabe', self.open_vault)
+        return changes.get_plan(self.conn, made['plan_id']) if made['plan_id'] else None
+
+    def value(self, name, host, step='wg-peer'):
+        with self.open_vault() as v:
+            return v.credential(name, host=host, step=step)['password']
+
+    def delivered_everywhere(self):
+        """As an apply does: each host given the keys its steps name (secretstore.stream records them), and readings that show them."""
+        for host, peers in sfnetwork._psk_of(self.conn).items():
+            for name in peers.values():
+                secretstore.delivered(self.conn, name, host, 'wg-peer', 'plan')
+        self.settled(psk={1: True, 2: True, 3: True})
+
+    def pairs(self):
+        return {tuple(p['hosts']): p for p in sfnetwork.psk_pairs(self.conn)}
+
+    def everything_a_test_can_read(self, plan=None) -> str:
+        """Every place the key must never be: plans and their scripts, settings (the network, the directory), status, the
+        audit log, deploy output, the notifications."""
+        out = [json.dumps(r) for r in self.conn.all('SELECT * FROM change_plans')]
+        out += [json.dumps(r, default=str) for r in self.conn.all('SELECT key, value_json FROM settings')]
+        out += [json.dumps(r, default=str) for r in self.conn.all('SELECT * FROM audit_log')]
+        out += [json.dumps(sfnetwork.status(self.conn), default=str), json.dumps(sfnet.directory_payload(sfnetwork.load(self.conn)))]
+        out += [json.dumps(sfnetwork.problems(self.conn), default=str), json.dumps(sfnetwork.tasks(self.conn))]
+        if plan:
+            out.append(changes.script(self.conn, plan))
+        return '\n'.join(out)
+
+
+class SfnetPsk(PskBase):
+    def test_a_plan_gives_each_pair_one_key_in_the_vault_and_names_it_only(self):
+        self.assertEqual({k: p['secret'] for k, p in self.pairs().items()}, {('ctl', 'nas'): None, ('ctl', 'pi'): None, ('nas', 'pi'): None})
+        self.assertEqual(len(sfnetwork.pairs_without_psk(self.conn)), 3)
+        self.assertIn('sfnet-psk', sfnetwork.problems(self.conn))
+        with self.assertRaisesRegex(sfnet.NetworkError, 'vault'):
+            sfnetwork.plan(self.conn, 'gabe')                    # never a plan with a peer that has no preshared key
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM change_plans'), 0)
+        plan = self.plan()
+        steps = [(t['host'], t['params']['pubkey'], t['params']['psk']) for t in plan['tasks']]
+        self.assertEqual(len(steps), 6, 'every peer entry at both ends, though each was in place: none had its key')
+        names = {sfnet.pair_key(*p): sfnetwork.psk_secret_name(sfnet.pair_key(*p), 1) for p in (('ctl', 'nas'), ('ctl', 'pi'), ('nas', 'pi'))}
+        self.assertEqual(sorted(steps), sorted([('ctl', key(2), names['ctl\nnas']), ('nas', key(1), names['ctl\nnas']), ('ctl', key(3), names['ctl\npi']),
+                                                ('pi', key(1), names['ctl\npi']), ('nas', key(3), names['nas\npi']), ('pi', key(2), names['nas\npi'])]))
+        values = {}
+        for pair, name in names.items():
+            a, b = pair.split('\n')
+            meta = secretstore.meta(self.conn, name)
+            self.assertEqual((meta['kind'], meta['origin'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard', 'generated', [a, b], ['sfnet-link', 'wg-peer']))
+            values[pair] = self.value(name, a)
+            self.assertEqual(self.value(name, b), values[pair], 'both ends are given the same key')
+            self.assertEqual(len(base64.b64decode(values[pair], validate=True)), 32)
+            third = next(h for h, _ in HOSTS if h not in (a, b))
+            with self.assertRaises(vault.NotReleased):
+                self.value(name, third)                          # a host of another pair is never given it
+            with self.assertRaises(vault.NotReleased):
+                self.value(name, a, step='tailscale')
+        self.assertEqual(len(set(values.values())), 3, 'one key per pair')
+        seen = self.everything_a_test_can_read(plan)
+        for v in values.values():
+            self.assertNotIn(v, seen)
+        self.assertEqual(secretstore.plan_secrets(self.conn, plan), {'ctl': [(names['ctl\nnas'], 'wg-peer', 'file'), (names['ctl\npi'], 'wg-peer', 'file')],
+                                                                     'nas': [(names['ctl\nnas'], 'wg-peer', 'file'), (names['nas\npi'], 'wg-peer', 'file')],
+                                                                     'pi': [(names['ctl\npi'], 'wg-peer', 'file'), (names['nas\npi'], 'wg-peer', 'file')]},
+                         'the apply sends each host the keys of its own pairs, on the runner\'s stdin')
+        chk = changes.check(self.conn, changes.normalize({'name': 'x', 'tasks': plan['tasks']}))
+        self.assertEqual(chk['crit'], 0, chk)
+
+    def test_once_given_and_read_back_nothing_more_is_planned(self):
+        self.plan()
+        self.assertIsNotNone(self.plan(), 'nothing was delivered: the steps stay')
+        self.delivered_everywhere()
+        self.assertIsNone(self.plan())
+        self.assertEqual((sfnetwork.pairs_without_psk(self.conn), [k for k in sfnetwork.problems(self.conn)]), ([], []))
+        self.settled(psk={1: True, 2: True, 3: False})
+        self.assertEqual(sorted((t['host'], t['params']['pubkey']) for t in self.plan()['tasks']), [('ctl', key(3)), ('nas', key(3))],
+                         'a peer whose reading shows no key gets it again, and only that one')
+        self.assertEqual(sorted(tuple(p['hosts']) for p in sfnetwork.pairs_without_psk(self.conn)), [('ctl', 'pi'), ('nas', 'pi')])
+
+    def test_a_rotation_stages_both_ends_with_new_keys(self):
+        self.plan()
+        self.delivered_everywhere()
+        old = {k: p['secret'] for k, p in self.pairs().items()}
+        old_value = self.value(old['ctl', 'nas'], 'ctl')
+        sfnetwork.rotate(self.conn, 'nas', 'gabe')
+        plan = self.plan()
+        peer_steps = sorted((t['host'], t['params']['pubkey'], t['params']['psk']) for t in plan['tasks'] if t['type'] == 'wg-peer')
+        new = {k: p['secret'] for k, p in self.pairs().items()}
+        self.assertEqual((new['ctl', 'nas'][-2:], new['nas', 'pi'][-2:], new['ctl', 'pi']), ('-2', '-2', old['ctl', 'pi']), 'only the pairs of nas get new keys')
+        self.assertEqual(peer_steps, sorted([('ctl', key(2), new['ctl', 'nas']), ('nas', key(1), new['ctl', 'nas']), ('nas', key(3), new['nas', 'pi']), ('pi', key(2), new['nas', 'pi'])]),
+                         'both ends of each, though the readings show a key there: it is the old one')
+        self.assertIn(('nas', 'wg-rotate'), [(t['host'], t['type']) for t in plan['tasks']])
+        self.assertIsNone(secretstore.meta(self.conn, old['ctl', 'nas']), 'the old key is gone from the vault')
+        self.assertNotEqual(self.value(new['ctl', 'nas'], 'ctl'), old_value)
+        self.assertEqual(sorted(tuple(p['hosts']) for p in sfnetwork.pairs_without_psk(self.conn)), [('ctl', 'nas'), ('nas', 'pi')])
+
+    def test_new_keys_on_request_through_the_route(self):
+        self.plan()
+        self.delivered_everywhere()
+        users.create(self.conn, 'admin', PW, 'admin')
+        users.create(self.conn, 'viewer', PW, 'viewer')
+        app = server.create_app(server.App(self.db), SECRET)
+        admin, viewer = app.test_client(), app.test_client()
+        for client, name in ((admin, 'admin'), (viewer, 'viewer')):
+            self.assertEqual(client.post('/api/login', json={'username': name, 'password': PW}).status_code, 200)
+        self.assertEqual(viewer.post('/api/sfnet/psk', json={}).status_code, 403)
+        with admin.session_transaction() as sess:
+            sess['auth_at'] = 0
+        self.assertEqual(admin.post('/api/sfnet/psk', json={}).status_code, 403, 'a fresh password first')
+        self.assertEqual(admin.post('/api/reauth', json={'password': PW}).status_code, 200)
+        self.assertEqual(admin.post('/api/sfnet/psk', json={'host': 'nobody'}).status_code, 400)
+        got = admin.post('/api/sfnet/psk', json={'host': 'PI'}).get_json()
+        self.assertEqual(sorted(got['pairs']), [['ctl', 'pi'], ['nas', 'pi']])
+        self.assertEqual(viewer.get('/api/sfnet').get_json()['psk']['renew'], ['ctl\npi', 'nas\npi'])
+        planned = admin.post('/api/sfnet/plan', json={}).get_json()
+        tasks = changes.get_plan(self.conn, planned['plan_id'])['tasks']
+        self.assertEqual(sorted((t['host'], t['params']['pubkey']) for t in tasks), [('ctl', key(3)), ('nas', key(3)), ('pi', key(1)), ('pi', key(2))])
+        self.assertEqual(len(admin.post('/api/sfnet/psk', json={}).get_json()['pairs']), 3, 'or every pair')
+        status = viewer.get('/api/sfnet').get_json()
+        self.assertEqual({tuple(p['hosts']): p['ok'] for p in status['psk']['pairs']}, {('ctl', 'nas'): True, ('ctl', 'pi'): False, ('nas', 'pi'): False})
+        actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'sfnet.%' ORDER BY audit_id")]
+        self.assertEqual(actions, ['sfnet.psk.renew', 'sfnet.plan', 'sfnet.psk.renew'])
+
+    def test_a_pair_that_is_no_more_loses_its_key(self):
+        self.plan()
+        name = self.pairs()['nas', 'pi']['secret']
+        sfnetwork.leave(self.conn, 'pi', 'gabe')
+        self.plan()
+        self.assertEqual(sorted(self.pairs()), [('ctl', 'nas')])
+        self.assertIsNone(secretstore.meta(self.conn, name))
+
+    def test_a_step_naming_a_key_the_vault_does_not_hold_is_refused_by_the_check(self):
+        task = {'type': 'wg-peer', 'host': 'nas', 'params': {'iface': 'sf0', 'pubkey': key(1), 'allowed': ADDR[1], 'psk': 'sfnet-psk-nothing-1'}}
+        chk = changes.check(self.conn, changes.normalize({'name': 'x', 'tasks': [task]}))
+        self.assertTrue(any(i['level'] == 'crit' and 'no secret named sfnet-psk-nothing-1' in i['text'] for i in chk['tasks'][0]['items']), chk)
+        with self.assertRaises(ValueError):
+            changes.normalize({'name': 'x', 'tasks': [{**task, 'params': {**task['params'], 'psk': '../etc/shadow'}}]})
+
+
+WG_STANDIN = r"""#!/bin/bash
+# what t_wg_peer asks wg, kept in files under $T: peers (key TAB allowed), psks (key TAB key or (none)), said (each set), and for each
+# preshared-key file wg is handed: its content, its mode and its folder's mode
+case "$1 $3" in
+  "show public-key") echo own;;
+  "show peers") cut -f1 "$T/peers";;
+  "show allowed-ips") cat "$T/peers";;
+  "show preshared-keys") cat "$T/psks";;
+  *) if [ "$1" = set ]; then
+       printf '%s\n' "$*" >> "$T/said"
+       prev=
+       for a in "$@"; do
+         if [ "$prev" = preshared-key ]; then cat "$a" >> "$T/got"; stat -c '%a' "$a" >> "$T/modes"; stat -c '%a' "$(dirname "$a")" >> "$T/modes"; dirname "$a" >> "$T/dirs"; fi
+         prev=$a
+       done
+     fi;;
+esac
+"""
+WGQUICK_STANDIN = r"""#!/bin/bash
+# wg-quick save as the real one writes it: the PostUp lines kept, then what wg showconf prints, private and preshared keys with it
+[ "$1" = save ] || exit 0
+c=$SF_WG_DIR/$2.conf
+{ echo "[Interface]"; grep '^PostUp' "$c"; echo "PrivateKey = PRIVATE-KEY-IN-THE-CONF"; echo; echo "[Peer]"; echo "PublicKey = PEER"; echo "PresharedKey = $(tail -n 1 "$T/got")"; } > "$c.new" && mv "$c.new" "$c"
+"""
+
+
+class PskStep(PskBase):
+    """The wg-peer step as an apply runs it: the key released by secretstore.stream onto the runner's stdin, written by the plan
+    script's sf_secrets_in, and handed to a stand-in wg through a file."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.tmp / 'host'
+        (self.t / 'bin').mkdir(parents=True)
+        (self.t / 'etc').mkdir(mode=0o700)
+        for name, body in (('wg', WG_STANDIN), ('wg-quick', WGQUICK_STANDIN)):
+            (self.t / 'bin' / name).write_text(body)
+            (self.t / 'bin' / name).chmod(0o755)
+        (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
+        (self.t / 'psks').write_text(f'{key(1)}\t(none)\n')
+        self.plan_ = self.plan()
+        self.task = next(t for t in self.plan_['tasks'] if t['host'] == 'nas' and t['params']['pubkey'] == key(1))
+        self.name = self.task['params']['psk']
+        self.psk = self.value(self.name, 'nas')
+
+    def apply(self, task=None, apply=True, deliver=True, extra=''):
+        task = task or self.task
+        data = b''.join(secretstore.stream(self.db, 'nas', [(self.name, 'wg-peer')])) if deliver else b''
+        body = re.search(r'^t_wg_peer\(\) \{.*?^\}$', steps_infra.BASH, re.M | re.S)[0]
+        call = ' '.join(shlex.quote(str(task['params'].get(a) or '')) for a in changes.ARGS['wg-peer'])
+        script = PRELUDE + secretstore.BASH + body + extra + f'\nt_wg_peer {call}\n'
+        self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True).stderr, '')
+        ran = subprocess.run(['bash', '-c', script], input=data, capture_output=True,
+                             env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t), 'APPLY': str(int(apply)), 'SECRETS_STDIN': '1',
+                                  'SF_SECRET_DIR': str(self.t / 'secrets'), 'SF_WG_DIR': str(self.t / 'etc'), 'TMPDIR': str(self.t)})
+        return ran.stdout.decode() + ran.stderr.decode()
+
+    def said(self):
+        f = self.t / 'said'
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_the_key_reaches_wg_through_a_private_file_and_nowhere_else(self):
+        out = self.apply()
+        self.assertIn(f'changed: peer on sf0 allowed {ADDR[1]}, called at 10.42.0.2:51903, with the preshared key {self.name}', out)
+        self.assertEqual((self.t / 'got').read_text().strip(), self.psk, 'wg read the pair key from the file it was handed')
+        self.assertEqual((self.t / 'modes').read_text().split(), ['600', '700'], 'a file of mode 600 in a folder of mode 700')
+        self.assertFalse(Path((self.t / 'dirs').read_text().strip()).exists(), 'and the folder is gone once wg has read it')
+        self.assertEqual(len(self.said()), 1)
+        self.assertNotIn(self.psk, '\n'.join(self.said()), 'never on a command line')
+        self.assertNotIn(self.psk, out, 'never in what the run prints')
+        self.assertEqual(self.conn.all('SELECT name, host, step FROM secret_deliveries'), [(self.name, 'nas', 'wg-peer')])
+        self.assertNotIn(self.psk, self.everything_a_test_can_read(self.plan_))
+
+    def test_the_key_is_kept_for_restarts_as_the_private_key_is(self):
+        (self.t / 'etc' / 'sf0.storageforge').write_text('')
+        (self.t / 'etc' / 'sf0.conf').write_text('[Interface]\nAddress = 10.203.0.2/20\nPostUp = wg set %i private-key /etc/wireguard/sf0.key\n')
+        self.apply()
+        kept = self.t / 'etc' / 'sf0.psk' / key(1).replace('/', '_').replace('+', '-')
+        self.assertEqual(kept.read_text().strip(), self.psk)
+        self.assertEqual((stat.S_IMODE(kept.stat().st_mode), stat.S_IMODE(kept.parent.stat().st_mode)), (0o600, 0o700))
+        conf = (self.t / 'etc' / 'sf0.conf').read_text()
+        self.assertNotIn(self.psk, conf, 'wg-quick save wrote it into the configuration, and the step took it out again')
+        self.assertNotIn('PresharedKey', conf)
+        self.assertNotIn('PRIVATE-KEY-IN-THE-CONF', conf)
+        post = [line for line in conf.splitlines() if 'sf0.psk' in line or '%i.psk' in line]
+        self.assertEqual(len(post), 1, conf)
+        # the PostUp line, as wg-quick runs it when the interface comes up: the kept key goes to its peer, and no peer is added
+        hook = post[0].split('=', 1)[1].strip().replace('%i', 'sf0')
+        (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
+        (self.t / 'got').unlink()
+        r = subprocess.run(['bash', '-c', hook], capture_output=True, text=True, env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.t / 'got').read_text().strip(), self.psk)
+        self.assertEqual(self.said()[-1], f'set sf0 peer {key(1)} preshared-key {kept}')
+        (self.t / 'peers').write_text('')
+        before = len(self.said())
+        subprocess.run(['bash', '-c', hook], env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)})
+        self.assertEqual(len(self.said()), before, 'a peer that is not there is not made again by its kept key')
+        self.apply()                    # a second save keeps one PostUp line
+        conf = (self.t / 'etc' / 'sf0.conf').read_text()
+        self.assertEqual(len([line for line in conf.splitlines() if '%i.psk' in line]), 1)
+        revoke = {**self.task, 'params': {**self.task['params'], 'state': 'absent'}}
+        (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
+        self.apply(revoke, deliver=False)
+        self.assertFalse(kept.exists(), 'a revoked peer takes its kept key with it')
+
+    def test_a_peer_holding_the_key_is_left_alone_and_one_holding_another_gets_it(self):
+        (self.t / 'psks').write_text(f'{key(1)}\t{self.psk}\n')
+        out = self.apply()
+        self.assertIn('ok: that peer is on sf0 with 10.203.0.1/32 and its preshared key', out)
+        self.assertEqual(self.said(), [])
+        (self.t / 'psks').write_text(f'{key(1)}\t{key(99)}\n')
+        self.apply()
+        self.assertEqual((self.t / 'got').read_text().strip(), self.psk, 'an old key is replaced')
+
+    def test_a_report_reads_no_key_and_an_apply_without_one_sets_nothing(self):
+        out = self.apply(apply=False, deliver=False)
+        self.assertIn('would: peer on sf0', out)
+        self.assertEqual(self.said(), [])
+        out = self.apply(deliver=False)
+        self.assertIn(f'conflict: the preshared key {self.name} was not delivered here', out)
+        self.assertEqual(self.said(), [], 'never the peer without its key')
+        (self.t / 'secrets').mkdir(mode=0o700, exist_ok=True)
+        (self.t / 'secrets' / self.name).write_text('not a key\n')
+        out = self.apply(deliver=False)
+        self.assertIn('is not a WireGuard key: nothing is set', out)
+        self.assertEqual(self.said(), [])
+
+
+class PskReading(PskBase):
+    def test_a_scan_reads_set_or_not_set_and_never_the_key(self):
+        t = self.tmp / 'scan'
+        t.mkdir()
+        psk = key(77)
+        (t / 'wg').write_text(f"""#!/bin/bash
+case "$1 $2 $3" in
+  "show interfaces ") echo sf0;;
+  "show sf0 public-key") echo {key(2)};;
+  "show sf0 listen-port") echo 51903;;
+  "show sf0 allowed-ips") printf '%s\\t%s\\n' {key(1)} {ADDR[1]} {key(3)} {ADDR[3]};;
+  "show sf0 preshared-keys") printf '%s\\t%s\\n' {key(1)} {psk} {key(3)} '(none)';;
+esac
+""")
+        (t / 'wg').chmod(0o755)
+        section = re.search(r'^sec wireguard\n(.*?)^sec ', inframeasure.BODY, re.M | re.S)[1]
+        script = 'try() { timeout 30 "$@" 2>/dev/null || :; }; has() { command -v "$1" >/dev/null; }\n' + section
+        r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, env={**os.environ, 'PATH': f'{t}:{os.environ["PATH"]}', 'SF_WG_DIR': str(t)})
+        self.assertNotIn(psk, r.stdout + r.stderr, 'the key goes no further than the scan\'s own awk')
+        self.assertIn(f'k\tsf0\t{key(1)}\t1', r.stdout.splitlines())
+        parsed = inframeasure.parse_wireguard(r.stdout.splitlines() + [f'k\tsf0\t{key(3)}\t{psk}'])
+        self.assertEqual({p['public_key']: p.get('psk') for p in parsed[0]['peers']}, {key(1): True, key(3): False}, 'anything but 0 or 1 is dropped')
+        store(self.conn, 'nas', parsed)
+        self.assertEqual(sfnetwork.status(self.conn)['members'][1]['psk'], {'ctl': True, 'pi': False})
+        got = sfnet.confirm(sfnetwork.load(self.conn), sfnetwork.seen(self.conn, sfnetwork.load(self.conn)))
+        self.assertEqual((got['nas']['psk'], got['ctl']['psk']), ({'ctl': True, 'pi': False}, {'nas': None, 'pi': None}))
+
+
+
+LINK_WG = r"""#!/usr/bin/env python3
+# The wg the link asks, kept in $T: up (the interface is there), pub, port, peers.json {key: [allowed, psk or "(none)"]}, said
+# (each wg set, as typed) and, for each preshared-key file it is handed, the key, the file's mode and the folder's.
+import json, os, stat, sys
+T = os.environ['T']; a = sys.argv[1:]
+def load(): return json.load(open(f'{T}/peers.json')) if os.path.exists(f'{T}/peers.json') else {}
+def save(p): json.dump(p, open(f'{T}/peers.json', 'w'))
+def f(n, d=''): return open(f'{T}/{n}').read().strip() if os.path.exists(f'{T}/{n}') else d
+if a[0] == 'genkey': print('K' * 43 + '=')
+elif a[0] == 'pubkey': sys.stdin.read(); print(os.environ['LINKPUB'])
+elif a[0] == 'show':
+    if not os.path.exists(f'{T}/up'): sys.exit(1)
+    p = load(); what = a[2]
+    if what == 'public-key': print(f('pub', '(none)'))
+    elif what == 'listen-port': print(f('port', '0'))
+    elif what == 'peers': [print(k) for k in p]
+    elif what == 'allowed-ips': [print(f'{k}\t{v[0] or "(none)"}') for k, v in p.items()]
+    elif what == 'preshared-keys': [print(f'{k}\t{v[1]}') for k, v in p.items()]
+elif a[0] == 'set':
+    open(f'{T}/said', 'a').write(' '.join(a) + '\n')
+    if a[2] == 'private-key': open(f'{T}/pub', 'w').write(os.environ['LINKPUB'])
+    elif a[2] == 'listen-port': open(f'{T}/port', 'w').write(a[3])
+    elif a[2] == 'peer':
+        p = load(); k = a[3]
+        if a[4:] == ['remove']: p.pop(k, None)
+        else:
+            o = dict(zip(a[4::2], a[5::2])); e = p.get(k, ['', '(none)'])
+            e[0] = o.get('allowed-ips', e[0]).replace(',', ' ')
+            if 'preshared-key' in o:
+                path = o['preshared-key']; e[1] = open(path).read().strip()
+                open(f'{T}/modes', 'a').write(f"{stat.S_IMODE(os.stat(path).st_mode):o} {stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode):o} {os.path.dirname(path)}\n")
+            p[k] = e
+        save(p)
+"""
+LINK_IP = r"""#!/bin/bash
+# ip as the link uses it: the interface is the file $T/up, its address $T/addr
+case "$*" in
+  "link add sf0 type wireguard") : > "$T/up";;
+  "link show dev sf0") [ -e "$T/up" ];;
+  "link set sf0 up") :;;
+  "-o -4 addr show dev sf0") [ -s "$T/addr" ] && echo "5: sf0    inet $(cat "$T/addr") scope global sf0";;
+  "addr flush dev sf0") : > "$T/addr";;
+  "addr add "*" dev sf0") echo "$3" > "$T/addr";;
+  *) exit 1;;
+esac
+"""
+
+
+NAME = sfcontroller.NAME
+
+
+class LinkPsk(test_sfcontroller.Base):
+    """The controller's end: the keys written beside the want file for the link's group, and the link program handing them to a
+    stand-in wg through a private file, reporting set or not set and never the key."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.tmp / 'link'
+        (self.t / 'bin').mkdir(parents=True)
+        for name, body in (('wg', LINK_WG), ('ip', LINK_IP)):
+            (self.t / 'bin' / name).write_text(body)
+            (self.t / 'bin' / name).chmod(0o755)
+        self.program = self.tmp / 'storageforge-sfnet-link'
+        self.program.write_text(sfcontroller.LINK)
+        sfnetwork.create(self.conn, 'gabe')
+        for i, (host, _) in enumerate(self.HOSTS, 2):
+            sfnetwork.join(self.conn, host, 'gabe')
+            store(self.conn, host, [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903, 'peers': []}])
+        sfnetwork.join_controller(self.conn, 'gabe')
+        self.said(f'i\tsf0\t{key(1)}\t51903')
+
+    def link(self):
+        r = subprocess.run(['bash', str(self.program), 'once'], capture_output=True, text=True,
+                           env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t), 'LINKPUB': key(1), 'TMPDIR': str(self.t),
+                                'SF_WG_DIR': str(self.tmp / 'keys'), 'SF_WG_WANT': str(self.want), 'SF_WG_STATE': str(self.state)})
+        return r.returncode, r.stdout + r.stderr
+
+    def test_the_link_sets_each_peer_with_the_key_of_its_pair(self):
+        self.assertEqual(sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)['peers'], 2)
+        names = {h: sfnetwork.psk_secret_name(sfnet.pair_key(NAME, h), 1) for h in ('nas', 'pi')}
+        values = {h: self.value(names[h], h) for h in names}
+        folder = self.want / 'sf0.psk.d'
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o750)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(names.values()), 'one file per key, by name, and nothing else')
+        for h, n in names.items():
+            self.assertEqual(((folder / n).read_text(), stat.S_IMODE((folder / n).stat().st_mode)), (values[h] + '\n', 0o640))
+        self.assertNotIn(values['nas'], (self.want / 'sf0.want').read_text())
+        code, out = self.link()
+        self.assertEqual(code, 0, out)
+        peers = json.loads((self.t / 'peers.json').read_text())
+        self.assertEqual({k: v[1] for k, v in peers.items()}, {key(2): values['nas'], key(3): values['pi']})
+        modes = (self.t / 'modes').read_text().splitlines()
+        self.assertEqual([m.split()[:2] for m in modes], [['600', '700']] * 2)
+        self.assertFalse(any(Path(m.split()[2]).exists() for m in modes), 'the private copies are gone')
+        said = (self.t / 'said').read_text()
+        report = (self.state / 'sf0.state').read_text()
+        for v in values.values():
+            self.assertNotIn(v, said + out + report)
+        self.assertIn(f'k\tsf0\t{key(2)}\t1', report.splitlines(), 'the report says a key is set, and nothing more')
+        got = sfnetwork.status(self.conn)
+        self.assertEqual(self.row(NAME)['psk'], {'nas': True, 'pi': True})
+        self.assertNotIn(values['nas'], json.dumps(got, default=str))
+        before = said
+        self.assertEqual(self.link()[0], 0)
+        self.assertEqual((self.t / 'said').read_text(), before, 'set once: a second pass changes nothing')
+        # a rotation of the pair: the new key is written, the old file goes, and the link sets the new one
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        new = sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted([new, names['pi']]))
+        self.assertEqual(self.link()[0], 0)
+        self.assertEqual(json.loads((self.t / 'peers.json').read_text())[key(2)][1], self.value(new, 'nas'))
+
+    def value(self, name, host):
+        with self.open_vault() as v:
+            return v.credential(name, host=host, step='wg-peer')['password']
+
+    def test_a_key_the_link_cannot_read_stops_it_and_no_peer_is_set_without_one(self):
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        folder = self.want / 'sf0.psk.d'
+        first = sorted(folder.iterdir())[0]
+        first.write_text('not a key\n')
+        code, out = self.link()
+        self.assertEqual(code, 1)
+        self.assertIn('x\ta preshared key the controller named cannot be read here', (self.state / 'sf0.state').read_text())
+        peers = json.loads((self.t / 'peers.json').read_text()) if (self.t / 'peers.json').exists() else {}
+        self.assertTrue(all(v[1] != '(none)' for v in peers.values()), f'never a peer without its key: {peers}')
+        first.unlink()
+        first.symlink_to(sorted(folder.iterdir())[0])
+        self.assertEqual(self.link()[0], 1, 'nor one read through a link')
+
+    def test_a_folder_that_is_a_link_gets_no_key(self):
+        target = self.tmp / 'elsewhere'
+        target.mkdir()
+        (self.want / 'sf0.psk.d').symlink_to(target)
+        with self.assertRaisesRegex(sfnet.NetworkError, 'not a folder'):
+            sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        self.assertEqual(list(target.iterdir()), [])
 
 
 if __name__ == '__main__':

@@ -509,16 +509,28 @@ def register(web, ctx):
     @login_required
     @password_confirmed
     def api_sfnet_controller_apply():
-        done = sfnetwork.apply_controller(conn(), actor())
+        # the link gets the preshared keys of the controller's pairs, released from the vault for it
+        done = sfnetwork.apply_controller(conn(), actor(), lambda: Vault(db, conn()).unlock())
         core.audit(conn(), actor(), 'sfnet.controller.apply', 'ok', sfnetwork.sfcontroller.NAME, done)
         return jsonify(done)
 
     @web.post('/api/sfnet/plan')
     @login_required
     def api_sfnet_plan():
-        made = sfnetwork.plan(conn(), actor())
+        # a pair of peers without its preshared key gets one in the vault first: the plan names it, and its apply sends it
+        made = sfnetwork.plan(conn(), actor(), lambda: Vault(db, conn()).unlock())
         core.audit(conn(), actor(), 'sfnet.plan', 'ok', str(made['plan_id'] or ''), {'tasks': made['tasks']})
         return jsonify(made)
+
+    @web.post('/api/sfnet/psk')
+    @login_required
+    @password_confirmed
+    def api_sfnet_psk():
+        """{host?}: new preshared keys for every pair of peers, or every pair of one member, made at the next plan, which stages both ends."""
+        body = json_body()
+        done = sfnetwork.renew_psk(conn(), actor(), body.get('host') or None)
+        core.audit(conn(), actor(), 'sfnet.psk.renew', 'ok', str(body.get('host') or ''), {'pairs': len(done['pairs'])})
+        return jsonify(done)
 
     @web.get('/api/sfnet/directory')
     @login_required

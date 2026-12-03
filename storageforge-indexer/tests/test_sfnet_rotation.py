@@ -9,14 +9,16 @@ step functions run there unchanged, the readings are taken with the lines a scan
 the kernel with a ping across the network.
 """
 import json
+import os
 import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import dbfactory
 import wgworld
-from storageforge_index import alerts, changes, server, sfnet, sfnetwork, steps_infra, users
+from storageforge_index import alerts, changes, server, sfnet, sfnetwork, steps_infra, users, vault
 from test_sfnet import key
 
 PW = 'correct horse battery staple 9'
@@ -39,6 +41,11 @@ class Base(unittest.TestCase):
         self.db.migrate(self.conn)
         for name, address in HOSTS:
             self.conn.execute('INSERT INTO hosts (hostname, ip_address, ssh_host) VALUES (:h, :a, :a)', {'h': name, 'a': address})
+        # the pairs' WireGuard preshared keys are made and kept in the vault, which a plan from the route opens (test_wave_pqnet has them)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': 'v' * 48})
+        env.start()
+        self.addCleanup(env.stop)
+        vault.Vault(self.db, self.conn, b'v' * 48).init()
 
     def member(self, host):
         return sfnet.member(sfnetwork.load(self.conn), host)
@@ -105,7 +112,8 @@ class Rotation(Base):
         self.assertEqual(sfnetwork.observe(self.conn), ['nas'])
         m = self.member('nas')
         self.assertEqual((m['public_key'], m['next_public_key'], m['rotation']), (key(22), None, None))
-        self.assertEqual((self.tasks(), self.row('nas')['state'], self.row('nas')['rotation'], sfnetwork.problems(self.conn)), ([], 'ok', None, {}))
+        # the pairs have no preshared key in this test (test_wave_pqnet gives them theirs): that finding is the only one
+        self.assertEqual((self.tasks(), self.row('nas')['state'], self.row('nas')['rotation'], list(sfnetwork.problems(self.conn))), ([], 'ok', None, ['sfnet-psk']))
 
     def test_a_switch_that_ran_while_a_peer_step_failed_is_finished_by_the_next_plan(self):
         sfnetwork.rotate(self.conn, 'nas', 'gabe')
@@ -124,14 +132,14 @@ class Rotation(Base):
         self.assertEqual(sfnetwork.observe(self.conn), [])
         self.assertEqual(json.dumps(sfnetwork.load(self.conn), sort_keys=True), before)
         self.assertTrue(self.row('nas')['key_unasked'])
-        self.assertEqual([(k, v[4]) for k, v in sfnetwork.problems(self.conn).items()], [('sfnet-key:nas', 'warn')])
+        self.assertEqual([(k, v[4]) for k, v in sfnetwork.problems(self.conn).items() if k != 'sfnet-psk'], [('sfnet-key:nas', 'warn')])
         self.assertEqual(self.tasks(), [('nas', 'wg-rotate', 'cancel', None, None)], 'the plan removes it, and no peer hears of it')
 
         self.read('nas', 22, {1: [self.ADDR[1]], 3: [self.ADDR[3]]})                       # and then the host switched on its own
         self.assertEqual(sfnetwork.observe(self.conn), [])
         self.assertEqual(json.dumps(sfnetwork.load(self.conn), sort_keys=True), before, 'the key on record stays')
         self.assertTrue(self.row('nas')['key_changed'])
-        self.assertEqual([(k, v[4]) for k, v in sfnetwork.problems(self.conn).items()], [('sfnet-key:nas', 'crit')])
+        self.assertEqual([(k, v[4]) for k, v in sfnetwork.problems(self.conn).items() if k != 'sfnet-psk'], [('sfnet-key:nas', 'crit')])
         self.assertIn('sfnet-key:nas', alerts.problems(self.conn))
         self.assertNotIn(key(22), json.dumps(sfnetwork.tasks(self.conn)), 'no peer is told to trust it')
 
@@ -213,7 +221,9 @@ class Rotation(Base):
         self.assertEqual(seen['rotation'], {'step': 'make the key', 'waiting': []})
         planned = admin.post('/api/sfnet/plan', json={}).get_json()
         plan = changes.get_plan(self.conn, planned['plan_id'])
-        self.assertEqual([(t['type'], t['params']['phase']) for t in plan['tasks']], [('wg-rotate', 'prepare')])
+        self.assertEqual([(t['type'], t['params']['phase']) for t in plan['tasks'] if t['type'] == 'wg-rotate'], [('wg-rotate', 'prepare')])
+        self.assertEqual({(t['type'], t['params']['psk'][:10]) for t in plan['tasks'] if t['type'] != 'wg-rotate'}, {('wg-peer', 'sfnet-psk-')},
+                         'and the pairs, which had no preshared key, get theirs in the same plan')
         self.assertIn('t_wg_rotate', changes.script(self.conn, plan))
         self.assertEqual(admin.post('/api/sfnet/members/rotate', json={'host': 'nas', 'cancel': True}).get_json()['rotation'], None)
         actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'sfnet.%' ORDER BY audit_id")]
@@ -305,7 +315,7 @@ class RealWireGuard(Base):
         for f in self.m.keys('nas').iterdir():
             self.assertNotIn(old_private, f.read_text(), f'the old private key is gone from the host: {f.name}')
         self.assertEqual([(m['host'], m['state']) for m in sfnetwork.status(self.conn)['members']], [(h, 'ok') for h, _ in HOSTS])
-        self.assertEqual(sfnetwork.problems(self.conn), {})
+        self.assertEqual([k for k in sfnetwork.problems(self.conn) if k != 'sfnet-psk'], [])
         # the interface taken down and brought up, as a restart does: the new key and the peers come back
         self.assertEqual(self.m.run('nas', 'wg-quick down sf0 && wg-quick up sf0').returncode, 0)
         self.assertEqual((self.show('nas', 'public-key'), self.peers('nas')), (new, {made['ctl']: '10.203.0.1/32', made['pi']: '10.203.0.3/32'}))
@@ -320,7 +330,7 @@ class RealWireGuard(Base):
         # and that key, which nobody asked for, is seen by the reading and not taken
         self.read_all()
         self.assertEqual(sfnetwork.observe(self.conn), [])
-        self.assertEqual([k for k in sfnetwork.problems(self.conn)], ['sfnet-key:nas'])
+        self.assertEqual([k for k in sfnetwork.problems(self.conn) if k != 'sfnet-psk'], ['sfnet-key:nas'])
         self.assertNotIn(other, json.dumps(sfnetwork.load(self.conn)))
         self.assertEqual(self.converge(), [[('nas', 'wg-rotate', 'cancel')]])
 
@@ -330,7 +340,7 @@ class RealWireGuard(Base):
         self.read_all()
         self.assertEqual(sfnetwork.observe(self.conn), [])
         self.assertEqual(sfnet.member(sfnetwork.load(self.conn), 'nas')['public_key'], new, 'the key on record stays')
-        self.assertEqual([(k, v[4]) for k, v in sfnetwork.problems(self.conn).items()], [('sfnet-key:nas', 'crit')])
+        self.assertEqual([(k, v[4]) for k, v in sfnetwork.problems(self.conn).items() if k != 'sfnet-psk'], [('sfnet-key:nas', 'crit')])
         self.assertNotIn(by_hand, json.dumps(sfnetwork.tasks(self.conn)))
         self.assertNotIn(by_hand, self.peers('ctl'))
         got = self.reach()

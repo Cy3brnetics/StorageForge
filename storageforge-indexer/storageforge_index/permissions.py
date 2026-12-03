@@ -184,6 +184,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/sfnet(/directory)?', 'security.manage'),
     (('POST',), r'/api/sfnet/members(/remove|/rotate)?', 'security.manage'),
     (('POST',), r'/api/sfnet/controller(/apply)?', 'security.manage'),
+    (('POST',), r'/api/sfnet/psk', 'security.manage'),          # new preshared keys at the next plan
     (('POST',), r'/api/sfnet/plan', 'plans.edit'),
     (('POST',), r'/api/sfnet/directory/plan', 'plans.edit'),     # saves a plan that gives each member the signed directory; runs nothing
     (READ, r'/api/infra/settings', 'hosts.view'),
