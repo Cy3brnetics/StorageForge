@@ -42,7 +42,7 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 const PROTOCOL: u32 = 4;
-const NOISE_NAME: &str = "Noise_NXhfs_25519+MLKEM1024_AESGCM_SHA256";
+const NOISE_NAME: &[u8] = b"Noise_NXhfs_25519+MLKEM1024_AESGCM_SHA256";
 /// The protocol's version, bound into every handshake: v4 is the post-quantum channel.
 const NOISE_PROLOGUE: &[u8] = b"storageforge-enclave-v4";
 /// ML-KEM-1024's encapsulation key and ciphertext.
@@ -162,10 +162,10 @@ impl Noise {
         // InitializeSymmetric: a name of 32 bytes or less is padded with zeros, a longer one (this one is 41) is hashed
         let mut h = [0u8; 32];
         if NOISE_NAME.len() <= 32 {
-            h[..NOISE_NAME.len()].copy_from_slice(NOISE_NAME.as_bytes());
+            h[..NOISE_NAME.len()].copy_from_slice(NOISE_NAME);
         } else {
             use sha2::Digest;
-            h = Sha256::digest(NOISE_NAME.as_bytes()).into();
+            h = Sha256::digest(NOISE_NAME).into();
         }
         let mut noise = Noise { h, ck: Zeroizing::new(h), k: None, n: 0 };
         noise.mix_hash(NOISE_PROLOGUE);
@@ -912,7 +912,7 @@ impl State {
                "chain": self.chain.status(),
                "auth_failed": self.auth_failed, "foreign_unlocks": self.foreign_unlocks, "stepup_missing": self.stepup_missing, "policy_refused": self.policy_refused, "uptime": self.started.elapsed().as_secs(),
                "second_lock": self.held.as_ref().is_some_and(|h| h.share.is_some()),
-               "channel": {"noise": NOISE_NAME, "key": B64.encode(self.static_public), "handshakes": self.handshakes},
+               "channel": {"noise": String::from_utf8_lossy(NOISE_NAME), "key": B64.encode(self.static_public), "handshakes": self.handshakes},
                "tasks": self.tasks.iter().map(|(name, (_, signed, refused))| (name.to_string(), json!({"signed": signed, "refused": refused}))).collect::<serde_json::Map<String, Value>>(),
                "stepup": {"required": self.stepup_required, "ok": self.stepup_ok, "failed": self.stepup_failed, "tokens": self.tokens.len(), "token_seconds": self.token_secs},
                "limits": {"sign_per_key_per_minute": SIGN_PER_MINUTE, "unlock_per_minute": UNLOCK_PER_MINUTE, "release_per_secret_per_minute": RELEASE_PER_MINUTE, "stepup_per_person_per_minute": STEPUP_PER_MINUTE,
@@ -1955,7 +1955,7 @@ mod tests {
         assert_eq!(&rx.open(&client_frame).unwrap()[..], NX_CLIENT_FRAME);
         assert_eq!(&from.open(&enclave_frame).unwrap()[..], NX_ENCLAVE_FRAME);
         vec![
-            ("protocol", NOISE_NAME.as_bytes().to_vec()),
+            ("protocol", NOISE_NAME.to_vec()),
             ("prologue", NOISE_PROLOGUE.to_vec()),
             ("responder_static", NX_STATIC.to_vec()),
             ("initiator_ephemeral", NX_CLIENT_E.to_vec()),
@@ -1978,7 +1978,7 @@ mod tests {
     #[test]
     fn the_channel_handshake_gives_the_vector_byte_for_byte() {
         let got = nx_fixed(&NX_M);
-        let text: String = std::iter::once(format!("# {NOISE_NAME} test vector, written by enclave/src/main.rs (the_channel_handshake_gives_the_vector_byte_for_byte). name hex\n"))
+        let text: String = std::iter::once(format!("# {} test vector, written by enclave/src/main.rs (the_channel_handshake_gives_the_vector_byte_for_byte). name hex\n", String::from_utf8_lossy(NOISE_NAME)))
             .chain(got.iter().map(|(k, v)| format!("{k} {}\n", nx_hex(v))))
             .collect();
         if std::env::var_os("SF_WRITE_VECTORS").is_some() {
