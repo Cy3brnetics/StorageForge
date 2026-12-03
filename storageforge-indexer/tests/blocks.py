@@ -123,6 +123,9 @@ MEDIUM = {
     'test_pool_steps.Checks',        # shellcheck over a plan of every pool step
     'test_network_steps.Bash',       # bash running the network steps against stand-ins for ip, netplan, nmcli, networkctl and ifup
     'test_network_steps.Checks',     # shellcheck over a plan of every network step
+    'test_wave_net.NatAndListsOnNftables',   # NAT rules, address lists and drops in the real nft of a network namespace, across runs and a reboot
+    'test_wave_net.NatAndListsOnIptables',   # the same in the real iptables, with a stand-in ipset
+    'test_wave_net.Steps',           # shellcheck over a plan of NAT, list and drop steps, and their playbook
     'test_connections.MoreCollected',    # the collector's lines in bash against stand-ins, and a CA made by the real openssl
     'test_overlay_steps.NetBird',    # bash running the join and leave steps against stand-ins, on a PATH of their own
     'test_overlay_steps.ZeroTier',
