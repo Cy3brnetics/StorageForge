@@ -211,6 +211,7 @@ class PageLifecycle(unittest.TestCase):
         got = run_page(self, script, routes)
         self.assertEqual([r['body'] for r in got['requests'] if r['method'] == 'POST'], [{'install_podman': False, 'accept_new_key': False}])
         self.assertEqual(got['notes'][-1], {'msg': 'nas: install stopped: needs-podman. This host has no container runtime.', 'kind': 'error'})
+        self.assertIn('nas · needs-podman · beside SSH · This host has no container runtime.', got['text'], 'the reason stays on the host\'s line')
 
     def test_switching_off_and_on_sends_the_switch(self):
         script = r'''
