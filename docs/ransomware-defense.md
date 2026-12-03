@@ -62,7 +62,7 @@ A **measurement** is a read-only signed run. It happens when you ask, and every 
 | **Firewall** | Quarantine, the exempt list, the airgap |
 | **Behaviour** | Change rate against the host's own past, ransom names, renamed files, entropy of changed files, ClamAV on changed files |
 | **Integrity** | AIDE and Lynis, run in the background and read by the next measurement |
-| **Compliance** | Readings against a chosen standard or your own profile, waivers, drift, a plan to re-converge, and the baseline script |
+| **Compliance** | Readings against a chosen standard or your own profile (listed with its numbers under **Your own profile**, and removed there unless a host is measured against it), waivers, drift, a plan to re-converge, and the baseline script |
 | **Retention** | Tier policies, a legal freeze, what a rollback would change, expiry days, signed evidence |
 | **Fencing** | Each share's declared clients, what the firewall allows, who is connected, and how long a client stays dropped |
 | **Identity** | Who is connected to Samba, sampled each minute. Off until you turn it on |
@@ -114,11 +114,13 @@ There is one clean room per mount point, and `<hash>` comes from that mount poin
 - **Identity is sampled.** It sees what is connected at that moment, each minute, and nothing that came and went between. It cannot see how much was read: that takes per-file auditing. Samba's `vfs_full_audit` gives an off-hours reading where it is on; nothing does it for other services. It writes down who connected from where on the host, so it starts off.
 - **Falco sees one event at a time.** "Many renames fast" cannot be a Falco rule: that is what the change rate between scans is for. Only named fields of an alert are read: its output text can hold a command line.
 - **Playbooks need StorageForge up and the host reachable.** An armed sentinel acts on the host by itself, with neither. A playbook's first look starts from now, so old alarms do not fire it.
+- **A re-converge stages, it never applies.** It turns the failing checks a step can fix into a plan: kernel settings, umask, SELinux booleans, NTS time sources (for the time and NTS checks, where chrony is installed), and for the CIS runtime profile Docker's `no-new-privileges` and `icc` in `daemon.json`, when the last scan read a `daemon.json` without them. Every other failing check is listed for a person with the reason: what the baseline script does, what another panel does, or a call that is yours (SELinux, a retention hold). With **When a check that passed starts failing, stage a plan for it by itself** ticked for a host, a drift stages that plan for the checks that drifted, once per drift, and the drift notification names it; it still waits in Changes for someone to apply it. Ticking it takes `security.manage` and `plans.edit`.
+- **A playbook acts only on what an event really names.** A Falco alert, an AIDE report and an encrypted-files finding name files and nothing else: a path condition matches any file the event names, each path taken whole (spaces and all), and the run acts on the file that matched. A pid or a client address is never read out of a file or process name the host saw, so on those events stopping a process or dropping a client has nothing to act on, and the run says so.
 - **A fence only ever takes away.** A client inside still needs the host firewall to let it in. It does not cover a published container port.
 - **Evidence is not a certificate.** It is a signed record of what was measured and done, and checks with `ssh-keygen -Y verify`. Only an auditor can attest.
 - **A retention policy can name btrfs subvolumes.** A pattern that starts with `/`, such as `/data/*`, matches the subvolumes mounted there, and its target is the newest snapshot taken of each, read from `btrfs subvolume list` by the measurement. btrfs has no hold, so holding it makes it read-only, which root can undo. A snapshot whose parent no mount on the host reaches is not matched.
 - **Freezing btrfs is weaker than ZFS.** Read-only stops writes and does not stop `btrfs subvolume delete`.
-- **A hardware key is only offered over HTTPS or on localhost,** by the browser. Enrolling one makes the touch required on that account, for adding or removing a key too. If the only key is lost, `storageforge-index user clear-keys <name>` on the server removes it, and is audited.
+- **A hardware key is only offered over HTTPS or on localhost,** by the browser. Every account enrolls, touches and removes its own keys, under **Security → Hardware keys** or **Administration → My Password**, whatever its role: what a touch unlocks keeps its own permission, so an operator with a key still cannot pull the brake. Enrolling one makes the touch required on that account, for adding or removing a key too. If the only key is lost, `storageforge-index user clear-keys <name>` on the server removes it, and is audited.
 
 ## Not built
 
@@ -133,7 +135,7 @@ These have unit tests and no run against a real device or service. A physical FI
 - **FIDO2 at sign-in:** a security key can sign in (`/api/login/webauthn/begin` and `finish`), as well as confirm guarded actions. It asks the key for its PIN or fingerprint, and the session it opens is not a fresh password: commands on hosts ask for the password as before.
 - **SMS** is a channel of its own in the alert settings (a gateway URL, token and numbers), not only a webhook.
 - **A Falco simulator:** a rule is tried against sample events before it is installed (`POST /api/security/behavior/falco/simulate`).
-- **Off-hours reads by user** from Samba's `vfs_full_audit`, where it is on.
+- **Off-hours reads by user** over the last 7 days, under **Identity**: from the [agent](agent.md)'s files plugin where it reports reads, else from Samba's `vfs_full_audit` lines (its prefix starting with `%u`), where it is on. Off hours are the hours set on the Identity panel, or the agent's working hours when none are set; each user's row says how many reads, the latest, and where they were counted from.
 - **An interactive subnet matrix and a visual builder for playbook steps** in the Security Center.
 - **Local mirror discovery:** `GET /api/security/packages/mirrors`.
 - **The shadow-copy tripwire on Windows clients,** through the optional [agent](agent.md): it drops only the address pinned for the reporting client at enrollment, and needs an independent witness before it acts.

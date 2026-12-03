@@ -123,7 +123,8 @@ SEC_MORE.identity = async function secIdentity() {
       secActions('/api/security/mac/identity/deploy', () => ({ host, enabled: true, max_shares: max.value.trim(), off_from: a.value.trim(), off_to: b.value.trim() }), out, { apply: 'Turn on', after: () => secRender() }),
       c.enabled && secCan('security.manage') ? button('Turn off, and delete what it recorded', () => secSave('/api/security/mac/identity/deploy', { host, enabled: false, mode: 'apply' }, out, () => secRender()), 'btn sm ghost') : '', out),
     secCard('Flagged', d.events.length ? secTable(['When', 'What', ''], d.events.map((e) => [secWhen(e.occurred_at), e.summary, ''])) : text('p', d.sampled_at ? 'Nothing flagged.' : 'Nothing to go on yet.', 'muted')),
-    (d.offhours_reads || []).length ? secCard('Off-hours file reads (from agent)', secTable(['When', 'Path', 'Reads'], d.offhours_reads.map((r) => [secWhen(r.at || r.bucket), r.path || '', String(r.count ?? r.reads ?? '')]))) : '',
+    (d.offhours_reads || []).length ? secCard('Off-hours file reads, last 7 days', text('p', 'Off hours are the hours set above, or the agent\'s working hours when none are.', 'muted small'),
+      secTable(['User', 'Reads', 'Last', 'From'], d.offhours_reads.map((r) => [r.user, String(r.reads), secWhen(r.last), r.source === 'agent' ? 'the agent' : 'Samba audit log']))) : '',
     secCard('Connected at the last sample', d.sessions.length ? secTable(['User', 'From', 'Share'], d.sessions.map((s) => [s.user, s.client, s.share])) : text('p', 'Nobody, or not read.', 'muted')));
 };
 
@@ -176,6 +177,11 @@ SEC_MORE.playbooks = async function secPlaybooks() {
   const name = secInput('Name'), trig = el('select', { 'aria-label': 'When' }, ...Object.entries(d.triggers).map(([k, v]) => new Option(v, k))), host = secInput('every host, or nas-*'), path = secInput('under this path');
   const mode = el('select', { 'aria-label': 'How' }, new Option('Say what it would do, and do nothing', 'dry_run'), new Option('Ask a person first', 'confirm'), new Option('Do it by itself', 'live'));
   const acts = Object.entries(d.actions).map(([k, v]) => { const c = el('input', { type: 'checkbox' }); c.value = k; return el('label', { class: 'small' }, c, ` ${v}`); });
+  // These events name files and nothing else (secplus.event_fields), so a pid or a client is never taken from what the host saw.
+  const fileOnly = ['falco_crit', 'falco_warn', 'aide_changed', 'entropy_flagged'], trigHint = text('p', '', 'muted small');
+  const syncHint = () => { trigHint.textContent = fileOnly.includes(trig.value) ? 'This event names files only: a path condition matches any of them, and stopping a process or dropping a client has nothing to act on.' : ''; };
+  trig.addEventListener('change', syncHint);
+  syncHint();
   const flow = [];
   const builderPreview = el('div', { class: 'row wrap' });
   const renderFlow = () => {
@@ -193,6 +199,7 @@ SEC_MORE.playbooks = async function secPlaybooks() {
     if (!t) return;
     name.value = t.name;
     trig.value = t.trigger;
+    syncHint();
     mode.value = t.mode;
     flow.length = 0; flow.push(...t.actions);
     acts.forEach((l) => { l.firstChild.checked = t.actions.includes(l.firstChild.value); });
@@ -203,7 +210,7 @@ SEC_MORE.playbooks = async function secPlaybooks() {
     d.pending.length ? secCard('Waiting for you', secTable(['Playbook', 'Host', 'Why', 'It would', ''], d.pending.map((r) => [r.playbook, r.host, r.summary, (r.actions || []).join(', '), emergency ? el('div', { class: 'row wrap' }, button('Do it', () => secSave(`/api/security/playbooks/runs/${r.id}`, { confirm: true }, out, () => secRender()), 'btn sm danger'), button('Dismiss', () => secSave(`/api/security/playbooks/runs/${r.id}`, { confirm: false }, out, () => secRender()), 'btn sm ghost')) : '']))) : '',
     secCard('Playbooks', text('p', 'If this happens, do that. New ones say what they would do and do nothing: watch one for a while before letting it act. These run from StorageForge, so they need it up and the host reachable. An armed sentinel acts on the host by itself, with neither.', 'muted small'),
       d.playbooks.length ? secTable(['Name', 'When', 'Then', 'How', ''], d.playbooks.map((p) => [p.name, d.triggers[p.trigger], p.actions.map((a) => d.actions[a]).join(', '), p.dry_run ? 'only says' : p.conditions.confirm ? 'asks first' : 'by itself', emergency ? button('Remove', async () => { if (await secPost(`/api/security/playbooks/${p.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost') : ''])) : text('p', 'None.', 'muted'),
-      emergency ? el('div', { class: 'stack' }, (d.templates || []).length ? secField('Template', tpl) : '', el('div', { class: 'sec-form' }, secField('Name', name), secField('When', trig), secField('On which hosts', host), secField('Under which path', path), secField('How', mode)), builderPreview, el('div', { class: 'row wrap' }, ...acts),
+      emergency ? el('div', { class: 'stack' }, (d.templates || []).length ? secField('Template', tpl) : '', el('div', { class: 'sec-form' }, secField('Name', name), secField('When', trig), secField('On which hosts', host), secField('Under which path', path), secField('How', mode)), trigHint, builderPreview, el('div', { class: 'row wrap' }, ...acts),
         button('Save', () => secSave('/api/security/playbooks', { name: name.value.trim(), trigger: trig.value, mode: mode.value === 'confirm' ? 'confirm' : mode.value, conditions: { host: host.value.trim(), path: path.value.trim() }, actions: flow.length ? flow : acts.map((l) => l.firstChild).filter((c) => c.checked).map((c) => c.value) }, out, () => secRender()), 'btn sm pri')) : ''),
     await secRoutesCard(out),
     secCard('What they have done', d.runs.length ? secTable(['When', 'Playbook', 'Host', 'Outcome', 'Why'], d.runs.map((r) => [secWhen(r.at), r.playbook, r.host, secPill(r.outcome, r.outcome === 'failed' ? 'critical' : r.outcome === 'ran' ? 'secure' : 'unknown'), r.detail.summary]), 20) : text('p', 'Nothing yet.', 'muted')), out);
@@ -300,13 +307,14 @@ async function secTouchKey() {
 SEC_MORE.seckeys = async function secKeys() {
   const d = await getJSON('/api/security/webauthn'), out = el('div', { class: 'stack' }), name = secInput('Name', 'security key');
   const say = (fn, done) => async () => { try { await fn(); out.replaceChildren(text('p', done, 'st-ok')); secRender(); } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); } };
-  return el('div', { class: 'stack' }, secCard('Hardware keys', text('p', 'With a key enrolled, releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost. If the key is lost, the offline key still works on the holds it covers, once a touch is off the account.', 'muted small'),
-    d.keys.length ? secTable(['Key', 'Added', ''], d.keys.map((k) => [k.name, secWhen(k.created_at), secCan('security.emergency') ? button('Remove', async () => { if (await secPost(`/api/security/webauthn/${k.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost') : ''])) : text('p', 'None enrolled.', 'muted'),
-    secCan('security.emergency') ? el('div', { class: 'row wrap sec-acts' }, name, button('Enroll a key', say(() => secEnrollKey(name.value.trim()), 'Enrolled.'), 'btn sm pri'), d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', say(secTouchKey, 'Good for 5 minutes.'), 'btn sm') : '') : text('p', 'Enrolling hardware keys requires the security.emergency permission.', 'muted small'), out));
+  // Every account manages its own keys: what a touch unlocks keeps its own permission, so there is nothing to gate here.
+  return el('div', { class: 'stack' }, secCard('Hardware keys', text('p', 'Your own keys. A key enrolled here signs you in at the sign-in page, and then releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost. If the key is lost, the offline key still works on the holds it covers, once a touch is off the account.', 'muted small'),
+    d.keys.length ? secTable(['Key', 'Added', ''], d.keys.map((k) => [k.name, secWhen(k.created_at), button('Remove', async () => { if (await secPost(`/api/security/webauthn/${k.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost')])) : text('p', 'None enrolled.', 'muted'),
+    el('div', { class: 'row wrap sec-acts' }, name, button('Enroll a key', say(() => secEnrollKey(name.value.trim()), 'Enrolled.'), 'btn sm pri'), d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', say(secTouchKey, 'Good for 5 minutes.'), 'btn sm') : ''), out));
 };
 
 /* ── what the other panels gain ───────────────────────────────────── */
-SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
+SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards, custom = []) {
   const out = el('div', { class: 'stack' }), waivers = el('div', { class: 'stack' }), finding = secInput('a check, such as sysctl, or a Lynis id'), why = secInput('why this does not apply'), days = secInput('days', '90');
   const list = async () => { const { waivers: w } = await getJSON(`/api/security/waivers${secQ(host)}`); waivers.replaceChildren(w.length ? secTable(['Finding', 'Hosts', 'Why', 'By', 'Until', ''], w.map((x) => [x.finding, x.host === '*' ? 'every host' : x.host, x.reason, x.approver, x.expired ? 'expired' : secWhen(x.expires_at), secCan('security.manage') ? button('Remove', async () => { await secPost(`/api/security/waivers/${x.id}`, null, out, 'DELETE'); list(); }, 'btn sm ghost') : ''])) : text('p', 'No waivers.', 'muted small')); };
   list();
@@ -316,15 +324,22 @@ SEC_MORE.complianceExtra = function secComplianceExtra(host, pick, standards) {
   const syncDl = () => { dlLink.href = `/api/security/compliance/script?host=${encodeURIComponent(host)}&profile=${encodeURIComponent(pick.value)}`; };
   pick.addEventListener('change', syncDl);
   setTimeout(syncDl, 0);
-  const customProfs = standards.filter((s) => s.custom && s.id);
+  // A drift (a check that passed and fails now) can stage its own plan: saved, never applied, as the button does.
+  const autoBox = el('input', { type: 'checkbox', disabled: true }), autoNote = el('span', { class: 'muted small' });
+  const showAuto = (a) => { autoBox.checked = a.enabled; autoNote.textContent = a.plan_id ? ` Plan ${a.plan_id} is staged for the last drift.` : ''; };
+  getJSON(`/api/security/compliance/reconverge/auto${secQ(host)}`).then((a) => { showAuto(a); autoBox.disabled = !(secCan('security.manage') && secCan('plans.edit')); }).catch(() => {});
+  autoBox.addEventListener('change', async () => { const r = await secPost('/api/security/compliance/reconverge/auto', { host, enabled: autoBox.checked }, out); if (r) showAuto(r); else autoBox.checked = !autoBox.checked; });
   return el('div', { class: 'stack' },
-    secCard('Re-converge', text('p', 'Stages a plan for what can be fixed by a step, and lists what needs a person. Nothing changes until you apply it in Changes.', 'muted small'),
+    secCard('Re-converge', text('p', 'Stages a plan for what can be fixed by a step, and lists what needs a person, with why. Nothing changes until you apply it in Changes.', 'muted small'),
       el('div', { class: 'row wrap sec-acts' }, secCan('plans.edit') ? button('Stage a plan', async () => { const r = await secPost('/api/security/compliance/reconverge', { host, profile: pick.value }, out); secChanges(r, out); if (r?.by_hand?.length) out.append(secTable(['For a person'], r.by_hand.map((x) => [x]))); }, 'btn sm') : '',
-        dlLink), out),
+        dlLink),
+      el('label', { class: 'small' }, autoBox, ' When a check that passed starts failing, stage a plan for it by itself', autoNote), out),
     secCard('Waivers', text('p', 'Says a failing check does not apply here, who said so, and until when. It still shows, and does not count against the host.', 'muted small'), waivers,
       secCan('security.manage') ? el('div', { class: 'stack' }, el('div', { class: 'sec-form' }, secField('Finding', finding), secField('Why', why), secField('Days', days)), button('Add', async () => { if (await secPost('/api/security/waivers', { host, finding: finding.value.trim(), reason: why.value.trim(), days: days.value.trim() }, out)) { list(); secRender(); } }, 'btn sm')) : ''),
     secCard('Your own profile', text('p', 'A standard with your numbers. The targets are StorageForge\'s suggestions either way: no standard sets them.', 'muted small'),
-      customProfs.length ? secTable(['Custom profile', 'Base', ''], customProfs.map((cp) => [cp.name, cp.base || '', secCan('security.manage') && cp.profile_id ? button('Remove', async () => { if (await secPost(`/api/security/profiles/${cp.profile_id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost danger') : ''])) : '',
+      // the compliance payload lists custom profiles apart from the standards, each with its row id (pk) for the DELETE
+      custom.length ? secTable(['Custom profile', 'Base', 'Lynis target', 'Hold days', ''], custom.map((cp) => [cp.name, (standards.find((s) => s.id === cp.base) || {}).name || cp.base, String(cp.overrides?.target_lynis ?? 'as the base'), String(cp.overrides?.min_worm_days ?? 'as the base'),
+        secCan('security.manage') ? button('Remove', async () => { if (await secPost(`/api/security/profiles/${cp.pk}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost danger') : ''])) : text('p', 'No profile of your own yet.', 'muted small'),
       el('div', { class: 'sec-form' }, secField('Name', name), secField('Based on', base), secField('Lynis target', target), secField('Hold days', worm)),
       secCan('security.manage') ? button('Save', () => secSave('/api/security/profiles', { name: name.value.trim(), base: base.value, overrides: { target_lynis: target.value.trim(), min_worm_days: worm.value.trim() } }, out, () => secRender()), 'btn sm') : ''),
     secCard('What is on this host', text('p', 'Present, installable from its package lists, or blocked: for a host with no mirror, make a bundle on an online host of the same distro, and pass it to the script with --offline-bundle.', 'muted small'), pk,

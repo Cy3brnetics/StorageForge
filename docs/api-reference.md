@@ -328,7 +328,9 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | :--- | :--- | :--- | :--- |
 | GET, POST 🔑 | `/api/security/waivers` | `{"host", "finding", "reason", "days"}` | `security.manage`; a host may be `*` |
 | GET, POST 🔑 | `/api/security/profiles` | `{"name", "base", "overrides": {"target_lynis", "min_worm_days", "add", "drop"}}` | use as `custom:<name>` |
-| POST | `/api/security/compliance/reconverge` | `{"host", "profile"}` | stages a plan: `plans.edit` |
+| DELETE 🔑 | `/api/security/profiles/<id>` | | the `pk` of a profile in the `custom` list of `/api/security/compliance/standards`. `400` while a host is measured against it, `404` when there is none |
+| POST | `/api/security/compliance/reconverge` | `{"host", "profile"}` | stages a plan: `plans.edit`. `by_hand` lists the rest, each with why |
+| GET, POST 🔑 | `/api/security/compliance/reconverge/auto` | `?host=` / `{"host", "enabled"}` | whether a drift on the host stages its own re-converge plan, and the plan staged for the last drift (`plan_id`). Changing it: `security.manage` and `plans.edit` |
 | GET | `/api/security/compliance/script` | `?host=&profile=` | `sf-init-compliance.sh`: `plans.scripts` |
 | POST | `/api/security/integrity/stage` | `{"host"}` | Lynis findings as a plan |
 | GET, POST 🔑 | `/api/security/worm/policies` | `{"host", "pattern", "days", "legal", "auto"}` | saving and removing: `security.emergency` |
@@ -337,7 +339,7 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | POST 🔑 | `/api/security/worm/preview` | `{"host", "snapshot", "live"}` | what a rollback would change. Only reads |
 | POST | `/api/security/worm/preview/stage` | same | |
 | POST | `/api/security/evidence` | `{"host"?, "from"?, "to"?}` | signed record: `audit.view` and `audit.verify`, 10 a minute |
-| GET | `/api/security/mac/identity-anomalies` | `?host=` | sessions and flags |
+| GET | `/api/security/mac/identity-anomalies` | `?host=` | sessions, flags and `offhours_reads`: `[{"user", "reads", "last", "source"}]` over the last 7 days |
 | POST 🔑 | `/api/security/mac/identity/deploy` | `{"host", "enabled", "max_shares", "off_from", "off_to", "mode"}` | |
 | GET | `/api/security/firewall/shares` | `?host=` | declared clients, what the firewall allows, who is connected |
 | POST | `/api/security/firewall/shares/stage` | `{"host", "name", "service", "clients", "iface"}` | stages a fence |
@@ -351,8 +353,10 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | POST 🔑 | `/api/security/packages/check`, `/bundle` | `{"host"}` | |
 | POST 🔑 | `/api/security/incident/clean-room/sweep` | `{"host", "mount"}` | |
 | GET | `/api/security/dash/tile/<kind>`, `/api/security/timeline`, `/api/security/badges` | | |
-| POST | `/api/security/webauthn/assert/begin`, `/finish` | | a touch, good for 5 minutes |
-| POST 🔑 | `/api/security/webauthn/register/begin`, `/finish` | | enroll a key: an account that has one touches it first. Removing a key takes the same |
+| GET | `/api/security/webauthn` | | this account's own keys, whether a touch is required and whether one is fresh. Any signed-in account |
+| POST | `/api/security/webauthn/assert/begin`, `/finish` | | a touch, good for 5 minutes. Any signed-in account, on its own keys |
+| POST 🔑 | `/api/security/webauthn/register/begin`, `/finish` | | enroll a key: an account that has one touches it first. Any signed-in account, for itself |
+| DELETE 🔑 | `/api/security/webauthn/<id>` | | remove one of this account's keys, with a touch on a key it still has |
 
 ## Map
 

@@ -26,6 +26,7 @@ from .scriptkit import HELPERS, PACKAGES, need_line
 
 NOW = lambda: int(time.time())  # noqa: E731
 DRIFT = 'security.drift.'
+RECONVERGE_AUTO = 'security.reconverge_auto.'      # per host: a drift stages its own re-converge plan, which a person still applies
 THRESHOLDS = 'security.thresholds'
 AVC_NOISE = 'security.avc_noise'
 CONTEXT_MAP = 'security.context_map'
@@ -117,8 +118,16 @@ def save_profile(conn: Conn, body: dict, actor: str) -> dict:
     return {'ok': True, 'name': name, 'id': f'custom:{name}'}
 
 
-def delete_profile(conn: Conn, profile_id: int):
+def delete_profile(conn: Conn, profile_id: int) -> dict:
+    """Refused while a host is measured against it: that host's compliance and drift would stop with 'no such profile'."""
+    name = conn.scalar('SELECT name FROM security_profiles WHERE id = :i', {'i': profile_id})
+    if name is None:
+        raise LookupError('no such profile')
+    using = sorted(k.split(':', 1)[1] for k, v in conn.all("SELECT key, value_json FROM settings WHERE key LIKE 'security.profile:%'") if loads(v) == f'custom:{name}')
+    if using:
+        raise ValueError(f'{name} is the profile of {", ".join(using[:5])}: set the baseline there with another standard first')
     conn.execute('DELETE FROM security_profiles WHERE id = :i', {'i': profile_id})
+    return {'ok': True, 'name': name}
 
 
 def std_for(conn: Conn, profile: str) -> dict:
@@ -223,7 +232,9 @@ def _evaluate_threats(conn: Conn, host: str, data: dict, at: int):
                 parts.append(f'{len(sus_deleted)} deleted suspicious binary(ies)')
             summary = f'Live threat signs on {host}: ' + '; '.join(parts)
             top = (tmp_exe or sus_deleted)[0] if (tmp_exe or sus_deleted) else None
-            detail = f'path_b64={sx.b64(top["path"])};pid={top["pid"]};comm={top["comm"].replace(";", "_").replace("=", "_")}' if top else ';'.join(preload[:2] + uid0[:2])
+            # the preload lines and user names are what the host holds: escaped, they cannot pose as a pid, client or path field
+            detail = f'path_b64={sx.b64(top["path"])};pid={top["pid"]};comm={top["comm"].replace(";", "_").replace("=", "_")}' if top else \
+                ', '.join(str(x).replace(';', ',').replace('=', ':') for x in preload[:2] + uid0[:2])
             recent = conn.scalar(
                 "SELECT 1 FROM security_events WHERE lower(host) = lower(:h) AND kind = 'rootkit_suspect' AND acknowledged_at IS NULL AND summary = :s AND occurred_at > :t LIMIT 1",
                 {'h': host, 's': hostaction.clean_text(summary), 't': at - 3600},
@@ -238,7 +249,18 @@ def _evaluate_threats(conn: Conn, host: str, data: dict, at: int):
             alerts.set_setting(conn, akey, aide['last_at'], 'measure')
             uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'aide:{host.lower()}:{aide["last_at"]}'))
             security.record_event(conn, host, 'aide_changed', f'AIDE found filesystem changes on {host} (exit {aide["exit_code"]})',
-                                  '; '.join(aide.get('entries') or [])[:500], 'measure', aide['last_at'], uid)
+                                  aide_detail(aide.get('entries') or []), 'measure', aide['last_at'], uid)
+
+
+def aide_detail(entries: list[str], room: int = 4000) -> str:
+    """AIDE's report lines as a JSON list, as many whole lines as fit: a file name can hold '; ', so a joined string could not be
+    split back into the files it names (aide_paths)."""
+    kept: list[str] = []
+    for e in entries:
+        if len(json.dumps(kept + [e])) > room:
+            break
+        kept.append(e)
+    return json.dumps(kept)
 
 
 def kill_threat(db, conn: Conn, body: dict, actor: str) -> dict:
@@ -288,7 +310,32 @@ def after_measure(conn: Conn, host: str, data: dict, at: int):
         return
     new = sorted(set(failing) - set(was.get('baseline') or []))
     healed = sorted(set(was.get('baseline') or []) - set(failing))
-    alerts.set_setting(conn, DRIFT + host, {'profile': profile, 'baseline': sorted((set(was.get('baseline') or []) - set(healed))), 'new': new, 'at': at}, 'measure')
+    # One plan for one drift: the same checks failing at the next measurement keep the plan already staged, and new ones get another.
+    plan = was.get('plan_id') if new and new == was.get('new') else None
+    if new and plan is None and (alerts.get_setting(conn, RECONVERGE_AUTO + host) or {}).get('enabled'):
+        try:
+            tasks, _ = reconverge_tasks(conn, host, profile, only=set(new))
+            if tasks:
+                plan = stage_plan(conn, f'Re-converge drift: {host}'[:80], tasks, 'system:reconverge')
+        except (ValueError, LookupError):     # a plan that cannot be made must not cost the measurement its drift record
+            errlog.trace()
+    alerts.set_setting(conn, DRIFT + host, {'profile': profile, 'baseline': sorted((set(was.get('baseline') or []) - set(healed))), 'new': new, 'at': at,
+                                            **({'plan_id': plan} if plan else {})}, 'measure')
+
+
+def reconverge_auto(conn: Conn, host: str) -> dict:
+    host = hostaction.known_host(conn, host)
+    cfg = alerts.get_setting(conn, RECONVERGE_AUTO + host) or {}
+    return {'host': host, 'enabled': bool(cfg.get('enabled')), 'by': cfg.get('by'), 'at': cfg.get('at'), 'plan_id': drift_of(conn, host).get('plan_id')}
+
+
+def set_reconverge_auto(conn: Conn, body: dict, actor: str) -> dict:
+    """Whether a drift on this host stages its own re-converge plan. It stages and never applies: the plan waits in Changes."""
+    host = hostaction.known_host(conn, body.get('host'))
+    if not isinstance(body.get('enabled'), bool):
+        raise ValueError('enabled is true or false')
+    alerts.set_setting(conn, RECONVERGE_AUTO + host, {'enabled': body['enabled'], 'by': actor, 'at': NOW()}, actor)
+    return {'ok': True, **reconverge_auto(conn, host)}
 
 
 def drift_of(conn: Conn, host: str) -> dict:
@@ -301,7 +348,9 @@ def problems(conn: Conn) -> dict:
         d = drift_of(conn, name)
         if d.get('new'):
             labels = ', '.join(security.CHECKS.get(c, c) for c in d['new'])
-            out[f'security-drift:{name}'] = ('security-drift', name, f'{name} has drifted from {d.get("profile")}', f'Passed before and fails now: {labels}. Re-converge staged a plan if you asked for one.', 'warn')
+            then = (f'Re-converge plan {d["plan_id"]} is staged in Changes: nothing changes until someone applies it.' if d.get('plan_id')
+                    else 'Stage a re-converge plan from Security > Compliance.')
+            out[f'security-drift:{name}'] = ('security-drift', name, f'{name} has drifted from {d.get("profile")}', f'Passed before and fails now: {labels}. {then}', 'warn')
     for r in pending_runs(conn):
         out[f'security-playbook:{r["id"]}'] = ('security-playbook', r['host'], f'A playbook is waiting on {r["host"]}: {r["playbook"]}', f'It wants to: {", ".join(r["actions"])}. Confirm or dismiss it in Security.', 'crit')
     return out
@@ -354,12 +403,44 @@ def stage_lynis(conn: Conn, body: dict, actor: str) -> dict:
     return {'ok': True, 'host': host, 'plan_id': stage_plan(conn, f'Hardening: {host}'[:80], tasks, actor), 'tasks': len(tasks), 'by_hand': by_hand}
 
 
-def reconverge_tasks(conn: Conn, host: str, profile: str) -> tuple[list[dict], list[str]]:
+# Why a failing check is left to a person: each has a way of its own, or is a call a step should not make.
+BY_HAND = {
+    'auditd': 'Set the baseline (above) installs auditd and loads the StorageForge rules',
+    'runtime_audit': 'Set the baseline (above) loads the sf_runtime audit rules',
+    'fence': 'Set the baseline (above) adds the quarantine table',
+    'mac': 'Turning SELinux or AppArmor on is your call: it can stop services, and SELinux needs a relabel and a reboot',
+    'aide': 'Integrity makes the AIDE baseline and runs a check; changes a check found are for a person to read',
+    'lynis': 'Integrity stages the fixes Lynis found; audit again afterwards',
+    'decoys': 'Decoys arms them and starts the sentinel',
+    'worm': 'Holds sets a retention hold: it takes security.emergency and is recorded and verified as a hold, which a ZFS hold made by a plan step is not',
+    'malware': 'Malware deploys ClamAV',
+    'runtime_cis': 'A privileged container, a writable mount of / or of the Docker socket, or a runtime socket open without a login is changed where the workload or service sets it',
+    'time': 'Set the baseline (above) installs chrony; a tripped clock guard is cleared in Holds once the clock is checked',
+    'nts': 'Set the baseline (above) installs chrony, and a re-converge then sets its NTS sources',
+}
+NTS_SERVERS = 'time.cloudflare.com,nts.netnod.se'
+
+
+def _docker_hardening(conn: Conn, host: str, profile: str) -> dict | None:
+    """The CIS daemon settings (no-new-privileges on, icc off) as a docker-daemon step, when the last scan read a daemon.json that
+    lacks them. None for a host without Docker, a daemon.json the scan could not read, or one that has them already."""
+    from .runtimes import docker
+    view = next(iter(docker.listing(conn, host)), None) or {}
+    st = view.get('engine_settings') or {}
+    if view.get('engine') != 'docker' or not st.get('daemon_json_read') or not isinstance(st.get('daemon_json'), dict):
+        return None
+    dj = st['daemon_json']
+    params = {k: v for k, v, ok in (('no_new_privileges', 'on', dj.get('no-new-privileges') is True), ('icc', 'off', dj.get('icc') is False)) if not ok}
+    return {'type': 'docker-daemon', 'host': host, 'params': params, 'note': f'{profile}: runtime_cis'} if params else None
+
+
+def reconverge_tasks(conn: Conn, host: str, profile: str, only: set[str] | None = None) -> tuple[list[dict], list[str]]:
+    """(steps, what a person does and why) for the failing checks of a profile, or only those named in `only` (a drift)."""
     status = security.compliance_status(conn, host, profile)
     m = security.measurement(conn, host) or {}
     tasks, by_hand = [], []
     for c in status['checks']:
-        if c['result'] != 'fail':
+        if c['result'] != 'fail' or (only is not None and c['id'] not in only):
             continue
         if c['id'] == 'sysctl':
             tasks += [{'type': 'sysctl-set', 'host': host, 'params': {'key': k, 'value': v}, 'note': f'{profile}: sysctl'} for k, v in sx.SYSCTLS.items() if (m.get('sysctl') or {}).get(k) not in (None, v)]
@@ -367,10 +448,19 @@ def reconverge_tasks(conn: Conn, host: str, profile: str) -> tuple[list[dict], l
             tasks.append({'type': 'umask-set', 'host': host, 'params': {'value': sx.UMASK}, 'note': f'{profile}: umask'})
         elif c['id'] == 'booleans':
             tasks += [{'type': 'selinux-boolean', 'host': host, 'params': {'name': b['name'], 'value': b['expected']}, 'note': f'{profile}: booleans'} for b in m.get('booleans') or [] if b.get('ok') is False]
-        elif c['id'] == 'nts':
-            tasks.append({'type': 'chrony-nts', 'host': host, 'params': {'servers': 'time.cloudflare.com,nts.netnod.se'}, 'note': f'{profile}: nts'})
+        elif c['id'] in ('nts', 'time') and 'chronyc' in (m.get('tools') or []) and not (c['id'] == 'time' and security.clock_frozen(conn, host)):
+            # a clock chrony does not keep in sync is what NTS sources fix, and one step serves both checks. Without chrony, the step
+            # has nothing to configure: that is the baseline's (BY_HAND)
+            if not any(t['type'] == 'chrony-nts' for t in tasks):
+                tasks.append({'type': 'chrony-nts', 'host': host, 'params': {'servers': NTS_SERVERS}, 'note': f'{profile}: {c["id"]}'})
+        elif c['id'] == 'runtime_cis':
+            hard = _docker_hardening(conn, host, profile)
+            if hard:
+                tasks.append(hard)
+            by_hand.append(f'{c["label"]}: {c["detail"]}. {BY_HAND["runtime_cis"]}')
         else:
-            by_hand.append(f'{c["label"]}: {c["detail"]}')
+            why = BY_HAND.get(c['id'])
+            by_hand.append(f'{c["label"]}: {c["detail"]}' + (f'. {why}' if why else ''))
     return tasks, by_hand
 
 
@@ -723,30 +813,57 @@ def identity_deploy(db, conn: Conn, body: dict, actor: str) -> dict:
     return out
 
 
-def _offhours_reads(conn: Conn, host: str) -> list[dict]:
-    """Off-hours file read volume by user, from the agent's files plugin or Samba vfs_full_audit logs when no agent runs."""
-    rows = conn.all("""SELECT COALESCE(user_name, CAST(uid AS TEXT)), sum(reads) FROM agent_file_reads WHERE lower(host) = lower(:h)
-                       GROUP BY COALESCE(user_name, CAST(uid AS TEXT)) ORDER BY sum(reads) DESC LIMIT 100""", {'h': host})
-    if rows:
-        return [{'user': r[0], 'reads': int(r[1] or 0), 'source': 'agent'} for r in rows]
+OFFHOURS_WINDOW = 7 * 86400
+
+
+def _is_off_hours(conn: Conn, host: str):
+    """When counts as off hours for a host: the Identity panel's hours when set there, else the agent's working hours (agentfiles),
+    which its own off-hours notification uses."""
+    from . import agentfiles
     cfg = identity_config(conn, host)
     off_from, off_to = cfg.get('off_from'), cfg.get('off_to')
-    counts: dict[str, int] = {}
-    logs = conn.all("""SELECT at_us, message FROM host_log_lines WHERE lower(host) = lower(:h)
-                       AND (message LIKE '%smbd_audit%' OR message LIKE '%full_audit%')
-                       ORDER BY at_us DESC LIMIT 1000""", {'h': host})
-    import datetime as dt
-    for at_us, msg in logs:
-        if off_from is not None and off_to is not None:
-            hr = dt.datetime.fromtimestamp((at_us or 0) / 1_000_000).hour
-            in_off = (hr >= off_from or hr < off_to) if off_from > off_to else (off_from <= hr < off_to)
-            if not in_off:
+    if off_from is None or off_to is None:
+        work = agentfiles.settings(conn)
+        return lambda when: agentfiles.offhours(when, work)
+
+    def off(when: int) -> bool:
+        hr = time.localtime(when).tm_hour
+        return (hr >= off_from or hr < off_to) if off_from > off_to else (off_from <= hr < off_to)
+    return off
+
+
+def _offhours_reads(conn: Conn, host: str, now: int | None = None) -> list[dict]:
+    """Files read out of hours in the last OFFHOURS_WINDOW, by user: from the agent's files plugin, or from Samba's vfs_full_audit
+    log lines when no agent reported reads. Each row: user, reads, last (the latest off-hours hour or line), source."""
+    now = now or NOW()
+    off, since = _is_off_hours(conn, host), now - OFFHOURS_WINDOW
+    # an hour at a time, so a week of minutes is a few hundred rows a user; hours start on the hour in UTC, which is the local hour
+    # wherever the offset is whole hours
+    hours = conn.all("""SELECT COALESCE(user_name, CAST(uid AS TEXT)), minute / 60, sum(reads) FROM agent_file_reads
+                        WHERE lower(host) = lower(:h) AND minute >= :m GROUP BY COALESCE(user_name, CAST(uid AS TEXT)), minute / 60""", {'h': host, 'm': since // 60})
+    counts: dict[str, list[int]] = {}
+    if hours:
+        for user, hour, reads in hours:
+            if off(int(hour) * 3600) and reads:
+                c = counts.setdefault(user, [0, 0])
+                c[0], c[1] = c[0] + int(reads), max(c[1], int(hour) * 3600)
+        source = 'agent'
+    else:
+        logs = conn.all("""SELECT at_us, message FROM host_log_lines WHERE lower(host) = lower(:h) AND at_us >= :t
+                           AND (message LIKE '%smbd_audit%' OR message LIKE '%full_audit%')
+                           ORDER BY at_us DESC LIMIT 1000""", {'h': host, 't': since * 1_000_000})
+        for at_us, msg in logs:
+            at = int((at_us or 0) // 1_000_000)
+            if not off(at):
                 continue
-        m = re.search(r'\b(?:smbd_audit|full_audit)\b[^|]*\|([^|\s]+)\|[^|]*\|(?:pread|open|read)\b', str(msg or ''))
-        if m:
-            user = hostaction.clean_text(m.group(1), 64)
-            counts[user] = counts.get(user, 0) + 1
-    return [{'user': u, 'reads': n, 'source': 'vfs_full_audit'} for u, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+            # the prefix starts with %u (full_audit:prefix = %u|%I|%m|%S, or the default %u|%I): the user is the first field, and
+            # however many fields the prefix has, the operation is one of the rest
+            m = re.search(r'\b(?:smbd_audit|full_audit)\b:?\s*([^|\s]+)\|(.*)', str(msg or ''))
+            if m and {'pread', 'read', 'open', 'openat'} & set(m.group(2).split('|')):
+                c = counts.setdefault(hostaction.clean_text(m.group(1), 64), [0, 0])
+                c[0], c[1] = c[0] + 1, max(c[1], at)
+        source = 'vfs_full_audit'
+    return [{'user': u, 'reads': n, 'last': last, 'source': source} for u, (n, last) in sorted(counts.items(), key=lambda kv: -kv[1][0])][:100]
 
 
 def identity_view(conn: Conn, host: str) -> dict:
@@ -1409,32 +1526,56 @@ def delete_playbook(conn: Conn, playbook_id: int):
     conn.execute('DELETE FROM security_playbooks WHERE id = :i', {'i': playbook_id})
 
 
-def event_fields(detail: str) -> dict:
-    """The k=v;k=v fields of an event's detail. Playbooks act on them (ban a client, kill a pid), so a value the host observed
-    (a file name, a process name) must not be able to add a field: a JSON object detail (Falco) has none, the first of a key stands,
-    and a client or pid that is not an address or a number is dropped."""
-    out: dict = {}
+EVENT_KEYS = ('path_b64', 'client', 'pid', 'event', 'comm', 'sig', 'severity', 'dest', 'signature_id')
+
+
+def _only_paths(paths) -> dict:
+    """Absolute paths, each taken whole, as the only fields: a list of what the host saw can name files and nothing else."""
+    found = [p for p in (paths if isinstance(paths, list) else []) if isinstance(p, str) and p.startswith('/')][:100]
+    return {'path': found[0], 'paths': found} if found else {}
+
+
+def _json(s: str):
+    try:
+        return json.loads(s)
+    except ValueError:
+        return None
+
+
+def aide_paths(detail: str) -> list[str]:
+    """The paths of an aide_changed event. Its entries are AIDE report lines ('f   +  : /srv/x', 'changed: /etc/passwd'), and the
+    path is everything after the first ': /', spaces and all. Since 0.6.11 the entries are a JSON list; before, they were joined
+    with '; ', which a file name can hold too, so those are split as well as they can be."""
+    s = (detail or '').strip()
+    entries = _json(s) if s.startswith('[') else s.split('; ')
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        at = e.find(': /') if isinstance(e, str) else -1
+        if at >= 0:
+            out.append(e[at + 2:])
+    return out
+
+
+def event_fields(detail: str, kind: str = '') -> dict:
+    """The fields a playbook acts on (ban a client, kill a pid, quarantine a path), from an event's detail. A value the host observed
+    (a file name, a process name, an AIDE report line) must not be able to add a field. So the k=v;k=v pass only reads details
+    StorageForge wrote itself, with observed text base64'd or escaped, and there the first of a key stands and a client or pid that
+    is not an address or a number is dropped. What a host saw as plain text gives paths only, each taken whole: an aide_changed
+    report, a Falco alert (a JSON object, whose path alone is read) and entropy_flagged (a JSON list of flagged paths). 'paths' holds
+    every path an event names, and 'path' the first."""
     s = (detail or '').lstrip()
+    if kind == 'aide_changed':
+        return _only_paths(aide_paths(s))
     if s.startswith('{'):
-        return out
-    if s.startswith('['):       # entropy_flagged stores a JSON list of flagged paths (never pid/client)
-        try:
-            arr = json.loads(s)
-            if isinstance(arr, list) and arr and isinstance(arr[0], str) and arr[0].startswith('/'):
-                out['path'] = arr[0]
-        except Exception:
-            pass
-        return out
-    for part in (detail or '').split(';'):
+        d = _json(s)
+        return _only_paths([d.get('path')]) if isinstance(d, dict) else {}
+    if s.startswith('['):
+        return _only_paths(_json(s))
+    out: dict = {}
+    for part in s.split(';'):
         k, sep, v = part.partition('=')
-        if sep and k in ('path_b64', 'client', 'pid', 'event', 'comm', 'sig', 'severity', 'dest', 'signature_id') and k not in out:
+        if sep and k in EVENT_KEYS and k not in out:
             out[k] = v
-    if not out:                  # aide_changed stores '; '-joined paths (e.g. 'changed: /etc/passwd; ...')
-        for part in (detail or '').split(';'):
-            cand = part.strip().split()[-1] if part.strip() else ''
-            if cand.startswith('/'):
-                out['path'] = cand
-                break
     if out.get('pid') and not out['pid'].isdigit():
         del out['pid']
     if out.get('client'):
@@ -1447,13 +1588,16 @@ def event_fields(detail: str) -> dict:
     return out
 
 
-def _matches(pb: dict, host: str, fields: dict) -> bool:
+def _fields_for(pb: dict, host: str, fields: dict) -> dict | None:
+    """What this playbook acts on, or None when its conditions leave the event out. A path condition passes when any path the event
+    names is under it, and that path is the one acted on: an encrypted file under /srv/finance is not the first of the flagged ones."""
     c = pb['conditions']
     if c.get('host') and not fnmatch.fnmatch(host, c['host']):
-        return False
-    if c.get('path') and not (fields.get('path') or '').startswith(c['path']):
-        return False
-    return True
+        return None
+    if c.get('path'):
+        hit = next((p for p in (fields.get('paths') or [fields.get('path') or '']) if p.startswith(c['path'])), None)
+        return None if hit is None else {**fields, 'path': hit}
+    return fields
 
 
 def _client_of(conn: Conn, host: str, event_id: int, fields: dict) -> str:
@@ -1464,7 +1608,7 @@ def _client_of(conn: Conn, host: str, event_id: int, fields: dict) -> str:
     if not path:
         return ''
     for detail in (r[0] for r in conn.all("SELECT detail FROM security_events WHERE lower(host) = lower(:h) AND kind = 'canary_source' AND event_id >= :e ORDER BY event_id LIMIT 20", {'h': host, 'e': event_id})):
-        f = event_fields(detail)
+        f = event_fields(detail, 'canary_source')
         if f.get('path_b64') == path and f.get('client'):
             return f['client']
     return ''
@@ -1495,7 +1639,11 @@ def run_actions(db, conn: Conn, pb: dict, host: str, event: dict, fields: dict) 
             steps += out.get('steps') or []
             if out.get('error'):
                 failed.append(out['error'])
-        elif act == 'kill_proc' and fields.get('pid') and str(fields['pid']).isdigit() and int(fields['pid']) > 1:
+        elif act == 'kill_proc' and not (fields.get('pid') and str(fields['pid']).isdigit() and int(fields['pid']) > 1):
+            # Falco, AIDE and entropy events name files only; a run that says nothing here would look as if it had stopped something
+            if not ('quarantine_file' in actions and fields.get('path')):
+                steps.append({'step': 'kill_proc', 'status': 'skipped', 'detail': 'the event names no process'})
+        elif act == 'kill_proc':
             want_q = 'quarantine_file' in actions and bool(fields.get('path')) and not handled_file
             k = kill_threat(db, conn, {'host': host, 'pid': int(fields['pid']), 'comm': fields.get('comm') or '', 'path': fields.get('path') or '', 'quarantine': want_q, 'mode': 'apply'}, actor)
             steps.append({'step': 'kill_proc', 'status': 'ok' if k.get('ok') else 'failed', 'detail': f'pid {fields["pid"]}' + (' + quarantined' if k.get('quarantined') else '')})
@@ -1560,10 +1708,11 @@ def _record_run(conn: Conn, pb: dict, host: str, event_id, outcome: str, detail:
 
 
 def fire(db, conn: Conn, trigger: str, host: str, event: dict) -> list[int]:
-    fields = event_fields(event.get('detail') or '')
+    seen = event_fields(event.get('detail') or '', trigger)
     runs = []
     for pb in list_playbooks(conn):
-        if not pb['enabled'] or pb['trigger'] != trigger or not _matches(pb, host, fields):
+        fields = _fields_for(pb, host, seen) if pb['enabled'] and pb['trigger'] == trigger else None
+        if fields is None:
             continue
         if pb['dry_run']:
             runs.append(_record_run(conn, pb, host, event['id'], 'would', {'actions': pb['actions'], 'summary': event['summary']}))

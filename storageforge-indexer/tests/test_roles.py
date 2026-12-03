@@ -100,7 +100,9 @@ class SearchOnly(Base):
         self.assertEqual(c.get('/api/search?q=*').status_code, 200)
         self.assertEqual(c.get('/api/search/hosts').status_code, 200)
         self.assertEqual(c.get('/api/me').json['permissions'], ['search.files'])
-        allowed = {'/api/search', '/api/search/hosts', *permissions.ANYONE}
+        # and its own hardware keys, which any signed-in account manages (permissions.OWN_KEYS)
+        allowed = {'/api/search', '/api/search/hosts', *permissions.ANYONE, '/api/security/webauthn', '/api/security/webauthn/<int:key_id>',
+                   '/api/security/webauthn/register/begin', '/api/security/webauthn/register/finish', '/api/security/webauthn/assert/begin', '/api/security/webauthn/assert/finish'}
         for rule in self.web.url_map.iter_rules():
             if not rule.rule.startswith('/api/') or rule.rule in allowed or rule.rule in ('/api/jobs/report', '/api/jobs/state', '/api/scheduler/report'):
                 continue

@@ -459,5 +459,5 @@ async function secCompliance() {
   return el('div', { class: 'stack' }, secCard(`Baseline on ${host}`, text('p', note, 'muted small'), secField('Standard', pick), body, secCan('security.manage') ? secMeasureButton(host, out) : ''),
     secCard('Set the baseline', text('p', 'Packages, kernel settings, umask, audit rules and the quarantine table. It leaves SELinux, decoys and holds to you, and the numbers above change only when a measurement sees the result.', 'muted small'),
       secActions('/api/security/compliance/init', () => ({ host, profile: pick.value }), out, { apply: 'Set the baseline', danger: `Change kernel settings, umask and audit rules on ${host}?`, after: () => secRender() })),
-    SEC_MORE.complianceExtra(host, pick, standards), out);
+    SEC_MORE.complianceExtra(host, pick, standards, custom), out);
 }

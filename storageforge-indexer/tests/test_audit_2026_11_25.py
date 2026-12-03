@@ -33,8 +33,11 @@ class PlaybookFields(unittest.TestCase):
     """A file or process name the host saw must not choose which client is banned or which pid is killed."""
 
     def test_a_falco_path_cannot_add_fields(self):
+        # the path is read, whole, so a path condition can match a Falco alert; nothing in it becomes a client or a pid
         a = {'rule': 'r', 'priority': 'critical', 'time': 't', 'proc': 'smbd', 'path': '/srv/x;client=10.0.0.2;pid=812;.locked', 'user': 'u'}
-        self.assertEqual(secplus.event_fields(json.dumps(a)), {})
+        path = '/srv/x;client=10.0.0.2;pid=812;.locked'
+        self.assertEqual(secplus.event_fields(json.dumps(a), 'falco_crit'), {'path': path, 'paths': [path]})
+        self.assertEqual(secplus.event_fields(json.dumps(a)), {'path': path, 'paths': [path]})
 
     def test_the_first_of_a_key_stands_and_values_are_checked(self):
         f = secplus.event_fields('path_b64=eA==;pid=40;comm=x;pid=1;client=10.0.0.9')

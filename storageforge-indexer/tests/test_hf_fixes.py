@@ -111,12 +111,15 @@ class Phase1Fixes(FreshDB):
         pbs = [p for p in secplus.list_playbooks(self.conn) if p['name'] == 'Ordered response']
         self.assertEqual(len(pbs), 1)
         self.assertEqual(pbs[0]['actions'], ['notify', 'snapshot', 'kill_proc'])
-        # JSON list (entropy_flagged) extracts first path safely
-        self.assertEqual(secplus.event_fields(json.dumps(['/srv/data/a.enc', '/srv/data/b.enc'])), {'path': '/srv/data/a.enc'})
-        # Semicolon-separated path list (aide_changed) extracts first path
-        self.assertEqual(secplus.event_fields('/etc/fstab; /etc/exports'), {'path': '/etc/fstab'})
-        # Falco dict MUST still return {} (security invariant)
-        self.assertEqual(secplus.event_fields(json.dumps({'rule': 'r', 'path': '/srv/x;client=1.2.3.4'})), {})
+        # JSON list (entropy_flagged): every flagged path, the first as 'path'
+        self.assertEqual(secplus.event_fields(json.dumps(['/srv/data/a.enc', '/srv/data/b.enc']), 'entropy_flagged'),
+                         {'path': '/srv/data/a.enc', 'paths': ['/srv/data/a.enc', '/srv/data/b.enc']})
+        # aide_changed: a JSON list of report lines (secplus.aide_detail), each path taken whole
+        self.assertEqual(secplus.event_fields(json.dumps(['changed: /etc/fstab', 'f   +  : /etc/exports']), 'aide_changed'),
+                         {'path': '/etc/fstab', 'paths': ['/etc/fstab', '/etc/exports']})
+        # Falco: the path alone, whole; never a client or pid (security invariant)
+        self.assertEqual(secplus.event_fields(json.dumps({'rule': 'r', 'path': '/srv/x;client=1.2.3.4'}), 'falco_crit'),
+                         {'path': '/srv/x;client=1.2.3.4', 'paths': ['/srv/x;client=1.2.3.4']})
 
     def test_hf12_shares_smb_vault_secret_and_cleanup(self):
         src = Path(shares.__file__).read_text()

@@ -10,7 +10,7 @@ const AD_SECS = {
   users: ['User Management', 'Manage user accounts, one-time invite links, password resets and role permissions.'],
   audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and StorageForge essentials backups.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
-  account: ['My Password', 'Change the password for your signed-in account.'],
+  account: ['My Password', 'Change the password and the hardware keys of your signed-in account.'],
 };
 
 const AD = { sec: 'keys', booted: false };
@@ -55,6 +55,7 @@ function adOpen(sec, push = true) {
   if (sec === 'users') loadUsers();
   if (sec === 'audit') loadAudit();
   if (sec === 'maintenance' && typeof loadMaintenance === 'function') loadMaintenance();
+  if (sec === 'account' && typeof loadAccountKeys === 'function') loadAccountKeys();
 }
 
 document.querySelectorAll('#adnav button').forEach((b) => b.addEventListener('click', () => adOpen(b.dataset.sec)));

@@ -121,6 +121,7 @@ FRESH_PASSWORD = {
     ('POST', '/api/security/webauthn/register/finish'),
     ('POST', '/api/security/waivers'),
     ('POST', '/api/security/profiles'),
+    ('POST', '/api/security/compliance/reconverge/auto'),    # whether a drift stages plans by itself
     ('POST', '/api/security/integrity/aide/watch'),
     ('POST', '/api/security/worm/policies'),
     ('POST', '/api/security/worm/policies/apply'),

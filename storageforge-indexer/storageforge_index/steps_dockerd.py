@@ -1,6 +1,7 @@
 """The Docker engine's settings as a plan step: daemon.json is merged, not replaced, and the data directory can move.
 
-docker-daemon   data-root, log driver and options, live-restore, registry mirrors, storage driver. Empty means leave as it is.
+docker-daemon   data-root, log driver and options, live-restore, registry mirrors, storage driver, and the CIS runtime settings no-new-privileges
+                and icc (what a re-converge of the cis-runtime profile stages). Empty means leave as it is.
 
 The script reads the file, merges only the keys given with python3 (or jq when python3 is not there), asks dockerd to validate the result, backs the
 old file up beside it, writes it and restarts docker. Moving the data directory stops docker first, copies with rsync, writes the file only then
@@ -15,8 +16,12 @@ from .changes import F
 
 LOG_DRIVERS = ['', 'json-file', 'local', 'journald', 'syslog', 'none']
 STORAGE_DRIVERS = ['', 'overlay2', 'btrfs', 'zfs', 'fuse-overlayfs']
-SETTINGS = ('data_root', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver')
-ARGS = ('data_root', 'move_data', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver')
+SETTINGS = ('data_root', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver', 'no_new_privileges', 'icc')
+# The words of a plan saved before no_new_privileges and icc: those two follow only when one is set (_late_words), so such a plan's
+# script and hash stay as they were (added=True on their fields, tests/test_cloudinit_goldens.OldPlan).
+FIRST_ARGS = ('data_root', 'move_data', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver')
+LATE_ARGS = ('no_new_privileges', 'icc')
+ARGS = FIRST_ARGS + LATE_ARGS
 SYSTEM_DIRS = ('/', '/bin', '/boot', '/dev', '/etc', '/home', '/lib', '/lib64', '/opt', '/proc', '/root', '/run', '/sbin', '/srv', '/sys', '/tmp', '/usr', '/var', '/var/lib')
 NETWORK_FS = ('nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', '9p', 'sshfs', 'fuse.sshfs', 'ceph', 'glusterfs', 'fuse.glusterfs', 'afs', 'lustre')
 
@@ -31,7 +36,7 @@ BASH = r"""
 # with the secrets masked (with jq, the key only). Exit 3: BASE is not a JSON object (the reason is printed).
 dd_merge() { local base=$1 new=$2 summary=$3 flt
   if [[ $DD_TOOL == python3 ]]; then
-    DD_ROOT=$eff_root DD_LOGDRV=$logdrv DD_LOGSIZE=$logsize DD_LOGFILE=$logfile DD_LIVE=$live DD_MIRRORS=$mirrors DD_STOR=$stor python3 - "$base" "$new" "$summary" <<"PY"
+    DD_ROOT=$eff_root DD_LOGDRV=$logdrv DD_LOGSIZE=$logsize DD_LOGFILE=$logfile DD_LIVE=$live DD_MIRRORS=$mirrors DD_STOR=$stor DD_NNP=$nnp DD_ICC=$icc python3 - "$base" "$new" "$summary" <<"PY"
 import json, os, re, sys
 @MASKRULE@
 base, new, summary = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -64,6 +69,10 @@ if env.get("DD_MIRRORS"):
     doc["registry-mirrors"] = env["DD_MIRRORS"].split()
 if env.get("DD_STOR"):
     doc["storage-driver"] = env["DD_STOR"]
+if env.get("DD_NNP"):
+    doc["no-new-privileges"] = env["DD_NNP"] == "on"
+if env.get("DD_ICC"):
+    doc["icc"] = env["DD_ICC"] == "on"
 with open(new, "w") as fh:
     # the same content in another layout is no change: the file is then kept as it is, and nothing restarts
     if doc == orig:
@@ -72,7 +81,7 @@ with open(new, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
 lines = []
-for key in ("data-root", "log-driver", "log-opts", "live-restore", "registry-mirrors", "storage-driver"):
+for key in ("data-root", "log-driver", "log-opts", "live-restore", "registry-mirrors", "storage-driver", "no-new-privileges", "icc"):
     if doc.get(key) != orig.get(key):
         was = json.dumps(_mask_known(key, orig[key])) if key in orig else "(not set)"
         lines.append("  %s: %s \u2192 %s" % (key, was, json.dumps(_mask_known(key, doc[key]))))
@@ -87,13 +96,16 @@ PY
       | (if \$lfile != \"\" then .[\"log-opts\"] = ((.[\"log-opts\"] // {}) + {\"max-file\": \$lfile}) else . end)
       | (if \$live == \"on\" then .[\"live-restore\"] = true elif \$live == \"off\" then .[\"live-restore\"] = false else . end)
       | (if \$mirrors != \"\" then .[\"registry-mirrors\"] = (\$mirrors | split(\" \") | map(select(. != \"\"))) else . end)
-      | (if \$stor != \"\" then .[\"storage-driver\"] = \$stor else . end)"
+      | (if \$stor != \"\" then .[\"storage-driver\"] = \$stor else . end)
+      | (if \$nnp == \"on\" then .[\"no-new-privileges\"] = true elif \$nnp == \"off\" then .[\"no-new-privileges\"] = false else . end)
+      | (if \$icc == \"on\" then .[\"icc\"] = true elif \$icc == \"off\" then .[\"icc\"] = false else . end)"
     jq --arg root "$eff_root" --arg ldrv "$logdrv" --arg lsize "$logsize" --arg lfile "$logfile" --arg live "$live" --arg mirrors "$mirrors" --arg stor "$stor" \
+      --arg nnp "$nnp" --arg icc "$icc" \
       "$flt" "$base" >"$new" || return 3
     # the same content in another layout is no change: the file is then kept as it is, and nothing restarts
     if [[ $(jq -cS . "$base") == "$(jq -cS . "$new")" ]]; then cp -- "$base" "$new"
     else
-      jq -rn --slurpfile a "$base" --slurpfile b "$new" "[\"data-root\", \"log-driver\", \"log-opts\", \"live-restore\", \"registry-mirrors\", \"storage-driver\"] | .[]
+      jq -rn --slurpfile a "$base" --slurpfile b "$new" "[\"data-root\", \"log-driver\", \"log-opts\", \"live-restore\", \"registry-mirrors\", \"storage-driver\", \"no-new-privileges\", \"icc\"] | .[]
         | select(\$a[0][.] != \$b[0][.]) | \"  \" + . + \": changes (the value is not shown: python3 is not here)\"" >"$summary" || true
     fi
     return 0
@@ -345,8 +357,8 @@ dd_work() { local base new cur eff_root want rwant d out vout help used avail pa
   return 0
 }
 
-# t_docker_daemon DATA_ROOT MOVE_DATA LOG_DRIVER LOG_MAX_SIZE LOG_MAX_FILE LIVE_RESTORE REGISTRY_MIRRORS STORAGE_DRIVER
-t_docker_daemon() { local data_root=$1 move=$2 logdrv=$3 logsize=$4 logfile=$5 live=$6 mirrors=$7 stor=$8
+# t_docker_daemon DATA_ROOT MOVE_DATA LOG_DRIVER LOG_MAX_SIZE LOG_MAX_FILE LIVE_RESTORE REGISTRY_MIRRORS STORAGE_DRIVER NO_NEW_PRIVILEGES ICC
+t_docker_daemon() { local data_root=$1 move=$2 logdrv=$3 logsize=$4 logfile=$5 live=$6 mirrors=$7 stor=$8 nnp=${9:-} icc=${10:-}
   local etc=/etc/docker f tmp ver bin running= nrun=0 nopol=0 DD_TOOL
   ((EUID != 0)) && etc=${SF_DOCKER_ETC:-$etc}
   f=$etc/daemon.json
@@ -384,7 +396,8 @@ def _title(p):
     bits = [x for x in (p['data_root'] and f'data directory {p["data_root"]}', p['log_driver'] and f'log driver {p["log_driver"]}',
                         p['log_max_size'] and f'log size {p["log_max_size"]}', p['log_max_file'] and f'{p["log_max_file"]} log files',
                         p['live_restore'] and f'live-restore {p["live_restore"]}', p['registry_mirrors'] and 'registry mirrors',
-                        p['storage_driver'] and f'storage driver {p["storage_driver"]}') if x]
+                        p['storage_driver'] and f'storage driver {p["storage_driver"]}', p.get('no_new_privileges') and f'no-new-privileges {p["no_new_privileges"]}',
+                        p.get('icc') and f'icc {p["icc"]}') if x]
     return 'Docker engine settings: ' + ', '.join(bits)
 
 
@@ -435,6 +448,8 @@ def _check(conn, c, h, p, say):
         say('crit', 'the number of log files is 1 to 100')
     if p.get('log_driver') == 'none' and (p.get('log_max_size') or p.get('log_max_file')):
         say('crit', 'the log driver none keeps no logs: it takes no max-size or max-file')
+    if p.get('icc') == 'off':
+        say('note', 'with icc off, containers on the default bridge no longer reach each other; containers on a network of their own (as compose makes) still do')
     if p.get('storage_driver') and p['storage_driver'] != st.get('storage_driver'):
         say('warn', f'another storage driver does not read the images and containers of {st.get("storage_driver") or "the current one"}: they stay on disk, unseen')
     running = (view or {}).get('running') or 0
@@ -449,11 +464,16 @@ def _check(conn, c, h, p, say):
             say('warn', f'docker is stopped or restarted: its {n} stop (live-restore is off); {left}')
 
 
-def _ansible(t):
+def _late_words(conn, t) -> list[str]:
+    words = changes.words_of(t['params'], LATE_ARGS)
+    return words if any(words) else []
+
+
+def _ansible(t, conn=None):
     import shlex
     from .steps_proxmox import ANSIBLE_HEAD     # here, not at the top: changes.py imports both modules, and either may be the first
     p = t['params']
-    words = changes.words_of(p, ARGS)
+    words = changes.words_of(p, FIRST_ARGS) + _late_words(conn, t)
     return changes.shell_task(t, ANSIBLE_HEAD + BASH + '\nt_docker_daemon ' + ' '.join(shlex.quote(w) for w in words) + '\n')
 
 
@@ -467,8 +487,10 @@ changes.register('docker-daemon', {'group': 'Workloads', 'label': 'Change the Do
     F('log_max_file', 'number', 'Log files kept, 1 to 100', placeholder='3'),
     F('live_restore', 'choice', 'Live restore (containers keep running while docker restarts)', options=['', 'on', 'off'], default=''),
     F('registry_mirrors', 'httpsurls', 'Registry mirrors (https URLs, spaces between)', placeholder='https://mirror.example.com'),
-    F('storage_driver', 'choice', 'Storage driver', options=STORAGE_DRIVERS, default='')],
+    F('storage_driver', 'choice', 'Storage driver', options=STORAGE_DRIVERS, default=''),
+    F('no_new_privileges', 'choice', 'No new privileges (a process in a container cannot gain more, as with setuid)', options=['', 'on', 'off'], default='', added=True),
+    F('icc', 'choice', 'Traffic between containers on the default bridge (CIS: off)', options=['', 'on', 'off'], default='', added=True)],
     'help': 'Merges only the settings given into /etc/docker/daemon.json and keeps every other key; empty leaves a setting as it is. dockerd validates the result, the old file is kept beside it, '
             'and docker restarts: running containers without a restart policy stay stopped. A new data directory is copied with rsync while docker is stopped, and the old one is kept.'},
-    ARGS, _title, _check, _ansible)
+    FIRST_ARGS, _title, _check, _ansible, _late_words)
 changes.EXTRA_BASH.append(BASH)

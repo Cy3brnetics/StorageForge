@@ -1704,12 +1704,13 @@ class Section9Depth(unittest.TestCase):
 
         # vfs_full_audit off-hours read fallback & agent_file_reads path
         alerts.set_setting(self.conn, secplus.IDENTITY + 'nas', {'enabled': True, 'max_shares': 10, 'off_from': 20, 'off_to': 6}, 'test')
-        ts_23 = 1700002800
+        # 23:00 local time yesterday: off hours, and inside the card's window of the last 7 days
+        ts_23 = int(time.mktime(time.localtime(time.time() - 86400)[:3] + (23, 0, 0, 0, 0, -1)))
         self.conn.execute("""INSERT INTO host_log_lines (host, line_key, at_us, priority, message, collected_at)
                              VALUES ('nas', 'k1', :u, 6, 'smbd_audit: alice|10.0.0.9|nas|pread|ok|/tank/data/f', :c)""", {'u': ts_23 * 1_000_000, 'c': ts_23})
         view = secplus.identity_view(self.conn, 'nas')
         self.assertIsInstance(view['offhours_reads'], list)
-        self.conn.execute("INSERT INTO agent_file_reads (host, minute, uid, user_name, reads, folders_json) VALUES ('nas', 100, 1000, 'alice', 42, '[]')")
+        self.conn.execute("INSERT INTO agent_file_reads (host, minute, uid, user_name, reads, folders_json) VALUES ('nas', :m, 1000, 'alice', 42, '[]')", {'m': ts_23 // 60})
         view2 = secplus.identity_view(self.conn, 'nas')
         self.assertEqual(view2['offhours_reads'][0]['source'], 'agent')
         self.assertEqual(view2['offhours_reads'][0]['reads'], 42)

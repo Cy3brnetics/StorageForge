@@ -573,4 +573,51 @@ async function loadMaintenance() {
   sec.replaceChildren(...(cards.length ? cards : [el('div', { class: 'card' }, text('p', 'No controller maintenance actions are available for your role.', 'muted'))]));
 }
 
+/* ── the account's own hardware keys ───────────────────────────────
+   The same panel as Security > Hardware keys, for an account whose role has no Security page. Every account enrolls, touches and
+   removes its own keys (permissions.OWN_KEYS); a key then signs it in, and the holds, offline key and airgap ask for a touch. */
+const adB64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const adUnb64u = (t) => Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+async function adTouchKey() {
+  const o = await (await postJSON('/api/security/webauthn/assert/begin', {})).json();
+  const got = await navigator.credentials.get({ publicKey: { ...o, challenge: adUnb64u(o.challenge), allowCredentials: o.allowCredentials.map((c) => ({ ...c, id: adUnb64u(c.id) })) } });
+  return (await postJSON('/api/security/webauthn/assert/finish', { id: adB64u(got.rawId), clientDataJSON: adB64u(got.response.clientDataJSON), authenticatorData: adB64u(got.response.authenticatorData), signature: adB64u(got.response.signature) })).json();
+}
+
+async function adTouched(call) {      // enrolling another key, or removing one, takes a touch on a key already there
+  try { return await call(); } catch (err) {
+    if (!err.body?.webauthn) throw err;
+    await adTouchKey();
+    return call();
+  }
+}
+
+async function adEnrollKey(name) {
+  const o = await (await adTouched(() => postJSON('/api/security/webauthn/register/begin', {}))).json();
+  const cred = await navigator.credentials.create({ publicKey: { ...o, challenge: adUnb64u(o.challenge), user: { ...o.user, id: adUnb64u(o.user.id) }, excludeCredentials: o.excludeCredentials.map((c) => ({ ...c, id: adUnb64u(c.id) })) } });
+  return (await postJSON('/api/security/webauthn/register/finish', { name, clientDataJSON: adB64u(cred.response.clientDataJSON), attestationObject: adB64u(cred.response.attestationObject) })).json();
+}
+
+async function loadAccountKeys() {
+  const sec = $('#ad-sec-account');
+  if (!sec) return;
+  let card = $('#ad-keys');
+  if (!card) { card = el('div', { id: 'ad-keys', class: 'card stack', 'aria-live': 'polite' }); sec.append(card); }
+  const msg = el('p', { class: 'muted small' });
+  const act = (fn, done) => async () => { try { await fn(); await loadAccountKeys(); $('#ad-keys-msg').replaceChildren(text('span', done, 'st-ok')); } catch (err) { msg.replaceChildren(text('span', err.message, 'st-failed')); } };
+  let d;
+  try { d = await getJSON('/api/security/webauthn'); } catch (err) { card.replaceChildren(text('h3', 'Your hardware keys'), text('p', err.message, 'st-failed')); return; }
+  const name = el('input', { type: 'text', placeholder: 'security key', 'aria-label': 'Name of the key', maxlength: '60' });
+  msg.id = 'ad-keys-msg';
+  const rows = d.keys.map((k) => el('li', { class: 'row wrap' }, text('span', k.name), text('span', fmtDate(k.created_at), 'muted small'),
+    button('Remove', act(() => adTouched(() => api(`/api/security/webauthn/${k.id}`, { method: 'DELETE' })), 'Removed.'), 'btn sm ghost')));
+  card.replaceChildren(text('h3', 'Your hardware keys'),
+    text('p', 'A key enrolled here signs you in at the sign-in page, and then releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost.', 'muted small'),
+    rows.length ? el('ul', { class: 'stack plain' }, ...rows) : text('p', 'None enrolled.', 'muted'),
+    el('div', { class: 'row wrap' }, name, button('Enroll a key', act(() => adEnrollKey(name.value.trim() || 'security key'), 'Enrolled.'), 'btn sm pri'),
+      d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', act(adTouchKey, 'Good for 5 minutes.'), 'btn sm') : ''),
+    msg);
+}
+
 bindAdminForms();
