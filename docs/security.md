@@ -269,6 +269,61 @@ Under `strict`, a controller whose own OpenSSH knows none of the post-quantum al
 
 **The security check** `ssh_pq_kex` fails a host whose sshd offers no post-quantum key exchange, or, under `strict`, still offers classical too, and names the `ssh-pq-kex` step; a re-converge plan stages it (`pq-only` under `strict`, `pq-first` under `prefer`) with a 10-minute rollback timer.
 
+## Crypto inventory
+
+By the owner's directive of 2026-12-03 (NSA CNSA 2.0, NIST IR 8547), StorageForge is post-quantum everywhere, and classical crypto is allowed in two forms only: an exception someone recorded, with who, when, why and until, or a place where no post-quantum option exists at all, listed with its reason. The crypto inventory is where that stays visible. It lists every place StorageForge uses public-key crypto, and the symmetric crypto beside it, with what each one uses now. See it under **Admin → Controller maintenance → Crypto inventory**, with `GET /api/crypto/inventory` (`security.view`, as the SSH key exchange policy), or with `storageforge-index crypto inventory [--json]`.
+
+It reads what the post-quantum parts record (the agent receiver, the key enclave, the signature verifiers, the SSH probes, the TLS groups host reports came with, the WireGuard readings) and decides nothing again itself. It opens no connection to a host: a host's key exchange is its last probe, and **Check now** or `crypto probe` makes a new one. The key enclave is asked only when one is running, within its usual three seconds; otherwise the rows say what is required and that it is not known now.
+
+Each row has one status:
+
+| Status | Means |
+| :--- | :--- |
+| `pq` | post-quantum only, or symmetric crypto with 256-bit keys (a quantum computer halves that at best) |
+| `hybrid` | classical and post-quantum together, so a flaw in either half alone opens nothing |
+| `classical-exception` | classical under a recorded exception; the row says who granted it, when, why and until when |
+| `classical-no-pq` | classical because no post-quantum option exists there yet; the row says why |
+| `needs-action` | classical that should not be; the row says what to do |
+
+The sections are: our channels (the agent tunnel, one row per agent still on the old tunnel, the key enclave channel), signatures (the deploy and agent signing keys and their ML-DSA-87 twins, every deploy runner and agent host with what it pinned, the SFNet directory, the three sets of release signers), SSH (the key exchange policy, this controller's ssh, every unexpired exception, each host's and device's last probe, each sshd that still offers classical key exchange under `strict`, and the counts of SSH keys, confirmed host keys and certificates), TLS (the proxy, the session you are looking from, each host's report group, the certificates), WireGuard (each SFNet pair and each other peer the readings show) and everything else, then the symmetric crypto.
+
+**Classical where no post-quantum option exists yet:**
+
+| Row | Why |
+| :--- | :--- |
+| Who is speaking on the agent tunnel and the enclave channel | Noise proves who is speaking with the static X25519 key (the agent's Ed25519 identity key used as X25519; the enclave's pinned key). The HFS extension adds ML-KEM-1024 to each session's secrecy, not to that proof, and Noise has no standard post-quantum static key yet. A recorded session stays sealed |
+| Signed scan payloads | made on the host with `ssh-keygen -Y sign`, and OpenSSH has no post-quantum signature yet |
+| Toolbox: operator-signed catalog entries | signed on the operator's machine with `ssh-keygen -Y sign`, likewise |
+| Packages and downloads from upstream | Docker's and the distributions' OpenPGP keys, Falco's key and minisign (Ed25519) are what the upstreams publish; StorageForge also pins a SHA-256 where it downloads a file itself |
+| SSH keys, host keys and the SSH CA | OpenSSH has no post-quantum signature algorithm yet; the key exchange is what protects recorded sessions |
+| Browser-facing certificates | no browser accepts a post-quantum certificate yet |
+| Hardware keys (WebAuthn, FIDO2) | authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator |
+| Nebula certificates | Nebula's certificates and handshake have no post-quantum option yet |
+| Tools StorageForge installs, reads or plans | age, OpenVPN's easy-rsa, SOPS, OpenBao, Kanidm and Beszel choose their own algorithms; StorageForge makes none of their keys |
+
+**What to do about each row that needs action:**
+
+| Row | What to do |
+| :--- | :--- |
+| Release signers (agent plugins and image, the Toolbox catalog, the key enclave image) | `python -m storageforge_index.pqsign keygen --out release.mldsa87`, add the printed `mldsa87` line beside the `ssh-ed25519` one in `agent/release_signers`, `catalog/release_signers` and the `STORAGEFORGE_ENCLAVE_SIGNERS` file, then sign again with both keys ([Post-quantum signatures](#post-quantum-signatures)). On a fresh install all three are here, since no release key is in them yet |
+| What an agent reports | a StorageForge change, not an operator's: each batch is signed with the agent's Ed25519 identity key alone, inside the hybrid tunnel, and both ends are StorageForge's. It stays on the list until the agent gets an ML-DSA-87 identity key beside it. Also on a fresh install |
+| A deploy runner or agent host with Ed25519 alone | set up deploy access again, or set the agent up again: it then pins the ML-DSA-87 key and is sent both signatures |
+| A signing key without its ML-DSA-87 twin | set up deploy access or an agent once: the twin is made then |
+| An agent on the old tunnel | install the new agent image on the host (Plugins → Save, Install, or Enroll again) |
+| The key enclave channel | rebuild the enclave image when the running one speaks an older protocol |
+| The SFNet directory | sign it again: one signed before post-quantum signatures carries Ed25519 alone |
+| The SSH policy is `prefer` | set it back to `strict`, with an exception for each machine that cannot offer post-quantum key exchange yet |
+| This controller's ssh | upgrade OpenSSH to 9.0 or later (the image has 10.6p1) |
+| A host or device offering classical key exchange only | upgrade OpenSSH on it (or run the `ssh-pq-kex` step), or grant it an exception with a reason |
+| A host or device not probed | **Check now**, or `storageforge-index crypto probe NAME [--device]` |
+| A host's sshd still offering classical key exchange | stage the `ssh-pq-kex` step on it |
+| The proxy, and hosts whose reports came with X25519 | upgrade OpenSSL (and curl) on those hosts to 3.5 or later; then set `STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf` and recreate the proxy ([TLS](#tls)) |
+| This session | use a browser with ML-KEM, and reach StorageForge through its proxy, which is the only thing that says which group a connection used |
+| An SFNet pair without its preshared key | run the SFNet plan with the vault unlocked, deploy it, then apply the controller |
+| A WireGuard peer without a preshared key | add the peer again with a preshared key (Toolbox → WireGuard → Add peer) and put it in the device's configuration |
+
+**No silent classical use.** A test reads the source of the app, its pages and plan steps, the Rust crates and the image scripts for the names of classical public-key primitives (Ed25519, X25519, ECDSA, ECDH, RSA, the NIST curves, Nebula, WebAuthn, OpenPGP, age, Diffie-Hellman, `ssh-keygen -t`) and fails on a file that names one no row accounts for. The list that maps each file to its row is data in `cryptoinventory.py`, so a new classical use cannot land without a row that says what it is and why.
+
 ## Bindings
 
 `key_bindings` maps a key to an exact host or IP, a glob (`*.tailnet.ts.net`) or a CIDR, with a user, port and allowed actions (`scan`, `checksum`, `deploy`). The most specific match wins: exact host, then glob, then longest prefix, then the lowest priority number. `vault resolve --host H` shows which key and user a host would get.

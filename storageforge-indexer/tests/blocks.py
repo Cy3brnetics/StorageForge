@@ -79,6 +79,7 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_wave_pqinventory.Guard',      # reads every source file of the app, the Rust crates and the image scripts
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys
     'test_wave_pqnet.LinkPsk',          # the link program, in bash, against a stand-in wg and ip

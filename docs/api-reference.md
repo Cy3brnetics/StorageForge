@@ -367,6 +367,7 @@ See [Post-quantum key exchange](security.md#post-quantum-key-exchange). Changing
 
 | Method | Path | Body | Needs |
 | :--- | :--- | :--- | :--- |
+| GET | `/api/crypto/inventory` | | the crypto inventory: `generated_at`, `summary` (`pq`, `hybrid`, `classical_exception`, `classical_no_pq`, `needs_action`) and `sections`, each `{key, title, rows}`; a row has `id`, `area`, `item`, `mechanism`, `status`, `detail`, `action` and, where it is about one, `host`, `device` or `peer`. It reads what is recorded and opens no connection to a host; `security.view`. See [Crypto inventory](security.md#crypto-inventory) |
 | GET | `/api/crypto/ssh` | | `policy`, `pq_kex`, `classical_kex`, what this controller's ssh offers (`controller`), every `exceptions` row (with `expired`), and `subjects`: each host's and device's state as below; `security.view` |
 | GET | `/api/crypto/ssh/host/<name>`, `/api/crypto/ssh/device/<name>` | | one host's or device's state: `status` (`pq`, `exception`, `refused`, `classical` or `unknown`), `kex`, `still_classical`, `exception`, and `offer`, the last probe (`offered`, `pq`, `classical`, `banner`, `probed_at`, `error`); 400 for a name StorageForge does not know; `hosts.view` or `devices.view` |
 | PUT 🔑 | `/api/crypto/ssh/policy` | `{"mode": "strict"\|"prefer"}` | `settings.manage` and step-up |

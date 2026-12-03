@@ -1,13 +1,14 @@
 """Web routes: post-quantum SSH key exchange (pqpolicy.py). Reading the policy, the exceptions and what each host offers takes security.view;
 one host's or device's line takes hosts.view or devices.view, as its page does. Changing the policy and granting or removing an exception
 take settings.manage, a fresh password and, for those who enrolled one, a touch on a hardware key, and each is in the audit log with its
-reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in."""
+reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. The crypto inventory
+(cryptoinventory.py) takes security.view, as the policy does: it reads what is recorded and opens no connection to a host."""
 from __future__ import annotations
 
-from flask import jsonify
+from flask import jsonify, request
 from flask_login import login_required
 
-from . import pqpolicy
+from . import cryptoinventory, pqpolicy, pqtls
 
 MAX_PROBE_ALL = 500
 
@@ -26,6 +27,11 @@ def register(web, ctx):
     @login_required
     def api_crypto_ssh():
         return jsonify(pqpolicy.overview(conn()))
+
+    @web.get('/api/crypto/inventory')
+    @login_required
+    def api_crypto_inventory():
+        return jsonify(cryptoinventory.inventory(conn(), request_tls=pqtls.of_request(request.environ, request.headers)))
 
     @web.get('/api/crypto/ssh/host/<name>')
     @login_required

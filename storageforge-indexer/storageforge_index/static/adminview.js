@@ -552,6 +552,10 @@ async function loadMaintenance() {
     const pq = await pqPolicyCard(loadMaintenance);
     if (pq) cards.push(pq);
   }
+  if (typeof cryptoInventoryCard === 'function') {        // every use of public-key crypto and its status (cryptoinventoryview.js)
+    const inv = await cryptoInventoryCard();
+    if (inv) cards.push(inv);
+  }
   if (can('logs.view') || can('audit.view')) {
     const qIn = el('input', { type: 'text', placeholder: 'Filter host or text…', 'aria-label': 'Filter operational log' });
     const list = el('ul', { class: 'list' });
