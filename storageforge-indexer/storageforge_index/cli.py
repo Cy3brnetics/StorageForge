@@ -412,7 +412,8 @@ def cmd_agent(args) -> int:
                 if not got.get('checked'):
                     print(f'{got["host"]}: not checked: {got.get("why")}')
                     return 1
-                print(f'{got["host"]}: ' + ('clean' if got['clean'] else f'{len(got["findings"])} finding(s)' + ('; the agent was wiped' if got.get('wiped') else '')))
+                said = 'clean' if got['clean'] else f'{len(got["findings"])} finding(s)' + ('; the agent was wiped' if got.get('wiped') else '')
+                print(f'{got["host"]}: {said}')
                 for f in got.get('findings') or []:
                     print(f'  {f}')
                 return 0 if got['clean'] else 1

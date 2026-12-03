@@ -146,12 +146,14 @@ def _health_reading(body: dict) -> dict:
         'memory': {k: _num(mem.get(k)) for k in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree') if _num(mem.get(k)) is not None},
         'pressure': {k: _num(pressure.get(k), 0, 100) for k in ('cpu', 'memory', 'io')},
         'md': [{'name': _word(m.get('name')), 'state': _word(m.get('state')), 'level': _word(m.get('level')), 'degraded': m.get('degraded') is True,
-                'action': _word(m.get('action')) or None, 'progress_pct': _num(m.get('progress_pct'), 0, 100)} for m in lists['md'] if isinstance(m, dict) and m.get('name')],
+                'action': _word(m.get('action')) or None, 'progress_pct': _num(m.get('progress_pct'), 0, 100)}
+               for m in lists['md'] if isinstance(m, dict) and m.get('name')],
         'zfs': [{'pool': _word(z.get('pool'), 256), 'state': _word(z.get('state')).upper()} for z in lists['zfs'] if isinstance(z, dict) and z.get('pool')],
         'btrfs': [{'uuid': _word(b.get('uuid')), 'label': _word(b.get('label'), 256), 'allocated': _num(b.get('allocated')), 'used': _num(b.get('used'))}
                   for b in lists['btrfs'] if isinstance(b, dict)],
-        'disks': [{'name': _word(d.get('name')), 'reads': _num(d.get('reads')), 'writes': _num(d.get('writes')), 'read_ms_per_io': _num(d.get('read_ms_per_io')),
-                   'write_ms_per_io': _num(d.get('write_ms_per_io')), 'busy_pct': _num(d.get('busy_pct'), 0, 1000)} for d in lists['disks'] if isinstance(d, dict)],
+        'disks': [{'name': _word(d.get('name')), 'reads': _num(d.get('reads')), 'writes': _num(d.get('writes')),
+                   'read_ms_per_io': _num(d.get('read_ms_per_io')), 'write_ms_per_io': _num(d.get('write_ms_per_io')),
+                   'busy_pct': _num(d.get('busy_pct'), 0, 1000)} for d in lists['disks'] if isinstance(d, dict)],
         'uptime': _num(body.get('uptime')),
         'cpu_busy_pct': _num(body.get('cpu_busy_pct'), 0, 100),
     }
@@ -241,7 +243,8 @@ def ssh_said(conn: Conn, host: str, now: float | None = None) -> dict | None:
     """What the host's agent last said of SSH, from its health plugin, if it said it recently: {'process', 'listening', 'read'}. A reading
     still waiting in agent_records, or the one take_health and take_ssh kept, whichever came last."""
     now = int(now or time.time())
-    rows = conn.all("""SELECT kind, body_json, received_at FROM agent_records WHERE host = :h AND plugin = 'health' AND kind IN ('health', 'ssh') AND received_at >= :t
+    rows = conn.all("""SELECT kind, body_json, received_at FROM agent_records
+                       WHERE host = :h AND plugin = 'health' AND kind IN ('health', 'ssh') AND received_at >= :t
                        ORDER BY record_id DESC LIMIT 1""", {'h': host, 't': now - HEALTH_FRESH_SECS})
     saved = _health_saved(conn, host)
     kept_at = saved.get('ssh_at') or 0

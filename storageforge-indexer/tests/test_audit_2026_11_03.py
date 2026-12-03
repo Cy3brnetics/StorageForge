@@ -217,6 +217,10 @@ class EveryWayToAHold(Accounts):
     ENDS = {('security', 'apply_hold'), ('secplus', 'freeze'), ('security', 'brake')}     # the three things that sign a script holding snapshots on a host
     # Code that runs later, on what a route saved: a call graph cannot see these, so each is named with what it reads
     FEEDS = {('secplus', 'tick'): {('secplus', 'save_policy')}, ('secplus', 'run_actions'): {('secplus', 'save_playbook')}}
+    # The agent's ingest thread, which no route starts: what an agent reports may pull the brake there (agentaction.drop_client and
+    # freeze_path, behind the second-witness gate). Each is reached only by its own module's name, since their bare names (take, run)
+    # are those of half the code base and would lead every route there.
+    EXACT = {('agentplugins', 'take'), ('agentingest', 'run')}
 
     def setUp(self):
         super().setUp()
@@ -255,7 +259,7 @@ class EveryWayToAHold(Accounts):
         graph, reached = self.graph(), set(ends)
 
         def hits(u):
-            return u in reached or (u[0] is None and not u[1].startswith('__') and any(r[1] == u[1] for r in reached))
+            return u in reached or (u[0] is None and not u[1].startswith('__') and any(r[1] == u[1] and r not in self.EXACT for r in reached))
         while True:
             more = {f for f, used in graph.items() if f not in reached and any(hits(u) for u in used)}
             more |= {w for f, writers in self.FEEDS.items() if f in reached for w in writers} - reached
