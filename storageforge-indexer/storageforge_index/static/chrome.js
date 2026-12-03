@@ -166,6 +166,26 @@ function hlDeviceLinkEl(host, kind, name) {
   return q ? hlLinkEl(host, 'Logs', { q, small: true }) : null;
 }
 
+/* What this session's connection used for its key exchange, from /api/me's tls (pqtls.py): post-quantum, classical, or not known when
+   the request did not come through the proxy. Words always, the colour only follows them. */
+const SF_TLS = {
+  'post-quantum': ['tls-pq', 'Post-quantum connection'],
+  classical: ['tls-classical', 'Classical key exchange'],
+  unknown: ['tls-unknown', 'Key exchange not known'],
+};
+function sfTlsBadgeInfo(tls) {
+  const t = tls && typeof tls === 'object' ? tls : {};
+  const [cls, label] = SF_TLS[t.kind] || SF_TLS.unknown;
+  const why = t.kind === 'classical' ? 'This browser did not offer a post-quantum group: a newer browser protects the session against later decryption.'
+    : t.kind === 'post-quantum' ? 'The key exchange mixes ML-KEM with a classical curve, so recorded traffic stays safe from a future quantum computer.'
+      : 'Only the proxy can say which key exchange a connection used.';
+  return { cls, label, title: `${typeof t.text === 'string' && t.text ? t.text : label}. ${why}` };
+}
+function sfTlsBadge(tls) {
+  const info = sfTlsBadgeInfo(tls);
+  return sfNode('span', { id: 'sf-tls', class: `sf-tls ${info.cls}`, title: info.title, role: 'status' }, info.label);
+}
+
 /* A single sidebar for all workspaces. Each page supplies its own middle section in the HTML. */
 async function sfMountSidebar(sidebar) {
   const here = sidebar.dataset.here;
@@ -224,6 +244,7 @@ async function sfMountSidebar(sidebar) {
   renderLinks(links);
   lock.textContent = me.username ? `Sign out ${me.username}` : 'Sign out';
   setSite(me.site || '');
+  account.before(sfTlsBadge(me.tls));
   try {
     if (!main) sessionStorage.setItem('sf.sidebar.links', JSON.stringify({ user: me.username || '', site: me.site || '', links }));
   } catch { /* storage blocked */ }

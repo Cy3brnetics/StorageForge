@@ -135,6 +135,9 @@ services:
       context: .
       target: proxy
     image: storageforge-proxy:0.6.11
+    # nginx.conf: TLS 1.3, hybrid post-quantum key exchange first and X25519 last, for hosts whose curl has no hybrid group.
+    # STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf refuses every client that cannot do post-quantum (docs/operations.md)
+    command: ["-c", "/etc/nginx/${STORAGEFORGE_PROXY_CONF:-nginx.conf}"]
     restart: unless-stopped
     depends_on:
       storageforge: { condition: service_healthy }

@@ -203,6 +203,25 @@ COPY docker/tailscale/entrypoint.sh /usr/local/bin/storageforge-tailscale
 RUN ["/usr/bin/tailscale", "version"]
 ENTRYPOINT ["/usr/local/bin/storageforge-tailscale"]
 
+# ── proxy-check: both proxy configurations through nginx -t, with the nginx just built, before the proxy stage takes them. The
+# proxy stage has no shell, and its certificate is in /run/secrets only at runtime, so the check runs here against a throwaway
+# certificate made for it and thrown away with this stage. The proxy stage copies the configurations from /ok, which only a check
+# that passed fills: a group name the OpenSSL here does not know, or any other mistake, fails the build.
+FROM nginx AS proxy-check
+RUN apk add --no-cache openssl \
+ && echo 'nginx:x:101:' >> /etc/group \
+ && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
+COPY docker/nginx.conf docker/nginx-pq-only.conf docker/nginx-http.conf /check/
+RUN cd /check \
+ && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=proxy-check \
+        -keyout /check/key.pem -out /check/cert.pem 2>/dev/null \
+ && sed -e 's#/run/secrets/tls_cert#/check/cert.pem#' -e 's#/run/secrets/tls_key#/check/key.pem#' nginx-http.conf > /check/try-http.conf \
+ && for c in nginx.conf nginx-pq-only.conf; do \
+      sed 's#include nginx-http.conf;#include try-http.conf;#' "$c" > "/check/try-$c" \
+      && /out/usr/bin/nginx -e /dev/stderr -t -c "/check/try-$c" || exit 1; \
+    done \
+ && install -d /ok && cp nginx.conf nginx-pq-only.conf nginx-http.conf /ok/
+
 # ── proxy: nginx with its config inside, so a deploy does not need the repo's files on the Docker host ─
 FROM ${BASE_IMAGE} AS proxy
 # uid 101 is the one docker-compose.yml and init-volumes.sh already give the TLS files and the /tmp tmpfs to.
@@ -221,7 +240,8 @@ RUN apk add --no-cache so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
 # The apk database stays as the record scanners read.
 COPY --from=nginx /out/ /
 RUN ["/usr/bin/nginx", "-V"]
-COPY docker/nginx.conf /etc/nginx/nginx.conf
+# nginx.conf (post-quantum first) is the default; docker-compose.yml's command picks nginx-pq-only.conf with STORAGEFORGE_PROXY_CONF
+COPY --from=proxy-check /ok/ /etc/nginx/
 EXPOSE 8443
 STOPSIGNAL SIGQUIT
 USER 101:101

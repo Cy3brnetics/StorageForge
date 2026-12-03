@@ -4,7 +4,7 @@ from __future__ import annotations
 from flask import Response, jsonify, request
 from flask_login import current_user, login_required
 
-from . import alerts, deploy, scheduler
+from . import alerts, deploy, pqtls, scheduler
 
 
 def register(web, ctx):
@@ -217,6 +217,7 @@ def register(web, ctx):
         if int(body.get('schedule_id') or 0) != sched['schedule_id']:
             return jsonify(error='token does not match schedule_id'), 403
         res = scheduler.ingest_report(conn(), body, f'report:{request.remote_addr}'[:60])
+        pqtls.record_host(conn(), sched['host'], pqtls.of_request(request.environ, request.headers), 'scheduler')   # the group its curl used
         if res.get('auto_rescan'):
             core.enqueue(sched['host'], 'scheduler')
         core.alerts_wake.set()
