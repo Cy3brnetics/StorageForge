@@ -50,7 +50,7 @@ def sample_params(spec, path='/srv/data', text='note'):
                'port': '8080', 'ports': '445,139', 'cidr': '10.0.0.0/24', 'cidrs': '10.0.0.0/24,10.0.1.0/24', 'iface': 'eth0', 'sysctl': 'fs.protected_hardlinks', 'word': 'yes',
                'wgkey': 'a' * 43 + '=', 'image': 'nginx:1', 'publish': '127.0.0.1:8080:80/tcp', 'binds': '/srv/a:/data', 'lines': text, 'vmname': 'vm1', 'url': 'https://x.example/a.qcow2', 'sha': 'a' * 64, 'sizes': '10',
                'pubkey': 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl', 'names': 'vim',
-               'dhcprange': '10.0.0.100-10.0.0.200', 'vmdisks': 'vda:virtio:qcow2:vm1-vda.qcow2', 'vmnics': 'network=default:virtio:new', 'osinfo': 'debian12', 'unit': 'nginx.service', 'endpoint': '10.0.0.5:51820', 'ipv4': '10.0.0.5', 'zfs-snapshot': 'tank/data@s1', 'secret': 'some-secret', 'vmid': '101', 'xouuid': 'b7569d99-30f8-178a-7d94-801de3e29b5b', 'truenasvm': 'web01', 'dockersize': '10m', 'httpsurls': 'https://m.example', 'pveip': '10.0.0.5/24', 'pvetemplate': 'debian-13.tar.zst', 'pveiso': 'local:iso/a.iso', 'cloudinit': '', 'tvalues': '', 'job': ''}[f['kind']]
+               'dhcprange': '10.0.0.100-10.0.0.200', 'vmdisks': 'vda:virtio:qcow2:vm1-vda.qcow2', 'vmnics': 'network=default:virtio:new', 'osinfo': 'debian12', 'unit': 'nginx.service', 'endpoint': '10.0.0.5:51820', 'ipv4': '10.0.0.5', 'zfs-snapshot': 'tank/data@s1', 'secret': 'some-secret', 'vmid': '101', 'xouuid': 'b7569d99-30f8-178a-7d94-801de3e29b5b', 'truenasvm': 'web01', 'dockersize': '10m', 'httpsurls': 'https://m.example', 'pveip': '10.0.0.5/24', 'pvetemplate': 'debian-13.tar.zst', 'pveiso': 'local:iso/a.iso', 'cloudinit': '', 'tvalues': '', 'job': '', 'epoch': '1700000000', 'pbsns': 'prod'}[f['kind']]
               for f in spec['fields']}
     if spec.get('confirm_of') and not params.get('device') and not params.get('devices'):
         params['confirm'] = params[spec['confirm_of']]       # typed again: the field it names (tool-data-remove: the tool)
@@ -614,7 +614,15 @@ class ChangePlanTests(DBCase):
         for kind in kinds:
             with self.subTest(kind):
                 plan = {'name': 'p', 'tasks': [{'type': kind, 'host': 'nas', 'params': sample_params(changes.TYPES[kind])}]}
-                tasks = yaml.load(changes.ansible(self.conn, plan), Loader)[0]['tasks']
+                book = changes.ansible(self.conn, plan)
+                if kind in changes.CONTROLLER:
+                    # a controller step (a platform API action) runs in StorageForge, never in a playbook: the export names it in the
+                    # header and holds no task for it, so nothing destructive can run from a plain ansible-playbook
+                    self.assertIn('runs in the StorageForge controller', book)
+                    self.assertIn(changes.title(changes.normalize(plan)['tasks'][0]), book)
+                    self.assertFalse(yaml.load(book, Loader))
+                    continue
+                tasks = yaml.load(book, Loader)[0]['tasks']
                 self.assertTrue(tasks)
                 for t in tasks:
                     when = t.get('when')
