@@ -82,6 +82,19 @@ A **measurement** is a read-only signed run. It happens when you ask, and every 
 6. **Firewall:** list machines that must never be cut off. Deploy again so hosts get the list.
 7. When a few weeks show no false alarms, consider arming it.
 
+## The clean room
+
+**Overview → Clean room**, on a host with an incident, mounts a snapshot read-only, with no programs or devices, where no share reaches it. **Sweep it** runs ClamAV and YARA over it. **Take it down** stops whatever was booted, deletes its overlays, and unmounts it.
+
+It can also boot a workload against the snapshot, cut off from the network. The table of affected workloads has a **Boot in clean room** button for each one the clean room can boot; it fills in **Boot** and **Image or VM**, and nothing starts until you press **Mount it, and boot what is chosen**.
+
+| Boot | What starts |
+| :--- | :--- |
+| A container image | The image with its own command, as `sf-cleanroom-<hash>`: no network, its root read-only, `/tmp` and `/run` in memory, and the snapshot read-only at `/cleanroom`. A container that stops within a few seconds is reported with its last lines and removed |
+| A libvirt VM | A transient copy of the VM, as `sf-cleanroom-<hash>`, with no network interface and no passed-through device. Each disk is a qcow2 overlay over that disk's copy in the snapshot, so the VM writes to the overlay and never to the snapshot or the real disk. The snapshot is shared with the guest as virtiofs tag `cleanroom` |
+
+There is one clean room per mount point, and `<hash>` comes from that mount point, so taking it down finds what an earlier run started. A VM boots only from a ZFS snapshot of the dataset its disk files are on: a disk outside that dataset, on a child dataset, or not a file (a zvol, LVM, a pool volume) stops the boot rather than booting from a live disk. It needs `virsh`, `qemu-img`, `python3` and `virtiofsd` on the host. Incus, LXC and Proxmox guests are not booted.
+
 ## Releasing a hold
 
 | Situation | What happens |
@@ -96,6 +109,7 @@ A **measurement** is a read-only signed run. It happens when you ask, and every 
 ## Things worth knowing
 
 - **A waiver hides a finding from the count, with a reason, a name and an end date.** It still shows, and when it ends the finding counts again.
+- **A preset or your own profile changes the baseline script too.** A control it drops is waived in the script that is downloaded and in **Set the baseline**, and a control it adds is checked.
 - **The targets are ours.** No standard sets a Lynis score or a number of hold days. Those are StorageForge's suggestions, and your own profile can change them.
 - **Identity is sampled.** It sees what is connected at that moment, each minute, and nothing that came and went between. It cannot see how much was read: that takes per-file auditing. Samba's `vfs_full_audit` gives an off-hours reading where it is on; nothing does it for other services. It writes down who connected from where on the host, so it starts off.
 - **Falco sees one event at a time.** "Many renames fast" cannot be a Falco rule: that is what the change rate between scans is for. Only named fields of an alert are read: its output text can hold a command line.

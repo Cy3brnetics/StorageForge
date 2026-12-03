@@ -1617,8 +1617,8 @@ def compliance_status(conn: Conn, host: str, profile: str | None = None) -> dict
 def compliance_init(db, conn: Conn, body: dict, actor: str) -> dict:
     """Sets the baseline this script can verify. The score moves when a measurement sees the result, not because this ran."""
     host, mode, profile = known_host(conn, body.get('host')), _mode(body), str(body.get('profile') or 'cis-l2')
-    _secplus().std_for(conn, profile)
-    res, out = _act(db, host, sx.compliance_script(profile, host), mode, f'compliance:{profile}', actor, None, 900)
+    std = _secplus().std_for(conn, profile)
+    res, out = _act(db, host, sx.compliance_script(profile, host, std), mode, f'compliance:{profile}', actor, None, 900)
     out.update(host=host, profile=profile)
     if res and mode == 'apply' and out['ok']:
         alerts.set_setting(conn, profile_key(host), profile, actor)
@@ -1675,14 +1675,16 @@ def blast_radius(conn: Conn, host: str, at: int | None = None) -> dict:
                                                 WHERE lower(h.hostname) = lower(:h) AND m.scan_state = 'indexed' ORDER BY m.mount_point""", {'h': name})]
     affected = []
     seen_wl = set()
+    # Each entry says what the clean room needs to boot it: the image of a container, the name of a libvirt VM.
     for w in workloads.listing(conn, host=name).get('workloads') or []:
-        wpaths = [str(p) for p in (w.get('paths') or w.get('mounts') or []) if p]
+        # a workload's mounts are {kind, source, dest, ...}: a container's bind mounts, a VM's disk files
+        wpaths = [p for p in (str((m.get('source') or '') if isinstance(m, dict) else m) for m in (w.get('paths') or w.get('mounts') or [])) if p]
         matched = [p for p in wpaths if any(p == mp or p.startswith(mp.rstrip('/') + '/') for mp in indexed_mounts)]
         if matched or not wpaths:
             key = (w.get('kind') or '', w.get('name') or '')
             if key not in seen_wl:
                 seen_wl.add(key)
-                affected.append({'name': w.get('name'), 'kind': w.get('kind'), 'paths': matched or wpaths[:5]})
+                affected.append({'name': w.get('name'), 'kind': w.get('kind'), 'runtime': w.get('runtime'), 'image': w.get('image') or None, 'paths': matched or wpaths[:5]})
     for c in workloads.containers_of(conn, name):
         cname = c.get('name') or c.get('Name')
         if not cname or ('container', cname) in seen_wl:
@@ -1691,7 +1693,7 @@ def blast_radius(conn: Conn, host: str, at: int | None = None) -> dict:
         matched = [p for p in cpaths if p and any(p == mp or p.startswith(mp.rstrip('/') + '/') for mp in indexed_mounts)]
         if matched:
             seen_wl.add(('container', cname))
-            affected.append({'name': cname, 'kind': 'container', 'paths': matched})
+            affected.append({'name': cname, 'kind': 'container', 'runtime': None, 'image': c.get('image') or c.get('Image') or None, 'paths': matched})
     out['affected_workloads'] = affected[:50]
     scans = [s for s in _latest_scans(conn, name, 100) if s['at'] >= at]
     hold = next((h for h in hold_rows(conn, name) if h['verified_at'] and h['created_at'] <= at and h['status'] != 'released'), None)
@@ -1725,14 +1727,19 @@ def clean_room(db, conn: Conn, body: dict, actor: str) -> dict:
     if boot_kind not in ('', 'container', 'vm'):
         raise ValueError('boot_kind must be container or vm')
     if boot_kind:
-        if not boot_target or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', boot_target):
+        if not boot_target or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}', boot_target):      # an image may be pinned by digest
             raise ValueError('boot_target must name a valid image or VM')
     script = sx.cleanroom_script(snapshot, mount, boot_kind=boot_kind, boot_target=boot_target)
     if mode == 'preview':
         return {'ok': True, 'mode': mode, 'host': host, 'script': script, **({'boot_kind': boot_kind, 'boot_target': boot_target} if boot_kind else {})}
     args = ['--remove'] if body.get('remove') is True else ['--apply'] if mode == 'apply' else []
     res = _run(db, host, script, args, ref=f'cleanroom:{snapshot}'[:200], mode=mode, actor=actor, timeout=180)
-    return {**_result(res, mode), 'host': host, 'snapshot': snapshot, 'mount': mount, **({'boot_kind': boot_kind, 'boot_target': boot_target} if boot_kind else {})}
+    out = {**_result(res, mode), 'host': host, 'snapshot': snapshot, 'mount': mount, **({'boot_kind': boot_kind, 'boot_target': boot_target} if boot_kind else {})}
+    # printed only once the container or VM was seen running, so this is what is up, under the name --remove takes down
+    booted = re.search(r'^CLEANROOM_WORKLOAD (container|vm) (\S+) (sf-cleanroom-[0-9a-f]{12})$', out['output'], re.M)
+    if booted:
+        out['booted'] = {'kind': booted[1], 'target': booted[2], 'name': booted[3]}
+    return out
 
 
 # ── the whole picture ────────────────────────────────────────────────
