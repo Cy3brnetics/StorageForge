@@ -313,9 +313,12 @@ def after_measure(conn: Conn, host: str, data: dict, at: int):
     # One plan for one drift: the same checks failing at the next measurement keep the plan already staged, and new ones get another.
     plan = was.get('plan_id') if new and new == was.get('new') else None
     if new and plan is None and (alerts.get_setting(conn, RECONVERGE_AUTO + host) or {}).get('enabled'):
-        tasks, _ = reconverge_tasks(conn, host, profile, only=set(new))
-        if tasks:
-            plan = stage_plan(conn, f'Re-converge drift: {host}'[:80], tasks, 'system:reconverge')
+        try:
+            tasks, _ = reconverge_tasks(conn, host, profile, only=set(new))
+            if tasks:
+                plan = stage_plan(conn, f'Re-converge drift: {host}'[:80], tasks, 'system:reconverge')
+        except (ValueError, LookupError):     # a plan that cannot be made must not cost the measurement its drift record
+            errlog.trace()
     alerts.set_setting(conn, DRIFT + host, {'profile': profile, 'baseline': sorted((set(was.get('baseline') or []) - set(healed))), 'new': new, 'at': at,
                                             **({'plan_id': plan} if plan else {})}, 'measure')
 
