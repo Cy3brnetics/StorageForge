@@ -432,10 +432,22 @@ def _check_save(conn: Conn, body: dict, s: dict):
     if s['config']['user'] != 'root' and s['task_type'] != 'command':
         raise ValueError('only a command can run as another user: tasks, plans and shares need root')
     try:
+        _no_backup_steps(conn, s)
         check_target(conn, s)
         s['task_ref'] = _ref_to_id(conn, s)
     except LookupError as exc:
         raise ValueError(str(exc)) from None
+
+
+def _no_backup_steps(conn: Conn, s: dict):
+    """A Moves plan's backup steps need their repository key from the vault, so its script skips them and still ends 'done':
+    a schedule of it would report success while backing up nothing. They run as jobs on their own timers instead."""
+    if s['task_type'] != 'move':
+        return
+    steps = moves.get_plan(conn, _plan_id(conn, 'move_plans', s['task_ref'])).get('steps') or []
+    if any(st.get('method') == 'backup' for st in steps):
+        raise ValueError('this move plan has backup steps, which run as jobs on their own timers: deploy the plan from '
+                         'Moves and its backups run there; a schedule of it would skip them')
 
 
 def _ref_to_id(conn: Conn, s: dict) -> str:

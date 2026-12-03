@@ -19,7 +19,7 @@ try:
     import dbfactory
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory
-from storageforge_index import cli, deploy, preflight, receiving, scheduler, vault
+from storageforge_index import cli, deploy, moves, preflight, receiving, scheduler, vault
 from storageforge_index.db import Database
 
 SECRET = 'wave plans tests secret, thrown away with its database'
@@ -142,6 +142,42 @@ class ScheduleRunCommand(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('set up deploy access first on: nas01', err)
         self.assertEqual(calls, [])
+
+
+
+try:
+    from test_backup_jobs import Base as BackupBase
+    from test_backup_step import step as backup_step
+except ImportError:
+    from tests.test_backup_jobs import Base as BackupBase
+    from tests.test_backup_step import step as backup_step
+
+
+class MoveScheduleWithBackups(BackupBase):
+    """A Moves plan's backup steps are skipped by its script, which still ends 'done': a schedule of it would back up nothing and
+    report success. The scheduler refuses one at save, for a local and a host-kind repository, and keeps taking other move plans."""
+
+    def schedule(self, pid, host='nas01'):
+        return scheduler.create_schedule(self.conn, {'name': f'move-{pid}-{host}', 'host': host, 'cron_expr': '0 3 * * *',
+                                                     'task_type': 'move', 'task_ref': str(pid)}, 'test')
+
+    def test_backup_steps_are_refused_and_a_copy_plan_is_taken(self):
+        for kind in ('local', 'host'):
+            pid = self.save(backup_step(kind=kind))['id']
+            for host in ('nas01', 'backup01'):
+                with self.assertRaisesRegex(ValueError, 'backup steps, which run as jobs'):
+                    self.schedule(pid, host)
+        mixed = self.save({'method': 'copy', 'src': {'host': 'nas01', 'path': '/srv/photos'}, 'dst': {'host': 'nas01', 'path': '/mnt/backup/copy'}},
+                          backup_step())['id']
+        with self.assertRaisesRegex(ValueError, 'backup steps'):
+            self.schedule(mixed)
+        copy = self.save({'method': 'copy', 'src': {'host': 'nas01', 'path': '/srv/photos'}, 'dst': {'host': 'nas01', 'path': '/mnt/backup/copy'}})['id']
+        made, _ = self.schedule(copy)
+        self.assertEqual(made['task_ref'], str(copy))
+        # the picker greys out what the server refuses
+        listed = {p['id']: p['methods'] for p in moves.list_plans(self.conn)}
+        self.assertIn('backup', listed[mixed])
+        self.assertEqual(listed[copy], ['copy'])
 
 
 if __name__ == '__main__':
