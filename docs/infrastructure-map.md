@@ -112,6 +112,9 @@ Then **Stage in Changes**, where it is an ordinary step with a Report and an App
 | :--- | :--- |
 | `fw-rule` | A rule in whichever firewall the host runs, so that firewall still lists it. `forward` is for published ports: it goes in `DOCKER-USER` |
 | `fw-fence` | Only these clients may reach these ports, in a table ahead of any other firewall |
+| `fw-nat` | An IPv4 port forward (`dstnat`) or source NAT (`srcnat`), matched by protocol, port, interface, addresses and address lists. One file per rule, loaded whole into nftables or iptables and again at boot. See [network devices](network-devices.md#changing-a-device) |
+| `fw-set` | Add an address, network or range to an address list, or take it off: an IPv4 and an IPv6 set that `fw-nat` and `fw-list` match on |
+| `fw-list` | Drop what comes in from, or goes to, an address list, ahead of `fw-rule`'s rules. Forward matches the port a container was published on |
 | `net-bridge`, `net-vlan`, `net-mtu` | With NetworkManager or systemd-networkd |
 | `net-bond` | A bond over interfaces, in a mode you choose (`active-backup` if empty; `802.3ad` needs the switch set up for LACP), with an address or DHCP. See [networks](#networks-in-the-hosts-own-files) |
 | `net-address` | Give an interface an address, or take one off. An address another file sets is not taken off: the step names the file |
