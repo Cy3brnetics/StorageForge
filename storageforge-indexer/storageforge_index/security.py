@@ -16,6 +16,7 @@ See docs/ransomware-defense.md for what this does and does not protect against.
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import ipaddress
 import json
@@ -312,6 +313,59 @@ def _parse_lynis(lines: list[str]) -> dict | None:
     return out
 
 
+def _parse_btrfs_snapshots(lines: list[str]) -> list[dict]:
+    """[{path, parent, created}] from 'sec snapshots_btrfs', newest last. btrfs prints a subvolume's path from the top of its
+    filesystem; the mounts say where that top is seen from (FSROOT), so a path becomes absolute through the mount that holds it.
+    A snapshot or parent that no mount reaches has no absolute path, and is left out or left without a parent."""
+    mounts: dict[str, list[tuple[str, str]]] = {}
+    subvols: dict[tuple[str, str], str] = {}
+    snaps = []
+    for line in lines:
+        f = line.split('\t')
+        if len(f) != 4:
+            continue
+        if f[0] == 'm':
+            target, fsroot = _b64text(f[2]), _b64text(f[3])
+            if target and fsroot:
+                mounts.setdefault(f[1], []).append((target, fsroot))
+            continue
+        rel = _b64text(f[2])
+        uid = re.search(r'(?<![\w])uuid (\S+)', f[3])
+        if rel is None or f[0] not in ('v', 's'):
+            continue
+        if f[0] == 'v':
+            if uid:
+                subvols[(f[1], uid[1])] = rel
+            continue
+        parent = re.search(r'\bparent_uuid (\S+)', f[3])
+        otime = re.search(r'\botime (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', f[3])
+        snaps.append((f[1], rel, parent[1] if parent and parent[1] != '-' else None, otime[1] if otime else None))
+
+    def place(fs: str, rel: str) -> str | None:
+        p = '/' + rel.lstrip('/')
+        best = None
+        for target, fsroot in mounts.get(fs, []):
+            fr = fsroot.rstrip('/')
+            if (p == fr or p.startswith(fr + '/')) and (best is None or len(fr) > len(best[1])):
+                best = (target, fr)
+        return ((best[0].rstrip('/') + p[len(best[1]):]) or '/') if best else None
+
+    out = []
+    for fs, rel, parent_uuid, otime in snaps:
+        path = place(fs, rel)
+        if not path or '\n' in path:
+            continue
+        parent_rel = subvols.get((fs, parent_uuid)) if parent_uuid else None
+        created = None
+        if otime:
+            try:
+                created = int(calendar.timegm(time.strptime(otime, '%Y-%m-%d %H:%M:%S')))      # the host's local time: good for order, not for a clock
+            except ValueError:
+                created = None
+        out.append({'path': path, 'parent': place(fs, parent_rel) if parent_rel is not None else None, 'created': created})
+    return out[-1000:]
+
+
 def parse_measure(text: str) -> dict | None:
     """One reading of a host. None unless the script ran to its end. Nothing is filled in: absent stays absent."""
     s = _sections(text)
@@ -389,6 +443,7 @@ def parse_measure(text: str) -> dict | None:
         'shadow_copy2_shares': _int((s.get('samba') or [None])[0]),
         'audit_rules': [clean_text(x, 300) for x in s.get('audit_rules', [])[:60]],
         'snapshots': [x.strip() for x in s.get('snapshots', [])[-500:] if ZFS_SNAP_RE.fullmatch(x.strip())],
+        'btrfs_snapshots': _parse_btrfs_snapshots(s.get('snapshots_btrfs', [])),
         'sessions': _secplus().parse_sessions(s.get('sessions', [])),
         'falco_alerts': _secplus().parse_falco(s.get('falco_alerts', [])),
         'threats': _secplus().parse_threats(s.get('threats', [])),
@@ -1617,8 +1672,8 @@ def compliance_status(conn: Conn, host: str, profile: str | None = None) -> dict
 def compliance_init(db, conn: Conn, body: dict, actor: str) -> dict:
     """Sets the baseline this script can verify. The score moves when a measurement sees the result, not because this ran."""
     host, mode, profile = known_host(conn, body.get('host')), _mode(body), str(body.get('profile') or 'cis-l2')
-    _secplus().std_for(conn, profile)
-    res, out = _act(db, host, sx.compliance_script(profile, host), mode, f'compliance:{profile}', actor, None, 900)
+    std = _secplus().std_for(conn, profile)
+    res, out = _act(db, host, sx.compliance_script(profile, host, std), mode, f'compliance:{profile}', actor, None, 900)
     out.update(host=host, profile=profile)
     if res and mode == 'apply' and out['ok']:
         alerts.set_setting(conn, profile_key(host), profile, actor)
@@ -1675,14 +1730,16 @@ def blast_radius(conn: Conn, host: str, at: int | None = None) -> dict:
                                                 WHERE lower(h.hostname) = lower(:h) AND m.scan_state = 'indexed' ORDER BY m.mount_point""", {'h': name})]
     affected = []
     seen_wl = set()
+    # Each entry says what the clean room needs to boot it: the image of a container, the name of a libvirt VM.
     for w in workloads.listing(conn, host=name).get('workloads') or []:
-        wpaths = [str(p) for p in (w.get('paths') or w.get('mounts') or []) if p]
+        # a workload's mounts are {kind, source, dest, ...}: a container's bind mounts, a VM's disk files
+        wpaths = [p for p in (str((m.get('source') or '') if isinstance(m, dict) else m) for m in (w.get('paths') or w.get('mounts') or [])) if p]
         matched = [p for p in wpaths if any(p == mp or p.startswith(mp.rstrip('/') + '/') for mp in indexed_mounts)]
         if matched or not wpaths:
             key = (w.get('kind') or '', w.get('name') or '')
             if key not in seen_wl:
                 seen_wl.add(key)
-                affected.append({'name': w.get('name'), 'kind': w.get('kind'), 'paths': matched or wpaths[:5]})
+                affected.append({'name': w.get('name'), 'kind': w.get('kind'), 'runtime': w.get('runtime'), 'image': w.get('image') or None, 'paths': matched or wpaths[:5]})
     for c in workloads.containers_of(conn, name):
         cname = c.get('name') or c.get('Name')
         if not cname or ('container', cname) in seen_wl:
@@ -1691,7 +1748,7 @@ def blast_radius(conn: Conn, host: str, at: int | None = None) -> dict:
         matched = [p for p in cpaths if p and any(p == mp or p.startswith(mp.rstrip('/') + '/') for mp in indexed_mounts)]
         if matched:
             seen_wl.add(('container', cname))
-            affected.append({'name': cname, 'kind': 'container', 'paths': matched})
+            affected.append({'name': cname, 'kind': 'container', 'runtime': None, 'image': c.get('image') or c.get('Image') or None, 'paths': matched})
     out['affected_workloads'] = affected[:50]
     scans = [s for s in _latest_scans(conn, name, 100) if s['at'] >= at]
     hold = next((h for h in hold_rows(conn, name) if h['verified_at'] and h['created_at'] <= at and h['status'] != 'released'), None)
@@ -1725,14 +1782,19 @@ def clean_room(db, conn: Conn, body: dict, actor: str) -> dict:
     if boot_kind not in ('', 'container', 'vm'):
         raise ValueError('boot_kind must be container or vm')
     if boot_kind:
-        if not boot_target or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', boot_target):
+        if not boot_target or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}', boot_target):      # an image may be pinned by digest
             raise ValueError('boot_target must name a valid image or VM')
     script = sx.cleanroom_script(snapshot, mount, boot_kind=boot_kind, boot_target=boot_target)
     if mode == 'preview':
         return {'ok': True, 'mode': mode, 'host': host, 'script': script, **({'boot_kind': boot_kind, 'boot_target': boot_target} if boot_kind else {})}
     args = ['--remove'] if body.get('remove') is True else ['--apply'] if mode == 'apply' else []
     res = _run(db, host, script, args, ref=f'cleanroom:{snapshot}'[:200], mode=mode, actor=actor, timeout=180)
-    return {**_result(res, mode), 'host': host, 'snapshot': snapshot, 'mount': mount, **({'boot_kind': boot_kind, 'boot_target': boot_target} if boot_kind else {})}
+    out = {**_result(res, mode), 'host': host, 'snapshot': snapshot, 'mount': mount, **({'boot_kind': boot_kind, 'boot_target': boot_target} if boot_kind else {})}
+    # printed only once the container or VM was seen running, so this is what is up, under the name --remove takes down
+    booted = re.search(r'^CLEANROOM_WORKLOAD (container|vm) (\S+) (sf-cleanroom-[0-9a-f]{12})$', out['output'], re.M)
+    if booted:
+        out['booted'] = {'kind': booted[1], 'target': booted[2], 'name': booted[3]}
+    return out
 
 
 # ── the whole picture ────────────────────────────────────────────────

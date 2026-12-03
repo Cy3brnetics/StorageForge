@@ -165,8 +165,7 @@ def register(web, ctx):
     def api_compliance_script():
         host = must_host()
         profile = request.args.get('profile') or 'cis-l1'
-        secplus.std_for(conn(), profile)
-        return ctx.download(sx.compliance_script(profile, host), 'sf-init-compliance.sh')
+        return ctx.download(sx.compliance_script(profile, host, secplus.std_for(conn(), profile)), 'sf-init-compliance.sh')
 
     @web.get('/api/security/trend')
     @login_required

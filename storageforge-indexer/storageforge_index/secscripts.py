@@ -179,6 +179,23 @@ sec samba; has testparm && try testparm -sl | grep -aEc 'shadow_copy2' || :
 sec events; [[ -r $STATE/events.tsv ]] && tail -n 500 "$STATE/events.tsv"
 sec audit_rules; has auditctl && try auditctl -l | grep -a 'sf_' | head -n 60
 sec snapshots; has zfs && try zfs list -H -t snapshot -o name -s creation | tail -n 500
+# btrfs names a subvolume from the top of its filesystem, which need not be what is mounted: each mount says where it sits (FSROOT),
+# so the controller can make every path absolute. A snapshot's parent_uuid names what it was taken of, which a /path retention policy matches.
+sec snapshots_btrfs
+if has btrfs && has findmnt; then
+  seen=" "
+  while read -r target fsroot fsid; do
+    target=$(printf '%b' "$target"); fsroot=$(printf '%b' "$fsroot"); fsid=${fsid:-$target}
+    printf 'm\t%s\t%s\t%s\n' "$fsid" "$(printf %s "$target" | base64 -w0)" "$(printf %s "$fsroot" | base64 -w0)"
+    [[ $seen == *" $fsid "* ]] && continue
+    seen="$seen$fsid "
+    for kind in v s; do
+      if [[ $kind == v ]]; then try btrfs subvolume list -u "$target" | tail -n 2000; else try btrfs subvolume list -s -q -u "$target" | tail -n 1000; fi | while IFS= read -r l; do
+        [[ $l == *' path '* ]] && printf '%s\t%s\t%s\t%s\n' "$kind" "$fsid" "$(printf %s "${l#* path }" | base64 -w0)" "${l%% path *}"
+      done
+    done
+  done < <(findmnt -rn -t btrfs -o TARGET,FSROOT,UUID 2>/dev/null)
+fi
 sec sessions; [[ -r $STATE/sessions.tsv ]] && tail -n 200 "$STATE/sessions.tsv"
 sec falco_alerts
 # named fields only: a rule's output text can hold a command line, and everything printed here lands in deploy_runs
@@ -1093,63 +1110,203 @@ done <"$out"
 
 
 # ── the clean room: a snapshot mounted where no share and no program can use it ─
+# A workload can then boot against it, cut off: a container with no network and the snapshot read-only at /cleanroom, or a
+# copy of a libvirt VM with no network interface whose disks are overlays over the snapshot's copies. There is one clean room
+# per mount point, and what it starts is named after that mount (sf-cleanroom-<hash>), so --remove finds what an earlier run
+# started without being told what it was.
 CLEANROOM_BODY = r"""
 APPLY=0 REMOVE=0
 for a in "$@"; do case $a in --apply) APPLY=1 ;; --remove) APPLY=1 REMOVE=1 ;; *) echo "unknown option: $a" >&2; exit 2 ;; esac; done
+KEY=$(printf %s "$MNT" | sha256sum | cut -c1-12)
+CRNAME=sf-cleanroom-$KEY CRDIR=$STATE/cleanroom/$KEY
+cr_containers() { "$1" ps -aq --filter "label=storageforge.cleanroom=$KEY" 2>/dev/null; }
+cr_drop_containers() { # every container a clean room on this mount started, found by its label
+  local rt cid
+  for rt in podman docker; do
+    command -v "$rt" >/dev/null 2>&1 || continue
+    for cid in $(cr_containers "$rt"); do
+      if "$rt" rm -f -- "$cid" >/dev/null; then doing "removed clean-room container $cid ($rt)"; fi
+    done
+    if [[ -n $(cr_containers "$rt") ]]; then conflict "a clean-room $rt container is still there: $rt rm -f $CRNAME"; return 1; fi
+  done
+  return 0
+}
+cr_drop_vm() { # the transient VM: destroying it is all it takes, libvirt keeps no definition of it
+  command -v virsh >/dev/null 2>&1 || return 0
+  virsh domstate -- "$CRNAME" >/dev/null 2>&1 || return 0
+  virsh destroy -- "$CRNAME" >/dev/null
+  if virsh domstate -- "$CRNAME" >/dev/null 2>&1; then conflict "the clean-room VM $CRNAME is still there: virsh destroy $CRNAME"; return 1; fi
+  doing "stopped the clean-room VM $CRNAME"
+}
 section "Clean room at $MNT"
 if ((REMOVE)); then
-  for rt in docker podman; do
-    command -v "$rt" >/dev/null 2>&1 || continue
-    for cid in $("$rt" ps -a --filter "name=sf-cleanroom-" --format '{{.Names}}' 2>/dev/null || true); do
-      "$rt" rm -f "$cid" >/dev/null 2>&1 || true
-    done
-  done
+  # What runs against the mount goes first: a container or virtiofsd holding it open keeps umount from working.
+  cr_drop_containers || exit 1
+  cr_drop_vm || exit 1
+  if [[ -d $CRDIR ]]; then rm -rf -- "$CRDIR"; doing "deleted the clean room's disk overlays"; fi
   if mountpoint -q -- "$MNT"; then umount -- "$MNT"; doing "unmounted"; fi
   rmdir -- "$MNT" 2>/dev/null || :
   ok "no clean room here"; finished; exit 0
 fi
-if mountpoint -q -- "$MNT"; then ok "already mounted"; echo "CLEANROOM $MNT"; finished; exit 0; fi
-if [[ $SNAP == *@* ]]; then
+# What a boot needs is checked before anything is mounted, and a report checks it too.
+if [[ $BOOT_KIND == container ]]; then
+  ENG=$(command -v podman || command -v docker) || { conflict "neither podman nor docker is installed"; exit 1; }
+elif [[ $BOOT_KIND == vm ]]; then
+  for c in virsh qemu-img python3; do command -v "$c" >/dev/null || { conflict "$c is not installed: a VM boots in the clean room with virsh, qemu-img and python3"; exit 1; }; done
+  [[ $SNAP == *@* ]] || { conflict "a VM boots in the clean room only from a ZFS snapshot: for a btrfs path there is no telling which of the VM's disks it holds"; exit 1; }
+  virsh dominfo -- "$BOOT_TARGET" >/dev/null 2>&1 || { conflict "VM $BOOT_TARGET not found"; exit 1; }
+  SRC_ROOT=$(zfs get -H -o value mountpoint -- "${SNAP%@*}" 2>/dev/null) || SRC_ROOT=
+  [[ $SRC_ROOT == /* ]] || { conflict "${SNAP%@*} has no mountpoint, so the VM's disks cannot be found in its snapshot"; exit 1; }
+fi
+MOUNTED=0
+if mountpoint -q -- "$MNT"; then
+  ok "already mounted"
+  [[ -n $BOOT_KIND ]] || { echo "CLEANROOM $MNT"; finished; exit 0; }
+  MOUNTED=1
+elif [[ $SNAP == *@* ]]; then
   zfs list -H -t snapshot -o name -- "$SNAP" >/dev/null 2>&1 || { conflict "$SNAP does not exist"; exit 1; }
 else
   [[ -d $SNAP ]] || { conflict "$SNAP does not exist"; exit 1; }
 fi
 if ((APPLY == 0)); then
-  missing "mount $SNAP read-only, with no programs or devices, at $MNT"
-  [[ -n ${BOOT_KIND:-} && -n ${BOOT_TARGET:-} ]] && doing "would start isolated clean-room $BOOT_KIND ($BOOT_TARGET) against $MNT"
+  ((MOUNTED)) || missing "mount $SNAP read-only, with no programs or devices, at $MNT"
+  if [[ -n $BOOT_KIND ]]; then missing "boot the $BOOT_KIND $BOOT_TARGET as $CRNAME against $MNT, with no network"; fi
   finished; exit 0
 fi
-mkdir -p -m 0700 -- "$MNT"
-if [[ $SNAP == *@* ]]; then
-  mount -t zfs -o ro,noexec,nodev,nosuid -- "$SNAP" "$MNT"
-else
-  mount --bind -- "$SNAP" "$MNT"
-  mount -o remount,bind,ro,noexec,nodev,nosuid -- "$MNT"
-fi
-mountpoint -q -- "$MNT" || { conflict "it did not mount"; exit 1; }
-touch -- "$MNT/.sf-write-test" 2>/dev/null && { rm -f -- "$MNT/.sf-write-test"; umount -- "$MNT"; conflict "the mount is writable: taken down again"; exit 1; }
-ok "mounted read-only: it is not shared with anyone, and nothing here is reachable until you share it"
-if [[ -n ${BOOT_KIND:-} && -n ${BOOT_TARGET:-} ]]; then
-  if [[ $BOOT_KIND == container ]]; then
-    eng=$(command -v podman || command -v docker || true)
-    [[ -n $eng ]] || { conflict "neither podman nor docker is installed"; exit 1; }
-    $eng run -d --rm --network none --read-only --security-opt no-new-privileges -v "$MNT:/cleanroom:ro" -- "$BOOT_TARGET" sleep 3600 >/dev/null
-    ok "started isolated clean-room container $BOOT_TARGET with /cleanroom read-only and no network"
-    echo "CLEANROOM_WORKLOAD container $BOOT_TARGET"
-  elif [[ $BOOT_KIND == vm ]]; then
-    command -v virsh >/dev/null || { conflict "virsh is not installed"; exit 1; }
-    virsh dominfo -- "$BOOT_TARGET" >/dev/null 2>&1 || { conflict "VM $BOOT_TARGET not found"; exit 1; }
-    ok "verified clean-room VM target $BOOT_TARGET against read-only snapshot mount $MNT"
-    echo "CLEANROOM_WORKLOAD vm $BOOT_TARGET"
+if ((MOUNTED == 0)); then
+  mkdir -p -m 0700 -- "$MNT"
+  if [[ $SNAP == *@* ]]; then
+    mount -t zfs -o ro,noexec,nodev,nosuid -- "$SNAP" "$MNT"
+  else
+    mount --bind -- "$SNAP" "$MNT"
+    mount -o remount,bind,ro,noexec,nodev,nosuid -- "$MNT"
   fi
+  mountpoint -q -- "$MNT" || { conflict "it did not mount"; exit 1; }
+fi
+if touch -- "$MNT/.sf-write-test" 2>/dev/null; then
+  rm -f -- "$MNT/.sf-write-test"
+  if ((MOUNTED)); then conflict "what is mounted at $MNT is writable: nothing boots against it"; exit 1; fi
+  umount -- "$MNT"; conflict "the mount is writable: taken down again"; exit 1
+fi
+ok "mounted read-only: it is not shared with anyone, and nothing here is reachable until you share it"
+if [[ $BOOT_KIND == container ]]; then
+  cr_drop_containers || exit 1
+  # The image's own command, so the workload itself starts. Its root is read-only and /tmp and /run are memory, so nothing it
+  # writes reaches the host or the snapshot; with no network it cannot call out or be called.
+  if ! "$ENG" run -d --name "$CRNAME" --label "storageforge.cleanroom=$KEY" --network none --read-only --tmpfs /tmp --tmpfs /run \
+       --security-opt no-new-privileges -v "$MNT:/cleanroom:ro" -- "$BOOT_TARGET" >/dev/null; then
+    conflict "$ENG could not start $BOOT_TARGET: see above"; exit 1
+  fi
+  sleep "${SF_CLEANROOM_SETTLE:-3}"
+  if [[ $("$ENG" inspect -f '{{.State.Running}}' -- "$CRNAME" 2>/dev/null) != true ]]; then
+    "$ENG" logs --tail 20 -- "$CRNAME" 2>&1 | while IFS= read -r l; do info "$l"; done
+    "$ENG" rm -f -- "$CRNAME" >/dev/null 2>&1 || :
+    conflict "$BOOT_TARGET stopped on its own in the clean room: its last lines are above"; exit 1
+  fi
+  ok "$BOOT_TARGET runs as $CRNAME: no network, its own root read-only, the snapshot read-only at /cleanroom"
+  echo "CLEANROOM_WORKLOAD container $BOOT_TARGET $CRNAME"
+elif [[ $BOOT_KIND == vm ]]; then
+  cr_drop_vm || exit 1
+  rm -rf -- "$CRDIR"; mkdir -p -- "${CRDIR%/*}"; mkdir -m 0700 -- "$CRDIR"
+  virsh dumpxml --inactive -- "$BOOT_TARGET" >"$CRDIR/source.xml"
+  if ! python3 -I -c "$CLEANROOM_VM_PY" "$CRDIR/source.xml" "$CRNAME" "$SRC_ROOT" "$MNT" "$CRDIR" >"$CRDIR/disks" 2>"$CRDIR/why"; then
+    conflict "$(head -c 400 "$CRDIR/why")"; rm -rf -- "$CRDIR"; exit 1
+  fi
+  while IFS=$'\t' read -r back fmt ovl; do
+    qemu-img create -q -f qcow2 -F "$fmt" -b "$back" "$ovl" >/dev/null || { conflict "qemu-img could not make an overlay over $back"; rm -rf -- "$CRDIR"; exit 1; }
+    doing "overlay ${ovl##*/} over $back: the VM writes there, never to the snapshot"
+  done <"$CRDIR/disks"
+  virsh create -- "$CRDIR/domain.xml" >/dev/null || { conflict "libvirt would not start the clean-room VM: its definition is $CRDIR/domain.xml"; exit 1; }
+  [[ $(virsh domstate -- "$CRNAME" 2>/dev/null) == running ]] || { conflict "the clean-room VM $CRNAME is not running"; exit 1; }
+  ok "$BOOT_TARGET booted from the snapshot as $CRNAME: no network interface, every disk an overlay, the snapshot read-only as virtiofs tag cleanroom"
+  echo "CLEANROOM_WORKLOAD vm $BOOT_TARGET $CRNAME"
 fi
 echo "CLEANROOM $MNT"
 finished
 """
 
+# The VM's definition, made into the clean room's: renamed, no uuid (the real VM keeps its own), no network interface or passed-
+# through device, and each disk an overlay over that disk's copy in the snapshot. A disk the snapshot does not hold stops it: a
+# clean room that boots from a live disk would only look clean. The mount reaches the guest through virtiofs; it is mounted
+# read-only, so virtiofsd cannot write to it either.
+CLEANROOM_VM_PY = r'''
+import os, re, sys
+import xml.etree.ElementTree as ET
+src, name, root, mnt, out = sys.argv[1:6]
+def fail(why):
+    print(why, file=sys.stderr)
+    sys.exit(3)
+dom = ET.parse(src).getroot()
+was = dom.findtext('name') or '?'
+dom.find('name').text = name
+for tag in ('uuid', 'metadata', 'title'):
+    for e in dom.findall(tag):
+        dom.remove(e)
+ET.SubElement(dom, 'title').text = 'StorageForge clean room for ' + was
+devices = dom.find('devices')
+if devices is None:
+    fail('the VM has no devices')
+for e in list(devices):
+    if e.tag in ('interface', 'hostdev', 'redirdev', 'filesystem', 'smartcard'):
+        devices.remove(e)
+    elif e.tag == 'graphics':
+        for a in ('port', 'tlsPort', 'websocket'):
+            e.attrib.pop(a, None)
+        e.set('autoport', 'yes')
+root = os.path.normpath(root).rstrip('/')
+disks = []
+for d in devices.findall('disk'):
+    if d.get('device', 'disk') in ('cdrom', 'floppy'):
+        continue
+    t = d.find('target')
+    target = re.sub(r'[^A-Za-z0-9]', '', t.get('dev', '') if t is not None else '') or 'disk%d' % len(disks)
+    source = d.find('source')
+    path = source.get('file') if source is not None else None
+    if d.get('type') != 'file' or not path:
+        fail('disk %s is not a file: only file disks on the snapshot\'s dataset boot in the clean room' % target)
+    path = os.path.normpath(path)
+    if not path.startswith(root + '/'):
+        fail('disk %s (%s) is not under %s: the clean room boots only from the snapshot' % (target, path, root or '/'))
+    backing = os.path.join(mnt, path[len(root) + 1:])
+    if not os.path.isfile(backing):
+        fail('disk %s: %s is not in the snapshot, it may be on a child dataset' % (target, backing))
+    driver = d.find('driver')
+    if driver is None:
+        driver = ET.SubElement(d, 'driver', name='qemu')
+    fmt = driver.get('type') or 'raw'
+    driver.set('type', 'qcow2')
+    for tag in ('backingStore', 'shareable', 'readonly'):
+        for e in d.findall(tag):
+            d.remove(e)
+    overlay = os.path.join(out, target + '.qcow2')
+    for e in list(source):
+        source.remove(e)
+    source.attrib.clear()
+    source.set('file', overlay)
+    disks.append((backing, fmt, overlay))
+if not disks:
+    fail('the VM has no disk to boot from')
+mb = dom.find('memoryBacking')
+if mb is None:
+    mb = ET.SubElement(dom, 'memoryBacking')
+for tag in ('source', 'access'):
+    for e in mb.findall(tag):
+        mb.remove(e)
+ET.SubElement(mb, 'source', type='memfd')
+ET.SubElement(mb, 'access', mode='shared')
+fs = ET.SubElement(devices, 'filesystem', type='mount', accessmode='passthrough')
+ET.SubElement(fs, 'driver', type='virtiofs')
+ET.SubElement(fs, 'source', dir=mnt)
+ET.SubElement(fs, 'target', dir='cleanroom')
+ET.ElementTree(dom).write(os.path.join(out, 'domain.xml'))
+for b, f, o in disks:
+    print(b, f, o, sep='\t')
+'''
+
 
 def cleanroom_script(snapshot: str, mount: str, boot_kind: str = '', boot_target: str = '') -> str:
-    return head() + f'SNAP={shlex.quote(snapshot)} MNT={shlex.quote(mount)} BOOT_KIND={shlex.quote(boot_kind)} BOOT_TARGET={shlex.quote(boot_target)}\n' + CLEANROOM_BODY
+    return (head() + f'SNAP={shlex.quote(snapshot)} MNT={shlex.quote(mount)} BOOT_KIND={shlex.quote(boot_kind)} BOOT_TARGET={shlex.quote(boot_target)}\n'
+            + f'CLEANROOM_VM_PY={shlex.quote(CLEANROOM_VM_PY)}\n' + CLEANROOM_BODY)
 
 
 # ── compliance baseline: only what it can then verify ────────────────
@@ -1239,10 +1396,12 @@ fi
 """
 
 
-def compliance_script(profile: str, host: str) -> str:
+def compliance_script(profile: str, host: str, std: dict | None = None) -> str:
+    """std is what secplus.std_for resolved the profile to: a preset or a custom profile is a standard with controls dropped or
+    added, and only the caller has the database that says which. Without it only a built-in standard's name is known."""
     from . import security as _sec
     from .scriptkit import one_line
-    std = _sec.STANDARDS.get(profile)
+    std = std or _sec.STANDARDS.get(profile)
     controls = set(std['controls']) if std else {'sysctl', 'umask', 'auditd', 'mac', 'fence', 'aide', 'time', 'lynis', 'decoys'}
     pkg_map = {
         'auditd': 'auditd', 'runtime_audit': 'auditd', 'aide': 'aide', 'lynis': 'lynis',
@@ -1272,7 +1431,8 @@ def compliance_script(profile: str, host: str) -> str:
             'fi\n'
         )
         body = body.replace('echo "Not touched by this script', runtime_sec + 'echo "Not touched by this script', 1)
-    # Skip sections not in the chosen profile's controls by pre-waiving them unless explicitly run for a custom/unknown profile.
+    # A section the profile does not ask for is waived up front, so a preset or custom profile that drops a control drops its section.
+    # An unknown profile name runs every section: better too much checked than a control quietly skipped.
     section_ctrl = {
         'sysctl': 'sysctl', 'umask': 'umask', 'auditd': ('auditd', 'runtime_audit'),
         'mac': 'mac', 'fence': 'fence', 'aide': 'aide',

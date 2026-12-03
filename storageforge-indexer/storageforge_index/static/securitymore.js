@@ -24,6 +24,7 @@ SEC_MORE.policy = async function secPolicy() {
   const emergency = secCan('security.emergency');
   const kids = [secCard('Retention tiers',
     text('p', 'Each day, or when you ask, the newest snapshot of each dataset a policy names gets a hold. A hold is only added here, so this cannot lose anything. The snapshots come from the last measurement.', 'muted small'),
+    text('p', 'A pattern that starts with / also names btrfs subvolumes where they are mounted, such as /data/*: the newest snapshot taken of each is made read-only, which is as close to a hold as btrfs has. Root can make it writable again.', 'muted small'),
     d.policies.length ? secTable(['Pattern', 'Hosts', 'Keep', 'By itself', ''], d.policies.map((p) => [p.pattern, p.host === '*' ? 'every host' : p.host, p.legal ? 'until released' : `${p.days} days`, p.auto ? 'daily' : 'when asked', emergency ? button('Remove', async () => { if (await secPost(`/api/security/worm/policies/${p.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost') : ''])) : text('p', 'No policies.', 'muted'),
     emergency ? el('div', { class: 'stack' }, el('div', { class: 'sec-form' }, secField('Dataset or path', pattern), secField('Days', days), secField('Applies to', scope)),
       el('div', { class: 'row wrap' }, el('label', { class: 'small' }, legal, ' legal hold: until released'), el('label', { class: 'small' }, auto, ' apply each day')),

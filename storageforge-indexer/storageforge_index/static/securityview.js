@@ -194,12 +194,23 @@ async function secIncident(host) {
   const path = secInput('/srv/shares/finance'), client = secInput('10.0.1.42'), pid = secInput('optional'), minutes = secInput('0', '0');
   const checks = ['triage', 'quarantine', 'snapshot', 'freeze'].map((a) => { const c = el('input', { type: 'checkbox' }); c.checked = true; c.value = a; return c; });
   const snap = secInput('tank/shares@sf-incident-…, or a btrfs path', b.newest_hold?.snapshot || ''), mnt = secInput('/mnt/sf-cleanroom', '/mnt/sf-cleanroom');
+  const bootKind = el('select', { 'aria-label': 'Boot in the clean room' }, new Option('Nothing: only mount it', ''), new Option('A container image', 'container'), new Option('A libvirt VM (ZFS snapshots only)', 'vm'));
+  const bootTarget = secInput('image (nginx:1.27) or VM name');
+  const roomAt = () => ({ host, snapshot: snap.value.trim(), mount: mnt.value.trim() });
+  const roomBody = () => ({ ...roomAt(), ...(bootKind.value ? { boot_kind: bootKind.value, boot_target: bootTarget.value.trim() } : {}) });
+  // What the clean room can boot of a workload: a container by its image, a libvirt VM by its name. Anything else it cannot.
+  const bootable = (w) => (w.kind === 'container' && w.image ? ['container', w.image] : w.kind === 'vm' && w.runtime === 'libvirt' ? ['vm', w.name] : null);
+  const bootRow = (w) => {
+    const how = bootable(w);
+    if (!how || !secCan('security.emergency')) return '';
+    return button('Boot in clean room', () => { bootKind.value = how[0]; bootTarget.value = how[1]; bootTarget.scrollIntoView({ block: 'center' }); bootTarget.focus(); }, 'btn sm ghost');
+  };
   return el('div', { class: 'stack' },
     secCard(`Damage on ${host}`,
       !b.incident_at ? text('p', 'No incident is recorded on this host.', 'muted') : el('div', { class: 'stack' },
         el('div', { class: 'stat-row' }, secStat('Incident', secWhen(b.incident_at)), secStat('Changed since', secVal(b.changed_since)), secStat('Unchanged', secVal(b.unchanged_files)), secStat('Named like ransomware', secVal(b.ransom_names), b.ransom_names ? 'st-failed' : ''),
           secStat('Extra extensions', secVal(b.appended_extensions)), secStat('Look encrypted', secVal(b.entropy_flagged)), secStat('Most data lost', b.rpo_seconds === null ? 'no hold from before' : secSpan(b.rpo_seconds))),
-        (b.affected_workloads || []).length ? secTable(['Affected workload', 'Runtime', 'Mount'], b.affected_workloads.map((w) => [w.name || '', w.runtime || '', w.mount || w.path || ''])) : '',
+        (b.affected_workloads || []).length ? secTable(['Affected workload', 'Kind', 'Paths', ''], b.affected_workloads.map((w) => [w.name || '', [w.kind, w.runtime].filter(Boolean).join(', '), (w.paths || []).join(', '), bootRow(w)])) : '',
         text('p', b.scan_at ? `From the scan of ${secWhen(b.scan_at)}. A scan compares names, sizes and dates: "unchanged" means it saw no difference, not that the contents were checked.` : 'No scan since the incident, so there are no file counts. Freeze first, then scan.', 'muted small'))),
     secCan('security.emergency') ? secCard('Emergency brake',
       text('p', 'Runs on the host now, in this order, and reports each step: save what is only in memory, drop the client, snapshot and hold, make the filesystem read-only. A step that cannot run says so.', 'muted small'),
@@ -208,11 +219,11 @@ async function secIncident(host) {
       secActions('/api/security/incident/brake', () => ({ host, path: path.value.trim(), client_ip: client.value.trim(), pid: pid.value.trim(), minutes: minutes.value.trim(), actions: checks.filter((c) => c.checked).map((c) => c.value) }), out,
         { apply: 'Pull the brake', danger: `Pull the emergency brake on ${host}? Shares on that path stop accepting writes.`, need: 'security.emergency', after: () => secRender() }), out) : el('div', {}),
     secCan('security.emergency') ? secCard('Clean room',
-      text('p', 'Mounts a snapshot read-only with no programs or devices, shared with nobody, to look at before trusting it.', 'muted small'),
-      el('div', { class: 'sec-form' }, secField('Snapshot', snap), secField('Mount at', mnt)),
-      secActions('/api/security/incident/clean-room', () => ({ host, snapshot: snap.value.trim(), mount: mnt.value.trim() }), out, { apply: 'Mount it', need: 'security.emergency' }),
+      text('p', 'Mounts a snapshot read-only with no programs or devices, shared with nobody, to look at before trusting it. It can then boot a workload against it with no network: a container with the snapshot read-only at /cleanroom, or a copy of a VM whose disks are overlays over their copies in the snapshot.', 'muted small'),
+      el('div', { class: 'sec-form' }, secField('Snapshot', snap), secField('Mount at', mnt), secField('Boot', bootKind), secField('Image or VM', bootTarget)),
+      secActions('/api/security/incident/clean-room', roomBody, out, { apply: 'Mount it, and boot what is chosen', need: 'security.emergency' }),
       el('div', { class: 'row wrap' }, button('Sweep it with ClamAV and YARA', async () => { const r = await secPost('/api/security/incident/clean-room/sweep', { host, mount: mnt.value.trim() }, out); if (r) out.prepend(text('p', r.clean ? `${r.message}, in ${r.files} files.` : r.hits.length ? `${r.hits.length} found in ${r.files} files: ${r.hits.slice(0, 5).map((h) => h.what).join('; ')}` : 'Neither ClamAV nor YARA is on this host, so nothing was checked.', r.clean ? 'st-ok' : 'st-failed')); }, 'btn sm'),
-        button('Take it down', () => secPost('/api/security/incident/clean-room', { host, snapshot: snap.value.trim(), mount: mnt.value.trim(), mode: 'apply', remove: true }, out), 'btn sm ghost'))) : el('div', {}));
+        button('Take it down', () => secPost('/api/security/incident/clean-room', { ...roomAt(), mode: 'apply', remove: true }, out), 'btn sm ghost'))) : el('div', {}));
 }
 
 /* ── holds ────────────────────────────────────────────────────────── */
