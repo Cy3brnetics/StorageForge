@@ -74,7 +74,10 @@ RELEASE_NAMESPACES = ('storageforge-catalog', 'storageforge-plugin', 'storagefor
 # The SubjectPublicKeyInfo header of an ML-DSA-87 key (RFC 9881): with the raw key after it, the DER openssl reads with -keyform DER
 SPKI_PREFIX = bytes.fromhex('30820a32300b060960864801650304031303820a2100')
 NAMESPACE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}')
-_SIGNER_RE = re.compile(r'(?P<principal>[^\s"]+)\s+namespaces="(?P<ns>[^"\s]+)"\s+mldsa87\s+(?P<key>[A-Za-z0-9+/]+={0,2})(?:\s+(?P<comment>.*))?')
+# An mldsa87 line, as the agent reads one too (agent/src/sig.rs): the principal, namespaces="..." and nothing else before the key type.
+PRINCIPAL_RE = re.compile(r'[A-Za-z0-9._@-]{1,64}')
+SIGNER_NS_RE = re.compile(r'[a-z0-9-]+')
+_SIGNER_RE = re.compile(r'(?P<principal>[A-Za-z0-9._@-]{1,64})\s+namespaces="(?P<ns>[a-z0-9-]+(?:,[a-z0-9-]+)*)"\s+mldsa87\s+(?P<key>[A-Za-z0-9+/]+={0,2})(?:\s+(?P<comment>.*))?')
 
 
 class PQSignError(ValueError):
@@ -229,6 +232,8 @@ def public_raw(line: str) -> bytes:
         raw = base64.b64decode(parts[1], validate=True)
     except (binascii.Error, ValueError):
         raise PQSignError('the ML-DSA-87 public key is not base64') from None
+    if base64.b64encode(raw).decode() != parts[1]:
+        raise PQSignError('the ML-DSA-87 public key is not base64 as it is written (padded once, at its end)')
     if len(raw) != PUBLIC_LEN:
         raise PQSignError(f'an ML-DSA-87 public key is {PUBLIC_LEN} bytes, and this one is {len(raw)}')
     return raw
@@ -265,9 +270,10 @@ def signer_line(principal: str, namespaces, public, comment: str = '') -> str:
     raw = public if isinstance(public, (bytes, bytearray)) else public_raw(public)
     names = [namespaces] if isinstance(namespaces, str) else list(namespaces)
     for n in names:
-        _namespace(n)
-    if not principal or not re.fullmatch(r'[^\s"]+', principal):
-        raise PQSignError('a signer is named in one word')
+        if not SIGNER_NS_RE.fullmatch(str(n)):
+            raise PQSignError(f'{str(n)[:40]!r} is not a namespace of a signer line: lower-case letters, digits and -')
+    if not principal or not PRINCIPAL_RE.fullmatch(principal):
+        raise PQSignError('a signer is named in one word of letters, digits, . _ @ and -, at most 64')
     if any(ord(c) < 0x20 or ord(c) == 0x7f for c in comment):
         raise PQSignError('a signer line comment is printable text')
     return f'{principal} namespaces="{",".join(names)}" {public_line(raw, comment)}'.rstrip()
@@ -290,9 +296,22 @@ class Signers:
         return [s for s in self.mldsa if namespace in s.namespaces]
 
 
+def _names_mldsa(words: list[str]) -> bool:
+    """Whether a signers line names an ML-DSA key anywhere before its key: a word that reads mldsa... once upper case, - and _ are
+    taken out (mldsa87, MLDSA87, ML-DSA-87, mldsa-87, mldsa65). The key is the first long base64 word; a comment after it is not read."""
+    for w in words[1:]:
+        if len(w) >= 40 and re.fullmatch(r'[A-Za-z0-9+/]+=*', w):
+            return False
+        if re.sub(r'[-_]', '', w.lower()).startswith('mldsa'):
+            return True
+    return False
+
+
 def parse_signers(text: str) -> Signers:
-    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines. A malformed mldsa87 line is refused, not skipped, so
-    that a typo can never quietly turn a required ML-DSA signature into an optional one."""
+    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines. A line that names an ML-DSA key and is not exactly
+    `principal namespaces="..." mldsa87 KEY [comment]` is refused, never handed to ssh-keygen (which would skip it): an option before
+    the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So a typo can never quietly turn a required ML-DSA signature
+    into an optional one, and the agent's parser (agent/src/sig.rs) refuses the same files."""
     ssh, pq = [], []
     for no, line in enumerate(str(text or '').splitlines(), 1):
         s = line.strip()
@@ -300,20 +319,18 @@ def parse_signers(text: str) -> Signers:
             continue
         # Quoted options are read as one word, so that namespaces="a b" cannot move the key type out of its place.
         words = re.sub(r'"[^"]*"', '""', s).split()
-        if KIND not in words[1:3]:
+        if not _names_mldsa(words):
             ssh.append(s + '\n')
             continue
         m = _SIGNER_RE.fullmatch(s)
         if not m:
-            raise PQSignError(f'signers line {no} is not: principal namespaces="..." mldsa87 KEY [comment]')
+            raise PQSignError(f'signers line {no} names an ML-DSA key and is not: principal namespaces="..." mldsa87 KEY [comment] '
+                              '(no other option, the key type mldsa87 in lower case)')
         try:
             raw = public_raw(f'{KIND} {m["key"]}')
-            names = tuple(m['ns'].split(','))
-            for n in names:
-                _namespace(n)
         except PQSignError as exc:
             raise PQSignError(f'signers line {no}: {exc}') from None
-        pq.append(Signer(m['principal'], names, raw))
+        pq.append(Signer(m['principal'], tuple(m['ns'].split(',')), raw))
     return Signers(''.join(ssh), pq)
 
 

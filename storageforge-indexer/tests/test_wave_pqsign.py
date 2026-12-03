@@ -113,9 +113,29 @@ def make_cases() -> list[dict]:
         ('oversized', both, oversized, 'refuse', 'a text over 16 KiB'),
         ('ed25519-fails-mldsa-good', both, pqsign.hybrid(other_ed, pq, msg, NS), 'refuse', 'a good ML-DSA block does not stand in for the Ed25519 signature'),
         ('mldsa-over-other-message', both, ssh_part + pqsign.sign(pq, NS, msg + b'x'), 'refuse', 'the ML-DSA signature is of other bytes'),
-    ] + shape_cases(ssh_part, pq_part, both, ed_only)
-    return [{'name': n, 'namespace': NS, 'message_b64': base64.b64encode(msg).decode(), 'signers': s, 'signature': t, 'verdict': v, 'why': w}
+    ] + shape_cases(ssh_part, pq_part, both, ed_only) + signers_cases(ed, pq, ssh_part)
+    return [{'name': n, 'namespace': NS, 'message_b64': base64.b64encode(msg).decode(), 'signers': s, 'signature': t, 'verdict': v, 'why': w,
+             **({'signers_grammar': True} if n.startswith('signers-') else {})}
             for n, s, t, v, w in cases]
+
+
+def signers_cases(ed, pq, ssh_part: str) -> list[tuple]:
+    """A signers file with an mldsa87 line written wrong, beside an Ed25519 signature alone (findings sig-1, downgrade-5): the whole
+    file is refused, by Python and the agent alike, rather than read as one with no ML-DSA key, which would take Ed25519 alone."""
+    ed_only = signers_text(ed)
+    b64 = base64.b64encode(pq_raw(pq)).decode()
+    wrong = [('signers-option-before-namespaces', f'storageforge valid-after="20270101" namespaces="{NS}" mldsa87 {b64}'),
+             ('signers-option-after-namespaces', f'storageforge namespaces="{NS}" valid-after="20270101" mldsa87 {b64}'),
+             ('signers-cert-authority', f'storageforge cert-authority namespaces="{NS}" mldsa87 {b64}'),
+             ('signers-key-type-upper-case', f'storageforge namespaces="{NS}" MLDSA87 {b64}'),
+             ('signers-key-type-ml-dsa-87', f'storageforge namespaces="{NS}" ML-DSA-87 {b64}'),
+             ('signers-key-type-mldsa-87', f'storageforge namespaces="{NS}" mldsa-87 {b64}'),
+             ('signers-key-type-mldsa65', f'storageforge namespaces="{NS}" mldsa65 {b64}'),
+             ('signers-namespace-upper-case', f'storageforge namespaces="Storageforge-Test" mldsa87 {b64}')]
+    out = [(name, ed_only + line + '\n', ssh_part, 'refuse', 'an mldsa87 line written wrong refuses the whole file') for name, line in wrong]
+    out.append(('signers-comment-names-mldsa', ed_only.rstrip('\n') + ' the release key, beside its mldsa87 twin\n', ssh_part, 'accept',
+                'a comment after the key is not read'))
+    return out
 
 
 def shape_cases(ssh_part: str, pq_part: str, both: str, ed_only: str) -> list[tuple]:
@@ -174,7 +194,9 @@ def write_vectors(folder: Path = VECTORS) -> None:
                   'text), verdict (accept or refuse) and why. A verifier accepts a case only when the SSHSIG block verifies with an '
                   'ssh-ed25519 signer and the ML-DSA rule holds; any principal may sign. The shape of the signature text is one grammar '
                   '(docs/security.md, pqsign.SHAPE_PY, agent/src/sig.rs): the shape-* cases are good signatures reformatted, each with one '
-                  'verdict for every verifier, checked whatever the signers name. Keys come from fixed seeds (tests/test_wave_pqsign.py '
+                  'verdict for every verifier, checked whatever the signers name. The signers-* cases (signers_grammar: true) hold an '
+                  'mldsa87 line written wrong, which refuses the whole file; hosts read no signers file, so only Python and the agent run them. '
+                  'Keys come from fixed seeds (tests/test_wave_pqsign.py '
                   'fixed_keys); the ML-DSA signatures are hedged, so writing the cases again gives other bytes and the same verdicts.',
         'cases': [c['name'] for c in cases]}, indent=1) + '\n')
 
@@ -244,7 +266,7 @@ class Format(unittest.TestCase):
                 if case['verdict'] == 'refuse':
                     with self.assertRaises(pqsign.PQSignError) as got:
                         pqsign.verify(base64.b64decode(case['message_b64']), case['signature'], case['signers'], NS)
-                    self.assertIn(reasons[case['name']], str(got.exception))
+                    self.assertIn(reasons.get(case['name']) or 'names an ML-DSA key and is not', str(got.exception))
 
     def test_the_vector_files_hold_their_verdicts(self):
         index = json.loads((VECTORS / 'index.json').read_text())

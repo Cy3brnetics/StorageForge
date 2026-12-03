@@ -81,7 +81,7 @@ The release key has two halves since 0.6.11: the Ed25519 key that signs with `ss
    python -m storageforge_index.pqsign keygen --out release.mldsa87    # writes the seed (0600) and release.mldsa87.pub, and prints the signer line
    ```
    `--namespaces` defaults to all four release namespaces (`storageforge-catalog`, `storageforge-plugin`, `storageforge-agent-image`, `storageforge-enclave`); `--principal` to `storageforge`.
-2. **Add the printed line** next to the `ssh-ed25519` line in `catalog/release_signers` (the catalog), in `agent/release_signers` (plugins and the agent image, compiled into the agent's programs) and in the file `STORAGEFORGE_ENCLAVE_SIGNERS` names (the enclave image).
+2. **Add the printed line** next to the `ssh-ed25519` line in `catalog/release_signers` (the catalog), in `agent/release_signers` (plugins and the agent image, compiled into the agent's programs) and in the file `STORAGEFORGE_ENCLAVE_SIGNERS` names (the enclave image). Paste it as it is printed: a line that names an ML-DSA key in any other form (an option before `mldsa87`, the key type in capitals or as `ML-DSA-87`) refuses every signature of that file, on the controller and in the agent, rather than being skipped.
 3. **Sign everything again with both halves.** Each is the `ssh-keygen -Y sign` signature as before, with the ML-DSA block appended:
    ```sh
    ssh-keygen -Y sign -f release -n storageforge-catalog catalog.json
