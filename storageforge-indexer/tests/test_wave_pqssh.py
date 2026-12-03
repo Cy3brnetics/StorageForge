@@ -1000,9 +1000,16 @@ class Routes(Base):
         self.assertIn({'subject': 'nas', 'status': 'pq'}, [{k: x[k] for k in ('subject', 'status')} for x in overview['subjects']])
         self.conn.execute("UPDATE hosts SET ssh_host = '127.0.0.1', ssh_port = :p WHERE hostname = 'nas'", {'p': free_port()})
         self.conn.execute("UPDATE network_devices SET address = '127.0.0.1', port = :p", {'p': free_port()})
-        r = self.client.post('/api/crypto/ssh/probe', json={'all': True})
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(sorted(x['subject'] for x in r.get_json()['results']), ['nas', 'sw'])
+        r = self.client.post('/api/crypto/ssh/probe', json={'all': True})      # in the background now (fixsshpolicy, web-3)
+        self.assertEqual(r.status_code, 202)
+        for _ in range(100):
+            p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+            if not p['running']:
+                break
+            time.sleep(0.1)
+        self.assertEqual((p['count'], p['done'], p['errors']), (2, 2, 2))
+        rows = {(x['subject'], x['port']) for x in pqpolicy.offers(self.conn)}
+        self.assertTrue({'nas', 'sw'} <= {n for n, _ in rows}, rows)
 
     def test_who_may_do_what(self):
         users.create(self.conn, 'viewer1', PW, 'viewer')

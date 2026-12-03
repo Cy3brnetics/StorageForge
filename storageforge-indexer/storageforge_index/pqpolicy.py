@@ -642,9 +642,10 @@ def parse_kexinit(payload: bytes) -> list[str]:
 
 def probe(host: str, port: int = 22, timeout: float = PROBE_TIMEOUT) -> dict:
     """What an SSH server offers for key exchange, read from its KEXINIT without logging in: {'banner', 'offered', 'pq', 'error'}.
-    Nothing is raised: a failure is the error, with offered empty."""
+    Nothing is raised: a failure is the error, with offered empty. The whole of it, the connection included, keeps to one timeout."""
     out = {'banner': None, 'offered': [], 'pq': [], 'error': None}
-    deadline = time.monotonic() + max(0.1, float(timeout)) * 2       # connect, then the rest, each within timeout
+    timeout = max(0.1, float(timeout))
+    deadline = time.monotonic() + timeout           # connect and read share it: a server that dribbles costs timeout, no more
     try:
         with socket.create_connection((str(host).strip('[]'), int(port)), timeout=timeout) as sock:
             sock.sendall(PROBE_HELLO)
@@ -754,6 +755,42 @@ def probe_subject(conn, subject_type: str, subject: str, timeout: float = PROBE_
         conn.execute('DELETE FROM host_kex WHERE subject_type = :t AND lower(subject) = lower(:s) AND port <> :p',
                      {'t': subject_type, 's': name, 'p': port})
     return state(conn, subject_type, name) | {'probe': got}
+
+
+PROBE_POOL = 8                  # probes at once in a check of every host and device
+PROBE_ALL_DEADLINE = 600        # seconds such a check may take: what has not started by then is counted as skipped
+
+
+def probe_many(connect, targets, pool: int = PROBE_POOL, deadline: float = PROBE_ALL_DEADLINE, state: dict | None = None) -> dict:
+    """Probes each (subject_type, subject) in targets, pool at a time, each on a database connection of its own (connect()), and starts
+    none after the deadline. state is updated as it goes, so a page can read it: done, errors (a probe that read no offer), skipped."""
+    from concurrent.futures import ThreadPoolExecutor
+    state = state if state is not None else {}
+    state.update(done=0, errors=0, skipped=0)
+    end = time.monotonic() + float(deadline)
+    lock = threading.Lock()
+
+    def one(target):
+        left = end - time.monotonic()
+        if left <= 0:
+            with lock:
+                state['skipped'] += 1
+            return
+        bad = True
+        try:
+            c = connect()
+            try:
+                bad = bool(probe_subject(c, target[0], target[1], timeout=min(PROBE_TIMEOUT, left))['probe'].get('error'))
+            finally:
+                c.close()
+        except Exception:
+            bad = True
+        with lock:
+            state['done'] += 1
+            state['errors'] += bad
+    with ThreadPoolExecutor(max_workers=max(1, int(pool)), thread_name_prefix='sf-kex-probe') as ex:
+        list(ex.map(one, targets))
+    return state
 
 
 def probe_address(conn, address: str, port: int = 22, timeout: float = PROBE_TIMEOUT) -> dict:

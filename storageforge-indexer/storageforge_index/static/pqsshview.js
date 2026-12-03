@@ -132,6 +132,25 @@ async function pqPolicyCard(reload) {
   const counts = {};
   for (const s of o.subjects || []) counts[s.status] = (counts[s.status] || 0) + 1;
   const summary = Object.entries(counts).map(([k, n]) => `${n} ${PQ_STATUS[k] || k}`).join(' · ');
+  /* Check all runs on the server in the background; this reads its progress from GET /api/crypto/ssh until it ends, then draws again. */
+  const allNote = pqT('span', '', 'muted small');
+  const allText = (p) => (p.running ? `Checking ${p.done} of ${p.count}…` : `Last check of all: ${p.done} of ${p.count} read, ${p.errors} without an answer`
+    + (p.skipped ? `, ${p.skipped} not reached in time` : '') + (p.error ? ` (${p.error})` : '') + '.')
+    + (p.truncated ? ` ${p.truncated} more than the ${p.count} checked at once: check them one by one, or from the shell.` : '');
+  const follow = () => setTimeout(async () => {
+    try {
+      const p = (await (await api('/api/crypto/ssh')).json()).probe_all;
+      if (p && p.running) { allNote.textContent = allText(p); follow(); } else again();
+    } catch (err) { fail(err); }
+  }, 3000);
+  if (o.probe_all) { allNote.textContent = allText(o.probe_all); if (o.probe_all.running) follow(); }
+  const checkAll = pqCan('scans.run') && pqCan('devices.view') ? pqBtn('Check all', async () => {
+    try {
+      const got = await (await api('/api/crypto/ssh/probe', pqJSON('POST', { all: true }))).json();
+      allNote.textContent = allText(got.probe_all);
+      follow();
+    } catch (err) { fail(err); }
+  }) : null;
   let add = null;
   if (manage) {
     const type = sfNode('select', { 'aria-label': 'Kind' }, new Option('Host', 'host'), new Option('Network device', 'device'),
@@ -148,6 +167,7 @@ async function pqPolicyCard(reload) {
       + `This controller's ssh offers ${(o.controller && o.controller.pq || []).join(', ') || 'none of them: it needs OpenSSH 9.0 or later'}.`, 'muted small'),
     sfNode('div', { class: 'row wrap' }, modeSel, save, msg),
     summary ? pqT('p', summary, 'small') : null,
+    checkAll || o.probe_all ? sfNode('div', { class: 'row wrap' }, checkAll, allNote) : null,
     pqT('h4', 'Exceptions'),
     pqT('p', 'A host or device with an exception is reached with post-quantum key exchange first, then classical. A reason is required. '
       + 'A host StorageForge has not scanned yet takes one for its address, which becomes the host\'s at its first scan. Where machines share an '

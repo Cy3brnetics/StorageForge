@@ -5,15 +5,17 @@ share is widened only when every one of them has an exception; a host never scan
 becomes the host's at its first scan; the state a page shows comes from the port StorageForge uses; a failed `ssh -Q kex` is asked
 again; Check all runs in the background, one at a time; a retired host or removed device takes its exception with it; the routes show
 each subject only to those who may see it; no operator option adds a hop outside the policy; the tunnel sshd is post-quantum only."""
+import json
 import os
-import shutil
+import threading
 import time
 import unittest
 from unittest import mock
 
-from storageforge_index import cryptoinventory, netdevice, pqpolicy, remote, retire, security, steps_pqssh
+from storageforge_index import cryptoinventory, netdevice, pqpolicy, remote, retire, routes_pq, security, steps_pqssh, users
 from storageforge_index.scanner import ScanOptions, scan_host
-from test_wave_pqssh import OPENSSH_10, PREFER, REFUSAL, STRICT, Db, FakeServer, calls, kexinit_packet
+from test_security import PW, Base
+from test_wave_pqssh import OPENSSH_10, PREFER, REFUSAL, STRICT, Db, FakeServer, calls, free_port, kexinit_packet
 
 CLASSICAL = ['curve25519-sha256', 'ecdh-sha2-nistp256']
 PQ = ['mlkem768x25519-sha256', 'curve25519-sha256']
@@ -329,6 +331,121 @@ class RetireTakesIt(Db):
             if {'subject_type', 'subject'} <= cols:
                 tables.add(table)
         self.assertEqual(tables, {t for t, _ in retire.SUBJECT_TABLES}, 'a new table names a machine by subject: retire and netdevice.remove must handle it')
+
+
+
+class Routes(Base):
+    """web-3, ssh-13, web-4: Check all in the background, one at a time; each subject shown only to those who may see it."""
+
+    def setUp(self):
+        super().setUp()
+        pqpolicy.forget_local()
+        self.addCleanup(pqpolicy.forget_local)
+        self.addCleanup(pqpolicy.bind, None)
+        self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                             VALUES ('core_sw', 'routeros', '10.0.0.9', 2222, 'default', 'admin', 0, 'test', 1)""")
+        pqpolicy.record(self.conn, 'device', 'core_sw', 2222, '10.0.0.9', CLASSICAL, 'SSH-2.0-ROSSSH secret-banner')
+        pqpolicy.record(self.conn, 'host', 'nas', 22, 'nas', PQ, 'SSH-2.0-OpenSSH_10.0')
+        pqpolicy.record(self.conn, 'address', '10.0.0.50', 22, '10.0.0.50', CLASSICAL)
+        pqpolicy.grant(self.conn, 'device', 'core_sw', 'RouterOS 7 has none', 'gabe')
+        # a real probe from a Check all these tests start finds nothing listening, at once
+        self.conn.execute("UPDATE hosts SET ssh_host = '127.0.0.1', ssh_port = :p WHERE hostname = 'nas'", {'p': free_port()})
+
+    def audits(self, action):
+        return [(r[0], json.loads(r[1])) for r in self.conn.all('SELECT outcome, detail_json FROM audit_log WHERE action = :a ORDER BY audit_id', {'a': action})]
+
+    def wait_done(self):
+        for _ in range(200):
+            p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+            if p and not p['running']:
+                return p
+            time.sleep(0.05)
+        self.fail('Check all did not end')
+
+    def test_check_all_returns_at_once_and_runs_one_at_a_time(self):
+        go, seen = threading.Event(), []
+
+        def held(connect, targets, pool, deadline, state):
+            seen.append((list(targets), pool))
+            go.wait(10)
+            state.update(done=len(targets), errors=0, skipped=0)
+            return state
+        with mock.patch.object(pqpolicy, 'probe_many', held), mock.patch.object(routes_pq, 'MAX_PROBE_ALL', 1):
+            started = time.monotonic()
+            r = self.client.post('/api/crypto/ssh/probe', json={'all': True})
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(r.status_code, 202)
+            self.assertEqual({k: r.get_json()['probe_all'][k] for k in ('running', 'count', 'total', 'truncated')},
+                             {'running': True, 'count': 1, 'total': 2, 'truncated': 1})
+            again = self.client.post('/api/crypto/ssh/probe', json={'all': True})
+            self.assertEqual((again.status_code, again.headers.get('Retry-After')), (409, '30'))
+            self.assertTrue(self.client.get('/api/crypto/ssh').get_json()['probe_all']['running'])
+            go.set()
+            p = self.wait_done()
+        self.assertEqual((seen[0][0], seen[0][1]), ([('host', 'nas')], routes_pq.PROBE_ALL_POOL))
+        self.assertEqual((p['done'], p['truncated']), (1, 1))
+        outcome, detail = self.audits('crypto.ssh_kex.probe')[-1]
+        self.assertEqual((outcome, detail['count'], detail['truncated'], detail['done']), ('ok', 1, 1, 1))
+        with mock.patch.object(pqpolicy, 'probe_many', lambda c, t, p, d, state: state):
+            self.assertEqual(self.client.post('/api/crypto/ssh/probe', json={'all': True}).status_code, 202, 'the next one may start')
+            self.wait_done()
+
+    def test_a_check_all_that_fails_is_still_audited_and_lets_the_next_one_run(self):
+        def broken(*a, **k):
+            raise OSError('no threads left')
+        with mock.patch.object(pqpolicy, 'probe_many', broken):
+            self.assertEqual(self.client.post('/api/crypto/ssh/probe', json={'all': True}).status_code, 202)
+            p = self.wait_done()
+        self.assertEqual(p['error'], 'no threads left')
+        self.assertEqual(self.audits('crypto.ssh_kex.probe')[-1][0], 'failed')
+        with mock.patch.object(pqpolicy, 'probe_many', lambda c, t, p, d, state: state):
+            self.assertEqual(self.client.post('/api/crypto/ssh/probe', json={'all': True}).status_code, 202)
+            self.wait_done()
+
+    def test_the_pool_probes_for_real_and_keeps_to_its_deadline(self):
+        self.conn.execute("UPDATE network_devices SET address = '127.0.0.1', port = :p", {'p': free_port()})
+        state = pqpolicy.probe_many(self.db.connect, [('host', 'nas'), ('device', 'core_sw')], pool=2, deadline=30)
+        self.assertEqual((state['done'], state['errors'], state['skipped']), (2, 2, 0))
+        state = pqpolicy.probe_many(self.db.connect, [('host', 'nas')], deadline=0)
+        self.assertEqual((state['done'], state['skipped']), (0, 1))
+
+    def test_one_probe_keeps_to_one_timeout(self):
+        """A server that accepts and then sends its banner a byte at a time costs the timeout, not twice it."""
+        with FakeServer(b'SSH-2.0-', hold=1.2) as srv:
+            started = time.monotonic()
+            got = pqpolicy.probe('127.0.0.1', srv.port, timeout=0.6)
+            self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn('timed out', got['error'])
+
+    def test_a_security_viewer_sees_no_host_or_device_their_role_cannot(self):
+        users.save_role(self.conn, 'auditor', 'security readings only', ['security.view'], 'test', True)
+        users.create(self.conn, 'audit1', PW, 'auditor')
+        self.login('audit1')
+        self.assertEqual(self.client.get('/api/crypto/ssh/device/core_sw').status_code, 403)
+        self.assertEqual(self.client.get('/api/crypto/ssh/host/nas').status_code, 403)
+        o = self.client.get('/api/crypto/ssh').get_json()
+        self.assertEqual((o['subjects'], o['exceptions'], o['unmatched']), ([], [], []))
+        self.assertNotIn('secret-banner', json.dumps(o))
+        self.assertNotIn('10.0.0.9', json.dumps(o))
+        self.assertEqual(o['policy'], 'strict', 'the policy itself is still theirs to read')
+        users.save_role(self.conn, 'auditor', 'and hosts', ['security.view', 'hosts.view'], 'test', False)
+        o = self.client.get('/api/crypto/ssh').get_json()
+        self.assertEqual([x['subject'] for x in o['subjects']], ['nas'])
+        self.assertEqual((o['exceptions'], o['unmatched']), ([], []))
+        self.login('admin1')
+        o = self.client.get('/api/crypto/ssh').get_json()
+        self.assertEqual(sorted(x['subject'] for x in o['subjects']), ['core_sw', 'nas'])
+        self.assertEqual([x['subject'] for x in o['unmatched']], ['10.0.0.50'])
+
+    def test_removing_a_device_audits_the_exception_that_went(self):
+        r = self.client.delete('/api/devices/core_sw')
+        if r.get_json().get('reauth'):
+            with self.client.session_transaction() as sess:
+                sess['auth_at'] = time.time()
+            r = self.client.delete('/api/devices/core_sw')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        _, detail = self.audits('device.remove')[-1]
+        self.assertEqual(detail['kex_exception']['reason'], 'RouterOS 7 has none')
 
 
 if __name__ == '__main__':
