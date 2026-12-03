@@ -7,16 +7,15 @@ import os
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 try:
-    from test_security import PW, Base
+    from test_security import Base
 except ImportError:      # run as tests.test_x from the project folder
-    from tests.test_security import PW, Base
-from storageforge_index import secplus, security, server, users
+    from tests.test_security import Base
+from storageforge_index import security
 from storageforge_index import secscripts as sx
 from storageforge_index.db import Database
 
@@ -377,6 +376,72 @@ class BtrfsRetention(Base):
         self.post('/api/security/worm/policies', host='nas', pattern='/home', days=7)
         got = self.post('/api/security/worm/policies/apply', host='nas', mode='preview').get_json()
         self.assertEqual([t['snapshot'] for t in got['targets']], ['/home/.snaps/h1'])
+
+
+# securityview.js's incident view, run by node against a DOM just large enough for el(), text() and button(). The page posts through
+# secPost, which is replaced here so the test sees each body the Clean room card would send.
+INCIDENT_JS = r"""
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+class Node {}
+class El extends Node {
+  constructor(tag, attrs = {}) { super(); this.tag = tag; this.attrs = attrs; this.children = []; this.value = ''; this._text = ''; }
+  append(...k) { for (const c of k) if (c !== null && c !== undefined && c !== '') this.children.push(typeof c === 'string' ? Object.assign(new El('#text'), { _text: c }) : c); }
+  prepend(...k) { this.children.unshift(...k); }
+  replaceChildren(...k) { this.children = []; this.append(...k); }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); }
+  get childElementCount() { return this.children.length; }
+  scrollIntoView() {} focus() {} addEventListener() {}
+}
+const el = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids); if (tag === 'select' && kids[0]) e.value = kids[0].value; return e; };
+const text = (tag, s, cls) => Object.assign(el(tag, cls ? { class: cls } : {}), { _text: String(s) });
+const button = (label, fn, cls) => Object.assign(text('button', label, cls), { click: fn });
+class Option extends El { constructor(label, value) { super('option'); this._text = label; this.value = value; } }
+const posts = [];
+const ctx = { Node, el, text, button, Option, console, encodeURIComponent, can: () => true, fmtTime: String, fmtAgo: String,
+              getJSON: async () => JSON.parse(process.argv[3]), S: { host: 'nas' } };
+vm.createContext(ctx);
+vm.runInContext(readFileSync(process.argv[2], 'utf8'), ctx);
+ctx.secPost = async (path, body) => { posts.push({ path, body }); return null; };
+const all = (n, f, acc = []) => { if (f(n)) acc.push(n); for (const c of n.children || []) all(c, f, acc); return acc; };
+const page = await ctx.secIncident('nas');
+const rows = all(page, (n) => n.attrs?.class === 'sec-row').filter((r) => r.textContent.includes('/tank/data') || r.textContent.includes('lxc'));
+const out = { rows: rows.map((r) => ({ text: r.textContent, boot: all(r, (n) => n.tag === 'button' && n._text === 'Boot in clean room').length })) };
+const press = async (root, label) => { const b = all(root, (n) => n.tag === 'button' && n._text === label)[0]; await b.click(); };
+const room = all(page, (n) => n.tag === 'section' && n.children[0]?._text === 'Clean room')[0];
+await press(rows.find((r) => r.textContent.startsWith('worker')), 'Boot in clean room');
+await press(room, 'Mount it, and boot what is chosen');
+await press(rows.find((r) => r.textContent.startsWith('web')), 'Boot in clean room');
+await press(room, 'Show script');
+await press(room, 'Take it down');
+out.posts = posts;
+console.log(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which('node'), 'needs node')
+class IncidentViewInNode(unittest.TestCase):
+    def test_the_table_shows_kind_and_paths_and_its_boot_button_fills_the_clean_room(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / 'incident.mjs').write_text(INCIDENT_JS)
+        blast = {'incident_at': 1000, 'scan_at': None, 'rpo_seconds': None, 'newest_hold': {'snapshot': 'tank/data@hourly'}, 'affected_workloads': [
+            {'name': 'worker', 'kind': 'container', 'runtime': 'docker', 'image': 'nginx:1.27', 'paths': ['/tank/data/uploads', '/tank/data/cache']},
+            {'name': 'web', 'kind': 'vm', 'runtime': 'libvirt', 'image': None, 'paths': ['/tank/data/vms/web.qcow2']},
+            {'name': 'ct', 'kind': 'instance', 'runtime': 'lxc', 'image': None, 'paths': []}]}
+        js = Path(security.__file__).parent / 'static' / 'securityview.js'
+        r = subprocess.run(['node', str(tmp / 'incident.mjs'), str(js), json.dumps(blast)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        rows = {row['text'].split('Kind')[0]: row for row in got['rows']}
+        self.assertIn('container, docker', rows['worker']['text'])
+        self.assertIn('/tank/data/uploads, /tank/data/cache', rows['worker']['text'])
+        self.assertIn('vm, libvirt', rows['web']['text'])
+        self.assertEqual({k: v['boot'] for k, v in rows.items()}, {'worker': 1, 'web': 1, 'ct': 0}, 'an LXC instance cannot boot in the clean room')
+        posts = [p['body'] for p in got['posts'] if p['path'] == '/api/security/incident/clean-room']
+        self.assertEqual(posts[0], {'host': 'nas', 'snapshot': 'tank/data@hourly', 'mount': '/mnt/sf-cleanroom', 'boot_kind': 'container', 'boot_target': 'nginx:1.27', 'mode': 'apply'})
+        self.assertEqual((posts[1]['boot_kind'], posts[1]['boot_target'], posts[1]['mode']), ('vm', 'web', 'preview'))
+        self.assertEqual(posts[2], {'host': 'nas', 'snapshot': 'tank/data@hourly', 'mount': '/mnt/sf-cleanroom', 'mode': 'apply', 'remove': True}, 'taking it down finds what runs by the mount')
 
 
 if __name__ == '__main__':

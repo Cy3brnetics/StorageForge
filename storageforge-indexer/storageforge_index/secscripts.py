@@ -1207,7 +1207,7 @@ if [[ $BOOT_KIND == container ]]; then
   echo "CLEANROOM_WORKLOAD container $BOOT_TARGET $CRNAME"
 elif [[ $BOOT_KIND == vm ]]; then
   cr_drop_vm || exit 1
-  rm -rf -- "$CRDIR"; mkdir -p -m 0700 -- "$CRDIR"
+  rm -rf -- "$CRDIR"; mkdir -p -- "${CRDIR%/*}"; mkdir -m 0700 -- "$CRDIR"
   virsh dumpxml --inactive -- "$BOOT_TARGET" >"$CRDIR/source.xml"
   if ! python3 -I -c "$CLEANROOM_VM_PY" "$CRDIR/source.xml" "$CRNAME" "$SRC_ROOT" "$MNT" "$CRDIR" >"$CRDIR/disks" 2>"$CRDIR/why"; then
     conflict "$(head -c 400 "$CRDIR/why")"; rm -rf -- "$CRDIR"; exit 1
