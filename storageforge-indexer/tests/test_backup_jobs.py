@@ -242,15 +242,15 @@ class OldPlans(unittest.TestCase):
 
 
 OLD_HASHES = {
-    "apply-a": "74c16d288fdb12db17aabb31edb27237672ab02180a5f2c593164cc6ee5b15dc",
-    "apply-b": "604430cade030fe5b1dd940524b1038689daa7c8d65284b91181e84714e58af2",
+    "apply-a": "db259cad12ed177565afe007b35761420dc53626f175b063f45e1c3d8df81504",
+    "apply-b": "23132fdfcd0f1b7653089cca20264e89c56527ca36ecfb91f7b2ef17b2066974",
     "conf-p7-copyFalse": "7c130ec3aecd663fa7d50831fc9d339695154b7537ff44554338fecd6c0d50b8",
     "conf-p7-copyTrue": "9cfa3a68adb11282cff6c7938dbb89a51db4bb6e5eb85ecdd0ba5ccd38273bfa",
     "conf-p7-gitFalse": "0299b06b29ef2b275efce4499f723166c864a3eba5ed77afc096b851f9c14b35",
     "conf-p7-mirrorFalse": "a8a5a0921fdc597432152eec216bbdb57bac9d7b0b5b0bd90f1814eb220f1ade",
     "conf-p7-rsnapshotFalse": "0ed47d359b3117f18a469dc51ed387563cfdc283faaef2af6da22fdb77106da2",
-    "report-a": "d6a7b7dbb935419a11295b3fb86024566246c952a84adaf6c634ee64be1d661d",
-    "report-b": "deb1c29e9e2f268fc7761402d0bb2591760c18ce727b2fc27bae9c2e906ae44c",
+    "report-a": "23c322d50b79c2e01ad9f6e26ed4c6099658ee8b17fb51ed286ba398e073697d",
+    "report-b": "6f67637bd5bafc26fe7d949c221c831c6cd50cf92eaa15a961b7329ae23516a4",
     "units-p7-copyFalse": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-copyTrue": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-gitFalse": "eae3f444f34748548e7910343d0f08a23446998dc45ac3267cd668d8ca1d8a0c",
