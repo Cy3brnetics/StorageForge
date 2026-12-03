@@ -515,6 +515,10 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
                 say(*package_check(conn, sh, 'python3'))
         if o.get('extent_dedup'):
             say(*package_check(conn, dh, 'duperemove'))
+        reached = ([('the source', sh)] if not same_host else []) + ([('the compression host', wh)] if wh else [])
+        for role, h0 in reached:                         # the job's ssh to each takes the key exchange policy (pqpolicy)
+            if (said := pqpolicy.plan_item(conn, h0['name'], role)):
+                say(*said)
         if not same_host and not o.get('routes') and (sh['ssh_host'] or '').startswith('127.77.'):
             say('crit', f'{sh["name"]} is a remote node, reachable only from StorageForge through its tunnel, so {dh["name"]} '
                         'cannot pull from it: add a route, such as a mesh address')
@@ -796,6 +800,8 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                 info['repository_host'] = rh['name']
                 if not deploy.ready(conn, rh['name']):
                     say('crit', f'{rh["name"]} is not set up for deploys: set up deploy access there first, so the job\'s key can be put on it')
+                if (said := pqpolicy.plan_item(conn, rh['name'], 'the repository host')):    # the job's ssh to it (pqpolicy)
+                    say(*said)
                 from .jobs import pinned_key
                 if not pinned_key(rh):
                     say('crit', f'StorageForge holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that host and no other')

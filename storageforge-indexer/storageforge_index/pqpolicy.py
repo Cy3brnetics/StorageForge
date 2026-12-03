@@ -577,6 +577,27 @@ def subject_state(conn, subject_type: str, subject: str, offers_rows=None, mode:
 state = subject_state
 
 
+def plan_item(conn, host: str, role: str) -> tuple[str, str] | None:
+    """What a plan check says about a host a job will reach over SSH, from what the probe stored (moves.check): crit when the host
+    offers classical key exchange only and the policy refuses it (strict, no exception), warn when the prefer policy lets it through,
+    a note under an exception, and nothing when the host offers post-quantum key exchange or was never probed. A job script already
+    installed keeps running until a plan regenerates it, and then refuses at its first ssh: this says so before that."""
+    try:
+        st = subject_state(conn, 'host', known_subject(conn, 'host', host))
+    except Exception:
+        return None
+    offer = (st.get('offer') or {}).get('offered') or []
+    if st['status'] == 'refused':
+        return 'crit', f'{role} {explain_offer(host, offer)}'
+    if st['status'] == 'classical':
+        return 'warn', (f'{role} {host} offers classical key exchange only ({st["kex"]}): the policy is prefer, so the job uses it, and it '
+                        'stays flagged. Upgrade OpenSSH on it, or run the ssh-pq-kex step there')
+    if st['status'] == 'exception':
+        ex = st['exception']
+        return 'note', f'{role} {host} offers classical key exchange only: used under the exception {ex["granted_by"]} granted: {ex["reason"]}'
+    return None
+
+
 def overview(conn) -> dict:
     """The policy, every exception, and the state of each host and device: what /api/crypto/ssh and `crypto` show, and what the
     crypto inventory reads."""

@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -243,6 +244,102 @@ def cmd_folders(args) -> int:
           f'another host ({fmt_bin(r["elsewhere_across_hosts"])}), possible backups, not counted'
           + (f'; {r["kept_in_sync"]} pair(s) kept in sync, not listed' if r['kept_in_sync'] else ''), file=sys.stderr)
     return 0
+
+
+def _pq_audit(db, conn, action: str, name: str | None, detail: dict):
+    """A crypto change from the shell, in the audit log under the shell's user (HMAC-chained when the vault unlocks)."""
+    from .vault import AuditLog, Vault, VaultError, actor_name
+    try:
+        with Vault(db, conn).unlock() as v:
+            AuditLog(db, conn, v.audit_key).append(actor_name(), action, 'ok', name, None, detail)
+    except VaultError:
+        AuditLog(db, conn, None).append(actor_name(), action, 'ok', name, None, detail)
+
+
+def _pq_line(st: dict) -> str:
+    when = time.strftime('%Y-%m-%d', time.localtime(st['offer']['probed_at'])) if st.get('offer') and st['offer'].get('probed_at') else 'never'
+    what = {'pq': f'post-quantum ({st.get("kex")})', 'exception': f'classical only, under an exception ({st.get("kex")})',
+            'refused': 'classical only: refused (no exception)', 'classical': f'classical only, allowed by the prefer policy ({st.get("kex")})',
+            'unknown': 'unknown (not probed, or the probe failed)'}[st['status']]
+    err = (st.get('offer') or {}).get('error')
+    return f'{st["subject_type"]:<6} {st["subject"]:<28} {what}  [checked {when}]' + (f'  {err}' if err and st['status'] == 'unknown' else '')
+
+
+def cmd_crypto(args) -> int:
+    """`crypto ssh-policy [strict|prefer]`, `crypto exceptions list|add|remove`, `crypto probe HOST...|--all`, `crypto status`: the
+    post-quantum SSH key exchange policy (pqpolicy.py), as Settings and the host pages show and change it. Each change is audited
+    under the shell's user."""
+    from . import pqpolicy
+    db, conn = open_db(args)
+    with closing(conn):
+        from .vault import actor_name
+        c = args.crypto_cmd or 'status'
+        try:
+            if c == 'ssh-policy':
+                before = pqpolicy.policy_mode(conn)
+                if args.mode:
+                    mode = pqpolicy.set_policy_mode(conn, args.mode, actor_name())
+                    _pq_audit(db, conn, 'crypto.ssh_kex.policy', None, {'from': before, 'to': mode})
+                    print(f'SSH key exchange policy: {mode} (was {before})')
+                else:
+                    print(f'SSH key exchange policy: {before}')
+                return 0
+            if c == 'exceptions':
+                t = 'device' if args.device else 'host'
+                if args.ex_cmd == 'add':
+                    ex = pqpolicy.grant(conn, t, args.subject, args.reason, actor_name(), args.days)
+                    _pq_audit(db, conn, 'crypto.ssh_kex.exception', ex['subject'] if t == 'host' else None,
+                              {'type': t, 'subject': ex['subject'], 'reason': ex['reason'], 'expires_at': ex['expires_at']})
+                    until = time.strftime('%Y-%m-%d', time.localtime(ex['expires_at'])) if ex['expires_at'] else 'no expiry'
+                    print(f'{t} {ex["subject"]}: classical key exchange allowed ({until}): {ex["reason"]}')
+                    return 0
+                if args.ex_cmd == 'remove':
+                    gone = pqpolicy.revoke(conn, t, args.subject)
+                    if not gone:
+                        print(f'{t} {args.subject} has no key exchange exception', file=sys.stderr)
+                        return 1
+                    _pq_audit(db, conn, 'crypto.ssh_kex.exception_removed', gone['subject'] if t == 'host' else None,
+                              {'type': t, 'subject': gone['subject'], 'reason': gone['reason'], 'granted_by': gone['granted_by']})
+                    print(f'{t} {gone["subject"]}: exception removed')
+                    return 0
+                rows = pqpolicy.exceptions(conn)
+                if not rows:
+                    print('No key exchange exceptions.', file=sys.stderr)
+                for ex in rows:
+                    until = time.strftime('%Y-%m-%d', time.localtime(ex['expires_at'])) if ex['expires_at'] else 'no expiry'
+                    print(f'{ex["subject_type"]:<6} {ex["subject"]:<28} {"EXPIRED " if ex["expired"] else ""}{until}  '
+                          f'by {ex["granted_by"]} on {time.strftime("%Y-%m-%d", time.localtime(ex["granted_at"]))}: {ex["reason"]}')
+                return 0
+            if c == 'probe':
+                t = 'device' if args.device else 'host'
+                if args.all:
+                    targets = [('host', r[0]) for r in conn.all('SELECT hostname FROM hosts ORDER BY hostname')] + \
+                              [('device', r[0]) for r in conn.all('SELECT name FROM network_devices ORDER BY name')]
+                elif args.subjects:
+                    targets = [(t, x) for x in args.subjects]
+                else:
+                    print('name a host (or --device NAME), or give --all', file=sys.stderr)
+                    return 2
+                bad = 0
+                for tt, x in targets:
+                    try:
+                        st = pqpolicy.probe_subject(conn, tt, x)
+                    except ValueError as exc:
+                        print(f'{tt} {x}: {exc}', file=sys.stderr)
+                        bad += 1
+                        continue
+                    print(_pq_line(st))
+                    bad += st['status'] in ('refused', 'unknown')
+                _pq_audit(db, conn, 'crypto.ssh_kex.probe', None, {'count': len(targets)})
+                return 1 if bad else 0
+            o = pqpolicy.overview(conn)
+            print(f'SSH key exchange policy: {o["policy"]}. This controller\'s ssh offers: {", ".join(o["controller"]["pq"]) or "no post-quantum key exchange"}')
+            for st in o['subjects']:
+                print(_pq_line(st))
+            return 1 if any(st['status'] == 'refused' for st in o['subjects']) else 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
 
 def cmd_access(args) -> int:
@@ -2461,6 +2558,29 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument('--include-system', action='store_true', help='also compare /usr, /var/lib, node_modules and similar')
     fo.add_argument('--format', choices=['table', 'json'], default='table')
     fo.set_defaults(fn=cmd_folders)
+
+    cr = sub.add_parser('crypto', help='post-quantum SSH key exchange: the policy, its exceptions, and what each host offers (docs/security.md)')
+    cr.set_defaults(fn=cmd_crypto, crypto_cmd='status')
+    crs = cr.add_subparsers(dest='crypto_cmd')
+    crs.add_parser('status', help='the policy and the key exchange of each host and device (the default); exit 1 if one is refused')
+    c1 = crs.add_parser('ssh-policy', help='show or set the policy: strict (post-quantum only, the default) or prefer (post-quantum first)')
+    c1.add_argument('mode', nargs='?', choices=('strict', 'prefer'))
+    c2 = crs.add_parser('exceptions', help='hosts and devices allowed classical key exchange under the strict policy')
+    c2.set_defaults(ex_cmd='list', device=False)
+    c2s = c2.add_subparsers(dest='ex_cmd')
+    c2s.add_parser('list', help='every exception, with who granted it, when and why (the default)')
+    c2a = c2s.add_parser('add', help='allow classical key exchange to one host or device, after post-quantum')
+    c2a.add_argument('subject', metavar='HOST')
+    c2a.add_argument('--reason', required=True, help='why: kept with the exception and in the audit log')
+    c2a.add_argument('--days', type=int, help='the exception ends after this many days (default: no expiry)')
+    c2a.add_argument('--device', action='store_true', help='HOST names a network device')
+    c2r = c2s.add_parser('remove', help='remove the exception of one host or device')
+    c2r.add_argument('subject', metavar='HOST')
+    c2r.add_argument('--device', action='store_true', help='HOST names a network device')
+    c3 = crs.add_parser('probe', help="read each host's key exchange offer from its SSH server, without logging in; exit 1 if one is refused")
+    c3.add_argument('subjects', nargs='*', metavar='HOST')
+    c3.add_argument('--all', action='store_true', help='every host and network device')
+    c3.add_argument('--device', action='store_true', help='the names are network devices')
 
     ac = sub.add_parser('access', help='read-only scan access: status, and the setup script to run as root')
     acs = ac.add_subparsers(dest='access_cmd', required=True)

@@ -166,6 +166,19 @@ Both report commands also take `--title`, `--as-of YYYY-MM-DD`, `--kwh-price`, `
 | `audit tail [--limit N] [--format table\|json]` | newest entries |
 | `audit verify` | check the HMAC chain |
 
+## Post-quantum SSH key exchange
+
+| Command | Does |
+| :--- | :--- |
+| `crypto [status]` | the policy, the key exchange this controller's ssh offers, and each host's and device's state from its last probe; exit 1 when one is refused |
+| `crypto ssh-policy [strict\|prefer]` | show or set the policy. `strict` (the default): post-quantum key exchange only, except to a host or device with an exception. `prefer`: post-quantum first, then classical, for every host |
+| `crypto exceptions [list]` | every exception, with who granted it, when, until when and why |
+| `crypto exceptions add HOST --reason TEXT [--days N] [--device]` | allow classical key exchange to one host (or network device, with `--device`), after post-quantum, under the strict policy. The reason is required; without `--days` it does not expire. Granting again replaces it |
+| `crypto exceptions remove HOST [--device]` | remove it; exit 1 when there was none |
+| `crypto probe HOST... [--device]`, `crypto probe --all` | read each SSH server's key exchange offer now, without logging in, and store it; exit 1 when one is refused or could not be read |
+
+A changed policy, a granted or removed exception and a probe are in the audit log under the shell's user. A refusal exits 2. See [Post-quantum key exchange](security.md#post-quantum-key-exchange).
+
 ## Platform connections
 
 | Command | Does |
