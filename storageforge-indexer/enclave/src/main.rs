@@ -2201,6 +2201,8 @@ mod tests {
         let limit = TASKS.iter().find(|(n, _)| *n == "access").unwrap().1;
         let mut nearly_spent = Bucket::new(limit);
         nearly_spent.tokens = 2.0;
+        // and nothing earned back while the test runs: an ML-DSA-87 signature in a debug build takes long enough to earn a token
+        nearly_spent.per_minute = 0.0;
         st.tasks.insert("access", (nearly_spent, 0, 0));
         assert!(st.sign(&req).is_ok() && st.sign(&req).is_ok());
         assert!(matches!(st.sign(&req), Err(Refusal::No("rate", why)) if why.contains("access tasks")));
@@ -2208,6 +2210,7 @@ mod tests {
         // and the key's own allowance, whatever the task
         let mut nearly_spent = Bucket::new(SIGN_PER_MINUTE);
         nearly_spent.tokens = 1.0;
+        nearly_spent.per_minute = 0.0;
         st.signs.insert(id.clone(), nearly_spent);
         let mut deploy = req.clone();
         deploy["task"] = json!("deploy");
