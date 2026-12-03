@@ -13,7 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import alerts, cli, netdevice, permissions, secretstore, users, vault
+from storageforge_index import alerts, cli, netdevice, permissions, secretstore, security, server, users, vault, wlread, workloads
+from storageforge_index.db import Database
 from test_security import PW, Base
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -434,6 +435,148 @@ class PagerDutyTest(Base):
         self.assertEqual(alerts.send(cfg, 'Resolved: disk', 'Resolved: disk', 'ok', {'state': 'resolved', 'key': 'disk:nas'}), ['no channel is set up'])
         self.assertEqual(alerts.send(cfg, 'disk', 'full', 'crit', {'state': 'open'}), ['pagerduty: sent'])
         self.assertEqual([b['event_action'] for _, b in self.posts], ['trigger'])
+
+
+QUADLET_FILES = {
+    'web.pod': '[Pod]\nPodName=webpod\nPublishPort=8080:80\n',
+    'app.container': '[Container]\nImage=docker.io/library/nginx:1.27\nPod=web.pod\nEnvironment=TOKEN=hunter2\n',
+    'db.container': '[Container]\nImage=docker.io/library/postgres:17\nPod=web.pod\nContainerName=pg\n',
+    'solo.container': '[Container]\nImage=docker.io/library/redis:7\n',
+    'site.kube': '[Kube]\nYaml=/home/alice/.config/containers/systemd/site.yaml\n',
+    'idle.kube': '[Kube]\nYaml=idle.yaml\n',
+    'data.volume': '[Volume]\nVolumeName=pgdata\n',
+    'lan.network': '[Network]\n',
+    'base.image': '[Image]\nImage=docker.io/library/alpine:3.21\n',
+    'tool.build': '[Build]\nImageTag=localhost/tool\n',
+}
+
+
+def podman(name, unit, state='running'):
+    """A rootless Podman container as the reading records one, with the label Podman gives a container a Quadlet unit runs."""
+    return {'id': name, 'name': name, 'image': 'x', 'state': state, 'labels': {'PODMAN_SYSTEMD_UNIT': unit}, 'mounts': [], 'ports': [], 'networks': []}
+
+
+class QuadletWorkloads(unittest.TestCase):
+    """1.8-non-container-quadlets: pods and kube units are workloads, containers name their pod, and volumes, networks, images and
+    builds are listed on their host. The unit files are read by the reading's own shell function."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        d = self.tmp / 'systemd'
+        d.mkdir()
+        for name, body in QUADLET_FILES.items():
+            (d / name).write_text(body)
+        body = wlread.BODY.split('sec quadlet\n')[1].split('for d in /etc')[0]
+        out = subprocess.run(['bash', '-c', body + f'\nqfiles alice {d}'], capture_output=True, text=True, check=True).stdout
+        self.assertNotIn('hunter2', out)
+        self.units = wlread.quadlets(out.splitlines())
+        self.containers = [podman('webpod-infra', 'web-pod.service'), podman('app', 'app.service'), podman('site-nginx', 'site.service'),
+                           podman('site-redis', 'site.service', 'exited'), podman('loose', 'other.service')]
+
+    def tied(self):
+        ws = [workloads._container('h', 'podman', c, [], [], user='alice') for c in self.containers]
+        infra = wlread.with_quadlets(ws, 'h', self.units)
+        return {w['name']: w for w in ws}, infra
+
+    def test_pods_and_kube_units_are_workloads_tied_to_their_containers(self):
+        by, infra = self.tied()
+        pod = by['webpod']
+        self.assertEqual((pod['kind'], pod['state'], pod['unit'], pod['user'], pod['members']), ('pod', 'running', 'web-pod.service', 'alice', ['app', 'pg', 'webpod-infra']))
+        self.assertEqual((by['app']['pod'], by['app']['unit'], by['app']['quadlet']), ('webpod', 'app.service', str(self.tmp / 'systemd' / 'app.container')))
+        self.assertEqual((by['pg']['state'], by['pg']['pod']), ('defined', 'webpod'))          # its unit has no container running, and it still names its pod
+        self.assertEqual(by['webpod-infra']['pod'], 'webpod')
+        self.assertIsNone(by['systemd-solo']['pod'])
+        site = by['site.kube']
+        self.assertEqual((site['kind'], site['state'], site['members'], site['yaml']), ('kube', 'running', ['site-nginx', 'site-redis'], '/home/alice/.config/containers/systemd/site.yaml'))
+        self.assertEqual((by['site-redis']['kube'], by['site-redis']['unit']), ('site.kube', 'site.service'))
+        idle = by['idle.kube']
+        self.assertEqual((idle['state'], idle['members']), ('defined', []))
+        self.assertIn('idle.service has no container running', idle['findings'][0])
+        self.assertNotIn('quadlet', by['loose'])
+        self.assertEqual(sorted((q['kind'], q['name'], q['unit']) for q in infra), [
+            ('build', 'tool', 'tool-build.service'), ('image', 'docker.io/library/alpine:3.21', 'base-image.service'),
+            ('network', 'systemd-lan', 'lan-network.service'), ('volume', 'pgdata', 'data-volume.service')])
+        self.assertEqual({q['user'] for q in infra}, {'alice'})
+
+    def test_a_stopped_pod_is_stopped_and_another_users_units_tie_nothing(self):
+        self.containers = [podman('webpod-infra', 'web-pod.service', 'exited'), podman('app', 'app.service', 'exited')]
+        by, _ = self.tied()
+        self.assertEqual(by['webpod']['state'], 'stopped')
+        ws = [workloads._container('h', 'podman', c, [], [], user='bob') for c in self.containers]
+        wlread.with_quadlets(ws, 'h', self.units)
+        # bob's containers are not alice's pod's: alice's two container units are listed as defined, each naming the pod
+        self.assertEqual({w['name']: w['state'] for w in ws if w.get('pod')}, {'pg': 'defined', 'systemd-app': 'defined'})
+        self.assertEqual(next(w for w in ws if w['name'] == 'webpod')['state'], 'defined')
+
+    def test_the_listing_route_carries_them_and_the_page_shows_them_read_only(self):
+        db = Database(f'sqlite:///{self.tmp}/idx.db')
+        conn = db.connect()
+        self.addCleanup(conn.close)
+        db.migrate(conn)
+        users.create(conn, 'root', PW, 'admin')
+        conn.execute("INSERT INTO hosts (hostname, ssh_host) VALUES ('h', 'h')")
+        security._save_measurement(conn, 'h', 'infra', 1, 'measure', {'quadlets': self.units, 'podman_rootless': [{'user': 'alice', 'containers': self.containers}], 'tools': ['podman']})
+        c = server.create_app(server.App(db), 's' * 48).test_client()
+        self.assertEqual(c.post('/api/login', json={'username': 'root', 'password': PW}).status_code, 200)
+        listing = c.get('/api/workloads?host=h').get_json()
+        by = {w['name']: w for w in listing['workloads']}
+        self.assertEqual((by['webpod']['kind'], by['site.kube']['kind'], by['app']['pod']), ('pod', 'kube', 'webpod'))
+        self.assertEqual(sorted(q['kind'] for q in listing['hosts'][0]['quadlet_infra']), ['build', 'image', 'network', 'volume'])
+        got = run_workloads_page(listing, ['wl:h:podman:webpod', 'wl:h:podman:app', 'host:h'])
+        pod, app, host = got
+        self.assertEqual(pod['buttons'], [])
+        self.assertIn('A Podman pod that its Quadlet unit web-pod.service runs as alice', pod['text'])
+        self.assertNotIn('rootless container', pod['text'])
+        self.assertIn('Containersapppgwebpod-infra', pod['text'])
+        self.assertIn('Podwebpod', app['text'])
+        self.assertIn('Unitapp.service', app['text'])
+        self.assertIn('Quadlet volumespgdata (data-volume.service, alice)', host['text'])
+        self.assertIn('Quadlet networkssystemd-lan (lan-network.service, alice)', host['text'])
+
+
+# workloads.js under node, as manage.js runs above: the tree is built from a real listing, and the panel of each node named is drawn.
+WORKLOADS_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const [kernelPath, pagePath, listingPath, ids] = process.argv.slice(2);
+""" + PAGE_HARNESS.split('const sent = [];')[0].split("const [kernelPath, pagePath, held, steps] = process.argv.slice(2);")[1] + r"""
+const panel = new Node_('div');
+const ctx = {
+  console, document: { createElement: (t) => new Node_(t) }, window: { addEventListener() {} }, location: { hash: '' }, addEventListener() {},
+  getJSON: () => new Promise(() => {}), can: (p) => p !== 'nothing', notify() {}, fmtAgo: (t) => `ago ${t}`, setMe() {},
+  $: (sel) => (sel === '#wl-panel' ? panel : new Node_('div')),
+  text: (tag, s, cls) => { const e = new Node_(tag); e.textContent = s; if (cls) e.className = cls; return e; },
+  button: (label, fn, cls) => { const b = new Node_('button'); b.textContent = label; b.className = cls || ''; b.addEventListener('click', fn); return b; },
+};
+vm.createContext(ctx);
+const kernel = fs.readFileSync(kernelPath, 'utf8');
+const start = kernel.indexOf('function sfNode(');
+vm.runInContext(kernel.slice(start, kernel.indexOf('\n}\n', start) + 3) + '\nfunction el(t, a = {}, ...k) { return sfNode(t, a, ...k); }', ctx);
+vm.runInContext(fs.readFileSync(pagePath, 'utf8'), ctx, { filename: 'workloads.js' });
+const listing = JSON.parse(fs.readFileSync(listingPath, 'utf8'));
+vm.runInContext(`WL.listing = ${JSON.stringify(listing)}; WL.listing.hosts = WL.listing.hosts.map((h) => ({ ...h, name: h.name ?? h.host })); WL.root = wlTree(WL.listing); WL.index = wlIndex(WL.root);`, ctx);
+const out = [];
+for (const id of ids.split(',')) {
+  vm.runInContext(`WL.sel = ${JSON.stringify(id)}; wlPanel();`, ctx);
+  out.push({ id, text: panel.textContent, buttons: panel.all().filter((n) => n.tagName === 'BUTTON').map((n) => n.textContent) });
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def run_workloads_page(listing, ids):
+    node = shutil.which('node')
+    if not node:
+        raise unittest.SkipTest('node is not installed')
+    with tempfile.TemporaryDirectory() as tmp:
+        js, data = Path(tmp) / 'harness.js', Path(tmp) / 'listing.json'
+        js.write_text(WORKLOADS_HARNESS)
+        data.write_text(json.dumps(listing))
+        got = subprocess.run([node, str(js), str(STATIC / 'kernel.js'), str(STATIC / 'workloads.js'), str(data), ','.join(ids)],
+                             capture_output=True, text=True, timeout=30, check=False)
+    if got.returncode:
+        raise AssertionError(got.stderr)
+    return json.loads(got.stdout)
 
 
 if __name__ == '__main__':

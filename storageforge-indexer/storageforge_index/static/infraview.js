@@ -167,6 +167,7 @@ async function infWorkloads(content) {
         [...new Set((w.mounts || []).map((m) => m.on ? `${m.on.mount} (${m.on.filesystem})` : null).filter(Boolean))].join(', '),
         w.detail ? (w.findings || []).join('; ') : 'Not read in full'])), panel);
       if (lv) kids.push(infLibvirt(h.host, lv));
+      if (h && (h.quadlet_infra || []).length) kids.push(infQuadletInfra(h.quadlet_infra));
     }
     listBox.replaceChildren(...kids);
   }
@@ -213,6 +214,12 @@ function infWorkloadSection(label, read) {
 
 const INF_CAPTURE_SUFFIX = { compose: '.compose.yaml', quadlet: '.container', libvirt: '.xml', incus: '.yaml' };
 
+/* A host's Quadlets that run nothing themselves (volumes, networks, images, builds): read-only, since their units only make the thing */
+function infQuadletInfra(list) {
+  return el('details', {}, el('summary', {}, `Quadlet volumes, networks and images (${list.length})`),
+    infTable(['Kind', 'Makes', 'Unit', 'User', 'File'], list.map((q) => [q.kind, el('span', { class: 'mono' }, q.name), el('span', { class: 'mono' }, q.unit), q.user, el('span', { class: 'mono' }, q.path)])));
+}
+
 function infCaptureDrift(c) {
   if (c.state === 'gone') return text('span', 'Gone from the index', 'st-warn');
   if (!c.drift.length) return text('span', 'Matches the index', 'st-ok');
@@ -222,7 +229,7 @@ function infCaptureDrift(c) {
 }
 
 function infCaptureControls(w) {
-  if (w.source === 'api' || w.state === 'defined' || !['docker', 'podman', 'incus', 'libvirt'].includes(w.runtime)) return null;
+  if (w.source === 'api' || w.state === 'defined' || w.kind === 'pod' || w.kind === 'kube' || !['docker', 'podman', 'incus', 'libvirt'].includes(w.runtime)) return null;
   const formats = ['docker', 'podman'].includes(w.runtime) ? ['compose', 'quadlet'] : [w.runtime];
   const preview = el('div', { class: 'stack' });
   const format = el('select', { 'aria-label': 'Capture format', onchange: () => preview.replaceChildren() },
@@ -268,17 +275,22 @@ function infWorkloadApi(w) {
 function infGuest(panel, host, w) {
   const rootless = w.runtime === 'podman' && !!w.user;
   const definedOnly = w.state === 'defined';
-  const edit = typeof openTask === 'function' && can('plans.edit') && host && w.source !== 'api' && !rootless && !definedOnly && ['docker', 'podman', 'incus'].includes(w.runtime);
+  const quadletGroup = w.kind === 'pod' || w.kind === 'kube';        // its systemd unit runs it: the container steps would not reach it
+  const edit = typeof openTask === 'function' && can('plans.edit') && host && w.source !== 'api' && !rootless && !definedOnly && !quadletGroup && ['docker', 'podman', 'incus'].includes(w.runtime);
   const stage = (label, action, cls = 'btn sm') => button(label, () => openTask('workload-action', host, { runtime: w.runtime, name: w.name, action }), cls);
   const head = el('div', { class: 'row wrap' }, el('b', { class: 'mono' }, w.name), text('span', w.state || '?', INF_VM_STATE[w.state] || ''),
     text('span', `${w.runtime} · ${w.kind}${w.user ? ` (${w.user})` : ''}`, 'muted small'),
     button('Close', () => panel.replaceChildren(), 'btn ghost sm'));
   const kids = [head, infWorkloadApi(w), infCaptureControls(w)];
-  if (rootless) {
+  if (quadletGroup) {
+    kids.push(text('p', `A Podman ${w.kind} run by its Quadlet unit ${w.unit}${w.user ? ` as ${w.user}` : ''}: start, stop or remove it through that unit on the host.`, 'muted small'));
+  } else if (rootless) {
     kids.push(text('p', `Rootless Podman container owned by ${w.user}: root lifecycle steps cannot reach it. Manage it as ${w.user}.`, 'muted small'));
   } else if (definedOnly) {
     kids.push(text('p', 'Defined Quadlet unit file without an instantiated container yet: start or enable its systemd unit on the host.', 'muted small'));
   }
+  const quad = [['Pod', w.pod], ['Kube', w.kube], ['Quadlet', w.quadlet], ['Unit', w.unit], ['Kube YAML', w.yaml], ['Containers', (w.members || []).join(', ')]].filter(([, v]) => v);
+  if (quad.length) kids.push(infTable(['Quadlet', ''], quad.map(([k, v]) => [k, el('span', { class: 'mono' }, v)])));
   if (edit) {
     const acts = el('div', { class: 'row wrap', role: 'group', 'aria-label': `Plan a change to ${w.name}` });
     if (w.state !== 'running') acts.append(stage('Start', 'start'));
