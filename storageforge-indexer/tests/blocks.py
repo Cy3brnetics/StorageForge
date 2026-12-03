@@ -81,6 +81,8 @@ HEAVY = {
 MEDIUM = {
     'test_wave_secplus.DriftReconverge',          # a measurement on the stand-in host, in bash
     'test_wave_secplus.DockerDaemonHardening',    # the docker-daemon step through its Ansible export, against stand-in docker
+    'test_wave_secplus.ReconvergeCoverage',       # each staged plan's script through bash -n
+    'test_wave_secplus.SecurityPageUi',           # the Security and Administration pages' scripts in node
     'test_toolbox_steps.Steps',      # bash running the Toolbox steps against stand-in podman, systemctl, apt and curl
     'test_toolbox_catalog_a.Socket',  # bash running a panel install against the same stand-ins
     'test_toolbox_catalog_a.Probes',  # the adapter probes of the 0.5.13 entries as bash, against stand-ins that print what the real tools print

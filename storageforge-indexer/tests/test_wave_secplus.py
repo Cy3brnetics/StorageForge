@@ -406,7 +406,8 @@ for _name in dir(D.Script):
 
 
 # The Security page's own scripts, run in node against a small stand-in DOM: el() and button() come from ui.js, sfNode and sfOnClick
-# from kernel.js, as the page loads them. getJSON answers with what the real routes answered (input.routes); every write is recorded.
+# from kernel.js, as the page loads them, then the page's own files (input.files) and a scenario that drives them (input.scenario). getJSON
+# answers with what the real routes answered (input.routes); every write is recorded, and the scenario prints what it saw as JSON.
 UI_HARNESS = r"""
 const fs = require('fs'), vm = require('vm');
 const [, , dir, inputPath] = process.argv;
@@ -439,17 +440,23 @@ const ctx = {
   getJSON: async (path) => { if (path in input.routes) return JSON.parse(JSON.stringify(input.routes[path])); missing.push(path); return new Promise(() => {}); },
   postJSON: async (path, body) => { calls.push({ method: 'POST', path, body }); return reply((input.posts || {})[path] || { ok: true }); },
   api: async (path, opts = {}) => { calls.push({ method: opts.method || 'GET', path }); return reply({ ok: true }); },
-  fmtTime: (t) => `at ${t}`, fmtAgo: (t) => `${t} ago`, busy: () => {}, sfMoreList: () => new N('div'),
+  fmtTime: (t) => `at ${t}`, fmtDate: (t) => `on ${t}`, fmtAgo: (t) => `${t} ago`, busy: () => {}, sfMoreList: () => new N('div'),
 };
 vm.createContext(ctx);
 const kernel = fs.readFileSync(`${dir}/kernel.js`, 'utf8');
 const pick = (name) => kernel.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n}\\n`))[0];
-const src = [pick('sfNode'), pick('sfOnClick'), ...['ui.js', 'securityview.js', 'securitymore.js'].map((f) => fs.readFileSync(`${dir}/${f}`, 'utf8'))].join('\n');
-const scenario = `
-secRender = () => { calls.push({ method: 'RENDER' }); };
-ME = { permissions: input.permissions };
+const src = [pick('sfNode'), pick('sfOnClick'), ...input.files.map((f) => fs.readFileSync(`${dir}/${f}`, 'utf8'))].join('\n');
+vm.runInContext(src + '\n' + input.scenario, ctx);
+"""
+
+UI_COMMON = r"""
 const tick = () => new Promise((ok) => setTimeout(ok, 0));
 const rows = (root) => root.all((n) => n.className === 'sec-row').map((r) => r.all((n) => n.className === 'sec-v' || n.className === 'sec-row-head').map((c) => c.textContent));
+"""
+
+SECURITY_SCENARIO = r"""
+secRender = () => { calls.push({ method: 'RENDER' }); };
+ME = { permissions: input.permissions };
 (async () => {
   const got = {};
   S.host = 'nas';
@@ -474,8 +481,24 @@ const rows = (root) => root.all((n) => n.className === 'sec-row').map((r) => r.a
   got.missing = missing;
   console.log(JSON.stringify(got));
 })().catch((e) => { console.error(e.stack); process.exit(1); });
-`;
-vm.runInContext(src + scenario, ctx);
+
+"""
+
+ACCOUNT_SCENARIO = r"""
+ME = { permissions: input.permissions };
+const section = new Node('section');
+document.querySelector = (q) => (q === '#ad-sec-account' ? section : section.all((n) => '#' + n.id === q)[0] || null);
+(async () => {
+  await loadAccountKeys();
+  const card = section.all((n) => n.id === 'ad-keys')[0];
+  const got = { text: card.textContent, buttons: card.all((n) => n.tagName === 'BUTTON').map((b) => b.textContent) };
+  const remove = card.all((n) => n.tagName === 'BUTTON' && n.textContent === 'Remove')[0];
+  if (remove) await remove.fire('click');
+  await tick();
+  got.calls = calls;
+  got.missing = missing;
+  console.log(JSON.stringify(got));
+})().catch((e) => { console.error(e.stack); process.exit(1); });
 """
 
 
@@ -483,12 +506,13 @@ class SecurityPageUi(T.Base):
     """2.6-hf24-custom-profile-delete, 4.6-profile-delete, 4.6-offhours-reads and the hardware-key panel, as the Security page's own
     scripts draw them from what the routes really answer."""
 
-    def run_ui(self, permissions, routes):
+    def run_ui(self, permissions, routes, files=('ui.js', 'securityview.js', 'securitymore.js'), scenario=SECURITY_SCENARIO):
         if not shutil.which('node'):
             self.skipTest('needs node')
         d = Path(tempfile.mkdtemp(dir=self.tmp))
         (d / 'harness.js').write_text(UI_HARNESS)
-        (d / 'input.json').write_text(json.dumps({'permissions': permissions, 'routes': {p: self.client.get(p).get_json() for p in routes}}))
+        (d / 'input.json').write_text(json.dumps({'permissions': permissions, 'routes': {p: self.client.get(p).get_json() for p in routes},
+                                                  'files': list(files), 'scenario': UI_COMMON + scenario}))
         static = Path(security.__file__).parent / 'static'
         r = subprocess.run(['node', str(d / 'harness.js'), str(static), str(d / 'input.json')], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -536,6 +560,20 @@ class SecurityPageUi(T.Base):
         at = self.seed_reads()
         got = self.run_ui(sorted(permissions.ALL), self.ROUTES)
         self.assertEqual(got['offhours'], [['alice', '42', f'at {at(23)}', 'the agent']])
+
+    def test_the_account_section_lists_enrolls_and_removes_this_accounts_keys(self):
+        users.create(self.conn, 'sam', PW, 'search')
+        webauthn.add_key(self.conn, 'sam', {'credential_id': 'c1', 'public_key': 'x', 'sign_count': 0}, 'desk key')
+        kid = webauthn.keys_of(self.conn, 'sam')[0]['id']
+        self.login('sam')
+        got = self.run_ui(['search.files'], ('/api/security/webauthn',), files=('ui.js', 'adminview.js'), scenario=ACCOUNT_SCENARIO)
+        self.assertIn('desk key', got['text'])
+        self.assertEqual(got['buttons'], ['Remove', 'Enroll a key', 'Touch it now'])
+        self.assertEqual([c for c in got['calls'] if c['method'] == 'DELETE'], [{'method': 'DELETE', 'path': f'/api/security/webauthn/{kid}'}])
+        with self.client.session_transaction() as sess:
+            sess['webauthn_at'] = time.time()
+        self.assertEqual(self.client.delete(f'/api/security/webauthn/{kid}').status_code, 200)    # the page's request, as sam
+        self.assertEqual(webauthn.keys_of(self.conn, 'sam'), [])
 
     def test_an_operator_sees_the_key_controls(self):
         users.create(self.conn, 'opal', PW, 'operator')
