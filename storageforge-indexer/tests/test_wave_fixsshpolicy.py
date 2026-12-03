@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from storageforge_index import cryptoinventory, pqpolicy, remote, security, steps_pqssh
+from storageforge_index import cryptoinventory, netdevice, pqpolicy, remote, retire, security, steps_pqssh
 from storageforge_index.scanner import ScanOptions, scan_host
 from test_wave_pqssh import OPENSSH_10, PREFER, REFUSAL, STRICT, Db, FakeServer, calls, kexinit_packet
 
@@ -286,6 +286,49 @@ class AddressException(Db):
         pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
         self.assertEqual(check(), [])
         self.assertIn('grant a temporary exception first', pqpolicy.REMEDY)
+
+
+
+class RetireTakesIt(Db):
+    """upgrade-2: a retired host or a removed device takes its exception and probe rows with it; a later machine of that name is strict."""
+
+    def test_a_retired_host_takes_its_exception_and_a_new_one_of_that_name_is_strict(self):
+        self.use()
+        pqpolicy.grant(self.conn, 'host', 'old', 'RHEL 8 until it is replaced', 'gabe')
+        pqpolicy.record(self.conn, 'host', 'old', 22, '10.0.0.6', CLASSICAL)
+        pqpolicy.record(self.conn, 'address', '10.0.0.6', 2222, '10.0.0.6', CLASSICAL)
+        gone = retire.retire(self.conn, 'old')
+        self.assertEqual({k: gone['kex_exception'][k] for k in ('reason', 'granted_by')}, {'reason': 'RHEL 8 until it is replaced', 'granted_by': 'gabe'})
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+        self.assertEqual(pqpolicy.offers(self.conn, 'host', 'old') + pqpolicy.offers(self.conn, 'address', '10.0.0.6'), [])
+        self.assertNotIn('old', pqpolicy.prefer_names(self.conn))
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES ('old', '10.0.0.77', 22, 'scan', '{}')")
+        self.assertEqual(pqpolicy.kex_args(None, '10.0.0.77', 22), ['-o', STRICT])
+        self.assertEqual(pqpolicy.subject_state(self.conn, 'host', 'old')['status'], 'unknown')
+        self.assertEqual(retire.retire(self.conn, 'pc').get('kex_exception'), None, 'nothing to say without one')
+
+    def test_a_removed_device_takes_its_exception(self):
+        self.use()
+        pqpolicy.grant(self.conn, 'device', 'sw', 'RouterOS 7 has none', 'gabe')
+        pqpolicy.record(self.conn, 'device', 'sw', 22, '10.0.0.9', CLASSICAL)
+        res = netdevice.remove(self.conn, 'sw')
+        self.assertEqual(res['kex_exception']['reason'], 'RouterOS 7 has none')
+        self.assertEqual((pqpolicy.exceptions(self.conn), pqpolicy.offers(self.conn, 'device', 'sw')), ([], []))
+        self.assertEqual(pqpolicy.shell_vars(self.conn), "SF_KEX_PREFER=''\n")
+
+    def test_an_exception_left_from_before_is_marked(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'RHEL 8', 'gabe')
+        self.conn.execute("DELETE FROM hosts WHERE hostname = 'old'")         # as a retire before this fix left it
+        ex, = pqpolicy.exceptions(self.conn)
+        self.assertTrue(ex['orphan'])
+
+    def test_every_table_naming_a_machine_by_subject_is_handled(self):
+        tables = set()
+        for (table,) in self.conn.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
+            cols = {r[1] for r in self.conn.all(f"SELECT * FROM pragma_table_info('{table}')")}
+            if {'subject_type', 'subject'} <= cols:
+                tables.add(table)
+        self.assertEqual(tables, {t for t, _ in retire.SUBJECT_TABLES}, 'a new table names a machine by subject: retire and netdevice.remove must handle it')
 
 
 if __name__ == '__main__':

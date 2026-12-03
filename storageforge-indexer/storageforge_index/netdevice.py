@@ -138,7 +138,9 @@ def remove(conn: Conn, name: str) -> dict:
         conn.execute('DELETE FROM graph_nodes WHERE host = :h', {'h': d['name']})
         conn.execute('DELETE FROM hosts WHERE hostname = :h', {'h': d['name']})
         conn.execute('DELETE FROM traffic_samples WHERE host = :h', {'h': d['name']})      # else its last anomaly is shown for a device that is gone
-    return {'ok': True, 'name': d['name']}
+        from .pqpolicy import forget_machine         # its SSH key exchange exception goes with it, never to a later device of that name
+        ex = forget_machine(conn, 'device', d['name'], (d.get('address'),))
+    return {'ok': True, 'name': d['name'], **({'kex_exception': ex} if ex else {})}
 
 
 def warnings(conn: Conn) -> list[dict]:

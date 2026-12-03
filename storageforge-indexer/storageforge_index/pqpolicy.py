@@ -271,8 +271,9 @@ def revoke(conn, subject_type: str, subject: str) -> dict | None:
 
 
 def exceptions(conn, now: int | None = None, include_expired: bool = True) -> list[dict]:
-    """Every exception, each with expired and shared_with (shared_with: the machines at its address that have none, so its address
-    cannot widen a script that runs on a host and reaches that address)."""
+    """Every exception, each with expired, shared_with (the machines at its address that have none, so its address cannot widen a
+    script that runs on a host and reaches that address) and orphan (its host or device is gone: remove it before a new machine of
+    that name is reached under it)."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k ORDER BY subject_type, subject""", {'k': KIND})
@@ -281,6 +282,12 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     rows = [r for r in rows if include_expired or not r['expired']]
     for r in rows:
         r['shared_with'] = [] if r['expired'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
+        r['orphan'] = False
+        if r['subject_type'] in ('host', 'device'):       # left by a retire or a removal from before they took it along
+            try:
+                known_subject(conn, r['subject_type'], r['subject'])
+            except ValueError:
+                r['orphan'] = True
     return rows
 
 
@@ -396,6 +403,20 @@ def adopt_address(conn, hostname: str, address: str) -> dict | None:
                          {'k': KIND, 's': hostname, 'r': row['reason'], 'a': row['granted_by'], 'n': row['granted_at'], 'e': row['expires_at']})
         conn.execute("DELETE FROM host_kex WHERE subject_type = 'address' AND lower(subject) = lower(:a)", {'a': a})
     return {**row, 'address': row['subject'], 'host': hostname, 'kept_own': bool(kept)}
+
+
+def forget_machine(conn, subject_type: str, name: str, addresses=()) -> dict | None:
+    """A host retired or a device removed takes its exception and its probe rows with it, so a later machine of the same name gets no
+    classical allowance it was never given. Runs in the caller's transaction (retire, netdevice.remove). Returns the exception that
+    went (who granted it, when, why, until), else None. addresses: where it was reached, whose rows from before it was known go too."""
+    ex = conn.one("""SELECT reason, granted_by, granted_at, expires_at FROM pq_exceptions
+                     WHERE subject_type = :t AND lower(subject) = lower(:s)""", {'t': subject_type, 's': name})
+    conn.execute('DELETE FROM pq_exceptions WHERE subject_type = :t AND lower(subject) = lower(:s)', {'t': subject_type, 's': name})
+    conn.execute('DELETE FROM host_kex WHERE subject_type = :t AND lower(subject) = lower(:s)', {'t': subject_type, 's': name})
+    for a in addresses:
+        if a:
+            conn.execute("DELETE FROM host_kex WHERE subject_type = 'address' AND lower(subject) = lower(:a)", {'a': str(a).strip('[]')})
+    return dict(ex) if ex else None
 
 
 def moved_detail(moved: dict) -> dict:

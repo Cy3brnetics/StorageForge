@@ -345,6 +345,8 @@ def cmd_crypto(args) -> int:
                           f'by {ex["granted_by"]} on {time.strftime("%Y-%m-%d", time.localtime(ex["granted_at"]))}: {ex["reason"]}')
                     if ex.get('shared_with'):
                         print(f'{"":<8}{_pq_shared(ex)}')
+                    if ex.get('orphan'):
+                        print(f'{"":<8}no {ex["subject_type"]} of this name is known any more: remove it, or a new machine of that name is reached under it')
                 return 0
             if c == 'probe':
                 t = 'device' if args.device else 'host'
@@ -1392,7 +1394,10 @@ def cmd_hosts(args) -> int:
         except VaultError:
             _audit(db, conn, None, 'hosts.retire', host=name, **gone)
         stays = gone.pop('still_on_host', None)
+        kex = gone.pop('kex_exception', None)
         print(f'retired {args.name}: ' + ', '.join(f'{v} {k}' for k, v in gone.items()))
+        if kex:
+            print(f'its SSH key exchange exception went with it (granted by {kex["granted_by"]}: {kex["reason"]})')
         if stays:
             print(f'note: {stays}')
         return 0

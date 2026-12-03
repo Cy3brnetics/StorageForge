@@ -354,7 +354,7 @@ def register(web, ctx):
     @password_confirmed
     def api_device_remove(name):
         res = netdevice.remove(conn(), name)
-        core.audit(conn(), actor(), 'device.remove', 'ok', res['name'], {})
+        core.audit(conn(), actor(), 'device.remove', 'ok', res['name'], {'kex_exception': res['kex_exception']} if res.get('kex_exception') else {})
         core.alerts_wake.set()
         return jsonify(res)
 

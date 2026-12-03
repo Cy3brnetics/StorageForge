@@ -2,7 +2,7 @@
 waivers, retention policies, settings, counters and caches go with it (HOST_TABLES, HOST_SETTINGS, SLUG_SETTINGS), and it leaves every
 group (map) design unless its design is kept. The audit log keeps what
 happened to it, and deploy history, alerts, notification and playbook history, secret deliveries and what an operator wrote for
-it stay (KEPT). A remote node's tunnel is cut with it. Refused while anything is deployed there or a scan is running: remove those first."""
+it stay (KEPT). Its SSH key exchange exception and probe rows go too (SUBJECT_TABLES), and what the exception was is in the result. A remote node's tunnel is cut with it. Refused while anything is deployed there or a scan is running: remove those first."""
 from __future__ import annotations
 
 import json
@@ -43,6 +43,13 @@ HOST_TABLES = (
     ('toolbox_status', 'host', None),
     ('host_tls', 'host', None),                         # the key exchange its last report came with (pqtls.py)
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
+)
+# Tables that name a machine by (subject_type, subject) rather than a host column: retire removes the host's rows, as netdevice.remove
+# removes a device's (pqpolicy.forget_machine). An exception left behind would let a later machine of the same name be reached with
+# classical key exchange under a decision nobody made for it. tests/test_wave_fixsshpolicy.py fails on a new such table not listed here.
+SUBJECT_TABLES = (
+    ('pq_exceptions', 'its ssh-kex exception: what it was (who granted it, when, why) is returned as kex_exception and audited'),
+    ('host_kex', 'what its SSH server offered, and what was probed at its SSH address before it was known'),
 )
 # Settings kept per host: the key is the prefix and the host's name. Most are stored in lowercase, the last two as the name was
 # given, so the key is compared without regard to case.
@@ -163,6 +170,9 @@ def retire(conn: Conn, name: str, keep_design: bool = False) -> dict:
                 conn.execute('DELETE FROM settings WHERE key = :k', {'k': prefix + slug})
         if not keep_design:
             out['group_designs'] = _leave_group_designs(conn, name)
+        from .pqpolicy import forget_machine
+        if ex := forget_machine(conn, 'host', name, (ssh_host,)):
+            out['kex_exception'] = ex
         node = remotes.retired(conn, ssh_host)
         if node:
             out['remote_node'] = node

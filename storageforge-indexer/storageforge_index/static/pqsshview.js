@@ -118,7 +118,8 @@ async function pqPolicyCard(reload) {
   }, 'btn sm pri') : null;
   const exRows = (o.exceptions || []).map((ex) => sfNode('tr', {},
     sfNode('td', {}, ex.subject_type), sfNode('td', {}, sfNode('code', {}, ex.subject)),
-    sfNode('td', {}, ex.reason, ex.shared_with && ex.shared_with.length ? pqT('div', pqSharedText(ex.shared_with), 'st-warn small') : ''),
+    sfNode('td', {}, ex.reason, ex.shared_with && ex.shared_with.length ? pqT('div', pqSharedText(ex.shared_with), 'st-warn small') : '',
+      ex.orphan ? pqT('div', `No ${ex.subject_type} of this name is known any more: remove it, or a new machine of that name is reached under it.`, 'st-failed small') : ''),
     sfNode('td', {}, `${ex.granted_by}, ${pqDay(ex.granted_at)}`),
     sfNode('td', ex.expired ? { class: 'st-failed' } : {}, ex.expires_at ? `${ex.expired ? 'expired ' : ''}${pqDay(ex.expires_at)}` : 'no expiry'),
     sfNode('td', {}, manage ? pqBtn('Remove', async () => {
