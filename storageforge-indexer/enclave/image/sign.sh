@@ -17,7 +17,9 @@ if [ "${1:-}" = --verify ]; then
   ( cd "$out" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "a file in $out is not the one SHA256SUMS lists" >&2; exit 1; }
   ssh-keygen -Y verify -f "$signers" -I "$name" -n "$NAMESPACE" -s "$out/SHA256SUMS.sig" < "$out/SHA256SUMS" >/dev/null \
     || { echo "$out/SHA256SUMS is not signed by $name of $signers" >&2; exit 1; }
-  if grep -q '^[^#]* mldsa87 ' "$signers"; then
+  # any line that names an ML-DSA key, whatever the spaces or tabs around it and however it is spelled (MLDSA87, ML-DSA-87): pqsign
+  # then reads the file as the server does, so a line written wrong is refused there too, never skipped here
+  if grep -v '^[[:space:]]*#' "$signers" | grep -Eiq '(^|[[:space:]])ml[-_]?dsa'; then
     PYTHONPATH="$(cd "$(dirname "$0")/../.." && pwd)${PYTHONPATH:+:$PYTHONPATH}" python3 -m storageforge_index.pqsign verify --signers "$signers" \
       --namespace "$NAMESPACE" --principal "$name" --signature "$out/SHA256SUMS.sig" "$out/SHA256SUMS" >/dev/null \
       || { echo "$out/SHA256SUMS has no ML-DSA-87 signature by $name of $signers, which names one" >&2; exit 1; }

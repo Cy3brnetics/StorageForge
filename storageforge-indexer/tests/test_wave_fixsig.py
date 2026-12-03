@@ -199,5 +199,52 @@ class Principals(unittest.TestCase):
         self.assertIn('Ed25519 and ML-DSA-87', p.stdout)
 
 
+@unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
+class SignShVerify(unittest.TestCase):
+    """sig-6: enclave/image/sign.sh --verify finds an mldsa87 line whatever the spacing, and a line written wrong is refused, as the
+    server (enclave_vm.image_signed) refuses them."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='fixsig-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.image = self.tmp / 'image'
+        self.image.mkdir()
+        (self.image / 'vmlinux').write_text('a kernel')
+        (self.image / 'SHA256SUMS').write_text(subprocess.run(['sha256sum', 'vmlinux'], cwd=self.image, capture_output=True, text=True).stdout)
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(self.tmp / 'release')], check=True)
+        self.sign = HERE.parent / 'enclave' / 'image' / 'sign.sh'
+        shim = self.tmp / 'bin'
+        shim.mkdir()
+        (shim / 'python3').write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')     # sign.sh runs python3: this one, which has cryptography
+        (shim / 'python3').chmod(0o755)
+        self.env = {**os.environ, 'PATH': f'{shim}:{os.environ["PATH"]}'}
+        _, _, pq, _ = wpq.fixed_keys()
+        self.b64 = base64.b64encode(wpq.pq_raw(pq)).decode()
+        self.ed = ' '.join((self.tmp / 'release.pub').read_text().split()[:2])
+        # signed with the Ed25519 release key alone: what a signers file naming an ML-DSA key must refuse
+        subprocess.run(['sh', str(self.sign), str(self.image), str(self.tmp / 'release')], check=True, capture_output=True, env=self.env)
+
+    def verify(self, pq_line: str):
+        (self.tmp / 'signers').write_text(f'storageforge namespaces="storageforge-enclave" {self.ed}\n{pq_line}\n')
+        return subprocess.run(['sh', str(self.sign), '--verify', str(self.image), str(self.tmp / 'signers')], capture_output=True, text=True, env=self.env)
+
+    def test_an_mldsa87_line_with_tabs_or_written_wrong_is_not_skipped(self):
+        from storageforge_index import enclave_vm
+        for name, line in (('tabs', f'storageforge\tnamespaces="storageforge-enclave"\tmldsa87\t{self.b64}'),
+                           ('a tab before', f'storageforge namespaces="storageforge-enclave"\tmldsa87 {self.b64}'),
+                           ('leading spaces', f'  storageforge namespaces="storageforge-enclave" mldsa87 {self.b64}'),
+                           ('upper case', f'storageforge namespaces="storageforge-enclave" MLDSA87 {self.b64}'),
+                           ('ML-DSA-87', f'storageforge namespaces="storageforge-enclave" ML-DSA-87 {self.b64}')):
+            with self.subTest(name):
+                p = self.verify(line)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertNotIn('signed by storageforge', p.stdout)
+                with self.assertRaises(enclave_vm.EnclaveVMError):            # and the server agrees
+                    enclave_vm.image_signed(self.image, self.tmp / 'signers')
+        # a comment that names one is not a signer line
+        p = self.verify('# storageforge namespaces="storageforge-enclave" mldsa87 (the key goes here)')
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
