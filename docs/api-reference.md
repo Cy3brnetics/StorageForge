@@ -351,8 +351,10 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | POST 🔑 | `/api/security/packages/check`, `/bundle` | `{"host"}` | |
 | POST 🔑 | `/api/security/incident/clean-room/sweep` | `{"host", "mount"}` | |
 | GET | `/api/security/dash/tile/<kind>`, `/api/security/timeline`, `/api/security/badges` | | |
-| POST | `/api/security/webauthn/assert/begin`, `/finish` | | a touch, good for 5 minutes |
-| POST 🔑 | `/api/security/webauthn/register/begin`, `/finish` | | enroll a key: an account that has one touches it first. Removing a key takes the same |
+| GET | `/api/security/webauthn` | | this account's own keys, whether a touch is required and whether one is fresh. Any signed-in account |
+| POST | `/api/security/webauthn/assert/begin`, `/finish` | | a touch, good for 5 minutes. Any signed-in account, on its own keys |
+| POST 🔑 | `/api/security/webauthn/register/begin`, `/finish` | | enroll a key: an account that has one touches it first. Any signed-in account, for itself |
+| DELETE 🔑 | `/api/security/webauthn/<id>` | | remove one of this account's keys, with a touch on a key it still has |
 
 ## Map
 

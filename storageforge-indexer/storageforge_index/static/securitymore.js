@@ -299,9 +299,10 @@ async function secTouchKey() {
 SEC_MORE.seckeys = async function secKeys() {
   const d = await getJSON('/api/security/webauthn'), out = el('div', { class: 'stack' }), name = secInput('Name', 'security key');
   const say = (fn, done) => async () => { try { await fn(); out.replaceChildren(text('p', done, 'st-ok')); secRender(); } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); } };
-  return el('div', { class: 'stack' }, secCard('Hardware keys', text('p', 'With a key enrolled, releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost. If the key is lost, the offline key still works on the holds it covers, once a touch is off the account.', 'muted small'),
-    d.keys.length ? secTable(['Key', 'Added', ''], d.keys.map((k) => [k.name, secWhen(k.created_at), secCan('security.emergency') ? button('Remove', async () => { if (await secPost(`/api/security/webauthn/${k.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost') : ''])) : text('p', 'None enrolled.', 'muted'),
-    secCan('security.emergency') ? el('div', { class: 'row wrap sec-acts' }, name, button('Enroll a key', say(() => secEnrollKey(name.value.trim()), 'Enrolled.'), 'btn sm pri'), d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', say(secTouchKey, 'Good for 5 minutes.'), 'btn sm') : '') : text('p', 'Enrolling hardware keys requires the security.emergency permission.', 'muted small'), out));
+  // Every account manages its own keys: what a touch unlocks keeps its own permission, so there is nothing to gate here.
+  return el('div', { class: 'stack' }, secCard('Hardware keys', text('p', 'Your own keys. A key enrolled here signs you in at the sign-in page, and then releasing a hold, the offline key and the airgap also ask for a touch on it. A browser only offers this over HTTPS or on localhost. If the key is lost, the offline key still works on the holds it covers, once a touch is off the account.', 'muted small'),
+    d.keys.length ? secTable(['Key', 'Added', ''], d.keys.map((k) => [k.name, secWhen(k.created_at), button('Remove', async () => { if (await secPost(`/api/security/webauthn/${k.id}`, null, out, 'DELETE')) secRender(); }, 'btn sm ghost')])) : text('p', 'None enrolled.', 'muted'),
+    el('div', { class: 'row wrap sec-acts' }, name, button('Enroll a key', say(() => secEnrollKey(name.value.trim()), 'Enrolled.'), 'btn sm pri'), d.keys.length ? button(d.stepped_up ? 'Touched: good for 5 minutes' : 'Touch it now', say(secTouchKey, 'Good for 5 minutes.'), 'btn sm') : ''), out));
 };
 
 /* ── what the other panels gain ───────────────────────────────────── */

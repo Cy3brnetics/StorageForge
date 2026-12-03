@@ -84,6 +84,12 @@ BUILTIN = {
 }
 
 ANYONE = ('/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/version', '/api/me/password', '/api/enroll', '/api/enroll/check')
+# An account's own hardware keys: any signed-in account lists, enrolls, touches and removes its own, and so can sign in with
+# one. The routes touch nothing but current_user's keys, and enrolling or removing still takes a fresh password and, once a
+# key is there, a touch on it. What a touch unlocks (holds, the offline key, the airgap) keeps its own permission below.
+OWN_KEYS = ((('GET', 'HEAD'), re.compile(r'/api/security/webauthn')),
+            (('POST',), re.compile(r'/api/security/webauthn/(register|assert)/(begin|finish)')),
+            (('DELETE',), re.compile(r'/api/security/webauthn/\d+')))
 READ = ('GET', 'HEAD')
 _ANY = ('GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH')
 _WRITE = ('POST', 'PUT', 'DELETE', 'PATCH')
@@ -124,7 +130,6 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/security/evidence', 'audit.verify'),                 # unlocks the vault, so not audit.view alone: the view checks that too
     (('POST',), r'/api/security/sentinel', 'security.sentinel'),
     (('POST',), r'/api/security/(compliance/reconverge|integrity/stage|worm/preview/stage|mac/context/stage|mac/apparmor/stage|firewall/shares/stage)', 'plans.edit'),
-    (('POST', 'DELETE'), r'/api/security/webauthn(/.*)?', 'security.emergency'),    # the touch only guards what this permission allows
     (_WRITE, r'/api/security/dash(/\d+)?', 'security.manage'),
     (('POST',), r'/api/security/(waivers|profiles|worm/policies/apply|worm/preview|integrity/aide/watch|mac/identity/deploy|mac/noise|mac/context|firewall/tiers|firewall/reconcile|behavior/thresholds|behavior/filters|behavior/falco|behavior/yara|behavior/yara/rules|malware/preview|packages/check|packages/bundle)', 'security.manage'),
     (('DELETE',), r'/api/security/(waivers|profiles|behavior/yara/rules)/\d+', 'security.manage'),
@@ -268,6 +273,8 @@ def required(method: str, path: str) -> str | None:
     """The permission a signed-in request needs, None for pages and the account's own routes. Default-deny: a new /api
     route nobody listed is open only to accounts holding every permission, until it gets a rule here."""
     if not path.startswith('/api/') or path in ANYONE:
+        return None
+    if any(method in methods and pattern.fullmatch(path) for methods, pattern in OWN_KEYS):
         return None
     for methods, pattern, perm in _RULES:
         if method in methods and pattern.fullmatch(path):
