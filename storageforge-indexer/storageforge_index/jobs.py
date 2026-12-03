@@ -1939,28 +1939,30 @@ RUN_COLUMNS = 'run_uuid AS run, kind, level, started_at AS start, finished_at AS
 
 
 def _latest_reports(conn: Conn) -> dict:
-    """Pick each active job's latest run, successful run and verification across its complete history."""
+    """Pick each active job's latest run, successful run and verification across its complete history. Two runs can start in
+    the same second (a run on the host while the controller was off, then one it heard about live): the one the controller
+    received last is the latest, so the answer does not depend on how the run ids happen to sort."""
     run = "kind = 'run' AND substr(coalesce(message, ''), 1, 7) <> 'skipped'"
     queries = [f"""SELECT (SELECT run_uuid FROM job_runs r WHERE r.job_id = j.job_id AND {condition}
-                           ORDER BY started_at DESC, run_uuid DESC LIMIT 1)
+                           ORDER BY started_at DESC, received_at DESC, run_uuid DESC LIMIT 1)
                    FROM jobs j WHERE removed_at IS NULL"""
                for condition in (run, run + ' AND exit_code = 0', "kind = 'verify'")]
     reports = {}
     for row in conn.dicts(f"SELECT job_id, {RUN_COLUMNS} FROM job_runs WHERE run_uuid IN ({' UNION ALL '.join(queries)}) "
-                          "ORDER BY started_at DESC, run_uuid DESC"):
+                          "ORDER BY started_at DESC, received_at DESC, run_uuid DESC"):
         reports.setdefault(row.pop('job_id'), []).append(row)
     return reports
 
 
 def runs(conn: Conn, jid: str, limit: int = 50) -> list[dict]:
-    return conn.dicts(f'SELECT {RUN_COLUMNS} FROM job_runs WHERE job_id = :j ORDER BY started_at DESC LIMIT :l',
+    return conn.dicts(f'SELECT {RUN_COLUMNS} FROM job_runs WHERE job_id = :j ORDER BY started_at DESC, received_at DESC, run_uuid DESC LIMIT :l',
                       {'j': jid, 'l': limit})
 
 
 def recent_runs(conn: Conn, limit: int = 50, offset: int = 0) -> list[dict]:
     return conn.dicts(f"""SELECT r.job_id, j.name, j.runner_host AS runner, {RUN_COLUMNS}
                          FROM job_runs r LEFT JOIN jobs j ON j.job_id = r.job_id
-                         ORDER BY r.started_at DESC, r.run_uuid DESC LIMIT :limit OFFSET :offset""",
+                         ORDER BY r.started_at DESC, r.received_at DESC, r.run_uuid DESC LIMIT :limit OFFSET :offset""",
                       {'limit': limit, 'offset': offset})
 
 
