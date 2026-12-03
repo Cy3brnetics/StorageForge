@@ -554,10 +554,12 @@ async function cloneForm(source) {
   }, 'btn ghost sm');
   const cutoverBtn = button('Stage cutover…', async () => {
     if (!target.value) { out.replaceChildren(text('p', 'Choose a target host first.', 'st-failed')); return; }
-    if (!(await confirmDialog({ title: `Stage migration cutover ${source} → ${target.value}?`, confirm: 'Save cutover plan', body: 'Builds a change plan to switch services and shares over to the target host. Nothing runs until you deploy it from Changes.' }))) return;
+    if (!(await confirmDialog({ title: `Stage migration cutover ${source} → ${target.value}?`, confirm: 'Save cutover plan', body: 'Saves the plans that switch over, in order: stop the services on this host, copy the files again for what changed, start the services on the target. Nothing runs until you deploy them.' }))) return;
     try {
       const r = await (await postJSON('/api/clone/cutover', { source, target: target.value })).json();
-      out.replaceChildren(text('p', `Saved cutover change plan #${r.plan_id}. Open it in Changes to review and deploy.`, 'st-ok'));
+      out.replaceChildren(text('p', 'Saved. Run these in this order, each from its own panel; each reports first:', 'st-ok'),
+        el('ol', {}, ...r.order.map((o) => text('li', `${o.kind === 'moves' ? 'Moves' : 'Change'} plan #${o.id} “${o.name}”: ${o.what}`))),
+        text('p', r.plan.notes, 'muted small'));
     } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
   }, 'btn ghost sm');
   const imageBtn = button('Disk image…', async () => {

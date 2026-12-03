@@ -1079,7 +1079,10 @@ def cmd_clone(args) -> int:
         return 0
     if getattr(args, 'cutover', False):
         res = clone.cutover(conn, args.source, args.to, f'cli:{os.environ.get("USER", "?")}')
-        print(f'saved cutover change plan #{res["plan_id"]}: {res["source"]} -> {res["target"]}')
+        print(f'cutover {res["source"]} -> {res["target"]}: run these in this order, each reports first')
+        for i, o in enumerate(res['order'], 1):
+            print(f'  {i}. {"change" if o["kind"] == "changes" else "moves"} plan #{o["id"]} "{o["name"]}": {o["what"]}')
+        print(res['plan']['notes'])
         return 0
     if getattr(args, 'image', None):
         res = clone.disk_image(conn, args.source, args.image, actor=f'cli:{os.environ.get("USER", "?")}')

@@ -514,8 +514,25 @@ def report(conn: Conn, source: str, target: str, before_config_id: int | None = 
     }
 
 
+def _files_plan(conn: Conn, src: str, tgt: str) -> dict | None:
+    """The Moves plan the copy saved for user files (clone.save names it '<title>: files', with a date when taken), newest first.
+    Run again it copies only what changed since, which is the last delta sync of a cutover."""
+    head = f'Copy {src} to {tgt}: files'.lower()
+    rows = [r for r in conn.all('SELECT plan_id, name FROM move_plans ORDER BY plan_id DESC') if str(r[1]).lower().startswith(head)]
+    return {'id': rows[0][0], 'name': rows[0][1]} if rows else None
+
+
+def _save_named(conn: Conn, plan: dict, actor: str) -> int:
+    """Saved under its name, over an earlier cutover of the same two hosts: staging the cutover again gives the plans as they are now."""
+    pid = conn.scalar('SELECT plan_id FROM change_plans WHERE lower(name) = lower(:n)', {'n': plan['name']})
+    return changes.save_plan(conn, plan, actor, pid)
+
+
 def cutover(conn: Conn, source: str, target: str, actor: str) -> dict:
-    """Phase 5: Save the final migration cutover plan: enable timers/outward services on target and record cutover checklist."""
+    """Phase 5: the migration cutover, as plans run in order. First a change plan stops, on the source, the services the copy
+    takes over, so nothing writes there any more; then the copy's files Moves plan again, for the last delta; then the cutover
+    plan starts those services on the target. Renaming the source, moving its address and `hosts rekey` have no step: the cutover
+    plan's notes say them, in order, as the last thing to do."""
     hs = changes.hosts(conn)
     src = changes.find_host(hs, source)
     tgt = changes.find_host(hs, target)
@@ -526,13 +543,40 @@ def cutover(conn: Conn, source: str, target: str, actor: str) -> dict:
     src_sv = steps_services.for_host(conn, src['name'])
     if not src_sv:
         raise ValueError(f'{src["name"]} has no service list: scan it first')
-    tasks = [{'type': 'services', 'host': tgt['name'], 'params': {'from_host': src['name'], 'timers': True},
-              'note': f'Enable timers and outward services on {tgt["name"]} after stopping them on {src["name"]}'}]
-    plan = {'name': f'Cutover {src["name"]} -> {tgt["name"]}'[:80],
-            'notes': f'1. Stop services on {src["name"]}; 2. Re-run file sync Moves plan; 3. Apply this cutover plan on {tgt["name"]}; 4. Move IP/DNS to {tgt["name"]}.',
-            'tasks': tasks}
-    pid = changes.save_plan(conn, plan, actor)
-    return {'plan_id': pid, 'source': src['name'], 'target': tgt['name'], 'plan': plan}
+    s, t = src['name'], tgt['name']
+    take, _ = steps_services.choose(src_sv, timers=True)
+    # unit-state only knows systemd services, and never stops how the host is reached; a timer is stopped by hand
+    systemd = src_sv.get('init') == 'systemd'
+    units = [e['unit'] for e in take if systemd and changes.CHECKS['unit'].fullmatch(e['unit']) and not re.fullmatch(steps_services.OWN_WAY_IN, e['unit'])]
+    timers = [e['unit'] for e in take if systemd and e['unit'].endswith('.timer')]
+    order, last = [], []
+    if timers:
+        last.append(f'Before the first plan, on {s}: systemctl stop {" ".join(timers)} (a timer has no step of its own yet).')
+    if units:
+        stop = {'name': f'Cutover {s} -> {t}: stop {s}'[:80],
+                'notes': f'Stops on {s} what {t} takes over, so nothing writes there during the last sync. Nothing is disabled: '
+                         f'a restart of {s} starts them again, which is why {s} is renamed and retired after the cutover.',
+                'tasks': [{'type': 'unit-state', 'host': s, 'params': {'unit': u, 'state': 'stopped'}} for u in units]}
+        order.append({'kind': 'changes', 'id': _save_named(conn, stop, actor), 'name': stop['name'], 'what': f'stop the services on {s}'})
+    elif not systemd:
+        last.append(f'Stop the services on {s} by hand first: it starts them with {src_sv.get("init") or "an init"} StorageForge has no stop step for.')
+    files = _files_plan(conn, s, t)
+    if files:
+        order.append({'kind': 'moves', 'id': files['id'], 'name': files['name'], 'what': 'copy what changed since, the last delta sync'})
+    else:
+        last.append(f'No files plan of a copy from {s} to {t} was found: sync the user files again by hand before going on.')
+    plan = {'name': f'Cutover {s} -> {t}'[:80],
+            'tasks': [{'type': 'services', 'host': t, 'params': {'from_host': s, 'timers': True},
+                       'note': f'Enable timers and outward services on {t} after stopping them on {s}'}]}
+    steps = [f'{i}. {"Change" if o["kind"] == "changes" else "Moves"} plan #{o["id"]} "{o["name"]}": {o["what"]}' for i, o in enumerate(order, 1)]
+    n = len(steps) + 1
+    plan['notes'] = (' '.join(last) + ' ' if last else '') + ' '.join(steps + [
+        f'{n}. This plan: start them on {t}.',
+        f'{n + 1}. Rename {s} (hostnamectl set-hostname {s}-old) rather than wipe it, and move its address and DNS names to {t}.',
+        f'{n + 2}. storageforge-index hosts rekey {s}, since its address now answers with {t}\'s host keys, then scan both hosts again.'])
+    pid = _save_named(conn, plan, actor)
+    order.append({'kind': 'changes', 'id': pid, 'name': plan['name'], 'what': f'start the services on {t}'})
+    return {'plan_id': pid, 'source': s, 'target': t, 'plan': plan, 'order': order}
 
 
 def bare_metal_restore_script(qcow2_path: str, target_dev: str) -> str:

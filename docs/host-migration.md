@@ -169,7 +169,7 @@ A copy on the same LAN as its source can do harm. A copied backup job writes ove
 
 ## Migration mode
 
-The target keeps the source's hostname and accounts, and its address once the source is retired. It ends with the existing [cutover](plans-and-scripts.md): a last delta sync with the source's writers stopped, the source renamed rather than wiped, and `hosts rekey` and a rescan. Hardware to hardware is the classic server move, VM to hardware takes a machine off a hypervisor, and VM to VM moves a guest between libvirt hosts.
+The target keeps the source's hostname and accounts, and its address once the source is retired. It ends with the cutover (**Stage cutover…** in the form, `clone SRC --to TGT --cutover`, `POST /api/clone/cutover`), which saves plans to run in order: a change plan that stops on the source, with `unit-state`, the systemd services the copy takes over, so nothing writes there any more; the copy's files Moves plan again, which copies only what changed since, for the last delta; and the cutover change plan, which starts those services on the target. Its notes then say what has no step: renaming the source (`hostnamectl set-hostname SRC-old`) rather than wiping it, moving its address and DNS names, `hosts rekey` for the name that now reaches the new machine, and a rescan of both. A timer on the source, and every service of a source that does not run systemd, is stopped by hand, as the notes say. Staging it again replaces its plans. Hardware to hardware is the classic server move, VM to hardware takes a machine off a hypervisor, and VM to VM moves a guest between libvirt hosts.
 
 ## Snapshots before and after
 

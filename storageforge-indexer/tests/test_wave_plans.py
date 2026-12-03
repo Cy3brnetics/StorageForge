@@ -146,14 +146,14 @@ class ScheduleRunCommand(unittest.TestCase):
 
 
 try:
-    from test_backup_jobs import Base as BackupBase
+    import test_backup_jobs
     from test_backup_step import step as backup_step
 except ImportError:
-    from tests.test_backup_jobs import Base as BackupBase
+    from tests import test_backup_jobs
     from tests.test_backup_step import step as backup_step
 
 
-class MoveScheduleWithBackups(BackupBase):
+class MoveScheduleWithBackups(test_backup_jobs.Base):
     """A Moves plan's backup steps are skipped by its script, which still ends 'done': a schedule of it would back up nothing and
     report success. The scheduler refuses one at save, for a local and a host-kind repository, and keeps taking other move plans."""
 
@@ -340,9 +340,8 @@ eval(cut(kernel, 'function sfNode(', '\nlet sfSeq') + '\nglobal.el = sfNode;\n'
 """
 
 
-class CloneForm(test_clone.Db):
-    """The Clone form's map, skip and services controls, and its host comparison: what the page sends, what the API makes of it,
-    and what the page shows from the answer."""
+class CloneBase(test_clone.Db):
+    """test_clone's two hosts, web-01 with a systemd service list, and a signed-in API client."""
 
     def setUp(self):
         super().setUp()
@@ -371,6 +370,11 @@ class CloneForm(test_clone.Db):
 
     def kinds(self, built):
         return [t['type'] for t in built['plans']['changes']['tasks']]
+
+
+class CloneForm(CloneBase):
+    """The Clone form's map, skip and services controls, and its host comparison: what the page sends, what the API makes of it,
+    and what the page shows from the answer."""
 
     def test_the_defaults_carry_services_and_the_labels_say_what_the_fields_do(self):
         got = self.page({})
@@ -514,6 +518,54 @@ class StepTitles(unittest.TestCase):
         self.assertEqual(got['afterEdit'], 'Roll back to a snapshot', 'an edited step never shows the title of what was there before')
         self.assertEqual(got['afterCheck'], 'Roll tank/data back to @other')
         self.assertNotIn('title', got['saved_back'])
+
+
+
+class Cutover(CloneBase):
+    """The cutover was one task and a checklist. It is now the plans in the order they run: stop the source's services, the copy's
+    files plan again for the last delta, then start the services on the target, with the rename, the address and the rekey last."""
+
+    def test_the_cutover_stops_the_source_then_syncs_then_starts_the_target(self):
+        hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'web-01'")
+        inv = test_clone.loads(self.conn.scalar('SELECT inventory_json FROM hosts WHERE host_id = :h', {'h': hid}))
+        inv['services']['enabled'].append({'unit': 'sshd.service', 'preset': 'enabled'})       # how the host is reached: never stopped from here
+        self.conn.execute('UPDATE hosts SET inventory_json = :i WHERE host_id = :h', {'i': json.dumps(inv), 'h': hid})
+        body = {'source': 'web-01', 'target': 'web-copy', 'files': 'all', 'mode': 'migrate'}
+        ids = sorted({r['id'] for r in self.preview(body)['risks'] if r['level'] in ('crit', 'warn')})
+        saved = self.client.post('/api/clone', json={**body, 'accept': ids}).json['saved']
+        r = self.client.post('/api/clone/cutover', json={'source': 'web-01', 'target': 'web-copy'})
+        self.assertEqual(r.status_code, 201, r.json)
+        order = r.json['order']
+        self.assertEqual([o['kind'] for o in order], ['changes', 'moves', 'changes'])
+        stop = changes.get_plan(self.conn, order[0]['id'])
+        self.assertEqual([(t['type'], t['host'], t['params']['unit'], t['params']['state']) for t in stop['tasks']],
+                         [('unit-state', 'web-01', 'nginx.service', 'stopped')])
+        self.assertEqual(order[1]['id'], saved['files'], 'the delta sync is the files plan the copy saved')
+        final = changes.get_plan(self.conn, order[2]['id'])
+        self.assertEqual(order[2]['id'], r.json['plan_id'])
+        self.assertEqual([(t['type'], t['host']) for t in final['tasks']], [('services', 'web-copy')])
+        notes = final['notes']
+        self.assertLess(notes.index(f'#{order[0]["id"]}'), notes.index(f'#{order[1]["id"]}'))
+        self.assertIn('hostnamectl set-hostname web-01-old', notes)
+        self.assertIn('on web-01: systemctl stop borgmatic.timer', notes)
+        self.assertIn('hosts rekey web-01', notes)
+        for plan in (stop, final):
+            script = changes.script(self.conn, plan)
+            self.assertEqual(subprocess.run(['bash', '-n'], input=script.encode(), capture_output=True).returncode, 0)
+        self.assertEqual([i['level'] for t in changes.check(self.conn, stop)['tasks'] for i in t['items'] if i['level'] == 'crit'], [])
+        # staged again, it replaces its plans rather than failing on their names
+        again = self.client.post('/api/clone/cutover', json={'source': 'web-01', 'target': 'web-copy'}).json
+        self.assertEqual([o['id'] for o in again['order']], [o['id'] for o in order])
+
+    def test_without_a_files_plan_or_systemd_the_notes_say_what_is_by_hand(self):
+        hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'web-01'")
+        inv = test_clone.loads(self.conn.scalar('SELECT inventory_json FROM hosts WHERE host_id = :h', {'h': hid}))
+        inv['services'] = {'init': 'openrc', 'enabled': [{'unit': 'nginx', 'runlevel': 'default'}]}
+        self.conn.execute('UPDATE hosts SET inventory_json = :i WHERE host_id = :h', {'i': json.dumps(inv), 'h': hid})
+        r = self.client.post('/api/clone/cutover', json={'source': 'web-01', 'target': 'web-copy'}).json
+        self.assertEqual([o['kind'] for o in r['order']], ['changes'])
+        self.assertIn('Stop the services on web-01 by hand first', r['plan']['notes'])
+        self.assertIn('No files plan of a copy from web-01 to web-copy was found', r['plan']['notes'])
 
 
 if __name__ == '__main__':

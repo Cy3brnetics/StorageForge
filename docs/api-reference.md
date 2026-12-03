@@ -437,8 +437,10 @@ See [Infrastructure map](infrastructure-map.md). Reads need `map.view`; exposure
 | GET | `/api/hostconfigs/<id>` | | one version, and what changed since the one before |
 | GET | `/api/hostconfigs/script?host=&id=` | | the reinstall script |
 | GET | `/api/hostconfigs/bundle?host=&id=` | | a `.tar.gz` of scripts, records and config files; every host without `host=` |
-| POST | `/api/clone/preview` | `{source, target, files, map, mode, packages, accounts, shares, snapshots, services}` | the plans that would copy one host onto another, the data at risk, and what isn't copied. Saves nothing |
+| POST | `/api/clone/preview` | `{source, target, files, map, mode, skip, packages, accounts, shares, snapshots, services}` | the plans that would copy one host onto another, each change step with its `title`, the data at risk, and what isn't copied. `map` puts a source mount or disk on a target disk (`{"/srv": "/dev/vdb"}`); `skip` is package names, one text or a list. Saves nothing |
 | POST | `/api/clone` | as above, and `accept: [risk ids]` | saves them. 409 with `open` until every critical and warning risk is in `accept`, and the audit log records the accepted ones |
+| GET | `/api/clone/report?source=&target=` | | `config_diffs` (the target's configuration changes), `packages` (what each host has that the other lacks), `services_expected` and `services_excluded` |
+| POST | `/api/clone/cutover` | `{source, target}` | saves the cutover plans and returns them in the order to run them (`order`: stop the source's services, the copy's files Moves plan again, start them on the target), with the last steps by hand in the cutover plan's notes (201) |
 | GET | `/api/vm/images` | | the cloud images a `vm-create` step can start from |
 | POST | `/api/vm/copy/preview`, `/api/vm/copy` | `{source, name, target, as?, pool?, network?, live?, start?, keep_macs?}` | the plan that copies a VM as it is to another libvirt host ([VMs on libvirt](vms.md#copying-a-vm-to-another-libvirt-host)): its two steps and their check, or saved as a change plan (201, `id`) |
 | GET | `/api/vm/specs` | | VM specs, built in and your own, and the fields a spec may set |
