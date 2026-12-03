@@ -1045,7 +1045,7 @@ async function editSchedule(host) {
 async function retireHost(host) {
   const f = await formDialog({
     title: `Retire ${host}?`,
-    body: 'Its index, graph, scan history and bindings are removed, and a remote node’s tunnel is cut.\n\nThe audit log stays, and a new scan would add it back only with a new binding.',
+    body: 'Its index, graph, scan history, bindings, security readings, counters and caches are removed, and a remote node’s tunnel is cut.\n\nThe audit log, deploy history, alerts, notification and playbook history, secret deliveries and what was written for it stay. A new scan would add it back only with a new binding.',
     fields: [
       { name: 'keep_design', label: 'Keep saved storage design? (yes or no)', value: 'no', validate: (v) => (['yes', 'no'].includes(v.trim().toLowerCase()) ? '' : 'yes or no') },
       { name: 'typed', label: `Type ${host} to confirm`, required: true, placeholder: host, validate: (v) => (v.trim() === host ? '' : `Type ${host} exactly`) },

@@ -234,6 +234,7 @@ The design, with its BK items, commit order and questions, is [docs/superpowers/
 
 | Decision | Taken |
 | :--- | :--- |
+| **What retiring a host removes, for 19 of the tables that hold its name:** its counters and caches go with it (host log counts and kinds, log rule hits, traffic samples, scan signatures, host checks, Toolbox status). Its history, audit trail and what an operator wrote for it stay (alerts, notification history, playbook runs, host logs, task runs, secret deliveries, SSH CA hosts, netconsole sources, workload captures, and the Toolbox installs, overrides and roles). 090555a had deleted all 19 without a ruling | 2026-12-02, the owner |
 | **Better behaviour is allowed when copies are combined,** as long as it stays backwards compatible (rule 1) | 2026-11-26, the owner |
 | **What StorageForge makes on a host outlives the controller** (rule 2, and [Concepts](docs/concepts.md#the-rules) rule 16) | 2026-11-26, the owner |
 | **An exported VM ignores changes to its cloud-init seed** (`lifecycle { ignore_changes }` on the seed and the domain), so the CT-10a fix, a new template version or another controller never replaces a running VM; a new seed means rebuilding the VM on purpose | 2026-11-27, the owner |
@@ -252,7 +253,7 @@ The design, with its BK items, commit order and questions, is [docs/superpowers/
 | Decision | Needed for |
 | :--- | :--- |
 | Whether the CLI and the web should audit and check the same things. They differ today (three actor formats, the web audits saves and the CLI doesn't, the web's clone save checks accepted risks and the CLI's doesn't). The survey refused to merge them without a decision on which is right | Not on this roadmap until decided |
-| What retiring a host does with the 31 tables that still hold its name. BE-07 removed what the roadmap named and lists the rest in `retire.KEPT`, each with a reason that starts *not decided*: the agent's tables, alerts, host logs and their counts, saved host configs, task runs, notification history, playbook runs, traffic samples, scan signatures, host checks, secret deliveries, SSH CA hosts, workload captures and four Toolbox tables. Retire can't be undone, so each needs a yes (removed with the host) or a no (kept as history) | Retire removing them |
+| What retiring a host does with the 12 tables still marked *not decided* in `retire.KEPT`: the agent's 11 tables and the saved host configs. They stay until ruled on. Retire can't be undone, so each needs a yes (removed with the host) or a no (kept as history) | Retire removing them |
 | Unified designs, [roadmap.md](roadmap.md) step 3i. The survey found the two design stores again and left them: they wait on the answers in section 10.1 and a stored-format migration | Not on this roadmap |
 
 ## Will not be combined

@@ -389,11 +389,29 @@ class Phase3And4Fixes(FreshDB):
         self.assertIn('id="netscanview"', html)
         self.assertIn('/winbox.js', html)
 
-    def test_hf39_retire_no_undecided_tables_left(self):
-        undecided = [t for t, why in retire.KEPT.items() if 'not decided' in why]
-        self.assertEqual(undecided, [])
-        self.assertIn('toolbox_status', {t for t, _, _ in retire.HOST_TABLES})
-        self.assertIn('traffic_samples', {t for t, _, _ in retire.HOST_TABLES})
+    def test_hf39_retire_follows_the_owners_ruling(self):
+        """The owner ruled on 2026-12-02: a host's counters and caches go with it, and its history, audit trail and what an
+        operator wrote for it stay. The agent's tables and the saved host configurations are still not ruled on, so they stay too."""
+        gone = {'host_log_counts', 'host_log_kinds', 'log_rule_hits', 'traffic_samples', 'scan_signatures', 'host_checks', 'toolbox_status'}
+        stay = {'alerts', 'notification_events', 'security_playbook_runs', 'host_logs', 'task_runs', 'secret_deliveries', 'ssh_ca_hosts',
+                'netconsole_sources', 'workload_captures', 'toolbox_installs', 'toolbox_overrides', 'toolbox_host_roles'}
+        removed = {t for t, _, _ in retire.HOST_TABLES}
+        self.assertLessEqual(gone, removed)
+        self.assertFalse(stay & removed, 'a table the owner keeps is deleted on retire')
+        for t in stay:
+            self.assertIn("owner's decision of 2026-12-02", retire.KEPT[t], t)
+        undecided = {t for t, why in retire.KEPT.items() if why.startswith('not decided')}
+        self.assertEqual(undecided, {'host_configs'} | {t for t in retire.KEPT if t == 'agents' or t.startswith('agent_')})
+
+        # and on a real database: a counter goes, the record that a secret reached the machine stays
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('old01', 'old01', 'scan', '{}')")
+        self.conn.execute("INSERT INTO traffic_samples (host, iface, at, rx_bytes, tx_bytes) VALUES ('old01', 'eth0', 1, 2, 3)")
+        self.conn.execute("INSERT INTO host_checks (host, source, checked_at) VALUES ('old01', 'scan', 1)")
+        self.conn.execute("INSERT INTO secret_deliveries (name, host, first_at, last_at) VALUES ('db-pass', 'old01', 1, 1)")
+        retire.retire(self.conn, 'old01')
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM traffic_samples WHERE host = 'old01'"), 0)
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM host_checks WHERE host = 'old01'"), 0)
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM secret_deliveries WHERE host = 'old01'"), 1)
 
     def test_hf40_postgres_pg_dump_and_pg_restore(self):
         from storageforge_index import backup
