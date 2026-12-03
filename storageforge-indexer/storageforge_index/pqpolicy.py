@@ -300,7 +300,7 @@ def _words(names) -> str:
 SHELL_FN = r"""sf_kex_opt() { # strict|prefer [extra classical...] -> -oKexAlgorithms=LIST for an ssh started here: the post-quantum key exchange the OpenSSH here knows (then, in prefer mode, the classical ones). StorageForge decided the mode for the destination when it wrote this script
   local mode=$1 have k list=
   shift
-  have=" $(ssh -Q kex </dev/null 2>/dev/null | tr "\n" " ") "    # never the stdin of the script: a stream may be on it
+  have=" $(ssh -Q kex </dev/null 2>/dev/null | tr -s "[:space:]" " ") "    # never the stdin of the script: a stream may be on it
   for k in @PQ@; do [[ $have == *" $k "* ]] && list+=${list:+,}$k; done
   if [[ -z $list && $mode != prefer ]]; then
     echo "$(uname -n 2>/dev/null): this host has no post-quantum SSH key exchange ($(ssh -V 2>&1 | head -n 1)), and the policy is strict: upgrade OpenSSH here to 9.0 or later (9.9+ for mlkem768x25519), or grant the destination an exception" >&2
@@ -649,12 +649,18 @@ def explain(text: str, host: str | None = None) -> str | None:
     if not host:
         m = _NEGOTIATE.search(text or '')
         host = m.group(1) if m else 'the host'
+    pq = [k for k in offer if k in PQ_KEX]
+    if pq:          # the host offers post-quantum key exchange, only not one this client knows: the fix is on this side
+        return (f'{host} offers post-quantum key exchange ({",".join(pq)}), but none this OpenSSH knows: this side {CONTROLLER_REMEDY}, '
+                '9.9 or later for mlkem768x25519')
     return explain_offer(host, offer)
 
 
 def explain_offer(host: str, offer) -> str:
-    """The sentence for a host whose offer (a list of names) holds no post-quantum key exchange."""
-    return f'{host} offers no post-quantum key exchange (offer: {",".join(offer or []) or "nothing usable"}). {REMEDY}'
+    """The sentence for a host whose offer (a list of names) holds no post-quantum key exchange. The extension and strict-kex markers
+    are left out: they are no key exchange."""
+    shown = [k for k in offer or [] if not PSEUDO_KEX.match(k)]
+    return f'{host} offers no post-quantum key exchange (offer: {",".join(shown) or "nothing usable"}). {REMEDY}'
 
 
 def note_refusal(text: str, address: str, port: int | None = None, conn=None) -> str | None:

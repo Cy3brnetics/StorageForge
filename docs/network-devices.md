@@ -45,6 +45,10 @@ RouterOS refuses a password for an account that has an SSH key, so use an accoun
 
 Before a password goes over SSH, someone has to compare the device's host key: `POST /api/devices/<name>/hostkey`. Telnet has no way to prove who answered, and **Fleet** warns about any device managed over it, because everything including the password crosses the network in the clear.
 
+### Key exchange
+
+StorageForge reaches a device over SSH with post-quantum key exchange only, as it does a host ([Post-quantum key exchange](security.md#post-quantum-key-exchange)). Many routers and switches don't offer it yet (RouterOS and Cisco IOS answer with classical key exchange only, and so do Dropbear before 2024.84 and OpenSSH before 9.0 on OpenWrt, pfSense or OPNsense; **Check now** says which), so under the default `strict` policy **a device without post-quantum key exchange needs an exception** before it can be read or changed. Until then each read fails with *offers no post-quantum key exchange (offer: …)*. A device's card under **Devices** shows its key exchange line with **Check now**, which reads what it offers without logging in, and **Grant exception**, which asks for the reason and how many days (blank: until removed). With an exception, StorageForge offers post-quantum first and classical after it, and a device added as *legacy* also gets the old SHA-1 groups; without one, never. `storageforge-index crypto exceptions add NAME --device --reason TEXT` does the same from the shell. Telnet and SNMP are not SSH and have no key exchange line.
+
 ### Over SNMP
 
 A switch, access point, printer or PDU with no SSH can be added with the system **SNMP (read-only)**, on port 161 unless you say otherwise. StorageForge runs `snmpwalk`, which the Docker image ships; on a server installed without Docker, install your distribution's net-snmp tools (`snmp` on Debian and Ubuntu, `net-snmp-utils` on Fedora). Without it, a read fails with `snmpwalk is not installed on this server`.

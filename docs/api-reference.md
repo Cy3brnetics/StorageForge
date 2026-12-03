@@ -361,6 +361,19 @@ See [Ransomware defense](ransomware-defense.md). Reads need `security.view`. �
 | POST 🔑 | `/api/security/webauthn/register/begin`, `/finish` | | enroll a key: an account that has one touches it first. Any signed-in account, for itself |
 | DELETE 🔑 | `/api/security/webauthn/<id>` | | remove one of this account's keys, with a touch on a key it still has |
 
+### Post-quantum SSH key exchange
+
+See [Post-quantum key exchange](security.md#post-quantum-key-exchange). Changing the policy or an exception takes `settings.manage`, a fresh password (🔑) and, for an account with a hardware key, a touch on it: without one the answer is `403 {"error", "webauthn": true}`; call `POST /api/security/webauthn/assert/begin` and `/finish`, and retry. Each change is audited with its reason.
+
+| Method | Path | Body | Needs |
+| :--- | :--- | :--- | :--- |
+| GET | `/api/crypto/ssh` | | `policy`, `pq_kex`, `classical_kex`, what this controller's ssh offers (`controller`), every `exceptions` row (with `expired`), and `subjects`: each host's and device's state as below; `security.view` |
+| GET | `/api/crypto/ssh/host/<name>`, `/api/crypto/ssh/device/<name>` | | one host's or device's state: `status` (`pq`, `exception`, `refused`, `classical` or `unknown`), `kex`, `still_classical`, `exception`, and `offer`, the last probe (`offered`, `pq`, `classical`, `banner`, `probed_at`, `error`); 400 for a name StorageForge does not know; `hosts.view` or `devices.view` |
+| PUT 🔑 | `/api/crypto/ssh/policy` | `{"mode": "strict"\|"prefer"}` | `settings.manage` and step-up |
+| POST 🔑 | `/api/crypto/ssh/exceptions` | `{"type": "host"\|"device", "subject", "reason", "days"?}` | grant one (201): a known host or device, named exactly, a reason of 3 to 500 characters, 1 to 3650 days or none; `settings.manage` and step-up |
+| DELETE 🔑 | `/api/crypto/ssh/exceptions/<host\|device>/<name>` | | remove one, answering what it was; 404 when there is none; `settings.manage` and step-up |
+| POST | `/api/crypto/ssh/probe` | `{"type", "subject"}` or `{"all": true}` | read the key exchange offer of one host or device (or all of them) now, without logging in, and store it; answers the state with `probe` (`banner`, `offered`, `pq`, `error`). `scans.run`; a device, or all, also `devices.view` |
+
 ## Map
 
 See [Infrastructure map](infrastructure-map.md). Reads need `map.view`; exposure, reach and firewall detail also need `security.view`.

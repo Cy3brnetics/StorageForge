@@ -178,7 +178,8 @@ class CliSession:
             except EOFError:
                 said = self.scrub(self._clean(bytes(raw))).strip()[-300:]
                 from . import pqpolicy      # ssh refused over key exchange: say what to do, and record the device's offer
-                pq = pqpolicy.note_refusal(said, self.host, getattr(self, 'port', None))
+                # all of what ssh said, not the 300 characters shown: a legacy device's offer is longer, and the refusal starts before it
+                pq = pqpolicy.note_refusal(self.scrub(self._clean(bytes(raw)))[-8000:], self.host, getattr(self, 'port', None))
                 raise RemoteError(pq or f'{self.host}: the connection ended during {self.scrub(what)}' + (f': {said}' if said else '')) from None
             if not chunk:
                 continue

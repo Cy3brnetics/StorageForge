@@ -246,6 +246,15 @@ MEDIUM = {
     'test_wave_keys.SecretFileRotation',     # and bash running the secret-file step and the rotation script
     'test_wave_keys.SfnetDirectoryOnAHost',  # bash running the sfnet-directory step and the roaming peer's pull script, with ssh-keygen
     'test_wave_keys.SfnetDirectoryPage',
+    # post-quantum SSH key exchange (test_wave_pqssh): every controller builder against a stand-in ssh, bash and shellcheck over the
+    # host-run functions and scripts, the probe's timeouts, a real unprivileged sshd for the probe, a refusal and the ssh-pq-kex step
+    'test_wave_pqssh.ControllerSites',
+    'test_wave_pqssh.HostScripts',
+    'test_wave_pqssh.Probe',
+    'test_wave_pqssh.Refusals',
+    'test_wave_pqssh.RealSshd',
+    'test_wave_pqssh.SshdStep',
+    'test_wave_pqssh.Page',
 }
 
 BLOCKS = ('light', 'medium', 'heavy')
