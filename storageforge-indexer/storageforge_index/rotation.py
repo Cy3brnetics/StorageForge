@@ -185,7 +185,7 @@ MANUAL = [
                         'set them under Settings, Alerts.'),
     ('agent keys', 'The agent signing key (storageforge-agent-signing) and its login key (storageforge-agentctl) have no rotation of their own: every '
                    'agent pins them. To replace them, Remove the agent from each host (Admin → Agents), remove both keys under Keys (or vault '
-                   'remove NAME), then Install / Enroll each host again: the first install makes new keys and its setup pins them.'),
+                   'remove NAME), then Install each host again (Enroll again where it was wiped): the first install makes new keys and its setup pins them.'),
     ('SSH CA key', 'The SSH certificate authority (storageforge-ssh-ca) has no rotation of its own. To replace it, remove the key under Keys (or vault '
                    'remove storageforge-ssh-ca), Make the SSH CA again (Keys → SSH certificates), Stage trust on each host and apply the plan, '
                    'which puts the new CA in place of the old one, then issue host and user certificates again. Until a host has the new CA, '

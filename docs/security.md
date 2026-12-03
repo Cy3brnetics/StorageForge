@@ -471,7 +471,7 @@ What it cannot change from here, and lists with what to do:
 | A host's scan signing key | delete `/usr/local/lib/storageforge/scan-sign*` on the host, run the scan access script again, then `access signing --forget <address>` |
 | Router and switch passwords | change each on the device, then store the new one |
 | Alert addresses (ntfy topics, Gotify tokens, webhook URLs) | make new ones where they are hosted and set them under Settings, Alerts |
-| The agent keys (`storageforge-agent-signing`, `storageforge-agentctl`) | no rotation of their own: **Remove** the agent from each host (Admin → Agents), remove both keys under Keys (or `vault remove NAME`), then **Install / Enroll** each host again, which makes new keys and pins them |
+| The agent keys (`storageforge-agent-signing`, `storageforge-agentctl`) | no rotation of their own: **Remove** the agent from each host (Admin → Agents), remove both keys under Keys (or `vault remove NAME`), then **Install** each host again (**Enroll again** where it was wiped), which makes new keys and pins them |
 | The SSH CA (`storageforge-ssh-ca`) | no rotation of its own: remove the key, **Make the SSH CA** again, **Stage trust** on each host and apply the plan, then issue host and user certificates again. Until a host has the new CA its certificates do not log in there; its key still does |
 | The deploy signing key (`storageforge-signing`) | remove the key under Keys and **Set up** deploy access on each host again, which makes a new one and pins it |
 | A Nebula CA's key (`nebula-ca-NAME`) | make a new CA (**Create Nebula CA**, or `vault nebula-ca`), issue each host a certificate under it, and apply the `nebula` steps |
