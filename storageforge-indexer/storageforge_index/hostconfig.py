@@ -459,7 +459,7 @@ def bundle(conn: Conn, hosts: list[str] | None = None, config_id: int | None = N
             root = host_slug(v['host'])
             when = moment(at)
             _add(tar, f'{root}/README.txt', README.format(host=v['host'], when=when).encode(), at, 0o644)
-            _add(tar, f'{root}/reinstall.sh', stamp(conn, script(v)).encode('utf-8', 'surrogateescape'), at, 0o755)
+            _add(tar, f'{root}/reinstall.sh', stamp(conn, script(v, conn)).encode('utf-8', 'surrogateescape'), at, 0o755)
             _add(tar, f'{root}/config.json', json.dumps(body, indent=1).encode(), at)
             if body.get('design'):
                 _add(tar, f'{root}/design.json', json.dumps(body['design'], indent=1).encode(), at)

@@ -18,7 +18,7 @@ import re
 import shlex
 from urllib.parse import urlsplit, urlunsplit
 
-from . import __version__
+from . import __version__, pqpolicy
 from .scriptkit import HELPERS, REMOTE, comments, one_line
 from .when import now_text
 
@@ -213,7 +213,7 @@ def script_for(conn, host: str) -> str:
     pk = for_host(conn, host)
     if not pk:
         raise LookupError(f'{host} has no package list: its last scan is older than this version, so scan it again')
-    return script(pk, pk['host'], pk.get('collected_at') or '')
+    return script(pk, pk['host'], pk.get('collected_at') or '', conn=conn)
 
 
 def compare(a: dict, b: dict) -> dict:
@@ -492,8 +492,9 @@ def _array(name: str, values) -> str:
     return f'{name}=(' + ' '.join(shlex.quote(v) for v in values) + ')\n'
 
 
-def script(pk: dict, host: str, when: str = '', also: list | None = None) -> str:
-    """A bash script that installs the packages of pk on the host it runs on. Reports unless --apply."""
+def script(pk: dict, host: str, when: str = '', also: list | None = None, conn=None) -> str:
+    """A bash script that installs the packages of pk on the host it runs on. Reports unless --apply. conn: the database the SSH key
+    exchange policy is read from for --host (pqpolicy.shell_vars); None, every destination is strict."""
     flat = pk.get('flatpak') or []
     snaps = pk.get('snap') or []
     head = ('#!/usr/bin/env bash\n'
@@ -522,5 +523,7 @@ def script(pk: dict, host: str, when: str = '', also: list | None = None) -> str
             + f'SRC_MODE={shlex.quote(pk.get("mode") or "normal")} SRC_IMAGE={shlex.quote(pk.get("image_ref") or "")} SRC_BASE={int(pk.get("base_packages") or 0)}\n'
             + f'SRC_ARCH={shlex.quote(pk.get("arch") or "")} SRC_NEEDS_LEVEL={int(pk.get("needs_level") or 0) or ""}\n'
             + _array('ALSO', [p for p in also or [] if _NAME.fullmatch(p)])
-            + _array('REPOS', [f'{r["where"]}: {r["url"]}' for r in pk.get('repos') or []]))
-    return head + BODY.replace('@@REMOTE@@', REMOTE).replace('@@HELPERS@@', HELPERS)
+            + _array('REPOS', [f'{r["where"]}: {r["url"]}' for r in pk.get('repos') or []])
+            + (pqpolicy.shell_vars(conn) if conn is not None else ''))     # which hosts --host may reach with classical key exchange too
+    # --host runs before HELPERS: the key exchange functions it calls come with it
+    return head + BODY.replace('@@REMOTE@@', pqpolicy.SHELL_FN + REMOTE).replace('@@HELPERS@@', HELPERS)
