@@ -54,7 +54,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST | `/api/reauth` | `{"password"}` | confirm the password for 5 minutes; returns `until` |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
 | GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
-| GET | `/api/me` | | user, session length, when it ends |
+| GET | `/api/me` | | user, session length, when it ends; `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
 | PUT 🔑 | `/api/me` | `{"session_minutes"}` | 30–480 |
 
 ## Index, graph and search
@@ -413,18 +413,19 @@ See [Infrastructure map](infrastructure-map.md). Reads need `map.view`; exposure
 | GET | `/api/toolbox/installed`, `/api/toolbox/installed/<host>/<id>/status` | `?host=` | `workloads.view`. Installs, adapter status rows; for one tool its tiles, links and actions |
 | POST | `/api/toolbox/preview` | `{"host", "tool" or "yaml", "method"?, "inputs"?, "exposure"?, "bind"?, "allow_from"?}` | `workloads.view`. The plan an install would be and its report; with `yaml`, a dry run of an entry not saved yet |
 | POST | `/api/toolbox/stage` | as preview, with `"action": "install"\|"remove"`, `"with_data"?`, `"accept_unsigned"?` | `plans.edit`. Saves the plan (`plan_id`). A custom entry needs `hosts.command`; accepting an unsigned one a fresh password too |
-| GET, POST | `/api/toolbox/<host>/<id>/actions`, `.../actions/<action>` | `{"values"}` | `plans.edit` to stage. An adapter action, saved as ordinary steps |
+| GET, POST | `/api/toolbox/<host>/<id>/actions`, `.../actions/<action>` | `{"values"}` | `plans.edit` to stage. An adapter action, saved as ordinary steps. WireGuard `add-peer` with `"psk": "generate"` also takes `keys.manage` and a fresh password: it makes the peer's preshared key in the vault and returns it once, as `psk` (`name`, `value`, `line`) |
 | GET, PUT | `/api/toolbox/overrides/<host>/<id>` | `{"yaml"}` | `plans.edit` (an `image` override needs `hosts.command`). Ports, bind, exposure, volumes, method or image of one tool on one host |
 | GET | `/api/toolbox/updates`, `/api/toolbox/exposure` | | `workloads.view`; exposure `security.view`. Installs with a newer entry revision; what each tool listens on against what was staged |
 | POST 🔑 | `/api/infra/measure` | `{"host"}` | `security.manage` |
-| GET | `/api/sfnet` | | `hosts.view`. StorageForge's own WireGuard network: range, port, topology, and per member its address, state and which peers the readings confirm |
+| GET | `/api/sfnet` | | `hosts.view`. StorageForge's own WireGuard network: range, port, topology, and per member its address, state and which peers the readings confirm and hold their preshared key (`psk`); `psk.pairs` per pair whether both ends hold the current key, never the key |
 | POST 🔑 | `/api/sfnet` | `{"range"?, "topology"?}` | `security.manage`. Make the network (`mesh` or `hub`); the range is picked when not given |
 | POST 🔑 | `/api/sfnet/members` | `{"host", "endpoint"?, "hub"?, "reachable"?}` | `security.manage`. Add a scanned host |
 | POST 🔑 | `/api/sfnet/members/remove` | `{"host"}` | `security.manage`. Revoke a member |
 | POST 🔑 | `/api/sfnet/members/rotate` | `{"host", "cancel"?}` | `security.manage`. Ask for a member's key to be rotated; the plans that follow do it in two halves. `cancel` takes it back before the host has switched |
 | POST 🔑 | `/api/sfnet/controller` | `{"endpoint"?, "hub"?}` or `{"on": host}` | `security.manage`. The controller as a member through its link (`docker-compose.sfnet.yml`), or: the controller runs on that member. `{"on": null}` takes the second back |
-| POST 🔑 | `/api/sfnet/controller/apply` | | `security.manage`. Hand the link what the controller's interface should be; `changed` says whether anything new was asked |
-| POST | `/api/sfnet/plan` | | `plans.edit`. Save the change plan that brings every member to what it should be; `plan_id` is null when there is nothing to do |
+| POST 🔑 | `/api/sfnet/controller/apply` | | `security.manage`. Hand the link what the controller's interface should be, with its peers' preshared keys from the vault (refused while it is locked); `changed` says whether anything new was asked |
+| POST 🔑 | `/api/sfnet/psk` | `{"host"?}` | `security.manage`. New preshared keys for that member's pairs, or every pair, made at the next plan; `pairs` lists them |
+| POST | `/api/sfnet/plan` | | `plans.edit`. Save the change plan that brings every member to what it should be; `plan_id` is null when there is nothing to do. Makes the pairs' preshared keys in the vault, so it is refused while the vault is locked |
 | GET | `/api/sfnet/directory` | | `hosts.view`. The signed directory record: `directory`, `directory_json`, `signature`, `signer_public`, `namespace`, `public`. `?script=1` (`plans.scripts`) downloads a roaming peer's pull script with `signer_public` pinned in it; `?mirror=<url>` adds a mirror and `?url=<url>` replaces the controller's `/sfnet/directory.json` |
 | POST 🔑 | `/api/sfnet/directory` | `{"ttl"?, "public"?}` | `security.manage`. Sign the directory for `ttl` seconds, held to 3600 to 2592000 (default 86400). `public: true` publishes it at `/sfnet/directory.json` |
 | POST | `/api/sfnet/directory/plan` | | `plans.edit`. Save a change plan with an `sfnet-directory` step for each active member, which writes the signed directory to `/var/lib/storageforge-sfnet/directory.json`. 400 before the directory is signed; `plan_id` is null when there is no active member |

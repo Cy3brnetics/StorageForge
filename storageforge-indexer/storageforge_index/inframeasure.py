@@ -123,6 +123,8 @@ if has wg; then
     try wg show "$i" endpoints | sed "s/^/e\t$i\t/"
     try wg show "$i" allowed-ips | tr ' ' ',' | sed "s/\t/ /; s/ /\t/" | sed "s/^/a\t$i\t/"
     try wg show "$i" latest-handshakes | sed "s/^/h\t$i\t/"
+    # per peer, whether a preshared key is set (1) or not (0). The key goes to awk and no further: only the digit is printed
+    try wg show "$i" preshared-keys | awk -F '\t' -v i="$i" 'NF >= 2 { print "k\t" i "\t" $1 "\t" ($2 == "(none)" ? 0 : 1) }'
     # a key rotation under way on an interface StorageForge made: the public half of the key that waits. The file itself is never printed
     wgdir=${SF_WG_DIR:-/etc/wireguard}
     if [ -e "$wgdir/$i.storageforge" ] && [ -s "$wgdir/$i.key.next" ]; then printf 'n\t%s\t%s\n' "$i" "$(try wg pubkey <"$wgdir/$i.key.next")"; fi
@@ -281,9 +283,12 @@ def parse_wireguard(lines: list[str]) -> list[dict]:
             ifaces[f[1]] = {'name': f[1], 'public_key': f[2], 'listen_port': int(f[3]) if f[3].isdigit() else None, 'peers': {}}
         elif f[0] == 'n' and len(f) >= 3 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
             ifaces[f[1]]['next_public_key'] = f[2]          # the key a rotation will switch to
-        elif f[0] in ('e', 'a', 'h') and len(f) >= 4 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
+        elif f[0] in ('e', 'a', 'h', 'k') and len(f) >= 4 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
             peer = ifaces[f[1]]['peers'].setdefault(f[2], {'public_key': f[2], 'endpoint': None, 'allowed_ips': [], 'handshake': None})
-            if f[0] == 'e':
+            if f[0] == 'k':
+                if f[3] in ('0', '1'):                       # set or not set, never the key: anything else is dropped
+                    peer['psk'] = f[3] == '1'
+            elif f[0] == 'e':
                 peer['endpoint'] = None if f[3] == '(none)' else f[3]
             elif f[0] == 'a':
                 peer['allowed_ips'] = [x for x in f[3].replace(' ', ',').split(',') if x and x != '(none)']

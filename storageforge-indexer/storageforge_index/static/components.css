@@ -123,6 +123,11 @@ kbd { font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf
 .sf-account { padding: 8px 10px 10px; border-top: 1px solid var(--sf-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; background: color-mix(in srgb, var(--sf-panel-2) 55%, var(--sf-panel)); }
 .sf-status { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .sf-status:not(:has(:not([hidden]))) { display: none; }
+/* this session's key exchange (chrome.js sfTlsBadge): the words say it, the left border only follows them */
+.sf-tls { display: block; border: 1px solid var(--sf-line); border-left-width: 3px; border-radius: 7px; padding: 3px 8px; font-size: 11px; color: var(--sf-muted); background: var(--sf-panel-2); }
+.sf-tls.tls-pq { border-left-color: var(--sf-ok); color: var(--sf-ok); }
+.sf-tls.tls-classical { border-left-color: var(--sf-warn); }
+.sf-tls.tls-unknown { border-left-color: var(--sf-unknown); }
 .sf-account .threat { width: 100%; max-width: none; box-sizing: border-box; overflow: hidden; }
 .sf-account .sf-user { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; align-items: center; min-width: 0; }
 .sf-account .sf-user .sf-btn { padding: 4px 8px; font-size: 11.5px; text-align: center; border-color: var(--sf-line); background: var(--sf-panel); color: var(--sf-muted); overflow: hidden; text-overflow: ellipsis; }

@@ -213,6 +213,7 @@ from .hostkeys import HostKeyNeeded
 from .remote import RemoteError
 from .runner import connect_address, scan_via_vault
 from .scanner import Progress, ScanOptions
+from . import pqtls   # noqa: E402  the TLS group the proxy saw, believed only from it
 from .search import SearchQuery, dupes_totals, run_changes, run_dupes, run_search
 from .vault import AuditLog, EnclaveMacKey, SecretBuffer, Vault, VaultError, fingerprint
 
@@ -637,6 +638,7 @@ class _FromProxy:
     def __init__(self, app, hops: int, proxy_host: str):
         # Proto from the nearest proxy only: it is the one that terminated TLS
         self.plain, self.fixed, self.proxy_host = app, ProxyFix(app, x_for=hops, x_proto=1), proxy_host
+        self.hops = hops
         self.addrs: frozenset[str] = frozenset()
         self.at = 0.0
         self._busy = threading.Lock()
@@ -666,6 +668,8 @@ class _FromProxy:
         if environ.get('PATH_INFO') == '/healthz':
             return self.plain(environ, start_response)
         if not self.proxy_host or self._is_proxy(environ.get('REMOTE_ADDR', '')):
+            # the TLS group and protocol the proxy set (pqtls.py): only its own, and only where it is the proxy that met the client
+            environ[pqtls.TRUSTED] = self.hops == 1
             return self.fixed(environ, start_response)
         return self.plain(environ, start_response)
 
@@ -1041,6 +1045,10 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return request.remote_addr or ''
         return str(ipaddress.ip_network(f'{ip}/{24 if ip.version == 4 else 64}', strict=False))
 
+    def tls_seen() -> dict:
+        """The TLS group and protocol of this request as the proxy negotiated them; 'unknown' unless it came through the proxy."""
+        return pqtls.of_request(request.environ, request.headers)
+
     def login_user_net() -> str:
         # Someone guessing from elsewhere uses up this account's tries on *their* network, not the owner's.
         return f'{login_username()}@{client_net()}'
@@ -1097,7 +1105,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not name or not password:     # nothing was guessed: no try used up, nothing for the audit log
             return jsonify(error='enter a username and a password'), 400
         user = users.authenticate(conn(), name, password)
-        core.audit(conn(), f'web:{request.remote_addr}', 'web.login', 'ok' if user else 'denied', None, {'username': name[:64]})
+        core.audit(conn(), f'web:{request.remote_addr}', 'web.login', 'ok' if user else 'denied', None,
+                   {'username': name[:64], 'tls': f'signed in over {tls_seen()["text"]}' if user else tls_seen()['text']})
         if not user:
             return jsonify(error='wrong username or password'), 401
         session.clear()
@@ -1165,7 +1174,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             signed_in_from.clear()
         signed_in_from.add((user.username.lower(), client_net()))
         login_user(user)
-        core.audit(conn(), f'web:{request.remote_addr}', 'web.login.webauthn', 'ok', None, {'username': user.username, 'key': key['id']})
+        core.audit(conn(), f'web:{request.remote_addr}', 'web.login.webauthn', 'ok', None,
+                   {'username': user.username, 'key': key['id'], 'tls': f'signed in over {tls_seen()["text"]}'})
         if body.get('route_code') is True:
             session['rc'] = 1
             return jsonify(username=user.username, **routecode.issued(session_secret, session))
@@ -1194,7 +1204,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         login_at = session.get('login_at', 0)
         return dict(site=site.name(conn()), username=current_user.username, role=current_user.role, permissions=sorted(current_user.permissions), session_minutes=current_user.session_minutes,
                     session_ends=login_at + current_user.session_minutes * 60, min_minutes=users.SESSION_MINUTES,
-                    max_minutes=users.MAX_SESSION_MINUTES)
+                    max_minutes=users.MAX_SESSION_MINUTES, tls=tls_seen())
 
     @web.get('/api/me')
     @login_required
@@ -2882,6 +2892,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if body.get('job') != jid:
             return jsonify(error='this token belongs to another job'), 403
         new = jobs.ingest(conn(), body, f'report:{request.remote_addr}'[:60])   # where it came from, for the record
+        pqtls.record_host(conn(), conn().scalar('SELECT runner_host FROM jobs WHERE job_id = :j', {'j': jid}), tls_seen(), 'jobs')
         if new:
             core.alerts_wake.set()
         return jsonify(ok=True, new=new)

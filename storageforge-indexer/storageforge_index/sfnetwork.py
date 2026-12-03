@@ -1,7 +1,11 @@
 """StorageForge's own encrypted network, kept (roadmap section 2.1): sfnet.py's arithmetic against the index.
 
 The network is one setting, the dict sfnet.py describes. It holds ranges, addresses and public keys, and no secret: each host's
-private key is made on that host by the `wg-interface` step and stays there. What this module does:
+private key is made on that host by the `wg-interface` step and stays there. The one secret of the network is each pair's WireGuard
+preshared key (sfnet.pairs), against traffic recorded now and decrypted by a quantum computer later: both ends must hold it, so the
+controller makes it (32 bytes from `secrets`), seals it in the vault as a step's secret bound to the two hosts, and the wg-peer step
+gets it on the runner's stdin when the plan runs, like every vault secret a step names. The setting PSK_KEY says which vault secret
+is which pair's; the key itself is in no plan, directory, reading, log or page. What this module does:
 
     create(conn, actor)            a network with a range no scanned host uses
     join(conn, host, actor)        the host as a member, pending until a reading shows the key it made
@@ -11,7 +15,11 @@ private key is made on that host by the `wg-interface` step and stays there. Wha
     join_controller, apply_controller   the controller itself as a member, through its link (sfcontroller.py)
     controller_on(conn, host, actor)    or: the controller runs on a member, and uses that host's interface
     status(conn)                   the network, and per member what the readings confirm
-    plan(conn, actor)              a change plan that takes every member from what was read to what should be
+    plan(conn, actor, open_vault)  a change plan that takes every member from what was read to what should be, making the pairs'
+                                   preshared keys it needs first
+    renew_psk(conn, actor, host)   new preshared keys for every pair, or every pair of one host, at the next plan (a key rotation
+                                   asks for this too); both ends are staged
+    psk_pairs(conn) / pairs_without_psk(conn)   each pair and whether both ends hold its preshared key, for the page and the inventory
     via(conn, host, port)          the host's address on the network, for a connection from here that can go over it
 
 Nothing here reaches a host. A plan is a change plan like any other: a person reads it, confirms their password and runs it.
@@ -21,11 +29,12 @@ changes is a rotation a person asked for: then, and only then, the next key the 
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 import time
 
-from . import alerts, changes, overlays, security, sfcontroller, sfnet
+from . import alerts, changes, overlays, secretstore, security, sfcontroller, sfnet
 from .db import Conn
 from .when import now_text
 
@@ -189,8 +198,9 @@ def _stage(network: dict, m: dict, readings: dict) -> dict | None:
     return {'step': 'tell the peers', 'waiting': waiting} if waiting else {'step': 'switch', 'waiting': []}
 
 
-def _controller_want(network: dict, readings: dict) -> str | None:
-    """What the controller's link should be asked for now, or None when the controller is not a member through a link."""
+def _controller_want(network: dict, readings: dict, psk: dict | None = None) -> str | None:
+    """What the controller's link should be asked for now, or None when the controller is not a member through a link. psk: {peer
+    host: the vault secret of that pair's preshared key}, which the want file names and the link finds beside it (psk_files)."""
     name = sfcontroller.NAME
     me = sfnet.member(network, name) if network.get('controller') == name else None
     if me is None:
@@ -206,7 +216,7 @@ def _controller_want(network: dict, readings: dict) -> str | None:
         elif iface and iface.get('next_public_key'):
             rotation = ('cancel', None)
     # its peers are worked out as a host's are: against the network as it is once those ready to switch have
-    return sfcontroller.want(network, me, sfnet.desired_peers(then, name) if me['state'] == 'active' else [], rotation)
+    return sfcontroller.want(network, me, sfnet.desired_peers(then, name) if me['state'] == 'active' else [], rotation, psk=psk)
 
 
 def controller(conn: Conn) -> dict:
@@ -218,7 +228,7 @@ def controller(conn: Conn) -> dict:
     if network is None or not network.get('controller'):
         return out
     out['member'], out['link'] = network['controller'], network['controller'] == sfcontroller.NAME
-    out['pending'] = out['link'] and out['configured'] and _controller_want(network, seen(conn, network)) != sfcontroller.wanted()
+    out['pending'] = out['link'] and out['configured'] and _controller_want(network, seen(conn, network), _psk_of(conn).get(sfcontroller.NAME)) != sfcontroller.wanted()
     return out
 
 
@@ -258,14 +268,28 @@ def join_controller(conn: Conn, actor: str, endpoint: str | None = None, hub: bo
     return member
 
 
-def apply_controller(conn: Conn, actor: str) -> dict:
+def apply_controller(conn: Conn, actor: str, open_vault=None) -> dict:
     """Hand the link what the controller's interface should be. This is the controller's half of a plan: the link makes the
-    interface and the key, and sets the peers. Returns {'changed': whether anything was asked that had not been before}."""
+    interface and the key, and sets the peers and their preshared keys. The keys are released from the vault for the link
+    (step sfnet-link) and written beside the want file, readable by the link and the controller only; a key no peer names any
+    more is removed. Returns {'changed': whether anything was asked that had not been before}."""
     observe(conn)
     network = _network(conn)
-    text = _controller_want(network, seen(conn, network))
-    if text is None:
+    if _controller_want(network, {}) is None:
         raise sfnet.NetworkError('the controller is not on the network through a link')
+    _ensure_psk(conn, network, actor, open_vault, only=sfcontroller.NAME)
+    refs = _psk_of(conn).get(sfcontroller.NAME) or {}
+    text = _controller_want(network, seen(conn, network), refs)
+    named = sorted({ref for line in text.splitlines() if line.startswith('p\t') for ref in line.split('\t')[5:6] if ref != '-'})
+    values = {}
+    try:
+        if named:
+            with _opened(open_vault) as v:
+                for ref in named:
+                    values[ref] = v.credential(ref, host=sfcontroller.NAME, step='sfnet-link')['password']
+        sfcontroller.write_psk(values)             # before the want file, so the link never meets a name with no key beside it
+    finally:
+        values.clear()
     changed = text != sfcontroller.wanted()
     if changed:
         sfcontroller.write(text)
@@ -280,6 +304,8 @@ def rotate(conn: Conn, host, actor: str, cancel: bool = False) -> dict:
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
         member = dict(sfnet.cancel_rotation(network, name) if cancel else sfnet.ask_rotation(network, name))
         _save(conn, network, actor)
+        if not cancel:              # a member's key rotates: its pairs get new preshared keys at the next plan, both ends staged
+            _renew(conn, network, name, actor)
     return member
 
 
@@ -303,7 +329,7 @@ def status(conn: Conn) -> dict:
         row['key_unasked'] = bool(m['state'] == 'active' and not m.get('rotation') and not m.get('next_public_key') and iface and iface.get('next_public_key'))
         members.append(row)
     return {'network': {k: network[k] for k in ('range', 'port', 'topology')}, 'interface': sfnet.INTERFACE, 'members': members, 'controller': controller(conn),
-            'label': overlays.label('storageforge')}
+            'label': overlays.label('storageforge'), 'psk': {'pairs': psk_pairs(conn, network, readings), 'renew': sorted(_psk_state(conn)['renew'])}}
 
 
 def _forwarding(conn: Conn, host: str):
@@ -321,6 +347,7 @@ def tasks(conn: Conn) -> list[dict]:
     readings = seen(conn, network)
     then, ready = sfnet.after_switch(network, readings)
     prefix = network['range'].split('/')[1]
+    psk, restage = _psk_of(conn), _psk_restage(conn)
     first, out = [], []
     for m in network['members']:
         host = m['host']
@@ -348,15 +375,20 @@ def tasks(conn: Conn) -> list[dict]:
             elif waits and not m.get('rotation') and not m.get('next_public_key'):
                 out.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': sfnet.INTERFACE, 'phase': 'cancel'}})
         # a member with no key yet has no peers and is nobody's peer: its peers are written by the plan after the reading that takes its key
-        out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}} for s in sfnet.steps(then, host, readings.get(host))]
+        out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}}
+                for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()))]
         # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan
         if m['state'] == 'active' and network.get('topology') == 'hub' and m.get('hub') and _forwarding(conn, host) != 1:
             out.append({'type': 'wg-forward', 'host': host, 'params': {'iface': sfnet.INTERFACE, 'range': network['range'], 'state': 'present'}})
     return first + out
 
 
-def plan(conn: Conn, actor: str) -> dict:
-    """Save the plan and return {'plan_id', 'tasks'}; plan_id is None when every member is already as it should be."""
+def plan(conn: Conn, actor: str, open_vault=None) -> dict:
+    """Save the plan and return {'plan_id', 'tasks'}; plan_id is None when every member is already as it should be. A pair of
+    peers without a preshared key, or one asked to have a new one, gets it from open_vault() first: without the vault the plan is
+    refused, never saved with a peer that has no preshared key."""
+    observe(conn)
+    _ensure_psk(conn, _network(conn), actor, open_vault)
     todo = tasks(conn)
     if not todo:
         return {'plan_id': None, 'tasks': 0}
@@ -475,7 +507,170 @@ def problems(conn: Conn) -> dict:
         elif m.get('unknown'):
             out[f'sfnet-peer:{m["host"]}'] = ('sfnet-peer', m['host'], f'{m["host"]} has a peer on {sfnet.INTERFACE} that nobody asked for',
                                             f'{len(m["unknown"])} key(s) not on record. The next plan revokes them', 'warn')
+    try:
+        bare = pairs_without_psk(conn)
+    except Exception:
+        bare = []
+    if bare:
+        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(bare)} pair(s) on the StorageForge network without a preshared key',
+                            'Their WireGuard handshake is X25519 alone, which a quantum computer could break on traffic recorded today. '
+                            'Save and run the network plan (and apply the controller), which gives each pair its key', 'warn')
     return out
+
+
+# ── preshared keys, one per pair ─────────────────────────────────────
+# PSK_KEY is {'pairs': {pair: {'secret', 'gen', 'made_at'}}, 'renew': [pair, ...]}. A pair is sfnet.pair_key(a, b). The secret is a vault
+# secret of kind wireguard named after the pair and its generation, with a policy that releases it only to the two hosts and only for
+# the wg-peer step or the controller's link. A new key is a new secret under a new name, so a plan saved before it cannot send the old.
+PSK_KEY = 'sfnet_psk'
+PSK_STEPS = ('wg-peer', 'sfnet-link')
+
+
+def _psk_state(conn: Conn) -> dict:
+    st = alerts.get_setting(conn, PSK_KEY) or {}
+    return {'pairs': {k: v for k, v in (st.get('pairs') or {}).items() if isinstance(v, dict) and secretstore.NAME.fullmatch(str(v.get('secret') or ''))},
+            'renew': [p for p in st.get('renew') or [] if isinstance(p, str)]}
+
+
+def _psk_save(conn: Conn, st: dict, actor: str):
+    alerts.set_setting(conn, PSK_KEY, st, actor[:60])
+
+
+def psk_secret_name(pair: str, gen: int) -> str:
+    return f'sfnet-psk-{hashlib.sha256(pair.encode()).hexdigest()[:16]}-{int(gen)}'
+
+
+def _psk_of(conn: Conn) -> dict:
+    """{host: {peer host: the vault secret of their pair's preshared key}}."""
+    out: dict = {}
+    for pair, rec in _psk_state(conn)['pairs'].items():
+        a, _, b = pair.partition('\n')
+        out.setdefault(a, {})[b] = rec['secret']
+        out.setdefault(b, {})[a] = rec['secret']
+    return out
+
+
+def _psk_given(conn: Conn) -> set:
+    """(secret, host) for each pair key a plan's apply released to a host (secret_deliveries)."""
+    return {(n, h) for n, h in conn.all("SELECT name, host FROM secret_deliveries WHERE name LIKE 'sfnet-psk-%'")}
+
+
+def _psk_restage(conn: Conn) -> dict:
+    """{host: peers whose pair key this host has not been given yet}: the wg-peer step for those peers runs again even where the
+    reading shows a preshared key, because the one there is the old key. The controller's own end is the link's (apply_controller)."""
+    given, out = _psk_given(conn), {}
+    for host, peers in _psk_of(conn).items():
+        for peer, secret in peers.items():
+            if (secret, host) not in given:
+                out.setdefault(host, set()).add(peer)
+    return out
+
+
+def _renew(conn: Conn, network: dict, host: str | None, actor: str) -> list[str]:
+    with conn.tx():
+        st = _psk_state(conn)
+        want = sorted(p for p in sfnet.pairs(network) if host is None or host in p.split('\n'))
+        st['renew'] = sorted(set(st['renew']) | set(want))
+        _psk_save(conn, st, actor)
+    return want
+
+
+def renew_psk(conn: Conn, actor: str, host=None) -> dict:
+    """New preshared keys for every pair, or for every pair of one member: made at the next plan (or controller apply), which stages
+    the wg-peer step at both ends of each. Returns {'pairs': [[a, b], ...]} that will get a new key."""
+    network = _network(conn)
+    name = None
+    if host:
+        name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host).strip().lower() and m['state'] == 'active'), None)
+        if name is None:
+            raise sfnet.NetworkError(f'{host} is not an active member')
+    return {'pairs': [p.split('\n') for p in _renew(conn, network, name, actor)]}
+
+
+class _opened:
+    """open_vault() as a context, refused in words when there is none to open."""
+
+    def __init__(self, open_vault):
+        self.open_vault, self.v = open_vault, None
+
+    def __enter__(self):
+        from .vault import VaultError
+        if self.open_vault is None:
+            raise sfnet.NetworkError('the peers of the StorageForge network need preshared keys, which are made and kept in the vault: unlock it')
+        try:
+            self.v = self.open_vault()
+        except VaultError as exc:
+            raise sfnet.NetworkError(f'the peers of the StorageForge network need preshared keys, which are made and kept in the vault: {exc}') from None
+        return self.v.__enter__()
+
+    def __exit__(self, *exc):
+        return self.v.__exit__(*exc)
+
+
+def _ensure_psk(conn: Conn, network: dict, actor: str, open_vault=None, only: str | None = None) -> list[str]:
+    """Every pair of peers has its key, and only those: a pair that is no longer one loses its secret, which takes no vault. A pair
+    without a key, or asked to have a new one, gets a new secret from open_vault(); only: just the pairs of this member (the
+    controller's, for its link). Returns the pairs given a key."""
+    from .vault import release_name
+    want = sfnet.pairs(network)
+    with conn.tx():
+        st = _psk_state(conn)
+        gone = [p for p in st['pairs'] if p not in want]
+        for p in gone:
+            secretstore.remove(conn, st['pairs'].pop(p)['secret'])
+        st['renew'] = [p for p in st['renew'] if p in want]
+        if gone:
+            _psk_save(conn, st, actor)
+    todo = sorted(p for p in want if (p not in st['pairs'] or p in st['renew']) and (only is None or only in p.split('\n')))
+    if not todo:
+        return []
+    with _opened(open_vault) as v:
+        for p in todo:
+            old = st['pairs'].get(p)
+            gen = int((old or {}).get('gen') or 0) + 1
+            name = psk_secret_name(p, gen)
+            if secretstore.held_as(conn, name) == 'secret':
+                secretstore.remove(conn, name)          # made by a run that stopped before it was put on record
+            _, value = secretstore.make(v, conn, name, 'wireguard', policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(PSK_STEPS)})
+            value = None
+            with conn.tx():
+                st = _psk_state(conn)
+                old = st['pairs'].get(p)
+                st['pairs'][p] = {'secret': name, 'gen': gen, 'made_at': int(time.time())}
+                st['renew'] = [x for x in st['renew'] if x != p]
+                _psk_save(conn, st, actor)
+            if old and old['secret'] != name:
+                secretstore.remove(conn, old['secret'])
+    return todo
+
+
+def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = None) -> list[dict]:
+    """Each pair of peers: {'hosts': [a, b], 'secret': the vault secret's name or None, 'made_at', 'ends': {host: True | False | None}}.
+    An end is True when its reading shows a preshared key on the other's peer entry and, for a scanned host, a plan's apply gave it
+    the pair's current key; None when nothing has said yet. 'ok' when the pair has a key and both ends hold it."""
+    network = network or load(conn)
+    if network is None:
+        return []
+    readings = seen(conn, network) if readings is None else readings
+    confirmed, st, given = sfnet.confirm(network, readings), _psk_state(conn), _psk_given(conn)
+    out = []
+    for p in sorted(sfnet.pairs(network)):
+        a, _, b = p.partition('\n')
+        rec = st['pairs'].get(p)
+        ends = {}
+        for me, other in ((a, b), (b, a)):
+            on = (confirmed.get(me) or {}).get('psk', {}).get(other)
+            if on and rec and me != sfcontroller.NAME and (rec['secret'], me) not in given:
+                on = False                      # a key is there, and it is not the one made last
+            ends[me] = on
+        out.append({'hosts': [a, b], 'secret': rec['secret'] if rec else None, 'made_at': rec['made_at'] if rec else None, 'ends': ends,
+                    'ok': bool(rec) and all(v is True for v in ends.values())})
+    return out
+
+
+def pairs_without_psk(conn: Conn) -> list[dict]:
+    """For the inventory: the pairs of peers whose handshake is X25519 alone, or may be: no key made, or an end that does not show it."""
+    return [p for p in psk_pairs(conn) if not p['ok']]
 
 
 DIR_KEY = 'sfnet_directory'

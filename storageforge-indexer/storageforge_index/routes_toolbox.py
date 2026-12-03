@@ -4,7 +4,8 @@ Reads take workloads.view, and exposure security.view, since it says how to get 
 saves a change plan, as /api/changes does, and takes plans.edit: deploying it asks for the password again. Writing a custom entry,
 attaching its signature, adding an operator key and taking a catalog update take hosts.command and a fresh password, since a custom
 entry is root on the host by another name. Staging a custom entry takes hosts.command too, and accepting an unsigned one for a host a
-fresh password as well. Nothing here signs anything: the operator signs on their own machine, and the controller only verifies.
+fresh password as well. An adapter action that makes a vault secret (a WireGuard peer's preshared key) takes keys.manage and a fresh
+password too, as the Keys page does, and its answer is the one place the key is shown. Nothing here signs anything: the operator signs on their own machine, and the controller only verifies.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from flask import abort, jsonify, request
 from flask_login import current_user, login_required
 
 from . import secplus, tbadapters, tbbundles, toolbox
+from .vault import Vault
 
 
 def register(web, ctx):
@@ -224,14 +226,27 @@ def register(web, ctx):
     @login_required
     def api_toolbox_action(host, tool, action):
         b = json_body()
+        values = b.get('values') or {}
+        made = tbadapters.wants_secret(action, values if isinstance(values, dict) else {})
+        if made:
+            # a preshared key made in the vault, as the Keys page makes a secret: keys.manage and a fresh password
+            ctx.need('keys.manage')
+            stale = password_stale()
+            if stale:
+                return stale
         try:
-            got = tbadapters.stage_action(conn(), host, tool, action, b.get('values') or {}, actor())
+            got = tbadapters.stage_action(conn(), host, tool, action, values, actor(), open_vault=lambda: Vault(ctx.db, conn()).unlock())
         except LookupError as exc:
             return bad(exc, 404)
         except ValueError as exc:
             return bad(exc)
-        core.audit(conn(), actor(), 'toolbox.action', 'ok', host[:80], {'tool': tool, 'action': action, 'plan': got['plan_id']})
-        return jsonify(got), 201
+        core.audit(conn(), actor(), 'toolbox.action', 'ok', host[:80], {'tool': tool, 'action': action, 'plan': got['plan_id'],
+                                                                       **({'secret': got['psk']['name']} if got.get('psk') else {})})
+        resp = jsonify(got)
+        got = None
+        if made:
+            resp.headers['Cache-Control'] = 'no-store'     # the key is in this answer and in no other
+        return resp, 201
 
     @web.get('/api/toolbox/overrides/<host>/<tool>')
     @login_required

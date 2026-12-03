@@ -13,6 +13,11 @@ They share two folders and nothing else. The controller writes the `want` folder
 acts on it, because the program that writes it is the one a break-in would start from: a line that is not an address, a port or a
 WireGuard public key stops the pass, and nothing in the file can name a file, a command or an interface other than `sf0`.
 
+The one secret the two share is each peer's preshared key (sfnetwork.py makes one per pair). A peer line of the want file names it
+by its vault secret's name, and the key itself is a file of that name in `sf0.psk.d` beside the want file: mode 0640, so the link
+reads it through the controller's group (docker-compose.sfnet.yml gives the link that group and no other right), and nobody else.
+The link reads it into a private file of its own for wg, removed straight after, and reports per peer only whether a key is set.
+
 In Docker the link is the `sfnet` service of docker-compose.sfnet.yml, which shares the controller's network namespace. A
 controller that runs on a host needs no link when that host is scanned: the host joins like any other and the controller is said
 to run on it (sfnetwork.controller_on). Otherwise the link runs there as a systemd unit (docs/infrastructure-map.md). The private key is made where the link runs and is never in the database, in a
@@ -22,6 +27,7 @@ want or state file, in a log or on a command line.
     reading()           what the link last reported, as a scan's WireGuard reading; None when it is not running
     want(...)           the text of the want file
     write(text)         put it in place
+    write_psk(values)   the peers' preshared keys beside it, by name; a key no longer named is removed
 """
 from __future__ import annotations
 
@@ -38,6 +44,8 @@ MAX_STATE = 1 << 20
 WANT_ENV, STATE_ENV = 'STORAGEFORGE_SFNET_WANT', 'STORAGEFORGE_SFNET_STATE'
 ALLOWED = re.compile(r'\d{1,3}(\.\d{1,3}){3}/\d{1,2}(,\d{1,3}(\.\d{1,3}){3}/\d{1,2})*')
 ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-Fa-f:]{2,39}\]):\d{1,5}')
+PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
+PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
 
 
 def _dir(env: str) -> Path | None:
@@ -83,19 +91,26 @@ def reading() -> list | None:
     return report()['interfaces']
 
 
-def want(network: dict, member: dict | None, peers: list[dict], rotation: tuple[str, str | None] | None = None) -> str:
+def want(network: dict, member: dict | None, peers: list[dict], rotation: tuple[str, str | None] | None = None, psk: dict | None = None) -> str:
     """The want file: the interface, each peer, and the half of a rotation that is due. A member that is revoked or gone asks for
-    the interface to be removed. Every value is checked here as well as by the link."""
-    lines = ['v\t1']
+    the interface to be removed. Every value is checked here as well as by the link. psk: {peer host: the name of its preshared
+    key}; a peer line then names it in a sixth field, and the file is version 2, which a link from before preshared keys refuses
+    rather than reads without them."""
+    psk = {h: n for h, n in (psk or {}).items() if n}
     if member is None or member['state'] == 'revoked':
-        return '\n'.join(lines + [f'x\t{sfnet.INTERFACE}']) + '\n'
+        return '\n'.join(['v\t1', f'x\t{sfnet.INTERFACE}']) + '\n'
+    named = any(p.get('host') in psk for p in peers)
+    lines = ['v\t2' if named else 'v\t1']
     prefix = network['range'].split('/')[1]
     lines.append(f'i\t{sfnet.INTERFACE}\t{member["address"]}/{prefix}\t{int(network["port"])}')
     for p in peers:
         allowed, endpoint, keepalive = ','.join(p['allowed']), p.get('endpoint') or '', str(p.get('keepalive') or '')
-        if not sfnet.WGKEY.fullmatch(p['public_key']) or (allowed and not ALLOWED.fullmatch(allowed)) or (endpoint and not ENDPOINT.fullmatch(endpoint)) or (keepalive and not keepalive.isdigit()):
+        ref = psk.get(p.get('host')) or ''
+        if not sfnet.WGKEY.fullmatch(p['public_key']) or (allowed and not ALLOWED.fullmatch(allowed)) or (endpoint and not ENDPOINT.fullmatch(endpoint)) or (keepalive and not keepalive.isdigit()) \
+                or (ref and not PSK_REF.fullmatch(ref)):
             raise sfnet.NetworkError(f'a peer of the controller is not one the link would take: {p.get("host")}')
-        lines.append('\t'.join(('p', p['public_key'], allowed or '-', endpoint or '-', keepalive or '-')))
+        fields = ['p', p['public_key'], allowed or '-', endpoint or '-', keepalive or '-'] + ([ref or '-'] if named else [])
+        lines.append('\t'.join(fields))
     if rotation:
         phase, key = rotation
         if phase not in ('prepare', 'switch', 'cancel') or (phase == 'switch' and not sfnet.WGKEY.fullmatch(key or '')):
@@ -125,25 +140,69 @@ def write(text: str):
         raise sfnet.NetworkError(f'could not write what the controller wants: {exc.strerror}') from None
 
 
+def psk_dir() -> Path | None:
+    folder = _dir(WANT_ENV)
+    return folder / f'{sfnet.INTERFACE}.psk.d' if folder else None
+
+
+def write_psk(values: dict[str, str]):
+    """The preshared keys the want file names, one file each under its name, mode 0640 in a folder of mode 0750: the link reads them
+    through the controller's group. Each is written to a new file and renamed over the old, and a key no longer named is removed.
+    Nothing is written when the folder is a link or not a folder: a break-in that put one there gets no key."""
+    folder = psk_dir()
+    if folder is None:
+        if values:
+            raise sfnet.NetworkError('this controller was not started with a link for the StorageForge network: see docs/infrastructure-map.md')
+        return
+    try:
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise sfnet.NetworkError(f'{folder.name} is not a folder: no preshared key is written')
+        folder.mkdir(mode=0o750, exist_ok=True)
+        os.chmod(folder, 0o750)
+        for name, value in values.items():
+            if not PSK_REF.fullmatch(name) or not PSK_VALUE.fullmatch(value or ''):
+                raise sfnet.NetworkError('a preshared key for the link is not one: nothing more is written')
+            tmp = folder / f'.{name}.part'
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+            try:
+                os.write(fd, (value + '\n').encode())
+                os.fchmod(fd, 0o640)
+            finally:
+                os.close(fd)
+            os.replace(tmp, folder / name)
+        for f in folder.iterdir():
+            if f.name not in values:
+                f.unlink()
+    except OSError as exc:
+        raise sfnet.NetworkError(f'could not write the preshared keys for the link: {exc.strerror}') from None
+
+
 # The link. Bash, run as root with CAP_NET_ADMIN: `storageforge-sfnet-link run` loops, `once` does one pass. It uses wg and ip and
 # nothing else. Every message it writes is a fixed sentence: no line of the want file is ever echoed, since that file could be made
 # to point at anything.
 LINK = r'''#!/usr/bin/env bash
 # Written by StorageForge: the end of the StorageForge network that the controller has (sfcontroller.py).
 # Run as root, with CAP_NET_ADMIN and nothing else. The private key is made here and stays in $SF_WG_DIR.
+# The preshared keys of the peers come from the controller, one file each in $IFACE.psk.d beside the want file (want version 2).
 set -u
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
 EVERY=${SF_WG_EVERY:-5}
 KEY=$KEYS/$IFACE.key; NEXT=$KEYS/$IFACE.key.next; MARK=$KEYS/$IFACE.storageforge
-WANT=$WANT_DIR/$IFACE.want; STATE=$STATE_DIR/$IFACE.state
+WANT=$WANT_DIR/$IFACE.want; STATE=$STATE_DIR/$IFACE.state; PSKS=$WANT_DIR/$IFACE.psk.d
 TAB=$(printf "\t")
 RE_KEY="^[A-Za-z0-9+/]{43}=\$"
 RE_ADDR="^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}\$"
 RE_ALLOWED="^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}(,[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2})*\$"
 RE_ENDPOINT="^([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\\[[0-9A-Fa-f:]{2,39}\\]):[0-9]{1,5}\$"
 RE_NUM="^[0-9]{1,5}\$"
+RE_REF="^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\$"
+RE_PSK="^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\$"
 
 up() { wg show "$IFACE" public-key >/dev/null 2>&1; }
 
@@ -157,6 +216,8 @@ state() { local tmp=$STATE.tmp ours=0
       wg show "$IFACE" endpoints | while IFS=$TAB read -r k v; do printf "e\t%s\t%s\t%s\n" "$IFACE" "$k" "$v"; done
       wg show "$IFACE" allowed-ips | while IFS=$TAB read -r k v; do printf "a\t%s\t%s\t%s\n" "$IFACE" "$k" "${v// /,}"; done
       wg show "$IFACE" latest-handshakes | while IFS=$TAB read -r k v; do printf "h\t%s\t%s\t%s\n" "$IFACE" "$k" "$v"; done
+      # per peer whether a preshared key is set, never the key
+      wg show "$IFACE" preshared-keys | while IFS=$TAB read -r k v; do if [[ $v == "(none)" ]]; then v=0; else v=1; fi; printf "k\t%s\t%s\t%s\n" "$IFACE" "$k" "$v"; done
       [[ -s $NEXT ]] && printf "n\t%s\t%s\n" "$IFACE" "$(wg pubkey <"$NEXT")"
     fi
   } >"$tmp" 2>/dev/null
@@ -165,21 +226,28 @@ state() { local tmp=$STATE.tmp ours=0
 
 stop() { state "$1"; return 1; }
 
-once() { local kind a b c d n=0 address="" port="" remove=0 phase="" newkey="" have now allowed endpoint keepalive key
+# The preshared key a want line names, from its file beside the want file, into the variable psk. 1: there is no such key to read.
+readpsk() { local f=$PSKS/$1; psk=""
+  [[ -f $f && ! -L $f ]] && (( $(stat -c %s "$f") <= 128 )) || return 1
+  IFS= read -r psk <"$f" || :
+  [[ $psk =~ $RE_PSK ]] || { psk=""; return 1; }
+}
+
+once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey="" have now allowed endpoint keepalive key ref psk nowpsk tmpd
   local -A peers=()
   install -d -m 0755 "$STATE_DIR" 2>/dev/null
   command -v wg >/dev/null && command -v ip >/dev/null || { stop "this has no wg or no ip command"; return 1; }
   [[ -f $WANT && ! -L $WANT ]] || { state; return 0; }
   (( $(stat -c %s "$WANT") <= 1048576 )) || { stop "the want file is larger than it ever should be"; return 1; }
-  while IFS=$TAB read -r kind a b c d || [[ -n $kind ]]; do
+  while IFS=$TAB read -r kind a b c d e || [[ -n $kind ]]; do
     ((++n <= 5000)) || { stop "the want file has more lines than it ever should"; return 1; }
     case $kind in
       "") ;;
-      v) [[ $a == 1 ]] || { stop "the want file is of a version this link does not know"; return 1; } ;;
+      v) [[ $a == 1 || $a == 2 ]] || { stop "the want file is of a version this link does not know"; return 1; } ;;
       i) [[ $a == "$IFACE" && $b =~ $RE_ADDR && $c =~ $RE_NUM ]] && ((c >= 1 && c <= 65535)) || { stop "the interface line is not an address and a port"; return 1; }
          address=$b; port=$c ;;
-      p) [[ $a =~ $RE_KEY ]] && [[ $b == - || $b =~ $RE_ALLOWED ]] && [[ $c == - || $c =~ $RE_ENDPOINT ]] && [[ $d == - || $d =~ $RE_NUM ]] || { stop "a peer line is not a key, addresses, a place to call and a keepalive"; return 1; }
-         peers[$a]="$b $c $d" ;;
+      p) [[ $a =~ $RE_KEY ]] && [[ $b == - || $b =~ $RE_ALLOWED ]] && [[ $c == - || $c =~ $RE_ENDPOINT ]] && [[ $d == - || $d =~ $RE_NUM ]] && [[ -z $e || $e == - || $e =~ $RE_REF ]] || { stop "a peer line is not a key, addresses, a place to call, a keepalive and a preshared key"; return 1; }
+         peers[$a]="$b $c $d ${e:--}" ;;
       r) [[ $a == prepare || $a == cancel ]] || [[ $a == switch && $b =~ $RE_KEY ]] || { stop "the rotation line is not prepare, switch with a key, or cancel"; return 1; }
          phase=$a; newkey=$b ;;
       x) [[ $a == "$IFACE" ]] || { stop "only $IFACE can be removed"; return 1; }
@@ -213,17 +281,32 @@ once() { local kind a b c d n=0 address="" port="" remove=0 phase="" newkey="" h
     [[ -n ${peers[$have]+x} ]] || wg set "$IFACE" peer "$have" remove
   done
   for key in "${!peers[@]}"; do
-    read -r allowed endpoint keepalive <<<"${peers[$key]}"
+    read -r allowed endpoint keepalive ref <<<"${peers[$key]}"
     [[ $allowed == - ]] && allowed=""
+    psk=""; nowpsk=""
+    if [[ $ref != - ]]; then
+      readpsk "$ref" || { stop "a preshared key the controller named cannot be read here: the link needs the group of the controller"; return 1; }
+      nowpsk=$(wg show "$IFACE" preshared-keys | while IFS=$TAB read -r k v; do [[ $k == "$key" ]] && printf "%s" "$v"; done)
+    fi
     have=$(wg show "$IFACE" peers | grep -cxF "$key" || true)
     now=$(wg show "$IFACE" allowed-ips | while IFS=$TAB read -r k v; do [[ $k == "$key" ]] && printf "%s" "${v// /,}"; done)
     [[ $now == "(none)" ]] && now=""
-    # a peer that is there with the right addresses is left as it is: its endpoint moves as it roams
-    ((have)) && [[ $now == "$allowed" ]] && continue
+    # a peer that is there with the right addresses (and preshared key) is left as it is: its endpoint moves as it roams
+    if ((have)) && [[ $now == "$allowed" && $nowpsk == "$psk" ]]; then psk=""; nowpsk=""; continue; fi
+    nowpsk=""
     local -a more=(allowed-ips "$allowed")
     [[ $endpoint != - ]] && more+=(endpoint "$endpoint")
     [[ $keepalive != - && $keepalive != 0 ]] && more+=(persistent-keepalive "$keepalive")
-    wg set "$IFACE" peer "$key" "${more[@]}" || { stop "a peer could not be set"; return 1; }
+    tmpd=""
+    if [[ -n $psk ]]; then
+      # wg reads the key from a file: one of its own, in a private folder removed straight after, so it is on no command line
+      tmpd=$(mktemp -d) && (umask 077; printf "%s\n" "$psk" >"$tmpd/psk") || { psk=""; [[ -n $tmpd ]] && rm -rf "$tmpd"; stop "a preshared key could not be staged"; return 1; }
+      more+=(preshared-key "$tmpd/psk")
+    fi
+    psk=""
+    wg set "$IFACE" peer "$key" "${more[@]}"; d=$?
+    [[ -n $tmpd ]] && rm -rf "$tmpd"
+    ((d == 0)) || { stop "a peer could not be set"; return 1; }
   done
   state
 }

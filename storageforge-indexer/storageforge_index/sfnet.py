@@ -22,6 +22,11 @@ nobody asked for is never taken: confirm() reports it.
 
 A peer is trusted for its own address and nothing more (`/32`), so one host that is taken over cannot answer for another's address.
 In the hub topology a hub is trusted for the whole range, because traffic between two spokes goes through it.
+
+Every pair of peers also shares a WireGuard preshared key, mixed into the X25519 handshake: WireGuard's own answer to traffic
+recorded now and decrypted by a quantum computer later. It is the one secret the controller makes for this network, one per pair
+(pairs), kept in the vault by sfnetwork.py; here a pair's key is only a vault secret's name, which steps() hands to the wg-peer step
+and confirm() checks a reading for, by set or not set: a reading never carries the key itself.
 """
 from __future__ import annotations
 
@@ -278,23 +283,43 @@ def desired_peers(network: dict, host: str) -> list[dict]:
     return out
 
 
+def pair_key(a: str, b: str) -> str:
+    """The name of the pair of two members, the same whichever end asks: their two names in order, a line break between (no
+    member's name holds one)."""
+    return '\n'.join(sorted((a, b)))
+
+
+def pairs(network: dict) -> set[str]:
+    """Every pair of active members that are peers (desired_peers): each shares one preshared key."""
+    out = set()
+    for m in network['members']:
+        if m['state'] == 'active':
+            out.update(pair_key(m['host'], p['host']) for p in desired_peers(network, m['host']))
+    return out
+
+
 def _seen(interfaces) -> dict | None:
     """The sf0 record of a scan's WireGuard read (inframeasure.parse_wireguard), or None where the host has none."""
     return next((i for i in interfaces or [] if isinstance(i, dict) and i.get('name') == INTERFACE), None)
 
 
-def steps(network: dict, host: str, interfaces) -> list[dict]:
+def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage=()) -> list[dict]:
     """Plan steps that take this host's sf0 from what the scan saw to what it should be: peers to add or change, then peers to
-    revoke. Anything on sf0 that is not wanted is revoked, whoever put it there: the interface is StorageForge's."""
+    revoke. Anything on sf0 that is not wanted is revoked, whoever put it there: the interface is StorageForge's.
+
+    psk: {peer host: the vault secret holding the pair's preshared key}. A peer with one is set again when the reading shows no
+    preshared key on it (or a reading too old to say), and when it is in restage: a key this host has not been given yet, as
+    after a new pair key is made. The reading cannot tell an old key from a new one, so restage is how a rotation reaches it."""
     want = {p['public_key']: p for p in desired_peers(network, host)}
     iface = _seen(interfaces)
     have = {p['public_key']: p for p in (iface or {}).get('peers', []) if isinstance(p, dict) and p.get('public_key')}
-    out = []
+    psk, out = psk or {}, []
     for key, p in want.items():
-        seen = have.get(key)
-        if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']):
+        seen, secret = have.get(key), psk.get(p['host']) or ''
+        if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']) or (secret and (seen.get('psk') is not True or p['host'] in restage)):
             out.append({'kind': 'wg-peer', 'params': {'iface': INTERFACE, 'pubkey': key, 'allowed': ','.join(p['allowed']), 'endpoint': p['endpoint'] or '',
-                                                      'keepalive': str(p['keepalive'] or ''), 'state': 'present'}, 'why': f'{p["host"]} is on the StorageForge network'})
+                                                      'keepalive': str(p['keepalive'] or ''), 'state': 'present', 'psk': secret},
+                        'why': f'{p["host"]} is on the StorageForge network'})
     names = {k: m['host'] for m in network['members'] for k in (m['public_key'], m.get('next_public_key')) if k}
     for key in have:
         if key not in want:
@@ -306,7 +331,8 @@ def steps(network: dict, host: str, interfaces) -> list[dict]:
 def confirm(network: dict, seen: dict) -> dict:
     """What the scans confirm, per active or pending member: seen is {host: that host's WireGuard interfaces}. A peer is confirmed
     when its key is on the interface with the address it should carry. A member's own key that differs from the one on record is
-    `key_changed`: either a rotation nobody planned or a different machine."""
+    `key_changed`: either a rotation nobody planned or a different machine. `psk` is, per peer that is on the interface, whether
+    the reading shows a preshared key on it: True, False, or None for a reading made before scans said."""
     out = {}
     for m in network['members']:
         if m['state'] == 'revoked':
@@ -314,16 +340,20 @@ def confirm(network: dict, seen: dict) -> dict:
         host = m['host']
         iface = _seen(seen.get(host))
         if iface is None:
-            out[host] = {'state': 'no interface' if host in seen else 'not scanned', 'confirmed': [], 'missing': [p['host'] for p in desired_peers(network, host)], 'unknown': [], 'key_changed': False}
+            out[host] = {'state': 'no interface' if host in seen else 'not scanned', 'confirmed': [], 'missing': [p['host'] for p in desired_peers(network, host)], 'unknown': [], 'key_changed': False, 'psk': {}}
             continue
         have = {p['public_key']: p for p in iface.get('peers', []) if isinstance(p, dict) and p.get('public_key')}
         want = desired_peers(network, host)
         confirmed = [p['host'] for p in want if p['public_key'] in have and sorted(have[p['public_key']].get('allowed_ips') or []) == sorted(p['allowed'])]
         wanted_keys = {p['public_key'] for p in want}
         own = iface.get('public_key')
+        psk = {}
+        for p in want:                         # a member in the middle of a rotation is listed twice: its key in use first
+            if p['public_key'] in have and p['host'] not in psk:
+                psk[p['host']] = have[p['public_key']].get('psk')
         out[host] = {'state': 'pending' if m['state'] == 'pending' else 'ok', 'confirmed': confirmed, 'missing': sorted({p['host'] for p in want} - set(confirmed)),
                      'unknown': sorted(k for k in have if k not in wanted_keys),
-                     'key_changed': m['state'] == 'active' and own not in (m['public_key'], m.get('next_public_key'))}
+                     'key_changed': m['state'] == 'active' and own not in (m['public_key'], m.get('next_public_key')), 'psk': psk}
         if out[host]['state'] == 'ok' and (out[host]['missing'] or out[host]['unknown'] or out[host]['key_changed']):
             out[host]['state'] = 'differs'
     return out

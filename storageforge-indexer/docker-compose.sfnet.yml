@@ -34,6 +34,9 @@ services:
       storageforge: { condition: service_started, restart: true }
     network_mode: "service:storageforge"
     user: "0:0"                    # root, with the one capability that lets it set up a network interface, and no other
+    # the server's group, and only to read the peers' preshared keys it writes beside the want file (mode 0640): without
+    # CAP_DAC_OVERRIDE, root reads another user's file through its group like anyone else
+    group_add: ["10001"]
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]

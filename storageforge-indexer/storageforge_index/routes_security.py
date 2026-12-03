@@ -8,7 +8,7 @@ from __future__ import annotations
 from flask import jsonify, request
 from flask_login import login_required
 
-from . import security
+from . import pqtls, security
 
 
 def register(web, ctx):
@@ -59,6 +59,7 @@ def register(web, ctx):
             return jsonify(error='expected up to 100 event lines'), 400
         stats: dict = {}
         new = security.ingest_events(conn(), host, '\n'.join(lines), f'report:{request.remote_addr}'[:60], stats)
+        pqtls.record_host(conn(), host, pqtls.of_request(request.environ, request.headers), 'security')   # the group its curl used
         if new or stats.get('dropped'):
             core.alerts_wake.set()
         return jsonify(ok=True, new=new, dropped=stats.get('dropped', 0))

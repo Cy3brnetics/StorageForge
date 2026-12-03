@@ -16,6 +16,7 @@ scan and the other tools go on.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -189,7 +190,12 @@ class Cockpit(Adapter):
 
 class WireGuard(Adapter):
     """The peer manager: interfaces, peers, handshake age, key rotation. Peers are added by their public key: a private key is never made,
-    sent or shown here. Each action is a wg-peer or wg-rotate step."""
+    sent or shown here. Each action is a wg-peer or wg-rotate step.
+
+    A peer can be added with a preshared key (psk: generate). WireGuard mixes it into every handshake beside the X25519 exchange, so a
+    recording of the traffic stays sealed to someone who can later break X25519 (a quantum computer) but does not have the key. It is
+    made in the vault when the plan is saved (stage_action), released only to this host's wg-peer step, and given back once, in the
+    answer to that request, for the peer device's configuration: never in the plan, the peer list or its QR codes."""
     name = 'wireguard'
     level = 'full'
 
@@ -214,6 +220,8 @@ class WireGuard(Adapter):
             '',
             '[Peer]',
             f'PublicKey = {iface.get("public_key") or ""}',
+            # the key was shown once, when the peer was added: this page never has it
+            *(['PresharedKey = <the preshared key shown when this peer was added>'] if peer.get('psk') else []),
             'AllowedIPs = 0.0.0.0/0, ::/0',
             f'Endpoint = {endpoint}',
         ]
@@ -248,16 +256,20 @@ class WireGuard(Adapter):
         return [{'id': 'add-peer', 'label': 'Add a peer', 'fields': [iface, {'name': 'pubkey', 'kind': 'wgkey', 'label': 'Its public key (wg pubkey on the peer)', 'required': True},
                                                                      {'name': 'allowed', 'kind': 'cidrs', 'label': 'Addresses it may use', 'required': True},
                                                                      {'name': 'endpoint', 'kind': 'endpoint', 'label': 'Where to call it, if it can be called'},
-                                                                     {'name': 'keepalive', 'kind': 'number', 'label': 'Keepalive, seconds'}]},
+                                                                     {'name': 'keepalive', 'kind': 'number', 'label': 'Keepalive, seconds'},
+                                                                     {'name': 'psk', 'kind': 'choice', 'options': list(PSK_CHOICES), 'default': 'none',
+                                                                      'label': 'Preshared key: generate makes one in the vault and shows it once, for the peer device'}]},
                 {'id': 'revoke-peer', 'label': 'Revoke a peer', 'fields': [iface, {'name': 'pubkey', 'kind': 'wgkey', 'label': 'Its public key', 'required': True}]},
                 {'id': 'rotate-prepare', 'label': 'Make the next key of an interface', 'fields': [iface]},
                 {'id': 'rotate-switch', 'label': 'Switch an interface to its next key', 'fields': [iface, {'name': 'pubkey', 'kind': 'wgkey', 'label': 'The next public key', 'required': True}]}]
 
     def tasks(self, action, values, host, reading):
-        v = {k: str(values.get(k) or '') for k in ('iface', 'pubkey', 'allowed', 'endpoint', 'keepalive')}
+        """psk_secret: the vault secret stage_action made for the peer, by name; never the key."""
+        v = {k: str(values.get(k) or '') for k in ('iface', 'pubkey', 'allowed', 'endpoint', 'keepalive', 'psk_secret')}
         if action == 'add-peer':
             return [{'host': host, 'type': 'wg-peer', 'params': {'iface': v['iface'], 'pubkey': v['pubkey'], 'allowed': v['allowed'], 'state': 'present',
-                                                               'endpoint': v['endpoint'], 'keepalive': v['keepalive']}, 'note': 'WireGuard peer manager'}]
+                                                               'endpoint': v['endpoint'], 'keepalive': v['keepalive'], 'psk': v['psk_secret']},
+                     'note': 'WireGuard peer manager'}]
         if action == 'revoke-peer':
             return [{'host': host, 'type': 'wg-peer', 'params': {'iface': v['iface'], 'pubkey': v['pubkey'], 'allowed': '', 'state': 'absent'}, 'note': 'WireGuard peer manager'}]
         if action == 'rotate-prepare':
@@ -273,6 +285,16 @@ class WireGuard(Adapter):
 
 
 ADAPTERS: dict[str, Adapter] = {a.name: a for a in (UptimeKuma(), Cockpit(), WireGuard())}
+PSK_CHOICES = ('none', 'generate')
+
+
+def wg_psk_name(host: str, iface: str, pubkey: str, n: int) -> str:
+    """The vault name of a peer's preshared key: the peer's own (host, interface and public key, hashed to stay within a secret
+    name), and a number that grows with each key the peer is given, so a peer added again gets a new key under a new name."""
+    peer = '\n'.join((host, iface, pubkey))
+    return f'wg-psk-{hashlib.sha256(peer.encode()).hexdigest()[:16]}-{n}'
+
+
 from . import tbadapters_a, tbadapters_b  # noqa: E402  the 0.5.13 adapters and their reading sections
 ADAPTERS.update(tbadapters_a.ADAPTERS)
 ADAPTERS.update(tbadapters_b.ADAPTERS)
@@ -499,8 +521,16 @@ def exposure(conn: Conn) -> list[dict]:
     return out
 
 
-def stage_action(conn: Conn, host: str, tool_id: str, action: str, values: dict, actor: str) -> dict:
-    """An adapter action as a saved plan: ordinary steps, checked when saved and deployed like any plan."""
+def wants_secret(action: str, values: dict | None) -> bool:
+    """Whether staging this action makes a vault secret, which takes more than saving a plan does (routes_toolbox)."""
+    return action == 'add-peer' and str((values or {}).get('psk') or '').strip() == 'generate'
+
+
+def stage_action(conn: Conn, host: str, tool_id: str, action: str, values: dict, actor: str, open_vault=None) -> dict:
+    """An adapter action as a saved plan: ordinary steps, checked when saved and deployed like any plan.
+
+    open_vault: how to open the vault when the action makes a secret (a WireGuard peer's preshared key). That key is in the answer,
+    under 'psk', and nowhere else: the plan names it."""
     from . import changes, inframeasure, toolbox
     host = toolbox.host_name(conn, host)
     row = toolbox.find(conn, tool_id)
@@ -517,11 +547,52 @@ def stage_action(conn: Conn, host: str, tool_id: str, action: str, values: dict,
     for f in known[action]['fields']:
         if f.get('required') and not str((values or {}).get(f['name']) or '').strip():
             raise ValueError(f'{f["label"]} is required')
+        # a field with a default takes it when left empty: a field added later, which a form or a script does not send
+        if 'default' in f and (values or {}).get(f['name']) in (None, ''):
+            values = {**(values or {}), f['name']: f['default']}
         if f['kind'] == 'choice' and values.get(f['name']) not in f['options']:
             raise ValueError(f'{f["label"]} is one of {", ".join(f["options"]) or "nothing yet: no interface was read"}')
-    tasks = a.tasks(action, values or {}, host, reading)
-    plan_id = changes.save_plan(conn, {'name': toolbox._plan_name(conn, f'Toolbox: {e["name"]} on {host}, {known[action]["label"].lower()}'), 'tasks': tasks}, actor)
-    return {'plan_id': plan_id, 'tasks': tasks}
+    values = {k: v for k, v in (values or {}).items() if k != 'psk_secret'}       # only made here
+    psk, old = None, []
+    if wants_secret(action, values):
+        psk, old = _make_peer_psk(conn, host, values, open_vault)
+        values['psk_secret'] = psk['name']
+    tasks = a.tasks(action, values, host, reading)
+    from . import secretstore
+    try:
+        plan_id = changes.save_plan(conn, {'name': toolbox._plan_name(conn, f'Toolbox: {e["name"]} on {host}, {known[action]["label"].lower()}'), 'tasks': tasks}, actor)
+    except Exception:
+        if psk:
+            secretstore.remove(conn, psk['name'])      # no plan names it: it would only sit in the vault
+        raise
+    for name in old:
+        secretstore.remove(conn, name)
+    out = {'plan_id': plan_id, 'tasks': tasks}
+    if psk:
+        out['psk'] = psk
+    return out
+
+
+def _make_peer_psk(conn: Conn, host: str, values: dict, open_vault) -> dict:
+    """A new preshared key for the peer, in the vault, released to this host's wg-peer step only. Earlier keys of the same peer are
+    removed: a peer has one key, and a plan that named an old one fails its check rather than set a key the device does not have.
+    ({'name', 'value', 'line'}, the names of the earlier keys): the value for the peer device, given back this once."""
+    from . import secretstore
+    from .vault import VaultError, release_name
+    iface, pubkey = str(values.get('iface') or ''), str(values.get('pubkey') or '')
+    if open_vault is None:
+        raise ValueError('a preshared key is made and kept in the vault, which this request cannot open')
+    prefix = wg_psk_name(host, iface, pubkey, 0)[:-1]
+    old = [n for (n,) in conn.all("SELECT name FROM device_credentials WHERE username = 'secret' AND name LIKE :p", {'p': prefix + '%'})
+           if n[len(prefix):].isdigit()]
+    n = max([int(x[len(prefix):]) for x in old], default=0) + 1
+    try:
+        with open_vault() as v:
+            _, value = secretstore.make(v, conn, wg_psk_name(host, iface, pubkey, n), 'wireguard',
+                                        policy={'hosts': [release_name(host)], 'steps': ['wg-peer']})
+    except (VaultError, secretstore.SecretError) as exc:
+        raise ValueError(f'the preshared key could not be made: {exc}') from None
+    return {'name': wg_psk_name(host, iface, pubkey, n), 'value': value, 'line': f'PresharedKey = {value}'}, old
 
 
 def dashboard_summary(conn: Conn, host: str | None = None) -> dict:

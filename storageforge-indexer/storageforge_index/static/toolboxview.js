@@ -19,6 +19,13 @@ function tbTakeLink(q) { TB.tool = q.get('tool') || null; }
 function tbStaged(got, what) {
   const box = sfNode('span', {}, `${what}: saved as the change plan #${got.plan_id}. Nothing has run: check and deploy it from Changes. `,
     button('Open Changes', () => showTab('changes'), 'btn ghost sm'));
+  // a preshared key made for a new WireGuard peer: this answer is the only time the page has it
+  if (got.psk) {
+    box.append(sfNode('span', { class: 'stack tbpsk' },
+      sfNode('b', {}, 'The preshared key for the peer device, shown this once:'),
+      sfNode('pre', { class: 'mono' }, got.psk.line),
+      sfNode('small', {}, `Put this line in the [Peer] section of the device's configuration. StorageForge keeps it in the vault as ${got.psk.name} and sends it only to this host's wg-peer step; it is not shown again.`)));
+  }
   tbMsg(box, true);
 }
 

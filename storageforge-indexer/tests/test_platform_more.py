@@ -300,8 +300,13 @@ class AccessLayer(unittest.TestCase):
 
     def test_a_private_key_never_has_a_way_in(self):
         code = '\n'.join(line for line in inframeasure.BODY.splitlines() if not line.lstrip().startswith('#'))
-        for word in ('" dump', 'showconf', 'preshared', 'private'):
+        for word in ('" dump', 'showconf', 'private'):
             self.assertNotIn(word, code)
+        # preshared keys are read as set or not set: the key goes to awk, which prints a digit (test_wave_pqnet.PskReading runs it)
+        for line in code.splitlines():
+            if 'preshared' in line:
+                self.assertIn("| awk -F '\\t'", line)
+                self.assertIn('? 0 : 1', line)
         got = inframeasure.parse_wireguard([f'i\twg0\t{self.KEY}\t51820', f'e\twg0\t{self.KEY2}\t1.2.3.4:51820', f'a\twg0\t{self.KEY2}\t10.8.0.2/32', f'h\twg0\t{self.KEY2}\t1700000000', 'i\twg1\tnot a key\t1'])
         self.assertEqual([i['name'] for i in got], ['wg0'])
         self.assertEqual(got[0]['peers'][0]['endpoint'], '1.2.3.4:51820')

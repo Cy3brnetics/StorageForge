@@ -19,12 +19,13 @@ from unittest import mock
 
 import dbfactory
 import wgworld
-from storageforge_index import alerts, changes, cli, server, sfcontroller, sfnet, sfnetwork, users
+from storageforge_index import alerts, changes, cli, server, sfcontroller, sfnet, sfnetwork, users, vault
 from test_sfnet import key
 from test_sfnet_rotation import store
 
 PW = 'correct horse battery staple 9'
 NAME = sfcontroller.NAME
+VAULT_SECRET = 'v' * 48
 
 
 class Base(unittest.TestCase):
@@ -45,6 +46,12 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {sfcontroller.WANT_ENV: str(self.want), sfcontroller.STATE_ENV: str(self.state)})
         env.start()
         self.addCleanup(env.stop)
+        # the pairs' WireGuard preshared keys are made and kept in the vault (test_wave_pqnet has them)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': VAULT_SECRET})
+        env.start()
+        self.addCleanup(env.stop)
+        vault.Vault(self.db, self.conn, VAULT_SECRET.encode()).init()
+        self.open_vault = lambda: vault.Vault(self.db, self.conn).unlock()
 
     def said(self, *lines, age=0):
         """The link's report, written as the link writes it."""
@@ -91,10 +98,14 @@ class Controller(Base):
         self.assertEqual(sorted((t['host'], t['params']['pubkey'], t['params'].get('endpoint')) for t in sfnetwork.tasks(self.conn) if t['params']['pubkey'] == key(1)),
                          [('nas', key(1), None), ('pi', key(1), None)], 'the hosts learn its key, and are not told to call it: it calls them')
         self.assertTrue(sfnetwork.status(self.conn)['controller']['pending'])
-        self.assertEqual(sfnetwork.apply_controller(self.conn, 'gabe'), {'changed': True, 'peers': 2})
+        with self.assertRaisesRegex(sfnet.NetworkError, 'preshared keys'):
+            sfnetwork.apply_controller(self.conn, 'gabe')          # its peers need their preshared keys, which take the vault
+        self.assertEqual(sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault), {'changed': True, 'peers': 2})
+        psk = {h: sfnetwork.psk_secret_name(sfnet.pair_key(NAME, h), 1) for h in ('nas', 'pi')}
+        self.assertEqual((self.want / 'sf0.want').read_text().splitlines()[0], 'v\t2', 'a version a link without preshared keys refuses')
         self.assertEqual((self.want / 'sf0.want').read_text().splitlines()[2:],
-                         [f'p\t{key(2)}\t10.203.0.1/32\t10.42.0.10:51903\t25', f'p\t{key(3)}\t10.203.0.2/32\t10.42.0.20:51903\t25'],
-                         'each host by its key, for its one address, called where scans reach it, with the path kept open')
+                         [f'p\t{key(2)}\t10.203.0.1/32\t10.42.0.10:51903\t25\t{psk["nas"]}', f'p\t{key(3)}\t10.203.0.2/32\t10.42.0.20:51903\t25\t{psk["pi"]}'],
+                         'each host by its key, for its one address, called where scans reach it, with the path kept open, and its preshared key by name')
 
     def test_a_link_that_stopped_reporting_is_not_running_and_its_last_word_is_not_a_reading(self):
         self.up()

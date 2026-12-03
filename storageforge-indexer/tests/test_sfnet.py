@@ -135,7 +135,7 @@ class Confirm(unittest.TestCase):
 
     def test_peers_are_confirmed_by_key_and_address(self):
         got = sfnet.confirm(self.n, {'ctl': iface(1, {2: ['10.203.0.2/32'], 3: ['10.203.0.3/32']}), 'nas': iface(2, {1: ['10.203.0.1/32']}), 'pi': [{'name': 'wg0', 'public_key': key(200), 'peers': []}]})
-        self.assertEqual(got['ctl'], {'state': 'ok', 'confirmed': ['nas', 'pi'], 'missing': [], 'unknown': [], 'key_changed': False})
+        self.assertEqual(got['ctl'], {'state': 'ok', 'confirmed': ['nas', 'pi'], 'missing': [], 'unknown': [], 'key_changed': False, 'psk': {'nas': None, 'pi': None}})
         self.assertEqual((got['nas']['state'], got['nas']['confirmed'], got['nas']['missing']), ('differs', ['ctl'], ['pi']))
         self.assertEqual((got['pi']['state'], got['pi']['missing']), ('no interface', ['ctl', 'nas']))
         self.assertEqual(sfnet.confirm(self.n, {})['ctl']['state'], 'not scanned')
