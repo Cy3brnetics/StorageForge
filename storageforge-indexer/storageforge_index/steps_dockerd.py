@@ -17,7 +17,11 @@ from .changes import F
 LOG_DRIVERS = ['', 'json-file', 'local', 'journald', 'syslog', 'none']
 STORAGE_DRIVERS = ['', 'overlay2', 'btrfs', 'zfs', 'fuse-overlayfs']
 SETTINGS = ('data_root', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver', 'no_new_privileges', 'icc')
-ARGS = ('data_root', 'move_data', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver', 'no_new_privileges', 'icc')
+# The words of a plan saved before no_new_privileges and icc: those two follow only when one is set (_late_words), so such a plan's
+# script and hash stay as they were (added=True on their fields, tests/test_cloudinit_goldens.OldPlan).
+FIRST_ARGS = ('data_root', 'move_data', 'log_driver', 'log_max_size', 'log_max_file', 'live_restore', 'registry_mirrors', 'storage_driver')
+LATE_ARGS = ('no_new_privileges', 'icc')
+ARGS = FIRST_ARGS + LATE_ARGS
 SYSTEM_DIRS = ('/', '/bin', '/boot', '/dev', '/etc', '/home', '/lib', '/lib64', '/opt', '/proc', '/root', '/run', '/sbin', '/srv', '/sys', '/tmp', '/usr', '/var', '/var/lib')
 NETWORK_FS = ('nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', '9p', 'sshfs', 'fuse.sshfs', 'ceph', 'glusterfs', 'fuse.glusterfs', 'afs', 'lustre')
 
@@ -460,11 +464,16 @@ def _check(conn, c, h, p, say):
             say('warn', f'docker is stopped or restarted: its {n} stop (live-restore is off); {left}')
 
 
-def _ansible(t):
+def _late_words(conn, t) -> list[str]:
+    words = changes.words_of(t['params'], LATE_ARGS)
+    return words if any(words) else []
+
+
+def _ansible(t, conn=None):
     import shlex
     from .steps_proxmox import ANSIBLE_HEAD     # here, not at the top: changes.py imports both modules, and either may be the first
     p = t['params']
-    words = changes.words_of(p, ARGS)
+    words = changes.words_of(p, FIRST_ARGS) + _late_words(conn, t)
     return changes.shell_task(t, ANSIBLE_HEAD + BASH + '\nt_docker_daemon ' + ' '.join(shlex.quote(w) for w in words) + '\n')
 
 
@@ -479,9 +488,9 @@ changes.register('docker-daemon', {'group': 'Workloads', 'label': 'Change the Do
     F('live_restore', 'choice', 'Live restore (containers keep running while docker restarts)', options=['', 'on', 'off'], default=''),
     F('registry_mirrors', 'httpsurls', 'Registry mirrors (https URLs, spaces between)', placeholder='https://mirror.example.com'),
     F('storage_driver', 'choice', 'Storage driver', options=STORAGE_DRIVERS, default=''),
-    F('no_new_privileges', 'choice', 'No new privileges (a process in a container cannot gain more, as with setuid)', options=['', 'on', 'off'], default=''),
-    F('icc', 'choice', 'Traffic between containers on the default bridge (CIS: off)', options=['', 'on', 'off'], default='')],
+    F('no_new_privileges', 'choice', 'No new privileges (a process in a container cannot gain more, as with setuid)', options=['', 'on', 'off'], default='', added=True),
+    F('icc', 'choice', 'Traffic between containers on the default bridge (CIS: off)', options=['', 'on', 'off'], default='', added=True)],
     'help': 'Merges only the settings given into /etc/docker/daemon.json and keeps every other key; empty leaves a setting as it is. dockerd validates the result, the old file is kept beside it, '
             'and docker restarts: running containers without a restart policy stay stopped. A new data directory is copied with rsync while docker is stopped, and the old one is kept.'},
-    ARGS, _title, _check, _ansible)
+    FIRST_ARGS, _title, _check, _ansible, _late_words)
 changes.EXTRA_BASH.append(BASH)
