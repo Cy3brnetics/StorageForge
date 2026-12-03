@@ -206,6 +206,9 @@ impl Noise {
     }
 }
 
+/// What `nx_respond` gives: the answer, the channel from the client and to it, and the handshake hash.
+type Answered = (Vec<u8>, Channel, Channel, [u8; 32]);
+
 /// The responder's side of Noise NXhfs:
 ///
 /// ```text
@@ -217,7 +220,7 @@ impl Noise {
 /// `first` is the client's message (FIRST_MESSAGE bytes), and `ephemeral` and `m` the randomness, fixed only by the test vector.
 /// Returns the answer (32 + 1584 + 48 + 16 bytes), the two directions of the channel (from the client, to the client) and the
 /// handshake hash, or why the first message is not one an honest client sends.
-fn nx_respond(first: &[u8], static_secret: &[u8; 32], static_public: &[u8; 32], ephemeral: &[u8; 32], m: &[u8; 32]) -> Result<(Vec<u8>, Channel, Channel, [u8; 32]), &'static str> {
+fn nx_respond(first: &[u8], static_secret: &[u8; 32], static_public: &[u8; 32], ephemeral: &[u8; 32], m: &[u8; 32]) -> Result<Answered, &'static str> {
     if first.len() != FIRST_MESSAGE {
         return Err("a first message of the wrong size");
     }
