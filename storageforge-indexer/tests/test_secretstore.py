@@ -90,7 +90,7 @@ class Db(unittest.TestCase):
 class Generate(unittest.TestCase):
     def test_each_kind_has_its_alphabet_and_length(self):
         for kind, (_, alphabet, default, lo, hi) in secretstore.KINDS.items():
-            if kind == 'wireguard':
+            if kind in ('wireguard', secretstore.WG_PSK):      # 32 random bytes in base64: the test below
                 continue
             for n in (lo, default, hi):
                 value = secretstore.generate(kind, n)
@@ -112,6 +112,7 @@ class Generate(unittest.TestCase):
     def test_a_wireguard_key_is_32_bytes_that_wg_accepts(self):
         key = secretstore.generate('wireguard')
         self.assertEqual(len(base64.b64decode(key)), 32)
+        self.assertEqual(len(base64.b64decode(secretstore.generate(secretstore.WG_PSK))), 32)
         with self.assertRaises(secretstore.SecretError):
             secretstore.generate('wireguard', 40)
         if shutil.which('wg'):
@@ -654,7 +655,7 @@ class Web(Db):
         listed = c.get('/api/keys/secrets')
         self.assertNotIn(value, listed.get_data(as_text=True))
         self.assertEqual(listed.get_json()['secrets'][0]['policy']['hosts'], ['nas', 'web'])
-        self.assertEqual({k['kind'] for k in listed.get_json()['kinds']}, set(secretstore.KINDS))
+        self.assertEqual({k['kind'] for k in listed.get_json()['kinds']}, set(secretstore.KINDS) - {secretstore.WG_PSK})
         self.assertEqual(c.post('/api/keys/secrets', json={'name': 'grafana', 'kind': 'password'}).status_code, 400)
         self.assertEqual(c.post('/api/keys/secrets', json={'name': 'x', 'kind': 'pin', 'length': 3}).status_code, 400)
         self.assertEqual(c.get('/api/keys/secrets/grafana/rotate').get_json()['hosts'], [])

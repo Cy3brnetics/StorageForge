@@ -661,7 +661,7 @@ def _ensure_psk(conn: Conn, network: dict, actor: str, open_vault=None, only: st
             name = psk_secret_name(p, gen)
             if secretstore.held_as(conn, name) == 'secret':
                 secretstore.remove(conn, name)          # made by a run that stopped before it was put on record
-            _, value = secretstore.make(v, conn, name, 'wireguard', policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(PSK_STEPS)})
+            _, value = secretstore.make(v, conn, name, secretstore.WG_PSK, policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(PSK_STEPS)})
             value = None
             with conn.tx():
                 st = _psk_state(conn)

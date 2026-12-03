@@ -603,7 +603,7 @@ def _make_peer_psk(conn: Conn, host: str, values: dict, open_vault) -> dict:
     n = max([int(x[len(prefix):]) for x in old], default=0) + 1
     try:
         with open_vault() as v:
-            _, value = secretstore.make(v, conn, wg_psk_name(host, iface, pubkey, n), 'wireguard',
+            _, value = secretstore.make(v, conn, wg_psk_name(host, iface, pubkey, n), secretstore.WG_PSK,
                                         policy={'hosts': [release_name(host)], 'steps': ['wg-peer']})
     except (VaultError, secretstore.SecretError) as exc:
         raise ValueError(f'the preshared key could not be made: {exc}') from None

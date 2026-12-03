@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -282,3 +283,42 @@ class LinkProof(test_sfcontroller.Base):
         self.assertIn(sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2), sfnetwork._link_refs())
         ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
         self.assertIs(ends[pair][NAME], True)
+
+
+class PskNotRotated(pqnet.PskBase):
+    """A WireGuard preshared key is renewed as a new key with both ends staged, never rotated in place by the generic Secrets rotation,
+    which would change /run on the hosts and never wg."""
+
+    def setUp(self):
+        super().setUp()
+        self.plan()
+        self.name = next(iter(pqnet.sfnetwork._psk_state(self.conn)['pairs'].values()))['secret']
+        pqnet.secretstore.delivered(self.conn, self.name, 'nas', 'wg-peer', 'plan')
+        ready = mock.patch('storageforge_index.deploy.ready', return_value=True)
+        ready.start()
+        self.addCleanup(ready.stop)
+
+    def test_a_pair_key_is_marked_when_made_and_its_rotation_refused_with_the_way_to_renew_it(self):
+        ss = pqnet.secretstore
+        self.assertEqual(ss.meta(self.conn, self.name)['kind'], 'wireguard-psk')
+        plan = ss.rotate_plan(self.conn, self.name)
+        self.assertTrue(any('New preshared keys' in b and '/api/sfnet/psk' in b for b in plan['blocked']), plan['blocked'])
+        before = self.value(self.name, 'nas')
+        with self.open_vault() as v, mock.patch.object(ss, '_phase', side_effect=AssertionError('no host is touched')):
+            got = ss.rotate(self.db, self.conn, v, self.name, 'gabe')
+        self.assertFalse(got['rotated'])
+        self.assertNotIn('value', got)
+        self.assertEqual(self.value(self.name, 'nas'), before, 'the vault keeps the key both ends hold')
+        self.assertNotIn('wireguard-psk', [k['kind'] for k in ss.kinds()], 'and nobody makes one by hand')
+
+    def test_one_an_earlier_release_made_is_refused_too_and_a_device_peer_gets_its_own_pointer(self):
+        ss = pqnet.secretstore
+        self.conn.execute("UPDATE device_credentials SET secret_kind = 'wireguard' WHERE name = :n", {'n': self.name})
+        self.assertTrue(any('New preshared keys' in b for b in ss.rotate_plan(self.conn, self.name)['blocked']))
+        with self.open_vault() as v:
+            ss.make(v, self.conn, 'wg-psk-0123456789abcdef-1', 'wireguard', policy={'hosts': ['nas'], 'steps': ['wg-peer']})
+            ss.make(v, self.conn, 'my-wireguard-key', 'wireguard', policy={'hosts': ['nas'], 'steps': ['wg-peer']})
+            ss.make(v, self.conn, 'wg-psk-but-not-for-wg', 'wireguard', policy={'hosts': ['nas'], 'steps': ['secret-file']})
+        self.assertTrue(any('add the peer again' in b for b in ss.rotate_plan(self.conn, 'wg-psk-0123456789abcdef-1')['blocked']))
+        self.assertEqual(ss.rotate_plan(self.conn, 'my-wireguard-key')['blocked'], [], 'any other WireGuard key still rotates')
+        self.assertEqual(ss.rotate_plan(self.conn, 'wg-psk-but-not-for-wg')['blocked'], [])

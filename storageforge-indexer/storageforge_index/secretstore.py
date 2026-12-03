@@ -42,6 +42,7 @@ MARK = 'SF-SECRETS 1'
 
 # kind: (what it is made of, alphabet, default length, shortest, longest). wireguard is 32 random bytes in base64, as wg genkey
 # prints a private key: its length is fixed.
+WG_PSK = 'wireguard-psk'
 _SYMBOLS = '-_.,:+=@%'                  # none that a shell, a URL, an INI or a YAML file would take for syntax: no quotes, $, #, \ or space
 KINDS = {
     'password': ('letters, digits and - _ . , : + = @ %, at least one of each', string.ascii_letters + string.digits + _SYMBOLS, 24, 12, 128),
@@ -49,6 +50,9 @@ KINDS = {
     'hex': ('0 to 9 and a to f', '0123456789abcdef', 64, 16, 256),
     'pin': ('digits', string.digits, 8, 6, 32),
     'wireguard': ('a WireGuard private key: 32 random bytes in base64', '', 44, 44, 44),
+    # made only by the paths that give a peer or an SFNet pair its key (sfnetwork, tbadapters), so that rotate_plan knows it: a new value
+    # in place would reach /run on the hosts and never wg, and the two ends of the tunnel would disagree
+    WG_PSK: ('a WireGuard preshared key: 32 random bytes in base64, renewed as a new key, never rotated in place', '', 44, 44, 44),
 }
 
 
@@ -66,7 +70,8 @@ def secret_ok(p: dict, say, field: str = 'secret') -> bool:
 
 
 def kinds() -> list[dict]:
-    return [{'kind': k, 'made_of': v[0], 'length': v[2], 'min': v[3], 'max': v[4]} for k, v in KINDS.items()]
+    """The kinds a person can make a secret of: a preshared key is made only with its peer or pair."""
+    return [{'kind': k, 'made_of': v[0], 'length': v[2], 'min': v[3], 'max': v[4]} for k, v in KINDS.items() if k != WG_PSK]
 
 
 def length_of(kind: str, length) -> int:
@@ -88,7 +93,7 @@ def generate(kind: str, length=None) -> str:
     """A new value from the operating system's random source. A password has a lower-case and an upper-case letter, a digit and a
     symbol: values without are drawn again, so each value that has them is as likely as any other."""
     n = length_of(kind, length)
-    if kind == 'wireguard':
+    if kind in ('wireguard', WG_PSK):
         return base64.b64encode(secrets.token_bytes(32)).decode()
     alphabet = KINDS[kind][1]
     while True:
@@ -677,11 +682,31 @@ def rotate_plan(conn, name: str) -> dict:
                       'reloads': [s['id'] for s in jobs.credential_jobs(conn, d[0], name)], 'files': copies.get(d[0], []),
                       'why': '' if ready else f'{d[0]} is not set up for deploys, so a signed run cannot bring it the new value'})
     blocked = [h['why'] for h in hosts if not h['ready']] + [f'{h["host"]}: {h["why"]}' for h in hosts if h['why'] == REPOKEY]
+    psk = wg_psk_why(row)
+    if psk:
+        blocked.insert(0, psk)
     if row['origin'] != 'generated':
         note = 'a secret a person gave is rotated with a new value given the same way (vault secret-rotate NAME --given)'
     else:
         note = f'a new {row["kind"]} of {row["length"]} characters'
     return {'name': name, 'kind': row['kind'], 'origin': row['origin'], 'hosts': hosts, 'blocked': blocked, 'note': note}
+
+
+def wg_psk_why(row: dict) -> str | None:
+    """Why a WireGuard preshared key is not rotated here, or None for any other secret. A rotation would give /run on each host
+    a new value and never wg, so the ends of the tunnel would disagree the next time one is set again, and a device peer could
+    never get it. One is made as kind wireguard-psk; one an earlier release made is kind wireguard, named sfnet-psk-* or wg-psk-*,
+    and released only to the wg-peer step or the controller's link."""
+    steps = set(((row.get('policy') or {}).get('steps')) or [])
+    legacy = (row.get('kind') == 'wireguard' and re.match(r'(sfnet|wg)-psk-', row['name']) is not None
+              and bool(steps) and steps <= {'wg-peer', 'sfnet-link'})
+    if row.get('kind') != WG_PSK and not legacy:
+        return None
+    if row['name'].startswith('sfnet-psk-') or 'sfnet-link' in steps:
+        return ('a preshared key of a StorageForge network pair is renewed, not rotated: use New preshared keys on the network page '
+                '(POST /api/sfnet/psk), which makes a new key and stages both ends of the pair')
+    return ('a WireGuard peer\'s preshared key is renewed, not rotated: add the peer again (Toolbox, WireGuard, Add a peer), which '
+            'makes a new key, sets it on the host and shows it once for the peer device')
 
 
 def _phase(db, host: str, name: str, phase: str, actor: str, data=None, held: bool = False, script: str | None = None,

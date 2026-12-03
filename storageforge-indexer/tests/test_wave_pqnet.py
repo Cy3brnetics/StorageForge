@@ -423,7 +423,7 @@ class SfnetPsk(PskBase):
         for pair, name in names.items():
             a, b = pair.split('\n')
             meta = secretstore.meta(self.conn, name)
-            self.assertEqual((meta['kind'], meta['origin'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard', 'generated', [a, b], ['sfnet-link', 'wg-peer']))
+            self.assertEqual((meta['kind'], meta['origin'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard-psk', 'generated', [a, b], ['sfnet-link', 'wg-peer']))
             values[pair] = self.value(name, a)
             self.assertEqual(self.value(name, b), values[pair], 'both ends are given the same key')
             self.assertEqual(len(base64.b64decode(values[pair], validate=True)), 32)
@@ -924,7 +924,7 @@ class DevicePsk(test_toolbox.Base):
         self.assertEqual(name, tbadapters.wg_psk_name('box', 'wg0', self.PEER, 1))
         self.assertEqual(got['tasks'][0]['params']['psk'], name)
         meta = secretstore.meta(self.conn, name)
-        self.assertEqual((meta['kind'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard', ['box'], ['wg-peer']))
+        self.assertEqual((meta['kind'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard-psk', ['box'], ['wg-peer']))
         with vault.Vault(self.db, self.conn).unlock() as v:
             self.assertEqual(v.credential(name, host='box', step='wg-peer')['password'], value)
             with self.assertRaises(vault.NotReleased):
