@@ -1,5 +1,7 @@
 """Network devices and alerts, end to end: SNMP in the image and over v3 with chosen protocols, device credentials through the
 routes, the page and the CLI, the PagerDuty test, and Quadlets that are not containers."""
+import contextlib
+import io
 import json
 import os
 import re
@@ -11,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storageforge_index import netdevice, permissions, secretstore, users, vault
+from storageforge_index import cli, netdevice, permissions, secretstore, users, vault
 from test_security import PW, Base
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -312,6 +314,74 @@ class DeviceCredentialsPage(unittest.TestCase):
         body = got['sent'][0]['body']
         self.assertEqual((got['sent'][0]['path'], body['platform'], body['credential'], body['snmp_auth'], body['snmp_priv']),
                          ('/api/devices', 'snmp', 'sw-v3', 'SHA-256', 'AES-256'))
+
+
+class DeviceCredentialCli(VaultBase):
+    """1.9-device-credentials-cli: vault credential-add, credential-list and credential-remove, as the routes store, list and remove."""
+
+    def run_cli(self, *argv, stdin=''):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch('sys.stdin', io.StringIO(stdin)):
+            rc = cli.main(['--db', self.db.url, 'vault', *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def audits(self, action):
+        return self.conn.all('SELECT outcome FROM audit_log WHERE action = :a ORDER BY 1', {'a': action})
+
+    def test_a_credential_is_stored_from_stdin_and_never_printed(self):
+        rc, out, err = self.run_cli('credential-add', 'sw-v3', '--username', 'snmpuser', '--enable', stdin='auth-pass-77\npriv-pass-77\n')
+        self.assertEqual(rc, 0, err)
+        for secret in ('auth-pass-77', 'priv-pass-77'):
+            self.assertNotIn(secret, out + err)
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(v.credential('sw-v3', platform='snmp'), {'username': 'snmpuser', 'password': 'auth-pass-77', 'enable': 'priv-pass-77'})
+        self.assertEqual(secretstore.held_as(self.conn, 'sw-v3'), 'device')
+        self.assertEqual(self.audits('device.credential'), [('ok',)])
+        # a community has no user and one line; again under the same name replaces the password
+        self.assertEqual(self.run_cli('credential-add', 'sw-ro', stdin='my-community\n')[0], 0)
+        self.assertEqual(self.run_cli('credential-add', 'sw-ro', stdin='new-community\n')[0], 0)
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(v.credential('sw-ro'), {'username': None, 'password': 'new-community', 'enable': None})
+        # and the route lists what the CLI stored
+        self.assertEqual([c['name'] for c in self.client.get('/api/devices/credentials').get_json()['credentials']], ['sw-ro', 'sw-v3'])
+
+    def test_what_is_refused(self):
+        self.other_kinds()
+        for argv, stdin, rc_, why in ((('credential-add', 'ts-key', '--username', 'admin'), 'hunter2\n', 1, 'ts-key is a secret for plan steps'),
+                                      (('credential-add', 'api-proxmox-pve'), 'hunter2\n', 1, 'api-proxmox-pve is the token of an API connection'),
+                                      (('credential-add', '.bad'), 'hunter2\n', 2, 'a credential name is'),
+                                      (('credential-add', 'sw'), '\n', 2, 'give the password'),
+                                      (('credential-add', 'sw', '--enable'), 'only-one-line\n', 2, 'and the enable')):
+            rc, out, err = self.run_cli(*argv, stdin=stdin)
+            self.assertEqual(rc, rc_, argv)
+            self.assertIn(why, err)
+            self.assertNotIn('hunter2', out + err)
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(v.credential('ts-key', step='tailscale')['password'], 'tskey-auth-123456')
+            self.assertEqual(v.credential('api-proxmox-pve', platform='proxmox:pve')['password'], 'api-token-value')
+        self.assertFalse(self.conn.scalar("SELECT COUNT(*) FROM device_credentials WHERE name = 'sw'"))
+        # a device credential does not become a step's secret by the user name that marks one
+        self.assertEqual(self.run_cli('credential-add', 'sw', '--username', 'admin', stdin='hunter2\n')[0], 0)
+        rc, out, err = self.run_cli('credential-add', 'sw', '--username', 'secret', stdin='hunter3\n')
+        self.assertEqual(rc, 1)
+        self.assertEqual(secretstore.held_as(self.conn, 'sw'), 'device')
+
+    def test_the_list_holds_device_credentials_only_and_remove_leaves_other_kinds(self):
+        self.other_kinds()
+        self.run_cli('credential-add', 'sw', '--username', 'admin', stdin='hunter2\n')
+        rc, out, err = self.run_cli('credential-list')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([line.split()[:2] for line in out.splitlines()], [['sw', 'admin']])
+        self.assertNotIn('hunter2', out)
+        for name, what in (('ts-key', 'a secret for plan steps'), ('api-proxmox-pve', 'the token of an API connection')):
+            rc, out, err = self.run_cli('credential-remove', name)
+            self.assertEqual(rc, 1)
+            self.assertIn(f'{name} is {what}', err)
+        self.assertEqual(self.conn.scalar("SELECT COUNT(*) FROM device_credentials WHERE name IN ('ts-key', 'api-proxmox-pve')"), 2)
+        self.assertEqual(self.run_cli('credential-remove', 'sw')[0], 0)
+        self.assertEqual(self.run_cli('credential-remove', 'sw')[0], 1)
+        self.assertIsNone(secretstore.held_as(self.conn, 'sw'))
+        self.assertEqual(self.audits('device.credential.remove'), [('failed',), ('failed',), ('failed',), ('ok',)])
 
 
 if __name__ == '__main__':

@@ -1461,6 +1461,53 @@ def _second_lock(args) -> int:
         conn.close()
 
 
+def _device_credential(db, conn, v, args) -> int:
+    """`vault credential-add|credential-list|credential-remove`: a login for a network device that takes no key, as
+    /api/devices/credentials stores it. The password comes on stdin, so it is in no shell history, and nothing prints it. Plan
+    steps' secrets and API tokens share the table and the name space: they are not listed here, and a name one holds is refused."""
+    from . import secretstore
+    from .vault import VaultError
+    a = args.vault_cmd
+    if a == 'credential-list':
+        for c in v.list_credentials():
+            if secretstore.held_as(conn, c['name']) == 'device':
+                stored = dt.datetime.fromtimestamp(c['rotated_at'] or c['created_at']).strftime('%Y-%m-%d %H:%M')
+                print(f'{c["name"]:<24} {c["username"] or "(SNMP community)":<24} stored {stored}')
+        return 0
+    try:
+        if a == 'credential-remove':
+            secretstore.removable_as(conn, args.name, 'device')
+            n = v.remove_credential(args.name)
+            _audit(db, conn, v, 'device.credential.remove', 'ok' if n else 'failed', name=args.name)
+            print(f'removed device credential {args.name}' if n else f'no device credential named {args.name}', file=sys.stderr)
+            return 0 if n else 1
+        # credential-add: the same checks as the route, before anything is read from stdin
+        if not secretstore.NAME.fullmatch(args.name):
+            print('a credential name is letters, digits, . _ and -, starting with a letter or digit, up to 64', file=sys.stderr)
+            return 2
+        secretstore.free_for(conn, args.name, 'device')
+        if args.username == secretstore.USERNAME and secretstore.held_as(conn, args.name):
+            raise secretstore.SecretError(f'{args.name} is a device credential, and the user name {args.username} would make it a secret for plan steps: '
+                                          'remove it first, or use another name')
+        lines = sys.stdin.read().replace('\r\n', '\n').split('\n')
+        password, enable = lines[0], (lines[1] if args.enable and len(lines) > 1 else '')
+        del lines
+        if not password or (args.enable and not enable):
+            print('give the password on the first line of stdin' + (', and the enable or SNMPv3 privacy password on the second' if args.enable else ''), file=sys.stderr)
+            return 2
+        try:
+            v.store_credential(args.name, args.username or None, password, enable or None)
+        finally:
+            del password, enable
+    except (secretstore.SecretError, VaultError) as exc:
+        _audit(db, conn, v, 'device.credential.remove' if a == 'credential-remove' else 'device.credential', 'failed', name=args.name)
+        print(f'not {"removed" if a == "credential-remove" else "stored"}: {exc}', file=sys.stderr)
+        return 1
+    _audit(db, conn, v, 'device.credential', name=args.name)
+    print(f'stored device credential {args.name}: name it as a device\'s credential under Devices, or with credential in POST /api/devices', file=sys.stderr)
+    return 0
+
+
 def cmd_vault(args) -> int:
     from . import deploy
     from .vault import Vault, importable_keys, secret_from_env
@@ -1589,6 +1636,8 @@ def cmd_vault(args) -> int:
             return 0
         if a == 'send-secret':
             return _send_secret(db, conn, v, args)
+        if a in ('credential-add', 'credential-list', 'credential-remove'):
+            return _device_credential(db, conn, v, args)
         if a in ('secret-generate', 'secret-list', 'secret-rotate', 'secret-remove'):
             return _secret_store(db, conn, v, args)
         if a in ('nebula-ca', 'nebula-issue', 'nebula-revoke', 'nebula-list', 'headscale-key'):
@@ -2675,6 +2724,13 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--none', action='store_true', help='no policy: the secret is stored as before 0.5.5')
     for flag, kw in policy_options:
         x.add_argument(flag, **kw)
+    x = vs.add_parser('credential-add', help='store a login for a network device that takes no key (Telnet, a password-only SSH, SNMP): the password on the first line of stdin')
+    x.add_argument('name')
+    x.add_argument('--username', help='the login; for SNMP, the SNMPv3 user, or leave it out and give the v2c community as the password')
+    x.add_argument('--enable', action='store_true', help='a second line of stdin is the enable password (Cisco) or the SNMPv3 privacy passphrase')
+    vs.add_parser('credential-list', help='the stored device credentials: names, users and when each was stored, never a password')
+    x = vs.add_parser('credential-remove', help='remove a stored device credential (a plan step\'s secret or an API token is refused: remove those as such)')
+    x.add_argument('name')
     x = vs.add_parser('send-secret', help='write a stored secret to /run/storageforge/secrets/NAME on a host over SSH (mode 600, gone at reboot)')
     x.add_argument('name')
     x.add_argument('--host', required=True)
