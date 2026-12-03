@@ -221,7 +221,8 @@ class RcloneServe(Driver):
         if s['serve_as'] in ('webdav', 'http', 's3'):
             say('warn', f'{s["serve_as"]} is plain HTTP here: the password crosses the network in the clear (basic auth). Keep it on a trusted LAN or put a TLS proxy or Tailscale in front')
         else:
-            say('note', 'sftp is encrypted, but the client does not pin the server host key (rclone only checks one when a known hosts file is set)')
+            say('note', 'sftp is encrypted, but the client does not pin the server host key (rclone only checks one when a known hosts file is set), '
+                        'and its key exchange is rclone\'s own, outside the SSH key exchange policy')
         if not (e.get('clients') or '').strip():
             say('warn', 'no clients named: the port is opened to anyone who can reach this host')
         try:

@@ -213,6 +213,9 @@ def _check(conn, c, h, p, say):
         return
     if not p.get('secret') and p.get('backend') not in ('http', 'local', 'alias', 'union', 'combine'):
         say('warn', f'no vault secret: {p.get("backend")} usually needs a token, keys or a password (keep its rclone config lines in one secret)')
+    if p.get('backend') == 'sftp':     # rclone has its own SSH client: the policy (pqpolicy) cannot set it
+        say('warn', 'rclone sftp is outside the SSH key exchange policy: rclone has its own SSH client, which may use classical key exchange. '
+                    'Add key_exchange=mlkem768x25519-sha256 to the options where the rclone on the host knows that algorithm')
     if p.get('backend') == 'drive':
         say('note', 'Google Drive takes your own OAuth client: rclone\'s shared one is being retired during 2026. The secret holds client_id, '
                     'client_secret and the token `rclone authorize "drive" "CLIENT_ID" "CLIENT_SECRET"` printed (docs/network-filesystems.md)')
