@@ -531,14 +531,41 @@ case "$1 $3" in
 esac
 """
 WGQUICK_STANDIN = r"""#!/bin/bash
-# wg-quick save as the real one writes it: the PostUp lines kept, then what wg showconf prints, private and preshared keys with it
+# wg-quick save as the real one writes it: the PostUp hooks as it parsed them (each line cut at its first '#', the spaces around the
+# value taken off) written back as "PostUp = value", then what wg showconf prints, private and preshared keys with it
 [ "$1" = save ] || exit 0
 c=$SF_WG_DIR/$2.conf
-{ echo "[Interface]"; grep '^PostUp' "$c"; echo "PrivateKey = PRIVATE-KEY-IN-THE-CONF"; echo; echo "[Peer]"; echo "PublicKey = PEER"; echo "PresharedKey = $(tail -n 1 "$T/got")"; } > "$c.new" && mv "$c.new" "$c"
+{ echo "[Interface]"; grep '^PostUp' "$c" | sed -e 's/#.*//' -e 's/^PostUp[[:space:]]*=[[:space:]]*/PostUp = /' -e 's/[[:space:]]*$//'
+  echo "PrivateKey = PRIVATE-KEY-IN-THE-CONF"; echo; echo "[Peer]"; echo "PublicKey = PEER"; echo "PresharedKey = $(tail -n 1 "$T/got")"; } > "$c.new" && mv "$c.new" "$c"
 """
 
 
-class PskStep(PskBase):
+def wg_quick_hooks(conf: str, iface: str) -> list[str]:
+    """The PostUp hooks of a wg-quick configuration as wg-quick reads them, written from its rule and not from its source: everything
+    from the first '#' on a line is a comment, the rest is Key = Value with the spaces around each taken off, and %i in a hook is
+    the interface's name."""
+    hooks = []
+    for raw in conf.splitlines():
+        line = raw.split('#', 1)[0]
+        if '=' in line:
+            k, v = line.split('=', 1)
+            if k.strip() == 'PostUp':
+                hooks.append(v.strip().replace('%i', iface))
+    return hooks
+
+
+def wg_quick_up(conf: str, iface: str, env: dict) -> subprocess.CompletedProcess:
+    """The hooks run as wg-quick up runs them: each in a subshell under set -e -o pipefail, the first that fails ending the run."""
+    return subprocess.run(['bash', '-c', 'set -e -o pipefail; for h in "$@"; do (eval "$h"); done', 'wg-quick', *wg_quick_hooks(conf, iface)],
+                          capture_output=True, text=True, env=env)
+
+
+def wg_psk_bash() -> str:
+    """t_wg_peer and the functions it calls for the PostUp line, as the plan script carries them."""
+    return changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 't_wg_peer')
+
+
+class PskStepBase(PskBase):
     """The wg-peer step as an apply runs it: the key released by secretstore.stream onto the runner's stdin, written by the plan
     script's sf_secrets_in, and handed to a stand-in wg through a file."""
 
@@ -547,6 +574,8 @@ class PskStep(PskBase):
         self.t = self.tmp / 'host'
         (self.t / 'bin').mkdir(parents=True)
         (self.t / 'etc').mkdir(mode=0o700)
+        (self.t / 'sbin').mkdir()
+        self.program = self.t / 'sbin' / 'storageforge-wg-psk'
         for name, body in (('wg', WG_STANDIN), ('wg-quick', WGQUICK_STANDIN)):
             (self.t / 'bin' / name).write_text(body)
             (self.t / 'bin' / name).chmod(0o755)
@@ -560,7 +589,7 @@ class PskStep(PskBase):
     def apply(self, task=None, apply=True, deliver=True, extra=''):
         task = task or self.task
         data = b''.join(secretstore.stream(self.db, 'nas', [(self.name, 'wg-peer')])) if deliver else b''
-        body = re.search(r'^t_wg_peer\(\) \{.*?^\}$', steps_infra.BASH, re.M | re.S)[0]
+        body = wg_psk_bash()
         # the words the plan script hands the function: its ARGS, then the preshared key's name when the step has one (args_of)
         words = [str(task['params'].get(a) or '') for a in changes.ARGS['wg-peer']] + changes.EXTRA['wg-peer']['args_of'](self.conn, task)
         call = ' '.join(shlex.quote(w) for w in words)
@@ -568,13 +597,17 @@ class PskStep(PskBase):
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True).stderr, '')
         ran = subprocess.run(['bash', '-c', script], input=data, capture_output=True,
                              env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t), 'APPLY': str(int(apply)), 'SECRETS_STDIN': '1',
-                                  'SF_SECRET_DIR': str(self.t / 'secrets'), 'SF_WG_DIR': str(self.t / 'etc'), 'TMPDIR': str(self.t)})
+                                  'SF_SECRET_DIR': str(self.t / 'secrets'), 'SF_WG_DIR': str(self.t / 'etc'), 'TMPDIR': str(self.t),
+                                  'SF_WG_PSK_PROGRAM': str(self.program)})
         return ran.stdout.decode() + ran.stderr.decode()
 
     def said(self):
         f = self.t / 'said'
         return f.read_text().splitlines() if f.exists() else []
 
+
+
+class PskStep(PskStepBase):
     def test_the_plan_script_names_the_key_and_a_step_without_one_keeps_its_words(self):
         def words(task):
             text = changes.script(self.conn, {'name': 'p', 'tasks': [task]})
@@ -612,23 +645,34 @@ class PskStep(PskBase):
         self.assertNotIn(self.psk, conf, 'wg-quick save wrote it into the configuration, and the step took it out again')
         self.assertNotIn('PresharedKey', conf)
         self.assertNotIn('PRIVATE-KEY-IN-THE-CONF', conf)
-        post = [line for line in conf.splitlines() if 'sf0.psk' in line or '%i.psk' in line]
-        self.assertEqual(len(post), 1, conf)
-        # the PostUp line, as wg-quick runs it when the interface comes up: the kept key goes to its peer, and no peer is added
-        hook = post[0].split('=', 1)[1].strip().replace('%i', 'sf0')
+        self.assertNotIn('#', conf, 'wg-quick cuts every line at its first #')
+        post = [line for line in conf.splitlines() if 'storageforge-wg-psk' in line or '.psk' in line]
+        self.assertEqual(post, [f'PostUp = {self.program} %i {self.t / "etc"}'], conf)
+        self.assertEqual(stat.S_IMODE(self.program.stat().st_mode), 0o755)
+        # the configuration as wg-quick up reads and runs it: the kept key goes to its peer, and no peer is added
+        env = {**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)}
         (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
         (self.t / 'got').unlink()
-        r = subprocess.run(['bash', '-c', hook], capture_output=True, text=True, env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)})
+        r = wg_quick_up(conf, 'sf0', env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.t / 'got').read_text().strip(), self.psk)
-        self.assertEqual(self.said()[-1], f'set sf0 peer {key(1)} preshared-key {kept}')
+        self.assertEqual([s for s in self.said() if 'preshared-key' in s][-1], f'set sf0 peer {key(1)} preshared-key {kept}')
         (self.t / 'peers').write_text('')
         before = len(self.said())
-        subprocess.run(['bash', '-c', hook], env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)})
-        self.assertEqual(len(self.said()), before, 'a peer that is not there is not made again by its kept key')
-        self.apply()                    # a second save keeps one PostUp line
-        conf = (self.t / 'etc' / 'sf0.conf').read_text()
-        self.assertEqual(len([line for line in conf.splitlines() if '%i.psk' in line]), 1)
+        self.assertEqual(wg_quick_up(conf, 'sf0', env).returncode, 0)
+        self.assertEqual(len([s for s in self.said()[before:] if 'preshared-key' in s]), 0, 'a peer that is not there is not made again by its kept key')
+        (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
+        (self.t / 'psks').write_text(f'{key(1)}\t{key(99)}\n')
+        self.apply()                    # a second save, through wg-quick's parse, keeps the one PostUp line whole
+        again = (self.t / 'etc' / 'sf0.conf').read_text()
+        self.assertEqual([line for line in again.splitlines() if 'storageforge-wg-psk' in line], post)
+        before = len(self.said())
+        self.assertEqual(wg_quick_up(again, 'sf0', env).returncode, 0)
+        self.assertEqual([s for s in self.said()[before:] if 'preshared-key' in s], [f'set sf0 peer {key(1)} preshared-key {kept}'])
+        real = shutil.which('wg-quick', path=os.defpath)
+        if real and os.geteuid() == 0:      # the real one, where it is installed and may run (it asks for root): it reads the file
+            r = subprocess.run([real, 'strip', str(self.t / 'etc' / 'sf0.conf')], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
         revoke = {**self.task, 'params': {**self.task['params'], 'state': 'absent'}}
         (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
         self.apply(revoke, deliver=False)

@@ -331,6 +331,29 @@ WantedBy=multi-user.target
 
 CONFIRM_SCRIPT = '#!/usr/bin/env bash\n# Written by StorageForge. Reaching the host to run this is the proof the change did not cut it off.\nset -u\n/usr/local/sbin/storageforge-fwrules confirm\n'
 
+# What the PostUp line of an interface StorageForge made calls (wg_psk_hook). The loop lives in a program of its own because
+# wg-quick cuts every line of its configuration at the first '#', and wg-quick save writes the cut line back. No line of it is a
+# lone '}', so changes.bash_fn can carry the function that writes it into a playbook whole.
+WG_PSK_PROGRAM = r"""#!/usr/bin/env bash
+# Written by StorageForge (the wg-peer and wg-interface steps of a change plan). wg-quick runs it as a PostUp hook:
+#   storageforge-wg-psk IFACE [DIR]
+# It hands wg the preshared key kept for each peer that is on IFACE, from DIR/IFACE.psk/ (DIR is /etc/wireguard unless named),
+# one file per peer, named by its public key with / as _ and + as -. It adds no peer. A key it cannot set is said on stderr and
+# leaves the interface up without it, rather than making wg-quick take the interface down.
+set -u
+iface=${1:-} dir=${2:-/etc/wireguard}
+[[ $iface =~ ^[A-Za-z0-9_=+.-]{1,15}$ ]] || { echo "storageforge-wg-psk: usage: storageforge-wg-psk IFACE [DIR]" >&2; exit 0; }
+[[ -d $dir/$iface.psk ]] || exit 0
+peers=$(wg show "$iface" peers) || { echo "storageforge-wg-psk: wg cannot read $iface" >&2; exit 0; }
+for f in "$dir/$iface.psk"/*; do
+  [[ -f $f && ! -L $f ]] || continue
+  k=${f##*/}; k=${k//_//}; k=${k//-/+}
+  grep -qxF -- "$k" <<<"$peers" || continue
+  wg set "$iface" peer "$k" preshared-key "$f" || echo "storageforge-wg-psk: could not set the preshared key of peer $k on $iface" >&2
+done
+exit 0
+"""
+
 BASH = PKG_ADD + r"""
 # ── firewall, network, hardening and workload steps ─────────────────
 fw_tool() { # the program that writes rules. A report uses a throwaway copy, so it changes nothing here
@@ -611,11 +634,34 @@ t_chrony_nts() { local servers=$1 dir file line all
   if systemctl restart chronyd 2>/dev/null || systemctl restart chrony 2>/dev/null; then ok "chrony restarted with NTS sources"; else conflict "chrony did not restart"; fi
 }
 
+# wg_psk_hook IFACE DIR: an interface StorageForge made that keeps preshared keys has one line in its configuration that hands them to
+# wg when it comes up, `PostUp = storageforge-wg-psk %i DIR`, and that program as this release writes it. The line holds no '#':
+# wg-quick cuts every line at the first one. An earlier release wrote the loop into the line itself, with a '#' in it, so wg-quick
+# ran half of it and took the interface down again; wg-quick save then wrote the cut line back. Any such line is replaced.
+wg_psk_hook() { local iface=$1 dir=$2 prog=${SF_WG_PSK_PROGRAM:-/usr/local/sbin/storageforge-wg-psk} conf line ours exact
+  conf=$dir/$iface.conf; line="PostUp = $prog %i $dir"
+  [[ -e $dir/$iface.storageforge && -d $dir/$iface.psk && -e $conf ]] || return 0
+  ours=$(grep -cE '^[[:space:]]*PostUp[[:space:]]*=.*(%i\.psk/|storageforge-wg-psk)' "$conf" || true)
+  exact=$(grep -cxF -- "$line" "$conf" || true)
+  if [[ $ours == 1 && $exact == 1 && -x $prog ]] && cmp -s "$prog" <(wg_psk_program); then return 0; fi
+  act "hand wg the kept preshared keys of $iface through $prog when it comes up" || return 0
+  if ! { wg_psk_program >"$prog.new" && chmod 0755 "$prog.new" && mv -f "$prog.new" "$prog"; }; then
+    rm -f -- "$prog.new"; conflict "could not write $prog: $iface comes up without its preshared keys"; return 0
+  fi
+  (umask 077; awk -v line="$line" '/^[[:space:]]*PostUp[[:space:]]*=/ && /%i\.psk\/|storageforge-wg-psk/ { next } { print } /^\[Interface\]/ && !done { print line; done = 1 }' "$conf" >"$conf.sf-part") \
+    && cat "$conf.sf-part" >"$conf"
+  rm -f -- "$conf.sf-part"
+  durable "$prog" "$conf"
+}
+wg_psk_program() { cat <<'SF_WGPSK'
+@WGPSK@SF_WGPSK
+}
+
 # psk: the vault secret holding the pair's preshared key, which the apply of a plan run from StorageForge wrote to
 # /run/storageforge/secrets. wg reads it from a file in a private folder of its own, removed straight after, so the key is on no
 # command line. On an interface StorageForge made, the key is kept for restarts as the private key is: in a file of its own
-# ($iface.psk/, one per peer, named by its public key), which a PostUp line of the configuration hands to wg, and never in the
-# configuration itself.
+# ($iface.psk/, one per peer, named by its public key), which a PostUp line of the configuration hands to wg (wg_psk_hook),
+# and never in the configuration itself.
 t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:-} keepalive=${6:-} psk=${7:-}
   command -v wg >/dev/null || { conflict "this host has no wg command"; return 0; }
   wg show "$iface" public-key >/dev/null 2>&1 || { conflict "no WireGuard interface named $iface"; return 0; }
@@ -643,7 +689,9 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
     # not put back. A report cannot read the key it would set, so a peer that has one already is taken as settled there
     if ((have)) && [[ $now == "$allowed" ]] && { [[ -z $psk ]] || { [[ -n $have_psk ]] && { ((!${APPLY:-0})) || [[ $have_psk == "$want_psk" ]]; }; }; }; then
       have_psk=; want_psk=
-      ok "that peer is on $iface with ${allowed:-no addresses}${psk:+ and its preshared key}"; return 0
+      ok "that peer is on $iface with ${allowed:-no addresses}${psk:+ and its preshared key}"
+      if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
+      return 0
     fi
     have_psk=
     act "peer on $iface allowed ${allowed:-no addresses}${endpoint:+, called at $endpoint}${psk:+, with the preshared key $psk}" || return 0
@@ -667,16 +715,11 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
   if command -v wg-quick >/dev/null && [[ -e $dir/$iface.conf ]]; then
     wg-quick save "$iface" >/dev/null 2>&1 || info "could not save $dir/$iface.conf: this lasts until the interface next restarts"
     # wg-quick save writes the private key and the preshared keys into the file. An interface StorageForge made keeps each in a
-    # file of its own, which a rotation replaces, so no second copy is left here to outlive it. The PostUp line gives wg the kept
-    # preshared keys of the peers that are there when the interface comes up, and adds no peer
+    # file of its own, which a rotation replaces, so no second copy is left here to outlive it. The PostUp line (wg_psk_hook) gives
+    # wg the kept preshared keys of the peers that are there when the interface comes up, and adds no peer
     if [[ -e $dir/$iface.storageforge ]]; then
       sed -i -e "/^PrivateKey[[:space:]]*=/d" -e "/^PresharedKey[[:space:]]*=/d" "$dir/$iface.conf"
-      if [[ -d $dir/$iface.psk ]] && ! grep -qF "%i.psk/" "$dir/$iface.conf"; then
-        local post="PostUp = for f in $dir/%i.psk/*; do [ -f \"\$f\" ] || continue; k=\${f##*/}; k=\${k//_//}; k=\${k//-/+}; wg show %i peers | grep -qxF -- \"\$k\" && wg set %i peer \"\$k\" preshared-key \"\$f\"; done; true"
-        (umask 077; awk -v line="$post" '{ print } /^\[Interface\]/ && !done { print line; done = 1 }' "$dir/$iface.conf" >"$dir/$iface.conf.sf-part") \
-          && cat "$dir/$iface.conf.sf-part" >"$dir/$iface.conf"
-        rm -f -- "$dir/$iface.conf.sf-part"
-      fi
+      if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
     fi
   fi
   ok "done: $iface"
@@ -702,7 +745,11 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
   command -v wg-quick >/dev/null || { conflict "this host has no wg-quick, which brings $iface back after a restart (package wireguard-tools)"; return 0; }
   if ((up)); then
     local now_addr now_port; now_addr=$(ip -o -4 addr show dev "$iface" | awk '{print $4; exit}'); now_port=$(wg show "$iface" listen-port)
-    if [[ $now_addr == "$address" && $now_port == "$port" ]]; then ok "$iface is up at $address on port $port, public key $(wg show "$iface" public-key)"; return 0; fi
+    if [[ $now_addr == "$address" && $now_port == "$port" ]]; then
+      ok "$iface is up at $address on port $port, public key $(wg show "$iface" public-key)"
+      if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
+      return 0
+    fi
     act "move $iface from ${now_addr:-no address} port $now_port to $address port $port" || return 0
     systemctl stop "wg-quick@$iface" >/dev/null 2>&1 || wg-quick down "$iface" >/dev/null 2>&1 || :
   else
@@ -711,11 +758,10 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
   install -d -m 0700 "$dir"
   if [[ ! -s $key ]]; then (umask 077; wg genkey >"$key") || { conflict "could not make a key"; rm -f "$key"; return 0; }; fi
   # the peers a rewritten file would lose are put back by the peer steps of the plan, from what the index holds; the line that hands
-  # wg the kept preshared keys (t_wg_peer) stays
-  local psk_up=""; [[ -r $conf ]] && psk_up=$(grep -F "%i.psk/" "$conf" | head -n 1)
-  (umask 077; printf '[Interface]\nAddress = %s\nListenPort = %s\nPostUp = wg set %%i private-key %s\n' "$address" "$port" "$key" >"$conf"
-   if [[ -n $psk_up ]]; then printf '%s\n' "$psk_up" >>"$conf"; fi; : >"$mark")
+  # wg the kept preshared keys is written again as this release writes it (wg_psk_hook), never copied from the old file
+  (umask 077; printf '[Interface]\nAddress = %s\nListenPort = %s\nPostUp = wg set %%i private-key %s\n' "$address" "$port" "$key" >"$conf"; : >"$mark")
   durable "$conf" "$key" "$mark"
+  if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; then try systemctl enable --now "wg-quick@$iface" >/dev/null || return 0
   else try wg-quick up "$iface" >/dev/null || return 0; info "no systemd here: start $iface at boot with wg-quick up $iface"; fi
   if wg show "$iface" public-key >/dev/null 2>&1; then ok "$iface is up at $address on port $port, public key $(wg show "$iface" public-key)"; else conflict "$iface did not come up"; fi
@@ -919,7 +965,7 @@ t_zfs_rollback() { local dataset=$1 snapshot=$2
   # Keep a copy first (zfs send to another dataset) if what was written since may still be wanted
   try zfs rollback -r "$dataset@$snapshot" && ok "$dataset is back at @$snapshot"
 }
-""".replace('@FWRULES@', FWRULES).replace('@FWUNIT@', FWRULES_UNIT).replace('@NOT_ON_PVE@', pvenode.NOT_ON_PVE_BASH)
+""".replace('@FWRULES@', FWRULES).replace('@FWUNIT@', FWRULES_UNIT).replace('@WGPSK@', WG_PSK_PROGRAM).replace('@NOT_ON_PVE@', pvenode.NOT_ON_PVE_BASH)
 
 
 # ── checks against the index ────────────────────────────────────────
@@ -1337,6 +1383,8 @@ def _ansible_bash(fn: str, args: tuple):
         body = changes.bash_fn(BASH, fn)
         # the network steps lean on these helpers, and a missing one would only look like "command not found, return 0"
         helpers = changes.bash_fn(BASH, 'net_manager', 'net_is_ssh_path', 'net_guard')
+        if fn in ('t_wg_peer', 't_wg_interface'):     # the PostUp line that hands wg the kept preshared keys, and its program
+            helpers += changes.bash_fn(BASH, 'wg_psk_hook', 'wg_psk_program')
         # A rollback timer needs the storageforge-fwrules program: a playbook run refuses one instead of dropping it.
         fw = 'fw_arm() { [[ -n $1 ]] || return 0; conflict "a rollback timer is not available from an Ansible export: leave the rollback empty"; }; fw_tool() { :; }'
         fwprog = '/usr/local/sbin/storageforge-fwrules' if fn == 't_wg_forward' else '/bin/true'
