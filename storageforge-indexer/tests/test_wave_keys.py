@@ -524,5 +524,100 @@ done({ prefilled, hostsAgain });
         self.assertIsNone(secretstore.meta(self.conn, 'grafana')['policy'])
 
 
+class SendSecret(FakeHosts, PageCase):
+    """4.3: a stored secret sent to one host from the web, through a signed run with the host's deploy key, as vault send-secret does
+    over the operator's own ssh."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_hosts('web', 'nas')
+        _, self.value = secretstore.make(self.v, self.conn, 'app', 'token', 32, {'steps': ['secret-file'], 'hosts': ['web'], 'platforms': [], 'sensitive': False})
+
+    def test_sent_on_stdin_written_private_and_recorded_for_the_next_rotation(self):
+        got = secretstore.send(self.db, self.conn, self.v, 'app', 'web', 'gabe', 'secret-file')
+        self.assertTrue(got['sent'], self.outputs)
+        f = self.dirs['web'] / 'app'
+        self.assertEqual(f.read_text(), self.value + '\n')
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in self.dirs['web'].iterdir()), ['app'], 'no part file left')
+        host, args, stdin = self.runs[0]
+        self.assertEqual((host, args), ('web', ['app', 'send']))
+        self.assertNotIn(self.value, ' '.join(args))
+        self.assertIn(base64.b64encode((self.value + '\n').encode()), stdin)
+        self.assertNotIn(self.value, ''.join(self.outputs))
+        self.assertEqual(self.conn.all("SELECT host, step, how FROM secret_deliveries WHERE name = 'app'"), [('web', 'secret-file', 'send-secret')])
+        self.assertEqual([h['host'] for h in secretstore.rotate_plan(self.conn, 'app')['hosts']], ['web'])
+        # its policy names web and secret-file: another host or step is refused before anything runs
+        for host, step in (('nas', 'secret-file'), ('web', 'tailscale')):
+            with self.assertRaises(vault.NotReleased):
+                secretstore.send(self.db, self.conn, self.v, 'app', host, 'gabe', step)
+        self.assertEqual(len(self.runs), 1)
+        with mock.patch.object(deploy, 'ready', lambda conn, h: False), self.assertRaises(secretstore.SecretError):
+            secretstore.send(self.db, self.conn, self.v, 'app', 'web', 'gabe', 'secret-file')
+        for bad, exc in ((('ghost', 'secret-file'), LookupError), (('web', 'Bad Step'), secretstore.SecretError)):
+            with self.assertRaises(exc):
+                secretstore.send(self.db, self.conn, self.v, 'app', *bad[:1], 'gabe', bad[1])
+        self.assertEqual(len(self.runs), 1)
+
+    def test_the_route_and_who_may_use_it(self):
+        admin = self.client()
+        r = admin.post('/api/keys/secrets/app/send', json={'host': 'web', 'step': 'secret-file'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertNotIn(self.value, r.get_data(as_text=True))
+        self.assertEqual((self.dirs['web'] / 'app').read_text(), self.value + '\n')
+        refused = admin.post('/api/keys/secrets/app/send', json={'host': 'nas', 'step': 'secret-file'})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn('not sent', refused.get_json()['error'])
+        self.assertFalse((self.dirs['nas'] / 'app').exists())
+        self.assertEqual(admin.post('/api/keys/secrets/ghost/send', json={'host': 'web'}).status_code, 404)
+        self.assertEqual(admin.post('/api/keys/secrets/app/send', json={'host': 'ghost'}).status_code, 404)
+        self.fail_on.add(('web', 'send'))
+        self.assertEqual(admin.post('/api/keys/secrets/app/send', json={'host': 'web', 'step': 'secret-file'}).status_code, 409)
+        audit = [(r[0], r[1]) for r in self.conn.all("SELECT outcome, target_host FROM audit_log WHERE action = 'secret.send' ORDER BY audit_id")]
+        self.assertEqual(audit, [('ok', 'web'), ('failed', 'nas'), ('failed', 'web')])
+        self.assertEqual(self.client('viewer').post('/api/keys/secrets/app/send', json={'host': 'web'}).status_code, 403)
+        users.create(self.conn, 'keykeeper', PW, 'admin')
+        self.conn.execute("UPDATE users SET role = 'operator' WHERE username = 'keykeeper'")          # deploys, but not keys.manage
+        op = self.app.test_client()
+        self.assertEqual(op.post('/api/login', json={'username': 'keykeeper', 'password': PW}).status_code, 200)
+        self.assertEqual(op.post('/api/keys/secrets/app/send', json={'host': 'web'}).status_code, 403)
+
+    def test_the_page_sends_it_with_the_host_its_policy_names(self):
+        admin = self.client()
+        script = SECRETS_PAGE + r"""
+byText('button', 'Send to host', rowOf('app')).click();
+const dlg = await until(openDialog, 'the send dialog');
+const host = field(dlg, 'Host').value, step = field(dlg, 'The step that will read it').value;
+dlg.querySelector('button[type=submit]').click();
+await until(() => /is in \/run\/storageforge\/secrets on web/.test(document.querySelector('#secretmsg').textContent), 'the send');
+await until(() => rowOf('app').textContent.includes('on web'), 'the delivery listed');
+done({ host, step });
+"""
+        got, seen = self.page(admin, script, ('secretsview.js',))
+        self.assertEqual(got, {'host': 'web', 'step': 'secret-file'})
+        self.assertEqual(self.sent(seen, 'POST', '/api/keys/secrets/app/send'), [{'host': 'web', 'step': 'secret-file'}])
+        self.assertEqual((self.dirs['web'] / 'app').read_text(), self.value + '\n')
+
+    def test_the_command_sends_it_on_ssh_stdin_with_the_same_kind_of_write(self):
+        import contextlib
+        import io
+        from storageforge_index import cli
+        bin_dir, log, got = self.tmp / 'bin', self.tmp / 'ssh-argv', self.tmp / 'ssh-stdin'
+        bin_dir.mkdir()
+        (bin_dir / 'ssh').write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" >{log}\ncat >{got}\n')
+        (bin_dir / 'ssh').chmod(0o755)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {'PATH': f'{bin_dir}:{os.environ["PATH"]}'}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(['--db', self.db.url, 'vault', 'send-secret', 'app', '--host', 'web', '--step', 'secret-file'])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(got.read_text(), self.value + '\n')
+        argv = log.read_text().splitlines()
+        self.assertEqual(argv[-1], secretstore.ssh_write_command('app'))
+        self.assertNotIn(self.value, log.read_text())
+        self.assertEqual(self.conn.all("SELECT host, how FROM secret_deliveries WHERE name = 'app'"), [('web', 'send-secret')])
+        with self.assertRaises(secretstore.SecretError):
+            secretstore.ssh_write_command("x'; rm -rf /; '")
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -47,7 +47,9 @@ A step names the secret in its form (the `secret` field of `tailscale`, `netbird
 
 A secret the vault would not release (its policy names other hosts, it is marked sensitive and nobody stepped up, the vault is locked, it does not exist) is said in the run's output as a conflict on that host, with the reason, and the step that needed it stops there.
 
-A report brings no secrets: it has nothing to compare them with, and needs none to say what it would do. A script you download and run yourself never reads its standard input either (run as `curl … | bash`, that would be the script itself): send the secret first with `vault send-secret NAME --host HOST`, which still works as before.
+A report brings no secrets: it has nothing to compare them with, and needs none to say what it would do. A script you download and run yourself never reads its standard input either (run as `curl … | bash`, that would be the script itself): send the secret first with `vault send-secret NAME --host HOST`, which still works as before, or with **Send to host…** on the secret's row.
+
+**Send to host…** writes the secret to `/run/storageforge/secrets/NAME` on the host you name (mode 600, in memory: gone at reboot), through a part file and a rename. It goes in a signed run with the host's deploy key, on the runner's standard input, so the host has to be set up for deploys and no login of yours is used; `vault send-secret` goes over your own SSH instead, for a host that is not. Either way the secret is released for that host and the step you name (`send-secret` unless you name one, such as `secret-file`), so a policy that names other hosts or steps refuses it before anything is sent, and the delivery is recorded so a rotation sends the next value there. Sending takes `deploy.apply` as well as `keys.manage`, as rotating does, and is audited as `secret.send`.
 
 Where each secret went is recorded (`secret_deliveries`): the host, the step, how (a plan, `plan-hash` for a cloud-init template's password sent as its hash only, `plan-repokey` for the repository key of a restore test or a backup job, `run-repokey` and `run` for the key and a credential of a backup job released at each run, recorded at most once a day and never in place of another record, `send-secret` or a rotation) and when. The list shows it.
 
@@ -115,4 +117,4 @@ Secrets that existed before 0.5.9 (`vault secret-add`) are the same rows and wor
 | `vault secret-policy NAME [...]` | show or change what it may be released for |
 | `vault send-secret NAME --host HOST [--step S]` | write it to the host over SSH, for a script you run yourself |
 
-The routes are in the [API reference](api-reference.md): `GET /api/keys/secrets`, `POST /api/keys/secrets`, `GET` and `POST /api/keys/secrets/<name>/rotate`, `PUT /api/keys/secrets/<name>/policy`, `DELETE /api/keys/secrets/<name>`.
+The routes are in the [API reference](api-reference.md): `GET /api/keys/secrets`, `POST /api/keys/secrets`, `GET` and `POST /api/keys/secrets/<name>/rotate`, `PUT /api/keys/secrets/<name>/policy`, `POST /api/keys/secrets/<name>/send`, `DELETE /api/keys/secrets/<name>`.

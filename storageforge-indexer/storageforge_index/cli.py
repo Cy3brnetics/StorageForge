@@ -1296,8 +1296,7 @@ def _send_secret(db, conn, v, args) -> int:
     except Exception as exc:          # VaultError: no such secret
         print(exc, file=sys.stderr)
         return 1
-    remote = (f'sudo -n sh -c \'umask 077; mkdir -p {d} && chmod 700 {d} && cat > {d}/{args.name}.part '
-              f'&& mv -f {d}/{args.name}.part {d}/{args.name}\'')
+    remote = secretstore.ssh_write_command(args.name)          # the web sends through a signed run instead (secretstore.send)
     p = subprocess.run(argv + [remote], input=(cred['password'] + '\n').encode(), capture_output=True, timeout=60)
     del cred
     ok = p.returncode == 0

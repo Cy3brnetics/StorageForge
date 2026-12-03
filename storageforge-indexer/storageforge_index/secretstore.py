@@ -490,20 +490,29 @@ sf_secrets_in() { local line name b64 part d=/run/storageforge/secrets n=0
 # One signed run per host and phase. stage: the new value from stdin into NAME.next, only where NAME is (a step that removed it after
 # use, as tailscale does, has nothing to replace), or with held where a backup job holds it as a storage credential (its deploy removed
 # NAME once the job had it; the reload-secrets phase takes it from there, jobs.reload_script). commit: NAME.next over NAME. discard:
-# NAME.next removed.
+# NAME.next removed. send: the value from stdin into NAME whether or not it was there (send, from the web, as vault send-secret does).
+# Each file written goes through a part file and a rename under umask 077, so a reader sees the old value or the new one.
 ROTATE_SCRIPT = r"""#!/bin/bash
-# Written by StorageForge: one phase of a secret rotation. The new value comes on stdin; it is on no command line and in no output.
+# Written by StorageForge: one phase of a secret rotation, or a secret sent. The value comes on stdin; it is on no command line and in no output.
 set -euo pipefail
 name=${1:-} phase=${2:-} held=${3:-} d=/run/storageforge/secrets
 ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
 [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { echo "not a secret name"; exit 2; }
 f=$d/$name
+take() { IFS= read -r line || { echo "nothing on stdin"; exit 1; }
+  [[ $line == "SF-SECRETS 1" ]] || { echo "stdin is not a secret from StorageForge"; exit 1; }
+  IFS=" " read -r got b64 || { echo "no secret on stdin"; exit 1; }
+  [[ $got == "$name" && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "the secret on stdin is not $name"; exit 1; }
+}
 case $phase in
+  send)
+    take
+    (umask 077; mkdir -p "$d") && chmod 700 "$d"
+    part=$(umask 077; mktemp "$d/.sf-secret-part.XXXXXXXX")
+    if (umask 077; printf "%s\n" "$b64" | base64 -d >"$part") && mv -fT -- "$part" "$f"; then b64=; echo "SF-SECRET sent: $f holds it (mode 600, in memory: gone at reboot)"
+    else b64=; rm -f -- "$part"; echo "could not write $f"; exit 1; fi ;;
   stage)
-    IFS= read -r line || { echo "nothing on stdin"; exit 1; }
-    [[ $line == "SF-SECRETS 1" ]] || { echo "stdin is not a secret from StorageForge"; exit 1; }
-    IFS=" " read -r got b64 || { echo "no secret on stdin"; exit 1; }
-    [[ $got == "$name" && $b64 =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "the secret on stdin is not $name"; exit 1; }
+    take
     if [[ ! -e $f && $held != held ]]; then b64=; echo "SF-SECRET absent: $f is not on this host, so there is nothing to replace"; exit 0; fi
     was=staged; [[ -e $f ]] || was=held
     (umask 077; mkdir -p "$d") && chmod 700 "$d"
@@ -518,7 +527,7 @@ case $phase in
   discard)
     rm -f -- "$f.next"
     echo "SF-SECRET discarded" ;;
-  *) echo "the phase is stage, commit or discard"; exit 2 ;;
+  *) echo "the phase is send, stage, commit or discard"; exit 2 ;;
 esac
 """
 
@@ -578,6 +587,44 @@ def _phase(db, host: str, name: str, phase: str, actor: str, data=None, held: bo
     out = res.get('output') or ''
     said = next((line.split(':', 1)[0].split(' ', 1)[1] for line in out.splitlines() if line.startswith('SF-SECRET ')), '')
     return {'ok': res['status'] in deploy.FINISHED and bool(said), 'said': said, 'run_id': res.get('run_id')}
+
+
+STEP = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')      # a step kind, as a policy names it
+
+
+def ssh_write_command(name: str) -> str:
+    """What `vault send-secret` runs over the operator's own ssh: the value on its stdin into SECRET_DIR/NAME, through a part file
+    and a rename under umask 077, as the send phase of ROTATE_SCRIPT does in a signed run. sudo -n: the login needs sudo without a
+    password, as deploys do. name: NAME already, so it is one word with nothing a shell reads."""
+    if not NAME.fullmatch(name or ''):
+        raise SecretError('not a secret name')
+    d = SECRET_DIR
+    return f"sudo -n sh -c 'umask 077; mkdir -p {d} && chmod 700 {d} && cat > {d}/{name}.part && mv -f {d}/{name}.part {d}/{name}'"
+
+
+def send(db, conn, v, name: str, host: str, actor: str, step: str | None = None) -> dict:
+    """The secret written to /run/storageforge/secrets/NAME on one host, as `vault send-secret` writes it, for a script run there on its
+    own: through a signed run with the host's deploy key, so it needs a host set up for deploys and no operator login. It is
+    released for that host and step (send-secret unless named), so a policy that names others refuses it before anything is sent,
+    and travels on the runner's stdin, never on a command line. The delivery is recorded, so a rotation sends the next value there."""
+    from . import deploy
+    if not _row(conn, name):
+        raise LookupError(f'no secret named {name}')
+    step = step or 'send-secret'
+    if not STEP.fullmatch(step):
+        raise SecretError('a step is named by its kind, such as secret-file or tailscale')
+    h = deploy.known(conn, host)
+    if not h:
+        raise LookupError(f'no host named {host!r}')
+    if not deploy.ready(conn, h):
+        raise SecretError(f'{h} is not set up for deploys, so a signed run cannot bring it the secret: set it up under Deploy, '
+                          f'or send it over your own SSH with  storageforge-index vault send-secret {name} --host {h}')
+    data = payload([(name, v.credential(name, host=h, step=step)['password'])])      # NotReleased: its policy names other hosts or steps
+    got = _phase(db, h, name, 'send', actor, data)
+    del data
+    if got['ok'] and got['said'] == 'sent':
+        delivered(conn, name, h, step, 'send-secret')
+    return {'name': name, 'host': h, 'step': step, 'sent': got['ok'] and got['said'] == 'sent', 'run_id': got['run_id']}
 
 
 def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: bool = False) -> dict:

@@ -224,6 +224,7 @@ MEDIUM = {
     'test_wave_keys.SshCaPage',
     'test_wave_keys.GivenSecretWeb',
     'test_wave_keys.SecretPolicy',
+    'test_wave_keys.SendSecret',
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

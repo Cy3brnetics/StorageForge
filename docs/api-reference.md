@@ -136,6 +136,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | GET | `/api/keys/secrets/<name>/rotate` | | what a rotation would do: the hosts it would send the new value to and what blocks it; `keys.view` |
 | POST 🔑 | `/api/keys/secrets/<name>/rotate` | `{}`, or `{"value", "lines"}` for a secret a person gave | rotate it everywhere it went or nowhere; 409 with `why` when it did not; the answer holds the new `value` once; `keys.manage` and `deploy.apply` |
 | PUT 🔑 | `/api/keys/secrets/<name>/policy` | `{"steps", "hosts", "platforms", "sensitive"}` or `{"none": true}` | change what it may be released for, or take the policy off: it is released once under the old policy and sealed again; `keys.manage` |
+| POST 🔑 | `/api/keys/secrets/<name>/send` | `{"host", "step"?}` | write it to `/run/storageforge/secrets/NAME` on that host in a signed run, released for that host and step (`send-secret` unless named); 409 when the host did not take it; `keys.manage` and `deploy.apply` |
 | DELETE 🔑 | `/api/keys/secrets/<name>` | | remove it and the record of where it went; `keys.manage` |
 | GET | `/api/keys/platforms` | | platform API connections ([Platform connections](api-connections.md)): kind, address, host, token ID, certificate, state, actions, the last read-back. Never a token; `keys.view` |
 | GET | `/api/keys/platforms/guide/<kind>` | `?scope=&user=&token=` | the least a token needs on `pve`, `pbs`, `pdm`, `truenas`, `xo`, `dockhand`, `portainer`, `komodo` or `pangolin`, and the commands that make it; `keys.view` |

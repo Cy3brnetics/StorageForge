@@ -54,6 +54,19 @@ function vsecRow(s, manage, apply) {
     if (got.value) vsecShowOnce(s.name, got.value, 'The new value of');
     loadSecrets(false);
   }), 'btn ghost sm'));
+  if (manage && apply) li.append(button('Send to host…', () => vsecDo(async () => {
+    const form = await formDialog({ title: `Send ${s.name} to a host?`, confirm: 'Send',
+      body: `Writes it to /run/storageforge/secrets/${s.name} on the host (mode 600, in memory: gone at reboot), for a script you run there yourself. A plan applied from StorageForge brings it by itself.\n\nA signed run with the host's deploy key, so the host must be set up for deploys. Its policy must allow that host and step.`,
+      fields: [
+        { name: 'host', label: 'Host', required: true, placeholder: 'nas-01', value: s.policy && s.policy.hosts.length === 1 ? s.policy.hosts[0] : '' },
+        { name: 'step', label: 'The step that will read it there (blank = send-secret)', placeholder: 'secret-file',
+          value: s.policy && s.policy.steps.length === 1 ? s.policy.steps[0] : '' },
+      ] });
+    if (form === null) return;
+    const r = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/send`, { host: form.host, ...(form.step ? { step: form.step } : {}) })).json();
+    vsecMsg(`${s.name} is in /run/storageforge/secrets on ${r.host} (deploy run ${r.run_id}).`, true);
+    loadSecrets(false);
+  }), 'btn ghost sm'));
   if (manage) li.append(button('Policy…', () => vsecDo(async () => {
     const p = s.policy || { steps: [], hosts: [], platforms: [], sensitive: false };
     const form = await formDialog({ title: `What may ${s.name} be released for?`, confirm: 'Save policy',
