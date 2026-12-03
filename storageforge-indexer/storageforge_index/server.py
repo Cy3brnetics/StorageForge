@@ -2832,7 +2832,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def api_deploy_settings_test():
         core.audit(conn(), actor(), 'deploy.settings.test', 'info', None, {})
         return jsonify(sent=alerts.send(alerts.get_setting(conn(), 'alerts'), 'StorageForge test alert',
-                                        f'Sent by {current_user.username} from the Deploy tab.', 'ok', {'state': 'test'}))
+                                        f'Sent by {current_user.username} from the Deploy tab.', 'ok',
+                                        {'state': 'test', 'kind': 'test', 'key': 'storageforge-test'}))     # PagerDuty: triggered, then resolved under this key
 
     @web.route('/api/remote/nodes', methods=['GET', 'POST'])
     @login_required

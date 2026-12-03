@@ -259,6 +259,7 @@ const wlStep = (type, host, params) => ({ type, host, params });
 function wlActions(w) {
   if (w.runtime === 'podman' && w.user) return [];      // a rootless container is the user's: the steps run as root and cannot see it
   if (w.state === 'defined') return [];                 // a defined Quadlet unit file has no running container object for podman start/stop/remove
+  if (w.kind === 'pod' || w.kind === 'kube') return [];  // a Quadlet pod or kube is its systemd unit: podman start/stop take containers, and the unit would start them again
   const { host, runtime: rt, name } = w, act = (label, action) => ({ label, step: wlStep('workload-action', host, { runtime: rt, name, action }) });
   const rm = (type, runtime = rt) => ({ label: 'Remove…', danger: true, step: wlStep(type, host, { runtime, name }) });
   if (rt === 'docker' || rt === 'podman') {
@@ -316,7 +317,7 @@ function wlPanel() {
   if (n.kind === 'fleet') out.push(wlDl([['Hosts', d.hosts], ['Workloads', d.workloads]]));
   else if (n.kind === 'host') {
     const h = d.host;
-    out.push(wlDl([['Runtimes', (h.runtimes || []).join(', ') || 'none found'], ['Engine', h.engine], ...wlReading(h)]));
+    out.push(wlDl([['Runtimes', (h.runtimes || []).join(', ') || 'none found'], ['Engine', h.engine], ...wlReading(h), ...wlQuadletInfra(h.quadlet_infra)]));
     if (h.measure_stale) out.push(text('p', 'The measurement of this host is old: scan it again for a current picture.', 'wl-warn'));
     if (can('plans.edit')) out.push(el('div', { class: 'wl-actions' }, button('+ New', () => WL.onNew({ host: h.name, runtime: '' }), 'btn sm pri'), ...wlNewRuntimes(h).map((r) => button(`+ New ${r}`, () => WL.onNew({ host: h.name, runtime: r }), 'btn sm'))));
     out.push(wlLink(wlScanHref(h.name), 'Open host'));
@@ -354,11 +355,18 @@ function wlManagedWarn(ws) {
   const m = ws.map((w) => w.managed).find((x) => x && x.level !== 'ok');
   return m ? text('p', `Managed by ${m.by} (${m.how}): a change made here can be undone by it, or fight it. Change it there, or adopt it first.`, 'wl-warn') : null;
 }
+/* the Quadlets of a host that run nothing themselves, as rows: what each makes, its unit, and whose it is when it is not root's */
+function wlQuadletInfra(list) {
+  const titles = { volume: 'Quadlet volumes', network: 'Quadlet networks', image: 'Quadlet images', build: 'Quadlet builds' };
+  return Object.entries(titles).map(([kind, title]) => [title, (list || []).filter((q) => q.kind === kind)
+    .map((q) => `${q.name} (${q.unit}${q.user && q.user !== 'root' ? `, ${q.user}` : ''})`)]);
+}
 function wlWorkloadPanel(n, out) {
   const w = n.data.w, h = wlHostOf(w.host), m = w.managed;
   out.push(wlDl([['Runtime', `${w.runtime} · ${w.kind || ''}`], ['Host', w.host], ['State', w.state], ['Compose project', w.stack], ['VMID', w.vmid], ['Image', w.image],
     ['vCPUs', w.vcpus], ['Memory', w.memory_mib ? `${w.memory_mib} MiB` : ''], ['Mounts', (w.mounts || []).map((x) => (typeof x === 'object' ? `${x.source || '?'} → ${x.dest || '?'}${x.on ? ` (on ${wlAny(x.on)})` : ''}` : x))],
     ['Networks', (w.networks || []).map(wlAny)], ['Ports', (w.ports || []).map(wlAny)], ['Managed by', m ? `${m.by}: ${m.how}` : w.managed_by],
+    ['Pod', w.pod], ['Kube', w.kube], ['Quadlet', w.quadlet], ['Unit', w.unit], ['Kube YAML', w.yaml], ['Containers', w.members],
     ...(w.source === 'api' ? [['Read through', (w.api && w.api.connection) || w.managed_by]] : wlReading(h))]));
   if ((w.findings || []).length) out.push(text('h3', 'Findings'), el('ul', {}, ...w.findings.map((f) => text('li', f))));
   if (n.data.readOnly) {
@@ -372,6 +380,10 @@ function wlWorkloadPanel(n, out) {
   }
   const warn = w.runtime !== 'proxmox' && wlManagedWarn([w]);
   if (warn) out.push(warn);
+  if (w.kind === 'pod' || w.kind === 'kube') {
+    out.push(text('p', `A Podman ${w.kind} that its Quadlet unit ${w.unit} runs${w.user ? ` as ${w.user}` : ''}: start, stop or remove it through that unit on the host, which would undo a change made to its containers.`, 'muted small'));
+    return;
+  }
   if (w.runtime === 'podman' && w.user) { out.push(text('p', `A rootless container is managed by its user (${w.user}), not by root: this page offers no actions on it. Use podman as ${w.user}.`, 'muted small')); return; }
   if (w.state === 'defined') { out.push(text('p', 'Defined Quadlet unit file only (not yet started as a container): manage its systemd unit on the host.', 'muted small')); return; }
   out.push(wlButtons(wlActions(w)));

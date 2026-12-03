@@ -71,7 +71,8 @@ def quadlets(lines: list[str]) -> list[dict]:
                 continue
             name = posixpath.splitext(posixpath.basename(path))[0]
             cur = {'path': path, 'user': user[:64], 'kind': kind, 'name': name, 'unit': name + ('' if kind in ('container', 'kube') else f'-{kind}') + '.service',
-                   'image': None, 'container_name': None, 'publish': [], 'volumes': [], 'networks': [], 'labels': {}, 'auto_update': None, 'pod': None}
+                   'image': None, 'container_name': None, 'publish': [], 'volumes': [], 'networks': [], 'labels': {}, 'auto_update': None, 'pod': None,
+                   'pod_name': None, 'yaml': None, 'volume_name': None, 'network_name': None}
             out.append(cur)
         elif tag == 'k' and cur is not None:
             key, _, value = rest.partition('\t')
@@ -95,6 +96,8 @@ def quadlets(lines: list[str]) -> list[dict]:
                 cur['auto_update'] = value
             elif key == 'Pod':
                 cur['pod'] = value
+            elif key in ('PodName', 'Yaml', 'VolumeName', 'NetworkName'):
+                cur[{'PodName': 'pod_name', 'Yaml': 'yaml', 'VolumeName': 'volume_name', 'NetworkName': 'network_name'}[key]] = value
     return out
 
 
@@ -191,21 +194,59 @@ def disk_findings(reading: dict, disks: list[dict]) -> list[str]:
     return sorted(set(out))
 
 
-def with_quadlets(workloads: list[dict], host: str, units: list[dict]) -> None:
+def _podman_name(q: dict) -> str:
+    """What Podman calls the thing a pod, volume or network Quadlet makes: its PodName=, VolumeName= or NetworkName=, else systemd-NAME."""
+    return q.get({'pod': 'pod_name', 'volume': 'volume_name', 'network': 'network_name'}.get(q['kind'], '')) or f'systemd-{q["name"]}'
+
+
+def with_quadlets(workloads: list[dict], host: str, units: list[dict]) -> list[dict]:
     """Ties each Podman container to the Quadlet unit that runs it (Podman labels it PODMAN_SYSTEMD_UNIT), and lists a Quadlet container
-    with no container running as a workload of its own, in state 'defined'."""
+    with no container running as a workload of its own, in state 'defined'. A .pod or .kube Quadlet is a workload too, of kind pod or
+    kube: running while a container of it runs, and holding its containers' names. A container whose Quadlet says Pod= names its pod.
+    Returns the Quadlets that run nothing themselves (.volume, .network, .image, .build), for the host's record: they are read-only,
+    and their units only make a volume, a network or an image."""
+    def ours(w, q):
+        return w.get('host') == host and w.get('runtime') == 'podman' and w.get('kind') == 'container' and (w.get('user') or 'root') == q['user']
+    pods = {(q['user'], f'{q["name"]}.pod'): _podman_name(q) for q in units if q['kind'] == 'pod'}
     for q in units:
         if q['kind'] != 'container':
             continue
+        pod = pods.get((q['user'], q['pod']), q['pod']) if q['pod'] else None       # a Pod= whose .pod file was not read keeps its own text
         found = False
         for w in workloads:
-            if w.get('host') != host or w.get('runtime') != 'podman' or w.get('kind') != 'container':
-                continue
-            if (w.get('user') or 'root') == q['user'] and (w.get('labels') or {}).get('PODMAN_SYSTEMD_UNIT') == q['unit']:
+            if ours(w, q) and (w.get('labels') or {}).get('PODMAN_SYSTEMD_UNIT') == q['unit']:
                 w['quadlet'], w['unit'] = q['path'], q['unit']
+                if pod:
+                    w['pod'] = pod
                 found = True
         if not found:
             workloads.append({'host': host, 'runtime': 'podman', 'kind': 'container', 'name': q['container_name'] or f'systemd-{q["name"]}', 'state': 'defined',
                               'image': q['image'] or '', 'user': None if q['user'] == 'root' else q['user'], 'quadlet': q['path'], 'unit': q['unit'],
-                              'mounts': [], 'ports': [], 'networks': [], 'labels': dict(q['labels']), 'detail': False, 'security': None,
+                              'mounts': [], 'ports': [], 'networks': [], 'labels': dict(q['labels']), 'detail': False, 'security': None, 'pod': pod,
                               'findings': [f'its Quadlet unit {q["unit"]} has no container running']})
+    infra = []
+    for q in units:
+        if q['kind'] in ('volume', 'network', 'image', 'build'):
+            infra.append({'kind': q['kind'], 'name': q['image'] if q['kind'] == 'image' and q['image'] else _podman_name(q) if q['kind'] in ('volume', 'network') else q['name'],
+                          'unit': q['unit'], 'user': q['user'], 'path': q['path']})
+            continue
+        if q['kind'] not in ('pod', 'kube'):
+            continue
+        name = _podman_name(q) if q['kind'] == 'pod' else f'{q["name"]}.kube'
+        members = []
+        for w in workloads:
+            if not ours(w, q):
+                continue
+            # a pod's own infra container carries the pod unit's label; a kube unit's containers all carry the kube unit's
+            if (w.get('labels') or {}).get('PODMAN_SYSTEMD_UNIT') == q['unit']:
+                w['quadlet'], w['unit'], w[q['kind']] = q['path'], q['unit'], name
+            if w.get(q['kind']) == name:
+                members.append(w)
+        running = any(w.get('state') == 'running' for w in members)
+        state = 'running' if running else 'stopped' if any(w.get('state') != 'defined' for w in members) else 'defined'
+        workloads.append({'host': host, 'runtime': 'podman', 'kind': q['kind'], 'name': name, 'state': state, 'image': '',
+                          'user': None if q['user'] == 'root' else q['user'], 'quadlet': q['path'], 'unit': q['unit'], 'yaml': q['yaml'],
+                          'members': sorted(w['name'] for w in members), 'mounts': [], 'ports': [], 'networks': [], 'labels': dict(q['labels']),
+                          'detail': False, 'security': None,
+                          'findings': [] if state != 'defined' else [f'its Quadlet unit {q["unit"]} has no container running']})
+    return infra

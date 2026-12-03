@@ -20,6 +20,10 @@ COMMANDS = {
     'arp': '1.3.6.1.2.1.4.22.1',
     'lldp': '1.0.8802.1.1.2.1.4.1.1',
 }
+# snmpwalk's -a and -x: what an SNMPv3 agent may be set to. The C forms of AES-192 and AES-256 are Cisco's key extension (Reeder),
+# the plain ones Blumenthal's; a Cisco agent set to AES-256 wants AES-256C. A device that names neither is read with SHA and AES.
+AUTH = ('MD5', 'SHA', 'SHA-224', 'SHA-256', 'SHA-384', 'SHA-512')
+PRIV = ('DES', 'AES', 'AES-192', 'AES-256', 'AES-192C', 'AES-256C')
 
 
 def _strip_val(raw: str) -> str:
@@ -185,10 +189,13 @@ def collect(host: str, port: int = 161, secret: dict | None = None, runner=None)
     base = [exe, '-v2c', '-c', community, '-On', '-t', '3', '-r', '1', target]
     auth_pass = s.get('auth_pass') or (s.get('password') if s.get('username') else None)
     priv_pass = s.get('priv_pass') or s.get('enable') or None
+    auth_proto, priv_proto = str(s.get('auth_proto') or 'SHA'), str(s.get('priv_proto') or 'AES')
+    if auth_proto not in AUTH or priv_proto not in PRIV:
+        raise ValueError(f'SNMPv3 auth is one of {", ".join(AUTH)} and privacy one of {", ".join(PRIV)}')
     if s.get('username') and auth_pass:
         base = [exe, '-v3', '-u', str(s['username']), '-l', 'authPriv' if priv_pass else 'authNoPriv',
-                '-a', str(s.get('auth_proto') or 'SHA'), '-A', str(auth_pass),
-                *(['-x', str(s.get('priv_proto') or 'AES'), '-X', str(priv_pass)] if priv_pass else []),
+                '-a', auth_proto, '-A', str(auth_pass),
+                *(['-x', priv_proto, '-X', str(priv_pass)] if priv_pass else []),
                 '-On', '-t', '3', '-r', '1', target]
     sections = {}
     for key, oid in COMMANDS.items():

@@ -18,7 +18,7 @@ import time
 import uuid
 from xml.etree import ElementTree
 
-from . import cisco, exposure, openwrt, pfsense, readings, rostranspiler, routeros, security, traffic
+from . import cisco, exposure, openwrt, pfsense, readings, rostranspiler, routeros, security, snmp, traffic
 from .db import Conn, loads
 from .keyinstall import HOST
 from .nettransport import DirectTransport, NetworkTransport, TelnetTransport
@@ -40,6 +40,7 @@ READ_OFTEN = 300          # with traffic monitoring on
 OFF_KEY = 'devices.read.off'
 MIN_ROLLBACK, MAX_ROLLBACK, DEFAULT_ROLLBACK = 60, 3600, 180
 CONFIRM_TRIES = 3
+SNMP_AUTH, SNMP_PRIV = snmp.AUTH, snmp.PRIV
 _lock = threading.Lock()
 
 
@@ -49,7 +50,7 @@ class DeviceError(ValueError):
 
 # ── the registry ────────────────────────────────────────────────────
 COLUMNS = ('device_id AS id, name, platform, address, port, transport, username, credential, legacy, wan_json AS wan, last_read_at, last_error, '
-           'created_by, created_at')
+           'created_by, created_at, snmp_auth, snmp_priv')
 
 
 def _row(d: dict) -> dict:
@@ -101,16 +102,30 @@ def add(conn: Conn, body: dict, actor: str) -> dict:
     credential = body.get('credential') or None
     if transport == 'telnet' and not credential:
         raise DeviceError('Telnet has no keys: this device needs a stored credential')
+    if credential:
+        from . import secretstore
+        held = secretstore.held_as(conn, str(credential))
+        if held in ('secret', 'api'):         # the vault keeps all three kinds under one name space: a step's secret is never a device login
+            raise DeviceError(f'{credential} is {secretstore._HELD[held]}, not a device credential: store a device credential under another name')
+    snmp_auth, snmp_priv = body.get('snmp_auth') or None, body.get('snmp_priv') or None
+    if (snmp_auth or snmp_priv) and platform != 'snmp':
+        raise DeviceError('SNMP protocols are for a device read over SNMP')
+    if snmp_auth is not None and snmp_auth not in SNMP_AUTH:
+        raise DeviceError('SNMPv3 auth is one of ' + ', '.join(SNMP_AUTH))
+    if snmp_priv is not None and snmp_priv not in SNMP_PRIV:
+        raise DeviceError('SNMPv3 privacy is one of ' + ', '.join(SNMP_PRIV))
     wan = body.get('wan') or []
     if not isinstance(wan, list) or not all(isinstance(x, str) and rostranspiler.NAME.fullmatch(x) for x in wan):
         raise DeviceError('wan is a list of interface names')
     if conn.scalar('SELECT count(*) FROM hosts h WHERE lower(h.hostname) = lower(:n) AND NOT EXISTS (SELECT 1 FROM network_devices d WHERE lower(d.name) = lower(h.hostname))', {'n': name}):
         raise DeviceError(f'{name} is already a scanned host: pick another name')
-    conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, credential, legacy, wan_json, created_by, created_at)
-                    VALUES (:n, :pl, :a, :p, :t, :u, :c, :l, :w, :by, :at)
+    conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, credential, legacy, wan_json, created_by, created_at, snmp_auth, snmp_priv)
+                    VALUES (:n, :pl, :a, :p, :t, :u, :c, :l, :w, :by, :at, :sa, :sp)
                     ON CONFLICT (name) DO UPDATE SET platform = excluded.platform, address = excluded.address, port = excluded.port, transport = excluded.transport,
-                        username = excluded.username, credential = excluded.credential, legacy = excluded.legacy, wan_json = excluded.wan_json""",
-                 {'n': name, 'pl': platform, 'a': address, 'p': port, 't': transport, 'u': username, 'c': credential, 'l': 1 if body.get('legacy') else 0, 'w': json.dumps(wan), 'by': actor[:60], 'at': int(time.time())})
+                        username = excluded.username, credential = excluded.credential, legacy = excluded.legacy, wan_json = excluded.wan_json,
+                        snmp_auth = excluded.snmp_auth, snmp_priv = excluded.snmp_priv""",
+                 {'n': name, 'pl': platform, 'a': address, 'p': port, 't': transport, 'u': username, 'c': credential, 'l': 1 if body.get('legacy') else 0, 'w': json.dumps(wan), 'by': actor[:60], 'at': int(time.time()),
+                  'sa': snmp_auth, 'sp': snmp_priv})
     return get(conn, name)
 
 
@@ -208,13 +223,12 @@ def read(db, conn: Conn, name: str, actor: str = 'system') -> dict:
     d = get(conn, name)
     try:
         if PLATFORMS[d['platform']]['transport'] == 'snmp':
-            from . import snmp
             from .vault import Vault
             secret = None
             if d['credential']:
                 with Vault(db, conn).unlock() as v:
                     secret = _release(v, d)         # platform is 'snmp', the only platform read over SNMP
-            data = snmp.collect(d['address'], port=d['port'] or 161, secret=secret)
+            data = snmp.collect(d['address'], port=d['port'] or 161, secret=snmp_secret(d, secret))
         else:
             with session(db, conn, d, 'scan') as run:
                 data = PLATFORMS[d['platform']]['adapter'].collect(run)
@@ -223,6 +237,15 @@ def read(db, conn: Conn, name: str, actor: str = 'system') -> dict:
         conn.execute('UPDATE network_devices SET last_error = :e WHERE device_id = :i', {'e': text, 'i': d['id']})
         return {'ok': False, 'device': d['name'], 'error': text}
     return store(db, conn, d, data)
+
+
+def snmp_secret(d: dict, secret: dict | None) -> dict | None:
+    """What snmp.collect reads a device with. No user is a v2c community (the credential's password, or public without one); a user
+    is v3, with the password as the auth passphrase and enable as the privacy one. The device's own Read as names the user before
+    the credential's, as it does for SSH, and the device says the protocols, since only the passphrases are secret."""
+    if not secret:
+        return None
+    return {**secret, 'username': d.get('username') or secret.get('username'), 'auth_proto': d.get('snmp_auth') or 'SHA', 'priv_proto': d.get('snmp_priv') or 'AES'}
 
 
 def store(db, conn: Conn, d: dict, data: dict) -> dict:

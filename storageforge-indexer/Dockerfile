@@ -269,9 +269,11 @@ LABEL org.opencontainers.image.title="StorageForge" \
       org.opencontainers.image.description="Encrypted SSH key vault, agentless file indexer and storage graph" \
       org.opencontainers.image.version="${VERSION}"
 # tzdata: the scheduler's zoneinfo would otherwise fall back to UTC for every schedule. The so: names are the libraries
-# the openssh and nmap stages linked against; the -V checks below fail the build if a soname moves.
+# the openssh and nmap stages linked against; the -V checks below fail the build if a soname moves. cmd:snmpwalk is whichever
+# Wolfi package ships net-snmp's snmpwalk, which snmp.py runs to read a device over SNMP, with the libraries it needs; it comes
+# from the package manager, unlike nmap, so it stays in the apk database scanners read.
 RUN apk add --no-cache python-3.14 tini ca-certificates-bundle tzdata openssl so:libcrypto.so.4 so:libz.so.1 \
-                       so:libstdc++.so.6 so:libgcc_s.so.1 \
+                       so:libstdc++.so.6 so:libgcc_s.so.1 cmd:snmpwalk \
  && echo 'storageforge:x:10001:' >> /etc/group \
  && echo 'storageforge:x:10001:10001::/app/data/home:/sbin/nologin' >> /etc/passwd \
  && echo 'storageforge:!::0:::::' >> /etc/shadow \
@@ -300,6 +302,7 @@ COPY --from=agent-build /out/plugins/ /usr/share/storageforge/agent/plugins/
 RUN ["/usr/bin/firecracker", "--version"]
 RUN ["/usr/bin/ssh", "-V"]
 RUN ["/usr/bin/nmap", "--version"]
+RUN ["/usr/bin/snmpwalk", "-V"]
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/storageforge-entrypoint
 COPY --chmod=0755 docker/init-volumes.sh /usr/local/bin/storageforge-init-volumes
 ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \

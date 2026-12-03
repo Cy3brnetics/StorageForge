@@ -134,11 +134,11 @@ def listing(conn: Conn, host: str | None = None) -> dict:
         m = inframeasure.reading(conn, name)
         if m:
             out += from_infra(name, m, mounts)
-        wlread.with_quadlets(out, name, (m or {}).get('quadlets') or [])
+        quadlet_infra = wlread.with_quadlets(out, name, (m or {}).get('quadlets') or [])      # .volume, .network, .image and .build: on the host, read-only
         wlmanaged.annotate(out, name, m, managers.get(name.lower()))
         proxmox = pvenode.is_proxmox_host(conn, name, m or {})
         hosts.append({'host': name, 'engine': (view or {}).get('engine'), 'engine_settings': (view or {}).get('engine_settings'), 'containers_read_at': (view or {}).get('updated_at'), 'measured_at': (m or {}).get('measured_at'), 'measure_stale': (m or {}).get('stale'),
-                      'proxmox': proxmox, 'runtimes': runtimes_of(m, view),
+                      'proxmox': proxmox, 'runtimes': runtimes_of(m, view), 'quadlet_infra': quadlet_infra,
                       'proxmox_node': (m or {}).get('proxmox_node') if proxmox else None})
     from . import wlcapture
     wlcapture.annotate(conn, out)          # adopted workloads, with their drift against the capture

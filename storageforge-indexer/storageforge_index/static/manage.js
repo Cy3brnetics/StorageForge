@@ -174,30 +174,30 @@ async function viewDevices(box) {
     try { kids.push(await deviceCard(MG.device)); } catch (err) { kids.push(el('p', { class: 'bad' }, err.message)); }
   }
   kids.push(el('div', { class: 'mg-card' }, el('h2', {}, 'Devices'), list.devices.length ? table(['Name', 'System', 'Address', 'Through', 'Last read', ''], list.devices.map((d) => [d.name, d.label, `${d.address}:${d.port}`, el('span', {}, d.transport === 'telnet' ? el('span', { class: 'chip bad' }, 'Telnet, unencrypted') : 'SSH', d.legacy ? el('span', { class: 'chip warn' }, 'old ciphers') : null), d.last_error ? el('span', { class: 'bad' }, d.last_error.slice(0, 80)) : when(d.last_read_at), btn('Open', (ev) => { ev.stopPropagation(); MG.device = d.name; setView('devices'); })]), (i) => { MG.device = list.devices[i].name; setView('devices'); }) : el('p', { class: 'muted' }, 'No devices yet. Add one below.')));
+  // The credentials route answers to devices.view to read and devices.manage to change, as the rest of /api/devices does.
   let credNames = [];
-  if (can('keys.view') || can('devices.manage')) {
-    try {
-      const cr = await call('/api/devices/credentials');
-      const creds = cr.credentials || [];
-      credNames = creds.map((c) => c.name);
-      kids.push(credentialsCard(creds));
-    } catch { /* no keys.view */ }
-  }
-  if (can('devices.manage')) kids.push(addForm(credNames));
+  try {
+    const cr = await call('/api/devices/credentials');
+    const creds = cr.credentials || [];
+    credNames = creds.map((c) => c.name);
+    kids.push(credentialsCard(creds));
+  } catch (err) { kids.push(el('p', { class: 'bad small' }, `Stored device credentials: ${err.message}`)); }
+  if (can('devices.manage')) kids.push(addForm(credNames, list.snmp || { auth: [], priv: [] }));
   box.replaceChildren(...kids);
 }
 
 function credentialsCard(creds) {
-  const rows = creds.length ? table(['Name', 'Username', 'Enable / Priv', ''], creds.map((c) => [
-    c.name, c.username || '(community / none)', c.has_enable ? 'set' : '—',
-    can('keys.manage') ? btn('Remove', async () => {
+  // Whether an enable or privacy password is set is sealed with the password, so the list can only say when the credential was stored.
+  const rows = creds.length ? table(['Name', 'Username', 'Stored', ''], creds.map((c) => [
+    c.name, c.username || '(SNMP community)', when(c.rotated_at || c.created_at),
+    can('devices.manage') ? btn('Remove', async () => {
       if (!(await confirmDialog({ title: `Remove credential ${c.name}?`, confirm: 'Remove', danger: true, body: 'Devices naming this credential will stop using it until replaced.' }))) return;
       await call(`/api/devices/credentials/${encodeURIComponent(c.name)}`, 'DELETE');
       setView('devices');
     }, 'danger') : null,
   ])) : el('p', { class: 'muted small' }, 'No stored device credentials yet. Needed for password/Telnet/SNMP devices; SSH devices can use vault key bindings.');
   const addBox = [];
-  if (can('keys.manage')) {
+  if (can('devices.manage')) {
     const cname = el('input', { placeholder: 'sw-read', 'aria-label': 'Credential name' });
     const cuser = el('input', { placeholder: 'admin (blank for SNMPv2c)', 'aria-label': 'Username' });
     const cpass = el('input', { type: 'password', placeholder: 'password or SNMP community', 'aria-label': 'Password' });
@@ -216,7 +216,7 @@ function credentialsCard(creds) {
   return el('details', { class: 'mg-card' }, el('summary', {}, el('b', {}, `Stored device credentials (${creds.length})`)), rows, ...addBox);
 }
 
-function addForm(credNames = []) {
+function addForm(credNames = [], snmp = { auth: [], priv: [] }) {
   const name = el('input', { placeholder: 'gw-01', 'aria-label': 'Name' });
   const address = el('input', { placeholder: '10.0.0.1', 'aria-label': 'Address', value: MG.addAddress || '' });
   const platform = el('select', { 'aria-label': 'System' }, Object.entries(MG.platforms).map(([k, v]) => el('option', { value: k }, v)));
@@ -226,12 +226,21 @@ function addForm(credNames = []) {
   const credDl = el('datalist', { id: 'mg-creds-dl' }, credNames.map((n) => el('option', { value: n })));
   const wan = el('input', { placeholder: 'worked out from its default route', 'aria-label': 'WAN interfaces' });
   const legacy = el('input', { type: 'checkbox', 'aria-label': 'Old SSH ciphers' });
+  // SNMPv3 only: a credential with a user name is read with these, its password as the auth passphrase and enable as the privacy one.
+  const choices = (list, label) => el('select', { 'aria-label': label }, el('option', { value: '' }, 'default'), list.map((p) => el('option', { value: p }, p)));
+  const snmpAuth = choices(snmp.auth, 'SNMPv3 auth');
+  const snmpPriv = choices(snmp.priv, 'SNMPv3 privacy');
   const msg = el('p', { class: 'small muted' }, 'Reading uses the `scan` key binding for this address, changing uses the `deploy` one: bind a read-only account to the first.');
   const fld = (label, input) => el('label', { class: 'fld' }, label, input);
-  return el('div', { class: 'mg-card' }, el('h2', {}, 'Add a device'), el('div', { class: 'mg-row' }, fld('Name', name), fld('Address', address), fld('System', platform), fld('Through', transport), fld('Read as', user), fld('Stored credential', cred), credDl, fld('WAN interfaces', wan), fld('Old SSH ciphers', legacy),
+  const snmpFields = [fld('SNMPv3 auth', snmpAuth), fld('SNMPv3 privacy', snmpPriv)];
+  // label.fld sets display, which beats [hidden], so the SNMP fields are shown and hidden by style.
+  const syncSnmp = () => { const on = platform.value === 'snmp'; snmpFields.forEach((f) => { f.style.display = on ? '' : 'none'; }); if (!on) { snmpAuth.value = ''; snmpPriv.value = ''; } };
+  platform.addEventListener('change', syncSnmp);
+  syncSnmp();
+  return el('div', { class: 'mg-card' }, el('h2', {}, 'Add a device'), el('div', { class: 'mg-row' }, fld('Name', name), fld('Address', address), fld('System', platform), fld('Through', transport), fld('Read as', user), fld('Stored credential', cred), credDl, ...snmpFields, fld('WAN interfaces', wan), fld('Old SSH ciphers', legacy),
     btn('Add', async () => {
       try {
-        const d = await call('/api/devices', 'POST', { name: name.value.trim(), address: address.value.trim(), platform: platform.value, transport: transport.value, username: user.value.trim() || null, credential: cred.value.trim() || null, wan: wan.value.split(/[\s,]+/).filter(Boolean), legacy: legacy.checked });
+        const d = await call('/api/devices', 'POST', { name: name.value.trim(), address: address.value.trim(), platform: platform.value, transport: transport.value, username: user.value.trim() || null, credential: cred.value.trim() || null, wan: wan.value.split(/[\s,]+/).filter(Boolean), legacy: legacy.checked, snmp_auth: snmpAuth.value || null, snmp_priv: snmpPriv.value || null });
         MG.device = d.name; MG.addAddress = ''; setView('devices');
       } catch (err) { msg.textContent = err.message; msg.className = 'small bad'; }
     }, 'pri')), msg);
