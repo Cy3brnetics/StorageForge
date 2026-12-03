@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 import dbfactory
-from storageforge_index import deploy, server, sfagent, users, vault
+from storageforge_index import deploy, pqsign, server, sfagent, users, vault
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / 'target' / 'agent-test'          # a build of its own: the release key compiled in is this folder's, not the repository's
@@ -228,6 +228,11 @@ class Base(unittest.TestCase):
         with vault.Vault(self.db, self.conn, SECRET).unlock() as v:
             return sfagent.ensure_keys(v)
 
+    def pq_key(self):
+        """The ML-DSA twin's public line, which the setup pins where the program reads mldsa87 lines (sfagent.knows_mldsa)."""
+        with vault.Vault(self.db, self.conn, SECRET).unlock() as v:
+            return sfagent.ensure_pq_key(v)
+
     def signer(self):
         self.keys()
         with vault.Vault(self.db, self.conn, SECRET).unlock() as v:
@@ -235,7 +240,7 @@ class Base(unittest.TestCase):
 
     def setup_host(self):
         signing, login = self.keys()
-        p = self.host.run_setup(sfagent.setup_script(signing, login, self.program), self.program)
+        p = self.host.run_setup(sfagent.setup_script(signing, login, self.program, mldsa_pub=self.pq_key()), self.program)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         return p
 
@@ -287,8 +292,10 @@ class Setup(Base):
                          'storageforge-agentctl ALL=(root) NOPASSWD: /usr/local/sbin/storageforge-agentctl ""\n', 'one line: the program, with no arguments')
         if shutil.which('visudo'):       # and sudo itself reads it as a rule
             self.assertEqual(subprocess.run(['visudo', '-cf', str(root / 'etc/sudoers.d/storageforge-agentctl')], capture_output=True).returncode, 0)
+        pq = self.pq_key() if sfagent.knows_mldsa(self.program) else None       # an agentctl built before ML-DSA gets the Ed25519 line alone
         self.assertEqual((root / 'etc/storageforge-agent/controller_signers').read_text(),
-                         'controller namespaces="storageforge-agentctl,storageforge-agent-manifest" ' + ' '.join(signing.split()[:2]) + '\n')
+                         'controller namespaces="storageforge-agentctl,storageforge-agent-manifest" ' + ' '.join(signing.split()[:2]) + '\n'
+                         + (f'controller namespaces="storageforge-agentctl,storageforge-agent-manifest" mldsa87 {pqsign.public_b64(pq)}\n' if pq else ''))
         keys = (root / 'var/lib/storageforge-agent/ctl-home/.ssh/authorized_keys').read_text()
         self.assertEqual(keys, 'restrict,command="sudo -n /usr/local/sbin/storageforge-agentctl" ' + ' '.join(login.split()[:2]) + ' storageforge:agentctl\n')
         self.assertNotEqual(signing.split()[1], login.split()[1], 'the key that logs in signs nothing')
@@ -305,7 +312,7 @@ class Setup(Base):
 
     def test_the_program_is_installed_only_when_it_is_the_one_the_script_was_written_for(self):
         signing, login = self.keys()
-        script = sfagent.setup_script(signing, login, self.program)
+        script = sfagent.setup_script(signing, login, self.program, mldsa_pub=self.pq_key())
         for other in (self.program[:-1] + bytes([self.program[-1] ^ 1]), self.program + b'\0', self.program[:100], b''):
             p = self.host.run_setup(script, other)
             self.assertEqual(p.returncode, 6, p.stderr.decode())
@@ -326,14 +333,14 @@ class Setup(Base):
             for user in (sfagent.MANAGER, sfagent.AGENT_USER):
                 self.host.group(group, user)
                 self.host.agentctl().unlink(missing_ok=True)
-                p = self.host.run_setup(sfagent.setup_script(signing, login, self.program), self.program)
+                p = self.host.run_setup(sfagent.setup_script(signing, login, self.program, mldsa_pub=self.pq_key()), self.program)
                 self.assertEqual(p.returncode, 5, (group, user, p.stderr.decode()))
                 self.assertIn(f'refused: {user} is in the {group} group, which is root on this host', p.stderr.decode())
                 self.assertIn(f'gpasswd -d {user} {group}', p.stderr.decode())
                 self.assertFalse(self.host.agentctl().exists(), 'refused before anything is installed')
                 self.host.group(group)
         self.host.group('wheel', sfagent.AGENT_USER)
-        p = self.host.run_setup(sfagent.setup_script(signing, login, self.program), self.program)
+        p = self.host.run_setup(sfagent.setup_script(signing, login, self.program, mldsa_pub=self.pq_key()), self.program)
         self.assertEqual(p.returncode, 5)
         self.assertIn('sfagent is in the wheel group', p.stderr.decode())
 
@@ -343,11 +350,11 @@ class Setup(Base):
         other = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
         pinned = self.host.root / 'etc/storageforge-agent/controller_signers'
         before = pinned.read_text()
-        p = self.host.run_setup(sfagent.setup_script(other, login, self.program), self.program)
+        p = self.host.run_setup(sfagent.setup_script(other, login, self.program, mldsa_pub=self.pq_key()), self.program)
         self.assertEqual(p.returncode, 7)
         self.assertIn('another controller pinned', p.stderr.decode())
         self.assertEqual(pinned.read_text(), before)
-        p = self.host.run_setup(sfagent.setup_script(other, login, self.program, accept_new_key=True), self.program)
+        p = self.host.run_setup(sfagent.setup_script(other, login, self.program, accept_new_key=True, mldsa_pub=self.pq_key()), self.program)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         self.assertIn(other.split()[1], pinned.read_text())
 
@@ -362,7 +369,7 @@ class Setup(Base):
 
     def test_the_scripts_hold_no_odd_quote_and_no_secret(self):
         signing, login = self.keys()
-        for script in (sfagent.setup_script(signing, login, self.program), sfagent.remove_script()):
+        for script in (sfagent.setup_script(signing, login, self.program, mldsa_pub=self.pq_key()), sfagent.remove_script()):
             self.assertEqual([line for line in script.splitlines() if line.count("'") % 2], [])
             self.assertEqual(subprocess.run(['bash', '-n'], input=script.encode(), capture_output=True).returncode, 0)
             self.assertNotIn('PRIVATE KEY', script)

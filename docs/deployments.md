@@ -10,11 +10,13 @@ The full design and its reasoning are in [deployments-design.md](../deployments-
 
 ```text
  vault: storageforge-signing (ed25519) ──SSHSIG──► request = header (host, machine, issued, nonce, args) + script + signature
+ vault: storageforge-signing-mldsa87     ──ML-DSA──► and, to a host that pinned it, the ML-DSA-87 block after the SSHSIG (version 2)
  vault: storageforge-deploy  (ed25519) ──ssh────► storageforge-deploy@host
      authorized_keys: restrict,command="sudo -n /usr/local/sbin/storageforge-run"
      sudoers:         storageforge-run, and storageforge-job --serve *   (nothing else)
      storageforge-run checks, in order:
        the signature verifies (ssh-keygen -Y verify, namespace storageforge-deploy)
+       where /etc/storageforge/mldsa87.pub is pinned: the ML-DSA-87 signature verifies too (openssl)
        host is this machine's short name, and machine is its /etc/machine-id
        issued less than 10 minutes ago (and not more than 5 in the future)
        the nonce was never used (claimed atomically)
@@ -24,7 +26,17 @@ The full design and its reasoning are in [deployments-design.md](../deployments-
 
 The deploy key alone runs nothing: every request needs a fresh signature from the signing key, which never leaves the vault. Every signed script also brings an older `storageforge-run` up to date, so hosts set up earlier get new checks without rerunning the setup. Refused requests exit with code 97 and are logged to `/var/log/storageforge/run.log` on the host.
 
-Hosts need OpenSSH 8.1 or later for `ssh-keygen -Y`.
+Hosts need OpenSSH 8.1 or later for `ssh-keygen -Y`, and OpenSSL 3.5 or later to check the post-quantum signature.
+
+### Post-quantum signatures
+
+Since 0.6.11 a request is signed twice: with `storageforge-signing` (Ed25519, as before) and with its ML-DSA-87 twin `storageforge-signing-mldsa87`, made in the vault next to it the first time it is needed. The format is in [Security: post-quantum signatures](security.md#post-quantum-signatures). A request with both signatures has the header `STORAGEFORGE-RUN 2`; one with the Ed25519 signature alone keeps `STORAGEFORGE-RUN 1`.
+
+- **The setup pins the twin.** It writes `/etc/storageforge/mldsa87.pub` (the raw public key, base64) and `/etc/storageforge/pq_signatures`: `required` when the host's `openssl list -signature-algorithms` names ML-DSA-87, else `preferred`. Its output says which (`storageforge-pq-signatures: required`), and StorageForge records it.
+- **On a host with the twin pinned**, `storageforge-run` refuses a version 1 request, and a version 2 request whose ML-DSA block is missing, is for another namespace, holds another key than the pinned one, or does not verify over the payload. It checks the block with `openssl pkeyutl -verify`, from the pinned key alone. Where that host's openssl cannot verify ML-DSA-87, `required` refuses every request until openssl is updated; `preferred` runs on the Ed25519 signature alone and says so in the run log (`post-quantum signature not checked`). Each run's log line ends with `pq=verified`, `pq=unchecked` or `pq=none`.
+- **On a host set up before**, with nothing pinned, version 1 and version 2 both run, on the Ed25519 signature. StorageForge sends such a host version 1 and lists it as *set up deploy access again to get post-quantum signatures*: run the setup again (**Deploy → Set up…**, or the downloaded script) and it pins the twin. Nothing about that host changes until then.
+- **What each host takes** is found by the signed probe that follows a setup or an adoption (**I ran it: test**), which reads back the pinned key's sha256, the mode and whether openssl can verify, and is kept in the `pq_verifiers` table. A host that pinned a twin other than the vault's is refused with *set up deploy access again*; StorageForge never falls back to Ed25519 alone for it.
+- The removal script deletes both files with the rest.
 
 ## Setting up deploy access
 
@@ -33,7 +45,7 @@ Once per host, either:
 - **Deploy → Set up…** in the web UI, with a sudo password typed into the request: the scan user's own, or an admin account's. The password is used for that one SSH session and never stored. If the account has passwordless sudo, sudo never checks it, so anything you type works: the result then warns you, and says when that means the scan key has full root on the host. Afterwards StorageForge binds the deploy key to the host and proves a signed run works.
 - **By hand:** download the setup script (`POST /api/deploy/setup-script`, or `storageforge-index deploy setup-script`), run it as root on the host, then press **I ran it: test** so StorageForge binds the key and tests a signed run.
 
-The setup creates the `storageforge-deploy` system user (no password, root-owned `authorized_keys`), `/etc/sudoers.d/storageforge-deploy` (checked with `visudo -cf`), `/usr/local/sbin/storageforge-run`, and `/etc/storageforge/allowed_signers`. The removal script (`--remove`, or **Remove** in the UI) undoes all of it.
+The setup creates the `storageforge-deploy` system user (no password, root-owned `authorized_keys`), `/etc/sudoers.d/storageforge-deploy` (checked with `visudo -cf`), `/usr/local/sbin/storageforge-run`, `/etc/storageforge/allowed_signers`, and the pinned ML-DSA-87 key with its mode (`mldsa87.pub`, `pq_signatures`). The removal script (`--remove`, or **Remove** in the UI) undoes all of it.
 
 ## Running a deploy
 

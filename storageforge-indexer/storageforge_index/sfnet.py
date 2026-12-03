@@ -365,13 +365,20 @@ def directory_payload(network: dict, *, seq: int = 1, issued: int | None = None,
     }
 
 
-def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: int = 0, now: float | None = None) -> dict:
-    """Verify an sshsig-signed management directory against pinned signer public keys, rejecting expired or stale seqs."""
+def directory_signers(signers: list[str], mldsa_signers=()) -> str:
+    """The signers text a directory is checked against: each pinned Ed25519 key, and each pinned ML-DSA-87 key (its 'mldsa87 ...'
+    line), as the principal sfnet in the directory's namespace. With an ML-DSA key among them, the directory's ML-DSA block is required."""
+    from . import pqsign
+    return (''.join(f'sfnet namespaces="{DIRECTORY_NS}" {" ".join(str(k).split()[:2])}\n' for k in signers if str(k).strip())
+            + ''.join(pqsign.signer_line('sfnet', DIRECTORY_NS, k) + '\n' for k in mldsa_signers if str(k).strip()))
+
+
+def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: int = 0, now: float | None = None, mldsa_signers=()) -> dict:
+    """Verify a signed management directory against pinned signer public keys, rejecting expired or stale seqs. mldsa_signers: the
+    pinned ML-DSA-87 keys ('mldsa87 ...' lines); with one, the ML-DSA block of the signature is required as well (pqsign.py)."""
     import json
-    import subprocess
-    import tempfile
     import time
-    from pathlib import Path
+    from . import pqsign
     if not signers:
         raise NetworkError('no trusted directory signer keys supplied')
     try:
@@ -388,32 +395,63 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
     for entry in ([doc['head']] if doc.get('head') else []) + list(doc.get('peers') or []):
         if not isinstance(entry, dict) or not WGKEY.fullmatch(str(entry.get('public_key') or '')):
             raise NetworkError('directory entry carries an invalid WireGuard public key')
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        allowed = tmp / 'allowed'
-        sig_path = tmp / 'dir.sig'
-        allowed.write_text(''.join(f'sfnet {k.strip()}\n' for k in signers if str(k).strip()))
-        sig_path.write_text(signature or '')
-        p = subprocess.run(
-            ['ssh-keygen', '-Y', 'verify', '-f', str(allowed), '-I', 'sfnet', '-n', DIRECTORY_NS, '-s', str(sig_path)],
-            input=text.encode(), capture_output=True, timeout=10,
-        )
-        if p.returncode != 0:
-            raise NetworkError('directory signature verification failed')
+    try:
+        pqsign.verify(text.encode(), signature or '', directory_signers(signers, mldsa_signers), DIRECTORY_NS, principal='sfnet')
+    except pqsign.PQSignError as exc:
+        raise NetworkError(f'directory signature verification failed: {exc}') from None
     return doc
 
 
-def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTERFACE) -> str:
+# The ML-DSA half of a directory's signature, checked by a roaming peer's pull script (mirror_pull_script) with the Python and
+# openssl it has: the block read apart with the standard library, the namespace and the key compared with the pinned ones, and the
+# signature over M' verified by openssl pkeyutl (OpenSSL 3.5 or later). An openssl without ML-DSA-87 leaves it unchecked, said so.
+_PULL_MLDSA = r'''
+def mldsa_ok(sig, payload, pinned, ns, tmp):
+    import base64, hashlib, struct
+    if not pinned:
+        return True
+    have = subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True)
+    if have.returncode != 0 or "ML-DSA-87" not in have.stdout:
+        print("openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can): the post-quantum signature is not checked", file=sys.stderr)
+        return True
+    lines = [x.strip() for x in sig.splitlines()]
+    b, e = "-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----", "-----END STORAGEFORGE MLDSA87 SIGNATURE-----"
+    if lines.count(b) != 1 or lines.count(e) != 1 or lines.index(b) > lines.index(e):
+        sys.exit("the directory has no single post-quantum (ML-DSA-87) signature, and one is required")
+    try:
+        raw = base64.b64decode("".join(lines[lines.index(b) + 1:lines.index(e)]), validate=True)
+    except ValueError:
+        sys.exit("the post-quantum signature does not decode")
+    nsb = ns.encode()
+    head = b"SFSIG1" + struct.pack(">I", len(nsb)) + nsb + struct.pack(">I", 2592)
+    key = raw[len(head):len(head) + 2592]
+    if len(raw) != len(head) + 2592 + 4 + 4627 or not raw.startswith(head) or raw[len(head) + 2592:len(head) + 2596] != struct.pack(">I", 4627) or base64.b64encode(key).decode() not in pinned:
+        sys.exit("the post-quantum signature is not for this directory, or not by a pinned key")
+    (tmp / "pq.sig").write_bytes(raw[-4627:])
+    (tmp / "pq.der").write_bytes(bytes.fromhex("30820a32300b060960864801650304031303820a2100") + key)
+    (tmp / "pq.msg").write_bytes(b"STORAGEFORGE-MLDSA87-V1\x00" + nsb + b"\x00" + hashlib.sha512(payload.encode()).digest())
+    ok = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(tmp / "pq.der"), "-rawin",
+                         "-in", str(tmp / "pq.msg"), "-sigfile", str(tmp / "pq.sig")], capture_output=True)
+    if ok.returncode != 0:
+        sys.exit("the post-quantum (ML-DSA-87) signature does not verify")
+    return True
+'''
+
+
+def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTERFACE, mldsa_signers=()) -> str:
     """A shell script for a roaming peer, run by hand or from a timer: it fetches the signed directory from the first mirror that
     answers (the controller's public /sfnet/directory.json, a member that serves its copy, then the copy this peer holds), checks the
-    sshsig signature against the signer keys pinned in it, refuses an expired directory or one older than the last it took, sets the
+    sshsig signature against the signer keys pinned in it, and the ML-DSA-87 signature against the ML-DSA keys pinned in it where
+    there are any (mldsa_signers, and an openssl that can), refuses an expired directory or one older than the last it took, sets the
     WireGuard endpoint of each peer it lists, and keeps the directory as the copy a later run, or a mirror, reads."""
     import shlex
+    from . import pqsign
     clean_mirrors = [str(m).strip() for m in mirrors if str(m).strip()]
     clean_signers = [str(k).strip() for k in signers if str(k).strip()]
     if not clean_mirrors or not clean_signers:
         raise NetworkError('at least one mirror URL and one directory signer key are required')
     signer_lines = ''.join(f'sfnet {k}\n' for k in clean_signers)
+    pinned_pq = [pqsign.public_b64(k) for k in mldsa_signers if str(k).strip()]
     mirror_args = ' '.join(shlex.quote(u) for u in clean_mirrors)
     return (
         '#!/usr/bin/env bash\n'
@@ -444,7 +482,12 @@ def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTE
         '    sys.exit("not a StorageForge network directory")\n'
         'if doc["seq"] < min_seq or doc.get("expires", 0) <= time.time():\n'
         '    sys.exit("an expired directory, or one older than the last one taken")\n'
-        f'subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(tmp / "allowed"), "-I", "sfnet", "-n", {DIRECTORY_NS!r}, "-s", str(tmp / "dir.sig")], input=payload.encode(), check=True, stdout=subprocess.DEVNULL)\n'
+        '# ssh-keygen is given the SSH signature alone\n'
+        'ssh_part = sig[sig.find("-----BEGIN SSH SIGNATURE-----"):sig.find("-----END SSH SIGNATURE-----") + 27] + "\\n"\n'
+        '(tmp / "dir.ssh.sig").write_text(ssh_part)\n'
+        f'subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(tmp / "allowed"), "-I", "sfnet", "-n", {DIRECTORY_NS!r}, "-s", str(tmp / "dir.ssh.sig")], input=payload.encode(), check=True, stdout=subprocess.DEVNULL)\n'
+        + _PULL_MLDSA.lstrip('\n')
+        + f'mldsa_ok(sig, payload, {pinned_pq!r}, {DIRECTORY_NS!r}, tmp)\n'
         'for p in doc.get("peers") or []:\n'
         '    if p.get("public_key") and p.get("endpoint"):\n'
         '        subprocess.run(["wg", "set", iface, "peer", p["public_key"], "endpoint", p["endpoint"]], check=False)\n'

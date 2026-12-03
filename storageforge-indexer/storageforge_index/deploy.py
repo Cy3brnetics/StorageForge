@@ -1,10 +1,11 @@
 """Deploys from the web UI: StorageForge signs a script, a restricted runner on the host checks it and runs it as root.
 
     vault: storageforge-signing (ed25519) ──SSHSIG──► request = header (host, issued, nonce, args) + script + signature
+    vault: storageforge-signing-mldsa87 (ML-DSA-87) ──► the ML-DSA block after it, for a host that pinned that key (pqsign.py)
     vault: storageforge-deploy  (ed25519) ──ssh──► storageforge-deploy@host
         authorized_keys: restrict,command="sudo -n /usr/local/sbin/storageforge-run"    (whatever ssh asks for)
         sudoers:         storageforge-run, storageforge-job --serve *                     (nothing else)
-        storageforge-run: verify the signature (ssh-keygen -Y verify), this host (short name, and the machine id
+        storageforge-run: verify the signature (ssh-keygen -Y verify, and openssl for ML-DSA-87 where it is pinned), this host (short name, and the machine id
                           from its last scan), issued < 10 min ago, nonce unused (claimed atomically),
                           then bash <script> <args> as root; output and exit code come back over ssh
 
@@ -31,7 +32,7 @@ from contextlib import contextmanager
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from . import errlog, names
+from . import errlog, names, pqsign
 from .db import Database
 from .moves import host_slug
 from .remote import REFUSE_APPLIANCE, RemoteError, Transport, child_env
@@ -40,6 +41,8 @@ from .sshwire import put
 from .vault import AuditLog, NoBinding, Vault, VaultError, actor_name
 
 SIGNING_KEY = 'storageforge-signing'
+PQ_KEY = pqsign.twin_name(SIGNING_KEY)          # its ML-DSA-87 twin: storageforge-signing-mldsa87
+RUN_VERSION = 2                                 # the request version a pinned runner takes; 1 is Ed25519 alone
 DEPLOY_KEY = 'storageforge-deploy'
 DEPLOY_USER = 'storageforge-deploy'
 NAMESPACE = 'storageforge-deploy'
@@ -75,9 +78,11 @@ def sshsig(key: ed25519.Ed25519PrivateKey, message: bytes, namespace: str = NAME
 
 
 def request(key: ed25519.Ed25519PrivateKey, host: str, script: str, args=(), now: float | None = None,
-            machine: str | None = None, nonce: str | None = None) -> bytes:
+            machine: str | None = None, nonce: str | None = None, pq=None, pq_public: bytes | None = None) -> bytes:
     """The bytes storageforge-run reads from stdin: a signed header + script for one host, usable once. machine is
-    the host's /etc/machine-id (from its scans): when given, no other machine runs it, even one with the same name."""
+    the host's /etc/machine-id (from its scans): when given, no other machine runs it, even one with the same name. pq: the
+    ML-DSA-87 twin's signer, for a host that pinned it: the request is then version 2, with both signatures (pq_public: the key
+    the host pinned, which must be the one that signs). Without it, version 1 with Ed25519 alone, which a pinned host refuses."""
     for a in args:
         if not ARG_RE.fullmatch(a):
             raise ValueError(f'argument not allowed: {a!r}')
@@ -89,32 +94,45 @@ def request(key: ed25519.Ed25519PrivateKey, host: str, script: str, args=(), now
     header = (f'host: {host_slug(host)}\nissued: {int(now or time.time())}\nnonce: {nonce}\n'
               + (f'machine: {machine}\n' if machine else '') + f'args: {" ".join(args)}\n\n')
     payload = (header + script).encode()
-    sig = sshsig(key, payload).encode()
-    return f'STORAGEFORGE-RUN 1\n{len(payload)}\n{len(sig)}\n'.encode() + payload + sig
+    if pq is None:
+        sig = sshsig(key, payload).encode()
+        return f'STORAGEFORGE-RUN 1\n{len(payload)}\n{len(sig)}\n'.encode() + payload + sig
+    sig = pqsign.hybrid(key, pq, payload, NAMESPACE, pq_public).encode()
+    return f'STORAGEFORGE-RUN {RUN_VERSION}\n{len(payload)}\n{len(sig)}\n'.encode() + payload + sig
 
 
 # ── what goes on the host ───────────────────────────────────────────
 RUNNER_SCRIPT = r"""#!/bin/bash
 # storageforge-run: runs a script as root only if StorageForge signed it for this host in the last 10 minutes.
 # Installed by the StorageForge deploy setup. storageforge-deploy's SSH key can start nothing else (forced command).
+# Version 2: where the setup pinned an ML-DSA-87 key ($ETC/mldsa87.pub), a request carries that signature too and openssl checks it.
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-ETC=/etc/storageforge STATE=/var/lib/storageforge/run LOG=/var/log/storageforge/run.log MID=/etc/machine-id
+ETC=/etc/storageforge STATE=/var/lib/storageforge/run LOG=/var/log/storageforge/run.log MID=/etc/machine-id OPENSSL=openssl
 [[ -r $MID ]] || MID=/var/lib/dbus/machine-id
 if ((EUID != 0)); then   # tests run it unprivileged; under sudo the environment is reset, so root never sees these
   ETC=${STORAGEFORGE_RUN_ETC:-$ETC} STATE=${STORAGEFORGE_RUN_STATE:-$STATE} LOG=${STORAGEFORGE_RUN_LOG:-$LOG}
-  MID=${STORAGEFORGE_RUN_MACHINE_ID:-$MID}
+  MID=${STORAGEFORGE_RUN_MACHINE_ID:-$MID} OPENSSL=${STORAGEFORGE_RUN_OPENSSL:-$OPENSSL}
 fi
 log() { mkdir -p "${LOG%/*}" 2>/dev/null; printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null || true; }
 die() { echo "storageforge-run: $*" >&2; log "refused: $*"; exit 97; }
 slug() { local n=${1%%.*}; n=$(tr 'A-Z' 'a-z' <<<"$n" | tr -cd 'a-z0-9_-'); echo "${n:-unknown}"; }
-
+""" + pqsign.BASH_VERIFY.lstrip('\n') + r"""
 IFS= read -r magic || die "no request"
-[[ $magic == 'STORAGEFORGE-RUN 1' ]] || die "not a StorageForge request"
+case $magic in
+  'STORAGEFORGE-RUN 2') version=2 ;;
+  'STORAGEFORGE-RUN 1') version=1 ;;
+  *) die "not a StorageForge request" ;;
+esac
+pinned=
+[[ -e $ETC/mldsa87.pub ]] && pinned=yes
+# a host that pinned an ML-DSA key takes nothing signed with Ed25519 alone, whatever the controller sends
+[[ $version == 2 || -z $pinned ]] || die "this host pinned a post-quantum (ML-DSA-87) signing key, and a version 1 request has no such signature"
 IFS= read -r plen || die "no length"
 IFS= read -r slen || die "no length"
 [[ $plen =~ ^[0-9]{1,8}$ && $slen =~ ^[0-9]{1,5}$ ]] || die "bad lengths"
+((10#$slen <= 16384)) || die "the signature is over 16 KiB"
 payload= sig=
 IFS= read -r -d '' -N "$plen" payload
 ((${#payload} == plen)) || die "short request"
@@ -125,9 +143,27 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 129' HUP
 trap 'exit 143' TERM
 printf '%s' "$payload" >"$work/payload"
-printf '%s' "$sig" >"$work/sig"
+printf '%s' "$sig" >"$work/sigs"
+# ssh-keygen is given the SSH signature alone: an older OpenSSH never meets the ML-DSA block
+[[ $(grep -c -x -- '-----BEGIN SSH SIGNATURE-----' "$work/sigs") == 1 ]] || die "the request carries no SSH signature, or more than one"
+sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/p' "$work/sigs" >"$work/sig"
 ssh-keygen -Y verify -f "$ETC/allowed_signers" -I storageforge -n storageforge-deploy -s "$work/sig" \
   <"$work/payload" >/dev/null 2>&1 || die "the signature does not verify"
+pq=none
+if [[ -n $pinned ]]; then
+  # required: the ML-DSA-87 signature is checked, or nothing runs. preferred (the setup found an openssl older than 3.5): checked
+  # where this openssl can, else the run log says it was not and Ed25519 alone stands
+  mode=$(head -c 16 "$ETC/pq_signatures" 2>/dev/null | tr -cd '[:lower:]')
+  [[ $mode == preferred ]] || mode=required
+  why=$(sf_mldsa_verify "$work/sigs" "$work/payload" "$ETC/mldsa87.pub" storageforge-deploy "$work" "$OPENSSL")
+  case $? in
+    0) pq=verified ;;
+    2) [[ $mode == preferred ]] || die "this host's openssl cannot verify ML-DSA-87 signatures (OpenSSL 3.5 or later can), and they are required here"
+       pq=unchecked
+       log "post-quantum signature not checked: this host's openssl cannot verify ML-DSA-87 (pq_signatures=preferred); the Ed25519 signature was" ;;
+    *) die "the post-quantum (ML-DSA-87) signature ${why:-does not verify}" ;;
+  esac
+fi
 host= issued= nonce= args= machine=
 while IFS= read -r line; do
   [[ -z $line ]] && break
@@ -155,7 +191,7 @@ find "$STATE/seen" -type f -mmin +1440 -delete 2>/dev/null
 [[ $args =~ ^[A-Za-z0-9=_./:,@+\ -]*$ ]] || die "bad arguments"
 read -r -a argv <<<"$args"
 sed '1,/^$/d' "$work/payload" >"$work/script"
-log "run $nonce $(sha256sum <"$work/script" | cut -c1-16) args=[$args]"
+log "run $nonce $(sha256sum <"$work/script" | cut -c1-16) args=[$args] pq=$pq"
 cd /
 umask 022     # the runner's own files stay private above; what a script makes (shared folders, config) must not
 bash "$work/script" "${argv[@]}"
@@ -206,7 +242,7 @@ install -d -o "$U" -g root -m 0750 "$HOME_DIR"
 install -d -o root -g root -m 0755 "$HOME_DIR/.ssh"
 printf 'storageforge namespaces="storageforge-deploy" %%s\n' %(signer)s >/etc/storageforge/allowed_signers
 chmod 0644 /etc/storageforge/allowed_signers
-tmp=$(mktemp)
+%(pin_pq)stmp=$(mktemp)
 cat >"$tmp" <<'STORAGEFORGE_RUNNER'
 %(runner)sSTORAGEFORGE_RUNNER
 install -o root -g root -m 0755 "$tmp" %(runner_path)s
@@ -230,9 +266,23 @@ fi
 echo "deploy access is ready: $U may only run signed StorageForge scripts"
 """
 
+# The ML-DSA-87 twin of the signing key, pinned by the setup: from then on the runner takes only requests signed with both. Required
+# where this openssl verifies ML-DSA-87 (OpenSSL 3.5 or later); preferred where it cannot yet, and then each run left unchecked is
+# logged. The key is the base64 of its raw 2592 bytes, one line: the runner compares it with the key in each signature and builds
+# the DER openssl reads from it. The last line tells the controller which it was (SETUP_PQ_RE).
+PIN_PQ = r"""E=%(etc)s
+printf '%%s\n' %(mldsa)s >"$E/mldsa87.pub.new"
+chmod 0644 "$E/mldsa87.pub.new"
+mv "$E/mldsa87.pub.new" "$E/mldsa87.pub"
+if command -v openssl >/dev/null 2>&1 && openssl list -signature-algorithms 2>/dev/null | grep -q 'ML-DSA-87'; then pq=required; else pq=preferred; fi
+echo "$pq" >"$E/pq_signatures"
+chmod 0644 "$E/pq_signatures"
+echo "storageforge-pq-signatures: $pq"
+"""
+
 REMOVE = r"""set -eu
 U=%(user)s
-rm -f /etc/sudoers.d/storageforge-deploy %(runner_path)s /etc/storageforge/allowed_signers
+rm -f /etc/sudoers.d/storageforge-deploy %(runner_path)s /etc/storageforge/allowed_signers /etc/storageforge/mldsa87.pub /etc/storageforge/pq_signatures
 if id "$U" >/dev/null 2>&1; then
   # its last login outlives the deploy by a few seconds, and userdel refuses while a process of its is alive
   for _ in 1 2 3 4 5 6 7 8; do pgrep -u "$U" >/dev/null 2>&1 || break; sleep 1; done
@@ -244,9 +294,14 @@ echo "deploy access removed. Jobs installed on this host keep running on their t
 """
 
 
-def setup_script(signer_pub: str, deploy_pub: str) -> str:
+def pin_pq_script(mldsa_pub: str, etc: str = '/etc/storageforge') -> str:
+    return PIN_PQ % {'etc': shlex.quote(etc), 'mldsa': shlex.quote(pqsign.public_b64(mldsa_pub))}
+
+
+def setup_script(signer_pub: str, deploy_pub: str, *, mldsa_pub: str) -> str:
+    """mldsa_pub: the public line of the signing key's ML-DSA-87 twin (ensure_pq_key), which the host pins beside it."""
     return SETUP % {'refuse': REFUSE_APPLIANCE, 'user': DEPLOY_USER, 'signer': shlex.quote(' '.join(signer_pub.split()[:2])),
-                    'deploy': shlex.quote(' '.join(deploy_pub.split()[:2]) + ' storageforge:deploy'),
+                    'deploy': shlex.quote(' '.join(deploy_pub.split()[:2]) + ' storageforge:deploy'), 'pin_pq': pin_pq_script(mldsa_pub),
                     'runner': RUNNER_SCRIPT, 'runner_path': RUNNER, 'job_path': JOBBIN}
 
 
@@ -281,11 +336,63 @@ def ensure_keys(vault: Vault) -> tuple[str, str]:
     return vault.public_key(SIGNING_KEY), vault.public_key(DEPLOY_KEY)
 
 
+def ensure_pq_key(vault: Vault) -> str:
+    """The signing key's ML-DSA-87 twin, made on first use. Returns its public line."""
+    return pqsign.ensure_twin(vault, SIGNING_KEY, comment='storageforge:signing-mldsa87')
+
+
 def _signer(vault: Vault) -> ed25519.Ed25519PrivateKey:
     kid = vault.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': SIGNING_KEY})
     if kid is None:
         raise DeployError('no signing key yet: set up deploy access on a host first')
     return vault.signing_key(kid)        # with the enclave it signs inside it: sshsig needs only public_key() and sign()
+
+
+# The run that proves a setup worked. Its second line reads back what the host pinned for post-quantum signatures, so the host is
+# recorded as it is (pqsign.pinned), whoever ran its setup: the mode, the SHA-256 of the ML-DSA key, and whether openssl verifies it.
+PROBE = ('echo "signed runs work on $(uname -n): $(id -un), $(ssh -V 2>&1)"\n'
+         'f=/etc/storageforge; if [ "$(id -u)" != 0 ]; then f=${STORAGEFORGE_RUN_ETC:-$f}; fi\n'      # as the runner: tests only
+         'if [ -s $f/mldsa87.pub ]; then k=$(base64 -d <$f/mldsa87.pub | sha256sum | cut -c1-64); else k=none; fi\n'
+         'if openssl list -signature-algorithms 2>/dev/null | grep -q ML-DSA-87; then o=yes; else o=no; fi\n'
+         'echo "storageforge-pq: mode=$(head -c 16 $f/pq_signatures 2>/dev/null | tr -cd "[:lower:]") key=$k openssl-mldsa=$o"\n')
+PROBE_RE = re.compile(r'^storageforge-pq: mode=([a-z]*) key=([0-9a-f]{64}|none) openssl-mldsa=(yes|no)$', re.M)
+SETUP_PQ_RE = re.compile(r'^storageforge-pq-signatures: (required|preferred)$', re.M)
+
+
+def record_pq(conn, name: str, text: str, actor: str, runner_version: int | None = RUN_VERSION) -> dict | None:
+    """Record what the host's runner pinned, from the probe's line (PROBE_RE) in text; None when text has no such line."""
+    found = PROBE_RE.findall(text or '')
+    if not found:
+        return None
+    mode, key, capable = found[-1]
+    pinned = mode in ('required', 'preferred') and key != 'none'
+    pqsign.record(conn, 'deploy', name, mode=mode if pinned else None, public=key if pinned else None, capable=capable == 'yes',
+                  runner_version=runner_version, actor=actor)
+    return pqsign.pinned(conn, 'deploy', name)
+
+
+def _pq_for(v: Vault, conn, name: str, want: bool | None):
+    """(signer, public key) of the ML-DSA twin for a request to this host, or (None, None) for Ed25519 alone. want None: as the host
+    pinned (pqsign.pinned); True or False: a probe that has to find out."""
+    if want is False:
+        return None, None
+    if want is None:
+        row = pqsign.pinned(conn, 'deploy', name)
+        if not row:
+            return None, None
+        line = pqsign.twin_public(conn, SIGNING_KEY)
+        if not line or pqsign.sha256_hex(line) != row['mldsa_sha256']:
+            raise DeployError(f'{name} pinned another ML-DSA-87 key than {PQ_KEY} in this vault, and takes no request signed without it: '
+                              'set up deploy access again')
+    else:
+        line = ensure_pq_key(v)
+    return pqsign.twin_signer(v, SIGNING_KEY), pqsign.public_raw(line)
+
+
+def pq_flagged(conn) -> list[dict]:
+    """Deploy hosts that get Ed25519-signed requests alone, each with what to do: 'set up deploy access again to get post-quantum
+    signatures'. For the inventory, with pqsign.verifiers for the whole picture."""
+    return [r for r in pqsign.verifiers(conn) if r['kind'] == 'deploy' and r['setup_again']]
 
 
 def canonical(conn, host: str) -> str:
@@ -329,7 +436,7 @@ def ready(conn, host: str) -> bool:
 
 def setup_for_download(db, conn) -> str:
     with Vault(db, conn).unlock() as v:
-        return setup_script(*ensure_keys(v))
+        return setup_script(*ensure_keys(v), mldsa_pub=ensure_pq_key(v))
 
 
 def enroll(db, conn, host: str, password: str, admin_user: str | None = None, actor: str | None = None,
@@ -347,11 +454,12 @@ def enroll(db, conn, host: str, password: str, admin_user: str | None = None, ac
             raise RemoteError(f'{name} cannot run deploys: ' + '; '.join(crit))
     with Vault(db, conn).unlock() as v:
         signer_pub, deploy_pub = ensure_keys(v)
+        mldsa_pub = None if remove else ensure_pq_key(v)
         if not remove:
             _enrollment_binding(v, addr)   # reject a conflicting manual binding before changing the host
         audit = AuditLog(db, conn, v.audit_key)
         try:
-            r = sudo_run(db, conn, addr, lambda _u: remove_script() if remove else setup_script(signer_pub, deploy_pub),
+            r = sudo_run(db, conn, addr, lambda _u: remove_script() if remove else setup_script(signer_pub, deploy_pub, mldsa_pub=mldsa_pub),
                          password, admin_user, admin_key)
         except Exception as exc:
             audit.append(actor, 'deploy.remove' if remove else 'deploy.setup', 'failed', name, None, {'error': str(exc)[:500]})
@@ -361,14 +469,21 @@ def enroll(db, conn, host: str, password: str, admin_user: str | None = None, ac
         if remove:
             if binding_id is not None:
                 v.unbind(binding_id)
+            pqsign.forget(conn, 'deploy', name)
             set_access(conn, name, 'removed', r['output'], actor)
             audit.append(actor, 'deploy.remove', 'ok', name, None, {})
             return {'host': name, 'state': 'removed', 'output': r['output'], 'warning': r.get('warning')}
         if binding_id is None:
             v.bind(DEPLOY_KEY, addr, DEPLOY_USER, port, actions='deploy', priority=50)
-        audit.append(actor, 'deploy.setup', 'ok', name, None, {'via': r.get('via'), 'passwordless': r.get('passwordless')})
-    probe = run(db, name, 'echo "signed runs work on $(uname -n): $(id -un), $(ssh -V 2>&1)"', kind='setup', ref='probe',
-                mode='apply', actor=actor, require_ready=False)
+        # the setup pinned the twin: from here on this host takes version 2 requests only
+        said = SETUP_PQ_RE.findall(r['output'] or '')
+        pqsign.record(conn, 'deploy', name, mode=said[-1] if said else None, public=pqsign.public_raw(mldsa_pub) if said else None,
+                      capable=said[-1] == 'required' if said else None, runner_version=RUN_VERSION, actor=actor)
+        audit.append(actor, 'deploy.setup', 'ok', name, None, {'via': r.get('via'), 'passwordless': r.get('passwordless'),
+                                                               'pq_signatures': said[-1] if said else None})
+    probe = run(db, name, PROBE, kind='setup', ref='probe', mode='apply', actor=actor, require_ready=False)
+    if probe['status'] == 'ok':
+        record_pq(conn, name, probe['output'], actor)
     state = 'ready' if probe['status'] == 'ok' else 'failed'
     set_access(conn, name, state, r['output'] + '\n' + probe['output'], actor)
     return {'host': name, 'state': state, 'output': (r['output'] + '\n' + probe['output']).strip(), 'warning': r.get('warning')}
@@ -440,11 +555,12 @@ def _host_turn(name: str, out: list, save, live=None):
 def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | None = None, mode: str = 'report',
         actor: str | None = None, group_id: str | None = None, data=None, timeout: int = 1800,
         require_ready: bool = True, run_id_box: list | None = None, run_id: int | None = None, live=None,
-        sign_as: str | None = None) -> dict:
+        sign_as: str | None = None, pq: bool | None = None) -> dict:
     """Run one signed script as root on host and record it in deploy_runs. data: bytes or an iterable of byte chunks
     for the script's stdin (after the signed request). Blocks until the script ends. run_id: the queued row this run
     fills in (engine.py). live: the group it belongs to, which may ask to stop it. sign_as: the host's own name, when
-    it has not been scanned yet and host is only an address."""
+    it has not been scanned yet and host is only an address. pq: None signs as the host pinned (version 2 with the ML-DSA twin
+    where it pinned it, else version 1); True or False forces one, for the probe of a host set up by hand."""
     actor = actor or actor_name()
     group_id = group_id or uuid.uuid4().hex
     conn = db.connect()
@@ -493,7 +609,9 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                 b = v.resolve(addr, 'deploy')
             except NoBinding as exc:
                 raise DeployError(f'{name}: {exc}') from None
-            req = request(_signer(v), sign_as or name, RUNNER_UPDATE + script, args, machine=_machine(conn, name), nonce=nonce)
+            pq_signer, pq_public = _pq_for(v, conn, name, pq)
+            req = request(_signer(v), sign_as or name, RUNNER_UPDATE + script, args, machine=_machine(conn, name), nonce=nonce,
+                          pq=pq_signer, pq_public=pq_public)
             if isinstance(data, (bytes, bytearray)):
                 data = [bytes(data)]
             t = None
@@ -642,7 +760,8 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
         addr = connect_address(conn, name)
         with _track(nonce), _lock(name), Vault(db, conn).unlock() as v:     # one run per host at a time, like run()
             b = v.resolve(addr, 'deploy')
-            req = request(_signer(v), name, RUNNER_UPDATE + script, machine=_machine(conn, name), nonce=nonce)
+            pq_signer, pq_public = _pq_for(v, conn, name, None)
+            req = request(_signer(v), name, RUNNER_UPDATE + script, machine=_machine(conn, name), nonce=nonce, pq=pq_signer, pq_public=pq_public)
             with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy')) as sock:
                 t = Transport(host=addr, user=b.user, port=b.port, agent_sock=sock, known_hosts=str(known_hosts_path()),
                               isolated=True)
@@ -790,10 +909,17 @@ def adopt(db, conn, host: str, actor: str | None = None) -> dict:
     made = None
     with Vault(db, conn).unlock() as v:
         ensure_keys(v)
+        ensure_pq_key(v)
         if _enrollment_binding(v, addr) is None:
             made = v.bind(DEPLOY_KEY, addr, DEPLOY_USER, port, actions='deploy', priority=50)
-    probe = run(db, name, 'echo "signed runs work on $(uname -n): $(id -un), $(ssh -V 2>&1)"', kind='setup', ref='probe',
-                mode='apply', actor=actor, require_ready=False)
+    # The setup that was run by hand may be this version's, which pinned the ML-DSA twin and takes version 2 alone, or an older
+    # one, whose runner knows only version 1 and refuses version 2 before reading further. Version 2 first; the probe reads back
+    # what the host pinned either way.
+    probe = run(db, name, PROBE, kind='setup', ref='probe', mode='apply', actor=actor, require_ready=False, pq=True)
+    if probe['status'] == 'refused' and 'not a StorageForge request' in probe['output']:
+        probe = run(db, name, PROBE, kind='setup', ref='probe', mode='apply', actor=actor, require_ready=False, pq=False)
+    if probe['status'] == 'ok':
+        record_pq(conn, name, probe['output'], actor)
     state = 'ready' if probe['status'] == 'ok' else 'failed'
     if state == 'failed' and made:      # not set up after all: no deploy key left pointing at it
         with Vault(db, conn).unlock() as v:

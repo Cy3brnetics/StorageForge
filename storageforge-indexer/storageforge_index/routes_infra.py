@@ -8,7 +8,7 @@ import time
 from flask import Response, abort, jsonify, request
 from flask_login import current_user, login_required
 
-from . import alerts, apiviews, changes, deploy, desktop, exposure, graph, infragraph, inframeasure, mapdesign, mapexport, netdevice, netfacts, osoffer, reach, security, sfnet, sfnetwork, whatif, workloads
+from . import alerts, apiviews, changes, deploy, desktop, exposure, graph, infragraph, inframeasure, mapdesign, mapexport, netdevice, netfacts, osoffer, pqsign, reach, security, sfnet, sfnetwork, whatif, workloads
 from .vault import Vault
 
 
@@ -537,7 +537,8 @@ def register(web, ctx):
             if any(not re.fullmatch(r'https?://[^\s\'"`$\\]{1,500}', u) for u in mirrors):
                 raise ValueError('a mirror is an http:// or https:// URL')
             base = (alerts.settings(conn()).get('report_url') or request.url_root).rstrip('/') + '/sfnet/directory.json'
-            script = sfnet.mirror_pull_script(mirrors if request.args.get('url') else [base] + mirrors, [cached['signer_public']], iface=sfnet.INTERFACE)
+            script = sfnet.mirror_pull_script(mirrors if request.args.get('url') else [base] + mirrors, [cached['signer_public']], iface=sfnet.INTERFACE,
+                                              mldsa_signers=[cached['signer_mldsa87']] if cached.get('signer_mldsa87') else [])
             return ctx.download(script, 'sfnet-directory-pull.sh')
         if cached:
             return jsonify(cached)
@@ -562,7 +563,9 @@ def register(web, ctx):
         with Vault(db, c).unlock() as v:
             signer = deploy._signer(v)
             pub = v.public_key(deploy.SIGNING_KEY)
-            rec = sfnetwork.sign_directory(c, signer, pub, ttl=ttl, actor=actor(), public=body.get('public') is True)
+            pq_pub = deploy.ensure_pq_key(v)          # the directory is signed with the ML-DSA-87 twin too
+            rec = sfnetwork.sign_directory(c, signer, pub, pq=pqsign.twin_signer(v, deploy.SIGNING_KEY), pq_public=pq_pub, ttl=ttl, actor=actor(),
+                                           public=body.get('public') is True)
         core.audit(c, actor(), 'sfnet.directory.sign', 'ok', str(rec['directory']['seq']), {'expires': rec['directory']['expires'], 'public': rec['public']})
         return jsonify(rec)
 

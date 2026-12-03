@@ -16,6 +16,7 @@ import re
 import shlex
 
 from . import changes, pvenode
+from . import pqsign          # SFNET_DIR_BASH checks the directory's ML-DSA-87 signature with its bash
 from .changes import F
 from .scriptkit import PKG_ADD
 
@@ -1464,9 +1465,11 @@ changes.register('zfs-rollback', {'group': 'ZFS', 'label': 'Roll back to a snaps
 # step gives each member a copy at /var/lib/storageforge-sfnet/directory.json, in the form the controller publishes it: the peer's
 # own script falls back on it, and a member that serves the file over HTTP is a mirror. The record comes from the controller when the
 # script is written (args_of), so a plan saved last week writes today's directory. It is checked against the signing key before it is
-# written where ssh-keygen is there, and an older directory never replaces a newer one. It holds no apostrophe, as no change-plan text may.
-SFNET_DIR_BASH = r"""
-t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} w have
+# written where ssh-keygen is there, and against the signing key's ML-DSA-87 twin where it was signed with one and this openssl can
+# (3.5 or later; else the step says it was not checked, as storageforge-run does with pq_signatures=preferred). An older directory
+# never replaces a newer one. It holds no apostrophe, as no change-plan text may.
+SFNET_DIR_BASH = pqsign.BASH_VERIFY + r"""
+t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} pq=${7:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} w have why
   if [[ $state == absent ]]; then
     [[ -e $d/directory.json ]] || { ok "there is no copy of the signed directory here"; return 0; }
     act "remove $d/directory.json" && try rm -f -- "$d/directory.json" && ok "removed the copy of the signed directory"
@@ -1483,10 +1486,20 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
   fi
   if command -v ssh-keygen >/dev/null; then
     printf "sfnet %s\n" "$signer" >"$w/allowed"
-    if ! ssh-keygen -Y verify -f "$w/allowed" -I sfnet -n storageforge-sfnet-directory -s "$w/sig" <"$w/payload" >/dev/null 2>&1; then
+    sed -n "/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/p" "$w/sig" >"$w/ssh.sig"
+    if ! ssh-keygen -Y verify -f "$w/allowed" -I sfnet -n storageforge-sfnet-directory -s "$w/ssh.sig" <"$w/payload" >/dev/null 2>&1; then
       rm -rf -- "$w"; conflict "the directory does not verify with the controller signing key: nothing is written"; return 0
     fi
   else info "ssh-keygen is not here, so the copy is not checked on this host: a roaming peer checks it when it reads it"; fi
+  if [[ -n $pq ]]; then
+    printf "%s\n" "$pq" >"$w/pq.pub"
+    why=$(sf_mldsa_verify "$w/sig" "$w/payload" "$w/pq.pub" storageforge-sfnet-directory "$w")
+    case $? in
+      0) ;;
+      2) info "openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), so the post-quantum signature is not checked on this host" ;;
+      *) rm -rf -- "$w"; conflict "the post-quantum (ML-DSA-87) signature of the directory ${why:-does not verify}: nothing is written"; return 0 ;;
+    esac
+  fi
   if mkdir -p -- "$d" && cp -- "$w/rec" "$d/.directory.json.part" && chmod 0644 -- "$d/.directory.json.part" && mv -f -- "$d/.directory.json.part" "$d/directory.json" \
      && printf "%s\n" "$seq" >"$d/seq"; then ok "$d/directory.json holds the signed directory, seq $seq"
   else rm -f -- "$d/.directory.json.part"; conflict "could not write $d/directory.json"; fi
@@ -1496,18 +1509,19 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
 
 
 def _sfnet_directory_args(conn, t) -> list[str]:
-    """The published record, the signed text and its signature (each base64, as one word each), the signer key and the seq: all
-    public, read from the controller when the script is written."""
+    """The published record, the signed text and its signature (each base64, as one word each), the signer key, the seq and the
+    signer's ML-DSA-87 twin (base64 of its raw key, empty for a directory signed before it): all public, read from the controller
+    when the script is written."""
     import base64
     import json
     from . import sfnetwork
     rec = sfnetwork.cached_directory(conn) if conn is not None else None
     if not rec or not rec.get('directory_json') or not rec.get('signature'):
-        return ['', '', '', '', '']
+        return ['', '', '', '', '', '']
     b64 = lambda text: base64.b64encode(text.encode()).decode()
     public = {'directory_json': rec['directory_json'], 'signature': rec['signature'], 'namespace': rec.get('namespace')}
     return [b64(json.dumps(public)), b64(rec['directory_json']), b64(rec['signature']), ' '.join(str(rec.get('signer_public') or '').split()[:2]),
-            str(int(rec['directory']['seq']))]
+            str(int(rec['directory']['seq'])), pqsign.public_b64(rec['signer_mldsa87']) if rec.get('signer_mldsa87') else '']
 
 
 def _check_sfnet_directory(conn, c, h, p, say):
@@ -1520,7 +1534,8 @@ def _check_sfnet_directory(conn, c, h, p, say):
         say('crit', 'there is no signed SFNet directory yet: sign it on the StorageForge network page')
         return
     say('note', f'writes the signed directory as it is when the plan runs (now seq {rec["directory"]["seq"]}) to /var/lib/storageforge-sfnet/directory.json, '
-                'checked against the signing key where ssh-keygen is there. A newer copy on the host is left as it is')
+                'checked against the signing key where ssh-keygen is there, and against its ML-DSA-87 twin where openssl can (3.5 or later). '
+                'A newer copy on the host is left as it is')
 
 
 def _ansible_sfnet_directory(t, conn=None):

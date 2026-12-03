@@ -1,0 +1,9 @@
+{
+ "name": "ed25519-only-text-with-ed25519-only-signers",
+ "namespace": "storageforge-test",
+ "message_b64": "YSBtYW5pZmVzdCwgb3IgYSByZXF1ZXN0OiB0aGUgYnl0ZXMgdGhhdCB3ZXJlIHNpZ25lZAo=",
+ "signers": "storageforge namespaces=\"storageforge-test\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4\n",
+ "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgA6EHv/POEL4dcN0Y50vAmWfk1j\nCbpQ1fHdyGZBJVMbgAAAARc3RvcmFnZWZvcmdlLXRlc3QAAAAAAAAABnNoYTUxMgAAAFMA\nAAALc3NoLWVkMjU1MTkAAABA0pG9OCvBoeGrZTsN0+NORLJH4xCm5JlcVG8mFxHP+ocvxI\nFj0z5oZS7ymXuTIeg6TXkiJIvz1enh4lSEOymaAQ==\n-----END SSH SIGNATURE-----\n",
+ "verdict": "accept",
+ "why": "as before this change"
+}

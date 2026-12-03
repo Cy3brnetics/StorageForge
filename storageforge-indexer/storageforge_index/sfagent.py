@@ -7,6 +7,7 @@
         comes back. check and wipe are wipe and stop from outside (agentguard.py, roadmap 11.3).
     vault: storageforge-agentctl       (ed25519) logs in as storageforge-agentctl, which can start nothing but that program
     vault: storageforge-agent-signing  (ed25519) signs each request and each host's manifest, in two namespaces
+    vault: storageforge-agent-signing-mldsa87 (ML-DSA-87) signs them too, for a host whose controller signers pinned it (pqsign.py)
     no key here signs code: plugins and the agent's image are signed by the release key (or an operator's own, kept off the
     controller), and the controller only carries those signatures
 
@@ -36,7 +37,7 @@ import time
 from pathlib import Path
 
 
-from . import agenttunnel, agentwatch, deploy, names
+from . import agenttunnel, agentwatch, deploy, names, pqsign
 from .db import Database
 from .remote import REFUSE_APPLIANCE, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
@@ -44,6 +45,7 @@ from .sshwire import fingerprint_of_line
 from .vault import AuditLog, Vault, actor_name
 
 SIGNING_KEY = 'storageforge-agent-signing'
+PQ_KEY = pqsign.twin_name(SIGNING_KEY)           # its ML-DSA-87 twin: storageforge-agent-signing-mldsa87
 LOGIN_KEY = 'storageforge-agentctl'
 MANAGER = 'storageforge-agentctl'               # the account that manages the agent over SSH; never in docker, lxd or incus-admin
 AGENT_USER = 'sfagent'                          # the account the agent runs as
@@ -55,6 +57,8 @@ RUNTIMES = ('docker', 'podman-rootless', 'podman', 'lxc', 'incus', 'pct')
 OPS = ('preflight', 'enroll', 'apply', 'start', 'stop', 'restart', 'status', 'remove', 'check', 'wipe', 'console-open', 'console-close')
 STATES = ('off', 'on', 'needs-podman', 'running', 'stopped', 'removed', 'failed', 'wiped')
 MAX_REPLY = 64 * 1024
+MAX_RELEASE_SIGNATURE = pqsign.MAX_TEXT         # a release signature with its ML-DSA block is about 10 KiB; the agent reads up to 16
+ADOPT_PQ_RE = re.compile(r'storageforge-agent-adopt \S+ .*\bmldsa87=([0-9a-f]{64})\b')
 REFUSED = 97                                    # storageforge-agentctl's exit code for a request it would not act on
 IMAGE_RE = re.compile(r'[a-z0-9][a-z0-9._:/-]{0,199}@sha256:[0-9a-f]{64}')
 PUBLIC_RE = re.compile(r'ssh-ed25519 ([A-Za-z0-9+/]{68}) storageforge-agent')
@@ -115,10 +119,13 @@ trap "rm -f \"$tmp\"" EXIT
 if [[ -n ${1:-} ]]; then head -c $((SIZE + 1)) -- "$1" >"$tmp"; else head -c $((SIZE + 1)) >"$tmp"; fi
 [[ $(wc -c <"$tmp") -eq $SIZE ]] || refuse 6 "the program that arrived is not the size this setup was written for"
 [[ $(sha256sum <"$tmp" | cut -c1-64) == "$SHA" ]] || refuse 6 "the program that arrived is not the one this setup was written for"
-# the pinned controller: a key that changes is taken only when a person said so
+# the pinned controller: a key that changes is taken only when a person said so. Its Ed25519 line comes first; an ML-DSA-87 line of
+# the same controller after it, where none was pinned before, is an addition and no change of key. Taking one away is a change.
 signers=$R/etc/storageforge-agent/controller_signers
-line=%(signers)s
-if [[ -s $signers && $(cat "$signers") != "$line" && $ACCEPT != yes ]]; then
+first=%(signers)s pq=%(pq_signer)s
+line=$first
+if [[ -n $pq ]]; then line=$(printf "%%s\n%%s" "$first" "$pq"); fi
+if [[ -s $signers && $(cat "$signers") != "$line" && $(cat "$signers") != "$first" && $ACCEPT != yes ]]; then
   refuse 7 "this host has another controller pinned for its agent. A key that changes is taken only when a person accepts it: set the agent up again with the new key accepted, or remove the agent first"
 fi
 nologin=/usr/sbin/nologin; [[ -x $nologin ]] || nologin=/sbin/nologin
@@ -160,7 +167,7 @@ echo "the agent can be enrolled: $M may only run $BIN, and that takes only reque
 # what a host with no SSH access for the controller is adopted with: its machine id and its SSH host key, pasted by an admin
 mid=$(head -c 64 "$R/etc/machine-id" 2>/dev/null | tr -cd 0-9a-f || true)
 hk=$(head -n 1 "$R/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null | cut -d " " -f 1,2 || true)
-echo "storageforge-agent-adopt ${mid:-none} ${hk:-none}"
+echo "storageforge-agent-adopt ${mid:-none} ${hk:-none}%(pq_mark)s"
 """
 
 REMOVE = r"""set -euo pipefail
@@ -188,12 +195,44 @@ def signers_line(signing_pub: str) -> str:
     return f'controller namespaces="{NS_REQUEST},{NS_MANIFEST}" ' + ' '.join(signing_pub.split()[:2])
 
 
-def setup_script(signing_pub: str, login_pub: str, program: bytes, accept_new_key: bool = False) -> str:
+def signers_text(signing_pub: str, mldsa_pub: str | None) -> str:
+    """controller_signers as the setup writes it: the Ed25519 line, then the ML-DSA-87 twin's line in the same namespaces when there
+    is one. With both, storageforge-agentctl and the agent take a request or a manifest only with both signatures."""
+    pq = [pqsign.signer_line('controller', (NS_REQUEST, NS_MANIFEST), mldsa_pub)] if mldsa_pub else []
+    return '\n'.join([signers_line(signing_pub)] + pq)
+
+
+def knows_mldsa(program: bytes) -> bool:
+    """Whether this storageforge-agentctl reads mldsa87 signer lines and ML-DSA blocks. One built before them refuses a signers file
+    with such a line, and a signature over 4 KiB: its host is set up with the Ed25519 line alone, and listed to be set up again."""
+    return b'STORAGEFORGE-MLDSA87-V1' in program or b'BEGIN STORAGEFORGE MLDSA87 SIGNATURE' in program
+
+
+def setup_script(signing_pub: str, login_pub: str, program: bytes, accept_new_key: bool = False, *, mldsa_pub: str | None) -> str:
+    """mldsa_pub: the public line of the signing key's ML-DSA-87 twin (ensure_pq_key), pinned beside it where the program reads it."""
     q = shlex.quote
+    pq = mldsa_pub if mldsa_pub and knows_mldsa(program) else None
     return SETUP % {'refuse': REFUSE_APPLIANCE, 'manager': q(MANAGER), 'agent': q(AGENT_USER), 'agentctl': q(AGENTCTL),
                     'size': q(str(len(program))), 'sha': q(hashlib.sha256(program).hexdigest()), 'accept': q('yes' if accept_new_key else 'no'),
                     'root_groups': ' '.join(q(g) for g in ROOT_GROUPS), 'signers': q(signers_line(signing_pub)),
-                    'login': q(' '.join(login_pub.split()[:2]) + ' storageforge:agentctl')}
+                    'pq_signer': q(signers_text(signing_pub, pq).partition('\n')[2]),
+                    'login': q(' '.join(login_pub.split()[:2]) + ' storageforge:agentctl'),
+                    'pq_mark': f' mldsa87={pqsign.sha256_hex(pq)}' if pq else ''}
+
+
+def record_pq(conn, name: str, text: str, actor: str) -> dict | None:
+    """Record what the setup pinned in the host's controller signers, from the adopt line it printed (in text: the setup's output, or
+    the line an admin pasted): the ML-DSA twin when the line names it and it is this vault's twin, else Ed25519 alone."""
+    found = ADOPT_PQ_RE.findall(text or '')
+    twin = pqsign.twin_public(conn, SIGNING_KEY)
+    key = found[-1] if found and twin and found[-1] == pqsign.sha256_hex(twin) else None
+    pqsign.record(conn, 'agent', name, mode='required' if key else None, public=key, actor=actor)
+    return pqsign.pinned(conn, 'agent', name)
+
+
+def pq_flagged(conn) -> list[dict]:
+    """Agent hosts whose requests and manifests are signed with Ed25519 alone, each with what to do (the crypto inventory)."""
+    return [r for r in pqsign.verifiers(conn) if r['kind'] == 'agent' and r['setup_again']]
 
 
 def remove_script() -> str:
@@ -212,6 +251,11 @@ def ensure_keys(vault: Vault) -> tuple[str, str]:
     return vault.public_key(SIGNING_KEY), vault.public_key(LOGIN_KEY)
 
 
+def ensure_pq_key(vault: Vault) -> str:
+    """The signing key's ML-DSA-87 twin, made on first use. Returns its public line."""
+    return pqsign.ensure_twin(vault, SIGNING_KEY, comment='storageforge:agent-signing-mldsa87')
+
+
 def _signer(vault: Vault):
     kid = vault.conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': SIGNING_KEY})
     if kid is None:
@@ -219,11 +263,32 @@ def _signer(vault: Vault):
     return vault.signing_key(kid)        # with the enclave it signs inside it: sshsig needs only public_key() and sign()
 
 
+def _pq_signer(vault: Vault, conn, name: str):
+    """(signer, public key) of the ML-DSA twin for a host whose controller signers pinned it, else (None, None): Ed25519 alone."""
+    row = pqsign.pinned(conn, 'agent', name)
+    if not row:
+        return None, None
+    line = pqsign.twin_public(conn, SIGNING_KEY)
+    if not line or pqsign.sha256_hex(line) != row['mldsa_sha256']:
+        raise AgentError(f'{name} pinned another ML-DSA-87 key than {PQ_KEY} in this vault, and takes nothing signed without it: '
+                         'set the agent up again with the new key accepted')
+    try:
+        return pqsign.twin_signer(vault, SIGNING_KEY), pqsign.public_raw(line)
+    except pqsign.PQSignError as exc:
+        raise AgentError(str(exc)) from None
+
+
+def _sign(signer, data: bytes, namespace: str, pq=None, pq_public: bytes | None = None) -> str:
+    return deploy.sshsig(signer, data, namespace) if pq is None else pqsign.hybrid(signer, pq, data, namespace, pq_public)
+
+
 fingerprint = fingerprint_of_line          # SHA256:... of an OpenSSH public key line, worked out here, never taken from a host (sshwire)
 
 
-def request(signer, op: str, machine: str, now: float | None = None, nonce: str | None = None, **fields) -> bytes:
-    """The bytes storageforge-agentctl reads from stdin: one signed request for one machine, usable once."""
+def request(signer, op: str, machine: str, now: float | None = None, nonce: str | None = None, pq=None, pq_public: bytes | None = None,
+            **fields) -> bytes:
+    """The bytes storageforge-agentctl reads from stdin: one signed request for one machine, usable once. pq: the ML-DSA twin's
+    signer, for a host that pinned it: the signature then carries both (pqsign.hybrid)."""
     if op not in OPS:
         raise ValueError(f'{op} is not an agent operation')
     if not MACHINE_RE.fullmatch(machine or ''):
@@ -234,7 +299,7 @@ def request(signer, op: str, machine: str, now: float | None = None, nonce: str 
     body = {'op': op, 'machine': machine, 'issued': int(now or time.time()), 'nonce': nonce}
     body.update({k: v for k, v in fields.items() if v not in (None, False, [])})
     payload = json.dumps(body, separators=(',', ':')).encode()
-    sig = deploy.sshsig(signer, payload, NS_REQUEST).encode()
+    sig = _sign(signer, payload, NS_REQUEST, pq, pq_public).encode()
     return f'STORAGEFORGE-AGENTCTL 1\n{len(payload)}\n{len(sig)}\n'.encode() + payload + sig
 
 
@@ -251,9 +316,9 @@ def plugin_entry(descriptor: bytes, signer: str) -> dict:
 
 
 def manifest(signer, agent_fingerprint: str, machine: str, counter: int, image: str, entries: list[dict],
-             now: float | None = None) -> tuple[str, str]:
+             now: float | None = None, pq=None, pq_public: bytes | None = None) -> tuple[str, str]:
     """A host's manifest and the controller's signature of it: which plugins, at which hashes, with which needs, for the agent
-    with this key on this machine, with the time and a counter that only goes up."""
+    with this key on this machine, with the time and a counter that only goes up. pq: as for request."""
     if not IMAGE_RE.fullmatch(image):
         raise ValueError('the agent image is named by its digest: name@sha256:...')
     if not MACHINE_RE.fullmatch(machine or '') or counter < 1:
@@ -261,7 +326,7 @@ def manifest(signer, agent_fingerprint: str, machine: str, counter: int, image: 
     body = {'format': 1, 'agent': agent_fingerprint, 'machine': machine, 'counter': counter, 'issued': int(now or time.time()),
             'image': image, 'plugins': sorted(entries, key=lambda e: e['name'])}
     text = json.dumps(body, separators=(',', ':'))
-    return text, deploy.sshsig(signer, text.encode(), NS_MANIFEST)
+    return text, _sign(signer, text.encode(), NS_MANIFEST, pq, pq_public)
 
 
 # ── the tunnel ──────────────────────────────────────────────────────
@@ -342,7 +407,10 @@ def release_plugin(arch: str, name: str) -> tuple[bytes, str, str]:
             descriptor = (sub / f'{name}.plugin.json').read_bytes()
             if len(descriptor) > 16 << 10:
                 break
-            return descriptor, (sub / f'{name}.plugin.sig').read_text()[:4096], signer
+            sig = (sub / f'{name}.plugin.sig').read_text()
+            if len(sig) > MAX_RELEASE_SIGNATURE:    # carried whole or not at all: a cut ML-DSA block would only be refused on the host
+                raise AgentError(f'the signature of the plugin {name} is over 16 KiB')
+            return descriptor, sig, signer
     raise AgentError(f'the release has no plugin {name} for {arch}')
 
 
@@ -407,7 +475,7 @@ def image_signature() -> str:
         text = Path(path).read_text()
     except OSError:
         raise AgentError(f'no signature of the agent image at {path}: the release has one beside the image, and STORAGEFORGE_AGENT_IMAGE_SIG names it') from None
-    if len(text) > 4096 or 'BEGIN SSH SIGNATURE' not in text:
+    if len(text) > MAX_RELEASE_SIGNATURE or 'BEGIN SSH SIGNATURE' not in text:
         raise AgentError(f'{path} is not an SSH signature')
     return text
 
@@ -553,7 +621,8 @@ def call(db: Database, host: str, op: str, *, timeout: int = 900, group_id: str 
                                  {'g': group_id, 'h': name, 'r': op, 'a': actor or actor_name(), 't': int(time.time())})
         try:
             with Vault(db, conn).unlock() as v:
-                rc, out, err = _send(v, conn, name, request(_signer(v), op, machine, **fields), timeout)
+                pq, pq_public = _pq_signer(v, conn, name)
+                rc, out, err = _send(v, conn, name, request(_signer(v), op, machine, pq=pq, pq_public=pq_public, **fields), timeout)
         except subprocess.TimeoutExpired:
             raise AgentError(f'{name} did not answer {op} in {timeout} seconds') from None
         try:
@@ -605,11 +674,13 @@ def install(db: Database, host: str, actor: str | None = None, install_podman: b
         image, image_sig, program = agent_image(), image_signature(), agentctl_program(host_arch(conn, name))
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = ensure_keys(v)
+            mldsa_pub = ensure_pq_key(v)
         try:
-            r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, accept_new_key), kind='agent', ref='setup', mode='apply',
-                           actor=actor, group_id=group_id, data=program)
+            r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, accept_new_key, mldsa_pub=mldsa_pub), kind='agent', ref='setup',
+                           mode='apply', actor=actor, group_id=group_id, data=program)
             if r['status'] != 'ok':
                 raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:])
+            record_pq(conn, name, r['output'], actor)
             return enroll_set_up(db, conn, name, row, actor, image, image_sig, install_podman=install_podman, group_id=group_id)
         except Exception as exc:
             _save(conn, name, actor, state='failed', detail=str(exc))
@@ -674,7 +745,8 @@ def apply(db: Database, host: str, plugins: list[tuple[bytes, str, str]], actor:
         conn.execute('UPDATE agents SET counter = counter + 1 WHERE host = :h', {'h': name})
         counter = conn.scalar('SELECT counter FROM agents WHERE host = :h', {'h': name})
         with Vault(db, conn).unlock() as v:
-            text, sig = manifest(_signer(v), row['fingerprint'], machine, counter, image, entries)
+            pq, pq_public = _pq_signer(v, conn, name)
+            text, sig = manifest(_signer(v), row['fingerprint'], machine, counter, image, entries, pq=pq, pq_public=pq_public)
         sent = [{'descriptor': descriptor.decode(), 'signature': s} for descriptor, s, _signer_kind in plugins]
         before = conn.all('SELECT host, fingerprint, counter, manifest, signature, plugins_json, updated_at FROM agent_deliveries WHERE host = :h', {'h': name})
         save_delivery(conn, name, row['fingerprint'], counter, text, sig, plugins, tunnel=tunnel is not None)
@@ -756,6 +828,7 @@ def remove(db: Database, host: str, actor: str | None = None, group_id: str | No
                 problems.append((r['output'] or '').strip()[-400:])
         else:
             problems.append('the host has no deploy access any more: the accounts and the sudoers line are still there')
+        pqsign.forget(conn, 'agent', name)
         if problems:
             _save(conn, name, actor, detail='removed here; on the host: ' + '; '.join(problems))
         return {'host': name, 'state': 'removed', 'problems': problems}

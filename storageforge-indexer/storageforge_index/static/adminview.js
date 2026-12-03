@@ -113,6 +113,11 @@ function renderAuditList() {
   if (!filtered.length) auditEl.replaceChildren(text('li', AD_STATE.entries.length ? 'No audit entries match the filter.' : 'No audit entries yet.', 'muted'));
 }
 
+// An ML-DSA-87 key (key type mldsa87) is the post-quantum twin of a signing key: it signs StorageForge's own signatures beside the
+// Ed25519 key and logs in nowhere, so it is listed with its fingerprint but offered for no install and no binding.
+const isSigningOnly = (k) => k.type === 'mldsa87';
+const keyKind = (k) => (isSigningOnly(k) ? 'ML-DSA-87 signing key (post-quantum, logs in nowhere)' : k.type);
+
 async function loadKeys(select) {
   $('#ad-generate-key').hidden = !can('keys.manage');
   const keysEl = $('#keys');
@@ -125,14 +130,15 @@ async function loadKeys(select) {
     const sel = $('#instkey');
     if (sel) {
       const keep = select || sel.value;
-      sel.replaceChildren(...keys.map((k) => new Option(`${k.name} · ${k.type}`, k.name)));
+      sel.replaceChildren(...keys.filter((k) => !isSigningOnly(k)).map((k) => new Option(`${k.name} · ${k.type}`, k.name)));
       if (keep) sel.value = keep;
     }
     keysEl.replaceChildren(...keys.map((k) => {
       const li = document.createElement('li');
-      const pub = text('code', k.public_key, 'pub');
+      // an ML-DSA-87 public key is 3.4 KB of base64: its start is shown, and Copy gives all of it
+      const pub = text('code', isSigningOnly(k) ? `${String(k.public_key || '').slice(0, 72)}…` : k.public_key, 'pub');
       li.append(
-        text('span', `${k.name} · ${k.type} · ${k.origin} · ${k.bindings} binding${k.bindings === 1 ? '' : 's'}`),
+        text('span', `${k.name} · ${keyKind(k)} · ${k.origin} · ${k.bindings} binding${k.bindings === 1 ? '' : 's'}`),
         text('span', k.fingerprint, 'm'),
         pub,
         button('Copy public key', async (ev) => {
@@ -147,7 +153,7 @@ async function loadKeys(select) {
     const bk = $('#bindkey');
     if (bk) {
       const bkeep = bk.value;
-      bk.replaceChildren(...keys.map((k) => new Option(`${k.name} · ${k.type}`, k.name)));
+      bk.replaceChildren(...keys.filter((k) => !isSigningOnly(k)).map((k) => new Option(`${k.name} · ${k.type}`, k.name)));
       if (bkeep) bk.value = bkeep;
     }
     if ($('#bindconsole')) {

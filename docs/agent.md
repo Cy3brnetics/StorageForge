@@ -347,6 +347,16 @@ STORAGEFORGE-AGENTCTL 1
 
 A request is acted on only when the controller pinned on that host signed it, for that machine, in the last ten minutes, with a nonce not used there before. The signature is checked before the request is parsed. The operations are `preflight`, `enroll`, `apply`, `start`, `stop`, `restart`, `status`, `remove`, `check`, `wipe`, `console-open` and `console-close`. None runs a command, reads a file or makes a mount that the caller chose (the console's two write one line, as an account the host's admin listed, in that account's `authorized_keys`), and a request with a field its operation does not take is refused. It exits 0 when done, 97 when refused with nothing changed, 1 when it failed part way.
 
+### The controller's signers: Ed25519 and ML-DSA-87
+
+Since 0.6.11 the controller signs requests and manifests with its agent signing key `storageforge-agent-signing` (Ed25519) and, for a host that pinned it, with its ML-DSA-87 twin `storageforge-agent-signing-mldsa87` as well: the ML-DSA block follows the SSH signature, in the same namespace (format in [Security: post-quantum signatures](security.md#post-quantum-signatures)). The whole signature is at most 16 KiB.
+
+- **The setup pins both** in `/etc/storageforge-agent/controller_signers`, an `ssh-ed25519` line and an `mldsa87` line for `storageforge-agentctl` and `storageforge-agent-manifest`, when the `storageforge-agentctl` it installs reads `mldsa87` lines. An older program gets the Ed25519 line alone, as before.
+- **Adding the ML-DSA line** to a host that pinned the Ed25519 key alone is not a change of controller and needs no accepting. Taking it away again, or pinning another ML-DSA key, is: the setup stops with exit 7 until the install is asked to accept a new controller key.
+- **The setup's last line says what was pinned**: `storageforge-agent-adopt <machine-id> ssh-ed25519 … mldsa87=<sha256 of the key>`. The install records it, and so does adopting a monitoring-only host from that line. From then on that host gets both signatures, and `storageforge-agentctl` there refuses a request or manifest without a good ML-DSA block.
+- **A host set up before** keeps getting the Ed25519 signature alone and is listed as *set the agent up again to get post-quantum signatures* (`sfagent.pq_flagged`). Installing the agent again pins the twin.
+- **Release signatures are carried whole.** A plugin's or the image's signature with the release key's ML-DSA block after its SSH signature reaches the host as it was made; one over 16 KiB is refused, never cut.
+
 ## The image
 
 ```sh
@@ -360,6 +370,7 @@ The programs are built in the container the key enclave is built in, pinned by d
 
 ```sh
 echo sha256:… > digest && ssh-keygen -Y sign -n storageforge-agent-image -f KEY digest     # digest.sig is what STORAGEFORGE_AGENT_IMAGE_SIG names
+python -m storageforge_index.pqsign sign --key KEY.mldsa87 --namespace storageforge-agent-image digest >> digest.sig   # once the release signers name an mldsa87 key
 ```
 
 **There is no release key in the repository yet.** `agent/release_signers` is empty until the owner adds the public half of the release key. Programs built from it as it is trust no release key: they run no official plugin, and no image but one signed by an operator's own key. `STORAGEFORGE_RELEASE_SIGNERS=FILE` at build time (`AGENT_RELEASE_SIGNERS` as a Docker build argument) compiles in another file, which is how the unit tests and the lab build with a key of their own.

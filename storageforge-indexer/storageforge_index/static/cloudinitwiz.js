@@ -36,7 +36,7 @@ async function ciData(force = false) {
   return CI.data;
 }
 async function ciVaultKeys() {          // the vault's key names for the key boxes; without keys.view they are typed by hand
-  if (CI.keys === null) { try { CI.keys = ((await getJSON('/api/keys')).keys || []).map((k) => k.name); } catch { CI.keys = []; } }
+  if (CI.keys === null) { try { CI.keys = ((await getJSON('/api/keys')).keys || []).filter((k) => k.type !== 'mldsa87').map((k) => k.name); } catch { CI.keys = []; } }
   return CI.keys;
 }
 

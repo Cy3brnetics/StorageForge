@@ -333,6 +333,24 @@ class EnclaveKey:
         return blob[4 + algo_len + 4:]
 
 
+class EnclaveMlDsaKey(EnclaveKey):
+    """An ML-DSA-87 key that stays in the enclave. sign_mldsa(M') gives what pqsign.LocalSigner gives: (signature, public key), raw."""
+
+    def public_key(self):
+        raise VaultError('an ML-DSA-87 key signs StorageForge\'s own signatures and nothing else')
+
+    def sign(self, data: bytes) -> bytes:
+        raise VaultError('an ML-DSA-87 key signs through pqsign, never as an SSH key')
+
+    def sign_mldsa(self, data: bytes) -> tuple[bytes, bytes]:
+        from . import pqsign
+        with _enclave.Enclave(self.address) as e:
+            sig, public = _asked(e.sign, self.row, data, 0, 'sign')
+        if public != pqsign.public_raw(self.row['public_key']):
+            raise VaultError('the key enclave signed with another key than this row\'s')
+        return sig, public
+
+
 class EnclaveMacKey:
     """The audit chain's MAC key, in the enclave: AuditLog asks for each MAC."""
 
@@ -634,7 +652,40 @@ class Vault:
                            'dn': dn, 'wd': wdek, 'kn': kn, 'ct': ct, 'now': int(time.time()), 'o': origin})
         return {'name': name, 'type': public.split()[0], 'fingerprint': fp, 'public_key': public_line}
 
+    def _generate_mldsa(self, name: str, comment: str | None) -> dict:
+        """An ML-DSA-87 key (pqsign.py): its 32-byte seed sealed as an SSH key's private half is, made inside the enclave when there
+        is one. It signs StorageForge's own signatures beside an Ed25519 key and logs in nowhere."""
+        from . import pqsign
+        kek = None if self.enclave else self._need_kek()
+        self._not_rotating()
+        uuid, comment = secrets.token_hex(16), comment or f'storageforge:{name}'
+        if self.enclave:
+            with _enclave.Enclave(self.enclave) as e:
+                made = self._guarded(e, e.generate, uuid, pqsign.KIND, comment)
+            public = pqsign.public_raw(made['public_key'])
+            dn, wdek, kn, ct = made['dek_nonce'], made['wrapped_dek'], made['key_nonce'], made['ciphertext']
+        else:
+            with SecretBuffer(pqsign.SEED_LEN) as seed, SecretBuffer(32) as dek:
+                seed.buf[:] = os.urandom(pqsign.SEED_LEN)
+                seed.length = pqsign.SEED_LEN
+                public = pqsign.LocalSigner.from_seed(seed.view()).public
+                dek.buf[:] = os.urandom(32)
+                dek.length = 32
+                dn, wdek = seal(kek, dek.view(), self._aad(uuid, 'dek'))
+                kn, ct = seal(dek.view(), seed.view(), self._aad(uuid, 'key'))
+        public_line = pqsign.public_line(public, comment)
+        fp = pqsign.fingerprint(public)
+        self._not_rotating()
+        self.conn.execute("""INSERT INTO ssh_keys (key_uuid, name, key_type, public_key, fingerprint, comment,
+                                 dek_nonce, wrapped_dek, key_nonce, ciphertext, created_at, origin)
+                             VALUES (:u, :n, :t, :p, :f, :c, :dn, :wd, :kn, :ct, :now, 'generated')""",
+                          {'u': uuid, 'n': name, 't': pqsign.KIND, 'p': public_line, 'f': fp, 'c': comment, 'dn': dn, 'wd': wdek, 'kn': kn,
+                           'ct': ct, 'now': int(time.time())})
+        return {'name': name, 'type': pqsign.KIND, 'fingerprint': fp, 'public_key': public_line}
+
     def generate_key(self, name: str, kind: str = 'ed25519', comment: str | None = None) -> dict:
+        if kind == 'mldsa87':
+            return self._generate_mldsa(name, comment)
         if self.enclave and kind == 'ed25519':
             # made inside: the private half is never in this process, not even once. (An RSA key is made here and imported.)
             self._not_rotating()
@@ -677,11 +728,13 @@ class Vault:
         """The key, to hand to runner.ephemeral_agent. With the enclave it is not decrypted at all: what comes back is the row and
         the enclave's address, and the agent socket asks the enclave for each signature. task: the kind of work it is for, which
         the enclave limits and counts apart (scan, deploy, console, device, access, rotate, git)."""
-        rows = self.conn.all("""SELECT key_uuid, dek_nonce, wrapped_dek, key_nonce, ciphertext, public_key FROM ssh_keys
+        rows = self.conn.all("""SELECT key_uuid, dek_nonce, wrapped_dek, key_nonce, ciphertext, public_key, key_type FROM ssh_keys
                                 WHERE key_id = :k AND disabled_at IS NULL""", {'k': key_id})
         if not rows:
             raise VaultError(f'key {key_id} is missing or disabled')
-        uuid, dn, wd, kn, ct, public = rows[0]
+        uuid, dn, wd, kn, ct, public, key_type = rows[0]
+        if key_type == 'mldsa87' and task != 'sign':      # its seed is no SSH key: no agent socket is ever served from it
+            raise VaultError('an ML-DSA-87 key signs StorageForge\'s own signatures and logs in nowhere')
         if self.enclave:
             return EnclaveKey(self.enclave, {'key_uuid': uuid, 'dek_nonce': self._blob(dn), 'wrapped_dek': self._blob(wd), 'key_nonce': self._blob(kn),
                                              'ciphertext': self._blob(ct), 'public_key': public}, task)
@@ -694,9 +747,16 @@ class Vault:
         EnclaveKey as is, which signs inside it, else the key loaded from the decrypted buffer, which is wiped before this returns.
         Either has public_key() and sign(data). The caller looks the key up by name and says which key is missing."""
         buf = self.decrypt_key(key_id, 'sign')
+        mldsa = self.conn.scalar('SELECT key_type FROM ssh_keys WHERE key_id = :k', {'k': key_id}) == 'mldsa87'
         if isinstance(buf, EnclaveKey):
-            return buf
+            return EnclaveMlDsaKey(buf.address, buf.row, buf.task) if mldsa else buf
         try:
+            if mldsa:           # an ML-DSA-87 key (pqsign.py): its seed, which LocalSigner expands; sign_mldsa as the enclave's
+                from .pqsign import LocalSigner, PQSignError
+                try:
+                    return LocalSigner.from_seed(buf.view())
+                except PQSignError:
+                    raise VaultError(f'key {key_id} is not an ML-DSA-87 seed') from None
             return serialization.load_ssh_private_key(bytes(buf.view()), None)
         finally:
             buf.wipe()
@@ -904,6 +964,8 @@ class Vault:
         from .sshcerts import CA_KEY
         if key_name == CA_KEY:
             raise VaultError('the SSH CA signs certificates and logs in nowhere: bind another key')
+        if self.conn.scalar('SELECT key_type FROM ssh_keys WHERE key_id = :k', {'k': kid}) == 'mldsa87':
+            raise VaultError('an ML-DSA-87 key signs StorageForge\'s own signatures and logs in nowhere: bind an SSH key')
         bad = set(actions.split(',')) - {'scan', 'checksum', 'deploy', 'console'}
         if bad:
             raise VaultError(f'unknown action(s): {", ".join(sorted(bad))}; allowed: scan, checksum, deploy, console')

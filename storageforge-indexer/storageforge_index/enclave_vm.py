@@ -94,7 +94,10 @@ def image_digest(folder, arch_name: str | None = None) -> str:
 
 def image_signed(folder, signers, name: str = 'storageforge') -> None:
     """The image's SHA256SUMS is signed by `name` of the allowed-signers file `signers`, in the enclave's own namespace: the
-    signature enclave/image/sign.sh makes with the release key. Raises EnclaveVMError where it is not, or cannot be checked."""
+    signature enclave/image/sign.sh makes with the release key. Where the file names an mldsa87 key for the namespace, the ML-DSA-87
+    block after the SSH signature is required too (pqsign.py; `python -m storageforge_index.pqsign sign` makes it). Raises
+    EnclaveVMError where it is not, or cannot be checked."""
+    from . import pqsign
     folder = Path(folder)
     sig, sums = folder / 'SHA256SUMS.sig', folder / 'SHA256SUMS'
     if not shutil.which('ssh-keygen'):
@@ -102,12 +105,15 @@ def image_signed(folder, signers, name: str = 'storageforge') -> None:
     if not sig.is_file() or not Path(signers).is_file():
         raise EnclaveVMError(f'the enclave image is not signed ({sig} is missing)' if not sig.is_file() else f'{SIGNERS_ENV} names {signers}, which is not there')
     try:
-        with open(sums, 'rb') as f:
-            done = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(signers), '-I', name, '-n', SIGN_NAMESPACE, '-s', str(sig)], stdin=f, capture_output=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        text = sig.read_bytes()[:pqsign.MAX_TEXT + 1].decode('ascii')
+        data = sums.read_bytes()
+        allowed = Path(signers).read_text()
+    except (OSError, UnicodeError) as exc:
         raise EnclaveVMError(f'the enclave image\'s signature could not be checked: {exc}') from None
-    if done.returncode != 0:
-        raise EnclaveVMError(f'the enclave image is not signed by {name} of {signers}: it is not started')
+    try:
+        pqsign.verify(data, text, allowed, SIGN_NAMESPACE, principal=name)
+    except pqsign.PQSignError as exc:
+        raise EnclaveVMError(f'the enclave image is not signed by {name} of {signers} ({exc}): it is not started') from None
 
 
 def vmm() -> str:

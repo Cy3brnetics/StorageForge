@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import alerts, changes, deploy, server, sfcontroller, sfnet, sfnetwork, steps_infra, users, vault
+from storageforge_index import alerts, changes, deploy, pqsign, server, sfcontroller, sfnet, sfnetwork, steps_infra, users, vault
 from test_sfnet import key
 
 PW = 'correct horse battery staple 9'
@@ -98,7 +98,9 @@ printf '%s\\n' "$*" >> {sysctl_log}
             v.init()
             with v.unlock():
                 sign_pub, _ = deploy.ensure_keys(v)
-                rec1 = sfnetwork.sign_directory(self.conn, deploy._signer(v), sign_pub, ttl=600, now=1000, actor='gabe')
+                pq_pub = deploy.ensure_pq_key(v)        # the directory is signed with the ML-DSA-87 twin as well (pqsign.py)
+                pq = pqsign.twin_signer(v, deploy.SIGNING_KEY)
+                rec1 = sfnetwork.sign_directory(self.conn, deploy._signer(v), sign_pub, pq=pq, pq_public=pq_pub, ttl=600, now=1000, actor='gabe')
                 self.assertEqual(rec1['directory']['seq'], 1)
                 self.assertEqual(rec1['directory']['head']['endpoint'], '[2001:db8::10]:51903')
 
@@ -115,7 +117,7 @@ printf '%s\\n' "$*" >> {sysctl_log}
                     sfnet.verify_directory(rec1['directory_json'], rec1['signature'], [sign_pub], min_seq=1, now=2000)
 
                 # Monotonic sequence rollback rejected once seq 2 is known
-                rec2 = sfnetwork.sign_directory(self.conn, deploy._signer(v), sign_pub, ttl=600, now=1200, actor='gabe')
+                rec2 = sfnetwork.sign_directory(self.conn, deploy._signer(v), sign_pub, pq=pq, pq_public=pq_pub, ttl=600, now=1200, actor='gabe')
                 self.assertEqual(rec2['directory']['seq'], 2)
                 with self.assertRaisesRegex(sfnet.NetworkError, 'stale'):
                     sfnet.verify_directory(rec1['directory_json'], rec1['signature'], [sign_pub], min_seq=2, now=1200)
