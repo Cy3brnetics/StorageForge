@@ -1,5 +1,5 @@
-"""The agent's plugins past the first four, taken from what the receiver stored, on agentingest's background thread (roadmap section
-11.4; docs/agent.md). Each reading is handed to the module for its plugin and kind, under the host the receiver stored it under (from
+"""The agent's readings past the heartbeat and the logs, taken from what the receiver stored, on agentingest's background thread
+(roadmap section 11.4; docs/agent.md). Each reading is handed to the module for its plugin and kind, under the host the receiver stored it under (from
 the key that signed the batch, never one a reading names), then deleted: what was made of it is kept in that module's tables.
 
     take(db, now)        the readings waiting, oldest first, at most RECORDS_PER_TICK: {plugin: readings taken}
@@ -12,7 +12,7 @@ import json
 import sqlite3
 import time
 
-from . import agentaction, agentdisks, agentfiles, agentscan, errlog
+from . import agentaction, agentdisks, agentfiles, agentnetwork, agentscan, agentwatch, errlog
 
 
 def _sentinel_events(conn, host: str, body: dict, at: int) -> int:
@@ -23,16 +23,9 @@ def _sentinel_events(conn, host: str, body: dict, at: int) -> int:
     return ingest_events(conn, host, '\n'.join(lines), 'agent')
 
 
-def _no_address_drop(target: str):
-    """No part of the controller can drop a client address yet, so an agreed drop is recorded as failed rather than done:
-    the audit row must not claim an action was carried out when nothing happened."""
-    raise RuntimeError(f'no address-drop performer is configured, {target} was not dropped')
-
-
 def take_tripwire(conn, host: str, body: dict, at: int) -> int:
-    """Shadow-copy tripwire readings pushed from a Windows agent (sections 11.2 & 11.4).
-    Records the alarm under the key's host as an agent claim and routes any wider drop through agentaction.tripwire_drop
-    (pinned address only, independent witness required)."""
+    """Shadow-copy tripwire readings pushed from a Windows agent (sections 11.2 & 11.4): the alarm, recorded under the key's host as an
+    agent claim. The drop it asks for is drop_after_tripwire's, once this reading's transaction is over."""
     reason = agentaction.detect_shadow_copy_tamper(body)
     if not reason:
         return 0
@@ -41,9 +34,37 @@ def take_tripwire(conn, host: str, body: dict, at: int) -> int:
     summary = f'{host}: Windows shadow-copy tripwire ({reason})'
     detail = f'reason={reason}; command={cmd}' if cmd else f'reason={reason}'
     record_event(conn, host, 'shadow_copy_tripwire', summary, detail, via='agent', occurred=at)
-    fp = conn.scalar('SELECT fingerprint FROM agents WHERE host = :h', {'h': host})
-    agentaction.tripwire_drop(conn, host, fp, body, perform=_no_address_drop, now=at)
     return 1
+
+
+def drop_after_tripwire(db, conn, host: str, body: dict, at: int):
+    """The drop a tripwire asks for, through agentaction.tripwire_drop: the reporter's pinned address only, done only when an independent
+    witness agrees, and then dropped on every share host by the brake (agentaction.drop_client). After the reading's transaction,
+    since the brake reaches each share host over SSH and must not hold the database meanwhile."""
+    if not agentaction.detect_shadow_copy_tamper(body):
+        return None
+    fp = conn.scalar('SELECT fingerprint FROM agents WHERE host = :h', {'h': host})
+    why = f'shadow-copy tripwire on {host}'
+    try:
+        return agentaction.tripwire_drop(conn, host, fp, body, perform=lambda target: agentaction.drop_client(db, conn, target, why), now=at)
+    except agentaction.Refused:      # no pinned address: tripwire_drop recorded the refusal
+        return None
+
+
+def freeze_after_changes(db, conn, host: str, body: dict, at: int):
+    """A burst of modifications under a share the host serves (agentfiles.burst_shares) asks for that share to be frozen, through the gate
+    (agentaction.freeze_share): done by the brake only when an independent witness agrees, such as a decoy under that share, and
+    otherwise held for a person. Asked once per share while the burst goes on."""
+    out = []
+    for burst in agentfiles.burst_shares(conn, host, at):
+        target = burst['share']
+        if agentaction.asked_lately(conn, host, 'freeze-share', target, at):
+            continue
+        fp = conn.scalar('SELECT fingerprint FROM agents WHERE host = :h', {'h': host})
+        why = f'ransomware signs under {target} on {host}'
+        out.append(agentaction.freeze_share(conn, host, fp, target, named={k: str(burst[k]) for k in ('process', 'user', 'count')},
+                                            perform=lambda path: agentaction.freeze_path(db, conn, host, path, why), now=at))
+    return out
 
 
 def take_toolbox_status(conn, host: str, body: dict, at: int) -> int:
@@ -85,12 +106,19 @@ def _takers() -> dict:
     return {('disks', 'smart'): agentdisks.take_smart, ('disks', 'errors'): agentdisks.take_errors,
             ('files', 'changes'): agentfiles.take_changes, ('files', 'reads'): agentfiles.take_reads, ('files', 'watching'): agentfiles.take_watching,
             ('scan', 'inventory'): agentscan.take_inventory, ('sentinel', 'events'): _sentinel_events,
-            ('tripwire', 'shadow_copy'): take_tripwire, ('toolbox', 'status'): take_toolbox_status}
+            ('tripwire', 'shadow_copy'): take_tripwire, ('toolbox', 'status'): take_toolbox_status,
+            ('health', 'health'): agentwatch.take_health, ('health', 'ssh'): agentwatch.take_ssh,
+            ('network', 'traffic'): agentnetwork.take_traffic, ('network', 'shares'): agentnetwork.take_shares}
+
+
+def _afterwards() -> dict:
+    """What a reading causes beyond the controller's own tables, run once its transaction is over: each reaches hosts over SSH."""
+    return {('tripwire', 'shadow_copy'): drop_after_tripwire, ('files', 'changes'): freeze_after_changes}
 
 
 def take(db: Database, now: float | None = None) -> dict:
     now = int(now or time.time())
-    takers = _takers()
+    takers, after = _takers(), _afterwards()
     plugins = sorted({p for p, _k in takers})
     conn = db.connect()
     out: dict[str, int] = {}
@@ -124,6 +152,11 @@ def take(db: Database, now: float | None = None) -> dict:
                     deferred.add(stream)  # later readings from this plugin wait for the failed one
             else:
                 out[plugin] = out.get(plugin, 0) + 1
+                if (plugin, kind) in after:
+                    try:
+                        after[(plugin, kind)](db, conn, host, body, int(received_at or now))
+                    except Exception:
+                        errlog.trace()
     finally:
         conn.close()
     return out
@@ -131,7 +164,7 @@ def take(db: Database, now: float | None = None) -> dict:
 
 def problems(conn, now: float | None = None) -> dict:
     out = {}
-    for module in (agentdisks, agentfiles, agentscan):
+    for module in (agentdisks, agentfiles, agentscan, agentnetwork):
         try:
             out.update(module.problems(conn, now))
         except Exception:

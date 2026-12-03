@@ -35,7 +35,8 @@ function agentLine(a) {
   const cls = a.state === 'running' ? 'st-ok' : a.state === 'wiped' || a.state === 'failed' ? 'st-failed' : 'muted';
   const mode = a.mode === 'monitoring' ? 'monitoring only: no change plans, deploys, Moves, sends, clone, holds or quarantine; the console turns SSH on for one session' : 'beside SSH';
   return sfNode('p', {}, sfNode('b', {}, a.host), ' · ', sfNode('span', { class: cls }, a.state), ` · ${mode}`,
-    a.runtime ? ` · ${a.runtime}` : '', a.fingerprint ? sfNode('span', { class: 'muted small' }, ` · ${a.fingerprint}`) : null);
+    a.runtime ? ` · ${a.runtime}` : '', a.fingerprint ? sfNode('span', { class: 'muted small' }, ` · ${a.fingerprint}`) : null,
+    a.detail ? sfNode('span', { class: a.state === 'failed' || a.state === 'wiped' ? 'st-failed small' : 'muted small' }, ` · ${a.detail}`) : null);
 }
 
 function agentMonitoringForm() {
@@ -103,44 +104,200 @@ function agentMonitoringSetup(host) {
   return sfNode('details', { class: 'stack' }, ...kids);
 }
 
+// The states sfagent.switch can turn off and sfagent.start_install sets up from. A wiped host takes an admin as well (roadmap 11.3).
+const AGENT_UNENROLLED = ['on', 'needs-podman', 'failed', 'removed'];
+const AGENT_POLL_MS = window.SF_AGENT_POLL_MS || 2000;            // a test may make it shorter
+const AGENT_POLL_MAX = 900;                                       // half an hour at 2 s: an install that pulls an image or Podman takes minutes
+
+async function agentSwitch(host, on) {
+  try {
+    const got = await (await api(`/api/agents/${encodeURIComponent(host)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: on }) })).json();
+    notify(on ? `${got.host}: agent switched on. Install it from its line under Agents.` : `${got.host}: agent switched off.`);
+  } catch (err) { notify(err.message, 'error'); }
+  await loadAgents();
+}
+
+/* The two choices an install takes, asked before anything reaches the host: whether Podman may be installed where no runtime is, and
+   whether the host may take a controller key other than the one it pinned. Resolves to the body to post, or null when cancelled. */
+function agentInstallDialog(a) {
+  return new Promise((resolve) => {
+    const id = `sf-dlg-${++sfSeq}`;
+    let answer = null;
+    const podman = sfNode('input', { type: 'checkbox' });
+    const accept = sfNode('input', { type: 'checkbox' });
+    podman.checked = a.state === 'needs-podman';
+    const no = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, 'Cancel');
+    const form = sfNode('form', { method: 'dialog' },
+      sfNode('h2', { id }, `Install the agent on ${a.host}?`),
+      sfNode('p', {}, 'The setup runs as a signed deploy through the host\'s deploy access, then the agent is enrolled and its key pinned here.'),
+      a.state === 'wiped' ? sfNode('p', { class: 'st-failed' }, 'The agent on this host was wiped. Look at the host before enrolling one there again.') : null,
+      a.detail ? sfNode('p', { class: 'muted small' }, a.detail) : null,
+      sfNode('label', { class: 'check' }, podman, 'Install Podman first if the host has no container runtime (with its own package manager; the agent then runs under it without root)'),
+      sfNode('label', { class: 'check' }, accept, 'Accept a new controller key on the host (it pinned another one: only when you know why it changed)'),
+      sfNode('div', { class: 'sf-actions' }, no, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, 'Install')));
+    const dlg = sfModal(form, id);
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      answer = { install_podman: podman.checked, accept_new_key: accept.checked };
+      dlg.close();
+    });
+    no.addEventListener('click', () => dlg.close());
+    dlg.addEventListener('close', () => resolve(answer));
+  });
+}
+
+/* An install runs as a background job (sfagent.start_install), and its end is the agent's new state: start_install puts the host back
+   to 'on', and install leaves it running, needs-podman or failed. Polled from /api/agents, which everyone who sees this list may read. */
+async function agentFollowInstall(host, gid) {
+  for (let i = 0; i < AGENT_POLL_MAX; i++) {
+    await new Promise((r) => setTimeout(r, AGENT_POLL_MS));
+    let a;
+    try { a = ((await getJSON('/api/agents')).agents || []).find((x) => x.host === host); } catch { continue; }    // one lost answer ends nothing
+    if (!a || a.state === 'on') continue;
+    const bad = a.state !== 'running';
+    notify(`${host}: install ${bad ? 'stopped' : 'finished'}: ${a.state}${a.detail ? `. ${a.detail}` : ''}`, bad ? 'error' : 'info');
+    await loadAgents();
+    return a;
+  }
+  notify(`${host}: the install (job group ${gid}) is still running. Its runs are listed on the Deploy page.`);
+  return null;
+}
+
+async function agentInstall(a) {
+  const body = await agentInstallDialog(a);
+  if (!body) return;
+  try {
+    const r = await (await postJSON(`/api/agents/${encodeURIComponent(a.host)}/install`, body)).json();
+    notify(`${r.host}: install started (job group ${r.group_id}).`);
+    await loadAgents();
+    await agentFollowInstall(r.host, r.group_id);
+  } catch (err) { notify(err.message, 'error'); }
+}
+
+/* What a lifecycle verb answered, in words. status and check answer with no state of their own (sfagent.lifecycle, agentguard.check),
+   so each has its own sentence; a key that does not match, a check that found something, and a check that wiped the agent are errors. */
+function agentVerbResult(host, verb, r) {
+  if (verb === 'status') {
+    const bits = [r.running ? 'running' : 'not running', r.key_matches ? 'its key matches the pinned one' : 'its key does NOT match the pinned one'];
+    if (!r.enrolled_there) bits.push('the host says it is not enrolled');
+    return { text: `${host}: status: ${bits.join(', ')}.`, bad: !r.running || !r.key_matches || !r.enrolled_there, findings: [] };
+  }
+  if (verb === 'check') {
+    const findings = (r.findings || []).map((f) => (typeof f === 'string' ? f : JSON.stringify(f)));
+    if (!r.checked) return { text: `${host}: not checked: ${r.why || 'no reason given'}`, bad: true, findings };
+    if (r.clean) return { text: `${host}: check: clean.`, bad: false, findings };
+    return { text: `${host}: check: ${findings.length} finding(s)${r.wiped ? '; the agent was wiped' : ''}.`, bad: true, findings };
+  }
+  return { text: `${host}: ${verb}: ${r.state}`, bad: false, findings: [] };
+}
+
+const AGENT_SAID = {};          // the last answer to Status or Check per host, kept under its line when the list is drawn again
+
+function agentSaid(said) {
+  return [sfNode('p', { class: said.bad ? 'st-failed small' : 'muted small' }, said.text),
+    ...(said.findings.length ? [sfNode('details', { open: true }, sfNode('summary', {}, 'Findings'), sfNode('ul', {}, ...said.findings.map((f) => sfNode('li', {}, f))))] : [])];
+}
+
 function agentLifecycle(a) {
   if (!can('keys.manage')) return null;
   const enc = encodeURIComponent(a.host);
+  const result = sfNode('div', { class: 'stack' }, ...(AGENT_SAID[a.host] ? agentSaid(AGENT_SAID[a.host]) : []));
   const runOp = async (verb) => {
     try {
       const r = await (await postJSON(`/api/agents/${enc}/${verb}`, {})).json();
-      notify(`${a.host}: ${verb} → ${r.state || (r.ok ? 'ok' : 'done')}`);
-      await loadAgents();
+      const said = agentVerbResult(a.host, verb, r);
+      notify(said.text, said.bad ? 'error' : 'info');
+      if (verb === 'status' || verb === 'check') AGENT_SAID[a.host] = said;
+      result.replaceChildren(...agentSaid(said));
+      if (verb !== 'status') await loadAgents();
     } catch (err) { notify(err.message, 'error'); }
   };
   const btns = [];
-  if (a.mode !== 'monitoring' && (a.state === 'pending' || a.state === 'failed' || a.state === 'wiped')) {
-    btns.push(button('Install / Enroll', async () => {
+  const installable = a.mode !== 'monitoring' && (AGENT_UNENROLLED.includes(a.state) || (a.state === 'wiped' && can('agent.privilege')));
+  if (installable) btns.push(button(a.state === 'wiped' ? 'Enroll again' : 'Install', () => agentInstall(a), 'btn pri sm'));
+  if (a.state === 'stopped') btns.push(button('Start', () => runOp('start'), 'btn sm'));
+  if (a.state === 'running') {
+    btns.push(button('Restart', () => runOp('restart'), 'btn ghost sm'));
+    btns.push(button('Stop', () => runOp('stop'), 'btn ghost sm'));
+  }
+  if (['running', 'stopped', 'failed'].includes(a.state) && a.fingerprint) btns.push(button('Status', () => runOp('status'), 'btn ghost sm'));
+  if (a.state === 'running' || a.state === 'stopped') btns.push(button('Check', () => runOp('check'), 'btn ghost sm'));
+  if (a.mode !== 'monitoring' && AGENT_UNENROLLED.includes(a.state)) btns.push(button('Switch off', () => agentSwitch(a.host, false), 'btn ghost sm'));
+  if (a.state !== 'removed') {
+    btns.push(button('Remove', async () => {
+      if (!(await confirmDialog({ title: `Remove the agent on ${a.host}?`, confirm: 'Remove', danger: true,
+        body: 'Forgets its pinned key here, then stops and removes the agent, its accounts and its sudoers line on the host.' }))) return;
       try {
-        const r = await (await postJSON(`/api/agents/${enc}/install`, {})).json();
-        notify(`${a.host}: ${r.state || 'installed'}`);
+        const r = await (await api(`/api/agents/${enc}`, { method: 'DELETE' })).json();
+        const problems = r.problems || [];
+        if (problems.length) notify(`${a.host}: removed here, with problems on the host: ${problems.join('; ')}`, 'error');
+        else notify(`${a.host}: agent removed.`);
         await loadAgents();
       } catch (err) { notify(err.message, 'error'); }
-    }, 'btn pri sm'));
+    }, 'btn ghost sm danger'));
   }
-  if (a.state === 'running' || a.state === 'stopped') {
-    if (a.state === 'stopped') btns.push(button('Start', () => runOp('start'), 'btn sm'));
-    if (a.state === 'running') {
-      btns.push(button('Restart', () => runOp('restart'), 'btn ghost sm'));
-      btns.push(button('Stop', () => runOp('stop'), 'btn ghost sm'));
-    }
-    btns.push(button('Status', () => runOp('status'), 'btn ghost sm'));
-    btns.push(button('Check', () => runOp('check'), 'btn ghost sm'));
-  }
-  btns.push(button('Remove', async () => {
-    if (!(await confirmDialog({ title: `Remove agent on ${a.host}?`, confirm: 'Remove', danger: true, body: 'Stops and removes the StorageForge agent from this host.' }))) return;
-    try {
-      await api(`/api/agents/${enc}`, { method: 'DELETE' });
-      notify(`${a.host}: agent removed.`);
-      await loadAgents();
-    } catch (err) { notify(err.message, 'error'); }
-  }, 'btn ghost sm danger'));
-  return sfNode('div', { class: 'row wrap' }, ...btns);
+  return sfNode('div', { class: 'stack' }, sfNode('div', { class: 'row wrap' }, ...btns), result);
+}
+
+const AGENT_PEER_COUNTS = ['batches', 'records', 'gaps', 'lost', 'repeats', 'malformed', 'over_quota'];
+
+function agentPeerLine(peer) {
+  if (!peer.heard) return sfNode('p', { class: 'muted small' }, 'The receiver has not heard from this agent.');
+  const warn = (peer.gaps || 0) > 0 || (peer.lost || 0) > 0;
+  return sfNode('p', { class: warn ? 'st-failed small' : 'muted small' }, 'Last heard ', timeEl(peer.last_seen),
+    ` · ${AGENT_PEER_COUNTS.map((k) => `${k.replace('_', ' ')} ${peer[k] || 0}`).join(' · ')}`, peer.version ? ` · version ${peer.version}` : '');
+}
+
+function agentTable(heads, rows) {
+  return sfNode('table', { class: 'tbl small' }, sfNode('thead', {}, sfNode('tr', {}, ...heads.map((h) => sfNode('th', {}, h)))),
+    sfNode('tbody', {}, ...rows.map((cells) => sfNode('tr', {}, ...cells.map((c) => sfNode('td', {}, c))))));
+}
+
+function agentDisks(disks) {
+  return agentTable(['Disk', 'Model', 'SMART', 'Temp', 'I/O errors', 'SSH scan', 'Read'], disks.map((d) => {
+    const h = d.health || {};
+    return [d.dev, h.model || '', h.smart || d.error || '', h.temp != null ? `${h.temp} °C` : '', d.ioerr != null ? String(d.ioerr) : '',
+      (d.scan || {}).smart || '', timeEl(d.at)];
+  }));
+}
+
+function agentFiles(files) {
+  return agentTable(['When', 'Action', 'Path', 'By'], files.slice(0, 30).map((f) => [timeEl(f.at), f.action, f.path,
+    `${f.process || ''}${f.user ? ` as ${f.user}` : ''}${f.hand_edit ? ' (managed file)' : ''}`]));
+}
+
+function agentWatching(w) {
+  const kids = [sfNode('p', { class: 'small' }, `Watching ${(w.filesystems || []).map((f) => f.target).join(', ') || 'nothing'}`)];
+  if ((w.refused || []).length) kids.push(sfNode('p', { class: 'st-failed small' }, `Refused: ${w.refused.map((r) => `${r.target} (${r.why})`).join('; ')}`));
+  if (w.error) kids.push(sfNode('p', { class: 'st-failed small' }, `Error: ${w.error}`));
+  return kids;
+}
+
+function agentGrants(grants) {
+  return sfNode('ul', {}, ...grants.map((g) => sfNode('li', {}, timeEl(g.opened_at), ` · ${g.opened_by} as ${g.user} · `,
+    g.closed_at ? sfNode('span', {}, 'closed ', timeEl(g.closed_at)) : sfNode('span', { class: 'st-failed' }, 'open'),
+    g.detail ? ` · ${g.detail}` : '')));
+}
+
+function agentHealth(h) {
+  const r = h.reading || {};
+  const mem = r.memory || {};
+  const bits = [];
+  if (r.load) bits.push(`load ${r.load.join(' ')}`);
+  if (mem.MemTotal && mem.MemAvailable != null) bits.push(`memory ${Math.round(100 - (100 * mem.MemAvailable) / mem.MemTotal)}% used`);
+  if (r.cpu_busy_pct != null) bits.push(`CPU ${r.cpu_busy_pct}% busy`);
+  for (const m of r.md || []) bits.push(`${m.name} ${m.level} ${m.degraded ? 'DEGRADED' : m.state}`);
+  for (const z of r.zfs || []) bits.push(`pool ${z.pool} ${z.state}`);
+  if (r.uptime != null) bits.push(`up ${Math.floor(r.uptime / 86400)} day(s)`);
+  if (h.ssh) bits.push(`listening on ${h.ssh.listening.join(', ') || 'no port'}${h.ssh.process ? '' : ', no sshd process'}`);
+  return [sfNode('p', { class: 'small' }, 'Read ', timeEl(h.at), bits.length ? ` · ${bits.join(' · ')}` : ''),
+    ...(h.problems || []).map((p) => sfNode('p', { class: 'st-failed small' }, p))];
+}
+
+function agentShares(s) {
+  const rows = (s.clients || []).map((c) => [c.protocol, c.client, c.share || '', timeEl(c.first_seen)]);
+  return [sfNode('p', { class: 'small' }, 'Read ', timeEl(s.at)), rows.length ? agentTable(['Protocol', 'Client', 'Share', 'First seen'], rows) : sfNode('p', { class: 'muted small' }, 'No clients on the shares.')];
 }
 
 function agentRecords(host) {
@@ -148,21 +305,29 @@ function agentRecords(host) {
   const refresh = button('Load recent records', async () => {
     try {
       const data = await getJSON(`/api/agents/${encodeURIComponent(host)}/records?limit=30`);
+      const section = (title, ...kids) => [sfNode('h4', {}, title), ...kids];
+      const kids = [sfNode('p', { class: 'muted small' }, `Everything below is ${data.label}: the host's claim, not a measurement.`)];
+      if (data.peer) kids.push(agentPeerLine(data.peer));
+      if (data.health) kids.push(...section('Health', ...agentHealth(data.health)));
+      if (data.shares) kids.push(...section('Share clients', ...agentShares(data.shares)));
+      if ((data.disks || []).length) kids.push(...section('Disks', agentDisks(data.disks)));
+      const watching = (data.files_state || {}).watching;
+      if (watching) kids.push(...section('Files plugin', ...agentWatching(watching)));
+      if ((data.files || []).length) kids.push(...section('Recent file events', agentFiles(data.files)));
+      if (data.inventory) {
+        kids.push(...section('Inventory', sfNode('p', { class: 'small' }, 'Sent ', timeEl(data.inventory.received_at),
+          ` · ${(data.inventory.sections || []).length} section(s): ${(data.inventory.sections || []).join(', ')}`,
+          (data.inventory.compared || {}).differs ? ` · differs from the SSH scan: ${data.inventory.compared.differs.join('; ')}` : '')));
+      }
+      if ((data.console_grants || []).length) kids.push(...section('Console sessions', agentGrants(data.console_grants)));
+      const actions = (data.actions || []).map((action) => sfNode('li', {},
+        timeEl(action.at), ` · ${action.action} · ${action.outcome}`, action.target ? ` · ${action.target}` : '', action.detail ? ` · ${action.detail}` : ''));
+      if (actions.length) kids.push(...section('Recent actions', sfNode('ul', {}, ...actions)));
       const records = (data.records || []).map((record) => sfNode('details', {},
         sfNode('summary', {}, `${record.plugin} · ${record.kind} · `, timeEl(record.received_at)),
         sfNode('pre', {}, JSON.stringify(record.body, null, 2))));
-      const actions = (data.actions || []).map((action) => sfNode('li', {},
-        timeEl(action.at), ` · ${action.action} · ${action.outcome}`, action.detail ? ` · ${action.detail}` : ''));
-      const summaryBits = [];
-      if (data.peer) summaryBits.push(`peer seen ${data.peer.last_seen_at ? fmtTime(data.peer.last_seen_at) : 'never'}`);
-      if ((data.disks || []).length) summaryBits.push(`${data.disks.length} disk reading(s)`);
-      if ((data.files || []).length) summaryBits.push(`${data.files.length} file event(s)`);
-      if (data.files_state && Object.keys(data.files_state).length) summaryBits.push(`files watcher: ${data.files_state.state || 'active'}`);
-      if (data.inventory) summaryBits.push('agent inventory present');
-      panel.replaceChildren(
-        sfNode('p', { class: 'muted small' }, data.label, summaryBits.length ? ` · ${summaryBits.join(' · ')}` : ''),
-        ...(records.length ? records : [sfNode('p', {}, 'No records received.')]),
-        ...(actions.length ? [sfNode('h4', {}, 'Recent actions'), sfNode('ul', {}, ...actions)] : []));
+      kids.push(...section('Readings waiting to be taken', ...(records.length ? records : [sfNode('p', {}, 'No records received.')])));
+      panel.replaceChildren(...kids);
     } catch (err) { panel.replaceChildren(sfNode('p', { class: 'st-failed' }, err.message)); }
   }, 'btn ghost sm');
   return sfNode('details', { class: 'stack' }, sfNode('summary', {}, 'Agent records'), refresh, panel);
@@ -195,13 +360,7 @@ async function loadAgents() {
     kids.push(sfNode('details', { class: 'stack' }, sfNode('summary', {}, `SSH hosts with agent off (${offHosts.length})`),
       sfNode('ul', { class: 'list' }, ...offHosts.map((a) => sfNode('li', { class: 'row wrap' },
         sfNode('b', {}, a.host), sfNode('span', { class: 'muted small' }, 'off'),
-        button('Enable', async () => {
-          try {
-            await api(`/api/agents/${encodeURIComponent(a.host)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: true }) });
-            notify(`${a.host}: agent enabled. Click Install / Enroll to deploy it.`);
-            await loadAgents();
-          } catch (err) { notify(err.message, 'error'); }
-        }, 'btn ghost sm'))))));
+        button('Switch on', () => agentSwitch(a.host, true), 'btn ghost sm'))))));
   }
   if (!(d.plugins || []).length) kids.push(sfNode('p', { class: 'muted small' }, 'This server offers no signed plugins: the release key\'s holder signs them (agent/plugins.sh sign).'));
   box.replaceChildren(...kids);

@@ -21,6 +21,12 @@ host through a person.
         agent-ssh-down:HOST         the agent's health plugin says nothing listens on the host's SSH port: the agent still reports while
                                     SSH is down (roadmap 11.2, "either one fails alone")
         log-gap:HOST                numbers missing from the journal lines the agent pushed: lines deleted on the host, or never sent
+        agent-md-degraded:HOST:MD   the health plugin says an md array is degraded
+        agent-zfs:HOST:POOL         the health plugin says a ZFS pool is not ONLINE, beside what the SSH scan last read of it
+        agent-memory:HOST           the health plugin says the host is short of memory: pressure, or little left available
+
+The health plugin's readings are taken (take_health, take_ssh, from agentplugins) into the newest reading per host, health(conn, host),
+which is what the host's agent panel shows and what these notifications are made of.
 
 An agent with the heartbeat plugin is silent after BEAT_SILENT_SECS rather than SILENT_SECS, and agentingest wakes the notification
 center the moment one goes silent.
@@ -28,6 +34,7 @@ center the moment one goes silent.
 from __future__ import annotations
 
 import json
+import re
 import time
 
 from . import agentaction
@@ -37,6 +44,10 @@ from .when import moment
 SILENT_SECS = 300            # five beats missed
 BEAT_SILENT_SECS = 30        # three beats of the heartbeat plugin missed
 HEALTH_FRESH_SECS = 300      # a health reading older than this says nothing about now
+HEALTH_KEY = 'agent.health'  # settings key prefix: the newest health reading of each host, as health() returns it
+MEMORY_PRESSURE = 20.0       # percent of the last ten seconds some task waited for memory: past this the host is short of it
+MEMORY_LEFT = 0.05           # or less than this share of its memory is available
+ZFS_BAD = ('FAULTED', 'UNAVAIL', 'SUSPENDED', 'REMOVED')     # a pool that serves nothing; DEGRADED still serves, one fault from this
 GAP_SECS = 86400
 RECENT_SECS = 86400
 LABEL = 'reported by agent'      # the one definition: agentdisks, agentfiles, agentscan and agentmonitor take it from here
@@ -109,16 +120,141 @@ def silent_beats(conn: Conn, now: float | None = None) -> list[str]:
     return sorted(host for host, last_seen in rows if host in beating and last_seen and now - last_seen > BEAT_SILENT_SECS)
 
 
-def ssh_said(conn: Conn, host: str, now: float | None = None) -> dict | None:
-    """What the host's agent last said of SSH, from its health plugin, if it said it recently: {'process', 'listening', 'read'}."""
-    now = int(now or time.time())
-    rows = conn.all("""SELECT kind, body_json FROM agent_records WHERE host = :h AND plugin = 'health' AND kind IN ('health', 'ssh') AND received_at >= :t
-                       ORDER BY record_id DESC LIMIT 1""", {'h': host, 't': now - HEALTH_FRESH_SECS})
-    if not rows:
+def _num(v, lo=0.0, hi=1e18):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi else None
+
+
+def _word(v, n=64):
+    return str(v)[:n] if isinstance(v, (str, int)) and not isinstance(v, bool) else ''
+
+
+def _ssh_reading(v) -> dict | None:
+    if not isinstance(v, dict) or not isinstance(v.get('listening'), list):
         return None
-    body = _loads(rows[0][1]) or {}
-    said = body.get('ssh') if rows[0][0] == 'health' else body
-    return said if isinstance(said, dict) and isinstance(said.get('listening'), list) else None
+    return {'process': v.get('process') is True, 'listening': sorted({p for p in v['listening'][:256] if isinstance(p, int) and 0 < p < 65536}),
+            'read': v.get('read') is not False}
+
+
+def _health_reading(body: dict) -> dict:
+    """The health plugin's reading in the shapes plugin-health.rs sends, each field checked; what is not its shape is left out."""
+    load = body.get('load')
+    mem = body.get('memory') if isinstance(body.get('memory'), dict) else {}
+    pressure = body.get('pressure') if isinstance(body.get('pressure'), dict) else {}
+    lists = {k: body.get(k)[:256] if isinstance(body.get(k), list) else [] for k in ('md', 'zfs', 'btrfs', 'disks')}
+    return {
+        'load': [_num(x) for x in load] if isinstance(load, list) and len(load) == 3 and all(_num(x) is not None for x in load) else None,
+        'memory': {k: _num(mem.get(k)) for k in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree') if _num(mem.get(k)) is not None},
+        'pressure': {k: _num(pressure.get(k), 0, 100) for k in ('cpu', 'memory', 'io')},
+        'md': [{'name': _word(m.get('name')), 'state': _word(m.get('state')), 'level': _word(m.get('level')), 'degraded': m.get('degraded') is True,
+                'action': _word(m.get('action')) or None, 'progress_pct': _num(m.get('progress_pct'), 0, 100)}
+               for m in lists['md'] if isinstance(m, dict) and m.get('name')],
+        'zfs': [{'pool': _word(z.get('pool'), 256), 'state': _word(z.get('state')).upper()} for z in lists['zfs'] if isinstance(z, dict) and z.get('pool')],
+        'btrfs': [{'uuid': _word(b.get('uuid')), 'label': _word(b.get('label'), 256), 'allocated': _num(b.get('allocated')), 'used': _num(b.get('used'))}
+                  for b in lists['btrfs'] if isinstance(b, dict)],
+        'disks': [{'name': _word(d.get('name')), 'reads': _num(d.get('reads')), 'writes': _num(d.get('writes')),
+                   'read_ms_per_io': _num(d.get('read_ms_per_io')), 'write_ms_per_io': _num(d.get('write_ms_per_io')),
+                   'busy_pct': _num(d.get('busy_pct'), 0, 1000)} for d in lists['disks'] if isinstance(d, dict)],
+        'uptime': _num(body.get('uptime')),
+        'cpu_busy_pct': _num(body.get('cpu_busy_pct'), 0, 100),
+    }
+
+
+def _health_saved(conn: Conn, host: str) -> dict:
+    from .alerts import get_setting
+    got = get_setting(conn, f'{HEALTH_KEY}:{host}')
+    return got if isinstance(got, dict) else {}
+
+
+def _health_save(conn: Conn, host: str, value: dict):
+    from .alerts import set_setting
+    set_setting(conn, f'{HEALTH_KEY}:{host}', value, 'agent')
+
+
+def take_health(conn: Conn, host: str, body: dict, at: int) -> int:
+    """A health reading: kept as the host's newest, with the SSH part it carries. An older reading than the one kept is not taken."""
+    saved = _health_saved(conn, host)
+    if (saved.get('at') or 0) > at:
+        return 0
+    ssh = _ssh_reading(body.get('ssh'))
+    _health_save(conn, host, saved | {'at': at, 'reading': _health_reading(body), **({'ssh': ssh, 'ssh_at': at} if ssh else {})})
+    return 1
+
+
+def take_ssh(conn: Conn, host: str, body: dict, at: int) -> int:
+    """The SSH part alone, which the plugin sends between health readings when it changed."""
+    saved = _health_saved(conn, host)
+    ssh = _ssh_reading(body)
+    if not ssh or (saved.get('ssh_at') or 0) > at:
+        return 0
+    _health_save(conn, host, saved | {'ssh': ssh, 'ssh_at': at})
+    return 1
+
+
+def _ssh_pools(conn: Conn, host: str) -> dict:
+    """{pool: state} as the SSH scan's zpool status last read them."""
+    inv = _loads(conn.scalar('SELECT inventory_json FROM hosts WHERE hostname = :h', {'h': host}) or '') or {}
+    text = inv.get('zpool_status') if isinstance(inv, dict) else None
+    return dict(re.findall(r'pool:\s*(\S+)\s*\n\s*state:\s*(\S+)', text)) if isinstance(text, str) else {}
+
+
+def health_problems(conn: Conn, host: str, now: float | None = None) -> dict:
+    """What the host's newest health reading says is wrong, if it is fresh: {key: (kind, host, title, text, level)}."""
+    now = int(now or time.time())
+    saved = _health_saved(conn, host)
+    r = saved.get('reading') or {}
+    if not r or now - (saved.get('at') or 0) > HEALTH_FRESH_SECS:
+        return {}
+    out = {}
+    for m in r.get('md') or []:
+        if m.get('degraded'):
+            doing = f'; {m["action"]} at {m["progress_pct"]}%' if m.get('action') and m.get('progress_pct') is not None else ''
+            out[f'agent-md-degraded:{host}:{m["name"]}'] = ('agent-md-degraded', host, f'md array {m["name"]} on {host} is degraded',
+                                                             f'{LABEL}: {m["level"] or "an array"} running with a member missing{doing}. '
+                                                             'The SSH scan does not read md state: look on the host (cat /proc/mdstat)', 'crit')
+    ssh_pools = _ssh_pools(conn, host)
+    for z in r.get('zfs') or []:
+        if z.get('state') and z['state'] != 'ONLINE':
+            theirs = ssh_pools.get(z['pool'])
+            said = (f'the SSH scan last read it {theirs} too' if theirs == z['state'] else
+                    f'the SSH scan last read it {theirs}: the two disagree' if theirs else 'the SSH scan has no reading of it')
+            out[f'agent-zfs:{host}:{z["pool"]}'] = ('agent-zfs', host, f'ZFS pool {z["pool"]} on {host} is {z["state"]}',
+                                                    f'{LABEL}: {z["state"]}; {said}', 'crit' if z['state'] in ZFS_BAD else 'warn')
+    mem, waited = r.get('memory') or {}, (r.get('pressure') or {}).get('memory')
+    total, avail = mem.get('MemTotal'), mem.get('MemAvailable')
+    short = total and avail is not None and avail < total * MEMORY_LEFT
+    if short or (waited is not None and waited >= MEMORY_PRESSURE):
+        bits = ([f'{avail * 100 / total:.1f}% of its memory available'] if total and avail is not None else []) + \
+               ([f'tasks waited for memory {waited}% of the last ten seconds'] if waited is not None else [])
+        out[f'agent-memory:{host}'] = ('agent-memory', host, f'{host} is short of memory', f'{LABEL}: {", ".join(bits)}', 'warn')
+    return out
+
+
+def health(conn: Conn, host: str, now: float | None = None) -> dict | None:
+    """The host's newest health reading, labelled as the agent's claim, with what is wrong in it; None when it sent none."""
+    saved = _health_saved(conn, host)
+    if not saved.get('reading') and not saved.get('ssh'):
+        return None
+    found = health_problems(conn, host, now)
+    return {'at': saved.get('at'), 'reading': saved.get('reading'), 'ssh': saved.get('ssh'), 'ssh_at': saved.get('ssh_at'), 'label': LABEL,
+            'problems': [f'{title}: {text}' for _k, _h, title, text, _l in found.values()]}
+
+
+def ssh_said(conn: Conn, host: str, now: float | None = None) -> dict | None:
+    """What the host's agent last said of SSH, from its health plugin, if it said it recently: {'process', 'listening', 'read'}. A reading
+    still waiting in agent_records, or the one take_health and take_ssh kept, whichever came last."""
+    now = int(now or time.time())
+    rows = conn.all("""SELECT kind, body_json, received_at FROM agent_records
+                       WHERE host = :h AND plugin = 'health' AND kind IN ('health', 'ssh') AND received_at >= :t
+                       ORDER BY record_id DESC LIMIT 1""", {'h': host, 't': now - HEALTH_FRESH_SECS})
+    saved = _health_saved(conn, host)
+    kept_at = saved.get('ssh_at') or 0
+    if rows and (rows[0][2] or 0) >= kept_at:
+        body = _loads(rows[0][1]) or {}
+        said = body.get('ssh') if rows[0][0] == 'health' else body
+        return said if isinstance(said, dict) and isinstance(said.get('listening'), list) else None
+    if saved.get('ssh') and now - kept_at <= HEALTH_FRESH_SECS:
+        return saved['ssh']
+    return None
 
 
 def problems(conn: Conn, now: float | None = None) -> dict:
@@ -137,6 +273,7 @@ def problems(conn: Conn, now: float | None = None) -> dict:
             why = f'nothing listens on port {port}' + ('' if said.get('process') else ', and no sshd process runs')
             out[f'agent-ssh-down:{host}'] = ('agent-ssh-down', host, f'The agent on {host} says SSH is down',
                                              f'{LABEL}: {why}. Scans, deploys and the console go over SSH and will fail until it is back; the agent goes on reporting', 'warn')
+        out.update(health_problems(conn, host, now))
     for host, gaps, gap_at in conn.all('SELECT host, seq_gaps, seq_gap_at FROM host_log_status WHERE seq_gap_at >= :t', {'t': now - GAP_SECS}):
         out[f'log-gap:{host}'] = ('log-gap', host, f'Lines are missing from the journal of {host}',
                                   f'{int(gaps or 0)} numbered line(s) of the journal its agent pushed never came, the last on '

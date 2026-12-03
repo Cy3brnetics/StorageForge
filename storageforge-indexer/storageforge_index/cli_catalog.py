@@ -7,7 +7,7 @@ GROUPS = {
     'Planning and transfers': 'moves tasks shares plan deploy jobs blueprint clone schedule',
     'Infrastructure': 'docker git vm cloudinit sfnet site remote platforms',
     'Security and access': 'clamav access rotate vault user audit',
-    'Monitoring': 'log hostlogs healthcheck',
+    'Monitoring': 'agent log hostlogs healthcheck',
     'Controller maintenance': 'backup config restore reset prune migrate serve',
 }
 

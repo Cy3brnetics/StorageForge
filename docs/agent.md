@@ -38,7 +38,34 @@ The agent is off for every host. Nothing on this page happens to a host until so
 
 6. **Plugins.** `POST /api/agents/<host>/plugins` with the names of plugins of the release. A plugin that declares any privilege on the host takes an admin: the `agent.privilege` permission, as well as `keys.manage` and a fresh password.
 
-Keys → Agents lists the hosts that run the agent, in which mode, and lets someone with `keys.manage` choose each one's plugins; the files plugin is shown there as root on the host in effect, and ticking it asks again. Switching the agent on, installing and adopting have no page yet: the routes are in the [API reference](api-reference.md#the-agent).
+Keys → Agents lists the hosts that run the agent, in which mode, and lets someone with `keys.manage` choose each one's plugins; the files plugin is shown there as root on the host in effect, and ticking it asks again. The rest of the lifecycle is there too, each control only in the states where the route takes it:
+
+| Control | Offered when | What it does |
+| :--- | :--- | :--- |
+| Switch on | the host's agent is off (the list of SSH hosts with the agent off) | `PUT /api/agents/<host>` `{"enabled": true}` |
+| Install | `on`, `needs-podman`, `failed` or `removed`, on a host with deploy access | asks two questions first: whether Podman may be installed where the host has no runtime (ticked already for `needs-podman`), and whether the host may take a controller key other than the one it pinned. Then `POST /api/agents/<host>/install`; the page says the job started and follows it until the agent's state says how it ended: `running`, or `needs-podman` or `failed` with the reason |
+| Enroll again | `wiped`, shown only to an admin (`agent.privilege`) | the same install, after a wipe (roadmap 11.3) |
+| Switch off | `on`, `needs-podman`, `failed` or `removed` | `PUT /api/agents/<host>` `{"enabled": false}`. Refused while an agent is enrolled: remove it first |
+| Start, Stop, Restart | `stopped`; `running` | the verb, through `storageforge-agentctl` |
+| Status | `running`, `stopped` or `failed`, with a key pinned | asks the host whether the agent runs and whether its key is the pinned one, and says so; a key that does not match is shown as an error |
+| Check | `running` or `stopped` | the check from outside, now. Says clean, or lists its findings under the host's line and that the agent was wiped, or why it could not check |
+| Remove | every state but `removed` | `DELETE /api/agents/<host>`, after a confirmation. What could not be undone on the host (a container left, no deploy access any more) is shown as an error |
+
+Agent records, for anyone with `hosts.view`, shows what the host's agent reported, labelled as its claim: when the receiver last heard from it and its count of batches, records, gaps, lost, repeated, malformed and over-quota batches (in red when any were missing), the newest health reading and what is wrong in it, who is on the shares, the disks with SMART and the SSH scan's word beside it, the files plugin's watched and refused filesystems and recent file events, the scan plugin's inventory, the console sessions opened on the host (who, as which account, when opened and closed, and why), and the actions its reports asked for.
+
+The same lifecycle from a shell, each in the audit log under the shell's user, refused for the same reasons as the routes (they share `sfagent.install_precheck`):
+
+```bash
+storageforge-index agent list
+storageforge-index agent on|off HOST
+storageforge-index agent install HOST [--install-podman] [--accept-new-key] [--after-wipe]   # waits for the install; exit 1 unless it ends running
+storageforge-index agent start|stop|restart HOST
+storageforge-index agent status HOST     # exit 1 when it is not running, or its key is not the pinned one
+storageforge-index agent check HOST      # exit 1 when it found anything (and wiped the agent) or could not check
+storageforge-index agent remove HOST     # exit 1 when something was left on the host
+```
+
+A refusal exits 2. Enrolling an agent again on a host whose agent was wiped takes `--after-wipe`, as it takes `agent.privilege` on the web.
 
 `POST /api/agents/<host>/stop`, `start`, `restart` and `status`, and `DELETE /api/agents/<host>`, do what they say. A stopped agent stays stopped: its restart policy is taken off first, and under Podman its container is removed, because Podman starts containers with a restart policy again at boot. Removing forgets the pinned key on the controller first, then takes the container, the key, both accounts, the sudoers line and the program off the host.
 
@@ -134,8 +161,8 @@ Built from the same Cargo workspace (`src/bin/plugin-*.rs`). `agent/plugins.sh l
 | :--- | :--- | :--- |
 | `heartbeat` | nothing | `beat` every 10 seconds. While the tunnel is down beats wait in the outbox with their own times, so afterwards the controller sees the agent was alive and cut off. While it is up, its silence is a notification within seconds |
 | `logs` | `/etc/machine-id`, `/run/log/journal`, `/var/log/journal` read-only; the `systemd-journal` group | `lines`: the journal as it is written, read from the journal files themselves (regular or compact, zstd or LZ4), up to 200 lines a reading, with the fields a scan collects (never `_CMDLINE`) and journalctl's own cursor, so a line pushed and the same line scanned are one. Debug lines are left out and said, so they are not taken for lines deleted on the host. See [host logs](web-ui.md) |
-| `health` | `/proc` and `/sys` read-only; the host's process table | `health` every minute: CPU, load, memory, pressure, disk latency and how busy each disk is, md arrays with their rebuilds, ZFS pool states, btrfs allocation, uptime. `ssh` within ten seconds of a change: whether sshd runs and the ports the host listens on, so the agent says when SSH is down |
-| `network` | the host's network | `shares` within five seconds of a change and every minute: who is connected to SMB (139, 445) and NFS (2049), who came and who went. `traffic` every minute: each interface's counters and rates |
+| `health` | `/proc` and `/sys` read-only; the host's process table | `health` every minute: CPU, load, memory, pressure, disk latency and how busy each disk is, md arrays with their rebuilds, ZFS pool states, btrfs allocation, uptime. `ssh` within ten seconds of a change: whether sshd runs and the ports the host listens on, so the agent says when SSH is down. The controller keeps the newest reading of each host (Agent records shows it) and, while it is fresh, notifies of a degraded md array, a ZFS pool that is not `ONLINE` (beside what the SSH scan's `zpool status` last said of that pool), and a host short of memory (tasks waiting for memory 20% of the time, or under 5% of it available) |
+| `network` | the host's network | `shares` within five seconds of a change and every minute: who is connected to SMB (139, 445) and NFS (2049), who came and who went. `traffic` every minute: each interface's counters and rates. The controller puts the counters into the same traffic history a reading over SSH fills (kept only while traffic monitoring is on), keeps each host's current share clients (Agent records shows them), and notifies for a day of a client address the host had not had on its shares before; the clients there at the first reading are where counting begins |
 | `disks` | the whole disks read-only, `SYS_RAWIO`, `/sys`, the journal folders and `/etc/machine-id` read-only, the `systemd-journal` group | `smart` at start and hourly: each disk's health, asked of the disk itself with the ioctls smartctl uses (ATA pass-through, the NVMe health log) and written in the shape `smartctl -j -a` prints, so the controller reads it with the SSH collector's own parser (PF-04) and compares the two. `errors` as they happen: the kernel's count of a disk's failed commands, md's errors per member, and the kernel's lines that say a disk failed |
 | `files` | **root on the host in effect:** `SYS_ADMIN`, `SYS_PTRACE`, `DAC_READ_SEARCH`, the host's process table, `/proc` read-only | `changes` every five seconds: each file created, written, moved or deleted on the host's local filesystems, with the process and account that did it, and its size and time where it is still there. `reads` every minute: files read per account and the folders they were in. `watching`: which filesystems it watches and which it could not. See [The files plugin](#the-files-plugin-root-in-effect) |
 | `scan` | the host's root, `/proc` and `/sys` read-only, the process table; no capability | `inventory` at start and every fifteen minutes: the read-only scan it carries, in parts. See [Scans carried in the plugin](#scans-carried-in-the-plugin) |
@@ -285,7 +312,11 @@ A check that cannot run (the host unreachable) wipes nothing: not being able to 
 An agent's word causes an action through one road only (`agentaction.py`), and that road holds the roadmap's two rules (11.2):
 
 - **Its actions affect only itself.** A report acts by itself only on the agent that sent it: the host the receiver stored it under, from the key, whatever the message names. Only protective actions are allowed by themselves, and today there is one: an agent that says it wiped itself is revoked and stopped. What a lying agent gains from that it could have had by stopping. What a report names (another host, an address) is kept beside it as its claim and never chosen as a target.
-- **Anything wider needs a second witness.** An action that would touch another host or client (a share frozen, a client dropped from every share) is taken only when an independent source agrees about the same target, recently: a scan over SSH, a decoy hit, or the share host's own sentinel. Never the reporter's own sentinel, and never another agent. Without one it is held, and a person is told. No such action is built yet; the shadow-copy tripwire (Windows, 0.5.14) and the share freeze will go through it.
+- **Anything wider needs a second witness.** An action that would touch another host or client (a share frozen, a client dropped from every share) is taken only when an independent source agrees about the same target, recently: a scan over SSH, a decoy hit, or the share host's own sentinel. Never the reporter's own sentinel, and never another agent. Without one it is held, and a person is told. Two such actions are built, and both are carried out by the [brake](security.md), the program a person pulls by hand:
+  - **The shadow-copy tripwire** (Windows): the reporting client's address as pinned at enrollment (never one the report names) is dropped on every host whose last scan found an NFS or SMB share, with the brake's quarantine.
+  - **The share freeze:** a burst of modifications (the files plugin's ransomware signs) under a share the host serves asks for that share to be frozen, which the brake does by making its filesystem read-only. A decoy file under that share, tripped, is a witness for it. A burst outside every share asks nothing, and one burst is one request, however long it goes on.
+
+  The action is recorded as done only when the brake reported its step ok on every host it was run on; otherwise it is failed, with what each host said. Both run after the reading that asked for them is stored, on the receiver's background thread, which waits for the brake (up to three minutes a host).
 
 Every action caused, held or refused is a row of `agent_actions`, shown with the host's records.
 
@@ -400,7 +431,7 @@ Stated here so that nobody takes more from the above than is there.
 - **The tunnel is not built for LXC, Incus or Proxmox VE** (an unprivileged container there has no network of its own for it yet), nor for hosts without systemd (the firewall rule could not be loaded again at boot before the container starts) or without `nft`. The agent runs there and reports nothing, with the reason.
 - **The egress rule is matched on the agent's bridge and on `sfagent`'s uid,** not on the container's cgroup as the roadmap says. A process that is not `sfagent` and is put on the bridge by hand is held by it; one of `sfagent`'s outside the container is held too, which is as meant.
 - **On SQLite the receiver has no database role.** It runs as its own process with an authorizer on its connection; if the process itself were taken over it could open the file without one. The role boundary is PostgreSQL's. In the Docker setup the receiver runs as the web app's user and shares its data volume, so its key file is readable by the web app.
-- **An agent's report causes its own wipe, and two protective actions aimed at the reporter:** the shadow-copy tripwire (`agentaction.tripwire_drop`) and the share freeze (`freeze_share`). Both go through the gate, act only on the reporter's enrollment-pinned address, and need an independent witness. Built, not lab-tested.
+- **An agent's report causes its own wipe, and two wider actions:** the shadow-copy tripwire drops the reporter's enrollment-pinned address on every share host, and a burst of modifications under a share freezes it. Both go through the gate, need an independent witness, and are carried out by the brake. A pinned address that is a name rather than an IP address cannot be dropped, and the action says so as failed. Built, not lab-tested.
 - **The logs plugin reads systemd's journal only.** OpenRC hosts' log files are not read yet, and a field compressed with xz (which systemd has not written by default for years) is read with bounded memory and output. The scan stops asking for a host's lines while its agent pushes and asks again ten minutes after pushing stops.
 - **Health does not read the capacity of filesystems other than btrfs, nor a ZFS scrub's progress**, which /proc and /sys do not show. Scans over SSH read those.
 - **A heartbeat that stops wakes the notification center within seconds**, and the alert itself is pushed at once; the other agent notifications come at its tick, every five minutes.
@@ -408,7 +439,7 @@ Stated here so that nobody takes more from the above than is there.
 - **The agent's state folder has no size limit.**
 - **Under Podman without root there is no memory or process limit** on the container, since not every host lets a user set one.
 - **`cargo audit` and `cargo deny` do not run in CI.** The workspace's `Cargo.lock` is scanned by Trivy in the enclave job.
-- **Windows** has a native `StorageForgeAgent` service for monitoring only, managed over OpenSSH for Windows, with the same signed manifests and plugin descriptors. Built, not lab-tested: no Windows host has run it.
+- **Windows is not offered.** A native `StorageForgeAgent` service for monitoring only is written on the agent's side (`agent/src/windows.rs`), but registering, setting up or adopting a Windows host is refused until a Windows build of the agent is shipped: the controller does not deliver `storageforge-agent.exe`, and its setup script has yet to take the agent's one lockdown (`windows.rs`'s `Match User` block). There is no fallback to the Linux program, and the script adds its key to `administrators_authorized_keys` without dropping the keys already there.
 
 ## Building and testing
 

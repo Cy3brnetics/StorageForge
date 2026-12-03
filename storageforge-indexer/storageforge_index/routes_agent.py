@@ -13,7 +13,7 @@ import json
 from flask import jsonify, request
 from flask_login import current_user, login_required
 
-from . import agentaction, agentdisks, agentfiles, agentguard, agentmonitor, agentscan, agentwatch, deploy, sfagent
+from . import agentaction, agentconsole, agentdisks, agentfiles, agentguard, agentmonitor, agentnetwork, agentscan, agentwatch, deploy, sfagent
 
 
 def register(web, ctx):
@@ -50,20 +50,13 @@ def register(web, ctx):
     def api_agent_install(host):
         b = json_body()
         name = deploy.canonical(conn(), host)
-        row = sfagent.get(conn(), name)
         try:      # what can be refused without touching the host is refused here, where the answer is seen at once
-            if not row or not row['enabled']:
-                raise sfagent.AgentError(f'the agent is switched off for {name}: switch it on for this host first')
-            if (row['state'] == 'wiped' or row.get('wiped_at')) and 'agent.privilege' not in current_user.permissions:
+            sfagent.install_precheck(conn(), name, after_wipe_ok='agent.privilege' in current_user.permissions)
+        except sfagent.AgentError as exc:
+            if exc.code == 'privilege':
                 # only an admin enrolls an agent again where one was wiped (roadmap 11.3)
                 core.audit(conn(), actor(), 'agent.install', 'denied', name, {'after_wipe': True})
-                return jsonify(error=f'the agent on {name} was wiped: enrolling one there again takes agent.privilege, which admins hold', code='privilege'), 403
-            if not deploy.ready(conn(), name):
-                raise sfagent.AgentError(f'{name} has no deploy access yet, and the agent is set up through it: set up deploy access first')
-            sfagent.agent_image()
-            sfagent.image_signature()
-            sfagent.agentctl_program(sfagent.host_arch(conn(), name))
-        except sfagent.AgentError as exc:
+                return jsonify(error=str(exc), code='privilege'), 403
             return refused(exc)
         gid = sfagent.start_install(db, name, actor(), install_podman=b.get('install_podman') is True, accept_new_key=b.get('accept_new_key') is True)
         return jsonify(host=name, group_id=gid), 202
@@ -155,7 +148,9 @@ def register(web, ctx):
         return jsonify(host=name, label=agentwatch.LABEL, peer=agentwatch.peer(conn(), name),
                        records=agentwatch.records(conn(), name, plugin=plugin, limit=request.args.get('limit', 100, type=int)),
                        actions=agentaction.recent(conn(), name, 20), disks=agentdisks.disks(conn(), name), files=agentfiles.recent(conn(), name, 100),
-                       files_state=agentfiles.state(conn(), name), inventory=agentscan.view(conn(), name))
+                       files_state=agentfiles.state(conn(), name), inventory=agentscan.view(conn(), name),
+                       health=agentwatch.health(conn(), name), shares=agentnetwork.view(conn(), name),
+                       console_grants=agentconsole.recent(conn(), name))
 
     @web.post('/api/agents/<host>/plugins')
     @login_required

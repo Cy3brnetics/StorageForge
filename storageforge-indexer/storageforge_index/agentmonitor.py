@@ -64,7 +64,10 @@ def host_os(conn, host: str) -> str:
 
 
 def windows_setup_script(signing_pub: str, login_pub: str, program_sha256: str, program_size: int) -> str:
-    """PowerShell setup script for a native Windows service monitoring-only agent managed over OpenSSH for Windows."""
+    """PowerShell setup script for a native Windows service monitoring-only agent managed over OpenSSH for Windows. Nothing offers it
+    while NO_WINDOWS stands (register, setup and adopt refuse a Windows host). Before that is lifted it still needs: storageforge-agent.exe
+    delivered and checked as storageforge-agentctl.exe is, and one lockdown, agent/src/windows.rs openssh_match_block's, in place of the
+    restrict,command line below. What it does already: it adds its key to administrators_authorized_keys and keeps every key there."""
     lines = [
         '# Run from an elevated Administrator PowerShell prompt on the Windows host:',
         '#   powershell -ExecutionPolicy Bypass -File .\\storageforge-agent-setup.ps1 .\\storageforge-agentctl.exe',
@@ -81,10 +84,13 @@ def windows_setup_script(signing_pub: str, login_pub: str, program_sha256: str, 
         r'New-Item -ItemType Directory -Force -Path $ProgDir, "$DataDir\etc", "$DataDir\manifest", "$DataDir\state", "$ProgDir\plugins" | Out-Null',
         r'Copy-Item -Force -LiteralPath $AgentCtlExe -Destination "$ProgDir\storageforge-agentctl.exe"',
         'icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null',
-        f'$SignerLine = "controller namespaces=`"storageforge-agentctl,storageforge-agent-manifest`" {signing_pub.strip()}"',
+        f"$SignerLine = '{sfagent.signers_line(signing_pub)}'",
         r'Set-Content -Path "$DataDir\etc\controller_signers" -Value $SignerLine -Encoding Ascii',
         r'$AuthLine = "restrict,command=`"C:\\Program Files\\StorageForge\\Agent\\storageforge-agentctl.exe`" ' + login_pub.strip() + '"',
-        r'Set-Content -Path "C:\ProgramData\ssh\administrators_authorized_keys" -Value $AuthLine -Encoding Ascii',
+        # added after the keys already there, once: Set-Content would drop every other administrator's key
+        r'$AuthFile = "C:\ProgramData\ssh\administrators_authorized_keys"',
+        r'$Have = if (Test-Path -LiteralPath $AuthFile) { @(Get-Content -LiteralPath $AuthFile) } else { @() }',
+        r'if ($Have -notcontains $AuthLine) { Add-Content -LiteralPath $AuthFile -Value $AuthLine -Encoding Ascii }',
         'icacls "C:\\ProgramData\\ssh\\administrators_authorized_keys" /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null',
         r'$BinPath = "`"C:\Program Files\StorageForge\Agent\storageforge-agent.exe`" run --etc `"C:\ProgramData\StorageForge\Agent\etc`" --manifest `"C:\ProgramData\StorageForge\Agent\manifest`" --state `"C:\ProgramData\StorageForge\Agent\state`""',
         'if (Get-Service -Name StorageForgeAgent -ErrorAction SilentlyContinue) { Stop-Service -Name StorageForgeAgent -Force -ErrorAction SilentlyContinue }',
@@ -121,18 +127,20 @@ def register(conn, name: str, address: str, port: int, arch: str, actor: str, os
 
 
 def _windows_agentctl(arch: str) -> bytes:
-    """Finds storageforge-agentctl.exe for Windows when present, falling back to sfagent.agentctl_program."""
+    """storageforge-agentctl.exe for Windows, from STORAGEFORGE_AGENT_DIR/ARCH. There is no fallback: the Linux program is no Windows
+    executable, and a setup that checked its size and hash would only fail on the host."""
     import os
     from pathlib import Path
+    if arch not in ('x86_64', 'aarch64'):
+        raise MonitoringError('the agent is built for x86_64 and arm64')
     folder = os.environ.get('STORAGEFORGE_AGENT_DIR', '').strip()
-    if folder:
-        exe = Path(folder) / arch / 'storageforge-agentctl.exe'
-        if exe.is_file():
-            data = exe.read_bytes()
-            if data.startswith(b'MZ') and len(data) <= 32 * 1024 * 1024:
-                return data
-            raise sfagent.AgentError(f'{exe} is not a Windows executable')
-    return sfagent.agentctl_program(arch)
+    exe = Path(folder) / arch / 'storageforge-agentctl.exe' if folder else None
+    if not exe or not exe.is_file():
+        raise MonitoringError(f'no storageforge-agentctl.exe for {arch} in STORAGEFORGE_AGENT_DIR')
+    data = exe.read_bytes()
+    if not data.startswith(b'MZ') or len(data) > 32 * 1024 * 1024:
+        raise MonitoringError(f'{exe} is not a Windows executable')
+    return data
 
 
 def setup(db: Database, name: str) -> dict:
@@ -144,19 +152,11 @@ def setup(db: Database, name: str) -> dict:
         if host_os(conn, name) == 'windows':
             raise MonitoringError(NO_WINDOWS)
         arch = sfagent.host_arch(conn, name)
-        os_family = host_os(conn, name)
-        program = _windows_agentctl(arch) if os_family == 'windows' else sfagent.agentctl_program(arch)
+        program = sfagent.agentctl_program(arch)
         from .vault import Vault
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = sfagent.ensure_keys(v)
         sha = hashlib.sha256(program).hexdigest()
-        if os_family == 'windows':
-            return {'host': name, 'platform': 'windows', 'service': 'StorageForgeAgent',
-                    'script': windows_setup_script(signing_pub, login_pub, sha, len(program)),
-                    'arch': arch, 'program_sha256': sha, 'program_size': len(program),
-                    'how': 'Native Windows service (not a container), monitoring only, managed over OpenSSH for Windows. '
-                           'Run the PowerShell script as Administrator, compare C:\\ProgramData\\ssh\\ssh_host_ed25519_key.pub, '
-                           'and paste the storageforge-agent-adopt line here.'}
         return {'host': name, 'platform': 'linux', 'script': sfagent.setup_script(signing_pub, login_pub, program), 'arch': arch,
                 'program_sha256': sha, 'program_size': len(program),
                 'how': 'Copy storageforge-agentctl and this script to the host, then as root: bash storageforge-agent-setup.sh ./storageforge-agentctl. '

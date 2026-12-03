@@ -16,8 +16,11 @@ is the one road by which a report causes an action, and it holds two rules:
   recently. An agent never witnesses for itself, and another agent's report is not a witness either. Without one the action is not
   taken: it is held, and a person is told (agentwatch.problems, `agent-held:HOST`).
 
-No wider action exists yet: wait—see WIDER below: the shadow-copy tripwire and the share freeze (sections 11.4 and 9) go
-through `wider` (`tripwire_drop` and `freeze_share`). Every call here, done, held or refused, is a row of agent_actions.
+Two wider actions exist (WIDER below), and both go through `wider`: the shadow-copy tripwire drops the reporting client's pinned address
+on every host that serves a share (`tripwire_drop`, carried out by `drop_client`), and a burst of modifications under a share freezes
+that share's filesystem on its host (`freeze_share`, carried out by `freeze_path`). Both performers are the brake (security.brake), the
+same program a person pulls by hand, and a step it did not report ok is a failure, never a 'done'. Without a performer an action
+fails: no caller can get a 'done' row for something nothing did. Every call here, done, held, failed or refused, is a row of agent_actions.
 """
 from __future__ import annotations
 
@@ -40,6 +43,8 @@ WIDER = {
 WITNESS_SOURCES = ('scan', 'decoy', 'sentinel')
 WITNESS_SECS = 900
 HELD_SECS = 86400
+ASKED_SECS = 3600         # a wider action asked for again about the same target within this is not asked again
+ACTOR = 'storageforge (agent report)'      # who pulled the brake, in its own record and the audit
 
 _VSS_PATTERNS = (
     ('vssadmin delete shadows', re.compile(r'\bvssadmin(?:\.exe)?\b.*\bdelete\b.*\bshadows\b', re.I)),
@@ -208,7 +213,9 @@ def recent_witnesses(conn: Conn, reporter: str, target: str, now: float | None =
     canaries = conn.all("""SELECT host, path, tripped_at FROM security_canaries
                            WHERE status = 'tripped' AND tripped_at >= :t""", {'t': cutoff})
     for chost, cpath, cat in canaries:
-        if target in (chost, cpath, f'share:{cpath}'):
+        # a decoy file under the share a freeze is about, on the reporter's own host, is a witness about that share
+        under = target.startswith('/') and chost == reporter and (cpath == target or str(cpath).startswith(target.rstrip('/') + '/'))
+        if target in (chost, cpath, f'share:{cpath}') or under:
             has_agent_only = conn.scalar("""SELECT 1 FROM security_events WHERE host = :h AND kind = 'canary_tripped'
                                             AND occurred_at = :at AND via = 'agent' LIMIT 1""", {'h': chost, 'at': cat})
             has_indep = conn.scalar("""SELECT 1 FROM security_events WHERE host = :h AND kind = 'canary_tripped'
@@ -239,7 +246,7 @@ def tripwire_drop(conn: Conn, reporter: str, fingerprint: str | None, body: dict
         _record(conn, reporter, fingerprint, 'shadow-copy-tripwire', '', 'refused', named, detail=f'no pinned enrollment address for {reporter}')
         raise Refused(f'no pinned enrollment address is recorded for {reporter}')
     wlist = recent_witnesses(conn, reporter, target, now) if witnesses is None else witnesses
-    outcome = wider(conn, reporter, fingerprint, 'shadow-copy-tripwire', target, wlist, perform or (lambda _target: None), named=named, now=now)
+    outcome = wider(conn, reporter, fingerprint, 'shadow-copy-tripwire', target, wlist, perform or _no_performer('the drop'), named=named, now=now)
     return {'outcome': outcome, 'target': target, 'reason': reason, 'named': named}
 
 
@@ -250,5 +257,65 @@ def freeze_share(conn: Conn, reporter: str, fingerprint: str | None, share: str,
     if not target or len(target) > 500:
         raise Refused('freeze-share requires a share target')
     wlist = recent_witnesses(conn, reporter, target, now) if witnesses is None else witnesses
-    outcome = wider(conn, reporter, fingerprint, 'freeze-share', target, wlist, perform or (lambda _target: None), named=named, now=now)
+    outcome = wider(conn, reporter, fingerprint, 'freeze-share', target, wlist, perform or _no_performer('the freeze'), named=named, now=now)
     return {'outcome': outcome, 'target': target}
+
+
+def _no_performer(what: str):
+    def perform(target):
+        raise RuntimeError(f'nothing was given to carry out {what}: {target} was not touched')
+    return perform
+
+
+def asked_lately(conn: Conn, reporter: str, action: str, target: str, now: float | None = None) -> bool:
+    """Whether the reporter's reports asked for this action about this target within ASKED_SECS, whatever came of it: a burst goes on
+    for minutes and is reported every few seconds, and is one request."""
+    since = int(time.time() if now is None else now) - ASKED_SECS
+    return bool(conn.scalar('SELECT count(*) FROM agent_actions WHERE host = :h AND action = :a AND target = :t AND at >= :s',
+                            {'h': reporter, 'a': action, 't': target, 's': since}))
+
+
+def share_hosts(conn: Conn) -> dict:
+    """{host: the paths of the NFS and SMB shares its last scan found}, for every host that serves one."""
+    from .db import loads
+    from .payloads import shares_from_inventory
+    out = {}
+    for host, inv in conn.all('SELECT hostname, inventory_json FROM hosts ORDER BY hostname'):
+        data = loads(inv or '') or {}
+        if isinstance(data, dict):
+            paths = sorted({str(e['path']).rstrip('/') or '/' for e in shares_from_inventory(data) if e.get('path')})
+            if paths:
+                out[host] = paths
+    return out
+
+
+def _brake(db, conn: Conn, host: str, body: dict, step: str, actor: str):
+    """The brake on one host, applied, with one step; anything but that step reported ok raises with what the host said."""
+    from . import security
+    got = security.brake(db, conn, body | {'host': host, 'actions': [step], 'mode': 'apply'}, actor)
+    said = next((s for s in got.get('steps') or [] if s.get('step') == step), None)
+    if not said or said.get('status') != 'ok':
+        raise RuntimeError(f'{host}: {step} {said["status"] + ": " + said["detail"] if said else got.get("error") or "did not run"}')
+
+
+def drop_client(db, conn: Conn, address: str, reason: str, actor: str = ACTOR) -> list[str]:
+    """Drops a client address on every host that serves a share, with the brake's quarantine (the storageforge_fence set). Raises when
+    any host did not drop it, naming where it was dropped and where not, so the action's row says failed and why."""
+    hosts = share_hosts(conn)
+    if not hosts:
+        raise RuntimeError(f'no scanned host serves a share: {address} was dropped nowhere')
+    done, failed = [], []
+    for host in hosts:
+        try:
+            _brake(db, conn, host, {'client_ip': address, 'reason': reason}, 'quarantine', actor)
+            done.append(host)
+        except Exception as exc:     # one host that could not be reached costs the others nothing
+            failed.append(str(exc)[:300])
+    if failed:
+        raise RuntimeError(f'dropped on {", ".join(done) or "no host"}; not on: ' + '; '.join(failed))
+    return done
+
+
+def freeze_path(db, conn: Conn, host: str, path: str, reason: str, actor: str = ACTOR):
+    """Freezes the filesystem a share is on, on its host, with the brake's freeze (read-only, ZFS or a remount). Raises unless it did."""
+    _brake(db, conn, host, {'path': path, 'reason': reason}, 'freeze', actor)

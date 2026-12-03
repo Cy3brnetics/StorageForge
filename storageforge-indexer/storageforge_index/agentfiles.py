@@ -275,6 +275,23 @@ def ransomware_signs(conn: Conn, host: str, now: float | None = None) -> list[di
             for b, proc, user, cnt, at in rows]
 
 
+def burst_shares(conn: Conn, host: str, now: float | None = None) -> list[dict]:
+    """The shares the host serves (as its last scan found them) that a burst of ransomware_signs fell under: for each, the share's path
+    and the burst's process, account and count. What a burst touched outside every share is the host's own, and asks no freeze."""
+    from .agentaction import share_hosts
+    shares = share_hosts(conn).get(host) or []
+    out = {}
+    for b in ransomware_signs(conn, host, now) if shares else []:
+        rows = conn.all("""SELECT path FROM agent_file_events WHERE host = :h AND at / 60 = :m AND COALESCE(process, '') = :p
+                           AND action IN ('write', 'delete', 'moved_from', 'moved_to') LIMIT 5000""",
+                        {'h': host, 'm': b['minute'], 'p': '' if b['process'] == 'unknown' else b['process']})
+        for share in shares:
+            under = share.rstrip('/') + '/'
+            if share != '/' and share not in out and any(str(path).startswith(under) for (path,) in rows):
+                out[share] = {'share': share, 'process': b['process'], 'user': b['user'], 'count': b['count']}
+    return list(out.values())
+
+
 def problems(conn: Conn, now: float | None = None) -> dict:
     now = int(now or time.time())
     out = {}
