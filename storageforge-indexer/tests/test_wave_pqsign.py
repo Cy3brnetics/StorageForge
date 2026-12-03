@@ -677,6 +677,16 @@ class DeployFlow(unittest.TestCase):
         self.assertEqual(self.conn.scalar('SELECT count(*) FROM pq_verifiers'), 0)
         self.assertIn('mldsa87.pub', scripts[-1], 'the removal takes the pinned key away too')
 
+    def test_retiring_the_host_forgets_its_deploy_pin_and_keeps_its_agent_pin(self):
+        from storageforge_index import retire
+        twin = self.keys()[1]
+        pqsign.record(self.conn, 'deploy', self.me, mode='required', public=twin, capable=True, runner_version=2)
+        pqsign.record(self.conn, 'agent', self.me, mode='required', public=twin)
+        retire.retire(self.conn, self.me)
+        self.assertIsNone(pqsign.pinned(self.conn, 'deploy', self.me))
+        self.assertEqual(pqsign.pinned(self.conn, 'agent', self.me)['mldsa_sha256'], pqsign.sha256_hex(twin),
+                         'the agent stays, and its host still takes only requests signed with both')
+
 
 # ── the agent ───────────────────────────────────────────────────────
 class AgentSignatures(unittest.TestCase):

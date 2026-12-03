@@ -12,7 +12,7 @@ from pathlib import Path
 
 from props import HAVE, given, settings, st, scaled
 from storageforge_index import (apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pvenode,
-                                pfsense, pkglist, preflight, pstore, remote, routeros, secplus, security, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
+                                pfsense, pkglist, pqsign, preflight, pstore, remote, routeros, secplus, security, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
 
 FIX = Path(__file__).parent / 'fixtures'
 
@@ -119,7 +119,8 @@ READS = {
 }
 SECTIONED_READS = {'netfacts.parse': (netfacts.parse, netfacts.SECTIONS), 'inframeasure.parse': (inframeasure.parse, inframeasure.SECTIONS),
                    'remote.parse_sections': (remote.parse_sections, remote.SECTIONS), 'security.parse_measure': (security.parse_measure, getattr(security, 'SECTIONS', ('end',)))}
-REFUSES = {'netscan.parse_xml': netscan.parse_xml, 'pfsense.load_xml': pfsense.load_xml}
+REFUSES = {'netscan.parse_xml': netscan.parse_xml, 'pfsense.load_xml': pfsense.load_xml,
+           'pqsign.parse_signers': pqsign.parse_signers}     # a signers file: a malformed mldsa87 line is refused, never skipped
 SECTIONED_REFUSES = {'openwrt.parse': (openwrt.parse, openwrt.ALL_SECTIONS), 'pfsense.parse': (pfsense.parse, pfsense.SECTIONS)}
 
 

@@ -62,6 +62,7 @@ KEPT = {
     'hosts': _HANDLED + 'the row itself, deleted last, and its mounts, scans and files go with it by foreign key',
     'key_bindings': _HANDLED + 'bindings whose pattern is the host name or its SSH address go, one for an IP it only reported stays',
     'deployed': _HANDLED + 'retire is refused while a row names the host',
+    'pq_verifiers': _HANDLED + 'its deploy row goes with deploy_access; its agent row stays with the agent, whose host still pins that key',
     'jobs': _HANDLED + 'retire is refused while a job that is not removed runs on the host or reads from it',
     'schedules': _HANDLED + 'retire is refused while a schedule runs on the host',
     'schedule_runs': 'belongs to a schedule and goes with it by foreign key, and retire is refused while the host has a schedule',
@@ -152,6 +153,7 @@ def retire(conn: Conn, name: str, keep_design: bool = False) -> dict:
             n = conn.execute(f'DELETE FROM {table} WHERE lower({column}) = lower(:h)', {'h': name}).rowcount
             if counted:
                 out[counted] = n
+        conn.execute("DELETE FROM pq_verifiers WHERE kind = 'deploy' AND lower(host) = lower(:h)", {'h': name})
         for prefix in HOST_SETTINGS:
             conn.execute('DELETE FROM settings WHERE lower(key) = :k', {'k': (prefix + name).lower()})
         slug = hostid.short(name)
