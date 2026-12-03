@@ -24,6 +24,11 @@ its data disk. sf-pdm gets sf-pve and sf-pbs as its remotes, each with a token o
     cert-changed            sf-pve's certificate made again (pvecm updatecerts --force): the next read sends nothing, the connection
                             says certificate-changed, and a critical finding is raised
     no-secret               no token secret in the container's log, the audit log, a notification or any API answer of this tier
+    write-pve-*             the platform actions (steps_platform.py, added 2026-12-02 and NOT RUN either) on a throwaway VM 9027 made
+                            with qm: the four Proxmox VE actions turned on, the token given what the guide prints for each, then each
+                            step staged as a plan and deployed (report, then apply): snapshot, rollback (destructive), snapshot delete,
+                            start, stop and a vzdump backup to local, each checked on the node with qm and pvesm. Until these pass, the
+                            steps say "not lab-tested" in the product
 """
 import json
 import re
@@ -118,6 +123,68 @@ def notification(api, key):
     return next((x for x in items if x.get('key') == key or x.get('alert_key') == key), None)
 
 
+WRITE_VM = 9027
+
+
+def writes_pve(r, api, node, cid):
+    """The Proxmox VE platform actions on a throwaway VM, each a plan step deployed as the UI deploys one. NOT RUN."""
+    vm = str(WRITE_VM)
+    sudo(node.name, f'qm destroy {vm} --purge >/dev/null 2>&1; qm create {vm} --name sf-api-write --memory 64', check=False)
+    status, got = api.raw('PUT', f'/api/keys/platforms/{cid}/actions', {'actions': ['backup', 'power', 'rollback', 'snapshot']})
+    if status != 200:
+        r.add('write-pve', node.name, False, f'the actions were not turned on: HTTP {status}', json.dumps(got)[:500])
+        return
+    for steps in got['needs'].values():          # the guide's own commands for each action, on this VM and the local storage
+        for step in steps:
+            for line in step['run']:
+                sudo(node.name, line.replace('<vmid>', vm).replace('<target>', 'local'), check=False)
+    api.raw('POST', f'/api/keys/platforms/{cid}/read', {})
+
+    def staged(check, kind, params, verify, destructive=False):
+        pid = api.post('/api/changes', {'name': f'lab: {check}', 'tasks': [{'type': kind, 'host': 'api:pve', 'params': params}]})['id']
+        try:
+            runs = demo.deploy(api, 'changes', pid, f'lab: {check}', **({'destructive': True} if destructive else {}))
+            ok, why = verify()
+            r.add(check, node.name, ok, why, '\n'.join(x.get('output') or '' for x in runs or [])[-1500:])
+        except Exception as exc:              # demo.fail, a timeout: this check failed, the next ones still run
+            r.add(check, node.name, False, str(exc)[:300])
+        finally:
+            api.raw('DELETE', f'/api/changes/{pid}')
+
+    def snaps():
+        return sudo(node.name, f'qm listsnapshot {vm}', check=False)
+
+    def rolled_back():                 # the description set after the snapshot is gone again (the task runs on after the answer)
+        time.sleep(10)
+        cfg = sudo(node.name, f'qm config {vm}', check=False)
+        return 'changed-after-sflab' not in cfg, cfg.strip()[-300:]
+
+    def snapshot_gone():
+        time.sleep(10)
+        out = snaps()
+        return 'sflab' not in out, out.strip()[-300:]
+
+    def settles(text, want, seconds=90):
+        end = time.time() + seconds
+        while time.time() < end and want not in sudo(node.name, text, check=False):
+            time.sleep(3)
+        out = sudo(node.name, text, check=False)
+        return want in out, out.strip()[-300:]
+
+    try:
+        staged('write-pve-snapshot', 'api-pve-snapshot', {'vmid': vm, 'op': 'create', 'snapshot': 'sflab'}, lambda: settles(f'qm listsnapshot {vm}', 'sflab'))
+        sudo(node.name, f'qm set {vm} --description changed-after-sflab', check=False)
+        staged('write-pve-rollback', 'api-pve-rollback', {'vmid': vm, 'snapshot': 'sflab', 'confirm': 'sflab'}, rolled_back, destructive=True)
+        staged('write-pve-snapshot-delete', 'api-pve-snapshot', {'vmid': vm, 'op': 'delete', 'snapshot': 'sflab'}, snapshot_gone)
+        staged('write-pve-start', 'api-pve-power', {'vmid': vm, 'op': 'start'}, lambda: settles(f'qm status {vm}', 'status: running'))
+        staged('write-pve-stop', 'api-pve-power', {'vmid': vm, 'op': 'stop'}, lambda: settles(f'qm status {vm}', 'status: stopped'))
+        staged('write-pve-backup', 'api-pve-backup', {'vmid': vm, 'storage': 'local', 'mode': 'snapshot', 'compress': 'zstd'},
+               lambda: settles(f'pvesm list local --content backup --vmid {vm}', f'vzdump-qemu-{vm}', 300))
+    finally:
+        sudo(node.name, f'qm stop {vm} >/dev/null 2>&1; qm destroy {vm} --purge >/dev/null 2>&1; rm -f /var/lib/vz/dump/vzdump-qemu-{vm}-*; true', check=False)
+        api.raw('PUT', f'/api/keys/platforms/{cid}/actions', {'actions': []})
+
+
 def tier27(r):
     api = demo.sign_in()
     nodes = {'pve': appliance('proxmox'), 'pbs': appliance('pbs'), 'pdm': appliance('pdm')}
@@ -153,6 +220,7 @@ def tier27(r):
             feats = [s['feature'] for s in (short.get('readback') or {}).get('short', [])] if status == 200 else []
             r.add('short-pve', node.name, feats == ['backup-jobs'] and 'backup jobs: the token lacks Sys.Audit on /' in short.get('skipped', []), json.dumps(feats))
             sudo(node.name, 'pveum acl modify / -token "storageforge@pve!storageforge" -role PVEAuditor')
+            writes_pve(r, api, node, cid)
 
         # a second token with the full role: the finding, which cannot be muted, and which leaves when the token is narrowed
         tid = f'storageforge@{kind}!wide'
