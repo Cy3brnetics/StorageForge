@@ -90,6 +90,8 @@ The account check also names every user whose ID differs on the target; no ID is
 **API:** `POST /api/clone` refuses (409) until every risk is named in `accept`, and the audit log records what was accepted.
 **CLI:** prints the list.
 
+**The form** (**Copy this host to…**) has the same choices as the command line: **Put mounts on target disks** is `--map`, a source mount and the target disk it goes on (`/srv=/dev/sdb`), and that disk is partitioned and formatted; a path on the right is refused, since a copy keeps its paths. **Leave out packages** is `--skip`, names separated by commas or spaces. **Systemd services** starts ticked, as `--no-services` is the command line's way out. The API takes `skip` as one text or a list of names. **Compare hosts** shows the packages each host has that the other lacks, the target's configuration changes between its first and latest record, and the services a copy starts and the ones it leaves out, with why.
+
 At run time, formatting still needs `--apply --destructive` and the device typed in the plan.
 
 ## Directions
@@ -167,7 +169,7 @@ A copy on the same LAN as its source can do harm. A copied backup job writes ove
 
 ## Migration mode
 
-The target keeps the source's hostname and accounts, and its address once the source is retired. It ends with the existing [cutover](plans-and-scripts.md): a last delta sync with the source's writers stopped, the source renamed rather than wiped, and `hosts rekey` and a rescan. Hardware to hardware is the classic server move, VM to hardware takes a machine off a hypervisor, and VM to VM moves a guest between libvirt hosts.
+The target keeps the source's hostname and accounts, and its address once the source is retired. It ends with the cutover (**Stage cutover…** in the form, `clone SRC --to TGT --cutover`, `POST /api/clone/cutover`), which saves plans to run in order: a change plan that stops on the source, with `unit-state`, the systemd services the copy takes over, so nothing writes there any more; the copy's files Moves plan again, which copies only what changed since, for the last delta; and the cutover change plan, which starts those services on the target. Its notes then say what has no step: renaming the source (`hostnamectl set-hostname SRC-old`) rather than wiping it, moving its address and DNS names, `hosts rekey` for the name that now reaches the new machine, and a rescan of both. A timer on the source, and every service of a source that does not run systemd, is stopped by hand, as the notes say. Staging it again replaces its plans. Hardware to hardware is the classic server move, VM to hardware takes a machine off a hypervisor, and VM to VM moves a guest between libvirt hosts.
 
 ## Snapshots before and after
 
@@ -380,7 +382,7 @@ Hyprland is written in its Lua configuration, which is what Hyprland 0.55 and la
 | 6 | **VM to VM copy as is**: each disk by a signed send, live from a disk-only snapshot or shut off, and the VM defined on the target from the source's reading (`vm-send`, `vm-define`, `vm copy`). See [VMs on libvirt](vms.md#copying-a-vm-to-another-libvirt-host) | Built; lab-tested live from libvirt 10.0 to 9.0 (tier 18) |
 | 8 | **A second system beside the first**, over SSH: `os-install`, `os-boot`, `os-remove`, `os-running`, and a page under Rebuild (see above) | Built; tested in one UEFI VM on Fedora 44 and Rocky 10. A static address, Secure Boot detection, the BIOS refusal and the page: built and unit-tested, **not lab-tested**. Lab tier 23 is written and **has not run** |
 | 9 | **A desktop on it:** `dux-install`, `desktop-profile`, desktop profiles kept on the server, and a page for them under Rebuild (see above) | Built; one VM run on Fedora 44 with niri. The page: built and browser-tested, **not lab-tested**. Lab tier 23 is written and **has not run** |
-| 7 | **Disk image from a physical host**: a block copy from a snapshot into qcow2, then fixed up to boot. To bare metal, through a live environment | Built (`disk-image`: `qemu-img` and `virt-customize`), unit-tested, **not lab-tested**. Writing an image to bare metal has no step of its own yet |
+| 7 | **Disk image from a physical host**: a block copy from a snapshot into qcow2, then fixed up to boot. To bare metal, through a live environment | Built (`disk-image`: `qemu-img` and `virt-customize`), unit-tested, **not lab-tested**. An LV is read from a snapshot: a thin one in its pool, or a copy-on-write one of a fifth of the volume, at least 1 GiB and at most what its volume group has free, refused below 1 GiB free. The fix-up turns fstab entries that name a device (`/dev/sda1`, `/dev/nvme0n1p2`) into `UUID=` for the UUIDs the image holds and lists the rest, and adds the virtio drivers to the initramfs of every kernel in the image: `dracut --regenerate-all --no-hostonly`, initramfs-tools' modules file, or mkinitcpio's `MODULES`. Without `virt-customize` the step is missing and copies nothing; a fix-up that fails, or an image without one of those tools, is a conflict, with the image left in place. Writing an image to bare metal has no step of its own yet |
 
 ## Lab run
 

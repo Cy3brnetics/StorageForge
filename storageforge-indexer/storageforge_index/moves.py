@@ -912,6 +912,7 @@ def list_plans(conn: Conn) -> list[dict]:
     for r in conn.all('SELECT plan_id, name, body_json, updated_at, updated_by FROM move_plans ORDER BY name'):
         body = json.loads(r[2])
         out.append({'id': r[0], 'name': r[1], 'steps': len(body.get('steps') or []), 'updated_at': r[3], 'updated_by': r[4],
+                    'methods': sorted({st.get('method') or '' for st in body.get('steps') or []}),
                     'deployed_at': _deployed_at(marks, r[0], body)})
     return out
 

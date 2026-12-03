@@ -1092,7 +1092,10 @@ def cmd_clone(args) -> int:
         return 0
     if getattr(args, 'cutover', False):
         res = clone.cutover(conn, args.source, args.to, f'cli:{os.environ.get("USER", "?")}')
-        print(f'saved cutover change plan #{res["plan_id"]}: {res["source"]} -> {res["target"]}')
+        print(f'cutover {res["source"]} -> {res["target"]}: run these in this order, each reports first')
+        for i, o in enumerate(res['order'], 1):
+            print(f'  {i}. {"change" if o["kind"] == "changes" else "moves"} plan #{o["id"]} "{o["name"]}": {o["what"]}')
+        print(res['plan']['notes'])
         return 0
     if getattr(args, 'image', None):
         res = clone.disk_image(conn, args.source, args.image, actor=f'cli:{os.environ.get("USER", "?")}')
@@ -2083,25 +2086,23 @@ def cmd_schedule(args) -> int:
                 else:
                     print(f"Run #{res['run_id']} finished with status={res['status']} (exit={rc}): {res['verify_result']['summary']}")
                 return 0 if res['status'] in ('verified', 'reported') else 1
-            from . import alerts, deploy, preflight
+            import time
+            from . import alerts, deploy, engine
+            from .vault import actor_name
             sched = scheduler.get_schedule(conn, args.id)
             who = actor_name()
-            report_url = alerts.get_setting(conn, 'report_url')
-            items = scheduler.deploy_items(db, conn, sched, 'apply', report_url, who, run_now=True)
-            missing = sorted({it['host'] for it in items if not deploy.ready(conn, it['host'])})
-            if missing:
-                raise SystemExit('set up deploy access first on: ' + ', '.join(missing))
-            blocked = preflight.blockers(conn, [it['host'] for it in items], 'schedules')
-            if blocked:
-                raise SystemExit('; '.join(f'{b["host"]}: {b["text"]}' for b in blocked))
-            results = []
-            for it in items:
-                results.append(deploy.run(db, it['host'], it['script'], it.get('args', ()),
-                                          kind='schedules', ref=str(args.id), mode='apply', actor=who,
-                                          data=it.get('data'), timeout=it.get('timeout', 1800)))
-            ok_all = all(r.get('status') == 'ok' for r in results)
+            # the same run as the web's Run now: it records the install and promotes the token, so the controller knows
+            # the timer is on the host (a delete is refused and a pause reaches it)
+            try:
+                gid, _items = scheduler.start_run(db, conn, sched, who, alerts.get_setting(conn, 'report_url'))
+            except scheduler.NotReady as exc:
+                raise SystemExit(str(exc))
+            while engine.running(gid):
+                time.sleep(0.5)
+            results = engine.runs(conn, gid)
+            ok_all = bool(results) and all(r.get('status') in deploy.FINISHED for r in results)
             if args.json:
-                print(json.dumps({'schedule_id': args.id, 'ok': ok_all, 'runs': results}, indent=2, default=str))
+                print(json.dumps({'schedule_id': args.id, 'group': gid, 'ok': ok_all, 'runs': results}, indent=2, default=str))
             else:
                 for r in results:
                     print(f"{r.get('host')}: {r.get('status')} (exit={r.get('exit_code')}, deploy run #{r.get('run_id')})")

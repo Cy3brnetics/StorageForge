@@ -432,10 +432,22 @@ def _check_save(conn: Conn, body: dict, s: dict):
     if s['config']['user'] != 'root' and s['task_type'] != 'command':
         raise ValueError('only a command can run as another user: tasks, plans and shares need root')
     try:
+        _no_backup_steps(conn, s)
         check_target(conn, s)
         s['task_ref'] = _ref_to_id(conn, s)
     except LookupError as exc:
         raise ValueError(str(exc)) from None
+
+
+def _no_backup_steps(conn: Conn, s: dict):
+    """A Moves plan's backup steps need their repository key from the vault, so its script skips them and still ends 'done':
+    a schedule of it would report success while backing up nothing. They run as jobs on their own timers instead."""
+    if s['task_type'] != 'move':
+        return
+    steps = moves.get_plan(conn, _plan_id(conn, 'move_plans', s['task_ref'])).get('steps') or []
+    if any(st.get('method') == 'backup' for st in steps):
+        raise ValueError('this move plan has backup steps, which run as jobs on their own timers: deploy the plan from '
+                         'Moves and its backups run there; a schedule of it would skip them')
 
 
 def _ref_to_id(conn: Conn, s: dict) -> str:
@@ -1364,6 +1376,34 @@ def deploy_items(db, conn: Conn, schedule: dict, mode: str, report_url: str | No
             items.append({'host': d['host'], 'script': text, 'args': ['--uninstall'], 'kind': 'schedules',
                           'ref': ref, 'mode': 'apply', 'on_ok': mark(d['host'], True)})
     return [*items, *after]
+
+
+class NotReady(ValueError):
+    """A run that cannot start: hosts without deploy access, or preflight blockers. Both say which hosts."""
+
+    def __init__(self, text: str, hosts: list[str] | None = None, blockers: list[dict] | None = None):
+        super().__init__(text)
+        self.hosts = hosts or []
+        self.blockers = blockers or []
+
+
+def start_run(db, conn: Conn, schedule: dict, actor: str, report_url: str | None, after=None) -> tuple[str, list[dict]]:
+    """Run a schedule now on its host, as the web's Run now and `schedule run` both do: the install script's --run mode
+    installs the timer and runs the task once. Returns (group id, items). The items keep their own kind, ref and hooks,
+    and the group stops at the first failure, so a key delivery that failed never leaves a task running without its key,
+    and a run that went through is recorded as installed with its token promoted."""
+    from . import deploy, preflight
+    items = deploy_items(db, conn, schedule, 'apply', report_url, actor, run_now=True)
+    missing = sorted({it['host'] for it in items if not deploy.ready(conn, it['host'])})
+    if missing:
+        raise NotReady('set up deploy access first on: ' + ', '.join(missing), hosts=missing)
+    blocked = preflight.blockers(conn, [it['host'] for it in items], 'schedules')
+    if blocked:
+        raise NotReady('; '.join(f'{b["host"]}: {b["text"]}' for b in blocked), blockers=blocked)
+    gid = deploy.start_group(db, items, actor, stop_on_failure=True, after=after,
+                             title=f'run schedule {schedule["name"]}', kind='schedules', ref=str(schedule['schedule_id']),
+                             mode='apply', options={'run': True}, digest=schedule_hash(conn, schedule))
+    return gid, items
 
 
 def orphan_script(sid: int) -> str:

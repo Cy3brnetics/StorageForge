@@ -641,10 +641,11 @@ def stage_rollback(conn: Conn, body: dict, actor: str) -> dict:
     snap = str(body.get('snapshot') or '').strip()
     if security.ZFS_SNAP_RE.fullmatch(snap):
         ds, name = snap.split('@', 1)
-        task = {'type': 'zfs-rollback', 'host': host, 'params': {'dataset': ds, 'snapshot': name}}
+        # a rollback destroys what changed since: the page has the snapshot's name typed again, and the plan's save checks it
+        task = {'type': 'zfs-rollback', 'host': host, 'params': {'dataset': ds, 'snapshot': name, 'confirm': str(body.get('confirm') or '').strip()}}
     else:
         task = {'type': 'subvolume-restore', 'host': host, 'params': {'source': hostaction.clean_path(snap, 'the snapshot'), 'path': hostaction.clean_path(body.get('live') or '', 'the live folder')}}
-    return {'ok': True, 'host': host, 'plan_id': stage_plan(conn, f'Roll back: {host} from {snap}'[:80], [task], actor)}
+    return {'ok': True, 'host': host, 'plan_id': changes.stage(conn, f'Roll back: {host} from {snap}'[:80], [task], actor, typed=True)}
 
 
 # ── evidence: a signed record of what was measured and done ──────────

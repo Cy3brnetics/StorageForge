@@ -314,7 +314,13 @@ function renderScheduler() {
     } else if (t === 'move' && SCH.moves.length) {
       const s = el('select', {});
       s.append(new Option('— Select a Move Plan —', ''));
-      for (const x of SCH.moves) s.append(new Option(`#${x.id} ${x.name}`, String(x.id)));
+      for (const x of SCH.moves) {
+        // a plan's backup steps run as jobs on their own timers, and its script skips them: the server refuses such a schedule
+        const backups = (x.methods || []).includes('backup');
+        const o = new Option(`#${x.id} ${x.name}${backups ? ' (has backup steps: they run as jobs)' : ''}`, String(x.id));
+        o.disabled = backups && String(x.id) !== String(cur.task_ref || '');
+        s.append(o);
+      }
       s.value = cur.task_ref || '';
       getRefValue = () => s.value.trim();
       refBox.append(el('label', { class: 'field col' }, text('span', 'Move Plan'), s));

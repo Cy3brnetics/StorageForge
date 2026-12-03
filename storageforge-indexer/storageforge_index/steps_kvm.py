@@ -720,8 +720,8 @@ changes.register('vm-snapshot', {'group': 'VMs', 'label': 'Take or delete a VM s
                           else f'Snapshot {p["name"]}' + (f' as {p["snapshot"]}' if p['snapshot'] else '') + ('' if p['disk_only'] else ' (with memory)')),
     _check_snapshot, _shell('t_vm_snapshot', SNAP_ARGS))
 
-changes.register('vm-revert', {'group': 'VMs', 'label': 'Revert a VM to a snapshot', 'destructive': True, 'fields': [
-    VM, F('snapshot', 'name', 'Snapshot', required=True), F('start', 'bool', 'Start it after')],
+changes.register('vm-revert', {'group': 'VMs', 'label': 'Revert a VM to a snapshot', 'destructive': True, 'confirm_of': 'name', 'confirm_on_save': True, 'fields': [
+    VM, F('snapshot', 'name', 'Snapshot', required=True), F('start', 'bool', 'Start it after'), F('confirm', 'confirm', 'Type the VM again to confirm', added=True)],
     'help': 'What the disks hold since the snapshot is lost. A disk-only snapshot takes a libvirt that does it (12.9 does, 10.0 does not), and the VM is off after unless started.'},
     REVERT_ARGS, lambda p: f'Revert {p["name"]} to {p["snapshot"]}', _check_revert, _shell('t_vm_revert', REVERT_ARGS))
 

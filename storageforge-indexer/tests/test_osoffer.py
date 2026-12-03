@@ -171,11 +171,13 @@ class ThePlans(unittest.TestCase):
         made = osoffer.stage(self.conn, {'kind': 'boot', 'host': 'nas', 'name': 'nas-fedora', 'when': 'always'}, 'gabe')
         self.assertEqual(made['plans'][0]['name'], 'nas: start nas-fedora always')
         osoffer.stage(self.conn, {'kind': 'boot', 'host': 'nas', 'name': 'nas-fedora', 'restart': 'yes'}, 'gabe')
-        osoffer.stage(self.conn, {'kind': 'remove', 'host': 'nas', 'name': 'nas-fedora'}, 'gabe')
+        with self.assertRaisesRegex(ValueError, 'type nas-fedora again'):      # removing deletes its partitions: the name is typed again
+            osoffer.stage(self.conn, {'kind': 'remove', 'host': 'nas', 'name': 'nas-fedora'}, 'gabe')
+        osoffer.stage(self.conn, {'kind': 'remove', 'host': 'nas', 'name': 'nas-fedora', 'confirm': 'nas-fedora'}, 'gabe')
         got = {n: [(t['type'], t['params']) for t in p['tasks']] for n, p in self.plans().items()}
         self.assertEqual(got, {'nas: start nas-fedora always': [('os-boot', {'name': 'nas-fedora', 'when': 'always', 'restart': 'no'})],
                                'nas: start nas-fedora once': [('os-boot', {'name': 'nas-fedora', 'when': 'once', 'restart': 'yes'})],
-                               'nas: remove nas-fedora': [('os-remove', {'name': 'nas-fedora'})]})
+                               'nas: remove nas-fedora': [('os-remove', {'name': 'nas-fedora', 'confirm': 'nas-fedora'})]})
         with self.assertRaises(ValueError):
             osoffer.stage(self.conn, {'kind': 'boot', 'host': 'nas', 'name': 'nas-fedora', 'when': 'sometimes'}, 'gabe')
 

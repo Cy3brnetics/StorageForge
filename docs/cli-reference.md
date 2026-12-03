@@ -89,7 +89,7 @@ storageforge-index search [PATTERN] [options]
 | `vm create --host KVM --name N [--spec S] [--image I] [--key VAULTKEY] [--set FIELD=VALUE...] [--plan NAME]` | save a change plan that creates a VM on a scanned libvirt host, and show its check. Then `plan script` and run it, as for any plan |
 | `vm copy NAME --from KVM --to KVM [--as N] [--pool P] [--network NET] [--live] [--start] [--keep-macs] [--plan NAME]` | save the change plan that copies a VM as it is to another libvirt host (or beside itself, with `--as`): a signed send of each disk, then the VM defined there from the reading. Deploy it from StorageForge |
 | `vm clone SOURCE --host KVM [--name N] [--test] [--skip PKGS] [--spec S] [--image I] [--key VAULTKEY] [--template NAME]` | save the change plan for a new VM to copy a host onto: the image for its distro, a data disk per data filesystem. `--test` puts it on the isolated network. `--template` names a cloud-init template for its first boot (the short form of `--set cloudinit=NAME`). Then `clone` |
-| `clone SOURCE --to TARGET [--files none\|structure\|all\|FOLDERS] [--map /dev/SRC=/dev/DEV]... [--migrate] [--skip PKGS] [--no-packages] [--no-accounts] [--no-shares] [--no-snapshots] [--no-services] [--dry-run]` | save the plans that copy a scanned host onto another: packages, accounts, share files, the services it enables, the layout of its data disks (partitions, btrfs, ZFS, LVM, mdadm) and user files, with snapshots before and after. `--map` takes a source disk, or a mount on one disk (`/srv/data=/dev/vdb`). Prints the data at risk; exit 1 if a check is critical |
+| `clone SOURCE --to TARGET [--files none\|structure\|all\|FOLDERS] [--map /dev/SRC=/dev/DEV]... [--migrate] [--skip PKGS] [--no-packages] [--no-accounts] [--no-shares] [--no-snapshots] [--no-services] [--dry-run] [--cutover]` | save the plans that copy a scanned host onto another: packages, accounts, share files, the services it enables, the layout of its data disks (partitions, btrfs, ZFS, LVM, mdadm) and user files, with snapshots before and after. `--map` takes a source disk, or a mount on one disk (`/srv/data=/dev/vdb`). Prints the data at risk; exit 1 if a check is critical. `--cutover` saves the [cutover](host-migration.md) plans instead and prints them in the order to run them |
 | `plan types` | change task types and their fields |
 | `plan check ID` | check a change plan against the index |
 | `plan script ID [-o FILE]`, `plan ansible ID [-o FILE]` | the Bash script or Ansible playbook |
@@ -202,7 +202,7 @@ See [Remote nodes](remote-nodes.md).
 | `schedule pause ID`, `schedule resume ID` | pause or resume scheduled runs |
 | `schedule remove ID` | remove a schedule |
 | `schedule token ID` | generate or rotate bearer authentication token |
-| `schedule run ID [--json]` | execute a schedule immediately and verify the result |
+| `schedule run ID [--local] [--json]` | run a schedule now on its host, as the web's Run now does: it deploys over signed SSH (key deliveries first, stopping at the first failure), installs the timer, runs the task once and records the install; exits 1 when any host failed. `--local` runs the generated task script on this machine instead and verifies its report |
 | `schedule verify ID [--run-id R] [--json]` | re-verify a schedule or specific run against the index |
 | `schedule runs [--id ID] [--host H] [--limit N] [--json]` | view execution history and server verification reports |
 | `schedule cron ID` | print `/etc/cron.d/` entry for native cron execution |
