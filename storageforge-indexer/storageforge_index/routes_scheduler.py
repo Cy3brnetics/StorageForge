@@ -4,7 +4,7 @@ from __future__ import annotations
 from flask import Response, jsonify, request
 from flask_login import current_user, login_required
 
-from . import alerts, deploy, preflight, scheduler
+from . import alerts, deploy, scheduler
 
 
 def register(web, ctx):
@@ -120,19 +120,13 @@ def register(web, ctx):
             sched = scheduler.get_schedule(c, schedule_id)
             need_for_commands(c, 'schedules', schedule_id)
             who = actor()
-            report_url = alerts.get_setting(c, 'report_url')
-            items = scheduler.deploy_items(db, c, sched, 'apply', report_url, who, run_now=True)
-            missing = [it['host'] for it in items if not deploy.ready(c, it['host'])]
-            if missing:
-                return jsonify(error='set up deploy access first on: ' + ', '.join(sorted(set(missing))),
-                               hosts=sorted(set(missing))), 409
-            blocked = preflight.blockers(c, [it['host'] for it in items], 'schedules')
-            if blocked:
-                return jsonify(error='; '.join(f'{b["host"]}: {b["text"]}' for b in blocked), blockers=blocked), 409
-            digest = scheduler.schedule_hash(c, sched)
-            gid = deploy.start_group(db, items, who, stop_on_failure=True, after=lambda h: core.enqueue(h, who),
-                                     title=f'run schedule {sched["name"]}', kind='schedules', ref=str(schedule_id),
-                                     mode='apply', options={'run': True}, digest=digest)
+            try:
+                gid, items = scheduler.start_run(db, c, sched, who, alerts.get_setting(c, 'report_url'),
+                                                 after=lambda h: core.enqueue(h, who))
+            except scheduler.NotReady as exc:
+                if exc.blockers:
+                    return jsonify(error=str(exc), blockers=exc.blockers), 409
+                return jsonify(error=str(exc), hosts=exc.hosts), 409
             core.audit(c, who, 'scheduler.run', 'ok', sched['host'], {'schedule_id': schedule_id, 'group': gid})
             return jsonify(group=gid, hosts=[it['host'] for it in items], schedule_id=schedule_id)
         except LookupError as exc:

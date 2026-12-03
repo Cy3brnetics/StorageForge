@@ -1366,6 +1366,34 @@ def deploy_items(db, conn: Conn, schedule: dict, mode: str, report_url: str | No
     return [*items, *after]
 
 
+class NotReady(ValueError):
+    """A run that cannot start: hosts without deploy access, or preflight blockers. Both say which hosts."""
+
+    def __init__(self, text: str, hosts: list[str] | None = None, blockers: list[dict] | None = None):
+        super().__init__(text)
+        self.hosts = hosts or []
+        self.blockers = blockers or []
+
+
+def start_run(db, conn: Conn, schedule: dict, actor: str, report_url: str | None, after=None) -> tuple[str, list[dict]]:
+    """Run a schedule now on its host, as the web's Run now and `schedule run` both do: the install script's --run mode
+    installs the timer and runs the task once. Returns (group id, items). The items keep their own kind, ref and hooks,
+    and the group stops at the first failure, so a key delivery that failed never leaves a task running without its key,
+    and a run that went through is recorded as installed with its token promoted."""
+    from . import deploy, preflight
+    items = deploy_items(db, conn, schedule, 'apply', report_url, actor, run_now=True)
+    missing = sorted({it['host'] for it in items if not deploy.ready(conn, it['host'])})
+    if missing:
+        raise NotReady('set up deploy access first on: ' + ', '.join(missing), hosts=missing)
+    blocked = preflight.blockers(conn, [it['host'] for it in items], 'schedules')
+    if blocked:
+        raise NotReady('; '.join(f'{b["host"]}: {b["text"]}' for b in blocked), blockers=blocked)
+    gid = deploy.start_group(db, items, actor, stop_on_failure=True, after=after,
+                             title=f'run schedule {schedule["name"]}', kind='schedules', ref=str(schedule['schedule_id']),
+                             mode='apply', options={'run': True}, digest=schedule_hash(conn, schedule))
+    return gid, items
+
+
 def orphan_script(sid: int) -> str:
     return f"""#!/usr/bin/env bash
 set -euo pipefail

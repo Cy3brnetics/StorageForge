@@ -194,7 +194,7 @@ See [Remote nodes](remote-nodes.md).
 | `schedule pause ID`, `schedule resume ID` | pause or resume scheduled runs |
 | `schedule remove ID` | remove a schedule |
 | `schedule token ID` | generate or rotate bearer authentication token |
-| `schedule run ID [--json]` | execute a schedule immediately and verify the result |
+| `schedule run ID [--local] [--json]` | run a schedule now on its host, as the web's Run now does: it deploys over signed SSH (key deliveries first, stopping at the first failure), installs the timer, runs the task once and records the install; exits 1 when any host failed. `--local` runs the generated task script on this machine instead and verifies its report |
 | `schedule verify ID [--run-id R] [--json]` | re-verify a schedule or specific run against the index |
 | `schedule runs [--id ID] [--host H] [--limit N] [--json]` | view execution history and server verification reports |
 | `schedule cron ID` | print `/etc/cron.d/` entry for native cron execution |
