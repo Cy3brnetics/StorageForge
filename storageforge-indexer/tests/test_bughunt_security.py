@@ -29,10 +29,15 @@ class Tripwire(Base):
                              VALUES ('win-client', 1, 'running', 'ssh-ed25519 AAAA', 'SHA256:win', 1, 0, 'test')""")
         now = int(time.time())
         witness = agentaction.Witness('sentinel', 'nas', '10.0.0.55', now)
+        # agreed, and no host serves a share to drop it on: failed, with the reason, never done
         with mock.patch.object(agentaction, 'recent_witnesses', return_value=[witness]):
-            agentplugins.take_tripwire(self.conn, 'win-client', {'command': 'vssadmin delete shadows /all'}, now)
+            agentplugins.drop_after_tripwire(self.db, self.conn, 'win-client', {'command': 'vssadmin delete shadows /all'}, now)
         act = agentaction.recent(self.conn, 'win-client')[0]
         self.assertEqual(act['outcome'], 'failed')
+        self.assertIn('dropped nowhere', act['detail'])
+        # a caller that forgets the performer gets a failed row too
+        got = agentaction.tripwire_drop(self.conn, 'win-client', 'SHA256:win', {'command': 'vssadmin delete shadows /all'}, witnesses=[witness], now=now)
+        self.assertEqual(got['outcome'], 'failed')
 
 
 class Receiver(unittest.TestCase):

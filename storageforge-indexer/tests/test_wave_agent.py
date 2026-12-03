@@ -19,7 +19,7 @@ from unittest import mock
 
 import dbfactory
 import test_agent_trust as trust
-from storageforge_index import agentconsole, agentguard, agentnetwork, agentplugins, agentwatch, cli, deploy, sfagent, traffic, users, vault
+from storageforge_index import agentaction, agentguard, agentnetwork, agentplugins, agentwatch, cli, deploy, sfagent, traffic, users, vault
 
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
 
@@ -573,6 +573,110 @@ class NetworkReadings(trust.Base):
         self.record('shares', {'clients': [{'protocol': 'nfs', 'client': '10.0.0.8', 'connections': 1}]}, now)
         agentplugins.take(self.db)
         self.assertEqual(agentnetwork.view(self.conn, 'nas')['clients'][0]['first_seen'], now - 10)
+
+
+
+def brake_answer(step, status='ok', detail='done'):
+    return {'ok': status == 'ok', 'steps': [{'step': step, 'status': status, 'detail': detail}], 'output': ''}
+
+
+class WiderActions(trust.Base):
+    """The two wider actions an agent's report may ask for, carried out by the brake once an independent witness agrees."""
+
+    def setUp(self):
+        super().setUp()
+        for name, nfs in (('files1', '/srv/a 10.0.0.0/24(rw)\n/srv/b *(ro)\n'), ('files2', '/export 10.0.0.0/24(rw)\n'), ('quiet', '')):
+            self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, inventory_json) VALUES (:h, :h, 22, :i)", {'h': name, 'i': json.dumps({'nfs': nfs})})
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port) VALUES ('win-client', '10.0.0.55', 22)")
+        self.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, updated_at, updated_by)
+                             VALUES ('win-client', 1, 'running', 'ssh-ed25519 AAAA', 'SHA256:win', 1, 0, 'test')""")
+
+    def tripwire(self, at):
+        self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
+                             VALUES ('win-client', 'SHA256:win', 1, 1, 'tripwire', 'shadow_copy', :t, :b)""",
+                          {'t': at, 'b': json.dumps({'command': 'vssadmin delete shadows /all', 'client': '10.0.0.99'})})
+
+    def sentinel_saw(self, host, target, at):
+        self.conn.execute("""INSERT INTO security_events (uuid, host, kind, severity, summary, detail, occurred_at, received_at, via)
+                             VALUES (:u, :h, 'canary_tripped', 'crit', 'decoy touched', :d, :t, :t, 'sentinel')""", {'u': f'{host}-{at}', 'h': host, 'd': f'by {target}', 't': at})
+
+    def test_an_agreed_drop_reaches_every_share_host_once(self):
+        now = int(time.time())
+        self.sentinel_saw('files1', '10.0.0.55', now)
+        self.tripwire(now)
+        with mock.patch('storageforge_index.security.brake', return_value=brake_answer('quarantine')) as brake:
+            self.assertEqual(agentplugins.take(self.db, now), {'tripwire': 1})
+        self.assertEqual(sorted(c.args[2]['host'] for c in brake.call_args_list), ['files1', 'files2'], 'every share host, not the host without shares')
+        body = brake.call_args.args[2]
+        self.assertEqual((body['client_ip'], body['actions'], body['mode']), ('10.0.0.55', ['quarantine'], 'apply'), 'the pinned address, never the one the report named')
+        act = agentaction.recent(self.conn, 'win-client')[0]
+        self.assertEqual((act['action'], act['target'], act['outcome']), ('shadow-copy-tripwire', '10.0.0.55', 'done'))
+
+    def test_a_drop_that_did_not_hold_on_one_host_is_failed_and_says_where(self):
+        now = int(time.time())
+        self.sentinel_saw('files2', '10.0.0.55', now)
+        self.tripwire(now)
+
+        def brake(db, conn, body, actor):
+            return brake_answer('quarantine', 'ok') if body['host'] == 'files1' else brake_answer('quarantine', 'skipped', '10.0.0.55 is on the exempt list')
+        with mock.patch('storageforge_index.security.brake', side_effect=brake):
+            agentplugins.take(self.db, now)
+        act = agentaction.recent(self.conn, 'win-client')[0]
+        self.assertEqual(act['outcome'], 'failed')
+        self.assertIn('dropped on files1; not on: files2: quarantine skipped: 10.0.0.55 is on the exempt list', act['detail'])
+
+    def test_without_a_witness_the_drop_is_held_and_nothing_runs(self):
+        now = int(time.time())
+        self.tripwire(now)
+        with mock.patch('storageforge_index.security.brake') as brake:
+            agentplugins.take(self.db, now)
+        brake.assert_not_called()
+        self.assertEqual(agentaction.recent(self.conn, 'win-client')[0]['outcome'], 'held')
+
+    def burst(self, host, under, n=45, at=None):
+        at = at or int(time.time())
+        minute = at // 60 * 60
+        self.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, updated_at, updated_by)
+                             VALUES (:h, 1, 'running', 'ssh-ed25519 AAAA', :f, 1, 0, 'test')""", {'h': host, 'f': 'SHA256:' + host})
+        body = {'changes': [{'at': minute + i % 50, 'path': f'{under}/doc{i}.docx.locked', 'action': 'write', 'pid': 7, 'process': 'evil', 'uid': 1000, 'user': 'ann'}
+                           for i in range(n)]}
+        self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
+                             VALUES (:h, :f, 1, 1, 'files', 'changes', :t, :b)""", {'h': host, 'f': 'SHA256:' + host, 't': at, 'b': json.dumps(body)})
+        return at
+
+    def test_a_burst_under_a_share_with_a_decoy_witness_freezes_that_share_once(self):
+        now = int(time.time())
+        self.conn.execute("""INSERT INTO security_canaries (host, path, sha256, size, deployed_at, status, verified_at, tripped_at)
+                             VALUES ('files1', '/srv/a/.sf-decoy.docx', 'x', 1, 1, 'tripped', 1, :t)""", {'t': now})
+        self.burst('files1', '/srv/a', at=now)
+        with mock.patch('storageforge_index.security.brake', return_value=brake_answer('freeze', 'ok', '/srv is read-only')) as brake:
+            agentplugins.take(self.db, now)
+            self.assertEqual(brake.call_count, 1)
+            body = brake.call_args.args[2]
+            self.assertEqual((body['host'], body['path'], body['actions']), ('files1', '/srv/a', ['freeze']))
+            act = agentaction.recent(self.conn, 'files1')[0]
+            self.assertEqual((act['action'], act['target'], act['outcome'], act['named']['process']), ('freeze-share', '/srv/a', 'done', 'evil'))
+            # the burst goes on: the next reading asks nothing again
+            self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
+                                 VALUES ('files1', 'SHA256:files1', 1, 2, 'files', 'changes', :t, '{"changes": []}')""", {'t': now + 5})
+            agentplugins.take(self.db, now + 5)
+            self.assertEqual(brake.call_count, 1)
+
+    def test_a_burst_without_a_witness_is_held_and_one_outside_every_share_asks_nothing(self):
+        now = int(time.time())
+        self.burst('files2', '/export/projects', at=now)
+        self.burst('files1', '/home/ann', at=now)
+        with mock.patch('storageforge_index.security.brake') as brake:
+            agentplugins.take(self.db, now)
+        brake.assert_not_called()
+        self.assertEqual([(a['target'], a['outcome']) for a in agentaction.recent(self.conn, 'files2')], [('/export', 'held')])
+        self.assertEqual(agentaction.recent(self.conn, 'files1'), [])
+
+    def test_a_freeze_with_no_performer_is_failed_not_done(self):
+        now = int(time.time())
+        witness = [agentaction.Witness('decoy', 'files1', '/srv/a', now)]
+        self.assertEqual(agentaction.freeze_share(self.conn, 'files1', None, '/srv/a', witnesses=witness, now=now)['outcome'], 'failed')
+        self.assertIn('was not touched', agentaction.recent(self.conn, 'files1')[0]['detail'])
 
 
 if __name__ == '__main__':
