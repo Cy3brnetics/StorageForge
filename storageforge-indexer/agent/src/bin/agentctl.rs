@@ -721,7 +721,8 @@ fn run() -> Result<Value, Stop> {
         "preflight" => {
             let tools = ctl.tools();
             let would = runtime::choose(&tools, &Needs::default()).map(|k| k.name()).ok();
-            json!({"runtimes": tools.names(), "would_use": would, "enrolled": ctl.file("agent.pub").exists(), "version": VERSION, "release_keys": plugin::release_signers().0.len()})
+            json!({"runtimes": tools.names(), "would_use": would, "enrolled": ctl.file("agent.pub").exists(), "version": VERSION, "release_keys": plugin::release_signers().0.len(),
+                   "release_mldsa87_keys": plugin::release_signers().1.len(), "controller_mldsa87": controller.pq_for(sig::NS_AGENTCTL).next().is_some()})
         }
         "enroll" => ctl.enroll(&r, controller)?,
         "apply" => ctl.apply(&r, controller, &machine)?,

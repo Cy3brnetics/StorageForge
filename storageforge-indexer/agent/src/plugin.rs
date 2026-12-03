@@ -145,12 +145,17 @@ pub fn verify(bytes: &[u8], signature: &str, by: SignedBy, anchors: &Anchors) ->
 pub fn verify_image(image: &str, signature: &str, anchors: &Anchors) -> Result<SignedBy, String> {
     let Some((_, digest)) = image.split_once('@') else { return Err("the image is not named by its digest".into()) };
     let message = format!("{digest}\n");
-    if sig::verify(&anchors.release, sig::NS_IMAGE, message.as_bytes(), signature).is_ok() {
-        return Ok(SignedBy::Release);
-    }
+    let release = match sig::verify(&anchors.release, sig::NS_IMAGE, message.as_bytes(), signature) {
+        Ok(_) => return Ok(SignedBy::Release),
+        Err(e) => e,
+    };
     match sig::verify(&anchors.operator, sig::NS_IMAGE, message.as_bytes(), signature) {
         Ok(_) => Ok(SignedBy::Operator),
-        Err(e) => Err(format!("the image is not signed by a release key or by an operator key of this host: {e}")),
+        // why the release key's signature was refused when it was one (its ML-DSA-87 half missing, say), else why the operator's was
+        Err(e) => Err(format!(
+            "the image is not signed by a release key or by an operator key of this host: {}",
+            if release.0 == "the signing key is not one that is trusted for this" { e } else { release }
+        )),
     }
 }
 
@@ -224,6 +229,30 @@ pub(crate) mod tests {
         }
         assert!(read(&vec![b' '; MAX_DESCRIPTOR + 1]).is_err());
         assert!(read(b"[]").is_err());
+    }
+
+    #[test]
+    fn an_ml_dsa_release_key_makes_both_signatures_needed_for_official_plugins_and_images() {
+        use crate::sig::testing::{hybrid, PqKey};
+        let (release, operator, controller) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]), SigningKey::from_bytes(&[3; 32]));
+        let pq = PqKey::from_seed(1);
+        let mut a = anchors(&release, &operator, &controller);
+        // the owner adds an mldsa87 line to agent/release_signers
+        let code = "storageforge-plugin,storageforge-agent-image";
+        a.release = Signers::parse(&format!("k namespaces=\"{code}\" {}\n{}", sig::public_line(&release.verifying_key().to_bytes()), pq.line("k", code))).unwrap();
+        let bytes = descriptor("heartbeat", b"program", "{}");
+        assert!(verify(&bytes, &hybrid(&release, &pq, sig::NS_PLUGIN, &bytes), SignedBy::Release, &a).is_ok());
+        assert!(verify(&bytes, &sig::sign(&release, sig::NS_PLUGIN, &bytes), SignedBy::Release, &a).unwrap_err().contains("ML-DSA-87 signature this needs is missing"));
+        assert!(verify(&bytes, &hybrid(&release, &PqKey::from_seed(2), sig::NS_PLUGIN, &bytes), SignedBy::Release, &a).is_err());
+        // an operator's own signers name no ML-DSA-87 key, and their plugins are signed as before
+        assert!(verify(&bytes, &sig::sign(&operator, sig::NS_PLUGIN, &bytes), SignedBy::Operator, &a).is_ok());
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let image = format!("registry.example/storageforge-agent@{digest}");
+        let line = format!("{digest}\n");
+        assert_eq!(verify_image(&image, &hybrid(&release, &pq, sig::NS_IMAGE, line.as_bytes()), &a), Ok(SignedBy::Release));
+        let old = verify_image(&image, &sig::sign(&release, sig::NS_IMAGE, line.as_bytes()), &a).unwrap_err();
+        assert!(old.contains("ML-DSA-87 signature this needs is missing"), "{old}");
+        assert_eq!(verify_image(&image, &sig::sign(&operator, sig::NS_IMAGE, line.as_bytes()), &a), Ok(SignedBy::Operator));
     }
 
     #[test]

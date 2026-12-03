@@ -264,7 +264,7 @@ fn batches_are_signed_counted_and_sent_again_until_answered() {
         write(s, conn, json!({"op": "ready"}));
         let again = read(s, conn);
         assert_eq!(again["body"].as_str().unwrap(), body, "the same bytes again");
-        let signers = sig::Signers(vec![sig::Signer { name: "agent".into(), namespaces: vec![sig::NS_BATCH.into()], key: agent_key }]);
+        let signers = sig::Signers(vec![sig::Signer { name: "agent".into(), namespaces: vec![sig::NS_BATCH.into()], key: agent_key }], vec![]);
         sig::verify(&signers, sig::NS_BATCH, body.as_bytes(), again["signature"].as_str().unwrap()).expect("signed with the agent's key");
         let records = tunnel::records_of(&body);
         assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2, 3]);

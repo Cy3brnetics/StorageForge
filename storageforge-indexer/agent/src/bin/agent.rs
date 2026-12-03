@@ -320,6 +320,10 @@ fn main() {
             for signer in &release.0 {
                 println!("release {} {} {}", signer.name, sig::fingerprint(&signer.key), signer.namespaces.join(","));
             }
+            // an ML-DSA-87 key here makes its signature needed beside the ed25519 one, for the namespaces it names
+            for signer in &release.1 {
+                println!("release-mldsa87 {} {} {}", signer.name, sig::pq_fingerprint(&signer.key), signer.namespaces.join(","));
+            }
             0
         }
         "version" => {
