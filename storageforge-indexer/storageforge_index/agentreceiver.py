@@ -25,6 +25,11 @@ It is the one place where what an agent says enters StorageForge, and it treats 
 - **Where each plugin is up to.** The cursor in the last reading of a plugin that resumes (the logs plugin's place in the journal)
   is kept per key in agent_peers and handed back when a session opens, so after a reboot the plugin starts after the last line the
   controller has. A cursor is the agent's claim about its own host, and moves nothing but its own plugin's place.
+- **Only the post-quantum tunnel.** The handshake is Noise_IKhfs_25519+MLKEM1024_AESGCM_SHA256 (agenttunnel.py) and nothing else. A
+  first message that does not open before the agent's key is known, or one of the size the classical handshake had, is counted per
+  address as an event about no host (`old-tunnel`, `handshake-failed`): a wrong key, or an agent from before the post-quantum tunnel,
+  which must be upgraded. Each session records the tunnel it used (`tunnel` in agent_peers.claims_json), so the web app can tell an
+  enrolled agent last heard over the old tunnel (agentwatch.peer).
 - **No vault, no SSH.** It holds its own tunnel key and nothing else: it reads no vault secret, opens no SSH connection and imports
   nothing that could. What it stores reaches SSH only through a person.
 """
@@ -66,6 +71,11 @@ PRUNE_EVERY = 20                    # batches between two looks at a host's quot
 MAX_CURSOR = 1024                   # the most a plugin's cursor may be, as JSON
 NAME = re.compile(r'[a-z][a-z0-9-]{0,31}')
 TABLES_WRITTEN = ('agent_peers', 'agent_records', 'agent_events')
+FAILED_DETAIL = {
+    'old-tunnel': '{n} handshake(s) from {address} in the classical form of an agent from before the post-quantum tunnel, which must be '
+                  'upgraded: install the new agent image there. The host is reached over SSH meanwhile',
+    'handshake-failed': '{n} handshake(s) from {address} that failed: ' + t.OLD_AGENT + '. The host is reached over SSH meanwhile',
+}
 READ_COLUMNS = {'agents': ('host', 'enabled', 'state', 'public_key', 'fingerprint'), 'agent_deliveries': None}
 
 
@@ -235,10 +245,12 @@ class Store:
                      {'h': host, 'f': fp, 't': int(time.time()), 'k': kind, 'c': int(count), 'd': detail[:500]})
 
     def hello(self, conn, fp: str, host: str, hello: dict, address: str):
+        # `tunnel` is the receiver's own fact, not a claim: the handshake this session made, so the web app can tell an agent last heard
+        # over an older tunnel
         claims = json.dumps({'version': str(hello.get('version') or '')[:32], 'claims': hello.get('claims'), 'manifest': hello.get('manifest'),
-                             'have': hello.get('have')}, separators=(',', ':'), ensure_ascii=True)
+                             'have': hello.get('have'), 'tunnel': t.PROTOCOL_NAME.decode()}, separators=(',', ':'), ensure_ascii=True)
         if len(claims) > MAX_CLAIMS:
-            claims = json.dumps({'too_large': True})
+            claims = json.dumps({'too_large': True, 'tunnel': t.PROTOCOL_NAME.decode()})
         self.peer(conn, fp, host)
         conn.execute('UPDATE agent_peers SET sessions = sessions + 1, last_seen = :t, last_address = :a, version = :v, claims_json = :c, host = :h '
                      'WHERE fingerprint = :f', {'t': int(time.time()), 'a': address[:64], 'v': str(hello.get('version') or '')[:32], 'c': claims, 'h': host, 'f': fp})
@@ -362,6 +374,7 @@ class Receiver:
         self.sessions: dict[str, socket.socket] = {}
         self.unknown = 0
         self.unknown_at = time.monotonic()
+        self.failed: dict[tuple[str, str], int] = {}      # (event kind, address) -> handshakes that failed before a key was known
         self.stopping = threading.Event()
         self.log = log or (lambda line: print(f'agent-receiver: {line}', file=sys.stderr, flush=True))
         self.listener: socket.socket | None = None
@@ -415,12 +428,22 @@ class Receiver:
     def _flush_unknown(self, force: bool = False):
         with self.lock:
             n, self.unknown = self.unknown, 0
-        if n:
+            failed, self.failed = self.failed, {}
+        if n or failed:
             conn = connect(self.db)
             try:
-                self.store.event(conn, None, None, 'unknown-key', n, 'handshakes with a key that is no enrolled agent\'s')
+                if n:
+                    self.store.event(conn, None, None, 'unknown-key', n, 'handshakes with a key that is no enrolled agent\'s')
+                for (kind, address), count in failed.items():
+                    self.store.event(conn, None, None, kind, count, FAILED_DETAIL[kind].format(n=count, address=address))
             finally:
                 conn.close()
+
+    def _failed(self, kind: str, address: str):
+        """A handshake that failed before any key was known, counted for the next flush: about no host, since no key said who it was."""
+        with self.lock:
+            if len(self.failed) < 1000 or (kind, address) in self.failed:
+                self.failed[(kind, address)] = self.failed.get((kind, address), 0) + 1
 
     def _admit(self, address: str) -> bool:
         with self.lock:
@@ -436,6 +459,10 @@ class Receiver:
             if not self._admit(address):
                 return
             self._session(conn, address)
+        except t.OldHandshake:
+            self._failed('old-tunnel', address)
+        except t.HandshakeFailed:
+            self._failed('handshake-failed', address)
         except (OSError, ConnectionError, t.TunnelError):
             pass
         except Exception as exc:

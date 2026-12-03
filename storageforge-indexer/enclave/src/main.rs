@@ -10,8 +10,10 @@
 //! counts as a bad request; BAD_LIMIT of them lock the enclave down, which wipes the KEK and refuses everything but `status` and
 //! `unlock` until someone unlocks again. No operation returns a private key or the KEK.
 //!
-//! The channel: every connection begins with a Noise handshake (Noise_NX_25519_AESGCM_SHA256) against the enclave's static key,
-//! and everything after it is encrypted under the keys the handshake made. The static key is made as the program starts and is
+//! The channel: every connection begins with a hybrid post-quantum Noise handshake (Noise_NXhfs_25519+MLKEM1024_AESGCM_SHA256)
+//! against the enclave's static key, and everything after it is encrypted under the keys the handshake made: keys that come from an
+//! X25519 exchange and an ML-KEM-1024 encapsulation together, so what is recorded crossing the socket today stays unreadable to
+//! whoever later breaks X25519, and a flaw in ML-KEM alone exposes nothing. There is no classical handshake beside it. The static key is made as the program starts and is
 //! gone when it stops. Whoever started the enclave pins the key it shows at first contact, and every later client refuses an
 //! enclave that shows another: so what crosses the socket cannot be read by something else on the host, and the vault secret is
 //! never sent to something that only sits where the enclave should be. The handshake proves the enclave to the client, not the
@@ -39,9 +41,15 @@ use storageforge_wire::{read_frame, write_frame, FrameError, MAX_FRAME};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
-const PROTOCOL: u32 = 3;
-const NOISE_NAME: &[u8; 28] = b"Noise_NX_25519_AESGCM_SHA256";
-const NOISE_PROLOGUE: &[u8] = b"storageforge-enclave-v3";
+const PROTOCOL: u32 = 4;
+const NOISE_NAME: &str = "Noise_NXhfs_25519+MLKEM1024_AESGCM_SHA256";
+/// The protocol's version, bound into every handshake: v4 is the post-quantum channel.
+const NOISE_PROLOGUE: &[u8] = b"storageforge-enclave-v4";
+/// ML-KEM-1024's encapsulation key and ciphertext.
+const KEM_PUBLIC: usize = 1568;
+const KEM_CIPHERTEXT: usize = 1568;
+/// The client's first message: `e`, then `e1` and the empty payload, both in clear (no key is set yet in NX).
+const FIRST_MESSAGE: usize = 32 + KEM_PUBLIC;
 /// The vsock port the enclave listens on inside its VM.
 const VSOCK_PORT: u32 = 7000;
 const MAX_SIGN_DATA: usize = 256 << 10;
@@ -123,6 +131,23 @@ fn x25519_public(scalar: &[u8; 32]) -> [u8; 32] {
     curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*scalar).to_bytes()
 }
 
+/// The client's ML-KEM-1024 key, checked as FIPS 203 says (every coefficient below q), or None.
+fn kem_key(bytes: &[u8]) -> Option<ml_kem::EncapsulationKey<ml_kem::MlKem1024>> {
+    let key = bytes.try_into().ok()?;
+    ml_kem::EncapsulationKey::<ml_kem::MlKem1024>::new(&key).ok()
+}
+
+/// Encapsulates to `ek` with the randomness `m` (32 fresh bytes from the OS; only the test vector fixes it): the ciphertext and the
+/// shared secret, which is wiped when dropped.
+fn kem_encapsulate(ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>, m: &[u8; 32]) -> (Vec<u8>, Zeroizing<[u8; 32]>) {
+    let mut m = ml_kem::B32::from(*m);
+    let (ct, mut ss) = ek.encapsulate_deterministic(&m);
+    m.as_mut_slice().zeroize();
+    let out = Zeroizing::new(ss.into());
+    ss.as_mut_slice().zeroize();
+    (ct.to_vec(), out)
+}
+
 /// The Noise handshake's state, as the specification names it: the hash of everything said so far, the chaining key, and the
 /// key the next part of the handshake is encrypted under.
 struct Noise {
@@ -134,8 +159,14 @@ struct Noise {
 
 impl Noise {
     fn new() -> Self {
+        // InitializeSymmetric: a name of 32 bytes or less is padded with zeros, a longer one (this one is 41) is hashed
         let mut h = [0u8; 32];
-        h[..NOISE_NAME.len()].copy_from_slice(NOISE_NAME);
+        if NOISE_NAME.len() <= 32 {
+            h[..NOISE_NAME.len()].copy_from_slice(NOISE_NAME.as_bytes());
+        } else {
+            use sha2::Digest;
+            h = Sha256::digest(NOISE_NAME.as_bytes()).into();
+        }
         let mut noise = Noise { h, ck: Zeroizing::new(h), k: None, n: 0 };
         noise.mix_hash(NOISE_PROLOGUE);
         noise
@@ -173,6 +204,49 @@ impl Noise {
         self.mix_hash(&out);
         Some(out)
     }
+}
+
+/// The responder's side of Noise NXhfs:
+///
+/// ```text
+/// -> e, e1                   the client's ephemeral X25519 key and a fresh ML-KEM-1024 key, in clear, and an empty payload
+/// <- e, ee, ekem1, s, es     the enclave's ephemeral key, a ciphertext to the client's ML-KEM key, its static key (encrypted),
+///                            and the proof that it holds the static secret
+/// ```
+///
+/// `first` is the client's message (FIRST_MESSAGE bytes), and `ephemeral` and `m` the randomness, fixed only by the test vector.
+/// Returns the answer (32 + 1584 + 48 + 16 bytes), the two directions of the channel (from the client, to the client) and the
+/// handshake hash, or why the first message is not one an honest client sends.
+fn nx_respond(first: &[u8], static_secret: &[u8; 32], static_public: &[u8; 32], ephemeral: &[u8; 32], m: &[u8; 32]) -> Result<(Vec<u8>, Channel, Channel, [u8; 32]), &'static str> {
+    if first.len() != FIRST_MESSAGE {
+        return Err("a first message of the wrong size");
+    }
+    let theirs: [u8; 32] = first[..32].try_into().map_err(|_| "a first message of the wrong size")?;
+    let mut noise = Noise::new();
+    noise.mix_hash(&theirs); //         -> e
+    noise.mix_hash(&first[32..]); //    e1: no key is set, so it is in clear and goes into h
+    noise.mix_hash(&[]); //             and the empty payload
+    let ek = kem_key(&first[32..]).ok_or("an ML-KEM key that is not valid")?;
+    let ours = x25519_public(ephemeral);
+    noise.mix_hash(&ours); //           <- e
+    let (Some(ee), Some(es)) = (x25519(ephemeral, &theirs), x25519(static_secret, &theirs)) else {
+        return Err("a key of small order");
+    };
+    noise.mix_key(ee.as_ref()); //      ee
+    let (ct, ss) = kem_encapsulate(&ek, m);
+    let sealed_ct = noise.encrypt_and_hash(&ct).ok_or("cannot seal")?; // ekem1
+    noise.mix_key(ss.as_ref());
+    drop(ss);
+    let sealed_static = noise.encrypt_and_hash(static_public).ok_or("cannot seal")?; //  s
+    noise.mix_key(es.as_ref()); //      es
+    let sealed_payload = noise.encrypt_and_hash(&[]).ok_or("cannot seal")?;
+    let mut reply = Vec::with_capacity(32 + KEM_CIPHERTEXT + 16 + 48 + 16);
+    reply.extend_from_slice(&ours);
+    reply.extend_from_slice(&sealed_ct);
+    reply.extend_from_slice(&sealed_static);
+    reply.extend_from_slice(&sealed_payload);
+    let (from_client, to_client) = Noise::hkdf(&noise.ck, &[]);
+    Ok((reply, Channel { key: from_client, n: 0 }, Channel { key: to_client, n: 0 }, noise.h))
 }
 
 /// One direction of a connection after the handshake: a key and a count of the messages it has encrypted.
@@ -835,7 +909,7 @@ impl State {
                "chain": self.chain.status(),
                "auth_failed": self.auth_failed, "foreign_unlocks": self.foreign_unlocks, "stepup_missing": self.stepup_missing, "policy_refused": self.policy_refused, "uptime": self.started.elapsed().as_secs(),
                "second_lock": self.held.as_ref().is_some_and(|h| h.share.is_some()),
-               "channel": {"noise": "Noise_NX_25519_AESGCM_SHA256", "key": B64.encode(self.static_public), "handshakes": self.handshakes},
+               "channel": {"noise": NOISE_NAME, "key": B64.encode(self.static_public), "handshakes": self.handshakes},
                "tasks": self.tasks.iter().map(|(name, (_, signed, refused))| (name.to_string(), json!({"signed": signed, "refused": refused}))).collect::<serde_json::Map<String, Value>>(),
                "stepup": {"required": self.stepup_required, "ok": self.stepup_ok, "failed": self.stepup_failed, "tokens": self.tokens.len(), "token_seconds": self.token_secs},
                "limits": {"sign_per_key_per_minute": SIGN_PER_MINUTE, "unlock_per_minute": UNLOCK_PER_MINUTE, "release_per_secret_per_minute": RELEASE_PER_MINUTE, "stepup_per_person_per_minute": STEPUP_PER_MINUTE,
@@ -1526,14 +1600,15 @@ impl State {
         }
     }
 
-    /// The responder's side of Noise NX: the client's ephemeral key comes in, and back go the enclave's ephemeral key, its static
-    /// key (encrypted) and the proof that it holds the static secret. Returns the two directions of the channel, or None for a
-    /// first frame no honest client sends.
+    /// The responder's side of the channel's handshake (`nx_respond`), with fresh randomness. Returns the two directions of the
+    /// channel, or None for a first frame no honest client sends.
     fn handshake(&mut self, conn: &mut (impl Read + Write)) -> Option<(Channel, Channel)> {
-        let theirs: [u8; 32] = match read_frame(conn, 32, 32) {
-            Ok(frame) => frame.try_into().ok()?,
+        let first = match read_frame(conn, FIRST_MESSAGE, FIRST_MESSAGE) {
+            Ok(frame) => frame,
             Err(FrameError::Size(_)) => {
-                self.count_bad(); // not a handshake: a client from before the channel, or something that is no client at all
+                // not this handshake: a client from before the post-quantum channel (its first frame was 32 bytes), or something
+                // that is no client at all
+                self.count_bad();
                 return None;
             }
             Err(FrameError::Io(_)) => return None,
@@ -1541,27 +1616,15 @@ impl State {
         use rand_core::RngCore;
         let mut ephemeral = Zeroizing::new([0u8; 32]);
         rand_core::OsRng.fill_bytes(ephemeral.as_mut());
-        let mut noise = Noise::new();
-        noise.mix_hash(&theirs); // -> e
-        noise.mix_hash(&[]); //    and its empty payload
-        let ours = x25519_public(&ephemeral);
-        noise.mix_hash(&ours); // <- e
-        let (Some(ee), Some(es)) = (x25519(&ephemeral, &theirs), x25519(&self.static_secret, &theirs)) else {
+        let mut m = Zeroizing::new([0u8; 32]);
+        rand_core::OsRng.fill_bytes(m.as_mut());
+        let Ok((reply, rx, tx, _)) = nx_respond(&first, &self.static_secret, &self.static_public, &ephemeral, &m) else {
             self.count_bad();
             return None;
         };
-        noise.mix_key(ee.as_ref()); //  ee
-        let sealed_static = noise.encrypt_and_hash(&self.static_public)?; //  s
-        noise.mix_key(es.as_ref()); //  es
-        let sealed_payload = noise.encrypt_and_hash(&[])?;
-        let mut reply = Vec::with_capacity(96);
-        reply.extend_from_slice(&ours);
-        reply.extend_from_slice(&sealed_static);
-        reply.extend_from_slice(&sealed_payload);
         write_frame(conn, &reply).ok()?;
-        let (to_us, to_them) = Noise::hkdf(&noise.ck, &[]);
         self.handshakes += 1;
-        Some((Channel { key: to_us, n: 0 }, Channel { key: to_them, n: 0 }))
+        Some((rx, tx))
     }
 
     /// One connection: the handshake, then requests answered in order until it closes, sends something no honest client sends,
@@ -1815,6 +1878,177 @@ mod tests {
         slow.next_frame();
         let mut few = [0u8; 2];
         assert!(slow.read_exact(&mut few).is_ok());
+    }
+
+    // ── the channel's handshake: the test vector (enclave/src/noise_nxhfs_vector.txt, replayed by tests/test_wave_pqnoise.py) and
+    // what must be refused. The client here plays enclave.py's side.
+
+    const NX_CLIENT_E: [u8; 32] = [3; 32];
+    const NX_STATIC: [u8; 32] = [2; 32];
+    const NX_EPHEMERAL: [u8; 32] = [4; 32];
+    const NX_M: [u8; 32] = [6; 32];
+    const NX_CLIENT_FRAME: &[u8] = b"{\"op\":\"status\"}";
+    const NX_ENCLAVE_FRAME: &[u8] = b"{\"ok\":true}";
+
+    fn nx_seed() -> [u8; 64] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    fn nx_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The client's first message: its ephemeral key and its ML-KEM key, and the decapsulation key it keeps.
+    fn nx_first(e: &[u8; 32], seed: &[u8; 64]) -> (Vec<u8>, ml_kem::DecapsulationKey<ml_kem::MlKem1024>, Noise) {
+        use ml_kem::KeyExport;
+        let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem1024>::from_seed((*seed).into());
+        let ek = dk.encapsulation_key().to_bytes();
+        let mut noise = Noise::new();
+        let e_pub = x25519_public(e);
+        noise.mix_hash(&e_pub);
+        noise.mix_hash(&ek);
+        noise.mix_hash(&[]);
+        ([&e_pub[..], &ek[..]].concat(), dk, noise)
+    }
+
+    fn nx_decrypt(noise: &mut Noise, sealed: &[u8]) -> Option<Vec<u8>> {
+        let k = noise.k.as_ref()?;
+        let plain = Aes256Gcm::new_from_slice(k.as_ref()).ok()?.decrypt(Nonce::from_slice(&Channel::nonce(noise.n)), Payload { msg: sealed, aad: &noise.h }).ok()?;
+        noise.n += 1;
+        noise.mix_hash(sealed);
+        Some(plain)
+    }
+
+    /// The client reads the answer: the enclave's static key, the two directions of the channel (to the enclave, from it) and the
+    /// handshake hash, or None where it does not open.
+    fn nx_finish(e: &[u8; 32], dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>, mut noise: Noise, reply: &[u8]) -> Option<([u8; 32], Channel, Channel, [u8; 32])> {
+        use ml_kem::Decapsulate;
+        if reply.len() != 32 + KEM_CIPHERTEXT + 16 + 48 + 16 {
+            return None;
+        }
+        let re: [u8; 32] = reply[..32].try_into().ok()?;
+        noise.mix_hash(&re);
+        noise.mix_key(x25519(e, &re)?.as_ref());
+        let ct = nx_decrypt(&mut noise, &reply[32..32 + KEM_CIPHERTEXT + 16])?;
+        let ss = dk.decapsulate(&ml_kem::Ciphertext::<ml_kem::MlKem1024>::try_from(&ct[..]).ok()?);
+        noise.mix_key(&ss);
+        let at = 32 + KEM_CIPHERTEXT + 16;
+        let rs: [u8; 32] = nx_decrypt(&mut noise, &reply[at..at + 48])?.try_into().ok()?;
+        noise.mix_key(x25519(e, &rs)?.as_ref());
+        if !nx_decrypt(&mut noise, &reply[at + 48..])?.is_empty() {
+            return None;
+        }
+        let (to, from) = Noise::hkdf(&noise.ck, &[]);
+        Some((rs, Channel { key: to, n: 0 }, Channel { key: from, n: 0 }, noise.h))
+    }
+
+    fn nx_fixed(m: &[u8; 32]) -> Vec<(&'static str, Vec<u8>)> {
+        let (first, dk, noise) = nx_first(&NX_CLIENT_E, &nx_seed());
+        let (reply, mut rx, mut tx, hash) = nx_respond(&first, &NX_STATIC, &x25519_public(&NX_STATIC), &NX_EPHEMERAL, m).unwrap();
+        let (rs, mut to, mut from, client_hash) = nx_finish(&NX_CLIENT_E, &dk, noise, &reply).expect("the client opens the answer");
+        assert_eq!((rs, client_hash), (x25519_public(&NX_STATIC), hash));
+        let client_frame = to.seal(NX_CLIENT_FRAME).unwrap();
+        let enclave_frame = tx.seal(NX_ENCLAVE_FRAME).unwrap();
+        assert_eq!(&rx.open(&client_frame).unwrap()[..], NX_CLIENT_FRAME);
+        assert_eq!(&from.open(&enclave_frame).unwrap()[..], NX_ENCLAVE_FRAME);
+        vec![
+            ("protocol", NOISE_NAME.as_bytes().to_vec()),
+            ("prologue", NOISE_PROLOGUE.to_vec()),
+            ("responder_static", NX_STATIC.to_vec()),
+            ("initiator_ephemeral", NX_CLIENT_E.to_vec()),
+            ("responder_ephemeral", NX_EPHEMERAL.to_vec()),
+            ("kem_seed", nx_seed().to_vec()),
+            ("kem_m", m.to_vec()),
+            ("message_1", first),
+            ("message_2", reply),
+            ("handshake_hash", hash.to_vec()),
+            ("initiator_to_responder_key", to.key.to_vec()),
+            ("responder_to_initiator_key", from.key.to_vec()),
+            ("initiator_frame_plain", NX_CLIENT_FRAME.to_vec()),
+            ("initiator_frame", client_frame),
+            ("responder_frame_plain", NX_ENCLAVE_FRAME.to_vec()),
+            ("responder_frame", enclave_frame),
+        ]
+    }
+
+    /// SF_WRITE_VECTORS=1 writes the vector file again from this code; otherwise every line must match byte for byte.
+    #[test]
+    fn the_channel_handshake_gives_the_vector_byte_for_byte() {
+        let got = nx_fixed(&NX_M);
+        let text: String = std::iter::once(format!("# {NOISE_NAME} test vector, written by enclave/src/main.rs (the_channel_handshake_gives_the_vector_byte_for_byte). name hex\n"))
+            .chain(got.iter().map(|(k, v)| format!("{k} {}\n", nx_hex(v))))
+            .collect();
+        if std::env::var_os("SF_WRITE_VECTORS").is_some() {
+            std::fs::write(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/noise_nxhfs_vector.txt"), &text).unwrap();
+        }
+        let want = include_str!("noise_nxhfs_vector.txt");
+        for (k, v) in &got {
+            let line = want.lines().find(|l| l.split(' ').next() == Some(k)).unwrap_or_else(|| panic!("{k} is not in the vector file"));
+            assert_eq!(line.split(' ').nth(1).unwrap(), nx_hex(v), "{k}");
+        }
+        let size = |name: &str| got.iter().find(|(k, _)| *k == name).unwrap().1.len();
+        assert_eq!((size("message_1"), size("message_2")), (32 + 1568, 32 + 1584 + 48 + 16));
+        assert_eq!(NOISE_NAME.len(), 41, "longer than 32 bytes: hashed, not padded");
+    }
+
+    #[test]
+    fn the_channel_keys_hold_the_kem_secret() {
+        let (one, other) = (nx_fixed(&NX_M), nx_fixed(&[7; 32]));
+        let get = |v: &Vec<(&str, Vec<u8>)>, name: &str| v.iter().find(|(k, _)| *k == name).unwrap().1.clone();
+        for name in ["handshake_hash", "initiator_to_responder_key", "responder_to_initiator_key", "message_2"] {
+            assert_ne!(get(&one, name), get(&other, name), "the same X25519 keys, another encapsulation: {name} differs");
+        }
+    }
+
+    #[test]
+    fn a_first_message_that_is_not_this_handshake_is_refused() {
+        let (first, _, _) = nx_first(&NX_CLIENT_E, &nx_seed());
+        let answer = |m: &[u8]| nx_respond(m, &NX_STATIC, &x25519_public(&NX_STATIC), &NX_EPHEMERAL, &NX_M).err();
+        assert_eq!(answer(&first), None);
+        let mut invalid = first.clone(); // a coefficient of q or more
+        invalid[32] = 0xff;
+        invalid[33] |= 0x0f;
+        assert_eq!(answer(&invalid), Some("an ML-KEM key that is not valid"));
+        assert_eq!(answer(&first[..first.len() - 1]), Some("a first message of the wrong size"));
+        assert_eq!(answer(&[&first[..], &[0u8]].concat()), Some("a first message of the wrong size"));
+        assert_eq!(answer(&[&[0u8; 32][..], &first[32..]].concat()), Some("a key of small order"));
+        // a frame of another size never reaches nx_respond: the state counts it as a bad request, as it counts a client from before
+        let mut state = State::new(false);
+        for frame in [&x25519_public(&NX_CLIENT_E)[..], &first[..first.len() - 1], &[&first[..], &[0u8; 8]].concat()[..]] {
+            let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+            write_frame(&mut a, frame).unwrap();
+            assert!(state.handshake(&mut b).is_none());
+        }
+        assert_eq!((state.bad, state.handshakes), (3, 0));
+        let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_frame(&mut a, &invalid).unwrap();
+        assert!(state.handshake(&mut b).is_none());
+        assert_eq!(state.bad, 4);
+        let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_frame(&mut a, &first).unwrap();
+        assert!(state.handshake(&mut b).is_some());
+        assert_eq!(state.handshakes, 1);
+    }
+
+    #[test]
+    fn an_answer_that_was_changed_does_not_open_for_the_client() {
+        let (first, dk, noise) = nx_first(&NX_CLIENT_E, &nx_seed());
+        let (reply, ..) = nx_respond(&first, &NX_STATIC, &x25519_public(&NX_STATIC), &NX_EPHEMERAL, &NX_M).unwrap();
+        let finish = |r: &[u8]| {
+            let (_, dk2, noise2) = nx_first(&NX_CLIENT_E, &nx_seed());
+            nx_finish(&NX_CLIENT_E, &dk2, noise2, r).is_some()
+        };
+        assert!(nx_finish(&NX_CLIENT_E, &dk, noise, &reply).is_some());
+        for at in [40, 32 + KEM_CIPHERTEXT + 16 + 3, reply.len() - 1] {
+            let mut changed = reply.clone();
+            changed[at] ^= 1;
+            assert!(!finish(&changed), "a changed byte at {at}");
+        }
+        // the client's ML-KEM key changed on the way (and still valid): the enclave answers, and the client cannot open it
+        let mut tampered = first.clone();
+        tampered[32 + KEM_PUBLIC - 1] ^= 0x80;
+        let (reply, ..) = nx_respond(&tampered, &NX_STATIC, &x25519_public(&NX_STATIC), &NX_EPHEMERAL, &NX_M).unwrap();
+        assert!(!finish(&reply));
     }
 
     /// An RSA key signs with blinding (RUSTSEC-2023-0071), and the signature is still PKCS#1 v1.5's one deterministic answer:

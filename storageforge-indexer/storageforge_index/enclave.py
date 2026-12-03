@@ -4,8 +4,11 @@ The enclave is a micro VM with no network device that holds the vault's KEK. Thi
 request at a time, over vsock (`vsock:CID:PORT`, or `fc:PATH:PORT` where Firecracker runs the VM) or, on a developer's machine and in the tests, a socket file (`unix:PATH`).
 Nothing here ever holds a private key or the KEK. The vault secret passes through once, on its way in at unlock.
 
-The channel (roadmap section 14, "Layers"): every connection begins with a Noise handshake, Noise_NX_25519_AESGCM_SHA256, and
-everything after it is encrypted. The enclave shows its static key in the handshake and proves it holds the secret half. That key is
+The channel (roadmap section 14, "Layers"): every connection begins with a hybrid post-quantum Noise handshake,
+Noise_NXhfs_25519+MLKEM1024_AESGCM_SHA256, and everything after it is encrypted under keys that come from X25519 and ML-KEM-1024
+together, so what is recorded crossing the socket today stays unreadable to whoever later breaks X25519. There is no classical
+handshake beside it: an enclave image from before it (protocol 3) hangs up on the first message, and is refused with the advice to
+rebuild the image. The enclave shows its static key in the handshake and proves it holds the secret half. That key is
 pinned the first time an address is spoken to, which for an enclave this program starts is the moment it has started it; an enclave
 that later shows another key at that address is not spoken to at all. So nothing else on the host reads what crosses the socket, and
 the vault secret is never sent to something that only sits where the enclave should be. An enclave makes a new key each time it
@@ -29,6 +32,7 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -36,8 +40,12 @@ MAX_FRAME = 1 << 20
 ADDRESS_ENV = 'STORAGEFORGE_ENCLAVE'
 RUN_DIR_ENV = 'STORAGEFORGE_ENCLAVE_RUN_DIR'
 KEY_ENV = 'STORAGEFORGE_ENCLAVE_KEY'
-NOISE_NAME = b'Noise_NX_25519_AESGCM_SHA256'
-NOISE_PROLOGUE = b'storageforge-enclave-v3'
+NOISE_NAME = b'Noise_NXhfs_25519+MLKEM1024_AESGCM_SHA256'
+NOISE_PROLOGUE = b'storageforge-enclave-v4'        # the protocol's version, bound into every handshake
+PROTOCOL = 4                                       # the enclave's protocol: 4 is the post-quantum channel
+KEM_PUBLIC = KEM_CIPHERTEXT = 1568                 # ML-KEM-1024's encapsulation key and ciphertext
+ANSWER = 32 + KEM_CIPHERTEXT + 16 + 48 + 16        # e, ekem1, s and the empty payload, sealed: 1680
+OLD_IMAGE = 'this enclave image predates the post-quantum channel: rebuild the image (docs/operations.md, Key enclave)'
 
 
 def run_dir() -> Path:
@@ -124,10 +132,11 @@ def forget_pin(address: str) -> None:
 
 
 class _Noise:
-    """The initiator's side of Noise NX, as the specification names its parts. The enclave's side is in main.rs."""
+    """The initiator's side of Noise NXhfs, as the specification names its parts. The enclave's side is in main.rs."""
 
     def __init__(self):
-        self.h = NOISE_NAME.ljust(32, b'\0')
+        # InitializeSymmetric: a name of 32 bytes or less is padded with zeros, a longer one (this one is 41) is hashed
+        self.h = NOISE_NAME.ljust(32, b'\0') if len(NOISE_NAME) <= 32 else hashlib.sha256(NOISE_NAME).digest()
         self.ck, self.k, self.n = self.h, None, 0
         self.mix_hash(NOISE_PROLOGUE)
 
@@ -149,6 +158,47 @@ class _Noise:
         self.n += 1 if self.k else 0
         self.mix_hash(sealed)
         return plain
+
+
+class _Handshake:
+    """The client's side of the channel's handshake, Noise NXhfs:
+
+        -> e, e1                   an ephemeral X25519 key and a fresh ML-KEM-1024 key, in clear, and an empty payload
+        <- e, ee, ekem1, s, es     the enclave's ephemeral key, a ciphertext to that ML-KEM key, its static key, and the proof
+
+    `ephemeral` (32 bytes) and `kem_seed` (64) are fixed only to replay the Rust vector. The ML-KEM key is dropped once the
+    ciphertext is opened."""
+
+    def __init__(self, ephemeral: bytes | None = None, kem_seed: bytes | None = None):
+        self._e = X25519PrivateKey.from_private_bytes(ephemeral) if ephemeral else X25519PrivateKey.generate()
+        self._dk = MLKEM1024PrivateKey.from_seed_bytes(kem_seed or os.urandom(64))
+        self.noise = _Noise()
+        e = self._e.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        ek = self._dk.public_key().public_bytes_raw()
+        self.noise.mix_hash(e)                   # -> e
+        self.noise.mix_hash(ek)                  #    e1: no key is set, so it goes in clear and into h
+        self.noise.mix_hash(b'')                 #    and the empty payload
+        self.first = e + ek
+
+    def finish(self, reply: bytes) -> tuple[bytes, bytes, bytes]:
+        """The enclave's static key and the two keys of the channel (to it, from it). ValueError or InvalidTag where the answer
+        is not the enclave's."""
+        if len(reply) != ANSWER or self._dk is None:
+            raise ValueError('its handshake is not the one expected')
+        noise = self.noise
+        theirs = reply[:32]
+        noise.mix_hash(theirs)                   # <- e
+        noise.mix_key(self._e.exchange(X25519PublicKey.from_public_bytes(theirs)))           # ee
+        at = 32 + KEM_CIPHERTEXT + 16
+        ct = noise.decrypt_and_hash(reply[32:at])                                             # ekem1
+        dk, self._dk = self._dk, None
+        noise.mix_key(dk.decapsulate(ct))
+        del dk
+        static = noise.decrypt_and_hash(reply[at:at + 48])                                    # s
+        noise.mix_key(self._e.exchange(X25519PublicKey.from_public_bytes(static)))            # es: only the holder of the static secret gets past here
+        noise.decrypt_and_hash(reply[at + 48:])
+        send, recv = _Noise.hkdf(noise.ck, b'')
+        return static, send, recv
 
 
 def configured() -> str | None:
@@ -209,25 +259,18 @@ class Enclave:
             raise EnclaveError('down', f'what answers at {self.address} does not speak as the key enclave does: {exc or type(exc).__name__}') from None
 
     def _handshake(self):
-        """Noise NX against the enclave's static key. After it the connection is encrypted both ways, and the key the enclave showed
-        is the one pinned for this address, or this is the first contact and it is pinned now."""
-        mine = X25519PrivateKey.generate()
-        e = mine.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        noise = _Noise()
-        noise.mix_hash(e)                    # -> e
-        noise.mix_hash(b'')                  #    and its empty payload
-        self.sock.sendall(struct.pack('>I', 32) + e)
-        size = struct.unpack('>I', self._read(4))[0]
-        if size != 96:
+        """Noise NXhfs against the enclave's static key (_Handshake). After it the connection is encrypted both ways, and the key the
+        enclave showed is the one pinned for this address, or this is the first contact and it is pinned now."""
+        hs = _Handshake()
+        self.sock.sendall(struct.pack('>I', len(hs.first)) + hs.first)
+        try:
+            size = struct.unpack('>I', self._read(4))[0]
+        except (EnclaveError, ConnectionError):
+            # an enclave from before this channel reads 32 bytes for a first message, takes this one for no client, and hangs up
+            raise EnclaveError('down', f'the key enclave at {self.address} hung up on the post-quantum handshake: {OLD_IMAGE}') from None
+        if size != ANSWER:
             raise ValueError('its handshake is not the one expected')
-        reply = self._read(96)
-        theirs = reply[:32]
-        noise.mix_hash(theirs)               # <- e
-        noise.mix_key(mine.exchange(X25519PublicKey.from_public_bytes(theirs)))               # ee
-        static = noise.decrypt_and_hash(reply[32:80])                                          # s
-        noise.mix_key(mine.exchange(X25519PublicKey.from_public_bytes(static)))               # es: only the holder of the static secret gets past here
-        noise.decrypt_and_hash(reply[80:])
-        send, recv = _Noise.hkdf(noise.ck, b'')
+        static, send, recv = hs.finish(self._read(ANSWER))
         want = pinned(self.address)
         if want is None:
             pin(self.address, static)
@@ -341,7 +384,10 @@ class Enclave:
 
     # ── what the vault asks of it ──
     def status(self) -> dict:
-        return self.request('status')
+        got = self.request('status')
+        if not isinstance(got.get('protocol'), int) or got['protocol'] < PROTOCOL:
+            raise EnclaveError('down', f'the key enclave at {self.address} answers with protocol {got.get("protocol")}: {OLD_IMAGE}')
+        return got
 
     @staticmethod
     def _kdf(secret: bytes, meta: dict) -> dict:

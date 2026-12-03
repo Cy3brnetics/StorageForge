@@ -15,6 +15,8 @@ import time
 import unittest
 from unittest import mock
 
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
+
 from storageforge_index import cli, enclave, vault
 from test_enclave import SECRET, build
 from test_enclave_stepup import Base
@@ -172,7 +174,8 @@ class Channel(Base):
         s.sendall(struct.pack('>I', len(frame)) + frame)
         self.assertTrue(self.gone(s), 'it hangs up without a word')
         s = self.bare()
-        s.sendall(struct.pack('>I', 32) + bytes(32))                           # a point of small order for a key: every secret it makes is zero
+        ek = MLKEM1024PrivateKey.generate().public_key().public_bytes_raw()    # a point of small order for a key, beside a good ML-KEM key:
+        s.sendall(struct.pack('>I', 32 + len(ek)) + bytes(32) + ek)            # every secret the X25519 half makes is zero
         self.assertTrue(self.gone(s))
         self.assertEqual(self.e.status()['bad_requests'], 2)
         s = self.bare()                                                        # the handshake done by hand, then a frame that is not encrypted

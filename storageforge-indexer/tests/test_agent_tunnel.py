@@ -25,7 +25,8 @@ from storageforge_index import agenttunnel as t, deploy
 
 import test_agent
 
-RUST_VECTOR = (Path(__file__).resolve().parents[1] / 'wire/src/noise_vector.txt').read_text().strip()
+RUST_VECTOR = {k: bytes.fromhex(v) for k, v in (line.split(' ') for line in (Path(__file__).resolve().parents[1] / 'wire/src/noise_ikhfs_vector.txt')
+                                                 .read_text().splitlines() if line and not line.startswith('#'))}
 
 
 class Fake:
@@ -41,10 +42,13 @@ class Fake:
 
 class Handshake(unittest.TestCase):
     def test_the_python_side_makes_the_bytes_the_rust_side_makes(self):
+        v = RUST_VECTOR
+        self.assertEqual((v['protocol'], v['prologue']), (t.PROTOCOL_NAME, t.PROLOGUE))
         f = Fake()
         with self.assertRaises(ConnectionError):
-            t.initiate(f, bytes([1]) * 32, t.public_of(bytes([2]) * 32), b'hi', ephemeral=bytes([3]) * 32)
-        self.assertEqual(hashlib.sha256(f.out).hexdigest(), RUST_VECTOR, 'wire/src/noise.rs, fixed_keys_give_fixed_bytes')
+            t.initiate(f, v['initiator_static'], t.public_of(v['responder_static']), v['initiator_payload'], ephemeral=v['initiator_ephemeral'],
+                       kem_seed=v['kem_seed'])
+        self.assertEqual(f.out[4:], v['message_1'], 'wire/src/noise.rs, fixed_values_give_the_vector_byte_for_byte')
 
     def test_an_agent_key_is_its_ed25519_key_as_x25519(self):
         for seed in (bytes([7]) * 32, os.urandom(32)):

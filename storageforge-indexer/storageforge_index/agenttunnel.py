@@ -1,12 +1,16 @@
 """The controller's end of the agent's tunnel (roadmap section 11.1, "Delivery", and 11.2; the agent's end is agent/src/tunnel.rs).
 
-    agent ──TCP, Noise_IK_25519_AESGCM_SHA256──► receiver (agentreceiver.py, a process of its own)
+    agent ──TCP, Noise_IKhfs_25519+MLKEM1024_AESGCM_SHA256──► receiver (agentreceiver.py, a process of its own)
         the agent knows the receiver's static key before it dials: pinned on its host by storageforge-agentctl, from a signed request
         the receiver knows the agent from the static key in the first message, and from nothing else: its ed25519 key pinned at
         enrollment, used as X25519 (the same scalar, as `age` uses SSH keys), so nothing new has to be pinned
 
-The same primitives as the key enclave's channel (enclave.py): X25519, AES-256-GCM, SHA-256 and its HKDF, here in the IK pattern so
-that both ends prove their keys. What goes through it is in tunnel.rs's header: the agent's hello, then the delivery (the manifest
+The same primitives as the key enclave's channel (enclave.py): X25519, ML-KEM-1024, AES-256-GCM, SHA-256 and its HKDF, here in the IK
+pattern so that both ends prove their keys, with the hybrid forward secrecy tokens of the Noise HFS extension: the agent sends a fresh
+ML-KEM-1024 key beside its ephemeral X25519 key (e1), the receiver answers with a ciphertext to it (ekem1), and the shared secret is
+mixed into the session keys. Recorded traffic stays unreadable to whoever later breaks X25519 ("harvest now, decrypt later"), and a
+flaw in ML-KEM alone exposes nothing either. There is no classical handshake beside it: an agent from before it sends a first message
+of 96 bytes, refused for its size as OldHandshake, and the receiver records that it must be upgraded. What goes through it is in tunnel.rs's header: the agent's hello, then the delivery (the manifest
 the controller signed for the host and the plugin files it names, none of it secret, all of it checked by the agent), then signed
 batches and their answers.
 
@@ -27,15 +31,21 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey, MLKEM1024PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-PROTOCOL_NAME = b'Noise_IK_25519_AESGCM_SHA256'
-PROLOGUE = b'storageforge-agent-tunnel-v1'
+PROTOCOL_NAME = b'Noise_IKhfs_25519+MLKEM1024_AESGCM_SHA256'
+PROLOGUE = b'storageforge-agent-tunnel-v2'          # the tunnel's version, bound into every handshake: v2 is the post-quantum one
 NS_BATCH = 'storageforge-agent-batch'
 TAG = 16
 MAX_FRAME = 1 << 20
 MAX_HANDSHAKE_PAYLOAD = 4096
+KEM_PUBLIC = KEM_CIPHERTEXT = 1568                  # ML-KEM-1024's encapsulation key and ciphertext
+FIRST_LEAST = 32 + KEM_PUBLIC + 32 + TAG + TAG      # e, e1 in clear, s sealed, an empty payload sealed: 1664
+ANSWER_LEAST = 32 + KEM_CIPHERTEXT + TAG + TAG      # e, ekem1 sealed, an empty payload sealed: 1632
+CLASSICAL_FIRST = (32 + 48 + TAG, 32 + 48 + TAG + MAX_HANDSHAKE_PAYLOAD)    # what Noise_IK_25519 sent, from agents before v2
+OLD_AGENT = 'a wrong key, or an agent from before the post-quantum tunnel, which must be upgraded'
 CHUNK = 512 << 10
 KEY_FILE, PUBLIC_FILE = 'receiver_key', 'receiver_key.pub'
 DEFAULT_PORT = 7843
@@ -44,6 +54,15 @@ _P = 2 ** 255 - 19
 
 class TunnelError(RuntimeError):
     """What ends a conversation: a frame of a size no honest peer sends, one that does not open, a key not accepted."""
+
+
+class HandshakeFailed(TunnelError):
+    """A first message that did not open before the agent's key was known: the wrong receiver key pinned on the host, an ML-KEM key
+    that is not valid, or an agent from before the post-quantum tunnel."""
+
+
+class OldHandshake(HandshakeFailed):
+    """A first message of the size the classical Noise IK handshake had: an agent from before the post-quantum tunnel."""
 
 
 # ── keys ────────────────────────────────────────────────────────────
@@ -176,9 +195,22 @@ class Cipher:
             raise TunnelError('a frame that does not open: changed on the way, or not sealed for this connection') from None
 
 
+def initial_hash(name: bytes) -> bytes:
+    """InitializeSymmetric's first step: a protocol name of 32 bytes or less padded with zeros, a longer one hashed. Ours is 41."""
+    return name.ljust(32, b'\0') if len(name) <= 32 else hashlib.sha256(name).digest()
+
+
+def kem_key(raw: bytes) -> MLKEM1024PublicKey:
+    """The initiator's ML-KEM-1024 key, checked as FIPS 203 says. HandshakeFailed for one that is not valid."""
+    try:
+        return MLKEM1024PublicKey.from_public_bytes(raw)
+    except ValueError:
+        raise HandshakeFailed('an ML-KEM key that is not valid') from None
+
+
 class _Symmetric:
     def __init__(self):
-        self.h = PROTOCOL_NAME.ljust(32, b'\0')
+        self.h = initial_hash(PROTOCOL_NAME)
         self.ck = self.h
         self.k: Cipher | None = None
         self.mix_hash(PROLOGUE)
@@ -221,52 +253,75 @@ class Session:
         self.write(sock, json.dumps(value, separators=(',', ':')).encode())
 
 
-def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral: bytes | None = None) -> tuple[Session, bytes]:
-    """The agent's side, for the tests that play agents."""
+def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral: bytes | None = None,
+             kem_seed: bytes | None = None) -> tuple[Session, bytes]:
+    """The agent's side, for the tests that play agents. `ephemeral` and `kem_seed` (64 bytes) are fixed only to replay the Rust
+    vector."""
     s = _Symmetric()
-    s.mix_hash(remote)
+    s.mix_hash(remote)                                   # <- s
     eph = ephemeral or os.urandom(32)
     e_pub = public_of(eph)
-    s.mix_hash(e_pub)
-    s.mix_key(_dh(eph, remote))
-    first = e_pub + s.encrypt_and_hash(public_of(local))
-    s.mix_key(_dh(local, remote))
+    s.mix_hash(e_pub)                                    # -> e
+    dk = MLKEM1024PrivateKey.from_seed_bytes(kem_seed or os.urandom(64))
+    first = e_pub + s.encrypt_and_hash(dk.public_key().public_bytes_raw())     # e1: no key yet, so in clear and into h
+    s.mix_key(_dh(eph, remote))                          # es
+    first += s.encrypt_and_hash(public_of(local))        # s
+    s.mix_key(_dh(local, remote))                        # ss
     first += s.encrypt_and_hash(payload)
     write_frame(sock, first)
-    reply = read_frame(sock, 32 + TAG, 32 + TAG + MAX_HANDSHAKE_PAYLOAD)
+    reply = read_frame(sock, ANSWER_LEAST, ANSWER_LEAST + MAX_HANDSHAKE_PAYLOAD)
     re = reply[:32]
-    s.mix_hash(re)
-    s.mix_key(_dh(eph, re))
-    s.mix_key(_dh(local, re))
-    theirs = s.decrypt_and_hash(reply[32:])
+    s.mix_hash(re)                                       # <- e
+    s.mix_key(_dh(eph, re))                              # ee
+    at = 32 + KEM_CIPHERTEXT + TAG
+    ct = s.decrypt_and_hash(reply[32:at])                # ekem1
+    s.mix_key(dk.decapsulate(ct))
+    del dk
+    s.mix_key(_dh(local, re))                            # se
+    theirs = s.decrypt_and_hash(reply[at:])
     send, recv = s.split()
     return Session(send, recv, s.h, remote), theirs
 
 
 def respond(sock, local: bytes, admit, answer) -> tuple[Session, bytes]:
     """The receiver's side. admit(static key) is asked as soon as the initiator's static key is known, after one DH and before any
-    more work; answer(static key, payload) gives what goes back. TunnelError for a key not admitted, or anything else no honest agent
-    sends."""
-    first = read_frame(sock, 32 + 48 + TAG, 32 + 48 + TAG + MAX_HANDSHAKE_PAYLOAD)
+    more work; answer(static key, payload) gives what goes back. OldHandshake for the first message of an agent from before the
+    post-quantum tunnel, HandshakeFailed for one that does not open before the key is known, TunnelError for a key not admitted or
+    anything else no honest agent sends."""
+    n = struct.unpack('>I', read_exact(sock, 4))[0]
+    if not FIRST_LEAST <= n <= FIRST_LEAST + MAX_HANDSHAKE_PAYLOAD:
+        if CLASSICAL_FIRST[0] <= n < FIRST_LEAST:
+            raise OldHandshake(f'a first message of {n} bytes, as the classical handshake sent: {OLD_AGENT}')
+        raise TunnelError(f'a frame of {n} bytes is outside what is accepted')
+    first = read_exact(sock, n)
     s = _Symmetric()
-    s.mix_hash(public_of(local))
+    s.mix_hash(public_of(local))                         # <- s
     re = first[:32]
-    s.mix_hash(re)
-    s.mix_key(_dh(local, re))
-    rs = s.decrypt_and_hash(first[32:80])
+    s.mix_hash(re)                                       # -> e
+    at = 32 + KEM_PUBLIC
+    ek = kem_key(s.decrypt_and_hash(first[32:at]))       # e1
+    s.mix_key(_dh(local, re))                            # es
+    try:
+        rs = s.decrypt_and_hash(first[at:at + 32 + TAG])     # s
+    except TunnelError:
+        raise HandshakeFailed(f'a first message whose static key does not open: {OLD_AGENT}') from None
     if not admit(rs):
         raise TunnelError('a key that is not the pinned key of an enrolled agent')
-    s.mix_key(_dh(local, rs))
-    theirs = s.decrypt_and_hash(first[80:])
+    s.mix_key(_dh(local, rs))                            # ss
+    theirs = s.decrypt_and_hash(first[at + 32 + TAG:])
     payload = answer(rs, theirs)
     if len(payload) > MAX_HANDSHAKE_PAYLOAD:
         raise TunnelError('the answer is too large')
     eph = os.urandom(32)
     e_pub = public_of(eph)
-    s.mix_hash(e_pub)
-    s.mix_key(_dh(eph, re))
-    s.mix_key(_dh(eph, rs))
-    write_frame(sock, e_pub + s.encrypt_and_hash(payload))
+    s.mix_hash(e_pub)                                    # <- e
+    s.mix_key(_dh(eph, re))                              # ee
+    ss, ct = ek.encapsulate()
+    reply = e_pub + s.encrypt_and_hash(ct)               # ekem1
+    s.mix_key(ss)
+    del ss
+    s.mix_key(_dh(eph, rs))                              # se
+    write_frame(sock, reply + s.encrypt_and_hash(payload))
     recv, send = s.split()
     return Session(send, recv, s.h, rs), theirs
 

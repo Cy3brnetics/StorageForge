@@ -31,12 +31,14 @@ function agentPluginsForm(host, plugins, running) {
   return form;
 }
 
-function agentLine(a) {
+// oldTunnel: why the agent predates the post-quantum tunnel, from /api/agents (agentwatch.old_tunnels), or nothing
+function agentLine(a, oldTunnel) {
   const cls = a.state === 'running' ? 'st-ok' : a.state === 'wiped' || a.state === 'failed' ? 'st-failed' : 'muted';
   const mode = a.mode === 'monitoring' ? 'monitoring only: no change plans, deploys, Moves, sends, clone, holds or quarantine; the console turns SSH on for one session' : 'beside SSH';
   return sfNode('p', {}, sfNode('b', {}, a.host), ' · ', sfNode('span', { class: cls }, a.state), ` · ${mode}`,
     a.runtime ? ` · ${a.runtime}` : '', a.fingerprint ? sfNode('span', { class: 'muted small' }, ` · ${a.fingerprint}`) : null,
-    a.detail ? sfNode('span', { class: a.state === 'failed' || a.state === 'wiped' ? 'st-failed small' : 'muted small' }, ` · ${a.detail}`) : null);
+    a.detail ? sfNode('span', { class: a.state === 'failed' || a.state === 'wiped' ? 'st-failed small' : 'muted small' }, ` · ${a.detail}`) : null,
+    oldTunnel ? sfNode('span', { class: 'st-failed small' }, ` · ${oldTunnel}; the host is reached over SSH meanwhile`) : null);
 }
 
 function agentMonitoringForm() {
@@ -246,7 +248,9 @@ function agentPeerLine(peer) {
   if (!peer.heard) return sfNode('p', { class: 'muted small' }, 'The receiver has not heard from this agent.');
   const warn = (peer.gaps || 0) > 0 || (peer.lost || 0) > 0;
   return sfNode('p', { class: warn ? 'st-failed small' : 'muted small' }, 'Last heard ', timeEl(peer.last_seen),
-    ` · ${AGENT_PEER_COUNTS.map((k) => `${k.replace('_', ' ')} ${peer[k] || 0}`).join(' · ')}`, peer.version ? ` · version ${peer.version}` : '');
+    ` · ${AGENT_PEER_COUNTS.map((k) => `${k.replace('_', ' ')} ${peer[k] || 0}`).join(' · ')}`, peer.version ? ` · version ${peer.version}` : '',
+    peer.tunnel ? ` · tunnel ${peer.tunnel}` : '',
+    peer.needs_pq_tunnel ? sfNode('span', { class: 'st-failed' }, ' · needs the post-quantum tunnel: install the new agent image; the host is reached over SSH meanwhile') : '');
 }
 
 function agentTable(heads, rows) {
@@ -346,7 +350,7 @@ async function loadAgents() {
   if (can('keys.manage')) kids.push(agentMonitoringForm());
   if (!enrolled.length) kids.push(sfNode('p', { class: 'muted' }, 'No host runs the agent.'));
   for (const a of enrolled) {
-    kids.push(agentLine(a));
+    kids.push(agentLine(a, (d.old_tunnels || {})[a.host]));
     const ops = agentLifecycle(a);
     if (ops) kids.push(ops);
     if (can('hosts.view')) kids.push(agentRecords(a.host));

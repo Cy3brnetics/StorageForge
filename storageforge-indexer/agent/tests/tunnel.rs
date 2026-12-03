@@ -234,6 +234,30 @@ fn a_controller_without_the_pinned_key_hears_nothing() {
     assert!(matches!(over, Over::Again(ref why) if why.contains("handshake")), "{over:?}");
 }
 
+/// A receiver from before the post-quantum tunnel: it reads a first message as classical Noise IK did (at most 32 + 48 + 16 + 4096
+/// bytes), cannot open it, and hangs up. The agent sends the hybrid message and nothing classical after it, and says why it ended.
+#[test]
+fn a_receiver_from_before_the_post_quantum_tunnel_gets_no_classical_handshake() {
+    let w = World::new("oldreceiver");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+        let first = storageforge_wire::read_frame(&mut conn, 0, 1 << 20).unwrap();
+        conn.shutdown(std::net::Shutdown::Write).unwrap(); // it hangs up, as the old receiver does on a message it cannot open
+        // and nothing else comes on this connection: no second, classical try
+        let more = storageforge_wire::read_frame(&mut conn, 0, 1 << 20);
+        (first, more.is_err())
+    });
+    let (over, _) = session(&w, address, &Outbox::new(4), &mut Link::new());
+    let (first, nothing_more) = server.join().unwrap();
+    assert_eq!(first.len(), 32 + 1568 + 48 + 16, "e, e1 in clear, s sealed, an empty payload sealed");
+    assert!(nothing_more);
+    assert_eq!(tunnel::PROLOGUE, b"storageforge-agent-tunnel-v2");
+    assert!(matches!(over, Over::Again(ref why) if why.contains("post-quantum")), "{over:?}");
+}
+
 #[test]
 fn batches_are_signed_counted_and_sent_again_until_answered() {
     let w = World::new("batches");
