@@ -265,16 +265,36 @@ def _pq_line(st: dict) -> str:
     return f'{st["subject_type"]:<6} {st["subject"]:<28} {what}  [checked {when}]' + (f'  {err}' if err and st['status'] == 'unknown' else '')
 
 
+def _inventory_text(inv: dict) -> str:
+    """The crypto inventory as `crypto inventory` prints it: the counts, then each section's rows, with the fix under a needs-action one."""
+    from .cryptoinventory import STATUSES
+    lines = ['Crypto inventory: ' + ' · '.join(f'{inv["summary"][s.replace("-", "_")]} {s}' for s in STATUSES)]
+    for sec in inv['sections']:
+        lines += ['', sec['title']]
+        for r in sec['rows']:
+            lines.append(f'  {r["status"]:<20} {r["item"]}: {r["mechanism"]}')
+            if r['detail']:
+                lines.append(f'  {"":<20}   {r["detail"]}')
+            if r['action']:
+                lines.append(f'  {"":<20}   to do: {r["action"]}')
+    return '\n'.join(lines)
+
+
 def cmd_crypto(args) -> int:
     """`crypto ssh-policy [strict|prefer]`, `crypto exceptions list|add|remove`, `crypto probe HOST...|--all`, `crypto status`: the
     post-quantum SSH key exchange policy (pqpolicy.py), as Settings and the host pages show and change it. Each change is audited
-    under the shell's user."""
+    under the shell's user. `crypto inventory [--json]`: every use of public-key crypto and its status (cryptoinventory.py)."""
     from . import pqpolicy
     db, conn = open_db(args)
     with closing(conn):
         from .vault import actor_name
         c = args.crypto_cmd or 'status'
         try:
+            if c == 'inventory':
+                from . import cryptoinventory
+                inv = cryptoinventory.inventory(conn)
+                print(json.dumps(inv, indent=2) if args.json else _inventory_text(inv))
+                return 0
             if c == 'ssh-policy':
                 before = pqpolicy.policy_mode(conn)
                 if args.mode:
@@ -2559,7 +2579,7 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument('--format', choices=['table', 'json'], default='table')
     fo.set_defaults(fn=cmd_folders)
 
-    cr = sub.add_parser('crypto', help='post-quantum SSH key exchange: the policy, its exceptions, and what each host offers (docs/security.md)')
+    cr = sub.add_parser('crypto', help='post-quantum SSH key exchange: the policy, its exceptions, and what each host offers; and the crypto inventory (docs/security.md)')
     cr.set_defaults(fn=cmd_crypto, crypto_cmd='status')
     crs = cr.add_subparsers(dest='crypto_cmd')
     crs.add_parser('status', help='the policy and the key exchange of each host and device (the default); exit 1 if one is refused')
@@ -2581,6 +2601,9 @@ def build_parser() -> argparse.ArgumentParser:
     c3.add_argument('subjects', nargs='*', metavar='HOST')
     c3.add_argument('--all', action='store_true', help='every host and network device')
     c3.add_argument('--device', action='store_true', help='the names are network devices')
+    c4 = crs.add_parser('inventory', help='every use of public-key crypto, with its status: pq, hybrid, classical with an exception, classical '
+                                         'where no post-quantum option exists, or needs action (docs/security.md, Crypto inventory)')
+    c4.add_argument('--json', action='store_true', help='print the inventory as JSON, as GET /api/crypto/inventory gives it')
 
     ac = sub.add_parser('access', help='read-only scan access: status, and the setup script to run as root')
     acs = ac.add_subparsers(dest='access_cmd', required=True)

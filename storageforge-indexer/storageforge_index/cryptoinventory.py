@@ -1,0 +1,578 @@
+"""The crypto inventory: every place StorageForge uses public-key crypto, and what each one uses now (docs/security.md, "Crypto inventory").
+
+By the owner's directive (2026-12-03: CNSA 2.0, NIST IR 8547), StorageForge is post-quantum everywhere, and classical crypto is
+allowed in two forms only: an explicit exception someone recorded (who, when, why, until), or a place where no post-quantum option
+exists at all, listed with the reason. This page is how that rule stays visible. Each row has one status:
+
+    pq                    post-quantum only, or symmetric crypto with 256-bit keys, which a quantum computer does not break
+    hybrid                classical and post-quantum together: a flaw in either half alone opens nothing
+    classical-exception   classical, under an exception someone recorded; who, when, why and until are in the detail
+    classical-no-pq       classical, because no post-quantum option exists there yet; the reason is in the detail
+    needs-action          classical that should not be; the fix is in the action
+
+inventory(conn) reads what the post-quantum packages record (agentwatch, enclave, pqsign, pqpolicy, pqtls, sfnetwork, tbadapters)
+and never decides anything again itself. It never raises for missing state and never waits on the network: no SSH probe (it reads
+the probes pqpolicy stored), and the key enclave only when one is running, within its usual three-second timeout.
+
+ACCOUNTED, at the end, maps each source file that names a classical public-key primitive to the row that covers it. The guard test
+(tests/test_wave_pqinventory.py) scans the source tree and fails on a use no row accounts for: a new classical use cannot slip in
+without a row here saying what it is and why.
+"""
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+STATUSES = ('pq', 'hybrid', 'classical-exception', 'classical-no-pq', 'needs-action')
+SECTIONS = (('channels', 'Our channels'), ('signatures', 'Signatures'), ('ssh', 'SSH'), ('tls', 'TLS'), ('wireguard', 'WireGuard'),
+            ('other', 'Other public-key crypto'), ('symmetric', 'Symmetric crypto'))
+# The agent's release signers are compiled into storageforge-agent and storageforge-agentctl (agent/build.rs). The app reads the file
+# where the sources are beside it; an installation without them says so.
+AGENT_RELEASE_SIGNERS = Path(__file__).resolve().parent.parent / 'agent' / 'release_signers'
+AGENT_RELEASE_NAMESPACES = ('storageforge-plugin', 'storageforge-agent-image')
+RELEASE_KEY_ACTION = ('Make an ML-DSA-87 release key (python -m storageforge_index.pqsign keygen --out release.mldsa87), add the line it '
+                      'prints to {where} beside the ssh-ed25519 line, and sign again with both keys')
+HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange StorageForge allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
+PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
+
+
+def row(id: str, area: str, item: str, mechanism: str, status: str, detail: str = '', action: str = '', **where) -> dict:
+    """One line of the inventory. where: host, device or peer, when the row is about one."""
+    assert status in STATUSES, status
+    return {'id': id, 'area': area, 'item': item, 'mechanism': mechanism, 'status': status, 'detail': detail, 'action': action,
+            **{k: v for k, v in where.items() if v is not None}}
+
+
+def _day(ts) -> str:
+    return time.strftime('%Y-%m-%d', time.gmtime(int(ts))) if ts else ''
+
+
+def _scalar(conn, sql: str, params: dict | None = None, default=None):
+    """A count or a value from a table that may not be there yet (before its migration): the default then."""
+    try:
+        v = conn.scalar(sql, params or {})
+    except Exception:
+        return default
+    return default if v is None else v
+
+
+def _counts(conn, sql: str, params: dict | None = None) -> dict:
+    try:
+        return {str(k): int(n) for k, n in conn.all(sql, params or {})}
+    except Exception:
+        return {}
+
+
+def _plural(counts: dict) -> str:
+    return ', '.join(f'{n} {k}' for k, n in sorted(counts.items())) or 'none'
+
+
+# ── 1. our channels ─────────────────────────────────────────────────
+def _channels(conn) -> list[dict]:
+    from . import agenttunnel, agentwatch, enclave
+    out = []
+    enrolled = int(_scalar(conn, "SELECT count(*) FROM agents WHERE enabled = 1 AND fingerprint IS NOT NULL AND state NOT IN ('removed', 'wiped')", default=0))
+    try:
+        old = agentwatch.old_tunnels(conn)
+    except Exception:
+        old = {}
+    out.append(row('agent-tunnel', 'Agent', 'Agent tunnel', agentwatch.PQ_TUNNEL, 'hybrid',
+                   f'Every agent session: X25519 and ML-KEM-1024 together, then AES-256-GCM. The receiver speaks nothing else '
+                   f'(prologue {agenttunnel.PROLOGUE.decode()}). {enrolled} enrolled agent(s), {len(old)} still on the classical tunnel.'))
+    for host, why in sorted(old.items()):
+        out.append(row(f'agent-tunnel:{host}', 'Agent', f'host {host}: agent tunnel', 'Noise_IK_25519_AESGCM_SHA256 (the tunnel before the post-quantum one)',
+                       'needs-action', why, 'Install the new agent image on it: Plugins → Save, Install, or Enroll again. Until then the host is reached over SSH.',
+                       host=host))
+    noise = enclave.NOISE_NAME.decode()
+    detail = f'The web app and the key enclave, protocol {enclave.PROTOCOL} (prologue {enclave.NOISE_PROLOGUE.decode()}): X25519 and ML-KEM-1024 together.'
+    status, action = 'hybrid', ''
+    address = enclave.address()
+    if not address:
+        detail += ' No key enclave runs here: the vault opens its keys in the web app, and this channel is not in use.'
+    else:
+        client = enclave.Enclave(address, timeout=3)
+        try:
+            live = (client.status().get('channel') or {}).get('noise')
+        except enclave.EnclaveError as exc:
+            live = None
+            detail += f' The enclave did not answer now ({exc}), so what it speaks is not known: the protocol above is what this app requires.'
+            if 'protocol' in str(exc):
+                status, action = 'needs-action', enclave.OLD_IMAGE
+        finally:
+            client.close()
+        if live:
+            detail += f' The running enclave says: {live}.'
+            if live != noise:
+                status, action = 'needs-action', enclave.OLD_IMAGE
+    out.append(row('enclave-channel', 'Key enclave', 'Key enclave channel', noise, status, detail, action))
+    out.append(row('agent-batch-signatures', 'Agent', 'What an agent reports', 'Ed25519 (the agent\'s identity key, namespace storageforge-agent-batch)',
+                   'needs-action', 'Each batch an agent sends is signed with its Ed25519 identity key alone, inside the hybrid tunnel. Both ends are '
+                   'StorageForge\'s, so by the directive this signature should be Ed25519 and ML-DSA-87 together.',
+                   'A StorageForge change, not an operator\'s: an ML-DSA-87 identity key for the agent beside its Ed25519 one, pinned at enrollment, '
+                   'and both signatures on every batch.'))
+    out.append(row('noise-static-keys', 'Agent', 'Who is speaking on both channels', 'X25519 static keys: the agent\'s Ed25519 identity key used as X25519, '
+                   'the enclave\'s pinned X25519 key', 'classical-no-pq',
+                   'Noise proves who is speaking with the static X25519 key. The HFS extension adds ML-KEM-1024 to the secrecy of every session, '
+                   'not to the proof of who sent it, and Noise has no standard post-quantum static key yet. A recorded session stays sealed; '
+                   'pretending to be an agent or the enclave would take a quantum computer at the moment of the handshake.'))
+    return out
+
+
+# ── 2. signatures ───────────────────────────────────────────────────
+def _signing_key(conn, id: str, item: str, name: str, setup: str) -> dict:
+    from . import pqsign
+    has = bool(_scalar(conn, 'SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}))
+    twin = pqsign.twin_public(conn, name)
+    mech = f'Ed25519 ({name}) + ML-DSA-87 ({pqsign.twin_name(name)}), SFSIG-MLDSA87 v1'
+    if twin:
+        return row(id, 'Signatures', item, mech, 'hybrid', f'Both keys are in the vault. Hosts that pinned the ML-DSA-87 key take both signatures. '
+                   f'ML-DSA-87 fingerprint {pqsign.fingerprint(twin)}.')
+    if has:
+        return row(id, 'Signatures', item, mech, 'needs-action', f'{name} is in the vault and its ML-DSA-87 twin is not yet: what it signs is Ed25519 alone.',
+                   f'{setup}: the twin {pqsign.twin_name(name)} is made then, and pinned by each host set up from then on.')
+    return row(id, 'Signatures', item, mech, 'hybrid', 'Not made yet: both keys are made together the first time they are needed.')
+
+
+def _release(id: str, item: str, text: str | None, namespaces, where: str, missing: str) -> dict:
+    from . import pqsign
+    mech = 'Ed25519 (SSHSIG) + ML-DSA-87 where an mldsa87 line is there'
+    action = RELEASE_KEY_ACTION.format(where=where)
+    if text is None:
+        return row(id, 'Signatures', item, mech, 'needs-action', missing, action)
+    try:
+        signers = pqsign.parse_signers(text)
+    except pqsign.PQSignError as exc:
+        return row(id, 'Signatures', item, mech, 'needs-action', f'{where} cannot be read: {exc}', f'Fix the line in {where}.')
+    ed = [line for line in signers.ssh.splitlines() if line.strip()]
+    pq = [s for ns in namespaces for s in signers.for_namespace(ns)]
+    if pq and ed:
+        return row(id, 'Signatures', item, mech, 'hybrid', f'{where} holds {len(ed)} ssh-ed25519 and {len(pq)} mldsa87 line(s) for {", ".join(namespaces)}: '
+                   'a release signature needs both.')
+    if pq:
+        return row(id, 'Signatures', item, mech, 'needs-action', f'{where} holds an mldsa87 line and no ssh-ed25519 line: that trusts nobody.',
+                   f'Add the release key\'s ssh-ed25519 line to {where}.')
+    return row(id, 'Signatures', item, mech, 'needs-action',
+               f'{where} holds no mldsa87 line' + (f' ({len(ed)} ssh-ed25519 line(s): signatures are Ed25519 alone).' if ed else ' and no release key yet.'), action)
+
+
+def _signatures(conn) -> list[dict]:
+    from . import deploy, enclave_vm, pqsign, sfagent, sfnetwork, toolbox
+    out = [_signing_key(conn, 'deploy-signing', 'Deploy signing key', deploy.SIGNING_KEY, 'Set up deploy access on a host'),
+           _signing_key(conn, 'agent-signing', 'Agent signing key', sfagent.SIGNING_KEY, 'Enroll or set up an agent')]
+    try:
+        verifiers = pqsign.verifiers(conn)
+    except Exception:
+        verifiers = []
+    for v in verifiers:
+        what = f'host {v["host"]}: {v["verifier"]}'
+        if v['setup_again']:
+            out.append(row(f'verifier:{v["kind"]}:{v["host"]}', 'Signatures', what, 'Ed25519 alone', 'needs-action',
+                           'Set up before post-quantum signatures: it pinned the Ed25519 key only, so it is sent Ed25519 signatures alone.',
+                           v['setup_again'][0].upper() + v['setup_again'][1:] + '.', host=v['host']))
+        else:
+            out.append(row(f'verifier:{v["kind"]}:{v["host"]}', 'Signatures', what, 'Ed25519 + ML-DSA-87', 'hybrid',
+                           f'Pinned ML-DSA-87 key SHA-256 {v["mldsa_sha256"][:16]}…, mode {v["mode"]}.', host=v['host']))
+    try:
+        rec = sfnetwork.cached_directory(conn)
+    except Exception:
+        rec = None
+    mech = 'Ed25519 + ML-DSA-87 (the deploy signing key and its twin)'
+    if not rec:
+        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid', 'Not signed yet: signing it makes both signatures.'))
+    elif rec.get('signer_mldsa87') and pqsign.BEGIN in str(rec.get('signature') or ''):
+        seq = (rec.get('directory') or {}).get('seq')
+        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid', f'The directory last signed (sequence {seq}) carries both signatures.'))
+    else:
+        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', 'Ed25519 alone', 'needs-action',
+                       'The directory on record was signed before post-quantum signatures, with Ed25519 alone.',
+                       'Sign the directory again (SFNet page): it then carries the ML-DSA-87 signature too.'))
+    try:
+        agent_text = AGENT_RELEASE_SIGNERS.read_text()
+    except OSError:
+        agent_text = None
+    out.append(_release('release-signers-agent', 'Agent plugins and image: release signers', agent_text, AGENT_RELEASE_NAMESPACES, 'agent/release_signers',
+                        'Not known to the app: agent/release_signers is compiled into the agent and is not in this installation. '
+                        '`storageforge-agent anchors` on a host prints its release-mldsa87 lines.'))
+    try:
+        catalog_text = toolbox.RELEASE_SIGNERS.read_text()
+    except OSError:
+        catalog_text = None
+    out.append(_release('release-signers-catalog', 'Toolbox catalog: release signers', catalog_text, (toolbox.NAMESPACE,), 'catalog/release_signers',
+                        'catalog/release_signers is not in this installation.'))
+    signers = os.environ.get(enclave_vm.SIGNERS_ENV) or None
+    try:
+        enclave_text = Path(signers).read_text() if signers else None
+    except OSError:
+        enclave_text = None
+    out.append(_release('release-signers-enclave', 'Key enclave image: release signers', enclave_text, (enclave_vm.SIGN_NAMESPACE,),
+                        f'the {enclave_vm.SIGNERS_ENV} file (enclave/image/allowed_signers)',
+                        f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.'))
+    pinned = int(_scalar(conn, 'SELECT count(*) FROM scan_signers', default=0))
+    out.append(row('scan-signing', 'Signatures', 'Signed scan payloads', 'SSHSIG by the host: its scan-sign Ed25519 key or its own SSH host key',
+                   'classical-no-pq', f'Made on the host with ssh-keygen -Y sign, and OpenSSH has no post-quantum signature yet. {pinned} host signer(s) pinned.'))
+    ops = int(_scalar(conn, 'SELECT count(*) FROM toolbox_signers', default=0))
+    out.append(row('toolbox-operator-signers', 'Signatures', 'Toolbox: operator-signed catalog entries', 'SSHSIG (an operator\'s SSH key)', 'classical-no-pq',
+                   f'An operator signs a custom entry on their own machine with ssh-keygen -Y sign, which has no post-quantum signature yet. {ops} operator key(s).'))
+    out.append(row('upstream-signatures', 'Signatures', 'Packages and downloads from upstream', 'OpenPGP (Docker\'s and the distributions\' repository keys, '
+                   'Falco\'s key), minisign Ed25519', 'classical-no-pq',
+                   'The upstreams sign with these and publish no post-quantum signature yet. StorageForge checks what they publish, and pins '
+                   'a SHA-256 beside it where it downloads a file itself.'))
+    return out
+
+
+# ── 3. SSH ──────────────────────────────────────────────────────────
+def _ssh(conn) -> list[dict]:
+    from . import pqpolicy, security
+    out = []
+    o = pqpolicy.overview(conn)
+    if o['policy'] == 'strict':
+        out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'strict: ' + ', '.join(pqpolicy.PQ_KEX), 'hybrid',
+                       f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}). '
+                       'rclone\'s own sftp client cannot take the policy: the plan check says so where a job uses one.'))
+    else:
+        out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'prefer: post-quantum first, then classical', 'needs-action',
+                       'Classical key exchange is allowed to every host that offers nothing else, and flagged.',
+                       'Set the policy to strict (Admin → SSH key exchange, or storageforge-index crypto ssh-policy strict), with an exception for each '
+                       'machine that cannot offer post-quantum key exchange yet.'))
+    mine = o['controller']['pq']
+    if mine:
+        out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh StorageForge starts here knows.'))
+    else:
+        out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'no post-quantum key exchange', 'needs-action',
+                       'The ssh here knows no post-quantum key exchange, so under the strict policy it reaches nothing.',
+                       'Upgrade OpenSSH here: StorageForge ' + pqpolicy.CONTROLLER_REMEDY + '.'))
+    for ex in o['exceptions']:
+        if ex['expired']:
+            continue
+        who = 'host' if ex['subject_type'] == 'host' else 'device'
+        out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH', f'{who} {ex["subject"]}: key exchange exception',
+                       'classical after post-quantum', 'classical-exception',
+                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}',
+                       **{who: ex['subject']}))
+    remedy = pqpolicy.REMEDY
+    for st in o['subjects']:
+        t, name = st['subject_type'], st['subject']
+        where = {t: name}
+        item = f'{t} {name}: SSH key exchange'
+        offer = st.get('offer') or {}
+        if st['status'] == 'pq':
+            out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, st['kex'], 'hybrid', f'Probed {_day(offer.get("probed_at"))}: it offers {", ".join(offer.get("pq") or [])}.', **where))
+        elif st['status'] == 'exception':
+            ex = st['exception']
+            out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, st['kex'], 'classical-exception',
+                           f'Classical only. Exception by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}', **where))
+        elif st['status'] in ('refused', 'classical'):
+            why = ('Classical only, and the strict policy refuses it with no exception: StorageForge does not reach it over SSH.' if st['status'] == 'refused' else
+                   f'Classical only ({st["kex"]}): the prefer policy lets it through, flagged.')
+            out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, ', '.join((offer.get('classical') or [])[:3]), 'needs-action', why,
+                           f'{remedy} Or grant it an exception with a reason.', **where))
+        else:
+            err = offer.get('error')
+            out.append(row(f'ssh-kex:{t}:{name}', 'SSH', item, 'not known', 'needs-action',
+                           f'Not probed yet.' if not err else f'The last probe failed: {err}',
+                           f'Probe it: Check now on its {"page" if t == "host" else "card"}, or storageforge-index crypto probe {name}{" --device" if t == "device" else ""}.', **where))
+        if t == 'host':
+            verdict, why = security.ssh_pq_kex(conn, name)
+            if verdict == 'fail':
+                out.append(row(f'sshd:{name}', 'SSH', f'host {name}: its sshd', 'classical still offered', 'needs-action', why[0].upper() + why[1:] + '.',
+                               'Stage the ssh-pq-kex step on it (upgrade OpenSSH first where it has no post-quantum key exchange).', host=name))
+    no_pq = 'OpenSSH has no post-quantum signature algorithm yet, so every SSH key and certificate signs classically. The key exchange above is what protects recorded sessions.'
+    keys = _counts(conn, "SELECT key_type, count(*) FROM ssh_keys WHERE key_type <> 'mldsa87' GROUP BY key_type")
+    out.append(row('ssh-user-keys', 'SSH', 'SSH keys in the vault', 'Ed25519, RSA, ECDSA', 'classical-no-pq', f'{_plural(keys)}. {no_pq}'))
+    confirmed = int(_scalar(conn, 'SELECT count(*) FROM host_key_confirmations', default=0))
+    out.append(row('ssh-host-keys', 'SSH', 'SSH host keys', 'Ed25519, ECDSA, RSA (what each server has)', 'classical-no-pq',
+                   f'{confirmed} host key(s) confirmed by a person. {no_pq}'))
+    certs = _counts(conn, 'SELECT kind, count(*) FROM ssh_certificates WHERE revoked_at IS NULL AND expires_at > :n GROUP BY kind', {'n': int(time.time())})
+    from .sshcerts import CA_KEY
+    ca = 'a CA key' if _scalar(conn, 'SELECT 1 FROM ssh_keys WHERE name = :n', {'n': CA_KEY}) else 'no CA key yet'
+    out.append(row('ssh-ca', 'SSH', 'SSH certificate authority', 'Ed25519 (storageforge-ssh-ca)', 'classical-no-pq',
+                   f'{ca}; valid certificates: {_plural({k + " certificate(s)": n for k, n in certs.items()})}. {no_pq}'))
+    return out
+
+
+# ── 4. TLS ──────────────────────────────────────────────────────────
+def _tls_status(group: str | None, kind: str) -> str:
+    if kind == 'post-quantum':
+        return 'pq' if group in PURE_PQ_TLS else 'hybrid'
+    return 'needs-action'
+
+
+def _tls(conn, request_tls: dict | None) -> list[dict]:
+    from . import pqtls
+    try:
+        hosts = pqtls.hosts(conn)
+    except Exception:
+        hosts = []
+    classical = [h for h in hosts if h['kind'] == 'classical']
+    session_classical = bool(request_tls and request_tls.get('kind') == 'classical')
+    groups = 'X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768'
+    if classical or session_classical:
+        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups}, then X25519', 'needs-action',
+                   'Connections came in with X25519 alone, so the proxy runs nginx.conf: post-quantum first, X25519 for a client without ML-KEM.',
+                   'Upgrade the hosts below whose reports are classical; then set STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf and recreate the proxy.')]
+    else:
+        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups} first', 'hybrid',
+                   'Which file the proxy runs is not known to the app: nginx.conf (the default) still takes X25519 alone from a client without ML-KEM, '
+                   'nginx-pq-only.conf (STORAGEFORGE_PROXY_CONF) refuses it. Every classical connection seen is listed here.')]
+    if request_tls is not None:
+        kind = request_tls.get('kind')
+        if kind == 'unknown':
+            out.append(row('tls-session', 'TLS', 'This session', 'not known', 'needs-action', request_tls.get('text') or 'not known',
+                           'Reach StorageForge through its proxy (https): only the proxy says which key exchange a connection used.'))
+        else:
+            out.append(row('tls-session', 'TLS', 'This session', request_tls.get('group') or '', _tls_status(request_tls.get('group'), kind), request_tls.get('text') or '',
+                           'Use a browser with ML-KEM (Chrome and Edge 131+, Firefox 132+, Safari 26+).' if kind == 'classical' else ''))
+    for h in hosts:
+        status = _tls_status(h['group'], h['kind'])
+        why = {'classical': f'Its last {h["endpoint"]} report came with {h["group"]}: the host\'s OpenSSL is older than 3.5.',
+               'unknown': f'Its last {h["endpoint"]} report came with {h["group"] or "an unnamed group"}, which StorageForge does not know.'}.get(
+            h['kind'], f'Its last {h["endpoint"]} report came with {h["group"]}.')
+        out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',
+                       'Upgrade OpenSSL (and curl) on the host to 3.5 or later.' if status == 'needs-action' else '', host=h['host']))
+    out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
+                   'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    return out
+
+
+# ── 5. WireGuard ────────────────────────────────────────────────────
+def _wireguard(conn) -> list[dict]:
+    from . import sfnetwork, tbadapters
+    out = []
+    try:
+        network = sfnetwork.load(conn)
+        pairs = sfnetwork.psk_pairs(conn, network) if network else []
+    except Exception:
+        network, pairs = None, []
+    mech = 'X25519 + a preshared key (WireGuard PSK, 256 bits)'
+    missing = [p for p in pairs if not p['ok']]
+    out.append(row('wireguard-sfnet', 'WireGuard', 'SFNet tunnels', mech, 'hybrid',
+                   'No SFNet network.' if network is None else f'{len(pairs)} pair(s) of peers: {len(pairs) - len(missing)} with their key, {len(missing)} without.'))
+    for p in pairs:
+        a, b = p['hosts']
+        if p['ok']:
+            out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}'))
+        else:
+            lacking = [h for h, on in p['ends'].items() if on is not True]
+            why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
+            out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
+                           'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.', peer=f'{a} ↔ {b}'))
+    try:
+        peers = tbadapters.wg_peers(conn)
+    except Exception:
+        peers = []
+    known = [p for p in peers if p['psk'] is not None]
+    out.append(row('wireguard-peers', 'WireGuard', 'Other WireGuard peers (Toolbox)', mech, 'hybrid',
+                   f'{len(peers)} peer(s) in the hosts\' readings: {sum(1 for p in known if p["psk"])} with a preshared key, '
+                   f'{sum(1 for p in known if not p["psk"])} without, {len(peers) - len(known)} not recorded (read before preshared keys were).'))
+    for p in known:
+        item = f'host {p["host"]}: {p["iface"]} peer {p["peer"][:12]}…'
+        if p['psk']:
+            out.append(row(f'wg-peer:{p["host"]}:{p["iface"]}:{p["peer"]}', 'WireGuard', item, mech, 'hybrid', 'A preshared key is on the peer.', host=p['host'], peer=p['peer']))
+        else:
+            out.append(row(f'wg-peer:{p["host"]}:{p["iface"]}:{p["peer"]}', 'WireGuard', item, 'X25519 alone', 'needs-action', 'No preshared key on the peer.',
+                           'Add the peer again with a preshared key (Toolbox → WireGuard → Add peer, preshared key: generate) and put it in the device\'s configuration.',
+                           host=p['host'], peer=p['peer']))
+    return out
+
+
+# ── 6. every other public-key primitive ─────────────────────────────
+def _other(conn) -> list[dict]:
+    from . import overlaykeys
+    tokens = int(_scalar(conn, 'SELECT count(*) FROM security_webauthn', default=0))
+    cas = int(_scalar(conn, 'SELECT count(*) FROM ssh_keys WHERE name LIKE :p', {'p': overlaykeys.key_name('%')}, default=0))
+    return [
+        row('webauthn', 'Accounts', 'Hardware keys (WebAuthn, FIDO2)', 'ES256: ECDSA on P-256', 'classical-no-pq',
+            f'Authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator yet. {tokens} key(s) enrolled.'),
+        row('nebula', 'Overlays', 'Nebula certificates', 'Ed25519 (the CA) and X25519 (each host)', 'classical-no-pq',
+            f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s) in the vault.'),
+        row('third-party-tools', 'Tools', 'Tools StorageForge installs, reads or plans', 'their own: age X25519, OpenVPN\'s easy-rsa RSA, SOPS and OpenBao OpenPGP, '
+            'Kanidm WebAuthn, Beszel Ed25519', 'classical-no-pq',
+            'Each tool decides its own algorithms, as its upstream ships it: the catalog installs it, the scans read its state, and a design can name '
+            'it. StorageForge makes none of their keys.'),
+    ]
+
+
+# ── symmetric crypto (quantum-safe at 256 bits) ─────────────────────
+def _symmetric(conn) -> list[dict]:
+    return [
+        row('vault-sealing', 'Vault', 'Vault sealing', 'AES-256-GCM, a key per row, wrapped by a key from Argon2id of the vault secret', 'pq',
+            'Every private key and secret at rest. A quantum computer halves AES\'s strength at best, which leaves 128 bits.'),
+        row('web-passwords', 'Accounts', 'Account passwords', 'scrypt (Werkzeug)', 'pq', 'A memory-hard hash; nothing in it is public-key crypto.'),
+        row('audit-chain', 'Audit', 'Audit log chain', 'HMAC-SHA-256', 'pq', 'Each entry is chained to the one before with a key from the vault.'),
+        row('backup-files', 'Backups', 'StorageForge\'s own backups', 'AES-256-GCM, a key from the vault secret', 'pq', 'Database backups, chunk by chunk.'),
+        row('backup-tools', 'Backups', 'Backup jobs (restic, Borg, Kopia)', 'Their repository keys: AES-256 or ChaCha20-Poly1305 from a password', 'pq',
+            'The repository key is a vault secret written to the host for the tool: symmetric only.'),
+    ]
+
+
+def inventory(conn, request_tls: dict | None = None) -> dict:
+    """{generated_at, summary: {pq, hybrid, classical_exception, classical_no_pq, needs_action}, sections: [{key, title, rows}]}.
+    request_tls: pqtls.of_request for a web request, which adds the session's own row; None from the command line."""
+    from . import errlog
+    builders = {'channels': _channels, 'signatures': _signatures, 'ssh': _ssh, 'tls': lambda c: _tls(c, request_tls), 'wireguard': _wireguard,
+                'other': _other, 'symmetric': _symmetric}
+    sections = []
+    for key, title in SECTIONS:
+        try:
+            rows = builders[key](conn)
+        except Exception as exc:
+            errlog.trace()
+            rows = [row(f'{key}-unreadable', title, f'{title}: could not be read', 'not known', 'needs-action', f'Not known: {type(exc).__name__}: {str(exc)[:200]}',
+                        'See the server log for the error.')]
+        sections.append({'key': key, 'title': title, 'rows': rows})
+    summary = {s.replace('-', '_'): 0 for s in STATUSES}
+    for s in sections:
+        for r in s['rows']:
+            summary[r['status'].replace('-', '_')] += 1
+    return {'generated_at': int(time.time()), 'summary': summary, 'sections': sections}
+
+
+def rows(inv: dict) -> list[dict]:
+    """Every row of an inventory, with its section's key."""
+    return [r | {'section': s['key']} for s in inv['sections'] for r in s['rows']]
+
+
+# ── what the guard test holds the source tree to ────────────────────
+# The classical public-key primitives as source text names them, in lower case and matched against the text lowered. A name in a
+# comment counts: a comment that talks about one is as good a pointer to a use as the code beside it.
+PRIMITIVES = {
+    'ed25519': r'ed25519',
+    'x25519': r'x25519',
+    'curve25519': r'curve25519',
+    'ecdsa': r'ecdsa',
+    'ecdh': r'ecdh',
+    'rsa': r'(?<![a-z0-9])rsa(?![a-z])',
+    'nist-curve': r'(?<![a-z0-9])p-?(?:256|384|521)(?![0-9])|secp\d{3}|nistp\d{3}|prime256v1',
+    'nebula': r'nebula',
+    'webauthn': r'webauthn|fido',
+    'pgp': r'(?<![a-z])(?:gpg|pgp|gnupg|openpgp)(?![a-z])',
+    'age': r'age-keygen|(?<![\w-])age +-{1,2}[a-z]',
+    'dh': r'dhparam|diffie-hellman|(?<![\w-])(?:ffdhe\d+|dhe)(?!\w)',
+    'ssh-keygen-t': r'ssh-keygen[^\n]{0,60}?-t\s',
+}
+# Where the guard looks, below storageforge-indexer/: the app with its pages and plan-step templates, the Rust crates, and the scripts
+# and proxy configuration of the images. Test folders and this file (which names every primitive) are left out.
+SCAN = (('storageforge_index', ('.py', '.js', '.html', '.css', '.sh', '.yaml', '.sql')), ('agent', ('.rs', '.sh')), ('enclave', ('.rs', '.sh')),
+        ('wire', ('.rs',)), ('docker', ('.sh', '.conf')))
+SCAN_SKIP = ('storageforge_index/cryptoinventory.py',)
+_SSH_KEYS = {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nist-curve': 'ssh-user-keys'}
+# A file (an fnmatch pattern, from storageforge-indexer/) → {primitive: the id of the row that covers it, or a tuple of ids}.
+ACCOUNTED = {
+    'storageforge_index/access.py': {'ed25519': 'scan-signing', 'ssh-keygen-t': 'scan-signing'},
+    'storageforge_index/agentconsole.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/agentmonitor.py': {'ed25519': ('noise-static-keys', 'ssh-host-keys')},
+    'storageforge_index/agentreceiver.py': {'ed25519': ('noise-static-keys', 'agent-batch-signatures'), 'x25519': 'agent-tunnel'},
+    'storageforge_index/agenttunnel.py': {'ed25519': 'noise-static-keys', 'x25519': 'agent-tunnel'},
+    'storageforge_index/alerts.py': {'nebula': 'nebula'},
+    'storageforge_index/backup.py': {'webauthn': 'webauthn'},                                   # security_webauthn is kept in an essentials backup
+    'storageforge_index/catalog/age.yaml': {'age': 'third-party-tools'},
+    'storageforge_index/catalog/beszel.yaml': {'ed25519': 'third-party-tools'},
+    'storageforge_index/catalog/kanidm.yaml': {'webauthn': 'third-party-tools'},
+    'storageforge_index/catalog/nebula-lighthouse.yaml': {'nebula': 'nebula'},
+    'storageforge_index/catalog/openbao.yaml': {'pgp': 'third-party-tools'},
+    'storageforge_index/catalog/openvpn.yaml': {'rsa': 'third-party-tools'},
+    'storageforge_index/catalog/sops.yaml': {'pgp': 'third-party-tools'},
+    'storageforge_index/changes.py': {'nebula': 'nebula'},
+    'storageforge_index/cli.py': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula', 'webauthn': 'webauthn'},
+    'storageforge_index/cloudinit.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/confread.py': {'nebula': 'nebula'},
+    'storageforge_index/console.py': {'nebula': 'nebula'},
+    'storageforge_index/deploy.py': {'ed25519': ('deploy-signing', 'ssh-user-keys')},
+    'storageforge_index/enclave.py': {'ed25519': 'ssh-user-keys', 'x25519': 'enclave-channel', 'webauthn': 'webauthn'},
+    'storageforge_index/enclave_start.py': {'webauthn': 'webauthn'},
+    'storageforge_index/enclave_stepup.py': {'webauthn': 'webauthn'},
+    'storageforge_index/hostkeys.py': {'ed25519': 'ssh-host-keys'},
+    'storageforge_index/infragraph.py': {'nebula': 'nebula'},
+    'storageforge_index/inframeasure.py': {'rsa': 'third-party-tools', 'nebula': 'nebula'},          # easy-rsa: OpenVPN's PKI, read by the scan
+    'storageforge_index/jobs.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/keyinstall.py': {'ecdsa': 'ssh-user-keys'},
+    'storageforge_index/migrations/*/002_vault_audit_graph.sql': _SSH_KEYS,
+    'storageforge_index/migrations/*/036_security_more.sql': {'webauthn': 'webauthn'},
+    'storageforge_index/migrations/*/046_enclave_layers.sql': {'webauthn': 'webauthn'},
+    'storageforge_index/migrations/*/055_agent_tunnel.sql': {'x25519': 'agent-tunnel'},
+    'storageforge_index/migrations/*/082_pq_verifiers.sql': {**_SSH_KEYS, 'ed25519': ('ssh-user-keys', 'deploy-signing', 'agent-signing')},
+    'storageforge_index/migrations/*/083_host_tls.sql': {'x25519': 'tls-proxy'},
+    'storageforge_index/moves.py': {'ed25519': 'ssh-user-keys', 'ssh-keygen-t': 'ssh-user-keys'},
+    'storageforge_index/nebulaca.py': {'ed25519': 'nebula', 'x25519': 'nebula', 'curve25519': 'nebula', 'nist-curve': 'nebula', 'nebula': 'nebula'},
+    'storageforge_index/nettransport.py': {'rsa': 'ssh-host-keys', 'dh': 'ssh-kex-policy'},     # a legacy device's algorithms, in prefer mode only
+    'storageforge_index/overlaykeys.py': {'ed25519': 'nebula', 'nebula': 'nebula'},
+    'storageforge_index/overlays.py': {'rsa': 'third-party-tools', 'nebula': 'nebula'},
+    'storageforge_index/permissions.py': {'nebula': 'nebula', 'webauthn': 'webauthn'},
+    'storageforge_index/pkglist.py': {'pgp': 'upstream-signatures'},
+    'storageforge_index/pqpolicy.py': {'x25519': 'ssh-kex-policy', 'curve25519': 'ssh-kex-policy', 'ecdh': 'ssh-kex-policy', 'nist-curve': 'ssh-kex-policy',
+                                       'dh': 'ssh-kex-policy'},
+    'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing')},
+    'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
+    'storageforge_index/rclone.py': {'x25519': 'ssh-kex-policy'},
+    'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
+    'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
+    'storageforge_index/rotation.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula'},
+    'storageforge_index/routecode.py': {'webauthn': 'webauthn'},
+    'storageforge_index/routes_enclave.py': {'webauthn': 'webauthn'},
+    'storageforge_index/routes_secplus.py': {'webauthn': 'webauthn'},
+    'storageforge_index/routes_sshca.py': {'nebula': 'nebula'},
+    'storageforge_index/scansign.py': {'ed25519': 'scan-signing', 'ecdsa': 'scan-signing', 'rsa': 'scan-signing'},
+    'storageforge_index/secplus.py': {'pgp': 'upstream-signatures'},
+    'storageforge_index/server.py': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
+    'storageforge_index/sfagent.py': {'ed25519': ('agent-signing', 'ssh-user-keys')},
+    'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
+    'storageforge_index/sfnetwork.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
+    'storageforge_index/share_sftp.py': _SSH_KEYS,
+    'storageforge_index/sshca.py': {'ed25519': 'ssh-ca', 'ecdsa': 'ssh-ca', 'rsa': 'ssh-ca', 'nist-curve': 'ssh-ca'},
+    'storageforge_index/sshcerts.py': {'ed25519': 'ssh-ca'},
+    'storageforge_index/static/admin.html': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys'},
+    'storageforge_index/static/adminview.js': {'ed25519': ('ssh-user-keys', 'deploy-signing'), 'webauthn': 'webauthn'},
+    'storageforge_index/static/cloudinitwiz.js': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/static/enclaveview.js': {'webauthn': 'webauthn'},
+    'storageforge_index/static/kernel.js': {'ed25519': 'ssh-host-keys', 'webauthn': 'webauthn'},
+    'storageforge_index/static/login.html': {'webauthn': 'webauthn'},
+    'storageforge_index/static/login.js': {'webauthn': 'webauthn'},
+    'storageforge_index/static/osinstallview.js': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/static/planner.js': {'x25519': 'third-party-tools'},                  # a design's backup labelled "age X25519"
+    'storageforge_index/static/pqsshview.js': {'x25519': 'ssh-kex-policy', 'webauthn': 'webauthn'},
+    'storageforge_index/static/securitymore.js': {'webauthn': 'webauthn'},
+    'storageforge_index/static/securityview.js': {'webauthn': 'webauthn'},
+    'storageforge_index/static/sfnetview.js': {'x25519': 'wireguard-sfnet'},
+    'storageforge_index/static/sshcaview.js': {'ed25519': 'ssh-ca', 'x25519': 'nebula', 'nebula': 'nebula'},
+    'storageforge_index/static/toolboxview.js': {'ed25519': 'toolbox-operator-signers'},
+    'storageforge_index/static/topology.js': {'x25519': 'third-party-tools'},
+    'storageforge_index/steps_osinstall.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/steps_overlay.py': {'nebula': 'nebula'},
+    'storageforge_index/steps_pqssh.py': {'x25519': 'ssh-kex-policy'},
+    'storageforge_index/steps_runtime.py': {'pgp': 'upstream-signatures'},
+    'storageforge_index/steps_services.py': {'nebula': 'nebula'},
+    'storageforge_index/steps_truenas.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/steps_vm.py': _SSH_KEYS,
+    'storageforge_index/steps_xo.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/tbadapters.py': {'x25519': 'wireguard-peers'},
+    'storageforge_index/tbadapters_a.py': {'nebula': 'nebula'},
+    'storageforge_index/tbadapters_c.py': {'pgp': 'third-party-tools', 'age': 'third-party-tools'},
+    'storageforge_index/tbbundles.py': {'nebula': 'nebula'},
+    'storageforge_index/toolbox.py': {'ed25519': ('toolbox-operator-signers', 'upstream-signatures'), 'ecdsa': 'toolbox-operator-signers',
+                                      'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers', 'nebula': 'nebula'},
+    'storageforge_index/users.py': {'webauthn': 'webauthn'},
+    'storageforge_index/vault.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
+    'storageforge_index/webauthn.py': {'ecdsa': 'webauthn', 'nist-curve': 'webauthn', 'webauthn': 'webauthn'},
+    'agent/examples/sigcheck.rs': {'ed25519': 'agent-signing'},
+    'agent/src/bin/agent.rs': {'ed25519': ('agent-signing', 'release-signers-agent')},
+    'agent/src/console.rs': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys'},
+    'agent/src/host.rs': {'ed25519': 'ssh-host-keys'},
+    'agent/src/identity.rs': {'ed25519': ('noise-static-keys', 'agent-batch-signatures')},
+    'agent/src/manifest.rs': {'ed25519': 'agent-signing'},
+    'agent/src/needs.rs': {'ed25519': 'ssh-user-keys'},                                        # key files a plugin may never be given
+    'agent/src/plugin.rs': {'ed25519': 'agent-signing'},
+    'agent/src/request.rs': {'ed25519': 'agent-signing'},
+    'agent/src/sig.rs': {'ed25519': ('agent-signing', 'agent-batch-signatures'), 'rsa': 'agent-signing'},
+    'agent/src/supervise.rs': {'ed25519': 'agent-batch-signatures'},
+    'agent/src/tunnel.rs': {'ed25519': 'noise-static-keys', 'x25519': 'agent-tunnel'},
+    'agent/src/windows.rs': {'ed25519': 'agent-signing'},
+    'enclave/image/sign.sh': {'ed25519': 'release-signers-enclave'},
+    'enclave/src/main.rs': {'ed25519': 'ssh-user-keys', 'x25519': 'enclave-channel', 'curve25519': 'enclave-channel', 'ecdsa': ('ssh-user-keys', 'webauthn'),
+                            'rsa': 'ssh-user-keys', 'nist-curve': ('ssh-user-keys', 'webauthn'), 'webauthn': 'webauthn'},
+    'wire/src/noise.rs': {'x25519': 'agent-tunnel', 'curve25519': 'agent-tunnel'},
+    'docker/init-secrets.sh': {'nist-curve': 'tls-certificates'},
+    'docker/init-volumes.sh': {'nist-curve': 'tls-certificates'},
+    'docker/nginx*.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},
+    'docker/tunnel/entrypoint.sh': {'ed25519': 'ssh-host-keys', 'ssh-keygen-t': 'ssh-host-keys'},
+}

@@ -295,6 +295,21 @@ def wg_psk_name(host: str, iface: str, pubkey: str, n: int) -> str:
     return f'wg-psk-{hashlib.sha256(peer.encode()).hexdigest()[:16]}-{n}'
 
 
+def wg_peers(conn: Conn) -> list[dict]:
+    """Every WireGuard peer the hosts' last readings show outside the SFNet interface (which sfnetwork.psk_pairs covers), with whether
+    a preshared key is on it: True, False, or None where the reading predates the preshared-key line. For the crypto inventory."""
+    from . import readings, sfnet
+    out = []
+    for (host,) in conn.all("SELECT DISTINCT host FROM security_measurements WHERE kind = 'infra' ORDER BY host"):
+        for iface in ((readings.data(conn, host, 'infra') or {}).get('access') or {}).get('wireguard') or []:
+            if not isinstance(iface, dict) or iface.get('name') == sfnet.INTERFACE:
+                continue
+            for p in iface.get('peers') or []:
+                if isinstance(p, dict) and p.get('public_key'):
+                    out.append({'host': host, 'iface': str(iface.get('name')), 'peer': p['public_key'], 'psk': p.get('psk')})
+    return out
+
+
 from . import tbadapters_a, tbadapters_b  # noqa: E402  the 0.5.13 adapters and their reading sections
 ADAPTERS.update(tbadapters_a.ADAPTERS)
 ADAPTERS.update(tbadapters_b.ADAPTERS)
