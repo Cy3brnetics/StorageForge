@@ -129,17 +129,19 @@ class Holds(Base):
 class Nightly(unittest.TestCase):
     def test_the_config_export_runs_on_postgresql_too(self):
         conn = mock.MagicMock()
-        db = mock.MagicMock(dialect='postgresql')
+        db = mock.MagicMock(dialect='postgres')
         db.connect.return_value = conn
         app = object.__new__(server.App)
         app.db = db
         app.audit = mock.MagicMock()
         with mock.patch.object(server, 'CONFIG_EXPORT_DIR', '/x'), mock.patch.object(server.site, 'export_dir', return_value='/x'), \
                 mock.patch.object(server.hostconfig, 'export_to', return_value={'n': 1}) as exported, \
-                mock.patch.object(backup, 'create', side_effect=AssertionError('no file backups on PostgreSQL')):
+                mock.patch.object(backup, 'pg_available', return_value=False), \
+                mock.patch.object(backup, 'create', side_effect=AssertionError('no pg_dump here, so no backup')):
             out = app.nightly_once()
         exported.assert_called_once()
         self.assertEqual(out['hostconfigs'], {'n': 1})
+        self.assertNotIn('error', out)
         db.prune.assert_called_once()
 
 

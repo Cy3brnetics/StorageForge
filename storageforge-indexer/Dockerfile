@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # StorageForge: multi-stage build, non-root minimal runtime on Wolfi.
 #   docker build -t storageforge:0.6.11 .
-#   docker build --build-arg EXTRAS=postgres -t storageforge:0.6.11-pg .
+#   docker build --build-arg EXTRAS=postgres -t storageforge-pg:0.6.11 .   # PostgreSQL: psycopg and the PostgreSQL client
 # The base images are pinned by digest and every Python package by hash (docker/requirements*.lock). Wolfi packages
 # are not: a rebuild picks up the latest security updates. README "Updating dependencies" has the commands that refresh the pins.
 # Wolfi, not Debian: it ships fixes as upstream releases them and publishes a security feed Trivy and Grype both read, so
@@ -262,6 +262,9 @@ ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
 FROM ${BASE_IMAGE} AS runtime
 # kept equal to the package and the compose image tags by tests/test_bughunt_rest_a.py
 ARG VERSION=0.6.11
+# postgres: the PostgreSQL client too, for backups, restore, archive and reset (pg_dump, pg_restore, psql). Its major version
+# must be at least the server's: pg_dump refuses a newer server. 17 dumps docker-compose.postgres.yml's 16 and older ones.
+ARG EXTRAS=""
 LABEL org.opencontainers.image.title="StorageForge" \
       org.opencontainers.image.description="Encrypted SSH key vault, agentless file indexer and storage graph" \
       org.opencontainers.image.version="${VERSION}"
@@ -273,6 +276,13 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle tzdata openssl so
  && echo 'storageforge:x:10001:10001::/app/data/home:/sbin/nologin' >> /etc/passwd \
  && echo 'storageforge:!::0:::::' >> /etc/shadow \
  && install -d -o 10001 -g 10001 -m 0700 /app /app/data /app/backups /run/storageforge \
+ && if [ "$EXTRAS" = postgres ]; then \
+      apk add --no-cache postgresql-17-client \
+      && for t in pg_dump pg_restore psql; do \
+           command -v "$t" >/dev/null || ln -s "$(find /usr -name "$t" -type f -perm -u+x | head -n 1)" "/usr/bin/$t"; \
+         done \
+      && pg_dump --version && pg_restore --version && psql --version; \
+    fi \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache      # nothing installs packages at runtime; the apk database stays as the record scanners read
 COPY --from=build /opt/venv /opt/venv

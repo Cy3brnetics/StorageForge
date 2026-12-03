@@ -36,7 +36,7 @@ function renderAdminKpis() {
   if (can('backups.view') && AD_STATE.backups) {
     const b = AD_STATE.backups;
     const lbl = b.external ? 'PG' : String((b.backups || []).length);
-    const sub = b.external ? 'external pg_dump' : (b.backups?.[0] ? `last ${fmtAgo(b.backups[0].created)}` : 'none yet');
+    const sub = b.external ? 'no pg_dump here' : (b.backups?.[0] ? `last ${fmtAgo(b.backups[0].created)}` : 'none yet');
     items.push(tile(lbl, 'Essentials Backups', sub, 'audit', b.backups?.[0] || b.external ? 'ok' : 'warn'));
   }
   box.hidden = !items.length;
@@ -339,9 +339,11 @@ async function loadBackups() {
     AD_STATE.backups = b;
     renderAdminKpis();
     if (b.external) {
-      box.replaceChildren(text('p', 'This database is PostgreSQL: StorageForge makes no backups of it. Use pg_dump, and keep the vault secret safe.', 'st-running'));
+      // PostgreSQL with no pg_dump on the controller: nothing here can run, so no buttons and no copy target to save
+      box.replaceChildren(text('p', 'This database is PostgreSQL and pg_dump is not installed on the controller, so StorageForge cannot back it up. Install the PostgreSQL client (the image built with EXTRAS=postgres has it), or back it up with pg_dump elsewhere, and keep the vault secret safe.', 'st-failed'));
       return;
     }
+    const pg = b.dialect === 'postgres';
     const newest = b.backups[0];
     const hours = newest ? (Date.now() / 1000 - newest.created) / 3600 : null;
     const host = el('input', { type: 'text', placeholder: 'host', 'aria-label': 'Copy backups to host' }); host.value = b.target?.host || '';
@@ -350,6 +352,7 @@ async function loadBackups() {
     const when_ = (x) => fmtTime(x);
     box.replaceChildren(
       text('p', newest ? `Newest: ${newest.kind}, ${fmtBytes(newest.bytes)}, ${hours < 48 ? `${Math.round(hours)} h` : `${Math.round(hours / 24)} days`} ago. Runs nightly at ${b.hour}:00, keeps ${b.keep}.` : 'No backups yet.', newest && hours < 48 ? 'st-ok' : 'st-failed'),
+      pg ? text('p', 'PostgreSQL: each backup is a pg_dump archive (.dump). Restore one with storageforge-index restore FILE --yes while the server is stopped.', 'small muted') : '',
       b.nightly ? text('p', `Last nightly: ${b.nightly.outcome}, ${when_(b.nightly.at)}`, `small st-${b.nightly.outcome}`) : '',
       b.copy ? text('p', `Last copy off this machine: ${b.copy.outcome}, ${when_(b.copy.at)}${b.copy.detail.error ? `: ${b.copy.detail.error}` : ''}`, `small st-${b.copy.outcome}`)
         : text('p', 'These backups sit on the same volume as the database. Add a host below so that losing the volume does not lose them too.', 'small st-running'),

@@ -224,27 +224,17 @@ class Phase3And4Fixes(FreshDB):
         self.assertIn('Hyprland --verify-config', b)
         self.assertIn('sway -C', b)
 
-    def test_hf32_backup_target_refused_on_postgres(self):
-        from storageforge_index import backup
-        core = server.App(self.db)
-        app = server.create_app(core, session_secret='test-secret')
-        app.config['TESTING'] = True
-        users.create(self.conn, 'admin', 'StrongPass123!', role='admin')
-        c = app.test_client()
-        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': 'StrongPass123!'}).status_code, 200)
-        with mock.patch.object(self.db, 'dialect', 'postgresql'), mock.patch.object(backup, 'pg_available', return_value=False):
-            r = c.put('/api/backups/target', json={'host': 'nas', 'path': '/srv/bk', 'password': 'StrongPass123!'})
-            self.assertEqual(r.status_code, 400)
-        with mock.patch.object(self.db, 'dialect', 'postgresql'), mock.patch.object(backup, 'pg_available', return_value=True):
-            r = c.put('/api/backups/target', json={'host': 'nas', 'path': '/srv/bk', 'password': 'StrongPass123!'})
-            self.assertEqual(r.status_code, 200)
+    # HF-32 (a copy target only where the backup can run) is tested in tests/test_wave_pg.py: RealPg runs the routes on a real
+    # PostgreSQL database with pg_dump missing, failing and working. Patching the dialect of this SQLite database to 'postgres'
+    # sends its connections to psycopg, so it cannot stand in for one.
 
     def test_hf33_agentmonitor_no_cert_authority_option(self):
         self.assertNotIn('cert-authority,', Path(agentmonitor.__file__).read_text())
 
     def test_hf34_retire_host_settings_includes_job_probes(self):
+        # keyed by the short name, so they go only when no other host shares it: tests/test_wave_pg.py RetireLeftovers runs it
         for prefix in ('snapjobs.probe.', 'backupjobs.probe.', 'backupjobs.look.'):
-            self.assertIn(prefix, retire.HOST_SETTINGS)
+            self.assertIn(prefix, retire.SLUG_SETTINGS)
 
     def test_hf36_enclave_vm_arm64_support(self):
         import hashlib
@@ -413,38 +403,8 @@ class Phase3And4Fixes(FreshDB):
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM host_checks WHERE host = 'old01'"), 0)
         self.assertEqual(self.conn.scalar("SELECT count(*) FROM secret_deliveries WHERE host = 'old01'"), 1)
 
-    def test_hf40_postgres_pg_dump_and_pg_restore(self):
-        from storageforge_index import backup
-        dsn, env = backup._pg_dsn_env('postgresql://sfuser:SuperSecret!@db.internal:5432/storageforge')
-        self.assertNotIn('SuperSecret', dsn)
-        self.assertEqual(env['PGPASSWORD'], 'SuperSecret!')
-
-        pg_db = mock.Mock()
-        pg_db.dialect = 'postgresql'
-        pg_db.url = 'postgresql://sfuser:SuperSecret!@db.internal:5432/storageforge'
-        pg_db.connect.return_value = mock.Mock()
-
-        def fake_run(argv, env=None, **kwargs):
-            if argv[0] == '/usr/bin/pg_dump':
-                out_path = Path(argv[argv.index('-f') + 1])
-                out_path.write_bytes(b'PGDMP-fake-custom-archive')
-            return mock.Mock(returncode=0, stdout='TABLE public users\n', stderr='')
-
-        with mock.patch('shutil.which', side_effect=lambda x: f'/usr/bin/{x}'), mock.patch('subprocess.run', side_effect=fake_run) as run_mock:
-            res = backup.create(pg_db, 'essentials', dest=self.tmp, keep=5)
-            self.assertEqual(res['dialect'], 'postgresql')
-            self.assertTrue(res['path'].endswith('.dump'))
-            self.assertTrue(Path(res['path']).exists())
-            argv = run_mock.call_args.args[0]
-            self.assertIn('-Fc', argv)
-            self.assertIn('-t', argv)
-            self.assertNotIn('SuperSecret', ' '.join(argv))
-            listed = backup.listing(self.tmp)
-            self.assertEqual(len(listed), 1)
-
-            restored = backup.restore(pg_db, res['path'])
-            self.assertEqual(restored['dialect'], 'postgresql')
-            self.assertEqual(pg_db.migrate.call_count, 1)
+    # HF-40 (PostgreSQL pg_dump and pg_restore) is tested in tests/test_wave_pg.py: a stand-in pg_dump on a Database whose dialect
+    # is the one db.py sets ('postgres'), and backups, restores, archive and reset against a real server (RealPg, RealPgSite).
 
 
 if __name__ == '__main__':

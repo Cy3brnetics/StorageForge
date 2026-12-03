@@ -1,11 +1,14 @@
 """Retire a host: it leaves search, the graph and its history, and the scheduler, and its security readings, ban history,
-waivers, retention policies, settings, counters and caches go with it (HOST_TABLES, HOST_SETTINGS). The audit log keeps what
+waivers, retention policies, settings, counters and caches go with it (HOST_TABLES, HOST_SETTINGS, SLUG_SETTINGS), and it leaves every
+group (map) design unless its design is kept. The audit log keeps what
 happened to it, and deploy history, alerts, notification and playbook history, secret deliveries and what an operator wrote for
 it stay (KEPT). A remote node's tunnel is cut with it. Refused while anything is deployed there or a scan is running: remove those first."""
 from __future__ import annotations
 
-from . import remotes
-from .db import Conn
+import json
+
+from . import hostid, remotes
+from .db import Conn, loads
 
 
 # What a host owns and retire removes: (table, the column naming the host, the key its count goes under in what retire returns).
@@ -43,8 +46,10 @@ HOST_TABLES = (
 # Settings kept per host: the key is the prefix and the host's name. Most are stored in lowercase, the last two as the name was
 # given, so the key is compared without regard to case.
 HOST_SETTINGS = ('clamav.host:', 'security.host:', 'security.clock:', 'security.profile:', 'security.persistence:', 'security.aide.last:',
-                 'security.autoscan:', 'security.drift.', 'security.identity.',
-                 'snapjobs.probe.', 'backupjobs.probe.', 'backupjobs.look.')
+                 'security.autoscan:', 'security.drift.', 'security.identity.')
+# Settings keyed by the host's short name (hostid.short: the first label, as snapjobs and backadopt write them), not its full name.
+# nas.lan and nas.office share one key, so it goes only when no other host has that short name.
+SLUG_SETTINGS = ('snapjobs.probe.', 'backupjobs.probe.', 'backupjobs.look.')
 # Tables that name a host and that retire leaves alone, each with why. 'Not decided' marks what is left behind because nobody
 # has ruled on it yet, not because it should stay: retiring can't be undone, so each of those moves to HOST_TABLES by a decision.
 # The owner ruled on 2026-12-02 that a host's history and what an operator wrote for it stay (_OWNER), and its counters and
@@ -106,6 +111,22 @@ def blockers(conn: Conn, name: str) -> list[str]:
     return out
 
 
+def _leave_group_designs(conn: Conn, name: str) -> int:
+    """Take the host out of every map (group) design, as roadmap 10.1 says retire does; its saved versions stay. updated_at is left
+    as it was: which design is current for each of the other members goes by it, and taking a member out should not change that."""
+    lock = ' FOR UPDATE' if conn.dialect == 'postgres' else ''
+    changed = 0
+    for design_id, raw in conn.all('SELECT id, graph_json FROM map_designs' + lock):
+        doc = loads(raw) or {}
+        members = doc.get('hosts') or []
+        kept = [m for m in members if not (isinstance(m, dict) and str(m.get('name') or '').lower() == name.lower())]
+        if len(kept) != len(members):
+            doc['hosts'] = kept
+            conn.execute('UPDATE map_designs SET graph_json = :g WHERE id = :i', {'g': json.dumps(doc), 'i': design_id})
+            changed += 1
+    return changed
+
+
 def retire(conn: Conn, name: str, keep_design: bool = False) -> dict:
     """Returns what went. LookupError when no such host, ValueError (with the reasons) when something still needs it."""
     rows = conn.all('SELECT host_id, ssh_host FROM hosts WHERE lower(hostname) = lower(:h)', {'h': name})
@@ -133,6 +154,12 @@ def retire(conn: Conn, name: str, keep_design: bool = False) -> dict:
                 out[counted] = n
         for prefix in HOST_SETTINGS:
             conn.execute('DELETE FROM settings WHERE lower(key) = :k', {'k': (prefix + name).lower()})
+        slug = hostid.short(name)
+        if not any(hostid.short(other) == slug for (other,) in conn.all('SELECT hostname FROM hosts WHERE host_id <> :i', {'i': host_id})):
+            for prefix in SLUG_SETTINGS:
+                conn.execute('DELETE FROM settings WHERE key = :k', {'k': prefix + slug})
+        if not keep_design:
+            out['group_designs'] = _leave_group_designs(conn, name)
         node = remotes.retired(conn, ssh_host)
         if node:
             out['remote_node'] = node

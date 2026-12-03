@@ -2974,7 +2974,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                                ORDER BY audit_id DESC LIMIT 1""")
         copied = conn().all("""SELECT outcome, ts_us, detail_json FROM audit_log WHERE action = 'backup.copy' ORDER BY audit_id DESC LIMIT 1""")
         return jsonify(backups=backup.listing() if backup.supported(db) else [], hour=BACKUP_HOUR, keep=BACKUP_KEEP,
-                       full_keep=BACKUP_FULL, external=not backup.supported(db), target=alerts.get_setting(conn(), 'backup.target'),
+                       full_keep=BACKUP_FULL, external=not backup.supported(db), dialect=db.dialect,
+                       target=alerts.get_setting(conn(), 'backup.target'),
                        nightly={'outcome': last[0][1], 'at': last[0][2] // 1000000} if last else None,
                        copy={'outcome': copied[0][0], 'at': copied[0][1] // 1000000, 'detail': json.loads(copied[0][2] or '{}')} if copied else None)
 
@@ -3003,7 +3004,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not backup.supported(db):
             return jsonify(error='pg_dump is not installed on the controller: install postgresql-client to back up PostgreSQL'), 400
         kind = 'full' if (json_body().get('kind') == 'full') else 'essentials'
-        res = backup.create(db, kind, keep=BACKUP_KEEP if kind == 'essentials' else max(BACKUP_FULL, 2))
+        try:
+            res = backup.create(db, kind, keep=BACKUP_KEEP if kind == 'essentials' else max(BACKUP_FULL, 2))
+        except (backup.BackupError, OSError) as exc:     # pg_dump refused, or the disk is full: say so, the request must get an answer
+            core.audit(conn(), actor(), 'backup.create', 'failed', None, {'error': str(exc)[:300]})
+            return jsonify(error=f'the backup failed: {exc}'), 500
         core.audit(conn(), actor(), 'backup.create', 'ok', None, {'path': res['path'], 'bytes': res['bytes']})
         if kind == 'essentials':
             res['copy_error'] = core.copy_off(conn(), res['path'], actor())
