@@ -8,6 +8,13 @@ the SSH scan, and fed to the same views and the section 6 hook as Dockhand (apid
     GET /api/stacks                         the stacks, with the environment of each (their Env variables are never copied)
     GET /api/endpoints/ID/docker/containers/json?all=1   each Docker environment's containers, through Portainer's Docker proxy (a GET)
 
+The redeploy action (steps_platform.py), only with it turned on:
+    GET /api/stacks/ID                      the one stack, read in memory just before a git redeploy (redeploy_body)
+    PUT /api/stacks/ID/git/redeploy?endpointId=E   a git stack pulled again, with its own variables, branch and credentials user sent
+                                            back (api/http/handler/stacks/stack_update_git_redeploy.go, stackGitRedployPayload)
+    POST /api/stacks/ID/start?endpointId=E  a stopped stack started (mode start)
+Not lab-tested: what each Portainer version does with the body still needs a run on a real Portainer CE.
+
 An access token goes in the X-API-Key header and carries exactly the rights of the user who made it. Portainer access tokens have no
 expiry date: the guide says to replace one on a schedule, and the read-back says the platform cannot set one.
 
@@ -105,11 +112,37 @@ def parse_endpoints(text: str) -> dict:
     return {'environments': out, 'unreadable': bad}
 
 
+def _git(x: dict) -> dict | None:
+    g = x.get('GitConfig')
+    return g if isinstance(g, dict) and _s(g.get('URL')) else None
+
+
 def parse_stacks(text: str) -> dict:
-    """Stacks. Env holds the stack's variables, often secrets: it is never copied."""
+    """Stacks. Env holds the stack's variables, often secrets: it is never copied. git says whether Portainer deployed the stack from a
+    repository (a GitConfig with a URL), which is the only kind its git redeploy accepts."""
     items, bad = _list(text)
     return {'stacks': [{'id': _i(x.get('Id')), 'name': _s(x.get('Name'), 128), 'type': _i(x.get('Type')), 'environment': _i(x.get('EndpointId')),
-                        'status': {1: 'active', 2: 'inactive'}.get(_i(x.get('Status')), None)} for x in items if _s(x.get('Name'))], 'unreadable': bad}
+                        'status': {1: 'active', 2: 'inactive'}.get(_i(x.get('Status')), None), 'git': _git(x) is not None}
+                       for x in items if _s(x.get('Name'))], 'unreadable': bad}
+
+
+def redeploy_body(text: str, pull: bool) -> dict | None:
+    """The body of PUT /stacks/ID/git/redeploy for the stack GET /stacks/ID returned: its own variables, branch, credentials user and prune
+    setting sent back, since Portainer's handler replaces each of them with what the body holds. The stored git password is not in the
+    answer and is not sent: with repositoryAuthentication on and no password, Portainer keeps the one it has. None when the answer is not a
+    git stack. The result holds the stack's variables, often secrets: it is sent and dropped, never kept, printed or audited."""
+    doc = _load(text)
+    if not isinstance(doc, dict) or not (git := _git(doc)):
+        return None
+    env = [{'name': str(e.get('name')), 'value': '' if e.get('value') is None else str(e.get('value'))}
+           for e in doc.get('Env') or [] if isinstance(e, dict) and e.get('name')]
+    auth = git.get('Authentication') if isinstance(git.get('Authentication'), dict) else None
+    body = {'env': env, 'prune': bool((doc.get('Option') or {}).get('Prune')) if isinstance(doc.get('Option'), dict) else False,
+            'pullImage': bool(pull), 'repositoryReferenceName': str(git.get('ReferenceName') or ''),
+            'repositoryAuthentication': auth is not None}
+    if auth is not None:
+        body['repositoryUsername'] = str(auth.get('Username') or '')
+    return body
 
 
 def parse_containers(text: str) -> dict:

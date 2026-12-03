@@ -134,7 +134,7 @@ class PlatformActions(Base):
             ],
             '/admin/datastore/backups/verify': lambda req: {'data': 'UPID:pbs:verify'},
             '/admin/sync/s-offsite/run': lambda req: {'data': 'UPID:pbs:sync'},
-            '/admin/datastore/backups/pull': lambda req: {'data': 'UPID:pbs:pull'},
+            '/pull': lambda req: {'data': 'UPID:pbs:pull'},          # PBS pulls through the top-level POST /pull
         })
         self._connect('pbs', 'pbs-lab', 'storageforge@pbs!sf', actions=['restore-test', 'backup'])
 
@@ -276,7 +276,8 @@ class PlatformActions(Base):
         self.fake.requests.clear()
         self.fake.routes.clear()
         self.fake.routes.update({
-            '/stacks': [{'Id': 42, 'Name': 'media', 'Type': 2, 'EndpointId': 3, 'Status': 1}],
+            '/stacks': [{'Id': 42, 'Name': 'media', 'Type': 2, 'EndpointId': 3, 'Status': 1, 'GitConfig': {'URL': 'https://git.lab/media.git'}}],
+            '/stacks/42': {'Id': 42, 'Name': 'media', 'GitConfig': {'URL': 'https://git.lab/media.git', 'ReferenceName': 'refs/heads/main'}},
             '/stacks/42/git/redeploy': lambda req: {'Id': 42},
             '/stacks/42/start': lambda req: {'Id': 42},
         })

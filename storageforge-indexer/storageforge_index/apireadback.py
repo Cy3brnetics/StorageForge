@@ -71,7 +71,8 @@ def _token_notes(token: dict, now: float | None = None) -> list[str]:
 def judge(kind: str, paths: dict, actions: list[str] | None = None, token: dict | None = None, now: float | None = None) -> dict:
     """Compare a token's effective permissions with the guide."""
     g = apiguide.GUIDES[kind]
-    allowed = {p for a in (actions or []) for p in (g['actions'].get(a) or {}).get('privs', [])}
+    # 'also': what the narrowest role for an action carries beyond what the action needs, where the platform has no narrower one
+    allowed = {p for a in (actions or []) for key in ('privs', 'also') for p in (g['actions'].get(a) or {}).get(key, [])}
     features, short = {}, []
     for f, need in g['read'].items():
         have = [p for p, privs in paths.items() if _covers(p, need['paths']) and all(privs.get(x) is not None for x in need['privs'])]

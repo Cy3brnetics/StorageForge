@@ -49,7 +49,9 @@ class Judge(Base):
         self.assertEqual(apireadback.judge('pbs', {'/datastore/store1': {'Datastore.Audit': 1}})['verdict'], 'exact')
         r = apireadback.judge('pbs', {'/datastore/store1': {'Datastore.Audit': 1, 'Datastore.Backup': 1, 'Datastore.Read': 1, 'Datastore.Verify': 1}})
         self.assertEqual({o['priv'] for o in r['over']}, {'Datastore.Backup', 'Datastore.Read', 'Datastore.Verify'})
-        self.assertEqual(apireadback.judge('pbs', {'/datastore/store1': {'Datastore.Audit': 1, 'Datastore.Read': 1}}, ['restore-test'])['verdict'], 'exact')
+        # restore-test is PBS's verify endpoint, which checks Datastore.Verify: DatastoreReader (Audit, Read, Verify) is exact, Read alone is short
+        self.assertEqual(apireadback.judge('pbs', {'/datastore/store1': {'Datastore.Audit': 1, 'Datastore.Read': 1, 'Datastore.Verify': 1}}, ['restore-test'])['verdict'], 'exact')
+        self.assertEqual(apireadback.judge('pbs', {'/datastore/store1': {'Datastore.Audit': 1, 'Datastore.Read': 1}}, ['restore-test'])['verdict'], 'short')
         self.assertEqual(apireadback.judge('pbs', {})['short'][0]['feature'], 'datastores')
         self.assertEqual(apireadback.judge('pdm', {'/resource/pve-a': {'Resource.Audit': 1}})['verdict'], 'exact')
         admin = apireadback.judge('pdm', {'/': {'Resource.Audit': 1, 'Resource.Manage': 1, 'Resource.Migrate': 1, 'Access.Modify': 1, 'System.Modify': 1}})

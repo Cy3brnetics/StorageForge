@@ -53,7 +53,8 @@ GUIDE = {
     'read': {f: {'what': v['what'], 'privs': [f'{v["resource"]}:read'], 'paths': ['all, or a $pool selector']} for f, v in READ.items()},
     'actions': {
         'snapshot': {'title': 'take snapshots of VMs', 'privs': ['vm:snapshot'], 'on': 'the VMs, by a selector (a tag or a pool)', 'role': 'a role with vm snapshot'},
-        'power': {'title': 'start and stop VMs', 'privs': ['vm:start', 'vm:shutdown:clean'], 'on': 'the VMs, by a selector', 'role': 'a role with vm start and shutdown:clean'},
+        'power': {'title': 'start, stop and reboot VMs', 'privs': ['vm:start', 'vm:shutdown:clean', 'vm:reboot:clean'], 'on': 'the VMs, by a selector',
+                  'role': 'a role with vm start, shutdown:clean and reboot:clean'},
         # the one action StorageForge carries out (CT-09): a plan's xo-vm step, through the pool's create_vm action. The privilege is the
         # one the design names; the lab (CT-13, sf-xcp) proves it is all Xen Orchestra asks for
         'create-vm': {'title': 'make VMs from a template, with their cloud-init', 'privs': ['vm:create'], 'on': 'one pool, by a $pool selector',

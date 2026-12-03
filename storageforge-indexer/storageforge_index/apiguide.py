@@ -66,8 +66,16 @@ GUIDES = {
             'datastores': {'privs': ['Datastore.Audit'], 'paths': ['/', '/datastore'], 'what': 'datastores, backup groups and snapshots with their verification, verify and prune jobs'},
         },
         'actions': {
-            'restore-test': {'title': 'read backup contents to test a restore', 'privs': ['Datastore.Read'], 'on': '/datastore/<name>', 'role': 'DatastoreReader'},
-            'backup': {'title': 'send backups from StorageForge itself', 'privs': ['Datastore.Backup'], 'on': '/datastore/<name>', 'role': 'DatastoreBackup'},
+            # POST /admin/datastore/STORE/verify checks Datastore.Verify on the store (Datastore.Backup only for groups the token owns,
+            # and StorageForge owns none). DatastoreReader is the narrowest built-in role that has it; it also carries Datastore.Read,
+            # which PBS gives no way to leave out, so the read-back allows that one too
+            'restore-test': {'title': 'run an integrity verify of a backup snapshot (PBS reads every chunk back; nothing is restored)', 'privs': ['Datastore.Verify'],
+                             'also': ['Datastore.Read'], 'on': '/datastore/<name>', 'role': 'DatastoreReader'},
+            # a sync job run and POST /pull both check Datastore.Backup on the target store and Remote.Read on the remote it pulls from
+            'backup': {'title': 'run a sync job or pull from a remote into a datastore', 'privs': ['Datastore.Backup', 'Remote.Read'],
+                       'on': '/datastore/<name> for Datastore.Backup, and /remote/<remote> for Remote.Read', 'role': 'DatastoreBackup and RemoteSyncOperator',
+                       'acl': [('/datastore/<name>', 'DatastoreBackup'), ('/remote/<remote>', 'RemoteSyncOperator')],
+                       'note': 'A sync job that removes vanished snapshots also needs Datastore.Prune: DatastorePowerUser on /datastore/<name> instead of DatastoreBackup'},
         },
         'admin': ['Permissions.Modify', 'Sys.Modify', 'Sys.Console', 'Sys.PowerManagement', 'Realm.Allocate', 'Datastore.Allocate', 'Remote.Modify'],
         'never': ['root@pam or a token of root@pam (refused here)', 'the Admin or DatastoreAdmin role', 'an ACL on / or /datastore when only some datastores should be seen'],
@@ -200,8 +208,11 @@ def action_steps(kind: str, action: str, user: str = 'storageforge', token: str 
             run += [f'pveum acl modify /storage/<target> -user {uid} -role {a["role"]}', f'pveum acl modify /storage/<target> -token {_q(tid)} -role {a["role"]}']
         return [{'where': 'a shell on any node, as root', 'say': f'To {a["title"]}: a role with only {", ".join(a["privs"])}, on {a["on"]}, for the user and its token. Not on /.', 'run': run}]
     uid, tid = f'{user}@pbs', f'{user}@pbs!{token}'
-    return [{'where': 'a shell on the Backup Server, as root', 'say': f'To {a["title"]}: {a["role"]} ({", ".join(a["privs"])}) on {a["on"]}, for the user and its token. PBS has no custom roles, so this is its narrowest.',
-             'run': [f'proxmox-backup-manager acl update {a["on"]} {a["role"]} --auth-id {uid}', f'proxmox-backup-manager acl update {a["on"]} {a["role"]} --auth-id {_q(tid)}']}]
+    acl = a.get('acl') or [(a['on'], a['role'])]
+    also = f' It also carries {", ".join(a["also"])}, which PBS cannot leave out.' if a.get('also') else ''
+    note = f' {a["note"]}.' if a.get('note') else ''
+    return [{'where': 'a shell on the Backup Server, as root', 'say': f'To {a["title"]}: {a["role"]} ({", ".join(a["privs"])}) on {a["on"]}, for the user and its token. PBS has no custom roles, so this is its narrowest.{also}{note}',
+             'run': [f'proxmox-backup-manager acl update {path} {role} --auth-id {who}' for path, role in acl for who in (uid, _q(tid))]}]
 
 
 def guide(kind: str, **kw) -> dict:
