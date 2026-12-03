@@ -261,7 +261,43 @@ function infWorkloadApi(w) {
       d.field, String(d.api ?? '—'), String(d.ssh ?? '—'),
     ])));
   }
+  const stages = typeof openTask === 'function' && can('plans.edit') ? infApiStages(w) : [];
+  if (stages.length) {
+    kids.push(el('div', { class: 'row wrap', role: 'group', 'aria-label': `Plan a platform action on ${w.name}` },
+      ...stages.map((s) => button(s.label, () => openTask(s.type, `api:${api.connection}`, s.preset), 'btn sm'))),
+    text('p', `Through the ${api.connection} connection, with the actions turned on for it. Each button opens a plan step: it reports first and runs when the plan is deployed. Not lab-tested.`, 'muted small'));
+  }
   return el('div', { class: 'stack' }, ...kids);
+}
+
+/* The platform actions (steps_platform.py) a workload's connection allows: one entry per action turned on for that connection, each the
+   plan step that does it with this guest, VM or stack filled in. A guest read through Datacenter Manager gets none, since actions go to
+   a Proxmox VE connection of its own. Returns [{label, type, preset}], and builds no DOM. */
+function infApiStages(w) {
+  const api = w.api || {};
+  const on = new Set(api.actions || []);
+  if (!api.connection || !on.size) return [];
+  const out = [];
+  const add = (action, label, type, preset) => { if (on.has(action)) out.push({ label, type, preset }); };
+  const running = String(w.state || api.status || api.state || '').toLowerCase() === 'running';
+  const today = new Date().toISOString().slice(0, 10);
+  if (api.platform === 'pve' && w.vmid != null) {
+    const vmid = String(w.vmid);
+    add('power', 'Power…', 'api-pve-power', { vmid, op: running ? 'shutdown' : 'start' });
+    add('snapshot', 'Snapshot…', 'api-pve-snapshot', { vmid, op: 'create', snapshot: `sf-${today}` });
+    add('snapshot', 'Delete a snapshot…', 'api-pve-snapshot', { vmid, op: 'delete' });
+    add('rollback', 'Roll back…', 'api-pve-rollback', { vmid });
+    add('backup', 'Back up now…', 'api-pve-backup', { vmid });
+  } else if (api.platform === 'xo' && api.uuid) {
+    add('snapshot', 'Snapshot…', 'api-xo-snapshot', { vm: api.uuid, name: `sf-${today}` });
+    add('power', 'Power…', 'api-xo-power', { vm: api.uuid, op: running ? 'clean_shutdown' : 'start' });
+  } else if (api.platform === 'komodo' && !w.stack && w.name) {
+    add('redeploy', 'Redeploy…', 'api-stack-redeploy', { stack: w.name, resource: 'deployment' });
+  } else if (['dockhand', 'portainer', 'komodo'].includes(api.platform) && w.stack) {
+    const env = api.platform !== 'komodo' && api.environment_id != null ? { environment: String(api.environment_id) } : {};
+    add('redeploy', 'Redeploy stack…', 'api-stack-redeploy', { stack: w.stack, resource: 'stack', ...env });
+  }
+  return out;
 }
 
 /* Proxmox-style container / LXC guest summary & control card */

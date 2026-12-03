@@ -81,6 +81,11 @@ HEAVY = {
 MEDIUM = {
     'test_wave_pg.RealPg',           # pg_dump, pg_restore and psql against the STORAGEFORGE_TEST_PG server: a restore takes it seconds
     'test_wave_pg.RealPgSite',       # archive and reset of a site there, each with a restore of the archive's dump
+    'test_wave_platform.PbsActions',     # the platform action steps against apifake's real TLS server, a certificate made by openssl per test
+    'test_wave_platform.XoActions',
+    'test_wave_platform.PanelRedeploy',
+    'test_wave_platform.TrueNasActions',  # the same over the real WebSocket client
+    'test_wave_platform.WorkloadsCarryActions',
     'test_toolbox_steps.Steps',      # bash running the Toolbox steps against stand-in podman, systemctl, apt and curl
     'test_toolbox_catalog_a.Socket',  # bash running a panel install against the same stand-ins
     'test_toolbox_catalog_a.Probes',  # the adapter probes of the 0.5.13 entries as bash, against stand-ins that print what the real tools print

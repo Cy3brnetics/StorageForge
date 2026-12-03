@@ -75,6 +75,8 @@ def _row(conn, host: str, kinds: tuple[str, ...], action: str, say, *, require_a
     if require_action and action not in (row.get('actions') or []):
         say('crit', _readonly_text(name, action))
         return None
+    if require_action:
+        say('note', f'{LAB}: this {row["title"]} action was checked against a test fake only; read the report before you apply it')
     return row
 
 
@@ -440,7 +442,7 @@ def _run_pbs_restore_test(db, conn, plan: dict, t: dict, mode: str, actor: str, 
 
 
 changes.register('api-pbs-restore-test', {
-    'group': 'Platform APIs', 'label': 'PBS: verify backup snapshot (restore test)',
+    'group': 'Platform APIs', 'label': 'PBS: integrity verify of a backup snapshot',
     'fields': [
         F('datastore', 'name', 'Datastore', required=True, placeholder='backups'),
         F('backup_type', 'choice', 'Backup type', options=['vm', 'ct', 'host'], required=True, default='vm'),
@@ -448,7 +450,7 @@ changes.register('api-pbs-restore-test', {
         F('backup_time', 'epoch', 'Backup timestamp (empty: latest)', placeholder='1700000000'),
         F('namespace', 'pbsns', 'Namespace (optional)', placeholder='prod'),
     ],
-    'help': 'Verifies a Proxmox Backup Server snapshot to test its integrity and readability (requires action "restore-test" / Datastore.Read).',
+    'help': 'Starts a server-side integrity verify of a Proxmox Backup Server snapshot: PBS reads every chunk back and checks it. It restores nothing (requires action "restore-test" / Datastore.Verify on the datastore).',
 }, (), lambda p: f'PBS verify {p["backup_type"]}/{p["backup_id"]} in {p["datastore"]}',
     lambda conn, c, h, p, say: _check_pbs_common(conn, h, p, 'restore-test', say),
     _ansible_refuse('PBS snapshot verification'))
@@ -486,8 +488,10 @@ def _run_pbs_backup(db, conn, plan: dict, t: dict, mode: str, actor: str, out: l
             detail = {'connection': row['name'], 'kind': 'pbs', 'action': 'backup', 'path': path,
                       'datastore': store, 'sync_job': job, 'plan': plan.get('id'), 'step': t['id']}
         else:
-            path = f'/admin/datastore/{client.seg(store)}/pull'
-            body = {'remote': remote, 'remote-store': rstore}
+            # PBS pulls through the top-level POST /pull, which names the target datastore in its body (there is no
+            # /admin/datastore/STORE/pull): Datastore.Backup on the store and Remote.Read on the remote
+            path = '/pull'
+            body = {'store': store, 'remote': remote, 'remote-store': rstore}
             if ns:
                 body['ns'] = ns
             detail = {'connection': row['name'], 'kind': 'pbs', 'action': 'backup', 'path': path,
@@ -510,7 +514,7 @@ changes.register('api-pbs-backup', {
         F('remote_store', 'name', 'Remote datastore (for ad-hoc pull)', placeholder='backups'),
         F('namespace', 'pbsns', 'Namespace (optional)'),
     ],
-    'help': 'Starts a configured PBS sync job or pulls snapshots from a remote into a datastore (requires action "backup" / Datastore.Backup).',
+    'help': 'Starts a configured PBS sync job, or pulls snapshots from a remote into a datastore (requires action "backup": Datastore.Backup on the datastore and Remote.Read on the remote; Datastore.Prune too for a job that removes vanished snapshots).',
 }, (), lambda p: f'PBS sync {p["sync_job"]}' if p.get('sync_job') else f'PBS pull {p.get("remote")}:{p.get("remote_store")} → {p["datastore"]}',
     lambda conn, c, h, p, say: _check_pbs_common(conn, h, p, 'backup', say),
     _ansible_refuse('PBS sync/backup'))
@@ -648,7 +652,8 @@ def _run_xo_snapshot(db, conn, plan: dict, t: dict, mode: str, actor: str, out: 
         path = f'/vms/{client.seg(vm_id)}/actions/snapshot'
         detail = {'connection': row['name'], 'kind': 'xo', 'action': 'snapshot', 'path': path,
                   'vm': vm_id, 'snapshot_name': snap_name, 'plan': plan.get('id'), 'step': t['id']}
-        res = _write_http(db, conn, row, client, actor, t['host'], detail, path, {'name': snap_name}, 'snapshot', query={'sync': 'true'})
+        # the REST API's snapshot action takes the new snapshot's name as name_label, as every XO object names itself
+        res = _write_http(db, conn, row, client, actor, t['host'], detail, path, {'name_label': snap_name}, 'snapshot', query={'sync': 'true'})
         snap_id = apixo.parse_created(res).get('id')
         _say(out, '->', f'created snapshot {snap_name} of VM {label}' + (f' ({snap_id})' if snap_id else ''))
         return 0
@@ -708,7 +713,7 @@ changes.register('api-xo-power', {
         F('vm', 'xouuid', 'VM UUID', required=True, placeholder='f07ab729-c0e8-721c-45ec-f11276377030'),
         F('op', 'choice', 'Action', options=['start', 'clean_shutdown', 'clean_reboot'], required=True, default='start'),
     ],
-    'help': 'Starts, cleanly shuts down, or cleanly reboots a Xen Orchestra VM through its REST API (requires action "power" / vm:start + vm:shutdown:clean).',
+    'help': 'Starts, cleanly shuts down, or cleanly reboots a Xen Orchestra VM through its REST API (requires action "power" / vm:start, vm:shutdown:clean and vm:reboot:clean).',
 }, (), lambda p: f'Xen Orchestra {p["op"]} VM {p["vm"][:13]}',
     lambda conn, c, h, p, say: _check_xo_vm(conn, h, p, 'power', say),
     _ansible_refuse('Xen Orchestra VM power action'))
@@ -754,6 +759,14 @@ def _run_stack_redeploy(db, conn, plan: dict, t: dict, mode: str, actor: str, ou
                 env_id = hit['id']
             elif len(envs) == 1:
                 env_id = envs[0]['id']
+            else:
+                # several environments can each hold a stack of this name: guessing one could redeploy the wrong host's stack
+                if not envs:
+                    _say(out, 'conflict', f'{row["name"]} sees no environment: the token cannot reach the stack {target}')
+                    return 1
+                names = ', '.join(e['name'] or str(e['id']) for e in envs[:10])
+                _say(out, 'conflict', f'{row["name"]} has {len(envs)} environments ({names}): name the environment the stack {target} is in')
+                return 1
             stacks = apidockhand.parse_stacks(client.get('/stacks', **({'env': env_id} if env_id is not None else {})))['stacks']
             if not any(s['name'] == target for s in stacks):
                 _say(out, 'conflict', f'stack {target} not found on Dockhand connection {row["name"]}')
@@ -783,6 +796,12 @@ def _run_stack_redeploy(db, conn, plan: dict, t: dict, mode: str, actor: str, ou
                 _say(out, 'conflict', _readonly_text(row['name'], 'redeploy'))
                 return 1
             sid, eid = hit['id'], hit.get('environment')
+            if portainer_mode != 'start' and not hit.get('git'):
+                # Portainer's git redeploy only exists for a stack it deployed from a repository; a stack made from a pasted or
+                # uploaded compose file has none to pull from, and Portainer answers it with an error
+                _say(out, 'conflict', f'Portainer stack {hit["name"]} (id {sid}) was not deployed from git: it cannot be redeployed from its '
+                                      'repository. Use mode start, or update it in Portainer')
+                return 1
             if mode != 'apply':
                 _say(out, 'missing', f'would: {portainer_mode} Portainer stack {hit["name"]} (id {sid}, endpoint {eid})')
                 return 0
@@ -790,7 +809,13 @@ def _run_stack_redeploy(db, conn, plan: dict, t: dict, mode: str, actor: str, ou
             if portainer_mode == 'start':
                 path, method, body = f'/stacks/{sid}/start', 'POST', {}
             else:
-                path, method, body = f'/stacks/{sid}/git/redeploy', 'PUT', {'pullImage': pull}
+                # Portainer copies this body into the stack: a body of pullImage alone would empty its variables, reset its branch
+                # and drop its git credentials. So the stack is read first and its own settings sent back, held in memory only
+                path, method = f'/stacks/{sid}/git/redeploy', 'PUT'
+                body = apiportainer.redeploy_body(client.get(f'/stacks/{sid}'), pull)
+                if body is None:
+                    _say(out, 'conflict', f'Portainer did not return the git settings of stack {hit["name"]} (id {sid}): nothing was sent')
+                    return 1
             detail = {'connection': row['name'], 'kind': 'portainer', 'action': 'redeploy', 'path': path, 'method': method,
                       'stack': hit['name'], 'stack_id': sid, 'environment': eid, 'plan': plan.get('id'), 'step': t['id']}
             _write_http(db, conn, row, client, actor, t['host'], detail, path, body, 'redeploy', query=query, method=method)
@@ -831,7 +856,7 @@ changes.register('api-stack-redeploy', {
     'group': 'Platform APIs', 'label': 'Redeploy stack (Dockhand / Portainer / Komodo)',
     'fields': [
         F('stack', 'name', 'Stack or deployment name / ID', required=True, placeholder='media'),
-        F('environment', 'name', 'Environment / endpoint (optional, Dockhand or Portainer)', placeholder='1'),
+        F('environment', 'name', 'Environment (Dockhand: its name or ID, needed when it has several) or endpoint ID (Portainer)', placeholder='1'),
         F('resource', 'choice', 'Resource kind (Komodo)', options=['stack', 'deployment'], required=True, default='stack'),
         F('mode', 'choice', 'Portainer mode', options=['redeploy', 'start'], required=True, default='redeploy'),
         F('pull', 'bool', 'Pull latest images', default=True),
@@ -840,3 +865,17 @@ changes.register('api-stack-redeploy', {
 }, (), lambda p: f'Redeploy {p.get("resource") or "stack"} {p["stack"]}',
     _check_stack_redeploy, _ansible_refuse('Stack redeploy'))
 changes.CONTROLLER['api-stack-redeploy'] = _run_stack_redeploy
+
+
+# Every step above was written from the platforms' API documentation and checked against tests/apifake.py, a fake that answers what a
+# test tells it to: none has run against a real platform (the lab tier that would prove them, tests/lab/tiers_api.py, has not run). Each
+# says so in its help, in the stage form and in the plan check, as the permission guide does, until a lab run proves it. Xen Orchestra's
+# create-vm (steps_xo.py) was proved on sf-xcp (CT-13) and is not marked. platform_api tells the UI which steps run through a
+# connection, so a stage link (/#/topo/changes?stage=TYPE&target=api:NAME) can only open one of these.
+LAB = 'not lab-tested'
+for _type in sorted(set(ACTION_STEPS.values())):
+    changes.TYPES[_type]['platform_api'] = True
+    if _type != steps_xo.KIND:
+        changes.TYPES[_type]['lab'] = LAB
+        changes.TYPES[_type]['help'] += (' Not lab-tested: written from the platform\'s API documentation and checked against a test '
+                                         'fake only, so read the report before you apply it.')

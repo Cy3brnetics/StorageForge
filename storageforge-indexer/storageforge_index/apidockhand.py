@@ -12,6 +12,11 @@ manages, for the Workloads view and section 6's "externally managed" detection (
     GET /api/images?env=ID            image identities, tags and sizes
     GET /api/volumes?env=ID           named volumes and their drivers and mount points
 
+The redeploy action (steps_platform.py), only with it turned on:
+    POST /api/stacks/NAME/redeploy?env=ID   {pull}: UNVERIFIED. The routes this file was written from document only the reads above, and
+                                      this write route could not be checked against Dockhand's sources offline; it needs a lab run on a
+                                      real Dockhand before anyone relies on it. With several environments the step refuses unless one is named.
+
 The token is a Bearer token (dh_ and 43 characters) of the user it was made by; Dockhand gives a token no way to read its own
 permissions, so the read-back says what it can tell and says plainly what it cannot. A Hawser agent token is never used: it is an
 agent's connection, and Dockhand never returns one (hasHawserToken says one is stored).
@@ -301,7 +306,7 @@ def compare(conn, row: dict, objects: list[dict]) -> dict:
 
 def workloads(conn, row: dict, objects: list[dict]) -> list[dict]:
     return [{'host': c['on_host'], 'runtime': 'docker', 'kind': 'container', 'name': c['name'], 'state': c.get('state'), 'stack': c.get('stack'),
-             'api': {'environment': c.get('environment_name'), 'image': c.get('image')}} for c in panel_containers(conn, row, objects)]
+             'api': {'environment': c.get('environment_name'), 'environment_id': c.get('environment'), 'image': c.get('image')}} for c in panel_containers(conn, row, objects)]
 
 
 def map_nodes(conn, row: dict, objects: list[dict], hosts: dict, layers) -> list[dict]:

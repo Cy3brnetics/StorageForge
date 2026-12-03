@@ -56,18 +56,37 @@ The recommendation is always the narrowest that works: never `root@pam`, an admi
 | Proxmox VE | `rollback` | `VM.Snapshot.Rollback`, the same way |
 | Proxmox VE | `backup` | `VM.Backup` on the guest and `Datastore.AllocateSpace` on `/storage/TARGET` |
 | Proxmox VE | `power` | `VM.PowerMgmt` on the guest |
-| Proxmox Backup Server | `restore-test` | `DatastoreReader` on the datastore |
-| Proxmox Backup Server | `backup` | `DatastoreBackup` on the datastore, only if StorageForge itself sends backups |
+| Proxmox Backup Server | `restore-test` | `DatastoreReader` on the datastore, for its `Datastore.Verify`: the step runs PBS's integrity verify. The role also carries `Datastore.Read`, which PBS cannot leave out, so the read-back allows it |
+| Proxmox Backup Server | `backup` | `DatastoreBackup` on the datastore and `RemoteSyncOperator` on `/remote/REMOTE`, to run a sync job or pull from that remote. `DatastorePowerUser` instead of `DatastoreBackup` when the job removes vanished snapshots (`Datastore.Prune`) |
 | Proxmox Datacenter Manager | none | PDM has no built-in role narrower than Administrator that may manage or migrate guests |
 | TrueNAS | `snapshot` | `REPLICATION_ADMIN` on the StorageForge privilege; it also lets the key change replication tasks and keychain credentials, and is the narrowest TrueNAS 25.10 keeps |
-| Xen Orchestra | `snapshot`, `power` | `vm snapshot`, or `vm start` and `shutdown:clean`, in the role, narrowed by a selector |
+| Xen Orchestra | `snapshot`, `power` | `vm snapshot`, or `vm start`, `shutdown:clean` and `reboot:clean`, in the role, narrowed by a selector |
 | Xen Orchestra | `create-vm` | `vm create` in the role, narrowed to one pool with a `$pool` selector. The privilege is the one the design names; the lab (CT-13) has not yet proven it is all Xen Orchestra asks for |
 | Dockhand | `redeploy` | a role with stack edit and start, tied to the one environment |
 | Portainer | `redeploy` | Operator on the one environment |
 | Komodo | `redeploy` | Execute on the stacks it may redeploy |
 | Pangolin | none | StorageForge only reads what Pangolin publishes |
 
-One action is carried out by StorageForge: Xen Orchestra's `create-vm`, which a plan's `xo-vm` step uses to make a VM (below). Turning any other action on only tells the read-back that its privileges are wanted.
+Each action is carried out by a plan step whose host is the connection (`api:NAME`): Xen Orchestra's `create-vm` by the `xo-vm` step (below), and every other action by the steps under [Platform actions as plan steps](#platform-actions-as-plan-steps). Turning an action on also tells the read-back that its privileges are wanted. The CLI turns actions on and off too: `storageforge-index platforms actions NAME --add snapshot` ([CLI reference](cli-reference.md#platform-connections)).
+
+### Platform actions as plan steps
+
+*Since 0.6.11, built, not lab-tested.* Each step below runs in StorageForge itself, through the connection, the way `xo-vm` does: never in a script on a host, and never in the Ansible playbook, which names it in its header and holds no task for it. A dry run (report) makes only reads and says `would: ...`; an apply makes the same reads, then one write, which is never retried. The step is refused, before anything is sent, unless its action is turned on for the connection, and the platform client refuses the write again on its own. Every write is audited as `platform.write` with its path and what it acted on, never the token. None of these steps has run against a real platform yet: each says *not lab-tested* in its help, its stage form and the plan check, and was checked only against a test fake that answers the documented path.
+
+| Step | Action | What it sends |
+| :--- | :--- | :--- |
+| `api-pve-power` | Proxmox VE `power` | `POST /nodes/NODE/qemu\|lxc/VMID/status/start\|shutdown\|stop\|reboot`. A start of a running guest, or a stop of a stopped one, sends nothing |
+| `api-pve-snapshot` | Proxmox VE `snapshot` | `POST .../VMID/snapshot` with the name, description and (VMs) the RAM; `DELETE .../snapshot/NAME` to delete one |
+| `api-pve-rollback` | Proxmox VE `rollback` | `POST .../snapshot/NAME/rollback`, optionally starting the guest. Destructive: a deploy runs it only with destructive steps allowed, and the snapshot name is typed again |
+| `api-pve-backup` | Proxmox VE `backup` | `POST /nodes/NODE/vzdump` with the guest, the storage (checked to take backups), the mode and the compression |
+| `api-pbs-restore-test` | Backup Server `restore-test` | `POST /admin/datastore/STORE/verify` for one snapshot (the latest of the group when no time is given): PBS reads every chunk back and checks it. It is an integrity verify; nothing is restored |
+| `api-pbs-backup` | Backup Server `backup` | `POST /admin/sync/JOB/run` for a configured sync job, or `POST /pull` with the target `store`, the `remote` and its `remote-store` |
+| `api-truenas-snapshot` | TrueNAS `snapshot` | `pool.snapshot.create` or `pool.snapshot.delete`, or `replication.run` for a replication task, over the WebSocket JSON-RPC |
+| `api-xo-snapshot` | Xen Orchestra `snapshot` | `POST /rest/v0/vms/ID/actions/snapshot?sync=true` with the snapshot's `name_label` |
+| `api-xo-power` | Xen Orchestra `power` | `POST /rest/v0/vms/ID/actions/start\|clean_shutdown\|clean_reboot?sync=true` |
+| `api-stack-redeploy` | Dockhand, Portainer, Komodo `redeploy` | Dockhand: `POST /api/stacks/NAME/redeploy?env=ID`, a route not in the reads Dockhand documents, so unverified until a lab run; with several environments the step refuses unless you name one. Portainer: for a stack deployed from git, `GET /api/stacks/ID` and then `PUT /api/stacks/ID/git/redeploy` with the stack's own variables, branch, credentials user and prune setting sent back (Portainer replaces each with what the request holds; the variables are sent and dropped, never kept or audited). A stack not from git is refused; mode `start` sends `POST /api/stacks/ID/start`. Komodo: `POST /execute/DeployStack` or `/execute/Deploy` |
+
+**Staging one.** From the Workloads list on the main page: a guest, VM or stack a connection reads shows a button for each action turned on for that connection (**Power…**, **Snapshot…**, **Delete a snapshot…**, **Roll back…**, **Back up now…** on Proxmox VE guests; **Snapshot…** and **Power…** on Xen Orchestra VMs; **Redeploy stack…** on Dockhand, Portainer and Komodo stacks, **Redeploy…** on a Komodo deployment). Each opens the step's form with the guest or stack filled in. A guest read through Datacenter Manager has none: connect its Proxmox VE directly to act on it. From **Admin → Connections**, each connection shows **Stage ACTION…** for each action turned on; it opens the main page at `/#/topo/changes?stage=STEP&target=api:NAME` with that step's form, for the steps a guest or stack button does not reach (the Backup Server's verify and sync, TrueNAS snapshots). The main page opens such a link only for a platform step on an `api:` host. Both need `plans.edit`; the plan is then checked, saved and deployed as any plan is.
 
 **Making a VM on Xen Orchestra (`create-vm`).** *Since 0.6.10, built, not lab-tested.* This is the only write StorageForge makes through a platform's API. A VM is made by a plan step, `xo-vm`, whose host is the connection (`api:NAME`), from a VM template in a pool, with a cloud-init template or the login account alone. The step runs in StorageForge itself, not in a script on a host: a dry run reads the pool, the VM template and the VMs and says what an apply would make; an apply does the same reads, then sends one request, `POST /rest/v0/pools/POOL/actions/create_vm?sync=true`, with the VM's name, the template, whether to start it, and the rendered cloud config and network config. The write is gated four times:
 

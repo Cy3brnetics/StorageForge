@@ -136,6 +136,7 @@ async function openTask(type, host, preset = {}, edit = null) {
   const form = el('form', { class: 'stack card stageform' },
     el('div', { class: 'row' }, el('b', {}, spec.label), text('span', `${spec.group} · ${host}`, 'muted')),
     spec.help ? text('p', spec.help, 'muted small') : '',
+    spec.lab ? text('p', `${spec.lab[0].toUpperCase()}${spec.lab.slice(1)}: read the report of a check or dry run before you apply it.`, 'st-warn small') : '',
     spec.destructive ? text('p', 'This step is destructive. The script only does this with --apply --destructive, and the Ansible playbook only with -e storageforge_destructive=true.', 'st-failed small') : '',
     ...fields, msg,
     el('div', { class: 'row end' }, button('Cancel', () => { if (T.sel) renderEditor(); else renderSummary(); }, 'btn ghost sm'),
@@ -347,6 +348,21 @@ async function loadChanges(selectId) {
     }
   } catch (err) { $('#changesbox').replaceChildren(text('p', err.message, 'st-failed')); return; }
   renderChanges();
+  const link = window.CHANGES_LINK_STAGE;
+  window.CHANGES_LINK_STAGE = null;
+  if (!link) return;
+  const stage = chStageLink(link, CH.types);
+  if (stage && can('plans.edit')) openTask(stage.type, stage.host);
+  else notify(stage ? 'Your account cannot edit change plans.' : 'That link does not name a platform action to stage.', 'error');
+}
+/* A stage link from another page (Admin, Connections: /#/topo/changes?stage=TYPE&target=api:NAME, router.js) opens that step's form.
+   Only a step that runs through a platform connection (platform_api in /api/changes/types), on an api:NAME host, is opened: a link
+   cannot open the form of any other step, or point one at a host. */
+function chStageLink(link, types) {
+  if (!link || typeof link.type !== 'string' || typeof link.host !== 'string' || !types) return null;
+  if (!Object.hasOwn(types, link.type) || !types[link.type].platform_api) return null;
+  if (!/^api:[a-z0-9][a-z0-9-]{0,39}$/.test(link.host)) return null;
+  return { type: link.type, host: link.host };
 }
 /* an apply ended: a plan that finished is no longer staged, and moves to "Already ran" in the picker */
 async function chApplied(id) {
