@@ -4,6 +4,14 @@
 #
 #   storageforge namespaces="storageforge-plugin,storageforge-agent-image" ssh-ed25519 AAAA...
 #
+# Beside it, the release key's ML-DSA-87 twin (post-quantum, FIPS 204), the base64 of its 2592-byte raw public key:
+#
+#   storageforge namespaces="storageforge-plugin,storageforge-agent-image" mldsa87 BASE64...
+#
+# With an mldsa87 line here, a plugin or image signed for its namespaces must carry both signatures (the SSH signature and the
+# STORAGEFORGE MLDSA87 block after it, SFSIG-MLDSA87 v1), and one without the ML-DSA-87 block is refused. An mldsa87 line alone
+# trusts nobody: the ed25519 signature is always needed.
+#
 # There is no key here yet: the owner holds the release key and adds its public half. A program built from this file as it is
 # trusts no release key, so it runs no official plugin and no image but one signed by a key the operator put on the host
 # (/etc/storageforge-agent/operator_signers), and says so (`storageforge-agent anchors`).

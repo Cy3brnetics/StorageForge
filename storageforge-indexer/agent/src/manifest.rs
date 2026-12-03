@@ -216,6 +216,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_controller_pinned_with_ml_dsa_signs_a_manifest_with_both() {
+        use crate::sig::testing::{hybrid, PqKey};
+        let (release, operator, controller, agent) = keys();
+        let pq = PqKey::from_seed(3);
+        let mut a = anchors(&release, &operator, &controller);
+        let ns = "storageforge-agent-manifest,storageforge-agentctl";
+        a.controller = Signers::parse(&format!("c namespaces=\"{ns}\" {}\n{}", sig::public_line(&controller.verifying_key().to_bytes()), pq.line("c", ns))).unwrap();
+        let bytes = manifest(&agent, 1, 1000, "");
+        assert_eq!(verify(&bytes, &hybrid(&controller, &pq, sig::NS_MANIFEST, &bytes), &a.controller).unwrap().counter, 1);
+        assert!(verify(&bytes, &sig::sign(&controller, sig::NS_MANIFEST, &bytes), &a.controller).unwrap_err().contains("ML-DSA-87 signature this needs is missing"));
+        assert!(verify(&bytes, &hybrid(&controller, &pq, sig::NS_AGENTCTL, &bytes), &a.controller).is_err());
+        assert!(verify(&bytes, &hybrid(&release, &pq, sig::NS_MANIFEST, &bytes), &a.controller).is_err());
+    }
+
+    #[test]
     fn a_signed_manifest_is_still_read_strictly() {
         let (release, operator, controller, agent) = keys();
         let a = anchors(&release, &operator, &controller);

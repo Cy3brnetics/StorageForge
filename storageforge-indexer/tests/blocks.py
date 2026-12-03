@@ -89,6 +89,8 @@ MEDIUM = {
     'test_wave_secscripts.BtrfsRetention',   # bash running the security measurement against stand-in findmnt and btrfs, then the hold
     'test_wave_secplus.DriftReconverge',          # a measurement on the stand-in host, in bash
     'test_wave_secplus.DockerDaemonHardening',    # the docker-daemon step through its Ansible export, against stand-in docker
+    'test_wave_pqsign_rs.AgentVerifiesPythonSignatures',   # the agent's verifier built with cargo, run on Python-made vectors
+    'test_wave_pqsign_rs.EnclaveMlDsa',                    # the real enclave program making and using ML-DSA-87 keys, with openssl
     'test_wave_secplus.ReconvergeCoverage',       # each staged plan's script through bash -n
     'test_wave_secplus.SecurityPageUi',           # the Security and Administration pages' scripts in node
     'test_toolbox_steps.Steps',      # bash running the Toolbox steps against stand-in podman, systemctl, apt and curl

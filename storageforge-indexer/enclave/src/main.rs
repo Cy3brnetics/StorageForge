@@ -20,8 +20,8 @@
 //! client to the enclave: anyone who can open the socket can still ask, under the same limits.
 //!
 //! What a plaintext key does here: it is decrypted, used for one signature, and zeroed. Its envelope is the vault's own
-//! (vault.py): KEK wraps a DEK with AES-256-GCM under `storageforge:dek:<uuid>`, the DEK encrypts the OpenSSH private key under
-//! `storageforge:key:<uuid>`, so a ciphertext moved to another row does not authenticate here either.
+//! (vault.py): KEK wraps a DEK with AES-256-GCM under `storageforge:dek:<uuid>`, the DEK encrypts the OpenSSH private key (or an
+//! ML-DSA-87 key's 32-byte seed) under `storageforge:key:<uuid>`, so a ciphertext moved to another row does not authenticate here either.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -82,6 +82,10 @@ const UNLOCK_PER_MINUTE: f64 = 6.0;
 const RELEASE_PER_MINUTE: f64 = 60.0;
 const MAX_SECRET: usize = 64 << 10;
 const MAX_KEY: usize = 32 << 10;
+/// An ML-DSA-87 key (FIPS 204) is sealed as its seed, this many bytes: shorter than any OpenSSH private key, so the two never mix.
+const MLDSA87_SEED: usize = 32;
+/// What an ML-DSA-87 key signs (SFSIG-MLDSA87 v1): this, a namespace, a zero byte and a sha512. It signs nothing else.
+const MLDSA87_DOMAIN: &[u8] = b"STORAGEFORGE-MLDSA87-V1\x00";
 // Step-up (roadmap section 14, "Step-up checked inside"). A person proves who they are to the enclave itself, with a password whose
 // hash it holds or a FIDO2 assertion against a public key it holds, and gets a session token that is good for this long. The
 // tokens rotate by themselves: none lives longer, none survives a lock or a restart, and the web app cannot make one.
@@ -651,6 +655,7 @@ enum Secret {
     P256(Zeroizing<Vec<u8>>),
     P384(Zeroizing<Vec<u8>>),
     Rsa { n: Vec<u8>, e: Vec<u8>, d: Zeroizing<Vec<u8>>, p: Zeroizing<Vec<u8>>, q: Zeroizing<Vec<u8>> },
+    MlDsa87(Zeroizing<[u8; MLDSA87_SEED]>),
 }
 
 /// The fields of an SSH wire blob, read in order. Every read is bounded by what is left, so a length that lies ends the parse.
@@ -771,10 +776,41 @@ fn parse_openssh(pem: &[u8]) -> Option<(Secret, Vec<u8>)> {
     Some((secret, public))
 }
 
-/// One signature in SSH wire form: a string naming the algorithm, then a string holding the signature.
+/// An ML-DSA-87 key from its seed. The seed's copy here and the expanded key are zeroed when they are dropped.
+fn mldsa87_key(seed: &[u8; MLDSA87_SEED]) -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa87> {
+    let mut xi = Zeroizing::new(ml_dsa::B32::default());
+    xi.copy_from_slice(seed);
+    ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa87>::from_seed(&xi)
+}
+
+/// The raw public key (2592 bytes) of an ML-DSA-87 seed.
+fn mldsa87_public(seed: &[u8; MLDSA87_SEED]) -> Vec<u8> {
+    mldsa87_key(seed).verifying_key().encode().to_vec()
+}
+
+/// Whether `data` is what an ML-DSA-87 key signs: the domain, a namespace (printable ASCII), a zero byte and a sha512 (64 bytes).
+fn mldsa87_message(data: &[u8]) -> bool {
+    data.strip_prefix(MLDSA87_DOMAIN).is_some_and(|rest| {
+        rest.len() > 65 && rest.len() <= 65 + 128 && rest[rest.len() - 65] == 0 && rest[..rest.len() - 65].iter().all(|b| b.is_ascii_graphic())
+    })
+}
+
+/// An ML-DSA-87 signature of `data`, raw (4627 bytes): FIPS 204's ML-DSA.Sign, pure, with an empty context, hedged with 32 bytes
+/// from the OS (ml-dsa's sign_internal over 0, 0 and the message is that algorithm; the crate's own randomized call needs a newer
+/// rand_core than the enclave's).
+fn mldsa87_sign(seed: &[u8; MLDSA87_SEED], data: &[u8]) -> Option<Vec<u8>> {
+    use rand_core::RngCore;
+    let mut rnd = Zeroizing::new(ml_dsa::B32::default());
+    rand_core::OsRng.try_fill_bytes(&mut rnd).ok()?;
+    Some(mldsa87_key(seed).sign_internal(&[&[0, 0], data], &rnd).encode().to_vec())
+}
+
+/// One signature in SSH wire form: a string naming the algorithm, then a string holding the signature. An ML-DSA-87 key's is the
+/// raw signature instead: it is no SSH key, and the controller puts it into a block of its own (SFSIG-MLDSA87 v1).
 fn sign_with(secret: &Secret, data: &[u8], flags: u64) -> Option<Vec<u8>> {
     use signature::{SignatureEncoding, Signer};
     let (name, sig): (&[u8], Vec<u8>) = match secret {
+        Secret::MlDsa87(seed) => return mldsa87_message(data).then(|| mldsa87_sign(seed, data)).flatten(),
         Secret::Ed25519(seed) => (b"ssh-ed25519", ed25519_dalek::SigningKey::from_bytes(seed).try_sign(data).ok()?.to_bytes().to_vec()),
         Secret::P256(d) => {
             let sig: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from_slice(d).ok()?.try_sign(data).ok()?;
@@ -1212,6 +1248,12 @@ impl State {
         let id = uuid(v)?;
         let dek = open(self.kek()?, &nonce(v, "dek_nonce")?, &bytes(v, "wrapped_dek", 128)?, format!("storageforge:dek:{id}").as_bytes())?;
         let pem = open(&dek, &nonce(v, "key_nonce")?, &bytes(v, "ciphertext", 32 << 10)?, format!("storageforge:key:{id}").as_bytes())?;
+        if pem.len() == MLDSA87_SEED {
+            let mut seed = Zeroizing::new([0u8; MLDSA87_SEED]);
+            seed.copy_from_slice(&pem);
+            let public = mldsa87_public(&seed);
+            return Ok((id, Secret::MlDsa87(seed), public));
+        }
         match parse_openssh(&pem) {
             Some((secret, public)) => Ok((id, secret, public)),
             None => no("key", "what decrypted is not an OpenSSH private key the enclave signs with"),
@@ -1220,6 +1262,7 @@ impl State {
 
     /// One signature, as an SSH agent gives it: the wire form of the signature (a string naming the algorithm, then the signature),
     /// and of the public key that made it. `flags` are the agent protocol's: 2 asks an RSA key for rsa-sha2-256, 4 for rsa-sha2-512.
+    /// An ML-DSA-87 key gives its raw signature and raw public key, signs only an SFSIG-MLDSA87 v1 message, and ignores `flags`.
     fn sign(&mut self, v: &Value) -> Answer {
         self.kek()?;
         let data = bytes(v, "data", MAX_SIGN_DATA)?;
@@ -1238,7 +1281,9 @@ impl State {
             self.refused += 1;
             return no("rate", "this key has signed as often as the enclave allows in a minute");
         }
-        let Some(wire) = sign_with(&secret, &data, flags) else { return no("key", "that key cannot sign") };
+        let Some(wire) = sign_with(&secret, &data, flags) else {
+            return no("key", if matches!(secret, Secret::MlDsa87(_)) { "an ML-DSA-87 key signs only an SFSIG-MLDSA87 v1 message" } else { "that key cannot sign" });
+        };
         kind.1 += 1;
         self.signed += 1;
         Ok(json!({"ok": true, "signature": B64.encode(wire), "public": B64.encode(public)}))
@@ -1250,23 +1295,36 @@ impl State {
         self.need_stepup(v)?;
         let id = uuid(v)?;
         let algorithm = match v.get("kind").and_then(Value::as_str) {
-            Some("ed25519") => Algorithm::Ed25519,
-            Some("ecdsa") => Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 },
-            _ => return bad("kind is ed25519 or ecdsa"),
+            Some("ed25519") => Some(Algorithm::Ed25519),
+            Some("ecdsa") => Some(Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }),
+            Some("mldsa87") => None,
+            _ => return bad("kind is ed25519, ecdsa or mldsa87"),
         };
         let comment = v.get("comment").and_then(Value::as_str).unwrap_or("");
         if comment.len() > 200 || comment.bytes().any(|c| c < 0x20 || c == 0x7f) {
             return bad("the comment is at most 200 printable characters");
         }
-        let mut key = PrivateKey::random(&mut rand_core::OsRng, algorithm).or_else(|_| no("crypto", "the key could not be made"))?;
-        key.set_comment(comment);
-        let pem = key.to_openssh(LineEnding::LF).or_else(|_| no("crypto", "the key could not be written"))?;
-        let public = key.public_key().to_openssh().or_else(|_| no("crypto", "the public key could not be written"))?;
         use rand_core::RngCore;
+        // what is sealed: an OpenSSH private key, or an ML-DSA-87 key's seed, from which the key is made again at each signature
+        let (pem, public) = match algorithm {
+            Some(algorithm) => {
+                let mut key = PrivateKey::random(&mut rand_core::OsRng, algorithm).or_else(|_| no("crypto", "the key could not be made"))?;
+                key.set_comment(comment);
+                let pem = key.to_openssh(LineEnding::LF).or_else(|_| no("crypto", "the key could not be written"))?;
+                let public = key.public_key().to_openssh().or_else(|_| no("crypto", "the public key could not be written"))?;
+                (Zeroizing::new(pem.as_bytes().to_vec()), public)
+            }
+            None => {
+                let mut seed = Zeroizing::new([0u8; MLDSA87_SEED]);
+                rand_core::OsRng.try_fill_bytes(seed.as_mut()).or_else(|_| no("crypto", "the key could not be made"))?;
+                let public = format!("mldsa87 {} {comment}", B64.encode(mldsa87_public(&seed))).trim_end().to_string();
+                (Zeroizing::new(seed.to_vec()), public)
+            }
+        };
         let mut dek = Zeroizing::new([0u8; 32]);
         rand_core::OsRng.fill_bytes(dek.as_mut());
         let (dn, wd) = seal(&kek, dek.as_ref(), format!("storageforge:dek:{id}").as_bytes())?;
-        let (kn, ct) = seal(dek.as_ref(), pem.as_bytes(), format!("storageforge:key:{id}").as_bytes())?;
+        let (kn, ct) = seal(dek.as_ref(), &pem, format!("storageforge:key:{id}").as_bytes())?;
         Ok(json!({"ok": true, "public_key": public, "dek_nonce": B64.encode(dn), "wrapped_dek": B64.encode(wd), "key_nonce": B64.encode(kn), "ciphertext": B64.encode(ct)}))
     }
 
@@ -1276,7 +1334,11 @@ impl State {
         let kek = *self.kek()?;
         self.need_stepup(v)?;
         let id = uuid(v)?;
+        if v.get("kind").and_then(Value::as_str) == Some("mldsa87") {
+            return no("key", "an ML-DSA-87 key is made inside the enclave (generate), never taken in");
+        }
         let pem = Zeroizing::new(bytes(v, "private", MAX_KEY)?);
+        // only an OpenSSH private key: a bare 32-byte seed, which is how an ML-DSA-87 key is sealed, is not one
         let Some((secret, public)) = parse_openssh(&pem) else {
             return no("key", "not an unencrypted OpenSSH private key of a kind the enclave signs with");
         };
@@ -2052,6 +2114,123 @@ mod tests {
         tampered[32 + KEM_PUBLIC - 1] ^= 0x80;
         let (reply, ..) = nx_respond(&tampered, &NX_STATIC, &x25519_public(&NX_STATIC), &NX_EPHEMERAL, &NX_M).unwrap();
         assert!(!finish(&reply));
+    }
+
+    /// What an operation gave, or the test fails with the reason it was refused.
+    fn must<T>(r: Result<T, Refusal>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(Refusal::Bad(why) | Refusal::No(_, why)) => panic!("refused: {why}"),
+        }
+    }
+
+    /// An unlocked enclave, with a KEK of its own: what `unlock` leaves, without a vault to derive it from.
+    fn unlocked() -> State {
+        let mut st = State::new(false);
+        st.kek = Some(Zeroizing::new([5; 32]));
+        st
+    }
+
+    /// The M' of SFSIG-MLDSA87 v1, made here as the controller makes it.
+    fn mldsa87_m(namespace: &str, message: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        [MLDSA87_DOMAIN, namespace.as_bytes(), &[0], &sha2::Sha512::digest(message)].concat()
+    }
+
+    fn mldsa87_verifies(public: &[u8], m: &[u8], sig: &[u8]) -> bool {
+        let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(public).unwrap());
+        let sig = ml_dsa::Signature::<ml_dsa::MlDsa87>::decode(&ml_dsa::EncodedSignature::<ml_dsa::MlDsa87>::try_from(sig).unwrap()).unwrap();
+        vk.verify_with_context(m, b"", &sig)
+    }
+
+    #[test]
+    fn an_mldsa87_key_is_made_sealed_and_signs_inside() {
+        let mut st = unlocked();
+        let id = "ab".repeat(16);
+        let made = must(st.generate(&json!({"op": "generate", "uuid": id, "kind": "mldsa87", "comment": "storageforge-signing-mldsa87"})));
+        let line = made["public_key"].as_str().unwrap();
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!((words.len(), words[0], words[2]), (3, "mldsa87", "storageforge-signing-mldsa87"));
+        let public = B64.decode(words[1]).unwrap();
+        assert_eq!(public.len(), 2592);
+        // sealed as the other kinds are: the DEK under the KEK, the seed under the DEK, each bound to the key's uuid
+        let b = |k: &str| B64.decode(made[k].as_str().unwrap()).unwrap();
+        let dek = must(open(&[5; 32], &b("dek_nonce").try_into().unwrap(), &b("wrapped_dek"), format!("storageforge:dek:{id}").as_bytes()));
+        let seed = must(open(&dek, &b("key_nonce").try_into().unwrap(), &b("ciphertext"), format!("storageforge:key:{id}").as_bytes()));
+        assert_eq!(seed.len(), MLDSA87_SEED);
+        assert_eq!(mldsa87_public(&seed[..].try_into().unwrap()), public);
+        // it signs M' with ML-DSA-87, pure, empty context, and the signature verifies under the public key it shows
+        let row = json!({"op": "sign", "uuid": id, "dek_nonce": made["dek_nonce"], "wrapped_dek": made["wrapped_dek"], "key_nonce": made["key_nonce"], "ciphertext": made["ciphertext"]});
+        let m = mldsa87_m("storageforge-agentctl", b"a request");
+        let ask = |st: &mut State, data: &[u8]| {
+            let mut req = row.clone();
+            req["data"] = json!(B64.encode(data));
+            req["flags"] = json!(2);
+            req["task"] = json!("sign");
+            st.sign(&req)
+        };
+        let got = must(ask(&mut st, &m));
+        let sig = B64.decode(got["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(sig.len(), 4627);
+        assert_eq!(B64.decode(got["public"].as_str().unwrap()).unwrap(), public);
+        assert!(mldsa87_verifies(&public, &m, &sig));
+        assert!(!mldsa87_verifies(&public, &mldsa87_m("storageforge-agentctl", b"another request"), &sig));
+        // hedged: the same message signed twice gives two signatures, both good
+        let again = B64.decode(must(ask(&mut st, &m))["signature"].as_str().unwrap()).unwrap();
+        assert_ne!(again, sig);
+        assert!(mldsa87_verifies(&public, &m, &again));
+        // it signs nothing but an SFSIG-MLDSA87 v1 message: not an SSH challenge, not M' cut or grown
+        for data in [&b"what ssh asks an agent to sign"[..], &m[..m.len() - 1], &[&m[..], b"x"].concat(), &mldsa87_m("", b"x"), &mldsa87_m("a b", b"x")] {
+            assert!(matches!(ask(&mut st, data), Err(Refusal::No("key", _))), "{data:?}");
+        }
+        assert_eq!(st.signed, 2);
+        // a ciphertext moved to another row does not open
+        let moved = st.sign(&json!({"data": B64.encode(&m), "uuid": "cd".repeat(16), "dek_nonce": made["dek_nonce"], "wrapped_dek": made["wrapped_dek"], "key_nonce": made["key_nonce"], "ciphertext": made["ciphertext"]}));
+        assert!(matches!(moved, Err(Refusal::No("auth", _))));
+    }
+
+    #[test]
+    fn an_mldsa87_signature_counts_against_the_same_limits() {
+        let mut st = unlocked();
+        let id = "ef".repeat(16);
+        let made = must(st.generate(&json!({"uuid": id, "kind": "mldsa87"})));
+        assert!(made["public_key"].as_str().unwrap().starts_with("mldsa87 ") && !made["public_key"].as_str().unwrap().ends_with(' '));
+        let m = mldsa87_m("storageforge-deploy", b"x");
+        let req = json!({"data": B64.encode(&m), "task": "access", "uuid": id, "dek_nonce": made["dek_nonce"], "wrapped_dek": made["wrapped_dek"], "key_nonce": made["key_nonce"], "ciphertext": made["ciphertext"]});
+        // the access allowance with two signatures left in it, as after a busy minute: two sign, the third is refused and counted
+        let limit = TASKS.iter().find(|(n, _)| *n == "access").unwrap().1;
+        let mut nearly_spent = Bucket::new(limit);
+        nearly_spent.tokens = 2.0;
+        st.tasks.insert("access", (nearly_spent, 0, 0));
+        assert!(st.sign(&req).is_ok() && st.sign(&req).is_ok());
+        assert!(matches!(st.sign(&req), Err(Refusal::No("rate", why)) if why.contains("access tasks")));
+        assert_eq!((st.tasks["access"].1, st.tasks["access"].2, st.signed, st.refused), (2, 1, 2, 1));
+        // and the key's own allowance, whatever the task
+        let mut nearly_spent = Bucket::new(SIGN_PER_MINUTE);
+        nearly_spent.tokens = 1.0;
+        st.signs.insert(id.clone(), nearly_spent);
+        let mut deploy = req.clone();
+        deploy["task"] = json!("deploy");
+        assert!(st.sign(&deploy).is_ok());
+        assert!(matches!(st.sign(&deploy), Err(Refusal::No("rate", why)) if why.contains("this key")));
+        assert_eq!((st.tasks["deploy"].1, st.tasks["deploy"].2, st.signed, st.refused), (1, 1, 3, 2));
+    }
+
+    #[test]
+    fn an_mldsa87_key_is_never_imported_and_the_other_kinds_still_open() {
+        let mut st = unlocked();
+        let refused = st.import(&json!({"uuid": "12".repeat(16), "kind": "mldsa87", "private": B64.encode([1u8; 32])}));
+        assert!(matches!(refused, Err(Refusal::No("key", _))));
+        // a seed handed in as a private key is no OpenSSH key, whatever kind it is said to be
+        assert!(matches!(st.import(&json!({"uuid": "12".repeat(16), "private": B64.encode([1u8; 32])})), Err(Refusal::No("key", _))));
+        assert!(matches!(st.generate(&json!({"uuid": "12".repeat(16), "kind": "mldsa65"})), Err(Refusal::Bad(_))));
+        // an ed25519 key made here is the OpenSSH container it always was, and signs in SSH wire form
+        let id = "34".repeat(16);
+        let made = must(st.generate(&json!({"uuid": id, "kind": "ed25519", "comment": "c"})));
+        assert!(made["public_key"].as_str().unwrap().starts_with("ssh-ed25519 "));
+        let got = must(st.sign(&json!({"data": B64.encode(b"x"), "uuid": id, "dek_nonce": made["dek_nonce"], "wrapped_dek": made["wrapped_dek"], "key_nonce": made["key_nonce"], "ciphertext": made["ciphertext"]})));
+        let wire = B64.decode(got["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(Wire(&wire).string().unwrap(), b"ssh-ed25519");
     }
 
     /// An RSA key signs with blinding (RUSTSEC-2023-0071), and the signature is still PKCS#1 v1.5's one deterministic answer:

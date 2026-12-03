@@ -6,7 +6,7 @@
 //! STORAGEFORGE-AGENTCTL 1\n
 //! <length of the request in bytes>\n
 //! <length of the signature in bytes>\n
-//! <the request: JSON><the signature: SSH, namespace "storageforge-agentctl">
+//! <the request: JSON><the signature: SSH, namespace "storageforge-agentctl", and its ML-DSA-87 block where one is pinned>
 //! ```
 //!
 //! The request names its operation, this machine, when it was signed and a nonce:
@@ -275,6 +275,27 @@ pub(crate) mod tests {
         assert!(check(&body("status", now + MAX_AHEAD + 1, ""), &key, sig::NS_AGENTCTL).is_err());
         assert!(check(&body("status", now, "").replace(MACHINE, &"f".repeat(32)), &key, sig::NS_AGENTCTL).unwrap_err().contains("another machine"));
         assert!(check(&body("status", now, "").replace(&"ab".repeat(16), "../../etc/passwd"), &key, sig::NS_AGENTCTL).is_err());
+    }
+
+    #[test]
+    fn a_controller_pinned_with_ml_dsa_signs_a_request_with_both() {
+        use crate::sig::testing::{hybrid, PqKey};
+        let (key, ed_only) = controller();
+        let pq = PqKey::from_seed(4);
+        let ns = "storageforge-agentctl,storageforge-agent-manifest";
+        let signers = Signers::parse(&format!("controller namespaces=\"{ns}\" {}\n{}", sig::public_line(&key.verifying_key().to_bytes()), pq.line("controller", ns))).unwrap();
+        let now = 1_000_000;
+        let text = body("status", now, "");
+        let both = hybrid(&key, &pq, sig::NS_AGENTCTL, text.as_bytes());
+        // the head takes the hybrid signature's length, and the request verifies
+        let (payload, signature) = read(&mut &wrap(text.as_bytes(), &both)[..]).unwrap();
+        assert_eq!(verify(&payload, &signature, &signers, MACHINE, now).unwrap().op, "status");
+        let old = sig::sign(&key, sig::NS_AGENTCTL, text.as_bytes());
+        assert!(verify(text.as_bytes(), &old, &signers, MACHINE, now).unwrap_err().contains("ML-DSA-87 signature this needs is missing"));
+        assert!(verify(text.as_bytes(), &hybrid(&key, &pq, sig::NS_MANIFEST, text.as_bytes()), &signers, MACHINE, now).is_err());
+        // a host that pinned the ed25519 key only (set up before) takes both the old and the new text
+        assert!(verify(text.as_bytes(), &old, &ed_only, MACHINE, now).is_ok());
+        assert!(verify(text.as_bytes(), &both, &ed_only, MACHINE, now).is_ok());
     }
 
     #[test]
