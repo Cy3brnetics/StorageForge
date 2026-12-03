@@ -444,12 +444,13 @@ class AgentLine(test_agent_trust.Base):
         self.assertEqual(self.client('viewer').get('/api/agents').get_json()['old_tunnels'], {})
 
     def test_the_page_shows_it_on_the_agents_line(self):
-        why = agentwatch.NEEDS_PQ + ' (its last session used the classical tunnel)'
+        # the API sends the finished sentence (fixnoise: what becomes of the host meanwhile depends on its mode), and the page shows it
+        why = agentwatch.NEEDS_PQ + ' (its last session used the classical tunnel); the host is reached over SSH meanwhile'
         listing = {'body': {'agents': [test_wave_agent.agent('nas', 'running'), test_wave_agent.agent('web', 'running')], 'plugins': [],
                             'old_tunnels': {'nas': why}}}
         got = test_wave_agent.run_page(self, "await loadAgents();", {'GET /api/agents': listing})
         nas = got['text'].split('web · running')[0]
-        self.assertIn(why + '; the host is reached over SSH meanwhile', nas)
+        self.assertIn(why, nas)
         self.assertNotIn('post-quantum', got['text'].split('web · running')[1])
 
 

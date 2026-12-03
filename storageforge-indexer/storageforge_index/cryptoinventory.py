@@ -82,7 +82,7 @@ def _channels(conn) -> list[dict]:
                    f'(prologue {agenttunnel.PROLOGUE.decode()}). {enrolled} enrolled agent(s), {len(old)} still on the classical tunnel.'))
     for host, why in sorted(old.items()):
         out.append(row(f'agent-tunnel:{host}', 'Agent', f'host {host}: agent tunnel', 'Noise_IK_25519_AESGCM_SHA256 (the tunnel before the post-quantum one)',
-                       'needs-action', why, 'Install the new agent image on it: Plugins → Save, Install, or Enroll again. Until then the host is reached over SSH.',
+                       'needs-action', why, 'Install the new agent image on it: Plugins → Save, Install, or Enroll again.',
                        host=host))
     noise = enclave.NOISE_NAME.decode()
     detail = f'The web app and the key enclave, protocol {enclave.PROTOCOL} (prologue {enclave.NOISE_PROLOGUE.decode()}): X25519 and ML-KEM-1024 together.'

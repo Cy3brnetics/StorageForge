@@ -25,8 +25,8 @@ host through a person.
         agent-zfs:HOST:POOL         the health plugin says a ZFS pool is not ONLINE, beside what the SSH scan last read of it
         agent-memory:HOST           the health plugin says the host is short of memory: pressure, or little left available
         agent-old-tunnel:HOST       the agent predates the post-quantum tunnel: its last session used the classical one, or handshakes
-                                    from its address failed as an old agent's do. The host is reached over SSH until its new image
-                                    is installed
+                                    from its address failed as an old agent's do. A host with SSH access is reached over SSH until
+                                    its new image is installed; a monitoring-only host is not heard from at all (critical)
 
 The health plugin's readings are taken (take_health, take_ssh, from agentplugins) into the newest reading per host, health(conn, host),
 which is what the host's agent panel shows and what these notifications are made of.
@@ -57,6 +57,16 @@ LABEL = 'reported by agent'      # the one definition: agentdisks, agentfiles, a
 PQ_TUNNEL = agenttunnel.PROTOCOL_NAME.decode()     # the one tunnel the receiver speaks; the inventory reads it from here too
 OLD_TUNNEL = ('old-tunnel', 'handshake-failed')     # the receiver's events for a handshake that failed before a key was known
 NEEDS_PQ = 'needs the post-quantum tunnel: install the new agent image'
+# What becomes of a host while the receiver refuses its old agent: SSH covers it, unless it is monitoring only, where the agent is the
+# only way the controller hears of it (agentmonitor.py) and nothing falls back
+MEANWHILE = {'ssh': 'the host is reached over SSH meanwhile',
+             'monitoring': 'monitoring only: nothing is heard from this host until the new agent image is installed (save its Plugins to apply '
+                           'the image through storageforge-agentctl)'}
+
+
+def meanwhile(mode: str | None) -> str:
+    """What happens to a host meanwhile, by its agent's mode ('ssh' or 'monitoring')."""
+    return MEANWHILE['monitoring' if mode == 'monitoring' else 'ssh']
 
 
 def _loads(text):
@@ -82,14 +92,18 @@ PEER = ('fingerprint', 'last_counter', 'batches', 'records', 'gaps', 'lost', 're
 
 
 def peer(conn: Conn, host: str) -> dict | None:
-    fp = conn.scalar('SELECT fingerprint FROM agents WHERE host = :h', {'h': host})
+    got = conn.all('SELECT fingerprint, mode FROM agents WHERE host = :h', {'h': host})
+    fp, mode = got[0] if got else (None, None)
     if not fp:
         return None
     d = conn.one(f'SELECT {", ".join(PEER)} FROM agent_peers WHERE fingerprint = :f', {'f': fp})
     if not d:
         return {'fingerprint': fp, 'heard': False, 'label': LABEL}
     d['claims'] = _loads(d.pop('claims_json'))
-    return d | tunnel_state(conn, d['claims'], d.get('last_address')) | {'heard': True, 'label': LABEL}
+    pq = tunnel_state(conn, d['claims'], d.get('last_address'))
+    # the finished sentence for the agent's panel, so that the page says nothing of SSH on a host that has none
+    note = f'{NEEDS_PQ}; {meanwhile(mode)}' if pq['needs_pq_tunnel'] else None
+    return d | pq | {'pq_tunnel_note': note, 'heard': True, 'label': LABEL}
 
 
 def tunnel_state(conn: Conn, claims, address: str | None, now: float | None = None) -> dict:
@@ -110,15 +124,22 @@ def tunnel_state(conn: Conn, claims, address: str | None, now: float | None = No
 
 def old_tunnels(conn: Conn, now: float | None = None) -> dict:
     """{host: why} for each enrolled, running agent with a tunnel that predates the post-quantum one (tunnel_state). An agent never
-    heard is not in it: nothing says which tunnel it speaks. What the agent list shows on the agent's line and the notification says."""
+    heard is not in it: nothing says which tunnel it speaks. What the agent list shows on the agent's line and the notification says,
+    as a finished sentence: what becomes of the host meanwhile depends on its mode (meanwhile)."""
+    return {host: why for host, (why, _mode) in _old_tunnels(conn, now).items()}
+
+
+def _old_tunnels(conn: Conn, now: float | None = None) -> dict:
+    """{host: (why, mode)}: old_tunnels with each agent's mode."""
     out = {}
-    for host, claims_json, address in conn.all("""SELECT a.host, p.claims_json, p.last_address FROM agents a JOIN agent_peers p ON p.fingerprint = a.fingerprint
-                                                  WHERE a.enabled = 1 AND a.state = 'running' AND a.fingerprint IS NOT NULL
-                                                  AND a.endpoint IS NOT NULL AND p.last_seen IS NOT NULL"""):
+    for host, claims_json, address, mode in conn.all("""SELECT a.host, p.claims_json, p.last_address, a.mode FROM agents a
+                                                        JOIN agent_peers p ON p.fingerprint = a.fingerprint
+                                                        WHERE a.enabled = 1 AND a.state = 'running' AND a.fingerprint IS NOT NULL
+                                                        AND a.endpoint IS NOT NULL AND p.last_seen IS NOT NULL"""):
         pq = tunnel_state(conn, _loads(claims_json), address, now)
         if pq['needs_pq_tunnel']:
             failed = f', and {pq["failed_handshakes"]} handshake(s) from its address {address} failed in the last day' if pq['failed_handshakes'] else ''
-            out[host] = f'{NEEDS_PQ} (its last session used the classical tunnel{failed})'
+            out[host] = (f'{NEEDS_PQ} (its last session used the classical tunnel{failed}); {meanwhile(mode)}', mode)
     return out
 
 
@@ -332,10 +353,16 @@ def problems(conn: Conn, now: float | None = None) -> dict:
         if failing or now - checked_at > UNCHECKED_SECS:
             said = f'the last try said: {str(last.get("error") or "")[:300]}' if not last.get('ok') else f'no check has run since {moment(checked_at)}'
             out[f'agent-unchecked:{host}'] = ('agent-unchecked', host, f'The agent on {host} could not be checked from outside', said, 'warn')
-    for host, why in old_tunnels(conn, now).items():
-        out[f'agent-old-tunnel:{host}'] = ('agent-old-tunnel', host, f'The agent on {host} needs the post-quantum tunnel',
-                                           f'{why}. The image needs the release key\'s signature first; until it is installed the receiver '
-                                           'refuses the agent, and scans, deploys and the console go over SSH', 'warn')
+    for host, (why, mode) in _old_tunnels(conn, now).items():
+        if mode == 'monitoring':
+            # the agent is the only way this controller hears of the host: refused, it is not monitored at all
+            out[f'agent-old-tunnel:{host}'] = ('agent-old-tunnel', host, f'{host} is not monitored: its agent needs the post-quantum tunnel',
+                                               f'{why}. The image needs the release key\'s signature first; until it is installed the receiver '
+                                               'refuses the agent, and this host has no SSH scan or deploy access to fall back on', 'crit')
+        else:
+            out[f'agent-old-tunnel:{host}'] = ('agent-old-tunnel', host, f'The agent on {host} needs the post-quantum tunnel',
+                                               f'{why}. The image needs the release key\'s signature first; until it is installed the receiver '
+                                               'refuses the agent, and scans, deploys and the console go over SSH', 'warn')
     rows = conn.all("""SELECT a.host, a.fingerprint, a.manifest_sha, a.updated_at, a.endpoint, h.machine_id, p.last_seen, p.claims_json
                        FROM agents a LEFT JOIN hosts h ON h.hostname = a.host LEFT JOIN agent_peers p ON p.fingerprint = a.fingerprint
                        WHERE a.enabled = 1 AND a.state = 'running' AND a.fingerprint IS NOT NULL""")

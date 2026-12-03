@@ -33,7 +33,10 @@ from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey,
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from storageforge_index import agenttunnel
+from storageforge_index import agentreceiver, agenttunnel, agentwatch
+
+import test_agent_trust
+import test_wave_agent
 
 ROOT = Path(__file__).resolve().parents[1]
 DHLEN, HASHLEN, TAGLEN = 32, 32, 16
@@ -341,6 +344,67 @@ class LiveAgainstAgenttunnel(unittest.TestCase):
         session, welcome = agenttunnel.initiate(a, agent, x25519_public(receiver), b'hello')
         th.join(10)
         self.assertEqual((welcome, got['payload'], got['rs'], got['hash']), (b'welcome', b'hello', x25519_public(agent), session.hash))
+
+
+class OldTunnelMeanwhile(test_agent_trust.Base):
+    """noise-2: what the page and the notification say becomes of a host while the receiver refuses its old agent. A host with SSH
+    is reached over SSH; a monitoring-only host has nothing to fall back on, and is said to be heard from no more."""
+
+    def old_agent(self, host, mode):
+        if host != 'nas':
+            self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port) VALUES (:h, '10.0.0.9', 22)", {'h': host})
+        fp = self.enroll(host)
+        self.conn.execute('UPDATE agents SET mode = :m WHERE host = :h', {'m': mode, 'h': host})
+        self.peer(fp, host=host, claims={'version': '0.5.7', 'claims': {}})      # heard last before the post-quantum tunnel
+        return fp
+
+    def test_a_host_with_ssh_is_said_to_be_reached_over_ssh(self):
+        self.old_agent('nas', 'ssh')
+        why = agentwatch.old_tunnels(self.conn)['nas']
+        self.assertIn('the host is reached over SSH meanwhile', why)
+        kind, _h, _title, text, level = agentwatch.problems(self.conn)['agent-old-tunnel:nas']
+        self.assertIn('scans, deploys and the console go over SSH', text)
+        self.assertEqual(level, 'warn')
+        self.assertIn('reached over SSH meanwhile', agentwatch.peer(self.conn, 'nas')['pq_tunnel_note'])
+
+    def test_a_monitoring_only_host_is_said_to_be_heard_from_no_more(self):
+        self.old_agent('mon', 'monitoring')
+        why = agentwatch.old_tunnels(self.conn)['mon']
+        self.assertNotIn('SSH meanwhile', why)
+        self.assertIn('monitoring only: nothing is heard from this host until the new agent image is installed', why)
+        _kind, _h, title, text, level = agentwatch.problems(self.conn)['agent-old-tunnel:mon']
+        self.assertIn('is not monitored', title)
+        self.assertNotIn('go over SSH', text)
+        self.assertIn('no SSH scan or deploy access to fall back on', text)
+        self.assertEqual(level, 'crit', 'nothing else watches this host')
+        note = agentwatch.peer(self.conn, 'mon')['pq_tunnel_note']
+        self.assertIn('nothing is heard from this host', note)
+        self.assertNotIn('over SSH', note)
+
+    def test_the_page_says_it_on_the_agents_line_and_its_panel(self):
+        self.old_agent('mon', 'monitoring')
+        why = agentwatch.old_tunnels(self.conn)['mon']
+        listing = {'body': {'agents': [test_wave_agent.agent('mon', 'running', mode='monitoring')], 'plugins': [], 'old_tunnels': {'mon': why}}}
+        got = test_wave_agent.run_page(self, "await loadAgents();", {'GET /api/agents': listing})
+        self.assertIn('nothing is heard from this host until the new agent image is installed', got['text'])
+        self.assertNotIn('reached over SSH meanwhile', got['text'])
+
+    def test_the_agents_panel_shows_the_note_the_api_made(self):
+        self.old_agent('mon', 'monitoring')
+        peer = agentwatch.peer(self.conn, 'mon')
+        data = {'host': 'mon', 'label': agentwatch.LABEL, 'records': [], 'actions': [], 'peer': peer | {'last_seen': 1795000000}}
+        script = "await loadAgents(); await T.click(T.hostButtons('mon').find((b) => b.textContent === 'Load recent records'));"
+        got = test_wave_agent.run_page(self, script, {'GET /api/agents': test_wave_agent.listing(test_wave_agent.agent('mon', 'running', mode='monitoring')),
+                                                      'GET /api/agents/mon/records': {'body': data}})
+        self.assertIn('nothing is heard from this host until the new agent image is installed', got['text'])
+        self.assertNotIn('reached over SSH meanwhile', got['text'])
+
+    def test_a_handshake_from_no_known_host_names_both_cases(self):
+        """The receiver cannot tell whose handshake failed, so its event names what happens to either kind of host."""
+        for kind in ('old-tunnel', 'handshake-failed'):
+            detail = agentreceiver.FAILED_DETAIL[kind].format(n=1, address='192.0.2.7')
+            self.assertIn('A host with SSH access is reached over SSH meanwhile', detail)
+            self.assertIn('a monitoring-only host is not heard from at all', detail)
 
 
 if __name__ == '__main__':

@@ -71,10 +71,13 @@ PRUNE_EVERY = 20                    # batches between two looks at a host's quot
 MAX_CURSOR = 1024                   # the most a plugin's cursor may be, as JSON
 NAME = re.compile(r'[a-z][a-z0-9-]{0,31}')
 TABLES_WRITTEN = ('agent_peers', 'agent_records', 'agent_events')
+MEANWHILE = ('A host with SSH access is reached over SSH meanwhile; a monitoring-only host is not heard from at all until the new '
+             'image is installed')
 FAILED_DETAIL = {
+    # no key said who sent these, so the host and its mode are not known: what becomes of it meanwhile is said for both kinds of host
     'old-tunnel': '{n} handshake(s) from {address} in the classical form of an agent from before the post-quantum tunnel, which must be '
-                  'upgraded: install the new agent image there. The host is reached over SSH meanwhile',
-    'handshake-failed': '{n} handshake(s) from {address} that failed: ' + t.OLD_AGENT + '. The host is reached over SSH meanwhile',
+                  'upgraded: install the new agent image there. ' + MEANWHILE,
+    'handshake-failed': '{n} handshake(s) from {address} that failed: ' + t.OLD_AGENT + '. ' + MEANWHILE,
 }
 READ_COLUMNS = {'agents': ('host', 'enabled', 'state', 'public_key', 'fingerprint'), 'agent_deliveries': None}
 
