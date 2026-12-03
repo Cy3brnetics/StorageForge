@@ -561,7 +561,9 @@ class PskStep(PskBase):
         task = task or self.task
         data = b''.join(secretstore.stream(self.db, 'nas', [(self.name, 'wg-peer')])) if deliver else b''
         body = re.search(r'^t_wg_peer\(\) \{.*?^\}$', steps_infra.BASH, re.M | re.S)[0]
-        call = ' '.join(shlex.quote(str(task['params'].get(a) or '')) for a in changes.ARGS['wg-peer'])
+        # the words the plan script hands the function: its ARGS, then the preshared key's name when the step has one (args_of)
+        words = [str(task['params'].get(a) or '') for a in changes.ARGS['wg-peer']] + changes.EXTRA['wg-peer']['args_of'](self.conn, task)
+        call = ' '.join(shlex.quote(w) for w in words)
         script = PRELUDE + secretstore.BASH + body + extra + f'\nt_wg_peer {call}\n'
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True).stderr, '')
         ran = subprocess.run(['bash', '-c', script], input=data, capture_output=True,
@@ -572,6 +574,20 @@ class PskStep(PskBase):
     def said(self):
         f = self.t / 'said'
         return f.read_text().splitlines() if f.exists() else []
+
+    def test_the_plan_script_names_the_key_and_a_step_without_one_keeps_its_words(self):
+        def words(task):
+            text = changes.script(self.conn, {'name': 'p', 'tasks': [task]})
+            line = next(x for x in text.splitlines() if x.startswith('run 1 '))
+            return shlex.split(line)[5:]
+        self.assertEqual(words(self.task)[-1], self.name)
+        self.assertEqual(len(words(self.task)), 7)
+        bare = {**self.task, 'params': {k: v for k, v in self.task['params'].items() if k != 'psk'}}
+        self.assertEqual(len(words(bare)), 6, 'a step saved before preshared keys hands the function the words it always did')
+        self.assertEqual(changes.plan_hash({'tasks': [bare]}), changes.plan_hash({'tasks': [{**bare, 'params': {**bare['params'], 'psk': ''}}]}))
+        exported = json.dumps(changes.ansible(self.conn, {'name': 'p', 'tasks': [self.task]}))
+        self.assertIn(self.name, exported)
+        self.assertNotIn(self.psk, exported + '\n'.join(words(self.task)))
 
     def test_the_key_reaches_wg_through_a_private_file_and_nowhere_else(self):
         out = self.apply()

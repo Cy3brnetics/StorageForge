@@ -66,7 +66,8 @@ REBUILDABLE = ('network_scans', 'network_scan_hosts', 'traffic_samples', 'mounts
                'agent_records', 'agent_events',     # what agents said, and the receiver's notes on it: claims and history
                'agent_disks', 'agent_file_events', 'agent_file_reads', 'agent_inventory',   # what was made of what agents said: the next readings make it again
                'platform_objects',                  # what the last read of each API connection found: the next read finds it again
-               'toolbox_status')                    # each tool's adapter status: the next reading makes it again
+               'toolbox_status',                    # each tool's adapter status: the next reading makes it again
+               'host_tls')                          # the key exchange of each host's last report (pqtls.py): the next report records it again
 ENC_MAGIC, ENC_SUFFIX, ENC_CHUNK = b'STORAGEFORGE-BACKUP-1\n', '.enc', 1 << 20
 ENC_KDF = {'time_cost': 3, 'memory_kib': 65536, 'lanes': 4}    # as the vault's own key
 PREFIX = {'essentials': 'storageforge-essentials-', 'full': 'storageforge-full-'}

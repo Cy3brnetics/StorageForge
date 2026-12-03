@@ -149,7 +149,7 @@ function sfnPsk(d, may) {
     return sfNode('span', { class: v === true ? 'st-ok' : v === false ? 'st-warn' : 'muted' }, `${h}: ${v === true ? 'holds it' : v === false ? 'does not hold it yet' : 'not seen yet'}`);
   });
   box.append(infTable(['Pair', 'Key', 'Ends'], pairs.map((p) => [p.hosts.join(' and '),
-    p.secret ? sfNode('span', {}, renew.has(p.hosts.join('\n')) ? 'a new key at the next plan' : `made ${new Date(p.made_at * 1000).toLocaleString()}`)
+    p.secret ? sfNode('span', {}, renew.has(p.hosts.join('\n')) ? 'a new key at the next plan' : `made ${fmtTime(p.made_at)}`)
       : sfNode('span', { class: 'st-warn' }, 'none yet: the next plan makes it'),
     sfNode('span', { class: 'stack' }, ends(p))])));
   if (may) {

@@ -41,6 +41,7 @@ HOST_TABLES = (
     ('scan_signatures', 'host', None),
     ('host_checks', 'host', None),
     ('toolbox_status', 'host', None),
+    ('host_tls', 'host', None),                         # the key exchange its last report came with (pqtls.py)
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
 )
 # Settings kept per host: the key is the prefix and the host's name. Most are stored in lowercase, the last two as the name was

@@ -1459,11 +1459,13 @@ changes.register('wg-peer', {'group': 'Network', 'label': 'WireGuard peer', 'fie
     F('iface', 'iface', 'Interface', required=True, placeholder='wg0'), F('pubkey', 'wgkey', 'Public key', required=True), F('allowed', 'cidrs', 'Allowed addresses', placeholder='10.8.0.2/32'),
     F('state', 'choice', 'Add or revoke', options=['present', 'absent'], default='present'),
     F('endpoint', 'endpoint', 'Where to call it (if it can be called)', placeholder='10.0.0.5:51820'), F('keepalive', 'number', 'Keepalive, seconds (if it cannot call back)', placeholder='25'),
-    F('psk', 'secret', 'Preshared key (a vault secret, sent with the plan)', placeholder='sfnet-psk-…')],
+    F('psk', 'secret', 'Preshared key (a vault secret, sent with the plan)', placeholder='sfnet-psk-…', added=True)],
     'help': 'With no allowed addresses the peer is known and carries nothing. A peer already there with the right addresses is left alone, so an endpoint that has moved is not put back. '
             'A preshared key is mixed into the handshake against later decryption by a quantum computer: the plan sends it from the vault when it runs, and it is in no plan or script.'},
-    ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive', 'psk'), lambda p: _when(p['state'], f'WireGuard peer on {p["iface"]}: {p["pubkey"][:8]}…'), _check_wg,
-    _ansible_bash('t_wg_peer', ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive', 'psk')))
+    ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive'), lambda p: _when(p['state'], f'WireGuard peer on {p["iface"]}: {p["pubkey"][:8]}…'), _check_wg,
+    lambda t, conn=None: _ansible_bash('t_wg_peer', ('iface', 'pubkey', 'allowed', 'state', 'endpoint', 'keepalive', 'psk'))(t),
+    # the preshared key's name is a seventh word only when there is one, so a plan saved before the field keeps its words and hash
+    args_of=lambda conn, t: [str(t['params']['psk'])] if (t.get('params') or {}).get('psk') else [])
 
 changes.register('wg-interface', {'group': 'Network', 'label': 'WireGuard interface', 'fields': [
     F('iface', 'iface', 'Interface', required=True, placeholder='sf0'), F('address', 'cidr', 'This host\'s address and range', required=True, placeholder='10.203.0.2/20'),
