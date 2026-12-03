@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import secretstore, server, users, vault
+from storageforge_index import deploy, secretstore, server, users, vault
 
 NODE = shutil.which('node')
 STATIC = Path(__file__).resolve().parent.parent / 'storageforge_index' / 'static'
@@ -340,6 +340,116 @@ class SshCaUserCertificateRoute(PageCase):
         self.v.generate_key('ops')
         vk = admin.post('/api/keys/ssh-ca/user-certificate', json={'key_name': 'ops', 'user': 'alice', 'host': 'nas'})
         self.assertEqual((vk.status_code, vk.get_json()['principals']), (201, ['alice@nas']))
+
+
+class FakeHosts:
+    """deploy.run as storageforge-run does it once the signature is checked: bash runs the script with its arguments and the rest of
+    stdin, against a folder standing in for /run/storageforge/secrets on each host (as test_secretstore.Rotate does)."""
+
+    def fake_hosts(self, *names):
+        self.dirs = {h: self.tmp / 'hosts' / h for h in names}
+        for d in self.dirs.values():
+            d.mkdir(parents=True)
+        self.runs, self.outputs, self.fail_on = [], [], set()
+        for name, fn in (('ready', lambda conn, h: True), ('canonical', lambda conn, h: h), ('run', self.fake_run)):
+            p = mock.patch.object(deploy, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_run(self, db, host, script, args=(), *, kind, ref=None, mode='report', actor=None, data=None, timeout=1800, **kw):
+        stdin = b''.join(data) if data and not isinstance(data, bytes) else (data or b'')
+        self.runs.append((host, list(args), stdin))
+        if (host, args[1] if len(args) > 1 else '') in self.fail_on:
+            return {'status': 'failed', 'output': 'ssh: connect to host refused\n', 'run_id': len(self.runs)}
+        p = subprocess.run(['bash', '-c', script, 'storageforge-run', *args], input=stdin, capture_output=True, timeout=30,
+                           env={**os.environ, 'SF_SECRET_DIR': str(self.dirs[host]), 'SF_ROOT': str(self.dirs[host])})
+        out = (p.stdout + p.stderr).decode()
+        self.outputs.append(out)
+        return {'status': 'ok' if p.returncode == 0 else 'failed', 'output': out, 'run_id': len(self.runs)}
+
+
+SECRETS_PAGE = ADMIN_PAGE + r"""
+await loadSecrets();
+const rowOf = (name) => document.querySelectorAll('#secretbox li').find((li) => li.firstChild.textContent === name);
+"""
+
+
+class GivenSecretWeb(FakeHosts, PageCase):
+    """4.3: a secret a person gives is stored from the page, one line or several, and rotated from it with its lines kept."""
+
+    def test_the_route_stores_one_line_and_several_and_answers_without_the_value(self):
+        admin = self.client()
+        one = admin.post('/api/keys/secrets', json={'name': 'tskey', 'value': 'tskey-auth-abc123', 'hosts': 'web'})
+        self.assertEqual(one.status_code, 201, one.get_json())
+        self.assertNotIn('tskey-auth-abc123', one.get_data(as_text=True))
+        self.assertNotIn('value', one.get_json())
+        self.assertEqual((one.get_json()['secret']['origin'], one.get_json()['secret']['kind'], one.get_json()['secret']['policy']['hosts']), ('given', None, ['web']))
+        two = admin.post('/api/keys/secrets', json={'name': 'gdrive', 'value': 'client_id = a\r\ntoken = {"x": 1}\n'})
+        self.assertEqual(two.status_code, 201, two.get_json())
+        self.assertNotIn('client_id', two.get_data(as_text=True))
+        self.assertEqual((two.get_json()['secret']['origin'], two.get_json()['secret']['kind']), ('given', 'lines'))
+        self.assertEqual(self.v.credential('tskey', host='web')['password'], 'tskey-auth-abc123')
+        self.assertEqual(self.v.credential('gdrive')['password'], 'client_id = a\ntoken = {"x": 1}')
+        self.assertEqual(admin.post('/api/keys/secrets', json={'name': 'nul', 'value': 'a\0b'}).status_code, 400)
+        actions = [r[0] for r in self.conn.all("SELECT action FROM audit_log WHERE action LIKE 'secret.%' ORDER BY audit_id")]
+        self.assertEqual(actions, ['secret.add', 'secret.add'])
+
+    def test_a_secret_given_with_lines_is_rotated_with_them_and_refuses_one_line(self):
+        self.fake_hosts('web')
+        admin = self.client()
+        self.assertEqual(admin.post('/api/keys/secrets', json={'name': 'gd', 'value': 'client_id = old\ntoken = old'}).status_code, 201)
+        secretstore.delivered(self.conn, 'gd', 'web', 'rclone-mount', 'plan')
+        (self.dirs['web'] / 'gd').write_text('client_id = old\ntoken = old\n')
+        flat = admin.post('/api/keys/secrets/gd/rotate', json={'value': 'client_id = new token = new'})
+        self.assertEqual(flat.status_code, 400)
+        self.assertIn('several lines', flat.get_json()['error'])
+        self.assertEqual(self.runs, [], 'nothing was sent')
+        got = admin.post('/api/keys/secrets/gd/rotate', json={'value': 'client_id = new\ntoken = new', 'lines': True})
+        self.assertEqual(got.status_code, 200, got.get_json())
+        self.assertNotIn('token = new', got.get_data(as_text=True))
+        self.assertEqual(self.v.credential('gd')['password'], 'client_id = new\ntoken = new')
+        self.assertEqual((self.dirs['web'] / 'gd').read_text(), 'client_id = new\ntoken = new\n')
+        self.assertEqual(secretstore.meta(self.conn, 'gd')['kind'], 'lines')
+        # said to be one line now: taken, and the next rotation takes one line without being told
+        self.assertEqual(admin.post('/api/keys/secrets/gd/rotate', json={'value': 'single', 'lines': False}).status_code, 400)
+        self.assertEqual(admin.post('/api/keys/secrets/gd/rotate', json={'value': 'single', 'lines': True}).status_code, 200)
+        self.assertEqual((self.dirs['web'] / 'gd').read_text(), 'single\n')
+
+    def test_the_page_stores_and_rotates_several_lines_unflattened(self):
+        self.fake_hosts('web')
+        admin = self.client()
+        script = SECRETS_PAGE + r"""
+const form = byText('#secretbox details', 'Make or store a secret');
+field(form, 'Name').value = 'gd';
+field(form, 'Or supply your own value').value = 'client_id = old\ntoken = old';
+form.querySelector('button[type=submit]').click();
+await until(() => rowOf('gd'), 'the stored secret');
+const listed = rowOf('gd').textContent;
+done({ listed, once: document.querySelector('#secretonce').hidden });
+"""
+        got, seen = self.page(admin, script, ('secretsview.js',))
+        self.assertIn('given by a person, several lines', got['listed'])
+        self.assertTrue(got['once'], 'a given value is not shown back')
+        self.assertEqual(self.sent(seen, 'POST', '/api/keys/secrets')[0]['value'], 'client_id = old\ntoken = old')
+        self.assertEqual(self.v.credential('gd')['password'], 'client_id = old\ntoken = old')
+        secretstore.delivered(self.conn, 'gd', 'web', 'rclone-mount', 'plan')
+        (self.dirs['web'] / 'gd').write_text('client_id = old\ntoken = old\n')
+        script = SECRETS_PAGE + r"""
+byText('button', 'Rotate', rowOf('gd')).click();
+const dlg = await until(openDialog, 'the rotate dialog');
+const box = field(dlg, 'New secret value');
+const ticked = field(dlg, 'several lines').checked;
+box.value = 'client_id = new\ntoken = new\n';
+dlg.querySelector('button[type=submit]').click();
+await until(() => /Rotated/.test(document.querySelector('#secretmsg').textContent), 'the rotation');
+done({ tag: box.localName, ticked, msg: document.querySelector('#secretmsg').textContent });
+"""
+        got, seen = self.page(admin, script, ('secretsview.js',))
+        self.assertEqual((got['tag'], got['ticked']), ('textarea', True))
+        self.assertEqual(self.sent(seen, 'POST', '/api/keys/secrets/gd/rotate'), [{'value': 'client_id = new\ntoken = new', 'lines': True}])
+        self.assertIn('Rotated on 1 host', got['msg'])
+        self.assertEqual(self.v.credential('gd')['password'], 'client_id = new\ntoken = new')
+        self.assertEqual((self.dirs['web'] / 'gd').read_text(), 'client_id = new\ntoken = new\n')
 
 
 if __name__ == '__main__':

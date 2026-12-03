@@ -174,6 +174,7 @@ def removable_as(conn, name: str, kind: str) -> None:
 
 
 MAX_LINES, MAX_BYTES = 32, 4096          # a given secret of several lines (vault secret-add --lines): rclone config lines, a Drive token
+LINES = 'lines'                         # the kind a given secret is stored with when it has several lines, so its rotation can ask for them again
 
 
 def given_value(text: str, lines: bool = False) -> str:
@@ -204,6 +205,7 @@ def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     free_for(conn, name, 'secret')
     row = _row(conn, name)
     made = {'origin': 'given', 'created_at': row['created_at'], 'rotated_at': int(time.time())} if row else {'origin': 'given'}
+    made['kind'] = LINES if '\n' in value else None
     v.store_credential(name, USERNAME, value, policy=(row or {}).get('policy') if policy is KEEP else policy, made=made)
     return _row(conn, name)
 
@@ -562,7 +564,8 @@ def _phase(db, host: str, name: str, phase: str, actor: str, data=None, held: bo
 def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: bool = False) -> dict:
     """A new value for this secret, everywhere it went, or nowhere. Back comes what happened on each host and, when it rotated, the new
     value, once. value: a person's new value for a secret they gave, one line or, with lines, several (given_value); a generated one
-    gets a new value made here."""
+    gets a new value made here. A secret that was given with several lines (kind LINES) takes a new value of one line only with
+    lines said: a value whose line breaks were lost on the way (a one-line form field) would otherwise reach every host as one line."""
     plan = rotate_plan(conn, name)
     row = _row(conn, name)
     if plan['blocked']:
@@ -571,10 +574,15 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: 
         if value is not None:
             raise SecretError('a generated secret gets its new value here: give none')
         new = generate(row['kind'], row['length'])
+        made = {**made_of(row), 'rotated_at': int(time.time())}
     else:
         if not value:
             raise SecretError(plan['note'])
         new = given_value(value, lines=lines)
+        if row['kind'] == LINES and not lines:
+            raise SecretError(f'{name} was given with several lines, and this value is one line: give it with its lines '
+                              '(--lines, or "several lines" on the page), which also takes one line when that is what it is now')
+        made = {**made_of(row), 'kind': LINES if lines else None, 'rotated_at': int(time.time())}
     data = payload([(name, new)])
     staged, results = [], []
     for h in plan['hosts']:
@@ -593,7 +601,7 @@ def rotate(db, conn, v, name: str, actor: str, value: str | None = None, lines: 
             staged.append(h['host'])
     del data
     try:
-        v.store_credential(name, USERNAME, new, policy=row['policy'], made={**made_of(row), 'rotated_at': int(time.time())})
+        v.store_credential(name, USERNAME, new, policy=row['policy'], made=made)
     except Exception:
         for back in staged:
             _phase(db, back, name, 'discard', actor)

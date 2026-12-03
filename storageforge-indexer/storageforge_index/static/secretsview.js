@@ -23,7 +23,7 @@ function vsecShowOnce(name, value, what) {
 
 function vsecRow(s, manage, apply) {
   const li = document.createElement('li');
-  const made = s.origin === 'generated' ? `${s.kind}, ${s.length} characters` : 'given by a person';
+  const made = s.origin === 'generated' ? `${s.kind}, ${s.length} characters` : s.kind === 'lines' ? 'given by a person, several lines' : 'given by a person';
   const policy = s.policy ? [s.policy.steps.length ? `steps ${s.policy.steps.join(', ')}` : '', s.policy.hosts.length ? `hosts ${s.policy.hosts.join(', ')}` : '',
     s.policy.platforms.length ? `platforms ${s.policy.platforms.join(', ')}` : '', s.policy.sensitive ? 'step-up to release' : ''].filter(Boolean).join(' · ') : 'any named step or host';
   const went = s.delivered.length ? s.delivered.map((d) => d.host).join(', ') : 'not delivered yet';
@@ -40,11 +40,13 @@ function vsecRow(s, manage, apply) {
         body: `A new value (${plan.note}) goes to each host below into a file beside the old one. Only when every host has it does the vault switch and each host move it over the old one; if one does not take it, nothing changes anywhere.\n\nA service that read the old value keeps using it until it reads the file again.`,
         items: plan.hosts.length ? plan.hosts.map((h) => `${h.host} (${h.how}${h.step ? `, step ${h.step}` : ''})${hostNote(h)}`) : ['No host yet: only the vault changes.'] }))) return;
     } else {
+      // a textarea, since an <input> drops the line breaks of rclone config lines pasted into it; "several lines" is sent as said
       const form = await formDialog({ title: `Rotate given secret ${s.name}?`, confirm: 'Rotate',
         body: `Provide the new value for ${s.name}. Hosts: ${plan.hosts.length ? plan.hosts.map((h) => h.host).join(', ') : 'none yet (vault only)'}.`,
-        fields: [{ name: 'value', label: 'New secret value', type: 'password', required: true }] });
+        fields: [{ name: 'value', label: 'New secret value', multiline: true, rows: s.kind === 'lines' ? 6 : 2, required: true },
+          { name: 'lines', label: 'The value has several lines (up to 32 lines and 4096 bytes)', type: 'checkbox', value: s.kind === 'lines' }] });
       if (form === null) return;
-      payload = { value: form.value };
+      payload = { value: form.value, lines: form.lines };
     }
     const got = await (await postJSON(`/api/keys/secrets/${encodeURIComponent(s.name)}/rotate`, payload)).json();     // a 409 throws, with why
     payload.value = '';

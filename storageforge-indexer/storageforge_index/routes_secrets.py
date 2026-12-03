@@ -44,7 +44,7 @@ def register(web, ctx):
             policy = _policy(body)
             with Vault(db, conn()).unlock() as v:
                 if isinstance(given, str) and given.strip():
-                    row = secretstore.put_given(v, conn(), str(body.get('name') or ''), given, policy=policy, lines='\n' in given.strip())
+                    row = secretstore.put_given(v, conn(), str(body.get('name') or ''), given, policy)      # one line, or several: put_given tells
                     value = None
                 else:
                     row, value = secretstore.make(v, conn(), str(body.get('name') or ''), str(body.get('kind') or 'password'), body.get('length'), policy)
@@ -77,7 +77,9 @@ def register(web, ctx):
         try:
             with Vault(db, conn()).unlock() as v:
                 if isinstance(given, str) and given.strip():
-                    got = secretstore.rotate(db, conn(), v, name, actor(), value=given, lines='\n' in given.strip())
+                    # lines: said by the page ("several lines"), or seen in the value. A secret given with lines refuses one line without it
+                    lines = body.get('lines') is True or '\n' in given.strip()
+                    got = secretstore.rotate(db, conn(), v, name, actor(), value=given, lines=lines)
                 else:
                     got = secretstore.rotate(db, conn(), v, name, actor())
         except LookupError as exc:
