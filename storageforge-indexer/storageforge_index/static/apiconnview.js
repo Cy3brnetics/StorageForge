@@ -17,6 +17,15 @@ const VAPI_ACTION_STEP = {
   'dockhand:redeploy': 'api-stack-redeploy', 'portainer:redeploy': 'api-stack-redeploy', 'komodo:redeploy': 'api-stack-redeploy',
 };
 
+/* The Stage links of a connection: one per action turned on, to the main page's Changes panel with that step's form open
+   (changes.js, chStageLink). This page has no change plan of its own, so the link carries the step's type and the connection and the
+   main page checks both before it opens anything. None while the certificate is not accepted, or for an account that cannot edit plans. */
+function vapiStageLinks(c, canPlan) {
+  if (!canPlan || c.state === 'certificate-unaccepted' || c.state === 'certificate-changed') return [];
+  return (c.actions || []).map((a) => ({ action: a, step: VAPI_ACTION_STEP[`${c.kind}:${a}`] })).filter((x) => x.step)
+    .map(({ action, step }) => ({ label: `Stage ${action}…`, href: `/${sfFormatHash(['topo', 'changes'], { stage: step, target: `api:${c.name}` })}` }));
+}
+
 function vapiGuide(g) {
   const steps = sfNode('ol', { class: 'stack' }, g.steps.map((s) => sfNode('li', {}, sfNode('p', {}, s.say), sfNode('p', { class: 'muted' }, `Where: ${s.where}`),
     s.run.length ? sfNode('pre', {}, sfNode('code', {}, s.run.join('\n'))) : null)));
@@ -130,16 +139,11 @@ function vapiRow(c, manage) {
   if (c.token_previous) li.append(text('span', ` · the replaced token ${c.token_previous} works on the platform until you delete it there`, 'm st-warn'));
   const rb = vapiReadback(c.readback);
   if (rb) li.append(rb);
+  for (const a of vapiStageLinks(c, can('plans.edit'))) li.append(sfNode('a', { class: 'btn ghost sm', href: a.href }, a.label));
   if (!manage) return li;
   if (c.state !== 'certificate-unaccepted' && c.state !== 'certificate-changed') li.append(button('Replace the token', () => vapiDo(() => vapiReplace(c)), 'btn ghost sm'));
   const availActions = (VAPI_KINDS[c.kind] || {}).actions || [];
   if (availActions.length) li.append(button('Actions…', () => vapiDo(() => vapiActions(c, availActions)), 'btn ghost sm'));
-  const enabledSteps = (c.actions || []).map((a) => ({ action: a, step: VAPI_ACTION_STEP[`${c.kind}:${a}`] })).filter((x) => x.step);
-  if (enabledSteps.length && c.state !== 'certificate-unaccepted' && c.state !== 'certificate-changed' && typeof openTask === 'function') {
-    for (const { action, step } of enabledSteps) {
-      li.append(button(`Stage ${action}…`, () => vapiDo(() => openTask(step, `api:${c.name}`)), 'btn ghost sm'));
-    }
-  }
   if (c.token_previous) li.append(button('The old token is deleted', () => vapiDo(async () => {
     await postJSON(`/api/keys/platforms/${c.conn_id}/token/previous`, {});
     loadPlatforms(false);

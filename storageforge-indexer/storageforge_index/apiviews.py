@@ -78,7 +78,9 @@ def guests(conn: Conn) -> list[dict]:
             continue
         r = rows[o['conn_id']]
         n = len(nodes_of.get((o['conn_id'], o.get('remote')), ())) if not o.get('remote') else 0
-        out.append({**o, 'on_host': host_of_node(hosts, r, o.get('node'), n), 'title': r['title']})
+        # the connection's kind and the actions turned on for it go with each guest, so the Workloads list can offer the platform's
+        # actions on it (steps_platform.py) where, and only where, the connection allows them
+        out.append({**o, 'on_host': host_of_node(hosts, r, o.get('node'), n), 'title': r['title'], 'conn_kind': r['kind'], 'actions': r.get('actions') or []})
     return out
 
 
@@ -133,7 +135,8 @@ def annotate_workloads(conn: Conn, listing: dict, host: str | None = None) -> di
         listed.add(key)
         if key in api:
             a = api[key]
-            w['api'] = {'connection': a['connection'], 'status': a.get('status'), 'node': a.get('node'), 'differs': (cmp.get(key) or {}).get('differs', [])}
+            w['api'] = {'connection': a['connection'], 'platform': a['conn_kind'], 'actions': a['actions'], 'status': a.get('status'), 'node': a.get('node'),
+                        'differs': (cmp.get(key) or {}).get('differs', [])}
         elif key in cmp:
             w['api'] = {'seen': False, 'why': cmp[key].get('why')}
     added = {}
@@ -147,7 +150,8 @@ def annotate_workloads(conn: Conn, listing: dict, host: str | None = None) -> di
             'host': g.get('on_host') or g.get('node'), 'runtime': 'proxmox', 'kind': 'instance' if g.get('type') == 'lxc' else 'vm', 'name': g.get('name') or str(g.get('vmid')),
             'vmid': g.get('vmid'), 'state': g.get('status'), 'memory_mib': _mib(g.get('maxmem')), 'vcpus': g.get('maxcpu'), 'mounts': [], 'networks': [], 'ports': [],
             'detail': False, 'managed_by': 'proxmox', 'source': 'api', 'security': None, 'findings': [],
-            'api': {'connection': g['connection'], 'status': g.get('status'), 'node': g.get('node'), 'remote': g.get('remote'), 'differs': []}})
+            'api': {'connection': g['connection'], 'platform': g['conn_kind'], 'actions': g['actions'], 'status': g.get('status'), 'node': g.get('node'),
+                    'remote': g.get('remote'), 'differs': []}})
         added[key] = listing['workloads'][-1]
     for pw in platform_workloads(conn, host):          # Xen Orchestra, TrueNAS and the panels: beside the scan's reading, or added
         same = next((w for w in listing.get('workloads') or [] if pw.get('host') and w.get('host') == pw['host'] and w.get('name') == pw.get('name')
@@ -262,7 +266,7 @@ def platform_workloads(conn: Conn, host: str | None = None) -> list[dict]:
         for w in mod.workloads(conn, r, apiread.objects(conn, r['conn_id'])):
             if host and (w.get('host') or '').lower() != host.lower():
                 continue
-            out.append({**w, 'api': {**(w.get('api') or {}), 'connection': r['name'], 'platform': r['kind']}})
+            out.append({**w, 'api': {**(w.get('api') or {}), 'connection': r['name'], 'platform': r['kind'], 'actions': r.get('actions') or []}})
     return out
 
 

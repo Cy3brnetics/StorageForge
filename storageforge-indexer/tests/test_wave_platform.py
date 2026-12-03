@@ -327,5 +327,183 @@ class LabMark(Steps):
         self.assertTrue(any(i['level'] == 'note' and i['text'].startswith('not lab-tested') for i in chk['tasks'][0]['items']), chk)
 
 
+
+# Loads browser scripts of static/ in node, in one scope, with every name a script uses but does not define answered by a stand-in
+# that takes any call or property (the DOM, fetch helpers of other files), then prints the JSON of one expression evaluated in that
+# scope. An expression can replace a function a script defines (openTask, renderChanges) to see how it is called.
+HARNESS = r"""
+const fs = require('fs');
+const [files, expr, given] = [JSON.parse(process.argv[2]), process.argv[3], JSON.parse(process.argv[4] || '{}')];
+const stub = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => '' : k === Symbol.iterator ? undefined : stub),
+                                          apply: () => stub, construct: () => stub });
+const loose = () => new Proxy({}, { get: (t, k) => (k in t ? t[k] : stub) });
+const base = { window: loose(), document: loose(), CSS: { escape: (s) => s }, ...given };
+const sandbox = new Proxy(base, {
+  has: (t, k) => typeof k === 'string',
+  get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : k in globalThis ? globalThis[k] : stub),
+  set: (t, k, v) => { t[k] = v; return true; },
+});
+const src = files.map((f) => fs.readFileSync(f, 'utf8')).join('\n;\n');
+const run = new Function('sandbox', `with (sandbox) { ${src}\n; return (${expr}); }`);
+Promise.resolve(run(sandbox)).then((v) => process.stdout.write(JSON.stringify(v === undefined ? null : v)),
+                                   (e) => { console.error(e.stack); process.exit(1); });
+"""
+
+
+@unittest.skipUnless(shutil.which('node'), 'needs node (CI has it)')
+class StageUi(unittest.TestCase):
+    """The stage links of Admin, Connections, the main page taking one, and the platform buttons on a workload, run as the browser runs
+    them (the real scripts), with the page around them stood in for."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp(prefix='wave-platform-'))
+        cls.harness = cls.dir / 'harness.js'
+        cls.harness.write_text(HARNESS)
+        cls.types = json.loads(json.dumps(changes.TYPES, default=str))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def js(self, files, expr, **given):
+        r = subprocess.run(['node', str(self.harness), json.dumps([str(STATIC / f) for f in files]), expr, json.dumps(given)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    PAGE = ['kernel.js', 'router.js', 'changes.js', 'apiconnview.js']
+    TAKE = """(async () => {
+        const calls = [], notes = [];
+        CH.types = TYPES;
+        api = async () => ({ json: async () => ({ plans: [] }) });       // kernel.js's getJSON is a const over api()
+        can = (perm) => perm === 'plans.edit' && CAN;
+        notify = (msg, kind) => notes.push([msg, kind]);
+        renderChanges = () => {};
+        openTask = (type, host, preset) => calls.push([type, host, preset || null]);
+        %s
+        await loadChanges();
+        return { calls, notes, left: window.CHANGES_LINK_STAGE };
+    })()"""
+
+    def test_a_stage_link_on_connections_lands_on_the_step_form_of_the_main_page(self):
+        got = self.js(self.PAGE, self.TAKE % """
+            const links = vapiStageLinks({ name: 'pve-lab', kind: 'pve', state: 'ok', actions: ['snapshot', 'power'] }, true);
+            routeResolvePanel(routeRead(sfParseHash(links[0].href.slice(1))));       // what the main page reads from the URL it opens
+        """, TYPES=self.types, CAN=True)
+        self.assertEqual(got['calls'], [['api-pve-snapshot', 'api:pve-lab', None]])
+        self.assertEqual(got['notes'], [])
+        self.assertIsNone(got['left'], 'the link is taken once')
+        links = self.js(['kernel.js', 'apiconnview.js'], "vapiStageLinks({ name: 'pve-lab', kind: 'pve', state: 'ok', actions: ['snapshot', 'power'] }, true)")
+        self.assertEqual(links, [{'label': 'Stage snapshot…', 'href': '/#/topo/changes?stage=api-pve-snapshot&target=api%3Apve-lab'},
+                                 {'label': 'Stage power…', 'href': '/#/topo/changes?stage=api-pve-power&target=api%3Apve-lab'}])
+
+    def test_a_link_opens_only_a_platform_step_on_an_api_host(self):
+        platform = sorted(t for t, spec in self.types.items() if spec.get('platform_api'))
+        self.assertEqual(platform, sorted(set(steps_platform.ACTION_STEPS.values())))
+        bad = [('dir', 'api:pve-lab'), ('drive-wipe', 'api:pve-lab'), ('format', 'api:pve-lab'), ('api-pve-power', 'nas'),
+               ('api-pve-power', 'api:'), ('api-pve-power', 'api:Bad_Name'), ('api-pve-power', 'api:a/../b'), ('__proto__', 'api:x'),
+               ('constructor', 'api:x'), ('toString', 'api:x'), ('api-pve-power', ['api:x'])]
+        expr = ('[GOOD.map(([t, h]) => chStageLink({ type: t, host: h }, TYPES)), BAD.map(([t, h]) => chStageLink({ type: t, host: h }, TYPES)),'
+                ' chStageLink(null, TYPES)]')
+        good, rejected, none = self.js(['changes.js'], expr, TYPES=self.types, GOOD=[[t, 'api:lab-1'] for t in platform], BAD=bad)
+        self.assertEqual(good, [{'type': t, 'host': 'api:lab-1'} for t in platform])
+        self.assertEqual(rejected, [None] * len(bad))
+        self.assertIsNone(none)
+        # the main page taking such a link opens nothing and says why
+        got = self.js(self.PAGE, self.TAKE % "window.CHANGES_LINK_STAGE = { type: 'drive-wipe', host: 'api:pve-lab' };", TYPES=self.types, CAN=True)
+        self.assertEqual(got['calls'], [])
+        self.assertEqual(got['notes'], [['That link does not name a platform action to stage.', 'error']])
+        got = self.js(self.PAGE, self.TAKE % "window.CHANGES_LINK_STAGE = { type: 'api-pve-power', host: 'api:pve-lab' };", TYPES=self.types, CAN=False)
+        self.assertEqual(got['calls'], [])
+        self.assertEqual(got['notes'][0][1], 'error')
+
+    def test_connections_offers_a_stage_link_only_where_one_can_be_used(self):
+        expr = """[
+            vapiStageLinks({ name: 'pve-lab', kind: 'pve', state: 'ok', actions: ['snapshot'] }, false),
+            vapiStageLinks({ name: 'pve-lab', kind: 'pve', state: 'certificate-changed', actions: ['snapshot'] }, true),
+            vapiStageLinks({ name: 'pve-lab', kind: 'pve', state: 'ok', actions: [] }, true),
+            vapiStageLinks({ name: 'pbs-1', kind: 'pbs', state: 'ok', actions: ['restore-test', 'backup'] }, true).map((l) => l.href),
+            vapiStageLinks({ name: 'xo', kind: 'xo', state: 'ok', actions: ['create-vm'] }, true).map((l) => l.href),
+        ]"""
+        no_edit, cert, none, pbs, xo = self.js(['kernel.js', 'apiconnview.js'], expr)
+        self.assertEqual((no_edit, cert, none), ([], [], []))
+        self.assertEqual(pbs, ['/#/topo/changes?stage=api-pbs-restore-test&target=api%3Apbs-1', '/#/topo/changes?stage=api-pbs-backup&target=api%3Apbs-1'])
+        self.assertEqual(xo, ['/#/topo/changes?stage=xo-vm&target=api%3Axo'])
+
+    def stages(self, w):
+        return self.js(['infraview.js'], 'infApiStages(W)', W=w)
+
+    def test_a_workload_offers_the_actions_its_connection_allows(self):
+        pve = {'name': 'db', 'vmid': 100, 'state': 'running', 'runtime': 'proxmox',
+               'api': {'connection': 'pve-lab', 'platform': 'pve', 'actions': ['power', 'snapshot', 'rollback', 'backup']}}
+        got = self.stages(pve)
+        self.assertEqual([(s['label'], s['type']) for s in got], [
+            ('Power…', 'api-pve-power'), ('Snapshot…', 'api-pve-snapshot'), ('Delete a snapshot…', 'api-pve-snapshot'),
+            ('Roll back…', 'api-pve-rollback'), ('Back up now…', 'api-pve-backup')])
+        self.assertEqual(got[0]['preset'], {'vmid': '100', 'op': 'shutdown'})
+        self.assertEqual(got[2]['preset'], {'vmid': '100', 'op': 'delete'})
+        self.assertRegex(got[1]['preset']['snapshot'], r'^sf-\d{4}-\d\d-\d\d$')
+        self.assertEqual(self.stages({**pve, 'state': 'stopped', 'api': {**pve['api'], 'actions': ['power']}})[0]['preset'], {'vmid': '100', 'op': 'start'})
+        self.assertEqual(self.stages({**pve, 'api': {**pve['api'], 'actions': []}}), [])
+        self.assertEqual(self.stages({**pve, 'api': {**pve['api'], 'platform': 'pdm'}}), [], 'a guest read through PDM has no actions')
+        xo = self.stages({'name': 'app', 'state': 'halted', 'api': {'connection': 'xo', 'platform': 'xo', 'uuid': 'f07ab729-c0e8-721c-45ec-f11276377030',
+                                                                     'actions': ['snapshot', 'power', 'create-vm']}})
+        self.assertEqual([(s['type'], s['preset'].get('op')) for s in xo], [('api-xo-snapshot', None), ('api-xo-power', 'start')])
+        pt = self.stages({'name': 'plex', 'stack': 'media', 'api': {'connection': 'pt', 'platform': 'portainer', 'environment_id': 3, 'actions': ['redeploy']}})
+        self.assertEqual(pt, [{'label': 'Redeploy stack…', 'type': 'api-stack-redeploy', 'preset': {'stack': 'media', 'resource': 'stack', 'environment': '3'}}])
+        km = self.stages({'name': 'caddy', 'api': {'connection': 'km', 'platform': 'komodo', 'actions': ['redeploy']}})
+        self.assertEqual(km[0]['preset'], {'stack': 'caddy', 'resource': 'deployment'})
+        km = self.stages({'name': 'plex', 'stack': 'media', 'api': {'connection': 'km', 'platform': 'komodo', 'environment_id': 'srv1', 'actions': ['redeploy']}})
+        self.assertEqual(km[0]['preset'], {'stack': 'media', 'resource': 'stack'})
+
+    def test_a_workload_button_opens_the_step_form_through_the_connection(self):
+        expr = """(() => {
+            const calls = [];
+            el = (tag, attrs, ...kids) => ({ tag, kids: kids.flat() });
+            text = (tag, s) => ({ tag, s });
+            button = (label, run) => ({ label, run });
+            infTable = () => ({});
+            can = (perm) => perm === 'plans.edit' && CAN;
+            openTask = (type, host, preset) => calls.push([type, host, preset]);
+            const box = infWorkloadApi(W);
+            const buttons = [];
+            const walk = (n) => { if (n && n.run) buttons.push(n); for (const k of (n && n.kids) || []) walk(k); };
+            walk(box);
+            buttons.forEach((b) => b.run());
+            return { labels: buttons.map((b) => b.label), calls };
+        })()"""
+        w = {'name': 'db', 'vmid': 100, 'state': 'running', 'source': 'api', 'host': 'pve1',
+             'api': {'connection': 'pve-lab', 'platform': 'pve', 'actions': ['power', 'backup'], 'differs': []}}
+        got = self.js(['infraview.js'], expr, W=w, CAN=True)
+        self.assertEqual(got['labels'], ['Power…', 'Back up now…'])
+        self.assertEqual(got['calls'], [['api-pve-power', 'api:pve-lab', {'vmid': '100', 'op': 'shutdown'}],
+                                        ['api-pve-backup', 'api:pve-lab', {'vmid': '100'}]])
+        self.assertEqual(self.js(['infraview.js'], expr, W=w, CAN=False)['labels'], [], 'an account that cannot edit plans gets no buttons')
+
+
+class WorkloadsCarryActions(Base):
+    """GET /api/workloads gives each guest a connection reads the connection's kind and the actions turned on for it."""
+
+    def test_an_api_guest_says_its_connection_and_actions(self):
+        from test_apipve import pve_routes
+        from storageforge_index import apiread, server, users
+        self.fake.routes.update(pve_routes())
+        row = self.pinned('pve-lab')
+        apiconn.set_actions(self.conn, row['conn_id'], ['power', 'snapshot'])
+        apiread.read(self.db, self.conn, apiconn.get(self.conn, row['conn_id']))
+        users.create(self.conn, 'alice', 'a long enough password')
+        client = server.create_app(server.App(self.db), 's' * 48).test_client()
+        client.post('/api/login', json={'username': 'alice', 'password': 'a long enough password'})
+        ws = {w.get('vmid'): w for w in client.get('/api/workloads').json['workloads'] if w.get('runtime') == 'proxmox'}
+        self.assertEqual(ws[100]['api']['connection'], 'pve-lab')
+        self.assertEqual(ws[100]['api']['platform'], 'pve')
+        self.assertEqual(ws[100]['api']['actions'], ['power', 'snapshot'])
+        types = client.get('/api/changes/types').json['types']
+        self.assertTrue(types['api-pve-power']['platform_api'])
+        self.assertEqual(types['api-pve-power']['lab'], 'not lab-tested')
+        self.assertNotIn('platform_api', types['dir'])
+
+
 if __name__ == '__main__':
     unittest.main()
