@@ -542,6 +542,10 @@ async function loadMaintenance() {
         pinnedRows.length ? el('ul', { class: 'list' }, ...pinnedRows) : text('p', 'No host scan signers pinned yet.', 'muted small')));
     }
   }
+  if (typeof pqPolicyCard === 'function') {        // the SSH key exchange policy and its exceptions (pqsshview.js)
+    const pq = await pqPolicyCard(loadMaintenance);
+    if (pq) cards.push(pq);
+  }
   if (can('logs.view') || can('audit.view')) {
     const qIn = el('input', { type: 'text', placeholder: 'Filter host or text…', 'aria-label': 'Filter operational log' });
     const list = el('ul', { class: 'list' });

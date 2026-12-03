@@ -26,7 +26,7 @@ import posixpath
 import re
 import shlex
 
-from . import backuptools, hostid, planstore, site
+from . import backuptools, hostid, planstore, pqpolicy, site
 from .db import Conn
 from .paths import deepest, is_under
 from .scriptkit import CODEC_EXT, COMPRESS_KIT, HELPERS, REMOTE, STREAM_CODECS, codec_tool, comments, host_name, one_line, package_check
@@ -515,6 +515,10 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
                 say(*package_check(conn, sh, 'python3'))
         if o.get('extent_dedup'):
             say(*package_check(conn, dh, 'duperemove'))
+        reached = ([('the source', sh)] if not same_host else []) + ([('the compression host', wh)] if wh else [])
+        for role, h0 in reached:                         # the job's ssh to each takes the key exchange policy (pqpolicy)
+            if (said := pqpolicy.plan_item(conn, h0['name'], role)):
+                say(*said)
         if not same_host and not o.get('routes') and (sh['ssh_host'] or '').startswith('127.77.'):
             say('crit', f'{sh["name"]} is a remote node, reachable only from StorageForge through its tunnel, so {dh["name"]} '
                         'cannot pull from it: add a route, such as a mesh address')
@@ -796,6 +800,8 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                 info['repository_host'] = rh['name']
                 if not deploy.ready(conn, rh['name']):
                     say('crit', f'{rh["name"]} is not set up for deploys: set up deploy access there first, so the job\'s key can be put on it')
+                if (said := pqpolicy.plan_item(conn, rh['name'], 'the repository host')):    # the job's ssh to it (pqpolicy)
+                    say(*said)
                 from .jobs import pinned_key
                 if not pinned_key(rh):
                     say('crit', f'StorageForge holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that host and no other')
@@ -1011,7 +1017,7 @@ def script(conn: Conn, plan: dict) -> str:
                                date=now_text(), steps=comments(summary, '#   (no steps)'),
                                problems=comments(problems, '#   none'),
                                total=_fmt(chk['bytes']), eta=_eta(chk['eta_s']))
-            + f'PLAN={q(slug(plan["name"]))}\nPLAN_NAME={q(plan["name"])}\n{decl}\n' + SCRIPT_BODY)
+            + f'PLAN={q(slug(plan["name"]))}\nPLAN_NAME={q(plan["name"])}\n{decl}\n' + pqpolicy.shell_vars(conn) + SCRIPT_BODY)
 
 
 def _eta(s: int) -> str:
@@ -1097,8 +1103,10 @@ src_spec() {
     return
   fi
   if src_is_local "$1"; then printf '%s/' "${S_SRC[$1]%/}"; else printf '%s:%s/' "${S_SRC_LOGIN[$1]}" "${S_SRC[$1]%/}"; fi; }
-ssh_src() { local i=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_SRC_PORT[$i]}" "${S_SRC_LOGIN[$i]}" "$@"; }
-ssh_comp() { local i=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_COMP_PORT[$i]}" "${S_COMP_LOGIN[$i]}" "$@"; }
+# Every ssh here takes the key exchange the policy allows for its destination (sf_kex_opt, sf_kex_for): none, and ssh never starts
+kex_src() { sf_kex_opt "$(sf_kex_for "${S_SRC_LOGIN[$1]}")"; }
+ssh_src() { local i=$1 kex; shift; kex=$(kex_src "$i") || return 255; ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_SRC_PORT[$i]}" "${S_SRC_LOGIN[$i]}" "$@"; }
+ssh_comp() { local i=$1 kex; shift; kex=$(sf_kex_opt "$(sf_kex_for "${S_COMP_LOGIN[$i]}")") || return 255; ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_COMP_PORT[$i]}" "${S_COMP_LOGIN[$i]}" "$@"; }
 """ + COMPRESS_KIT + r"""rsync_args() { # step [extra...] -> RS array
   local i=$1; shift
   RS=(rsync -aHAXS '--filter=-x_system.*' --filter=-x_security.selinux --numeric-ids --protect-args --partial --partial-dir=.rsync-partial --human-readable)
@@ -1108,7 +1116,8 @@ ssh_comp() { local i=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 -o Str
   local bw; bw=$(flag_val "$i" bwlimit); [[ -n $bw ]] && RS+=(--bwlimit="$bw")
   rsync_compress_flags "$(flag_val "$i" compress)"
   if ! src_is_local "$i"; then
-    RS+=(-e "ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p ${S_SRC_PORT[$i]}")
+    local kex; kex=$(kex_src "$i") || { RS=(false); return 1; }      # what runs RS then fails, and says why above
+    RS+=(-e "ssh $kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p ${S_SRC_PORT[$i]}")
     has "$i" sudo && RS+=(--rsync-path="sudo -n rsync")
   fi
   local x; while IFS= read -r x; do [[ -n $x ]] && RS+=(--exclude="$x"); done <<<"${S_EXCLUDES[$i]}"
@@ -1136,7 +1145,10 @@ dst_guard() { # step -> 0 if the destination mount is really there
 }
 
 git_url() { if src_is_local "$1"; then printf '%s' "${S_SRC[$1]}"; else printf 'ssh://%s:%s%s' "${S_SRC_LOGIN[$1]}" "${S_SRC_PORT[$1]}" "${S_SRC[$1]}"; fi; }
-export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+git_ssh() { # step -> GIT_SSH_COMMAND for that step's source, with the key exchange the policy allows for it
+  local kex; kex=$(kex_src "$1") || return 1
+  export GIT_SSH_COMMAND="ssh $kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+}
 # The source repo belongs to another user and git refuses "dubious ownership" even for root. A -c option does not
 # reach the upload-pack git spawns for local clones, but a global config file does.
 GIT_SAFE=/etc/storageforge/git-safe.conf
@@ -1148,6 +1160,7 @@ git_refs() { sort | awk '$2 != "HEAD" && $2 !~ /\^\{\}$/' ; }   # peeled tag lin
 git_step() { # step mode
   local i=$1 url refs; url=$(git_url "$i")
   command -v git >/dev/null || { conflict "git is not installed on $(uname -n)"; return 1; }
+  src_is_local "$i" || git_ssh "$i" || { conflict "no post-quantum SSH key exchange to ${S_SRC_LOGIN[$i]}"; return 1; }
   case $2 in
     check)
       if refs=$("${GIT[@]}" ls-remote "$url" 2>/dev/null); then ok "source repository $url ($(grep -c . <<<"$refs") refs)"
@@ -1376,7 +1389,8 @@ sd_words() { # args -> one systemd ExecStart line (its own quoting: "…", \\ \"
 }
 root_key_ok() { # step -> timers run as root without your agent: root here needs its own key on the source
   src_is_local "$1" && return 0
-  if env -u SSH_AUTH_SOCK ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_SRC_PORT[$1]}" "${S_SRC_LOGIN[$1]}" true 2>/dev/null; then
+  local kex; kex=$(kex_src "$1") || { conflict "no post-quantum SSH key exchange to ${S_SRC_LOGIN[$1]}"; return 1; }
+  if env -u SSH_AUTH_SOCK ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_SRC_PORT[$1]}" "${S_SRC_LOGIN[$1]}" true 2>/dev/null; then
     ok "root on $(uname -n) can reach ${S_SRC_LOGIN[$1]} with its own key"; return 0; fi
   conflict "timers run as root without your SSH agent, and root here has no key for ${S_SRC_LOGIN[$1]}: sudo ssh-keygen -t ed25519 (if root has none), then sudo ssh-copy-id ${S_SRC_LOGIN[$1]}"
   return 1
@@ -1438,8 +1452,9 @@ WantedBy=timers.target"
       src=$(src_spec "$i")
       has "$i" onefs && rsargs+=" --one-file-system"
       if ! src_is_local "$i" && has "$i" sudo; then ensure_sudo_rsync "$i" || return 1; rsargs+=" --rsync-path=$SUDO_RSYNC"; fi
-      local body; body=$(printf 'config_version\t1.2\nsnapshot_root\t%s/\nno_create_root\t1\ncmd_rsync\t%s\ncmd_ssh\t%s\nssh_args\t-o BatchMode=yes -p %s\nrsync_short_args\t-aHAXS\nrsync_long_args\t%s\nlockfile\t/run/%s.pid\n' \
-        "${S_DST[$i]%/}" "$(command -v rsync)" "$(command -v ssh)" "${S_SRC_PORT[$i]}" "$rsargs" "$u")
+      local kex=; src_is_local "$i" || kex=$(kex_src "$i") || { conflict "no post-quantum SSH key exchange to ${S_SRC_LOGIN[$i]}"; return 1; }
+      local body; body=$(printf 'config_version\t1.2\nsnapshot_root\t%s/\nno_create_root\t1\ncmd_rsync\t%s\ncmd_ssh\t%s\nssh_args\t%s-o BatchMode=yes -p %s\nrsync_short_args\t-aHAXS\nrsync_long_args\t%s\nlockfile\t/run/%s.pid\n' \
+        "${S_DST[$i]%/}" "$(command -v rsync)" "$(command -v ssh)" "${kex:+$kex }" "${S_SRC_PORT[$i]}" "$rsargs" "$u")
       for kv in ${S_KEEP[$i]}; do body+=$(printf '\nretain\t%s\t%s' "${kv%=*}" "${kv#*=}"); done
       while IFS= read -r x; do [[ -n $x ]] && body+=$(printf '\nexclude\t%s' "$x"); done <<<"${S_EXCLUDES[$i]}"
       body+=$(printf '\nbackup\t%s\t%s/' "$src" "$(basename "${S_SRC[$i]%/}")")
@@ -1473,6 +1488,7 @@ WantedBy=timers.target"
     git)
       root_key_ok "$i" || return 1
       [[ -d ${S_DST[$i]} ]] || { conflict "run --run first to create the archive"; return 1; }
+      GIT_SSH_COMMAND=; src_is_local "$i" || git_ssh "$i" || return 1
       write_new "/etc/systemd/system/$u.service" "[Unit]
 Description=StorageForge git archive: ${S_DESC[$i]}
 After=network-online.target

@@ -118,12 +118,17 @@ def install_public_key(public_line: str, host: str, user: str, password: str, po
         raise ValueError('the host password is required to install the key')
     if not shutil.which('ssh-copy-id'):
         raise InstallError('ssh-copy-id is not installed (package openssh-client)')
+    from . import pqpolicy              # ssh-copy-id hands every -o to its ssh
+    try:
+        kex = pqpolicy.kex_args(None, host, port)
+    except pqpolicy.NoPQKex as exc:
+        raise InstallError(str(exc)) from None
     work = Path(tempfile.mkdtemp(prefix='copy-id-', dir=runtime_dir()))
     try:
         pub = work / 'key.pub'
         pub.write_text(restricted_line(public_line) + '\n')   # ssh-copy-id -f appends the file as it is, options and all
         (work / '.ssh').mkdir(mode=0o700)       # ssh-copy-id makes its scratch dir under ~/.ssh; HOME is this dir
-        argv = ['ssh-copy-id', '-f', '-i', str(pub), '-p', str(port),
+        argv = ['ssh-copy-id', '-f', '-i', str(pub), '-p', str(port), *kex,
                 '-o', 'StrictHostKeyChecking=yes',      # the caller made sure a person confirmed this key
                 '-o', f'UserKnownHostsFile={known_hosts_path()}', '-o', 'GlobalKnownHostsFile=/dev/null',
                 *PASSWORD_AUTH_OPTS, '-o', 'ConnectTimeout=10',
@@ -138,6 +143,9 @@ def install_public_key(public_line: str, host: str, user: str, password: str, po
         shutil.rmtree(work, ignore_errors=True)
     out = (p.stdout + p.stderr).strip()
     if p.returncode != 0:
+        refused = pqpolicy.note_refusal(out, host, port)
+        if refused:
+            raise InstallError(refused)
         lines = [re.sub(r'^\S*ssh-copy-id: (ERROR: )?', '', l) for l in out.splitlines()
                  if l.strip() and not re.match(r'^\S*ssh-copy-id: INFO', l)]
         reason = next((l for l in reversed(lines) if 'denied' in l.lower() or 'error' in l.lower()), lines[-1] if lines else '')

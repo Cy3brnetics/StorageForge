@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from storageforge_index import backuptools as bt
+from storageforge_index import pqpolicy
 
 KEY = 'k3y-0f-the-rep0-NEVER-a-word'
 SECRETS = {'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLEKEYID', 'AWS_SECRET_ACCESS_KEY': 's3cr3t/acc3ss=key'}
@@ -195,7 +196,8 @@ class Words(unittest.TestCase):
         self.assertNotIn('AWS_ACCESS_KEY_ID', env, 'a credential comes from the env file on the host, never from the words')
         a = argvs(bt.words(job('restic', 'host'), 'snapshots'))[0]
         self.assertEqual(a[:4], ['restic', '-o', 'rclone.program=ssh', '-o'])
-        self.assertTrue(a[4].startswith('rclone.args=-o BatchMode=yes') and a[4].endswith(' -o StrictHostKeyChecking=yes storageforge-deploy@backup01'), a[4])
+        # the policy's key exchange word comes first (pqpolicy): ssh keeps the first value of an option
+        self.assertTrue(a[4].startswith(f"rclone.args={pqpolicy.word('strict')} -o BatchMode=yes") and a[4].endswith(' -o StrictHostKeyChecking=yes storageforge-deploy@backup01'), a[4])
         self.assertIn('-p 2222', a[4])
         self.assertEqual(bt.words(job('restic', 'host'), 'snapshots')[0]['env']['RESTIC_REPOSITORY'], 'rclone:storageforge:p12-s1')
         gs = job('restic', 'backend', backend='gs', where='photos:/x', credentials=[{'env': 'GOOGLE_APPLICATION_CREDENTIALS', 'secret': 'G'}])
@@ -219,7 +221,7 @@ class Words(unittest.TestCase):
         self.assertEqual(r['env']['BORG_BASE_DIR'], '/var/lib/storageforge/borg/p12-s1')
         h = bt.words(job('borg', 'host'), 'snapshots')[0]['env']
         self.assertEqual(h['BORG_REPO'], 'ssh://storageforge-deploy@backup01:2222/srv/backup/photos')
-        self.assertTrue(h['BORG_RSH'].startswith('ssh -o BatchMode=yes') and '-i /etc/storageforge/jobs/p12-s1.key' in h['BORG_RSH'])
+        self.assertTrue(h['BORG_RSH'].startswith(f"ssh {pqpolicy.word('strict')} -o BatchMode=yes") and '-i /etc/storageforge/jobs/p12-s1.key' in h['BORG_RSH'])
 
     def test_kopia(self):
         j = job('kopia', excludes=['*.tmp', '-dash'], compression='zstd', check_data=3)
@@ -382,7 +384,7 @@ class Bash(unittest.TestCase):
         for f in self.fake.glob('call.*'):
             f.unlink()
         script = ('set -uo pipefail\n' f'ETC={shlex.quote(str(self.etc))} VAR={shlex.quote(str(self.var))}\n'
-                  'die() { echo "storageforge-job: $*" >&2; exit 2; }\n' + bt.BASH
+                  'die() { echo "storageforge-job: $*" >&2; exit 2; }\n' + pqpolicy.SHELL_FN + pqpolicy.KEX_FOR + bt.BASH
                   + f'ID={shlex.quote(j["id"])} SRC={shlex.quote(j["src"])}\n' + bt.conf_lines(j)
                   + 'EXCLUDES=(' + ' '.join(shlex.quote(x) for x in excludes) + ')\n' + 'bk_paths\n' + call + '\n')
         r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=30,

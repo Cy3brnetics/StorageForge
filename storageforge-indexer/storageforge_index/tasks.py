@@ -19,7 +19,7 @@ import json
 import re
 import shlex
 
-from . import planstore, receiving, site
+from . import planstore, pqpolicy, receiving, site
 from .db import Conn
 from .moves import _path, _under, find_host, host_slug, hosts, mount_of, slug, subtree
 from .scriptkit import HELPERS, RECEIVE_KIT, REMOTE, SEND_KIT, comments, one_line
@@ -607,13 +607,16 @@ class _Emit:
     def w(self, depth: int, line: str):
         self.lines.append('  ' * depth + line)
 
-    def rsync_side(self, host: str, path: str, sudo: bool) -> tuple[str, list[str]]:
+    def rsync_side(self, host: str, path: str, sudo: bool, d: int = 1) -> tuple[str, list[str]]:
         q = shlex.quote
         p = path.rstrip('/') + '/'
         if self.local(host):
             return q(p), []
         login, port = _login(self.hs, host)
-        args = ['-e', q(f'ssh -p {int(port)} -o BatchMode=yes -o ConnectTimeout=15')]
+        # The key exchange is worked out on the host as the task runs (sf_kex_opt), for this destination as StorageForge decided it,
+        # on a line of its own: a host whose OpenSSH has no post-quantum key exchange stops the step there, never runs ssh without it
+        self.w(d, f'kex=$(sf_kex_opt "$(sf_kex_for {q(login)})") || fail {q("no post-quantum SSH key exchange to " + login)}')
+        args = ['-e', f'"ssh $kex -p {int(port)} -o BatchMode=yes -o ConnectTimeout=15"']
         if sudo:
             args.append(q('--rsync-path=sudo rsync'))
         return q(f'{login}:{p}'), args
@@ -666,9 +669,9 @@ class _Emit:
         elif t == 'stop':
             self.w(d, f'{"stop_ok" if p["outcome"] == "ok" else "fail"} {q(p["message"] or "stopped by the task")}')
         elif t in ('rsync', 'rotate', 'verify'):
-            src, sargs = self.rsync_side(p.get('src_host', ''), p['src'], p.get('sudo', True))
+            src, sargs = self.rsync_side(p.get('src_host', ''), p['src'], p.get('sudo', True), d)
             dst_host = p.get('dst_host', '') if t == 'rsync' else ''
-            dst, dargs = self.rsync_side(dst_host, p['dst'], p.get('sudo', True))
+            dst, dargs = self.rsync_side(dst_host, p['dst'], p.get('sudo', True), d)
             args = ['-aHAXS', '--filter=-x_system.*', '--filter=-x_security.selinux', '--numeric-ids', '--info=stats1', '--partial'] + sargs + dargs
             if p.get('one_fs'):
                 args.append('-x')
@@ -813,6 +816,7 @@ def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] 
                              problems=comments(problems, '#   none'))
             + f'TASK={q(sl)}\nTASK_KEY={q(key)}\nRETIRED=({" ".join(q(x) for x in (retired or []) if SAFE_REF.fullmatch(x) and x != key)})\nTASK_NAME={q(task["name"])}\nTASK_HOST={q(host_slug(task["host"]) if task["host"] else "")}\n'
             + f'SCHEDULE={q(task["schedule"])}\nTIMEOUT_MIN={int(task["timeout_min"])}\n'
+            + pqpolicy.shell_vars(conn)      # which destinations an ssh from the host may reach with classical key exchange too
             + TASK_BODY_1 + HELPERS + RECEIVE_KIT + SEND_KIT + TASK_FUNCS + REMOTE.replace('sf-move', 'sf-task').replace('move.sh', 'task.sh')
             + f'\nmain() {{\n{main}\n}}\n\non_failure() {{\n{fail_body}\n}}\n' + TASK_TAIL)
 

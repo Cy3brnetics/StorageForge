@@ -453,6 +453,11 @@ def reconverge_tasks(conn: Conn, host: str, profile: str, only: set[str] | None 
             # has nothing to configure: that is the baseline's (BY_HAND)
             if not any(t['type'] == 'chrony-nts' for t in tasks):
                 tasks.append({'type': 'chrony-nts', 'host': host, 'params': {'servers': NTS_SERVERS}, 'note': f'{profile}: {c["id"]}'})
+        elif c['id'] == 'ssh_pq_kex':
+            # sshd offers post-quantum key exchange first (or only, under the strict policy), with a rollback timer: pq-only turns old clients away
+            from . import pqpolicy
+            mode = 'pq-only' if pqpolicy.policy_mode(conn) == 'strict' else 'pq-first'
+            tasks.append({'type': 'ssh-pq-kex', 'host': host, 'params': {'mode': mode, 'state': 'present', 'rollback': '10'}, 'note': f'{profile}: ssh_pq_kex'})
         elif c['id'] == 'runtime_cis':
             hard = _docker_hardening(conn, host, profile)
             if hard:

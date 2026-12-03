@@ -604,7 +604,8 @@ done({ host, step });
         from storageforge_index import cli
         bin_dir, log, got = self.tmp / 'bin', self.tmp / 'ssh-argv', self.tmp / 'ssh-stdin'
         bin_dir.mkdir()
-        (bin_dir / 'ssh').write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" >{log}\ncat >{got}\n')
+        # -Q kex as a current OpenSSH answers it: the key exchange policy asks before it connects (pqpolicy)
+        (bin_dir / 'ssh').write_text(f'#!/bin/bash\n[[ $* == "-Q kex" ]] && {{ echo mlkem768x25519-sha256; exit 0; }}\nprintf "%s\\n" "$@" >{log}\ncat >{got}\n')
         (bin_dir / 'ssh').chmod(0o755)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {'PATH': f'{bin_dir}:{os.environ["PATH"]}'}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

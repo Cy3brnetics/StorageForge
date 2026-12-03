@@ -321,8 +321,10 @@ class Text(unittest.TestCase):
 
 class Legacy(unittest.TestCase):
     def test_only_what_this_openssh_still_has_is_offered(self):
+        # The sha1 key exchange groups are no longer an option of their own: pqpolicy puts them in its one KexAlgorithms value (ssh keeps
+        # the first value it is given), and only for a device allowed classical key exchange (test_wave_pqssh covers that).
         have = {'kex': {'diffie-hellman-group14-sha1'}, 'key': {'ssh-rsa'}, 'cipher': set()}
-        self.assertEqual(nt.legacy_options(have.__getitem__), ['KexAlgorithms=+diffie-hellman-group14-sha1', 'HostKeyAlgorithms=+ssh-rsa', 'PubkeyAcceptedAlgorithms=+ssh-rsa'])
+        self.assertEqual(nt.legacy_options(have.__getitem__), ['HostKeyAlgorithms=+ssh-rsa', 'PubkeyAcceptedAlgorithms=+ssh-rsa'])
 
     def test_this_machines_openssh_accepts_what_it_is_given(self):
         opts = nt.legacy_options()

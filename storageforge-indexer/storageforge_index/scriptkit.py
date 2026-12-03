@@ -4,7 +4,7 @@ with sudo, forwarding your SSH agent."""
 import datetime as dt
 import re
 
-from . import hostid
+from . import hostid, pqpolicy
 from .db import Conn, loads
 
 HOST_RE = hostid.HOST_RE   # a host as plans name it; host_name below also refuses a leading '-'
@@ -69,7 +69,9 @@ SPACE_KIT = r"""available_bytes() {
 }
 """
 
-HELPERS = r"""label_exec() { # label_exec <file>... for a script a systemd unit runs: under /usr/local/lib it is lib_t, which is not an entry point, so with SELinux enforcing the unit stays in init_t and cannot run ssh, btrfs or rsync (SF-48, found in the lab on Fedora). bin_t it is, and it is kept across a relabel when semanage is there
+# sf_kex_opt and sf_kex_for first (pqpolicy.SHELL_FN): every script that opens SSH from a host carries HELPERS, so the function is
+# defined once in each. The mode for a destination comes from SF_KEX_PREFER, which the script's writer sets (pqpolicy.shell_vars).
+HELPERS = pqpolicy.SHELL_FN + r"""label_exec() { # label_exec <file>... for a script a systemd unit runs: under /usr/local/lib it is lib_t, which is not an entry point, so with SELinux enforcing the unit stays in init_t and cannot run ssh, btrfs or rsync (SF-48, found in the lab on Fedora). bin_t it is, and it is kept across a relabel when semanage is there
   [[ -d ${SF_SELINUX_FS:-/sys/fs/selinux} ]] && command -v chcon >/dev/null 2>&1 || return 0
   chcon -t bin_t -- "$@" 2>/dev/null || true
   command -v semanage >/dev/null 2>&1 && semanage fcontext -a -t bin_t '/usr/local/lib/storageforge(/.*)?\.sh' 2>/dev/null || true
@@ -354,7 +356,9 @@ SEND_KIT = r"""SENDS=/etc/storageforge/sends
 S_TOOL= S_ID=local S_ADDR= S_PORT=22 S_ROOT= S_PREFIX= S_KEEP=0 S_REC=0
 send_to() { S_TOOL=$1 S_ID=$2 S_ADDR=$3 S_PORT=$4 S_ROOT=$5 S_PREFIX=${6:-} S_KEEP=${7:-0} S_REC=${8:-0}; }
 there_ssh() { # one line. The forced command over there checks it, runs it, and can run nothing else
-  ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$SENDS/$S_ID.key" -p "$S_PORT" \
+  local kex
+  kex=$(sf_kex_opt "$(sf_kex_for "$S_ADDR")") || return 255
+  ssh "$kex" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$SENDS/$S_ID.key" -p "$S_PORT" \
     -o HostKeyAlias=storageforge-source -o "UserKnownHostsFile=$SENDS/$S_ID.hostkey" -o StrictHostKeyChecking=yes -- "storageforge-deploy@$S_ADDR" "$1"
 }
 there() { # verb [word...]. Only a receive takes what is on stdin
@@ -430,8 +434,9 @@ assert "'" not in COMPRESS_KIT
 REMOTE = r"""# ── remote: copy this script over, run it there with sudo, clean up (like storage-setup.sh --host) ──
 if [[ -n $HOST ]]; then
   [[ $HOST == -* ]] && { echo "--host: not a host name: $HOST" >&2; exit 2; }
+  KEX=$(sf_kex_opt "$(sf_kex_for "$HOST")") || exit 1
   CTL=$(mktemp -d); trap 'ssh -o ControlPath="$CTL/s" -O exit "$HOST" 2>/dev/null; rm -rf "$CTL"' EXIT
-  SSHO=(-o ControlMaster=auto -o ControlPath="$CTL/s" -o ControlPersist=60 -o ConnectTimeout=10)
+  SSHO=("$KEX" -o ControlMaster=auto -o ControlPath="$CTL/s" -o ControlPersist=60 -o ConnectTimeout=10)
   REST=(); skipnext=0
   for a in "${ARGS[@]}"; do if ((skipnext)); then skipnext=0; continue; fi; if [[ $a == --host ]]; then skipnext=1; continue; fi; REST+=("$a"); done
   # Your SSH agent is forwarded only with --forward-agent: while it runs, root on that host can use it to log in
@@ -439,7 +444,7 @@ if [[ -n $HOST ]]; then
   # the shared connection, and a session over it gets the agent only if that connection was opened with it
   FWD=(); ((${FWD_AGENT:-0})) && FWD=(-A)
   tmp=$(ssh "${SSHO[@]}" ${FWD[@]+"${FWD[@]}"} -- "$HOST" 'mktemp -d /tmp/sf-move.XXXXXX')
-  scp -q -o ControlPath="$CTL/s" -- "$0" "$HOST:$tmp/move.sh"
+  scp -q "$KEX" -o ControlPath="$CTL/s" -- "$0" "$HOST:$tmp/move.sh"
   # ssh hands the remote side one command line, which its shell splits again: every argument goes quoted
   qtmp=$(printf %q "$tmp") qrest=; ((${#REST[@]})) && printf -v qrest ' %q' "${REST[@]}"
   ssh "${SSHO[@]}" ${FWD[@]+"${FWD[@]}"} -t -- "$HOST" "cd $qtmp && if [ \$(id -u) = 0 ]; then bash ./move.sh$qrest; else sudo --preserve-env=SSH_AUTH_SOCK bash ./move.sh$qrest; fi; rc=\$?; rm -rf $qtmp; exit \$rc"

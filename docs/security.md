@@ -234,6 +234,41 @@ The private key stays where it was, in the agent or the enclave. The certificate
 
 **Trusting host certificates.** The Keys page shows the `@cert-authority * ssh-ed25519 …` line for the CA. Add it to `~/.ssh/known_hosts` on a client to accept every host certificate this CA signs.
 
+## Post-quantum key exchange
+
+Every SSH connection StorageForge opens uses a hybrid post-quantum key exchange: X25519 (or P-256) together with ML-KEM or Streamlined NTRU Prime, so a recording of the traffic today cannot be read by a quantum computer later, and a flaw in the young lattice maths still leaves the classical half. That covers the controller's own `ssh` (scans, deploys, the console, host keys, key installs, preflight, network devices) and every `ssh`, `scp`, `rsync -e ssh`, `sshfs` and `GIT_SSH_COMMAND` a generated script starts on a host to reach another (jobs, moves, sends, archive compression, SFTP share mounts, and a remote node's tunnel back to StorageForge, which takes post-quantum only and has no exception). The other end is someone else's machine, so classical key exchange stays possible, but only where a person said so. One module decides it (`pqpolicy.py`); nothing falls back to classical by itself.
+
+The algorithms, in the order they are offered: `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com`, `mlkem768nistp256-sha256`. The classical ones, where they are allowed: `curve25519-sha256`, `curve25519-sha256@libssh.org`, ECDH over P-256, P-384 and P-521, and Diffie-Hellman groups 14 (SHA-256), 16, 18 and group exchange with SHA-256. The SHA-1 groups are allowed only for a network device added as *legacy*, and only when that device may use classical key exchange. Each list is kept to what the local OpenSSH knows (`ssh -Q kex`), so naming an algorithm it lacks never stops `ssh` from starting.
+
+**The policy** is one setting, `crypto.ssh_kex`, under **Admin → Controller maintenance → SSH key exchange**, `PUT /api/crypto/ssh/policy`, or `storageforge-index crypto ssh-policy`:
+
+| Policy | What every SSH connection offers |
+| :--- | :--- |
+| `strict` (the default) | post-quantum only. A host or device with an exception: post-quantum first, then classical |
+| `prefer` | post-quantum first, then classical, for every host. A host that answers with classical only is still shown as *classical only* and flagged |
+
+Under `strict`, a controller whose own OpenSSH knows none of the post-quantum algorithms refuses to connect at all and says it needs OpenSSH 9.0 or later; the image ships 10.6p1.
+
+**Exceptions** are for one host or one network device, named exactly: there is no wildcard. Each has a reason, which is required, who granted it and when, and an expiry if you gave one (1 to 3650 days); an expired one counts as none. Grant one with **Grant exception** on the host's details or the device's card, under **Admin → Controller maintenance**, `POST /api/crypto/ssh/exceptions`, or `storageforge-index crypto exceptions add HOST --reason TEXT [--days N]`. Granting again replaces it. Changing the policy and granting or removing an exception take `settings.manage`, the password typed in the last 5 minutes and, for an account with a hardware key, a touch on it; each is in the audit log (`crypto.ssh_kex.policy`, `crypto.ssh_kex.exception`, `crypto.ssh_kex.exception_removed`) with the reason.
+
+**What each host offers** is read without logging in: StorageForge opens a TCP connection to the SSH port, says `SSH-2.0-StorageForge_probe`, and reads the key exchange names from the server's first packet (its KEXINIT), then hangs up. Everything the server sends is a claim: lines and the packet are length-checked (255 bytes a line, 8 KiB before the identification, 35000 bytes for the packet), only names that look like algorithm names are kept, and it gives up after 5 seconds. It runs at each scan and at preflight, on **Check now** (`POST /api/crypto/ssh/probe`), and with `storageforge-index crypto probe HOST...|--all`. When `ssh` itself refuses with *no matching key exchange method found*, the offer it quotes is stored the same way. A host's details on the main page and a device's card under Devices show one line from it:
+
+| Line | Means |
+| :--- | :--- |
+| Key exchange: post-quantum (mlkem768x25519-sha256) | it offers one; under `strict`, *still offers classical too* when it does |
+| classical only (…): exception granted by … on …: reason | it offers classical only and is reached with it under that exception |
+| classical only: refused (no exception) | StorageForge will not connect to it under `strict` |
+| classical only (…): allowed by the prefer policy, and flagged | `prefer` lets it through |
+| not checked yet | never probed, or the probe failed (the reason is beside it) |
+
+**A refusal says what to do.** Wherever an SSH error reaches you (a scan, a deploy, a device action, the console, a key install, host keys), *no matching key exchange method found* is replaced with: *nas offers no post-quantum key exchange (offer: curve25519-sha256,…). Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, 9.9+ mlkem768x25519; on RHEL 9 the ssh-pq-kex step can enable sntrup761), or grant an exception for it.*
+
+**Scripts that run on a host.** Only the host knows what its own OpenSSH supports, so a script that opens SSH from a host carries one function, `sf_kex_opt`, which works out the list there from `ssh -Q kex` as it runs. The controller decides each destination's mode when it writes the script: `SF_KEX_PREFER` names the hosts and devices with an exception (or is `*` under `prefer`), and everything else is strict. A host whose OpenSSH has no post-quantum key exchange stops at that `ssh` with its OpenSSH version and the remedy, and never connects with less. A job installed before this keeps running as it was until a plan regenerates it; a plan check says, before that, which of a job's hosts offer classical key exchange only (critical under `strict` with no exception). rclone's `sftp` backend has an SSH client of its own, which this policy cannot set: a plan check says so, and `key_exchange=mlkem768x25519-sha256` in the remote's options asks for it where the host's rclone knows that algorithm.
+
+**Making a host's sshd offer it.** The `ssh-pq-kex` plan step (Changes, group Hardening) writes `/etc/ssh/sshd_config.d/10-storageforge-pq-kex.conf` with `KexAlgorithms`, worked out on the host from what its OpenSSH knows: `pq-only` (the default) offers the post-quantum algorithms and nothing else, `pq-first` keeps the classical ones `sshd` offered before after them. `sshd` keeps the first value it reads, so the file is named to sort before a distribution's own drop-ins, and an `Include` of `sshd_config.d` is added at the top of `sshd_config` when it has none. It runs `sshd -t` before the reload and asks `sshd -T` that the effective list is the intended one; if either fails, or `sshd` does not reload, everything is put back from a copy taken first. With a rollback timer the host also puts it back by itself unless StorageForge reaches it again. It refuses and changes nothing on a host whose OpenSSH has no post-quantum key exchange (before 8.5, such as RHEL 8) or cannot read an `Include` (before 8.2). `state: absent` removes the drop-in. **`pq-only` turns away every client without post-quantum key exchange**: paramiko-based tools, PuTTY before 0.78, OpenSSH clients before 9.0 and many appliances.
+
+**The security check** `ssh_pq_kex` fails a host whose sshd offers no post-quantum key exchange, or, under `strict`, still offers classical too, and names the `ssh-pq-kex` step; a re-converge plan stages it (`pq-only` under `strict`, `pq-first` under `prefer`) with a 10-minute rollback timer.
+
 ## Bindings
 
 `key_bindings` maps a key to an exact host or IP, a glob (`*.tailnet.ts.net`) or a CIDR, with a user, port and allowed actions (`scan`, `checksum`, `deploy`). The most specific match wins: exact host, then glob, then longest prefix, then the lowest priority number. `vault resolve --host H` shows which key and user a host would get.
@@ -443,6 +478,7 @@ The receiver listens only when `STORAGEFORGE_NETCONSOLE_LISTEN` says where. Keep
 | Deployed jobs | `storageforge-job`, per-job configs, keys and timers; forced-command keys on sources | deploy the plan empty (**Remove from hosts**) |
 | netconsole (the plan step) | `/etc/modprobe.d/storageforge-netconsole.conf`, `/etc/modules-load.d/storageforge-netconsole.conf`, and netconsole loaded, or a target of its own in configfs | the same step with **stop** |
 | Sends between hosts | On the receiver: `storageforge-job`, `/etc/storageforge/receive/<id>.conf` and a forced-command key. On the sender: `/etc/storageforge/sends/<id>.key` and `.hostkey` | goes when a plan ends; **Uninstall** for a task or schedule. Records stay in `/var/lib/storageforge/receive/` |
+| Post-quantum key exchange for sshd (the `ssh-pq-kex` step) | `/etc/ssh/sshd_config.d/10-storageforge-pq-kex.conf`, and an `Include` line at the top of `sshd_config` if it had none | the same step with `state: absent` (the `Include` stays) |
 
 ## If a key may have leaked
 

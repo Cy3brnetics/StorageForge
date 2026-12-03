@@ -156,6 +156,9 @@ def _finish(p: subprocess.CompletedProcess, password: str, host: str, login: str
         raise RemoteError('that account may not use sudo; use an admin account, or run the script as root yourself')
     if re.search(r'Permission denied \(', out):
         raise RemoteError('SSH login was refused: wrong password, or this account may not log in over SSH')
+    from . import pqpolicy
+    if refused := pqpolicy.note_refusal(out, host):
+        raise RemoteError(refused)
     raise RemoteError(f'setup failed (exit {p.returncode}): {out.splitlines()[-1] if out else "no output"}')
 
 
@@ -228,7 +231,8 @@ def sudo_run(db, conn, host: str, make_script, password: str, admin_user: str | 
     validate(host, admin_user, port)
     work = Path(tempfile.mkdtemp(prefix='grant-', dir=runtime_dir()))
     try:
-        argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), '-o', 'StrictHostKeyChecking=yes',
+        from . import pqpolicy
+        argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), *pqpolicy.kex_args(conn, host, port), '-o', 'StrictHostKeyChecking=yes',
                 '-o', f'UserKnownHostsFile={known_hosts_path()}', '-o', 'GlobalKnownHostsFile=/dev/null',
                 *PASSWORD_AUTH_OPTS, '-o', 'ConnectTimeout=10', f'{admin_user}@{host}', sudo]
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(work), **askpass_env(password)}

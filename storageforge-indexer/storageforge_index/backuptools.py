@@ -401,8 +401,11 @@ def paths(job: dict, etc: str = ETC, var: str = VAR, cache: str = CACHE) -> dict
 
 def ssh_words(job: dict, p: dict, route: bool = True) -> list[str]:
     """ssh to the repository host with the job key and the host key StorageForge pinned. Every word is fixed or a path StorageForge made.
-    route=False: the words Kopia keeps in its config file, without the route's ConnectTimeout, which its ssh program adds at each call."""
-    return (['ssh', '-o', 'BatchMode=yes'] + (['-o', 'ConnectTimeout=15'] if route else []) + ['-o', 'IdentitiesOnly=yes', '-i', p['key'], '-p', str(job.get('repo_port') or 22),
+    route=False: the words Kopia keeps in its config file, without the route's ConnectTimeout, which its ssh program adds at each call.
+    The key exchange word is the policy's for the repository host (REPO_KEX) as an OpenSSH with every algorithm works it out; storageforge-job
+    works it out on the host (kex_for). Kopia keeps none: its ssh program adds it at each call."""
+    from .pqpolicy import word
+    return (['ssh'] + ([word(job.get('repo_kex') or 'strict')] if route else []) + ['-o', 'BatchMode=yes'] + (['-o', 'ConnectTimeout=15'] if route else []) + ['-o', 'IdentitiesOnly=yes', '-i', p['key'], '-p', str(job.get('repo_port') or 22),
             '-o', 'HostKeyAlias=storageforge-repo', '-o', f'UserKnownHostsFile={p["hostkey"]}', '-o', 'StrictHostKeyChecking=yes'])
 
 
@@ -929,7 +932,10 @@ bk_ssh() { # [kopia] -> BK_SSH: ssh to the repository host with the job key and 
   # gives the address to connect to (HostName) and the interface: the words that name the repository keep REPO_HOST, so it never looks
   # moved. kopia: the words Kopia keeps in its config file, none of them the route's: its ssh program (bk_kopia_ssh) adds those at each call
   local wait=15; [[ ${BK_VIA:-} == lan ]] && wait=4
-  BK_SSH=(ssh -o BatchMode=yes)
+  BK_SSH=(ssh)
+  # the key exchange the policy allows to the repository host (REPO_KEX). Not in the words Kopia keeps: its ssh program adds it at each call
+  [[ ${1:-} == kopia ]] || BK_SSH+=("$(kex_for "${REPO_KEX:-strict}")")
+  BK_SSH+=(-o BatchMode=yes)
   [[ ${1:-} == kopia ]] || BK_SSH+=(-o "ConnectTimeout=$wait")
   BK_SSH+=(-o IdentitiesOnly=yes -i "$ETC/jobs/$ID.key" -p "${REPO_PORT:-22}"
     -o HostKeyAlias=storageforge-repo -o "UserKnownHostsFile=$ETC/jobs/$ID.hostkey" -o StrictHostKeyChecking=yes)
@@ -987,7 +993,7 @@ bk_kopia_ssh() { # the host kind: Kopia keeps the ssh words it was given in its 
   local f=$BK_KOPIA/ssh body
   # shellcheck disable=SC2016   # the program's own words, expanded when it runs
   body=$(printf '%s\n' '#!/bin/bash' '# Written by storageforge-job: ssh to the repository host of a Kopia job, by the route its run chose' \
-    'w=(-o ConnectTimeout=15); [[ ${BK_VIA:-} == lan ]] && w=(-o ConnectTimeout=4)' \
+    'w=("${BK_KEX:--oKexAlgorithms=refused-by-storageforge-policy}" -o ConnectTimeout=15); [[ ${BK_VIA:-} == lan ]] && w=("${w[0]}" -o ConnectTimeout=4)' \
     'if [[ -n ${BK_ADDR:-} ]]; then w+=(-o "HostName=$BK_ADDR" -o ServerAliveInterval=10 -o ServerAliveCountMax=3); [[ -n ${BK_IFACE:-} ]] && w+=(-o "BindInterface=$BK_IFACE"); fi' \
     'exec ssh "${w[@]}" "$@"')
   [[ -x $f && $(<"$f") == "$body" ]] && return 0
@@ -995,7 +1001,7 @@ bk_kopia_ssh() { # the host kind: Kopia keeps the ssh words it was given in its 
 }
 bk_kopia() { # kopia words...: the job's own config file and logs. Kopia has no password file, so the key goes into its environment
   ( bk_export
-    if [[ $REPO_KIND == host ]]; then bk_kopia_ssh || exit 2; fi
+    if [[ $REPO_KIND == host ]]; then bk_kopia_ssh || exit 2; BK_KEX=$(kex_for "${REPO_KEX:-strict}"); export BK_KEX; fi
     export KOPIA_CHECK_FOR_UPDATES=false KOPIA_PASSWORD
     if [[ ${KEY_MODE:-file} == run ]]; then KOPIA_PASSWORD=$BK_KEY; else KOPIA_PASSWORD=$(<"$BK_KEYFILE") || exit 2; fi
     exec kopia "--config-file=$BK_KOPIA/repository.config" "--log-dir=$BK_CACHE/kopia/$ID/logs" "$@" )

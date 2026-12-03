@@ -45,14 +45,22 @@ def offered(host: str, port: int = 22) -> list[dict]:
     work = Path(tempfile.mkdtemp(prefix='hostkey-', dir=runtime_dir()))
     try:
         kh = work / 'known_hosts'
-        argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), '-o', 'StrictHostKeyChecking=no',
+        from . import pqpolicy          # even a look at the host key takes the policy's key exchange: a classical-only host says so
+        try:
+            kex = pqpolicy.kex_args(None, host, port)
+        except pqpolicy.NoPQKex as exc:
+            raise ValueError(str(exc)) from None
+        argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), *kex, '-o', 'StrictHostKeyChecking=no',
                 '-o', f'UserKnownHostsFile={kh}', '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'BatchMode=yes',
                 '-o', 'PubkeyAuthentication=no', '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no',
                 '-o', 'ConnectTimeout=10', f'storageforge-hostkey@{host.strip("[]")}', 'true']
         try:
-            subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT, env=child_env())
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT, env=child_env())
         except subprocess.TimeoutExpired:
             raise ValueError(f'{host}:{port} did not answer') from None
+        refused = pqpolicy.note_refusal(p.stderr.decode('utf-8', 'replace'), host.strip('[]'), port)
+        if refused:
+            raise ValueError(refused)
         out = []
         for line in (kh.read_text().splitlines() if kh.exists() else []):
             parts = line.split()

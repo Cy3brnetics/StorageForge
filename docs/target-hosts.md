@@ -14,6 +14,8 @@ Any Linux machine you can reach over SSH with a key. Nothing is installed.
 
 An ordinary user works, but it can only index what it can read. [Read-only scan access](scanning-and-search.md) fixes that without scanning as root.
 
+**Its SSH server must offer post-quantum key exchange**: OpenSSH 9.0 or later offers `sntrup761x25519-sha512`, 9.9 or later `mlkem768x25519-sha256`. Under the default `strict` policy StorageForge connects with nothing else, so a host on an older OpenSSH (RHEL 8, Debian 11, Ubuntu 20.04) needs an upgrade or an exception. On RHEL 9 (OpenSSH 8.7) the `ssh-pq-kex` plan step turns on the `sntrup761x25519` it has but doesn't offer by default. Each host's details show its key exchange line, with **Check now** and **Grant exception**. A host that runs jobs or sends to another host needs the same of its own `ssh` client. See [Post-quantum key exchange](security.md#post-quantum-key-exchange).
+
 ## To run scripts and deploys
 
 | Needed | For |

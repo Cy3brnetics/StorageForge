@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import site
-from . import backadopt, backtakeover, backupjobs, backuptools, deploy, moves, secretstore, snapjobs
+from . import backadopt, backtakeover, backupjobs, backuptools, deploy, moves, pqpolicy, secretstore, snapjobs
 from .confirm import jsonl_dicts
 from .db import Conn
 from .jobscript import JOB_SCRIPT
@@ -181,6 +181,12 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
             'reserve_gb': o.get('reserve_gb', 1), 'extent_dedup': o.get('extent_dedup'),
             'hostkey': pinned_key(sh) if sh['name'] != dh['name'] else '',
         })
+    for x in out:          # the key exchange each destination may use, decided now: the conf carries it to storageforge-job (SRC_KEX...)
+        x['src_kex'] = pqpolicy.script_mode(conn, 'host', x['source']) if not x['local'] else 'strict'
+        if x.get('compressor'):
+            x['comp_kex'] = pqpolicy.script_mode(conn, 'host', x['compressor'])
+        if x.get('repo_server'):
+            x['repo_kex'] = x['backup']['repo_kex'] = pqpolicy.script_mode(conn, 'host', x['repo_server'])
     retains = [x['id'] for x in out if x.get('retain_of')]
     for x in out:
         if not x.get('retain_of') and x['id'] in retains:
@@ -293,6 +299,8 @@ def conf_text(spec: dict, report_url: str | None) -> str:
          'DEDUP_MIN': str((spec.get('dedup_min_kb') or 1024) * 1024), 'HASH': spec.get('hash') or 'sha256',
          'TRANSPORT': spec.get('transport') or 'rsync', 'PREFLIGHT': '1' if spec.get('preflight') else '0',
          'INDEXED_BYTES': str(spec.get('source_bytes') or 0), 'RESERVE_GB': str(spec.get('reserve_gb', 1))}
+    # the key exchange each destination may use (pqpolicy): only a prefer is written, as storageforge-job takes strict when a line is missing
+    v.update({k: 'prefer' for k, f in (('SRC_KEX', 'src_kex'), ('COMP_KEX', 'comp_kex'), ('REPO_KEX', 'repo_kex')) if spec.get(f) == 'prefer'})
     routes = [f'{r["via"]}|{r["address"]}|{r["iface"] or ""}' for r in spec.get('routes') or []] if not spec['local'] or spec.get('repo_server') else []
     return ('# StorageForge job: written by deploys, replaced by the next one\n'
             + ''.join(f'{k}={q(val)}\n' for k, val in v.items())

@@ -103,6 +103,14 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/console/recordings(/.*)?', 'console.recordings'),
     (_ANY, r'/api/console(/.*)?', 'console.open'),
     (_WRITE, r'/api/planner/example', 'settings.manage'),
+    # post-quantum SSH key exchange (routes_pq.py): the policy and its exceptions are an admin's, each with a fresh password and step-up
+    (READ, r'/api/crypto/ssh', 'security.view'),
+    (READ, r'/api/crypto/ssh/host/[^/]+', 'hosts.view'),
+    (READ, r'/api/crypto/ssh/device/[^/]+', 'devices.view'),
+    (('PUT',), r'/api/crypto/ssh/policy', 'settings.manage'),
+    (('POST',), r'/api/crypto/ssh/exceptions', 'settings.manage'),
+    (('DELETE',), r'/api/crypto/ssh/exceptions/[^/]+/[^/]+', 'settings.manage'),     # the route refuses a kind other than host or device
+    (('POST',), r'/api/crypto/ssh/probe', 'scans.run'),                # opens a TCP connection to each SSH port and reads its offer; never logs in
     (_WRITE, r'/api/planner/offsite', 'plans.edit'),
     (_ANY, r'/api/audit/verify', 'audit.verify'),
     (READ, r'/api/audit', 'audit.view'),

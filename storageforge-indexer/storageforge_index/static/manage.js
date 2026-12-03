@@ -298,7 +298,8 @@ async function deviceCard(name) {
     secCfg.hidden = MG.devSec !== 'all' && MG.devSec !== 'cfg';
   }
   syncSec();
-  return el('div', { class: 'mg-card' }, head, out, el('div', { style: 'margin:8px 0' }, seg),
+  const kex = d.encrypted && d.platform !== 'snmp' && typeof pqKexLine === 'function' ? pqKexLine('device', d.name) : null;      // its SSH key exchange (pqsshview.js)
+  return el('div', { class: 'mg-card' }, head, out, kex, el('div', { style: 'margin:8px 0' }, seg),
     (net.unreadable || []).length ? el('p', { class: 'warn small' }, `Could not read: ${net.unreadable.join(', ')}`) : null,
     secNet, secSeen, secFw, secCfg);
 }

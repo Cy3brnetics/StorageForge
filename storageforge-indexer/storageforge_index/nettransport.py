@@ -44,6 +44,9 @@ LEGACY = {'KexAlgorithms': ('kex', ('diffie-hellman-group1-sha1', 'diffie-hellma
           'HostKeyAlgorithms': ('key', ('ssh-rsa', 'ssh-dss')),
           'PubkeyAcceptedAlgorithms': ('key', ('ssh-rsa',)),
           'Ciphers': ('cipher', ('aes128-cbc', 'aes256-cbc', '3des-cbc'))}
+# The sha1 groups go into the one KexAlgorithms value pqpolicy writes (ssh keeps the first value of an option, so a second -o
+# KexAlgorithms=+... would be ignored), and only when the device may use classical key exchange: prefer mode or an exception.
+LEGACY_KEX = LEGACY['KexAlgorithms'][1]
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,8 @@ def legacy_options(query=None) -> list[str]:
     query = query or known
     out = []
     for option, (kind, names) in LEGACY.items():
+        if option == 'KexAlgorithms':
+            continue            # pqpolicy.kex_args(extra=LEGACY_KEX) decides it with the rest of the key exchange
         have = query(kind)
         usable = [n for n in names if n in have]
         if usable:
@@ -172,7 +177,10 @@ class CliSession:
                 chunk = self._read(min(left, 1.0))
             except EOFError:
                 said = self.scrub(self._clean(bytes(raw))).strip()[-300:]
-                raise RemoteError(f'{self.host}: the connection ended during {self.scrub(what)}' + (f': {said}' if said else '')) from None
+                from . import pqpolicy      # ssh refused over key exchange: say what to do, and record the device's offer
+                # all of what ssh said, not the 300 characters shown: a legacy device's offer is longer, and the refusal starts before it
+                pq = pqpolicy.note_refusal(self.scrub(self._clean(bytes(raw)))[-8000:], self.host, getattr(self, 'port', None))
+                raise RemoteError(pq or f'{self.host}: the connection ended during {self.scrub(what)}' + (f': {said}' if said else '')) from None
             if not chunk:
                 continue
             raw += chunk
@@ -260,6 +268,8 @@ class NetworkTransport(CliSession):
                  known_hosts: str | None = None, legacy: bool = False, connect_timeout: int = 10, command_timeout: int = 120, enable_password: str | None = None):
         super().__init__(host, profile, (password, enable_password), command_timeout)
         self.user, self.port, self.known_hosts, self.legacy = user, port, known_hosts, legacy
+        from . import pqpolicy          # the key exchange this device may use: post-quantum, or classical too with an exception
+        kex = pqpolicy.kex_args(None, host, port, extra=LEGACY_KEX if legacy else ())
         self._work = tempfile.mkdtemp(prefix='sfnet-ssh-')
         argv = ['ssh', '-F', '/dev/null', '-tt', '-p', str(port), '-o', f'ConnectTimeout={connect_timeout}', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
                 '-o', 'StrictHostKeyChecking=' + ('yes' if password else 'accept-new'), '-o', 'LogLevel=ERROR']
@@ -279,6 +289,7 @@ class NetworkTransport(CliSession):
         if legacy:
             for opt in legacy_options():
                 argv += ['-o', opt]
+        argv[1:1] = kex
         argv += ['--', f'{user}{self.profile.user_suffix}@{host}']
         self._fd, slave = pty.openpty()
         tty.setraw(slave)
@@ -494,6 +505,7 @@ class DirectTransport(Transport):
         super().__post_init__()
         if self.legacy:
             self.extra_opts = [*self.extra_opts, *legacy_options()]
+            self.kex_extra = LEGACY_KEX
         if self.password and not self.strict:
             raise ValueError('a password only goes to a host key already pinned: set strict')
 

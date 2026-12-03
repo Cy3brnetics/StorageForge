@@ -39,7 +39,7 @@ _names = threading.Lock()
 
 ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'users', 'hosts', 'blueprint_archive_v1', 'host_design_sections', 'move_plans', 'audit_log',
              'change_plans', 'storage_tasks', 'settings', 'deploy_access', 'deployed', 'jobs',
-             'host_key_confirmations', 'host_configs', 'network_devices', 'network_changes', 'schedules', 'roles', 'invites', 'remote_nodes', 'clamav_detections',
+             'host_key_confirmations', 'pq_exceptions', 'host_configs', 'network_devices', 'network_changes', 'schedules', 'roles', 'invites', 'remote_nodes', 'clamav_detections',
              'security_timelock_queue', 'security_canaries', 'security_quarantine', 'security_retention_holds', 'security_events', 'map_views', 'map_manual', 'map_annotations', 'map_designs',
              'scan_signers', 'security_waivers', 'security_profiles', 'security_retention_policies', 'security_playbooks', 'security_yara_rules', 'security_dashboards', 'security_webauthn',
              'design_versions', 'enclave_stepup',
@@ -59,7 +59,7 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'cloudinit_templates', 'cloudinit_template_versions')         # cloud-init templates and every version, which saved plans pin
 # Left out of essentials: a rescan or the next deploy rebuilds these, they are history, or they are sessions.
 # Every table is in exactly one of the two lists (tests/test_consistency.py).
-REBUILDABLE = ('network_scans', 'network_scan_hosts', 'traffic_samples', 'mounts', 'scans', 'directories', 'file_records', 'file_fts', 'file_changes', 'scan_denied', 'scan_jobs',
+REBUILDABLE = ('host_kex', 'network_scans', 'network_scan_hosts', 'traffic_samples', 'mounts', 'scans', 'directories', 'file_records', 'file_fts', 'file_changes', 'scan_denied', 'scan_jobs',
                'graph_nodes', 'graph_edges', 'git_repos', 'docker_hosts', 'host_network', 'deploy_runs', 'deploy_groups', 'host_checks', 'job_runs', 'alerts', 'notification_mutes', 'notification_events', 'log_rules', 'log_rule_hits',
                'web_sessions', 'schema_version', 'task_runs', 'host_logs', 'host_log_lines', 'host_log_status', 'host_log_counts', 'host_log_kinds', 'mount_usage', 'schedule_runs', 'job_state', 'clamav_runs',
                'security_measurements', 'graph_snapshots', 'security_playbook_runs', 'security_readings', 'security_ban_history', 'scan_signatures',

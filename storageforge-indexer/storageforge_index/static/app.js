@@ -440,7 +440,8 @@ function renderDetails(n) {
     b.append(dot, text('span', `${out ? '→' : '←'} ${e.rel}`, 'rel'), text('span', other.label + extra, 'lbl'));
     li.append(b); nb.append(li);
   }
-  const sections = [head, actions, text('h3', 'Properties'), dl, text('h3', `Connections (${nb.children.length})`), nb];
+  const kex = n.kind === 'Host' && !n.props.external && typeof pqKexLine === 'function' ? pqKexLine('host', n.label) : null;      // its SSH key exchange (pqsshview.js)
+  const sections = [head, actions, ...(kex ? [kex] : []), text('h3', 'Properties'), dl, text('h3', `Connections (${nb.children.length})`), nb];
 
   // Surfaced Git Repos under this node (Host or MountPoint)
   if (window.GITV && GITV.data && GITV.data.repos) {
