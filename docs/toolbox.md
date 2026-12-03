@@ -72,6 +72,30 @@ Every read checks again, so an entry changed in the database or in the package i
 
 **A catalog update** (`POST /api/toolbox/catalog/update`, with the manifest, its signature and the entries) is taken only when the release key signed the manifest and its serial is higher than the one in use, so an older catalog cannot be put back. With no release key in the package, no update can be taken. The controller fetches nothing: the update is a file someone brings to it.
 
+### The release key's post-quantum half
+
+The release key has two halves since 0.6.11: the Ed25519 key that signs with `ssh-keygen`, and an ML-DSA-87 key whose block is appended after that signature (format in [Security: post-quantum signatures](security.md#post-quantum-signatures)). Once a signers file names an `mldsa87` key for a namespace, a signature without a good ML-DSA block by it is refused there; until then the block is ignored. The owner's steps, once:
+
+1. **Make the ML-DSA key**, kept where the Ed25519 release key is kept. It is never overwritten:
+   ```sh
+   python -m storageforge_index.pqsign keygen --out release.mldsa87    # writes the seed (0600) and release.mldsa87.pub, and prints the signer line
+   ```
+   `--namespaces` defaults to all four release namespaces (`storageforge-catalog`, `storageforge-plugin`, `storageforge-agent-image`, `storageforge-enclave`); `--principal` to `storageforge`.
+2. **Add the printed line** next to the `ssh-ed25519` line in `catalog/release_signers` (the catalog), in `agent/release_signers` (plugins and the agent image, compiled into the agent's programs) and in the file `STORAGEFORGE_ENCLAVE_SIGNERS` names (the enclave image).
+3. **Sign everything again with both halves.** Each is the `ssh-keygen -Y sign` signature as before, with the ML-DSA block appended:
+   ```sh
+   ssh-keygen -Y sign -f release -n storageforge-catalog catalog.json
+   python -m storageforge_index.pqsign sign --key release.mldsa87 --namespace storageforge-catalog catalog.json >> catalog.json.sig
+   ssh-keygen -Y sign -n storageforge-plugin -f release logs.plugin.json && mv logs.plugin.json.sig logs.plugin.sig
+   python -m storageforge_index.pqsign sign --key release.mldsa87 --namespace storageforge-plugin logs.plugin.json >> logs.plugin.sig
+   ssh-keygen -Y sign -n storageforge-agent-image -f release digest
+   python -m storageforge_index.pqsign sign --key release.mldsa87 --namespace storageforge-agent-image digest >> digest.sig
+   sh enclave/image/sign.sh OUT release release.mldsa87                # the enclave image: both at once
+   ```
+4. **Check before publishing**: `python -m storageforge_index.pqsign verify --signers catalog/release_signers --namespace storageforge-catalog --signature catalog.json.sig catalog.json` says `Good` with both, and exits 1 with the reason otherwise. `sh enclave/image/sign.sh --verify OUT SIGNERS` checks both for the image.
+
+A signature with both halves is about 10 KiB; the controller takes up to 16 KiB and refuses, never cuts, anything longer.
+
 **Operator keys** sign custom entries. Only the public half is kept on the controller (*Operator keys*, or `POST /api/toolbox/signers`); the entry is signed on the operator's machine, and the controller only verifies the signature it is given. Adding or removing a key takes `hosts.command` and a fresh password, and removing one makes the entries it signed refused until they are signed again.
 
 ## Installing
@@ -173,4 +197,4 @@ The catalog's signature decides which entries are offered without a warning, and
 
   For a `container`, `quadlet` or `compose` install method, set `cosign.public_key` on the method (and on every entry in `sidecars` when a compose stack verifies its images) to a PEM `PUBLIC KEY`. Each verified image must name an explicit registry host (`docker.io/...`, `ghcr.io/...`, `localhost:5000/...`) and is verified by digest (`<repository>@sha256:<digest>`) with `cosign verify --key` on the host before any unit or compose stack is written or started.
 
-- **The release key**: the owner adds its public half to `catalog/release_signers` and signs `catalog/catalog.json`. Until then the official catalog is labelled *packaged*, and no catalog update can be taken.
+- **The release key**: the owner adds its public half, both lines (see [The release key's post-quantum half](#the-release-keys-post-quantum-half)), to `catalog/release_signers` and signs `catalog/catalog.json`. Until then the official catalog is labelled *packaged*, and no catalog update can be taken.
