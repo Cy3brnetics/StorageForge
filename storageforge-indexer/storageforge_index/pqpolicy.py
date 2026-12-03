@@ -240,21 +240,29 @@ def subjects_of(conn, address: str) -> list[tuple[str, str]]:
 
 
 def decide(conn, subjects) -> dict:
-    """{'mode': strict|prefer, 'why': policy|exception, 'exception': row or None} for a connection to these subjects."""
+    """{'mode': strict|prefer, 'why': policy|exception, 'exception': row or None, 'until': epoch or None} for a connection to these
+    subjects. until is when the allowance ends: the exception's expiry, or None when it has none, is strict, or is the policy's own
+    prefer (which ends only when the policy changes)."""
     mode = policy_mode(conn)
     if mode == 'prefer':
-        return {'mode': 'prefer', 'why': 'policy', 'exception': None}
+        return {'mode': 'prefer', 'why': 'policy', 'exception': None, 'until': None}
     for t, s in subjects:
         ex = exception_of(conn, t, s)
         if ex:
-            return {'mode': 'prefer', 'why': 'exception', 'exception': ex}
-    return {'mode': 'strict', 'why': 'policy', 'exception': None}
+            return {'mode': 'prefer', 'why': 'exception', 'exception': ex, 'until': ex['expires_at']}
+    return {'mode': 'strict', 'why': 'policy', 'exception': None, 'until': None}
+
+
+def decision_for(conn, address: str = '', subject_type: str | None = None, subject: str | None = None) -> dict:
+    """decide() for one destination: by its address, or by naming the host or device. The one place a destination is matched to the
+    machines it may be, for the controller's own ssh (mode_for) and for the scripts it writes (script_mode, and until for them)."""
+    subjects = [(subject_type, subject)] if subject_type and subject else subjects_of(conn, address)
+    return decide(conn, subjects)
 
 
 def mode_for(conn, address: str = '', subject_type: str | None = None, subject: str | None = None) -> str:
     """strict or prefer for one destination: by its address, or by naming the host or device."""
-    subjects = [(subject_type, subject)] if subject_type and subject else subjects_of(conn, address)
-    return decide(conn, subjects)['mode']
+    return decision_for(conn, address, subject_type, subject)['mode']
 
 
 # ── the database a process uses when a caller has no connection to hand (remote.Transport) ──
@@ -341,22 +349,38 @@ def word(mode: str) -> str:
     return '-o' + option(mode, local=set(PQ_KEX) | set(CLASSICAL_KEX))
 
 
+def _later(a: int | None, b: int | None) -> int | None:
+    return None if a is None or b is None else max(a, b)
+
+
+def prefer_entries(conn) -> list[tuple[str, int | None]]:
+    """(name, until) for each destination a host-run script may reach with classical key exchange too: [('*', None)] when the policy
+    is prefer, else the names and addresses of every host and device with an unexpired exception, each with when its allowance ends
+    (the exception's expiry; None, until it is removed). Which names, and until, are decided here; how a script carries them is
+    shell_vars'."""
+    if policy_mode(conn) == 'prefer':
+        return [('*', None)]
+    out: dict[str, int | None] = {}
+    for ex in exceptions(conn, include_expired=False):
+        names = [ex['subject']]
+        try:
+            if ex['subject_type'] == 'host':
+                names += [r[0] for r in conn.all('SELECT ssh_host FROM hosts WHERE hostname = :h AND ssh_host IS NOT NULL', {'h': ex['subject']})]
+            else:
+                names += [r[0] for r in conn.all('SELECT address FROM network_devices WHERE name = :n', {'n': ex['subject']})]
+        except Exception:
+            pass
+        for n in names:
+            n = (n or '').strip('[]')
+            if n and SUBJECT_RE.fullmatch(n):
+                out[n] = _later(out[n], ex['expires_at']) if n in out else ex['expires_at']
+    return list(out.items())
+
+
 def prefer_names(conn) -> list[str]:
     """The destinations a host-run script may reach with classical key exchange too: ['*'] when the policy is prefer, else the names
     and addresses of every host and device with an unexpired exception. What SF_KEX_PREFER holds."""
-    if policy_mode(conn) == 'prefer':
-        return ['*']
-    out = []
-    for ex in exceptions(conn, include_expired=False):
-        out.append(ex['subject'])
-        try:
-            if ex['subject_type'] == 'host':
-                out += [r[0] for r in conn.all('SELECT ssh_host FROM hosts WHERE hostname = :h AND ssh_host IS NOT NULL', {'h': ex['subject']})]
-            else:
-                out += [r[0] for r in conn.all('SELECT address FROM network_devices WHERE name = :n', {'n': ex['subject']})]
-        except Exception:
-            pass
-    return [n.strip('[]') for n in dict.fromkeys(out) if n and SUBJECT_RE.fullmatch(n.strip('[]'))]
+    return [n for n, _ in prefer_entries(conn)]
 
 
 def shell_vars(conn) -> str:
@@ -370,8 +394,8 @@ def shell_vars(conn) -> str:
 
 
 def script_mode(conn, subject_type: str | None = None, subject: str | None = None, address: str = '') -> str:
-    """The mode a host-run script gets for one destination, decided now, as it is written."""
-    return mode_for(conn, address, subject_type, subject)
+    """The mode a host-run script gets for one destination, decided now, as it is written (decision_for gives until with it)."""
+    return decision_for(conn, address, subject_type, subject)['mode']
 
 
 # ── the probe ───────────────────────────────────────────────────────
