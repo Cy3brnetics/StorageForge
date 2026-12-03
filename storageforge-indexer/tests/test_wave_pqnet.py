@@ -20,9 +20,10 @@ from unittest import mock
 try:
     import dbfactory
     import test_sfcontroller
+    import test_toolbox
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import dbfactory, test_sfcontroller
-from storageforge_index import alerts, changes, inframeasure, pqtls, secretstore, server, sfcontroller, sfnet, sfnetwork, steps_infra, users, vault
+    from tests import dbfactory, test_sfcontroller, test_toolbox
+from storageforge_index import alerts, changes, inframeasure, pqtls, secretstore, security, server, sfcontroller, sfnet, sfnetwork, steps_infra, tbadapters, users, vault
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKER = ROOT / 'docker'
@@ -807,6 +808,104 @@ class LinkPsk(test_sfcontroller.Base):
         with self.assertRaisesRegex(sfnet.NetworkError, 'not a folder'):
             sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
         self.assertEqual(list(target.iterdir()), [])
+
+
+
+# ── a preshared key for a peer added in the Toolbox's WireGuard peer manager ──
+class DevicePsk(test_toolbox.Base):
+    """RouterOS and OpenWrt devices have no "Add a peer" action (the network language stages their WireGuard peers onto Linux hosts,
+    and refuses a preshared-key it does not know); the peer manager's "Add a peer" is where a phone or a router is given a peer on a
+    host, and is where the key is offered."""
+    PEER = 'B' * 43 + '='
+
+    def setUp(self):
+        super().setUp()
+        self.host('box', 'apt', ['wg'])
+        self.read([])
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': VSECRET})
+        env.start()
+        self.addCleanup(env.stop)
+        vault.Vault(self.db, self.conn, VSECRET.encode()).init()
+        users.create(self.conn, 'admin', PW, 'admin')
+        users.create(self.conn, 'op', PW, 'operator')
+        self.web = server.create_app(server.App(self.db), SECRET)
+
+    def read(self, peers):
+        security._save_measurement(self.conn, 'box', 'infra', int(time.time()), 'measure',
+                                   {'tools': ['wg'], 'access': {'wireguard': [{'name': 'wg0', 'public_key': 'A' * 43 + '=', 'listen_port': 51820, 'peers': peers}]}})
+
+    def client(self, who='admin', fresh=True):
+        c = self.web.test_client()
+        self.assertEqual(c.post('/api/login', json={'username': who, 'password': PW}).status_code, 200)
+        if not fresh:
+            with c.session_transaction() as sess:
+                sess['auth_at'] = 0
+        return c
+
+    def add(self, c, **more):
+        return c.post('/api/toolbox/box/wireguard/actions/add-peer', json={'values': {'iface': 'wg0', 'pubkey': self.PEER, 'allowed': '10.8.0.2/32', **more}})
+
+    def test_a_generated_key_is_in_the_vault_for_this_host_and_shown_once(self):
+        field = next(f for a in self.client('op').get('/api/toolbox/box/wireguard/actions').get_json()['actions'] if a['id'] == 'add-peer'
+                     for f in a['fields'] if f['name'] == 'psk')
+        self.assertEqual((field['options'], field.get('required')), (['none', 'generate'], None))
+        self.assertEqual(self.add(self.client('op'), psk='generate').status_code, 403, 'making a vault secret takes keys.manage')
+        self.assertTrue(self.add(self.client('admin', fresh=False), psk='generate').get_json().get('reauth'), 'and a fresh password')
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM change_plans'), 0)
+        r = self.add(self.client(), psk='generate')
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(r.headers['Cache-Control'], 'no-store')
+        got = r.get_json()
+        name, value = got['psk']['name'], got['psk']['value']
+        self.assertEqual(got['psk']['line'], f'PresharedKey = {value}')
+        self.assertEqual(len(base64.b64decode(value, validate=True)), 32)
+        self.assertEqual(name, tbadapters.wg_psk_name('box', 'wg0', self.PEER, 1))
+        self.assertEqual(got['tasks'][0]['params']['psk'], name)
+        meta = secretstore.meta(self.conn, name)
+        self.assertEqual((meta['kind'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard', ['box'], ['wg-peer']))
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(v.credential(name, host='box', step='wg-peer')['password'], value)
+            with self.assertRaises(vault.NotReleased):
+                v.credential(name, host='nas', step='wg-peer')
+        plan = changes.get_plan(self.conn, got['plan_id'])
+        self.assertEqual(secretstore.plan_secrets(self.conn, plan), {'box': [(name, 'wg-peer', 'file')]}, 'the apply sends it to the host')
+        self.assertEqual(changes.check(self.conn, changes.normalize({'name': 'x', 'tasks': plan['tasks']}))['crit'], 0)
+        c = self.client('op')
+        seen = [json.dumps(r, default=str) for r in self.conn.all('SELECT * FROM change_plans')]
+        seen += [json.dumps(r, default=str) for r in self.conn.all('SELECT * FROM audit_log')]
+        seen += [changes.script(self.conn, plan), c.get('/api/toolbox/box/wireguard/actions').get_data(as_text=True), c.get('/api/toolbox/installs').get_data(as_text=True)]
+        self.assertNotIn(value, '\n'.join(seen))
+        self.assertIn(name, '\n'.join(seen))
+        # added again: a new key under a new name, and the old one is gone
+        again = self.add(self.client(), psk='generate').get_json()['psk']
+        self.assertEqual(again['name'], tbadapters.wg_psk_name('box', 'wg0', self.PEER, 2))
+        self.assertNotEqual(again['value'], value)
+        self.assertIsNone(secretstore.meta(self.conn, name))
+
+    def test_without_asking_for_one_nothing_changes(self):
+        c = self.client('op')
+        r = self.add(c)
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual((r.get_json()['tasks'][0]['params']['psk'], 'psk' in r.get_json()), ('', False))
+        self.assertEqual(self.add(c, psk='none').status_code, 201)
+        self.assertEqual(self.add(c, psk='mine').status_code, 400)
+        self.assertEqual(self.add(c, psk_secret='someone-elses').get_json()['tasks'][0]['params']['psk'], '', 'a name only stage_action gives')
+        self.assertEqual(secretstore.listing(self.conn), [])
+
+    def test_a_locked_vault_saves_no_plan_and_makes_no_key(self):
+        os.environ.pop('STORAGEFORGE_VAULT_SECRET')
+        r = self.add(self.client(), psk='generate')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('vault', r.get_json()['error'])
+        self.assertEqual((self.conn.scalar('SELECT count(*) FROM change_plans'), secretstore.listing(self.conn)), (0, []))
+
+    def test_the_peer_template_says_where_the_key_goes_and_never_has_it(self):
+        self.read([{'public_key': self.PEER, 'allowed_ips': ['10.8.0.2/32'], 'psk': True}, {'public_key': 'C' * 43 + '=', 'allowed_ips': ['10.8.0.3/32'], 'psk': False}])
+        reading = inframeasure.reading(self.conn, 'box')
+        peers = tbadapters.ADAPTERS['wireguard'].status(reading, {'host': 'box'}, None)['peers']
+        configs = {p['public_key']: p['config'] for p in peers}
+        self.assertIn('PresharedKey = <the preshared key shown when this peer was added>', configs[self.PEER])
+        self.assertNotIn('PresharedKey', configs['C' * 43 + '='])
 
 
 if __name__ == '__main__':

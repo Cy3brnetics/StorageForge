@@ -82,6 +82,7 @@ MEDIUM = {
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys
     'test_wave_pqnet.LinkPsk',          # the link program, in bash, against a stand-in wg and ip
+    'test_wave_pqnet.DevicePsk',        # the app, a vault and the Toolbox catalog per test
     'test_wave_pg.RealPg',           # pg_dump, pg_restore and psql against the STORAGEFORGE_TEST_PG server: a restore takes it seconds
     'test_wave_pg.RealPgSite',       # archive and reset of a site there, each with a restore of the archive's dump
     'test_wave_platform.PbsActions',     # the platform action steps against apifake's real TLS server, a certificate made by openssl per test
