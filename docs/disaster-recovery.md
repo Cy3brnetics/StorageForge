@@ -11,7 +11,7 @@ What you need to get StorageForge back after losing the machine it runs on, and 
 
 Backups are not encrypted as a whole. SSH keys inside are, but password hashes, plans, host names and the audit log are readable, so store copies somewhere you trust. By default they stay on the same machine as the database, which does not protect you from losing that machine.
 
-With PostgreSQL, StorageForge makes no backups: use `pg_dump`, and still keep the vault secret.
+With PostgreSQL, the backups are `pg_dump` archives (`.dump`), made the same way when the PostgreSQL client is on the controller (the `EXTRAS=postgres` image has it), and `restore` takes them back ([Operations → Restore](operations.md#restore)). Keep the vault secret all the same.
 
 ## Rebuild
 
