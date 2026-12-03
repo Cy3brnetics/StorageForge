@@ -2,6 +2,7 @@
 routes, the page and the CLI, the PagerDuty test, and Quadlets that are not containers."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -123,6 +124,36 @@ def run_page(held, steps):
     if got.returncode:
         raise AssertionError(got.stderr)
     return json.loads(got.stdout)
+
+
+class SnmpInTheImage(unittest.TestCase):
+    """1.9-docker-snmpwalk: the runtime image installs snmpwalk before the package manager goes, and the build fails without it."""
+
+    def stage(self, name):
+        text = (ROOT / 'Dockerfile').read_text()
+        start = re.search(rf'^FROM \S+ AS {name}$', text, re.M)
+        self.assertIsNotNone(start, name)
+        end = re.search(r'^FROM ', text[start.end():], re.M)
+        return text[start.end():start.end() + end.start() if end else len(text)]
+
+    def test_snmpwalk_is_installed_and_checked_in_the_runtime_stage(self):
+        runtime = self.stage('runtime')
+        install = re.search(r'^RUN apk add (.*?)(?<!\\)\n(?=\S)', runtime, re.M | re.S).group(1)
+        before_del = install[:install.index('apk del')]
+        self.assertIn('cmd:snmpwalk', before_del.split())
+        self.assertIn('RUN ["/usr/bin/snmpwalk", "-V"]', runtime.splitlines())
+        # snmp.py finds it by name, on the PATH the image sets
+        path = re.search(r'ENV PATH=(\S+)', runtime).group(1).split(':')
+        self.assertIn('/usr/bin', path)
+        from storageforge_index import snmp
+        with mock.patch.object(snmp.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(ValueError, 'snmpwalk is not installed'):
+                snmp.collect('10.0.0.2', secret={'password': 'c'})
+
+    def test_the_docs_say_where_snmpwalk_comes_from(self):
+        doc = (ROOT.parent / 'docs' / 'network-devices.md').read_text()
+        self.assertIn('which the Docker image ships', doc)
+        self.assertIn('`snmpwalk is not installed on this server`', doc)
 
 
 class VaultBase(Base):
