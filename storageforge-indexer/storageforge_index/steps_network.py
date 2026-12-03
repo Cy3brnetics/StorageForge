@@ -23,6 +23,218 @@ from .steps_infra import BASH as INFRA_BASH, ROLLBACK, _address_clash, _check_if
 BOND_MODES = ['active-backup', '802.3ad', 'balance-rr', 'balance-xor', 'broadcast', 'balance-tlb', 'balance-alb']
 IFACE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,14}')
 STATE = F('state', 'choice', 'Add or remove', options=['present', 'absent'], default='present')
+LIST_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,27}')       # an nft set name, and with _v4 or _v6 after it, an ipset name of at most 31
+# an address-list entry: an address, a network, or a range of addresses as RouterOS writes it (10.0.0.1-10.0.0.9)
+changes.CHECKS['netentry'] = re.compile(r'[0-9a-fA-F:.]{2,45}(/\d{1,3}|-[0-9a-fA-F:.]{2,45})?')
+changes.CHECKS.setdefault('ipv4', re.compile(r'(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}'))     # as steps_netconsole.py has it
+
+# NAT rules, address lists and drops by address list, built whole from one file per rule or entry under $DIR/net and loaded in
+# one go, so taking one out never touches the others, the rollback timer only has to put a file back or take one away and load
+# again, and storageforge-fwrules boot loads the same files after a reboot. The step functions below write the files.
+NETRULES = r"""#!/usr/bin/env bash
+# storageforge-netrules: written by StorageForge. Builds the NAT rules, address lists and drops by address list that plans asked
+# for from the files under $DIR/net, and loads them whole: in nftables as table inet storageforge_net, or in iptables chains
+# SF-NAT-PRE, SF-NAT-POST, SF-LIST-IN and SF-LIST-FWD with ipset sets. storageforge-fwrules boot runs load after a reboot.
+set -u
+export LC_ALL=C PATH=${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+DIR=${SF_FW_DIR:-/etc/storageforge/firewall}
+NET=$DIR/net
+TABLE=storageforge_net
+
+# nftables where it is installed. SF_NET_BACKEND=iptables keeps a host that runs iptables on it although nft is there too
+backend() {
+  case ${SF_NET_BACKEND:-} in nft|iptables) echo "$SF_NET_BACKEND"; return ;; esac
+  if command -v nft >/dev/null; then echo nft; elif command -v iptables >/dev/null; then echo iptables; else echo none; fi
+}
+
+# A NAT file holds: chain action proto dport to-address to-port interface source destination source-list destination-list.
+# A drop file holds: hook src|dst list proto port interface. A list is a folder of files of one entry each. - is empty.
+lists() {
+  local d f a
+  {
+    for d in "$NET"/sets/*/; do [[ -d $d ]] && basename "$d"; done
+    for f in "$NET"/nat/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; [[ ${a[9]:--} != - ]] && echo "${a[9]}"; [[ ${a[10]:--} != - ]] && echo "${a[10]}"; done
+    for f in "$NET"/filter/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; echo "${a[2]}"; done
+  } | sort -u
+}
+entries() { cat "$NET/sets/$1"/* 2>/dev/null | sort -u; }
+has_any() { compgen -G "$NET/nat/*" >/dev/null || compgen -G "$NET/filter/*" >/dev/null || compgen -G "$NET/sets/*/*" >/dev/null; }
+
+# ── nftables ────────────────────────────────────────────────────────
+nft_nat() { # the eleven words of a NAT file, then its name
+  local chain=$1 proto=$3 dport=$4 to=$5 tport=$6 iface=$7 src=$8 daddr=$9 slist=${10} dlist=${11} key=${12} r=""
+  if [[ $iface != - ]]; then if [[ $chain == dstnat ]]; then r+="iifname \"$iface\" "; else r+="oifname \"$iface\" "; fi; fi
+  [[ $src != - ]] && r+="ip saddr $src "
+  [[ $daddr != - ]] && r+="ip daddr $daddr "
+  [[ $slist != - ]] && r+="ip saddr @${slist}_v4 "
+  [[ $dlist != - ]] && r+="ip daddr @${dlist}_v4 "
+  # a port only after its protocol, and a protocol without a port as meta l4proto: a bare "tcp" is not a match nft knows
+  if [[ $dport != - ]]; then r+="$proto dport $dport "; elif [[ $proto != - ]]; then r+="meta l4proto $proto "; fi
+  if [[ $chain == dstnat ]]; then r+="dnat ip to $to"; else r+="snat ip to $to"; fi
+  [[ $tport != - ]] && r+=":$tport"
+  printf '    %s comment "sf-nat-%s"\n' "$r" "$key"
+}
+nft_drop() { # the six words of a drop file, then its name: one rule for each family, each with its own set
+  local hook=$1 dir=$2 list=$3 proto=$4 port=$5 iface=$6 key=$7 m="" r fam
+  [[ $iface != - ]] && m+="iifname \"$iface\" "
+  for fam in 4 6; do
+    r=$m
+    if [[ $fam == 4 ]]; then r+="ip ${dir:0:1}addr @${list}_v4 "; else r+="ip6 ${dir:0:1}addr @${list}_v6 "; fi
+    # forwarded traffic to a published port has been sent on to the container's port by then: match the port it came in on
+    if [[ $port != - && $hook == forward ]]; then r+="meta l4proto $proto ct original proto-dst $port "
+    elif [[ $port != - ]]; then r+="$proto dport $port "
+    elif [[ $proto != - ]]; then r+="meta l4proto $proto "; fi
+    printf '    %sdrop comment "sf-list-%s"\n' "$r" "$key"
+  done
+}
+nft_chain() { # name hook type priority rules
+  [[ -n $5 ]] || return 0
+  printf '  chain %s {\n    type %s hook %s priority %s; policy accept;\n%s\n  }\n' "$1" "$3" "$2" "$4" "$5"
+}
+build_nft() {
+  local name line e4 e6 f a pre="" post="" input="" fwd=""
+  echo "table inet $TABLE {}"
+  echo "delete table inet $TABLE"
+  echo "table inet $TABLE {"
+  while read -r name; do
+    [[ -n $name ]] || continue
+    e4="" e6=""
+    while read -r line; do
+      [[ -n $line ]] || continue
+      if [[ $line == *:* ]]; then e6+="${e6:+, }$line"; else e4+="${e4:+, }$line"; fi
+    done < <(entries "$name")
+    # auto-merge: 10.0.0.0/8 and 10.1.0.0/16 in one list are one interval, not a conflict that refuses the whole load
+    printf '  set %s_v4 {\n    type ipv4_addr; flags interval; auto-merge;\n' "$name"
+    [[ -n $e4 ]] && printf '    elements = { %s }\n' "$e4"
+    printf '  }\n  set %s_v6 {\n    type ipv6_addr; flags interval; auto-merge;\n' "$name"
+    [[ -n $e6 ]] && printf '    elements = { %s }\n' "$e6"
+    echo "  }"
+  done < <(lists)
+  for f in "$NET"/nat/*; do
+    [[ -e $f ]] || continue
+    read -r -a a <"$f"
+    if [[ ${a[0]} == dstnat ]]; then pre+=$(nft_nat "${a[@]}" "${f##*/}")$'\n'; else post+=$(nft_nat "${a[@]}" "${f##*/}")$'\n'; fi
+  done
+  for f in "$NET"/filter/*; do
+    [[ -e $f ]] || continue
+    read -r -a a <"$f"
+    if [[ ${a[0]} == forward ]]; then fwd+=$(nft_drop "${a[@]}" "${f##*/}")$'\n'; else input+=$(nft_drop "${a[@]}" "${f##*/}")$'\n'; fi
+  done
+  nft_chain prerouting prerouting nat dstnat "${pre%$'\n'}"
+  nft_chain postrouting postrouting nat srcnat "${post%$'\n'}"
+  # before the drops and accepts of storageforge-fwrules (-150), so an address on a drop list is not let in by them
+  nft_chain input input filter -160 "${input%$'\n'}"
+  nft_chain forward forward filter -160 "${fwd%$'\n'}"
+  echo "}"
+}
+load_nft() {
+  if ! has_any; then nft delete table inet "$TABLE" 2>/dev/null; rm -f "$DIR/net.nft"; return 0; fi
+  build_nft >"$DIR/net.nft.new"
+  nft -c -f "$DIR/net.nft.new" || { rm -f "$DIR/net.nft.new"; return 1; }
+  mv -f "$DIR/net.nft.new" "$DIR/net.nft"
+  nft -f "$DIR/net.nft"
+}
+
+# ── iptables and ipset ──────────────────────────────────────────────
+ipt_nat() { # the eleven words of a NAT file, then its name
+  local chain=$1 proto=$3 dport=$4 to=$5 tport=$6 iface=$7 src=$8 daddr=$9 slist=${10} dlist=${11} key=${12} r
+  if [[ $chain == dstnat ]]; then r="-A SF-NAT-PRE"; [[ $iface != - ]] && r+=" -i $iface"; else r="-A SF-NAT-POST"; [[ $iface != - ]] && r+=" -o $iface"; fi
+  [[ $src != - ]] && r+=" -s $src"
+  [[ $daddr != - ]] && r+=" -d $daddr"
+  [[ $slist != - ]] && r+=" -m set --match-set ${slist}_v4 src"
+  [[ $dlist != - ]] && r+=" -m set --match-set ${dlist}_v4 dst"
+  [[ $proto != - ]] && r+=" -p $proto"
+  [[ $dport != - ]] && r+=" --dport ${dport/-/:}"           # iptables writes a range 8000:8100
+  r+=" -m comment --comment sf-nat-$key"
+  if [[ $chain == dstnat ]]; then r+=" -j DNAT --to-destination $to"; else r+=" -j SNAT --to-source $to"; fi
+  [[ $tport != - ]] && r+=":$tport"
+  echo "$r"
+}
+ipt_drop() { # family, the six words of a drop file, then its name
+  local fam=$1 hook=$2 dir=$3 list=$4 proto=$5 port=$6 iface=$7 key=$8 r
+  if [[ $hook == forward ]]; then r="-A SF-LIST-FWD"; else r="-A SF-LIST-IN"; fi
+  [[ $iface != - ]] && r+=" -i $iface"
+  r+=" -m set --match-set ${list}_v$fam $dir"
+  [[ $proto != - ]] && r+=" -p $proto"
+  if [[ $port != - && $hook == forward ]]; then r+=" -m conntrack --ctorigdstport ${port/-/:} --ctdir ORIGINAL"
+  elif [[ $port != - ]]; then r+=" --dport ${port/-/:}"; fi
+  echo "$r -m comment --comment sf-list-$key -j DROP"
+}
+ipt_fam() { if [[ $1 == 6 ]]; then echo ip6tables; else echo iptables; fi; }
+ipt_jump() { # family table chain target: one jump at the top, made once
+  local t; t=$(ipt_fam "$1")
+  "$t" -t "$2" -C "$3" -j "$4" 2>/dev/null || "$t" -t "$2" -I "$3" 1 -j "$4"
+}
+load_ipt() {
+  local name line f a fam fams=(4) in
+  command -v ip6tables >/dev/null && fams=(4 6)
+  if [[ -n $(lists) ]]; then
+    command -v ipset >/dev/null || { echo "an address list needs ipset on a host without nftables, and it is not installed" >&2; return 1; }
+    while read -r name; do
+      [[ -n $name ]] || continue
+      printf 'create %s_v4 hash:net family inet -exist\ncreate %s_v6 hash:net family inet6 -exist\nflush %s_v4\nflush %s_v6\n' "$name" "$name" "$name" "$name"
+      while read -r line; do [[ -n $line ]] || continue; if [[ $line == *:* ]]; then echo "add ${name}_v6 $line -exist"; else echo "add ${name}_v4 $line -exist"; fi; done < <(entries "$name")
+    done < <(lists) | ipset restore || return 1
+  fi
+  {
+    printf '*nat\n:SF-NAT-PRE - [0:0]\n:SF-NAT-POST - [0:0]\n'
+    for f in "$NET"/nat/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; ipt_nat "${a[@]}" "${f##*/}"; done
+    echo COMMIT
+  } >"$DIR/net.ipt.new"
+  for fam in "${fams[@]}"; do
+    {
+      printf '*filter\n:SF-LIST-IN - [0:0]\n:SF-LIST-FWD - [0:0]\n'
+      for f in "$NET"/filter/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; ipt_drop "$fam" "${a[@]}" "${f##*/}"; done
+      echo COMMIT
+    } >"$DIR/net$fam.ipt.new"
+  done
+  # every part checked before any is loaded, so a refused rule changes nothing
+  iptables-restore --test --noflush <"$DIR/net.ipt.new" || return 1
+  for fam in "${fams[@]}"; do "$(ipt_fam "$fam")-restore" --test --noflush <"$DIR/net$fam.ipt.new" || return 1; done
+  iptables-restore --noflush <"$DIR/net.ipt.new" || return 1
+  ipt_jump 4 nat PREROUTING SF-NAT-PRE && ipt_jump 4 nat POSTROUTING SF-NAT-POST || return 1
+  for fam in "${fams[@]}"; do
+    "$(ipt_fam "$fam")-restore" --noflush <"$DIR/net$fam.ipt.new" || return 1
+    # Docker sends published ports through FORWARD before its own rules only by DOCKER-USER
+    in=FORWARD; "$(ipt_fam "$fam")" -S DOCKER-USER >/dev/null 2>&1 && in=DOCKER-USER
+    ipt_jump "$fam" filter INPUT SF-LIST-IN && ipt_jump "$fam" filter "$in" SF-LIST-FWD || return 1
+  done
+  rm -f "$DIR"/net*.ipt.new
+}
+
+# ── whether a rule or a list is in what is loaded now ───────────────
+live() { # nat KEY | list KEY | set NAME
+  case $(backend) in
+    nft)
+      if [[ $1 == set ]]; then nft list set inet "$TABLE" "$2_v4" >/dev/null 2>&1
+      else nft list table inet "$TABLE" 2>/dev/null | grep -qF "comment \"sf-$1-$2\""; fi ;;
+    iptables)
+      case $1 in
+        set) ipset list -n "$2_v4" >/dev/null 2>&1 ;;
+        nat) iptables -t nat -S SF-NAT-PRE 2>/dev/null | grep -qF "sf-nat-$2" || iptables -t nat -S SF-NAT-POST 2>/dev/null | grep -qF "sf-nat-$2" ;;
+        list) iptables -S 2>/dev/null | grep -qF "sf-list-$2" ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+}
+
+load() {
+  mkdir -p "$DIR"
+  case $(backend) in
+    nft) load_nft ;;
+    iptables) load_ipt ;;
+    *) has_any || return 0; echo "neither nft nor iptables is installed on this host" >&2; return 1 ;;
+  esac
+}
+
+cmd=${1:-}; [[ $# -gt 0 ]] && shift
+case $cmd in
+  backend) backend ;;
+  load) load ;;
+  live) live "$@" ;;
+  *) echo "usage: storageforge-netrules backend|load|live" >&2; exit 2 ;;
+esac
+"""
 
 # Uses act, try, later, durable, fw_tool, fw_arm, net_guard and net_is_ssh_path of the change script. No apostrophes: the
 # script text is checked for values that could end a quoted word.
@@ -372,173 +584,76 @@ t_net_bond() { local name=$1 ports=$2 mode=${3:-active-backup} address=$4 dhcp=$
   ok "bond $name"
 }
 
-# ── firewall NAT rules and address lists (nftables / iptables / ipset) ─
-nw_fw_dir() { echo "${SF_FW_DIR:-/etc/storageforge}"; }
-nw_nat_rebuild() {
-  local fwdir f chain action proto dport to_addr to_port iface src
-  fwdir=$(nw_fw_dir)
-  {
-    echo "table ip storageforge_nat {"
-    echo "  chain prerouting {"
-    echo "    type nat hook prerouting priority dstnat; policy accept;"
-    for f in "$fwdir"/nat/*; do
-      [[ -e $f ]] || continue
-      read -r chain action proto dport to_addr to_port iface src <"$f"
-      [[ $chain == dstnat ]] || continue
-      local rule="    "
-      [[ $iface != - ]] && rule+="iifname \"$iface\" "
-      [[ $src != - ]] && rule+="ip saddr $src "
-      [[ $proto != - ]] && rule+="$proto "
-      [[ $dport != - ]] && rule+="dport ${dport/:/-} "
-      rule+="dnat to $to_addr"
-      [[ $to_port != - ]] && rule+=":$to_port"
-      echo "$rule"
-    done
-    echo "  }"
-    echo "  chain postrouting {"
-    echo "    type nat hook postrouting priority srcnat; policy accept;"
-    for f in "$fwdir"/nat/*; do
-      [[ -e $f ]] || continue
-      read -r chain action proto dport to_addr to_port iface src <"$f"
-      [[ $chain == srcnat ]] || continue
-      local rule="    "
-      [[ $iface != - ]] && rule+="oifname \"$iface\" "
-      [[ $src != - ]] && rule+="ip saddr $src "
-      [[ $proto != - ]] && rule+="$proto "
-      [[ $dport != - ]] && rule+="dport ${dport/:/-} "
-      rule+="snat to $to_addr"
-      [[ $to_port != - ]] && rule+=":$to_port"
-      echo "$rule"
-    done
-    echo "  }"
-    echo "}"
-  } >"$fwdir/nat.nft.new"
-  nft -c -f "$fwdir/nat.nft.new" || { rm -f "$fwdir/nat.nft.new"; return 1; }
-  mv -f "$fwdir/nat.nft.new" "$fwdir/nat.nft"
-  { echo "table ip storageforge_nat {}"; echo "delete table ip storageforge_nat"; cat "$fwdir/nat.nft"; } | nft -f -
+# ── NAT rules, address lists and drops by address list ─────────────
+# Each is one file under /etc/storageforge/firewall/net that storageforge-netrules builds into the firewall whole. The timer
+# journals the way back as putting the file back or taking it away, then loading again: the other rules stay as they are.
+nw_tool() { # the program that builds them. A report uses a throwaway copy, as fw_tool does
+  fw_tool
+  [[ -n ${NW:-} ]] && return 0
+  local to
+  if ((APPLY)); then to=/usr/local/sbin/storageforge-netrules; else to=$(mktemp); fi
+  cat >"$to.new" <<'SF_NETRULES'
+@NETRULES@SF_NETRULES
+  chmod 0755 "$to.new"; mv -f "$to.new" "$to"
+  NW=$to
+}
+nw_net_dir() { echo "${SF_FW_DIR:-/etc/storageforge/firewall}/net"; }
+nw_key() { printf "%s" "$*" | sha256sum | cut -c1-12; }
+# nw_put KIND FILE WORDS ROLLBACK SAID: write a rule or entry, load, and journal taking it away again
+# the words go into a file and into the line the timer runs, so they are only what an address, a port or a name is made of
+nw_plain() { [[ $1 =~ ^[A-Za-z0-9_.:/@\ -]+$ ]] || { conflict "not a plain address, port or name: $1"; return 1; }; }
+nw_put() { local kind=$1 f=$2 words=$3 roll=$4 said=$5 key=${2##*/}
+  nw_plain "$words" || return 0
+  if [[ -r $f && $(<"$f") == "$words" ]] && "$NW" live "$kind" "$([[ $kind == set ]] && basename "$(dirname "$f")" || echo "$key")"; then ok "$said is in place"; return 0; fi
+  act "$said" || return 0
+  fw_arm "$roll" "rm -f $f; rmdir $(dirname "$f") 2>/dev/null; $NW load"
+  mkdir -p "$(dirname "$f")"; printf "%s\n" "$words" >"$f"
+  if "$NW" load; then durable "$f"; ok "$said is in place"
+  else rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null; conflict "the firewall refused $said, so it is taken out again"; fi
+}
+# nw_drop KIND FILE ROLLBACK SAID: take a rule or entry away, load, and journal putting it back
+nw_drop() { local f=$2 roll=$3 said=$4 words
+  [[ -e $f ]] || { ok "$said is not there"; return 0; }
+  act "take away $said" || return 0
+  words=$(<"$f")
+  nw_plain "$words" || return 0
+  fw_arm "$roll" "mkdir -p $(dirname "$f"); echo $words >$f; $NW load"
+  rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null
+  if "$NW" load; then durable "$(dirname "$f")"; ok "$said is gone"
+  else mkdir -p "$(dirname "$f")"; printf "%s\n" "$words" >"$f"; conflict "the firewall refused to load without $said, so it stays"; fi
 }
 
-t_fw_nat() {
-  local chain=$1 action=$2 proto=${3:--} dport=${4:--} to_addr=$5 to_port=${6:--} iface=${7:--} src=${8:--} state=${9:-present} roll=${10:-}
-  [[ -z $proto ]] && proto=-; [[ -z $dport ]] && dport=-; [[ -z $to_port ]] && to_port=-; [[ -z $iface ]] && iface=-; [[ -z $src ]] && src=-
-  local fwdir; fwdir=$(nw_fw_dir)
-  local key; key="nat-$(nw_tag "${chain}-${action}-${proto}-${dport}-${to_addr}-${to_port}-${iface}-${src}")"
-  local f="$fwdir/nat/$key"
-  if command -v nft >/dev/null; then
-    if [[ $state == absent ]]; then
-      [[ -e $f ]] || { ok "NAT rule $key already absent"; return 0; }
-      act "remove NAT rule $key" || return 0
-      fw_tool; cp -a "$f" "$f.bak-$STAMP"
-      fw_arm "$roll" "mv -f $f.bak-$STAMP $f; nft -f $fwdir/nat.nft"
-      rm -f "$f"; try nw_nat_rebuild || return 0
-      ok "NAT rule $key removed"; return 0
-    fi
-    local spec="$chain $action $proto $dport $to_addr $to_port $iface $src"
-    if [[ -r $f && $(cat "$f") == "$spec" ]] && nft list table ip storageforge_nat >/dev/null 2>&1; then
-      ok "NAT rule $key already present"; return 0
-    fi
-    act "add NAT rule $chain $action -> $to_addr" || return 0
-    fw_tool; install -d -m 0755 "$fwdir/nat"
-    fw_arm "$roll" "rm -f $f; nft delete table ip storageforge_nat 2>/dev/null || true"
-    printf "%s\n" "$spec" >"$f"
-    try nw_nat_rebuild || { rm -f "$f"; return 0; }
-    durable "$fwdir/nat.nft"; ok "NAT rule $key"
-  elif command -v iptables >/dev/null; then
-    local ic=PREROUTING it=DNAT to_dest="$to_addr" args=()
-    [[ $chain == srcnat ]] && { ic=POSTROUTING; it=SNAT; }
-    [[ $to_port != - ]] && to_dest+=":$to_port"
-    [[ $iface != - && $chain == dstnat ]] && args+=(-i "$iface")
-    [[ $iface != - && $chain == srcnat ]] && args+=(-o "$iface")
-    [[ $src != - ]] && args+=(-s "$src")
-    [[ $proto != - ]] && args+=(-p "$proto")
-    [[ $dport != - ]] && args+=(--dport "$dport")
-    args+=(-m comment --comment "$key" -j "$it" --to-destination "$to_dest")
-    [[ $it == SNAT ]] && args[${#args[@]}-2]=--to-source
-    if [[ $state == absent ]]; then
-      iptables -t nat -C "$ic" "${args[@]}" 2>/dev/null || { ok "NAT rule $key already absent"; return 0; }
-      act "remove iptables NAT rule $key" || return 0
-      fw_tool; fw_arm "$roll" "iptables -t nat -A $ic ${args[*]}"
-      try iptables -t nat -D "$ic" "${args[@]}" || return 0
-      ok "NAT rule $key removed"
-    else
-      iptables -t nat -C "$ic" "${args[@]}" 2>/dev/null && { ok "NAT rule $key already present"; return 0; }
-      act "add iptables NAT rule $key" || return 0
-      fw_tool; fw_arm "$roll" "iptables -t nat -D $ic ${args[*]}"
-      try iptables -t nat -A "$ic" "${args[@]}" || return 0
-      ok "NAT rule $key"
-    fi
-  else
-    conflict "neither nft nor iptables is installed on this host"
-  fi
+t_fw_nat() { local chain=$1 action=$2 proto=$3 dport=$4 to=$5 tport=$6 iface=$7 src=$8 daddr=$9 slist=${10} dlist=${11} state=${12:-present} roll=${13:-} v words said
+  for v in proto dport tport iface src daddr slist dlist; do [[ -n ${!v} ]] || printf -v "$v" "%s" -; done
+  [[ $chain == dstnat && $action == dst-nat || $chain == srcnat && $action == src-nat ]] || { conflict "chain $chain takes $([[ $chain == dstnat ]] && echo dst-nat || echo src-nat)"; return 0; }
+  [[ $dport == - && $tport == - || $proto == tcp || $proto == udp ]] || { conflict "a port needs the protocol tcp or udp"; return 0; }
+  dport=${dport/:/-}; tport=${tport/:/-}
+  words="$chain $action $proto $dport $to $tport $iface $src $daddr $slist $dlist"
+  said="NAT $chain$([[ $proto != - ]] && echo " $proto")$([[ $dport != - ]] && echo "/$dport")$([[ $src != - ]] && echo " from $src")$([[ $slist != - ]] && echo " from list $slist")$([[ $daddr != - ]] && echo " to $daddr")$([[ $dlist != - ]] && echo " to list $dlist") to $to$([[ $tport != - ]] && echo ":$tport")"
+  nw_tool
+  local f; f=$(nw_net_dir)/nat/$(nw_key "$words")
+  if [[ $state == absent ]]; then nw_drop nat "$f" "$roll" "$said"; else nw_put nat "$f" "$words" "$roll" "$said"; fi
 }
 
-nw_sets_rebuild() {
-  local fwdir d name fam
-  fwdir=$(nw_fw_dir)
-  {
-    echo "table inet storageforge_sets {"
-    for d in "$fwdir"/sets/*; do
-      [[ -d $d ]] || continue
-      name=$(basename "$d")
-      local v4=() v6=() line
-      while IFS= read -r line; do
-        [[ -n $line ]] || continue
-        if [[ $line == *:* ]]; then v6+=("$line"); else v4+=("$line"); fi
-      done < <(sort -u "$d"/* 2>/dev/null || true)
-      if ((${#v4[@]})); then
-        echo "  set ${name}_v4 { type ipv4_addr; flags interval; elements = { $(IFS=,; echo "${v4[*]}" | sed "s/,/, /g") }; }"
-      fi
-      if ((${#v6[@]})); then
-        echo "  set ${name}_v6 { type ipv6_addr; flags interval; elements = { $(IFS=,; echo "${v6[*]}" | sed "s/,/, /g") }; }"
-      fi
-    done
-    echo "}"
-  } >"$fwdir/sets.nft.new"
-  nft -c -f "$fwdir/sets.nft.new" || { rm -f "$fwdir/sets.nft.new"; return 1; }
-  mv -f "$fwdir/sets.nft.new" "$fwdir/sets.nft"
-  { echo "table inet storageforge_sets {}"; echo "delete table inet storageforge_sets"; cat "$fwdir/sets.nft"; } | nft -f -
+t_fw_set() { local name=$1 addr=$2 state=${3:-present} roll=${4:-} f
+  [[ $name =~ ^[A-Za-z][A-Za-z0-9_-]{0,27}$ ]] || { conflict "an address list is named by a letter, then up to 27 letters, digits, _ or -"; return 0; }
+  nw_tool
+  f=$(nw_net_dir)/sets/$name/$(nw_key "$addr")
+  if [[ $state == absent ]]; then nw_drop set "$f" "$roll" "$addr in list $name"; else nw_put set "$f" "$addr" "$roll" "$addr in list $name"; fi
 }
 
-t_fw_set() {
-  local name=$1 addr=$2 state=${3:-present}
-  [[ $name =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { conflict "address-list name must be 1..32 letters, digits, _ or -"; return 0; }
-  local fwdir; fwdir=$(nw_fw_dir)
-  local key; key=$(nw_tag "$addr")
-  local f="$fwdir/sets/$name/$key"
-  if command -v nft >/dev/null; then
-    if [[ $state == absent ]]; then
-      [[ -e $f ]] || { ok "$addr already absent from $name"; return 0; }
-      act "remove $addr from address list $name" || return 0
-      rm -f "$f"; try nw_sets_rebuild || return 0
-      ok "removed $addr from $name"; return 0
-    fi
-    if [[ -r $f && $(cat "$f") == "$addr" ]] && nft list table inet storageforge_sets >/dev/null 2>&1; then
-      ok "$addr already in $name"; return 0
-    fi
-    act "add $addr to address list $name" || return 0
-    install -d -m 0755 "$fwdir/sets/$name"
-    printf "%s\n" "$addr" >"$f"
-    try nw_sets_rebuild || { rm -f "$f"; return 0; }
-    durable "$fwdir/sets.nft"; ok "$addr in $name"
-  elif command -v ipset >/dev/null; then
-    local fam=inet; [[ $addr == *:* ]] && fam=inet6
-    if [[ $state == absent ]]; then
-      ipset test "$name" "$addr" 2>/dev/null || { ok "$addr already absent from $name"; return 0; }
-      act "remove $addr from ipset $name" || return 0
-      try ipset del "$name" "$addr" || return 0
-      ok "removed $addr from $name"
-    else
-      ipset test "$name" "$addr" 2>/dev/null && { ok "$addr already in $name"; return 0; }
-      act "add $addr to ipset $name" || return 0
-      ipset create "$name" hash:net family "$fam" -exist || { conflict "ipset create failed for $name"; return 0; }
-      try ipset add "$name" "$addr" -exist || return 0
-      ok "$addr in $name"
-    fi
-  else
-    conflict "neither nft nor ipset is installed on this host"
-  fi
+t_fw_list() { local hook=$1 dir=$2 name=$3 proto=$4 port=$5 iface=$6 state=${7:-present} roll=${8:-} v words f said
+  for v in proto port iface; do [[ -n ${!v} ]] || printf -v "$v" "%s" -; done
+  [[ $name =~ ^[A-Za-z][A-Za-z0-9_-]{0,27}$ ]] || { conflict "an address list is named by a letter, then up to 27 letters, digits, _ or -"; return 0; }
+  [[ $port == - || $proto == tcp || $proto == udp ]] || { conflict "a port needs the protocol tcp or udp"; return 0; }
+  port=${port/:/-}
+  words="$hook $dir $name $proto $port $iface"
+  nw_tool
+  f=$(nw_net_dir)/filter/$(nw_key "$words")
+  said="a drop of $hook traffic $([[ $dir == src ]] && echo from || echo to) list $name$([[ $proto != - ]] && echo " ($proto$([[ $port != - ]] && echo "/$port"))")$([[ $iface != - ]] && echo " on $iface")"
+  if [[ $state == absent ]]; then nw_drop list "$f" "$roll" "$said"; else nw_put list "$f" "$words" "$roll" "$said"; fi
 }
-"""
+""".replace('@NETRULES@', NETRULES)
 
 
 # ── checks against the index ────────────────────────────────────────
@@ -678,6 +793,26 @@ def _ansible(fn: str, args: tuple):
     return render
 
 
+def _ansible_net(fn: str, args: tuple):
+    """The netrules program as a file of its own, then the same step function the script runs. A rollback timer needs the
+    storageforge-fwrules program, so a playbook refuses one instead of dropping it."""
+    def render(t):
+        q = shlex.quote
+        call = ' '.join(q(w) for w in changes.words_of(t['params'], args))
+        head = ('set -u; APPLY=1; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }\n'
+                'act() { echo "changed: $*"; }; durable() { sync; }\n'
+                'fw_arm() { [[ -n $1 ]] || return 0; conflict "a rollback timer is not available from an Ansible export: leave the rollback empty"; }\n'
+                'nw_tool() { NW=/usr/local/sbin/storageforge-netrules; }\n')
+        body = changes.bash_fn(BASH, 'nw_net_dir', 'nw_key', 'nw_plain', 'nw_put', 'nw_drop', fn)
+        return [{'name': 'storageforge-netrules', 'ansible.builtin.copy': {'dest': '/usr/local/sbin/storageforge-netrules', 'mode': '0755', 'content': NETRULES}},
+                changes.shell_task(t, head + body + f'{fn} {call}\n')]
+    return render
+
+
+def _reg_net(kind, spec, args, title_of, check_of):
+    changes.register(kind, spec, args, title_of, check_of, _ansible_net('t_' + kind.replace('-', '_'), args))
+
+
 def _reg(kind, spec, args, title_of, check_of):
     changes.register(kind, spec, args, title_of, check_of, _ansible('t_' + kind.replace('-', '_'), args))
 
@@ -702,34 +837,85 @@ _reg('net-route', {'group': 'Network', 'label': 'Add or remove a route', 'fields
     ('dst', 'via', 'iface', 'metric', 'state', 'rollback'),
     lambda p: f'{"Remove the route" if p["state"] == "absent" else "Route"} {p["dst"]} via {p["via"]}' + (f' on {p["iface"]}' if p['iface'] else ''), _check_net_route)
 
+PORT = re.compile(r'\d{1,5}([-:]\d{1,5})?')
+
+
+def _port_ok(v: str) -> bool:
+    if not PORT.fullmatch(v):
+        return False
+    lo, _, hi = v.replace(':', '-').partition('-')
+    return 0 < int(lo) <= 65535 and (not hi or int(lo) <= int(hi) <= 65535)
+
+
+def _list_names(p, where, *keys):
+    for k in keys:
+        if p.get(k) and not LIST_NAME.fullmatch(p[k]):
+            raise ValueError(f'{where}: an address list is named by a letter, then up to 27 letters, digits, _ or -: {p[k]!r} is not')
+
+
+def _validate_fw_nat(p, where):
+    """What the script would refuse, refused when the plan is saved: a port needs tcp or udp, and the action follows the chain."""
+    _list_names(p, where, 'src_list', 'dst_list')
+    want = {'dstnat': 'dst-nat', 'srcnat': 'src-nat'}[p['chain']]
+    if p['action'] != want:
+        raise ValueError(f'{where}: chain {p["chain"]} takes the action {want}')
+    for k in ('dport', 'to_port'):
+        if p[k] and not _port_ok(p[k]):
+            raise ValueError(f'{where}: {p[k]!r} is not a port or a range of ports')
+    if (p['dport'] or p['to_port']) and p['proto'] not in ('tcp', 'udp'):
+        raise ValueError(f'{where}: a port needs the protocol tcp or udp')
+    for k in ('to_addr', 'source', 'dst_addr'):
+        a = _ip(p[k]) if p[k] else None
+        if p[k] and (a is None or a.version != 4):
+            raise ValueError(f'{where}: {p[k]} is not an IPv4 address or network (NAT here is IPv4 only)')
+    if '/' in p['to_addr']:
+        raise ValueError(f'{where}: NAT goes to one address, not a network')
+
+
+def _validate_fw_list(p, where):
+    _list_names(p, where, 'list_name')
+    if p['port'] and not _port_ok(p['port']):
+        raise ValueError(f'{where}: {p["port"]!r} is not a port or a range of ports')
+    if p['port'] and p['proto'] not in ('tcp', 'udp'):
+        raise ValueError(f'{where}: a port needs the protocol tcp or udp')
+
+
+def _entry_ok(v: str) -> bool:
+    a, _, b = v.partition('-')
+    if not b:
+        return _ip(v) is not None
+    try:
+        lo, hi = ipaddress.ip_address(a), ipaddress.ip_address(b)
+    except ValueError:
+        return False
+    return lo.version == hi.version and lo <= hi
+
+
+def _validate_fw_set(p, where):
+    _list_names(p, where, 'list_name')
+    if not _entry_ok(p['address']):
+        raise ValueError(f'{where}: {p["address"]} is not an address, a network or a range of addresses')
+
+
 def _check_fw_nat(conn, c, h, p, say):
-    a = _ip(p['to_addr'])
-    if not a or '/' in p['to_addr']:
-        say('crit', f'{p["to_addr"]} is not a destination IP address')
-        return
-    if a.version != 4:
-        say('crit', 'fw-nat currently supports IPv4 addresses only')
-        return
     if p.get('iface'):
         _check_iface(conn, h, p['iface'], say)
-    if p.get('source') and not _ip(p['source']):
-        say('crit', f'{p["source"]} is not a valid source IP or CIDR')
-        return
-    for fld in ('dport', 'to_port'):
-        val = str(p.get(fld) or '').strip()
-        if val and not re.fullmatch(r'\d{1,5}([-:]\d{1,5})?', val):
-            say('crit', f'{val} is not a valid port or range for {fld}')
-            return
+    if p['chain'] == 'dstnat' and not (p['dport'] or p['source'] or p['dst_addr'] or p['src_list'] or p['dst_list'] or p['iface']):
+        say('warn', f'this sends everything that reaches the host to {p["to_addr"]}, SSH too: give it a port, an address or an interface')
     if not p.get('rollback'):
-        say('note', 'consider setting a rollback timer when changing NAT rules on a gateway')
+        say('note', 'a NAT rule on the path StorageForge comes in on can cut it off: consider a rollback timer')
+
+
+def _check_fw_list(conn, c, h, p, say):
+    if p.get('iface'):
+        _check_iface(conn, h, p['iface'], say)
+    if not p.get('rollback'):
+        say('note', 'if an address StorageForge comes from is on the list, this cuts it off: consider a rollback timer')
 
 
 def _check_fw_set(conn, c, h, p, say):
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', p.get('list_name') or ''):
-        say('crit', 'address-list name must be 1–32 letters, digits, _ or -')
-        return
-    if not _ip(p.get('address') or ''):
-        say('crit', f'{p.get("address")} is not a valid IP address or CIDR')
+    if not p.get('rollback'):
+        say('note', 'an entry on a list that a drop uses can cut StorageForge off: consider a rollback timer')
 
 
 _reg('net-dhcp', {'group': 'Network', 'label': 'DHCP on an interface', 'fields': [
@@ -738,28 +924,54 @@ _reg('net-dhcp', {'group': 'Network', 'label': 'DHCP on an interface', 'fields':
     'help': 'The address can change, so the interface StorageForge comes in on needs a rollback timer. With systemd-networkd, on for one family sets DHCP= to that family only.'},
     ('iface', 'family', 'state', 'rollback'), lambda p: f'DHCP {p["state"]} for {p["family"]} on {p["iface"]}', _check_net_dhcp)
 
-_reg('fw-nat', {'group': 'Network', 'label': 'Add or remove a NAT rule', 'fields': [
+NAT_ARGS = ('chain', 'action', 'proto', 'dport', 'to_addr', 'to_port', 'iface', 'source', 'dst_addr', 'src_list', 'dst_list', 'state', 'rollback')
+_reg_net('fw-nat', {'group': 'Network', 'label': 'Add or remove a NAT rule', 'fields': [
     F('chain', 'choice', 'Chain', options=['dstnat', 'srcnat'], default='dstnat'),
-    F('action', 'choice', 'Action', options=['dst-nat', 'src-nat'], default='dst-nat'),
-    F('proto', 'choice', 'Protocol', options=['tcp', 'udp'], default='tcp'),
-    F('dport', 'word', 'Outside port', placeholder='443'),
-    F('to_addr', 'cidr', 'To IP address', required=True, placeholder='10.42.0.20'),
-    F('to_port', 'word', 'To port', placeholder='443'),
-    F('iface', 'iface', 'Interface'),
-    F('source', 'cidr', 'Source CIDR', placeholder='optional'),
+    F('action', 'choice', 'Action (dst-nat in dstnat, src-nat in srcnat)', options=['dst-nat', 'src-nat'], default='dst-nat'),
+    F('proto', 'choice', 'Protocol (none: every protocol, no port)', options=['tcp', 'udp', ''], default='tcp'),
+    F('dport', 'port', 'Port or range it matches (the outside port of a forward)', placeholder='443'),
+    F('to_addr', 'ipv4', 'To IPv4 address', required=True, placeholder='10.42.0.20'),
+    F('to_port', 'port', 'To port or range', placeholder='443'),
+    F('iface', 'iface', 'In interface (dstnat) or out interface (srcnat)'),
+    F('source', 'cidr', 'Only from this address or network', placeholder='optional'),
+    F('dst_addr', 'cidr', 'Only to this address or network', placeholder='203.0.113.5'),
+    F('src_list', 'word', 'Only from addresses on this list'),
+    F('dst_list', 'word', 'Only to addresses on this list'),
     STATE, ROLLBACK],
-    'help': 'Configures a persistent DNAT port forward or SNAT rule in nftables (table ip storageforge_nat) or iptables.'},
-    ('chain', 'action', 'proto', 'dport', 'to_addr', 'to_port', 'iface', 'source', 'state', 'rollback'),
-    lambda p: f'{"Remove" if p["state"] == "absent" else "NAT"} {p["chain"]} {p["proto"]}/{p["dport"] or "*"} -> {p["to_addr"]}' + (f':{p["to_port"]}' if p.get('to_port') else ''),
+    'help': 'IPv4, in nftables (table inet storageforge_net) or iptables (chains SF-NAT-PRE and SF-NAT-POST). Kept in a file of its own under '
+            '/etc/storageforge/firewall/net and loaded again at boot, so removing it takes away only this rule.'},
+    NAT_ARGS,
+    lambda p: f'{"Remove NAT" if p["state"] == "absent" else "NAT"} {p["chain"]} {p["proto"] or "any"}/{p["dport"] or "*"}' + (f' to {p["dst_addr"]}' if p.get('dst_addr') else '')
+              + f' -> {p["to_addr"]}' + (f':{p["to_port"]}' if p.get('to_port') else ''),
     _check_fw_nat)
+changes.VALIDATE['fw-nat'] = _validate_fw_nat
 
-_reg('fw-set', {'group': 'Network', 'label': 'Add or remove an address-list entry', 'fields': [
+_reg_net('fw-set', {'group': 'Network', 'label': 'Add or remove an address-list entry', 'fields': [
     F('list_name', 'word', 'Address list name', required=True, placeholder='mgmt-lan'),
-    F('address', 'cidr', 'Address or CIDR', required=True, placeholder='10.42.0.0/24'),
-    STATE],
-    'help': 'Maintains named IPv4/IPv6 sets in nftables (table inet storageforge_sets) or ipset.'},
-    ('list_name', 'address', 'state'),
+    F('address', 'netentry', 'Address, network or range', required=True, placeholder='10.42.0.0/24'),
+    STATE, ROLLBACK],
+    'help': 'The list is an IPv4 and an IPv6 set (name_v4, name_v6) in nftables table inet storageforge_net, or in ipset. A NAT rule or a drop '
+            'by address list uses it; overlapping entries are merged. Loaded again at boot.'},
+    ('list_name', 'address', 'state', 'rollback'),
     lambda p: f'{"Remove" if p["state"] == "absent" else "Add"} {p["address"]} {"from" if p["state"] == "absent" else "to"} list {p["list_name"]}',
     _check_fw_set)
+changes.VALIDATE['fw-set'] = _validate_fw_set
+
+LIST_ARGS = ('hook', 'direction', 'list_name', 'proto', 'port', 'iface', 'state', 'rollback')
+_reg_net('fw-list', {'group': 'Network', 'label': 'Drop traffic from or to an address list', 'fields': [
+    F('list_name', 'word', 'Address list', required=True, placeholder='blocked'),
+    F('direction', 'choice', 'Addresses on the list are', options=['src', 'dst'], default='src'),
+    F('hook', 'choice', 'Traffic', options=['input', 'forward'], default='input'),
+    F('proto', 'choice', 'Protocol (none: every protocol)', options=['', 'tcp', 'udp'], default=''),
+    F('port', 'port', 'Port or range', placeholder='22'),
+    F('iface', 'iface', 'Only coming in on this interface'),
+    STATE, ROLLBACK],
+    'help': 'A drop in nftables table inet storageforge_net, before the rules of fw-rule, or in iptables chains SF-LIST-IN and SF-LIST-FWD '
+            '(DOCKER-USER where Docker runs). Forward matches the port a container was published on. Loaded again at boot.'},
+    LIST_ARGS,
+    lambda p: f'{"Remove the drop" if p["state"] == "absent" else "Drop"} {p["hook"]} {"from" if p["direction"] == "src" else "to"} list {p["list_name"]}'
+              + (f' {p["proto"]}/{p["port"]}' if p.get('port') else (f' {p["proto"]}' if p.get('proto') else '')),
+    _check_fw_list)
+changes.VALIDATE['fw-list'] = _validate_fw_list
 
 changes.EXTRA_BASH.append(BASH)

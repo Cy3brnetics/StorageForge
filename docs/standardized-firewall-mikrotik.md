@@ -32,8 +32,10 @@ MikroTik RouterOS provides one of the most mature, intuitive, and granular netwo
     [in-interface=<iface>] [out-interface=<iface>] \
     [src-address-list=<name>] [dst-address-list=<name>] \
     [connection-state=<new|established|related|invalid>] \
-    [comment="<label>"] [rollback=<minutes>]
+    [comment="<label>"] [disabled=yes] [rollback=<minutes>]
 ```
+
+`disabled=yes` keeps a rule written and unused, as RouterOS does: the RouterOS target writes it, every other target leaves the line out with a note, and it is not staged on a Linux host. The same goes for NAT rules and address-list entries.
 
 ### 2.2 NAT Rules (`/ip firewall nat`)
 ```text
@@ -43,12 +45,13 @@ MikroTik RouterOS provides one of the most mature, intuitive, and granular netwo
     [src-address=<cidr>] [dst-address=<cidr>] \
     [dst-port=<port>] \
     [to-addresses=<ip>] [to-ports=<port>] \
-    [comment="<label>"] [rollback=<minutes>]
+    [src-address-list=<name>] [dst-address-list=<name>] \
+    [comment="<label>"] [disabled=yes] [rollback=<minutes>]
 ```
 
 ### 2.3 Address Lists & Sets (`/ip firewall address-list`)
 ```text
-/ip firewall address-list add list=<name> address=<cidr|range|ip> [comment="<label>"]
+/ip firewall address-list add list=<name> address=<cidr|range|ip> [comment="<label>"] [disabled=yes]
 ```
 
 ### 2.4 Structured JSON Representation (API / Plan Steps)
@@ -192,19 +195,21 @@ Destination NAT (port-forwarding to internal servers/containers) follows the sam
 
 ### Backend Compilations:
 - **MikroTik RouterOS**: Direct execution.
-- **Linux `nftables`**:
+- **Linux `nftables`** (the `fw-nat` plan step: one file per rule under `/etc/storageforge/firewall/net`, built whole by `storageforge-netrules`):
   ```nft
-  table inet storageforge_nat {
+  table inet storageforge_net {
       chain prerouting {
           type nat hook prerouting priority dstnat; policy accept;
-          iifname "wan" tcp dport 443 dnat to 10.77.20.80:443 comment "sf-nat-dmz-web"
+          iifname "wan" tcp dport 443 dnat ip to 10.77.20.80:443 comment "sf-nat-3f2a9c41d0b7"
       }
   }
   ```
-- **Linux `iptables`**:
+  The comment names the rule's file. A rule without a port matches every protocol (`meta l4proto` when a protocol is given), and an address list is a set in the same table, so `src-address-list=admins` is `ip saddr @admins_v4`.
+- **Linux `iptables`** (the same step on a host without nftables, through `iptables-restore --noflush`):
   ```bash
-  iptables -t nat -A PREROUTING -i wan -p tcp --dport 443 -j DNAT --to-destination 10.77.20.80:443 -m comment --comment "sf-nat-dmz-web"
+  -A SF-NAT-PRE -i wan -p tcp --dport 443 -m comment --comment sf-nat-3f2a9c41d0b7 -j DNAT --to-destination 10.77.20.80:443
   ```
+  `SF-NAT-PRE` is jumped to from `PREROUTING`; a port range is written `8000:8100`, and an address list is an ipset `admins_v4`.
 - **OpenWrt UCI**:
   ```uci
   config redirect

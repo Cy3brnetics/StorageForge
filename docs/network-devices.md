@@ -97,7 +97,31 @@ Under **Compose**, on a device: **Report**, then **Apply**.
 
 Tick **I will confirm it myself** to look around first. The timer is 60 seconds to an hour, and defaults to 3 minutes. A RouterOS rollback reboots the router, so allow for that.
 
-**A Linux host** doesn't go this way. Its plain firewall rules become `fw-rule` steps in **Changes**, with their checks, signed deploy and rollback.
+**A Linux host** doesn't go this way. What the language says becomes plan steps in **Changes**, with their checks, signed deploy and rollback timer. A statement becomes the steps that say all of it, or none: one that says more than its step can (a NAT rule with `out-interface` in `dstnat`, a route with `routing-table=vpn`, a `dhcp-client` with `add-default-route=no`, a bridge with VLAN filtering, a `!` match) is not staged in part. It is listed as not staged, with the reason, and so is anything on an interface that was left out.
+
+| Statement | Plan step |
+| :--- | :--- |
+| Filter accept, drop or reject with `protocol` and `dst-port` | `fw-rule`, one per port in a list |
+| Filter drop or reject by `src-address-list` or `dst-address-list` | `fw-list`, a drop by address list. An accept by list is not staged |
+| NAT `dst-nat` in `dstnat`, `src-nat` in `srcnat` | `fw-nat`, IPv4, keeping `dst-address` and the address lists. A NAT rule without a port matches every protocol. Masquerade and redirect are not staged |
+| Address list entry, including a range such as `10.0.0.1-10.0.0.9` | `fw-set` |
+| Bridge, with its `bridge port` lines | `net-bridge`, ports included; an MTU becomes `net-mtu` |
+| VLAN | `net-vlan`, which names it `<interface>.<id>`: write `name=eth0.20` to stage it |
+| Bond, address, route in the main table, DHCP client, WireGuard peer | `net-bond`, `net-address`, `net-route`, `net-dhcp`, `wg-peer` |
+
+`disabled=yes` on a filter, NAT or address-list line is RouterOS's own: the router keeps the rule and doesn't use it. Every other target leaves the line out and says so, and it is not staged.
+
+`fw-nat`, `fw-set` and `fw-list` keep one file per rule or entry under `/etc/storageforge/firewall/net`. A program the script installs, `storageforge-netrules`, builds them whole into nftables `table inet storageforge_net` (an IPv4 and an IPv6 set per list, overlapping entries merged, the drops ahead of `fw-rule`'s) or, without nftables, into iptables chains `SF-NAT-PRE`, `SF-NAT-POST`, `SF-LIST-IN` and `SF-LIST-FWD` with ipset sets. A forward drop matches the port a container was published on. Taking a rule away takes away that file and loads again, so the others stay; the rollback timer only puts a file back or takes one away; and `storageforge-fwrules boot` loads them again after a reboot. nftables NAT in an `inet` table needs Linux 5.2 or later.
+
+### The WinBox view
+
+`/manage#/winbox/firewall?host=<name>` shows a machine's interfaces, addresses, routes and firewall as tables, and stages what you add as lines of the language. **Stage in Changes** (a Linux host, needs `plans.edit`) and **Check & Apply** (a device, needs `devices.apply`) send the draft once, when clicked, and the drawer shows that answer; moving between tabs or refreshing sends nothing, and another machine closes it. The **Network Map** entry needs `map.view`, as the map's own requests do.
+
+**Clone** and **Override** copy a live rule into the form in the language's names: `FORWARD` and `DOCKER-USER` are `forward`, `prerouting` is `dstnat`, a jump keeps its target, and an nftables set is an address list. A value the form doesn't list is kept and marked live. **Override** is the opposite verdict at the top of the same chain, so it is offered only for accept, drop and reject. A rule that matches a list of addresses or interfaces can't be copied into one line, and says so.
+
+On **Connections / Exposure**, **Drop** writes a forward rule for a container's published port, which an input rule can't stop. **Only &lt;LAN&gt;** accepts the private networks the machine has an address in, then drops everyone else.
+
+**Hits** shows what the backend counted: an nftables rule with a `counter`, and RouterOS's bytes and packets. With no counted rule there is no Hits column. RX and TX are the rates between the last two readings of a device with traffic monitoring on, not a live feed, and say when they were read.
 
 ## The network scanner
 

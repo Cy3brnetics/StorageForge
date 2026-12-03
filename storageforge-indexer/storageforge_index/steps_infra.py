@@ -300,7 +300,9 @@ case $cmd in
   remove) remove "$@"; forget "$1" ;;
   boot) # after a reboot: nftables and iptables forget what is not in their own files
     for f in "$DIR"/rules/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; ensure "${a[@]}"; done
-    load_fences ;;
+    load_fences
+    # NAT rules, address lists and drops by address list (steps_network.py) come back from their own files too
+    if [[ -x /usr/local/sbin/storageforge-netrules ]]; then /usr/local/sbin/storageforge-netrules load; fi ;;
   fence-has) [[ -r $DIR/fences/$1 ]] && [[ $(cat "$DIR/fences/$1") == "$1 $2 $3 $4" ]] && nft list table inet "$SHARES" >/dev/null 2>&1 ;;
   fence-set) mkdir -p "$DIR/fences"; printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >"$DIR/fences/$1"; write_fences ;;
   fence-del) rm -f "$DIR/fences/$1"; drop_fences_if_empty || write_fences ;;

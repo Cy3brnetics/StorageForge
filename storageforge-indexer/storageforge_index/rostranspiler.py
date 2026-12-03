@@ -193,13 +193,13 @@ def _pos(v):
 
 
 FILTER_ATTRS = {'chain': _name, 'action': _oneof(*sorted(ACTIONS)), 'protocol': _proto, 'src-address': _cidr, 'dst-address': _cidr, 'src-port': _ports, 'dst-port': _ports, 'in-interface': _name, 'out-interface': _name,
-                'src-address-list': _name, 'dst-address-list': _name, 'connection-state': _state, 'comment': _comment, 'jump-target': _name, 'log-prefix': _comment, 'place-before': _pos}
+                'src-address-list': _name, 'dst-address-list': _name, 'connection-state': _state, 'comment': _comment, 'jump-target': _name, 'log-prefix': _comment, 'place-before': _pos, 'disabled': _yesno}
 NAT_ATTRS = {'chain': _oneof('dstnat', 'srcnat'), 'action': _oneof(*sorted(NAT_ACTIONS)), 'protocol': _proto, 'src-address': _cidr, 'dst-address': _cidr, 'dst-port': _ports, 'in-interface': _name, 'out-interface': _name, 'to-addresses': _ip_ok, 'to-ports': _ports, 'comment': _comment,
-             'src-address-list': _name, 'dst-address-list': _name}
+             'src-address-list': _name, 'dst-address-list': _name, 'disabled': _yesno}
 SCHEMA = {
     ('ip', 'firewall', 'filter'): ('add', FILTER_ATTRS, ('chain', 'action')),
     ('ip', 'firewall', 'nat'): ('add', NAT_ATTRS, ('chain', 'action')),
-    ('ip', 'firewall', 'address-list'): ('add', {'list': _name, 'address': _entry, 'comment': _comment}, ('list', 'address')),
+    ('ip', 'firewall', 'address-list'): ('add', {'list': _name, 'address': _entry, 'comment': _comment, 'disabled': _yesno}, ('list', 'address')),
     ('interface', 'bridge'): ('add', {'name': _name, 'vlan-filtering': _yesno, 'comment': _comment, 'mtu': _int}, ('name',)),
     ('interface', 'bridge', 'port'): ('add', {'bridge': _name, 'interface': _name, 'pvid': _int}, ('bridge', 'interface')),
     ('interface', 'bridge', 'vlan'): ('add', {'bridge': _name, 'vlan-ids': _vlans, 'tagged': _names, 'untagged': _names}, ('bridge', 'vlan-ids')),
@@ -1046,10 +1046,19 @@ def to_networkmanager(stmts, **_) -> dict:
 EMITTERS = {'routeros': to_routeros, 'nftables': to_nftables, 'iptables': to_iptables, 'firewalld': to_firewalld, 'ufw': to_ufw, 'openwrt': to_openwrt, 'pfsense': to_pfsense, 'cisco': to_cisco, 'networkd': to_networkd, 'networkmanager': to_networkmanager}
 
 
+def disabled(s: Stmt) -> bool:
+    """A rule or list entry written with disabled=yes: RouterOS keeps it and does not use it, so every other target leaves it out."""
+    return s.get('disabled') in ('yes', 'true')
+
+
 def emit(stmts: list[Stmt], target: str, **options) -> dict:
     if target not in EMITTERS:
         raise DslError(f'no target {target!r}: one of ' + ', '.join(TARGETS))
-    return EMITTERS[target](stmts, **options)
+    if target == 'routeros':
+        return EMITTERS[target](stmts, **options)
+    out = EMITTERS[target]([s for s in stmts if not disabled(s)], **options)
+    out['notes'] = out['notes'] + [f'line {s.line} is disabled, so it is left out' for s in stmts if disabled(s)]
+    return out
 
 
 def compile_text(text: str, target: str, **options) -> dict:
@@ -1082,7 +1091,7 @@ def shadowed_notes(existing: list[dict] | None, stmts: list[Stmt]) -> list[str]:
             by_chain.setdefault(ch, []).append(r)
     notes = []
     for s in stmts:
-        if s.path != FILTER:
+        if s.path != FILTER or disabled(s):
             continue
         in_chain = by_chain.setdefault(s['chain'], [])
         pos = s.get('place-before')
@@ -1111,7 +1120,7 @@ def to_model_rules(stmts: list[Stmt], start: int = 0, existing: list[dict] | Non
             by_chain.setdefault(ch, []).append(r)
     order = max([start, *(r.get('order') or 0 for r in existing or [])])
     for s in stmts:
-        if s.path not in (FILTER, NAT):
+        if s.path not in (FILTER, NAT) or disabled(s):
             continue
         kw = dict(proto=None if s.get('protocol') in (None, 'any') else s['protocol'], comment=s.get('comment'), dports=fw_ports(s['dst-port']) or [] if s.get('dst-port') else [], saddr=s.get('src-address'), daddr=s.get('dst-address'), iif=s.get('in-interface'), oif=s.get('out-interface'), ct=s.get('connection-state'))
         if s.path == FILTER:

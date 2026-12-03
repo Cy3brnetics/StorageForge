@@ -77,6 +77,10 @@ def _nft_ports(v):
 
 
 def _nft_expr(rule: dict, expr: dict):
+    # an anonymous counter carries what the rule has matched since it was loaded: the WinBox view's Hits column. A named one is an object of its own
+    if isinstance(expr.get('counter'), dict):
+        rule['packets'], rule['bytes'] = expr['counter'].get('packets'), expr['counter'].get('bytes')
+        return
     if 'counter' in expr or 'log' in expr or 'limit' in expr:
         return
     for act in ACTIONS:

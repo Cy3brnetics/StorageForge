@@ -2,6 +2,9 @@
 /api/devices/changes/<id>/apply changes one, and only with a rollback timer already planted on it."""
 from __future__ import annotations
 
+import ipaddress
+import re
+
 from flask import jsonify, request
 from flask_login import current_user, login_required
 
@@ -44,53 +47,185 @@ def rostranspiler_target(device: dict | None, fw: dict) -> str:
     return 'nftables'
 
 
+# What each plan step can say, statement by statement. A statement with anything else in it is not staged at all: a step that
+# dropped dst-address or an address list would open more than the operator read in the preview and the what-if.
+FILTER_PLAIN = {'chain', 'action', 'protocol', 'dst-port', 'src-address', 'in-interface', 'comment', 'place-before'}
+FILTER_LIST = {'chain', 'action', 'protocol', 'dst-port', 'src-address-list', 'dst-address-list', 'in-interface', 'comment', 'place-before'}
+NAT_MODEL = {'chain', 'action', 'protocol', 'dst-port', 'to-addresses', 'to-ports', 'in-interface', 'out-interface', 'src-address', 'dst-address',
+             'src-address-list', 'dst-address-list', 'comment'}
+
+
+def _extra(s, allowed: set) -> str:
+    """What the statement says beyond what a step can, as the reason it is left, or '' when nothing."""
+    more = sorted(set(s.attrs) - allowed - {'disabled'})
+    return f'the plan step has no {", ".join(more)}' if more else ''
+
+
+def _negated(s) -> str:
+    bad = sorted(k for k, v in s.attrs.items() if str(v).startswith('!'))
+    return f'the plan step cannot match "not" ({", ".join(bad)})' if bad else ''
+
+
+def _v4(v: str) -> bool:
+    try:
+        return ipaddress.ip_network(v, strict=False).version == 4
+    except ValueError:
+        return False
+
+
+def _filter_tasks(s) -> tuple[list, str]:
+    action = {'accept': 'allow', 'drop': 'deny', 'reject': 'deny'}.get(s.get('action'))
+    if not action:
+        return [], f'a plan step allows or drops; action {s.get("action")} is not one of those'
+    if s['chain'] not in ('input', 'forward'):
+        return [], f'a plan step writes chain input or forward, not {s["chain"]}'
+    if s.get('place-before') not in (None, '0'):
+        return [], 'a plan step goes first or last in its chain: place-before other than 0 is not kept'
+    if s.get('protocol') not in (None, 'tcp', 'udp'):
+        return [], f'a plan step matches tcp or udp, not {s["protocol"]}'
+    why = _negated(s)
+    if why:
+        return [], why
+    ports = s['dst-port'].split(',') if s.get('dst-port') else []
+    if s.get('src-address-list') or s.get('dst-address-list'):
+        if s.get('src-address-list') and s.get('dst-address-list'):
+            return [], 'a drop by address list takes one list, source or destination'
+        why = _extra(s, FILTER_LIST)
+        if why:
+            return [], why
+        if action != 'deny':
+            return [], 'an address list is staged only in a drop: an accept by list would sit in a chain of its own and let nothing more in'
+        if ports and not s.get('protocol'):
+            return [], 'a port needs protocol=tcp or protocol=udp'
+        name, direction = (s['src-address-list'], 'src') if s.get('src-address-list') else (s['dst-address-list'], 'dst')
+        return [{'type': 'fw-list', 'params': {'list_name': name, 'direction': direction, 'hook': s['chain'], 'proto': s.get('protocol', ''), 'port': port,
+                                                'iface': s.get('in-interface', ''), 'state': 'present', 'rollback': '10'}} for port in ports or ['']], ''
+    why = _extra(s, FILTER_PLAIN)
+    if why:
+        return [], why
+    if not s.get('protocol') or not ports:
+        return [], 'fw-rule takes a protocol (tcp or udp) and a port'
+    if '-' in s.get('src-address', ''):
+        return [], 'fw-rule takes an address or a network, not a range'
+    # a step takes one port or range, so a list is several steps
+    return [{'type': 'fw-rule', 'params': {'hook': s['chain'], 'action': action, 'proto': s['protocol'], 'port': port, 'source': s.get('src-address', ''),
+                                           'iface': s.get('in-interface', ''), 'state': 'present'}} for port in ports], ''
+
+
+def _nat_tasks(s) -> tuple[list, str]:
+    if s.get('action') not in ('dst-nat', 'src-nat') or not s.get('to-addresses'):
+        return [], 'fw-nat takes dst-nat or src-nat to an address; masquerade and redirect are not plan steps'
+    ch = s.get('chain')
+    want = 'dstnat' if s['action'] == 'dst-nat' else 'srcnat'
+    if ch != want:
+        return [], f'{s["action"]} belongs in chain {want}'
+    why = _extra(s, NAT_MODEL) or _negated(s)
+    if why:
+        return [], why
+    if s.get('protocol') not in (None, 'any', 'tcp', 'udp'):
+        return [], f'fw-nat matches tcp, udp or every protocol, not {s["protocol"]}'
+    proto = '' if s.get('protocol') in (None, 'any') else s['protocol']
+    if (s.get('dst-port') or s.get('to-ports')) and not proto:
+        return [], 'a port needs protocol=tcp or protocol=udp'
+    if '-' in s['to-addresses'] or not _v4(s['to-addresses']):
+        return [], 'fw-nat goes to one IPv4 address'
+    for k in ('src-address', 'dst-address'):
+        if s.get(k) and ('-' in s[k] or not _v4(s[k])):
+            return [], f'fw-nat takes an IPv4 address or network in {k}'
+    iface = s.get('in-interface') if ch == 'dstnat' else s.get('out-interface')
+    other = s.get('out-interface') if ch == 'dstnat' else s.get('in-interface')
+    if other:
+        return [], f'fw-nat takes {"in-interface" if ch == "dstnat" else "out-interface"} in chain {ch}, not the other one'
+    ports = s['dst-port'].split(',') if s.get('dst-port') else ['']
+    return [{'type': 'fw-nat', 'params': {'chain': ch, 'action': s['action'], 'proto': proto, 'dport': port, 'to_addr': s['to-addresses'], 'to_port': s.get('to-ports', ''),
+                                          'iface': iface or '', 'source': s.get('src-address', ''), 'dst_addr': s.get('dst-address', ''), 'src_list': s.get('src-address-list', ''),
+                                          'dst_list': s.get('dst-address-list', ''), 'state': 'present', 'rollback': '10'}} for port in ports], ''
+
+
+def _mtu(name: str, s) -> list:
+    """An MTU on a new interface is a step of its own after the one that makes it."""
+    return [{'type': 'net-mtu', 'params': {'iface': name, 'mtu': s['mtu'], 'rollback': '10'}}] if s.get('mtu') else []
+
+
 def tasks_of(stmts: list) -> tuple[list, list]:
-    """What's expressible as the plan steps a Linux host deploys through: firewall rules, bridges, VLANs, bonds, addresses, routes,
-    DHCP clients and WireGuard peers, each with its own checks and rollback. The rest goes back in `left` to say so."""
+    """What's expressible as the plan steps a Linux host deploys through: firewall rules, NAT rules, address lists, bridges, VLANs,
+    bonds, addresses, routes, DHCP clients and WireGuard peers, each with its own checks and rollback. A statement that says more than
+    its step can is not staged in part: it goes back in `left`, with the reason, and so does one about an interface left out."""
     tasks, left = [], []
+    refused: set = set()                    # interfaces the draft makes that are not staged, so nothing is staged on them either
+    ports_of: dict = {}                     # bridge ports go into the bridge's own step
+    made = {s.get('name') for s in stmts if s.path == ('interface', 'bridge')}
     for s in stmts:
-        if s.path == rostranspiler.FILTER:
-            action = {'accept': 'allow', 'drop': 'deny', 'reject': 'deny'}.get(s.get('action'))
-            plain = action and s['chain'] in ('input', 'forward') and s.get('protocol') in ('tcp', 'udp') and s.get('dst-port') and not (set(s.attrs) - {'chain', 'action', 'protocol', 'dst-port', 'src-address', 'in-interface', 'comment', 'place-before'})
-            if plain and s.get('place-before') in (None, '0') and not str(s.get('src-address', '')).startswith('!') and not str(s.get('in-interface', '')).startswith('!') and '-' not in s.get('src-address', '') and not s['dst-port'].startswith('!'):
-                for port in s['dst-port'].split(','):       # a step takes one port or range, so a list is several steps
-                    tasks.append({'type': 'fw-rule', 'params': {'hook': s['chain'], 'action': action, 'proto': s['protocol'], 'port': port, 'source': s.get('src-address', ''), 'iface': s.get('in-interface', ''), 'state': 'present'}})
-                continue
-        elif s.path == rostranspiler.NAT and s.get('action') in ('dst-nat', 'src-nat') and s.get('to-addresses') and s.get('disabled') not in ('yes', 'true'):
-            ch = s.get('chain') or ('dstnat' if s.get('action') == 'dst-nat' else 'srcnat')
-            if ch in ('dstnat', 'srcnat'):
-                iface = s.get('in-interface') if ch == 'dstnat' else s.get('out-interface')
-                tasks.append({'type': 'fw-nat', 'params': {'chain': ch, 'action': s['action'], 'proto': s.get('protocol', 'tcp'), 'dport': str(s.get('dst-port') or ''), 'to_addr': s['to-addresses'], 'to_port': str(s.get('to-ports') or ''), 'iface': iface or '', 'source': s.get('src-address', ''), 'state': 'present', 'rollback': '10'}})
-                continue
-        elif s.path == rostranspiler.ALIST and s.get('list') and s.get('address') and s.get('disabled') not in ('yes', 'true'):
-            tasks.append({'type': 'fw-set', 'params': {'list_name': s['list'], 'address': s['address'], 'state': 'present'}})
-            continue
-        elif s.path == ('interface', 'bridge') and s.get('name'):
-            tasks.append({'type': 'net-bridge', 'params': {'name': s['name'], 'ports': '', 'address': '', 'rollback': '10'}})
-            continue
-        elif s.path == ('interface', 'vlan') and s.get('interface') and s.get('vlan-id'):
-            tasks.append({'type': 'net-vlan', 'params': {'parent': s['interface'], 'vlan_id': str(s['vlan-id']), 'address': '', 'rollback': '10'}})
-            continue
-        elif s.path == ('interface', 'bonding') and s.get('name') and s.get('slaves'):
-            tasks.append({'type': 'net-bond', 'params': {'name': s['name'], 'ports': s['slaves'], 'mode': s.get('mode', 'active-backup'), 'address': '', 'dhcp': False, 'rollback': '10'}})
-            continue
-        elif s.path in (('ip', 'address'), ('ipv6', 'address')) and s.get('interface') and s.get('address'):
-            tasks.append({'type': 'net-address', 'params': {'iface': s['interface'], 'address': s['address'], 'state': 'present', 'rollback': '10'}})
-            continue
-        elif s.path in (('ip', 'route'), ('ipv6', 'route')) and s.get('dst-address') and s.get('gateway'):
-            tasks.append({'type': 'net-route', 'params': {'dst': s['dst-address'], 'via': s['gateway'], 'iface': '', 'metric': str(s.get('distance') or ''), 'state': 'present', 'rollback': '10'}})
-            continue
-        elif s.path == ('ip', 'dhcp-client') and s.get('interface'):
-            state = 'off' if s.get('disabled') in ('yes', 'true') else 'on'
-            tasks.append({'type': 'net-dhcp', 'params': {'iface': s['interface'], 'family': 'ipv4', 'state': state, 'rollback': '10'}})
-            continue
-        elif s.path == ('interface', 'wireguard', 'peers') and s.get('interface') and s.get('public-key'):
+        if s.path == ('interface', 'bridge', 'port') and s['bridge'] in made and s.get('pvid') in (None, '1'):
+            ports_of.setdefault(s['bridge'], []).append(s['interface'])
+    for s in stmts:
+        got, why = [], ''
+        iface = s.get('interface') or s.get('in-interface') or s.get('out-interface')
+        if rostranspiler.disabled(s):
+            why = 'disabled, so not staged'
+        elif iface in refused:
+            why = f'{iface} is not staged, so nothing on it is'
+        elif s.path == rostranspiler.FILTER:
+            got, why = _filter_tasks(s)
+        elif s.path == rostranspiler.NAT:
+            got, why = _nat_tasks(s)
+        elif s.path == rostranspiler.ALIST:
+            got = [{'type': 'fw-set', 'params': {'list_name': s['list'], 'address': s['address'], 'state': 'present', 'rollback': '10'}}]
+        elif s.path == ('interface', 'bridge'):
+            if s.get('vlan-filtering') in ('yes', 'true'):
+                why = 'net-bridge makes a bridge without VLAN filtering'
+            else:
+                got = [{'type': 'net-bridge', 'params': {'name': s['name'], 'ports': ','.join(ports_of.get(s['name'], [])), 'address': '', 'rollback': '10'}}] + _mtu(s['name'], s)
+        elif s.path == ('interface', 'bridge', 'port'):
+            if s['bridge'] in refused:
+                why = f'{s["bridge"]} is not staged, so nothing on it is'
+            elif s['bridge'] in made and s.get('pvid') in (None, '1'):
+                continue                    # in the bridge's step
+            else:
+                why = 'a port with a VLAN id other than 1 is not a plan step' if s['bridge'] in made else f'a port goes into the step that makes its bridge, and {s["bridge"]} is not made here'
+        elif s.path == ('interface', 'vlan'):
+            name = f'{s["interface"]}.{s["vlan-id"]}'
+            if s['name'] != name or len(name) > 15:
+                why = f'net-vlan names the VLAN {name}: write name={name} to stage it' if len(name) <= 15 else f'net-vlan names the VLAN {name}, which is too long for an interface'
+            else:
+                got = [{'type': 'net-vlan', 'params': {'parent': s['interface'], 'vlan_id': str(s['vlan-id']), 'address': '', 'rollback': '10'}}] + _mtu(name, s)
+        elif s.path == ('interface', 'bonding'):
+            got = [{'type': 'net-bond', 'params': {'name': s['name'], 'ports': s['slaves'], 'mode': s.get('mode', 'active-backup'), 'address': '', 'dhcp': False, 'rollback': '10'}}] + _mtu(s['name'], s)
+        elif s.path in (('ip', 'address'), ('ipv6', 'address')):
+            got = [{'type': 'net-address', 'params': {'iface': s['interface'], 'address': s['address'], 'state': 'present', 'rollback': '10'}}]
+        elif s.path in (('ip', 'route'), ('ipv6', 'route')):
+            if s.get('routing-table') not in (None, 'main'):
+                why = f'net-route writes the main table, not {s["routing-table"]}'
+            else:
+                got = [{'type': 'net-route', 'params': {'dst': s['dst-address'], 'via': s['gateway'], 'iface': '', 'metric': str(s.get('distance') or ''), 'state': 'present', 'rollback': '10'}}]
+        elif s.path == ('ip', 'dhcp-client'):
+            if s.get('add-default-route') in ('no', 'false') or s.get('use-peer-dns') in ('no', 'false'):
+                why = 'net-dhcp takes the default route and the DNS servers DHCP gives: add-default-route=no and use-peer-dns=no are not plan steps'
+            else:
+                got = [{'type': 'net-dhcp', 'params': {'iface': s['interface'], 'family': 'ipv4', 'state': 'on', 'rollback': '10'}}]
+        elif s.path == ('interface', 'wireguard', 'peers'):
             ep = s.get('endpoint-address', '')
-            if ep and ':' not in ep and s.get('endpoint-port'):
-                ep = f'{ep}:{s["endpoint-port"]}'
-            tasks.append({'type': 'wg-peer', 'params': {'iface': s['interface'], 'pubkey': s['public-key'], 'allowed': s.get('allowed-address', ''), 'state': 'present', 'endpoint': ep, 'keepalive': str(s.get('persistent-keepalive') or '')}})
+            if ep and s.get('endpoint-port'):
+                ep = f'[{ep}]:{s["endpoint-port"]}' if ':' in ep else f'{ep}:{s["endpoint-port"]}'
+            keep = str(s.get('persistent-keepalive') or '')
+            keep = keep[:-1] if re.fullmatch(r'\d+s', keep) else keep
+            got = [{'type': 'wg-peer', 'params': {'iface': s['interface'], 'pubkey': s['public-key'], 'allowed': s.get('allowed-address', ''), 'state': 'present', 'endpoint': ep, 'keepalive': keep}}]
+        else:
+            why = 'no plan step writes this'
+        # a step that would not pass the plan's own checks is not staged: the statement says why
+        for t in got:
+            try:
+                changes.normalize({'name': 'dsl', 'tasks': [{**t, 'host': 'dsl'}]})
+            except ValueError as exc:
+                why = re.sub(r'^task 1 \(([^)]*)\): ', r'\1: ', str(exc))
+                got = []
+                break
+        if why:
+            left.append(f'{s.text()}  ({why})')
+            if s.path in (('interface', 'bridge'), ('interface', 'vlan'), ('interface', 'bonding')):
+                refused.add(s.get('name'))
             continue
-        left.append(s.text())
+        tasks += got
     return tasks, left
 
 
@@ -296,7 +431,7 @@ def register(web, ctx):
             raise ValueError('that is not a scanned Linux host: a device takes a report, from its own page')
         tasks, left = tasks_of(rostranspiler.parse(str(body.get('dsl') or '')))
         if not tasks:
-            return jsonify(ok=False, tasks=0, left=left, message='nothing here is a plain firewall rule with a port')
+            return jsonify(ok=False, tasks=0, left=left, message='nothing here is something a plan step writes: each line says why')
         for t in tasks:
             t['host'] = known
         name = f'Network: {known}'[:80]
