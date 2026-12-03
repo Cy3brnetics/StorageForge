@@ -220,6 +220,10 @@ MEDIUM = {
     'test_scheduler.Step5Tests',
     # reads every file in the repository
     'test_source_hygiene.SourceHygiene',
+    # node running a page's own script against a small DOM, its requests answered by the real routes (test_wave_keys)
+    'test_wave_keys.SshCaPage',
+    'test_wave_keys.GivenSecretWeb',
+    'test_wave_keys.SecretPolicy',
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

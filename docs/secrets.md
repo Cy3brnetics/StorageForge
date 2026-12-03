@@ -34,6 +34,8 @@ A secret you already have (a Tailscale auth key, a Cloudflare token) is stored w
 
 The policy options are the ones `vault secret-policy` takes: `--step`, `--for-host`, `--platform` and `--sensitive` (with the key enclave, each release takes a [step-up](security.md#key-enclave)). Without any, the secret is released for any named step or host.
 
+To change a stored secret's policy later, use **Policy…** on its row (the form holds the policy it has now; clear every field to take it off) or `vault secret-policy NAME` with the new options, or `--none`. The policy is sealed with the value, so the value is released once, under the policy it has, and sealed again under the new one: with the key enclave that release is in the audit log, and a sensitive secret takes a step-up first. How and when the secret was made, and when it was last rotated, stay as they were. The change is audited as `secret.policy` (`vault.secret_policy` from the command line).
+
 ## How a step gets it
 
 A step names the secret in its form (the `secret` field of `tailscale`, `netbird`, `openziti`, `cloudflare-tunnel`, `pangolin-site` and `secret-file`). When the plan is **applied** from StorageForge:
@@ -113,4 +115,4 @@ Secrets that existed before 0.5.9 (`vault secret-add`) are the same rows and wor
 | `vault secret-policy NAME [...]` | show or change what it may be released for |
 | `vault send-secret NAME --host HOST [--step S]` | write it to the host over SSH, for a script you run yourself |
 
-The routes are in the [API reference](api-reference.md): `GET /api/keys/secrets`, `POST /api/keys/secrets`, `GET` and `POST /api/keys/secrets/<name>/rotate`, `DELETE /api/keys/secrets/<name>`.
+The routes are in the [API reference](api-reference.md): `GET /api/keys/secrets`, `POST /api/keys/secrets`, `GET` and `POST /api/keys/secrets/<name>/rotate`, `PUT /api/keys/secrets/<name>/policy`, `DELETE /api/keys/secrets/<name>`.

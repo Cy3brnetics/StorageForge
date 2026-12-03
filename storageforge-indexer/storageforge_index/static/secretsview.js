@@ -54,6 +54,22 @@ function vsecRow(s, manage, apply) {
     if (got.value) vsecShowOnce(s.name, got.value, 'The new value of');
     loadSecrets(false);
   }), 'btn ghost sm'));
+  if (manage) li.append(button('Policy…', () => vsecDo(async () => {
+    const p = s.policy || { steps: [], hosts: [], platforms: [], sensitive: false };
+    const form = await formDialog({ title: `What may ${s.name} be released for?`, confirm: 'Save policy',
+      body: 'Names separated by spaces. Leave all three empty and the box unticked to take the policy off: it is then released for any named step or host.\n\nThe value is released once, under the policy it has now, and sealed again under the new one.',
+      fields: [
+        { name: 'steps', label: 'Only for these steps', value: p.steps.join(' '), placeholder: 'tailscale secret-file' },
+        { name: 'hosts', label: 'Only for these hosts', value: p.hosts.join(' '), placeholder: 'nas-01 web-02' },
+        { name: 'platforms', label: 'Only for these platforms', value: p.platforms.join(' '), placeholder: 'pve-main' },
+        { name: 'sensitive', label: 'With the key enclave, each release takes a step-up', type: 'checkbox', value: !!p.sensitive },
+      ] });
+    if (form === null) return;
+    const none = !form.steps && !form.hosts && !form.platforms && !form.sensitive;
+    const r = await (await api(`/api/keys/secrets/${encodeURIComponent(s.name)}/policy`, jsonOpts('PUT', none ? { none: true } : form))).json();
+    vsecMsg(r.secret.policy ? `${s.name} is now released only as its policy says.` : `${s.name} has no policy now: it is released for any named step or host.`, true);
+    loadSecrets(false);
+  }), 'btn ghost sm'));
   if (manage) li.append(button('Remove', () => vsecDo(async () => {
     if (!(await confirmDialog({ title: `Remove ${s.name}?`, confirm: 'Remove', danger: true, typed: s.name,
       body: 'It is deleted from the vault, and a plan step that names it can no longer get it. Copies on hosts are in memory and go at their next reboot.' }))) return;

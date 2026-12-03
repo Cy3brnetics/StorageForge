@@ -210,6 +210,25 @@ def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     return _row(conn, name)
 
 
+def set_policy(v, conn, name: str, policy: dict | None) -> dict:
+    """What a stored credential may be released for, changed: None takes the policy off. The policy is sealed with the value (the
+    associated data), so changing it means sealing the value again: it is released once, under the policy it has, for what that
+    policy names, and stored under the new one. A step's secret keeps how and when it was made and last rotated. With the key enclave
+    that release is written up like any other, and a sensitive secret takes a step-up. Returns {'name', 'policy'}."""
+    rows = conn.all('SELECT policy_json FROM device_credentials WHERE name = :n', {'n': name})
+    if not rows:
+        raise LookupError(f'no secret named {name}')
+    said = json.loads(rows[0][0]) if rows[0][0] else {}
+    got = v.credential(name, host=(said.get('hosts') or [None])[0], step=(said.get('steps') or ['secret-policy'])[0],
+                       platform=(said.get('platforms') or [None])[0])
+    try:
+        v.store_credential(name, got['username'], got['password'], got.get('enable'), policy=policy,
+                           made=made_of(meta(conn, name)) if got['username'] == USERNAME else None)
+    finally:
+        got = None
+    return {'name': name, 'policy': policy}
+
+
 def remove(conn, name: str) -> int:
     """The secret and the record of where it went. Copies already on hosts stay until they reboot (/run is memory) or a step removes them."""
     if not _row(conn, name):

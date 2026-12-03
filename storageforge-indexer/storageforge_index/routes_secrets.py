@@ -95,6 +95,28 @@ def register(web, ctx):
         resp.headers['Cache-Control'] = 'no-store'
         return resp, 200 if got['rotated'] else 409
 
+    @web.put('/api/keys/secrets/<name>/policy')
+    @login_required
+    @password_confirmed
+    def api_secret_policy(name):
+        """{steps, hosts, platforms, sensitive}, as when it was made, or {none: true} to take the policy off. The value is released
+        once, under the policy it had, and sealed again under the new one; it is in no answer."""
+        body = json_body()
+        if not secretstore.meta(conn(), name):
+            return jsonify(error=f'no secret named {name}'), 404
+        secretstore.free_for(conn(), name, 'secret')          # an API token whose user is called secret: its own page sets what it is for
+        policy = None if body.get('none') is True else _policy(body)
+        if policy is None and body.get('none') is not True:
+            return jsonify(error='name the steps, hosts or platforms it is for, or give none: true to take the policy off'), 400
+        try:
+            with Vault(db, conn()).unlock() as v:
+                secretstore.set_policy(v, conn(), name, policy)
+        except (secretstore.SecretError, VaultError) as exc:
+            core.audit(conn(), actor(), 'secret.policy', 'failed', None, {'name': name, 'error': str(exc)[:200]})
+            return jsonify(error=f'not changed: {exc}'), 400
+        core.audit(conn(), actor(), 'secret.policy', 'ok', None, {'name': name, 'policy': policy})
+        return jsonify(secret=secretstore.meta(conn(), name))
+
     @web.delete('/api/keys/secrets/<name>')
     @login_required
     @password_confirmed

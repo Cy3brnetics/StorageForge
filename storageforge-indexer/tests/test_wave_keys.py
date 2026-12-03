@@ -43,7 +43,7 @@ class El {
   constructor(tag) {
     this.nodeType = 1; this.tagName = tag.toUpperCase(); this.localName = tag.toLowerCase(); this.childNodes = []; this.parentNode = null;
     this.attrs = {}; this._l = {}; this.style = {}; this.dataset = {}; this.className = ''; this.hidden = false; this.disabled = false;
-    for (const p of PROPS) if (!(p in this)) this[p] = p === 'value' || p === 'type' || p === 'id' ? '' : undefined;
+    for (const p of PROPS) if (!(p in this)) this[p] = ['type', 'id', 'placeholder', 'name', 'title'].includes(p) ? '' : ['checked', 'selected', 'required', 'multiple', 'readOnly', 'open'].includes(p) ? false : undefined;
     this._value = undefined;
     if (this.localName === 'input') this.type = 'text';
   }
@@ -450,6 +450,78 @@ done({ tag: box.localName, ticked, msg: document.querySelector('#secretmsg').tex
         self.assertIn('Rotated on 1 host', got['msg'])
         self.assertEqual(self.v.credential('gd')['password'], 'client_id = new\ntoken = new')
         self.assertEqual((self.dirs['web'] / 'gd').read_text(), 'client_id = new\ntoken = new\n')
+
+
+class SecretPolicy(PageCase):
+    """4.3: a stored secret's policy is changed or taken off from the web, as `vault secret-policy` does: released once under the old
+    policy and sealed again under the new, keeping how and when it was made."""
+
+    def test_set_policy_keeps_how_it_was_made_and_the_new_policy_binds(self):
+        row, value = secretstore.make(self.v, self.conn, 'grafana', 'password', 20, {'steps': ['secret-file'], 'hosts': ['web'], 'platforms': [], 'sensitive': False})
+        self.conn.execute("UPDATE device_credentials SET value_rotated_at = 1700000000 WHERE name = 'grafana'")
+        before = secretstore.meta(self.conn, 'grafana')
+        secretstore.set_policy(self.v, self.conn, 'grafana', {'steps': [], 'hosts': ['nas'], 'platforms': [], 'sensitive': False})
+        after = secretstore.meta(self.conn, 'grafana')
+        for k in ('origin', 'kind', 'length', 'created_at', 'value_rotated_at'):
+            self.assertEqual(after[k], before[k], k)
+        self.assertEqual(after['policy']['hosts'], ['nas'])
+        self.assertEqual(self.v.credential('grafana', host='nas')['password'], value)
+        with self.assertRaises(vault.NotReleased):
+            self.v.credential('grafana', host='web', step='secret-file')
+        secretstore.set_policy(self.v, self.conn, 'grafana', None)
+        self.assertIsNone(secretstore.meta(self.conn, 'grafana')['policy'])
+        self.assertEqual(self.v.credential('grafana', host='web')['password'], value)
+        with self.assertRaises(LookupError):
+            secretstore.set_policy(self.v, self.conn, 'ghost', None)
+
+    def test_the_route_sets_and_clears_it_and_refuses_what_is_not_a_secret(self):
+        _, value = secretstore.make(self.v, self.conn, 'tok', 'token')
+        admin = self.client()
+        r = admin.put('/api/keys/secrets/tok/policy', json={'hosts': 'web', 'steps': 'tailscale', 'sensitive': True})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertNotIn(value, r.get_data(as_text=True))
+        listed = {s['name']: s for s in admin.get('/api/keys/secrets').get_json()['secrets']}
+        self.assertEqual(listed['tok']['policy'], {'steps': ['tailscale'], 'hosts': ['web'], 'platforms': [], 'sensitive': True})
+        with self.assertRaises(vault.NotReleased):
+            self.v.credential('tok', host='nas', step='tailscale')
+        self.assertEqual(admin.put('/api/keys/secrets/tok/policy', json={}).status_code, 400, 'naming nothing is not taking it off')
+        self.assertEqual(admin.put('/api/keys/secrets/tok/policy', json={'none': True}).status_code, 200)
+        self.assertIsNone(secretstore.meta(self.conn, 'tok')['policy'])
+        self.assertEqual(self.v.credential('tok', host='nas')['password'], value)
+        self.assertEqual(admin.put('/api/keys/secrets/ghost/policy', json={'none': True}).status_code, 404)
+        self.v.store_credential('switch', 'admin', 'device-password')                 # a network device's login, not a step's secret
+        self.assertEqual(admin.put('/api/keys/secrets/switch/policy', json={'none': True}).status_code, 404)
+        audit = [(r[0], json.loads(r[1])) for r in self.conn.all("SELECT outcome, detail_json FROM audit_log WHERE action = 'secret.policy' ORDER BY audit_id")]
+        self.assertEqual([(o, d['name'], d['policy']) for o, d in audit],
+                         [('ok', 'tok', {'steps': ['tailscale'], 'hosts': ['web'], 'platforms': [], 'sensitive': True}), ('ok', 'tok', None)])
+        viewer = self.client('viewer')
+        self.assertEqual(viewer.put('/api/keys/secrets/tok/policy', json={'none': True}).status_code, 403)
+
+    def test_the_page_edits_the_policy_prefilled_and_takes_it_off(self):
+        secretstore.make(self.v, self.conn, 'grafana', 'password', 20, {'steps': ['secret-file'], 'hosts': [], 'platforms': [], 'sensitive': False})
+        admin = self.client()
+        script = SECRETS_PAGE + r"""
+byText('button', 'Policy', rowOf('grafana')).click();
+let dlg = await until(openDialog, 'the policy dialog');
+const prefilled = field(dlg, 'Only for these steps').value;
+field(dlg, 'Only for these hosts').value = 'web nas';
+dlg.querySelector('button[type=submit]').click();
+await until(() => /released only as its policy says/.test(document.querySelector('#secretmsg').textContent), 'the saved policy');
+await until(() => rowOf('grafana').textContent.includes('hosts nas, web'), 'the list drawn again (sorted, as the vault keeps a policy)');
+byText('button', 'Policy', rowOf('grafana')).click();
+dlg = await until(openDialog, 'the policy dialog again');
+const hostsAgain = field(dlg, 'Only for these hosts').value;
+field(dlg, 'Only for these steps').value = '';
+field(dlg, 'Only for these hosts').value = '';
+dlg.querySelector('button[type=submit]').click();
+await until(() => /has no policy now/.test(document.querySelector('#secretmsg').textContent), 'the policy taken off');
+done({ prefilled, hostsAgain });
+"""
+        got, seen = self.page(admin, script, ('secretsview.js',))
+        self.assertEqual((got['prefilled'], got['hostsAgain']), ('secret-file', 'nas web'))
+        bodies = self.sent(seen, 'PUT', '/api/keys/secrets/grafana/policy')
+        self.assertEqual(bodies, [{'steps': 'secret-file', 'hosts': 'web nas', 'platforms': '', 'sensitive': False}, {'none': True}])
+        self.assertIsNone(secretstore.meta(self.conn, 'grafana')['policy'])
 
 
 if __name__ == '__main__':
