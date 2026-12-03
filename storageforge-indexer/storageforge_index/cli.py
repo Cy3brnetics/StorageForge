@@ -1879,6 +1879,61 @@ def cmd_user(args) -> int:
     return 0
 
 
+def cmd_platforms(args) -> int:
+    """`platforms list` and `platforms actions NAME`: the platform API connections (apiconn.py) and the write actions turned on for each,
+    which the platform's plan steps (steps_platform.py) need. Adding, accepting a certificate and replacing a token stay in the web UI,
+    which shows the guide and the certificate before anything is sent."""
+    from . import apiconn, apiguide
+    from .vault import Vault, VaultError
+    db, conn = open_db(args)
+    if args.platforms_cmd == 'list':
+        rows = apiconn.listing(conn)
+        if args.json:
+            print(json.dumps([{k: r.get(k) for k in ('name', 'kind', 'title', 'base_url', 'host', 'state', 'actions', 'read_at')} for r in rows], indent=2))
+            return 0
+        for r in rows:
+            print(f'{r["name"]:<24} {r["title"]:<28} {r["state"]:<24} {", ".join(r["actions"]) or "read-only"}')
+        if not rows:
+            print('no platform connections (add one in the web UI: Admin, Connections)', file=sys.stderr)
+        return 0
+    row = apiconn.by_name(conn, args.name)
+    if not row:
+        print(f'error: there is no platform connection named {args.name}', file=sys.stderr)
+        return 2
+    known = apiguide.actions(row['kind'])
+    if args.set is None and not args.add and not args.remove:
+        print(f'{row["name"]} ({row["title"]}): {", ".join(row["actions"]) or "read-only"}')
+        print(f'actions it can have: {", ".join(known) or "none: only reading is offered"}')
+        return 0
+
+    def names(values):
+        return [x for v in values or [] for x in v.replace(',', ' ').split()]
+    want = set(names([args.set])) if args.set is not None else set(row['actions'])
+    want = (want | set(names(args.add))) - set(names(args.remove))
+    unknown = sorted(set(names(args.remove)) - set(known))
+    try:
+        if unknown:
+            raise apiconn.ConnError(f'{row["title"]} has no action {", ".join(unknown)}' + (f': it has {", ".join(known)}' if known else ''))
+        got = apiconn.set_actions(conn, row['conn_id'], sorted(want))
+    except apiconn.ConnError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    detail = {'name': row['name'], 'actions': got['actions'], 'was': row['actions']}
+    try:   # the same entry the web UI writes for the same change, HMAC-chained when the vault secret is available
+        with Vault(db, conn).unlock() as v:
+            _audit(db, conn, v, 'platform.actions', host=row['host'], **detail)
+    except VaultError:
+        _audit(db, conn, None, 'platform.actions', host=row['host'], **detail)
+    print(f'{row["name"]}: {", ".join(got["actions"]) or "read-only"}')
+    for a in sorted(set(got['actions']) - set(row['actions'])):      # what each newly turned-on action needs on the platform, as the web UI says
+        print(f'\n{a} needs on {row["title"]}:')
+        for step in apiguide.action_steps(row['kind'], a):
+            print(f'  {step["say"]}')
+            for line in step.get('run') or []:
+                print(f'    {line}')
+    return 0
+
+
 def cmd_schedule(args) -> int:
     from . import scheduler
     db, conn = open_db(args)
@@ -2787,6 +2842,16 @@ def build_parser() -> argparse.ArgumentParser:
     for verb, text in (('adopt', 'scan a connected node and prove signed runs work'), ('revoke', 'cut a node off now')):
         rns.add_parser(verb, help=text).add_argument('name')
     rn.set_defaults(fn=cmd_remote)
+
+    pf = sub.add_parser('platforms', help='platform API connections and the write actions turned on for each')
+    pfs = pf.add_subparsers(dest='platforms_cmd', required=True)
+    pfs.add_parser('list', help='each connection, its state and its actions').add_argument('--json', action='store_true')
+    pa = pfs.add_parser('actions', help="show or change a connection's actions (each plan step for the platform needs its action turned on)")
+    pa.add_argument('name')
+    pa.add_argument('--set', metavar='A,B', help='exactly these actions (an empty string makes it read-only)')
+    pa.add_argument('--add', action='append', metavar='A', help='turn this action on (repeatable)')
+    pa.add_argument('--remove', action='append', metavar='A', help='turn this action off (repeatable)')
+    pf.set_defaults(fn=cmd_platforms)
 
     u = sub.add_parser('user', help='web UI accounts')
     us = u.add_subparsers(dest='user_cmd', required=True)

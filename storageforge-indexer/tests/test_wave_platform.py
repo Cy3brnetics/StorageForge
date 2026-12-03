@@ -505,5 +505,48 @@ class WorkloadsCarryActions(Base):
         self.assertNotIn('platform_api', types['dir'])
 
 
+
+class CliPlatforms(Base):
+    """storageforge-index platforms list / platforms actions NAME, against the same database the web UI uses."""
+
+    def cli(self, *args, code=0):
+        from storageforge_index import cli
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.dict(os.environ, {'USER': 'opsadmin'}):
+            got = cli.main(['--db', self.db.url, *args])
+        self.assertEqual(got, code, err.getvalue() + out.getvalue())
+        return out.getvalue() + err.getvalue()
+
+    def audit(self):
+        return [(a, o, json.loads(d)) for a, o, d in self.conn.all(
+            "SELECT action, outcome, detail_json FROM audit_log WHERE action = 'platform.actions' ORDER BY audit_id")]
+
+    def test_actions_are_listed_added_removed_and_audited(self):
+        row = self.pinned('pve-lab')
+        self.assertIn('read-only', self.cli('platforms', 'list'))
+        listed = json.loads(self.cli('platforms', 'list', '--json'))
+        self.assertEqual([(c['name'], c['kind'], c['actions']) for c in listed], [('pve-lab', 'pve', [])])
+        out = self.cli('platforms', 'actions', 'pve-lab', '--add', 'snapshot')
+        self.assertEqual(apiconn.get(self.conn, row['conn_id'])['actions'], ['snapshot'])
+        self.assertIn('VM.Snapshot', out, 'what the action needs on the platform is said when it is turned on')
+        self.assertIn('pveum role add StorageForgeSnapshot', out)
+        self.cli('platforms', 'actions', 'pve-lab', '--add', 'power,backup', '--remove', 'snapshot')
+        self.assertEqual(apiconn.get(self.conn, row['conn_id'])['actions'], ['backup', 'power'])
+        self.cli('platforms', 'actions', 'pve-lab', '--set', '')
+        self.assertEqual(apiconn.get(self.conn, row['conn_id'])['actions'], [])
+        self.assertEqual([(a, o, d['actions'], d['was']) for a, o, d in self.audit()], [
+            ('platform.actions', 'ok', ['snapshot'], []), ('platform.actions', 'ok', ['backup', 'power'], ['snapshot']),
+            ('platform.actions', 'ok', [], ['backup', 'power'])])
+        self.assertIn('actions it can have: backup, power, rollback, snapshot', self.cli('platforms', 'actions', 'pve-lab'))
+
+    def test_an_unknown_action_or_connection_is_refused_and_changes_nothing(self):
+        row = self.pinned('pve-lab')
+        self.assertIn('has no action create-vm', self.cli('platforms', 'actions', 'pve-lab', '--add', 'create-vm', code=2))
+        self.assertIn('has no action bogus', self.cli('platforms', 'actions', 'pve-lab', '--remove', 'bogus', code=2))
+        self.assertIn('no platform connection named nope', self.cli('platforms', 'actions', 'nope', '--add', 'power', code=2))
+        self.assertEqual(apiconn.get(self.conn, row['conn_id'])['actions'], [])
+        self.assertEqual(self.audit(), [])
+
+
 if __name__ == '__main__':
     unittest.main()

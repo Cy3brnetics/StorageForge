@@ -163,6 +163,14 @@ Both report commands also take `--title`, `--as-of YYYY-MM-DD`, `--kwh-price`, `
 | `audit tail [--limit N] [--format table\|json]` | newest entries |
 | `audit verify` | check the HMAC chain |
 
+## Platform connections
+
+| Command | Does |
+| :--- | :--- |
+| `platforms list [--json]` | each platform API connection, its state and the write actions turned on for it |
+| `platforms actions NAME` | the actions a connection has, and the ones its platform offers |
+| `platforms actions NAME [--set A,B] [--add A]... [--remove A]...` | turn actions on or off (`--set ''` makes it read-only). An action the platform does not offer is refused. Each change is audited as `platform.actions`, as in the web UI, and a newly turned-on action prints what the token needs for it on the platform. A platform's plan steps (`api-pve-snapshot` and the rest) need their action turned on. Adding a connection, accepting its certificate and replacing its token stay in the web UI. [API connections](api-connections.md) |
+
 ## Remote nodes
 
 ```bash
