@@ -934,7 +934,7 @@ bk_ssh() { # [kopia] -> BK_SSH: ssh to the repository host with the job key and 
   local wait=15; [[ ${BK_VIA:-} == lan ]] && wait=4
   BK_SSH=(ssh)
   # the key exchange the policy allows to the repository host (REPO_KEX). Not in the words Kopia keeps: its ssh program adds it at each call
-  [[ ${1:-} == kopia ]] || BK_SSH+=("$(kex_for "${REPO_KEX:-strict}")")
+  [[ ${1:-} == kopia ]] || BK_SSH+=("$(kex_for "${REPO_KEX:-strict}" "${REPO_KEX_UNTIL:-}")")
   BK_SSH+=(-o BatchMode=yes)
   [[ ${1:-} == kopia ]] || BK_SSH+=(-o "ConnectTimeout=$wait")
   BK_SSH+=(-o IdentitiesOnly=yes -i "$ETC/jobs/$ID.key" -p "${REPO_PORT:-22}"
@@ -1001,7 +1001,7 @@ bk_kopia_ssh() { # the host kind: Kopia keeps the ssh words it was given in its 
 }
 bk_kopia() { # kopia words...: the job's own config file and logs. Kopia has no password file, so the key goes into its environment
   ( bk_export
-    if [[ $REPO_KIND == host ]]; then bk_kopia_ssh || exit 2; BK_KEX=$(kex_for "${REPO_KEX:-strict}"); export BK_KEX; fi
+    if [[ $REPO_KIND == host ]]; then bk_kopia_ssh || exit 2; BK_KEX=$(kex_for "${REPO_KEX:-strict}" "${REPO_KEX_UNTIL:-}"); export BK_KEX; fi
     export KOPIA_CHECK_FOR_UPDATES=false KOPIA_PASSWORD
     if [[ ${KEY_MODE:-file} == run ]]; then KOPIA_PASSWORD=$BK_KEY; else KOPIA_PASSWORD=$(<"$BK_KEYFILE") || exit 2; fi
     exec kopia "--config-file=$BK_KOPIA/repository.config" "--log-dir=$BK_CACHE/kopia/$ID/logs" "$@" )

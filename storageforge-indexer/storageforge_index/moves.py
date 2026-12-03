@@ -455,8 +455,9 @@ def _relset(conn: Conn, mount: dict, path: str, limit: int):
     return {(posixpath.join(par, fn)[cut:], size) for par, fn, size in rows}
 
 
-def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
-    """Everything the index can say about a plan before anything runs. Levels: ok, note, warn, crit."""
+def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = True) -> dict:
+    """Everything the index can say about a plan before anything runs. Levels: ok, note, warn, crit. others: also what deploying its
+    jobs does to the other jobs on their hosts (jobs.other_job_items; jobs.specs, which that reads, leaves it out)."""
     hs = hosts(conn)
     out, space = [], {}
     moved_away: list[tuple[str, str]] = []
@@ -697,6 +698,11 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
             for st in out:
                 if st['step'] in sp['steps']:
                     st['items'].append({'level': 'warn', 'text': f'{sp["mount"]} on {sp["host"]} will be over 80% full'})
+    from .jobs import other_job_items       # deploying the jobs rewrites the confs of the other jobs on their hosts
+    for sid, item in (other_job_items(conn, plan) if others else ()):
+        st = next((x for x in out if x.get('id') == sid), None)
+        if st is not None:
+            st['items'].append(item)
     levels = [it['level'] for st in out for it in st['items']]
     return {'steps': out, 'space': list(space.values()), 'crit': levels.count('crit'), 'warn': levels.count('warn'),
             'bytes': sum((st.get('src') or {}).get('bytes', 0) for st in out),

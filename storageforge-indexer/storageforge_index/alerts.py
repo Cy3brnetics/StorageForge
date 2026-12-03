@@ -702,13 +702,14 @@ def _schedule_problems(conn: Conn) -> dict:
 def _sources(now: dict) -> tuple:
     """Every alert source, by name, in the order its answer is laid over the ones before it (now: what the sources before found). Built on
     each call, so a test can replace one."""
-    from . import agentwatch, authkeys, clamav, copies, enclave, loganomaly, logrules, netscan, pstore, rotate_keys, security, selfupdate, sfnetwork, site, sshcerts, tbfeeds, traffic
+    from . import agentwatch, authkeys, clamav, copies, enclave, loganomaly, logrules, netscan, pqallow, pstore, rotate_keys, security, selfupdate, sfnetwork, site, sshcerts, tbfeeds, traffic
     return (('agentwatch', agentwatch.problems), ('enclave', lambda conn: enclave.problems()), ('rotate_keys', rotate_keys.problems), ('logrules', logrules.problems),
             ('loganomaly', loganomaly.problems), ('pstore', pstore.problems), ('scan', scan_problems), ('backup', backup_problems), ('cert', lambda conn: cert_problems()),
             ('openvpn_cert', openvpn_cert_problems), ('nebula_cert', nebula_cert_problems), ('selfupdate', lambda conn: selfupdate.problems()), ('sfnetwork', sfnetwork.problems), ('site', site.shared_problems),
             ('copies', copies.problems), ('authkeys', authkeys.problems), ('clamav', clamav.problems), ('security', security.problems), ('map', _map_problems),
             ('device', _device_problems), ('sshcerts', sshcerts.problems), ('tbfeeds', tbfeeds.problems), ('netscan', netscan.problems), ('traffic', traffic.problems),
-            ('jobs', _job_problems), ('drift', lambda conn: _drift_problems(conn, now)), ('tasks', _task_problems), ('schedules', _schedule_problems))
+            ('jobs', _job_problems), ('drift', lambda conn: _drift_problems(conn, now)), ('tasks', _task_problems), ('schedules', _schedule_problems),
+            ('pqallow', pqallow.problems))
 
 
 # Which open alerts a source owns: the keys it gave the last time it answered, in this process. While a source raises, its problems are

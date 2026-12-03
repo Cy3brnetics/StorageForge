@@ -310,8 +310,9 @@ def _words(names) -> str:
 
 
 # No apostrophe in it: the change-plan script, which embeds it in a quoted heredoc, may hold none.
-SHELL_FN = r"""sf_kex_opt() { # strict|prefer [extra classical...] -> -oKexAlgorithms=LIST for an ssh started here: the post-quantum key exchange the OpenSSH here knows (then, in prefer mode, the classical ones). StorageForge decided the mode for the destination when it wrote this script
-  local mode=$1 have k list=
+SHELL_FN = r"""sf_kex_opt() { # strict|prefer|prefer@UNTIL [extra classical...] -> -oKexAlgorithms=LIST for an ssh started here: the post-quantum key exchange the OpenSSH here knows (then, in prefer mode, the classical ones). StorageForge decided the mode for the destination when it wrote this script
+  local mode have k list=
+  mode=$(sf_kex_mode "${1:-strict}")
   shift
   have=" $(ssh -Q kex </dev/null 2>/dev/null | tr -s "[:space:]" " ") "    # never the stdin of the script: a stream may be on it
   for k in @PQ@; do [[ $have == *" $k "* ]] && list+=${list:+,}$k; done
@@ -325,10 +326,28 @@ SHELL_FN = r"""sf_kex_opt() { # strict|prefer [extra classical...] -> -oKexAlgor
   [[ -n $list ]] || { echo "$(uname -n 2>/dev/null): this host offers none of the SSH key exchange algorithms StorageForge allows" >&2; return 1; }
   printf -- "-oKexAlgorithms=%s\n" "$list"
 }
-sf_kex_for() { # [user@]destination -> strict or prefer. SF_KEX_PREFER, written by StorageForge with the script, names the hosts and devices with an exception (or is * when the policy is prefer); unset, everything is strict
-  local d=${1##*@}
-  d=${d#[}; d=${d%]}
-  if [[ " ${SF_KEX_PREFER:-} " == *" * "* || " ${SF_KEX_PREFER:-} " == *" $d "* ]]; then echo prefer; else echo strict; fi
+sf_kex_mode() { # strict|prefer|prefer@UNTIL [UNTIL] -> strict or prefer. An allowance of classical key exchange that ends carries its end (an epoch) with it: from then on, by the clock here, it is strict. So it is when UNTIL is unreadable or the clock cannot be read
+  local mode=${1%%@*} until=${2:-} now
+  [[ $1 == *@* ]] && until=${1#*@}
+  [[ $mode == prefer ]] || { echo strict; return 0; }
+  [[ $1 != *@* && -z ${2:-} ]] && { echo prefer; return 0; }
+  now=$(date +%s 2>/dev/null) || now=
+  if [[ $until =~ ^[0-9]{1,12}$ && $now =~ ^[0-9]{1,12}$ ]] && ((10#$now < 10#$until)); then echo prefer; return 0; fi
+  echo "$(uname -n 2>/dev/null): the allowance of classical SSH key exchange StorageForge wrote here ended (until ${until:-unreadable}, now ${now:-unknown}): strict from now on. Plan it again if it should go on" >&2
+  echo strict
+}
+sf_kex_for() { # [user@]destination -> strict or prefer. SF_KEX_PREFER, written by StorageForge with the script, names the hosts and devices with an exception, each as NAME or NAME@UNTIL (or is * when the policy is prefer); unset, everything is strict. Names compare without regard to case
+  local d=${1##*@} e n
+  local -a es=()
+  d=${d#[}; d=${d%]}; d=${d,,}
+  read -r -a es <<<"${SF_KEX_PREFER:-}" || true      # read: a * in the list is a word, never a glob of the files here
+  for e in ${es[@]+"${es[@]}"}; do
+    n=${e%%@*}
+    [[ $n == "*" || ${n,,} == "$d" ]] || continue
+    if [[ $e != *@* ]]; then echo prefer; return 0; fi
+    [[ $(sf_kex_mode "prefer@${e#*@}") == prefer ]] && { echo prefer; return 0; }
+  done
+  echo strict
 }
 """.replace('@PQ@', _words(PQ_KEX)).replace('@CLASSICAL@', _words(CLASSICAL_KEX))
 assert "'" not in SHELL_FN
@@ -336,9 +355,9 @@ assert "'" not in SHELL_FN
 
 # For storageforge-job, which runs unattended: a word for every ssh, never an empty one. REFUSED_WORD is what ssh refuses to start with.
 REFUSED_WORD = '-oKexAlgorithms=refused-by-storageforge-policy'
-KEX_FOR = r"""kex_for() { # strict|prefer -> the -oKexAlgorithms word for an ssh this job starts. When the policy leaves nothing (sf_kex_opt said why),
-  # a word ssh refuses to start with: the job fails at that ssh and never connects with less
-  sf_kex_opt "$1" || echo "@REFUSED@"
+KEX_FOR = r"""kex_for() { # strict|prefer [UNTIL] -> the -oKexAlgorithms word for an ssh this job starts: prefer only until UNTIL (sf_kex_mode). When the
+  # policy leaves nothing (sf_kex_opt said why), a word ssh refuses to start with: the job fails at that ssh and never connects with less
+  sf_kex_opt "$(sf_kex_mode "${1:-strict}" "${2:-}")" || echo "@REFUSED@"
 }
 """.replace('@REFUSED@', REFUSED_WORD)
 
@@ -383,19 +402,49 @@ def prefer_names(conn) -> list[str]:
     return [n for n, _ in prefer_entries(conn)]
 
 
-def shell_vars(conn) -> str:
-    """The line a host-run script carries with SHELL_FN: SF_KEX_PREFER, decided now, as the script is written."""
-    import shlex
+def entry(name: str, until: int | None) -> str:
+    """One word of SF_KEX_PREFER: NAME, or NAME@UNTIL when its allowance ends (SUBJECT_RE has no @, so the last @ is until's)."""
+    return name if until is None else f'{name}@{int(until)}'
+
+
+def script_entries(conn) -> list[tuple[str, int | None]]:
+    """prefer_entries for a script being written: none when the database cannot be read, which is strict for everyone, never classical."""
     try:
-        names = prefer_names(conn)
+        return prefer_entries(conn)
     except Exception:
-        names = []           # unreadable: strict for everyone, never classical
+        return []
+
+
+def shell_vars(conn, entries: list | None = None) -> str:
+    """The line a host-run script carries with SHELL_FN: SF_KEX_PREFER, decided now, as the script is written, each name with when its
+    allowance ends (sf_kex_for checks it on the host's clock). entries: script_entries already read for this script."""
+    import shlex
+    names = [entry(n, u) for n, u in (script_entries(conn) if entries is None else entries)]
     return f'SF_KEX_PREFER={shlex.quote(" ".join(names))}\n'
 
 
 def script_mode(conn, subject_type: str | None = None, subject: str | None = None, address: str = '') -> str:
     """The mode a host-run script gets for one destination, decided now, as it is written (decision_for gives until with it)."""
     return decision_for(conn, address, subject_type, subject)['mode']
+
+
+def mode_word(mode: str, until: int | None = None) -> str:
+    """strict, prefer, or prefer@UNTIL: a mode as a script carries it per destination, for sf_kex_opt (which ends it at UNTIL)."""
+    return entry('prefer', until) if mode == 'prefer' else 'strict'
+
+
+def host_decision(conn, subject_type: str | None = None, subject: str | None = None, address: str = '') -> dict:
+    """decision_for for a destination a host-run script names, decided now: strict when it cannot be decided, never classical."""
+    try:
+        return decision_for(conn, address=address, subject_type=subject_type, subject=subject)
+    except Exception:
+        return {'mode': 'strict', 'why': 'policy', 'exception': None, 'until': None}
+
+
+def host_mode(conn, subject_type: str | None = None, subject: str | None = None, address: str = '') -> str:
+    """mode_word of host_decision: what a script writes for one destination it names (a move step's source, a task's login)."""
+    d = host_decision(conn, subject_type, subject, address)
+    return mode_word(d['mode'], d['until'])
 
 
 # ── the probe ───────────────────────────────────────────────────────

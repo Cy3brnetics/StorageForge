@@ -316,16 +316,23 @@ load() {
   INDEXED_BYTES=0 DEDUP=0 DEDUP_HARDLINK=0 DEDUP_MIN=1048576 HASH=sha256 TRANSPORT=rsync PREFLIGHT=0 RESERVE_GB=1 LOCK_WAIT=3600
   TOOL= REPO_KIND=local REPO= REPO_HOST= REPO_PORT=22 BACKEND= BK_HOST= PRUNE=with-retention CHECK=weekly CHECK_DATA=0 KEY_MODE=file KEY_NAME= KEY_FILE=
   KEEP_LAST=0 KEEP_HOURLY=0 KEEP_DAILY=0 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 APPEND_ONLY=0 ONE_FS=0 RETAIN_OF=; KOPIA_STORAGE=()
-  RUN_CREDS=() RUN_RCLONE_REMOTE= SRC_KEX=strict COMP_KEX=strict REPO_KEX=strict
+  RUN_CREDS=() RUN_RCLONE_REMOTE= SRC_KEX= COMP_KEX= REPO_KEX= SRC_KEX_UNTIL= COMP_KEX_UNTIL= REPO_KEX_UNTIL=
   # shellcheck disable=SC1090
   source "$ETC/jobs/$1.conf"
+  if [[ -z $SRC_KEX$COMP_KEX$REPO_KEX ]]; then      # a conf that says nothing of key exchange: strict, never classical, and the log says why
+    if ((!SRC_LOCAL)) || [[ -n $COMP_HOST || $REPO_KIND == host ]]; then
+      echo "storageforge-job: this job's conf was written before the post-quantum policy: plan it again (until then its ssh is post-quantum only)" >&2
+    fi
+    SRC_KEX=strict COMP_KEX=strict REPO_KEX=strict
+  fi
   KEY=$ETC/jobs/$ID.key
   COMP_KEY=$ETC/jobs/$ID.compress.key
   ROUTE_VIA= ROUTE_IFACE=
   # the key exchange of each destination, as StorageForge decided it when it wrote the conf (SRC_KEX, COMP_KEX), on this host's OpenSSH
   KEX_SRC= KEX_COMP=
-  ((SRC_LOCAL)) || KEX_SRC=$(kex_for "$SRC_KEX")
-  [[ -z $COMP_HOST ]] || KEX_COMP=$(kex_for "$COMP_KEX")
+  # (a prefer ends at its _UNTIL, by this host's clock)
+  ((SRC_LOCAL)) || KEX_SRC=$(kex_for "$SRC_KEX" "$SRC_KEX_UNTIL")
+  [[ -z $COMP_HOST ]] || KEX_COMP=$(kex_for "$COMP_KEX" "$COMP_KEX_UNTIL")
   ssh_options
   comp_ssh_options
   # a backup job whose key is released at each run takes it from stdin now, before any pre command could read it there

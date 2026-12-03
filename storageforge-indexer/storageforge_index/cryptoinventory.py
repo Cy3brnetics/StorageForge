@@ -277,6 +277,7 @@ def _ssh(conn) -> list[dict]:
             if verdict == 'fail':
                 out.append(row(f'sshd:{name}', 'SSH', f'host {name}: its sshd', 'classical still offered', 'needs-action', why[0].upper() + why[1:] + '.',
                                'Stage the ssh-pq-kex step on it (upgrade OpenSSH first where it has no post-quantum key exchange).', host=name))
+    out += _installed(conn)
     no_pq = 'OpenSSH has no post-quantum signature algorithm yet, so every SSH key and certificate signs classically. The key exchange above is what protects recorded sessions.'
     keys = _counts(conn, "SELECT key_type, count(*) FROM ssh_keys WHERE key_type <> 'mldsa87' GROUP BY key_type")
     out.append(row('ssh-user-keys', 'SSH', 'SSH keys in the vault', 'Ed25519, RSA, ECDSA', 'classical-no-pq', f'{_plural(keys)}. {no_pq}'))
@@ -288,6 +289,28 @@ def _ssh(conn) -> list[dict]:
     ca = 'a CA key' if _scalar(conn, 'SELECT 1 FROM ssh_keys WHERE name = :n', {'n': CA_KEY}) else 'no CA key yet'
     out.append(row('ssh-ca', 'SSH', 'SSH certificate authority', 'Ed25519 (storageforge-ssh-ca)', 'classical-no-pq',
                    f'{ca}; valid certificates: {_plural({k + " certificate(s)": n for k, n in certs.items()})}. {no_pq}'))
+    return out
+
+
+def _installed(conn) -> list[dict]:
+    """What scripts installed on hosts still allow of classical key exchange with no allowance behind it now (pqallow), and the jobs
+    whose conf is from before the policy (jobs.stale_confs)."""
+    from . import jobs, pqallow
+    out = []
+    for g in pqallow.by_destination(conn):
+        title, text = pqallow.say(g)
+        dest = 'every host' if g['destination'] == '*' else g['destination']
+        out.append(row(f'ssh-kex-installed:{g["host"]}:{g["destination"]}', 'SSH', f'host {g["host"]}: installed scripts to {dest}',
+                       'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
+                       'Deploy each of them again: the job\'s plan, the task, the move plan, the share or the send. Or grant the destination an '
+                       'exception again, if it should go on.', host=g['host']))
+    old = jobs.stale_confs(conn)
+    if old:
+        names = ', '.join(j['id'] for j in old[:8]) + (' …' if len(old) > 8 else '')
+        out.append(row('ssh-kex-old-confs', 'SSH', 'Job confs from before the key exchange policy', 'post-quantum only (strict)', 'needs-action',
+                       f'{len(old)} job(s) were deployed before the post-quantum policy, and their confs say nothing of key exchange: {names}. '
+                       'storageforge-job runs them post-quantum only (strict), whatever an exception or the prefer policy says, and its run log '
+                       'says so.', 'Deploy their plans again, so each conf carries the key exchange decided for its hosts.'))
     return out
 
 
