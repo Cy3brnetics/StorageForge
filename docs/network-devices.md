@@ -124,12 +124,12 @@ Under **Compose**, on a device: **Report**, then **Apply**.
 
 3. StorageForge connects again from scratch. If the device answers, the change is kept and the timer is removed. If not, it waits and watches the device come back.
 
-**A key the change carries never goes on a command line.** A WireGuard `private-key`, and a `preshared-key=vault:<name>` put back from the vault at apply, travel inside the SSH connection only. Whatever runs on the controller can read the command line of every process there (`/proc/<pid>/cmdline`, `ps`), and so can anyone who can see the container's processes from the Docker host, so nothing a device is sent is ever a word of `ssh`'s command line:
+**A key the change carries never goes on the controller's command lines.** A WireGuard `private-key`, and a `preshared-key=vault:<name>` put back from the vault at apply, travel inside the SSH connection only. Whatever runs on the controller can read the command line of every process there (`/proc/<pid>/cmdline`, `ps`), and so can anyone who can see the container's processes from the Docker host, so nothing a device is sent is ever a word of `ssh`'s command line:
 
 | Platform | How each command reaches it |
 | :--- | :--- |
 | RouterOS | Each line is the `RemoteCommand` of an ssh_config file that `ssh` reads with `-F`: mode 0600 in a private folder of its own, removed as soon as the line has run. RouterOS runs the command the SSH exec request carries, byte for byte. A line whose quotes do not pair is refused before it is sent |
-| OpenWrt, pfSense, OPNsense | The whole script goes on `ssh`'s standard input to `sh -s`, so it is not on the device's own command lines either. The shell reads it whole before running any of it, as `sh -c` did, and a command in it that reads its input gets nothing |
+| OpenWrt, pfSense, OPNsense | The whole script goes on `ssh`'s standard input to `sh -s`, so it is not on the command line of the device's shell either. The shell reads it whole before running any of it, as `sh -c` did, and a command in it that reads its input gets nothing. On OpenWrt the script sets the key with `uci set`, so for the moment that one `uci` runs the key is in its command line on the router, where anyone with a shell there can read it. pfSense and OPNsense take no WireGuard settings from a change (the check lists them as not written to `config.xml`), and their new `config.xml` goes through the shell's own `printf`, which starts no process |
 | Cisco, and any device on the terminal or Telnet transport | Each line is typed into the session (over Telnet, in the clear, as everything else there) |
 
 The same holds for everything else sent to these devices, readings included. A refused line is still reported, with its keys hidden, and the change's stored output never holds them.
