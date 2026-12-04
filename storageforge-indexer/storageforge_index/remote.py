@@ -111,6 +111,31 @@ class RemoteError(RuntimeError):
     pass
 
 
+# ssh starts the hop to a ProxyJump or ProxyCommand host as a command of its own, which gets none of this command line's options: that
+# hop would negotiate OpenSSH's default key exchange, classical included, outside the policy and with no exception. So no operator
+# option may add one, and a connection that may read ~/.ssh/config turns off any hop the user's config adds.
+HOP_KEYWORDS = ('proxyjump', 'proxycommand')
+NO_HOP = ['-o', 'ProxyJump=none', '-o', 'ProxyCommand=none']
+
+
+def hop_refused(opt) -> str | None:
+    """Why an -o option is refused, or None. ssh reads the keyword case-insensitively, before '=' or a space, with quotes
+    anywhere in it and leading '=' or spaces dropped, so this reads it the same way."""
+    word = re.match(r'[^\s=]*', str(opt).replace('"', '').lstrip(' \t=')).group(0).lower()
+    if word not in HOP_KEYWORDS:
+        return None
+    name = 'ProxyJump' if word == 'proxyjump' else 'ProxyCommand'
+    return (f'{name} is refused in an ssh option: ssh starts the hop to the jump host without this connection\'s key exchange '
+            'options, so that hop would use classical key exchange outside the post-quantum policy. Connect to the host directly')
+
+
+def refuse_hops(opts) -> None:
+    """RemoteError for the first ssh option that would add a hop."""
+    for opt in opts or []:
+        if why := hop_refused(opt):
+            raise RemoteError(why)
+
+
 def glob_escape(path: str) -> str:
     """Escape a literal path for find's -path, which treats it as a glob."""
     return re.sub(r'([\[\]*?\\])', r'\\\1', path)
@@ -171,7 +196,8 @@ class Transport:
     def argv(self, script: str) -> list[str]:
         if self.local:
             return ['/bin/sh', '-c', script]
-        argv = self._base() + self.kex_opts() + [
+        refuse_hops(self.extra_opts)
+        argv = self._base() + self.kex_opts() + ([] if self.isolated else NO_HOP) + [
             '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={self.connect_timeout}',
             '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
             '-o', 'StrictHostKeyChecking=' + ('yes' if self.strict else 'accept-new'),

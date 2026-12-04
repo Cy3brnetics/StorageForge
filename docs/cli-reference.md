@@ -25,7 +25,7 @@ storageforge-index scan --host nas-02 --dry-run                         # mount 
 | :--- | :--- | :--- |
 | `--host H` | required | repeat for several hosts |
 | `--user`, `--key`, `--port` | vault binding, 22 | without `--key` the vault binding is used |
-| `--ssh-option OPT` | | extra `ssh -o`, e.g. `ProxyJump=bastion` |
+| `--ssh-option OPT` | | extra `ssh -o`, again for more. `ProxyJump` and `ProxyCommand` are refused, and one in `~/.ssh/config` is turned off: a hop would not keep to the [key exchange policy](security.md#post-quantum-key-exchange) |
 | `--local` | | scan this machine without SSH |
 | `--path P` | every eligible mount | index only this subtree (repeatable) |
 | `--exclude-path P`, `--exclude-name GLOB` | | repeatable |

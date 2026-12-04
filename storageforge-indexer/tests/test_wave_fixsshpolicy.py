@@ -7,6 +7,8 @@ again; Check all runs in the background, one at a time; a retired host or remove
 each subject only to those who may see it; no operator option adds a hop outside the policy; the tunnel sshd is post-quantum only."""
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -495,6 +497,80 @@ class RefusalsExplained(Db):
         self.assertEqual(rc, 255)
         self.assertIn('  conflict  10.0.0.6 offers no post-quantum key exchange', out)
         self.assertEqual(len(pqpolicy.offers(self.conn, 'host', 'old')), 1)
+
+
+class NoHop(Db):
+    """ssh-8, downgrade-11: no operator option adds a ProxyJump or ProxyCommand hop, whose ssh would not carry the key exchange, and a
+    connection that reads ~/.ssh/config turns off the hops a config there adds. Checked against what the real ssh makes of the options."""
+
+    FORMS = ['ProxyJump=bastion', 'proxyjump bastion', ' ProxyJump = bastion', '"ProxyJump" bastion', 'Proxy"Jump" bastion',
+             '=ProxyJump bastion', 'ProxyJump\tbastion', 'PROXYCOMMAND=nc %h %p', 'ProxyCommand nc %h %p', 'ProxyJump=a@b:2,c']
+    FINE = ['ProxyUseFdpass=no', 'Port=2', 'User=proxyjump', 'StrictHostKeyChecking=accept-new', 'SetEnv X=ProxyJump']
+
+    def setUp(self):
+        super().setUp()
+        self.ssh = shutil.which('ssh', path='/usr/bin:/bin')
+        if not self.ssh:
+            self.skipTest('no ssh')
+
+    def hop_of(self, argv: list[str], config: str = '/dev/null') -> dict:
+        """What the real ssh resolves proxyjump and proxycommand to for argv's options (up to the target), reading config as its
+        user config."""
+        words = argv[1:argv.index('--')]
+        got = subprocess.run([self.ssh, '-G', '-F', config, *words, 'target'], capture_output=True, text=True, timeout=10)
+        return {k: v for k, _, v in (line.partition(' ') for line in got.stdout.splitlines()) if k in ('proxyjump', 'proxycommand')}
+
+    def test_every_form_ssh_reads_as_a_hop_is_refused(self):
+        for opt in self.FORMS:
+            with self.subTest(opt=opt):
+                self.assertTrue(self.hop_of(['ssh', '-o', opt, '--']), f'ssh reads {opt!r} as a hop')
+                self.assertIn('classical key exchange outside the post-quantum policy', remote.hop_refused(opt))
+        for opt in self.FINE:
+            with self.subTest(opt=opt):
+                self.assertFalse(self.hop_of(['ssh', '-o', opt, '--']))
+                self.assertIsNone(remote.hop_refused(opt))
+
+    def test_a_transport_refuses_before_starting_anything(self):
+        log = self.use()
+        t = remote.Transport(host='10.0.0.6', extra_opts=['StrictHostKeyChecking=no', 'ProxyJump=bastion'], kex=['-o', STRICT])
+        self.addCleanup(t.close)
+        with self.assertRaisesRegex(remote.RemoteError, 'ProxyJump is refused'):
+            t.run('true')
+        self.assertEqual(calls(log), [])
+
+    def test_the_cli_and_the_overlay_commands_refuse_it(self):
+        import argparse
+        import contextlib
+        import io
+        from storageforge_index import cli, overlaykeys
+        for argv in (['scan', '--host', 'h', '--key', 'k', '--ssh-option', 'proxycommand nc %h %p'],
+                     ['vault', 'send-secret', 's', '--host', 'h', '--ssh-option', 'ProxyJump=bastion']):
+            err = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                cli.build_parser().parse_args(argv)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn('is refused in an ssh option', err.getvalue())
+        args = argparse.Namespace(host='10.0.0.6', user='root', ssh_option=['ProxyJump bastion'], key=None)
+        with self.assertRaisesRegex(overlaykeys.KeyError_, 'ProxyJump is refused'):
+            overlaykeys._ssh(self.conn, args)
+
+    def test_a_hop_in_the_users_ssh_config_is_turned_off(self):
+        import argparse
+        from storageforge_index import overlaykeys
+        config = self.tmp / 'config'
+        for line in ('ProxyJump bastion', 'ProxyCommand nc %h %p'):
+            config.write_text(f'Host *\n  {line}\n')
+            with self.subTest(line=line):
+                self.assertTrue(self.hop_of(['ssh', '--'], str(config)), 'the config adds a hop')
+                t = remote.Transport(host='10.0.0.6', user='scan', kex=['-o', STRICT])
+                self.addCleanup(t.close)
+                self.assertEqual(self.hop_of(t.argv('true'), str(config)), {})
+                args = argparse.Namespace(host='10.0.0.6', user='root', ssh_option=['ServerAliveInterval=5'], key=None)
+                self.assertEqual(self.hop_of(overlaykeys._ssh(self.conn, args), str(config)), {})
+        # an isolated connection reads no user config at all, and is left as it was
+        t = remote.Transport(host='10.0.0.6', isolated=True, kex=['-o', STRICT])
+        self.addCleanup(t.close)
+        self.assertNotIn('ProxyJump=none', t.argv('true'))
 
 
 if __name__ == '__main__':

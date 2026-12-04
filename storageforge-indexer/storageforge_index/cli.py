@@ -38,6 +38,14 @@ def size_arg(text: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def ssh_option(text: str) -> str:
+    """An --ssh-option, refused when it would add a hop the key exchange policy cannot reach (remote.hop_refused)."""
+    from .remote import hop_refused
+    if why := hop_refused(text):
+        raise argparse.ArgumentTypeError(why)
+    return text
+
+
 def open_db(args):
     db = Database(args.db)
     conn = db.connect()
@@ -2532,7 +2540,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--user', help='SSH user')
     s.add_argument('--key', help='SSH private key (key authentication only; never prompts)')
     s.add_argument('--port', type=int, default=22)
-    s.add_argument('--ssh-option', action='append', metavar='OPT', help='extra ssh -o option, e.g. ProxyJump=bastion')
+    s.add_argument('--ssh-option', action='append', type=ssh_option, metavar='OPT',
+                   help='extra ssh -o option, again for more (ProxyJump and ProxyCommand are refused: a hop would not keep to the key exchange policy)')
     s.add_argument('--local', action='store_true', help='scan this machine without SSH')
     s.add_argument('--path', action='append', help='index only this subtree (repeatable); default is every eligible mount')
     s.add_argument('--exclude-path', action='append', help='absolute path to skip (repeatable)')
@@ -3072,9 +3081,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--step', help='the step that will read it there, which a policy on the secret may name (default: send-secret)')
     x.add_argument('--user', help='the SSH login; the host\'s scan login if not given')
     x.add_argument('--key', help='an SSH private key file; your SSH agent and keys if not given')
-    x.add_argument('--ssh-option', action='append', default=[], metavar='OPT', help='an ssh -o option, again for more')
+    x.add_argument('--ssh-option', action='append', default=[], type=ssh_option, metavar='OPT', help='an ssh -o option, again for more')
     reach = (('--user', dict(help='the SSH login; the host\'s scan login if not given')), ('--key', dict(help='an SSH private key file; your SSH agent and keys if not given')),
-             ('--ssh-option', dict(action='append', default=[], metavar='OPT', help='an ssh -o option, again for more')))
+             ('--ssh-option', dict(action='append', default=[], type=ssh_option, metavar='OPT', help='an ssh -o option, again for more')))
     x = vs.add_parser('nebula-ca', help='make a Nebula certificate authority: its key is made in the vault and stays there, and its certificate is printed')
     x.add_argument('name')
     x.add_argument('--days', type=int, default=730, help='how long the CA lasts (default 730). Every host certificate ends with it')

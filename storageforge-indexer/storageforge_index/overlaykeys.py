@@ -57,7 +57,12 @@ def _ssh(conn, args) -> list[str]:
     if user and not LOGIN.fullmatch(user):
         raise KeyError_(f'{user} is not a login name')
     from . import pqpolicy          # first, so an --ssh-option KexAlgorithms cannot widen it: ssh keeps the first value
-    argv = ['ssh', *pqpolicy.kex_args(conn, args.host, None), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+    from .remote import NO_HOP, hop_refused
+    for o in args.ssh_option or []:
+        if why := hop_refused(o):   # a hop would not carry the key exchange below
+            raise KeyError_(why)
+    # this ssh reads ~/.ssh/config, so a hop it adds is turned off as well
+    argv = ['ssh', *pqpolicy.kex_args(conn, args.host, None), *NO_HOP, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
     for o in args.ssh_option or []:
         argv += ['-o', o]
     if args.key:
