@@ -385,14 +385,22 @@ def _wireguard(conn) -> list[dict]:
         network, pairs = None, []
     mech = 'X25519 + a preshared key (WireGuard PSK, 256 bits)'
     missing = [p for p in pairs if not p['ok']]
+    waiting = sum(1 for p in missing if p.get('pending'))
     out.append(row('wireguard-sfnet', 'WireGuard', 'SFNet tunnels', mech, 'hybrid',
-                   'No SFNet network.' if network is None else f'{len(pairs)} pair(s) of peers: {len(pairs) - len(missing)} with their key, {len(missing)} without.'))
+                   'No SFNet network.' if network is None else f'{len(pairs)} pair(s) of peers: {len(pairs) - len(missing)} with their key, {len(missing)} without'
+                   + (f' ({waiting} of them with a key not yet confirmed).' if waiting else '.')))
     for p in pairs:
         a, b = p['hosts']
         if p['ok']:
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}'))
         else:
             lacking = [h for h, on in p['ends'].items() if on is not True]
+            if p.get('pending'):        # a key on each end, the current one not yet proved: so every pair reads after the upgrade
+                out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'needs-action',
+                               f'A preshared key is on each end, not yet confirmed as the pair\'s current one ({p["secret"]}) on {", ".join(lacking)}: '
+                               'no apply has said wg took it, so it may be an old key.',
+                               'Save the SFNet plan, deploy it to every member, then apply the controller.', peer=f'{a} ↔ {b}'))
+                continue
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
                            'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.', peer=f'{a} ↔ {b}'))
@@ -583,6 +591,7 @@ ACCOUNTED = {
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
     'storageforge_index/rotation.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula'},
+    'storageforge_index/rostranspiler.py': {'x25519': 'wireguard-peers'},             # a device change's note for a peer added with no preshared key
     'storageforge_index/routecode.py': {'webauthn': 'webauthn'},
     'storageforge_index/routes_enclave.py': {'webauthn': 'webauthn'},
     'storageforge_index/routes_secplus.py': {'webauthn': 'webauthn'},

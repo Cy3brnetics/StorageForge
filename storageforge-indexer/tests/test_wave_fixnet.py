@@ -249,6 +249,33 @@ class PskProof(pqnet.PskStepBase):
         self.assertTrue(all(p['ok'] for p in self.pairs().values()))
         self.assertIsNone(self.plan())
 
+    def test_a_key_on_both_ends_that_no_apply_confirmed_reads_as_not_yet_confirmed(self):
+        # as every pair reads right after the upgrade: secret_installs starts empty, and the readings show a key on each peer
+        self.settled(psk={1: True, 2: True, 3: True})
+        pairs = {tuple(p['hosts']): p for p in pqnet.sfnetwork.psk_pairs(self.conn)}
+        self.assertTrue(all(not p['ok'] and p['pending'] for p in pairs.values()), pairs)
+        self.assertEqual(pairs[('ctl', 'nas')]['unconfirmed'], ['ctl', 'nas'])
+        kind, _, title, detail, level = pqnet.sfnetwork.problems(self.conn)['sfnet-psk']
+        self.assertIn('not yet confirmed', title)
+        self.assertNotIn('without a preshared key', title)
+        self.assertIn('deploy', detail)
+        rows = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'].startswith('sfnet-pair:')}
+        self.assertTrue(rows)
+        for r in rows.values():
+            self.assertEqual(r['status'], 'needs-action')
+            self.assertNotEqual(r['mechanism'], 'X25519 alone', r)
+            self.assertIn('not yet confirmed', r['detail'])
+        # one end shows no key: that pair is without one, and the warning says so
+        self.read('pi', 3, {1: [pqnet.ADDR[1]], 2: [pqnet.ADDR[2]]}, {1: False, 2: True})
+        pairs = {tuple(p['hosts']): p for p in pqnet.sfnetwork.psk_pairs(self.conn)}
+        self.assertFalse(pairs[('ctl', 'pi')]['pending'])
+        self.assertTrue(pairs[('nas', 'pi')]['pending'])
+        _, _, title, _, _ = pqnet.sfnetwork.problems(self.conn)['sfnet-psk']
+        self.assertIn('1 pair(s) on the StorageForge network without a preshared key', title)
+        self.assertIn('2 not yet confirmed', title)
+        row = next(r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'] == 'sfnet-pair:ctl|pi')
+        self.assertEqual(row['mechanism'], 'X25519 alone')
+
     def test_the_apply_keeps_the_line_whatever_the_run_ended_with_and_only_for_its_own_keys(self):
         items = changes.deploy_items(self.db, self.conn, self.plan_, 'apply', 'gabe')
         nas = next(it for it in items if it.get('host') == 'nas' and 'script' in it)
