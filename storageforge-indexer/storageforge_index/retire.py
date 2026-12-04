@@ -42,6 +42,7 @@ HOST_TABLES = (
     ('host_checks', 'host', None),
     ('toolbox_status', 'host', None),
     ('host_tls', 'host', None),                         # the key exchange its last report came with (pqtls.py)
+    ('secret_installs', 'host', None),                  # the proof its wg-peer steps took a preshared key (sfnetwork.py): a new host proves it again
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
 )
 # Settings kept per host: the key is the prefix and the host's name. Most are stored in lowercase, the last two as the name was
