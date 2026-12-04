@@ -215,7 +215,7 @@ def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     value = given_value(value, lines='\n' in (value or '').strip())
     free_for(conn, name, 'secret')
     row = _row(conn, name)
-    psk = wg_psk_why(row) if row else None
+    psk = wg_psk_why(row, conn) if row else None
     if psk:
         raise SecretError(psk)
     made = {'origin': 'given', 'created_at': row['created_at'], 'rotated_at': int(time.time())} if row else {'origin': 'given'}
@@ -693,7 +693,7 @@ def rotate_plan(conn, name: str) -> dict:
                       'reloads': [s['id'] for s in jobs.credential_jobs(conn, d[0], name)], 'files': copies.get(d[0], []),
                       'why': '' if ready else f'{d[0]} is not set up for deploys, so a signed run cannot bring it the new value'})
     blocked = [h['why'] for h in hosts if not h['ready']] + [f'{h["host"]}: {h["why"]}' for h in hosts if h['why'] == REPOKEY]
-    psk = wg_psk_why(row)
+    psk = wg_psk_why(row, conn)
     if psk:
         blocked.insert(0, psk)
     if row['origin'] != 'generated':
@@ -703,11 +703,12 @@ def rotate_plan(conn, name: str) -> dict:
     return {'name': name, 'kind': row['kind'], 'origin': row['origin'], 'hosts': hosts, 'blocked': blocked, 'note': note}
 
 
-def wg_psk_why(row: dict) -> str | None:
+def wg_psk_why(row: dict, conn=None) -> str | None:
     """Why a WireGuard preshared key is not rotated here, or None for any other secret. A rotation would give /run on each host
     a new value and never wg, so the ends of the tunnel would disagree the next time one is set again, and a device peer could
     never get it. One is made as kind wireguard-psk; one an earlier release made is kind wireguard, named sfnet-psk-* or wg-psk-*,
-    and released only to the wg-peer step or the controller's link."""
+    and released only to the wg-peer step or the controller's link. With conn, a key made for a network device (WinBox, released
+    to the device by its policy) is told the device's way to a new one, since there is no host to set it on."""
     steps = set(((row.get('policy') or {}).get('steps')) or [])
     legacy = (row.get('kind') == 'wireguard' and re.match(r'(sfnet|wg)-psk-', row['name']) is not None
               and bool(steps) and steps <= {'wg-peer', 'sfnet-link'})
@@ -716,8 +717,20 @@ def wg_psk_why(row: dict) -> str | None:
     if row['name'].startswith('sfnet-psk-') or 'sfnet-link' in steps:
         return ('a preshared key of a StorageForge network pair is renewed, not rotated: use New preshared keys on the network page '
                 '(POST /api/sfnet/psk), which makes a new key and stages both ends of the pair')
-    return ('a WireGuard peer\'s preshared key is renewed, not rotated: add the peer again (Toolbox, WireGuard, Add a peer), which '
-            'makes a new key, sets it on the host and shows it once for the peer device')
+    if conn is not None and _for_device(conn, row):
+        return ('a WireGuard peer\'s preshared key is renewed, not rotated: add the peer again in WinBox (Interfaces, WireGuard, New '
+                'WireGuard Peer, preshared key generate), which makes a new key and shows it once for the peer, then apply the change to '
+                'the device')
+    return ('a WireGuard peer\'s preshared key is renewed, not rotated: add the peer again (Toolbox, WireGuard, Add a peer, or WinBox, '
+            'New WireGuard Peer, wherever it was added), which makes a new key, sets it on the host and shows it once for the peer device')
+
+
+def _for_device(conn, row: dict) -> bool:
+    """The key is released to a network device: its policy names one, as POST /api/dsl/wg-psk makes it for a device, which that
+    route looks up before a host of the same name."""
+    from .vault import release_name
+    hosts = set(((row.get('policy') or {}).get('hosts')) or [])
+    return bool(hosts) and any(release_name(n) in hosts for (n,) in conn.all('SELECT name FROM network_devices'))
 
 
 def _phase(db, host: str, name: str, phase: str, actor: str, data=None, held: bool = False, script: str | None = None,

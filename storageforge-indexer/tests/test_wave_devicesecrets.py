@@ -448,6 +448,32 @@ class InternalKind(test_secretstore.Db):
         self.assertEqual(r.status_code, 201, r.get_json())
         self.assertEqual(secretstore.meta(self.conn, r.get_json()['name'])['kind'], secretstore.WG_PSK)
 
+    def test_a_key_that_cannot_be_rotated_names_the_way_to_a_new_one_for_its_machine(self):
+        """devicesecrets#1: the rotation dry run and a value added under the key's name both refuse, and say how to get a new key:
+        WinBox's New WireGuard Peer for a device, which there is no host to set it on; for a host, Add a peer or New WireGuard Peer."""
+        c = self.client()
+        self.conn.execute("INSERT INTO network_devices (name, platform, address, port, created_at) VALUES ('rtr', 'routeros', '10.0.0.9', 22, 1)")
+        self.conn.execute("INSERT INTO hosts (hostname) VALUES ('gw')")
+        said = {}
+        for machine in ('rtr', 'gw'):
+            r = c.post('/api/dsl/wg-psk', json={'machine': machine, 'iface': 'wg0', 'pubkey': PEER})
+            self.assertEqual(r.status_code, 201, r.get_json())
+            name = r.get_json()['name']
+            r = c.get(f'/api/keys/secrets/{name}/rotate')
+            self.assertEqual(r.status_code, 200, r.get_json())
+            dry = r.get_json()['blocked'][0]
+            r = c.post('/api/keys/secrets', json={'name': name, 'value': 'x' * 44})
+            self.assertEqual(r.status_code, 400, r.get_json())
+            self.assertEqual(r.get_json()['error'], dry, 'the same words for the same key')
+            self.assertEqual(secretstore.meta(self.conn, name)['kind'], secretstore.WG_PSK, 'nothing replaced it')
+            said[machine] = dry
+        self.assertIn('WinBox (Interfaces, WireGuard, New WireGuard Peer', said['rtr'])
+        self.assertIn('apply the change to the device', said['rtr'])
+        for words in ('Toolbox', 'on the host'):
+            self.assertNotIn(words, said['rtr'], 'a device has no host and no Toolbox')
+        for words in ('Toolbox, WireGuard, Add a peer', 'WinBox, New WireGuard Peer', 'sets it on the host'):
+            self.assertIn(words, said['gw'])
+
     def test_an_unknown_kind_lists_only_the_kinds_a_person_may_make(self):
         with self.assertRaises(secretstore.SecretError) as caught:
             secretstore.make(self.v, self.conn, 'x', 'ssh')
