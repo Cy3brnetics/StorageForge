@@ -463,17 +463,28 @@ def _tls_clients(conn) -> list[dict]:
                f'{len(classical)} do not, {sum(1 for p in peers if p["hybrid"] is None)} not checked yet.')]
     for p in peers:
         item = f'{what.get(p["what"], p["what"])} {p["label"]}'
+        # what a real connection reported, and apart from it what the check (the openssl command, with the controller's offer) met
         seen = f'Last connection {p["protocol"] or "TLS"}{", " + p["group"] if p["group"] else ""} ({_day(p["seen_at"])}).' if p['seen_at'] else ''
+        note = p.get('note') or ''
+        checked = (f'{note[:1].upper()}{note[1:]}.' if note.startswith('checked') else f'The last check: {note}.') if note else ''
         if p['hybrid'] == 1:
-            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or 'a hybrid group', 'pq' if p['group'] in PURE_PQ_TLS else 'hybrid',
-                           f'{p["address"]} takes a hybrid key exchange. {seen}'.strip()))
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or 'a hybrid group',
+                           'pq' if (p['group'] or p.get('checked_group')) in PURE_PQ_TLS else 'hybrid',
+                           f'{p["address"]} takes a hybrid key exchange. {seen} {checked}'.strip()))
         elif p['hybrid'] == 0:
-            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p['protocol'] or 'classical', 'classical-no-pq',
-                           f'{p["address"]} offers no hybrid group, so its connections use a classical key exchange: {p["note"] or "its TLS has no ML-KEM"}. {seen}'.strip(),
-                           'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM); it is checked again daily.'))
+            why = '' if checked else (f' {p["protocol"]} carries no hybrid group.' if p['protocol'] and p['protocol'] != 'TLSv1.3' else ' Its TLS has no ML-KEM.')
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or p['protocol'] or 'classical', 'classical-no-pq',
+                           f'The controller\'s connections to {p["address"]} use a classical key exchange.{why} {seen} {checked}'.strip(),
+                           'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM), and have it prefer the hybrid groups; '
+                           'it is checked again daily.'))
+        elif note.startswith('not an allowed destination'):
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
+                           f'{p["address"]} was not checked: {note}. {seen}'.strip(),
+                           'Its name now answers an address the alerts refuse (loopback, link-local, multicast or reserved): check that the '
+                           'alert channel\'s URL (the Deploy panel\'s settings) or STORAGEFORGE_UPDATE_URL still names the server you meant, and change it if not.'))
         else:
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
-                           f'Whether {p["address"]} takes a hybrid group is not known yet: {p["note"] or "not checked"}. {seen}'.strip(),
+                           f'Whether {p["address"]} takes a hybrid group is not known yet: {note or "not checked"}. {seen}'.strip(),
                            'It is checked when the connection is saved or read, and daily; make sure the controller can reach it.'))
     return out
 
@@ -741,7 +752,7 @@ ACCOUNTED = {
     'storageforge_index/steps_vm.py': _SSH_KEYS,
     'storageforge_index/steps_xo.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/tbadapters.py': {'x25519': 'wireguard-peers'},
-    'storageforge_index/tlspeers.py': {'x25519': 'tls-clients', 'nist-curve': 'tls-clients'},     # what the controller's TLS clients offer after the hybrids
+    'storageforge_index/tlspeers.py': {'x25519': 'tls-clients', 'nist-curve': 'tls-clients', 'ecdh': 'tls-clients'},     # what the controller's TLS clients offer after the hybrids, and the (EC)DH group a check reads back
     'storageforge_index/tbadapters_a.py': {'nebula': 'nebula'},
     'storageforge_index/tbadapters_c.py': {'pgp': 'third-party-tools', 'age': 'third-party-tools'},
     'storageforge_index/tbbundles.py': {'nebula': 'nebula'},

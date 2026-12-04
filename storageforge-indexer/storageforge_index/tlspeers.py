@@ -9,8 +9,14 @@ and some appliances no TLS 1.3. What the controller does instead:
   explicitly where the Python can (ssl.SSLContext.set_groups, Python 3.15), so a library with other defaults does not drop them;
 - it records what each connection negotiated: the protocol (SSLSocket.version()) always, the group where the Python names it
   (SSLSocket.group(), Python 3.15; the image's 3.14 and the tests' 3.13 do not);
-- where the group is not named, it checks the endpoint with a bounded `openssl s_client -tls1_3 -groups <the hybrids>` handshake:
-  when a connection is saved or tested, and from the security loop (tick) once a day for each endpoint in use;
+- it checks each endpoint with a bounded `openssl s_client -groups <what the clients offer>` handshake, no protocol forced, and
+  keeps the group the server chose: when a connection is saved or tested, and from the security loop (tick) once a day for each
+  endpoint in use. That is what the controller's own offer gets, not what the server can do when offered a hybrid alone: a server
+  that has X25519MLKEM768 but picks X25519 is classical, and a second, hybrid-only handshake says it could do better. The answer
+  is the openssl command's, whose library may differ from the one Python links, so it is kept apart from what a connection
+  reported (checked_group, not tls_group), and never overrides it;
+- a webhook's and the release check's endpoint is checked under the alerts' target rule: the name resolved once, refused when it
+  answers loopback, link-local, multicast or reserved, and openssl sent to the checked address;
 - and the crypto inventory lists each endpoint: hybrid, classical (named, with why), or not checked yet. Nothing falls back in
   silence.
 
@@ -18,7 +24,7 @@ and some appliances no TLS 1.3. What the controller does instead:
     observe(what, peer, label, address, sock)   one connection's protocol and group, held until flush()
     using(what, peer, label)        for the requests made inside it: what they are, when the client cannot say (the release check)
     flush(conn)                     what observe() held, into tls_peers
-    probe(address)                  (True | False | None, note): whether the endpoint takes a hybrid group, None when not known
+    probe(address, connect=None)    (True | False | None, group, note): what the controller's offer negotiates there
     check(conn, what, peer, label, address)   probe() and keep the answer
     tick(db)                        flush, then re-check the endpoints due, a few per pass
     listing(conn), forget(conn, peer)
@@ -115,55 +121,109 @@ def _upsert(conn, peer: str, what: str, label: str, address: str, **cols) -> Non
 
 
 def flush(conn) -> int:
-    """What observe() held, into tls_peers. A connection that says what it took overrides an earlier probe; one that does not keeps it."""
+    """What observe() held, into tls_peers. A connection that says what it took overrides an earlier probe; one that does not keeps it.
+    The check's own answer (checked_group, note) stays: it is a separate fact, shown as the check's."""
     with _lock:
         held = list(_seen.values())
         _seen.clear()
     for s in held:
         hybrid = _hybrid_of(s['protocol'], s['group'])
-        extra = {'hybrid': hybrid, 'checked_at': s['at'], 'note': None} if hybrid is not None else {}
+        extra = {'hybrid': hybrid} if hybrid is not None else {}
         _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'], **extra)
     return len(held)
 
 
-def probe(address: str, timeout: float = PROBE_TIMEOUT) -> tuple[bool | None, str]:
-    """Whether the endpoint finishes a TLS 1.3 handshake offering the hybrid groups alone: (True, group), (False, why), or
-    (None, why) when it could not be told (unreachable, no openssl). Bounded: it never waits longer than timeout."""
-    if not _ADDRESS.fullmatch(address or '') or address.startswith('-'):
-        return None, 'not a host:port'
+_CHECKED = "checked with the controller's offer (the openssl command, whose library may differ from the one Python links)"
+
+
+def _handshake(target: str, name: list[str], groups: str, timeout: float, *only) -> tuple[int, str]:
+    r = subprocess.run(['openssl', 's_client', '-connect', target, *name, *only, '-groups', groups, '-brief'],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout + r.stderr)[-4000:]
+
+
+def _negotiated(out: str) -> tuple[str | None, str | None]:
+    """The protocol and the group a finished handshake took, as openssl prints them: 'Negotiated TLS1.3 group' for a group it
+    names that way (the hybrids among them), 'Peer Temp Key' for an (EC)DH one ('X25519, 253 bits', 'ECDH, prime256v1, 256 bits')."""
+    proto = re.search(r'Protocol version: (TLSv1(?:\.[0-3])?|SSLv3)\b', out)
+    m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out) or re.search(r'Peer Temp Key: (?:ECDH, )?([^,\s]+)', out)
+    return (proto[1] if proto else None), (pqtls.group_name(m[1]) if m else None)
+
+
+def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | None = None) -> tuple[bool | None, str | None, str]:
+    """What the endpoint negotiates when offered what the controller's clients offer (CLIENT_GROUPS, in that order, TLS 1.2 or 1.3):
+    (True, group, note) for a post-quantum group, (False, group, note) for a classical one or TLS 1.2, (None, None, why) when it
+    could not be told (unreachable, no openssl, no handshake). A classical answer is checked once more offering the hybrids alone,
+    so the note says whether the server could have done better. connect: where openssl connects instead of address (a checked IP),
+    with address's name still sent for SNI. Bounded: each handshake gives up after timeout."""
+    if not _ADDRESS.fullmatch(address or '') or address.startswith('-') or connect is not None and not _ADDRESS.fullmatch(connect):
+        return None, None, 'not a host:port'
     if not shutil.which('openssl'):
-        return None, 'openssl is not installed here, so the endpoint could not be checked'
+        return None, None, 'openssl is not installed here, so the endpoint could not be checked'
     host = address.rsplit(':', 1)[0]
     name = [] if host.startswith('[') or re.fullmatch(r'[\d.]+', host) else ['-servername', host]
+    target = connect or address
     try:
-        r = subprocess.run(['openssl', 's_client', '-connect', address, *name, '-tls1_3', '-groups', ':'.join(HYBRIDS), '-brief'],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        code, out = _handshake(target, name, CLIENT_GROUPS, timeout)
+        protocol, group = _negotiated(out)
+        if code == 0 and protocol:
+            took = f'{protocol}, {group}' if group else f'{protocol} with no group named'
+            if pqtls.kind_of(group) == 'post-quantum':
+                return True, group, f'{_CHECKED}: negotiates {took}'
+            why = 'it takes no hybrid group (its TLS has no ML-KEM)'
+            if protocol != 'TLSv1.3':
+                why = f'{protocol} carries no hybrid group'
+            else:
+                code2, out2 = _handshake(target, name, ':'.join(HYBRIDS), timeout, '-tls1_3')
+                hybrid = _negotiated(out2)[1]
+                if code2 == 0 and pqtls.kind_of(hybrid) == 'post-quantum':
+                    why = f'it can do {hybrid} but picks {group or "a classical group"} when classical groups are offered too'
+            return False, group, f'{_CHECKED}: negotiates {took}; {why}'
     except subprocess.TimeoutExpired:
-        return None, f'no answer within {timeout:g} s'
+        return None, None, f'no answer within {timeout:g} s'
     except OSError as exc:
-        return None, f'openssl could not be run: {exc}'[:200]
-    out = (r.stdout + r.stderr)[-4000:]
-    m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out)
-    if r.returncode == 0 and m and pqtls.kind_of(pqtls.group_name(m[1])) == 'post-quantum':
-        return True, pqtls.group_name(m[1]) or m[1]
+        return None, None, f'openssl could not be run: {exc}'[:200]
     if re.search(r'Connection refused|connect:errno|BIO_lookup|Name or service not known|No route to host|getaddrinfo|timed out', out):
-        return None, 'could not be reached'
+        return None, None, 'could not be reached'
     if re.search(r'alert|handshake failure|wrong version|unsupported protocol|no suitable|protocol version', out, re.I):
-        return False, 'it finishes no TLS 1.3 handshake with a hybrid group: its TLS has no ML-KEM, or no TLS 1.3'
-    return None, 'the check gave no clear answer'
+        return None, None, ("it finishes no TLS handshake with the controller's offer (TLS 1.2 or 1.3, with one of its groups), "
+                            'so the controller\'s connections to it fail too')
+    return None, None, 'the check gave no clear answer'
+
+
+def _checked_target(address: str) -> tuple[str | None, str | None]:
+    """For an endpoint the alerts' client reaches (a webhook, the release check): the address openssl is to connect to, the name
+    resolved once by the alerts' own rule, which refuses loopback, this container, link-local, multicast and reserved addresses, so
+    a name that has come to answer one of those (rebinding, a domain that changed hands) is not sent a handshake. (connect, None),
+    or (None, why) when it is not to be checked."""
+    from . import alerts
+    if not _ADDRESS.fullmatch(address or '') or address.startswith('-'):
+        return None, 'not a host:port'
+    host, port = address.rsplit(':', 1)
+    try:
+        addrs = alerts._resolve(host.strip('[]'), int(port))
+    except ValueError as exc:
+        if 'not an allowed' in str(exc):
+            return None, f'not an allowed destination, so it was not checked: {exc}'[:300]
+        return None, 'could not be reached (its name does not resolve)'
+    return address_of(addrs[0].split('%')[0], int(port)), None
 
 
 def check(conn, what: str, peer: str, label: str, address: str) -> dict:
-    """Probe the endpoint and keep the answer. Returns {'hybrid', 'note'}."""
-    hybrid, note = probe(address)
-    now = int(time.time())
-    cols = {'checked_at': now, 'note': note[:300]}
+    """Probe the endpoint and keep the answer. Returns {'hybrid', 'group', 'note'}: the check's. Its group goes in checked_group,
+    never in tls_group, which is a connection's own; and where a connection said what it took (its group, or TLS 1.2), the check
+    does not change hybrid. A webhook's and the release check's endpoint is checked under the alerts' target rule; an API
+    connection's is an admin-configured platform host, often on the LAN or this machine, and is checked by its name."""
+    connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (None, None)
+    hybrid, group, note = (None, None, refused) if refused else probe(address, connect=connect)
+    cols = {'checked_at': int(time.time()), 'note': note[:300]}
     if hybrid is not None:
-        cols['hybrid'] = 1 if hybrid else 0
-        if hybrid:
-            cols['tls_group'] = note
+        cols['checked_group'] = group
+        old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
+        if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
+            cols['hybrid'] = 1 if hybrid else 0
     _upsert(conn, peer, what, str(label)[:200], address, **cols)
-    return {'hybrid': hybrid, 'note': note}
+    return {'hybrid': hybrid, 'group': group, 'note': note}
 
 
 def tick(db) -> int:
@@ -188,9 +248,9 @@ def tick(db) -> int:
 
 def listing(conn) -> list[dict]:
     try:
-        return [dict(r) for r in conn.dicts('SELECT peer, what, label, address, protocol, tls_group AS "group", hybrid, seen_at, checked_at, note '
-                                            'FROM tls_peers ORDER BY what, label')]
-    except Exception:           # before migration 091
+        return [dict(r) for r in conn.dicts('SELECT peer, what, label, address, protocol, tls_group AS "group", hybrid, seen_at, checked_at, '
+                                            'checked_group, note FROM tls_peers ORDER BY what, label')]
+    except Exception:           # before migration 093
         return []
 
 
