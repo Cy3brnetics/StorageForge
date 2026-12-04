@@ -1,8 +1,9 @@
 """Web routes: the optional agent (sfagent.py, docs/agent.md). Reading takes keys.view. Everything else takes keys.manage and a fresh
 password, because enrolling an agent pins a key and gives a host a new way to speak to the controller: switching the agent on for
-a host, setting it up there, starting and stopping it, checking it from outside, choosing its plugins, and removing it. A plugin that
-declares privileges on the host, a receiver key that changed, an agent's ML-DSA-87 key that changed, and enrolling an agent again
-where one was wiped (roadmap 11.3) need agent.privilege as well. Each is in the audit log. What an agent reported is read
+a host, setting it up there (and again, in place), starting and stopping it, checking it from outside, choosing its plugins, and
+removing it. A plugin that declares privileges on the host (choosing it, or applying it again when the agent is set up again), a
+receiver key that changed, an agent's ML-DSA-87 key that changed, and enrolling an agent again where one was wiped (roadmap 11.3)
+need agent.privilege as well. Each is in the audit log. What an agent reported is read
 with hosts.view, every row labelled as the agent's claim.
 
 Nothing here is a GET that reaches a host: asking a host for its agent's status is a POST."""
@@ -183,21 +184,59 @@ def register(web, ctx):
         core.audit(conn(), actor(), 'agent.plugins', 'ok', name, {'plugins': [json.loads(d)['name'] for d, _s, _k in chosen], 'privileged': privileged,
                                                                    'root_in_effect': [n for n in privileged if n in sfagent.ROOT_IN_EFFECT], 'accept_new_key': accept})
         if any(n in sfagent.ROOT_IN_EFFECT for n in privileged):
-            got = got | {'warning': sfagent.PLUGIN_NOTES['files']}
+            # beside what the apply warned of itself (an ML-DSA-87 key it could not pin), never in its place
+            got = got | {'warning': ' '.join(w for w in (got.get('warning'), sfagent.PLUGIN_NOTES['files']) if w)}
         return jsonify(got)
+
+    @web.post('/api/agents/<host>/setup-again')
+    @login_required
+    @password_confirmed
+    def api_agent_setup_again(host):
+        """Set an enrolled agent up again in place, keeping its identity: through deploy access as a background job (202 with a group
+        id, as an install), or, on a monitoring-only host, from the line the setup printed when an admin ran it there by hand. Its
+        plugins are applied again, so a plugin that declares privileges takes agent.privilege here as it does under Plugins."""
+        b = json_body()
+        name = deploy.canonical(conn(), host)
+        try:
+            name = sfagent.setup_again_precheck(conn(), name)
+            chosen, _gone = sfagent.again_plugins(conn(), name)
+        except (LookupError, sfagent.AgentError) as exc:
+            core.audit(conn(), actor(), 'agent.setup-again', 'failed', name, {'error': str(exc)[:300]})
+            return refused(exc)
+        privileged = sorted(json.loads(d)['name'] for d, _s, _k in chosen if json.loads(d).get('needs'))
+        if privileged and 'agent.privilege' not in current_user.permissions:
+            core.audit(conn(), actor(), 'agent.setup-again', 'denied', name, {'privileged': privileged})
+            return jsonify(error=f'{", ".join(privileged)} declares privileges on the host, and setting the agent up again applies its plugins '
+                                 'again: that takes agent.privilege, which admins hold', code='privilege'), 403
+        if (sfagent.get(conn(), name) or {}).get('mode') == 'monitoring':
+            line = str(b.get('line') or '')[:2000]
+            if not line.strip():
+                return jsonify(error=f'{name} is monitoring only: run the setup on it by hand (Get setup instructions) and send the line it prints '
+                                     'beginning storageforge-agent-adopt', code='line'), 400
+            try:
+                return jsonify(agentmonitor.adopt_again(db, name, line, actor()))
+            except (LookupError, agentmonitor.MonitoringError, sfagent.AgentError) as exc:
+                return refused(exc)
+        gid, detail = sfagent.start_setup_again(db, name, actor())
+        return jsonify(host=name, group_id=gid, detail=detail), 202
 
     @web.post('/api/agents/<host>/mldsa/accept')
     @login_required
     @password_confirmed
     def api_agent_mldsa_accept(host):
         """Take the ML-DSA-87 key the host's agent came back with, other than the pinned one: its batches signed with it are refused
-        until then. Like a receiver key that changed, it takes agent.privilege, which admins hold."""
+        until then. Like a receiver key that changed, it takes agent.privilege, which admins hold. expect is the fingerprint the admin
+        was shown: a key that changed since is refused (409, code pending-changed), so the page asks again."""
+        b = json_body()
         name = deploy.canonical(conn(), host)
         if 'agent.privilege' not in current_user.permissions:
             core.audit(conn(), actor(), 'agent.mldsa-accept', 'denied', name, {})
             return jsonify(error='taking an agent\'s new ML-DSA-87 key takes agent.privilege, which admins hold', code='privilege'), 403
+        expect = b.get('expect')
+        if not isinstance(expect, str) or not expect.strip() or len(expect) > 200:
+            return jsonify(error='name the fingerprint of the key you accept (expect), as the page showed it', code='expect'), 400
         try:
-            return jsonify(sfagent.accept_mldsa(db, name, actor()))
+            return jsonify(sfagent.accept_mldsa(db, name, actor(), expect=expect.strip()))
         except (LookupError, sfagent.AgentError) as exc:
             return refused(exc)
 

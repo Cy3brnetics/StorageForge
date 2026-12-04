@@ -74,7 +74,7 @@ def _plural(counts: dict) -> str:
 
 # ── 1. our channels ─────────────────────────────────────────────────
 def _channels(conn) -> list[dict]:
-    from . import agenttunnel, agentwatch, enclave
+    from . import agenttunnel, agentwatch, enclave, sfagent
     out = []
     enrolled = int(_scalar(conn, "SELECT count(*) FROM agents WHERE enabled = 1 AND fingerprint IS NOT NULL AND state NOT IN ('removed', 'wiped')", default=0))
     try:
@@ -85,8 +85,12 @@ def _channels(conn) -> list[dict]:
                    f'Every agent session: X25519 and ML-KEM-1024 together, then AES-256-GCM. The receiver speaks nothing else '
                    f'(prologue {agenttunnel.PROLOGUE.decode()}). {enrolled} enrolled agent(s), {len(old)} still on the classical tunnel.'))
     for host, why in sorted(old.items()):
+        # an apply installs the image, and is refused where storageforge-agentctl predates ML-DSA-87 until the agent is set up again
+        how = (f'Set up again on its line under Keys → Agents (storageforge-index agent setup-again {host}), which installs the new '
+               'storageforge-agentctl and applies the image; on a monitoring-only host, run the setup by hand and paste its line into Set up again.'
+               if sfagent.old_agentctl(conn, host) else 'Save its Plugins under Keys → Agents: the apply installs the image.')
         out.append(row(f'agent-tunnel:{host}', 'Agent', f'host {host}: agent tunnel', 'Noise_IK_25519_AESGCM_SHA256 (the tunnel before the post-quantum one)',
-                       'needs-action', why, 'Install the new agent image on it: Plugins → Save, Install, or Enroll again.',
+                       'needs-action', why, f'Install the new agent image on it. {how}',
                        host=host))
     noise = enclave.NOISE_NAME.decode()
     detail = f'The web app and the key enclave, protocol {enclave.PROTOCOL} (prologue {enclave.NOISE_PROLOGUE.decode()}): X25519 and ML-KEM-1024 together.'
@@ -121,13 +125,16 @@ def _channels(conn) -> list[dict]:
                    'Each batch an agent sends is signed with its Ed25519 identity key and with an ML-DSA-87 key of its own, and the receiver takes '
                    'it only with both, by the keys pinned for that agent: a batch on Ed25519 alone is refused, whatever the agent\'s state. '
                    f'{pinned} agent(s) with both keys pinned, {len(held)} whose batches are refused now.'))
-    fix = {'unpinned': 'Save its Plugins (or Install, or Enroll again) to apply the agent image: the apply pins the ML-DSA-87 key the agent made.',
+    fix = {'unpinned': 'Save its Plugins under Keys → Agents: the apply pins the ML-DSA-87 key the agent made.',
+           'unpinned-old': 'Set the agent up again: Set up again on its line under Keys → Agents, or storageforge-index agent setup-again {host} '
+                           '(on a monitoring-only host, run the setup by hand and paste its line into Set up again). It keeps its identity, gets the '
+                           'new storageforge-agentctl, and its plugins applied again pin its ML-DSA-87 key; saving its Plugins is refused until then.',
            'changed': 'An admin who knows why the key changed accepts it on the agent\'s line (Accept new ML-DSA-87 key); otherwise remove the '
                       'agent and enroll it again.',
            'refused': 'Run Check on the agent; if something else holds its key, remove the agent and enroll it again.'}
     for host, b in sorted(held.items()):
         out.append(row(f'agent-batch-signatures:{host}', 'Agent', f'host {host}: what its agent reports', batch, 'needs-action', b['note'],
-                       fix[b['state']], host=host))
+                       fix['unpinned-old' if b.get('old_agentctl') else b['state']].format(host=host), host=host))
     out.append(row('noise-static-keys', 'Agent', 'Who is speaking on both channels', 'X25519 static keys: the agent\'s Ed25519 identity key used as X25519, '
                    'the enclave\'s pinned X25519 key', 'classical-no-pq',
                    'Noise proves who is speaking with the static X25519 key. The HFS extension adds ML-KEM-1024 to the secrecy of every session, '

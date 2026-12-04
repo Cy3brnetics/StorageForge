@@ -532,11 +532,15 @@ def twin_signer(vault, name: str):
 # ── who verifies what (for the inventory) ───────────────────────────
 VERIFIER_KINDS = {'deploy': 'storageforge-run (signed deploys)', 'agent': 'storageforge-agentctl (agent requests and manifests)'}
 SETUP_AGAIN = {'deploy': 'set up deploy access again to get post-quantum signatures',
-               'agent': 'set the agent up again to get post-quantum signatures'}
+               'agent': 'set the agent up again to get post-quantum signatures: Set up again on its line under Keys → Agents, or '
+                        'storageforge-index agent setup-again HOST (on a monitoring-only host, run the setup by hand and paste the line '
+                        'it prints into Set up again). It stays enrolled with its keys'}
 # A verifier set up 'preferred' (its openssl could not verify ML-DSA-87) whose openssl still cannot: it pinned the twin, and checks the
 # Ed25519 signature alone on every run. Hybrid on paper, classical in effect, so it is flagged as the old verifiers are.
 OPENSSL_OLD = {kind: "the host's openssl is older than 3.5, so it checks the Ed25519 signature alone: upgrade it, then "
-                     + ('set up deploy access again' if kind == 'deploy' else 'set the agent up again') for kind in VERIFIER_KINDS}
+                     + ('set up deploy access again' if kind == 'deploy'
+                        else 'set the agent up again (Set up again on its line under Keys → Agents, or storageforge-index agent setup-again HOST)')
+               for kind in VERIFIER_KINDS}
 
 
 def record(conn, kind: str, host: str, *, mode: str | None, public=None, capable: bool | None = None,

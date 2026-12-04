@@ -7,6 +7,10 @@ where storageforge-agentctl is the only way in and the agent is the only way the
     adopt(db, name, line, actor)        the line the setup printed (the host's machine id and SSH host key), pasted by an admin: the
                                         host key is pinned (a person compared it, as Keys → Confirm does), the machine id recorded,
                                         and the agent enrolled through storageforge-agentctl as on any host
+    adopt_again(db, name, line, actor)  an enrolled host set up again by hand (to get this release's storageforge-agentctl and post-
+                                        quantum signatures): the line is taken only from the same machine with the same host key,
+                                        then the controller's ML-DSA twin is recorded and the agent's plugins applied again. Nothing is
+                                        enrolled and no host key pinned: the agent keeps its identity
     monitoring_only(conn, host)         whether a host is one
     refusal(conn, host, what)           the words for a feature a monitoring-only host does not get, or None
 
@@ -194,7 +198,8 @@ def adopt(db: Database, name: str, line: str, actor: str, install_podman: bool =
         if not row or row.get('mode') != 'monitoring' or not row['enabled']:
             raise MonitoringError(f'{name} is not a monitoring-only host')
         if row['state'] in ('running', 'stopped'):
-            raise MonitoringError(f'{name} has an agent enrolled already: remove it before adopting the host again')
+            raise MonitoringError(f'{name} has an agent enrolled already: to set it up again, paste the line into Set up again on its line '
+                                  '(storageforge-index agent setup-again HOST --line LINE); to enroll another, remove it first')
         if host_os(conn, name) == 'windows':
             raise MonitoringError(NO_WINDOWS)
         m = ADOPT_RE.search(line or '')
@@ -214,5 +219,34 @@ def adopt(db: Database, name: str, line: str, actor: str, install_podman: bool =
             sfagent._save(conn, name, actor, state='failed', detail=str(exc))
             raise
         return got | {'host_key': fp, 'mode': 'monitoring'}
+    finally:
+        conn.close()
+
+
+def adopt_again(db: Database, name: str, line: str, actor: str) -> dict:
+    """The line the setup printed when an admin ran it again by hand on an enrolled monitoring-only host. It is taken only when its
+    machine id is the one on record and its host key is the one pinned for the agent: anything else is what another machine would
+    look like, and the remedy then is to remove the agent and adopt the host anew. Then as sfagent.setup_again after its setup."""
+    conn = db.connect()
+    try:
+        name = sfagent.setup_again_precheck(conn, name)
+        row = sfagent.get(conn, name)
+        if row.get('mode') != 'monitoring':
+            raise MonitoringError(f'{name} is not a monitoring-only host: its agent is set up again through its deploy access, with no line to paste')
+        m = ADOPT_RE.search(line or '')
+        if not m:
+            raise MonitoringError('that is not the line the setup printed: storageforge-agent-adopt, the machine id, then ssh-ed25519 and the host key')
+        machine = conn.scalar('SELECT machine_id FROM hosts WHERE hostname = :h', {'h': name})
+        if m.group(1) != machine or f'ssh-ed25519 {m.group(2)}' != row.get('host_key'):
+            sfagent._audit(db, conn, actor, 'agent.setup-again', 'denied', name, row['fingerprint'],
+                           {'how': 'adopt-line', 'machine_matches': m.group(1) == machine, 'host_key_matches': f'ssh-ed25519 {m.group(2)}' == row.get('host_key')})
+            raise MonitoringError(f'that line is from another machine than the agent on {name} was adopted on (its machine id or its SSH host key '
+                                  'is not the one on record): nothing was taken. If the host was reinstalled, remove the agent and adopt the host anew')
+        try:
+            return sfagent.finish_setup_again(db, conn, name, row, actor, line, 'adopt-line') | {'mode': 'monitoring'}
+        except Exception as exc:
+            sfagent._save(conn, name, actor, detail=f'set up again: {exc}')
+            sfagent._audit(db, conn, actor, 'agent.setup-again', 'failed', name, row['fingerprint'], {'how': 'adopt-line', 'error': str(exc)[:500]})
+            raise
     finally:
         conn.close()

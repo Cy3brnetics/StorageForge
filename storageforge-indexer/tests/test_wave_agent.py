@@ -164,8 +164,9 @@ class PageLifecycle(unittest.TestCase):
         self.assertNotIn('Enroll again', got['e'], 'a wiped host takes agent.privilege')
         self.assertFalse({'Install', 'Switch off'} & set(got['f'] + got['g'] + got['m']))
         self.assertNotIn('Remove', got['d'], 'a removed agent is removed already')
-        self.assertEqual(got['f'], ['Restart', 'Stop', 'Status', 'Check', 'Remove', 'Load recent records'])
-        self.assertEqual(got['g'], ['Start', 'Status', 'Check', 'Remove', 'Load recent records'])
+        # Set up again, in place, for an enrolled agent (sfagent.setup_again): first, as these have no ML-DSA-87 key pinned
+        self.assertEqual(got['f'], ['Set up again', 'Restart', 'Stop', 'Status', 'Check', 'Remove', 'Load recent records'])
+        self.assertEqual(got['g'], ['Set up again', 'Start', 'Status', 'Check', 'Remove', 'Load recent records'])
         self.assertIn('Status', got['c'], 'a failed host can be asked how it is')
         admin = run_page(self, script, {'GET /api/agents': listing(*hosts)}, perms=('keys.view', 'keys.manage', 'agent.privilege'))['result']
         self.assertIn('Enroll again', admin['e'])

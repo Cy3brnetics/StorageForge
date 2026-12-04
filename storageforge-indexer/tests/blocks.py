@@ -174,6 +174,8 @@ MEDIUM = {
     'test_wave_pqnoise.ReceiverRecords',  # the receiver on a port of its own, an old agent's classical handshake refused and recorded
     'test_wave_fixnoise.ReceiverBatches',  # the receiver on a port of its own: batches refused until the agent's ML-DSA-87 key is pinned
     'test_wave_fixnoise.RealPinning',     # the real storageforge-agentctl and agent: the ML-DSA-87 key pinned at enrollment and apply
+    'test_wave_agentsetup.UpgradeFrom0611',  # the real storageforge-agentctl and agent on a host in the state v0.6.11 left: Set up again
+    'test_wave_agentsetup.RealV0611',        # the real programs of v0.6.11 (where STORAGEFORGE_TEST_V0611_AGENT names them), then this tree's
     'test_rotate_keys.Rewrap',        # the vault key rewrapped on schedule inside the enclave
     # bash, telnet and console sessions run for real
     'test_console.Api',

@@ -522,6 +522,14 @@ class ReceiverBatches(test_agent_receiver.Base):
         inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
         self.assertEqual(inv['agent-batch-signatures']['status'], 'hybrid')
         self.assertEqual(inv['agent-batch-signatures:nas']['status'], 'needs-action')
+        # no ML-DSA-87 key in its controller signers: a storageforge-agentctl from before them, which no apply replaces
+        self.assertTrue(b['old_agentctl'])
+        self.assertIn('setup-again nas', inv['agent-batch-signatures:nas']['action'])
+        # one that pinned the controller's twin reads ML-DSA-87: saving its Plugins pins the agent's key
+        pqsign.record(self.conn, 'agent', 'nas', mode='required', public='ab' * 32, actor='test')
+        self.assertFalse(agentwatch.batch_signatures(self.conn)['nas']['old_agentctl'])
+        inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        self.assertIn('Save its Plugins', inv['agent-batch-signatures:nas']['action'])
         self.assertIn('pins the ML-DSA-87 key', inv['agent-batch-signatures:nas']['action'])
         # an apply brings the key back: pinned, and the same batch, sent again, is taken
         self.assertEqual(self.pin(a.mldsa), {'mldsa': 'pinned-now'})
@@ -585,13 +593,13 @@ class ReceiverBatches(test_agent_receiver.Base):
         self.conn.execute("UPDATE agents SET endpoint = '10.0.0.1:7843' WHERE host = 'nas'")
         self.assertIn('security-agent-mldsa:nas', agentwatch.problems(self.conn))
         self.assertEqual(sfagent.view(self.conn)[0]['mldsa_pending'], pqsign.fingerprint(raw(new)), 'the page shows its fingerprint, not the key')
-        got = sfagent.accept_mldsa(self.db, 'nas', 'admin')
+        got = sfagent.accept_mldsa(self.db, 'nas', 'admin', expect=pqsign.fingerprint(raw(new)))
         self.assertEqual(got['mldsa_key'], pqsign.fingerprint(raw(new)))
         self.wait_pins(lambda: self.r.pins.mldsa(agenttunnel.ed25519_to_x25519(a.pub)) == raw(new))
         self.assertEqual(a.send(body, agenttunnel.sign_batch(a.key, body, new)), {'op': 'ack', 'counter': 1})
         self.assertEqual(a.send(a.body())['op'], 'refused', 'and the old key counts no more')
         with self.assertRaisesRegex(sfagent.AgentError, 'no other ML-DSA-87 key waiting'):
-            sfagent.accept_mldsa(self.db, 'nas', 'admin')
+            sfagent.accept_mldsa(self.db, 'nas', 'admin', expect=pqsign.fingerprint(raw(new)))
         actions = self.conn.all("SELECT action, outcome FROM audit_log WHERE action LIKE 'agent.mldsa%' ORDER BY audit_id")
         self.assertEqual([tuple(r) for r in actions], [('agent.mldsa', 'denied'), ('agent.mldsa-accept', 'ok')])
 
@@ -599,8 +607,12 @@ class ReceiverBatches(test_agent_receiver.Base):
         test_agent_receiver.Agent(self, 'nas', pin_mldsa=False)
         row = sfagent.get(self.conn, 'nas')
         for bad in ('mldsa87 AAAA', 'ssh-ed25519 AAAA', 7, 'mldsa87 ' + 'A' * 5000):
-            self.assertEqual(sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row, {'mldsa_public': bad}), {'mldsa': 'refused'}, bad)
-        self.assertEqual(sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row, {}), {'mldsa': 'none'}, 'an agent that has not made it yet')
+            got = sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row, {'mldsa_public': bad})
+            self.assertEqual(got['mldsa'], 'refused', bad)
+            self.assertIn('nothing was pinned', got['warning'])
+        got = sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row, {'mldsa_public': None})
+        self.assertEqual(got['mldsa'], 'none', 'an agent that has not made it yet: its storageforge-agentctl says so with a null')
+        self.assertIn('save its Plugins again', got['warning'])
         self.assertIsNone(sfagent.get(self.conn, 'nas')['mldsa_key'])
         with self.assertRaisesRegex(sfagent.AgentError, 'not one'):
             sfagent.mldsa_of({'mldsa_public': 'mldsa87 AAAA'})
@@ -694,17 +706,18 @@ class AcceptRoute(test_agent_trust.Routes):
         new = pqsign.public_b64(raw(mldsa_key()))
         self.conn.execute('UPDATE agents SET mldsa_key = :k, mldsa_pending = :p WHERE host = \'nas\'', {'k': pqsign.public_b64(raw(mldsa_key())), 'p': new})
         self.assertEqual(self.client('viewer').post('/api/agents/nas/mldsa/accept', json={}).status_code, 403)
-        got = self.client('keeper').post('/api/agents/nas/mldsa/accept', json={})
+        got = self.client('keeper').post('/api/agents/nas/mldsa/accept', json={'expect': pqsign.fingerprint(base64.b64decode(new))})
         self.assertEqual((got.status_code, got.get_json()['code']), (403, 'privilege'))
         root = self.client('root')
         with root.session_transaction() as s:
             s['auth_at'] = 0
-        self.assertTrue(root.post('/api/agents/nas/mldsa/accept', json={}).get_json().get('reauth'))
+        shown = pqsign.fingerprint(base64.b64decode(new))
+        self.assertTrue(root.post('/api/agents/nas/mldsa/accept', json={'expect': shown}).get_json().get('reauth'))
         self.assertEqual(sfagent.get(self.conn, 'nas')['mldsa_pending'], new, 'nothing changed yet')
-        got = self.client('root').post('/api/agents/nas/mldsa/accept', json={})
+        got = self.client('root').post('/api/agents/nas/mldsa/accept', json={'expect': shown})
         self.assertEqual(got.status_code, 200, got.get_json())
         self.assertEqual((sfagent.get(self.conn, 'nas')['mldsa_key'], sfagent.get(self.conn, 'nas')['mldsa_pending']), (new, None))
-        self.assertEqual(self.client('root').post('/api/agents/nas/mldsa/accept', json={}).status_code, 409, 'nothing waiting')
+        self.assertEqual(self.client('root').post('/api/agents/nas/mldsa/accept', json={'expect': shown}).status_code, 409, 'nothing waiting')
         listing = self.client('viewer').get('/api/agents').get_json()
         self.assertEqual(listing['batch_signatures'], {})
         self.assertEqual(listing['agents'][0]['mldsa_key'], pqsign.fingerprint(base64.b64decode(new)))
@@ -726,7 +739,9 @@ class BatchPage(unittest.TestCase):
         script = "await loadAgents(); await T.click(T.hostButtons('nas').find((b) => b.textContent === 'Accept new ML-DSA-87 key'));"
         admin = test_wave_agent.run_page(self, script, routes, perms=('keys.view', 'keys.manage', 'agent.privilege'))
         self.assertIsNone(admin.get('error'), admin.get('error'))
-        self.assertEqual([r['path'] for r in admin['requests'] if r['method'] == 'POST'], ['/api/agents/nas/mldsa/accept'])
+        posts = [r for r in admin['requests'] if r['method'] == 'POST']
+        self.assertEqual([r['path'] for r in posts], ['/api/agents/nas/mldsa/accept'])
+        self.assertEqual(posts[0]['body'], {'expect': 'SHA256:new'}, 'bound to the key the dialog showed')
 
 
 @unittest.skipUnless(shutil.which('cargo'), 'needs cargo to build the agent (CI builds it)')
