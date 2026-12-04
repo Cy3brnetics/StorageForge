@@ -278,6 +278,8 @@ MEDIUM = {
     'test_wave_fixsig.SfnetSticky',         # bash running the sfnet-directory step and the pull script, with ssh-keygen and openssl
     'test_wave_fixsig.PreferredRunners',    # the real runner behind a stand-in ssh, with a stand-in openssl and the real one, per deploy
     'test_wave_fixsshsites.RcloneSftp',     # the share's client in bash with the real rclone, against a real rclone serve sftp
+    'test_wave_hostrun.Routes',             # the web app per test
+    'test_wave_hostrun.MoveUnits',          # the move script's unit functions in bash, and shellcheck on them and the whole script
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

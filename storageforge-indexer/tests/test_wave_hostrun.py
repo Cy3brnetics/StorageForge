@@ -226,6 +226,15 @@ class Routes(WebBase):
         self.assertEqual(len(pqallow.stale(self.conn)), 1, 'nothing was dropped')
         self.assertEqual(self.audits('crypto.ssh_kex.acknowledge'), [])
 
+    def test_acknowledging_scripts_from_an_earlier_version(self):
+        self.conn.execute("""INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES ('tasks', 'nightly', 'nas', '{"name": "Nightly"}', 1)""")
+        self.assertEqual(self.client.post('/api/crypto/ssh/acknowledge', json={'host': 'nas', 'legacy': True, 'destination': 'old'}).status_code, 400)
+        r = self.client.post('/api/crypto/ssh/acknowledge', json={'host': 'nas', 'legacy': True})
+        self.assertEqual((r.status_code, r.get_json()['acknowledged']), (200, [{'kind': 'tasks', 'item': 'nightly', 'label': 'Nightly'}]))
+        self.assertEqual(pqallow.legacy(self.conn), [])
+        self.assertEqual(self.audits('crypto.ssh_kex.acknowledge'), [{'host': 'nas', 'legacy': [{'kind': 'tasks', 'item': 'nightly', 'label': 'Nightly'}]}])
+        self.assertEqual(self.client.post('/api/crypto/ssh/acknowledge', json={'host': 'nas', 'legacy': True}).status_code, 404)
+
     def test_the_cli_acknowledges_too(self):
         self.stale_task()
         rc, out, err = run_cli(self.db, 'crypto', 'acknowledge', 'nas')
@@ -236,6 +245,24 @@ class Routes(WebBase):
         self.assertEqual(pqallow.stale(self.conn), [])
         self.assertEqual(run_cli(self.db, 'crypto', 'acknowledge', 'nas', '--destination', 'old')[0], 1, 'nothing left')
         self.assertEqual(len(self.audits('crypto.ssh_kex.acknowledge')), 1)
+
+
+class Card(unittest.TestCase):
+    """The crypto inventory card (cryptoinventoryview.js) under node: Acknowledge on a row that carries ack, for settings.manage only."""
+
+    INV = {'generated_at': 1, 'summary': {'pq': 0, 'hybrid': 0, 'classical_exception': 0, 'classical_no_pq': 0, 'needs_action': 2},
+           'sections': [{'key': 'ssh', 'title': 'SSH', 'rows': [
+               {'id': 'ssh-kex-installed:nas:old', 'area': 'SSH', 'item': 'host nas: installed scripts to old', 'mechanism': 'classical after post-quantum',
+                'status': 'needs-action', 'detail': 'd', 'action': 'a', 'host': 'nas', 'ack': {'host': 'nas', 'destination': 'old'}},
+               {'id': 'ssh-kex:host:pc', 'area': 'SSH', 'item': 'host pc', 'mechanism': 'x', 'status': 'needs-action', 'detail': 'd', 'action': 'a', 'host': 'pc'}]}]}
+
+    def test_acknowledge_is_offered_to_an_admin_on_a_row_that_carries_ack(self):
+        from test_wave_pqinventory import run_card
+        rows = {r['id']: r for r in run_card(['security.view', 'settings.manage'], {'/api/crypto/inventory': self.INV})['card']['rows']}
+        self.assertIn('Acknowledge', rows['ssh-kex-installed:nas:old']['cells'][3])
+        self.assertNotIn('Acknowledge', rows['ssh-kex:host:pc']['cells'][3])
+        rows = {r['id']: r for r in run_card(['security.view'], {'/api/crypto/inventory': self.INV})['card']['rows']}
+        self.assertNotIn('Acknowledge', rows['ssh-kex-installed:nas:old']['cells'][3], 'without settings.manage')
 
 
 # ── pm-sshseam-4, pm-inventory-1, pm-upgrade-2: what v0.6.11 installed ──
