@@ -719,8 +719,10 @@ def _sign(args) -> int:
 def _verify(args) -> int:
     with open(args.signers) as f:
         signers = f.read()
-    with open(args.signature) as f:
-        text = f.read(MAX_TEXT + 1)
+    # The signature as its bytes, one character each: text mode would turn CR-only line ends into LF and so take a text the agent,
+    # the hosts and verify itself refuse. A byte that is not printable ASCII stays one the grammar refuses.
+    with open(args.signature, 'rb') as f:
+        text = f.read(MAX_TEXT + 1).decode('latin-1')
     with open(args.file, 'rb') as f:
         data = f.read()
     try:

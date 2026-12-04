@@ -161,6 +161,51 @@ class OneGrammar(unittest.TestCase):
         self.assertIn(sfnet._PULL_MLDSA.strip(), script)
 
 
+class NothingBeforeTheGrammar(unittest.TestCase):
+    """sig-2: the owner CLI and toolbox.verify hand the grammar the text as it is, so they refuse what pqsign.verify, the agent and the
+    hosts refuse: no newline translation (CR-only line ends), no Unicode strip (NBSP, VT, FF, U+2028, \\x1c at either end)."""
+
+    def setUp(self):
+        from storageforge_index import toolbox
+        self.toolbox = toolbox
+        ed, _, pq, _ = wpq.fixed_keys()
+        self.ns = toolbox.NAMESPACE
+        self.data = b'a catalog\n'
+        self.text = pqsign.hybrid(ed, pq, self.data, self.ns)
+        self.signers = wpq.signers_text(ed, pq, namespaces=self.ns)
+        self.tmp = Path(tempfile.mkdtemp(prefix='fixsig-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def cli(self, text: str):
+        (self.tmp / 'signers').write_text(self.signers)
+        (self.tmp / 'data').write_bytes(self.data)
+        (self.tmp / 'sig').write_bytes(text.encode('utf-8'))
+        return subprocess.run([sys.executable, '-m', 'storageforge_index.pqsign', 'verify', '--signers', str(self.tmp / 'signers'), '--namespace',
+                               self.ns, '--signature', str(self.tmp / 'sig'), str(self.tmp / 'data')],
+                              capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(HERE.parent)})
+
+    def test_the_cli_reads_the_signature_as_it_is(self):
+        self.assertEqual(self.cli(self.text).returncode, 0)
+        self.assertEqual(self.cli(self.text.replace('\n', '\r\n')).returncode, 0)           # CRLF is in the grammar
+        p = self.cli(self.text.replace('\n', '\r'))
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn('refused', p.stderr)
+        with self.assertRaises(pqsign.PQSignError):
+            pqsign.verify(self.data, self.text.replace('\n', '\r'), self.signers, self.ns)
+        self.assertEqual(self.cli(self.text + '\u00a0').returncode, 1)
+
+    def test_toolbox_verify_strips_nothing_the_grammar_refuses(self):
+        self.toolbox._verify_cached.cache_clear()
+        self.assertEqual(self.toolbox.verify(self.data, self.text, self.signers), 'storageforge')
+        self.assertEqual(self.toolbox.verify(self.data, '\n  ' + self.text + ' \t\r\n\n', self.signers), 'storageforge')
+        for name, text in (('trailing NBSP', self.text + '\u00a0'), ('leading VT and FF', '\x0b\x0c' + self.text),
+                           ('trailing U+2028', self.text + '\u2028'), ('leading \\x1c', '\x1c' + self.text)):
+            with self.subTest(name):
+                self.assertIsNone(self.toolbox.verify(self.data, text, self.signers))
+                with self.assertRaises(pqsign.PQSignError):
+                    pqsign.verify(self.data, text, self.signers, self.ns)
+
+
 class SignersLines(unittest.TestCase):
     """sig-1, downgrade-5: a signers line ssh-keygen would skip is refused, so a mistyped ML-DSA line can never make the ML-DSA
     signature optional (the vectors signers-type-* run the same through the agent); the SSH lines ssh-keygen reads still pass."""
@@ -609,3 +654,4 @@ def secplus_recipe() -> list[str]:
 
 if __name__ == '__main__':
     unittest.main()
+
