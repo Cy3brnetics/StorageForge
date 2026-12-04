@@ -61,6 +61,14 @@ def visible_state(st: dict, perms) -> dict:
     return st | {'shared': names(st.get('shared'), hide), 'shared_with': names(st.get('shared_with'), hide)} if hide else st
 
 
+def visible_progress(p: dict | None, perms) -> dict | None:
+    """Check all's progress as an account may see it. Its counts are of every host and device together, so only an account that may
+    see both reads them; any other reads only whether it runs, who started it and when, which tells nothing of how many there are."""
+    if not p:
+        return None
+    return {k: p.get(k) for k in ('running', 'by', 'started_at', 'finished_at')} if hidden(perms) else dict(p)
+
+
 def visible_inventory(inv: dict, perms) -> dict:
     """The crypto inventory as an account may see it: a row about a host or an address (host, address or hosts set) only with
     hosts.view, a row about a device (device set) only with devices.view, and the summary counted again from what is left, so it tells
@@ -114,7 +122,7 @@ def register(web, ctx):
     @login_required
     def api_crypto_ssh():
         o = visible(pqpolicy.overview(conn()), current_user.permissions)
-        return jsonify(o | {'probe_all': dict(probe_all['state']) if probe_all['state'] else None})
+        return jsonify(o | {'probe_all': visible_progress(probe_all['state'], current_user.permissions)})
 
     @web.get('/api/crypto/inventory')
     @login_required
@@ -165,7 +173,9 @@ def register(web, ctx):
     def api_crypto_ssh_revoke(kind, name):
         t = subject_type(kind)
         need_view(t, 'Removing the exception of')
-        gone = pqpolicy.revoke(conn(), t, name)
+        # an address exception whose one form is where a machine of a kind the account may not see is reached is listed with that
+        # machine, so it is removed only with that machine's view, and answered as nothing there, as acknowledge answers
+        gone = pqpolicy.revoke(conn(), t, name, hide=hidden(current_user.permissions))
         if not gone:
             return jsonify(error=f'{name[:80]} has no key exchange exception'), 404
         core.audit(conn(), actor(), 'crypto.ssh_kex.exception_removed', 'ok', gone['subject'] if t == 'host' else None,
@@ -219,7 +229,8 @@ def register(web, ctx):
                 took = probe_all['lock'].acquire(timeout=5)     # the last one has ended and is letting go of the lock
             if not took:
                 return (jsonify(error='a check of every host and device is already running: its results show as they come in', busy=True,
-                                probe_all=dict(probe_all['state'] or {})), 409, {'Retry-After': str(PROBE_ALL_RETRY)})
+                                probe_all=visible_progress(probe_all['state'], current_user.permissions) or {}), 409,
+                    {'Retry-After': str(PROBE_ALL_RETRY)})
             run, who = targets[:MAX_PROBE_ALL], actor()
             state = probe_all['state'] = {'running': True, 'by': who, 'started_at': int(time.time()), 'finished_at': None, 'count': len(run),
                                           'total': len(targets), 'truncated': max(0, len(targets) - len(run)), 'done': 0, 'errors': 0, 'skipped': 0}
@@ -251,7 +262,7 @@ def register(web, ctx):
                 state['running'] = False
                 probe_all['lock'].release()
                 raise
-            return jsonify(started=True, probe_all=dict(state)), 202
+            return jsonify(started=True, probe_all=visible_progress(state, current_user.permissions)), 202
         t = probe_type(body.get('type'))
         need_view(t, 'Checking')        # its answer is the machine's state, as its GET route, which takes the same view, answers it
         got = pqpolicy.probe_subject(conn(), t, str(body.get('subject') or ''))

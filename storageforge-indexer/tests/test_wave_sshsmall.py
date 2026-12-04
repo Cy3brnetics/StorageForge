@@ -283,6 +283,17 @@ class AddressForms(Db):
                       'an exception of its own, written in its one form, which decides. Remove it.\n', text)
         self.assertEqual(text.count('so it has no effect'), 2, text)
 
+    def test_every_flagged_spelling_comes_off_by_its_own_name(self):
+        # what exceptions() flags, the policy card's Remove sends back as it is: each comes off by that spelling, even one _subject refuses
+        spellings = ('[fd00::5]:22', '10.0.0.25:22', 'nas.lan:22', '0x0a.0.0.72', 'printer.lan.', 'nas.lan:abc', '10.0.0.73:', 'a b:x')
+        for i, old in enumerate(spellings):
+            self.old(old, i + 1)
+        self.assertEqual({x['subject'] for x in pqpolicy.exceptions(self.conn) if x['no_effect']}, set(spellings))
+        for old in spellings:
+            with self.subTest(old):
+                self.assertEqual(pqpolicy.revoke(self.conn, 'address', old)['subject'], old)
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+
     def test_removing_an_old_spelling_by_name_leaves_the_one_granted_again(self):
         self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
                              VALUES ('ssh-kex', 'address', 'fd00::7', 'granted again', 'gabe', 2)""")
@@ -701,6 +712,68 @@ class WhoSeesWhat(Base):
                                                                                                'name if it should go on.'))
         ex, = [x for x in self.client.get('/api/crypto/ssh').get_json()['exceptions'] if x['subject'] == '0x0a.0.0.9']
         self.assertEqual((ex['regrant'], ex['reached']), (None, ['device core_sw']))
+
+    def test_an_old_spelling_of_a_devices_address_comes_off_only_with_devices_view(self):
+        # listed with device core_sw (10.0.0.9), so removing it, by its own spelling or by the plain address, takes devices.view too, and
+        # without it is answered as nothing there: neither its reason nor that a device is there comes back
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', '0x0a.0.0.9', 'SECRET-REASON', 'gabe', 1)""")
+        self.as_role('hosts.view', 'settings.manage')
+        for name in ('0x0a.0.0.9', '10.0.0.9'):
+            r = self.client.delete(f'/api/crypto/ssh/exceptions/address/{name}')
+            self.assertEqual(r.status_code, 404, r.get_json())
+            self.assertNotIn('SECRET', json.dumps(r.get_json()))
+            self.assertNotIn('core_sw', json.dumps(r.get_json()))
+        self.assertIn('0x0a.0.0.9', {x['subject'] for x in pqpolicy.exceptions(self.conn)}, 'it is still there')
+        self.as_role('hosts.view', 'devices.view', 'settings.manage')
+        r = self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.9')
+        self.assertEqual((r.status_code, r.get_json()['removed']['subject']), (200, '0x0a.0.0.9'))
+
+    def test_an_address_exception_where_a_device_was_added_later_has_no_effect_and_goes_with_the_device(self):
+        # 10.0.0.50 was granted while nothing was there; device late_sw is added there after, and a device never takes it over
+        self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                             VALUES ('late_sw', 'routeros', '10.0.0.50', 22, 'default', 'admin', 0, 'test', 1)""")
+        self.assertEqual(pqpolicy.mode_for(self.conn, '10.0.0.50'), 'strict')
+        ex, = [x for x in pqpolicy.exceptions(self.conn) if x['subject'] == '10.0.0.50']
+        self.assertEqual((ex['no_effect'], ex['regrant'], ex['reached']), (True, None, ['device late_sw']))
+        self.assertEqual(ex['advice'][1], 'Remove it, and grant device late_sw an exception by name if it should go on.')
+        self.assertIn('before a network device was reached there', ex['advice'][0])
+        self.assertNotIn('10.0.0.50', pqpolicy.prefer_names(self.conn))
+        self.as_role('hosts.view', 'settings.manage')
+        self.assertNotIn('ssh-kex-exception:address:10.0.0.50', self.inventory()[1])
+        self.assertNotIn('10.0.0.50', json.dumps(self.client.get('/api/crypto/ssh').get_json()))
+        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 404)
+        self.as_role('hosts.view', 'devices.view', 'settings.manage')
+        r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
+        self.assertEqual((r['status'], r['mechanism'], r['device'], r['address']), ('needs-action', 'none (no effect)', 'late_sw', '10.0.0.50'))
+        self.assertNotIn('first scan', r['detail'])
+        self.assertEqual(r['action'], 'Remove it, and grant device late_sw an exception by name if it should go on.')
+        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 200)
+
+    def test_check_all_counts_only_to_an_account_that_sees_hosts_and_devices(self):
+        def quick(connect, targets, pool, deadline, state):
+            state.update(done=len(targets), errors=0, skipped=0)
+            return state
+
+        def ended():
+            for _ in range(200):
+                p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+                if not p['running']:
+                    return p
+                time.sleep(0.02)
+            self.fail('Check all did not end')
+        self.as_role('scans.run', 'devices.view')
+        with mock.patch.object(pqpolicy, 'probe_many', quick):
+            r = self.client.post('/api/crypto/ssh/probe', json={'all': True})
+            self.assertEqual(r.status_code, 202, r.get_json())
+            self.assertEqual(set(r.get_json()['probe_all']), {'running', 'by', 'started_at', 'finished_at'})
+            self.assertEqual(set(ended()), {'running', 'by', 'started_at', 'finished_at'})
+        for perms in ((), ('hosts.view',)):
+            self.as_role(*perms)
+            self.assertNotIn('count', self.client.get('/api/crypto/ssh').get_json()['probe_all'], perms)
+        self.as_role('hosts.view', 'devices.view')
+        p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+        self.assertEqual((p['count'], p['total'], p['done']), (4, 4, 4), 'hosts nas and old, devices core_sw and sw2')
 
     def test_the_tunnel_row_counts_no_node(self):
         self.installed_and_remote()

@@ -138,11 +138,15 @@ async function pqPolicyCard(reload) {
   const counts = {};
   for (const s of o.subjects || []) counts[s.status] = (counts[s.status] || 0) + 1;
   const summary = Object.entries(counts).map(([k, n]) => `${n} ${PQ_STATUS[k] || k}`).join(' · ');
-  /* Check all runs on the server in the background; this reads its progress from GET /api/crypto/ssh until it ends, then draws again. */
+  /* Check all runs on the server in the background; this reads its progress from GET /api/crypto/ssh until it ends, then draws again.
+     Its counts are of hosts and devices together, so an account that may not see both is told only whether it runs. */
   const allNote = pqT('span', '', 'muted small');
-  const allText = (p) => (p.running ? `Checking ${p.done} of ${p.count}…` : `Last check of all: ${p.done} of ${p.count} read, ${p.errors} without an answer`
-    + (p.skipped ? `, ${p.skipped} not reached in time` : '') + (p.error ? ` (${p.error})` : '') + '.')
-    + (p.truncated ? ` ${p.truncated} more than the ${p.count} checked at once: check them one by one, or from the shell.` : '');
+  const allText = (p) => {
+    if (p.count === undefined) return p.running ? 'Checking every host and device…' : 'The last check of all has ended.';
+    return (p.running ? `Checking ${p.done} of ${p.count}…` : `Last check of all: ${p.done} of ${p.count} read, ${p.errors} without an answer`
+      + (p.skipped ? `, ${p.skipped} not reached in time` : '') + (p.error ? ` (${p.error})` : '') + '.')
+      + (p.truncated ? ` ${p.truncated} more than the ${p.count} checked at once: check them one by one, or from the shell.` : '');
+  };
   const follow = () => setTimeout(async () => {
     try {
       const p = (await (await api('/api/crypto/ssh')).json()).probe_all;
