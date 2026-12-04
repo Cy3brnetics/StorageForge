@@ -24,6 +24,7 @@ and some appliances no TLS 1.3. What the controller does instead:
     observe(what, peer, label, address, sock)   one connection's protocol and group, held until flush()
     using(what, peer, label)        for the requests made inside it: what they are, when the client cannot say (the release check)
     flush(conn)                     what observe() held, into tls_peers
+    split_note(note)                (the last check's note, the day of an earlier answer it keeps, that answer)
     probe(address, connect=None)    (True | False | None, group, note): what the controller's offer negotiates there
     check(conn, what, peer, label, address)   probe() and keep the answer
     tick(db)                        flush, then re-check the endpoints due, a few per pass
@@ -128,11 +129,15 @@ def flush(conn) -> int:
         held = list(_seen.values())
         _seen.clear()
     for s in held:
+        old = conn.one('SELECT address, checked_group, note FROM tls_peers WHERE peer = :p', {'p': s['peer']})
+        # the release check is one endpoint whatever host STORAGEFORGE_UPDATE_URL names: a connection to another address than the
+        # one checked drops the check, which was of somewhere else, and the security loop checks the new address at once
+        moved = {'checked_group': None, 'note': None, 'checked_at': None} if old and old['address'] != s['address'] else {}
         hybrid = _hybrid_of(s['protocol'], s['group'])
-        if hybrid is None:
-            old = conn.one('SELECT checked_group, note FROM tls_peers WHERE peer = :p', {'p': s['peer']})
-            hybrid = _check_answer(old['checked_group'], old['note']) if old else None
-        _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'], hybrid=hybrid)
+        if hybrid is None and old and not moved:
+            hybrid = _check_answer(old['checked_group'], old['note'])
+        _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'], hybrid=hybrid,
+                **moved)
     return len(held)
 
 
@@ -142,11 +147,35 @@ _CHECKED = "checked with the controller's offer (the openssl command, whose libr
 def _check_answer(checked_group: str | None, note: str | None) -> int | None:
     """What the last check that finished said, from what it kept: 1 for a hybrid or post-quantum group, 0 for a classical one, or
     for a finished handshake whose group openssl did not name (a hybrid answer always names it), None when no check has answered.
-    A check that later could not reach the endpoint keeps checked_group, and so its answer; one with no group named loses it with
-    its note, and reads not known."""
+    A check that later could not reach the endpoint keeps checked_group, and so its answer; one with no group named keeps it in
+    the note, after the later check's own (split_note)."""
     if checked_group:
         return 1 if pqtls.kind_of(checked_group) == 'post-quantum' else 0
-    return 0 if (note or '').startswith(_CHECKED) else None
+    last, _day, earlier = split_note(note)
+    return 0 if (earlier or last).startswith(_CHECKED) else None
+
+
+# a check that did not answer keeps the earlier check's answer, and its note keeps what that check met and when, after its own
+_KEPT = re.compile(r'\. Earlier \(([^)]*)\), (' + re.escape(_CHECKED) + r'.*)\Z', re.S)
+
+
+def split_note(note: str | None) -> tuple[str, str | None, str | None]:
+    """A stored note as (what the last check said, the day of the earlier check whose answer is kept, what that check met). The
+    last two are None when the last check answered itself, or nothing earlier is kept."""
+    note = note or ''
+    m = None if note.startswith(_CHECKED) else _KEPT.search(note)
+    return (note[:m.start()], m[1], m[2]) if m else (note, None, None)
+
+
+def _kept_note(note: str, old) -> str:
+    """The note of a check that did not answer while the earlier answer stays (checked_group, or a finished handshake with no
+    group named): its own, then the earlier check's, so the row still says where the answer it shows came from."""
+    last, day, earlier = split_note(old['note'] if old else None)
+    if earlier is None and old and (last.startswith(_CHECKED) or old['checked_group']):
+        day = time.strftime('%Y-%m-%d', time.gmtime(int(old['checked_at']))) if old['checked_at'] else 'an earlier day'
+        earlier = last if last.startswith(_CHECKED) else f'{_CHECKED}: negotiates {old["checked_group"]}'
+    note = note[:300]
+    return f'{note.rstrip(".")}. Earlier ({day}), {earlier[:300]}' if earlier else note
 
 
 def _handshake(target: str, name: list[str], groups: str, timeout: float, *only) -> tuple[int, str]:
@@ -270,12 +299,16 @@ def check(conn, what: str, peer: str, label: str, address: str) -> dict:
     connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (None, None)
     hybrid, group, note = (None, None, refused) if refused else probe(address, connect=connect)
     cols = {'checked_at': int(time.time()), 'note': note[:300]}
-    if hybrid is not None:
+    keeps = hybrid is None and not (refused and refused.startswith('not an allowed destination'))
+    if keeps:
+        old = conn.one('SELECT checked_group, checked_at, note FROM tls_peers WHERE peer = :p', {'p': peer})
+        cols['note'] = _kept_note(note, old)
+    elif hybrid is not None:
         cols['checked_group'] = group
         old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
         if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
             cols['hybrid'] = 1 if hybrid else 0
-    elif refused and refused.startswith('not an allowed destination'):
+    else:
         # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked. Its
         # group goes even while a connection's own answer stands, or the next connection that names no group would read it back
         # (flush). A name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure forgets

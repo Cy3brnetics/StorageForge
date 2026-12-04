@@ -398,9 +398,71 @@ class WebhookTarget(Served):
             row = self.inv()[f'tls-peer:{peer}']
             self.assertEqual((row['status'], row['mechanism']), ('classical-no-pq', 'X25519'))
             self.assertIn('The last check: could not be reached (its name does not resolve).', row['detail'])
+            # the row says the answer it shows is the earlier check's, and what that check met, never the connections'
+            self.assertTrue(row['detail'].startswith(f"An earlier check with the controller's offer met X25519 at {address}, and that answer stands"), row['detail'])
+            self.assertRegex(row['detail'], r'The one before it \(\d{4}-\d\d-\d\d\) was checked with the controller.s offer .*: negotiates TLSv1\.3, X25519;')
+            self.assertNotIn("connections to", row['detail'])
             summary = self.inv()['tls-clients']
             self.assertEqual(summary['status'], 'classical-no-pq')
             self.assertIn('0 take a hybrid group, 1 do not, 0 not checked yet', summary['detail'])
+        # once it is reached again, the new answer is the row's, with nothing earlier
+        with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.1']):
+            tlspeers.check(self.conn, 'webhook', peer, address, address)
+        row = self.inv()[f'tls-peer:{peer}']
+        self.assertNotIn('earlier check', row['detail'])
+        self.assertNotIn('The one before it', row['detail'])
+
+    def test_a_kept_answer_stays_named_through_failed_checks_and_a_connection_that_names_no_group(self):
+        """A hybrid check, then a server that finishes no handshake, twice, then a TLS 1.3 connection that names no group: the row is
+        still the earlier check's answer, said to be that check's, and a finished classical check with no group named is kept the same way."""
+        C = tlspeers._CHECKED
+        failed = (None, None, "it finishes no TLS handshake with the controller's offer (TLS 1.2 or 1.3, with one of its groups), "
+                              "so the controller's connections to it fail too")
+        for peer, first, mech, status in (('api:1', (True, 'X25519MLKEM768', C + ': negotiates TLSv1.3, X25519MLKEM768'), 'X25519MLKEM768', 'hybrid'),
+                                          ('api:2', (False, None, C + ': negotiates TLSv1.2 with no group named; TLSv1.2 carries no hybrid group'),
+                                           'classical', 'classical-no-pq')):
+            with mock.patch.object(tlspeers, 'probe', return_value=first):
+                tlspeers.check(self.conn, 'api-connection', peer, peer, '192.0.2.1:8006')
+            for _ in range(2):
+                with mock.patch.object(tlspeers, 'probe', return_value=failed):
+                    self.assertIsNone(tlspeers.check(self.conn, 'api-connection', peer, peer, '192.0.2.1:8006')['hybrid'])
+            tlspeers.observe('api-connection', peer, peer, '192.0.2.1:8006', Sock('TLSv1.3', None))
+            tlspeers.flush(self.conn)
+            self.assertEqual(self.peers()[peer]['hybrid'], 1 if first[0] else 0, peer)
+            row = self.inv()[f'tls-peer:{peer}']
+            self.assertEqual((row['status'], row['mechanism']), (status, mech), peer)
+            self.assertIn('An earlier check with the controller\'s offer met', row['detail'])
+            self.assertEqual(row['detail'].count('The one before it'), 1, row['detail'])
+            self.assertIn(first[2], row['detail'])
+            self.assertIn('The last check: it finishes no TLS handshake', row['detail'])
+
+    def test_the_release_check_moved_to_another_host_is_not_known_until_checked(self):
+        """The release check is one endpoint whatever STORAGEFORGE_UPDATE_URL names: once its connections go to another host, the
+        old host's check is not the new one's answer, and the new host is checked on the security loop's next pass."""
+        old = (True, 'X25519MLKEM768', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519MLKEM768')
+        tlspeers.observe('self-update', 'selfupdate', 'release check (old.example)', 'old.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.1']), mock.patch.object(tlspeers, 'probe', return_value=old):
+            tlspeers.check(self.conn, 'self-update', 'selfupdate', 'release check (old.example)', 'old.example:443')
+        self.assertEqual(self.inv()['tls-peer:selfupdate']['status'], 'hybrid')
+        tlspeers.observe('self-update', 'selfupdate', 'release check (new.example)', 'new.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        stored = self.peers()['selfupdate']
+        self.assertEqual((stored['hybrid'], stored['checked_group'], stored['note'], stored['checked_at']), (None, None, None, None))
+        row = self.inv()['tls-peer:selfupdate']
+        self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not checked'))
+        self.assertNotIn('X25519MLKEM768', row['detail'])
+        self.assertIn('new.example:443', row['detail'])
+        # the security loop checks the new address at once, and what it meets is the row's
+        new = (False, 'X25519', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519; it takes no hybrid group (its TLS has no ML-KEM)')
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.2']), mock.patch.object(tlspeers, 'probe', return_value=new) as probed:
+            tlspeers.tick(self.db)
+        self.assertEqual(probed.call_args.args[0], 'new.example:443')
+        self.assertEqual(self.inv()['tls-peer:selfupdate']['status'], 'classical-no-pq')
+        # a connection to the same address keeps the check
+        tlspeers.observe('self-update', 'selfupdate', 'release check (new.example)', 'new.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        self.assertEqual(self.peers()['selfupdate']['checked_group'], 'X25519')
 
     def test_an_empty_list_of_checked_addresses_is_nothing_checked(self):
         """Only None means "no list": an empty one never sends openssl the bare name, which it would resolve unchecked."""

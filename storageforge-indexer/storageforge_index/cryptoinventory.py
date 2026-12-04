@@ -586,10 +586,17 @@ def _tls_clients(conn) -> list[dict]:
         # what a real connection reported, and apart from it what the check (the openssl command, with the controller's offer) met
         seen = f'Last connection {p["protocol"] or "TLS"}{", " + p["group"] if p["group"] else ""} ({_day(p["seen_at"])}).' if p['seen_at'] else ''
         note = p.get('note') or ''
-        checked = (f'{note[:1].upper()}{note[1:]}.' if note.startswith('checked') else f'The last check: {note}.') if note else ''
+        # a last check that did not answer keeps the earlier one's answer, and the note what that check met and when
+        last, day, earlier = tlspeers.split_note(note)
+        checked = (f'{last[:1].upper()}{last[1:]}.' if last.startswith('checked') else f'The last check: {last}.') if last else ''
+        if earlier:
+            checked += f' The one before it ({day}) was {earlier}.'
         # the latest connection's own report (its group, or TLS 1.2) set hybrid, or else the check did (tlspeers.flush): the
         # mechanism and the reason come from the one that set it, never a classical row named by a hybrid group the check met
         own = tlspeers._hybrid_of(p['protocol'], p['group']) is not None
+        # an answer the last check did not give is said to be the earlier check's, not the connections' nor the last check's
+        kept = (f'An earlier check with the controller\'s offer met {p.get("checked_group") or "{}"} at {p["address"]}, and that answer stands: '
+                'the last check did not finish.') if earlier and not own else ''
         if note.startswith('not an allowed destination'):
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
                            f'{p["address"]} was not checked: {note}. {seen}'.strip(),
@@ -598,12 +605,13 @@ def _tls_clients(conn) -> list[dict]:
         elif p['hybrid'] == 1:
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or 'a hybrid group',
                            'pq' if (p['group'] or p.get('checked_group')) in PURE_PQ_TLS else 'hybrid',
-                           ' '.join(filter(None, (f'{p["address"]} takes a hybrid key exchange.', seen, checked)))))
+                           ' '.join(filter(None, (kept.format('a hybrid group') or f'{p["address"]} takes a hybrid key exchange.', seen, checked)))))
         elif p['hybrid'] == 0:
             why = f' {p["protocol"]} carries no hybrid group.' if own and p['protocol'] and p['protocol'] != 'TLSv1.3' else ''
             mech = (p['group'] or p['protocol']) if own else p.get('checked_group')
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, mech or 'classical', 'classical-no-pq',
-                           ' '.join(filter(None, (f'The controller\'s connections to {p["address"]} use a classical key exchange.{why}', seen, checked))),
+                           ' '.join(filter(None, (kept.format('a classical key exchange')
+                                                  or f'The controller\'s connections to {p["address"]} use a classical key exchange.{why}', seen, checked))),
                            'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM), and have it prefer the hybrid groups; '
                            'it is checked again daily.'))
         else:
