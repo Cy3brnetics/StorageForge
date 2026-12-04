@@ -2805,7 +2805,8 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument('--accept-new-key', action='store_true', help='let the host take a controller key other than the one it pinned')
     ai.add_argument('--after-wipe', action='store_true', help='enroll an agent again on a host whose agent was wiped, having looked at the host')
     sa = ags.add_parser('setup-again', help='set an enrolled agent up again in place, keeping its identity: the new storageforge-agentctl, the '
-                                             'controller\'s ML-DSA-87 key pinned there, its plugins applied again (post-quantum signatures)')
+                                             'controller\'s ML-DSA-87 key pinned there, its plugins applied again (post-quantum signatures); a '
+                                             'manifest on the host that is not this controller\'s own copy is set aside')
     sa.add_argument('host')
     sa.add_argument('--line', help='a monitoring-only host: the storageforge-agent-adopt line its setup printed when you ran it there by hand (- reads stdin)')
     ag.set_defaults(fn=cmd_agent)
