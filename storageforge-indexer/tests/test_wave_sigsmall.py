@@ -497,6 +497,13 @@ class CiSigning(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(hashes and all(re.fullmatch(r'sha256:[0-9a-f]{64}', h) for h in hashes), hashes)
                 self.assertEqual((spec, hashes), lock[name])
+        # Its header says what the pin limits, as the workflows' comment and the toolbox do: the third-party packages the step
+        # imports, not everything it runs (the standard library and pqsign from the checkout are not pinned here).
+        header = ' '.join(line.lstrip('# ') for line in (ROOT / 'enclave' / 'image' / 'sign-requirements.txt').read_text().splitlines()
+                          if line.startswith('#'))
+        self.assertIn("Besides the interpreter's standard library and storageforge_index.pqsign from the checkout, these three are the "
+                      "only packages the step's Python imports.", header)
+        self.assertNotIn('runs no code that was not pinned', header)
 
     def test_the_secrets_do_not_reach_what_signs(self):
         # Once the key files are written the step unsets both secrets: sign.sh's ssh-keygen and Python get the files they sign with

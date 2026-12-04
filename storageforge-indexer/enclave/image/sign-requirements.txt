@@ -1,7 +1,9 @@
-# What the enclave job's signing step imports, beside the release key files: cryptography (ML-DSA-87) and its dependencies, at the
-# versions and hashes of docker/requirements.lock, so the step runs no code that was not pinned when the lock was made. CI installs it
-# with pip install --require-hashes --only-binary=:all: (wheels only, so no sdist's build code runs either). After the lock is made
-# again (docs/operations.md, "Updating dependencies"), copy these three entries from it: tests/test_wave_sigsmall.py checks they match.
+# The packages the enclave job's signing step imports beside the release key files: cryptography (ML-DSA-87) and its dependencies,
+# at the versions and hashes of docker/requirements.lock. Besides the interpreter's standard library and storageforge_index.pqsign
+# from the checkout, these three are the only packages the step's Python imports. CI installs them with pip install --require-hashes
+# --only-binary=:all:, as wheels at the lock's hashes, so no floating dependency and no sdist's build code runs beside the key files.
+# After the lock is made again (docs/operations.md, "Updating dependencies"), copy these three entries from it:
+# tests/test_wave_sigsmall.py checks they match.
 cffi==2.1.1 ; platform_python_implementation != 'PyPy' \
     --hash=sha256:046bfc24911b37851ee1b51aab8bffe713d89c68c6a057b09484ce9fd5f69b4e \
     --hash=sha256:06c72bb76605a4b0cd0aad6930b69d4baf7dd5d806cfc409b824191099700e66 \
