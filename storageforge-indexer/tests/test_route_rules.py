@@ -33,6 +33,7 @@ FRESH_PASSWORD = {
     ('DELETE', '/api/devices/credentials/<name>'),
     ('POST', '/api/devices/<name>/hostkey'),
     ('POST', '/api/devices/changes/<int:change_id>/apply'),
+    ('POST', '/api/dsl/wg-psk'),                 # a WireGuard peer's preshared key, made in the vault (as the Keys page makes a secret)
     ('POST', '/api/devices/changes/<int:change_id>/confirm'),
     ('POST', '/api/netscan/settings'),
     ('POST', '/api/traffic/settings'),

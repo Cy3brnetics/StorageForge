@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__
+from . import __version__, tlspeers
 
 SOURCE_ENV = 'STORAGEFORGE_UPDATE_URL'
 INTERVAL = 6 * 3600
@@ -72,7 +72,9 @@ def fetch(url: str) -> list[str]:
     request = urllib.request.Request(url + '/info/refs?service=git-upload-pack', headers={'User-Agent': 'git/2.0 (StorageForge)', 'Accept': '*/*'})
     try:
         alerts._check_target(url)
-        with alerts._opener.open(request, timeout=15) as answer:
+        host = urllib.parse.urlsplit(url).hostname or ''
+        # the connection is recorded as the release check's, for the crypto inventory (tlspeers.py)
+        with tlspeers.using('self-update', 'selfupdate', f'release check ({host})'), alerts._opener.open(request, timeout=15) as answer:
             kind = answer.headers.get('Content-Type', '')
             body = answer.read(MAX_ANSWER + 1)
     except urllib.error.HTTPError as exc:

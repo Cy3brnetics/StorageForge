@@ -36,6 +36,7 @@ import threading
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
+from . import tlspeers
 from .db import Conn, loads
 
 # kind: what it is, its default port, the Authorization scheme, and what separates the token's name from its secret in that header
@@ -404,6 +405,7 @@ def remove(conn: Conn, conn_id) -> dict | None:
         conn.execute('DELETE FROM platform_objects WHERE conn_id = :i', {'i': row['conn_id']})
         conn.execute('DELETE FROM platform_connections WHERE conn_id = :i', {'i': row['conn_id']})
         conn.execute('DELETE FROM device_credentials WHERE name IN (:n, :s)', {'n': row['secret_name'], 's': staged_name(row)})
+        tlspeers.forget(conn, tls_peer(row))
     return row
 
 
@@ -435,7 +437,19 @@ def _context() -> ssl.SSLContext:
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    return ctx
+    # TLS 1.2 stays allowed, as some platforms have nothing newer; the hybrid groups are offered first, and what each connection
+    # took is recorded (tlspeers.py), so a platform that offers no hybrid is listed in the crypto inventory, not silent
+    return tlspeers.offer(ctx)
+
+
+def tls_peer(row: dict) -> str:
+    return f'api:{row.get("conn_id") or row.get("name") or "?"}'
+
+
+def check_tls(conn: Conn, row: dict) -> dict:
+    """Whether the platform takes a hybrid group (tlspeers.probe), kept for the crypto inventory: when a connection is saved or read."""
+    host, port = _split(row['base_url'])
+    return tlspeers.check(conn, 'api-connection', tls_peer(row), f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port))
 
 
 def _split(base_url: str) -> tuple[str, int]:
@@ -558,6 +572,7 @@ class Client:
         try:
             c.connect()
             der = c.sock.getpeercert(binary_form=True) or b''
+            tlspeers.observe('api-connection', tls_peer(self.row), f'{self.row.get("name")} ({self.kind})', tlspeers.address_of(self.host, self.port), c.sock)
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             c.close()
             raise ApiError(f'{self.host}:{self.port} did not answer: {self.clean(exc)}') from None

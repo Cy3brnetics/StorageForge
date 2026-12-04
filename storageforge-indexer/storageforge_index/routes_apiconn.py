@@ -9,7 +9,7 @@ from __future__ import annotations
 from flask import jsonify, request
 from flask_login import login_required
 
-from . import apiconn, apiguide, apiread, apiviews
+from . import apiconn, apiguide, apiread, apiviews, tlspeers
 from .vault import Vault, VaultError
 
 
@@ -65,7 +65,8 @@ def register(web, ctx):
             cert, why = apiconn.offered(row['base_url']), ''
         except apiconn.ApiError as exc:
             cert, why = None, str(exc)
-        resp = jsonify(connection=row, certificate=cert, certificate_error=why)
+        tls = apiconn.check_tls(conn(), row)        # whether it takes a hybrid key exchange, for the crypto inventory
+        resp = jsonify(connection=row, certificate=cert, certificate_error=why, tls=tls)
         resp.headers['Cache-Control'] = 'no-store'
         return resp, 201
 
@@ -123,6 +124,7 @@ def register(web, ctx):
         try:
             got = apiread.read(db, conn(), row)
         except apiconn.ApiError as exc:
+            apiconn.check_tls(conn(), row)
             core.audit(conn(), actor(), 'platform.read', 'failed', row['host'], {'name': row['name'], 'why': str(exc)[:200]})
             core.alerts_wake.set()
             return jsonify(error=str(exc), connection=apiconn.get(conn(), conn_id)), 502
@@ -130,7 +132,8 @@ def register(web, ctx):
             return jsonify(error=str(exc)), 400
         core.audit(conn(), actor(), 'platform.read', 'ok', row['host'], {'name': row['name'], 'verdict': got['readback']['verdict'], 'counts': got['counts']})
         core.alerts_wake.set()
-        return jsonify(connection=apiconn.get(conn(), conn_id), **got)
+        tlspeers.flush(conn())
+        return jsonify(connection=apiconn.get(conn(), conn_id), tls=apiconn.check_tls(conn(), row), **got)
 
     @web.post('/api/keys/platforms/<int:conn_id>/token')
     @login_required

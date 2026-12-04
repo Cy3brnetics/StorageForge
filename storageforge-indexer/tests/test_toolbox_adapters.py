@@ -147,7 +147,8 @@ class Adapters(Base):
     def test_peer_manager_actions_are_wg_peer_steps(self):
         st = tbadapters.read_status(self.conn, 'box', 'wireguard')
         self.assertEqual([a['id'] for a in st['actions']], ['add-peer', 'revoke-peer', 'rotate-prepare', 'rotate-switch'])
-        got = tbadapters.stage_action(self.conn, 'box', 'wireguard', 'add-peer', {'iface': 'wg0', 'pubkey': KEY_B, 'allowed': '10.8.0.4/32'}, 'test')
+        # psk none: the default makes a preshared key in the vault, which test_wave_pqnet.DevicePsk covers (fixnet, downgrade-8)
+        got = tbadapters.stage_action(self.conn, 'box', 'wireguard', 'add-peer', {'iface': 'wg0', 'pubkey': KEY_B, 'allowed': '10.8.0.4/32', 'psk': 'none'}, 'test')
         plan = changes.get_plan(self.conn, got['plan_id'])
         self.assertEqual(plan['tasks'][0]['type'], 'wg-peer')
         self.assertEqual(plan['tasks'][0]['params']['state'], 'present')

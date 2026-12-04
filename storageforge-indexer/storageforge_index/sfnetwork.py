@@ -511,10 +511,19 @@ def problems(conn: Conn) -> dict:
         bare = pairs_without_psk(conn)
     except Exception:
         bare = []
+    waiting = [p for p in bare if p.get('pending')]
+    bare = [p for p in bare if not p.get('pending')]
     if bare:
-        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(bare)} pair(s) on the StorageForge network without a preshared key',
+        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(bare)} pair(s) on the StorageForge network without a preshared key'
+                            + (f', {len(waiting)} not yet confirmed' if waiting else ''),
                             'Their WireGuard handshake is X25519 alone, which a quantum computer could break on traffic recorded today. '
                             'Save and run the network plan (and apply the controller), which gives each pair its key', 'warn')
+    elif waiting:
+        # both ends show a key, and no apply has said wg took the current one: so every pair reads after the upgrade to the release
+        # that records it, until the plan runs again on every member
+        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(waiting)} pair(s) on the StorageForge network with a preshared key not yet confirmed',
+                            'Each end shows a preshared key, but no apply has said wg took the pair\'s current one, so it may be an old key. '
+                            'Save the network plan, deploy it to every member, and apply the controller', 'warn')
     return out
 
 
@@ -550,14 +559,44 @@ def _psk_of(conn: Conn) -> dict:
     return out
 
 
+INSTALLED = re.compile(r'^storageforge-psk-set (' + secretstore.NAME.pattern + r')\r?$', re.M)
+
+
+def record_installs(db, host: str, names, output: str) -> list[str]:
+    """After an apply on host: each of names (the preshared keys its wg-peer steps named) that the run said wg took, with the line the
+    step prints once wg has it, kept in secret_installs. A release alone (secret_deliveries) is no proof: a step can fail after it."""
+    said = sorted({m for m in INSTALLED.findall(output or '')} & {str(n) for n in names})
+    if said:
+        conn = db.connect()
+        try:
+            with conn.tx():
+                for name in said:
+                    conn.execute('DELETE FROM secret_installs WHERE name = :n AND host = :h AND step = :s', {'n': name, 'h': host, 's': 'wg-peer'})
+                    conn.execute('INSERT INTO secret_installs (name, host, step, installed_at) VALUES (:n, :h, :s, :t)',
+                                 {'n': name, 'h': host, 's': 'wg-peer', 't': int(time.time())})
+        finally:
+            conn.close()
+    return said
+
+
+def _link_refs() -> set:
+    """The preshared keys the controller's link was last asked for: the names in its want file."""
+    return {f[5] for line in (sfcontroller.wanted() or '').splitlines() if line.startswith('p\t') for f in [line.split('\t')] if len(f) > 5 and f[5] != '-'}
+
+
 def _psk_given(conn: Conn) -> set:
-    """(secret, host) for each pair key a plan's apply released to a host (secret_deliveries)."""
-    return {(n, h) for n, h in conn.all("SELECT name, host FROM secret_deliveries WHERE name LIKE 'sfnet-psk-%'")}
+    """(secret, host) for each pair key a host has proved it holds: the wg-peer step said wg took it (record_installs), since the
+    key was made (a pair made again reuses its first name). The controller's link holds what its want file names, which
+    apply_controller writes with the keys beside it. A release (secret_deliveries) is not enough: the step may fail after it."""
+    made = {rec['secret']: int(rec.get('made_at') or 0) for rec in _psk_state(conn)['pairs'].values()}
+    given = {(n, h) for n, h, at in conn.all("SELECT name, host, installed_at FROM secret_installs WHERE step = 'wg-peer' AND name LIKE 'sfnet-psk-%'")
+             if n in made and int(at or 0) >= made[n]}
+    return given | {(ref, sfcontroller.NAME) for ref in _link_refs()}
 
 
 def _psk_restage(conn: Conn) -> dict:
-    """{host: peers whose pair key this host has not been given yet}: the wg-peer step for those peers runs again even where the
-    reading shows a preshared key, because the one there is the old key. The controller's own end is the link's (apply_controller)."""
+    """{host: peers whose pair key this host has not proved it took}: the wg-peer step for those peers runs again even where the
+    reading shows a preshared key, because the one there may be the old key. The controller's own end is the link's (apply_controller)."""
     given, out = _psk_given(conn), {}
     for host, peers in _psk_of(conn).items():
         for peer, secret in peers.items():
@@ -631,7 +670,7 @@ def _ensure_psk(conn: Conn, network: dict, actor: str, open_vault=None, only: st
             name = psk_secret_name(p, gen)
             if secretstore.held_as(conn, name) == 'secret':
                 secretstore.remove(conn, name)          # made by a run that stopped before it was put on record
-            _, value = secretstore.make(v, conn, name, 'wireguard', policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(PSK_STEPS)})
+            _, value = secretstore.make(v, conn, name, secretstore.WG_PSK, policy={'hosts': [release_name(h) for h in p.split('\n')], 'steps': list(PSK_STEPS)})
             value = None
             with conn.tx():
                 st = _psk_state(conn)
@@ -646,8 +685,11 @@ def _ensure_psk(conn: Conn, network: dict, actor: str, open_vault=None, only: st
 
 def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = None) -> list[dict]:
     """Each pair of peers: {'hosts': [a, b], 'secret': the vault secret's name or None, 'made_at', 'ends': {host: True | False | None}}.
-    An end is True when its reading shows a preshared key on the other's peer entry and, for a scanned host, a plan's apply gave it
-    the pair's current key; None when nothing has said yet. 'ok' when the pair has a key and both ends hold it."""
+    An end is True when its reading shows a preshared key on the other's peer entry and it proved it took the pair's current key: a
+    scanned host's wg-peer step said so in an apply, the controller's link was asked for it (controller/apply). False while it has
+    not (it is restaged, or waits for controller/apply); None when nothing has said yet. 'ok' when the pair has a key and both ends hold it.
+    'unconfirmed': the ends whose reading shows a key that nothing has proved is the current one; 'pending' when every end that is not
+    True is one of those, as every pair is right after the upgrade that started recording proof, until a plan runs on every member."""
     network = network or load(conn)
     if network is None:
         return []
@@ -657,14 +699,17 @@ def psk_pairs(conn: Conn, network: dict | None = None, readings: dict | None = N
     for p in sorted(sfnet.pairs(network)):
         a, _, b = p.partition('\n')
         rec = st['pairs'].get(p)
-        ends = {}
+        ends, unconfirmed = {}, []
         for me, other in ((a, b), (b, a)):
             on = (confirmed.get(me) or {}).get('psk', {}).get(other)
-            if on and rec and me != sfcontroller.NAME and (rec['secret'], me) not in given:
-                on = False                      # a key is there, and it is not the one made last
+            if on and rec and (rec['secret'], me) not in given:
+                on = False                      # a key is there, and nothing proves it is the one made last
+                unconfirmed.append(me)
             ends[me] = on
+        ok = bool(rec) and all(v is True for v in ends.values())
         out.append({'hosts': [a, b], 'secret': rec['secret'] if rec else None, 'made_at': rec['made_at'] if rec else None, 'ends': ends,
-                    'ok': bool(rec) and all(v is True for v in ends.values())})
+                    'ok': ok, 'unconfirmed': unconfirmed,
+                    'pending': not ok and bool(rec) and all(v is True or h in unconfirmed for h, v in ends.items())})
     return out
 
 

@@ -97,25 +97,41 @@ class ProxyTls(unittest.TestCase):
     @staticmethod
     def negotiated(out: str) -> str | None:
         """The group s_client says it agreed on: a hybrid one by that name, a classical one as the peer's temporary key."""
-        m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out) or re.search(r'Peer Temp Key: ([A-Za-z0-9]+),', out)
+        m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out) or re.search(r'Peer Temp Key: (?:ECDH, )?([A-Za-z0-9]+),', out)
         return m[1] if m else None
 
     def connect(self, port: int, *args) -> tuple[int, str]:
         r = subprocess.run(['openssl', 's_client', '-connect', f'127.0.0.1:{port}', '-brief', *args], input='', capture_output=True, text=True, timeout=20)
         return r.returncode, r.stdout + r.stderr
 
-    def test_the_default_prefers_hybrid_groups_and_keeps_x25519_for_old_curl(self):
+    def test_the_default_prefers_hybrid_groups_and_keeps_classical_ones_for_old_and_fips_curl(self):
         conf = nginx_tls('nginx.conf')
-        self.assertEqual(conf['groups'].split(':'), ['X25519MLKEM768', 'SecP384r1MLKEM1024', 'SecP256r1MLKEM768', 'X25519'])
+        self.assertEqual([t.split(':') for t in conf['groups'].split('/')],
+                         [['X25519MLKEM768', 'SecP384r1MLKEM1024', 'SecP256r1MLKEM768'], ['X25519', 'secp384r1', 'secp256r1']])
         port = self.serve(conf)
-        for group in ('X25519MLKEM768', 'SecP384r1MLKEM1024', 'SecP256r1MLKEM768', 'X25519'):
+        for group, want in (('X25519MLKEM768', 'X25519MLKEM768'), ('SecP384r1MLKEM1024', 'SecP384r1MLKEM1024'),
+                            ('SecP256r1MLKEM768', 'SecP256r1MLKEM768'), ('X25519', 'X25519'), ('secp384r1', 'secp384r1'),
+                            ('secp256r1', 'prime256v1')):
             rc, out = self.connect(port, '-groups', group)
             self.assertEqual(rc, 0, out)
-            self.assertEqual(self.negotiated(out), group, out)
+            self.assertEqual(self.negotiated(out), want, out)
+            self.assertEqual(pqtls.describe(want, 'TLSv1.3')['kind'], 'post-quantum' if 'MLKEM' in group else 'classical', 'and recorded as such')
         # as browsers, Go and OpenSSL 3.5 clients offer them: the hybrid group first, X25519 after it
         rc, out = self.connect(port, '-groups', 'X25519MLKEM768:X25519')
         self.assertEqual(self.negotiated(out), 'X25519MLKEM768', 'a client offering both gets the hybrid one')
-        self.assertNotEqual(self.connect(port, '-groups', 'secp256r1')[0], 0, 'a classical NIST curve alone is not offered')
+        # a FIPS-mode client (RHEL's FIPS policy): NIST curves and finite-field groups, no X25519 and no hybrid
+        rc, out = self.connect(port, '-groups', 'secp256r1:secp384r1:secp521r1:ffdhe2048')
+        self.assertEqual((rc, self.negotiated(out)), (0, 'prime256v1'), out)
+
+    def test_a_client_that_can_do_a_hybrid_but_sent_an_x25519_share_is_asked_again_and_gets_the_hybrid(self):
+        port = self.serve(nginx_tls('nginx.conf'))
+        for groups in ('*X25519:X25519MLKEM768', 'X25519:X25519MLKEM768', '*X25519:*X25519MLKEM768'):
+            rc, out = self.connect(port, '-groups', groups, '-msg')
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.negotiated(out), 'X25519MLKEM768', f'{groups}: {out}')
+        rc, out = self.connect(port, '-groups', '*X25519:X25519MLKEM768', '-msg')
+        self.assertEqual(len(re.findall(r'<<< TLS 1\.3, Handshake \[length [0-9a-f]+\], ServerHello', out)), 2,
+                         'the first ServerHello is the HelloRetryRequest that asks for the hybrid share')
 
     def test_pq_only_refuses_a_client_without_a_hybrid_group(self):
         conf = nginx_tls('nginx-pq-only.conf')
@@ -124,9 +140,10 @@ class ProxyTls(unittest.TestCase):
         rc, out = self.connect(port, '-groups', 'X25519MLKEM768')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.negotiated(out), 'X25519MLKEM768', out)
-        rc, out = self.connect(port, '-groups', 'X25519')
-        self.assertNotEqual(rc, 0, out)
-        self.assertIn('handshake failure', out)
+        for classical in ('X25519', 'secp384r1', 'secp256r1', 'X25519:secp384r1:secp256r1'):
+            rc, out = self.connect(port, '-groups', classical)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('handshake failure', out)
 
     def test_both_refuse_tls_1_2_and_suites_of_128_bits(self):
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
@@ -144,7 +161,7 @@ class ProxyTls(unittest.TestCase):
 
     def test_the_proxy_overwrites_the_tls_headers_with_what_it_negotiated(self):
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
-            self.assertEqual(nginx_tls(name)['headers'], {'X-SF-TLS-Group': '$ssl_curve', 'X-SF-TLS-Protocol': '$ssl_protocol'})
+            self.assertEqual(nginx_tls(name)['headers'], {'X-SF-TLS-Group': '$sf_tls_group', 'X-SF-TLS-Protocol': '$ssl_protocol'})
 
     @unittest.skipUnless(shutil.which('nginx'), 'nginx is not installed here: the Dockerfile\'s proxy-check stage runs nginx -t')
     def test_nginx_takes_both_configurations(self):
@@ -176,7 +193,7 @@ class GroupNames(unittest.TestCase):
         self.assertEqual(pqtls.describe('', '')['kind'], 'unknown')
 
 
-class Visible(unittest.TestCase):
+class VisibleBase(unittest.TestCase):
     """The group reaches the app only from the proxy: a direct client's header is ignored, and so is the proxy's when another proxy
     stands in front of it (it then saw the hop between the two, not the client)."""
 
@@ -189,8 +206,8 @@ class Visible(unittest.TestCase):
         self.db.migrate(self.conn)
         users.create(self.conn, 'alice', PW, 'admin')
 
-    def app(self, hops=1, proxy='127.0.0.2'):
-        return server.create_app(server.App(self.db), SECRET, secure_cookies=False, proxy_hops=hops, proxy_host=proxy)
+    def app(self, hops=1, proxy='127.0.0.2', tls_headers=True):
+        return server.create_app(server.App(self.db), SECRET, secure_cookies=False, proxy_hops=hops, proxy_host=proxy, proxy_tls_headers=tls_headers)
 
     def login(self, web, peer, group='0x11ec', protocol='TLSv1.3', password=PW):
         client = web.test_client()
@@ -205,6 +222,8 @@ class Visible(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         return r.get_json()['tls']
 
+
+class Visible(VisibleBase):
     def test_sign_in_through_the_proxy_records_the_group(self):
         client, r, last = self.login(self.app(), '127.0.0.2')
         self.assertEqual(r.status_code, 200)
@@ -381,10 +400,12 @@ class PskBase(unittest.TestCase):
             return v.credential(name, host=host, step=step)['password']
 
     def delivered_everywhere(self):
-        """As an apply does: each host given the keys its steps name (secretstore.stream records them), and readings that show them."""
+        """As an apply does: each host given the keys its steps name (secretstore.stream records them), each wg-peer step saying
+        wg took its key (the line sfnetwork.record_installs keeps), and readings that show them."""
         for host, peers in sfnetwork._psk_of(self.conn).items():
             for name in peers.values():
                 secretstore.delivered(self.conn, name, host, 'wg-peer', 'plan')
+                sfnetwork.record_installs(self.db, host, [name], f'storageforge-psk-set {name}\n')
         self.settled(psk={1: True, 2: True, 3: True})
 
     def pairs(self):
@@ -421,7 +442,7 @@ class SfnetPsk(PskBase):
         for pair, name in names.items():
             a, b = pair.split('\n')
             meta = secretstore.meta(self.conn, name)
-            self.assertEqual((meta['kind'], meta['origin'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard', 'generated', [a, b], ['sfnet-link', 'wg-peer']))
+            self.assertEqual((meta['kind'], meta['origin'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard-psk', 'generated', [a, b], ['sfnet-link', 'wg-peer']))
             values[pair] = self.value(name, a)
             self.assertEqual(self.value(name, b), values[pair], 'both ends are given the same key')
             self.assertEqual(len(base64.b64decode(values[pair], validate=True)), 32)
@@ -531,14 +552,41 @@ case "$1 $3" in
 esac
 """
 WGQUICK_STANDIN = r"""#!/bin/bash
-# wg-quick save as the real one writes it: the PostUp lines kept, then what wg showconf prints, private and preshared keys with it
+# wg-quick save as the real one writes it: the PostUp hooks as it parsed them (each line cut at its first '#', the spaces around the
+# value taken off) written back as "PostUp = value", then what wg showconf prints, private and preshared keys with it
 [ "$1" = save ] || exit 0
 c=$SF_WG_DIR/$2.conf
-{ echo "[Interface]"; grep '^PostUp' "$c"; echo "PrivateKey = PRIVATE-KEY-IN-THE-CONF"; echo; echo "[Peer]"; echo "PublicKey = PEER"; echo "PresharedKey = $(tail -n 1 "$T/got")"; } > "$c.new" && mv "$c.new" "$c"
+{ echo "[Interface]"; grep '^PostUp' "$c" | sed -e 's/#.*//' -e 's/^PostUp[[:space:]]*=[[:space:]]*/PostUp = /' -e 's/[[:space:]]*$//'
+  echo "PrivateKey = PRIVATE-KEY-IN-THE-CONF"; echo; echo "[Peer]"; echo "PublicKey = PEER"; echo "PresharedKey = $(tail -n 1 "$T/got")"; } > "$c.new" && mv "$c.new" "$c"
 """
 
 
-class PskStep(PskBase):
+def wg_quick_hooks(conf: str, iface: str) -> list[str]:
+    """The PostUp hooks of a wg-quick configuration as wg-quick reads them, written from its rule and not from its source: everything
+    from the first '#' on a line is a comment, the rest is Key = Value with the spaces around each taken off, and %i in a hook is
+    the interface's name."""
+    hooks = []
+    for raw in conf.splitlines():
+        line = raw.split('#', 1)[0]
+        if '=' in line:
+            k, v = line.split('=', 1)
+            if k.strip() == 'PostUp':
+                hooks.append(v.strip().replace('%i', iface))
+    return hooks
+
+
+def wg_quick_up(conf: str, iface: str, env: dict) -> subprocess.CompletedProcess:
+    """The hooks run as wg-quick up runs them: each in a subshell under set -e -o pipefail, the first that fails ending the run."""
+    return subprocess.run(['bash', '-c', 'set -e -o pipefail; for h in "$@"; do (eval "$h"); done', 'wg-quick', *wg_quick_hooks(conf, iface)],
+                          capture_output=True, text=True, env=env)
+
+
+def wg_psk_bash() -> str:
+    """t_wg_peer and the functions it calls for the PostUp line, as the plan script carries them."""
+    return changes.bash_fn(steps_infra.BASH, 'wg_psk_hook', 'wg_psk_program', 't_wg_peer')
+
+
+class PskStepBase(PskBase):
     """The wg-peer step as an apply runs it: the key released by secretstore.stream onto the runner's stdin, written by the plan
     script's sf_secrets_in, and handed to a stand-in wg through a file."""
 
@@ -547,6 +595,8 @@ class PskStep(PskBase):
         self.t = self.tmp / 'host'
         (self.t / 'bin').mkdir(parents=True)
         (self.t / 'etc').mkdir(mode=0o700)
+        (self.t / 'sbin').mkdir()
+        self.program = self.t / 'sbin' / 'storageforge-wg-psk'
         for name, body in (('wg', WG_STANDIN), ('wg-quick', WGQUICK_STANDIN)):
             (self.t / 'bin' / name).write_text(body)
             (self.t / 'bin' / name).chmod(0o755)
@@ -560,7 +610,7 @@ class PskStep(PskBase):
     def apply(self, task=None, apply=True, deliver=True, extra=''):
         task = task or self.task
         data = b''.join(secretstore.stream(self.db, 'nas', [(self.name, 'wg-peer')])) if deliver else b''
-        body = re.search(r'^t_wg_peer\(\) \{.*?^\}$', steps_infra.BASH, re.M | re.S)[0]
+        body = wg_psk_bash()
         # the words the plan script hands the function: its ARGS, then the preshared key's name when the step has one (args_of)
         words = [str(task['params'].get(a) or '') for a in changes.ARGS['wg-peer']] + changes.EXTRA['wg-peer']['args_of'](self.conn, task)
         call = ' '.join(shlex.quote(w) for w in words)
@@ -568,13 +618,17 @@ class PskStep(PskBase):
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True).stderr, '')
         ran = subprocess.run(['bash', '-c', script], input=data, capture_output=True,
                              env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t), 'APPLY': str(int(apply)), 'SECRETS_STDIN': '1',
-                                  'SF_SECRET_DIR': str(self.t / 'secrets'), 'SF_WG_DIR': str(self.t / 'etc'), 'TMPDIR': str(self.t)})
+                                  'SF_SECRET_DIR': str(self.t / 'secrets'), 'SF_WG_DIR': str(self.t / 'etc'), 'TMPDIR': str(self.t),
+                                  'SF_WG_PSK_PROGRAM': str(self.program)})
         return ran.stdout.decode() + ran.stderr.decode()
 
     def said(self):
         f = self.t / 'said'
         return f.read_text().splitlines() if f.exists() else []
 
+
+
+class PskStep(PskStepBase):
     def test_the_plan_script_names_the_key_and_a_step_without_one_keeps_its_words(self):
         def words(task):
             text = changes.script(self.conn, {'name': 'p', 'tasks': [task]})
@@ -612,23 +666,34 @@ class PskStep(PskBase):
         self.assertNotIn(self.psk, conf, 'wg-quick save wrote it into the configuration, and the step took it out again')
         self.assertNotIn('PresharedKey', conf)
         self.assertNotIn('PRIVATE-KEY-IN-THE-CONF', conf)
-        post = [line for line in conf.splitlines() if 'sf0.psk' in line or '%i.psk' in line]
-        self.assertEqual(len(post), 1, conf)
-        # the PostUp line, as wg-quick runs it when the interface comes up: the kept key goes to its peer, and no peer is added
-        hook = post[0].split('=', 1)[1].strip().replace('%i', 'sf0')
+        self.assertNotIn('#', conf, 'wg-quick cuts every line at its first #')
+        post = [line for line in conf.splitlines() if 'storageforge-wg-psk' in line or '.psk' in line]
+        self.assertEqual(post, [f'PostUp = {self.program} %i {self.t / "etc"}'], conf)
+        self.assertEqual(stat.S_IMODE(self.program.stat().st_mode), 0o755)
+        # the configuration as wg-quick up reads and runs it: the kept key goes to its peer, and no peer is added
+        env = {**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)}
         (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
         (self.t / 'got').unlink()
-        r = subprocess.run(['bash', '-c', hook], capture_output=True, text=True, env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)})
+        r = wg_quick_up(conf, 'sf0', env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.t / 'got').read_text().strip(), self.psk)
-        self.assertEqual(self.said()[-1], f'set sf0 peer {key(1)} preshared-key {kept}')
+        self.assertEqual([s for s in self.said() if 'preshared-key' in s][-1], f'set sf0 peer {key(1)} preshared-key {kept}')
         (self.t / 'peers').write_text('')
         before = len(self.said())
-        subprocess.run(['bash', '-c', hook], env={**os.environ, 'PATH': f'{self.t / "bin"}:{os.environ["PATH"]}', 'T': str(self.t)})
-        self.assertEqual(len(self.said()), before, 'a peer that is not there is not made again by its kept key')
-        self.apply()                    # a second save keeps one PostUp line
-        conf = (self.t / 'etc' / 'sf0.conf').read_text()
-        self.assertEqual(len([line for line in conf.splitlines() if '%i.psk' in line]), 1)
+        self.assertEqual(wg_quick_up(conf, 'sf0', env).returncode, 0)
+        self.assertEqual(len([s for s in self.said()[before:] if 'preshared-key' in s]), 0, 'a peer that is not there is not made again by its kept key')
+        (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
+        (self.t / 'psks').write_text(f'{key(1)}\t{key(99)}\n')
+        self.apply()                    # a second save, through wg-quick's parse, keeps the one PostUp line whole
+        again = (self.t / 'etc' / 'sf0.conf').read_text()
+        self.assertEqual([line for line in again.splitlines() if 'storageforge-wg-psk' in line], post)
+        before = len(self.said())
+        self.assertEqual(wg_quick_up(again, 'sf0', env).returncode, 0)
+        self.assertEqual([s for s in self.said()[before:] if 'preshared-key' in s], [f'set sf0 peer {key(1)} preshared-key {kept}'])
+        real = shutil.which('wg-quick', path=os.defpath)
+        if real and os.geteuid() == 0:      # the real one, where it is installed and may run (it asks for root): it reads the file
+            r = subprocess.run([real, 'strip', str(self.t / 'etc' / 'sf0.conf')], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
         revoke = {**self.task, 'params': {**self.task['params'], 'state': 'absent'}}
         (self.t / 'peers').write_text(f'{key(1)}\t{ADDR[1]}\n')
         self.apply(revoke, deliver=False)
@@ -829,9 +894,8 @@ class LinkPsk(test_sfcontroller.Base):
 
 # ── a preshared key for a peer added in the Toolbox's WireGuard peer manager ──
 class DevicePsk(test_toolbox.Base):
-    """RouterOS and OpenWrt devices have no "Add a peer" action (the network language stages their WireGuard peers onto Linux hosts,
-    and refuses a preshared-key it does not know); the peer manager's "Add a peer" is where a phone or a router is given a peer on a
-    host, and is where the key is offered."""
+    """The peer manager's "Add a peer" is where a phone or a router is given a peer on a host, and is where the key is offered: made by
+    default, none only when someone says so (WinBox's New WireGuard Peer, for devices and hosts, is test_wave_fixnet.WinBoxPsk)."""
     PEER = 'B' * 43 + '='
 
     def setUp(self):
@@ -878,7 +942,7 @@ class DevicePsk(test_toolbox.Base):
         self.assertEqual(name, tbadapters.wg_psk_name('box', 'wg0', self.PEER, 1))
         self.assertEqual(got['tasks'][0]['params']['psk'], name)
         meta = secretstore.meta(self.conn, name)
-        self.assertEqual((meta['kind'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard', ['box'], ['wg-peer']))
+        self.assertEqual((meta['kind'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard-psk', ['box'], ['wg-peer']))
         with vault.Vault(self.db, self.conn).unlock() as v:
             self.assertEqual(v.credential(name, host='box', step='wg-peer')['password'], value)
             with self.assertRaises(vault.NotReleased):
@@ -898,15 +962,23 @@ class DevicePsk(test_toolbox.Base):
         self.assertNotEqual(again['value'], value)
         self.assertIsNone(secretstore.meta(self.conn, name))
 
-    def test_without_asking_for_one_nothing_changes(self):
+    def test_a_key_is_made_by_default_and_none_is_a_choice_the_plan_warns_about(self):
+        # (fixnet, downgrade-8: the default was none, and a peer without a key was staged in silence)
         c = self.client('op')
-        r = self.add(c)
+        self.assertEqual(self.add(c).status_code, 403, 'left empty, the field is generate, which makes a vault secret: keys.manage')
+        self.assertEqual(self.add(c, psk='').status_code, 403)
+        r = self.add(self.client())
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(r.get_json()['tasks'][0]['params']['psk'], r.get_json()['psk']['name'])
+        made = secretstore.listing(self.conn)
+        r = self.add(c, psk='none')
         self.assertEqual(r.status_code, 201, r.get_json())
         self.assertEqual((r.get_json()['tasks'][0]['params']['psk'], 'psk' in r.get_json()), ('', False))
-        self.assertEqual(self.add(c, psk='none').status_code, 201)
+        check = changes.check(self.conn, changes.get_plan(self.conn, r.get_json()['plan_id']))
+        self.assertTrue(any("handshake is X25519 alone" in i['text'] and i['level'] == 'warn' for t in check['tasks'] for i in t['items']), check)
         self.assertEqual(self.add(c, psk='mine').status_code, 400)
-        self.assertEqual(self.add(c, psk_secret='someone-elses').get_json()['tasks'][0]['params']['psk'], '', 'a name only stage_action gives')
-        self.assertEqual(secretstore.listing(self.conn), [])
+        self.assertEqual(self.add(c, psk='none', psk_secret='someone-elses').get_json()['tasks'][0]['params']['psk'], '', 'a name only stage_action gives')
+        self.assertEqual(secretstore.listing(self.conn), made, 'none makes nothing')
 
     def test_a_locked_vault_saves_no_plan_and_makes_no_key(self):
         os.environ.pop('STORAGEFORGE_VAULT_SECRET')

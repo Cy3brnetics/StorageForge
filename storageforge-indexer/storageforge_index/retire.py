@@ -43,6 +43,7 @@ HOST_TABLES = (
     ('toolbox_status', 'host', None),
     ('host_tls', 'host', None),                         # the key exchange its last report came with (pqtls.py)
     ('pq_allowances', 'host', None),                    # what its installed scripts allowed of classical key exchange (pqallow.py)
+    ('secret_installs', 'host', None),                  # the proof its wg-peer steps took a preshared key (sfnetwork.py): a new host proves it again
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
 )
 # Tables that name a machine by (subject_type, subject) rather than a host column: retire removes the host's rows, as netdevice.remove

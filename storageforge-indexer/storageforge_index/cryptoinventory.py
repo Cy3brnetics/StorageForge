@@ -20,7 +20,9 @@ without a row here saying what it is and why.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -411,30 +413,67 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
     session_classical = bool(request_tls and request_tls.get('kind') == 'classical')
     groups = 'X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768'
     if classical or session_classical:
-        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups}, then X25519', 'needs-action',
-                   'Connections came in with X25519 alone, so the proxy runs nginx.conf: post-quantum first, X25519 for a client without ML-KEM.',
+        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups}, then X25519, secp384r1, secp256r1', 'needs-action',
+                   'Connections came in with a classical group alone, so the proxy runs nginx.conf: post-quantum first (a client that offers a '
+                   'hybrid gets it), then X25519 and the NIST curves for a client without ML-KEM.',
                    'Upgrade the hosts below whose reports are classical; then set STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf and recreate the proxy.')]
     else:
         out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups} first', 'hybrid',
-                   'Which file the proxy runs is not known to the app: nginx.conf (the default) still takes X25519 alone from a client without ML-KEM, '
+                   'Which file the proxy runs is not known to the app: nginx.conf (the default) still takes X25519, secp384r1 or secp256r1 alone '
+                   'from a client without ML-KEM, '
                    'nginx-pq-only.conf (STORAGEFORGE_PROXY_CONF) refuses it. Every classical connection seen is listed here.')]
     if request_tls is not None:
         kind = request_tls.get('kind')
         if kind == 'unknown':
             out.append(row('tls-session', 'TLS', 'This session', 'not known', 'needs-action', request_tls.get('text') or 'not known',
-                           'Reach StorageForge through its proxy (https): only the proxy says which key exchange a connection used.'))
+                           'Reach StorageForge through its proxy (https), not through the tailnet: only a proxy that sets the TLS headers itself '
+                           '(STORAGEFORGE_PROXY_TLS_HEADERS, docs/operations.md "Post-quantum TLS") says which key exchange a connection used.'))
         else:
             out.append(row('tls-session', 'TLS', 'This session', request_tls.get('group') or '', _tls_status(request_tls.get('group'), kind), request_tls.get('text') or '',
                            'Use a browser with ML-KEM (Chrome and Edge 131+, Firefox 132+, Safari 26+).' if kind == 'classical' else ''))
     for h in hosts:
         status = _tls_status(h['group'], h['kind'])
-        why = {'classical': f'Its last {h["endpoint"]} report came with {h["group"]}: the host\'s OpenSSL is older than 3.5.',
+        why = {'classical': f'Its last {h["endpoint"]} report came with {h["group"]}: the host\'s OpenSSL is older than 3.5'
+                            + ('.' if h['group'] == 'X25519' else ', or in FIPS mode, which has no X25519.'),
                'unknown': f'Its last {h["endpoint"]} report came with {h["group"] or "an unnamed group"}, which StorageForge does not know.'}.get(
             h['kind'], f'Its last {h["endpoint"]} report came with {h["group"]}.')
         out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',
                        'Upgrade OpenSSL (and curl) on the host to 3.5 or later.' if status == 'needs-action' else '', host=h['host']))
+    out += _tls_clients(conn)
     out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    return out
+
+
+def _tls_clients(conn) -> list[dict]:
+    """The controller's own TLS clients (tlspeers.py): what it offers, then each endpoint in use, by what it was seen or checked to take."""
+    from . import tlspeers
+    try:
+        tlspeers.flush(conn)
+    except Exception:
+        pass
+    peers = tlspeers.listing(conn)
+    what = {'api-connection': 'API connection', 'webhook': 'alert webhook', 'self-update': 'release check'}
+    classical = [p for p in peers if p['hybrid'] == 0]
+    out = [row('tls-clients', 'TLS', 'The controller\'s own TLS clients (API connections, alert webhooks, the release check)',
+               f'{", ".join(tlspeers.HYBRIDS)} offered first, then X25519, secp384r1, secp256r1', 'classical-no-pq' if classical else 'hybrid',
+               'The other end is someone else\'s server: StorageForge offers the hybrid groups first and takes what the server has, '
+               f'and lists each endpoint below. {len(peers)} in use: {sum(1 for p in peers if p["hybrid"] == 1)} take a hybrid group, '
+               f'{len(classical)} do not, {sum(1 for p in peers if p["hybrid"] is None)} not checked yet.')]
+    for p in peers:
+        item = f'{what.get(p["what"], p["what"])} {p["label"]}'
+        seen = f'Last connection {p["protocol"] or "TLS"}{", " + p["group"] if p["group"] else ""} ({_day(p["seen_at"])}).' if p['seen_at'] else ''
+        if p['hybrid'] == 1:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or 'a hybrid group', 'pq' if p['group'] in PURE_PQ_TLS else 'hybrid',
+                           f'{p["address"]} takes a hybrid key exchange. {seen}'.strip()))
+        elif p['hybrid'] == 0:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p['protocol'] or 'classical', 'classical-no-pq',
+                           f'{p["address"]} offers no hybrid group, so its connections use a classical key exchange: {p["note"] or "its TLS has no ML-KEM"}. {seen}'.strip(),
+                           'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM); it is checked again daily.'))
+        else:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
+                           f'Whether {p["address"]} takes a hybrid group is not known yet: {p["note"] or "not checked"}. {seen}'.strip(),
+                           'It is checked when the connection is saved or read, and daily; make sure the controller can reach it.'))
     return out
 
 
@@ -449,14 +488,22 @@ def _wireguard(conn) -> list[dict]:
         network, pairs = None, []
     mech = 'X25519 + a preshared key (WireGuard PSK, 256 bits)'
     missing = [p for p in pairs if not p['ok']]
+    waiting = sum(1 for p in missing if p.get('pending'))
     out.append(row('wireguard-sfnet', 'WireGuard', 'SFNet tunnels', mech, 'hybrid',
-                   'No SFNet network.' if network is None else f'{len(pairs)} pair(s) of peers: {len(pairs) - len(missing)} with their key, {len(missing)} without.'))
+                   'No SFNet network.' if network is None else f'{len(pairs)} pair(s) of peers: {len(pairs) - len(missing)} with their key, {len(missing)} without'
+                   + (f' ({waiting} of them with a key not yet confirmed).' if waiting else '.')))
     for p in pairs:
         a, b = p['hosts']
         if p['ok']:
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}'))
         else:
             lacking = [h for h, on in p['ends'].items() if on is not True]
+            if p.get('pending'):        # a key on each end, the current one not yet proved: so every pair reads after the upgrade
+                out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'needs-action',
+                               f'A preshared key is on each end, not yet confirmed as the pair\'s current one ({p["secret"]}) on {", ".join(lacking)}: '
+                               'no apply has said wg took it, so it may be an old key.',
+                               'Save the SFNet plan, deploy it to every member, then apply the controller.', peer=f'{a} ↔ {b}'))
+                continue
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
                            'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.', peer=f'{a} ↔ {b}'))
@@ -476,7 +523,43 @@ def _wireguard(conn) -> list[dict]:
             out.append(row(f'wg-peer:{p["host"]}:{p["iface"]}:{p["peer"]}', 'WireGuard', item, 'X25519 alone', 'needs-action', 'No preshared key on the peer.',
                            'Add the peer again with a preshared key (Toolbox → WireGuard → Add peer, preshared key: generate) and put it in the device\'s configuration.',
                            host=p['host'], peer=p['peer']))
+    for p in _device_peers(conn):
+        item = f'device {p["device"]}: {p["iface"]} peer {p["peer"][:12]}…'
+        rid = f'device-wg-peer:{p["device"]}:{p["iface"]}:{p["peer"]}'
+        if p['psk']:
+            out.append(row(rid, 'WireGuard', item, mech, 'hybrid', f'Applied with a preshared key from the vault (change {p["change"]}).', device=p['device'], peer=p['peer']))
+        else:
+            out.append(row(rid, 'WireGuard', item, 'X25519 alone', 'needs-action', f'Applied with no preshared key (change {p["change"]}): its handshake is X25519 alone.',
+                           'Add the peer again from WinBox → New WireGuard Peer with preshared key: generate, apply it, and put the key in the peer device\'s configuration.',
+                           device=p['device'], peer=p['peer']))
     return out
+
+
+_DEVICE_PEER = re.compile(r'^/interface wireguard peers add (.*)$')
+
+
+def _device_peers(conn) -> list[dict]:
+    """WireGuard peers StorageForge applied to network devices (WinBox), from the changes it applied: the devices' readings do not
+    list peers, so this is where they are recorded. The last change of each peer wins."""
+    try:
+        rows_ = conn.all("SELECT change_id, device, dsl FROM network_changes WHERE status IN ('confirmed', 'unconfirmed') ORDER BY change_id")
+    except Exception:
+        return []
+    found: dict = {}
+    for cid, device, dsl in rows_:
+        try:
+            stmts = json.loads(dsl) if isinstance(dsl, str) else (dsl or [])
+        except ValueError:
+            continue
+        for text in stmts if isinstance(stmts, list) else []:
+            m = _DEVICE_PEER.match(str(text))
+            if not m:
+                continue
+            attrs = dict(re.findall(r'([A-Za-z.][\w.-]*)=(?:"[^"]*"|(\S*))', m[1]))
+            if attrs.get('public-key') and attrs.get('interface'):
+                found[(device, attrs['interface'], attrs['public-key'])] = {'device': device, 'iface': attrs['interface'], 'peer': attrs['public-key'],
+                                                                             'psk': 'preshared-key' in attrs, 'change': cid}
+    return list(found.values())
 
 
 # ── 6. every other public-key primitive ─────────────────────────────
@@ -616,6 +699,7 @@ ACCOUNTED = {
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
     'storageforge_index/rotation.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula'},
+    'storageforge_index/rostranspiler.py': {'x25519': 'wireguard-peers'},             # a device change's note for a peer added with no preshared key
     'storageforge_index/routecode.py': {'webauthn': 'webauthn'},
     'storageforge_index/routes_enclave.py': {'webauthn': 'webauthn'},
     'storageforge_index/routes_secplus.py': {'webauthn': 'webauthn'},
@@ -643,8 +727,10 @@ ACCOUNTED = {
     'storageforge_index/static/securityview.js': {'webauthn': 'webauthn'},
     'storageforge_index/static/sfnetview.js': {'x25519': 'wireguard-sfnet'},
     'storageforge_index/static/sshcaview.js': {'ed25519': 'ssh-ca', 'x25519': 'nebula', 'nebula': 'nebula'},
-    'storageforge_index/static/toolboxview.js': {'ed25519': 'toolbox-operator-signers'},
+    'storageforge_index/static/toolboxview.js': {'ed25519': 'toolbox-operator-signers', 'x25519': 'wireguard-peers'},   # a peer with no preshared key
     'storageforge_index/static/topology.js': {'x25519': 'third-party-tools'},
+    'storageforge_index/static/winbox.js': {'x25519': 'wireguard-peers'},                     # New WireGuard Peer's preshared key: none
+    'storageforge_index/steps_infra.py': {'x25519': 'wireguard-peers'},               # the wg-peer check's warning for a peer with no preshared key
     'storageforge_index/steps_osinstall.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/steps_overlay.py': {'nebula': 'nebula'},
     'storageforge_index/steps_pqssh.py': {'x25519': 'ssh-kex-policy'},
@@ -654,6 +740,7 @@ ACCOUNTED = {
     'storageforge_index/steps_vm.py': _SSH_KEYS,
     'storageforge_index/steps_xo.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/tbadapters.py': {'x25519': 'wireguard-peers'},
+    'storageforge_index/tlspeers.py': {'x25519': 'tls-clients', 'nist-curve': 'tls-clients'},     # what the controller's TLS clients offer after the hybrids
     'storageforge_index/tbadapters_a.py': {'nebula': 'nebula'},
     'storageforge_index/tbadapters_c.py': {'pgp': 'third-party-tools', 'age': 'third-party-tools'},
     'storageforge_index/tbbundles.py': {'nebula': 'nebula'},

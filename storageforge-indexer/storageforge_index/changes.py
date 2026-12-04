@@ -1176,6 +1176,20 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
     long_run = {'timeout': receiving.LONG_RUN} if any(t['type'] in SEND_TYPES or (t['type'] in LONG_RUN and LONG_RUN[t['type']](t['params'])) for t in plan['tasks']) else {}
     carried = secretstore.items_data(db, conn, plan, mode)          # the secrets its steps name, on the runner's stdin, in an apply only
 
+    def heard(host):
+        """Steps that learn from what an apply printed on a host (EXTRA[type]['on_output'](db, host, tasks, output)), whatever
+        the run's end: a step that did its work before a later one failed still did it."""
+        mine = [t for t in plan['tasks'] if t['type'] not in CONTROLLER and (EXTRA.get(t['type']) or {}).get('on_output')
+                and ((find_host(hs, t['host']) or {}).get('name') or t['host']) == host]
+        if mode != 'apply' or not mine:
+            return {}
+
+        def hook(res):
+            for kind in dict.fromkeys(t['type'] for t in mine):
+                EXTRA[kind]['on_output'](db, host, [t for t in mine if t['type'] == kind], res.get('output') or '')
+        done = mark(host) if plan_id else None
+        return {'on_fail': hook, 'on_ok': (lambda res: (hook(res), done(res))) if done else hook}
+
     def item(r):
         if isinstance(r, dict):          # a step the controller carries out: its own run, recorded and audited as a script's is
             if mode == 'apply' and TYPES[r['type']].get('destructive') and not destructive:
@@ -1185,7 +1199,7 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
             return {'host': r['host'], 'work': lambda c, out, t=r: CONTROLLER[t['type']](db, c, plan, t, mode, actor, out), 'kind': 'changes', 'ref': plan['name'],
                     'mode': mode, **({'on_ok': mark(r['host'])} if mode == 'apply' and plan_id else {})}
         return {'host': r, 'script': text, 'args': args + (['--secrets-stdin'] if r in carried else []), 'kind': 'changes', 'ref': plan['name'],
-                'mode': mode, **long_run, **carried.get(r, {}), **({'on_ok': mark(r)} if mode == 'apply' and plan_id else {})}
+                'mode': mode, **long_run, **carried.get(r, {}), **({'on_ok': mark(r)} if mode == 'apply' and plan_id else {}), **heard(r)}
     return [*before, *(item(r) for r in runs), *after]
 
 

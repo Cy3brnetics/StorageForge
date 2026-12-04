@@ -209,7 +209,10 @@ def tasks_of(stmts: list) -> tuple[list, list]:
                 ep = f'[{ep}]:{s["endpoint-port"]}' if ':' in ep else f'{ep}:{s["endpoint-port"]}'
             keep = str(s.get('persistent-keepalive') or '')
             keep = keep[:-1] if re.fullmatch(r'\d+s', keep) else keep
-            got = [{'type': 'wg-peer', 'params': {'iface': s['interface'], 'pubkey': s['public-key'], 'allowed': s.get('allowed-address', ''), 'state': 'present', 'endpoint': ep, 'keepalive': keep}}]
+            # the preshared key by its vault name (preshared-key=vault:<name>): the step's psk, which the apply sends from the vault
+            psk = str(s.get('preshared-key') or '')
+            psk = psk[len(rostranspiler.VAULT_REF):] if psk.startswith(rostranspiler.VAULT_REF) else ''
+            got = [{'type': 'wg-peer', 'params': {'iface': s['interface'], 'pubkey': s['public-key'], 'allowed': s.get('allowed-address', ''), 'state': 'present', 'endpoint': ep, 'keepalive': keep, 'psk': psk}}]
         else:
             why = 'no plan step writes this'
         # a step that would not pass the plan's own checks is not staged: the statement says why
@@ -441,6 +444,28 @@ def register(web, ctx):
         plan_id = changes.stage(conn(), name, tasks, actor(), on_clash='append')
         core.audit(conn(), actor(), 'dsl.stage', 'ok', known, {'plan': plan_id, 'steps': len(tasks)})
         return jsonify(ok=True, plan_id=plan_id, tasks=len(tasks), left=left, check=changes.check(conn(), changes.get_plan(conn(), plan_id)))
+
+    @web.post('/api/dsl/wg-psk')
+    @login_required
+    @password_confirmed
+    def api_dsl_wg_psk():
+        """A preshared key for a WireGuard peer that WinBox stages on a device or a Linux host: made in the vault, released only to that
+        machine's wg-peer use, and named in the draft as preshared-key=vault:<name>. The key is in this answer, once, for the peer."""
+        from . import tbadapters
+        body = json_body()
+        machine, iface, pubkey = str(body.get('machine') or ''), str(body.get('iface') or ''), str(body.get('pubkey') or '')
+        name = (conn().scalar('SELECT name FROM network_devices WHERE lower(name) = lower(:h)', {'h': machine})
+                or conn().scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h)', {'h': machine}))
+        if not name:
+            raise ValueError('that is not a device or a scanned host')
+        if not rostranspiler.NAME.fullmatch(iface) or not rostranspiler.WGKEY.fullmatch(pubkey):
+            raise ValueError('give the WireGuard interface and the peer\'s public key')
+        psk, _old = tbadapters._make_peer_psk(conn(), name, {'iface': iface, 'pubkey': pubkey}, lambda: Vault(db, conn()).unlock())
+        core.audit(conn(), actor(), 'dsl.wg-psk', 'ok', name, {'secret': psk['name'], 'iface': iface})
+        resp = jsonify(name=psk['name'], ref=rostranspiler.VAULT_REF + psk['name'], line=psk['line'])
+        psk = None
+        resp.headers['Cache-Control'] = 'no-store'          # the key is in this answer and in no other
+        return resp, 201
 
     # ── the scanner, which is off until someone turns it on ─────────
     @web.get('/api/netscan')

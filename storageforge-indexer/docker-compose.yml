@@ -50,6 +50,7 @@ services:
       STORAGEFORGE_COOKIE_SUFFIX: ${STORAGEFORGE_COOKIE_SUFFIX:-}    # its own session cookie when sites share a machine (docker/sf-site)
       STORAGEFORGE_PROXY_HOPS: ${STORAGEFORGE_PROXY_HOPS:-1}         # the proxy below sets X-Forwarded-For (real client IP)
       STORAGEFORGE_PROXY_HOST: proxy                                  # ...believed only from it, not from other containers
+      STORAGEFORGE_PROXY_TLS_HEADERS: "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}"   # it overwrites X-SF-TLS-Group and -Protocol: the TLS group is known
       STORAGEFORGE_SCAN_INTERVAL: ${STORAGEFORGE_SCAN_INTERVAL:-6h}
       STORAGEFORGE_UPDATE_URL: ${STORAGEFORGE_UPDATE_URL:-}              # the git repository releases are tagged in; unset: releases are not checked
       STORAGEFORGE_SCAN_WORKERS: ${STORAGEFORGE_SCAN_WORKERS:-4}          # hosts scanned at once
@@ -185,8 +186,10 @@ services:
     environment:
       STORAGEFORGE_TS_AUTHKEY: ${STORAGEFORGE_TS_AUTHKEY:-}          # or, better, a file: STORAGEFORGE_TS_AUTHKEY_FILE
       STORAGEFORGE_TS_HOSTNAME: ${STORAGEFORGE_TS_HOSTNAME:-storageforge}
-      # where the tailnet's requests go: the proxy by its compose name, or its published port where that name does not resolve
-      STORAGEFORGE_TS_UPSTREAM: ${STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8443}
+      # where the tailnet's requests go: the proxy's listener for this sidecar (8444), which tells the app their TLS group is not
+      # known, since the proxy sees only this sidecar's own connection. Never the published 8443, which would credit every tailnet
+      # session with the sidecar's group: where "proxy" does not resolve, see .env.example
+      STORAGEFORGE_TS_UPSTREAM: ${STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}
     volumes:
       - sf-tailscale:/var/lib/tailscale                                # the node, so the key is needed only once
       - ${STORAGEFORGE_TS_AUTHKEY_FILE:-/dev/null}:/run/ts-authkey:ro

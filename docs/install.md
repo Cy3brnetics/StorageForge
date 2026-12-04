@@ -58,7 +58,7 @@ STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is 
 STORAGEFORGE_SCAN_INTERVAL=6h                          # rescan bound hosts this often (90m, 6h, 1d)
 ```
 
-- **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
+- **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts, and P-384 or P-256 from FIPS-mode hosts that have no X25519, each recorded as classical. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
 - **The certificate is made on the first start.** It names the machine's hostname and main address, plus `STORAGEFORGE_TLS_NAMES`, so set that first. To use your own certificate instead, see [Certificates](operations.md#certificates).
 - **Every other setting** is in [Operations → Configuration](operations.md#configuration).
 
@@ -326,7 +326,8 @@ storageforge-index serve --listen 127.0.0.1 --port 8080
 
 - **The database** is `~/.local/share/storageforge/index.db`.
 - **The session secret:** without `STORAGEFORGE_SESSION_SECRET`, everyone is signed out at each restart.
-- **Plain HTTP** is fine on loopback only. For anything else, put a TLS proxy in front and set `STORAGEFORGE_COOKIE_SECURE=1` and `STORAGEFORGE_PROXY_HOPS=1`.
+- **Plain HTTP** is fine on loopback only. For anything else, put a TLS proxy in front and set `STORAGEFORGE_COOKIE_SECURE=1`, `STORAGEFORGE_PROXY_HOPS=1` and `STORAGEFORGE_PROXY_HOST` to the proxy's address (`127.0.0.1` when it runs on the same machine), so nothing else can claim a client address.
+- **The TLS key exchange of each session** (the sidebar's post-quantum badge, the sign-in audit, the hosts listed by the group of their reports) is known only when your proxy sets `X-SF-TLS-Group` and `X-SF-TLS-Protocol` itself and you set `STORAGEFORGE_PROXY_TLS_HEADERS=1`. For nginx that is two `proxy_set_header` lines, in [Post-quantum TLS](operations.md#post-quantum-tls). Without them it shows as "not known", which is what you want from a proxy that passes a client's own headers on.
 
 ## 6. Upgrade
 

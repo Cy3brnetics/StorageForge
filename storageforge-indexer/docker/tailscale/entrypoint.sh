@@ -15,7 +15,7 @@ set -eu
 STATE=${TS_STATE_DIR:-/var/lib/tailscale}
 SOCK=${TS_SOCKET:-/tmp/tailscaled.sock}
 NAME=${STORAGEFORGE_TS_HOSTNAME:-storageforge}
-UPSTREAM=${STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8443}   # the proxy's certificate is self-signed: the tailnet one is in front
+UPSTREAM=${STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}   # the proxy's listener for this sidecar; its certificate is self-signed: the tailnet one is in front
 KEYFILE=${TS_AUTHKEY_PATH:-/run/ts-authkey}
 
 say() { echo "tailscale: $*"; }
