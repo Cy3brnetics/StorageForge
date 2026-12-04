@@ -231,6 +231,13 @@ class AddressForms(Db):
         self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'fd00::7')['subject'], 'fd00:0:0::7')
         self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'nas.lan')['subject'], 'nas.lan:22')
 
+    def test_a_refused_port_names_the_address_to_grant_instead(self):
+        for typed, one in (('10.0.0.25:22', '10.0.0.25'), ('nas.lan:2222', 'nas.lan'), ('[fd00::6]:22', 'fd00::6'), ('[nas.lan]', 'nas.lan')):
+            with self.subTest(typed), self.assertRaisesRegex(ValueError, f'without a port .*: grant it to {one}$'):
+                pqpolicy.plain_address(typed)
+        with self.assertRaisesRegex(ValueError, r'reached at\)$'):
+            pqpolicy.plain_address('a:b:c')
+
     def old(self, subject: str, i: int = 1):
         self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
                              VALUES ('ssh-kex', 'address', :s, 'from before', 'gabe', :i)""", {'s': subject, 'i': i})

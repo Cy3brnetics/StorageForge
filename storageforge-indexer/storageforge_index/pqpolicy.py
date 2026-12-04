@@ -247,8 +247,10 @@ def plain_address(value) -> str:
     except ValueError:
         pass
     if ':' in a or '[' in a or ']' in a:
+        bare = canon_address(_without_port(a))      # the one address in it, when there is one, to say what to grant instead
+        hint = f': grant it to {bare}' if bare and SUBJECT_RE.fullmatch(bare) and (_is_ip(bare) or ':' not in bare) else ''
         raise ValueError(f'{a[:80]!r} is not one address: an exception names an IP or a DNS name without a port (it covers the machine '
-                         'on every port it is reached at)')
+                         f'on every port it is reached at){hint}')
     if q := _aton(a.removesuffix('.')):
         raise ValueError(f'{a[:80]!r} is an IPv4 address written as only inet_aton reads it: grant the exception to {q} instead')
     return canon_address(a)
@@ -257,14 +259,28 @@ def plain_address(value) -> str:
 _PORTED = re.compile(r'\[([^\]]*)\](?::[0-9]{1,5})?|([^:\[\]]*):[0-9]{1,5}')     # [fd00::5]:22, [fd00::5], 10.0.0.5:22, nas.lan:22
 
 
+def _without_port(value) -> str:
+    """value with a port written in it, or the brackets around an IPv6 literal, left out: [fd00::5]:22 is fd00::5, 10.0.0.5:22 and
+    nas.lan:22 are 10.0.0.5 and nas.lan. Anything else is as it was: an IPv6 literal keeps its colons."""
+    a = str(value or '').strip()
+    if m := _PORTED.fullmatch(a):
+        return m.group(1) if m.group(1) is not None else m.group(2)
+    return a
+
+
+def _is_ip(a: str) -> bool:
+    try:
+        ipaddress.ip_address(a)
+        return True
+    except ValueError:
+        return False
+
+
 def stored_form(value) -> str | None:
     """The one form of an address exception as it was stored, what plain_address would have granted for it, with a port it was stored
     with left out (10.0.0.5:22, nas.lan:22, [fd00::5]:22, 0x0a.0.0.5, NAS.lan. are 10.0.0.5, nas.lan, fd00::5, 10.0.0.5, nas.lan): the
     forms plain_address refuses, which a build from before addresses had one form took. None when it is no one address at all."""
-    a = str(value or '').strip()
-    if m := _PORTED.fullmatch(a):
-        a = m.group(1) if m.group(1) is not None else m.group(2)
-    one = canon_address(a)
+    one = canon_address(_without_port(value))
     try:
         return one if one and plain_address(one) == one and SUBJECT_RE.fullmatch(one) else None
     except ValueError:
