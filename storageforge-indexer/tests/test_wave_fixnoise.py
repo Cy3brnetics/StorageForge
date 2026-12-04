@@ -606,6 +606,82 @@ class ReceiverBatches(test_agent_receiver.Base):
             sfagent.mldsa_of({'mldsa_public': 'mldsa87 AAAA'})
 
 
+class ReceiverUpgrade(unittest.TestCase):
+    """The receiver reads agents.mldsa_key from migration 086 on. On PostgreSQL it runs as its own role, which reads only the columns of
+    agents it was granted: a role granted before 086 is given the new column by the migration, and a role that still lacks a column it
+    reads stops the receiver at start with the grant named, rather than a traceback."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    @staticmethod
+    def before_086():
+        """The receiver's column list as it was before 086: grants() and SQLite's authorizer both read it."""
+        from unittest import mock
+        cols = tuple(c for c in agentreceiver.READ_COLUMNS['agents'] if c != 'mldsa_key')
+        return mock.patch.dict(agentreceiver.READ_COLUMNS, {'agents': cols})
+
+    def role(self, db, grant: bool = True):
+        """A new PostgreSQL role for the receiver, given what grants() prints when `grant`: (its name, a Database that connects as it)."""
+        import uuid
+        from storageforge_index.db import Database
+        name, password = 'sf_recv_' + uuid.uuid4().hex[:8], uuid.uuid4().hex
+        admin = db.connect()
+        try:
+            admin.raw.execute(f"CREATE ROLE {name} LOGIN PASSWORD '{password}'")
+            self.addCleanup(test_agent_receiver._drop_role, db, name)
+            for g in agentreceiver.grants(name) if grant else ():
+                admin.raw.execute(g)
+        finally:
+            admin.close()
+        return name, Database(f'postgresql://{name}:{password}@' + db.url.split('://', 1)[1].split('@', 1)[1])
+
+    def test_a_role_without_a_column_it_reads_stops_it_with_the_grant_named(self):
+        import dbfactory
+        db = dbfactory.make(self, self.tmp / 'index.db')
+        conn = db.connect()
+        db.migrate(conn)
+        conn.close()
+        lines = []
+        with self.before_086():
+            receiver_db = db if db.dialect == 'sqlite' else self.role(db)[1]
+            r = agentreceiver.Receiver(receiver_db, os.urandom(32), log=lines.append)
+            with self.assertRaises(SystemExit) as cm:
+                r.serve_forever()
+        self.assertIn('agentreceiver grant ROLE', str(cm.exception))
+        self.assertIn('run again after an upgrade', str(cm.exception))
+        self.assertTrue(any('grant ROLE' in line for line in lines), 'and in its log')
+
+    def test_the_upgrade_grants_the_new_column_to_a_role_granted_before_it(self):
+        import dbfactory
+        from unittest import mock
+        from storageforge_index import db as dbmodule
+        db = dbfactory.make(self, self.tmp / 'old.db', empty=True)
+        if db.dialect == 'sqlite':
+            self.skipTest('SQLite has no roles: its authorizer reads the column list from the code, so an upgrade needs no grant')
+        old = self.tmp / 'migrations'
+        (old / 'postgres').mkdir(parents=True)
+        for f in (dbmodule.MIGRATIONS / 'postgres').glob('*.sql'):
+            if int(f.name.split('_')[0]) < 86:
+                shutil.copy(f, old / 'postgres' / f.name)
+        conn = db.connect()
+        try:
+            with mock.patch.object(dbmodule, 'MIGRATIONS', old):
+                db.migrate(conn)
+            with self.before_086():
+                receiver, receiver_db = self.role(db)
+            stranger, _ = self.role(db, grant=False)
+            self.assertIn('086_agent_mldsa.sql', db.migrate(conn), 'the upgrade itself')
+            granted = "SELECT has_column_privilege(%s, 'agents', 'mldsa_key', 'SELECT')"
+            self.assertTrue(conn.raw.execute(granted, (receiver,)).fetchone()[0])
+            self.assertFalse(conn.raw.execute(granted, (stranger,)).fetchone()[0], 'a role that could not read the keys gets nothing')
+        finally:
+            conn.close()
+        agentreceiver.Pins(receiver_db).refresh(force=True)
+
+
 def mock_env(values):
     from unittest import mock
     return mock.patch.dict(os.environ, values)

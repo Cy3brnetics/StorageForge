@@ -402,7 +402,15 @@ class Receiver:
         return s.getsockname()[1]
 
     def serve_forever(self):
-        self.pins.refresh(force=True)
+        try:
+            self.pins.refresh(force=True)
+        except Exception as exc:
+            # the usual cause after an upgrade: a role given its grants before a column it reads now existed. Said plainly and stopped,
+            # rather than a traceback, because nothing is heard from any agent until it is put right
+            why = (f'cannot read the pinned keys of agents ({exc}). On PostgreSQL its role needs every grant that '
+                   '`python -m storageforge_index.agentreceiver grant ROLE` prints, run again after an upgrade')
+            self.log(why)
+            raise SystemExit(f'agent-receiver: {why}') from exc
         threading.Thread(target=self._housekeeping, daemon=True).start()
         while not self.stopping.is_set():
             try:

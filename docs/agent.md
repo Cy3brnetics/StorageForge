@@ -304,6 +304,8 @@ python -m storageforge_index.agentreceiver grant ROLE      # on PostgreSQL: the 
 docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d     # as a container beside the web app
 ```
 
+On PostgreSQL, run `grant ROLE` again after an upgrade and apply what it prints: a release may have the receiver read a column it did not before. An upgrade that adds one grants it to the role itself where it can (the ML-DSA-87 key column, `mldsa_key`, is granted by migration 86 to every role that could read `public_key`), and a receiver whose role still lacks a column stops at start and names the grant.
+
 It makes its X25519 key the first time it starts (mode 0600 in its folder) and writes the public half beside it, which the web app gives to hosts. It refuses to start with the vault secret in its environment, and imports nothing that reaches the vault or SSH.
 
 | What it does | How |
