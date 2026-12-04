@@ -345,6 +345,36 @@ class OpenWrtUciBatch(test_secretstore.Db):
         self.assertIn("set network.@wireguard_wg0[-1].preshared_key='vault:k1'", shown['text'])
         self.assertNotIn(private, rostranspiler.redact_text(shown['text'], rostranspiler.parse(text)))
 
+    def test_a_section_that_had_the_option_is_read_back_for_the_new_value(self):
+        # a new key for an interface that has one: the old key is still there when uci batch took nothing, and is not taken for the new
+        old = wg_key()
+        for takes in (False, True):
+            if not takes:      # a uci batch that takes no line, as one that could not parse it
+                (self.bin / 'uci').write_text(UCI.replace('@PY@', sys.executable).replace("m = re.fullmatch(r\"set ([^=]+)='([^']*)'\", line)", 'm = None'))
+            else:
+                (self.bin / 'uci').write_text(UCI.replace('@PY@', sys.executable))
+            (self.bin / 'uci.json').write_text(json.dumps({'sections': {'network.wg0': {'.type': 'interface', 'proto': 'wireguard', 'private_key': old}}, 'order': ['network.wg0']}))
+            (self.bin / 'log').unlink(missing_ok=True)
+            new = wg_key()
+            compiled = netdevice.compile_for(self.conn, 'wrt', f'/interface wireguard add name=wg0 private-key={new}')
+            self.check_sh(compiled['text'])
+            said = []
+
+            def run(script):
+                said.append(self.run_on_router(script))
+                return said[-1]
+            if takes:
+                netdevice.OpenWrtApply(7).apply(run, compiled)
+                self.assertEqual(self.state()['sections']['network.wg0']['private_key'], new)
+                self.assertEqual(self.state()['committed'], ['network'])
+            else:
+                with self.assertRaisesRegex(netdevice.DeviceError, '(?s)the router refused it: .*uci did not take network.wg0.private_key'):
+                    netdevice.OpenWrtApply(7).apply(run, compiled)
+                self.assertNotIn('commit', [c['argv'][0] for c in self.calls()], 'nothing is committed')
+                self.assertEqual(self.state()['sections']['network.wg0']['private_key'], old)
+            for c in self.calls():
+                self.assertNotIn(new, ' '.join(c['argv']) + c['cmdline'], 'the read-back holds the key in no command line')
+
     def test_settings_without_a_secret_are_set_as_before(self):
         text = ('/ip firewall filter add chain=input protocol=tcp dst-port=22 in-interface=lan action=accept comment=ssh\n'
                 '/ip dhcp-server lease add address=10.0.0.9 mac-address=AA:BB:CC:00:11:22 comment=nas\n'

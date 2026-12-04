@@ -781,15 +781,17 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         in it, and the key is in no command line, here or on the router, where `uci set` would hold it in its argv while it ran.
         target names the section without a shell variable (network.wg0, or network.@wireguard_wg0[-1] right after its uci add). A
         value that is neither a WireGuard key nor the vault reference a report shows in a preshared key's place goes nowhere. uci batch
-        says nothing of a line it could not take, so each option is read back (into nothing) before the script goes on."""
+        says nothing of a line it could not take, so each option is read back and compared with what was set before the script goes
+        on: an option that is only there could be the old key of a section that had one. The comparison is a case, which the shell
+        does itself, so the key is in no process's argv there either."""
         lines = []
         for k, v in values.items():
             if not (WGKEY32.fullmatch(v) or (k == 'preshared_key' and v.startswith(VAULT_REF) and names.SECRET.fullmatch(v[len(VAULT_REF):]))):
                 raise DslError(_not_wgkey32(s.line, k))
             lines.append(f"set {target}.{k}='{v}'")
         add("uci batch <<'SFEOF'\n" + '\n'.join(lines) + '\nSFEOF')
-        for k in values:
-            add(f'uci -q get {_q(f"{target}.{k}")} >/dev/null || {{ echo {_q(f"uci did not take {target}.{k}")} >&2; exit 1; }}')
+        for k, v in values.items():
+            add(f'case "$(uci -q get {_q(f"{target}.{k}")})" in \'{v}\') ;; *) echo {_q(f"uci did not take {target}.{k}")} >&2; exit 1 ;; esac')
 
     def section(pkg, kind, values, s=None):
         add(f'r=$(uci add {pkg} {kind})')
