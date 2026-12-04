@@ -1255,7 +1255,7 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
 
 def record_confs(conn: Conn, host: str, written: list[dict], others: list[dict]) -> None:
     """After a deploy wrote job confs on host: what each allows of classical key exchange (pqallow), and the stored spec of each other
-    job whose conf it wrote again, so it carries the key exchange that conf now says."""
+    job whose conf it wrote again, so it carries the key exchange that conf now says. The records of jobs that no longer run there go."""
     from . import pqallow
     for o in others:
         if 'conf' in o:
@@ -1271,6 +1271,12 @@ def record_confs(conn: Conn, host: str, written: list[dict], others: list[dict])
                 errlog.trace()
     for s in written + [o['spec'] for o in others if 'conf' in o]:
         pqallow.record(conn, 'job', s['id'], host, kex_destinations(s))
+    # a job removed from its plan, or now run by another host, had its conf taken off here: its record goes with it
+    try:
+        pqallow.keep_only(conn, 'job', host, [r[0] for r in conn.all('SELECT job_id FROM jobs WHERE runner_host = :h AND removed_at IS NULL',
+                                                                      {'h': host})])
+    except Exception:
+        errlog.trace()
 
 
 def stale_confs(conn: Conn) -> list[dict]:

@@ -638,9 +638,11 @@ def changed_since_deploy(conn: Conn, schedule: dict) -> bool:
 
 
 def delete_schedule(conn: Conn, schedule_id: int, actor: str):
+    from . import pqallow
     if installed(conn).get(str(schedule_id)):
         raise StillDeployed('this schedule is installed on a host: uninstall it first')
     conn.execute('DELETE FROM schedules WHERE schedule_id = :id', {'id': schedule_id})
+    pqallow.forget(conn, 'schedule', schedule_id)
 
 
 def pause_schedule(conn: Conn, schedule_id: int, paused: bool, actor: str) -> dict:
@@ -1344,7 +1346,11 @@ def deploy_items(db, conn: Conn, schedule: dict, mode: str, report_url: str | No
     else:
         token = '<issued-on-deploy>'
 
-    text = generate_install_script(conn, schedule, report_url, token)
+    # the task, change, move or shares script it installs carries the key exchange decided now for each destination: what its copy
+    # allows of classical key exchange is recorded once it is installed, and goes when it is taken off (pqallow)
+    from . import pqallow, pqpolicy
+    with pqpolicy.collecting() as allowed:
+        text = generate_install_script(conn, schedule, report_url, token)
 
     def mark(target_host: str, gone: bool = False):
         def hook(res):
@@ -1353,7 +1359,9 @@ def deploy_items(db, conn: Conn, schedule: dict, mode: str, report_url: str | No
             with deploy.hook_conn(db) as c:
                 if gone:
                     deploy.forget_deployed(c, target_host, 'schedules', ref)
+                    pqallow.forget(c, 'schedule', sid, target_host)
                 else:
+                    pqallow.record(c, 'schedule', sid, target_host, allowed)
                     if promote:
                         _set_token(c, sid, promote)
                     deploy.mark_deployed(c, target_host, 'schedules', ref, digest,
@@ -1435,6 +1443,8 @@ def orphan_items(db, conn: Conn, schedule_id: int, mode: str, actor: str) -> lis
                 return
             with deploy.hook_conn(db) as c:
                 deploy.forget_deployed(c, host, 'schedules', ref)
+                from . import pqallow
+                pqallow.forget(c, 'schedule', sid, host)
         return hook
 
     hosts_with = [d['host'] for d in deploy.deployed(conn, kind='schedules') if d['ref'] == ref]

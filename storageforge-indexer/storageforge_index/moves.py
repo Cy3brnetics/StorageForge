@@ -967,7 +967,10 @@ def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) ->
 
 
 def delete_plan(conn: Conn, plan_id: int):
+    from . import pqallow
     conn.execute('DELETE FROM move_plans WHERE plan_id = :i', {'i': plan_id})
+    # a deleted plan cannot be planned again, so its record would stay for good: its timers are no longer StorageForge's (docs/security.md)
+    pqallow.forget(conn, 'moves', plan_id)
 
 
 # ── the script ─────────────────────────────────────────────────────────
@@ -1037,6 +1040,7 @@ def script(conn: Conn, plan: dict) -> str:
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in arrays.items())
     if pid:      # what the timers a run of this script installs allow of classical key exchange (pqallow), as it is written
         from . import pqallow
+        pqallow.forget(conn, 'moves', pid)       # a host no step names now: this script no longer installs anything there
         for h in {s['dst']['host'] for s in plan['steps']} | set(timers):
             hh = find_host(hs, h)
             pqallow.record(conn, 'moves', pid, hh['name'] if hh else h, timers.get(hh['name'] if hh else h, []))

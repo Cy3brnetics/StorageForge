@@ -410,9 +410,11 @@ def entry(name: str, until: int | None) -> str:
 def script_entries(conn) -> list[tuple[str, int | None]]:
     """prefer_entries for a script being written: none when the database cannot be read, which is strict for everyone, never classical."""
     try:
-        return prefer_entries(conn)
+        out = prefer_entries(conn)
     except Exception:
         return []
+    _collect(('name', n, u) for n, u in out)
+    return out
 
 
 def shell_vars(conn, entries: list | None = None) -> str:
@@ -436,15 +438,46 @@ def mode_word(mode: str, until: int | None = None) -> str:
 def host_decision(conn, subject_type: str | None = None, subject: str | None = None, address: str = '') -> dict:
     """decision_for for a destination a host-run script names, decided now: strict when it cannot be decided, never classical."""
     try:
-        return decision_for(conn, address=address, subject_type=subject_type, subject=subject)
+        d = decision_for(conn, address=address, subject_type=subject_type, subject=subject)
     except Exception:
         return {'mode': 'strict', 'why': 'policy', 'exception': None, 'until': None}
+    if d['mode'] == 'prefer':
+        _collect([(subject_type, subject, d['until']) if subject_type and subject else ('address', address, d['until'])])
+    return d
 
 
 def host_mode(conn, subject_type: str | None = None, subject: str | None = None, address: str = '') -> str:
     """mode_word of host_decision: what a script writes for one destination it names (a move step's source, a task's login)."""
     d = host_decision(conn, subject_type, subject, address)
     return mode_word(d['mode'], d['until'])
+
+
+_COLLECTING = threading.local()
+
+
+def _collect(destinations) -> None:
+    bag = getattr(_COLLECTING, 'bag', None)
+    if bag is not None:
+        for d in destinations:
+            if d not in bag:
+                bag.append(d)
+
+
+class collecting:
+    """with collecting() as bag: every allowance of classical key exchange that the scripts written inside it, in this thread, carry,
+    as pqallow destinations: each destination host_decision decided prefer, and each word script_entries gave SF_KEX_PREFER (('name',
+    '*', None) under the prefer policy). For a writer that installs a script other modules wrote, such as a schedule, which records
+    what its installed copy allows."""
+
+    def __enter__(self) -> list:
+        self.outer = getattr(_COLLECTING, 'bag', None)
+        _COLLECTING.bag = []
+        return _COLLECTING.bag
+
+    def __exit__(self, *exc) -> None:
+        bag, _COLLECTING.bag = _COLLECTING.bag, self.outer
+        if self.outer is not None:
+            _collect(bag)
 
 
 # ── the probe ───────────────────────────────────────────────────────

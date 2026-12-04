@@ -367,7 +367,7 @@ class Allowances(Jobs):
     def test_the_policy_going_back_to_strict_shows_every_prefer_it_left(self):
         pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
         self.deploy(mirror_plan(3))
-        pqallow.record(self.conn, 'task', 'nightly', 'pc', pqallow.from_entries(pqpolicy.script_entries(self.conn)))
+        pqallow.record(self.conn, 'task', 'nightly', 'pc', [('name', n, u) for n, u in pqpolicy.script_entries(self.conn)])
         self.assertEqual(pqallow.stale(self.conn), [])
         pqpolicy.set_policy_mode(self.conn, 'strict', 'gabe')
         self.assertEqual(sorted((r['kind'], r['host'], tuple(r['lost'])) for r in pqallow.stale(self.conn)),
@@ -376,6 +376,120 @@ class Allowances(Jobs):
         self.assertIn('to every host (the prefer policy)', titles[1])
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
         self.assertEqual([r['kind'] for r in pqallow.stale(self.conn)], ['task'], 'old has an exception now: the job conf is covered')
+
+
+class AllowanceLifetime(Jobs):
+    """A record lives as long as its artifact on the host: a job removed from its plan or now run by another host, a task or schedule
+    taken off, a deleted move plan or a host its steps no longer name take theirs with them. Each schedule's installed script is
+    recorded; the basis is the one the artifact was written under."""
+
+    def setUp(self):
+        super().setUp()
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=30)
+        self.until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+
+    def rows(self):
+        return sorted((r['kind'], r['item'], r['host']) for r in pqallow.recorded(self.conn))
+
+    def apply(self, plan):
+        for it in jobs.deploy_items(self.db, self.conn, plan, 'apply', None, 'test'):
+            if it.get('on_ok'):
+                it['on_ok']({'status': 'ok'})
+
+    def test_a_job_removed_from_its_plan_takes_its_record(self):
+        self.apply(mirror_plan(3))
+        self.assertEqual(self.rows(), [('job', 'p3-1', 'nas')])
+        empty = moves.normalize({'name': 'p3', 'steps': []})
+        empty['id'] = 3
+        self.apply(empty)
+        self.assertEqual(self.rows(), [])
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual(pqallow.stale(self.conn), [], 'nothing left on nas allows it')
+
+    def test_a_job_whose_runner_moves_leaves_no_record_behind(self):
+        self.apply(mirror_plan(3))
+        self.apply(mirror_plan(3, dst='pc'))
+        self.assertEqual(self.rows(), [('job', 'p3-1', 'pc')])
+
+    def test_another_plans_jobs_keep_theirs(self):
+        self.apply(mirror_plan(3))
+        self.apply(mirror_plan(4, path='/srv/d'))
+        self.assertEqual(self.rows(), [('job', 'p3-1', 'nas'), ('job', 'p4-1', 'nas')])
+
+    def test_a_task_taken_off_or_deleted_takes_its_record(self):
+        task = {'name': 'Nightly', 'host': 'nas', 'schedule': 'daily', 'blocks': [
+            {'type': 'rsync', 'params': {'src_host': 'root@old', 'src': '/srv/a', 'dst': '/mnt/b'}}]}
+        tid = tasks.save_task(self.conn, task, 'test')
+        task = {**task, 'id': tid}
+        tasks.script(self.conn, task)
+        self.assertEqual(self.rows(), [('task', str(tid), 'nas')])
+        # the same task in a schedule's copy (owner s7) is that schedule's: the task's own record stays as it is
+        tasks.script(self.conn, {**task, 'schedule': ''}, owner='s7')
+        self.assertEqual(self.rows(), [('task', str(tid), 'nas')])
+        items = tasks.deploy_items(self.db, self.conn, task, 'apply', 'test', remove=True)
+        for it in items:
+            if it.get('on_ok'):
+                it['on_ok']({'status': 'ok'})
+        self.assertEqual(self.rows(), [], 'uninstalled')
+        tasks.script(self.conn, task)
+        tasks.delete_task(self.conn, tid)
+        self.assertEqual(self.rows(), [], 'deleted')
+
+    def test_a_move_plans_host_it_no_longer_names_and_a_deleted_plan_lose_theirs(self):
+        pid = moves.save_plan(self.conn, mirror_plan(0), 'test')
+        plan = {**moves.get_plan(self.conn, pid), 'id': pid}
+        moves.script(self.conn, plan)
+        self.assertEqual(self.rows(), [('moves', str(pid), 'nas')])
+        plan['steps'][0]['dst']['host'] = 'pc'
+        moves.script(self.conn, plan)
+        self.assertEqual(self.rows(), [('moves', str(pid), 'pc')])
+        moves.delete_plan(self.conn, pid)
+        self.assertEqual(self.rows(), [])
+
+    def schedule(self, ref):
+        from storageforge_index import scheduler
+        s, _ = scheduler.create_schedule(self.conn, {'name': 'nightly', 'host': 'nas', 'cron_expr': '0 3 * * *', 'task_type': 'task',
+                                                     'task_ref': str(ref)}, 'test')
+        return scheduler, s
+
+    def run_items(self, items):
+        for it in items:
+            if it.get('on_ok'):
+                it['on_ok']({'status': 'ok'})
+
+    def test_a_schedules_installed_script_is_recorded_and_shown_once_its_basis_is_gone(self):
+        tid = tasks.save_task(self.conn, {'name': 'Pull', 'host': 'nas', 'schedule': '', 'blocks': [
+            {'type': 'rsync', 'params': {'src_host': 'root@old', 'src': '/srv/a', 'dst': '/mnt/b'}}]}, 'test')
+        scheduler, s = self.schedule(tid)
+        self.run_items(scheduler.deploy_items(self.db, self.conn, s, 'report', None, 'test'))
+        self.assertEqual(self.rows(), [], 'a dry run installs nothing')
+        self.run_items(scheduler.deploy_items(self.db, self.conn, s, 'apply', None, 'test'))
+        r, = pqallow.recorded(self.conn)
+        sid = str(s['schedule_id'])
+        self.assertEqual((r['kind'], r['item'], r['host'], r['basis']), ('schedule', sid, 'nas', 'exception'))
+        self.assertIn(['host', 'old', self.until], r['destinations'], 'the rsync login it names')
+        self.assertEqual(pqallow.stale(self.conn), [])
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual([(g['host'], g['destination'], [a['kind'] for a in g['artifacts']]) for g in pqallow.by_destination(self.conn)
+                          if g['destination'] == 'old'], [('nas', 'old', ['schedule'])])
+        self.assertIn('schedule ' + sid, pqallow.say(pqallow.by_destination(self.conn)[0])[1])
+        self.run_items(scheduler.deploy_items(self.db, self.conn, scheduler.get_schedule(self.conn, s['schedule_id']), 'apply', None, 'test',
+                                              remove=True))
+        self.assertEqual(self.rows(), [], 'taken off its host')
+
+    def test_the_prefer_policy_is_recorded_as_the_basis(self):
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
+        self.apply(mirror_plan(3))
+        tid = tasks.save_task(self.conn, {'name': 'Pull', 'host': 'nas', 'schedule': '', 'blocks': [
+            {'type': 'rsync', 'params': {'src_host': 'root@old', 'src': '/srv/a', 'dst': '/mnt/b'}}]}, 'test')
+        scheduler, s = self.schedule(tid)
+        self.run_items(scheduler.deploy_items(self.db, self.conn, s, 'apply', None, 'test'))
+        got = {r['kind']: r for r in pqallow.recorded(self.conn)}
+        self.assertEqual({k: r['basis'] for k, r in got.items()}, {'job': 'policy', 'schedule': 'policy'})
+        self.assertIn(['name', '*', None], got['schedule']['destinations'], 'its SF_KEX_PREFER is the prefer policy')
+        pqpolicy.set_policy_mode(self.conn, 'strict', 'gabe')
+        self.assertEqual(sorted((g['host'], g['destination']) for g in pqallow.by_destination(self.conn)), [('nas', '*'), ('nas', 'old')])
 
 
 # ── ssh-12, downgrade-1 (a): a move script decides each step's hosts in Python, and a timer works it out at each run ──

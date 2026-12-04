@@ -327,7 +327,9 @@ def save_task(conn: Conn, body: dict, actor: str, task_id: int | None = None) ->
 
 
 def delete_task(conn: Conn, task_id: int):
+    from . import pqallow
     conn.execute('DELETE FROM storage_tasks WHERE task_id = :i', {'i': task_id})
+    pqallow.forget(conn, 'task', task_id)       # uninstalled first (the route says so): nothing of it is on a host
 
 
 # ── check against the index ─────────────────────────────────────────────────
@@ -812,7 +814,9 @@ def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] 
     em.lines = []
     em.blocks(task['on_fail'], 1)
     fail_body = '\n'.join(em.lines) or '  :'
-    if tid and task['host']:      # what the installed task (a schedule's timer runs it) allows of classical key exchange, as it is written
+    # what the installed task (its own schedule's timer runs it) allows of classical key exchange, as it is written. Not for a schedule
+    # (owner s…), whose copy is its own artifact: the schedule records what that allows, and this task's record stays as it is
+    if tid and task['host'] and owner == f't{tid}':
         from . import pqallow
         h = find_host(hs, task['host'])
         pqallow.record(conn, 'task', tid, h['name'] if h else task['host'], em.allowed if task['schedule'] else [])
@@ -885,6 +889,9 @@ def deploy_items(db, conn: Conn, task: dict, mode: str, actor: str, run_now: boo
             with deploy.hook_conn(db) as c:
                 for r in (refs if gone else retired):
                     deploy.forget_deployed(c, host, 'tasks', r)
+                if gone and tid:          # uninstalled there: what it allowed went with it
+                    from . import pqallow
+                    pqallow.forget(c, 'task', tid, host)
                 if not gone:
                     deploy.mark_deployed(c, host, 'tasks', key, task_hash(task),
                                          {'name': task['name'], 'schedule': task['schedule'], 'id': tid}, actor)
