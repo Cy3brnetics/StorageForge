@@ -128,6 +128,18 @@ def forget_local() -> None:
         _local_failed.clear()
 
 
+def start_warning(conn) -> str | None:
+    """The one warning `serve` logs at start when the strict policy will refuse every SSH connection, because this controller's own
+    OpenSSH has nothing from PQ_KEX (or could not be asked). None under prefer, and when it has one."""
+    if policy_mode(conn) != 'strict' or local_kex() & frozenset(PQ_KEX):
+        return None
+    if why := local_error():
+        return (f'this controller could not run `ssh -Q kex` ({why}): under the strict SSH key exchange policy no SSH connection is made '
+                'until it can, and it is asked again in a few seconds')
+    return ("this controller's OpenSSH offers no post-quantum key exchange, so the strict SSH key exchange policy refuses every SSH "
+            f'connection, to every host: StorageForge {CONTROLLER_REMEDY}; 8.5 at the least, for sntrup761x25519. See docs/install.md')
+
+
 def _no_local(have) -> None:
     """Raises NoPQKex when this controller could not ask its own ssh at all: a different fault from an OpenSSH without post-quantum
     key exchange, and just as closed."""

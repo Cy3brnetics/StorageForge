@@ -669,5 +669,44 @@ class OldRemoteNodes(Db):
         self.assertEqual(self.conn.scalar('SELECT script_version FROM remote_nodes'), remotes.SCRIPT_VERSION)
 
 
+class StartWarning(Db):
+    """upgrade-6: `serve` says once, at start, that a controller whose OpenSSH has no post-quantum key exchange reaches nothing under
+    the strict policy."""
+
+    def serve_says(self) -> str:
+        import contextlib
+        import io
+        import sys
+        from storageforge_index import server
+
+        class Stop(Exception):
+            pass
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(server.reset, 'hold_server_lock'), \
+                mock.patch.dict(sys.modules, {'waitress': mock.Mock()}), \
+                mock.patch('storageforge_index.enclave_vm.from_env', side_effect=Stop):
+            with self.assertRaises(Stop):
+                server.serve(self.db, '127.0.0.1', 0, None)
+        return err.getvalue()
+
+    def test_an_old_openssh_is_one_clear_warning_under_strict_only(self):
+        from test_wave_pqssh import OPENSSH_80
+        self.use(OPENSSH_80, 'OpenSSH_8.0p1')
+        said = self.serve_says()
+        self.assertEqual(said.count("warning: this controller's OpenSSH offers no post-quantum key exchange"), 1, said)
+        self.assertIn('refuses every SSH connection, to every host: StorageForge needs OpenSSH 9.0 or later', said)
+        pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
+        self.assertNotIn('post-quantum', self.serve_says())
+        self.assertIsNone(pqpolicy.start_warning(self.conn))
+
+    def test_a_current_openssh_and_one_that_could_not_be_asked(self):
+        self.use()
+        self.assertIsNone(pqpolicy.start_warning(self.conn))
+        self.assertNotIn('post-quantum', self.serve_says())
+        pqpolicy.forget_local()
+        with mock.patch.dict(os.environ, {'PATH': str(self.tmp / 'nowhere')}):
+            self.assertIn('could not run `ssh -Q kex`', pqpolicy.start_warning(self.conn))
+
+
 if __name__ == '__main__':
     unittest.main()

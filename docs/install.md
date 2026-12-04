@@ -311,7 +311,7 @@ Give both files to every `docker compose` command afterwards. See [Operations â†
 
 ## 5. Without Docker
 
-For development, or a machine without Docker. You need Python 3.10 or later and the OpenSSH client.
+For development, or a machine without Docker. You need Python 3.10 or later and the OpenSSH client, **9.0 or later**. Every SSH connection StorageForge opens uses [post-quantum key exchange](security.md#post-quantum-key-exchange): 8.5 is the floor (it has `sntrup761x25519`), 9.9 adds `mlkem768x25519`, and RHEL 8 (8.0), Ubuntu 20.04 (8.2) and Debian 11 (8.4) have neither. Under the default `strict` policy an older client refuses every connection, to every host, and `serve` says so in one warning when it starts. Upgrade OpenSSH there, or use the Docker image, which has 10.6p1.
 
 ```bash
 cd StorageForge/storageforge-indexer

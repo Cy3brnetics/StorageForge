@@ -3444,6 +3444,8 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
         site.ensure(conn)
         if not users.count(conn):
             print('warning: no web users yet; create one with: storageforge-index user add <name>', file=sys.stderr)
+        if why := pqpolicy.start_warning(conn):
+            print(f'warning: {why}', file=sys.stderr)
     finally:
         conn.close()
     secure = os.environ.get('STORAGEFORGE_COOKIE_SECURE', '0').lower() in ('1', 'true', 'yes')
