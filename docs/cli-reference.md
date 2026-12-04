@@ -195,6 +195,7 @@ A changed policy, a granted or removed exception and a probe are in the audit lo
 | `agent list` | every host with its agent's state, mode, runtime and pinned key |
 | `agent on HOST`, `agent off HOST` | allow the agent on a host, or switch it off again (refused while one is enrolled) |
 | `agent install HOST [--install-podman] [--accept-new-key] [--after-wipe]` | set it up through deploy access and enroll it; waits for the install and exits 1 unless it ends `running`. `--after-wipe` is needed where the agent was wiped |
+| `agent setup-again HOST [--line LINE\|-]` | [set an enrolled agent up again](agent.md#setting-an-enrolled-agent-up-again) in place, keeping its identity: the new `storageforge-agentctl`, the controller's ML-DSA-87 key pinned there, its plugins applied again. On a monitoring-only host, `--line` gives the line its setup printed when run there by hand (`-` reads stdin). Exit 1 when the agent's ML-DSA-87 key is not pinned yet, 2 when refused |
 | `agent start\|stop\|restart HOST` | through `storageforge-agentctl` |
 | `agent status HOST` | running, and whether its key is the pinned one; exit 1 when not |
 | `agent check HOST` | the check from outside, now; exit 1 when it found anything (the agent is then wiped) or could not check |
