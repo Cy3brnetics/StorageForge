@@ -228,13 +228,19 @@ def _ssh(conn) -> list[dict]:
     o = pqpolicy.overview(conn)
     if o['policy'] == 'strict':
         out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'strict: ' + ', '.join(pqpolicy.PQ_KEX), 'hybrid',
-                       f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}). '
-                       'rclone\'s own sftp client cannot take the policy: the plan check says so where a job uses one.'))
+                       f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}).'))
     else:
         out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'prefer: post-quantum first, then classical', 'needs-action',
                        'Classical key exchange is allowed to every host that offers nothing else, and flagged.',
                        'Set the policy to strict (Admin → SSH key exchange, or storageforge-index crypto ssh-policy strict), with an exception for each '
                        'machine that cannot offer post-quantum key exchange yet.'))
+    out.append(row('ssh-kex-rclone', 'SSH', 'rclone sftp', 'rclone serve sftp: mlkem768x25519-sha256 with classical beside it', 'classical-no-pq',
+                   'rclone has its own SSH client, which the policy reaches through key_exchange: the client of an rclone share served as sftp '
+                   'takes the post-quantum names under strict (a client whose rclone has none is refused at deploy), and the plan check of an '
+                   'rclone mount to a remote of your own is critical under strict when its key_exchange is not post-quantum only. rclone serve '
+                   'sftp itself has no option to limit what it offers: anything outside StorageForge can still connect to it with classical key '
+                   'exchange, diffie-hellman-group14-sha1 included, so the share\'s clients field should name StorageForge\'s clients alone '
+                   '(it opens the port to them only).'))
     mine = o['controller']['pq']
     if mine:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh StorageForge starts here knows.'))
@@ -527,7 +533,8 @@ ACCOUNTED = {
                                        'dh': 'ssh-kex-policy'},
     'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing')},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
-    'storageforge_index/rclone.py': {'x25519': 'ssh-kex-policy'},
+    'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/share_rclone.py': {'x25519': 'ssh-kex-rclone'},
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
     'storageforge_index/rotation.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula'},

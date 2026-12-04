@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
-from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, netshares, pkglist, pqallow, pqpolicy, receiving, reinstall, scriptkit, share_sftp, shares, steps_archive, tasks
+from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, netshares, pkglist, pqallow, pqpolicy, rclone, receiving, reinstall, scriptkit, share_rclone, share_sftp, shares, steps_archive, tasks
 from test_wave_pqssh import OPENSSH_10, PREFER, SHELLCHECK, STRICT, Db, calls, kex_of, stand_ins
 
 
@@ -593,6 +593,111 @@ class SftpMount(Sites):
         self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('pc', 'old')])
         shares.script(self.conn, 'old')
         self.assertEqual(pqallow.recorded(self.conn), [])
+
+
+# ── downgrade-6: rclone sftp shares and the user's own rclone sftp remotes follow the policy ──
+RCLONE = shutil.which('rclone')
+
+
+class RcloneSftp(Sites):
+    """An rclone share served as sftp: the client's config limits key_exchange to what the policy allows for the server, a client
+    whose rclone has no post-quantum key exchange is refused under strict, and the plan check of a user's own remote says so too."""
+
+    def setUp(self):
+        super().setUp()
+        self.port = 38000 + os.getpid() % 1000
+
+    def save(self):
+        share = {'protocol': 'RCLONE', 'name': 'cloud', 'path': '/srv/rcache', 'clients': '10.0.0.0/24',
+                 'settings': {'backend': 'drive', 'serve_as': 'sftp', 'port': self.port, 'secret': 'gd', 'access_secret': 'login'},
+                 'mounts': [{'host': 'pc', 'path': '/mnt/cloud', 'settings': {'secret': 'pc-login'}}]}
+        shares.save_export(self.db, self.conn, 'old', share, None, 'test')
+
+    def client(self, rclone_bin: Path | None = None, addr: str = '127.0.0.1'):
+        """client_rclone of the generated script with --apply's writes into the test's folders, the mount unit left out."""
+        text = shares.script(self.conn, 'old')
+        decl = re.search(r'(?ms)^SERVER=.*?^SF_KEX_PREFER=[^\n]*$', text).group(0).replace("SERVER_ADDR=10.0.0.6", f"SERVER_ADDR={addr}")
+        secrets, conf = self.tmp / 'secrets', self.tmp / 'rclone'
+        secrets.mkdir(exist_ok=True)
+        (secrets / 'pc-login').write_text(f'user = u\npass = {self.obscured}\n' if RCLONE else 'user = u\n')
+        path = f'{rclone_bin}:{os.environ["PATH"]}' if rclone_bin else os.environ['PATH']
+        body = ('set -u\nAPPLY=1\n' + pqpolicy.SHELL_FN + scriptkit.HELPERS + netshares.BASH
+                + 'section() { :; }; ok() { :; }; missing() { :; }; act() { return 0; }; conflict() { echo "CONFLICT $*"; }\n'
+                + share_rclone.BASH + 'rc_install() { return 0; }; rc_mount_unit() { echo "MOUNTED $2"; }\n' + decl + '\nclient_rclone 0\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=90,
+                           env={**os.environ, 'PATH': path, 'SF_RCLONE_DIR': str(conf), 'SF_SECRET_DIR': str(secrets)})
+        files = list(conf.glob('*.conf'))
+        return r.stdout + r.stderr, (files[0].read_text() if files else '')
+
+    @property
+    def obscured(self) -> str:
+        return subprocess.run([RCLONE, 'obscure', 'p'], capture_output=True, text=True, check=True).stdout.strip()
+
+    def kex_line(self, cfg: str) -> list[str]:
+        return next((ln.split('=', 1)[1].split() for ln in cfg.splitlines() if ln.startswith('key_exchange')), [])
+
+    @unittest.skipUnless(RCLONE, 'needs rclone')
+    def test_strict_mounts_post_quantum_only_against_a_real_rclone_serve(self):
+        data = self.tmp / 'data'
+        data.mkdir()
+        (data / 'f').write_text('x')
+        serve = subprocess.Popen([RCLONE, 'serve', 'sftp', str(data), '--addr', f'127.0.0.1:{self.port}', '--user', 'u', '--pass', 'p'],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(serve.wait, 10)
+        self.addCleanup(serve.terminate)
+        time.sleep(1.5)
+        self.save()
+        out, cfg = self.client()
+        self.assertEqual(self.kex_line(cfg), list(share_rclone.RC_PQ_KEX))
+        self.assertNotIn('CONFLICT', out)
+        self.assertIn('MOUNTED', out, 'the real rclone negotiated post-quantum key exchange with the real serve')
+
+    def test_a_client_rclone_without_post_quantum_is_refused_under_strict(self):
+        fake = self.tmp / 'old-rclone'
+        fake.mkdir()
+        (fake / 'rclone').write_text('#!/bin/bash\n'
+                                     'if [[ $1 == version ]]; then echo "rclone v1.60.1-DEV"; exit 0; fi\n'
+                                     'if [[ $1 == obscure ]]; then echo xx; exit 0; fi\n'
+                                     'echo \'CRITICAL: could not connect SSH: ssh: handshake failed: ssh: no common algorithm for key exchange; '
+                                     'we offered: ["ext-info-c" "kex-strict-c-v00@openssh.com"], peer offered: ["curve25519-sha256"]\' >&2\nexit 1\n')
+        (fake / 'rclone').chmod(0o755)
+        self.save()
+        out, cfg = self.client(fake)
+        self.assertIn('CONFLICT rclone v1.60.1-DEV has no post-quantum SSH key exchange', out)
+        self.assertNotIn('MOUNTED', out)
+
+    def test_an_exception_adds_classical_and_is_shown_once_it_is_gone(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        self.save()
+        out, cfg = self.client()         # nothing listens there: the test connection under strict finds no answer and goes on
+        self.assertEqual(self.kex_line(cfg), list(share_rclone.RC_PQ_KEX) + list(pqpolicy.CLASSICAL_KEX))
+        r, = pqallow.recorded(self.conn)
+        self.assertEqual((r['kind'], r['host'], r['destinations']), ('share', 'pc', [['host', 'old', until, False]]))
+        self.assertEqual(pqallow.stale(self.conn), [])
+        # the exception as it is once it has ended (granted again, a week before now, for seven days)
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7, now=int(time.time()) - 8 * 86400)
+        pqallow.record(self.conn, 'task', 9, 'pc', [('host', 'old', until)])       # one that ends it by its own clock, for comparison
+        self.assertEqual([(r['kind'], r['lost']) for r in pqallow.stale(self.conn, now=until + 1)], [('share', ['old'])],
+                         'its config cannot end it: listed once the exception has ended, where a task that can is not')
+        pqallow.forget(self.conn, 'task', 9)
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        out, cfg = self.client()
+        self.assertEqual(self.kex_line(cfg), list(share_rclone.RC_PQ_KEX))
+        self.assertEqual(pqallow.recorded(self.conn), [])
+
+    def test_a_users_own_sftp_remote_is_critical_under_strict_unless_limited(self):
+        def items(options):
+            out = []
+            rclone._check_sftp_kex(self.conn, options.split(','), lambda lv, t: out.append(lv))
+            return out
+        self.assertEqual(items('host=old,user=u'), ['crit'])
+        self.assertEqual(items('host=old,key_exchange=curve25519-sha256'), ['crit'])
+        self.assertEqual(items('host=old,key_exchange=mlkem768x25519-sha256'), [])
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        self.assertEqual(items('host=old,user=u'), ['warn'])
+        self.assertEqual(items('host=old,key_exchange=curve25519-sha256'), [])
+        self.assertEqual(items('host=nas,user=u'), ['crit'], 'nas has no exception')
 
 
 if __name__ == '__main__':

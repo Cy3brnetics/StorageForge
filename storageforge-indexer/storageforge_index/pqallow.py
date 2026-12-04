@@ -10,6 +10,8 @@ check), so a revoke, a policy switch and an end a host cannot check are all caug
 
 A destination is (type, name, until): type host or device for a destination the artifact names (decided with decision_for), address for one
 it reaches by an address no host or device has (decision_for by address), or name for a word of SF_KEX_PREFER (* when it was the prefer policy), compared with prefer_entries. until is when its allowance ends, None for no end.
+A fourth element, False, marks one the host cannot end by itself (an rclone config): it is listed as soon as its basis is gone, its end
+passed included.
 """
 from __future__ import annotations
 
@@ -29,9 +31,9 @@ def from_entries(entries) -> list[tuple[str, str, int | None]]:
 def _clean(destinations) -> list[list]:
     out = []
     for d in destinations or ():
-        t, name, until = d
+        t, name, until = d[:3]
         if t in ('host', 'device', 'address', 'name') and name:
-            out.append([t, str(name), None if until is None else int(until)])
+            out.append([t, str(name), None if until is None else int(until)] + ([False] if len(d) > 3 and d[3] is False else []))
     return out
 
 
@@ -91,8 +93,9 @@ def stale(conn, now: int | None = None) -> list[dict]:
     out = []
     for r in rows:
         lost = []
-        for t, name, until in r['destinations']:
-            if until is not None and until <= now:
+        for t, name, until, *rest in r['destinations']:
+            clock = not rest or rest[0] is not False
+            if clock and until is not None and until <= now:
                 continue
             if t == 'name':
                 if '*' in current:
@@ -108,7 +111,7 @@ def stale(conn, now: int | None = None) -> list[dict]:
                     lost.append(name)
                     continue
                 end = d['until']
-            if end is not None and (until is None or until > end):
+            if clock and end is not None and (until is None or until > end):
                 lost.append(name)
         if lost:
             out.append({**r, 'lost': list(dict.fromkeys(lost))})
