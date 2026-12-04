@@ -7,10 +7,13 @@
 
 The same primitives as the key enclave's channel (enclave.py): X25519, ML-KEM-1024, AES-256-GCM, SHA-256 and its HKDF, here in the IK
 pattern so that both ends prove their keys, with the hybrid forward secrecy tokens of the Noise HFS extension: the agent sends a fresh
-ML-KEM-1024 key beside its ephemeral X25519 key (e1), the receiver answers with a ciphertext to it (ekem1), and the shared secret is
-mixed into the session keys. Recorded traffic stays unreadable to whoever later breaks X25519 ("harvest now, decrypt later"), and a
-flaw in ML-KEM alone exposes nothing either. There is no classical handshake beside it: an agent from before it sends a first message
-of 96 bytes, refused for its size as OldHandshake, and the receiver records that it must be upgraded. What goes through it is in tunnel.rs's header: the agent's hello, then the delivery (the manifest
+ML-KEM-1024 key after its ephemeral X25519 key and the first DH (e1, sealed under the es key, as the extension's IKhfs has it:
+-> e, es, e1, s, ss / <- e, ee, ekem1, se), the receiver answers with a ciphertext to it (ekem1), and the shared secret is mixed into
+the session keys. Recorded traffic stays unreadable to whoever later breaks X25519 ("harvest now, decrypt later"), and a flaw in ML-KEM
+alone exposes nothing either. There is no classical handshake beside it: an agent from before it sends a first message of exactly 96
+bytes (the classical IK message with the empty payload every old agent sent), refused as OldHandshake, and the receiver records that it
+must be upgraded; a first message of any other size the tunnel does not take is a HandshakeFailed or a plain TunnelError, never an old
+agent. What goes through it is in tunnel.rs's header: the agent's hello, then the delivery (the manifest
 the controller signed for the host and the plugin files it names, none of it secret, all of it checked by the agent), then signed
 batches and their answers.
 
@@ -42,9 +45,11 @@ TAG = 16
 MAX_FRAME = 1 << 20
 MAX_HANDSHAKE_PAYLOAD = 4096
 KEM_PUBLIC = KEM_CIPHERTEXT = 1568                  # ML-KEM-1024's encapsulation key and ciphertext
-FIRST_LEAST = 32 + KEM_PUBLIC + 32 + TAG + TAG      # e, e1 in clear, s sealed, an empty payload sealed: 1664
+FIRST_LEAST = 32 + KEM_PUBLIC + TAG + 32 + TAG + TAG     # e, e1 sealed, s sealed, an empty payload sealed: 1680
 ANSWER_LEAST = 32 + KEM_CIPHERTEXT + TAG + TAG      # e, ekem1 sealed, an empty payload sealed: 1632
-CLASSICAL_FIRST = (32 + 48 + TAG, 32 + 48 + TAG + MAX_HANDSHAKE_PAYLOAD)    # what Noise_IK_25519 sent, from agents before v2
+# What Noise_IK_25519 sent, from agents before v2: e, s sealed, and the empty payload every one of them passed sealed (agent/src/tunnel.rs
+# called noise::initiate with b"" in every revision before the post-quantum tunnel). No other size ever came from an old agent.
+CLASSICAL_FIRST = 32 + 48 + TAG
 OLD_AGENT = 'a wrong key, or an agent from before the post-quantum tunnel, which must be upgraded'
 CHUNK = 512 << 10
 KEY_FILE, PUBLIC_FILE = 'receiver_key', 'receiver_key.pub'
@@ -62,7 +67,8 @@ class HandshakeFailed(TunnelError):
 
 
 class OldHandshake(HandshakeFailed):
-    """A first message of the size the classical Noise IK handshake had: an agent from before the post-quantum tunnel."""
+    """A first message of exactly the size an old agent's classical Noise IK handshake had (96 bytes): an agent from before the
+    post-quantum tunnel, or something that sends what one sent. A heuristic, said and never decided on."""
 
 
 # ── keys ────────────────────────────────────────────────────────────
@@ -262,9 +268,9 @@ def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral:
     eph = ephemeral or os.urandom(32)
     e_pub = public_of(eph)
     s.mix_hash(e_pub)                                    # -> e
-    dk = MLKEM1024PrivateKey.from_seed_bytes(kem_seed or os.urandom(64))
-    first = e_pub + s.encrypt_and_hash(dk.public_key().public_bytes_raw())     # e1: no key yet, so in clear and into h
     s.mix_key(_dh(eph, remote))                          # es
+    dk = MLKEM1024PrivateKey.from_seed_bytes(kem_seed or os.urandom(64))
+    first = e_pub + s.encrypt_and_hash(dk.public_key().public_bytes_raw())     # e1: sealed under the es key
     first += s.encrypt_and_hash(public_of(local))        # s
     s.mix_key(_dh(local, remote))                        # ss
     first += s.encrypt_and_hash(payload)
@@ -285,22 +291,29 @@ def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral:
 
 def respond(sock, local: bytes, admit, answer) -> tuple[Session, bytes]:
     """The receiver's side. admit(static key) is asked as soon as the initiator's static key is known, after one DH and before any
-    more work; answer(static key, payload) gives what goes back. OldHandshake for the first message of an agent from before the
-    post-quantum tunnel, HandshakeFailed for one that does not open before the key is known, TunnelError for a key not admitted or
-    anything else no honest agent sends."""
+    more work; answer(static key, payload) gives what goes back. OldHandshake for a first message of the one size an agent from
+    before the post-quantum tunnel sent, HandshakeFailed for one of any other size too short for this tunnel or that does not open
+    before the key is known, TunnelError for a frame too long, a key not admitted or anything else no honest agent sends."""
     n = struct.unpack('>I', read_exact(sock, 4))[0]
     if not FIRST_LEAST <= n <= FIRST_LEAST + MAX_HANDSHAKE_PAYLOAD:
-        if CLASSICAL_FIRST[0] <= n < FIRST_LEAST:
+        if n == CLASSICAL_FIRST:
+            read_exact(sock, n)     # the whole message, so that a bare length is not taken for an old agent
             raise OldHandshake(f'a first message of {n} bytes, as the classical handshake sent: {OLD_AGENT}')
+        if n < FIRST_LEAST:
+            raise HandshakeFailed(f'a first message of {n} bytes, too short for the post-quantum tunnel and not what an old agent sent')
         raise TunnelError(f'a frame of {n} bytes is outside what is accepted')
     first = read_exact(sock, n)
     s = _Symmetric()
     s.mix_hash(public_of(local))                         # <- s
     re = first[:32]
     s.mix_hash(re)                                       # -> e
-    at = 32 + KEM_PUBLIC
-    ek = kem_key(s.decrypt_and_hash(first[32:at]))       # e1
     s.mix_key(_dh(local, re))                            # es
+    at = 32 + KEM_PUBLIC + TAG
+    try:
+        raw_ek = s.decrypt_and_hash(first[32:at])        # e1
+    except TunnelError:
+        raise HandshakeFailed(f'a first message whose ML-KEM key does not open: {OLD_AGENT}') from None
+    ek = kem_key(raw_ek)
     try:
         rs = s.decrypt_and_hash(first[at:at + 32 + TAG])     # s
     except TunnelError:
@@ -340,12 +353,25 @@ def _s(b: bytes) -> bytes:
     return struct.pack('>I', len(b)) + b
 
 
-def verify_batch(public: bytes, body: bytes, armored: str) -> bool:
-    """Whether `armored` is an SSH signature of `body` by the ed25519 key `public`, made for batches and nothing else."""
-    if len(armored) > 4096:
-        return False
-    text = armored.strip()
-    if not text.startswith('-----BEGIN SSH SIGNATURE-----') or not text.endswith('-----END SSH SIGNATURE-----'):
+MAX_BATCH_SIGNATURE = 16 * 1024        # the whole signature text, both blocks: SFSIG-MLDSA87 v1's cap
+SSH_END = '-----END SSH SIGNATURE-----'
+PQ_BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'
+PQ_END = '-----END STORAGEFORGE MLDSA87 SIGNATURE-----'
+
+
+class BatchRefused(ValueError):
+    """Why a batch's signature is not taken. kind: 'signature' (the Ed25519 half is not this agent's, or the text is not a signature),
+    'pq-unpinned' (the agent's ML-DSA-87 key is not pinned yet), 'pq-missing' (no ML-DSA-87 block, where the key is pinned) or
+    'pq-signature' (a block that is not the pinned key's, or does not verify)."""
+
+    def __init__(self, kind: str, why: str):
+        super().__init__(why)
+        self.kind, self.why = kind, why
+
+
+def _ssh_half(public: bytes, body: bytes, text: str) -> bool:
+    """Whether `text` (the SSH signature's armor alone) is an SSH signature of `body` by the ed25519 key `public`, for batches."""
+    if not text.startswith('-----BEGIN SSH SIGNATURE-----') or not text.endswith(SSH_END):
         return False
     try:
         raw = base64.b64decode(''.join(text.split('\n')[1:-1]), validate=True)
@@ -371,10 +397,50 @@ def verify_batch(public: bytes, body: bytes, armored: str) -> bool:
         return False
 
 
-def sign_batch(private, body: bytes) -> str:
-    """An agent's signature of a batch, for the tests that play agents: private is an Ed25519PrivateKey."""
-    from . import deploy
-    return deploy.sshsig(private, body, NS_BATCH)
+def check_batch(public: bytes, mldsa: bytes | None, body: bytes, armored: str) -> None:
+    """A batch's signature, as the receiver takes it: the agent's SSH signature by its ed25519 key `public`, then the ML-DSA-87 block
+    by `mldsa`, the key pinned for it (SFSIG-MLDSA87 v1, namespace storageforge-agent-batch). Both are required: an agent whose
+    ML-DSA-87 key is not pinned has its batches refused until it is, so that no state takes an agent's batches on Ed25519 alone.
+    Raises BatchRefused with the reason; returns None when both hold."""
+    from . import pqsign
+    if not isinstance(armored, str) or len(armored.encode()) > MAX_BATCH_SIGNATURE:
+        raise BatchRefused('signature', 'the batch\'s signature is larger than a signature may be')
+    text = armored.strip()
+    at = text.find(SSH_END)
+    if at < 0 or not _ssh_half(public, body, text[:at + len(SSH_END)]):
+        raise BatchRefused('signature', 'the batch is not signed by this agent\'s key')
+    rest = text[at + len(SSH_END):].strip()
+    if mldsa is None:
+        raise BatchRefused('pq-unpinned', 'this agent\'s ML-DSA-87 key is not pinned yet: its batches are taken once the controller pins it '
+                                          '(saving its Plugins does)')
+    if not rest:
+        raise BatchRefused('pq-missing', 'the batch has no ML-DSA-87 signature, and this agent\'s ML-DSA-87 key is pinned')
+    lines = rest.split('\n')
+    # exactly one ML-DSA-87 block and nothing after it, as strict as the SSH half: pqsign.split would pass over lines outside a block
+    if lines[0] != PQ_BEGIN or lines[-1] != PQ_END or any(line.startswith('-----') for line in lines[1:-1]):
+        raise BatchRefused('signature', 'what follows the SSH signature is not exactly one ML-DSA-87 signature')
+    try:
+        signer = pqsign.signer_line('agent', NS_BATCH, bytes(mldsa))
+        if pqsign.verify_mldsa(body, rest, signer, NS_BATCH) is None:
+            raise pqsign.PQSignError('no ML-DSA-87 key to check it with')
+    except pqsign.PQSignError as exc:
+        raise BatchRefused('pq-signature', f'the batch\'s ML-DSA-87 signature is refused: {exc}') from None
+
+
+def verify_batch(public: bytes, body: bytes, armored: str, mldsa: bytes | None = None) -> bool:
+    """Whether `armored` is this agent's signature of `body` with both of its keys (check_batch)."""
+    try:
+        check_batch(public, mldsa, body, armored)
+        return True
+    except BatchRefused:
+        return False
+
+
+def sign_batch(private, body: bytes, mldsa=None) -> str:
+    """An agent's signature of a batch, for the tests that play agents: private is an Ed25519PrivateKey, mldsa an MLDSA87PrivateKey
+    (both signatures, as the agent makes them) or None (the SSH signature alone, as an agent from before made it)."""
+    from . import deploy, pqsign
+    return deploy.sshsig(private, body, NS_BATCH) if mldsa is None else pqsign.hybrid(private, mldsa, body, NS_BATCH)
 
 
 def ed25519_of_line(line: str) -> bytes:

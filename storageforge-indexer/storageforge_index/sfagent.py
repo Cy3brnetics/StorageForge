@@ -15,6 +15,12 @@ SSH stays the base. The agent is switched on per host and is off unless someone 
 feature. Setting it up goes through the deploy access the host already has, which is the pinned SSH connection, and the agent's
 public key is read back over that same connection and pinned here. From then on only that key is the agent of that host.
 
+The agent has an ML-DSA-87 key beside its Ed25519 one (agent/src/batchsig.rs), and signs every batch with both. storageforge-agentctl
+hands its public half back in the same answers, enroll and apply, and it is pinned in agents.mldsa_key at the same moment as the
+Ed25519 key, or on the first apply of an agent enrolled before it had one (learn_mldsa). Until it is pinned the receiver refuses the
+agent's batches; a key that comes back other than the pinned one waits in agents.mldsa_pending until an admin accepts it
+(accept_mldsa), and batches signed with it are refused meanwhile.
+
 What is built here is the lifecycle, enrollment, and what the tunnel needs from the web app's side: `apply` names the receiver the
 agent dials (its address and its key, which the host pins) in the signed request, and leaves the signed manifest and the signed
 plugin descriptors in agent_deliveries, where the receiver (agentreceiver.py, a process of its own) hands them to the agent at the
@@ -26,6 +32,7 @@ reaches a page only through the UI's own escaping.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -518,7 +525,8 @@ def runtime_hint(conn, name: str) -> dict:
 
 # ── the table ───────────────────────────────────────────────────────
 COLUMNS = ('host', 'enabled', 'state', 'public_key', 'fingerprint', 'runtime', 'image', 'counter', 'manifest_sha', 'detail',
-           'enrolled_at', 'updated_at', 'updated_by', 'receiver_key', 'endpoint', 'checked_at', 'check_json', 'wiped_at', 'mode', 'host_key')
+           'enrolled_at', 'updated_at', 'updated_by', 'receiver_key', 'endpoint', 'checked_at', 'check_json', 'wiped_at', 'mode', 'host_key',
+           'mldsa_key', 'mldsa_pending')
 
 
 def get(conn, name: str) -> dict | None:
@@ -533,13 +541,83 @@ def view(conn) -> list[dict]:
     out = []
     for d in rows:
         out.append(d | {'enabled': bool(d['enabled']), 'state': d['state'] or 'off', 'counter': d['counter'] or 0, 'public_key': None,
-                        'mode': d['mode'] or 'ssh', 'deploy_ready': deploy.ready(conn, d['host']), 'plugins': plugins_of(conn, d['host'])})
+                        'mode': d['mode'] or 'ssh', 'deploy_ready': deploy.ready(conn, d['host']), 'plugins': plugins_of(conn, d['host']),
+                        'mldsa_key': _mldsa_fp(d['mldsa_key']), 'mldsa_pending': _mldsa_fp(d['mldsa_pending'])})
     return out
 
 
 def plugins_of(conn, name: str) -> list[str]:
     """The plugins the manifest last signed for the host names."""
     return agentwatch.plugins_by_host(conn, name).get(name, [])
+
+
+def _mldsa_fp(b64: str | None) -> str | None:
+    """The fingerprint of a pinned ML-DSA-87 key, which is what a page shows of it."""
+    try:
+        return pqsign.fingerprint(base64.b64decode(b64, validate=True)) if b64 else None
+    except ValueError:
+        return 'not a key'
+
+
+def mldsa_of(reply: dict) -> str | None:
+    """The agent's ML-DSA-87 public key from storageforge-agentctl's answer ('mldsa87 <base64>'), as the base64 that is pinned; None
+    when the answer has none (the agent has not made it yet). A value that is not an ML-DSA-87 key is refused, never pinned."""
+    line = reply.get('mldsa_public')
+    if line is None:
+        return None
+    if not isinstance(line, str) or len(line) > 4000:
+        raise AgentError('what came back as the agent\'s ML-DSA-87 key is not one')
+    try:
+        return pqsign.public_b64(pqsign.public_raw(line))
+    except pqsign.PQSignError as exc:
+        raise AgentError(f'what came back as the agent\'s ML-DSA-87 key is not one: {exc}') from None
+
+
+def learn_mldsa(db: Database, conn, name: str, actor: str, row: dict, reply: dict) -> dict:
+    """Pins the agent's ML-DSA-87 key from an apply's answer, at the moment its Ed25519 key's manifest is taken: the first key that
+    comes back is pinned, the same key again changes nothing, and another key is kept in mldsa_pending for an admin to accept
+    (accept_mldsa) while the pinned one stays in force. What happened, for the audit log."""
+    try:
+        theirs = mldsa_of(reply)
+    except AgentError as exc:
+        _audit(db, conn, actor, 'agent.mldsa', 'failed', name, row['fingerprint'], {'error': str(exc)[:300]})
+        return {'mldsa': 'refused'}
+    pinned = row.get('mldsa_key')
+    if theirs is None:
+        return {'mldsa': 'pinned' if pinned else 'none'}
+    if pinned == theirs:
+        if row.get('mldsa_pending'):
+            _save(conn, name, actor, mldsa_pending=None)
+        return {'mldsa': 'pinned'}
+    if not pinned:
+        _save(conn, name, actor, mldsa_key=theirs, mldsa_pending=None)
+        _audit(db, conn, actor, 'agent.mldsa', 'ok', name, row['fingerprint'], {'pinned': pqsign.fingerprint(base64.b64decode(theirs))})
+        return {'mldsa': 'pinned-now'}
+    if row.get('mldsa_pending') != theirs:
+        _save(conn, name, actor, mldsa_pending=theirs)
+        _audit(db, conn, actor, 'agent.mldsa', 'denied', name, row['fingerprint'],
+               {'pinned': _mldsa_fp(pinned), 'came_back': pqsign.fingerprint(base64.b64decode(theirs))})
+    return {'mldsa': 'changed'}
+
+
+def accept_mldsa(db: Database, host: str, actor: str | None = None) -> dict:
+    """An admin takes the ML-DSA-87 key that came back other than the pinned one (mldsa_pending): from the receiver's next batch on,
+    only that key's signatures count."""
+    actor = actor or actor_name()
+    conn = db.connect()
+    try:
+        name = deploy.canonical(conn, host)
+        row = get(conn, name)
+        if not row or not row['fingerprint']:
+            raise AgentError(f'{name} has no agent enrolled')
+        if not row.get('mldsa_pending'):
+            raise AgentError(f'the agent on {name} has no other ML-DSA-87 key waiting to be accepted', 'no-pending')
+        before, after = _mldsa_fp(row.get('mldsa_key')), _mldsa_fp(row['mldsa_pending'])
+        _save(conn, name, actor, mldsa_key=row['mldsa_pending'], mldsa_pending=None)
+        _audit(db, conn, actor, 'agent.mldsa-accept', 'ok', name, row['fingerprint'], {'before': before, 'after': after})
+        return {'host': name, 'mldsa_key': after, 'before': before}
+    finally:
+        conn.close()
 
 
 def _save(conn, name: str, actor: str, **fields):
@@ -706,10 +784,11 @@ def enroll_set_up(db: Database, conn, name: str, row: dict, actor: str, image: s
     if not PUBLIC_RE.fullmatch(public):
         raise AgentError(f'{name}: what came back from the enrollment is not an agent key')
     fp = fingerprint(public)
+    mldsa = mldsa_of(got)          # its ML-DSA-87 key, pinned with the Ed25519 one; an agent enrolled anew has both anew
     _save(conn, name, actor, public_key=public, fingerprint=fp, runtime=_runtime(got), image=image, enrolled_at=int(time.time()), manifest_sha=None,
-          wiped_at=None, checked_at=None, check_json=None)
+          wiped_at=None, checked_at=None, check_json=None, mldsa_key=mldsa, mldsa_pending=None)
     _audit(db, conn, actor, 'agent.enroll', 'ok', name, fp, {'runtime': _runtime(got), 'image': image, 'podman_installed': bool(install_podman and not runtimes),
-                                                             'after_wipe': bool(row.get('wiped_at'))})
+                                                             'after_wipe': bool(row.get('wiped_at')), 'mldsa': _mldsa_fp(mldsa)})
     applied = apply(db, name, [], actor=actor, group_id=group_id)
     return {'host': name, 'state': 'running', 'fingerprint': fp, 'runtime': applied['runtime'], 'notes': [str(n)[:300] for n in (got.get('notes') or [])][:10]}
 
@@ -765,10 +844,12 @@ def apply(db: Database, host: str, plugins: list[tuple[bytes, str, str]], actor:
         sha = hashlib.sha256(text.encode()).hexdigest()
         _save(conn, name, actor, state='running', runtime=_runtime(got), manifest_sha=sha, image=image, detail='',
               **({'receiver_key': tunnel['key'], 'endpoint': tunnel['endpoint']} if tunnel else {}))
+        learned = learn_mldsa(db, conn, name, actor, row, got)
         _audit(db, conn, actor, 'agent.apply', 'ok', name, row['fingerprint'],
                {'counter': counter, 'manifest': sha, 'plugins': [e['name'] for e in entries], 'needs': got.get('needs') if isinstance(got.get('needs'), dict) else {},
-                'tunnel': tunnel['endpoint'] if tunnel else None, 'new_receiver_key': new_key})
-        return {'host': name, 'state': 'running', 'counter': counter, 'manifest': sha, 'runtime': _runtime(got), 'tunnel': tunnel['endpoint'] if tunnel else None}
+                'tunnel': tunnel['endpoint'] if tunnel else None, 'new_receiver_key': new_key, **learned})
+        return {'host': name, 'state': 'running', 'counter': counter, 'manifest': sha, 'runtime': _runtime(got), 'tunnel': tunnel['endpoint'] if tunnel else None,
+                **learned}
     finally:
         conn.close()
 
@@ -814,7 +895,8 @@ def remove(db: Database, host: str, actor: str | None = None, group_id: str | No
         if not row:
             raise AgentError(f'{name} has no agent')
         fp = row['fingerprint']
-        _save(conn, name, actor, state='removed', public_key=None, fingerprint=None, manifest_sha=None, runtime=None, detail='', receiver_key=None, endpoint=None)
+        _save(conn, name, actor, state='removed', public_key=None, fingerprint=None, manifest_sha=None, runtime=None, detail='', receiver_key=None, endpoint=None,
+              mldsa_key=None, mldsa_pending=None)
         conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': name})
         _audit(db, conn, actor, 'agent.remove', 'ok', name, fp, {})
         problems = []

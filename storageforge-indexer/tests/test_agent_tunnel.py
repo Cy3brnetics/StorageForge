@@ -19,9 +19,9 @@ import time
 import unittest
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 
-from storageforge_index import agenttunnel as t, deploy
+from storageforge_index import agenttunnel as t, deploy, pqsign
 
 import test_agent
 
@@ -91,13 +91,19 @@ class Handshake(unittest.TestCase):
     def test_a_batch_signature_is_the_agents_and_for_batches_only(self):
         key = ed25519.Ed25519PrivateKey.generate()
         pub = key.public_key().public_bytes_raw()
+        pq = mldsa.MLDSA87PrivateKey.generate()
+        pq_pub = pq.public_key().public_bytes_raw()
         body = b'{"counter":1}'
-        good = t.sign_batch(key, body)
-        self.assertTrue(t.verify_batch(pub, body, good))
-        self.assertFalse(t.verify_batch(pub, body + b' ', good), 'other bytes')
-        self.assertFalse(t.verify_batch(ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw(), body, good), 'another key')
-        self.assertFalse(t.verify_batch(pub, body, deploy.sshsig(key, body, 'storageforge-agent-manifest')), 'made for another use')
-        self.assertFalse(t.verify_batch(pub, body, 'not a signature'))
+        good = t.sign_batch(key, body, pq)
+        self.assertTrue(t.verify_batch(pub, body, good, pq_pub))
+        self.assertFalse(t.verify_batch(pub, body, good), 'its ML-DSA-87 key not pinned: never taken on Ed25519 alone')
+        self.assertFalse(t.verify_batch(pub, body, t.sign_batch(key, body), pq_pub), 'the SSH signature alone')
+        self.assertFalse(t.verify_batch(pub, body + b' ', good, pq_pub), 'other bytes')
+        self.assertFalse(t.verify_batch(ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw(), body, good, pq_pub), 'another key')
+        self.assertFalse(t.verify_batch(pub, body, good, mldsa.MLDSA87PrivateKey.generate().public_key().public_bytes_raw()),
+                         'another ML-DSA-87 key')
+        self.assertFalse(t.verify_batch(pub, body, deploy.sshsig(key, body, 'storageforge-agent-manifest'), pq_pub), 'made for another use')
+        self.assertFalse(t.verify_batch(pub, body, 'not a signature', pq_pub))
 
     def test_the_receiver_key_is_made_once_and_kept_private(self):
         d = Path(tempfile.mkdtemp())
@@ -196,9 +202,18 @@ class RealAgent(unittest.TestCase):
         for _ in range(100):
             line = (self.state / 'agent_key.pub').read_text() if (self.state / 'agent_key.pub').exists() else ''
             if line:
-                return t.ed25519_of_line(line)
+                return t.ed25519_of_line(line.splitlines()[0])
             time.sleep(0.1)
         self.fail('the agent made no key')
+
+    def agent_mldsa(self) -> bytes:
+        """The agent's ML-DSA-87 public key: the second line of agent_key.pub, which it writes once it has made the key."""
+        for _ in range(100):
+            lines = (self.state / 'agent_key.pub').read_text().splitlines() if (self.state / 'agent_key.pub').exists() else []
+            if len(lines) > 1:
+                return pqsign.public_raw(lines[1])
+            time.sleep(0.1)
+        self.fail('the agent made no ML-DSA-87 key')
 
     def manifest(self, agent_pub, entries):
         fp = 'SHA256:' + base64.b64encode(hashlib.sha256(deploy._s(b'ssh-ed25519') + deploy._s(agent_pub)).digest()).decode().rstrip('=')
@@ -248,7 +263,9 @@ class RealAgent(unittest.TestCase):
         for _ in range(5):
             batch = json.loads(s.read(conn))
             self.assertEqual(batch['op'], 'batch')
-            self.assertTrue(t.verify_batch(agent_pub, batch['body'].encode(), batch['signature']))
+            # a batch signed by the real agent's code, both halves checked here by the receiver's own check
+            t.check_batch(agent_pub, self.agent_mldsa(), batch['body'].encode(), batch['signature'])
+            self.assertFalse(t.verify_batch(agent_pub, batch['body'].encode(), batch['signature']), 'and never on Ed25519 alone')
             body = json.loads(batch['body'])
             s.send_json(conn, {'op': 'ack', 'counter': body['counter']})
             found = next((r for r in body['records'] if r['plugin'] == 'probe'), None)

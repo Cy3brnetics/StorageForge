@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use storageforge_agent::runner::{descriptor_file, program_file, signature_file};
 use storageforge_agent::supervise::{Outbox, Paths};
 use storageforge_agent::tunnel::{self, Link, Over};
+use storageforge_agent::batchsig::{self, PqKey};
 use storageforge_agent::{identity, plugin, sig};
 use storageforge_wire::noise::{self, Session};
 
@@ -26,6 +27,7 @@ struct World {
     operator: SigningKey,
     controller: SigningKey,
     agent: SigningKey,
+    pq: PqKey,
     receiver: [u8; 32],
     probe: Vec<u8>,
 }
@@ -51,7 +53,8 @@ impl World {
         std::fs::write(paths.etc.join("operator_signers"), signers_line(&operator, sig::NS_PLUGIN)).unwrap();
         std::fs::write(paths.etc.join("controller_signers"), signers_line(&controller, "storageforge-agent-manifest,storageforge-agentctl")).unwrap();
         let agent = identity::generate(&paths.state).unwrap();
-        World { dir, paths, operator, controller, agent, receiver: [33; 32], probe: probe_program() }
+        let pq = batchsig::load_or_generate(&paths.state, &agent).unwrap();
+        World { dir, paths, operator, controller, agent, pq, receiver: [33; 32], probe: probe_program() }
     }
 
     fn descriptor(&self, name: &str, program: &[u8]) -> String {
@@ -124,7 +127,7 @@ fn session(w: &World, address: SocketAddr, outbox: &Outbox, link: &mut Link) -> 
     let lines = Mutex::new(Vec::new());
     let log = |line: String| lines.lock().unwrap().push(line);
     let stop = AtomicBool::new(false);
-    let over = tunnel::session(&w.paths, &w.agent, address, &noise::public_of(&w.receiver), outbox, link, &stop, &log);
+    let over = tunnel::session(&w.paths, &w.agent, &w.pq, address, &noise::public_of(&w.receiver), outbox, link, &stop, &log);
     (over, lines.into_inner().unwrap())
 }
 
@@ -252,7 +255,7 @@ fn a_receiver_from_before_the_post_quantum_tunnel_gets_no_classical_handshake() 
     });
     let (over, _) = session(&w, address, &Outbox::new(4), &mut Link::new());
     let (first, nothing_more) = server.join().unwrap();
-    assert_eq!(first.len(), 32 + 1568 + 48 + 16, "e, e1 in clear, s sealed, an empty payload sealed");
+    assert_eq!(first.len(), 32 + 1584 + 48 + 16, "e, then e1 and s sealed after es, an empty payload sealed");
     assert!(nothing_more);
     assert_eq!(tunnel::PROLOGUE, b"storageforge-agent-tunnel-v2");
     assert!(matches!(over, Over::Again(ref why) if why.contains("post-quantum")), "{over:?}");
@@ -261,7 +264,15 @@ fn a_receiver_from_before_the_post_quantum_tunnel_gets_no_classical_handshake() 
 #[test]
 fn batches_are_signed_counted_and_sent_again_until_answered() {
     let w = World::new("batches");
-    let agent_key = w.agent.verifying_key().to_bytes();
+    // the controller's view of the agent: both of its keys pinned, so the batch must carry both signatures
+    let signers_text = format!(
+        "agent namespaces=\"{ns}\" {} storageforge-agent\nagent namespaces=\"{ns}\" {} storageforge-agent\n",
+        sig::public_line(&w.agent.verifying_key().to_bytes()),
+        batchsig::public_line(w.pq.public()),
+        ns = sig::NS_BATCH
+    );
+    let ed_only = format!("agent namespaces=\"{}\" {}\n", sig::NS_BATCH, sig::public_line(&w.agent.verifying_key().to_bytes()));
+    let other_pq = format!("{ed_only}agent namespaces=\"{}\" {}\n", sig::NS_BATCH, batchsig::public_line(PqKey::from_seed(&[77; 32]).public()));
     let outbox = Outbox::new(16);
     for n in 0..3 {
         outbox.push("probe", "reading".into(), json!({"n": n}), 100 + n);
@@ -288,8 +299,12 @@ fn batches_are_signed_counted_and_sent_again_until_answered() {
         write(s, conn, json!({"op": "ready"}));
         let again = read(s, conn);
         assert_eq!(again["body"].as_str().unwrap(), body, "the same bytes again");
-        let signers = sig::Signers(vec![sig::Signer { name: "agent".into(), namespaces: vec![sig::NS_BATCH.into()], key: agent_key }], vec![]);
-        sig::verify(&signers, sig::NS_BATCH, body.as_bytes(), again["signature"].as_str().unwrap()).expect("signed with the agent's key");
+        let signature = again["signature"].as_str().unwrap();
+        let both = sig::Signers::parse(&signers_text).unwrap();
+        sig::verify(&both, sig::NS_BATCH, body.as_bytes(), signature).expect("signed with both of the agent's keys");
+        assert!(signature.len() <= sig::MAX_SIGNATURE && signature.contains("BEGIN STORAGEFORGE MLDSA87 SIGNATURE"), "the ML-DSA-87 block follows the SSH one");
+        assert!(sig::verify(&sig::Signers::parse(&other_pq).unwrap(), sig::NS_BATCH, body.as_bytes(), signature).is_err(), "another ML-DSA-87 key pinned");
+        assert!(sig::verify(&sig::Signers::parse(&ed_only).unwrap(), sig::NS_BATCH, body.as_bytes(), signature).is_ok(), "the SSH half alone is the Ed25519 key's");
         let records = tunnel::records_of(&body);
         assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2, 3]);
         write(s, conn, json!({"op": "ack", "counter": 1}));

@@ -1,8 +1,8 @@
 """Web routes: the optional agent (sfagent.py, docs/agent.md). Reading takes keys.view. Everything else takes keys.manage and a fresh
 password, because enrolling an agent pins a key and gives a host a new way to speak to the controller: switching the agent on for
 a host, setting it up there, starting and stopping it, checking it from outside, choosing its plugins, and removing it. A plugin that
-declares privileges on the host, a receiver key that changed, and enrolling an agent again where one was wiped (roadmap 11.3) need
-agent.privilege as well. Each is in the audit log. What an agent reported is read
+declares privileges on the host, a receiver key that changed, an agent's ML-DSA-87 key that changed, and enrolling an agent again
+where one was wiped (roadmap 11.3) need agent.privilege as well. Each is in the audit log. What an agent reported is read
 with hosts.view, every row labelled as the agent's claim.
 
 Nothing here is a GET that reaches a host: asking a host for its agent's status is a POST."""
@@ -31,7 +31,7 @@ def register(web, ctx):
         except sfagent.AgentError:
             pass
         return jsonify(agents=sfagent.view(conn()), image=image, manager=sfagent.MANAGER, agent_user=sfagent.AGENT_USER, plugins=sfagent.release_plugins(),
-                       old_tunnels=agentwatch.old_tunnels(conn()))
+                       old_tunnels=agentwatch.old_tunnels(conn()), batch_signatures=agentwatch.batch_signatures(conn()))
 
     @web.put('/api/agents/<host>')
     @login_required
@@ -185,6 +185,21 @@ def register(web, ctx):
         if any(n in sfagent.ROOT_IN_EFFECT for n in privileged):
             got = got | {'warning': sfagent.PLUGIN_NOTES['files']}
         return jsonify(got)
+
+    @web.post('/api/agents/<host>/mldsa/accept')
+    @login_required
+    @password_confirmed
+    def api_agent_mldsa_accept(host):
+        """Take the ML-DSA-87 key the host's agent came back with, other than the pinned one: its batches signed with it are refused
+        until then. Like a receiver key that changed, it takes agent.privilege, which admins hold."""
+        name = deploy.canonical(conn(), host)
+        if 'agent.privilege' not in current_user.permissions:
+            core.audit(conn(), actor(), 'agent.mldsa-accept', 'denied', name, {})
+            return jsonify(error='taking an agent\'s new ML-DSA-87 key takes agent.privilege, which admins hold', code='privilege'), 403
+        try:
+            return jsonify(sfagent.accept_mldsa(db, name, actor()))
+        except (LookupError, sfagent.AgentError) as exc:
+            return refused(exc)
 
     @web.delete('/api/agents/<host>')
     @login_required

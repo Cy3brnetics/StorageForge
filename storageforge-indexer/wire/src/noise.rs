@@ -11,12 +11,16 @@
 //! ```text
 //! <- s                       the agent knows the controller's static key before it dials: pinned at enrollment
 //! ...
-//! -> e, e1, es, s, ss        the agent's ephemeral keys (X25519 and ML-KEM-1024), then its static key, encrypted
+//! -> e, es, e1, s, ss        the agent's ephemeral X25519 key, then its ephemeral ML-KEM-1024 key and its static key, both
+//!                            encrypted under the es key
 //! <- e, ee, ekem1, se        the controller's ephemeral key and an ML-KEM ciphertext to the agent's: from here both sides have
 //!                            proved they hold their static secrets, and the session keys hold the KEM's shared secret
 //! ```
 //!
-//! Sizes: the first message is 32 + 1568 + 48 + (payload + 16) bytes, the answer 32 + 1584 + (payload + 16). There is no classical
+//! This is the HFS extension's own IKhfs: its rule puts `e1` directly after the first DH of a message that has one, so that the
+//! ML-KEM key goes sealed (Noise HFS, revision 1, section 5, and its table of patterns; snow builds it the same way).
+//!
+//! Sizes: the first message is 32 + 1584 + 48 + (payload + 16) bytes, the answer 32 + 1584 + (payload + 16). There is no classical
 //! handshake beside this one and no fallback to one: an agent from before this tunnel sends a first message of 96 bytes, which is
 //! refused unread for its size.
 //!
@@ -47,8 +51,8 @@ pub const TAG: usize = 16;
 /// The size of an ML-KEM-1024 encapsulation key, and of its ciphertext.
 pub const KEM_PUBLIC: usize = 1568;
 pub const KEM_CIPHERTEXT: usize = 1568;
-/// The least a first message may be: `e`, `e1` in clear, `s` sealed, and an empty payload sealed.
-pub const FIRST_LEAST: usize = 32 + KEM_PUBLIC + 32 + TAG + TAG;
+/// The least a first message may be: `e`, `e1` sealed, `s` sealed, and an empty payload sealed.
+pub const FIRST_LEAST: usize = 32 + KEM_PUBLIC + TAG + 32 + TAG + TAG;
 /// The least an answer may be: `e`, `ekem1` sealed, and an empty payload sealed.
 pub const ANSWER_LEAST: usize = 32 + KEM_CIPHERTEXT + TAG + TAG;
 /// The most a handshake message may carry as its payload.
@@ -347,9 +351,9 @@ fn initiate_with(
     let mut first = Vec::with_capacity(FIRST_LEAST + payload.len());
     first.extend_from_slice(&e_pub); //                      -> e
     s.mix_hash(&e_pub);
-    let (dk, ek) = kem_pair(kem_seed);
-    first.extend(s.encrypt_and_hash(&ek)?); //               e1: no key is set yet, so it goes in clear and into h
     s.mix_key(dh(ephemeral, remote)?.as_ref()); //           es
+    let (dk, ek) = kem_pair(kem_seed);
+    first.extend(s.encrypt_and_hash(&ek)?); //               e1: sealed under the es key, as the HFS rule places it
     first.extend(s.encrypt_and_hash(&public_of(local))?); // s
     s.mix_key(dh(local, remote)?.as_ref()); //               ss
     first.extend(s.encrypt_and_hash(payload)?);
@@ -396,9 +400,9 @@ fn respond_with(
     s.mix_hash(&public_of(local)); //                        <- s
     let re: [u8; 32] = exact(&first);
     s.mix_hash(&re); //                                      -> e
-    let at = 32 + KEM_PUBLIC;
-    let ek = kem_key(&s.decrypt_and_hash(&first[32..at])?)?; // e1
     s.mix_key(dh(local, &re)?.as_ref()); //                  es
+    let at = 32 + KEM_PUBLIC + TAG;
+    let ek = kem_key(&s.decrypt_and_hash(&first[32..at])?)?; // e1
     let rs: [u8; 32] = exact(&s.decrypt_and_hash(&first[at..at + 32 + TAG])?); // s
     if !admit(&rs) {
         return Err(NoiseError::Refused);
@@ -647,7 +651,7 @@ mod tests {
             assert_eq!(unhex(line.split(' ').nth(1).unwrap()), *v, "{k}");
         }
         let sizes: Vec<usize> = got.iter().filter(|(k, _)| k.starts_with("message_")).map(|(_, v)| v.len()).collect();
-        assert_eq!(sizes, vec![32 + 1568 + 48 + I_PAYLOAD.len() + TAG, 32 + 1584 + R_PAYLOAD.len() + TAG]);
+        assert_eq!(sizes, vec![32 + 1584 + 48 + I_PAYLOAD.len() + TAG, 32 + 1584 + R_PAYLOAD.len() + TAG]);
     }
 
     #[test]
@@ -677,22 +681,47 @@ mod tests {
         respond(&mut Tape::reading(Some(msg1)), PROLOGUE, &R_STATIC, |_| true, |_, _| Vec::new())
     }
 
+    /// A first message built by hand step by step, with `ek` sent as the ML-KEM key whatever it is: so that a key that is not
+    /// valid can still be sealed properly, and the responder's own check of it is what is tested.
+    fn first_message_carrying(ek: &[u8]) -> Vec<u8> {
+        let mut s = Symmetric::new(PROLOGUE);
+        s.mix_hash(&public_of(&R_STATIC));
+        let e = public_of(&I_EPHEMERAL);
+        let mut out = e.to_vec();
+        s.mix_hash(&e);
+        s.mix_key(dh(&I_EPHEMERAL, &public_of(&R_STATIC)).unwrap().as_ref());
+        out.extend(s.encrypt_and_hash(ek).unwrap());
+        out.extend(s.encrypt_and_hash(&public_of(&I_STATIC)).unwrap());
+        s.mix_key(dh(&I_STATIC, &public_of(&R_STATIC)).unwrap().as_ref());
+        out.extend(s.encrypt_and_hash(b"").unwrap());
+        out
+    }
+
+    #[test]
+    fn e1_goes_sealed_after_es() {
+        let msg1 = first_message();
+        let (_, ek) = kem_pair(&seed());
+        assert_eq!(msg1.len(), FIRST_LEAST);
+        assert_eq!(msg1, first_message_carrying(&ek), "the hand-built e, es, e1, s, ss message is the one sent");
+        assert!(!msg1.windows(64).any(|w| w == &ek[..64]), "the ML-KEM key is not in clear anywhere in the message");
+    }
+
     #[test]
     fn a_first_message_with_a_changed_kem_key_is_refused() {
         assert!(respond_to(&first_message()).is_ok());
-        // a coefficient of q or more: the first 12 bits of the key set to 4095, which FIPS 203's check refuses
-        let mut invalid = first_message();
-        invalid[32] = 0xff;
-        invalid[33] |= 0x0f;
-        assert!(matches!(respond_to(&invalid), Err(NoiseError::Bad("an ML-KEM key that is not valid"))));
-        // a key still valid but not the one sent: it went into h, so the static key no longer opens
+        // a coefficient of q or more, sealed properly: the first 12 bits of the key set to 4095, which FIPS 203's check refuses
+        let (_, mut ek) = kem_pair(&seed());
+        ek[0] = 0xff;
+        ek[1] |= 0x0f;
+        assert!(matches!(respond_to(&first_message_carrying(&ek)), Err(NoiseError::Bad("an ML-KEM key that is not valid"))));
+        // a sealed key changed on the way: it does not open
         let mut changed = first_message();
         changed[32 + 100] ^= 0x01;
         assert!(matches!(respond_to(&changed), Err(NoiseError::Bad(_))));
-        // the rho at the end of the key: always valid, still caught
-        let mut rho = first_message();
-        rho[32 + KEM_PUBLIC - 1] ^= 0x80;
-        assert!(matches!(respond_to(&rho), Err(NoiseError::Bad(_))));
+        // its tag changed: the same
+        let mut tag = first_message();
+        tag[32 + KEM_PUBLIC + TAG - 1] ^= 0x80;
+        assert!(matches!(respond_to(&tag), Err(NoiseError::Bad(_))));
     }
 
     #[test]
@@ -740,11 +769,12 @@ mod tests {
         s.mix_hash(&public_of(&R_STATIC));
         let re: [u8; 32] = exact(&msg1);
         s.mix_hash(&re);
-        let _ = s.decrypt_and_hash(&msg1[32..32 + KEM_PUBLIC]).unwrap();
         s.mix_key(dh(&R_STATIC, &re).unwrap().as_ref());
-        let rs: [u8; 32] = exact(&s.decrypt_and_hash(&msg1[32 + KEM_PUBLIC..32 + KEM_PUBLIC + 48]).unwrap());
+        let at = 32 + KEM_PUBLIC + TAG;
+        let _ = s.decrypt_and_hash(&msg1[32..at]).unwrap();
+        let rs: [u8; 32] = exact(&s.decrypt_and_hash(&msg1[at..at + 48]).unwrap());
         s.mix_key(dh(&R_STATIC, &rs).unwrap().as_ref());
-        let _ = s.decrypt_and_hash(&msg1[32 + KEM_PUBLIC + 48..]).unwrap();
+        let _ = s.decrypt_and_hash(&msg1[at + 48..]).unwrap();
         s.mix_hash(&public_of(&R_EPHEMERAL));
         s.mix_key(dh(&R_EPHEMERAL, &re).unwrap().as_ref());
         let (_, other) = kem_pair(&[9; 64]);

@@ -17,6 +17,7 @@
 //! - `plugin`     the plugin format, and who may sign one
 //! - `manifest`   the host's manifest, its counter, and the rule that it gives a plugin exactly what its signer declared
 //! - `identity`   the agent's own key
+//! - `batchsig`   its ML-DSA-87 key beside it, and every batch signed with both
 //! - `runner`     loading a plugin from the bytes that were checked, and the protocol on its pipes
 //! - `supervise`  the agent's pass over its manifest and plugins, and the outbox of what they report
 //! - `tunnel`     the encrypted tunnel to the controller: batches out, the manifest and plugins in
@@ -30,6 +31,7 @@
 //! The habits are the key enclave's: every input has a size limit that is checked before it is read, every structure refuses
 //! fields it does not know, parsing is linear, and what no honest peer sends ends the conversation.
 
+pub mod batchsig;
 pub mod caps;
 pub mod console;
 pub mod host;
