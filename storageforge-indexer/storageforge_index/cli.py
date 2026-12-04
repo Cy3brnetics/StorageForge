@@ -2096,7 +2096,7 @@ def cmd_remote(args) -> int:
         print(remotes.add(db, conn, args.name, args.endpoint, actor_name())['script'], end='')
     elif args.remote_cmd == 'list':
         for n in remotes.overview(conn)['nodes']:
-            print(f'{n["name"]}\t{n["address"]}\t{n["state"]}\t{n["host"] or "-"}')
+            print(f'{n["name"]}\t{n["address"]}\t{n["state"]}\t{n["host"] or "-"}' + (f'\t{remotes.REINSTALL}' if n['reinstall'] else ''))
     elif args.remote_cmd == 'adopt':
         node = remotes.find(conn, args.name)
         out = remotes.adopt(db, conn, node['id'], actor_name(), lambda addr: scan_via_vault(db, addr, ScanOptions()))

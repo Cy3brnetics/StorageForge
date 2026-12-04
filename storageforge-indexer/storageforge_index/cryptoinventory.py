@@ -242,6 +242,7 @@ def _ssh(conn) -> list[dict]:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'no post-quantum key exchange', 'needs-action',
                        'The ssh here knows no post-quantum key exchange, so under the strict policy it reaches nothing.',
                        'Upgrade OpenSSH here: StorageForge ' + pqpolicy.CONTROLLER_REMEDY + '.'))
+    out.extend(_remote_tunnel(conn))
     for ex in o['exceptions']:
         if ex['expired']:
             continue
@@ -292,6 +293,23 @@ def _ssh(conn) -> list[dict]:
     ca = 'a CA key' if _scalar(conn, 'SELECT 1 FROM ssh_keys WHERE name = :n', {'n': CA_KEY}) else 'no CA key yet'
     out.append(row('ssh-ca', 'SSH', 'SSH certificate authority', 'Ed25519 (storageforge-ssh-ca)', 'classical-no-pq',
                    f'{ca}; valid certificates: {_plural({k + " certificate(s)": n for k, n in certs.items()})}. {no_pq}'))
+    return out
+
+
+def _remote_tunnel(conn) -> list[dict]:
+    """The remote nodes' tunnel: its sshd takes post-quantum key exchange only, and a node installed before that is listed."""
+    from . import pqpolicy, remotes
+    try:
+        nodes = conn.dicts('SELECT node_id AS id, name, expires_at, adopted_at, script_version FROM remote_nodes WHERE revoked_at IS NULL ORDER BY node_id')
+    except Exception:
+        nodes = []
+    old = [(n, why) for n in nodes if (why := remotes.reinstall(n))]
+    out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid',
+               f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
+               f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')]
+    for n, why in old:
+        out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
+                       'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
     return out
 
 

@@ -8,6 +8,7 @@ each subject only to those who may see it; no operator option adds a hop outside
 import json
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -571,6 +572,101 @@ class NoHop(Db):
         t = remote.Transport(host='10.0.0.6', isolated=True, kex=['-o', STRICT])
         self.addCleanup(t.close)
         self.assertNotIn('ProxyJump=none', t.argv('true'))
+
+
+class TunnelKex(unittest.TestCase):
+    """downgrade-3, ssh-2, upgrade-3: the tunnel's sshd, as the container ships it and on a real sshd, takes post-quantum key exchange
+    only. test_remote_nodes.Lockdown starts it; its tests are not run again here."""
+    from test_remote_nodes import Lockdown as _L
+    ME, setUp, free, serve, write_auth, ssh = _L.ME, _L.setUp, staticmethod(_L.free), _L.serve, _L.write_auth, _L.ssh
+    del _L
+
+    def test_the_shipped_list_is_the_policys(self):
+        from test_remote_nodes import CONFIG
+        lines = [ln.split()[1] for ln in CONFIG.read_text().splitlines() if ln.split()[:1] == ['KexAlgorithms']]
+        self.assertEqual(lines, [','.join(pqpolicy.PQ_KEX)])
+        got = subprocess.run([shutil.which('sshd'), '-T', '-f', str(self.tmp / 'cfg')], capture_output=True, text=True)
+        self.assertIn(f'kexalgorithms {",".join(pqpolicy.PQ_KEX)}\n', got.stdout.lower(), got.stderr)
+
+    def tunnel(self, kex: str) -> subprocess.CompletedProcess:
+        """A reverse tunnel offering only kex, as a node's ssh would; it is stopped once it is up, or when it ends."""
+        p = subprocess.Popen(self.ssh('-o', f'KexAlgorithms={kex}', '-v', '-N', '-T', '-R', f'{self.ME}:{self.listen}:127.0.0.1:{self.backend.getsockname()[1]}'),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 8
+        up = False
+        while time.monotonic() < deadline and p.poll() is None and not up:
+            try:
+                with socket.create_connection((self.ME, self.listen), 0.3) as c:
+                    up = c.recv(8).startswith(b'SSH-')
+            except OSError:
+                time.sleep(0.1)
+        p.terminate()
+        _, err = p.communicate(timeout=10)
+        return up, err
+
+    def test_a_classical_node_is_refused_and_a_post_quantum_one_is_let_in(self):
+        for kex in ('curve25519-sha256', 'ecdh-sha2-nistp256', 'diffie-hellman-group14-sha256'):
+            with self.subTest(kex=kex):
+                up, err = self.tunnel(kex)
+                self.assertFalse(up)
+                self.assertIn('no matching key exchange method found', err)
+        mine = set(subprocess.run(['ssh', '-Q', 'kex'], capture_output=True, text=True).stdout.split())
+        for kex in [k for k in pqpolicy.PQ_KEX if k in mine] + [f'curve25519-sha256,{pqpolicy.PQ_KEX[1]}']:
+            with self.subTest(kex=kex):
+                up, err = self.tunnel(kex)
+                self.assertTrue(up, err[-600:])
+                self.assertRegex(err, r'kex: algorithm: (mlkem|sntrup)')
+
+
+class OldRemoteNodes(Db):
+    """downgrade-3, upgrade-3: a node installed before the tunnel took post-quantum key exchange only is listed to reinstall, on the
+    remote nodes page, in `remote list` and in the crypto inventory; one installed now is not."""
+
+    def setUp(self):
+        super().setUp()
+        now = int(time.time())
+        for i, (name, version, adopted) in enumerate((('cabin', None, now - 86400), ('barn', 2, now - 86400), ('shed', None, None)), 1):
+            self.conn.execute("""INSERT INTO remote_nodes (node_id, name, public_key, created_at, created_by, expires_at, adopted_at, script_version)
+                                 VALUES (:i, :n, 'ssh-ed25519 AAAA', :t, 'gabe', :e, :a, :v)""",
+                              {'i': i, 'n': name, 't': now - 90000, 'e': now - 3600, 'a': adopted, 'v': version})
+
+    def test_the_page_and_the_cli_list_it(self):
+        import contextlib
+        import io
+        from storageforge_index import cli, remotes
+        with mock.patch.object(remotes, 'online', side_effect=lambda addr: addr == remotes.address(2)), \
+                mock.patch.object(remotes, '_keys_dir', return_value=None):
+            nodes = {n['name']: n for n in remotes.overview(self.conn)['nodes']}
+            self.assertIn('Reinstall the remote node: its OpenSSH needs post-quantum key exchange (9.0+)', nodes['cabin']['reinstall'])
+            self.assertIn('its tunnel is down', nodes['cabin']['reinstall'])
+            self.assertIsNone(nodes['barn']['reinstall'], 'installed with the post-quantum script')
+            self.assertIsNone(nodes['shed']['reinstall'], 'an invitation that expired unused is no node to reinstall')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(cli, 'open_db', return_value=(self.db, self.conn)):
+                cli.main(['remote', 'list'])
+        lines = dict(line.split('\t', 1) for line in out.getvalue().splitlines())
+        self.assertTrue(lines['cabin'].endswith('\t' + remotes.REINSTALL))
+        self.assertNotIn('reinstall', lines['barn'])
+
+    def test_the_inventory_lists_it(self):
+        inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        self.assertEqual(inv['remote-tunnel']['status'], 'hybrid')
+        self.assertIn('takes post-quantum key exchange only', inv['remote-tunnel']['detail'])
+        self.assertIn('3 remote node(s), 1 installed with a script from before that', inv['remote-tunnel']['detail'])
+        self.assertEqual(inv['remote-tunnel:cabin']['status'], 'needs-action')
+        self.assertIn('reinstall the remote node', inv['remote-tunnel:cabin']['action'].lower())
+        self.assertNotIn('remote-tunnel:barn', inv)
+
+    def test_a_node_added_now_has_the_new_script(self):
+        from storageforge_index import remotes
+        self.conn.execute('DELETE FROM remote_nodes')
+        with mock.patch.object(remotes, 'Vault') as v, mock.patch.object(remotes, 'host_key_line', return_value='ssh-ed25519 AAAA t'), \
+                mock.patch.object(remotes, 'install_script', return_value='#!'), mock.patch.object(remotes, 'AuditLog'), \
+                mock.patch.object(remotes, 'sync'), mock.patch.object(remotes.deploy, 'ensure_keys', return_value=('a', 'b')), \
+                mock.patch.object(remotes.deploy, 'ensure_pq_key', return_value='c'):
+            v.return_value.unlock.return_value.__enter__.return_value.list_keys.return_value = [{'name': remotes.SCAN_KEY}]
+            remotes.add(self.db, self.conn, 'cabin', 'forge.example.com:2222', 'gabe')
+        self.assertEqual(self.conn.scalar('SELECT script_version FROM remote_nodes'), remotes.SCRIPT_VERSION)
 
 
 if __name__ == '__main__':

@@ -40,6 +40,11 @@ ENDPOINT_KEY = 'remote.endpoint'
 INVITE_SECONDS = 24 * 3600
 MAX_NODE_ID = 65535      # all of 127.77.x.y: ids are never reused, and one more would share node 1's address
 NAME_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+# The install script a node is given now: 2 makes its tunnel ask for post-quantum key exchange and refuses an OpenSSH without it.
+# The tunnel's sshd (docker/tunnel/sshd_config) takes nothing else, so a node installed before (NULL) whose OpenSSH does not offer it
+# first loses its tunnel, and is listed with REINSTALL until it is installed again.
+SCRIPT_VERSION = 2
+REINSTALL = 'reinstall the remote node: its OpenSSH needs post-quantum key exchange (9.0+)'
 ENDPOINT_RE = re.compile(r'(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]{2,45}\])(?::(?P<port>[0-9]{1,5}))?')
 
 
@@ -77,7 +82,7 @@ def parse_endpoint(text) -> tuple[str, int]:
 
 
 def _rows(conn: Conn, where: str = 'revoked_at IS NULL', params: dict | None = None) -> list[dict]:
-    return conn.dicts(f"""SELECT node_id AS id, name, public_key, created_at, created_by, expires_at, adopted_at, revoked_at
+    return conn.dicts(f"""SELECT node_id AS id, name, public_key, created_at, created_by, expires_at, adopted_at, revoked_at, script_version
                            FROM remote_nodes WHERE {where} ORDER BY node_id""", params or {})
 
 
@@ -142,8 +147,21 @@ def overview(conn: Conn) -> dict:
         nodes.append({'id': n['id'], 'name': n['name'], 'address': addr, 'host': host, 'online': up, 'created_at': n['created_at'],
                       'expires_at': None if n['adopted_at'] else n['expires_at'], 'adopted_at': n['adopted_at'],
                       'state': 'expired' if expired else 'ready' if n['adopted_at'] and up else 'offline' if n['adopted_at']
-                      else 'connected' if up else 'waiting'})
+                      else 'connected' if up else 'waiting', 'reinstall': reinstall(n, up)})
     return {'nodes': nodes, 'endpoint': get_setting(conn, ENDPOINT_KEY) or '', 'tunnel': bool(_keys_dir())}
+
+
+def reinstall(n: dict, up: bool | None = None) -> str | None:
+    """What to do about a node installed with a script from before SCRIPT_VERSION, or None. up: whether its tunnel is up now (None:
+    not asked)."""
+    if (n.get('script_version') or 0) >= SCRIPT_VERSION or (not n['adopted_at'] and n['expires_at'] <= time.time()):
+        return None
+    state = {True: ' Its tunnel is up, so its OpenSSH offers post-quantum key exchange today, but its install script is from before the '
+                   'tunnel required it.',
+             False: ' Its install script is from before the tunnel took post-quantum key exchange only, and its tunnel is down.',
+             None: ' Its install script is from before the tunnel took post-quantum key exchange only.'}[bool(up) if up is not None else None]
+    return (f'{REINSTALL[0].upper()}{REINSTALL[1:]}.{state} Upgrade OpenSSH on it where it is older than 9.0, then revoke it, add it '
+            'again and run the new script there.')
 
 
 INSTALL = r"""#!/usr/bin/env bash
@@ -293,9 +311,9 @@ def add(db, conn: Conn, name: str, endpoint: str | None, actor: str) -> dict:
         if not any(x['name'] == SCAN_KEY for x in v.list_keys()):
             v.generate_key(SCAN_KEY, comment='remote node scans')
         scan_pub = v.public_key(SCAN_KEY)
-        node_id = conn.scalar("""INSERT INTO remote_nodes (name, public_key, created_at, created_by, expires_at)
-                                 VALUES (:n, :k, :t, :a, :e) RETURNING node_id""",
-                              {'n': name, 'k': public, 't': now, 'a': actor, 'e': expires})
+        node_id = conn.scalar("""INSERT INTO remote_nodes (name, public_key, created_at, created_by, expires_at, script_version)
+                                 VALUES (:n, :k, :t, :a, :e, :v) RETURNING node_id""",
+                              {'n': name, 'k': public, 't': now, 'a': actor, 'e': expires, 'v': SCRIPT_VERSION})
         v.bind(SCAN_KEY, address(node_id), SCAN_USER, LISTEN_PORT, actions='scan', priority=50)
         AuditLog(db, conn, v.audit_key).append(actor, 'remote.add', 'ok', name, None, {'address': address(node_id)})
     set_setting(conn, ENDPOINT_KEY, text, actor)
