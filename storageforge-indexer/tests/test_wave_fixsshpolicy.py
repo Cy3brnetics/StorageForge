@@ -544,7 +544,8 @@ class NoHop(Db):
     connection that reads ~/.ssh/config turns off the hops a config there adds. Checked against what the real ssh makes of the options."""
 
     FORMS = ['ProxyJump=bastion', 'proxyjump bastion', ' ProxyJump = bastion', '"ProxyJump" bastion', 'Proxy"Jump" bastion',
-             '=ProxyJump bastion', 'ProxyJump\tbastion', 'PROXYCOMMAND=nc %h %p', 'ProxyCommand nc %h %p', 'ProxyJump=a@b:2,c']
+             '=ProxyJump bastion', 'ProxyJump\tbastion', 'PROXYCOMMAND=nc %h %p', 'ProxyCommand nc %h %p', 'ProxyJump=a@b:2,c',
+             '\nProxyJump x@y', '\rProxyCommand nc', '\r\n ProxyJump x', '\t=ProxyJump x', 'ProxyJump\nx']
     FINE = ['ProxyUseFdpass=no', 'Port=2', 'User=proxyjump', 'StrictHostKeyChecking=accept-new', 'SetEnv X=ProxyJump']
 
     def setUp(self):

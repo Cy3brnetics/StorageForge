@@ -119,9 +119,9 @@ NO_HOP = ['-o', 'ProxyJump=none', '-o', 'ProxyCommand=none']
 
 
 def hop_refused(opt) -> str | None:
-    """Why an -o option is refused, or None. ssh reads the keyword case-insensitively, before '=' or a space, with quotes
-    anywhere in it and leading '=' or spaces dropped, so this reads it the same way."""
-    word = re.match(r'[^\s=]*', str(opt).replace('"', '').lstrip(' \t=')).group(0).lower()
+    """Why an -o option is refused, or None. ssh reads the keyword case-insensitively, before '=' or whitespace, with quotes
+    anywhere in it and a leading '=' or whitespace dropped (its WHITESPACE: space, tab, CR and LF), so this reads it the same way."""
+    word = re.match(r'[^\s=]*', str(opt).replace('"', '').lstrip(' \t\r\n=')).group(0).lower()
     if word not in HOP_KEYWORDS:
         return None
     name = 'ProxyJump' if word == 'proxyjump' else 'ProxyCommand'
