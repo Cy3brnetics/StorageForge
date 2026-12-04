@@ -161,6 +161,46 @@ class OneGrammar(unittest.TestCase):
         self.assertIn(sfnet._PULL_MLDSA.strip(), script)
 
 
+class SignersLines(unittest.TestCase):
+    """sig-1, downgrade-5: a signers line ssh-keygen would skip is refused, so a mistyped ML-DSA line can never make the ML-DSA
+    signature optional (the vectors signers-type-* run the same through the agent); the SSH lines ssh-keygen reads still pass."""
+
+    def setUp(self):
+        ed, _, pq, _ = wpq.fixed_keys()
+        self.ed_line = wpq.signers_text(ed).strip()
+        self.ed_key = self.ed_line.split()[-1]
+        self.b64 = base64.b64encode(wpq.pq_raw(pq)).decode()
+
+    def parse(self, line: str):
+        return pqsign.parse_signers(self.ed_line + '\n' + line + '\n')
+
+    def test_a_line_ssh_keygen_would_skip_is_refused(self):
+        for name, line in (('glued', f'storageforge namespaces="ns" mldsa87{self.b64}'),
+                           ('type left out', f'storageforge namespaces="ns" {self.b64}'),
+                           ('quoted type', f'storageforge namespaces="ns" "mldsa87" {self.b64}'),
+                           ('dilithium5', f'storageforge namespaces="ns" dilithium5 {self.b64}'),
+                           ('ML-DSA key under ssh-ed25519', f'storageforge namespaces="ns" ssh-ed25519 {self.b64}'),
+                           ('glued, upper case', f'storageforge namespaces="ns" ML-DSA-87{self.b64[:60]}'),
+                           ('unknown type, short key', f'storageforge namespaces="ns" dilithium5 {self.ed_key}'),
+                           ('no type, short key', f'storageforge namespaces="ns" {self.ed_key}'),
+                           ('no key', 'storageforge namespaces="ns" ssh-ed25519')):
+            with self.subTest(name), self.assertRaisesRegex(pqsign.PQSignError, 'signers line 2'):
+                self.parse(line)
+
+    def test_ssh_lines_ssh_keygen_reads_still_pass(self):
+        for line in (f'storageforge cert-authority,namespaces="ns" ssh-ed25519 {self.ed_key}',
+                     f'storageforge ssh-ed25519 {self.ed_key}',
+                     f'a,b namespaces="ns" ecdsa-sha2-nistp256 {self.ed_key} a comment',
+                     f'storageforge namespaces="ns" ssh-ed25519 {self.ed_key} beside its mldsa87 twin',
+                     f'storageforge namespaces="ns-mldsa" ssh-ed25519 {self.ed_key}'):
+            with self.subTest(line):
+                got = self.parse(line)
+                self.assertEqual(got.mldsa, [])
+                self.assertIn(line, got.ssh)
+        got = self.parse(f'storageforge namespaces="ns" mldsa87 {self.b64} its comment')
+        self.assertEqual(len(got.mldsa), 1)
+
+
 class Principals(unittest.TestCase):
     """sig-5: the ML-DSA half takes any mldsa87 signer of the namespace, as the rule and the agent do; the SSH half keeps its principal."""
 

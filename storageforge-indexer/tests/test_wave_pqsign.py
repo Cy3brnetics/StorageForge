@@ -131,7 +131,12 @@ def signers_cases(ed, pq, ssh_part: str) -> list[tuple]:
              ('signers-key-type-ml-dsa-87', f'storageforge namespaces="{NS}" ML-DSA-87 {b64}'),
              ('signers-key-type-mldsa-87', f'storageforge namespaces="{NS}" mldsa-87 {b64}'),
              ('signers-key-type-mldsa65', f'storageforge namespaces="{NS}" mldsa65 {b64}'),
-             ('signers-namespace-upper-case', f'storageforge namespaces="Storageforge-Test" mldsa87 {b64}')]
+             ('signers-namespace-upper-case', f'storageforge namespaces="Storageforge-Test" mldsa87 {b64}'),
+             ('signers-type-glued-to-key', f'storageforge namespaces="{NS}" mldsa87{b64}'),
+             ('signers-type-missing', f'storageforge namespaces="{NS}" {b64}'),
+             ('signers-type-quoted', f'storageforge namespaces="{NS}" "mldsa87" {b64}'),
+             ('signers-type-dilithium5', f'storageforge namespaces="{NS}" dilithium5 {b64}'),
+             ('signers-ed25519-type-mldsa-key', f'storageforge namespaces="{NS}" ssh-ed25519 {b64}')]
     out = [(name, ed_only + line + '\n', ssh_part, 'refuse', 'an mldsa87 line written wrong refuses the whole file') for name, line in wrong]
     out.append(('signers-comment-names-mldsa', ed_only.rstrip('\n') + ' the release key, beside its mldsa87 twin\n', ssh_part, 'accept',
                 'a comment after the key is not read'))

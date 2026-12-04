@@ -44,6 +44,11 @@
   "signers-key-type-mldsa-87",
   "signers-key-type-mldsa65",
   "signers-namespace-upper-case",
+  "signers-type-glued-to-key",
+  "signers-type-missing",
+  "signers-type-quoted",
+  "signers-type-dilithium5",
+  "signers-ed25519-type-mldsa-key",
   "signers-comment-names-mldsa"
  ]
 }

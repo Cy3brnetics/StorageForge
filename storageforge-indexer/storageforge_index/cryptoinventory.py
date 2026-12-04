@@ -510,7 +510,9 @@ ACCOUNTED = {
     'storageforge_index/pkglist.py': {'pgp': 'upstream-signatures'},
     'storageforge_index/pqpolicy.py': {'x25519': 'ssh-kex-policy', 'curve25519': 'ssh-kex-policy', 'ecdh': 'ssh-kex-policy', 'nist-curve': 'ssh-kex-policy',
                                        'dh': 'ssh-kex-policy'},
-    'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing')},
+    # pqsign.SSH_KEY_TYPES names the ECDSA and RSA key types ssh-keygen reads in a signers file: an operator's signers (toolbox)
+    'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing'), 'ecdsa': 'toolbox-operator-signers',
+                                     'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-policy'},
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},

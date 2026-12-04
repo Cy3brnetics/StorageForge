@@ -296,13 +296,42 @@ class Signers:
         return [s for s in self.mldsa if namespace in s.namespaces]
 
 
+# The key types ssh-keygen 10 reads in an allowed-signers file (`ssh -Q key`). A line whose key type is none of these and is not
+# mldsa87 is refused: ssh-keygen would skip it, and a skipped line can be an ML-DSA key written wrong (mldsa87 glued to its key, left
+# out, quoted, called dilithium5), which would make a required signature optional.
+SSH_KEY_TYPES = frozenset({
+    'ssh-ed25519', 'ssh-ed25519-cert-v01@openssh.com', 'sk-ssh-ed25519@openssh.com', 'sk-ssh-ed25519-cert-v01@openssh.com',
+    'ssh-mldsa44-ed25519', 'ssh-mldsa44-ed25519-cert',
+    'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp256-cert-v01@openssh.com', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp384-cert-v01@openssh.com',
+    'ecdsa-sha2-nistp521', 'ecdsa-sha2-nistp521-cert-v01@openssh.com',
+    'sk-ecdsa-sha2-nistp256@openssh.com', 'sk-ecdsa-sha2-nistp256-cert-v01@openssh.com',
+    'ssh-rsa', 'ssh-rsa-cert-v01@openssh.com'})
+
+
+def _is_mldsa_key(word: str) -> bool:
+    """Whether a word is base64 of exactly an ML-DSA-87 public key, whatever key type stands before it."""
+    if len(word) < PUBLIC_LEN or not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', word):
+        return False
+    try:
+        return len(base64.b64decode(word, validate=True)) == PUBLIC_LEN
+    except (binascii.Error, ValueError):
+        return False
+
+
+def _key_type_at(words: list[str]) -> int:
+    """Where the key type of a signers line stands: after the principals, or after the principals and the options, as ssh-keygen
+    reads it."""
+    return 1 if len(words) > 1 and (words[1] in SSH_KEY_TYPES or words[1] == KIND) else 2
+
+
 def _names_mldsa(words: list[str]) -> bool:
-    """Whether a signers line names an ML-DSA key anywhere before its key: a word that reads mldsa... once upper case, - and _ are
-    taken out (mldsa87, MLDSA87, ML-DSA-87, mldsa-87, mldsa65). The key is the first long base64 word; a comment after it is not read."""
-    for w in words[1:]:
-        if len(w) >= 40 and re.fullmatch(r'[A-Za-z0-9+/]+=*', w):
-            return False
-        if re.sub(r'[-_]', '', w.lower()).startswith('mldsa'):
+    """Whether a signers line names an ML-DSA key: before its SSH key type, a word that reads mldsa... anywhere once lower case,
+    - and _ are taken out (mldsa87, MLDSA87, ML-DSA-87, mldsa65, mldsa87 glued to its key), or a key that is an ML-DSA-87 public
+    key, there or right after the SSH key type. The comment after an SSH key is not read."""
+    for i, w in enumerate(words[1:], 1):
+        if w in SSH_KEY_TYPES:
+            return i + 1 < len(words) and _is_mldsa_key(words[i + 1])
+        if 'mldsa' in re.sub(r'[-_]', '', w.lower()) or _is_mldsa_key(w):
             return True
     return False
 
@@ -310,8 +339,10 @@ def _names_mldsa(words: list[str]) -> bool:
 def parse_signers(text: str) -> Signers:
     """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines. A line that names an ML-DSA key and is not exactly
     `principal namespaces="..." mldsa87 KEY [comment]` is refused, never handed to ssh-keygen (which would skip it): an option before
-    the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So a typo can never quietly turn a required ML-DSA signature
-    into an optional one, and the agent's parser (agent/src/sig.rs) refuses the same files."""
+    the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So is any line whose key type is neither mldsa87 nor one
+    ssh-keygen reads (SSH_KEY_TYPES), or that has no key: mldsa87 glued to its key, left out, quoted, called dilithium5. So a typo can
+    never quietly turn a required ML-DSA signature into an optional one, and the agent's parser (agent/src/sig.rs), which reads only
+    ssh-ed25519 and mldsa87 lines, refuses every file Python refuses."""
     ssh, pq = [], []
     for no, line in enumerate(str(text or '').splitlines(), 1):
         s = line.strip()
@@ -319,7 +350,11 @@ def parse_signers(text: str) -> Signers:
             continue
         # Quoted options are read as one word, so that namespaces="a b" cannot move the key type out of its place.
         words = re.sub(r'"[^"]*"', '""', s).split()
+        at = _key_type_at(words)
         if not _names_mldsa(words):
+            if len(words) < at + 2 or words[at] not in SSH_KEY_TYPES:
+                raise PQSignError(f'signers line {no}: its key type is neither mldsa87 nor one ssh-keygen reads, or it has no key '
+                                  '(a line ssh-keygen would skip is refused, so a mistyped ML-DSA line cannot make its signature optional)')
             ssh.append(s + '\n')
             continue
         m = _SIGNER_RE.fullmatch(s)
