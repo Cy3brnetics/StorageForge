@@ -254,6 +254,23 @@ def plain_address(value) -> str:
     return canon_address(a)
 
 
+_PORTED = re.compile(r'\[([^\]]*)\](?::[0-9]{1,5})?|([^:\[\]]*):[0-9]{1,5}')     # [fd00::5]:22, [fd00::5], 10.0.0.5:22, nas.lan:22
+
+
+def stored_form(value) -> str | None:
+    """The one form of an address exception as it was stored, what plain_address would have granted for it, with a port it was stored
+    with left out (10.0.0.5:22, nas.lan:22, [fd00::5]:22, 0x0a.0.0.5, NAS.lan. are 10.0.0.5, nas.lan, fd00::5, 10.0.0.5, nas.lan): the
+    forms plain_address refuses, which a build from before addresses had one form took. None when it is no one address at all."""
+    a = str(value or '').strip()
+    if m := _PORTED.fullmatch(a):
+        a = m.group(1) if m.group(1) is not None else m.group(2)
+    one = canon_address(a)
+    try:
+        return one if one and plain_address(one) == one and SUBJECT_RE.fullmatch(one) else None
+    except ValueError:
+        return None
+
+
 def _label(t: str, s: str) -> str:
     return f'{t} {s}'
 
@@ -353,18 +370,20 @@ def revoke(conn, subject_type: str, subject: str) -> dict | None:
 
 
 def _old_spellings(conn, address: str) -> list[dict]:
-    """The address exceptions stored before addresses had one form (printer.lan., ::ffff:a00:14, fd00:0:0::7, 0x0a.0.0.5) whose one form
-    is address. None of them matches a destination: exception_of compares the one form."""
+    """The address exceptions stored before addresses had one form (printer.lan., ::ffff:a00:14, fd00:0:0::7, 0x0a.0.0.5, 10.0.0.5:22) whose
+    one form is address. None of them matches a destination: exception_of compares the one form."""
     rows = conn.dicts("""SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k AND subject_type = 'address' ORDER BY exception_id""", {'k': KIND})
-    return [r for r in rows if r['subject'].lower() != address.lower() and canon_address(r['subject']) == address]
+    return [r for r in rows if r['subject'].lower() != address.lower() and stored_form(r['subject']) == address]
 
 
 def exceptions(conn, now: int | None = None, include_expired: bool = True) -> list[dict]:
     """Every exception, each with expired, shared_with (the machines at its address that have none, so its address cannot widen a
     script that reaches it by that address alone: SF_KEX_PREFER's lookups, a restore test, rclone), orphan (its host or device is gone:
-    remove it before a new machine of that name is reached under it) and regrant (an address exception stored in a spelling from before
-    addresses had one form: it matches nothing, and is the one form to grant it to again, which replaces it; else None)."""
+    remove it before a new machine of that name is reached under it), and for an address exception stored in a spelling from before
+    addresses had one form (a port in it, 0x0a.0.0.5, nas.lan.), which matches nothing: no_effect, regrant (the one form to grant it to
+    again, which replaces it; None when there is none, or when a known machine is reached there, which grant refuses: that machine takes
+    one by name) and reached (the labels of those machines, which the web shows only to an account that may see them)."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k ORDER BY subject_type, subject""", {'k': KIND})
@@ -372,16 +391,38 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
         r['expired'] = r['expires_at'] is not None and r['expires_at'] <= now
     rows = [r for r in rows if include_expired or not r['expired']]
     for r in rows:
-        r['shared_with'] = [] if r['expired'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
         r['orphan'] = False
-        one = canon_address(r['subject']) if r['subject_type'] == 'address' else r['subject'].lower()
-        r['regrant'] = one if one != r['subject'].lower() and SUBJECT_RE.fullmatch(one) else None
+        one = stored_form(r['subject']) if r['subject_type'] == 'address' else r['subject'].lower()
+        r['no_effect'] = one != r['subject'].lower()
+        r['reached'] = [_label(t, s) for t, s in subjects_of(conn, one) if t != 'address'] if r['no_effect'] and one else []
+        own = bool(r['no_effect'] and one and not r['reached'] and exception_of(conn, 'address', one, now=now))
+        r['regrant'] = one if r['no_effect'] and not r['reached'] and not own else None
+        r['advice'] = _no_effect_advice(one, r['reached'], own) if r['no_effect'] else None
+        r['shared_with'] = [] if r['expired'] or r['no_effect'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
         if r['subject_type'] in ('host', 'device') and not r['expired']:       # left behind, and not yet ended (migration 089 ends those)
             try:
                 known_subject(conn, r['subject_type'], r['subject'])
             except ValueError:
                 r['orphan'] = True
     return rows
+
+
+def _no_effect_advice(one: str | None, reached: list, own: bool) -> list[str]:
+    """[why, what to do] for an address exception stored in a form that matches nothing: what the crypto inventory, `crypto exceptions`
+    and the policy card say of it. It never points at what grant refuses: an address a known machine is reached at takes no exception,
+    the machine takes one by name."""
+    why = 'It is written in a form no destination is matched against any more, so it has no effect'
+    if not one:
+        return [f'{why}, and it is no one address.', 'Remove it, and grant the exception to one plain address, or to the machine by name, '
+                'if it should go on.']
+    if reached:
+        who = ' and '.join(reached)
+        return [f'{why}: {one} is where {who} {"is" if len(reached) == 1 else "are"} reached, which {"its" if len(reached) == 1 else "their"} '
+                'own exception decides, or the policy where there is none.', f'Remove it, and grant {who} an exception by name if it should go on.']
+    if own:
+        return [f'{why}: {one} has an exception of its own, written in its one form, which decides.', 'Remove it.']
+    return [f'{why}: the address is {one}, which the policy alone decides (post-quantum only under strict).',
+            f'Grant the exception again to {one} (which replaces this one), or remove it.']
 
 
 def exception_of(conn, subject_type: str, subject: str, now: int | None = None) -> dict | None:
@@ -645,6 +686,8 @@ def prefer_entries(conn) -> list[tuple[str, int | None]]:
         return [('*', None)]
     names = []
     for ex in exceptions(conn, include_expired=False):
+        if ex['no_effect']:     # a port in it, or another spelling from before addresses had one form: it matches nothing, so it stays out
+            continue
         names.append(ex['subject'])
         try:
             if ex['subject_type'] == 'host':

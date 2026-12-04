@@ -333,11 +333,14 @@ def _ssh(conn, seen=None) -> list[dict]:
                   'address alone (a restore test\'s repository, an rclone remote, a --host run, a git sync remote or a change plan\'s send) '
                   'stays post-quantum only. A job, move plan, task or share names the host, and uses the exception.' if ex.get('shared_with') else '')
         granted = f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
-        if one := ex.get('regrant'):        # stored as typed before addresses had one form: it allows nothing, and must not look as if it did
+        if ex.get('no_effect'):     # stored as typed before addresses had one form: it allows nothing, and must not look as if it did
+            why, action = ex['advice']
+            # where a known machine is reached at its one form, the row goes with that machine too, so the web hides it as it hides the machine
+            there = [x.split(' ', 1) for x in ex.get('reached') or []]
+            hosts, devices = [n for t, n in there if t == 'host'], [n for t, n in there if t == 'device']
             out.append(row(f'ssh-kex-exception:{who}:{ex["subject"]}', 'SSH', f'{who} {ex["subject"]}: key exchange exception', 'none (no effect)',
-                           'needs-action', f'{granted} It is written in a form no destination is matched against any more, so it has no effect: the address '
-                           f'is {one}, which stays post-quantum only.',
-                           f'Grant the exception again to {one} (which replaces this one), or remove it.', **{who: ex['subject']}))
+                           'needs-action', f'{granted} {why}', action, **{who: ex['subject']},
+                           host=hosts[0] if len(hosts) == 1 else None, hosts=hosts if len(hosts) > 1 else None, device=devices[0] if devices else None))
             continue
         out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
                        f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
@@ -416,15 +419,16 @@ def _remote_tunnel(conn) -> list[dict]:
     except Exception:
         nodes = []
     old = [(n, why) for n in nodes if (why := remotes.reinstall(n))]
-    said = (f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
-            f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')
+    # no count of the nodes here: this row has no machine on it and is shown to every security.view account, and the nodes are hosts,
+    # shown only with hosts.view (each node installed before has its own row, which the web filters)
+    said = ('The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
+            'A remote node installed with a script from before that has a row of its own.')
     got = _tunnel_offer()
     classical = [k for k in (got or {}).get('offered') or [] if k not in pqpolicy.PQ_KEX and not pqpolicy.PSEUDO_KEX.match(k)]
     if got and classical:
         out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ('classical too: ' if got['pq'] else 'classical only: ') + ', '.join(classical[:4]),
                    'needs-action', f'The running tunnel sshd offers {", ".join(got["offered"][:8])}: its image was built before the tunnel took '
-                   f'post-quantum key exchange only, so every remote node may still reach it with classical key exchange. {len(nodes)} remote '
-                   f'node(s), {len(old)} installed with a script from before that.', TUNNEL_REBUILD)]
+                   'post-quantum key exchange only, so every remote node may still reach it with classical key exchange.', TUNNEL_REBUILD)]
     else:
         seen = ('' if got is None else f' The running tunnel offers {", ".join(got["pq"])}.' if got['pq'] and not got['error'] else
                 f' The running tunnel could not be read just now ({got["error"] or "it offered no key exchange"}): this is what its image is built to take.')

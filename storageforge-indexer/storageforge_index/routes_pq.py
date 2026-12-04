@@ -3,7 +3,8 @@ the hosts in it are shown only to those who also hold hosts.view, and the device
 those who hold devices.view, as one host's or device's line takes hosts.view or devices.view, as its page does. Changing the policy takes
 settings.manage, a fresh password and, for those who enrolled one, a touch on a hardware key; granting or removing an exception, and
 acknowledging what is stale on a host, take the same and the view of the machine they are about (hosts.view, devices.view). Each is in the
-audit log with its reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. Check
+audit log with its reason. Check now takes scans.run and the view of the machine it checks, as its answer is that machine's state; it
+opens a TCP connection to the machine's SSH port and reads its key exchange offer: it never logs in. Check
 all runs in the background, PROBE_ALL_POOL at a time and one at a time per server, and the page reads its progress and results from
 GET /api/crypto/ssh. The crypto inventory (cryptoinventory.py) takes security.view, as the policy does, and shows its rows about hosts and
 devices on the same terms: it reads what is recorded and opens no connection to a host. The command line and internal callers keep
@@ -13,7 +14,7 @@ from __future__ import annotations
 import threading
 import time
 
-from flask import jsonify, request
+from flask import abort, jsonify, request
 from flask_login import current_user, login_required
 
 from . import cryptoinventory, errlog, pqpolicy, pqtls
@@ -46,7 +47,9 @@ def visible(o: dict, perms) -> dict:
     o = dict(o)
     o['subjects'] = [x | {'shared': names(x.get('shared'), hide), 'shared_with': names(x.get('shared_with'), hide)}
                      for x in o['subjects'] if x['subject_type'] not in hide]
-    o['exceptions'] = [x | {'shared_with': names(x.get('shared_with'), hide)} for x in o['exceptions'] if x['subject_type'] not in hide]
+    # an address exception in an old spelling whose one form is where a machine is reached (reached) goes with that machine too
+    o['exceptions'] = [x | {'shared_with': names(x.get('shared_with'), hide)} for x in o['exceptions']
+                       if x['subject_type'] not in hide and names(x.get('reached'), hide) == (x.get('reached') or [])]
     if 'device' in hide:
         o['unmatched'] = []
     return o
@@ -70,6 +73,15 @@ def visible_inventory(inv: dict, perms) -> dict:
         return not (('host' in hide and (r.get('host') or r.get('address') or r.get('hosts'))) or ('device' in hide and r.get('device')))
     sections = [s | {'rows': [r for r in s['rows'] if shown(r)]} for s in inv['sections']]
     return inv | {'sections': sections, 'summary': cryptoinventory.summary(sections)}
+
+
+def need_view(t: str, doing: str) -> None:
+    """A 403 that says which view an account lacks for a kind of machine (SEES), rather than need()'s 'may not do this'."""
+    perm = SEES[t]
+    if perm not in current_user.permissions:
+        what = {'host': 'a host', 'address': 'the address of a host not scanned yet', 'device': 'a network device'}[t]
+        abort(403, description=f'{doing} {what} takes {perm}, which your account ({current_user.role}) does not have: ask an admin '
+                               f'for a role with {perm}')
 
 
 def device_named(c, host: str, dest: str) -> bool:
@@ -139,7 +151,7 @@ def register(web, ctx):
     def api_crypto_ssh_grant():
         body = json_body()
         t = subject_type(body.get('type'))
-        need(SEES[t])          # an exception is for a machine the account may see: 'not a known device' would list them otherwise
+        need_view(t, 'An exception for')    # an exception is for a machine the account may see: 'not a known device' would list them otherwise
         hide = hidden(current_user.permissions)
         ex = pqpolicy.grant(conn(), t, body.get('subject'), body.get('reason'), actor(), body.get('days'), hide=hide)
         core.audit(conn(), actor(), 'crypto.ssh_kex.exception', 'ok', ex['subject'] if t == 'host' else None,
@@ -152,7 +164,7 @@ def register(web, ctx):
     @step_up
     def api_crypto_ssh_revoke(kind, name):
         t = subject_type(kind)
-        need(SEES[t])
+        need_view(t, 'Removing the exception of')
         gone = pqpolicy.revoke(conn(), t, name)
         if not gone:
             return jsonify(error=f'{name[:80]} has no key exchange exception'), 404
@@ -241,9 +253,8 @@ def register(web, ctx):
                 raise
             return jsonify(started=True, probe_all=dict(state)), 202
         t = probe_type(body.get('type'))
-        if t == 'device':
-            need('devices.view')
+        need_view(t, 'Checking')        # its answer is the machine's state, as its GET route, which takes the same view, answers it
         got = pqpolicy.probe_subject(conn(), t, str(body.get('subject') or ''))
         core.audit(conn(), actor(), 'crypto.ssh_kex.probe', 'ok', got['subject'] if t == 'host' else None,
                    {'type': t, 'subject': got['subject'], 'pq': (got.get('offer') or {}).get('pq') or [], 'error': got['probe'].get('error')})
-        return jsonify(got)
+        return jsonify(visible_state(got, current_user.permissions))

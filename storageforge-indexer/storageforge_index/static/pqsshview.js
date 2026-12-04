@@ -79,7 +79,7 @@ function pqKexLine(type, name) {
     const line = pqT('p', pqLineText(st), `${pqLineClass(st)} small`);
     const acts = sfNode('div', { class: 'row wrap' });
     const out = pqT('span', note || '', 'muted small');
-    if (pqCan('scans.run') && (type === 'host' || pqCan('devices.view'))) {
+    if (pqCan('scans.run') && pqCan(type === 'host' ? 'hosts.view' : 'devices.view')) {
       acts.append(pqBtn('Check now', async () => {
         out.textContent = 'Checking…';
         try {
@@ -125,7 +125,7 @@ async function pqPolicyCard(reload) {
     sfNode('td', {}, ex.subject_type), sfNode('td', {}, sfNode('code', {}, ex.subject)),
     sfNode('td', {}, ex.reason, ex.shared_with && ex.shared_with.length ? pqT('div', pqSharedText(ex.shared_with), 'st-warn small') : '',
       ex.orphan ? pqT('div', `No ${ex.subject_type} of this name is known any more: remove it, or a new machine of that name is reached under it.`, 'st-failed small') : '',
-      ex.regrant ? pqT('div', `No effect: written in a form no address is matched against any more. Grant it again as ${ex.regrant} (which replaces this one), or remove it.`, 'st-failed small') : ''),
+      ex.no_effect && ex.advice ? pqT('div', ex.advice.join(' '), 'st-failed small') : ''),
     sfNode('td', {}, `${ex.granted_by}, ${pqDay(ex.granted_at)}`),
     sfNode('td', ex.expired ? { class: 'st-failed' } : {}, ex.expires_at ? `${ex.expired ? 'expired ' : ''}${pqDay(ex.expires_at)}` : 'no expiry'),
     sfNode('td', {}, manage ? pqBtn('Remove', async () => {
@@ -158,12 +158,15 @@ async function pqPolicyCard(reload) {
     } catch (err) { fail(err); }
   }) : null;
   let add = null;
-  if (manage) {
-    const type = sfNode('select', { 'aria-label': 'Kind' }, new Option('Host', 'host'), new Option('Network device', 'device'),
-      new Option('Address of a host not scanned yet', 'address'));
-    const name = sfNode('input', { type: 'text', placeholder: 'host or device name, or an IP or DNS name', 'aria-label': 'Host or device name, or address' });
+  /* Only the kinds this account may see (the route refuses the others): a host or an address with hosts.view, a device with devices.view. */
+  const kinds = [pqCan('hosts.view') && new Option('Host', 'host'), pqCan('devices.view') && new Option('Network device', 'device'),
+    pqCan('hosts.view') && new Option('Address of a host not scanned yet', 'address')].filter(Boolean);
+  if (manage && kinds.length) {
+    const type = sfNode('select', { 'aria-label': 'Kind' }, ...kinds);
+    const hint = pqCan('hosts.view') ? (pqCan('devices.view') ? 'host or device name, or an IP or DNS name' : 'host name, or an IP or DNS name') : 'device name';
+    const name = sfNode('input', { type: 'text', placeholder: hint, 'aria-label': 'Name or address' });
     add = sfNode('div', { class: 'row wrap' }, type, name, pqBtn('Grant exception…', () => {
-      if (!name.value.trim()) { fail(new Error('name a host or device, or give an address')); return; }
+      if (!name.value.trim()) { fail(new Error(`give a ${hint}`)); return; }
       add.after(pqGrantForm(type.value, name.value.trim(), again));
     }, 'btn sm'));
   }

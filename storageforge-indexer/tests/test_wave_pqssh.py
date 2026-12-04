@@ -1350,7 +1350,7 @@ class Page(unittest.TestCase):
         """
         answers = {'/api/crypto/ssh': overview, 'PUT /api/crypto/ssh/policy': [{'__error': 'touch your security key first', 'status': 403, 'body': {'webauthn': True}}, {'policy': 'prefer'}],
                    '/api/security/webauthn/assert/begin': {'challenge': 'AAAA', 'allowCredentials': [{'id': 'AQID', 'type': 'public-key'}]}}
-        got = run_page(['security.view', 'settings.manage'], answers, scenario)
+        got = run_page(['security.view', 'settings.manage', 'hosts.view', 'devices.view'], answers, scenario)
         self.assertIn('1 post-quantum · 2 classical only: refused (no exception)', got['text'])
         self.assertIn('RouterOS 7', got['text'])
         self.assertEqual(got['buttons'], ['Save policy', 'Remove', 'Grant exception…'])
