@@ -86,6 +86,7 @@ MEDIUM = {
     'test_wave_pqnet.LinkPsk',          # the link program, in bash, against a stand-in wg and ip
     'test_wave_pqnet.DevicePsk',        # the app, a vault and the Toolbox catalog per test
     'test_wave_fixnet.TlsHeadersTrusted',   # the app and its sign-in per test, as test_wave_pqnet.Visible
+    'test_wave_devicesecrets.RealSshd',     # an sshd on 127.0.0.1 per class: the command each exec request carried, with every process's command line watched
     'test_wave_pg.RealPg',           # pg_dump, pg_restore and psql against the STORAGEFORGE_TEST_PG server: a restore takes it seconds
     'test_wave_pg.RealPgSite',       # archive and reset of a site there, each with a restore of the archive's dump
     'test_wave_platform.PbsActions',     # the platform action steps against apifake's real TLS server, a certificate made by openssl per test

@@ -496,9 +496,37 @@ class TelnetTransport(CliSession):
 
 
 # ── SSH, one command at a time ──────────────────────────────────────
+def config_line(command: str) -> str:
+    """A device command as the RemoteCommand of an ssh_config file, which is how it reaches the device without being a word of ssh's
+    command line (a change's line can hold a WireGuard key, and any local user can read /proc/<pid>/cmdline). ssh takes the rest of
+    that line as it is, less blanks at either end and a leading '=', and expands % tokens, so % is doubled. It does check the line's
+    quotes first, by its argv_split rules (a backslash escapes a quote, a backslash, or a blank outside quotes), and refuses a file
+    whose quotes do not pair: such a command is refused here, in words, rather than by ssh."""
+    check_command(command)
+    line = command.strip(' ')
+    if line.startswith('='):
+        raise ValueError('a device command does not start with =')
+    quote, i = None, 0
+    while i < len(line):
+        c = line[i]
+        if c == '\\' and i + 1 < len(line) and (line[i + 1] in '\'"\\' or (quote is None and line[i + 1] == ' ')):
+            i += 2
+            continue
+        if quote is None and c in '"\'':
+            quote = c
+        elif c == quote:
+            quote = None
+        i += 1
+    if quote:
+        raise ValueError(f'a device command whose {quote} quotes do not pair cannot be sent: close the quote, or escape it with a backslash')
+    return line.replace('%', '%%')
+
+
 @dataclass
 class DirectTransport(Transport):
-    """A device whose SSH runs a command it is given, with no terminal: ssh admin@router "/ip/address/print as-value". The command goes as it is, since there is no sh to quote for."""
+    """A device whose SSH runs a command it is given, with no terminal: ssh admin@router "/ip/address/print as-value". The command goes as it is, since there is no sh to quote for.
+    Neither a command nor a script is ever a word of ssh's command line, where any local user could read a key it carries: a command is the
+    RemoteCommand of an ssh_config file that only lives while it runs, and a script goes to sh -s on ssh's stdin."""
     legacy: bool = False
     extra_opts: list[str] = field(default_factory=list)
     password: str | None = None         # through SSH_ASKPASS, and only to a host key already pinned: set strict
@@ -506,6 +534,7 @@ class DirectTransport(Transport):
 
     def __post_init__(self):
         super().__post_init__()
+        self._command_file = None       # the ssh_config file that holds the command run() is sending, while it runs
         if self.legacy:
             self.extra_opts = [*self.extra_opts, *legacy_options()]
             self.kex_extra = LEGACY_KEX
@@ -520,8 +549,10 @@ class DirectTransport(Transport):
         return env
 
     def argv(self, script: str) -> list[str]:
+        """ssh's command line for script: for a shell device, the command that reads the script on stdin (run() passes 'sh -s');
+        for a command line device, everything but the command, which run() puts in the file named by -F."""
         if not self.posix:
-            check_command(script)
+            config_line(script)
         argv = super().argv(script)
         if self.password:
             kept = []
@@ -533,4 +564,32 @@ class DirectTransport(Transport):
             at = argv.index('--')
             from .keyinstall import PASSWORD_AUTH_OPTS
             argv[at:at] = PASSWORD_AUTH_OPTS
-        return argv if self.posix else [*argv[:-1], script]
+        if self.posix:
+            return argv
+        argv = argv[:-1]
+        if self._command_file:
+            if self.isolated:
+                argv[argv.index('-F') + 1] = self._command_file
+            else:
+                argv[1:1] = ['-F', self._command_file]
+        return argv
+
+    def run(self, script: str, timeout: int = 120) -> str:
+        if self.posix:
+            # read whole before any of it runs, as sh -c did, and with nothing of it left on stdin for a command that reads its input
+            return super().run('sh -s', timeout=timeout, stdin='{\n' + script + '\n} </dev/null\n')
+        line = config_line(script)
+        folder = tempfile.mkdtemp(prefix='sfidx-cmd-')        # 0700, and the file in it 0600: only this account reads the command
+        try:
+            path = os.path.join(folder, 'config')
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+                # ssh keeps the first value it reads of each option, so a user's own files, read only when not isolated, come after
+                f.write(f'RemoteCommand {line}\n' + ('' if self.isolated else 'Include ~/.ssh/config\nInclude /etc/ssh/ssh_config\n'))
+            self._command_file = path
+            return super().run(script, timeout=timeout)
+        finally:
+            self._command_file = None
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def stream(self, script: str, stdin: bool = False):
+        raise NotImplementedError('a device command is sent with run(), which keeps it off the command line')

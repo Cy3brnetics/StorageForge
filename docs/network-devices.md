@@ -124,6 +124,16 @@ Under **Compose**, on a device: **Report**, then **Apply**.
 
 3. StorageForge connects again from scratch. If the device answers, the change is kept and the timer is removed. If not, it waits and watches the device come back.
 
+**A key the change carries never goes on a command line.** A WireGuard `private-key`, and a `preshared-key=vault:<name>` put back from the vault at apply, travel inside the SSH connection only. Whatever runs on the controller can read the command line of every process there (`/proc/<pid>/cmdline`, `ps`), and so can anyone who can see the container's processes from the Docker host, so nothing a device is sent is ever a word of `ssh`'s command line:
+
+| Platform | How each command reaches it |
+| :--- | :--- |
+| RouterOS | Each line is the `RemoteCommand` of an ssh_config file that `ssh` reads with `-F`: mode 0600 in a private folder of its own, removed as soon as the line has run. RouterOS runs the command the SSH exec request carries, byte for byte. A line whose quotes do not pair is refused before it is sent |
+| OpenWrt, pfSense, OPNsense | The whole script goes on `ssh`'s standard input to `sh -s`, so it is not on the device's own command lines either. The shell reads it whole before running any of it, as `sh -c` did, and a command in it that reads its input gets nothing |
+| Cisco, and any device on the terminal or Telnet transport | Each line is typed into the session (over Telnet, in the clear, as everything else there) |
+
+The same holds for everything else sent to these devices, readings included. A refused line is still reported, with its keys hidden, and the change's stored output never holds them.
+
 **On OPNsense 26 and later, a rule added this way comes last.** OPNsense loads its anti-lockout rule first, then the rules its own pages make, then the older `<filter>` section, which is where the language writes. Every one of them is `quick`, so a rule added here can't override a rule made in OPNsense's pages that matches the same traffic. Aliases go into OPNsense's own alias list, and work from either place.
 
 Tick **I will confirm it myself** to look around first. The timer is 60 seconds to an hour, and defaults to 3 minutes. A RouterOS rollback reboots the router, so allow for that.
