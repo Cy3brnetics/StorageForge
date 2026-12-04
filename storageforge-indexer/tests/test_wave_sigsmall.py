@@ -494,7 +494,13 @@ class CiSigning(unittest.TestCase):
         for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
             steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
             at = [st.get('name') for st in steps].index('Signed with the release key')
-            yield path, steps, [st for st in steps[:at] if 'pip' in str(st.get('run', ''))]
+            yield path, steps, [st for st in steps[:at] if self.runs_pip(st)]
+
+    @staticmethod
+    def runs_pip(step: dict) -> bool:
+        """Whether a step's script names pip on a line that is not a comment."""
+        import re
+        return bool(re.search(r'^[ \t]*[^#\s].*\bpip\b', step.get('run', ''), re.M))
 
     def test_what_the_signing_step_imports_is_pinned_by_hash_as_wheels(self):
         # The one install before the signing step makes a virtualenv anew in RUNNER_TEMP and installs into it with its own pip, from
@@ -507,7 +513,7 @@ class CiSigning(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual([st['run'] for st in installs], [self.install])
                 self.assertNotIn('secrets.', json.dumps(installs[0]))
-                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and 'pip' in str(st.get('run', ''))])
+                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and self.runs_pip(st)])
         # The signing step installs nothing, and its Python is the virtualenv's.
         p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
