@@ -135,13 +135,18 @@ def _locked(conn, peer: str, what: str, label: str, address: str, columns: str) 
 def flush(conn) -> int:
     """What observe() held, into tls_peers. hybrid is the latest connection's own answer when it says what it took (its group, or a
     protocol before TLS 1.3), and otherwise the check's (_check_answer): never an earlier connection's, which a later one that did
-    not name its group has superseded. The check's own answer (checked_group, note) stays: it is a separate fact, shown as the check's."""
+    not name its group has superseded, so a record older than the connection the row keeps is not written. The check's own answer
+    (checked_group, note) stays: it is a separate fact, shown as the check's."""
     with _lock:
         held = list(_seen.values())
         _seen.clear()
     for s in held:
         with conn.tx():             # a check that finishes now waits, then works from what this writes (_locked)
-            old = _locked(conn, s['peer'], s['what'], s['label'], s['address'], 'address, checked_group, note')
+            old = _locked(conn, s['peer'], s['what'], s['label'], s['address'], 'address, checked_group, note, seen_at')
+            if old and old['seen_at'] is not None and int(old['seen_at']) > s['at']:
+                # a later connection is already kept: another request's flush, whose snapshot came after this one's, committed
+                # first. Two connections in the same second are told apart by nothing else, so the one flushed last stands
+                continue
             # the release check is one endpoint whatever host STORAGEFORGE_UPDATE_URL names: a connection to another address than
             # the one checked drops the check, which was of somewhere else, and the security loop checks the new address at once
             moved = {'checked_group': None, 'note': None, 'checked_at': None} if old and old['address'] != s['address'] else {}

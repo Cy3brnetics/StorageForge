@@ -360,6 +360,79 @@ class OneWriterAtATime(Db):
         # in either order: the connection named no group, so the answer is the check's
         self.assertEqual((row['hybrid'], row['checked_group'], row['protocol']), (1, 'X25519MLKEM768', 'TLSv1.3'))
 
+    def flush_stalled_after_its_snapshot(self):
+        """A web request's flush that has taken its snapshot of what observe() held, then stalls before its transaction (descheduled,
+        or waiting on SQLite's write lock, whose waiters are not served in order). Returns the event that lets it go on, its thread
+        and the errors it met."""
+        x, go, entered, errors = self.other(), threading.Event(), threading.Event(), []
+        real = x.tx
+
+        def stalled():
+            entered.set()
+            go.wait(5)
+            return real()
+        x.tx = stalled
+
+        def run():
+            try:
+                tlspeers.flush(x)
+            except Exception as exc:        # noqa: BLE001 - asserted by the caller
+                errors.append(exc)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(5), 'the stalled flush took its snapshot')
+        return go, t, errors
+
+    def test_an_older_connection_flushed_after_a_later_one_is_never_written_over_it(self):
+        peer, addr, label = 'api:31', '192.0.2.31:8006', 'pve31 (pve)'
+        with mock.patch.object(tlspeers, 'probe', return_value=self.HYBRID):
+            tlspeers.check(self.conn, 'api-connection', peer, label, addr)
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.2', None))     # an hour ago: TLS 1.2, classical by its own word
+        tlspeers._seen[peer]['at'] -= 3600
+        go, t, errors = self.flush_stalled_after_its_snapshot()
+        # a later connection names no group, so its answer is the check's; another request flushes it first
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+        tlspeers.flush(self.other())
+        go.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        row = self.peers()[peer]
+        self.assertEqual((row['protocol'], row['hybrid'], row['checked_group']), ('TLSv1.3', 1, 'X25519MLKEM768'), 'the later connection stays')
+        inv = self.inv()['tls-peer:' + peer]
+        self.assertEqual((inv['status'], inv['mechanism']), ('hybrid', 'X25519MLKEM768'))
+        self.assertNotIn('TLSv1.2', inv['detail'])
+        # two connections in the same second are told apart by nothing else: the one flushed last is kept
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.2', None))
+        tlspeers._seen[peer]['at'] = row['seen_at']
+        tlspeers.flush(self.conn)
+        self.assertEqual({k: self.peers()[peer][k] for k in ('protocol', 'hybrid')}, {'protocol': 'TLSv1.2', 'hybrid': 0})
+
+    def test_an_older_connection_of_the_release_checks_old_address_does_not_move_it_back(self):
+        """The release check moved to new.example and the new address was checked: a connection to old.example from before the move,
+        flushed last, neither moves the row back nor drops the new address's check, so the next pass does not check a host no
+        longer in use."""
+        tlspeers.observe('self-update', 'selfupdate', 'release check (old.example)', 'old.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        tlspeers.observe('self-update', 'selfupdate', 'release check (old.example)', 'old.example:443', Sock('TLSv1.3', None))
+        tlspeers._seen['selfupdate']['at'] -= 3600
+        go, t, errors = self.flush_stalled_after_its_snapshot()
+        tlspeers.observe('self-update', 'selfupdate', 'release check (new.example)', 'new.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.other())
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.2']), mock.patch.object(tlspeers, 'probe', return_value=self.HYBRID):
+            tlspeers.check(self.conn, 'self-update', 'selfupdate', 'release check (new.example)', 'new.example:443')
+        go.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        row = self.peers()['selfupdate']
+        self.assertEqual((row['address'], row['label'], row['hybrid'], row['checked_group']),
+                         ('new.example:443', 'release check (new.example)', 1, 'X25519MLKEM768'))
+        self.assertIsNotNone(row['checked_at'], "the new address's check is not dropped")
+        inv = self.inv()['tls-peer:selfupdate']
+        self.assertEqual(inv['status'], 'hybrid')
+        self.assertNotIn('old.example', inv['detail'])
+
 
 class Documented(unittest.TestCase):
     """docs/security.md says what tlspeers does when a connection's record, a check and a move meet."""
@@ -370,6 +443,7 @@ class Documented(unittest.TestCase):
         self.assertIn('kept one after the other, the later one worked out from what the earlier one wrote', doc)
         self.assertNotIn('each worked out from what the other wrote', doc)
         self.assertIn("the old address's check is dropped (and a check of the old address still running then is not kept)", doc)
+        self.assertIn("A connection's record older than the one the row already keeps", doc)
 
 
 class WebhookTarget(Served):
