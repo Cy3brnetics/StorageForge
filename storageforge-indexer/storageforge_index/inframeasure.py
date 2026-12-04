@@ -259,7 +259,10 @@ def _podman(lines: list[str]) -> list[dict]:
         if user is None or not buf:
             return
         text = '@@engine\tpodman\trootless\n@@containers\n' + '\n'.join(buf) + '\n@@details\n' + '\n'.join(buf)
-        out.append({'user': user, 'containers': docker.parse_engine(text)['containers']})
+        try:
+            out.append({'user': user, 'containers': docker.parse_engine(text)['containers']})
+        except Exception:                                  # noqa: BLE001  JSON of a shape the reader does not expect: one user never costs the scan
+            out.append({'user': user, 'containers': [], 'error': 'could not be read'})
 
     for line in lines:
         if line.startswith('u\t'):

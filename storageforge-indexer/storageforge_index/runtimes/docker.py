@@ -148,10 +148,10 @@ def _size(text) -> int | None:
 def _ports(raw) -> list[dict]:
     """NetworkSettings.Ports: {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}], "443/tcp": null}. Only what is published."""
     out = []
-    for key, binds in (raw or {}).items():
+    for key, binds in (raw if isinstance(raw, dict) else {}).items():
         port, _, proto = str(key).partition('/')
-        for b in binds or []:
-            if digits.PORT.fullmatch(str(b.get('HostPort') or '')) and digits.PORT.fullmatch(port):
+        for b in binds if isinstance(binds, list) else []:
+            if isinstance(b, dict) and digits.PORT.fullmatch(str(b.get('HostPort') or '')) and digits.PORT.fullmatch(port):
                 out.append({'host_ip': b.get('HostIp') or '0.0.0.0', 'host_port': int(b['HostPort']), 'port': int(port), 'proto': proto or 'tcp'})
     return out
 

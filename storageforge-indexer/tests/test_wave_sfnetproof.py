@@ -579,6 +579,16 @@ class ScanDigits(unittest.TestCase):
         m = self.measure(f'@@tb_access\nhs\t5\t\x1f{"9" * 5000}\n@@end\n')
         self.assertNotIn('headscale', m['toolbox']['access_a'])
 
+    def test_a_rootless_container_of_the_wrong_shape(self):
+        # a rootless Podman container whose ports map holds a list of text where a bind is expected, or whose labels are a list: the
+        # binds that are not a bind are skipped, a user whose containers cannot be read is recorded as such, and the scan is recorded
+        good = '{"id":"abc123456789","name":"/web","image":"nginx","state":"running","ports":{"80/tcp":["x", {"HostPort":"8080"}]}}'
+        bad = '{"id":"def123456789","name":"/db","image":"pg","state":"running","labels":["x"]}'
+        m = self.measure(f'@@tools\npodman\n@@podman\nu\talice\n{good}\nu\tbob\n{bad}\n@@end\n')
+        alice, bob = m['podman_rootless']
+        self.assertEqual([(p['host_port'], p['port']) for p in alice['containers'][0]['ports']], [(8080, 80)])
+        self.assertEqual((bob['user'], bob['containers'], bob['error']), ('bob', [], 'could not be read'))
+
     def test_nft_ports_written_as_text(self):
         # nft's JSON gives a range's ends as numbers; one given as text that is not a bounded port makes that rule's ports unknown
         def rule(handle, right):
