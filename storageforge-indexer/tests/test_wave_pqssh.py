@@ -378,7 +378,7 @@ class SiteGuard(unittest.TestCase):
     PROSE = ('to|is|are|was|or|and|has|have|had|itself|of|with|the|a|an|as|on|at|in|for|from|by|here|there|its|can|cannot|could|would|will|'
              'may|must|does|did|offers|takes|tries|reads|runs|says|said|asks|ask|names|signs|starts|through|instead|client|binary|alias|line|'
              'command|option|options|program|process|calls|missing|refused|refuse|verified|failed|timed|finished|else|over|reaches|keeps|knows|'
-             'stream|arguments|key_exchange|remote|reload|config|then|that|which|when|where|while|only|not')
+             'stream|arguments|key_exchange|remote|reload|config|then|that|which|when|where|while|only|not|uses|they')
     FOUND = re.compile(rf"""(?:(?<![\w\])])\[|(?<!\.get)\(|,|^)\s*f?['"](?:[^'"\s]*/)?{BIN}['"]\s*[,\])+]"""   # a quoted element anywhere in a list, tuple or call, a path too
                        rf"""|which\(\s*['"]{BIN}['"]"""                                                     # shutil.which('ssh')
                        rf"""|(?:\$\w+|\$\{{\w+\}}|\{{[^{{}}]*\}}|(?<![\w.-])(?:/[\w.-]+)*/s?bin)/{BIN}(?=[\s"']|$)"""   # /usr/bin/ssh, "$dir/ssh", {p}/ssh
@@ -505,7 +505,7 @@ class SiteGuard(unittest.TestCase):
                      "exe = shutil.which('ssh')", "found = shutil.which('ssh-keyscan')", 'rsync -a -e ssh src/ "$H:dst/"', "rsync -e 'ssh -i k' a b",
                      'GIT_SSH_COMMAND=ssh git fetch', 'sftp -b - "$H"', 'ssh-keyscan -p 22 "$H"', 'ssh root@$HOST true', "['scp', '-q', a, b]",
                      # pm-sshseam-8: and these, which it missed before
-                     'ssh nas uptime', 'ssh -- "$HOST" true', "argv = ('ssh', host, 'true')", 'x = ["env", "ssh", host]',
+                     'ssh nas uptime', 'ssh -- "$HOST" true', 'ssh uses true', 'ssh they "$H"', "argv = ('ssh', host, 'true')", 'x = ["env", "ssh", host]',
                      "subprocess.run(['/usr/bin/ssh', '-p', port, host, cmd])", "os.execvp('ssh', argv)", "cmd = f'ssh {host} true'",
                      'RSYNC_RSH=ssh rsync -a src/ "$H:dst/"', 'BORG_RSH=${rsh:-ssh} borg list', "restic -o sftp.command='ssh nas -s sftp' snapshots",
                      "rclone --sftp-ssh 'ssh x' lsd r:", 'restic -o rclone.program=ssh -o rclone.args=nas', '/usr/local/bin/ssh -T "$H"',
@@ -530,7 +530,8 @@ class SiteGuard(unittest.TestCase):
                      "subprocess.run(['ssh-keygen', '-Y', 'verify'])", "'/api/crypto/ssh'", 'help="NFS/SMB/rclone/sshfs mounts"',
                      'ssh runs it with the prompt', 'ssh signs with the key', '(ssh missing, a timeout)', 'its ssh program adds at each call',
                      'kind is ssh or serial', 'rsync -a "$cur/" "$want/"', 'rsync --server --sender . src/', "if 'rsync failed' in output:",
-                     'rsync -a rsync://nas/mod/ d/', 'rsync -a nas::mod/ d/', 'borg list /srv/repo', 'restic -r s3:bucket/x snapshots'):
+                     'rsync -a rsync://nas/mod/ d/', 'rsync -a nas::mod/ d/', 'borg list /srv/repo', 'restic -r s3:bucket/x snapshots',
+                     "so its ssh uses OpenSSH's default", "what its ssh uses'", 'so any ssh they run takes'):
             with self.subTest(line=line):
                 self.assertEqual(self.scan([('new.py', line)])[0], [])
 

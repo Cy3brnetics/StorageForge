@@ -397,8 +397,8 @@ def say_legacy(g: dict) -> tuple[str, str]:
     """(title, text) for one host's markers."""
     n = len(g['items'])
     what = ', '.join(f'{LEGACY_KINDS.get(e["kind"], e["kind"])} {e["label"]}' for e in g['items'][:8]) + (' …' if n > 8 else '')
-    title = (f'{n} script{"s" if n != 1 else ""} on {g["host"]} installed by an earlier version: {"their" if n != 1 else "its"} ssh uses '
-             f'OpenSSH\'s default key exchange, classical included: plan {"them" if n != 1 else "it"} again')
+    title = (f'{n} script{"s" if n != 1 else ""} on {g["host"]} installed by an earlier version: {"their" if n != 1 else "its"} '
+             f'ssh uses OpenSSH\'s default key exchange, classical included: plan {"them" if n != 1 else "it"} again')
     moved = any(e['kind'] == 'moves' for e in g['items'])
     return title, (f'{what}. Installed before the SSH key exchange policy, they pass no key exchange list, so any ssh they run takes '
                    'OpenSSH\'s default, which falls back to classical key exchange with a server that offers nothing else, and no exception '
