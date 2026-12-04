@@ -370,15 +370,18 @@ class ControllerSites(Db):
 
 class SiteGuard(unittest.TestCase):
     """Every place in storageforge_index (every module, subpackages too) that starts ssh, scp, sftp, sshfs, ssh-copy-id or ssh-keyscan,
-    in Python argv or in generated bash (or has rsync, Borg or restic start ssh for it at a literal host:path), is one of these, each with
-    how it takes the policy. A repository or destination that is only known at run time ($repo) is beyond a look at the source. A new site fails here until it takes the
-    policy and is added. Each occurrence on a line is matched on its own: a covered ssh does not cover another one beside it."""
+    in Python argv or in generated bash (or has rsync, Borg, restic or git start ssh for it at a literal host:path, user@$H:path too, or an
+    ssh:// or sftp: repository), is one of these, each with how it takes the policy. A repository or destination that is only known at run
+    time ($repo, "$url") is beyond a look at the source, and so is a name for ssh that starts nothing by itself (SSH = 'ssh' is a label
+    until something runs it, which is then the site). A new site fails here until it takes the policy and is added. Each occurrence on a
+    line is matched on its own: a covered ssh does not cover another one beside it."""
     BIN = r'(ssh|scp|sftp|sshfs|ssh-copy-id|ssh-keyscan)'
     # what follows ssh in a sentence, not in a command: "ssh to the host", "ssh itself", "rclone serve sftp key_exchange option"
     PROSE = ('to|is|are|was|or|and|has|have|had|itself|of|with|the|a|an|as|on|at|in|for|from|by|here|there|its|can|cannot|could|would|will|'
              'may|must|does|did|offers|takes|tries|reads|runs|says|said|asks|ask|names|signs|starts|through|instead|client|binary|alias|line|'
              'command|option|options|program|process|calls|missing|refused|refuse|verified|failed|timed|finished|else|over|reaches|keeps|knows|'
              'stream|arguments|key_exchange|remote|reload|config|then|that|which|when|where|while|only|not|uses|they')
+    HOST = r"""(?:[\w.@-]|\$\{?\w+\}?(?!\w))+"""
     FOUND = re.compile(rf"""(?:(?<![\w\])])\[|(?<!\.get)\(|,|^)\s*f?['"](?:[^'"\s]*/)?{BIN}['"]\s*[,\])+]"""   # a quoted element anywhere in a list, tuple or call, a path too
                        rf"""|which\(\s*['"]{BIN}['"]"""                                                     # shutil.which('ssh')
                        rf"""|(?:\$\w+|\$\{{\w+\}}|\{{[^{{}}]*\}}|(?<![\w.-])(?:/[\w.-]+)*/s?bin)/{BIN}(?=[\s"']|$)"""   # /usr/bin/ssh, "$dir/ssh", {p}/ssh
@@ -391,9 +394,17 @@ class SiteGuard(unittest.TestCase):
                        r"""|-e\s+["']?ssh\b|--rsh(?:=|\s+)["']?ssh\b|GIT_SSH_COMMAND=["']?ssh\b|\bGIT_SSH=|core\.sshCommand="""   # rsync -e or --rsh, git's ssh
                        r"""|\b(?:RSYNC_RSH|BORG_RSH)=|sftp\.command|--sftp-ssh|\bprogram=ssh\b"""         # rsync, Borg, restic and rclone start it
                        r"""|\bautossh\b"""                                                                 # autossh starts ssh itself
-                       # and what starts ssh with no ssh word: rsync to a host:path with no -e, Borg or restic at an SSH repository
-                       r"""|\brsync\b(?!.*(?:\s-e\s|--rsh|RSYNC_RSH)).*?\s["']?(?:[\w.@-]+|\$\{?\w+\}?):(?![\s:]|//|$)"""
-                       r"""|\b(?:borg|restic)\b.*?(?:\bsftp:[^\s,'"]|\bssh://|\s["']?(?:[\w.@-]+|\$\{?\w+\}?):/)"""
+                       # and what starts ssh with no ssh word: rsync to a host:path with no -e, Borg or restic at an SSH repository (in its
+                       # argument or its variable), git at an scp-like host:path or ssh:// URL. A host is a run of name characters and $var
+                       # or ${var} pieces: nas, user@nas, "$USER@$H"
+                       rf"""|\brsync\b(?!.*(?:\s-e\s|--rsh|RSYNC_RSH)).*?\s["']?{HOST}:(?![\s:]|//|$)"""
+                       rf"""|\b(?:borg|restic)\b.*?(?:\bsftp:[^\s,'"]|\bssh://|\s["']?{HOST}:/)"""
+                       rf"""|\b(?:BORG_REPO|RESTIC_REPOSITORY)=["']?(?:sftp:|ssh://|{HOST}:/)"""
+                       rf"""|\bgit\b[^;|&#]*?\s(?:(?:clone|fetch|pull|push)|remote\s+(?:add|set-url)(?:\s+-[-\w=]+)*\s+\S+)(?:\s+-[-\w=]+)*"""
+                       rf"""\s+["']?(?:(?:git\+)?ssh://|{HOST}:(?![\s:]|//|$))"""
+                       # a quoted ssh as a command word ("ssh" -p 22 "$H"), and ssh found by which and run: $(which ssh) "$H"
+                       rf"""|(?:^|[;|&(`!]|\$\(|\b(?:then|do|else|if|while|until|exec|sudo|command)\s)\s*["']{BIN}["']\s+(?!(?:{PROSE}|if|not)(?![@\w.-]))[^\s#=!<>,:)\]}}]"""
+                       rf"""|\$\(\s*which\s+{BIN}\s*\)|`\s*which\s+{BIN}\s*`"""
                        rf"""|\bos\.(?:exec|spawn|popen|system)\w*\(.*?(?<![\w-]){BIN}(?![\w-])"""         # os.execvp('ssh', ...)
                        rf"""|\bsubprocess\.\w+\(.*?['"/\s]{BIN}(?![\w-])"""                                # subprocess.run('ssh host true', ...)
                        r"""|command -v ssh\)""")
@@ -478,7 +489,8 @@ class SiteGuard(unittest.TestCase):
         for name, text in sources:
             pats = self.COVERED.get(name, [])
             for n, line in enumerate(text.splitlines(), 1):
-                if not any(w in line for w in ('ssh', 'scp', 'sftp', '_RSH=', 'GIT_SSH', 'rsync', 'borg', 'restic')):      # what FOUND looks for holds one
+                if not any(w in line for w in ('ssh', 'scp', 'sftp', '_RSH=', 'GIT_SSH', 'rsync', 'borg', 'restic', 'BORG_REPO', 'RESTIC_REPOSITORY',
+                                               'git')):      # what FOUND looks for holds one
                     continue
                 bare = self.COMMENT.sub('', line)
                 found = {m.start(): (m.end(), m.group(0)) for m in self.FOUND.finditer(bare)}
@@ -516,7 +528,14 @@ class SiteGuard(unittest.TestCase):
                      'rsync -a --rsh=ssh src/ "$H:dst/"', "rsync -a --rsh 'ssh -p 2' a b", 'export GIT_SSH=/usr/bin/ssh', 'GIT_SSH=$w git fetch',
                      'git -c core.sshCommand=ssh fetch', 'autossh -M 0 -N "$H"', 'x=/usr/bin/ssh', 'ssh remote uptime', 'ssh config',
                      'out=$(ssh remote uptime)', 'scp a "$H":b', 'ssh to "$H" true', 'ssh is nas:true', 'rsync -a src/ "$H:dst/"',
-                     'rsync -a src/ nas:/dst/', 'restic -r "sftp:$H:/repo" snapshots', 'borg list "$H:/repo"', 'borg list ssh://nas/./repo'):
+                     'rsync -a src/ nas:/dst/', 'restic -r "sftp:$H:/repo" snapshots', 'borg list "$H:/repo"', 'borg list ssh://nas/./repo',
+                     # sshsmall#7: a login in the host, a repository in its variable, a quoted ssh as the command, ssh found by which, git's own ssh
+                     'rsync -a src/ "$USER@$H:dst/"', 'rsync -a src/ "${U}@${H}:dst/"', 'rsync -a src/ backup@nas:/dst/', 'borg list "$USER@$H:/repo"',
+                     'RESTIC_REPOSITORY=sftp:nas:/x restic snapshots', 'export BORG_REPO="ssh://nas/./repo"', 'BORG_REPO=$U@$H:/repo borg list',
+                     'export RESTIC_REPOSITORY="sftp:$H:/r"', '"ssh" -p 22 "$H" true', "'scp' -q a \"$H\":b", 'if "ssh" "$H" true; then',
+                     '$(which ssh) "$H" true', 'out=$("$(which ssh)" -T "$H")', '`which ssh` -T "$H"', 'git clone nas:/srv/repo.git',
+                     'git clone --mirror "$USER@$H:/srv/repo.git" d', 'git -C "$d" fetch backup@nas:repo.git', 'git pull ssh://nas/srv/repo.git',
+                     'git push "$H:/srv/repo.git" HEAD', 'git remote add backup nas:/srv/repo.git', 'git remote set-url origin git+ssh://nas/r'):
             with self.subTest(line=line):
                 stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
                 self.assertEqual({x.split(':')[0] for x in stray}, {'new.py', 'sub/new.py'}, stray)
@@ -531,7 +550,14 @@ class SiteGuard(unittest.TestCase):
                      'ssh runs it with the prompt', 'ssh signs with the key', '(ssh missing, a timeout)', 'its ssh program adds at each call',
                      'kind is ssh or serial', 'rsync -a "$cur/" "$want/"', 'rsync --server --sender . src/', "if 'rsync failed' in output:",
                      'rsync -a rsync://nas/mod/ d/', 'rsync -a nas::mod/ d/', 'borg list /srv/repo', 'restic -r s3:bucket/x snapshots',
-                     "so its ssh uses OpenSSH's default", "what its ssh uses'", 'so any ssh they run takes'):
+                     "so its ssh uses OpenSSH's default", "what its ssh uses'", 'so any ssh they run takes',
+                     # sshsmall#7: a name for ssh is no site (SSH = 'ssh' only labels it), nor git to a local, https or named remote, a
+                     # refspec, a repository variable at a local path, a quoted ssh compared or in prose, or which asking only whether it is there
+                     "SSH = 'ssh'", 'git clone https://forge/x.git d', 'git fetch origin', 'git push origin HEAD:main', 'git clone /srv/repo.git d',
+                     'git remote add origin https://forge/x.git', 'BORG_REPO=/srv/borg borg list', 'export RESTIC_REPOSITORY="$repo"',
+                     'RESTIC_REPOSITORY=s3:bucket/x restic snapshots', "if kind == 'ssh':", '"ssh" is the kind', "'ssh' in kinds",
+                     "if 'ssh' == kind:", "if 'ssh' != kind:",
+                     'which ssh >/dev/null || exit 1', 'rsync -a "$USER/" "$want/"'):
             with self.subTest(line=line):
                 self.assertEqual(self.scan([('new.py', line)])[0], [])
 
