@@ -30,7 +30,7 @@ def private_pem() -> bytes:
 
 
 class DeployRefusal(Db):
-    """pm-sshseam-3: a refusal is recorded on the deploy host only when it is the deploy ssh's own: the first thing said, on the host's
+    """pm-sshseam-3: a refusal is recorded on the deploy host only when it is the deploy ssh's own: all that was said, on the host's
     port. nas is reached by the DNS name nas.lan here, where ssh's message (which names an IP) cannot be compared with the address."""
 
     def setUp(self):
@@ -95,12 +95,24 @@ class DeployRefusal(Db):
         deploy.ssh_failure('\n' + REFUSAL.format(addr='10.0.0.5') + '\n', 'nas.lan', 22, 'nas')
         self.assertEqual(len(pqpolicy.offers(self.conn, 'host', 'nas')), 1)
 
+    def test_an_inner_refusal_said_first_with_more_after_it_is_not_recorded(self):
+        # the script's ssh refused first, the script went on, then the session dropped: the deploy ssh's own refusal is always all it says
+        res = self.run_it(err=REFUSAL.format(addr='192.168.7.20') + '\nconflict: send to 192.168.7.20 failed\nstep 2 copying\n'
+                          'Connection to nas.lan closed by remote host.\n')
+        self.assertIn('SSH refused: 192.168.7.20 offers no post-quantum key exchange', res['output'])
+        self.assertEqual(pqpolicy.offers(self.conn, 'host', 'nas'), [])
+        self.assertFalse(deploy._ssh_to(REFUSAL.format(addr='10.0.0.5') + '\nstep 2\n', 'nas.lan', 22))
+        self.assertTrue(deploy._ssh_to('\n' + REFUSAL.format(addr='10.0.0.5') + '\n\n', 'nas.lan', 22))
+
     def test_raw_takes_the_same_guard(self):
         def raw_says(err):
             with self.ssh_says(err=err), deploy.raw(self.db, 'nas', 'true', kind='clone') as p:
                 p.stdout.read()
             return self.conn.scalar("SELECT output FROM deploy_runs WHERE kind = 'clone' ORDER BY run_id DESC LIMIT 1")
         said = raw_says('tar: reading /srv\n' + REFUSAL.format(addr='192.168.7.20') + '\n')
+        self.assertIn('SSH refused: 192.168.7.20 offers', said)
+        self.assertEqual(pqpolicy.offers(self.conn, 'host', 'nas'), [])
+        said = raw_says(REFUSAL.format(addr='192.168.7.20') + '\nborg: Remote: connection closed\ntar: error\n')
         self.assertIn('SSH refused: 192.168.7.20 offers', said)
         self.assertEqual(pqpolicy.offers(self.conn, 'host', 'nas'), [])
         said = raw_says(REFUSAL.format(addr='10.0.0.5') + '\n')

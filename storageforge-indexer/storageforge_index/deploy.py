@@ -526,16 +526,17 @@ def audit_outcome(status: str) -> str:
     return {'ok': 'ok', 'refused': 'denied', 'incomplete': 'info', 'cancelled': 'info'}.get(status, 'failed')
 
 
-def _refusal_first(text: str) -> bool:
-    """Whether nothing but blank lines stands before the 'Unable to negotiate' in text (True when there is none). ssh's own key
-    exchange fails before the remote side can print anything, so a refusal after other output is of an ssh the script started."""
-    m = re.search(r'Unable to negotiate with ', text or '')
-    return not m or not text[:m.start()].strip()
+def _refusal_alone(text: str) -> bool:
+    """Whether the 'Unable to negotiate' line is all text says, blank lines aside (True when there is none). ssh's own key exchange
+    fails before the remote side can print anything, and the client stops as soon as it has said so: a refusal with any other output before
+    or after it is of an ssh the script started."""
+    m = re.search(r'Unable to negotiate with [^\n]*', text or '')
+    return not m or not (text[:m.start()].strip() or text[m.end():].strip())
 
 
 def _ssh_to(text: str, address: str, port: int | None = None) -> bool:
     """Whether the 'Unable to negotiate with HOST port N' in text can be this ssh's to address and port. ssh names the IP it reached,
-    so an address that is itself an IP is compared with it; for a name, the refusal must be the first thing said (_refusal_first),
+    so an address that is itself an IP is compared with it; for a name, the refusal must be all that was said (_refusal_alone),
     as a run's output may also hold the refusal of an ssh its script started elsewhere."""
     import ipaddress
     m = re.search(r'Unable to negotiate with (\S+) port (\d+)', text or '')
@@ -546,7 +547,7 @@ def _ssh_to(text: str, address: str, port: int | None = None) -> bool:
     try:
         mine = ipaddress.ip_address(str(address).strip('[]'))
     except ValueError:
-        return _refusal_first(text)
+        return _refusal_alone(text)
     try:
         return ipaddress.ip_address(m.group(1).strip('[]')) == mine
     except ValueError:
@@ -736,8 +737,8 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                 status = 'cancelled'
                 out.append(f'\nstopped: cancelled by {live.by}\n')
             elif rc == 255:
-                said = ''.join(out[began:])     # a refusal after other output is an inner ssh's: said, not recorded on this host
-                out.append(ssh_failure(said, addr if _refusal_first(said) else None, b.port, name))
+                said = ''.join(out[began:])     # a refusal with other output around it is an inner ssh's: said, not recorded on this host
+                out.append(ssh_failure(said, addr if _refusal_alone(said) else None, b.port, name))
             audit.append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                          {'mode': mode, 'ref': ref, 'run': run_id, 'exit': rc, 'args': list(args)})
     except (DeployError, VaultError, ValueError) as exc:
@@ -845,7 +846,7 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
                     record_run_pq(conn, name, nonce, b''.join(err).decode('utf-8', 'replace'))
                     if rc == 255:       # ssh itself failed: what to do goes with what it said, as deploy.run does
                         said = b''.join(err).decode('utf-8', 'replace')
-                        err.append(ssh_failure(said, addr if _refusal_first(said) else None, b.port, name).encode())
+                        err.append(ssh_failure(said, addr if _refusal_alone(said) else None, b.port, name).encode())
                 status = run_status(rc, 'report', '')
             AuditLog(db, conn, v.audit_key).append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                                                    {'ref': ref, 'run': run_id, 'exit': rc})
