@@ -200,21 +200,22 @@ def grant(db, conn, host: str, password: str, admin_user: str | None = None, rem
             from . import pqsign
             pq = re.search(r'^SFSIGNMLDSA ([A-Za-z0-9+/=]+)$', out, re.M)
             why = re.search(r'^SFSIGNMLDSA0 (.+)$', out, re.M)
+            said = scansign._said(why.group(1)) if why else None        # the host's own words: printable ASCII, 200 characters
             try:
                 raw = pqsign.public_raw(f'{pqsign.KIND} {pq.group(1)}') if pq else None
             except pqsign.PQSignError as exc:
-                raw, why = None, None
+                raw, said = None, None
                 res['warning'] = ' '.join(filter(None, [res.get('warning'), f'The ML-DSA-87 key the setup printed is refused ({exc}).']))
             held = scansign.pinned_mldsa(conn, res['host'], res['port'])
             scansign.pin(conn, res['host'], res['port'], m.group(1), 'scan access setup, host key confirmed', mldsa=raw,
-                         note=why.group(1) if why else 'the setup made no ML-DSA-87 key')
+                         note=said or 'the setup made no ML-DSA-87 key')
             res['scan_signing_key'] = scansign.fingerprint(m.group(1))
             if raw is not None:
                 res['scan_signing_mldsa87'] = pqsign.fingerprint(raw)
             elif held is not None:          # pinned before, and kept: its scans are refused until it signs with both again
                 res['warning'] = ' '.join(filter(None, [res.get('warning'), (
                     f'This host signed its scans with ML-DSA-87 before, and the setup made no ML-DSA-87 key now: its scans are refused until '
-                    f'it signs with both again. If that cannot be, forget its scan signing key ({why.group(1) if why else "no reason given"}).')]))
+                    f'it signs with both again. If that cannot be, forget its scan signing key ({said or "no reason given"}).')]))
     return res
 
 

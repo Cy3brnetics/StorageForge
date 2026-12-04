@@ -166,5 +166,91 @@ class SignersLineGrammar(unittest.TestCase):
             pqsign.parse_signers(kept)
 
 
+
+def migrated(case: unittest.TestCase, tmp: Path):
+    import dbfactory
+    db = dbfactory.make(case, tmp / 'idx.db')
+    conn = db.connect()
+    case.addCleanup(conn.close)
+    db.migrate(conn)
+    return db, conn
+
+
+def run_cli(db, *argv) -> str:
+    from storageforge_index import cli
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(['--db', db.url, *argv])
+    assert rc == 0, err.getvalue()
+    return out.getvalue()
+
+
+def control_chars(text: str) -> list[str]:
+    return sorted({c for c in text if not c.isprintable() and c != '\n'})
+
+
+class HostSaidText(unittest.TestCase):
+    """pm-sigseam-4: the reason the scan access setup gives for having no ML-DSA-87 key is the host's own text. It is stored as
+    printable ASCII of at most 200 characters, by every writer of scan_signers.mldsa_note, and `access signing` and `crypto inventory`
+    escape any control character in what they print, so a row stored before this fix cannot drive the terminal either."""
+
+    ED = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+    HOSTILE = '\x1b]0;owned\x07\x1b[2J\x1b[31mfake text from the host\x9b2J \u202e' + 'x' * 400
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.db, self.conn = migrated(self, self.tmp)
+
+    def grant(self, stdout: str) -> dict:
+        from storageforge_index import access
+        p = subprocess.CompletedProcess([], 0, stdout, '')
+        done = {'host': 'nas', 'port': 22, 'user': 'scan', 'via': 'scan', **access._finish(p, 'pw', 'nas', 'scan', 'scan')}
+        with mock.patch.object(access, 'sudo_run', return_value=done):
+            return access.grant(self.db, self.conn, 'nas', 'pw')
+
+    def assert_clean(self, note: str) -> None:
+        self.assertLessEqual(len(note), 200)
+        self.assertTrue(all(0x20 <= ord(c) < 0x7f for c in note), repr(note))
+
+    def test_the_setups_reason_is_stored_and_printed_clean(self):
+        from storageforge_index import scansign
+        self.grant(f'SFSIGNKEY {self.ED}\nSFSIGNMLDSA0 {self.HOSTILE}\n')
+        note, = [r['mldsa_note'] for r in scansign.pinned_list(self.conn)]
+        self.assert_clean(note)
+        self.assertIn('fake text from the host', note)
+        for argv in (('access', 'signing'), ('crypto', 'inventory')):
+            with self.subTest(argv):
+                out = run_cli(self.db, *argv)
+                self.assertIn('fake text from the host', out)
+                self.assertEqual(control_chars(out), [])
+
+    def test_the_warning_of_a_host_that_signed_with_both_before_is_clean_too(self):
+        from storageforge_index import scansign
+        scansign.pin(self.conn, 'nas', 22, self.ED, 'first', mldsa=pqsign.LocalSigner.from_seed(bytes(32)).public)
+        res = self.grant(f'SFSIGNKEY {self.ED}\nSFSIGNMLDSA0 {self.HOSTILE}\n')
+        self.assertIn('fake text from the host', res['warning'])
+        self.assertEqual(control_chars(res['warning']), [])
+
+    def test_every_writer_of_the_note_keeps_it_clean(self):
+        from storageforge_index import scansign
+        scansign.pin(self.conn, 'nas', 22, self.ED, 'by hand', note=self.HOSTILE)
+        self.assert_clean(scansign.pinned_list(self.conn)[0]['mldsa_note'])
+        scansign.note_mldsa(self.conn, 'nas', 22, 'Ed25519 alone: ' + self.HOSTILE)
+        note = scansign.pinned_list(self.conn)[0]['mldsa_note']
+        self.assert_clean(note)
+        self.assertTrue(note.startswith(']0;owned'), note)     # the prefix the CLI says itself is still taken off
+
+    def test_a_row_stored_before_the_fix_is_printed_escaped(self):
+        from storageforge_index import scansign
+        scansign.pin(self.conn, 'nas', 22, self.ED, 'by hand', note='fine')
+        self.conn.execute('UPDATE scan_signers SET mldsa_note = :n', {'n': '\x1b]0;owned\x07\x1b[2Jold text\u2028more'})
+        for argv in (('access', 'signing'), ('crypto', 'inventory')):
+            with self.subTest(argv):
+                out = run_cli(self.db, *argv)
+                self.assertEqual(control_chars(out), [])
+                self.assertIn('\\x1b]0;owned\\x07\\x1b[2Jold text\\u2028more', out)
+
+
 if __name__ == '__main__':
     unittest.main()

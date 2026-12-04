@@ -359,7 +359,7 @@ def pinned_key(conn, host: str, port: int) -> str | None:
 def pin(conn, host: str, port: int, key_line: str, how: str, mldsa: bytes | None = None, note: str | None = None):
     """Pins the scan signing key of host:port, and its ML-DSA-87 twin (raw) when there is one. Replacing the Ed25519 key keeps an
     ML-DSA-87 key already pinned unless another is given: once a host signs with both, only forget() takes it back to one. note: why
-    there is no ML-DSA-87 key, when there is none."""
+    there is no ML-DSA-87 key, when there is none: host-said text, kept as _said keeps it (printable ASCII, 200 characters)."""
     kept = None if mldsa is not None else conn.scalar('SELECT mldsa_note FROM scan_signers WHERE address = :a', {'a': address(host, port)})
     raw = bytes(mldsa) if mldsa is not None else pinned_mldsa(conn, host, port)
     note = how if mldsa is not None else kept if raw is not None else note
@@ -370,7 +370,7 @@ def pin(conn, host: str, port: int, key_line: str, how: str, mldsa: bytes | None
                     VALUES (:a, :k, :f, :t, :h, :m, :mt, :n)""",
                  {'a': address(host, port), 'k': key_line, 'f': fingerprint(key_line), 't': int(time.time()), 'h': how[:80],
                   'm': pqsign.public_b64(raw) if raw is not None else None, 'mt': int(time.time()) if raw is not None else None,
-                  'n': (note or '')[:300] or None})
+                  'n': _said(note) if note else None})
 
 
 def pinned_mldsa(conn, host: str, port: int) -> bytes | None:
@@ -388,9 +388,10 @@ def pin_mldsa(conn, host: str, port: int, raw: bytes, how: str):
 
 
 def note_mldsa(conn, host: str, port: int, why: str):
-    """Why host:port signs with Ed25519 alone, as its setup or its last scan said: what the crypto inventory shows beside its row."""
-    why = why.removeprefix('Ed25519 alone: ')       # the inventory and access signing say 'alone' themselves
-    conn.execute('UPDATE scan_signers SET mldsa_note = :n WHERE address = :a AND mldsa_public IS NULL', {'a': address(host, port), 'n': why[:300]})
+    """Why host:port signs with Ed25519 alone, as its setup or its last scan said: what the crypto inventory shows beside its row.
+    The host's own text, so it is kept as _said keeps it: printable ASCII, 200 characters."""
+    why = _said(why).removeprefix('Ed25519 alone: ')       # the inventory and access signing say 'alone' themselves
+    conn.execute('UPDATE scan_signers SET mldsa_note = :n WHERE address = :a AND mldsa_public IS NULL', {'a': address(host, port), 'n': why})
 
 
 def pinned_list(conn) -> list[dict]:
