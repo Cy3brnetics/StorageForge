@@ -16,6 +16,13 @@ SHARE = {'protocol': 'NVME', 'name': 'vault', 'path': '/mnt/pool/vault', 'client
          'mounts': [{'host': 'pc', 'path': '/mnt/vault', 'settings': {'format': 'ext4'}}]}
 
 
+
+def kernel_has_nvme(bin_: Path) -> None:
+    """A modinfo stand-in that finds the nvme modules, so the report reads the same whatever kernel the test machine runs (one updated
+    without a reboot has no modules for the running kernel at all)."""
+    (bin_ / 'modinfo').write_text('#!/bin/sh\nexit 0\n')
+    (bin_ / 'modinfo').chmod(0o755)
+
 class NvmeShare(Fleet):
     def items(self, export):
         r = shares.validate(self.conn, 'nas', export)
@@ -79,6 +86,7 @@ class NvmeShare(Fleet):
         tmp = Path(tempfile.mkdtemp(dir=self.tmp))
         (tmp / 'uname').write_text(f'#!/bin/sh\necho {as_host}\n')
         (tmp / 'uname').chmod(0o755)
+        kernel_has_nvme(tmp)
         root = tmp / 'nvmet'
         if setup:
             setup(root)
@@ -121,6 +129,7 @@ class NvmeShare(Fleet):
         tmp = Path(tempfile.mkdtemp(dir=self.tmp))
         (tmp / 'uname').write_text('#!/bin/sh\necho pc\n')
         (tmp / 'uname').chmod(0o755)
+        kernel_has_nvme(tmp)
         (tmp / 'nvme').write_text('#!/bin/sh\n')
         (tmp / 'nvme').chmod(0o755)
         (tmp / 'etc-nvme').mkdir()
