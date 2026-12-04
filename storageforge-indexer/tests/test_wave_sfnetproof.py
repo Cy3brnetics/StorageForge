@@ -14,12 +14,13 @@ from pathlib import Path
 from unittest import mock
 
 try:
+    import test_infra
     import test_sfcontroller
     import test_wave_keys
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import test_sfcontroller, test_wave_keys, test_wave_pqnet as pqnet
-from storageforge_index import cryptoinventory, secretstore, sfcontroller, sfnet, sfnetwork, steps_infra
+    from tests import test_infra, test_sfcontroller, test_wave_keys, test_wave_pqnet as pqnet
+from storageforge_index import cryptoinventory, inframeasure, secretstore, sfcontroller, sfnet, sfnetwork, steps_infra
 
 key = pqnet.key
 NAME = sfcontroller.NAME
@@ -280,6 +281,33 @@ class ReportDigits(test_sfcontroller.Base):
         (iface,) = sfcontroller.report()['interfaces']
         self.assertEqual((iface['listen_port'], iface['peers'][0]['handshake']), (None, None))
 
+    def test_a_number_too_long_for_int_is_a_line_left_out(self):
+        """int() refuses more than 4300 digits: a port or a handshake time of 5000 is read as none, and the line's peer stays."""
+        long = '9' * 5000
+        self.said(f'i\tsf0\t{key(1)}\t{long}', f'k\tsf0\t{key(2)}\t1\tsfnet-psk-0123456789abcdef-1\t{int(time.time())}', f'h\tsf0\t{key(2)}\t{long}',
+                  f'a\tsf0\t{key(2)}\t10.203.0.2/32', 'x\tcould not bring sf0 up')
+        said = sfcontroller.report()
+        (iface,) = said['interfaces']
+        self.assertEqual((iface['listen_port'], iface['peers'][0]['handshake'], iface['peers'][0]['allowed_ips']), (None, None, ['10.203.0.2/32']))
+        self.assertIn(key(2), said['refs'])
+        self.said(f'i\tsf0\t{key(1)}\t51903', f'k\tsf0\t{key(2)}\t1\tsfnet-psk-0123456789abcdef-1\t{long}', version=long)
+        said = sfcontroller.report()
+        self.assertEqual((said['version'], said['refs'], said['listed']), (None, {}, {key(2)}))
+        # and the network page, its alerts and the inventory still answer, with the link's error raised
+        sfnetwork.create(self.conn, 'gabe')
+        for i, (host, _) in enumerate(self.HOSTS, 2):
+            sfnetwork.join(self.conn, host, 'gabe')
+            pqnet.store(self.conn, host, [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903, 'peers': []}])
+        sfnetwork.join_controller(self.conn, 'gabe')
+        self.said(f'i\tsf0\t{key(1)}\t51903')
+        sfnetwork.observe(self.conn)
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        self.said(f'i\tsf0\t{key(1)}\t{long}', f'k\tsf0\t{key(2)}\t1', f'h\tsf0\t{key(2)}\t{long}', 'x\tcould not bring sf0 up')
+        self.assertEqual(len(sfnetwork.psk_pairs(self.conn)), 3)
+        self.assertIn('could not bring sf0 up', sfnetwork.problems(self.conn)['sfnet-link'][3])
+        rows = [r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'].startswith('sfnet-pair:')]
+        self.assertEqual(len(rows), 3)
+
     def test_the_page_and_the_inventory_still_answer(self):
         sfnetwork.create(self.conn, 'gabe')
         for i, (host, _) in enumerate(self.HOSTS, 2):
@@ -294,6 +322,26 @@ class ReportDigits(test_sfcontroller.Base):
         self.assertIn('sfnet-link', sfnetwork.problems(self.conn), 'a link that reports no version it can read is old')
         rows = [r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'].startswith('sfnet-pair:')]
         self.assertEqual(len(rows), 3)
+
+
+class ScanDigits(unittest.TestCase):
+    """A host's infra scan is input from another machine: a WireGuard port or handshake time of 5000 digits, or of digits int()
+    refuses, is read as none, and /api/infra/measure records the reading instead of raising."""
+
+    def setUp(self):
+        test_infra.ThroughTheRoutes.setUp(self)
+
+    def test_long_numbers_in_a_scan(self):
+        long = '9' * 5000
+        lines = [f'i\tsf0\t{key(1)}\t{long}', f'h\tsf0\t{key(2)}\t{long}', f'a\tsf0\t{key(2)}\t10.203.0.2/32',
+                 f'i\twg1\t{key(3)}\t5190\u00b2', f'h\twg1\t{key(4)}\t1\u00b2', f'i\twg2\t{key(5)}\t51820', f'h\twg2\t{key(6)}\t1700000000']
+        out = '@@tools\nwg\n@@wireguard\n' + '\n'.join(lines) + '\n@@end\n'
+        with mock.patch('storageforge_index.deploy.run', lambda *a, **k: {'status': 'ok', 'output': out, 'run_id': 1}):
+            r = self.client.post('/api/infra/measure', json={'host': 'nas'})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        got = {i['name']: (i['listen_port'], [(p['public_key'], p['handshake']) for p in i['peers']])
+               for i in inframeasure.reading(self.conn, 'nas')['access']['wireguard']}
+        self.assertEqual(got, {'sf0': (None, [(key(2), None)]), 'wg1': (None, [(key(4), None)]), 'wg2': (51820, [(key(6), 1700000000)])})
 
 
 def old_link() -> str | None:
