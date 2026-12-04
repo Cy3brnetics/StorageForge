@@ -2,6 +2,12 @@
 Workloads page and the plan steps read them from there."""
 from __future__ import annotations
 
+import re
+
+# A size in KiB as the scan writes it: ASCII digits, at most 18 (under 2^63). str.isdigit() also takes '²', which int() refuses, and
+# int() refuses more than 4300 digits: a size beyond them is read as none, never raised
+SIZE = re.compile(r'[0-9]{1,18}')
+
 
 def is_proxmox(reading: dict | None) -> bool:
     r = reading or {}
@@ -33,7 +39,7 @@ def refuse_on_node(conn, h: dict, say) -> bool:
 
 
 def _int(v: str) -> int | None:
-    return int(v) if v.strip().isdigit() else None
+    return int(v) if SIZE.fullmatch(v.strip()) else None
 
 
 def parse_node(lines: list[str]) -> dict:

@@ -471,6 +471,27 @@ class ScanDigits(unittest.TestCase):
                for i in inframeasure.reading(self.conn, 'nas')['access']['wireguard']}
         self.assertEqual(got, {'sf0': (None, [(key(2), None)]), 'wg1': (None, [(key(4), None)]), 'wg2': (51820, [(key(6), 1700000000)])})
 
+    def test_other_digit_fields_in_a_scan(self):
+        # the same scan's iptables ports and Proxmox sizes: one past int()'s limit, or not ASCII, is read as none and the rest stays
+        long = '9' * 5000
+        nat = ('*nat\n:PREROUTING ACCEPT [0:0]\n'
+               f'-A PREROUTING -p tcp --dport 80 -j DNAT --to-destination 10.0.0.1:{long}\n'
+               '-A PREROUTING -p tcp --dport 81 -j DNAT --to-destination 10.0.0.2:8\u00b2\n'
+               '-A PREROUTING -p tcp --dport 82 -j DNAT --to-destination 10.0.0.3:8080\nCOMMIT\n'
+               '*filter\n:INPUT ACCEPT [0:0]\n'
+               f'-A INPUT -p tcp --dport {long} -j ACCEPT\n-A INPUT -p tcp --dport 2\u00b2 -j ACCEPT\n-A INPUT -p tcp --dport 443 -j ACCEPT\nCOMMIT\n')
+        pve = f'pvesm\n@@proxmox_node\ns\tlocal\tdir\tactive\t{long}\t1\ns\tfast\tzfspool\tactive\t2\u00b2\t3\ns\tbig\tdir\tactive\t1000\t10\n'
+        out = f'@@tools\niptables\n{pve}@@iptables\n{nat}@@end\n'
+        with mock.patch('storageforge_index.deploy.run', lambda *a, **k: {'status': 'ok', 'output': out, 'run_id': 1}):
+            r = self.client.post('/api/infra/measure', json={'host': 'nas'})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True)[:300])
+        m = inframeasure.reading(self.conn, 'nas')
+        fw = m['firewall']
+        self.assertEqual([(n['to_addr'], n['to_port']) for n in fw['nat']], [('10.0.0.1', None), ('10.0.0.2', None), ('10.0.0.3', 8080)])
+        self.assertEqual([r['dports'] for r in fw['rules'] if r['chain'] == 'INPUT' and r['action'] == 'accept'][-1:], [[443]])
+        stores = {s['name']: s['total_kib'] for s in m['proxmox_node']['storages']}
+        self.assertEqual(stores, {'local': None, 'fast': None, 'big': 1000})
+
 
 def old_link() -> str | None:
     """The link of v0.6.11, where git can show it (not in a shallow clone)."""

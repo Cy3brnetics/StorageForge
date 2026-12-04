@@ -20,6 +20,9 @@ ACTIONS = {'accept': 'accept', 'drop': 'drop', 'reject': 'reject', 'return': 're
 # Tables iptables-nft owns. nft shows their rules as opaque xt expressions, so iptables-save is the one to read them from.
 COMPAT_TABLES = ('filter', 'nat', 'mangle', 'raw', 'security')
 MAX_PORT = 65535
+# A port as a host's reading writes it: ASCII digits, at most five. str.isdigit() also takes '²', which int() refuses, and int()
+# refuses more than 4300 digits; a port beyond them is read as none, never raised (inframeasure reads WireGuard's with it too)
+PORT = re.compile(r'[0-9]{1,5}')
 
 
 def _rule(backend: str, table: str, chain: str, order: int, **f) -> dict:
@@ -32,7 +35,7 @@ def _ports(text) -> list:
     out = []
     for part in str(text).split(','):
         low, _, high = part.replace('-', ':').partition(':')
-        if not low.isdigit() or (high and not high.isdigit()):
+        if not PORT.fullmatch(low) or (high and not PORT.fullmatch(high)):
             return None
         out.append([int(low), int(high)] if high else int(low))
     return out
@@ -257,7 +260,7 @@ def parse_iptables(text: str, family: int = 4) -> dict | None:
                     rule['action'] = f'jump:{val}'
                 elif tok == '--to-destination':
                     addr, _, port = val.rpartition(':')
-                    rule['to_addr'], rule['to_port'] = addr, int(port) if port.isdigit() else None
+                    rule['to_addr'], rule['to_port'] = addr, int(port) if PORT.fullmatch(port) else None
                 elif tok in ('--reject-with', '--to-source', '--random', '--sport'):
                     pass
                 else:
