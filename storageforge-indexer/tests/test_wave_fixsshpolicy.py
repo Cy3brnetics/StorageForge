@@ -217,6 +217,48 @@ class SharedAddress(Db):
                 runner.scan_via_vault(self.db, 'nas', ScanOptions(), actor='test')
         self.assertEqual(seen, [('host', 'nas', ['-o', PREFER])])
 
+    def test_the_key_session_callers_name_the_host(self):
+        """sudo access over a vault key, a key install's login check and a key rotation log in to the host's address: each names the
+        host, so with a device at that address and port its own exception decides, as on sudo access's password path."""
+        from storageforge_index import access, keyinstall, rotation
+        pqpolicy.grant(self.conn, 'host', 'nas', 'QNAP firmware 5.1', 'gabe')
+        self.conn.execute("""INSERT INTO ssh_keys (key_uuid, name, key_type, public_key, fingerprint, comment, dek_nonce, wrapped_dek,
+                             key_nonce, ciphertext, created_at, origin) VALUES ('u1', 'k', 'ssh-ed25519', 'ssh-ed25519 AAAA', 'SHA256:k', '',
+                             :b, :b, :b, :b, 1, 'generated')""", {'b': b'x'})
+        seen = []
+
+        class Seen(remote.Transport):
+            def __post_init__(inner):
+                super().__post_init__()
+                seen.append((inner.host, inner.subject, inner.kex_opts()))
+                raise RuntimeError('stop here')
+        v = mock.MagicMock()
+        v.unlock.return_value.__enter__.return_value = v
+        v.resolve.return_value = mock.Mock(user='scan', port=22, key_id=1)
+        with mock.patch.object(keyinstall, 'Transport', Seen), mock.patch.object(keyinstall, 'ephemeral_agent'), \
+                mock.patch.object(keyinstall, 'Vault', return_value=v), mock.patch.object(access, 'Vault', return_value=v), \
+                mock.patch('storageforge_index.hostkeys.require_confirmed'):
+            with self.assertRaises(RuntimeError):
+                access.sudo_run(self.db, self.conn, 'nas', lambda user: 'true', 'pw')
+            with self.assertRaises(RuntimeError):
+                access.sudo_run(self.db, self.conn, 'nas', lambda user: 'true', 'pw', admin_user='root', admin_key='k')
+            with self.assertRaises(RuntimeError):
+                keyinstall.key_login_works(self.db, self.conn, 'k', 'nas', 'scan')
+            with self.assertRaises(RuntimeError):
+                rotation._run(v, self.conn, 'k', {'host': 'nas', 'address': '10.0.0.5', 'user': 'scan', 'port': 22}, 'true')
+        self.assertEqual(seen, [('10.0.0.5', 'nas', ['-o', PREFER]), ('10.0.0.5', 'nas', ['-o', PREFER]), ('nas', 'nas', ['-o', PREFER]),
+                                ('10.0.0.5', 'nas', ['-o', PREFER])])
+        seen.clear()
+        with mock.patch.object(keyinstall, 'Transport', Seen), mock.patch.object(keyinstall, 'ephemeral_agent'), self.assertRaises(RuntimeError):
+            rotation._run(v, self.conn, 'k', {'host': 'dev', 'address': '10.0.0.5', 'user': 'admin', 'port': 22}, 'true')
+        self.assertEqual(seen, [('10.0.0.5', None, ['-o', STRICT])], 'not a host: the address decides, and the device there has no exception')
+        (self.bin / 'ssh-copy-id').write_text('#!/bin/sh\nexit 1\n')
+        (self.bin / 'ssh-copy-id').chmod(0o755)
+        with mock.patch.object(subprocess, 'run', side_effect=OSError('stop here')) as run, \
+                mock.patch.object(keyinstall, 'askpass_path', return_value='/x'), self.assertRaises(OSError):
+            keyinstall.install_public_key('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ9 k', '10.0.0.5', 'scan', 'pw', 22, subject='nas')
+        self.assertIn(PREFER, run.call_args[0][0])
+
 
 class AddressException(Db):
     """ssh-6, upgrade-5: a host StorageForge has not scanned yet takes an exception for its address, which becomes the host's at its first

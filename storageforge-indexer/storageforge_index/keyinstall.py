@@ -48,15 +48,16 @@ def askpass_env(password: str) -> dict:
 
 
 @contextlib.contextmanager
-def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: int, ttl: int):
+def key_session(v: Vault, key_id: int, task: str, host: str, user: str, port: int, ttl: int, *, subject: str | None = None):
     """Log in to user@host with the vault key key_id and yield the Transport, for rotation, key install and sudo access. The key
     goes only into an ephemeral agent of its own for ttl seconds (task is what the key enclave counts it under), ssh reads no
     ~/.ssh/config (isolated) and takes only a host key already in the vault's known_hosts (strict: a login here never pins one),
     and the connection is closed when the block ends. The caller looks the key up and says which key is missing, runs its command
-    (t.run, or subprocess on t.argv with sudo's password on stdin, never on a command line) and maps the errors."""
+    (t.run, or subprocess on t.argv with sudo's password on stdin, never on a command line) and maps the errors. subject: the host's
+    stored name, when the caller knows it, so its own exception decides the key exchange rather than whatever shares its address."""
     with ephemeral_agent(v.decrypt_key(key_id, task), ttl=ttl) as sock:
         t = Transport(host=host, user=user, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()),
-                      isolated=True, connect_timeout=10, strict=True)
+                      isolated=True, connect_timeout=10, strict=True, subject_type='host' if subject else None, subject=subject)
         try:
             yield t
         finally:
@@ -80,7 +81,8 @@ def key_login_works(db, conn, key_name: str, host: str, user: str, port: int = 2
         key_id = conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': key_name})
         if key_id is None:
             raise VaultError(f'No key named {key_name}')
-        with key_session(v, key_id, 'access', host, user, port, ttl=60) as t:     # strict: a probe never pins a host key
+        from .pqpolicy import host_named
+        with key_session(v, key_id, 'access', host, user, port, ttl=60, subject=host_named(conn, host)) as t:     # strict: never pins a host key
             try:
                 return t.run('true', timeout=30) is not None
             except (RemoteError, subprocess.TimeoutExpired):
@@ -112,7 +114,7 @@ def restricted_line(public_line: str) -> str:
     return ' '.join([','.join(opts), *parts[i:]])
 
 
-def install_public_key(public_line: str, host: str, user: str, password: str, port: int = 22) -> dict:
+def install_public_key(public_line: str, host: str, user: str, password: str, port: int = 22, subject: str | None = None) -> dict:
     validate(host, user, port)
     if not password:
         raise ValueError('the host password is required to install the key')
@@ -120,7 +122,7 @@ def install_public_key(public_line: str, host: str, user: str, password: str, po
         raise InstallError('ssh-copy-id is not installed (package openssh-client)')
     from . import pqpolicy              # ssh-copy-id hands every -o to its ssh
     try:
-        kex = pqpolicy.kex_args(None, host, port)
+        kex = pqpolicy.kex_args(None, host, port, subject_type='host' if subject else None, subject=subject)
     except pqpolicy.NoPQKex as exc:
         raise InstallError(str(exc)) from None
     work = Path(tempfile.mkdtemp(prefix='copy-id-', dir=runtime_dir()))

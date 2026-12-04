@@ -1602,7 +1602,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             if keyinstall.key_login_works(db, conn(), name, host, user, port):   # already installed: no duplicate line
                 res = {'host': host, 'user': user, 'port': port, 'keys_added': 0, 'verified': True}
             else:
-                res = keyinstall.install_public_key(public, host, user, password, port)
+                res = keyinstall.install_public_key(public, host, user, password, port, subject=pqpolicy.host_named(conn(), host))
                 res['verified'] = keyinstall.key_login_works(db, conn(), name, host, user, port)
         except keyinstall.InstallError as exc:
             core.audit(conn(), actor(), 'ssh.copy-id', 'failed', host, detail | {'error': str(exc)})
