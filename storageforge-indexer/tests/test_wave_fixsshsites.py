@@ -326,6 +326,44 @@ class OtherJobs(Jobs):
         subprocess.run(['bash', '-c', body.replace('cp "${a[-2]}" "${a[-1]}"', 'false')], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(subprocess.run(['sha256sum', '-c', str(theirs)], capture_output=True).returncode, 0)
 
+    def test_the_other_plans_records_take_the_new_job_script(self):
+        # storageforge-job changed with this round: the first plan deployed on a host writes it again, and every other plan's records there
+        # name the old one, which the drift check would call changed by hand until each plan was deployed again
+        bindir, managed = self.tmp / 'sbin', self.tmp / 'managed'
+        bindir.mkdir()
+        managed.mkdir()
+        prog = bindir / 'storageforge-job'
+        prog.write_text('#!/bin/bash\n# storageforge-job as the plan before this round wrote it\n')
+        theirs = managed / 'jobs-p9-.sha256'
+        subprocess.run(f'sha256sum {prog} >{theirs}', shell=True, check=True)
+        section = jobs._heredoc(f'want_file {prog} 0755', jobscript.JOB_SCRIPT)
+        stub = 'install() { local a=("$@"); mkdir -p "${a[-1]%/*}"; cp "${a[-2]}" "${a[-1]}"; }\n'
+        def run(body_section: str, failing: bool = False):
+            body = ('set -u\n' + jobs.HOST_FUNCS + f'MANAGED={managed}\nSELF_BIN={prog}\nAPPLY=1 PREFIX=p3-\n'
+                    + (stub.replace('cp "${a[-2]}" "${a[-1]}"', 'false') if failing else stub)
+                    + body_section + 'if ((APPLY)); then\n' + jobs.JOBBIN_RECORDS + 'fi\n')
+            (self.tmp / 'run.sh').write_text(body)        # too long for one argument: the job script is in it
+            return subprocess.run(['bash', str(self.tmp / 'run.sh')], capture_output=True, text=True, timeout=30)
+        r = run(section)
+        self.assertEqual(prog.read_text(), jobscript.JOB_SCRIPT, r.stdout + r.stderr)
+        check = subprocess.run(['sha256sum', '-c', str(theirs)], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        # a copy that is not what this run brought (it could not be written) keeps the record as it was, so the drift still shows
+        prog.write_text('changed by hand\n')
+        run(section, failing=True)
+        self.assertNotEqual(subprocess.run(['sha256sum', '-c', str(theirs)], capture_output=True).returncode, 0)
+        # and a run that does not write storageforge-job leaves the records alone, whatever the program holds now
+        run('')
+        self.assertNotEqual(subprocess.run(['sha256sum', '-c', str(theirs)], capture_output=True).returncode, 0)
+        # both kinds of script that write it do this at their end
+        job_script = self.nas_item(mirror_plan(3, src='pc', path='/srv/c'), 'apply')['script']
+        send = {'id': 's1', 'tool': 'btrfs', 'sender': 'pc', 'root': '/srv/in', 'prefix': 'd-', 'keep': 3, 'recursive': False}
+        recv_script = receiving.receive_script('r1-', 'sends', 'nas', [send], None, others=[])
+        for text in (job_script, recv_script):
+            self.assertIn(jobs.JOBBIN_RECORDS, text)
+            self.assertLess(text.index(f'want_file {jobs.deploy.JOBBIN} 0755'), text.index(jobs.JOBBIN_RECORDS))
+            self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True).returncode, 0)
+
     def test_a_receive_setup_writes_them_too(self):
         old_job = self.deployed(mirror_plan(9))
         pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')

@@ -484,6 +484,7 @@ ETC=/etc/storageforge UNITS=/etc/systemd/system MANAGED=/var/lib/storageforge/ma
 WANT=()
 want_file() { # path mode, content on stdin -> ok | would write | written
   local p=$1 mode=$2 tmp; tmp=$(mktemp); cat >"$tmp"; WANT+=("$p")
+  if [[ $p == "$SELF_BIN" ]]; then JOBSUM=$(sha256sum "$tmp" | cut -d" " -f1); fi     # what this run brings: JOBBIN_RECORDS
   if [[ -f $p ]] && cmp -s "$tmp" "$p"; then ok "$p"; rm -f "$tmp"; return 0; fi
   if ((APPLY)); then install -D -o root -g root -m "$mode" "$tmp" "$p" && durable "$p" && doing "wrote $p" || conflict "could not write $p"
   else
@@ -610,6 +611,14 @@ BACKUP_STALE = r"""    if [[ $f == *.conf && $f == "$ETC"/jobs/* ]]; then
     fi
 """
 
+# The records of the other plans on a host (jobs-*.sha256) name storageforge-job as it was. Once it holds what this signed run brought (the
+# sum want_file noted), they take that sum, as a newer copy from a signed run is no change by hand. A copy that is not what the run brought
+# (it could not be written, or was changed after) keeps the drift showing. In the apply block at the end of a job plan and a receiving setup.
+JOBBIN_RECORDS = r"""  if [[ -n ${JOBSUM-} && $(sha256sum "$SELF_BIN" 2>/dev/null | cut -d" " -f1) == "$JOBSUM" ]]; then
+    for f in "$MANAGED"/jobs-*.sha256; do [[ -e $f ]] && sed -i "s|^[0-9a-f]\{64\}  $SELF_BIN\$|$JOBSUM  $SELF_BIN|" "$f"; done
+  fi
+"""
+
 HOST_TAIL = r"""
 section "stale jobs of this plan"
 stale=0
@@ -652,7 +661,7 @@ if command -v systemctl >/dev/null; then
 fi
 if ((APPLY)); then
   mkdir -p "$MANAGED"; chmod 0755 "$MANAGED"
-  sums=(); for f in "${WANT[@]}"; do [[ -r $f && $(stat -c %a "$f") != 600 ]] && sums+=("$f"); done
+@@JOBBIN_RECORDS@@  sums=(); for f in "${WANT[@]}"; do [[ -r $f && $(stat -c %a "$f") != 600 ]] && sums+=("$f"); done
   if ((${#sums[@]})); then sha256sum "${sums[@]}" >"$MANAGED/jobs-$PREFIX.sha256"; else rm -f "$MANAGED/jobs-$PREFIX.sha256"; fi
   chmod 0644 "$MANAGED/jobs-$PREFIX.sha256" 2>/dev/null
 fi
@@ -850,7 +859,7 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
     parts.append(f'TIMERS=({" ".join(q(t) for t in timers)})\nPAUSED=({" ".join(q(t) for t in paused)})\n')
     parts.append(_heredoc('KEYLINES=$(cat', ''.join(keylines)) + ')\n' if keylines else "KEYLINES=''\n")
     parts.append(f'KEYLINES_SET={"1" if secrets_ is not None else ""}\n')
-    parts.append(HOST_TAIL.replace('@@BACKUP_STALE@@', BACKUP_STALE if backups or bks else ''))
+    parts.append(HOST_TAIL.replace('@@BACKUP_STALE@@', BACKUP_STALE if backups or bks else '').replace('@@JOBBIN_RECORDS@@', JOBBIN_RECORDS))
     return ''.join(parts)
 
 

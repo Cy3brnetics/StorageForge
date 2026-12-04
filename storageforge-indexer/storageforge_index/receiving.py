@@ -237,7 +237,7 @@ def receive_script(prefix: str, title: str, host: str, sends: list[dict], secret
     """The signed run on a receiving host: what each send may do here, and its key's forced command. With no flags it only reports.
     others: the jobs that run here (jobs.other_jobs), whose confs come again with storageforge-job, which reads them all."""
     from .deploy import JOBBIN
-    from .jobs import _heredoc, _other_jobs_section
+    from .jobs import JOBBIN_RECORDS, _heredoc, _other_jobs_section
     from .jobscript import JOB_SCRIPT
     q = shlex.quote
     parts = [_head(prefix, title, host, 'receiving'), '' if secrets_ is not None else REPORT_ONLY, 'section "tools"\n']
@@ -273,9 +273,7 @@ def receive_script(prefix: str, title: str, host: str, sends: list[dict], secret
                  '  section "the job keys of this plan, in the authorized_keys of storageforge-deploy"\n'
                  '  sweep_ended\n'
                  '  set_key_lines "$KEYLINES" && ok "$(printf \'%s\' "$KEYLINES" | grep -c . || true) job key(s), each able to start only its own send"\n'
-                 '  # the job records on this host name the program as it was: a newer copy from a signed run is no change by hand\n'
-                 f'  sum=$(sha256sum {JOBBIN} 2>/dev/null | cut -d" " -f1)\n'
-                 f'  if [[ -n $sum ]]; then for f in "$MANAGED"/jobs-*.sha256; do [[ -e $f ]] && sed -i "s|^[0-9a-f]\\{{64\\}}  {JOBBIN}\\$|$sum  {JOBBIN}|" "$f"; done; fi\n'
+                 + JOBBIN_RECORDS +
                  '  mkdir -p "$MANAGED"; chmod 0755 "$MANAGED"\n'
                  '  confs=(); for f in "${WANT[@]-}"; do if [[ $f == /etc/storageforge/receive/* ]]; then confs+=("$f"); fi; done\n'
                  '  if ((${#confs[@]})); then sha256sum "${confs[@]}" >"$SUMS"; chmod 0644 "$SUMS"; else rm -f "$SUMS"; fi\n'
