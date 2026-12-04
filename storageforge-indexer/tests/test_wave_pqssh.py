@@ -461,7 +461,7 @@ class SiteGuard(unittest.TestCase):
         for name, text in sources:
             pats = self.COVERED.get(name, [])
             for n, line in enumerate(text.splitlines(), 1):
-                if 'ssh' not in line and 'scp' not in line and 'sftp' not in line:    # every name in BIN holds one of these
+                if not any(w in line for w in ('ssh', 'scp', 'sftp', '_RSH=')):      # every name in BIN holds one of these
                     continue
                 for m in self.FOUND.finditer(self.COMMENT.sub('', line)):
                     # covered only by a pattern whose match takes in this occurrence
@@ -489,7 +489,7 @@ class SiteGuard(unittest.TestCase):
                      'RSYNC_RSH=ssh rsync -a src/ "$H:dst/"', 'BORG_RSH=${rsh:-ssh} borg list', "restic -o sftp.command='ssh nas -s sftp' snapshots",
                      "rclone --sftp-ssh 'ssh x' lsd r:", 'restic -o rclone.program=ssh -o rclone.args=nas', '/usr/local/bin/ssh -T "$H"',
                      'GIT_SSH_COMMAND="$dir/ssh" git fetch', "subprocess.Popen('ssh nas true', shell=True)", "os.system('scp a nas:b')",
-                     "subprocess.check_call(cmd + ['ssh'])", 'sshfs nas:/srv /mnt'):
+                     "subprocess.check_call(cmd + ['ssh'])", 'sshfs nas:/srv /mnt', 'BORG_RSH="$mine" borg list', 'export RSYNC_RSH=$x'):
             with self.subTest(line=line):
                 stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
                 self.assertEqual({x.split(':')[0] for x in stray}, {'new.py', 'sub/new.py'}, stray)
