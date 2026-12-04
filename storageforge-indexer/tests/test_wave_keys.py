@@ -187,7 +187,16 @@ class PageCase(unittest.TestCase):
         test.write_text(script)
         paths = [str(STATIC / f) for f in (*self.PAGES, *files)]
         p = subprocess.Popen([NODE, str(harness), json.dumps(paths), str(test)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(lambda: [p.poll() is None and p.kill(), p.wait(), p.stdin.close(), p.stdout.close(), p.stderr.close()])
+        def close():
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            for f in (p.stdin, p.stdout, p.stderr):
+                try:
+                    f.close()
+                except BrokenPipeError:     # node ended with a reply still buffered for it
+                    pass
+        self.addCleanup(close)
         seen, end, buf = [], time.monotonic() + timeout, b''
         while True:
             ready, _, _ = select.select([p.stdout], [], [], max(0.0, end - time.monotonic()))
@@ -212,8 +221,11 @@ class PageCase(unittest.TestCase):
                 res = client.open(req['path'], method=req['method'], data=req['body'], content_type='application/json' if req['body'] is not None else None)
                 body = res.get_data(as_text=True)
                 seen.append({**req, 'json': json.loads(req['body']) if req['body'] else None, 'status': res.status_code, 'reply': body})
-                p.stdin.write((json.dumps({'id': req['id'], 'status': res.status_code, 'body': body, 'ctype': res.content_type}) + '\n').encode())
-                p.stdin.flush()
+                try:
+                    p.stdin.write((json.dumps({'id': req['id'], 'status': res.status_code, 'body': body, 'ctype': res.content_type}) + '\n').encode())
+                    p.stdin.flush()
+                except BrokenPipeError:
+                    pass        # the page said done() without waiting for this reply and node ended: its done line is read next
 
     def sent(self, seen, method, path):
         """The JSON bodies the page sent to one route."""
@@ -901,7 +913,7 @@ class SfnetDirectoryRoutes(SfnetDirectoryCase):
         self.assertEqual(sfnet.verify_directory(got['directory_json'], got['signature'], [self.signer])['seq'], rec['directory']['seq'])
         self.sign(admin, public='yes')
         self.assertEqual(anyone.get('/sfnet/directory.json').status_code, 404, 'only true publishes it')
-        audit = [json.loads(r[0]) for r in self.conn.all("SELECT detail_json FROM audit_log WHERE action = 'sfnet.directory.sign' ORDER BY rowid")]
+        audit = [json.loads(r[0]) for r in self.conn.all("SELECT detail_json FROM audit_log WHERE action = 'sfnet.directory.sign' ORDER BY audit_id")]
         self.assertEqual([a['public'] for a in audit], [False, True, False])
 
     def test_the_members_are_given_a_copy_by_a_plan(self):

@@ -469,9 +469,15 @@ class RetireTakesIt(Db):
 
     def test_every_table_naming_a_machine_by_subject_is_handled(self):
         tables = set()
-        for (table,) in self.conn.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
-            cols = {r[1] for r in self.conn.all(f"SELECT * FROM pragma_table_info('{table}')")}
-            if {'subject_type', 'subject'} <= cols:
+        if self.db.dialect == 'postgres':
+            cols = {}
+            for table, col in self.conn.all("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()"):
+                cols.setdefault(table, set()).add(col)
+        else:
+            cols = {t: {r[1] for r in self.conn.all(f"SELECT * FROM pragma_table_info('{t}')")}
+                    for (t,) in self.conn.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")}
+        for table, have in cols.items():
+            if {'subject_type', 'subject'} <= have:
                 tables.add(table)
         self.assertEqual(tables, {t for t, _ in retire.SUBJECT_TABLES}, 'a new table names a machine by subject: retire and netdevice.remove must handle it')
 
@@ -783,10 +789,10 @@ class OldRemoteNodes(Db):
     def setUp(self):
         super().setUp()
         now = int(time.time())
-        for i, (name, version, adopted) in enumerate((('cabin', None, now - 86400), ('barn', 2, now - 86400), ('shed', None, None)), 1):
-            self.conn.execute("""INSERT INTO remote_nodes (node_id, name, public_key, created_at, created_by, expires_at, adopted_at, script_version)
-                                 VALUES (:i, :n, 'ssh-ed25519 AAAA', :t, 'gabe', :e, :a, :v)""",
-                              {'i': i, 'n': name, 't': now - 90000, 'e': now - 3600, 'a': adopted, 'v': version})
+        for name, version, adopted in (('cabin', None, now - 86400), ('barn', 2, now - 86400), ('shed', None, None)):
+            self.conn.execute("""INSERT INTO remote_nodes (name, public_key, created_at, created_by, expires_at, adopted_at, script_version)
+                                 VALUES (:n, 'ssh-ed25519 AAAA', :t, 'gabe', :e, :a, :v)""",
+                              {'n': name, 't': now - 90000, 'e': now - 3600, 'a': adopted, 'v': version})
 
     def test_the_page_and_the_cli_list_it(self):
         import contextlib

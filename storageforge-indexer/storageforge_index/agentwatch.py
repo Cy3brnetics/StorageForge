@@ -73,6 +73,9 @@ def meanwhile(mode: str | None) -> str:
 
 
 def _loads(text):
+    """A JSON column or field: SQLite gives its text, PostgreSQL (JSONB) the decoded value; unreadable text is None."""
+    if isinstance(text, (dict, list)):
+        return text
     try:
         return json.loads(text) if text else None
     except ValueError:
