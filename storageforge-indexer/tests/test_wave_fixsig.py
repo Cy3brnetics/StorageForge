@@ -416,9 +416,9 @@ class Evidence(unittest.TestCase):
             deploy.ensure_keys(v)                    # a deploy key, as after the first setup; its twin is not made yet
 
     def verify(self, doc: str, sig: str, signers: str):
-        for name, body in (('evidence.json', doc), ('evidence.sig', sig), ('signers', signers)):
-            (self.tmp / name).write_text(body)
-        # the recipe as handed out, run where the files are
+        # the export as the Security page saves it (pm-inventory-10: the recipe reads it as it is, with nothing extracted by hand)
+        (self.tmp / 'storageforge-evidence.json').write_text(json.dumps({'document': doc, 'signature': sig, 'signers': signers}, indent=1))
+        # the recipe as handed out, run where the file is
         cmd = [sys.executable] + secplus_recipe()[1:]
         return subprocess.run(cmd, cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(HERE.parent)})
 

@@ -691,11 +691,17 @@ def evidence(db, conn: Conn, host: str | None, since: int | None, until: int | N
 
 
 EVIDENCE_NAMESPACE = 'storageforge-evidence'
-# Both halves, with the signers of this file saved as `signers`, its document as evidence.json and its signature as evidence.sig.
-# ssh-keygen alone checks the Ed25519 half and says nothing of the ML-DSA-87 one, so it is not offered as the check.
-EVIDENCE_VERIFY = ('python -m storageforge_index.pqsign verify --signers signers --namespace storageforge-evidence '
-                   '--signature evidence.sig evidence.json   (checks the Ed25519 and the ML-DSA-87 signature; signers, evidence.json and '
-                   'evidence.sig are the file\'s "signers", "document" and "signature")')
+EVIDENCE_FILE = 'storageforge-evidence.json'           # the name the Security page saves the export under (with -HOST for one host)
+# Both halves. The signature covers the document's exact bytes, which end without a newline: jq -j writes them as they are, where
+# jq -r would add one and the check would fail as if the file had been changed. jq -r is right for the other two, whose grammars take
+# a trailing newline. ssh-keygen alone checks the Ed25519 half and says nothing of the ML-DSA-87 one, so it is not offered as the check.
+EVIDENCE_BY_HAND = (f'jq -j .document {EVIDENCE_FILE} > evidence.json', f'jq -r .signers {EVIDENCE_FILE} > signers',
+                    f'jq -r .signature {EVIDENCE_FILE} > evidence.sig',
+                    'python -m storageforge_index.pqsign verify --signers signers --namespace storageforge-evidence --signature evidence.sig evidence.json')
+EVIDENCE_VERIFY = (f'python -m storageforge_index.pqsign verify-evidence {EVIDENCE_FILE}   (reads the saved file as it is, checks the Ed25519 '
+                   'and the ML-DSA-87 signature, and prints both keys\' fingerprints: compare them with the deploy signing key and its '
+                   'ML-DSA-87 twin under Keys → Vault, since the file carries its own signers. By hand: ' + '; '.join(EVIDENCE_BY_HAND)
+                   + '. The document is written byte for byte with jq -j: jq -r adds a newline the signature does not cover)')
 
 
 # ── identity: who is connected to Samba, sampled ─────────────────────

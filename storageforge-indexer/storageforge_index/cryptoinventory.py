@@ -218,7 +218,8 @@ def _signatures(conn) -> list[dict]:
                        'Sign the directory again (SFNet page): it then carries the ML-DSA-87 signature too.'))
     out.append(row('evidence-signatures', 'Signatures', 'Security evidence export', mech + ', namespace storageforge-evidence', 'hybrid',
                    'Every export is signed with both keys, and hands out both signer lines and the command that checks both '
-                   '(python -m storageforge_index.pqsign verify). The twin is made with the first export if no host needed it yet.'))
+                   '(python -m storageforge_index.pqsign verify-evidence). An export needs the deploy signing key, which is made when '
+                   'deploy access is first set up on a host; its ML-DSA-87 twin is made on the first export if it is missing.'))
     try:
         agent_text = pqsign.read_signers(AGENT_RELEASE_SIGNERS)      # as the agent reads it: no newline translation
     except OSError:

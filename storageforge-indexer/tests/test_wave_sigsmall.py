@@ -470,5 +470,97 @@ class CiSigning(unittest.TestCase):
         self.assertLess(row['action'].index('STORAGEFORGE_RELEASE_MLDSA_KEY'), row['action'].index('enclave/image/allowed_signers'))
 
 
+
+@unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
+class EvidenceRecipe(unittest.TestCase):
+    """pm-inventory-10: the verify recipe the evidence export hands out works as written, on the file the Security page saves:
+    `pqsign verify-evidence FILE`, and by hand with jq (jq -j for the document, whose exact bytes are signed). A real vault, the deploy
+    key made as the first deploy setup makes it, and the twin made by the first export."""
+
+    def setUp(self):
+        import dbfactory
+        from storageforge_index import deploy, vault
+        self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        p = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': wpq.SECRET.decode(), 'STORAGEFORGE_DATA_DIR': str(self.tmp / 'data')})
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop('STORAGEFORGE_ENCLAVE', None)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        vault.Vault(self.db, self.conn, wpq.SECRET).init()
+        self.deploy = deploy
+
+    def export(self) -> dict:
+        """The export as the Security page saves it: the route's answer, JSON.stringify(r, null, 1)."""
+        from storageforge_index import secplus
+        with vault_unlocked(self) as v:
+            self.deploy.ensure_keys(v)
+        r = secplus.evidence(self.db, self.conn, None, None, None, 'auditor')
+        (self.tmp / secplus.EVIDENCE_FILE).write_text(json.dumps(r, indent=1))
+        return r
+
+    def run_sh(self, line: str) -> subprocess.CompletedProcess:
+        line = line.replace('python -m', f'{sys.executable} -m', 1)
+        return subprocess.run(['sh', '-c', line], cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(ROOT)})
+
+    def test_an_install_with_no_deploy_key_cannot_export_and_says_why(self):
+        from storageforge_index import deploy, secplus
+        with self.assertRaisesRegex(deploy.DeployError, 'set up deploy access on a host first'):
+            secplus.evidence(self.db, self.conn, None, None, None, 'auditor')
+
+    def test_verify_evidence_reads_the_saved_file_as_it_is(self):
+        from storageforge_index import secplus
+        r = self.export()
+        command = secplus.EVIDENCE_VERIFY.split('   (')[0]
+        p = self.run_sh(command)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('Ed25519 and ML-DSA-87', p.stdout)
+        self.assertIn(r['mldsa87_fingerprint'], p.stdout)
+        fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=r['public_key'], capture_output=True, text=True).stdout.split()[1]
+        self.assertIn(fp, p.stdout)
+        path = self.tmp / secplus.EVIDENCE_FILE
+        for name, change in (('a changed document', lambda d: {**d, 'document': d['document'].replace('auditor', 'auditer')}),
+                             ('a newline after the document', lambda d: {**d, 'document': d['document'] + '\n'}),
+                             ('the Ed25519 half alone', lambda d: {**d, 'signature': d['signature'][:d['signature'].index(pqsign.BEGIN)]}),
+                             ('no ML-DSA-87 signer', lambda d: {**d, 'signers': d['signers'].replace(d['signer_mldsa87'] + '\n', ''),
+                                                                'signature': d['signature'][:d['signature'].index(pqsign.BEGIN)]}),
+                             ('not an export', lambda d: ['nothing'])):
+            with self.subTest(name):
+                path.write_text(json.dumps(change(r)))
+                p = self.run_sh(command)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn('refused', p.stderr)
+        # against signers the auditor trusts instead of those in the file
+        path.write_text(json.dumps(r))
+        other = pqsign.signer_line('storageforge', ['storageforge-evidence'], pqsign.LocalSigner.from_seed(bytes(32)).public)
+        (self.tmp / 'trusted').write_text(r['signers'].replace(r['signer_mldsa87'], other))
+        p = self.run_sh(f'{command} --signers trusted')
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn('not among the signers', p.stderr)
+
+    @unittest.skipUnless(shutil.which('jq'), 'needs jq')
+    def test_the_recipe_by_hand_works_as_written_with_jq(self):
+        from storageforge_index import secplus
+        self.export()
+        self.assertIn('; '.join(secplus.EVIDENCE_BY_HAND), secplus.EVIDENCE_VERIFY)
+        for line in secplus.EVIDENCE_BY_HAND:
+            p = self.run_sh(line)
+            self.assertEqual(p.returncode, 0, f'{line}: {p.stdout}{p.stderr}')
+        self.assertIn('Ed25519 and ML-DSA-87', p.stdout)
+        # jq -r, the usual way, adds a newline the signature does not cover: the recipe says jq -j for that reason
+        self.run_sh(secplus.EVIDENCE_BY_HAND[0].replace('jq -j', 'jq -r'))
+        self.assertEqual(self.run_sh(secplus.EVIDENCE_BY_HAND[-1]).returncode, 1)
+
+
+@contextlib.contextmanager
+def vault_unlocked(case):
+    from storageforge_index import vault
+    with vault.Vault(case.db, case.conn).unlock() as v:
+        yield v
+
+
 if __name__ == '__main__':
     unittest.main()
