@@ -84,6 +84,8 @@ MEDIUM = {
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys
     'test_wave_pqnet.LinkPsk',          # the link program, in bash, against a stand-in wg and ip
+    'test_wave_sfnetproof.RealLinkProof',   # the link program, in bash, against the same stand-ins, with a vault per test
+    'test_wave_sfnetproof.OldLinkPage',     # the app and node running sfnetview.js against its route
     'test_wave_pqnet.DevicePsk',        # the app, a vault and the Toolbox catalog per test
     'test_wave_fixnet.TlsHeadersTrusted',   # the app and its sign-in per test, as test_wave_pqnet.Visible
     'test_wave_tlstruth.FromHere',      # the app and four sign-ins, as test_wave_pqnet.Visible

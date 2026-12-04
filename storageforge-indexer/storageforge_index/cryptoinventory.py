@@ -505,14 +505,20 @@ def _tls_clients(conn) -> list[dict]:
 
 
 # ── 5. WireGuard ────────────────────────────────────────────────────
+RELINK = ('Install the controller\'s link again (storageforge-index sfnet link, as root, then restart storageforge-sfnet-link; '
+          'in Docker, recreate the sfnet service with the stack, docker-compose.sfnet.yml included), '
+          'then save the SFNet plan, deploy it to every member and apply the controller.')
+
+
 def _wireguard(conn) -> list[dict]:
-    from . import sfnetwork, tbadapters
+    from . import sfcontroller, sfnetwork, tbadapters
     out = []
     try:
         network = sfnetwork.load(conn)
         pairs = sfnetwork.psk_pairs(conn, network) if network else []
+        old_link = bool(network and network.get('controller') == sfcontroller.NAME and sfcontroller.report()['old'])
     except Exception:
-        network, pairs = None, []
+        network, pairs, old_link = None, [], False
     mech = 'X25519 + a preshared key (WireGuard PSK, 256 bits)'
     missing = [p for p in pairs if not p['ok']]
     waiting = sum(1 for p in missing if p.get('pending'))
@@ -525,15 +531,17 @@ def _wireguard(conn) -> list[dict]:
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}'))
         else:
             lacking = [h for h, on in p['ends'].items() if on is not True]
+            # the controller's end is proved only by a link of this release, which names the key it gave: an older one never will
+            relink = old_link and sfcontroller.NAME in lacking
             if p.get('pending'):        # a key on each end, the current one not yet proved: so every pair reads after the upgrade
                 out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'needs-action',
                                f'A preshared key is on each end, not yet confirmed as the pair\'s current one ({p["secret"]}) on {", ".join(lacking)}: '
-                               'no apply has said wg took it, so it may be an old key.',
-                               'Save the SFNet plan, deploy it to every member, then apply the controller.', peer=f'{a} ↔ {b}'))
+                               'no apply has said wg took it, so it may be an old key.' + (' The controller\'s link is from an earlier release, which never says.' if relink else ''),
+                               (RELINK if relink else 'Save the SFNet plan, deploy it to every member, then apply the controller.'), peer=f'{a} ↔ {b}'))
                 continue
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
-                           'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.', peer=f'{a} ↔ {b}'))
+                           (RELINK if relink else 'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.'), peer=f'{a} ↔ {b}'))
     try:
         peers = tbadapters.wg_peers(conn)
     except Exception:

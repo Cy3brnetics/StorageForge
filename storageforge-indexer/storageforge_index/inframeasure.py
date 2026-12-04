@@ -280,7 +280,7 @@ def parse_wireguard(lines: list[str]) -> list[dict]:
     for line in lines:
         f = line.split('\t')
         if f[0] == 'i' and len(f) >= 4 and WGKEY.fullmatch(f[2]):
-            ifaces[f[1]] = {'name': f[1], 'public_key': f[2], 'listen_port': int(f[3]) if f[3].isdigit() else None, 'peers': {}}
+            ifaces[f[1]] = {'name': f[1], 'public_key': f[2], 'listen_port': int(f[3]) if f[3].isascii() and f[3].isdigit() else None, 'peers': {}}
         elif f[0] == 'n' and len(f) >= 3 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
             ifaces[f[1]]['next_public_key'] = f[2]          # the key a rotation will switch to
         elif f[0] in ('e', 'a', 'h', 'k') and len(f) >= 4 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
@@ -293,7 +293,7 @@ def parse_wireguard(lines: list[str]) -> list[dict]:
             elif f[0] == 'a':
                 peer['allowed_ips'] = [x for x in f[3].replace(' ', ',').split(',') if x and x != '(none)']
             else:
-                peer['handshake'] = int(f[3]) if f[3].isdigit() and f[3] != '0' else None
+                peer['handshake'] = int(f[3]) if f[3].isascii() and f[3].isdigit() and f[3] != '0' else None
     return [{**i, 'peers': list(i['peers'].values())} for i in ifaces.values()]
 
 

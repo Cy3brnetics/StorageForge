@@ -849,7 +849,8 @@ class LinkPsk(test_sfcontroller.Base):
         report = (self.state / 'sf0.state').read_text()
         for v in values.values():
             self.assertNotIn(v, said + out + report)
-        self.assertIn(f'k\tsf0\t{key(2)}\t1', report.splitlines(), 'the report says a key is set, and nothing more')
+        self.assertIn(f'k\tsf0\t{key(2)}\t1\t{names["nas"]}', [line.rpartition('\t')[0] for line in report.splitlines()],
+                      'the report says a key is set, and its name and when, nothing more')
         got = sfnetwork.status(self.conn)
         self.assertEqual(self.row(NAME)['psk'], {'nas': True, 'pi': True})
         self.assertNotIn(values['nas'], json.dumps(got, default=str))

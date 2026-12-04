@@ -16,7 +16,8 @@ WireGuard public key stops the pass, and nothing in the file can name a file, a 
 The one secret the two share is each peer's preshared key (sfnetwork.py makes one per pair). A peer line of the want file names it
 by its vault secret's name, and the key itself is a file of that name in `sf0.psk.d` beside the want file: mode 0640, so the link
 reads it through the controller's group (docker-compose.sfnet.yml gives the link that group and no other right), and nobody else.
-The link reads it into a private file of its own for wg, removed straight after, and reports per peer only whether a key is set.
+The link reads it into a private file of its own for wg, removed straight after, and reports per peer only whether a key is set
+and, once wg took one from it, that key's name and when: the controller counts its end of a pair as holding the key on that alone.
 
 In Docker the link is the `sfnet` service of docker-compose.sfnet.yml, which shares the controller's network namespace. A
 controller that runs on a host needs no link when that host is scanned: the host joins like any other and the controller is said
@@ -46,6 +47,11 @@ ALLOWED = re.compile(r'\d{1,3}(\.\d{1,3}){3}/\d{1,2}(,\d{1,3}(\.\d{1,3}){3}/\d{1
 ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-Fa-f:]{2,39}\]):\d{1,5}')
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
+STAMP, VERSION = re.compile(r'[0-9]{1,12}'), re.compile(r'[0-9]{1,5}')   # ASCII digits: str.isdigit() also takes '²', which int() refuses
+LINK_VERSION = 2                          # the LINK below, which reports it; one that reports none is from before preshared keys
+OLD_REFUSAL = 'the want file is of a version this link does not know'   # what that one says of a want file naming a preshared key
+OLD_LINK = ('the link is from an earlier release: install the new one, which `storageforge-index sfnet link` prints, in its place as root, '
+            'then restart storageforge-sfnet-link (in Docker, recreating the sfnet service with the stack brings it)')
 
 
 def _dir(env: str) -> Path | None:
@@ -63,10 +69,13 @@ def _file(env: str, kind: str) -> Path | None:
 
 
 def report() -> dict:
-    """{'running', 'error', 'age', 'interfaces'}: what the link last said. Nothing here is trusted beyond what a host's own reading
-    is: it is parsed by the same reader, which keeps public keys and drops every other line."""
+    """{'running', 'error', 'age', 'interfaces', 'version', 'old', 'refs'}: what the link last said. Nothing here is trusted beyond
+    what a host's own reading is: it is parsed by the same reader, which keeps public keys and drops every other line. version: the
+    link's own (None from a link before LINK_VERSION); old: the link is older than this controller, which then says to install it
+    again (OLD_LINK). refs: {peer public key: (the name of the preshared key the link gave it, when)}, the proof sfnetwork counts;
+    listed: every peer the link has, named or not (a member in the middle of a rotation has two)."""
     path = _file(STATE_ENV, 'state')
-    out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None}
+    out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set()}
     if path is None:
         return out
     try:
@@ -75,14 +84,22 @@ def report() -> dict:
         lines = path.read_text(errors='replace').splitlines()
     except OSError:
         return out
-    stamp = next((line.split('\t')[1] for line in lines if line.startswith('t\t') and line.split('\t')[1].isdigit()), None)
+    stamp = next((line.split('\t')[1] for line in lines if line.startswith('t\t') and STAMP.fullmatch(line.split('\t')[1])), None)
     if stamp is None:
         return out
     out['age'] = max(0, int(time.time()) - int(stamp))
     out['running'] = out['age'] <= STALE
     out['error'] = next((line.split('\t', 1)[1][:200] for line in lines if line.startswith('x\t')), None)
+    out['version'] = next((int(line[2:]) for line in lines if line.startswith('v\t') and VERSION.fullmatch(line[2:])), None)
+    out['old'] = (out['version'] or 1) < LINK_VERSION or out['error'] == OLD_REFUSAL
     if out['running']:
         out['interfaces'] = inframeasure.parse_wireguard(lines)
+        for f in (line.split('\t') for line in lines if line.startswith('k\t')):
+            if len(f) >= 4 and f[1] == sfnet.INTERFACE and sfnet.WGKEY.fullmatch(f[2]):
+                out['listed'].add(f[2])
+            if len(f) == 6 and f[1] == sfnet.INTERFACE and sfnet.WGKEY.fullmatch(f[2]) and f[3] == '1' and PSK_REF.fullmatch(f[4]) \
+                    and STAMP.fullmatch(f[5]):
+                out['refs'][f[2]] = (f[4], int(f[5]))
     return out
 
 
@@ -188,13 +205,16 @@ LINK = r'''#!/usr/bin/env bash
 # Written by StorageForge: the end of the StorageForge network that the controller has (sfcontroller.py).
 # Run as root, with CAP_NET_ADMIN and nothing else. The private key is made here and stays in $SF_WG_DIR.
 # The preshared keys of the peers come from the controller, one file each in $IFACE.psk.d beside the want file (want version 2).
+# VERSION is the version of this link, which its report gives: a controller that finds none, or an older one, says to install it again.
 set -u
+VERSION=2
 umask 077
 IFACE=sf0
 KEYS=${SF_WG_DIR:-/etc/wireguard}; WANT_DIR=${SF_WG_WANT:-/run/storageforge-sfnet/want}; STATE_DIR=${SF_WG_STATE:-/run/storageforge-sfnet/state}
 EVERY=${SF_WG_EVERY:-5}
 KEY=$KEYS/$IFACE.key; NEXT=$KEYS/$IFACE.key.next; MARK=$KEYS/$IFACE.storageforge
 WANT=$WANT_DIR/$IFACE.want; STATE=$STATE_DIR/$IFACE.state; PSKS=$WANT_DIR/$IFACE.psk.d
+REFS=$KEYS/$IFACE.psk.refs
 TAB=$(printf "\t")
 RE_KEY="^[A-Za-z0-9+/]{43}=\$"
 RE_ADDR="^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}\$"
@@ -203,21 +223,56 @@ RE_ENDPOINT="^([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\\[[0-9A-Fa-f:]{2,3
 RE_NUM="^[0-9]{1,5}\$"
 RE_REF="^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\$"
 RE_PSK="^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\$"
+RE_TIME="^[0-9]{1,12}\$"
+declare -A REF_OF=()
+DIRTY=0
 
 up() { wg show "$IFACE" public-key >/dev/null 2>&1; }
+
+# Which preshared key this link gave each peer, by the name the controller gave it, and when: a line each (the public key of the
+# peer, the name, the time) in $REFS beside the private key. The report gives the name on the k line of the peer; the controller counts
+# its end of a pair only on that: on what wg took here, never on what it asked for. Nothing in it is secret.
+loadrefs() { local k r at; REF_OF=(); DIRTY=0
+  [[ -f $REFS && ! -L $REFS ]] && (( $(stat -c %s "$REFS") <= 1048576 )) || return 0
+  while IFS=$TAB read -r k r at; do
+    [[ $k =~ $RE_KEY && $r =~ $RE_REF && $at =~ $RE_TIME ]] && REF_OF[$k]="$r$TAB$at"
+  done <"$REFS"
+}
+
+# $1 a peer; $2 the name of the key it now holds, or nothing when it holds none of ours; $3 "set": wg was just handed it, so its
+# time is now even under a name it had (a pair made again reuses its first name). Otherwise a name it already had keeps its time.
+setref() { local was=${REF_OF[$1]-}
+  if [[ -n ${2:-} ]]; then
+    [[ ${3:-} != set && ${was%%"$TAB"*} == "$2" ]] && return 0
+    REF_OF[$1]="$2$TAB$(date +%s)"
+  else
+    [[ -n $was ]] || return 0
+    unset "REF_OF[$1]"
+  fi
+  DIRTY=1
+}
+
+keeprefs() { local k tmp=$REFS.tmp
+  ((DIRTY)) && [[ -d $KEYS && -e $MARK ]] || return 0
+  { for k in "${!REF_OF[@]}"; do printf "%s\t%s\n" "$k" "${REF_OF[$k]}"; done; } >"$tmp" 2>/dev/null && mv -f "$tmp" "$REFS" && DIRTY=0
+}
 
 # What the controller may read: public keys, addresses and times, in the lines a host scan prints. $1: what went wrong, if anything.
 state() { local tmp=$STATE.tmp ours=0
   [[ -e $MARK ]] && ours=1
+  keeprefs
   { printf "t\t%s\n" "$(date +%s)"
+    printf "v\t%s\n" "$VERSION"
     [[ -n ${1:-} ]] && printf "x\t%s\n" "$1"
     if ((ours)) && up; then
       printf "i\t%s\t%s\t%s\n" "$IFACE" "$(wg show "$IFACE" public-key)" "$(wg show "$IFACE" listen-port)"
       wg show "$IFACE" endpoints | while IFS=$TAB read -r k v; do printf "e\t%s\t%s\t%s\n" "$IFACE" "$k" "$v"; done
       wg show "$IFACE" allowed-ips | while IFS=$TAB read -r k v; do printf "a\t%s\t%s\t%s\n" "$IFACE" "$k" "${v// /,}"; done
       wg show "$IFACE" latest-handshakes | while IFS=$TAB read -r k v; do printf "h\t%s\t%s\t%s\n" "$IFACE" "$k" "$v"; done
-      # per peer whether a preshared key is set, never the key
-      wg show "$IFACE" preshared-keys | while IFS=$TAB read -r k v; do if [[ $v == "(none)" ]]; then v=0; else v=1; fi; printf "k\t%s\t%s\t%s\n" "$IFACE" "$k" "$v"; done
+      # per peer whether a preshared key is set, never the key, and when it is one this link gave it, the name of that key and when
+      wg show "$IFACE" preshared-keys | while IFS=$TAB read -r k v; do
+        if [[ $v == "(none)" ]]; then printf "k\t%s\t%s\t0\n" "$IFACE" "$k"; else printf "k\t%s\t%s\t1%s\n" "$IFACE" "$k" "${REF_OF[$k]:+$TAB${REF_OF[$k]}}"; fi
+      done
       [[ -s $NEXT ]] && printf "n\t%s\t%s\n" "$IFACE" "$(wg pubkey <"$NEXT")"
     fi
   } >"$tmp" 2>/dev/null
@@ -236,6 +291,7 @@ readpsk() { local f=$PSKS/$1; psk=""
 once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey="" have now allowed endpoint keepalive key ref psk nowpsk tmpd
   local -A peers=()
   install -d -m 0755 "$STATE_DIR" 2>/dev/null
+  loadrefs
   command -v wg >/dev/null && command -v ip >/dev/null || { stop "this has no wg or no ip command"; return 1; }
   [[ -f $WANT && ! -L $WANT ]] || { state; return 0; }
   (( $(stat -c %s "$WANT") <= 1048576 )) || { stop "the want file is larger than it ever should be"; return 1; }
@@ -256,7 +312,7 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
     esac
   done <"$WANT"
   if ((remove)); then
-    if [[ -e $MARK ]]; then ip link del "$IFACE" 2>/dev/null; rm -f "$KEY" "$NEXT" "$MARK"; fi
+    if [[ -e $MARK ]]; then ip link del "$IFACE" 2>/dev/null; rm -f "$KEY" "$NEXT" "$MARK" "$REFS"; REF_OF=(); fi
     state; return 0
   fi
   [[ -n $address ]] || { state; return 0; }
@@ -280,6 +336,9 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
   for have in $(wg show "$IFACE" peers); do
     [[ -n ${peers[$have]+x} ]] || wg set "$IFACE" peer "$have" remove
   done
+  for have in "${!REF_OF[@]}"; do
+    [[ -n ${peers[$have]+x} ]] || setref "$have" ""
+  done
   for key in "${!peers[@]}"; do
     read -r allowed endpoint keepalive ref <<<"${peers[$key]}"
     [[ $allowed == - ]] && allowed=""
@@ -291,8 +350,13 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
     have=$(wg show "$IFACE" peers | grep -cxF "$key" || true)
     now=$(wg show "$IFACE" allowed-ips | while IFS=$TAB read -r k v; do [[ $k == "$key" ]] && printf "%s" "${v// /,}"; done)
     [[ $now == "(none)" ]] && now=""
-    # a peer that is there with the right addresses (and preshared key) is left as it is: its endpoint moves as it roams
-    if ((have)) && [[ $now == "$allowed" && $nowpsk == "$psk" ]]; then psk=""; nowpsk=""; continue; fi
+    # a peer that is there with the right addresses (and preshared key) is left as it is: its endpoint moves as it roams. The key on
+    # it is the one named, so that is the name it holds; with none named, whatever it held is left, and so is its name.
+    if ((have)) && [[ $now == "$allowed" && $nowpsk == "$psk" ]]; then
+      psk=""; nowpsk=""
+      [[ $ref != - ]] && setref "$key" "$ref"
+      continue
+    fi
     nowpsk=""
     local -a more=(allowed-ips "$allowed")
     [[ $endpoint != - ]] && more+=(endpoint "$endpoint")
@@ -306,7 +370,9 @@ once() { local kind a b c d e n=0 address="" port="" remove=0 phase="" newkey=""
     psk=""
     wg set "$IFACE" peer "$key" "${more[@]}"; d=$?
     [[ -n $tmpd ]] && rm -rf "$tmpd"
-    ((d == 0)) || { stop "a peer could not be set"; return 1; }
+    # what wg holds for a peer it refused is not known: it holds no name of ours until a pass sets it
+    ((d == 0)) || { setref "$key" ""; stop "a peer could not be set"; return 1; }
+    if [[ $ref != - ]]; then setref "$key" "$ref" set; elif ((have == 0)); then setref "$key" ""; fi
   done
   state
 }
