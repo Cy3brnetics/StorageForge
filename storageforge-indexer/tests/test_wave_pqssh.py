@@ -403,25 +403,27 @@ class SiteGuard(unittest.TestCase):
                        r"""|\bautossh\b"""                                                                 # autossh starts ssh itself
                        # and what starts ssh with no ssh word: rsync to a host:path with no -e, Borg or restic at an SSH repository (in its
                        # argument or its variable), git at an scp-like host:path or ssh:// URL. A host is a run of name characters and $var
-                       # or ${var} pieces: nas, user@nas, "$USER@$H"
-                       rf"""|\brsync\b(?!.*(?:\s-e\s|--rsh|RSYNC_RSH)).*?\s["']?{HOST}["']?:(?![\s:]|//|$)"""
-                       rf"""|\b(?:borg|restic)\b.*?(?:\bsftp:[^\s,'"]|\bssh://|\s["']?{HOST}["']?:/)"""
+                       # or ${var} pieces: nas, user@nas, "$USER@$H", an f-string's f'{user}@{host}:/dst/' too. An option's value is a word
+                       # that does not start with -, so a run of options splits only one way and a line with no site is read in linear time
+                       rf"""|\brsync\b(?!.*(?:\s-e\s|--rsh|RSYNC_RSH)).*?\s(?:f?["'])?{HOST}["']?:(?![\s:]|//|$)"""
+                       rf"""|\b(?:borg|restic)\b.*?(?:\bsftp:[^\s,'"]|\bssh://|\s(?:f?["'])?{HOST}["']?:/)"""
                        rf"""|\b(?:BORG_REPO|RESTIC_REPOSITORY)(?:=|['"]\]?\s*[:=]\s*f?)["']?(?:sftp:|ssh://|{HOST}:/)"""   # env={'BORG_REPO': ...} too
                        # git: clone takes -u (its --upload-pack) with a value, where push's -u is --set-upstream; remote add's -t and -m
-                       # take one too
+                       # take one too (a value that does not start with -, so -t -t -t splits one way)
                        rf"""|\bgit\b[^;|&#]*?\s(?:clone(?:\s+(?:-u\s+[^-\s]\S*|{GITVAL}\s+[^-\s]\S*|-\S+))*"""
                        rf"""|(?:fetch|pull|push|ls-remote|submodule\s+add){GITOPTS}"""
-                       rf"""|remote\s+(?:add|set-url)(?:\s+(?:-[tm]\s+\S+|-[-\w=]+))*\s+\S+{GITOPTS}){GITURL}"""
+                       rf"""|remote\s+(?:add|set-url)(?:\s+(?:-[tm]\s+[^-\s]\S*|-[-\w=]+))*\s+[^-\s]\S*{GITOPTS}){GITURL}"""
                        rf"""|\bgit\b[^;|&#]*?\sarchive\s.*?--remote(?:=|\s+)["']?(?:(?:git\+)?ssh://|{HOST}["']?:(?![\s:]|//|$))"""
-                       # and git as argv: ['git', 'clone', 'nas:/srv/r.git'], its URL the first element after the options
+                       # and git as argv: ['git', 'clone', 'nas:/srv/r.git'], its URL the first element after the options (an option's value
+                       # starts with no space and is no quoted option, so the spaces and the elements split one way)
                        rf"""|['"]git['"]\s*,[^\]\n]*?['"](?:clone|fetch|pull|push|ls-remote)['"]\s*,"""
-                       rf"""(?:\s*['"]{GITVAL}['"]\s*,\s*[^,\]]+,|\s*['"]-[^'"]*['"]\s*,)*\s*f?['"](?:(?:git\+)?ssh://|{HOST}:(?![\s:'"]|//))"""
+                       rf"""(?:\s*['"]{GITVAL}['"]\s*,\s*(?!f?['"]-)[^,\]\s][^,\]]*,|\s*['"]-[^'"]*['"]\s*,)*\s*f?['"](?:(?:git\+)?ssh://|{HOST}:(?![\s:'"]|//))"""
                        # a quoted ssh as a command word ("ssh" -p 22 "$H"), at the start of a Python string or line of one (\n) too,
                        # or after a word that runs the command (timeout 5, env, nohup); and ssh found by which and run: $(which ssh) "$H"
-                       # (time -p, xargs -0, env A=1, timeout -k 2 5: with their options); a word of prose after it is an argument when a
+                       # (time -p, xargs -0, env A=1, timeout -k 2 5, sudo -u x, exec -a x: with their options); a word of prose after it is an argument when a
                        # $word, path, option or host:path follows it ("scp" a "$H":b), not a quoted word: ('ssh' or 'monitoring')
                        rf"""|(?:^|[;|&(`!{{"']|\\n|\$\(|\b(?:then|do|else|if|while|until|exec|sudo|command|nohup|env|time|xargs"""
-                       rf"""|timeout(?:\s+(?:-[ks]\s+\S+|-\S+))*\s+[\w.]+)(?:\s+(?:-\S+|\w+=\S*))*\s)\s*["']{BIN}["']\s+"""
+                       rf"""|timeout(?:\s+(?:-[ks]\s+[^-\s]\S*|-\S+))*\s+[\w.]+)(?:\s+(?:-[ugCa]\s+(?!\w+=)[^-\s]\S*|-\S+|\w+=\S*))*\s)\s*["']{BIN}["']\s+"""
                        rf"""(?!(?:{PROSE}|if|not)(?![@\w.-])(?!\s+(?:["']?[$~/-]|[^\s:'"]*:[^\s:'"])))[^\s#=!<>,:)\]}}]"""
                        rf"""|\$\(\s*which\s+{BIN}\s*\)|`\s*which\s+{BIN}\s*`"""
                        rf"""|\bos\.(?:exec|spawn|popen|system)\w*\(.*?(?<![\w-]){BIN}(?![\w-])"""         # os.execvp('ssh', ...)
@@ -571,7 +573,12 @@ class SiteGuard(unittest.TestCase):
                      'git clone -u /usr/bin/git-upload-pack nas:/r', 'rsync -a src/ "$H":/dst/', 'rsync -a src/ "root@[fd00::5]:/dst/"',
                      'borg list "$H":/repo', 'git clone "$H":/r d', "env = {'BORG_REPO': 'nas:/repo'}", "env['RESTIC_REPOSITORY'] = 'sftp:nas:/r'",
                      "os.environ['BORG_REPO'] = f'{host}:/repo'", 'time -p "ssh" nas', 'xargs "ssh" nas', 'xargs -0 "scp" -q', 'env A=1 "ssh" nas',
-                     'timeout -k 2 5 "ssh" nas', '"scp" a "$H":b'):
+                     'timeout -k 2 5 "ssh" nas', '"scp" a "$H":b',
+                     # and these, which that missed: rsync and Borg as argv with an f-string host:path, and a quoted ssh after sudo or
+                     # exec with an option that takes a value
+                     "subprocess.run(['rsync', '-a', src, f'{host}:{dst}'])", "['rsync', '-a', 'src/', f'{user}@{host}:/dst/']",
+                     "['borg', 'list', f'{host}:/repo']", 'sudo -u x "ssh" nas', 'exec -a x "ssh" nas', 'sudo -u "$U" -g g "ssh" nas',
+                     'env -u HOME "ssh" nas'):
             with self.subTest(line=line):
                 stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
                 self.assertEqual({x.split(':')[0] for x in stray}, {'new.py', 'sub/new.py'}, stray)
@@ -606,6 +613,27 @@ class SiteGuard(unittest.TestCase):
                      "by its agent's mode ('ssh' or 'monitoring')", '"ssh" or "serial"'):
             with self.subTest(line=line):
                 self.assertEqual(self.scan([('new.py', line)])[0], [])
+
+    def test_a_long_line_that_starts_nothing_is_read_in_time(self):
+        # each line has many words that two pieces of the pattern could both take (an option and its value, an option alone): when
+        # whitespace or an option could be split more than one way, a line with no site behind it took time that doubled with every
+        # word, so one such line would hang this guard. Read in a child, so a slow pattern fails here instead of hanging the run
+        n = 200
+        lines = ["cmd = ['git', 'fetch', " + "'--depth', '1', " * n + "remote]", "cmd = ['git', 'fetch', " + "'--depth', " * n + "remote]",
+                 "cmd = ['git', 'clone', " + "'-c', " * n + "x]", 'git remote add ' + '-t ' * n + 'x', 'git clone ' + '-u ' * n + 'x',
+                 'git fetch ' + '--depth ' * n + 'x', 'timeout ' + '-k ' * n + '5 x', 'sudo ' + '-u ' * n + 'x', 'sudo ' + '-u A=1 ' * n + 'x',
+                 'exec ' + '-a -a ' * n + 'x', 'env ' + 'A=1 ' * n + 'x', 'rsync a ' + '${a}.' * n + ' x', 'ssh ' + 'to ' * n]
+        child = ('import json, re, sys\n'
+                 'found, starts, lines = json.load(sys.stdin)\n'
+                 'for line in lines:\n'
+                 '    list(re.compile(found).finditer(line)), list(re.compile(starts).finditer(line))\n')
+        began = time.monotonic()
+        try:
+            subprocess.run([sys.executable, '-I', '-c', child], input=json.dumps([self.FOUND.pattern, self.STARTS.pattern, lines]), text=True,
+                           check=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            self.fail('SiteGuard took more than 20 s over a few long lines with no site: a piece of FOUND or STARTS backtracks')
+        self.assertLess(time.monotonic() - began, 20)
 
 
 # ── pqssh-sites: scripts that run on a host ──────────────────────────
