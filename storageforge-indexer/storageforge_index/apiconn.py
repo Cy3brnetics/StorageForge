@@ -447,9 +447,19 @@ def tls_peer(row: dict) -> str:
 
 
 def check_tls(conn: Conn, row: dict) -> dict:
-    """Whether the platform takes a hybrid group (tlspeers.probe), kept for the crypto inventory: when a connection is saved or read."""
+    """Whether the platform takes a hybrid group (tlspeers.probe), kept for the crypto inventory: when a connection is saved or read.
+    The answer is kept only while the connection still exists, so one removed during the probe does not come back as an endpoint
+    in use."""
     host, port = _split(row['base_url'])
-    return tlspeers.check(conn, 'api-connection', tls_peer(row), f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port))
+
+    def exists(c: Conn) -> bool:
+        # read in the transaction that keeps the answer, before the peer's row: remove() deletes the connection, then forgets its
+        # peer, so both take the two rows in the same order. On PostgreSQL FOR UPDATE waits for a removal under way, then finds
+        # the row gone; on SQLite the transaction (BEGIN IMMEDIATE) already waits for it
+        return c.one('SELECT 1 FROM platform_connections WHERE conn_id = :i' + (' FOR UPDATE' if c.dialect == 'postgres' else ''),
+                     {'i': row['conn_id']}) is not None
+    return tlspeers.check(conn, 'api-connection', tls_peer(row), f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port),
+                          exists=exists)
 
 
 def _split(base_url: str) -> tuple[str, int]:

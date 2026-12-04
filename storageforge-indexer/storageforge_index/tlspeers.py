@@ -26,7 +26,7 @@ and some appliances no TLS 1.3. What the controller does instead:
     flush(conn)                     what observe() held, into tls_peers
     split_note(note)                (the last check's note, the day of an earlier answer it keeps, that answer)
     probe(address, connect=None)    (True | False | None, group, note): what the controller's offer negotiates there
-    check(conn, what, peer, label, address)   probe() and keep the answer
+    check(conn, what, peer, label, address, stored=, exists=)   probe() and keep the answer, unless the endpoint has gone meanwhile
     tick(db)                        flush, then re-check the endpoints due, a few per pass
     listing(conn), forget(conn, peer)
 """
@@ -308,41 +308,63 @@ def _checked_target(address: str) -> tuple[list[str] | None, str | None]:
     return [address_of(a.split('%')[0], int(port)) for a in addrs], None
 
 
-def check(conn, what: str, peer: str, label: str, address: str) -> dict:
+class _Gone(Exception):
+    """Inside check()'s transaction: the endpoint no longer exists, so nothing is kept (the transaction rolls back)."""
+
+
+def check(conn, what: str, peer: str, label: str, address: str, *, stored: bool = False, exists=None) -> dict:
     """Probe the endpoint and keep the answer. Returns {'hybrid', 'group', 'note'}: the check's. Its group goes in checked_group,
     never in tls_group, which is a connection's own; and where a connection said what it took (its group, or TLS 1.2), the check
     does not change hybrid. A webhook's and the release check's endpoint is checked under the alerts' target rule; an API
     connection's is an admin-configured platform host, often on the LAN or this machine, and is checked by its name. When the
-    peer's row has moved to another address by the time the answer is kept, the answer is not kept (hybrid None)."""
+    peer's row has moved to another address by the time the answer is kept, the answer is not kept (hybrid None).
+
+    A check never brings back an endpoint that has gone while it was probed. stored: the caller read the peer's row from the
+    table (tick), so a row no longer there was dropped meanwhile, and the claim that would make it again is rolled back. exists:
+    called with conn first thing in the transaction, before the peer's row is read, it says whether the endpoint is still there
+    (an API connection's row, which remove() deletes before it forgets the peer, in that order); False keeps nothing."""
     connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (None, None)
     hybrid, group, note = (None, None, refused) if refused else probe(address, connect=connect)
     keeps = hybrid is None and not (refused and refused.startswith('not an allowed destination'))
     label = str(label)[:200]
     # the probe above holds no transaction and no lock; what it found is kept in one short transaction, worked out from the row as
     # it is once held, so a connection flush() wrote meanwhile is read, never written over (_locked)
-    with conn.tx():
-        old = _locked(conn, peer, what, label, address, 'address, protocol, tls_group, checked_group, checked_at, note')
-        if old and old['address'] != address:
-            # the endpoint moved while it was checked (the release check, once flush() has seen its connections go to another
-            # address): this check was of somewhere no longer in use, so nothing is kept, and checked_at stays as flush() left it
-            # (NULL), so the next pass checks the new address
-            return {'hybrid': None, 'group': None, 'note': f'not kept: the endpoint moved to {old["address"]} while {address} was checked'}
-        cols = {'checked_at': int(time.time()), 'note': note[:300]}
-        if keeps:
-            cols['note'] = _kept_note(note, old)
-        elif hybrid is not None:
-            cols['checked_group'] = group
-            if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
-                cols['hybrid'] = 1 if hybrid else 0
-        else:
-            # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked.
-            # Its group goes even while a connection's own answer stands, or the next connection that names no group would read it
-            # back (flush). A name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure
-            # forgets nothing
-            cols['checked_group'] = None
-            if old and _hybrid_of(old['protocol'], old['tls_group']) is None:
-                cols['hybrid'] = None
-        _upsert(conn, peer, what, label, address, **cols)
+    try:
+        with conn.tx():
+            return _keep(conn, what, peer, label, address, stored, exists, (hybrid, group, note), keeps)
+    except _Gone as gone:
+        return {'hybrid': None, 'group': None, 'note': str(gone)}
+
+
+def _keep(conn, what, peer, label, address, stored, exists, got, keeps) -> dict:
+    """check()'s write, inside its transaction: raises _Gone, which rolls it back, for an endpoint that has gone."""
+    hybrid, group, note = got
+    if exists is not None and not exists(conn):
+        raise _Gone(f'not kept: {label} no longer exists')
+    old = _locked(conn, peer, what, label, address, 'address, protocol, tls_group, checked_group, checked_at, note')
+    if old is None and stored:
+        raise _Gone(f'not kept: {label} was dropped while it was checked')
+    if old and old['address'] != address:
+        # the endpoint moved while it was checked (the release check, once flush() has seen its connections go to another
+        # address): this check was of somewhere no longer in use, so nothing is kept, and checked_at stays as flush() left it
+        # (NULL), so the next pass checks the new address
+        return {'hybrid': None, 'group': None, 'note': f'not kept: the endpoint moved to {old["address"]} while {address} was checked'}
+    cols = {'checked_at': int(time.time()), 'note': note[:300]}
+    if keeps:
+        cols['note'] = _kept_note(note, old)
+    elif hybrid is not None:
+        cols['checked_group'] = group
+        if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
+            cols['hybrid'] = 1 if hybrid else 0
+    else:
+        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked.
+        # Its group goes even while a connection's own answer stands, or the next connection that names no group would read it
+        # back (flush). A name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure
+        # forgets nothing
+        cols['checked_group'] = None
+        if old and _hybrid_of(old['protocol'], old['tls_group']) is None:
+            cols['hybrid'] = None
+    _upsert(conn, peer, what, label, address, **cols)
     return {'hybrid': hybrid, 'group': group, 'note': note}
 
 
@@ -359,7 +381,8 @@ def tick(db) -> int:
                          {'old': now - FORGET, 'due': now - RECHECK, 'n': PER_TICK})
         changed = 0
         for d in due:
-            got = check(conn, d['what'], d['peer'], d['label'], d['address'])
+            # its row was read here: one dropped while it is probed (an API connection removed) is not made again
+            got = check(conn, d['what'], d['peer'], d['label'], d['address'], stored=True)
             changed += got['hybrid'] is not None and (1 if got['hybrid'] else 0) != d['hybrid']
         return changed
     finally:

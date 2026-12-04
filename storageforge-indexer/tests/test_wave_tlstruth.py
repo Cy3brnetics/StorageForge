@@ -25,7 +25,7 @@ try:
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory, test_tailscale_stack as tsstack, test_wave_pqnet as pqnet
-from storageforge_index import alerts, cli, cryptoinventory, pqtls, server, tlspeers
+from storageforge_index import alerts, apiconn, cli, cryptoinventory, pqtls, server, tlspeers
 
 HAS_GROUP = hasattr(ssl.SSLSocket, 'group')     # Python 3.15: a connection names its group
 
@@ -434,6 +434,107 @@ class OneWriterAtATime(Db):
         self.assertNotIn('old.example', inv['detail'])
 
 
+class NothingComesBack(Db):
+    """A check never creates, or keeps, the row of an endpoint that has gone while it was probed: an API connection removed (on
+    save, on read, or from the security loop's pass), or a row the security loop read and that was dropped meanwhile."""
+    CLASSICAL = OneWriterAtATime.CLASSICAL
+
+    def other(self):
+        c = self.db.connect()
+        self.addCleanup(c.close)
+        return c
+
+    def connection(self, n):
+        """A platform connection as apiconn.add leaves it: (row, its peer, label, address)."""
+        name = f'pve{n}'
+        self.conn.execute("INSERT INTO platform_connections (kind, name, base_url, token_id, secret_name, created_at) "
+                          "VALUES ('pve', :n, :u, 'sf@pve!sf', :s, :t)",
+                          {'n': name, 'u': f'https://192.0.2.{n}:8006', 's': f'platform-{name}', 't': int(time.time())})
+        row = apiconn.by_name(self.conn, name)
+        return row, apiconn.tls_peer(row), f'{name} (pve)', f'192.0.2.{n}:8006'
+
+    def assert_gone(self, *peers):
+        for peer in peers:
+            self.assertNotIn(peer, self.peers())
+            self.assertNotIn('tls-peer:' + peer, self.inv())
+        self.assertIn('0 in use', self.inv()['tls-clients']['detail'])
+
+    def test_an_api_connection_removed_while_it_is_checked_does_not_come_back(self):
+        row, used, label, addr = self.connection(41)
+        tlspeers.observe('api-connection', used, label, addr, Sock('TLSv1.3', None))    # read before: it has a row
+        tlspeers.flush(self.conn)
+        saved = self.connection(42)[0]                                           # just saved: no row yet
+        other = self.other()
+        for r in (row, saved):
+            def removed_meanwhile(*a, r=r, **kw):
+                apiconn.remove(other, r['conn_id'])
+                return self.CLASSICAL
+            with mock.patch.object(tlspeers, 'probe', side_effect=removed_meanwhile):
+                got = apiconn.check_tls(self.conn, r)
+            self.assertIsNone(got['hybrid'])
+            self.assertIn('no longer exists', got['note'])
+        self.assert_gone(used, apiconn.tls_peer(saved))
+
+    def test_a_removal_still_running_when_the_check_keeps_its_answer_wins(self):
+        """remove() has deleted the connection and forgotten its peer but not committed when the check's answer is kept: the check
+        waits for it (on PostgreSQL the connection's row is read FOR UPDATE, before the peer's, the order remove() takes them in),
+        then finds the connection gone. Nothing waits on the other in a cycle."""
+        row, peer, label, addr = self.connection(43)
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        other, held, state, real = self.other(), threading.Event(), {}, tlspeers.forget
+
+        def forget_then_hold(conn, p):
+            real(conn, p)
+            if conn is other:
+                held.set()
+                time.sleep(1)       # remove()'s transaction stays open while the check keeps its answer, then commits
+
+        def remove():
+            try:
+                apiconn.remove(other, row['conn_id'])
+            except Exception as exc:        # noqa: BLE001 - asserted below
+                state['error'] = exc
+
+        def removed_meanwhile(*a, **kw):
+            state['thread'] = threading.Thread(target=remove, daemon=True)
+            state['thread'].start()
+            self.assertTrue(held.wait(5), "remove()'s transaction is open")
+            return self.CLASSICAL
+
+        with mock.patch.object(tlspeers, 'forget', forget_then_hold), mock.patch.object(tlspeers, 'probe', side_effect=removed_meanwhile):
+            got = apiconn.check_tls(self.conn, row)
+            state['thread'].join(30)
+        self.assertFalse(state['thread'].is_alive())
+        self.assertNotIn('error', state)
+        self.assertIsNone(got['hybrid'])
+        self.assertIsNone(apiconn.get(self.conn, row['conn_id']))
+        self.assert_gone(peer)
+
+    def test_the_security_loops_check_of_a_row_dropped_meanwhile_keeps_nothing(self):
+        """tick read the rows it checks from the table: a webhook's row dropped while it was probed, and an API connection removed
+        then, are not put back by the answer."""
+        row, api, label, addr = self.connection(44)
+        tlspeers.observe('api-connection', api, label, addr, Sock('TLSv1.3', None))
+        tlspeers.observe('webhook', 'webhook:ntfy.example:443', 'ntfy.example:443', 'ntfy.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        other, probed = self.other(), []
+
+        def gone_meanwhile(address, **kw):
+            probed.append(address)
+            if address == addr:
+                apiconn.remove(other, row['conn_id'])
+            else:
+                with other.tx():
+                    other.execute("DELETE FROM tls_peers WHERE peer = 'webhook:ntfy.example:443'")
+            return self.CLASSICAL
+
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.9']), mock.patch.object(tlspeers, 'probe', side_effect=gone_meanwhile):
+            self.assertEqual(tlspeers.tick(self.db), 0)
+        self.assertEqual(sorted(probed), sorted([addr, 'ntfy.example:443']))
+        self.assert_gone(api, 'webhook:ntfy.example:443')
+
+
 class Documented(unittest.TestCase):
     """docs/security.md says what tlspeers does when a connection's record, a check and a move meet."""
 
@@ -444,6 +545,7 @@ class Documented(unittest.TestCase):
         self.assertNotIn('each worked out from what the other wrote', doc)
         self.assertIn("the old address's check is dropped (and a check of the old address still running then is not kept)", doc)
         self.assertIn("A connection's record older than the one the row already keeps", doc)
+        self.assertIn('so a removed connection never comes back as an endpoint in use', doc)
 
 
 class WebhookTarget(Served):
