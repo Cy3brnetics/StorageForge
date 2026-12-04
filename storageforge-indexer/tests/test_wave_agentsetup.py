@@ -53,6 +53,15 @@ def docker_that_inspects(case, agent: Path):
 # v0.6.11's storageforge-agentctl answer to apply, field for field (agentctl.rs:471 at the tag): no mldsa_public key at all
 V0611_APPLY = {'ok': True, 'counter': 2, 'manifest': 'a' * 64, 'runtime': 'docker', 'plugins': [], 'needs': {}, 'tunnel': None}
 
+# The two ways a manifest the setup found is set aside, each in the words the line uses, with the cause that can really leave it: a
+# manifest this controller holds no copy of (an apply of this release or v0.6.11 whose answer was lost puts the delivery back), and
+# the very bytes held here, whose copy is not this controller's own (a lost answer never leaves those on the host)
+NO_COPY = 'this controller holds no copy of'
+NO_COPY_CAUSE = 'an apply whose answer never came back leaves this, and so does this controller\'s database restored from before an apply'
+NOT_ITS_OWN = 'whose copy here does not verify as this controller\'s own signature for this agent and machine'
+NOT_ITS_OWN_CAUSE = ('its stored signature is not this controller\'s, or it names another agent or machine than the ones on record, which a '
+                     'changed database row or another agent\'s or machine\'s copy leaves')
+
 
 def raw(key) -> bytes:
     from cryptography.hazmat.primitives import serialization
@@ -356,8 +365,8 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         got = sfagent.setup_again(self.db, 'nas', 'test')
         manifest = {'outcome': 'set-aside', 'sha256': lost['sha'], 'counter': lost['counter']}
         self.assertEqual((got['state'], got['mldsa'], got['manifest']), ('running', 'pinned-now', manifest), got)
-        self.assertIn(f'nas ran a manifest this controller holds no copy of (sha256 {lost["sha"]}, counter {lost["counter"]}; an apply whose '
-                      'answer never came back under the earlier release leaves this), so the setup set it aside', got['warning'])
+        self.assertIn(f'nas ran a manifest {NO_COPY} (sha256 {lost["sha"]}, counter {lost["counter"]}; {NO_COPY_CAUSE}), so the setup set it '
+                      'aside', got['warning'])
         self.assertIn(f'put manifest {lost["counter"] + 1} in its place', got['warning'])
         self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], 'set up again: ' + got['warning'])
         self.assert_post_quantum_both_ways(before)
@@ -366,6 +375,37 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertEqual(json.loads((d / 'manifest.json').read_bytes())['counter'], lost['counter'] + 1, 'the apply\'s, taken: above the one set aside')
         detail = self.audited('ok')
         self.assertEqual((detail['manifest'], detail['resigned']['counter']), (manifest, lost['counter'] - 1), 'what was set aside, and what was signed again')
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_a_lost_apply_answer_under_this_release_is_set_aside_at_a_later_set_up_again_and_said_as_such(self):
+        """This release's apply puts the delivery back when its answer never comes back, as v0.6.11's did, so a later Set up again (the
+        way a newer storageforge-agentctl is put in place) meets a manifest this controller holds no copy of. It is set aside and replaced,
+        and the line gives that cause without laying it at the earlier release's door."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.v0611()
+        self.assertEqual(sfagent.setup_again(self.db, 'nas', 'test')['mldsa'], 'pinned-now', 'on this release\'s programs, signed both ways')
+        held = self.conn.scalar("SELECT manifest FROM agent_deliveries WHERE host = 'nas'")
+        real = sfagent.call
+
+        def answer_lost(*args, **kw):
+            real(*args, **kw)
+            raise sfagent.AgentError('stand-in: the host took it, and its answer never came back')
+        desc, sig, kind = self.plugin('probe')
+        with mock.patch.object(sfagent, 'call', answer_lost), self.assertRaises(sfagent.AgentError):
+            sfagent.apply(self.db, 'nas', [(desc, sig, kind)], actor='test')
+        self.put_plugin(desc, sig)
+        self.assertEqual(self.conn.scalar("SELECT manifest FROM agent_deliveries WHERE host = 'nas'"), held, 'this release put its delivery back')
+        text = self.manifest_files()[0]
+        lost = {'sha': hashlib.sha256(text).hexdigest(), 'counter': json.loads(text)['counter']}
+        self.assertNotEqual(lost['sha'], hashlib.sha256(held.encode()).hexdigest(), 'the host took the manifest whose answer was lost')
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertEqual(got['manifest'], {'outcome': 'set-aside', 'sha256': lost['sha'], 'counter': lost['counter']})
+        self.assertIn(f'nas ran a manifest {NO_COPY} (sha256 {lost["sha"]}, counter {lost["counter"]}; {NO_COPY_CAUSE}), so the setup set it '
+                      'aside', got['warning'])
+        self.assertNotIn('earlier release', got['warning'])
+        self.assertIn(f'put manifest {lost["counter"] + 1} in its place', got['warning'])
+        self.assertEqual(json.loads(self.manifest_files()[0])['counter'], lost['counter'] + 1, 'the apply\'s, taken: above the one set aside')
         self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
 
     def test_a_lost_apply_answer_whose_apply_fails_after_the_setup_leaves_an_agent_that_runs_nothing_and_is_kept(self):
@@ -624,7 +664,9 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
         got = sfagent.setup_again(self.db, 'nas', 'test')
         self.assertEqual(got['manifest'], {'outcome': 'set-aside', 'sha256': hashlib.sha256(text).hexdigest(), 'counter': json.loads(text)['counter']})
-        self.assertIn('ran a manifest whose copy here does not verify as this controller\'s own signature for this agent and machine', got['warning'])
+        self.assertIn(f'ran a manifest {NOT_ITS_OWN} (sha256 {hashlib.sha256(text).hexdigest()}, counter {json.loads(text)["counter"]}; '
+                      f'{NOT_ITS_OWN_CAUSE}), so the setup set it aside', got['warning'])
+        self.assertNotIn('never came back', got['warning'], 'a lost answer leaves another manifest on the host, never the bytes held here')
         self.assertIsNone(self.audited('ok')['resigned'], 'nothing was signed again')
         self.assertIn("msha='' msig='' mout=", self.setups[-1][1], 'the setup carried no signature')
         self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
@@ -1153,6 +1195,28 @@ class Texts(trust.Base):
             sfagent.remove(self.db, 'nas', 'test')
         self.assertIsNone(sfagent.get(self.conn, 'nas')['manifest_aside'])
         self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), [])
+
+    def test_a_manifest_set_aside_is_said_with_the_cause_that_can_leave_it(self):
+        """The line and the answer name what was set aside and what can really have left it there: a manifest this controller holds no
+        copy of is what an apply whose answer never came back leaves, under this release as under v0.6.11 (both put the delivery back);
+        the very bytes held here, whose copy does not verify as this controller's own, are what a changed database row or another
+        agent's or machine's copy leaves, never a lost answer, which leaves another manifest on the host."""
+        sha, held = 'a' * 64, 'b' * 64
+        then = f'so the setup set it aside ({sfagent.SET_ASIDE} on the host) rather than leave it behind signers that refuse it'
+        for held_sha in (held, None):
+            self.assertEqual(sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, held_sha),
+                             f'nas ran a manifest {NO_COPY} (sha256 {sha}, counter 4; {NO_COPY_CAUSE}), {then}')
+        self.assertEqual(sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': None}, held),
+                         f'nas ran a manifest {NO_COPY} (sha256 {sha}, counter not named; {NO_COPY_CAUSE}), {then}')
+        self.assertEqual(sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha),
+                         f'nas ran a manifest {NOT_ITS_OWN} (sha256 {sha}, counter 4; {NOT_ITS_OWN_CAUSE}), {then}')
+        # its own copy, from a setup written before the apply that put it there: that is the cause, and nothing else is said
+        stale = sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha, stale=True)
+        self.assertEqual(stale, f'nas ran this controller\'s own manifest (sha256 {sha}, counter 4), but the setup run there by hand was written '
+                                f'before it was applied (it carried no signature for it), {then}')
+        for said in (stale, sfagent._aside('nas', {'outcome': 'none', 'sha256': None, 'counter': None}, held)):
+            self.assertNotIn('never came back', said)
+        self.assertNotIn('earlier release', sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, held))
 
     def test_the_line_the_notification_and_the_inventory_tell_the_two_cases_apart(self):
         self.enroll()

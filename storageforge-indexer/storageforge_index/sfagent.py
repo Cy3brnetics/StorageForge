@@ -1240,9 +1240,10 @@ def no_manifest(conn, name: str) -> str:
 
 
 def _aside(name: str, manifest: dict, held_sha: str | None, stale: bool = False, earlier: dict | None = None) -> str:
-    """What the setup found, in words, where it was not this controller's own copy: another manifest, set aside, or none. held_sha:
-    the digest of what agent_deliveries held, which, when it is the one set aside, was there but not a copy this controller could
-    vouch for (in_force_copy); stale: it is one it vouches for now, and the setup run by hand was written before it was applied;
+    """What the setup found, in words, where it was not this controller's own copy: another manifest, set aside, or none, with what
+    can really have left it there. held_sha: the digest of what agent_deliveries held, which, when it is the one set aside, was there
+    but not a copy this controller could vouch for (in_force_copy); stale: it is one it vouches for now, and the setup run by hand was
+    written before it was applied;
     earlier: what an earlier Set up again set aside (agents.manifest_aside), where no apply has put a manifest in place since."""
     if manifest['outcome'] == 'none' and earlier:
         # the host is as that Set up again left it: still no manifest, which is no state Install leaves, and is said until an apply lands
@@ -1259,10 +1260,18 @@ def _aside(name: str, manifest: dict, held_sha: str | None, stale: bool = False,
         return (f'{name} ran this controller\'s own manifest (sha256 {manifest["sha256"]}, counter {counter}), but the setup run there by hand was '
                 f'written before it was applied (it carried no signature for it), so the setup set it aside ({SET_ASIDE} on the host) rather than '
                 'leave it behind signers that refuse it')
-    whose = ('whose copy here does not verify as this controller\'s own signature for this agent and machine' if manifest['sha256'] == held_sha
-             else 'this controller holds no copy of')
-    return (f'{name} ran a manifest {whose} (sha256 {manifest["sha256"]}, counter {counter}; an apply whose answer never came back under the '
-            f'earlier release leaves this), so the setup set it aside ({SET_ASIDE} on the host) rather than leave it behind signers that refuse it')
+    if manifest['sha256'] == held_sha:
+        # the very bytes held here, which in_force_copy would not vouch for: a lost answer never leaves these, since it leaves the host
+        # running a manifest whose delivery was put back, so the cause is the copy itself
+        whose = ('whose copy here does not verify as this controller\'s own signature for this agent and machine',
+                 'its stored signature is not this controller\'s, or it names another agent or machine than the ones on record, which a '
+                 'changed database row or another agent\'s or machine\'s copy leaves')
+    else:
+        # apply puts the delivery back when its answer is lost, in this release as in v0.6.11, since it cannot tell that from a refusal
+        whose = ('this controller holds no copy of', 'an apply whose answer never came back leaves this, and so does this controller\'s '
+                 'database restored from before an apply')
+    return (f'{name} ran a manifest {whose[0]} (sha256 {manifest["sha256"]}, counter {counter}; {whose[1]}), so the setup set it aside '
+            f'({SET_ASIDE} on the host) rather than leave it behind signers that refuse it')
 
 
 def _runs_nothing(plugins: list[str]) -> str:
