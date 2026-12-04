@@ -26,7 +26,7 @@ from pathlib import Path
 from unittest import mock
 
 import dbfactory
-from storageforge_index import alerts, changes, cli, cryptoinventory, deploy, jobs, moves, pqallow, pqpolicy, scheduler, shares, steps_restoretest, tasks, users
+from storageforge_index import alerts, changes, cli, cryptoinventory, deploy, errlog, jobs, moves, pqallow, pqpolicy, scheduler, shares, steps_restoretest, tasks, users
 from storageforge_index.db import MIGRATIONS
 from test_security import PW, Base as WebBase
 from test_wave_fixsshsites import SFTP_SHARE, Jobs, mirror_plan
@@ -412,6 +412,7 @@ class Legacy(unittest.TestCase):
     RT_PLAN = {'name': 'RT', 'tasks': [{'type': 'restore-test', 'host': 'pc', 'params': {
         'name': 'rt1', 'tool': 'restic', 'repo': 'sftp:backup@old:/restic', 'secret': 's', 'source': '/srv/a', 'scratch': '/srv/rt',
         'sample': 5, 'schedule': 'weekly'}}]}
+    RT_LABEL = 'RT (restore test rt1: timer sf-restore-test-rt1.timer)'     # its marker names what clears it: v0.6.11's timer of rt1
     MOVE = {'name': 'pull', 'steps': [{'id': 1, 'method': 'mirror', 'src': {'host': 'old', 'path': '/srv/a'}, 'dst': {'host': 'nas', 'path': '/mnt/a'},
                                        'options': {'schedule': 'daily'}},
                                       {'id': 2, 'method': 'mirror', 'src': {'host': 'old', 'path': '/srv/b'}, 'dst': {'host': 'pc', 'path': '/mnt/b'},
@@ -472,7 +473,7 @@ class Legacy(unittest.TestCase):
         self.upgraded()
         self.assertEqual(self.listed(), {
             'nas': [('jobs', 'p3'), ('moves', 'pull'), ('schedules', 'nightly'), ('tasks', 'Nightly')],
-            'pc': [('changes', 'RT'), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')]},
+            'pc': [('changes', self.RT_LABEL), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')]},
             "the share's marker is on the client whose mounts run the ssh, not on the server v0.6.11 marked it on")
         rows = inventory_ids(self.conn, 'ssh-kex-legacy:')
         self.assertEqual(sorted(rows), ['ssh-kex-legacy:nas', 'ssh-kex-legacy:pc'])
@@ -517,10 +518,10 @@ class Legacy(unittest.TestCase):
         changes.save_plan(self.conn, rt, 'test', self.ids['RT'])
         self.assertEqual(self.listed(), {
             'nas': [('jobs', 'p3'), ('moves', 'pull'), ('schedules', 'nightly'), ('tasks', 'Nightly')],
-            'pc': [('changes', 'RT'), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')]})
+            'pc': [('changes', self.RT_LABEL), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')]})
         rt['tasks'] = [{'type': 'dir', 'host': 'pc', 'params': {'path': '/srv/y'}}]
         changes.save_plan(self.conn, rt, 'test', self.ids['RT'])
-        self.assertIn(('changes', 'RT'), self.listed()['pc'])
+        self.assertIn(('changes', self.RT_LABEL), self.listed()['pc'])
         self.assertEqual(sorted(inventory_ids(self.conn, 'ssh-kex-legacy:')), ['ssh-kex-legacy:nas', 'ssh-kex-legacy:pc'])
 
     def test_a_change_plans_marker_goes_only_with_a_run_that_writes_its_restore_test_again(self):
@@ -529,12 +530,92 @@ class Legacy(unittest.TestCase):
         test = rt['tasks'][0]
         changes.save_plan(self.conn, {**rt, 'tasks': [{'type': 'dir', 'host': 'pc', 'params': {'path': '/srv/y'}}]}, 'test', self.ids['RT'])
         self.apply_rt()
-        self.assertIn(('changes', 'RT'), self.listed()['pc'], 'applied without its restore test: the old timer is still there')
+        self.assertIn(('changes', self.RT_LABEL), self.listed()['pc'], 'applied without its restore test: the old timer is still there')
         changes.save_plan(self.conn, {**rt, 'tasks': [test]}, 'test', self.ids['RT'])
         self.apply_rt(status='incomplete')
-        self.assertIn(('changes', 'RT'), self.listed()['pc'], 'steps were left: it may not have reached the timer')
+        self.assertIn(('changes', self.RT_LABEL), self.listed()['pc'], 'steps were left: it may not have reached the timer')
         self.apply_rt()
-        self.assertNotIn(('changes', 'RT'), self.listed()['pc'], 'its timer was written again')
+        self.assertNotIn(('changes', self.RT_LABEL), self.listed()['pc'], 'its timer was written again')
+
+    def test_a_change_plans_marker_names_its_timer_and_what_clears_it(self):
+        self.upgraded()
+        rt = changes.get_plan(self.conn, self.ids['RT'])
+        changes.save_plan(self.conn, {**rt, 'tasks': [{'type': 'dir', 'host': 'pc', 'params': {'path': '/srv/y'}}]}, 'test', self.ids['RT'])
+        self.apply_rt()             # applied as it reads now: rt1 is no longer in it, so v0.6.11's timer of rt1 is still on pc
+        row = inventory_ids(self.conn, 'ssh-kex-legacy:')['ssh-kex-legacy:pc']
+        alert = alerts.problems(self.conn)['pq-legacy:pc'][3]
+        for said in (row['detail'], alert):
+            self.assertIn('change plan RT (restore test rt1: timer sf-restore-test-rt1.timer)', said)
+            self.assertIn('writes each restore test it names again, or runs it with Run it again set to none', said)
+            self.assertIn('systemctl disable --now sf-restore-test-rt1.timer), then acknowledge', said)
+        self.assertIn('Run it again set to none', row['action'])
+        # another plan that runs rt1 on pc with no schedule takes v0.6.11's timer off: the marker goes, whichever plan did it
+        once = {'name': 'RT once', 'tasks': [{**self.RT_PLAN['tasks'][0], 'params': {**self.RT_PLAN['tasks'][0]['params'], 'schedule': 'none'}}]}
+        pid = changes.save_plan(self.conn, once, 'test')
+        run_items(changes.deploy_items(self.db, self.conn, changes.get_plan(self.conn, pid), 'apply', 'test'))
+        self.assertNotIn('changes', [k for k, _ in self.listed()['pc']])
+        self.assertNotIn('Run it again', alerts.problems(self.conn)['pq-legacy:pc'][3])
+
+    def test_a_change_plan_deleted_before_the_pin_clears_only_by_acknowledgment(self):
+        self.upgraded()
+        # gone before anything read the markers (delete_plan pins first: here a pin that failed, then the plan went)
+        self.conn.execute('DELETE FROM change_plans WHERE plan_id = :i', {'i': self.ids['RT']})
+        unknown = ('changes', 'RT (its restore tests are not known: the plan was deleted before they were noted)')
+        self.assertIn(unknown, self.listed()['pc'])
+        text = alerts.problems(self.conn)['pq-legacy:pc'][3]
+        self.assertIn('only an acknowledgment clears it, once you have removed its timers by hand', text)
+        self.assertNotIn('Run it again', text)
+        pid = changes.save_plan(self.conn, {**self.RT_PLAN, 'name': 'RT2'}, 'test')
+        run_items(changes.deploy_items(self.db, self.conn, changes.get_plan(self.conn, pid), 'apply', 'test'))
+        self.assertIn(unknown, self.listed()['pc'], 'which timers it installed is not known: a plan writing rt1 is not enough')
+        self.assertIn(('changes', unknown[1]), [(d['kind'], d['label']) for d in pqallow.acknowledge_legacy(self.conn, 'pc')])
+        self.assertNotIn('pc', self.listed())
+
+    def pinned(self):
+        return sorted((k, i, h) for k, i, h in self.conn.all("SELECT kind, item, host FROM pq_legacy WHERE kind IN ('moves', 'changes', 'shares')"))
+
+    def test_concurrent_first_pins_trace_nothing_and_pin_once(self):
+        """Every read pins: right after the upgrade, several reads have each found the markers unpinned before any of them writes."""
+        self.upgraded()
+        n, real, traced, errors = 6, pqallow._pin, [], []
+        all_read = threading.Barrier(n)
+
+        def pin(conn, todo):
+            all_read.wait(20)
+            real(conn, todo)
+
+        def read():
+            c = self.db.connect()
+            try:
+                pqallow.legacy(c)
+            except Exception as e:
+                errors.append(repr(e))
+            finally:
+                c.close()
+        with mock.patch.object(pqallow, '_pin', pin), mock.patch.object(errlog, 'trace', lambda *a, **k: traced.append(1)):
+            ts = [threading.Thread(target=read) for _ in range(n)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(60)
+        self.assertEqual((errors, traced), ([], []), 'a concurrent first pin finds them pinned and writes nothing')
+        rt, pull = str(self.ids['RT']), str(self.ids['pull'])
+        self.assertEqual(self.pinned(), [('changes', rt, 'pc'), ('moves', pull, 'nas'), ('moves', pull, 'pc'), ('shares', 'old', 'pc')])
+        self.assertEqual(self.listed()['pc'], [('changes', self.RT_LABEL), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')])
+
+    def test_a_pin_from_rows_read_before_another_pin_never_pins_again_from_an_edited_plan(self):
+        self.upgraded()
+        read_before = self.conn.dicts("SELECT kind, item, host, detail, installed_at FROM pq_legacy WHERE kind IN ('moves', 'changes', 'shares')")
+        pqallow.legacy(self.conn)                   # the first pin
+        rt = changes.get_plan(self.conn, self.ids['RT'])
+        changes.save_plan(self.conn, {**rt, 'tasks': [{'type': 'dir', 'host': 'pc', 'params': {'path': '/srv/y'}}]}, 'test', self.ids['RT'])
+        plan = moves.get_plan(self.conn, self.ids['pull'])
+        moves.save_plan(self.conn, {**plan, 'steps': plan['steps'][:1]}, 'test', self.ids['pull'])
+        before = self.pinned()
+        pqallow._pin(self.conn, [r for r in read_before if pqallow._unpinned(r)])     # a second read's pin, its rows read before the first
+        self.assertEqual(self.pinned(), before)
+        self.assertIn(('changes', self.RT_LABEL), self.listed()['pc'], 'not pinned again from the plan as edited, which holds no restore test')
+        self.assertIn(('moves', 'pull'), self.listed()['pc'])
 
     def test_they_clear_on_acknowledgment_and_a_move_plans_other_host_keeps_its_own(self):
         self.upgraded()
@@ -543,7 +624,7 @@ class Legacy(unittest.TestCase):
         self.assertNotIn('nas', self.listed())
         self.assertIn(('moves', 'pull'), self.listed()['pc'], "the plan's timers on pc are not acknowledged by nas")
         moves.delete_plan(self.conn, self.ids['pull'])
-        self.assertEqual(self.listed()['pc'], [('changes', 'RT'), ('sends', 'Send'), ('shares', 'old (its mounts here)')],
+        self.assertEqual(self.listed()['pc'], [('changes', self.RT_LABEL), ('sends', 'Send'), ('shares', 'old (its mounts here)')],
                          'a deleted move plan takes its markers')
         self.assertEqual(pqallow.acknowledge_legacy(self.conn, 'nas'), [])
 
