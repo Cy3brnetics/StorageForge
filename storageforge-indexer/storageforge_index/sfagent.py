@@ -1099,8 +1099,9 @@ def setup_again(db: Database, host: str, actor: str | None = None, group_id: str
     another controller is refused with the setup's own words. A monitoring-only host is set up by hand (agentmonitor.adopt_again)."""
     actor = actor or actor_name()
     conn = db.connect()
+    name, row = deploy.canonical(conn, host), None
     try:
-        name = setup_again_precheck(conn, host)
+        name = setup_again_precheck(conn, name)
         row = get(conn, name)
         if row.get('mode') == 'monitoring':
             raise AgentError(f'{name} is monitoring only: run the setup on it by hand (Set up again, Get setup instructions) and paste the line '
@@ -1109,17 +1110,17 @@ def setup_again(db: Database, host: str, actor: str | None = None, group_id: str
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = ensure_keys(v)
             mldsa_pub = ensure_pq_key(v)
-        try:
-            r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub), kind='agent', ref='setup',
-                           mode='apply', actor=actor, group_id=group_id, data=program)
-            if r['status'] != 'ok':
-                raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:])
-            return finish_setup_again(db, conn, name, row, actor, r['output'], 'deploy', group_id=group_id)
-        except Exception as exc:
-            # the agent stays enrolled and in its state: what went wrong is said on its line
+        r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub), kind='agent', ref='setup',
+                       mode='apply', actor=actor, group_id=group_id, data=program)
+        if r['status'] != 'ok':
+            raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:])
+        return finish_setup_again(db, conn, name, row, actor, r['output'], 'deploy', group_id=group_id)
+    except Exception as exc:
+        # the agent stays enrolled and in its state: what went wrong is said on its line, where start_setup_again said it was running
+        if row or (get(conn, name) or {}).get('detail') == SETTING_UP:
             _save(conn, name, actor, detail=f'set up again: {exc}')
-            _audit(db, conn, actor, 'agent.setup-again', 'failed', name, row['fingerprint'], {'how': 'deploy', 'error': str(exc)[:500]})
-            raise
+        _audit(db, conn, actor, 'agent.setup-again', 'failed', name, (row or {}).get('fingerprint'), {'how': 'deploy', 'error': str(exc)[:500]})
+        raise
     finally:
         conn.close()
 
