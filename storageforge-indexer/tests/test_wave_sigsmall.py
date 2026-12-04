@@ -419,7 +419,8 @@ class CiSigning(unittest.TestCase):
         shim = self.tmp / 'bin'
         shim.mkdir()
         for name in ('python', 'python3'):
-            (shim / name).write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "-m pip install" ] && exit 0\nexec {sys.executable} "$@"\n')
+            (shim / name).write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "-m pip install" ] && echo "$@" >> {self.tmp}/pip-calls && exit 0\n'
+                                     f'exec {sys.executable} "$@"\n')
             (shim / name).chmod(0o755)
         self.path = f'{shim}:{os.environ["PATH"]}'
         for out in ('enclave-a', 'enclave-arm64'):
@@ -449,6 +450,22 @@ class CiSigning(unittest.TestCase):
     def test_it_reads_the_mldsa_secret(self):
         self.assertEqual(self.env_names, {'RELEASE_KEY': '${{ secrets.STORAGEFORGE_RELEASE_KEY }}',
                                           'RELEASE_MLDSA_KEY': '${{ secrets.STORAGEFORGE_RELEASE_MLDSA_KEY }}'})
+
+    def test_nothing_is_installed_beside_the_secrets(self):
+        # What pip fetches (cryptography's own dependencies, unpinned) runs in a step of its own before the signing step, whose env
+        # holds no secret; the signing step itself installs nothing.
+        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((self.tmp / 'pip-calls').exists(), 'the signing step ran pip install')
+        import yaml
+        for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+            with self.subTest(path):
+                steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
+                at = [st.get('name') for st in steps].index('Signed with the release key')
+                installs = [st for st in steps[:at] if 'cryptography==' in str(st.get('run', ''))]
+                self.assertEqual(len(installs), 1)
+                self.assertNotIn('secrets.', json.dumps(installs[0]))
+                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and 'pip' in str(st.get('run', ''))])
 
     def test_no_key_signs_nothing(self):
         p = self.step()

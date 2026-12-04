@@ -156,6 +156,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
+      # in a step of its own, so what pip fetches never runs beside the release secrets
+      - name: Python's cryptography, with ML-DSA
+        run: python -m pip install --quiet "cryptography==50.0.2"
       - name: Signed with the release key
         env:
           RELEASE_KEY: ${{ secrets.STORAGEFORGE_RELEASE_KEY }}
@@ -168,7 +171,6 @@ jobs:
             echo "enclave/image/allowed_signers names an mldsa87 key, and this run was given no STORAGEFORGE_RELEASE_MLDSA_KEY: add the release key's ML-DSA-87 seed to CI's secrets in both forges (docs/toolbox.md, The release key's post-quantum half)"
             exit 1
           fi
-          python -m pip install --quiet "cryptography==50.0.2"
           umask 077
           trap 'rm -f /tmp/release-key /tmp/release-mldsa87' EXIT
           printf '%s\n' "$RELEASE_KEY" > /tmp/release-key
