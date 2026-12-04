@@ -448,5 +448,54 @@ class Routes(Base):
         self.assertEqual(detail['kex_exception']['reason'], 'RouterOS 7 has none')
 
 
+
+class RefusalsExplained(Db):
+    """ssh-4: deploys, raw runs, agent requests and TrueNAS runs say what to do about a key exchange refusal, and record the offer."""
+
+    def test_a_deploy_failure_explains_the_refusal_and_records_the_offer(self):
+        from storageforge_index import deploy
+        said = 'storageforge-run: starting\n' + REFUSAL.format(addr='10.0.0.6') + '\n'
+        text = deploy.ssh_failure(said, '10.0.0.6', 22, 'old')
+        self.assertIn('10.0.0.6 offers no post-quantum key exchange', text)
+        self.assertIn('grant an exception for it', text)
+        self.assertNotIn('unreachable', text)
+        row, = pqpolicy.offers(self.conn, 'host', 'old')
+        self.assertEqual((row['source'], row['offered'][0]), ('ssh', 'curve25519-sha256'))
+        # the other reasons still read ssh's last lines
+        self.assertIn('different key', deploy.ssh_failure('lots of output\nHost key verification failed.\n', '10.0.0.6', 22, 'old'))
+        self.assertIn('unreachable', deploy.ssh_failure('ssh: connect to host 10.0.0.6 port 22: No route to host\n', '10.0.0.6', 22, 'old'))
+
+    def test_a_refusal_from_a_script_on_the_host_is_not_this_hosts_offer(self):
+        from storageforge_index import deploy
+        text = deploy.ssh_failure('copying to the backup host\n' + REFUSAL.format(addr='10.0.0.7'), '10.0.0.6', 22, 'old')
+        self.assertIn('10.0.0.7 offers no post-quantum key exchange', text)
+        self.assertEqual(pqpolicy.offers(self.conn, 'host', 'old'), [])
+
+    def test_an_agent_request_keeps_the_sentence(self):
+        from storageforge_index import sfagent
+        self.conn.execute("UPDATE hosts SET machine_id = 'abc' WHERE hostname = 'old'")
+        with mock.patch.object(sfagent, '_send', return_value=(255, b'', REFUSAL.format(addr='10.0.0.6').encode())), \
+                mock.patch.object(sfagent, 'Vault'), mock.patch.object(sfagent, '_pq_signer', return_value=(None, None)), \
+                mock.patch.object(sfagent, '_signer'), mock.patch.object(sfagent, 'request', return_value=b''):
+            with self.assertRaises(sfagent.AgentError) as cm:
+                sfagent.call(self.db, 'old', 'status')
+        self.assertIn('old: status got no answer (SSH refused: 10.0.0.6 offers no post-quantum key exchange', str(cm.exception))
+        self.assertNotIn('unreachable', str(cm.exception))
+        self.assertEqual(len(pqpolicy.offers(self.conn, 'host', 'old')), 1)
+
+    def test_a_truenas_run_says_it_as_a_conflict(self):
+        from storageforge_index import runner, steps_truenas, vault
+        self.use()
+        (self.bin / 'refuse').write_text(REFUSAL.format(addr='10.0.0.6') + '\n')
+        b = mock.Mock(user='root', port=22, key_id=1)
+        with mock.patch.object(vault, 'Vault') as v, mock.patch.object(runner, 'ephemeral_agent'):
+            v.return_value.unlock.return_value.__enter__.return_value.resolve.return_value = b
+            with steps_truenas.session(self.db, self.conn, 'old') as (send, _):
+                rc, out = send('true')
+        self.assertEqual(rc, 255)
+        self.assertIn('  conflict  10.0.0.6 offers no post-quantum key exchange', out)
+        self.assertEqual(len(pqpolicy.offers(self.conn, 'host', 'old')), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

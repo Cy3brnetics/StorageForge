@@ -596,7 +596,8 @@ def _send(vault: Vault, conn, name: str, req: bytes, timeout: int) -> tuple[int,
     if kid is None:
         raise AgentError('no agent login key yet: set the agent up on a host first')
     with ephemeral_agent(vault.decrypt_key(kid, 'deploy'), ttl=timeout + 60) as sock:
-        t = Transport(host=addr, user=MANAGER, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True)
+        t = Transport(host=addr, user=MANAGER, port=port, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
+                      subject_type='host', subject=name)
         try:
             # the account can start one program whatever is asked for here, so what is asked for is its name
             p = subprocess.run(t.argv('storageforge-agentctl'), input=req, capture_output=True, timeout=timeout, env=child_env())
@@ -628,7 +629,9 @@ def call(db: Database, host: str, op: str, *, timeout: int = 900, group_id: str 
         try:
             reply = read_reply(out)
         except AgentError:
-            tail = deploy.ssh_failure(err.decode('utf-8', 'replace')) if rc == 255 else err.decode('utf-8', 'replace')[-500:].strip()
+            tail = (deploy.ssh_failure(err.decode('utf-8', 'replace'), connect_address(conn, name),
+                                       conn.scalar('SELECT ssh_port FROM hosts WHERE hostname = :h', {'h': name}) or 22, name).strip()
+                    if rc == 255 else err.decode('utf-8', 'replace')[-500:].strip())
             raise AgentError(f'{name}: {op} got no answer ({tail or "exit " + str(rc)})') from None
         text = json.dumps(reply)[:4000]
         if rc != 0 or not reply['ok']:

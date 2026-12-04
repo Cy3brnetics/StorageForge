@@ -503,8 +503,35 @@ def audit_outcome(status: str) -> str:
     return {'ok': 'ok', 'refused': 'denied', 'incomplete': 'info', 'cancelled': 'info'}.get(status, 'failed')
 
 
-def ssh_failure(text: str) -> str:
-    """Exit 255 means ssh itself failed: say which of the usual reasons this was."""
+def _ssh_to(text: str, address: str) -> bool:
+    """Whether the 'Unable to negotiate with HOST port N' in text can be this ssh's to address. ssh names the IP it reached, so only an
+    address that is itself an IP can be told apart; a run's output may also hold the refusal of an ssh its script started elsewhere."""
+    import ipaddress
+    m = re.search(r'Unable to negotiate with (\S+) port \d+', text or '')
+    if not m:
+        return True
+    try:
+        mine = ipaddress.ip_address(str(address).strip('[]'))
+    except ValueError:
+        return True
+    try:
+        return ipaddress.ip_address(m.group(1).strip('[]')) == mine
+    except ValueError:
+        return False
+
+
+def ssh_failure(text: str, address: str | None = None, port: int | None = None, subject: str | None = None) -> str:
+    """Exit 255 means ssh itself failed: say which of the usual reasons this was. text is all ssh said: a refusal over key exchange
+    quotes the host's whole offer, and pqpolicy.note_refusal turns it into what to do and records the offer for address, port (and the
+    host subject names). The other reasons are read from its last lines, where ssh says them."""
+    from . import pqpolicy
+    if address and not _ssh_to(text, address):
+        address = None              # the refusal is of an ssh the script started on the host, to another machine: not this host's offer
+    why = (pqpolicy.note_refusal(text, address, port, subject_type='host' if subject else None, subject=subject) if address
+           else pqpolicy.explain(text))
+    if why:
+        return f'\nSSH refused: {why}\n'
+    text = '\n'.join(text.splitlines()[-5:])
     if 'REMOTE HOST IDENTIFICATION HAS CHANGED' in text or 'Host key verification failed' in text:
         return ('\nSSH refused: this host presents a different key than the one pinned for it. If it was reinstalled: '
                 'storageforge-index hosts rekey <name>, then scan it\n')
@@ -674,7 +701,7 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                 status = 'cancelled'
                 out.append(f'\nstopped: cancelled by {live.by}\n')
             elif rc == 255:
-                out.append(ssh_failure(''.join(out[-3:])))
+                out.append(ssh_failure(''.join(out), addr, b.port, name))
             audit.append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                          {'mode': mode, 'ref': ref, 'run': run_id, 'exit': rc, 'args': list(args)})
     except (DeployError, VaultError, ValueError) as exc:
@@ -779,6 +806,8 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
                         p.stdout.close()
                     rc = p.wait(60)
                     drain.join(5)
+                    if rc == 255:       # ssh itself failed: what to do goes with what it said, as deploy.run does
+                        err.append(ssh_failure(b''.join(err).decode('utf-8', 'replace'), addr, b.port, name).encode())
                 status = run_status(rc, 'report', '')
             AuditLog(db, conn, v.audit_key).append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                                                    {'ref': ref, 'run': run_id, 'exit': rc})
