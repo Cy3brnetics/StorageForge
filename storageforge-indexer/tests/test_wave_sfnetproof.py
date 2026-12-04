@@ -259,6 +259,134 @@ class RealLinkProof(test_sfcontroller.Base):
         self.assertEqual(sfcontroller.report()['refs'], {})
 
 
+class HubLinkProof(test_sfcontroller.Base):
+    """The hub topology with the controller a spoke, as join_controller makes it: the link's entry for the hub nas carries the
+    whole range, not nas's /32 (sfnet.desired_peers), and is still the entry with nas's address. The controller's end of their pair
+    holds the key on the same proof as in a mesh, in a steady state and through a switch of nas's key."""
+
+    link, name, value, failing_set = RealLinkProof.link, RealLinkProof.name, RealLinkProof.value, RealLinkProof.failing_set
+    end = RealLinkProof.end
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.tmp / 'link'
+        (self.t / 'bin').mkdir(parents=True)
+        for name, body in (('wg', pqnet.LINK_WG), ('ip', pqnet.LINK_IP)):
+            (self.t / 'bin' / name).write_text(body)
+            (self.t / 'bin' / name).chmod(0o755)
+        self.program = self.tmp / 'storageforge-sfnet-link'
+        self.program.write_text(sfcontroller.LINK)
+        self.keys = self.tmp / 'keys'
+        sfnetwork.create(self.conn, 'gabe', topology='hub')
+        for i, (host, _) in enumerate(self.HOSTS, 2):
+            sfnetwork.join(self.conn, host, 'gabe', hub=(host == 'nas'))
+            pqnet.store(self.conn, host, [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903, 'peers': []}])
+        sfnetwork.join_controller(self.conn, 'gabe')
+        self.said(f'i\tsf0\t{key(1)}\t51903')
+        sfnetwork.observe(self.conn)
+        self.range = sfnetwork.load(self.conn)['range']
+
+    def apply(self):
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        for host, name in sfnetwork._psk_of(self.conn).get(NAME, {}).items():      # nas's end proved, as its wg-peer step does
+            sfnetwork.record_installs(self.db, host, [name], f'storageforge-psk-set {name}\n')
+
+    def row(self):
+        return next(r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'] == f'sfnet-pair:{NAME}|nas')
+
+    def nas_reads(self):
+        """A reading of nas: the hub has both spokes, each with its key."""
+        mine = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == NAME)
+        pi = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == 'pi')
+        pqnet.store(self.conn, 'nas', [{'name': 'sf0', 'public_key': key(2), 'listen_port': 51903,
+                                        'peers': [{'public_key': key(1), 'allowed_ips': [mine['address'] + '/32'], 'psk': True},
+                                                  {'public_key': key(3), 'allowed_ips': [pi['address'] + '/32'], 'psk': True}]}])
+
+    def switch(self):
+        """nas's rotation to key(8) up to the switch: its peers hold the next key, the plan switches it, and the link has key(8)
+        alone with the range, before any reading of nas says it switched."""
+        network = sfnetwork.load(self.conn)
+        sfnet.rotate(network, 'nas', key(8))
+        sfnetwork._save(self.conn, network, 'gabe')
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        self.assertEqual(sfcontroller.report()['listed'], {key(2), key(8)})
+        self.assertIs(self.end('nas'), True, 'prepare: both of nas\'s entries named, the range on its key')
+        self.nas_reads()
+        pqnet.store(self.conn, 'pi', [{'name': 'sf0', 'public_key': key(3), 'listen_port': 51903,
+                                       'peers': [{'public_key': key(2), 'allowed_ips': [self.range], 'psk': True},
+                                                 {'public_key': key(8), 'allowed_ips': [], 'psk': True}]}])
+        network = sfnetwork.load(self.conn)
+        _, ready = sfnet.after_switch(network, sfnetwork.seen(self.conn, network))
+        self.assertEqual(ready, ['nas'], 'every peer of nas holds its next key')
+        self.apply()
+        self.assertNotIn(key(2), (self.want / 'sf0.want').read_text(), 'the switch asks for the next key alone')
+
+    def test_the_hub_entry_carries_the_range_and_the_end_holds_the_key(self):
+        self.apply()
+        self.assertIsNot(self.end('nas'), True, 'asked for, not yet taken')
+        code, out = self.link()
+        self.assertEqual(code, 0, out)
+        said = sfcontroller.report()
+        self.assertEqual({p['public_key']: p['allowed_ips'] for p in said['interfaces'][0]['peers']}, {key(2): [self.range]})
+        self.assertEqual(said['refs'], {key(2): (self.name('nas'), mock.ANY)})
+        self.nas_reads()
+        pair = next(p for p in sfnetwork.psk_pairs(self.conn) if set(p['hosts']) == {NAME, 'nas'})
+        self.assertEqual((pair['ends'], pair['pending']), ({NAME: True, 'nas': True}, False))
+        self.assertNotIn('not yet confirmed', sfnetwork.problems(self.conn).get('sfnet-psk', ('', '', ''))[2])
+        self.assertEqual(self.row()['status'], 'hybrid')
+
+    def test_a_switch_of_the_hubs_key_keeps_the_end(self):
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        self.switch()
+        code, out = self.link()
+        self.assertEqual(code, 0, out)
+        said = sfcontroller.report()
+        self.assertEqual({p['public_key']: p['allowed_ips'] for p in said['interfaces'][0]['peers']}, {key(8): [self.range]})
+        stored = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == 'nas')
+        self.assertEqual((stored['public_key'], stored['next_public_key']), (key(2), key(8)), 'no reading of nas yet')
+        pair = next(p for p in sfnetwork.psk_pairs(self.conn) if set(p['hosts']) == {NAME, 'nas'})
+        self.assertEqual((pair['ends'][NAME], pair['pending']), (True, False))
+        self.assertNotIn('not yet confirmed', sfnetwork.problems(self.conn).get('sfnet-psk', ('', '', ''))[2])
+        self.assertEqual(self.row()['status'], 'hybrid')
+
+    def test_a_set_that_fails_in_the_switch_leaves_the_end_unproven(self):
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        self.switch()
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        self.apply()
+        self.failing_set()
+        self.assertEqual(self.link()[0], 1)
+        self.assertNotEqual(sfcontroller.report()['refs'].get(key(8), ('', 0))[0], self.name('nas', 2))
+        self.assertIsNot(self.end('nas'), True)
+        self.assertEqual(self.row()['status'], 'needs-action')
+
+    def test_the_old_name_on_the_entry_with_the_range_leaves_the_end_unproven(self):
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        self.switch()
+        self.assertEqual(self.link()[0], 0)
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        self.apply()
+        (self.want / 'sf0.psk.d' / self.name('nas', 2)).write_text('not a key\n')
+        self.assertEqual(self.link()[0], 1)
+        self.assertEqual(sfcontroller.report()['refs'][key(8)][0], self.name('nas', 1), 'what is on the peer, not what was asked')
+        self.assertIsNot(self.end('nas'), True)
+        self.assertEqual(self.row()['status'], 'needs-action')
+
+    def test_a_range_on_an_entry_that_is_no_members_leaves_the_end_unproven(self):
+        """The range carried by a key the plan does not know as any member's: the entry with nas's address is not one checked."""
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        self.assertIs(self.end('nas'), True)
+        stray = key(9)
+        refs, listed, carries = sfnetwork._link_refs()
+        with mock.patch.object(sfnetwork, '_link_refs', return_value=(refs, listed | {stray}, {self.range: {stray}})):
+            self.assertIsNot(self.end('nas'), True)
+
+
 class ReportDigits(test_sfcontroller.Base):
     """The link's state file is parsed as ASCII digits: a digit Python's isdigit() takes and int() refuses (a superscript) leaves the
     line out, as any other line it cannot read, and never stops the network page, its alerts or the crypto inventory."""

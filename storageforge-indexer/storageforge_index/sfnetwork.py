@@ -615,6 +615,23 @@ def _link_refs() -> tuple[dict, set, dict]:
     return said['refs'], said['listed'], carries
 
 
+def _carriers(carries: dict, address) -> set:
+    """The peer keys whose allowed IPs on the link hold this address: its own /32, or a range that holds it. Nothing for an
+    address or an allowed IP that does not read as one."""
+    try:
+        ip = ipaddress.ip_address(str(address))
+    except ValueError:
+        return set()
+    out: set = set()
+    for net, keys in carries.items():
+        try:
+            if ip in ipaddress.ip_network(net, strict=False):
+                out |= keys
+        except ValueError:
+            continue
+    return out
+
+
 def _psk_given(conn: Conn, network: dict | None = None) -> set:
     """(secret, host) for each pair key a host has proved it holds: the wg-peer step said wg took it (record_installs), since the
     key was made (a pair made again reuses its first name). The controller's link proves it the same way: its report names the key
@@ -630,8 +647,10 @@ def _psk_given(conn: Conn, network: dict | None = None) -> set:
         refs, listed, carries = _link_refs()
         # every entry the other member has on the link, as the link lists them: in a rotation that is its key and its next key while
         # its peers prepare, and its next key alone once the plan switches it (after_switch), before a reading of the member says it
-        # switched. Whichever it is, the entry that carries the member's address has the handshake, so it must be one of them. One set
-        # that failed leaves its entry with the old key, whichever entry it was.
+        # switched. Whichever it is, the entry that carries the member's address has the handshake, so it must be one of them: the
+        # entry with its /32, or with the whole range when the member is a hub and the controller a spoke (sfnet.desired_peers). An
+        # entry of another member that the range reaches it through is not one of its own. One set that failed leaves its entry with
+        # the old key, whichever entry it was.
         members = {m['host']: m for m in network['members'] if m.get('public_key')}
         for p, rec in pairs.items():
             a, _, b = p.partition('\n')
@@ -639,8 +658,10 @@ def _psk_given(conn: Conn, network: dict | None = None) -> set:
             if name not in (a, b) or m is None:
                 continue
             entries = {k for k in (m['public_key'], m.get('next_public_key')) if k and k in listed}
-            holder = carries.get(f'{m.get("address")}/32', set())
-            if entries and holder and holder <= entries \
+            others = {k for o in members.values() if o is not m for k in (o['public_key'], o.get('next_public_key')) if k}
+            carrier = _carriers(carries, m.get('address'))
+            holder = carrier - others
+            if entries and carrier and holder <= entries \
                     and all(refs.get(k, ('', 0))[0] == rec['secret'] and refs[k][1] >= made[rec['secret']] for k in entries):
                 given.add((rec['secret'], name))
     return given
