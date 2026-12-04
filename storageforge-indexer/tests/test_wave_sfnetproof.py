@@ -201,6 +201,49 @@ class RealLinkProof(test_sfcontroller.Base):
         self.assertEqual(row['status'], 'needs-action')
         self.assertNotIn('Both ends hold', row['detail'])
 
+    def test_a_member_switching_its_key_keeps_the_end_the_link_holds(self):
+        """A rotation of nas: while its peers prepare, the link has both its entries; once they all hold the next key the plan
+        switches it (sfnet.after_switch), and the link has the next key alone, with nas's address, before any reading of nas says it
+        switched. The controller's end holds the pair's key throughout, and nothing warns of a key not yet confirmed."""
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        network = sfnetwork.load(self.conn)
+        sfnet.rotate(network, 'nas', key(8))
+        sfnetwork._save(self.conn, network, 'gabe')
+        self.apply()
+        self.assertEqual(self.link()[0], 0)
+        self.assertEqual(sfcontroller.report()['listed'], {key(2), key(3), key(8)}, 'prepare: both of nas\'s entries')
+        self.assertIs(self.end('nas'), True)
+        mine = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == NAME)
+        nas = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == 'nas')
+        pqnet.store(self.conn, 'pi', [{'name': 'sf0', 'public_key': key(3), 'listen_port': 51903,
+                                       'peers': [{'public_key': key(1), 'allowed_ips': [mine['address'] + '/32'], 'psk': True},
+                                                 {'public_key': key(2), 'allowed_ips': [nas['address'] + '/32'], 'psk': True},
+                                                 {'public_key': key(8), 'allowed_ips': [], 'psk': True}]}])
+        network = sfnetwork.load(self.conn)
+        _, ready = sfnet.after_switch(network, sfnetwork.seen(self.conn, network))
+        self.assertEqual(ready, ['nas'], 'every peer of nas holds its next key')
+        self.apply()
+        self.assertNotIn(key(2), (self.want / 'sf0.want').read_text(), 'the switch asks for the next key alone')
+        code, out = self.link()
+        self.assertEqual(code, 0, out)
+        said = sfcontroller.report()
+        self.assertEqual(said['listed'], {key(3), key(8)})
+        peers = {p['public_key']: p['allowed_ips'] for p in said['interfaces'][0]['peers']}
+        self.assertEqual(peers[key(8)], [nas['address'] + '/32'])
+        stored = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == 'nas')
+        self.assertEqual((stored['public_key'], stored['next_public_key']), (key(2), key(8)), 'no reading of nas yet')
+        pair = next(p for p in sfnetwork.psk_pairs(self.conn) if set(p['hosts']) == {NAME, 'nas'})
+        self.assertEqual((pair['ends'][NAME], pair['pending']), (True, False))
+        self.assertNotIn('not yet confirmed', sfnetwork.problems(self.conn).get('sfnet-psk', ('', '', ''))[2])
+        # the same switch where the link's set on that entry failed: the entry with the address has the old key
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        self.apply()
+        self.failing_set()
+        self.assertEqual(self.link()[0], 1)
+        self.assertNotEqual(sfcontroller.report()['refs'].get(key(8), ('', 0))[0], self.name('nas', 2))
+        self.assertIsNot(self.end('nas'), True)
+
     def test_it_reports_its_version_and_a_removed_interface_takes_the_names_with_it(self):
         self.apply()
         self.assertEqual(self.link()[0], 0)
