@@ -446,9 +446,16 @@ class Legacy(unittest.TestCase):
         row, = inventory_ids(self.conn, 'ssh-kex-old-').values()
         self.assertEqual((row['id'], row['host'], row['mechanism']), ('ssh-kex-old-script:nas', 'nas', "OpenSSH's default key exchange, classical included"))
         self.assertNotIn('strict', row['detail'])
+        pqallow.acknowledge_legacy(self.conn, 'nas')        # checked by an admin: no plan wrote anything there
+        row, = inventory_ids(self.conn, 'ssh-kex-old-').values()
+        self.assertEqual(row['id'], 'ssh-kex-old-confs:nas')
+        self.assertNotIn('A later plan wrote', row['detail'])
+        self.assertIn('No plan has written the new storageforge-job there since', row['detail'])
+        self.assertIn('check which one is there', row['detail'])
         deploy.mark_deployed(self.conn, 'nas', 'jobs', 'p12', 'x', {}, 'test')      # the new storageforge-job, but this conf was not written again
         row, = inventory_ids(self.conn, 'ssh-kex-old-').values()
         self.assertEqual((row['id'], row['host'], row['mechanism']), ('ssh-kex-old-confs:nas', 'nas', 'post-quantum only (strict)'))
+        self.assertIn('A later plan wrote the new storageforge-job there', row['detail'])
 
     def test_only_what_was_deployed_before_090_on_a_database_that_had_it(self):
         self.migrate_to(91)

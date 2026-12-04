@@ -406,8 +406,8 @@ def _installed(conn) -> list[dict]:
         out.append(r)
     by_runner: dict[tuple, list] = {}
     for j in jobs.stale_confs(conn):
-        by_runner.setdefault((j['runner'], j['old_script']), []).append(j)
-    for (runner, old_script), js in sorted(by_runner.items(), key=lambda kv: (kv[0][0] or '', kv[0][1])):
+        by_runner.setdefault((j['runner'], j['old_script'], j.get('acknowledged', False)), []).append(j)
+    for (runner, old_script, acked), js in sorted(by_runner.items(), key=lambda kv: (kv[0][0] or '', kv[0][1])):
         names = ', '.join(j['id'] for j in js[:8]) + (' …' if len(js) > 8 else '')
         if old_script:
             out.append(row(f'ssh-kex-old-script:{runner}', 'SSH', f'host {runner}: jobs run by an earlier storageforge-job',
@@ -421,8 +421,13 @@ def _installed(conn) -> list[dict]:
             out.append(row(f'ssh-kex-old-confs:{runner}', 'SSH', f'host {runner}: job confs from before the key exchange policy',
                            'post-quantum only (strict)', 'needs-action',
                            f'{len(js)} job(s) on {runner} were deployed before the post-quantum policy, and their confs say nothing of key '
-                           f'exchange: {names}. A later plan wrote the new storageforge-job there but could not write these confs again, so '
-                           'it runs them post-quantum only (strict), whatever an exception or the prefer policy says, and its run log says so.',
+                           f'exchange: {names}. '
+                           + ('No plan has written the new storageforge-job there since: the earlier one\'s marker was acknowledged as checked '
+                              'instead. The new storageforge-job runs these confs post-quantum only (strict) and its run log says so; the one '
+                              'an earlier version installed would take OpenSSH\'s default key exchange, classical included, so check which '
+                              'one is there.' if acked else
+                              'A later plan wrote the new storageforge-job there but could not write these confs again, so it runs them '
+                              'post-quantum only (strict), whatever an exception or the prefer policy says, and its run log says so.'),
                            'Deploy their plans again, so each conf carries the key exchange decided for its hosts.', host=runner))
     return out
 
