@@ -110,8 +110,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/crypto/ssh/device/[^/]+', 'devices.view'),
     (('PUT',), r'/api/crypto/ssh/policy', 'settings.manage'),
     (('POST',), r'/api/crypto/ssh/exceptions', 'settings.manage'),
-    (('DELETE',), r'/api/crypto/ssh/exceptions/[^/]+/[^/]+', 'settings.manage'),     # the route refuses a kind other than host or device
-    (('POST',), r'/api/crypto/ssh/probe', 'scans.run'),                # opens a TCP connection to each SSH port and reads its offer; never logs in
+    (('DELETE',), r'/api/crypto/ssh/exceptions/[^/]+/[^/]+', 'settings.manage'),     # the route refuses a kind other than host, device or address
+    (('POST',), r'/api/crypto/ssh/probe', 'scans.run'),                # a known host's or device's SSH port only (not an address): reads its offer, never logs in
     (_WRITE, r'/api/planner/offsite', 'plans.edit'),
     (_ANY, r'/api/audit/verify', 'audit.verify'),
     (READ, r'/api/audit', 'audit.view'),

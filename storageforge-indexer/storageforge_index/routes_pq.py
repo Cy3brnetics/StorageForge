@@ -48,6 +48,13 @@ def register(web, ctx):
             raise ValueError('type is host or device, or address for a host not scanned yet')
         return t
 
+    def probe_type(value) -> str:
+        # Check now reaches a machine StorageForge knows, where it reaches it: an address a caller names is never connected to
+        t = str(value or 'host')
+        if t not in ('host', 'device'):
+            raise ValueError('Check now is for a known host or device')
+        return t
+
     @web.get('/api/crypto/ssh')
     @login_required
     def api_crypto_ssh():
@@ -150,7 +157,7 @@ def register(web, ctx):
                 probe_all['lock'].release()
                 raise
             return jsonify(started=True, probe_all=dict(state)), 202
-        t = subject_type(body.get('type'))
+        t = probe_type(body.get('type'))
         if t == 'device':
             need('devices.view')
         got = pqpolicy.probe_subject(conn(), t, str(body.get('subject') or ''))

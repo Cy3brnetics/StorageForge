@@ -440,6 +440,23 @@ class Routes(Base):
         self.assertEqual(sorted(x['subject'] for x in o['subjects']), ['core_sw', 'nas'])
         self.assertEqual([x['subject'] for x in o['unmatched']], ['10.0.0.50'])
 
+    def test_check_now_reaches_only_a_known_host_or_device(self):
+        """The address type is for an exception only: Check now never opens a connection to an address a caller names."""
+        users.save_role(self.conn, 'scanner', 'scans only', ['scans.run'], 'test', True)
+        users.create(self.conn, 'scan1', PW, 'scanner')
+        self.login('scan1')
+
+        def never(*a, **k):
+            raise AssertionError('no connection may be opened')
+        with mock.patch.object(pqpolicy, 'probe', never):
+            for subject in ('127.0.0.1', 'example.invalid', '10.0.0.50'):
+                r = self.client.post('/api/crypto/ssh/probe', json={'type': 'address', 'subject': subject})
+                self.assertEqual(r.status_code, 400, (subject, r.get_json()))
+            with self.assertRaisesRegex(ValueError, 'host or device'):
+                pqpolicy.probe_subject(self.conn, 'address', '127.0.0.1')
+        self.assertEqual([x['subject'] for x in pqpolicy.offers(self.conn) if x['subject_type'] == 'address'], ['10.0.0.50'])
+        self.assertEqual(self.audits('crypto.ssh_kex.probe'), [])
+
     def test_removing_a_device_audits_the_exception_that_went(self):
         r = self.client.delete('/api/devices/core_sw')
         if r.get_json().get('reauth'):

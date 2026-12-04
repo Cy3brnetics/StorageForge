@@ -759,7 +759,10 @@ def current_offer(conn, subject_type: str, subject: str, rows=None) -> dict | No
 
 def probe_subject(conn, subject_type: str, subject: str, timeout: float = PROBE_TIMEOUT) -> dict:
     """Probes one known host or device where it is reached, and stores what it offered. A probe that read an offer on the port in use
-    takes away the subject's rows for other ports, which can only be stale now."""
+    takes away the subject's rows for other ports, which can only be stale now. An address is never probed here: only a machine
+    StorageForge knows is, at the address and port it is stored with."""
+    if subject_type not in ('host', 'device'):
+        raise ValueError('a probe is for a known host or device')
     name, addr, port = target_of(conn, subject_type, subject)
     got = probe(addr, port, timeout)
     record(conn, subject_type, name, port, addr, got['offered'], got['banner'], got['error'])
