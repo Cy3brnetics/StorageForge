@@ -417,6 +417,7 @@ def report(db, conn: Conn, name: str, text: str, actor: str) -> dict:
         fw = (inframeasure.reading(conn, d['name']) or {}).get('firewall')
         if fw and fw.get('readable'):
             compiled['notes'] = compiled['notes'] + rostranspiler.shadowed_notes(fw.get('rules') or [], stmts)
+    compiled['notes'] = compiled['notes'] + rostranspiler.psk_notes(stmts)
     from . import secretstore
     for ref in rostranspiler.vault_refs(stmts):
         if not secretstore.meta(conn, ref):

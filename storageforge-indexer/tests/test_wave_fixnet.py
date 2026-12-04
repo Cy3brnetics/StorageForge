@@ -553,6 +553,22 @@ class WinBoxPsk(unittest.TestCase):
         self.assertNotIn(value, json.dumps([str(x) for x in rows]))
         self.assertEqual(self.conn.scalar("SELECT host FROM secret_deliveries WHERE name = :n", {'n': got['name']}), 'gw')
 
+    def test_a_device_peer_without_a_key_is_warned_about_in_the_report(self):
+        self.stored()
+        bare = f'/interface wireguard peers add interface=wg0 public-key={"C" * 43}= allowed-address=10.8.0.3/32'
+        rep = netdevice.report(self.db, self.conn, 'gw', bare, 'a')
+        self.assertTrue(rep['can_apply'], 'allowed, as the other end may have no way to take one')
+        warned = [n for n in rep['notes'] if 'no preshared key' in n]
+        self.assertEqual(len(warned), 1, rep['notes'])
+        self.assertIn('X25519 alone', warned[0])
+        self.assertIn('line 1', warned[0])
+        row = self.conn.all('SELECT report_json FROM network_changes WHERE change_id = :i', {'i': rep['id']})[0][0]
+        self.assertIn('no preshared key', row, 'the saved report says so too')
+        got = self.make(self.client()).get_json()
+        for quiet in (self.peer_line(got['ref']), '/interface wireguard add name=wg1 listen-port=51821'):
+            rep = netdevice.report(self.db, self.conn, 'gw', quiet, 'a')
+            self.assertFalse([n for n in rep['notes'] if 'no preshared key' in n], quiet)
+
     def test_a_linux_host_gets_it_as_its_wg_peer_steps_preshared_key(self):
         got = self.make(self.client(), machine='box').get_json()
         c = self.client()

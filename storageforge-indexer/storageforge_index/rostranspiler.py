@@ -1106,6 +1106,14 @@ def emit(stmts: list[Stmt], target: str, **options) -> dict:
     return out
 
 
+def psk_notes(stmts: list[Stmt]) -> list[str]:
+    """A note for each WireGuard peer added without a preshared key. It is allowed, since the other end may have no way to take one,
+    but never in silence, as _check_wg says it for a Linux host's peer: the crypto inventory lists such a peer once it is read."""
+    return [f'line {s.line}: no preshared key: this peer\'s handshake is X25519 alone, which a recording can be opened with once X25519 '
+            f'is broken. Add it with one (WinBox, New WireGuard Peer: preshared key generate)'
+            for s in stmts if s.path == ('interface', 'wireguard', 'peers') and s.verb == 'add' and not disabled(s) and not s.get('preshared-key')]
+
+
 def compile_text(text: str, target: str, **options) -> dict:
     stmts = parse(text)
     out = emit(stmts, target, **options)
