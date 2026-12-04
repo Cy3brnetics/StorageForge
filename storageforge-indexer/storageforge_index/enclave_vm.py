@@ -107,7 +107,7 @@ def image_signed(folder, signers, name: str = 'storageforge') -> None:
     try:
         text = sig.read_bytes()[:pqsign.MAX_TEXT + 1].decode('ascii')
         data = sums.read_bytes()
-        allowed = Path(signers).read_text()
+        allowed = pqsign.read_signers(signers)          # its bytes: CR-only line ends are refused, as sign.sh --verify refuses them
     except (OSError, UnicodeError) as exc:
         raise EnclaveVMError(f'the enclave image\'s signature could not be checked: {exc}') from None
     try:

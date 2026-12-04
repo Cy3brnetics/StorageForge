@@ -285,6 +285,12 @@ def _pq_shared(ex: dict) -> str:
             'reaches that address stays post-quantum only')
 
 
+def _shown(text) -> str:
+    """Stored text as it goes to a terminal: a control or format character (ESC, BEL, a C1 code, a bidi override, a line break) is
+    written as its escape, so text a host once said (a scan signer's note, kept before it was cleaned) cannot drive the terminal."""
+    return ''.join(c if c.isprintable() else f'\\x{ord(c):02x}' if ord(c) < 0x100 else f'\\u{ord(c):04x}' for c in str(text))
+
+
 def _inventory_text(inv: dict) -> str:
     """The crypto inventory as `crypto inventory` prints it: the counts, then each section's rows, with the fix under a needs-action one."""
     from .cryptoinventory import STATUSES
@@ -292,11 +298,11 @@ def _inventory_text(inv: dict) -> str:
     for sec in inv['sections']:
         lines += ['', sec['title']]
         for r in sec['rows']:
-            lines.append(f'  {r["status"]:<20} {r["item"]}: {r["mechanism"]}')
+            lines.append(f'  {r["status"]:<20} {_shown(r["item"])}: {_shown(r["mechanism"])}')
             if r['detail']:
-                lines.append(f'  {"":<20}   {r["detail"]}')
+                lines.append(f'  {"":<20}   {_shown(r["detail"])}')
             if r['action']:
-                lines.append(f'  {"":<20}   to do: {r["action"]}')
+                lines.append(f'  {"":<20}   to do: {_shown(r["action"])}')
     return '\n'.join(lines)
 
 
@@ -410,9 +416,9 @@ def cmd_access(args) -> int:
         print(f'signed scans are {"required" if scansign.required(conn) else "checked, and unsigned ones used"}')
         for r in scansign.pinned_list(conn):
             pq = f' + ML-DSA-87 {r["mldsa_fingerprint"]}' if r['mldsa_fingerprint'] else f' · no ML-DSA-87 key: {r["mldsa_note"] or "pinned before post-quantum scan signatures"}'
-            print(f'  pinned {r["address"]}: {r["fingerprint"]}{pq} ({r["how"]})')
+            print(_shown(f'  pinned {r["address"]}: {r["fingerprint"]}{pq} ({r["how"]})'))
         for h in scansign.status(conn):
-            print(f'  {h["host"]}: {h["state"]}, {h["signed"]} signed, {h["unsigned"]} not' + (f' ({h["reason"]})' if h['reason'] else ''))
+            print(_shown(f'  {h["host"]}: {h["state"]}, {h["signed"]} signed, {h["unsigned"]} not' + (f' ({h["reason"]})' if h['reason'] else '')))
         return 0
     user = args.user
     if not user:

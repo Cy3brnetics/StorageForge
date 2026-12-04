@@ -35,6 +35,11 @@ AGENT_RELEASE_SIGNERS = Path(__file__).resolve().parent.parent / 'agent' / 'rele
 AGENT_RELEASE_NAMESPACES = ('storageforge-plugin', 'storageforge-agent-image')
 RELEASE_KEY_ACTION = ('Make an ML-DSA-87 release key (python -m storageforge_index.pqsign keygen --out release.mldsa87), add the line it '
                       'prints to {where} beside the ssh-ed25519 line, and sign again with both keys')
+# The enclave image is signed by CI, which stops once allowed_signers names an mldsa87 key it was given no seed for: the seed first.
+RELEASE_KEY_ACTION_CI = ('Make an ML-DSA-87 release key (python -m storageforge_index.pqsign keygen --out release.mldsa87), add its seed '
+                         'to CI\'s secrets in both forges (STORAGEFORGE_RELEASE_MLDSA_KEY), then the line it prints to {where} beside the '
+                         'ssh-ed25519 line, and sign again with both keys: until CI has the seed, the images it publishes carry Ed25519 '
+                         'alone, which a server that pinned the line refuses')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange StorageForge allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
@@ -100,9 +105,11 @@ def _channels(conn) -> list[dict]:
             live = (client.status().get('channel') or {}).get('noise')
         except enclave.EnclaveError as exc:
             live = None
-            detail += f' The enclave did not answer now ({exc}), so what it speaks is not known: the protocol above is what this app requires.'
-            if 'protocol' in str(exc):
+            if exc.code == enclave.OLD_IMAGE_CODE:          # it answered, as an image from before this channel: hung up on it, or an old protocol
+                detail += f' The running enclave is an image from before the post-quantum channel ({exc}): nothing that needs a key works until it is replaced.'
                 status, action = 'needs-action', enclave.OLD_IMAGE
+            else:
+                detail += f' The enclave did not answer now ({exc}), so what it speaks is not known: the protocol above is what this app requires.'
         finally:
             client.close()
         if live:
@@ -151,10 +158,10 @@ def _signing_key(conn, id: str, item: str, name: str, setup: str) -> dict:
     return row(id, 'Signatures', item, mech, 'hybrid', 'Not made yet: both keys are made together the first time they are needed.')
 
 
-def _release(id: str, item: str, text: str | None, namespaces, where: str, missing: str) -> dict:
+def _release(id: str, item: str, text: str | None, namespaces, where: str, missing: str, action: str | None = None) -> dict:
     from . import pqsign
     mech = 'Ed25519 (SSHSIG) + ML-DSA-87 where an mldsa87 line is there'
-    action = RELEASE_KEY_ACTION.format(where=where)
+    action = (action or RELEASE_KEY_ACTION).format(where=where)
     if text is None:
         return row(id, 'Signatures', item, mech, 'needs-action', missing, action)
     try:
@@ -211,28 +218,30 @@ def _signatures(conn) -> list[dict]:
                        'Sign the directory again (SFNet page): it then carries the ML-DSA-87 signature too.'))
     out.append(row('evidence-signatures', 'Signatures', 'Security evidence export', mech + ', namespace storageforge-evidence', 'hybrid',
                    'Every export is signed with both keys, and hands out both signer lines and the command that checks both '
-                   '(python -m storageforge_index.pqsign verify). The twin is made with the first export if no host needed it yet.'))
+                   '(python -m storageforge_index.pqsign verify-evidence). An export needs the deploy signing key, which is made when '
+                   'deploy access is first set up on a host; its ML-DSA-87 twin is made on the first export if it is missing.'))
     try:
-        agent_text = AGENT_RELEASE_SIGNERS.read_text()
+        agent_text = pqsign.read_signers(AGENT_RELEASE_SIGNERS)      # as the agent reads it: no newline translation
     except OSError:
         agent_text = None
     out.append(_release('release-signers-agent', 'Agent plugins and image: release signers', agent_text, AGENT_RELEASE_NAMESPACES, 'agent/release_signers',
                         'Not known to the app: agent/release_signers is compiled into the agent and is not in this installation. '
                         '`storageforge-agent anchors` on a host prints its release-mldsa87 lines.'))
     try:
-        catalog_text = toolbox.RELEASE_SIGNERS.read_text()
+        catalog_text = pqsign.read_signers(toolbox.RELEASE_SIGNERS)
     except OSError:
         catalog_text = None
     out.append(_release('release-signers-catalog', 'Toolbox catalog: release signers', catalog_text, (toolbox.NAMESPACE,), 'catalog/release_signers',
                         'catalog/release_signers is not in this installation.'))
     signers = os.environ.get(enclave_vm.SIGNERS_ENV) or None
     try:
-        enclave_text = Path(signers).read_text() if signers else None
+        enclave_text = pqsign.read_signers(signers) if signers else None
     except OSError:
         enclave_text = None
     out.append(_release('release-signers-enclave', 'Key enclave image: release signers', enclave_text, (enclave_vm.SIGN_NAMESPACE,),
                         f'the {enclave_vm.SIGNERS_ENV} file (enclave/image/allowed_signers)',
-                        f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.'))
+                        f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.',
+                        RELEASE_KEY_ACTION_CI))
     out += _scan_signing(conn)
     ops = int(_scalar(conn, 'SELECT count(*) FROM toolbox_signers', default=0))
     out.append(row('toolbox-operator-signers', 'Signatures', 'Toolbox: operator-signed catalog entries', 'SSHSIG (an operator\'s SSH key)', 'classical-no-pq',

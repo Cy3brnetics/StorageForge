@@ -624,12 +624,20 @@ def _signer_lines(keys: list[tuple[str, str]]) -> str:
 
 
 def release_signers() -> str:
-    """The allowed-signers lines of the release key, from the package. Comments and blank lines are left out."""
+    """The release key's allowed-signers file, from the package, as its bytes, for pqsign to read; '' when it holds nothing but
+    blank lines and comments (no release key yet). Its lines end at LF alone, as pqsign.parse_signers reads them: a line holding
+    any other line break or control character, or a character that is not ASCII, counts as a line, even after a #, so a file
+    written that way is refused rather than read as one with no release key."""
+    from . import pqsign
     try:
-        text = RELEASE_SIGNERS.read_text()
+        text = pqsign.read_signers(RELEASE_SIGNERS)
     except OSError:
         return ''
-    return ''.join(line + '\n' for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#'))
+    for line in text.split('\n'):
+        line = line[:-1] if line.endswith('\r') else line
+        if pqsign.signers_line_bad(line) or (line.strip() and not line.lstrip().startswith('#')):
+            return text
+    return ''
 
 
 def operator_signers(conn: Conn) -> str:

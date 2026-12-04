@@ -95,20 +95,28 @@ def take_secret(forget: bool = True) -> bytearray | None:
     return out
 
 
-def state_of(address: str) -> str:
-    """locked, unlocked, lockdown, or down."""
+def probe(address: str) -> tuple[str, str]:
+    """(state, why): locked, unlocked or lockdown, and ''; down, and why it did not answer; or old-image, and the error that says an
+    enclave image from before the post-quantum channel answered (enclave.OLD_IMAGE_CODE), which says how to replace it."""
     try:
         with enclave.Enclave(address, timeout=5) as e:
-            return str(e.status().get('state'))
-    except enclave.EnclaveError:
-        return 'down'
+            return str(e.status().get('state')), ''
+    except enclave.EnclaveError as exc:
+        return ('old-image' if exc.code == enclave.OLD_IMAGE_CODE else 'down'), str(exc)
+
+
+def state_of(address: str) -> str:
+    """locked, unlocked, lockdown, old-image, or down."""
+    return probe(address)[0]
 
 
 def hand_over(db, conn, secret: bytearray, address: str) -> str:
     """The secret to the enclave, and then it is overwritten here whatever happened. Returns the enclave's state afterwards. The
     vault is made first where the database has none: only whoever holds the secret can."""
     try:
-        state = state_of(address)
+        state, why = probe(address)
+        if state == 'old-image':
+            raise vault.VaultLocked(why)
         if state == 'lockdown':
             raise vault.VaultLocked('the key enclave has locked itself down after requests no honest client sends: a person unlocks it, after finding what sent them')
         if state == 'down':
@@ -160,6 +168,9 @@ def at_server_start(db) -> str | None:
     _file_was = None if os.environ.get(SECRET_ENVS[0]) else os.environ.get(SECRET_ENVS[1]) or None
     secret = take_secret()
     if secret is None:
+        state, why = probe(address)         # no secret to hand over: still say so when what answers is an image to replace
+        if state == 'old-image':
+            raise vault.VaultLocked(why)
         return 'locked'
     conn = db.connect()
     try:
@@ -199,7 +210,7 @@ def starter(db, address: str | None = None, wait: float = 60.0, watch: bool = Fa
     while True:
         looked += 1
         where = address or published()
-        state = state_of(where) if where else 'down'
+        state, why = probe(where) if where else ('down', '')
         if state == 'locked':
             try:
                 secret = take_secret(forget=False)          # the file is read again at the next restart: this process keeps nothing
@@ -222,6 +233,10 @@ def starter(db, address: str | None = None, wait: float = 60.0, watch: bool = Fa
             say('starter: the key enclave has locked itself down: a person unlocks it (Keys → Key enclave), after finding what sent the bad requests')
             if not watch:
                 return 1
+        elif state == 'old-image':          # each look is a bad request to it: say why and stop, or (watching) look again only slowly
+            say(f'starter: {why}')
+            if not watch:
+                return 1
         if state == 'unlocked' and not watch:
             return 0
         if not watch and time.time() > until:
@@ -229,4 +244,4 @@ def starter(db, address: str | None = None, wait: float = 60.0, watch: bool = Fa
             return 1
         if rounds is not None and looked >= rounds:
             return 0 if state == 'unlocked' else 1
-        time.sleep(pause if state in ('unlocked', 'lockdown') else min(pause, 0.5))
+        time.sleep(pause if state in ('unlocked', 'lockdown', 'old-image') else min(pause, 0.5))

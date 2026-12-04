@@ -46,6 +46,10 @@ PROTOCOL = 4                                       # the enclave's protocol: 4 i
 KEM_PUBLIC = KEM_CIPHERTEXT = 1568                 # ML-KEM-1024's encapsulation key and ciphertext
 ANSWER = 32 + KEM_CIPHERTEXT + 16 + 48 + 16        # e, ekem1, s and the empty payload, sealed: 1680
 OLD_IMAGE = 'this enclave image predates the post-quantum channel: rebuild the image (docs/operations.md, Key enclave)'
+# The code of an EnclaveError that says an image from before the post-quantum channel answered: the inventory, the start and the
+# starter test for it, never for words in the message. Each probe of such an image counts as a bad request there (its count_bad),
+# and enough of them lock it down, so what finds one says so and stops asking.
+OLD_IMAGE_CODE = 'old-image'
 
 
 def run_dir() -> Path:
@@ -56,7 +60,8 @@ def run_dir() -> Path:
 
 
 class EnclaveError(RuntimeError):
-    """The enclave refused, or could not be reached. `code` is its own word for why: locked, lockdown, auth, rate, key, stepup, bad-request, down."""
+    """The enclave refused, or could not be reached. `code` is its own word for why: locked, lockdown, auth, rate, key, stepup, bad-request, down,
+    or old-image (OLD_IMAGE_CODE: an enclave image from before the post-quantum channel answered)."""
 
     def __init__(self, code: str, why: str):
         super().__init__(why)
@@ -267,7 +272,7 @@ class Enclave:
             size = struct.unpack('>I', self._read(4))[0]
         except (EnclaveError, ConnectionError):
             # an enclave from before this channel reads 32 bytes for a first message, takes this one for no client, and hangs up
-            raise EnclaveError('down', f'the key enclave at {self.address} hung up on the post-quantum handshake: {OLD_IMAGE}') from None
+            raise EnclaveError(OLD_IMAGE_CODE, f'the key enclave at {self.address} hung up on the post-quantum handshake: {OLD_IMAGE}') from None
         if size != ANSWER:
             raise ValueError('its handshake is not the one expected')
         static, send, recv = hs.finish(self._read(ANSWER))
@@ -386,7 +391,7 @@ class Enclave:
     def status(self) -> dict:
         got = self.request('status')
         if not isinstance(got.get('protocol'), int) or got['protocol'] < PROTOCOL:
-            raise EnclaveError('down', f'the key enclave at {self.address} answers with protocol {got.get("protocol")}: {OLD_IMAGE}')
+            raise EnclaveError(OLD_IMAGE_CODE, f'the key enclave at {self.address} answers with protocol {got.get("protocol")}: {OLD_IMAGE}')
         return got
 
     @staticmethod
@@ -555,6 +560,9 @@ def describe() -> dict:
     try:
         status = client.status()
     except EnclaveError as exc:
+        if exc.code == OLD_IMAGE_CODE:
+            return {**out, 'state': 'down', 'label': 'Key enclave: an image from before the post-quantum channel',
+                    'detail': f'{exc}. Nothing that needs a key works until it is replaced.'}
         return {**out, 'state': 'down', 'label': 'Key enclave: not answering', 'detail': f'{exc}. Nothing that needs a key works until it is back.'}
     finally:
         client.close()

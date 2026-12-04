@@ -85,13 +85,34 @@ impl Signers {
     /// `name namespaces="a,b" ssh-ed25519 KEY [comment]` or `name namespaces="a,b" mldsa87 KEY [comment]` is an error, so a file
     /// with a line this program does not understand trusts nobody rather than somebody else than was meant.
     pub fn parse(text: &str) -> Result<Signers, String> {
-        if text.len() > MAX_SIGNERS {
+        Self::parse_bytes(text.as_bytes())
+    }
+
+    /// Reads an allowed-signers file from its bytes, as `parse` does. Its lines are one grammar, kept the same here and in
+    /// storageforge_index/pqsign.py's parse_signers: lines are separated by LF alone, and one CR right before an LF is dropped; any
+    /// other control character (a CR anywhere else, VT, FF, 0x1c to 0x1f, NUL, DEL) or any byte that is not ASCII (so NEL, U+2028
+    /// and U+2029 too), anywhere, comments included, refuses the whole file. That is checked before a line is trimmed or split at
+    /// whitespace, so nothing but LF ends a line: a file Python would read as one mldsa87 line more than this does is refused by
+    /// both, never taken here with the ML-DSA-87 half left out.
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Signers, String> {
+        if bytes.len() > MAX_SIGNERS {
             return Err("the signers file is too large".into());
         }
         let mut out = Vec::new();
         let mut pq = Vec::new();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
+        for (n, raw) in bytes.split(|&b| b == b'\n').enumerate() {
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let text = match std::str::from_utf8(raw) {
+                Ok(text) if raw.iter().all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b)) => text,
+                _ => {
+                    return Err(format!(
+                        "signers line {}: it holds a control character or a byte that is not ASCII (a signers file is printable ASCII, \
+                         space and tab, with LF or CRLF line ends): write it again as plain ASCII text",
+                        n + 1
+                    ))
+                }
+            };
+            let line = text.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -723,6 +744,32 @@ mod tests {
             assert!(Signers::parse(&file).is_err(), "{bad:.60}");
         }
         assert_eq!(pq_fingerprint(&pq.public).len(), 7 + 43);
+    }
+
+    #[test]
+    fn a_signers_file_has_one_line_grammar() {
+        let (ed, pq) = (key(15), PqKey::from_seed(7));
+        let ed_line = format!("someone namespaces=\"{NS_PLUGIN}\" {}", public_line(&ed.verifying_key().to_bytes()));
+        let pq_line = pq.line("someone", NS_PLUGIN);
+        // LF and CRLF line ends, tabs and spaces: the ML-DSA-87 key is read
+        for sep in ["\n", "\r\n"] {
+            let s = Signers::parse(&format!("# release{sep}{ed_line}\tits comment{sep}{pq_line}{sep}")).unwrap();
+            assert_eq!((s.0.len(), s.pq_for(NS_PLUGIN).count()), (1, 1), "{sep:?}");
+        }
+        // any other line break refuses the file, with or without a comment on the ssh-ed25519 line: never one line whose comment
+        // holds the mldsa87 line, which would take an Ed25519 signature alone
+        for sep in ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\u{85}", "\u{2028}", "\u{2029}"] {
+            for comment in ["", " a comment"] {
+                let file = format!("{ed_line}{comment}{sep}{pq_line}\n");
+                assert!(Signers::parse(&file).is_err(), "{sep:?} {comment:?}");
+            }
+        }
+        // a control or non-ASCII byte anywhere, a comment included, and bytes that are not UTF-8
+        for bad in [&b"# a \x00 comment\n"[..], b"# caf\xc3\xa9\n", b"# \x7f\n", b"# \xff\n", b"\r\r\n"] {
+            let mut file = bad.to_vec();
+            file.extend_from_slice(ed_line.as_bytes());
+            assert!(Signers::parse_bytes(&file).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

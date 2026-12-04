@@ -11,6 +11,9 @@
     a signer of a signers file, next to the ssh-ed25519 lines:
         <principal> namespaces="<ns>[,<ns>...]" mldsa87 <base64 of the 2592-byte public key> [comment]
 
+    a signers file is printable ASCII, space and tab, its lines ending in LF (CRLF is taken): any other control character or
+    non-ASCII character anywhere refuses the whole file, here and in the agent alike (parse_signers)
+
 The shape of a signature text, the one grammar every verifier keeps (this module, agent/src/sig.rs, BASH_VERIFY's sf_sig_split, which
 storageforge-run and the sfnet-directory step use, and the roaming peer's pull script, which runs SHAPE_PY itself):
 
@@ -41,6 +44,7 @@ Owner tools, for the release key, which never comes near the controller:
     python -m storageforge_index.pqsign keygen --out FILE        the seed, 0600, and the signer line to add to the release signers
     python -m storageforge_index.pqsign sign --key FILE --namespace NS DATA          the block to append to DATA's ssh-keygen signature
     python -m storageforge_index.pqsign verify --signers FILE --namespace NS --signature SIG DATA
+    python -m storageforge_index.pqsign verify-evidence [--signers FILE] EXPORT       a security evidence export, as it was saved
 """
 from __future__ import annotations
 
@@ -336,15 +340,44 @@ def _names_mldsa(words: list[str]) -> bool:
     return False
 
 
+# What a signers file may hold besides its LF line ends: printable ASCII, space and tab. One CR right before an LF is dropped.
+_SIGNERS_BAD = re.compile(r'[^\t\x20-\x7e]')
+
+
+def signers_line_bad(line: str) -> bool:
+    """Whether one line of a signers file, its LF and the one CR before it taken off, holds what the line grammar refuses."""
+    return bool(_SIGNERS_BAD.search(line))
+
+
+def read_signers(path) -> str:
+    """A signers file as its bytes, one character each: no newline translation (which would read CR-only line ends as LF ones) and
+    no decoding that could fail or fold anything. A byte that is not printable ASCII stays one parse_signers refuses."""
+    with open(path, 'rb') as f:
+        return f.read().decode('latin-1')
+
+
 def parse_signers(text: str) -> Signers:
-    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines. A line that names an ML-DSA key and is not exactly
-    `principal namespaces="..." mldsa87 KEY [comment]` is refused, never handed to ssh-keygen (which would skip it): an option before
-    the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So is any line whose key type is neither mldsa87 nor one
-    ssh-keygen reads (SSH_KEY_TYPES), or that has no key: mldsa87 glued to its key, left out, quoted, called dilithium5. So a typo can
-    never quietly turn a required ML-DSA signature into an optional one, and the agent's parser (agent/src/sig.rs), which reads only
-    ssh-ed25519 and mldsa87 lines, refuses every file Python refuses."""
+    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines.
+
+    Its lines are one grammar, kept the same here and in the agent (agent/src/sig.rs Signers::parse): lines are separated by LF
+    alone, and one CR right before an LF is dropped; any other control character (a CR anywhere else, VT, FF, 0x1c to 0x1f, NUL,
+    DEL) or any character that is not ASCII (NEL, U+2028, U+2029, a no-break space), anywhere, comments included, refuses the whole
+    file. That is checked before anything is trimmed or split at whitespace, so nothing but LF can end a line: a file whose lines
+    another reader would split elsewhere (str.splitlines, a text-mode open) is refused by both, never read as one mldsa87 line more
+    by one of them and one less by the other.
+
+    A line that names an ML-DSA key and is not exactly `principal namespaces="..." mldsa87 KEY [comment]` is refused, never handed
+    to ssh-keygen (which would skip it): an option before the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So
+    is any line whose key type is neither mldsa87 nor one ssh-keygen reads (SSH_KEY_TYPES), or that has no key: mldsa87 glued to its
+    key, left out, quoted, called dilithium5. So a typo can never quietly turn a required ML-DSA signature into an optional one, and
+    the agent's parser, which keeps the same line grammar and reads only ssh-ed25519 and mldsa87 lines, refuses every file Python
+    refuses."""
     ssh, pq = [], []
-    for no, line in enumerate(str(text or '').splitlines(), 1):
+    for no, line in enumerate(str(text or '').split('\n'), 1):
+        line = line[:-1] if line.endswith('\r') else line
+        if signers_line_bad(line):
+            raise PQSignError(f'signers line {no} holds a control character or a character that is not ASCII (a signers file is '
+                              'printable ASCII, space and tab, with LF or CRLF line ends): write it again as plain ASCII text')
         s = line.strip()
         if not s or s.startswith('#'):
             continue
@@ -744,8 +777,7 @@ def _sign(args) -> int:
 
 
 def _verify(args) -> int:
-    with open(args.signers) as f:
-        signers = f.read()
+    signers = read_signers(args.signers)          # as its bytes, as the agent reads one: CR-only line ends are refused, not translated
     # The signature as its bytes, one character each: text mode would turn CR-only line ends into LF and so take a text the agent,
     # the hosts and verify itself refuse. A byte that is not printable ASCII stays one the grammar refuses.
     with open(args.signature, 'rb') as f:
@@ -759,6 +791,69 @@ def _verify(args) -> int:
         print(f'refused: {exc}', file=sys.stderr)
         return 1
     print(f'Good "{args.namespace}" signature for {who}: Ed25519' + (' and ML-DSA-87' if pq else ' (the signers name no ML-DSA-87 key for it)'))
+    return 0
+
+
+def _ssh_string(blob: bytes, at: int) -> tuple[bytes, int]:
+    """One SSH wire string (a 4-byte length, then that many bytes) of blob at offset at, and the offset after it."""
+    n = int.from_bytes(blob[at:at + 4], 'big')
+    if at + 4 > len(blob) or at + 4 + n > len(blob):
+        raise PQSignError('the SSH signature is cut short')
+    return blob[at + 4:at + 4 + n], at + 4 + n
+
+
+def _sshsig_key(text: str) -> tuple[str, str]:
+    """The key type and the SHA256:... fingerprint (as ssh-keygen -l prints it) of the public key an SSHSIG block carries: the key
+    that made it, once ssh-keygen verified it (PROTOCOL.sshsig: the magic, a version, then the public key)."""
+    blob = base64.b64decode(sig_shape(text)[0])
+    if blob[:6] != b'SSHSIG':
+        raise PQSignError('the SSH signature is not an SSHSIG blob')
+    public, _ = _ssh_string(blob, 10)
+    kind, _ = _ssh_string(public, 0)
+    return kind.decode('ascii', 'replace'), 'SHA256:' + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip('=')
+
+
+SSH_KEY_NAMES = {'ssh-ed25519': 'Ed25519', 'sk-ssh-ed25519@openssh.com': 'Ed25519 (security key)'}
+
+
+def _verify_evidence(args) -> int:
+    """`verify-evidence EXPORT`: the security evidence export the Security page saves, checked as it is, with nothing extracted by
+    hand: its "document" (the exact bytes that were signed), its "signature" and its "signers", or the signers file --signers names.
+    Both halves are required, as every export is signed with both. The fingerprints printed are those of the two keys that made the
+    signatures, taken from the signatures themselves: what the auditor compares with keys they trust, since signers carried in the
+    same file prove only that it is unchanged since whoever holds those keys signed it. The file comes from another machine, so
+    whatever it holds ends in 'refused', never a traceback; it is read whole, as an export has no size limit."""
+    import json
+    with open(args.file, 'rb') as f:
+        raw = f.read()
+    try:
+        export = json.loads(raw.decode('utf-8'))
+        document, text, signers = (export[k] for k in ('document', 'signature', 'signers'))
+        if not all(isinstance(x, str) for x in (document, text, signers)):
+            raise TypeError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        print(f'refused: {args.file} is not a StorageForge evidence export (a JSON file with "document", "signature" and "signers")', file=sys.stderr)
+        return 1
+    if args.signers:
+        signers = read_signers(args.signers)
+    namespace = 'storageforge-evidence'
+    try:
+        try:
+            data = document.encode('utf-8')
+        except UnicodeError:
+            raise PQSignError('its "document" is not text that was ever signed (it holds a lone UTF-16 surrogate)') from None
+        who = verify(data, text, signers, namespace)
+        if verify_mldsa(data, text, signers, namespace) is None:
+            raise PQSignError(f'the signers name no ML-DSA-87 key for {namespace}, and every export is signed with both')
+        _, public, _ = decode_block(split(text).pq)
+        kind, ed = _sshsig_key(text)
+        carried = sum(1 for line in parse_signers(signers).ssh.split('\n') if line.strip())
+    except (PQSignError, ValueError) as exc:
+        print(f'refused: {exc}', file=sys.stderr)
+        return 1
+    name = SSH_KEY_NAMES.get(kind, kind)
+    more = f' (the signers carry {carried} SSH keys; this is the one that signed)' if carried > 1 else ''
+    print(f'Good "{namespace}" signature for {who}: {name} and ML-DSA-87. Keys: {name} {ed}{more}; ML-DSA-87 {fingerprint(public)}')
     return 0
 
 
@@ -780,9 +875,12 @@ def main(argv=None) -> int:
     v.add_argument('--signature', required=True)
     v.add_argument('--principal')
     v.add_argument('file')
+    e = sub.add_parser('verify-evidence', help='check both signatures of a security evidence export (the JSON file the Security page saves)')
+    e.add_argument('--signers', help='an allowed-signers file to check against instead of the one the export carries')
+    e.add_argument('file')
     args = p.parse_args(argv)
     try:
-        return {'keygen': _keygen, 'sign': _sign, 'verify': _verify}[args.cmd](args)
+        return {'keygen': _keygen, 'sign': _sign, 'verify': _verify, 'verify-evidence': _verify_evidence}[args.cmd](args)
     except (PQSignError, OSError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2

@@ -122,8 +122,9 @@ jobs:
   enclave:
     # The key enclave's micro VM image (docs/security.md, "Key enclave"): built twice from pinned sources and the two compared, compared with
     # the hashes the repository records (enclave/image/SHA256SUMS), its dependencies scanned, cross-compiled for arm64, and signed with the
-    # release key where this run is given it (the secret STORAGEFORGE_RELEASE_KEY, an SSH private key). A fork or a pull request is given
-    # no key: there the image is built and compared, and not signed.
+    # release key where this run is given it (the secret STORAGEFORGE_RELEASE_KEY, an SSH private key), and with its ML-DSA-87 half too
+    # where it is given that (STORAGEFORGE_RELEASE_MLDSA_KEY, the seed file pqsign keygen wrote). A fork or a pull request is given no
+    # key: there the image is built and compared, and not signed.
     name: Enclave image
     permissions:
       contents: read
@@ -151,16 +152,32 @@ jobs:
           ARCH=arm64 sh enclave/image/build.sh /tmp/enclave-arm64
           diff enclave/image/SHA256SUMS.arm64 /tmp/enclave-arm64/SHA256SUMS
           diff enclave/image/kernel-sources.arm64.txt /tmp/enclave-arm64/kernel-sources.txt
+      # sign.sh runs python3 -m storageforge_index.pqsign for the ML-DSA-87 block and for --verify: a Python whose cryptography has ML-DSA
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      # in a step of its own, so what pip fetches never runs beside the release secrets
+      - name: Python's cryptography, with ML-DSA
+        run: python -m pip install --quiet "cryptography==50.0.2"
       - name: Signed with the release key
         env:
           RELEASE_KEY: ${{ secrets.STORAGEFORGE_RELEASE_KEY }}
+          RELEASE_MLDSA_KEY: ${{ secrets.STORAGEFORGE_RELEASE_MLDSA_KEY }}
         run: |
           if [ -z "$RELEASE_KEY" ]; then echo "this run was given no release key: the image is built and compared, not signed"; exit 0; fi
+          # Once allowed_signers names an ML-DSA-87 key for the enclave, an image signed with Ed25519 alone is refused, here and by every
+          # server that pinned that line: say what is missing before anything is signed.
+          if [ -z "$RELEASE_MLDSA_KEY" ] && [ -f enclave/image/allowed_signers ] && grep -Eq '^[^#]*[[:space:]]mldsa87[[:space:]]' enclave/image/allowed_signers; then
+            echo "enclave/image/allowed_signers names an mldsa87 key, and this run was given no STORAGEFORGE_RELEASE_MLDSA_KEY: add the release key's ML-DSA-87 seed to CI's secrets in both forges (docs/toolbox.md, The release key's post-quantum half)"
+            exit 1
+          fi
           umask 077
-          trap 'rm -f /tmp/release-key' EXIT
+          trap 'rm -f /tmp/release-key /tmp/release-mldsa87' EXIT
           printf '%s\n' "$RELEASE_KEY" > /tmp/release-key
+          pq=
+          if [ -n "$RELEASE_MLDSA_KEY" ]; then printf '%s\n' "$RELEASE_MLDSA_KEY" > /tmp/release-mldsa87; pq=/tmp/release-mldsa87; fi
           for out in /tmp/enclave-a /tmp/enclave-arm64; do
-            sh enclave/image/sign.sh "$out" /tmp/release-key
+            sh enclave/image/sign.sh "$out" /tmp/release-key ${pq:+"$pq"}
             cat "$out/SHA256SUMS" "$out/SHA256SUMS.sig"
           done
           if [ -f enclave/image/allowed_signers ]; then

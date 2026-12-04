@@ -687,15 +687,38 @@ def evidence(db, conn: Conn, host: str | None, since: int | None, until: int | N
     pq_line = pqsign.signer_line('storageforge', [EVIDENCE_NAMESPACE], twin, 'storageforge:signing-mldsa87')
     signers = f'storageforge namespaces="{EVIDENCE_NAMESPACE}" {pub}\n{pq_line}\n'
     return {'document': text, 'signature': signature, 'public_key': pub, 'signer_mldsa87': pq_line, 'signers': signers,
-            'mldsa87_fingerprint': pqsign.fingerprint(twin), 'verify': EVIDENCE_VERIFY}
+            'mldsa87_fingerprint': pqsign.fingerprint(twin), 'verify': evidence_verify(evidence_file(host))}
 
 
 EVIDENCE_NAMESPACE = 'storageforge-evidence'
-# Both halves, with the signers of this file saved as `signers`, its document as evidence.json and its signature as evidence.sig.
-# ssh-keygen alone checks the Ed25519 half and says nothing of the ML-DSA-87 one, so it is not offered as the check.
-EVIDENCE_VERIFY = ('python -m storageforge_index.pqsign verify --signers signers --namespace storageforge-evidence '
-                   '--signature evidence.sig evidence.json   (checks the Ed25519 and the ML-DSA-87 signature; signers, evidence.json and '
-                   'evidence.sig are the file\'s "signers", "document" and "signature")')
+EVIDENCE_FILE = 'storageforge-evidence.json'           # the name the Security page saves the export under, without a host
+
+
+def evidence_file(host: str | None) -> str:
+    """The name the Security page saves an export under (securitymore.js): with -HOST, the host as the page sent it, for one host."""
+    return f'storageforge-evidence-{host}.json' if host else EVIDENCE_FILE
+
+
+# Both halves. The signature covers the document's exact bytes, which end without a newline: jq -j writes them as they are, where
+# jq -r would add one and the check would fail as if the file had been changed. jq -r is right for the other two, whose grammars take
+# a trailing newline. ssh-keygen alone checks the Ed25519 half and says nothing of the ML-DSA-87 one, so it is not offered as the check.
+def evidence_by_hand(name: str = EVIDENCE_FILE) -> tuple:
+    f = shlex.quote(name)
+    return (f'jq -j .document {f} > evidence.json', f'jq -r .signers {f} > signers', f'jq -r .signature {f} > evidence.sig',
+            'python -m storageforge_index.pqsign verify --signers signers --namespace storageforge-evidence --signature evidence.sig evidence.json')
+
+
+def evidence_verify(name: str = EVIDENCE_FILE) -> str:
+    """The recipe the export carries, naming the file the page saves it under."""
+    return (f'python -m storageforge_index.pqsign verify-evidence {shlex.quote(name)}   (reads the saved file as it is, checks the Ed25519 '
+            'and the ML-DSA-87 signature, and prints the fingerprints of the two keys that made them: compare them with the deploy '
+            'signing key and its ML-DSA-87 twin under Keys → Vault, since the file carries its own signers. By hand: '
+            + '; '.join(evidence_by_hand(name)) + '. The document is written byte for byte with jq -j: jq -r adds a newline the '
+            'signature does not cover)')
+
+
+EVIDENCE_BY_HAND = evidence_by_hand()
+EVIDENCE_VERIFY = evidence_verify()
 
 
 # ── identity: who is connected to Samba, sampled ─────────────────────
