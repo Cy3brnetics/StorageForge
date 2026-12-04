@@ -501,11 +501,17 @@ def config_line(command: str) -> str:
     command line (a change's line can hold a WireGuard key, and any local user can read /proc/<pid>/cmdline). ssh takes the rest of
     that line as it is, less blanks at either end and a leading '=', and expands % tokens, so % is doubled. It does check the line's
     quotes first, by its argv_split rules (a backslash escapes a quote, a backslash, or a blank outside quotes), and refuses a file
-    whose quotes do not pair: such a command is refused here, in words, rather than by ssh."""
+    whose quotes do not pair: such a command is refused here, in words, rather than by ssh. So is the bare word none, which ssh reads as no
+    command at all."""
     check_command(command)
     line = command.strip(' ')
+    if not line:
+        raise ValueError('a device command is not blank')
     if line.startswith('='):
         raise ValueError('a device command does not start with =')
+    if line.lower() == 'none':
+        # ssh reads RemoteCommand none, in any case, as no command at all, and would open a shell instead of sending it
+        raise ValueError('a device command that is only the word none cannot be sent: it would open a shell; quote it ("none") to send the word')
     quote, i = None, 0
     while i < len(line):
         c = line[i]

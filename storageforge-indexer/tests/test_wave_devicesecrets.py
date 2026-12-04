@@ -358,6 +358,21 @@ class ConfigLine(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 nettransport.config_line(bad)
 
+    def test_a_line_ssh_reads_as_no_command_is_refused_in_words(self):
+        # ssh_config takes RemoteCommand none, in any case, as none at all, and asks for a shell instead: the line would never be sent
+        for bad in ('none', 'None', ' NONE ', '   '):
+            with self.assertRaises(ValueError, msg=bad) as caught:
+                nettransport.config_line(bad)
+            self.assertRegex(str(caught.exception), 'none|blank')
+        for ok in ('"none"', '/none', 'none x'):
+            line = nettransport.config_line(ok)
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, 'config').write_text(f'RemoteCommand {line}\n')
+                parsed = subprocess.run(['ssh', '-G', '-F', f'{d}/config', 'r'], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20).stdout
+            self.assertIn(f'remotecommand {ok}\n', parsed, 'ssh takes the line as the command it sends')
+        with self.assertRaises(ValueError):
+            nettransport.DirectTransport(host='r', user='admin').run('none')
+
 
 class InternalKind(test_secretstore.Db):
     """pm-coverage-2: a wireguard-psk is held to its peer or pair (rotate_plan refuses to rotate one), so one made on its own could
