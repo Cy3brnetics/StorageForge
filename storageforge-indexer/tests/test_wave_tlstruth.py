@@ -19,9 +19,10 @@ from unittest import mock
 
 try:
     import dbfactory
+    import test_tailscale_stack as tsstack
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import dbfactory, test_wave_pqnet as pqnet
+    from tests import dbfactory, test_tailscale_stack as tsstack, test_wave_pqnet as pqnet
 from storageforge_index import alerts, cli, cryptoinventory, pqtls, server, tlspeers
 
 HAS_GROUP = hasattr(ssl.SSLSocket, 'group')     # Python 3.15: a connection names its group
@@ -317,6 +318,92 @@ class ProxyRowWebAndCli(pqnet.VisibleBase):
                 rows = self.web(trusted)
                 self.assertEqual(rows['tls-session']['status'], 'hybrid' if trusted else 'needs-action')
                 self.assertEqual((rows['tls-proxy']['status'], self.cli()['status']), (status, status))
+
+
+class SidecarUpstream(unittest.TestCase):
+    """docker/tailscale/entrypoint.sh refuses an upstream on the proxy's published listener, where nginx would hand the app the
+    group of the sidecar's own connection, unless the app believes no group at all (pm-inventory-3, pm-upgrade-3)."""
+    setUp = tsstack.Entrypoint.setUp
+    run_it = tsstack.Entrypoint.run_it
+
+    def test_an_upstream_on_8443_is_refused_with_the_fix_named(self):
+        for upstream in ('https+insecure://10.42.0.3:8443', 'https+insecure://proxy:8443', 'https+insecure://proxy:8443/',
+                         'https://[fd00::5]:8443/x', 'http://10.42.0.3:8443'):
+            r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM=upstream)
+            self.assertEqual(r.returncode, 2, upstream + r.stdout)
+            self.assertIn('https+insecure://proxy:8444', r.stdout)
+            self.assertIn('docker-compose.override.yml', r.stdout)
+            self.assertNotIn('tailscaled', log, 'nothing started')
+            self.assertNotIn('tskey', r.stdout + r.stderr)
+
+    def test_the_port_the_proxy_is_published_on_is_refused_on_any_address_but_proxy(self):
+        r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://10.42.0.3', STORAGEFORGE_HTTPS_PORT='443')
+        self.assertEqual(r.returncode, 2, r.stdout)
+        r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://10.42.0.3:9443', STORAGEFORGE_HTTPS_PORT='9443')
+        self.assertEqual(r.returncode, 2, r.stdout)
+
+    def test_with_the_headers_off_it_warns_and_serves(self):
+        for off in ('0', 'no', 'FALSE'):
+            r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://10.42.0.3:8443', STORAGEFORGE_PROXY_TLS_HEADERS=off)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('warning:', r.stdout)
+            self.assertIn('serve --bg --https=443 https+insecure://10.42.0.3:8443', log)
+        r, _ = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://10.42.0.3:8443', STORAGEFORGE_PROXY_TLS_HEADERS='YES')
+        self.assertEqual(r.returncode, 2, 'on, in any case')
+
+    def test_the_sidecars_own_listener_serves_without_a_word(self):
+        for upstream in ('https+insecure://proxy:8444', 'https+insecure://10.42.0.3:8444'):
+            r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM=upstream)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn('warning', r.stdout)
+            self.assertIn(f'serve --bg --https=443 {upstream}', log)
+        r, log = self.run_it(key='tskey-auth-x')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('serve --bg --https=443 https+insecure://proxy:8444', log)
+
+    def test_compose_gives_the_sidecar_the_apps_setting(self):
+        import yaml
+        d = yaml.safe_load((tsstack.ROOT / 'docker-compose.yml').read_text())
+        self.assertEqual(d['services']['tailscale']['environment']['STORAGEFORGE_PROXY_TLS_HEADERS'],
+                         d['services']['storageforge']['environment']['STORAGEFORGE_PROXY_TLS_HEADERS'])
+
+
+class FromHere(pqnet.VisibleBase):
+    """A request the proxy met from this container's own address, where the sidecar sits, reads relayed: its group is the relay's
+    own connection's, not the tailnet browser's (pm-inventory-3, pm-upgrade-3). The proxy here is 127.0.0.2, and this process
+    reaches it from 127.0.0.1."""
+
+    def tls(self, web, forwarded):
+        """Sign in and ask /api/me, both as a request the proxy (127.0.0.2) met from forwarded: a session is kept to its address."""
+        client = web.test_client()
+        where = {'environ_base': {'REMOTE_ADDR': '127.0.0.2'},
+                 'headers': {'X-SF-TLS-Group': '0x11ec', 'X-SF-TLS-Protocol': 'TLSv1.3', 'X-Forwarded-For': forwarded}}
+        self.assertEqual(client.post('/api/login', json={'username': 'alice', 'password': pqnet.PW}, **where).status_code, 200)
+        r = client.get('/api/me', **where)
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        return r.get_json()['tls']
+
+    def test_this_containers_own_address_reads_relayed(self):
+        self.assertIn('127.0.0.1', pqnet.server._FromProxy(lambda e, s: [], 1, '127.0.0.2', True).own)
+        web = self.app()
+        here = self.tls(web, '127.0.0.1')
+        self.assertEqual((here['kind'], here['group']), ('unknown', None))
+        self.assertIn('relayed from this server', here['text'])
+        last = pqnet.vault.AuditLog(self.db, self.conn, None).tail(1)[0]
+        self.assertIn('relayed from this server', last['detail']['tls'], 'the sign-in audit says so too')
+        self.assertEqual(self.tls(web, '203.0.113.9, 127.0.0.1')['kind'], 'unknown', 'the entry the proxy appended is the one that counts')
+        self.assertEqual(self.tls(web, '127.0.0.1, 203.0.113.9')['kind'], 'post-quantum', 'a client cannot claim to be here')
+        self.assertEqual(self.tls(web, '203.0.113.9')['kind'], 'post-quantum')
+
+    def test_a_host_report_from_here_records_nothing(self):
+        import hashlib
+        token = 'r' * 40
+        pqnet.alerts.set_setting(self.conn, 'security.host:nas', {'token_sha': hashlib.sha256(token.encode()).hexdigest(), 'host': 'nas'}, 'test')
+        r = self.app().test_client().post('/api/security/report', json={'lines': []}, environ_base={'REMOTE_ADDR': '127.0.0.2'},
+                                          headers={'Authorization': f'Bearer {token}', 'X-SF-TLS-Group': '0x11ec', 'X-SF-TLS-Protocol': 'TLSv1.3',
+                                                   'X-Forwarded-For': '127.0.0.1'})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(pqtls.hosts(self.conn), [])
 
 
 if __name__ == '__main__':

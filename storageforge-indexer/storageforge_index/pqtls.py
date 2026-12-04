@@ -6,7 +6,8 @@ of these hold: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the proxy is one that overw
 Traefik or a host's own nginx do not unless told to; STORAGEFORGE_PROXY_HOST names it and the request came from it; and it is the
 proxy that met the client (STORAGEFORGE_PROXY_HOPS=1), since behind a second proxy the group is that of the hop between the two.
 The stack's tailscale sidecar is such a second proxy: nginx serves it on a listener of its own (8444) that sets the group to
-"relayed", read here as "not known (through the tailnet)". Anything else is "unknown", never a guess.
+"relayed", read here as "not known (through the tailnet)"; and a request the proxy met from this container's own address, where
+the sidecar sits, is read the same way whatever listener it came in on. Anything else is "unknown", never a guess.
 
     headers_trusted()           whether this process believes the headers at all: the condition _FromProxy applies, from the environment
     describe(group, protocol)   {'group', 'protocol', 'kind': 'post-quantum' | 'classical' | 'unknown', 'text'} from header values
@@ -41,6 +42,7 @@ _GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
 _PROTOCOL = re.compile(r'TLSv1(\.[0-3])?|SSLv3')
 UNKNOWN = {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (not through the proxy)'}
 RELAYED = 'relayed'         # what nginx's listener for the tailscale sidecar sets: the group it saw is the sidecar's, not the client's
+RELAYED_HERE = 'relayed-here'   # TRUSTED's value for a request the proxy met from this container itself (server._FromProxy._from_here)
 
 
 def headers_trusted(tls_headers=None, proxy_host=None, hops=None) -> bool:
@@ -97,8 +99,13 @@ def describe(group, protocol) -> dict:
 def of_request(environ, headers) -> dict:
     """The TLS of the request in hand. Without the mark _FromProxy sets, the headers came from whoever reached the app directly
     and are ignored."""
-    if not environ.get(TRUSTED):
+    mark = environ.get(TRUSTED)
+    if not mark:
         return dict(UNKNOWN)
+    if mark == RELAYED_HERE:
+        # the proxy met this container itself, as it meets the tailscale sidecar that shares its network: the group it saw is that
+        # relay's own connection's
+        return dict(UNKNOWN, text='not known (relayed from this server\'s own address, as through the tailnet)')
     return describe(headers.get(HEADER_GROUP), headers.get(HEADER_PROTOCOL))
 
 

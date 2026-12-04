@@ -190,6 +190,9 @@ services:
       # known, since the proxy sees only this sidecar's own connection. Never the published 8443, which would credit every tailnet
       # session with the sidecar's group: where "proxy" does not resolve, see .env.example
       STORAGEFORGE_TS_UPSTREAM: ${STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}
+      # as the app gets them: the sidecar refuses an upstream on the published listener unless the app believes no TLS group at all
+      STORAGEFORGE_PROXY_TLS_HEADERS: "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}"
+      STORAGEFORGE_HTTPS_PORT: ${STORAGEFORGE_HTTPS_PORT:-8443}
     volumes:
       - sf-tailscale:/var/lib/tailscale                                # the node, so the key is needed only once
       - ${STORAGEFORGE_TS_AUTHKEY_FILE:-/dev/null}:/run/ts-authkey:ro

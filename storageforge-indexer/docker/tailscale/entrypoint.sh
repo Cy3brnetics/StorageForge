@@ -34,6 +34,34 @@ fi
 case $NAME in ''|-*|*[!A-Za-z0-9-]*) say "not a host name: $NAME"; exit 2 ;; esac
 case $UPSTREAM in https+insecure://?*|https://?*|http://?*) ;; *) say "not an address to serve: $UPSTREAM"; exit 2 ;; esac
 
+# Never the proxy's published listener (8443, or the port STORAGEFORGE_HTTPS_PORT publishes it on): there nginx tells the app the
+# group of this sidecar's own connection, so every tailnet session would show as post-quantum whatever the browser used. The
+# listener for this sidecar is 8444, which tells it "relayed". v0.6.11's .env.example suggested an address on 8443, so an upgraded
+# .env may still hold one. The app's own check (a request from this container's address reads relayed) cannot see the route through
+# a published port, which shows the Docker gateway instead, so this is the guard there. The one exception: with
+# STORAGEFORGE_PROXY_TLS_HEADERS off the app believes no group at all, and tailnet sessions read "not known" anyway.
+rest=${UPSTREAM#*://}
+hostport=${rest%%/*}
+case $hostport in
+  *\]|*\]:) uhost=${hostport%:}; uport='' ;;
+  *:*) uhost=${hostport%:*}; uport=${hostport##*:} ;;
+  *) uhost=$hostport; uport='' ;;
+esac
+if [ -z "$uport" ]; then
+  case $UPSTREAM in http://*) uport=80 ;; *) uport=443 ;; esac
+fi
+published=${STORAGEFORGE_HTTPS_PORT:-8443}
+if [ "$uport" = 8443 ] || { [ "$uhost" != proxy ] && [ "$uport" = "$published" ]; }; then
+  case $(printf '%s' "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}" | tr '[:upper:]' '[:lower:]') in
+    1|true|yes)
+      say "not serving the tailnet through $UPSTREAM: that is the proxy's published listener, where StorageForge would be told the group of this sidecar's own connection and show every tailnet session as post-quantum, whatever the browser used."
+      say "Set STORAGEFORGE_TS_UPSTREAM=https+insecure://proxy:8444 in .env. Where the log says \"lookup proxy ... no such host\", publish 8444 on this host's address in a docker-compose.override.yml (services: { proxy: { ports: [\"<address>:8444:8444\"] } }) and use https+insecure://<address>:8444. Then run: docker compose up -d"
+      exit 2 ;;
+    *)
+      say "warning: $UPSTREAM is the proxy's published listener. STORAGEFORGE_PROXY_TLS_HEADERS is off, so StorageForge believes no session's TLS group and tailnet sessions show as not known; https+insecure://proxy:8444 is the sidecar's own listener" ;;
+  esac
+fi
+
 # A tun device puts tailscale0 in this network, which is what lets the server reach tailnet hosts. Without one the UI is still
 # served (tailscaled answers it itself), but connections out to tailnet addresses would go the LAN way and fail.
 tun=tailscale0
