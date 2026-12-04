@@ -675,6 +675,35 @@ class FirstScanOfAnOldHost(Keys):
         self.assertIn('older than 3.5', detail)
         self.assertEqual(detail.count('alone'), 1, detail)
 
+    def test_the_setups_reason_survives_a_scan_of_a_host_the_real_setup_left_without_a_key(self):
+        """pm-sigseam-5: on such a host the setup makes no ML-DSA-87 key, so a scan once said 'can read no ML-DSA-87 key: run the
+        setup again', and overwrote the setup's reason with advice that cannot help. The wrapper asks openssl first."""
+        old = ('the openssl here is older than 3.5 (or missing), so this host signs its scans with Ed25519 alone: upgrade it and run '
+               'this setup again')
+        scansign.pin(self.conn, 'box', 22, self.pub, 'scan access setup, host key confirmed', note=old)
+        s = scansign.for_scan(self.conn, 'box', 22, None)
+        s.key_paths, s.mldsa_key, s.openssl = (str(self.key),), str(self.tmp / 'no-such-key'), str(self.old_openssl)
+        out, _, _, mark = self.run_kept(s)
+        self.assertEqual(out, 'payload\n')
+        self.assertIn('older than 3.5', mark)
+        self.assertNotIn('can read no ML-DSA-87', mark)
+        row = scansign.pinned_list(self.conn)[0]
+        self.assertIn('older than 3.5', row['mldsa_note'])
+        self.assertIn('upgrade it', row['mldsa_note'])
+        detail = {r['id']: r for sec in cryptoinventory.inventory(self.conn)['sections'] for r in sec['rows']}['scan-signing:box']['detail']
+        self.assertIn('older than 3.5', detail)
+        self.assertNotIn('can read no ML-DSA-87', detail)
+
+    @NEEDS
+    def test_a_capable_openssl_with_no_readable_key_says_the_key_is_missing(self):
+        scansign.pin(self.conn, 'box', 22, self.pub, 'scan access setup, host key confirmed', note='the setup made no ML-DSA-87 key')
+        s = scansign.for_scan(self.conn, 'box', 22, None)
+        s.key_paths, s.mldsa_key, s.openssl = (str(self.key),), str(self.tmp / 'no-such-key'), OPENSSL
+        mark = self.run_kept(s)[3]
+        self.assertIn('can read no ML-DSA-87 scan signing key', mark)
+        self.assertNotIn('older than 3.5', mark)
+        self.assertIn('can read no ML-DSA-87', scansign.pinned_list(self.conn)[0]['mldsa_note'])
+
 
 if __name__ == '__main__':
     unittest.main()

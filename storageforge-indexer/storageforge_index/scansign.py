@@ -60,6 +60,9 @@ MLDSA_TAG = 'ML-DSA-87:'                                        # before an ML-D
 # Run on the host around a scan command. %(cmd)s is the command, %(nonce)s a hex nonce. POSIX sh: the scan may land in dash,
 # busybox or bash. The command keeps its own stdin (the checksum pass and the git survey read theirs) and its exit status. After the
 # SSHSIG block the ML-DSA-87 block is appended where it can be made; where it cannot, the reason follows the signature on its line.
+# openssl is asked whether it can do ML-DSA-87 before the key is looked for, since the setup makes no key where it cannot: that host
+# says its openssl is too old, not that its key is missing. Its answer is captured, not piped into grep -q, which would stop at the
+# first match and leave openssl to die of SIGPIPE (a failure where the shell has pipefail).
 WRAP = r"""sf_n=%(nonce)s
 %(sign)ssf_d=$(mktemp -d /tmp/sfsig.XXXXXX 2>/dev/null) && mkfifo "$sf_d/p" 2>/dev/null || { [ -n "$sf_d" ] && rm -rf "$sf_d"; sf_d=; }
 if [ -z "$sf_d" ]; then
@@ -85,11 +88,14 @@ if [ -z "$sf_k" ]; then
   echo "SFSIG0 this account can read no signing key: run the read-only scan access setup again" >&2
 elif ssh-keygen -Y sign -n %(namespace)s -f "$sf_k" "$sf_d/m" >/dev/null 2>&1 && [ -s "$sf_d/m.sig" ]; then
   sf_q=
-  if [ -r %(pqkey)s ]; then
+  case $(%(openssl)s list -signature-algorithms 2>/dev/null) in *ML-DSA-87*) sf_a=yes ;; *) sf_a= ;; esac
+  if [ -z "$sf_a" ]; then
+    sf_q=" Ed25519 alone: the openssl here is older than 3.5 (or missing) and cannot sign with ML-DSA-87: upgrade it and run the read-only scan access setup again"
+  elif [ -r %(pqkey)s ]; then
     sf_mldsa_sign %(pqkey)s "$sf_d/m" %(namespace)s "$sf_d" %(openssl)s > "$sf_d/m.pq"
     case $? in
       0) cat "$sf_d/m.pq" >> "$sf_d/m.sig" ;;
-      2) sf_q=" Ed25519 alone: the openssl here is older than 3.5 and cannot sign with ML-DSA-87" ;;
+      2) sf_q=" Ed25519 alone: the openssl here is older than 3.5 (or missing) and cannot sign with ML-DSA-87: upgrade it and run the read-only scan access setup again" ;;
       *) sf_q=" Ed25519 alone: the ML-DSA-87 key here could not sign" ;;
     esac
   else
