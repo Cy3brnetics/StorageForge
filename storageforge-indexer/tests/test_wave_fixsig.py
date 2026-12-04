@@ -283,5 +283,64 @@ class Keygen(unittest.TestCase):
         self.assertFalse((self.tmp / 'seedlink.key.pub').exists())
 
 
+class Evidence(unittest.TestCase):
+    """sig-4, downgrade-9: the evidence export is signed by the deploy key and its ML-DSA-87 twin, and the recipe it hands out checks
+    both halves. A real vault, real keys, and the command the auditor is told to run."""
+
+    def setUp(self):
+        from unittest import mock
+
+        import dbfactory
+        from storageforge_index import vault
+        self.tmp = Path(tempfile.mkdtemp(prefix='fixsig-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        p = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': wpq.SECRET.decode(), 'STORAGEFORGE_DATA_DIR': str(self.tmp / 'data')})
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop('STORAGEFORGE_ENCLAVE', None)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        vault.Vault(self.db, self.conn, wpq.SECRET).init()
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            from storageforge_index import deploy
+            deploy.ensure_keys(v)                    # a deploy key, as after the first setup; its twin is not made yet
+
+    def verify(self, doc: str, sig: str, signers: str):
+        for name, body in (('evidence.json', doc), ('evidence.sig', sig), ('signers', signers)):
+            (self.tmp / name).write_text(body)
+        # the recipe as handed out, run where the files are
+        cmd = [sys.executable] + secplus_recipe()[1:]
+        return subprocess.run(cmd, cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(HERE.parent)})
+
+    def test_both_signatures_and_a_recipe_that_checks_both(self):
+        from storageforge_index import cryptoinventory, deploy, secplus
+        self.assertIsNone(pqsign.twin_public(self.conn, deploy.SIGNING_KEY))
+        r = secplus.evidence(self.db, self.conn, None, None, None, 'auditor')
+        twin = pqsign.twin_public(self.conn, deploy.SIGNING_KEY)
+        self.assertTrue(twin, 'the twin is made the first time evidence is signed')
+        self.assertIn(pqsign.BEGIN, r['signature'])
+        self.assertEqual(pqsign.parse_signers(r['signers']).for_namespace('storageforge-evidence')[0].public, pqsign.public_raw(twin))
+        self.assertIn(r['signer_mldsa87'], r['signers'])
+        good = self.verify(r['document'], r['signature'], r['signers'])
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertIn('Ed25519 and ML-DSA-87', good.stdout)
+        ssh_only = r['signature'][:r['signature'].index(pqsign.BEGIN)]
+        self.assertEqual(self.verify(r['document'], ssh_only, r['signers']).returncode, 1, 'the Ed25519 half alone is refused')
+        self.assertEqual(self.verify(r['document'].replace('auditor', 'auditer'), r['signature'], r['signers']).returncode, 1)
+        other = pqsign.signer_line('storageforge', ['storageforge-evidence'], wpq.mldsa.MLDSA87PrivateKey.generate().public_key().public_bytes_raw())
+        swapped = r['signers'].replace(r['signer_mldsa87'], other)
+        self.assertEqual(self.verify(r['document'], r['signature'], swapped).returncode, 1, 'another ML-DSA-87 key is refused')
+        rows = {x['id']: x for x in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        self.assertEqual(rows['evidence-signatures']['status'], 'hybrid')
+
+
+def secplus_recipe() -> list[str]:
+    """The command of secplus.EVIDENCE_VERIFY, as words, without the note after it."""
+    from storageforge_index import secplus
+    return secplus.EVIDENCE_VERIFY.split('   (')[0].split()
+
+
 if __name__ == '__main__':
     unittest.main()

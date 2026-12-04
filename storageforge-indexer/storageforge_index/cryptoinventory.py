@@ -187,6 +187,9 @@ def _signatures(conn) -> list[dict]:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', 'Ed25519 alone', 'needs-action',
                        'The directory on record was signed before post-quantum signatures, with Ed25519 alone.',
                        'Sign the directory again (SFNet page): it then carries the ML-DSA-87 signature too.'))
+    out.append(row('evidence-signatures', 'Signatures', 'Security evidence export', mech + ', namespace storageforge-evidence', 'hybrid',
+                   'Every export is signed with both keys, and hands out both signer lines and the command that checks both '
+                   '(python -m storageforge_index.pqsign verify). The twin is made with the first export if no host needed it yet.'))
     try:
         agent_text = AGENT_RELEASE_SIGNERS.read_text()
     except OSError:
@@ -513,7 +516,7 @@ ACCOUNTED = {
     'storageforge_index/routes_secplus.py': {'webauthn': 'webauthn'},
     'storageforge_index/routes_sshca.py': {'nebula': 'nebula'},
     'storageforge_index/scansign.py': {'ed25519': 'scan-signing', 'ecdsa': 'scan-signing', 'rsa': 'scan-signing'},
-    'storageforge_index/secplus.py': {'pgp': 'upstream-signatures'},
+    'storageforge_index/secplus.py': {'pgp': 'upstream-signatures', 'ed25519': 'evidence-signatures'},
     'storageforge_index/server.py': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
     'storageforge_index/sfagent.py': {'ed25519': ('agent-signing', 'ssh-user-keys')},
     'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
@@ -531,7 +534,7 @@ ACCOUNTED = {
     'storageforge_index/static/osinstallview.js': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/static/planner.js': {'x25519': 'third-party-tools'},                  # a design's backup labelled "age X25519"
     'storageforge_index/static/pqsshview.js': {'x25519': 'ssh-kex-policy', 'webauthn': 'webauthn'},
-    'storageforge_index/static/securitymore.js': {'webauthn': 'webauthn'},
+    'storageforge_index/static/securitymore.js': {'ed25519': 'evidence-signatures', 'webauthn': 'webauthn'},
     'storageforge_index/static/securityview.js': {'webauthn': 'webauthn'},
     'storageforge_index/static/sfnetview.js': {'x25519': 'wireguard-sfnet'},
     'storageforge_index/static/sshcaview.js': {'ed25519': 'ssh-ca', 'x25519': 'nebula', 'nebula': 'nebula'},
