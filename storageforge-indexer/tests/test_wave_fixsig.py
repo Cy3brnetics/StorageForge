@@ -655,3 +655,26 @@ def secplus_recipe() -> list[str]:
 if __name__ == '__main__':
     unittest.main()
 
+
+class SignatureDocs(unittest.TestCase):
+    """sig-4: while a fresh install still has a signature that is Ed25519 alone (an agent's batches), the post-quantum signatures
+    section does not say every signature is made twice, and it points at the crypto inventory that lists what is not. A lint, like
+    the inventory's guard: what it checks is the docs' claim against the inventory's rows."""
+
+    def test_the_section_claims_no_more_than_the_inventory_shows(self):
+        import test_wave_pqinventory as winv
+        from storageforge_index import cryptoinventory
+        fresh = winv.FreshDb('setUp')
+        fresh.setUp()
+        try:
+            rows = cryptoinventory.rows(cryptoinventory.inventory(fresh.conn))
+        finally:
+            fresh.doCleanups()
+        ed_alone = [r['id'] for r in rows if r['status'] == 'needs-action' and r['mechanism'].startswith('Ed25519') and 'ML-DSA' not in r['mechanism']]
+        self.assertIn('agent-batch-signatures', ed_alone)
+        doc = (HERE.parent.parent / 'docs' / 'security.md').read_text()
+        section = doc[doc.index('### Post-quantum signatures'):]
+        section = section[:section.index('\n### ', 4)]
+        intro = section.split('\n- ', 1)[0]
+        self.assertNotRegex(intro, r'(?i)every signature storageforge makes[^.]*made twice')
+        self.assertIn('(#crypto-inventory)', intro)
