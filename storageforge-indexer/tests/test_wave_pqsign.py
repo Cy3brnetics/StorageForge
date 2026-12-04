@@ -978,7 +978,7 @@ class ReleaseSignatures(unittest.TestCase):
         subprocess.run(['sh', str(sign), str(image), str(self.tmp / 'release')], check=True, capture_output=True, env=env)
         no = verify()
         self.assertEqual(no.returncode, 1)
-        self.assertIn('no ML-DSA-87 signature', no.stderr)
+        self.assertIn('(ML-DSA-87) signature is required here, and there is none', no.stderr)
 
 
 # ── the SFNet directory ─────────────────────────────────────────────

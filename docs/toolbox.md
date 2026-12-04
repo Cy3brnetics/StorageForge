@@ -92,7 +92,7 @@ The release key has two halves since 0.6.11: the Ed25519 key that signs with `ss
    python -m storageforge_index.pqsign sign --key release.mldsa87 --namespace storageforge-agent-image digest >> digest.sig
    sh enclave/image/sign.sh OUT release release.mldsa87                # the enclave image: both at once
    ```
-4. **Check before publishing**: `python -m storageforge_index.pqsign verify --signers catalog/release_signers --namespace storageforge-catalog --signature catalog.json.sig catalog.json` says `Good` with both, and exits 1 with the reason otherwise. `sh enclave/image/sign.sh --verify OUT SIGNERS` checks both for the image: wherever SIGNERS has a line that names an ML-DSA key, however it is spaced or spelled, it reads the file with `pqsign verify` as the server does.
+4. **Check before publishing**: `python -m storageforge_index.pqsign verify --signers catalog/release_signers --namespace storageforge-catalog --signature catalog.json.sig catalog.json` says `Good` with both, and exits 1 with the reason otherwise. `sh enclave/image/sign.sh --verify OUT SIGNERS` checks the image with `pqsign verify`, exactly as the server does before it starts it: the shape of the text whatever SIGNERS name (a block appended twice, or anything after it, is refused), the Ed25519 signature, and the ML-DSA-87 block wherever SIGNERS has an `mldsa87` line for the namespace. It needs `python3` with `cryptography`, as the server has.
 
 A signature with both halves is about 10 KiB; the controller takes up to 16 KiB and refuses, never cuts, anything longer.
 

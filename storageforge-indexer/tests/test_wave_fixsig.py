@@ -286,6 +286,29 @@ class SignShVerify(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
+    def test_the_shape_is_checked_with_ed25519_only_signers_as_the_server_does(self):
+        """sig-6: a signature the server refuses by its shape is refused here too, whatever the signers name."""
+        from storageforge_index import enclave_vm
+        seed = self.tmp / 'pq.key'
+        seed.write_text(pqsign.SEED_HEADER + ' ' + base64.b64encode(b'\x07' * 32).decode() + '\n')
+        subprocess.run(['sh', str(self.sign), str(self.image), str(self.tmp / 'release'), str(seed)], check=True, capture_output=True, env=self.env)
+        sig = self.image / 'SHA256SUMS.sig'
+        good = sig.read_text()
+        block = pqsign.BEGIN + good.split(pqsign.BEGIN, 1)[1]
+        (self.tmp / 'signers').write_text(f'storageforge namespaces="storageforge-enclave" {self.ed}\n')
+        for name, text, ok in (('as signed', good, True), ('block appended twice', good + block, False), ('junk after', good + 'hello\n', False)):
+            with self.subTest(name):
+                sig.write_text(text)
+                p = subprocess.run(['sh', str(self.sign), '--verify', str(self.image), str(self.tmp / 'signers')], capture_output=True, text=True, env=self.env)
+                self.assertEqual(p.returncode, 0 if ok else 1, p.stdout + p.stderr)
+                if ok:
+                    enclave_vm.image_signed(self.image, self.tmp / 'signers')
+                else:
+                    self.assertNotIn('signed by storageforge', p.stdout)
+                    with self.assertRaises(enclave_vm.EnclaveVMError):        # the server refuses the same
+                        enclave_vm.image_signed(self.image, self.tmp / 'signers')
+
+
 class Keygen(unittest.TestCase):
     """upgrade-7: pqsign keygen never overwrites the seed or its .pub, and never writes through a symlink."""
 
