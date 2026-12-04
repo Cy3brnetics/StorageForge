@@ -389,6 +389,31 @@ class LinkProof(test_sfcontroller.Base):
         self.said(f'i\tsf0\t{key(1)}\t51903', f'k\tsf0\t{key(2)}\t1\t{names["pi"]}\t{int(time.time())}')
         self.assertNotIn((names['pi'], sfcontroller.NAME), sfnetwork._psk_given(self.conn))
 
+    def test_a_member_in_rotation_holds_the_key_on_every_entry_the_link_lists(self):
+        from storageforge_index import sfcontroller, sfnet, sfnetwork
+        NAME = sfcontroller.NAME
+        names = self.seed()
+        sfnetwork.observe(self.conn)
+        network = sfnetwork.load(self.conn)
+        sfnet.rotate(network, 'nas', key(8))           # nas has two entries on the link now: its key, which has its address, and the next
+        sfnetwork._save(self.conn, network, 'gabe')
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        sfnetwork._ensure_psk(self.conn, sfnetwork.load(self.conn), 'gabe', self.open_vault)
+        new = sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2)
+        sfnetwork.record_installs(self.db, 'nas', [new], f'storageforge-psk-set {new}\n')
+        now = int(time.time())
+
+        def end(*entries):
+            self.said(f'i\tsf0\t{key(1)}\t51903', f'k\tsf0\t{key(3)}\t1\t{names["pi"]}\t{now}',
+                      *(f'k\tsf0\t{key(i)}\t1' + (f'\t{n}\t{now}' if n else '') for i, n in entries))
+            return self.ends()[frozenset((NAME, 'nas'))]['ends'][NAME]
+        self.assertIsNot(end((2, None), (8, new)), True, 'the set on the entry that carries the handshake failed')
+        self.assertIsNot(end((2, names['nas']), (8, new)), True, 'that entry still has the old key')
+        self.assertIsNot(end((2, new), (8, None)), True, 'the entry the switch moves to has no key the link gave it')
+        self.assertIsNot(end((8, new)), True, 'the entry with the address is not on the link')
+        self.assertIs(end((2, new), (8, new)), True)
+        self.assertIs(end((2, new)), True, 'the next key not yet on the link: it takes the key with its entry')
+
     def test_a_link_from_before_the_names_leaves_the_end_pending(self):
         from storageforge_index import sfcontroller
         self.seed()

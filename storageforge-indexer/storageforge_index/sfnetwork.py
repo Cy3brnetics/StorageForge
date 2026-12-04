@@ -597,11 +597,13 @@ def record_installs(db, host: str, names, output: str) -> list[str]:
     return said
 
 
-def _link_refs() -> dict:
-    """{peer public key: (the name of a preshared key, when)}: the keys the controller's link says wg took from it, in its report. The
-    want file proves nothing: it is what was asked, and the link may have stopped before it took it. A link from before it reported
-    these says none, so the controller's end of its pairs stays unconfirmed until the new link is installed."""
-    return sfcontroller.report()['refs']
+def _link_refs() -> tuple[dict, set]:
+    """({peer public key: (the name of a preshared key, when)}, every peer public key the link has): the keys the controller's link
+    says wg took from it, in its report, and the peers it reports at all. The want file proves nothing: it is what was asked, and the
+    link may have stopped before it took it. A link from before it reported these says none, so the controller's end of its pairs
+    stays unconfirmed until the new link is installed."""
+    said = sfcontroller.report()
+    return said['refs'], said['listed']
 
 
 def _psk_given(conn: Conn, network: dict | None = None) -> set:
@@ -616,11 +618,15 @@ def _psk_given(conn: Conn, network: dict | None = None) -> set:
     name = sfcontroller.NAME
     network = network or load(conn)
     if network and network.get('controller') == name and any(name in p.split('\n') for p in pairs):
-        refs = _link_refs()
-        keys = {m['host']: {m.get('public_key'), m.get('next_public_key')} - {None} for m in network['members']}
+        refs, listed = _link_refs()
+        # every entry the other member has on the link: in a rotation that is its key, which has its address and so the handshake, and
+        # the next key once the link has it. One set that failed leaves its entry with the old key, whichever entry it was.
+        keys = {m['host']: [m['public_key']] + ([m['next_public_key']] if m.get('next_public_key') in listed else [])
+                for m in network['members'] if m.get('public_key')}
         for p, rec in pairs.items():
             a, _, b = p.partition('\n')
-            if name in (a, b) and any(refs.get(k, ('', 0))[0] == rec['secret'] and refs[k][1] >= made[rec['secret']] for k in keys.get(b if a == name else a, ())):
+            entries = keys.get(b if a == name else a)
+            if name in (a, b) and entries and all(refs.get(k, ('', 0))[0] == rec['secret'] and refs[k][1] >= made[rec['secret']] for k in entries):
                 given.add((rec['secret'], name))
     return given
 

@@ -72,9 +72,10 @@ def report() -> dict:
     """{'running', 'error', 'age', 'interfaces', 'version', 'old', 'refs'}: what the link last said. Nothing here is trusted beyond
     what a host's own reading is: it is parsed by the same reader, which keeps public keys and drops every other line. version: the
     link's own (None from a link before LINK_VERSION); old: the link is older than this controller, which then says to install it
-    again (OLD_LINK). refs: {peer public key: (the name of the preshared key the link gave it, when)}, the proof sfnetwork counts."""
+    again (OLD_LINK). refs: {peer public key: (the name of the preshared key the link gave it, when)}, the proof sfnetwork counts;
+    listed: every peer the link has, named or not (a member in the middle of a rotation has two)."""
     path = _file(STATE_ENV, 'state')
-    out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}}
+    out = {'configured': configured(), 'running': False, 'error': None, 'age': None, 'interfaces': None, 'version': None, 'old': False, 'refs': {}, 'listed': set()}
     if path is None:
         return out
     try:
@@ -94,6 +95,8 @@ def report() -> dict:
     if out['running']:
         out['interfaces'] = inframeasure.parse_wireguard(lines)
         for f in (line.split('\t') for line in lines if line.startswith('k\t')):
+            if len(f) >= 4 and f[1] == sfnet.INTERFACE and sfnet.WGKEY.fullmatch(f[2]):
+                out['listed'].add(f[2])
             if len(f) == 6 and f[1] == sfnet.INTERFACE and sfnet.WGKEY.fullmatch(f[2]) and f[3] == '1' and PSK_REF.fullmatch(f[4]) \
                     and STAMP.fullmatch(f[5]):
                 out['refs'][f[2]] = (f[4], int(f[5]))
