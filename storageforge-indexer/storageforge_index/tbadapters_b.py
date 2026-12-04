@@ -233,9 +233,10 @@ def read_unbound(lines: list[str]) -> dict | None:
             if m:
                 out[m[1]] = _word(m[2], 60)
         elif tag == 'n':
-            m = re.fullmatch(r'total\.num\.(queries|cachehits|cachemiss)=(\d{1,15})', rest.strip())
-            if m:
-                out[m[1]] = int(m[2])
+            # ASCII digits only: \d also takes other scripts' digits, which int() converts
+            m = re.fullmatch(r'total\.num\.(queries|cachehits|cachemiss)=(.*)', rest.strip())
+            if m and (n := digits.read(m[2], digits.COUNT)) is not None:
+                out[m[1]] = n
     return out or None
 
 
@@ -249,10 +250,12 @@ def read_suricata(lines: list[str]) -> dict | None:
         elif tag == 'a':
             a = {}
             for part in rest.split('\t'):
-                m = re.fullmatch(r'"(timestamp|src_ip|dest_ip|signature)":"([^"]{0,200})"|"(severity|signature_id)":(\d{1,10})', part)
+                m = re.fullmatch(r'"(timestamp|src_ip|dest_ip|signature)":"([^"]{0,200})"|"(severity|signature_id)":(.*)', part)
                 if not m:
                     continue
-                key, val = (m[1], m[2]) if m[1] else (m[3], int(m[4]))
+                key, val = (m[1], m[2]) if m[1] else (m[3], digits.read(m[4], digits.SMALL if m[3] == 'severity' else digits.COUNT))
+                if val is None:
+                    continue
                 a.setdefault(key, val if isinstance(val, int) else _word(val))
             if a.get('signature'):
                 out['alerts'].append(a)

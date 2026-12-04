@@ -500,8 +500,9 @@ class ScanDigits(unittest.TestCase):
         return inframeasure.reading(self.conn, 'nas')
 
     def test_every_digit_field_of_a_scan(self):
-        # each section that holds a number: one of 5000 digits, or with a superscript, reads as that field's unknown (None, or 0 where
-        # the field says 0 today), and the line beside it, with a number int() takes, reads as before
+        # each section that holds a number: one of 5000 digits, or with a superscript or another script's digits (int() takes
+        # Arabic-Indic ones), reads as that field's unknown (None, or 0 where the field says 0 today), and the line beside it, with
+        # ASCII digits, reads as before
         long, b64 = '9' * 5000, (lambda s: base64.b64encode(s.encode()).decode())
         dom = "<domain><name>{0}</name><memory unit='KiB'>{1}</memory></domain>"
         snap = '<domainsnapshot><name>{0}</name><creationTime>{1}</creationTime></domainsnapshot>'
@@ -529,7 +530,9 @@ class ScanDigits(unittest.TestCase):
             'tb_crowdsec': [f'n\t{long}', 'n\t12'],
             'tb_fail2ban': ['j\tsshd', f's\tsshd\tCurrently banned:\t{long}', 's\tsshd\tTotal banned:\t7'],
             'tb_chrony': [chrony, source, ','.join(['a', 'ntp.example', 'NTS', '1', 'x', 'x', 'x', 'x', 'x', '9²', 'x'])],
-            'tb_suricata': [f'c\t{long}', 'c\t5'],
+            'tb_unbound': [f'n\ttotal.num.queries={long}', 'n\ttotal.num.cachehits=\u0663\u0663', 'n\ttotal.num.cachemiss=4'],
+            'tb_suricata': [f'c\t{long}', 'c\t5', 'a\t"signature":"one"\t"severity":\u0661\u0662\t"signature_id":\u0661',
+                            f'a\t"signature":"two"\t"severity":2\t"signature_id":{long}', 'a\t"signature":"three"\t"severity":1\t"signature_id":2019'],
             'tb_scans': [f'i\tnginx:1\t{long}\ttrivy', 'i\tredis:7\t1700000000\tgrype'],
             'tb_api': [f'prometheus\t{long} "health":"up" 3 "health":"down"'],
             'tb_c': [f'r\t{long}\tweekly\trestic\tok\t1\t2\t3\tok', f'r\t1700000000\tnightly\trestic\tok\t{long}\t2²\t3\tok'],
@@ -555,7 +558,10 @@ class ScanDigits(unittest.TestCase):
         self.assertEqual(tb['fail2ban']['jails']['sshd'] | {'banned': []}, {'banned_now': None, 'banned_total': 7, 'banned': []})
         self.assertEqual((tb['chrony']['tracking']['stratum'], tb['chrony']['tracking']['offset'], tb['chrony']['sources'][0]['stratum'],
                           tb['chrony']['auth'][0]['cookies']), (None, 0.25, 2, 0))
+        self.assertEqual(tb['unbound'], {'cachemiss': 4})
         self.assertEqual(tb['suricata']['count'], 5)
+        self.assertEqual(tb['suricata']['alerts'], [{'signature': 'one'}, {'signature': 'two', 'severity': 2},
+                                                    {'signature': 'three', 'severity': 1, 'signature_id': 2019}])
         self.assertEqual([(s['image'], s['scanned_at']) for s in tb['scans']], [('nginx:1', None), ('redis:7', 1700000000)])
         self.assertEqual(tb['api']['prometheus'], {'up': 0, 'down': 3, 'unknown': 0})
         self.assertEqual([(t['name'], t['compared'], t['differ'], t['absent']) for t in tb['c']['restore_tests']], [('nightly', 0, 0, 3)])
