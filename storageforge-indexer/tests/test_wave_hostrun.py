@@ -13,6 +13,7 @@ What must hold:
 - the plan check of a host with a shared address agrees with the conf the same plan writes (pm-sshseam-2).
 """
 import contextlib
+import hashlib
 import io
 import json
 import shutil
@@ -367,7 +368,9 @@ class Card(unittest.TestCase):
 
 # ── pm-sshseam-4, pm-inventory-1, pm-upgrade-2: what v0.6.11 installed ──
 class Legacy(unittest.TestCase):
-    """A database as v0.6.11 left it (every migration before 090), with what it had deployed, then migrated to now."""
+    """A database as v0.6.11 left it (its migrations, 001 to 078, are the same files here), with what it had deployed, then migrated to
+    now: 079 to 092 run in one go, as they do on the upgrade."""
+    V0611_LAST = 78
 
     RT_PLAN = {'name': 'RT', 'tasks': [{'type': 'restore-test', 'host': 'pc', 'params': {
         'name': 'rt1', 'tool': 'restic', 'repo': 'sftp:backup@old:/restic', 'secret': 's', 'source': '/srv/a', 'scratch': '/srv/rt',
@@ -420,7 +423,8 @@ class Legacy(unittest.TestCase):
                          VALUES (:h, :k, :r, 'x', :d, :t, 'x')""", {'h': host, 'k': kind, 'r': ref, 'd': json.dumps(detail), 't': at})
 
     def upgraded(self):
-        self.migrate_to(89)
+        self.migrate_to(self.V0611_LAST)
+        self.assertEqual(self.conn.scalar('SELECT max(version) FROM schema_version'), 78)
         self.v0611(int(time.time()) - 86400)
         self.db.migrate(self.conn)
 
@@ -452,7 +456,9 @@ class Legacy(unittest.TestCase):
         self.assertIn(('tasks', 'Nightly'), self.listed()['nas'], 'a report installs nothing')
         run_items(tasks.deploy_items(self.db, self.conn, task, 'apply', 'test'))
         self.assertNotIn(('tasks', 'Nightly'), self.listed()['nas'], 'installed again under its new name: the old one is replaced')
-        deploy.mark_deployed(self.conn, 'nas', 'jobs', 'p12', 'x', {}, 'test')      # any jobs plan that writes storageforge-job there
+        # any jobs plan that writes storageforge-job there, through its deploy's own hook
+        nas, = [it for it in jobs.deploy_items(self.db, self.conn, mirror_plan(12), 'apply', None, 'test') if it['host'] == 'nas' and it.get('on_ok')]
+        nas['on_ok']({'status': 'ok', 'output': ''})
         self.assertEqual(self.listed()['nas'], [('moves', 'pull'), ('schedules', 'nightly')])
         self.apply_rt()
         self.assertEqual(self.listed()['pc'], [('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')])
@@ -543,6 +549,61 @@ class Legacy(unittest.TestCase):
     def test_a_fresh_install_has_none(self):
         self.db.migrate(self.conn)
         self.assertEqual(pqallow.legacy(self.conn), [])
+
+
+class Redeploys(Jobs):
+    """A marker of what an earlier version installed goes through the install's own hook, as engine.py calls it once the run ended well:
+    a share's (on its client), a schedule's and a send's."""
+
+    def mark(self, kind, item, host, detail='{}'):
+        self.conn.execute('INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES (:k, :i, :h, :d, 1)',
+                          {'k': kind, 'i': item, 'h': host, 'd': detail})
+
+    def markers(self):
+        return sorted((e['kind'], e['item'], e['host']) for e in pqallow.legacy(self.conn))
+
+    def test_a_share(self):
+        shares.save_export(self.db, self.conn, 'old', dict(SFTP_SHARE), None, 'test')
+        self.mark('shares', 'old', 'old', json.dumps({'clients': ['pc']}))        # as v0.6.11 marked it: on the server
+        self.assertEqual(self.markers(), [('shares', 'old', 'pc')], "on the client, whose mounts run the ssh")
+        items = [it for it in shares.deploy_items(self.db, self.conn, 'old', 'apply', 'test') if it.get('on_ok')]
+        self.assertEqual(sorted(it['host'] for it in items), ['old', 'pc'])
+        first, last = items
+        # the first host's run, as deploy.run records it: the last one's hook asks for it
+        self.conn.execute("""INSERT INTO deploy_runs (group_id, host, kind, ref, mode, status, script_sha, started_at)
+                             VALUES ('g', :h, 'shares', 'old', 'apply', 'ok', :s, 1)""",
+                          {'h': first['host'], 's': hashlib.sha256(first['script'].encode()).hexdigest()[:16]})
+        last['on_ok']({'status': 'incomplete', 'output': ''})
+        self.assertEqual(self.markers(), [('shares', 'old', 'pc')], 'not finished on every host')
+        last['on_ok']({'status': 'ok', 'output': ''})
+        self.assertEqual(self.markers(), [])
+
+    def test_a_schedule(self):
+        tid = tasks.save_task(self.conn, {**NIGHTLY, 'schedule': ''}, 'test')
+        s, _ = scheduler.create_schedule(self.conn, {'name': 'n', 'host': 'nas', 'cron_expr': '0 3 * * *', 'task_type': 'task', 'task_ref': str(tid)}, 'test')
+        self.mark('schedules', str(s['schedule_id']), 'nas')
+        items = [it for it in scheduler.deploy_items(self.db, self.conn, s, 'apply', None, 'test') if it.get('on_ok')]
+        run_items(items, 'incomplete')
+        self.assertEqual(len(self.markers()), 1)
+        run_items(items)
+        self.assertEqual(self.markers(), [])
+
+    def test_a_send(self):
+        from storageforge_index import receiving
+        for h in ('nas', 'pc'):
+            deploy.set_access(self.conn, h, 'ready', '', 'test')
+        pin = mock.patch.object(jobs, 'pinned_key', lambda host: 'storageforge-source ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinned\n')
+        pin.start()
+        self.addCleanup(pin.stop)
+        task = tasks.get_task(self.conn, tasks.save_task(self.conn, {'name': 'T', 'host': 'nas', 'schedule': 'daily', 'blocks': [
+            {'type': 'btrfs_send', 'params': {'into': '/mnt/snap', 'prefix': 'd', 'dst_host': 'pc', 'dst': '/mnt/back', 'keep': 0}}]}, 'test'))
+        items = [it for it in tasks.deploy_items(self.db, self.conn, task, 'apply', 'test') if it['kind'] == receiving.KIND and it.get('on_ok')]
+        self.assertTrue(items)
+        for it in items:
+            self.mark('sends', it['ref'], it['host'])
+        self.mark('sends', 'c9-', 'pc')
+        run_items(items)
+        self.assertEqual(self.markers(), [('sends', 'c9-', 'pc')], 'only the setup installed again')
 
 
 class TakenOff(Jobs):
@@ -723,6 +784,27 @@ class PlanCheck(Jobs):
         self.assertNotIn('is refused', text)
         self.assertIn('shared with device sw', text)
         self.assertIn('SRC_KEX=prefer', jobs.conf_text(spec, None))
+
+    def test_a_shared_address_with_an_exception_agrees_with_repo_kex(self):
+        self.conn.execute("UPDATE network_devices SET address = '10.0.0.6' WHERE name = 'sw'")     # old's address, no exception
+        pqpolicy.record(self.conn, 'host', 'old', 22, '10.0.0.6', ['curve25519-sha256'], 'SSH-2.0-OpenSSH_8.4')
+        plan = moves.normalize({'name': 'bk', 'steps': [{'id': 1, 'method': 'backup', 'src': {'host': 'nas', 'path': '/srv/a'},
+                                                         'dst': {'host': 'old', 'path': '/srv/repo'},
+                                                         'options': {'tool': 'restic', 'repo_kind': 'host', 'key_secret': 'K', 'keep': {'daily': 7},
+                                                                     'schedule': 'daily'}}]})
+        plan['id'] = 5
+        pin = mock.patch.object(jobs, 'pinned_key', return_value='storageforge-repo ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinned\n')
+        pin.start()
+        self.addCleanup(pin.stop)
+        (level, text), = self.levels(plan)
+        spec, = jobs.specs(self.conn, plan)
+        self.assertEqual((level, spec['repo_server'], spec['repo_kex']), ('crit', 'old', 'strict'), 'no exception: refused, and the conf says strict')
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        (level, text), = self.levels(plan)
+        spec, = jobs.specs(self.conn, plan)
+        self.assertEqual((level, spec['repo_kex']), ('note', 'prefer'), 'the repository host is named: its exception decides both')
+        self.assertIn('used under the exception', text)
+        self.assertIn('REPO_KEX=prefer', jobs.conf_text(spec, None))
 
 
 if __name__ == '__main__':
