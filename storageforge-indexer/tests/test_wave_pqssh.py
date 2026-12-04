@@ -381,7 +381,11 @@ class SiteGuard(unittest.TestCase):
              'may|must|does|did|offers|takes|tries|reads|runs|says|said|asks|ask|names|signs|starts|through|instead|client|binary|alias|line|'
              'command|option|options|program|process|calls|missing|refused|refuse|verified|failed|timed|finished|else|over|reaches|keeps|knows|'
              'stream|arguments|key_exchange|remote|reload|config|then|that|which|when|where|while|only|not|uses|they')
-    HOST = r"""(?:[\w.@-]|\$\{?\w+\}?(?!\w))+"""
+    HOST = r"""(?:[\w.@-]|\$\{?\w+\}?(?!\w)|\{[\w.]+\})+"""
+    # git's options that take a value as the next word, before the URL: git clone -b main nas:/srv/repo.git (not -u, which is
+    # push's --set-upstream: git push -u origin HEAD:main names a refspec)
+    GITVAL = (r"""(?:-[bocj]|--(?:branch|origin|depth|config|reference(?:-if-able)?|separate-git-dir|upload-pack|receive-pack|template|"""
+              r"""shallow-since|shallow-exclude|jobs|server-option|push-option|bundle-uri|deepen|negotiation-tip|exec|name))""")
     FOUND = re.compile(rf"""(?:(?<![\w\])])\[|(?<!\.get)\(|,|^)\s*f?['"](?:[^'"\s]*/)?{BIN}['"]\s*[,\])+]"""   # a quoted element anywhere in a list, tuple or call, a path too
                        rf"""|which\(\s*['"]{BIN}['"]"""                                                     # shutil.which('ssh')
                        rf"""|(?:\$\w+|\$\{{\w+\}}|\{{[^{{}}]*\}}|(?<![\w.-])(?:/[\w.-]+)*/s?bin)/{BIN}(?=[\s"']|$)"""   # /usr/bin/ssh, "$dir/ssh", {p}/ssh
@@ -400,10 +404,12 @@ class SiteGuard(unittest.TestCase):
                        rf"""|\brsync\b(?!.*(?:\s-e\s|--rsh|RSYNC_RSH)).*?\s["']?{HOST}:(?![\s:]|//|$)"""
                        rf"""|\b(?:borg|restic)\b.*?(?:\bsftp:[^\s,'"]|\bssh://|\s["']?{HOST}:/)"""
                        rf"""|\b(?:BORG_REPO|RESTIC_REPOSITORY)=["']?(?:sftp:|ssh://|{HOST}:/)"""
-                       rf"""|\bgit\b[^;|&#]*?\s(?:(?:clone|fetch|pull|push)|remote\s+(?:add|set-url)(?:\s+-[-\w=]+)*\s+\S+)(?:\s+-[-\w=]+)*"""
-                       rf"""\s+["']?(?:(?:git\+)?ssh://|{HOST}:(?![\s:]|//|$))"""
-                       # a quoted ssh as a command word ("ssh" -p 22 "$H"), and ssh found by which and run: $(which ssh) "$H"
-                       rf"""|(?:^|[;|&(`!]|\$\(|\b(?:then|do|else|if|while|until|exec|sudo|command)\s)\s*["']{BIN}["']\s+(?!(?:{PROSE}|if|not)(?![@\w.-]))[^\s#=!<>,:)\]}}]"""
+                       rf"""|\bgit\b[^;|&#]*?\s(?:(?:clone|fetch|pull|push|ls-remote|submodule\s+add)|remote\s+(?:add|set-url)(?:\s+-[-\w=]+)*\s+\S+)"""
+                       rf"""(?:\s+(?:{GITVAL}\s+[^-\s]\S*|-\S+))*\s+["']?(?:(?:git\+)?ssh://|{HOST}:(?![\s:]|//|$))"""
+                       rf"""|\bgit\b[^;|&#]*?\sarchive\s.*?--remote(?:=|\s+)["']?(?:(?:git\+)?ssh://|{HOST}:(?![\s:]|//|$))"""
+                       # a quoted ssh as a command word ("ssh" -p 22 "$H"), at the start of a Python string or line of one (\n) too,
+                       # or after a word that runs the command (timeout 5, env, nohup); and ssh found by which and run: $(which ssh) "$H"
+                       rf"""|(?:^|[;|&(`!{{"']|\\n|\$\(|\b(?:then|do|else|if|while|until|exec|sudo|command|nohup|env|time|timeout\s+[\w.]+)\s)\s*["']{BIN}["']\s+(?!(?:{PROSE}|if|not)(?![@\w.-]))[^\s#=!<>,:)\]}}]"""
                        rf"""|\$\(\s*which\s+{BIN}\s*\)|`\s*which\s+{BIN}\s*`"""
                        rf"""|\bos\.(?:exec|spawn|popen|system)\w*\(.*?(?<![\w-]){BIN}(?![\w-])"""         # os.execvp('ssh', ...)
                        rf"""|\bsubprocess\.\w+\(.*?['"/\s]{BIN}(?![\w-])"""                                # subprocess.run('ssh host true', ...)
@@ -535,7 +541,15 @@ class SiteGuard(unittest.TestCase):
                      'export RESTIC_REPOSITORY="sftp:$H:/r"', '"ssh" -p 22 "$H" true', "'scp' -q a \"$H\":b", 'if "ssh" "$H" true; then',
                      '$(which ssh) "$H" true', 'out=$("$(which ssh)" -T "$H")', '`which ssh` -T "$H"', 'git clone nas:/srv/repo.git',
                      'git clone --mirror "$USER@$H:/srv/repo.git" d', 'git -C "$d" fetch backup@nas:repo.git', 'git pull ssh://nas/srv/repo.git',
-                     'git push "$H:/srv/repo.git" HEAD', 'git remote add backup nas:/srv/repo.git', 'git remote set-url origin git+ssh://nas/r'):
+                     'git push "$H:/srv/repo.git" HEAD', 'git remote add backup nas:/srv/repo.git', 'git remote set-url origin git+ssh://nas/r',
+                     # and these, which that missed: git with an option that takes a value before the URL, git's other ways to a remote,
+                     # a quoted ssh in a Python string or after a word that runs the command, and a host that is an f-string piece
+                     'git clone --depth 1 nas:/srv/repo.git d', 'git clone -b main nas:/srv/repo.git d', 'git clone -o up nas:/srv/repo.git',
+                     'git clone --filter=blob:none nas:/srv/repo.git', 'git ls-remote nas:/srv/repo.git', 'git archive --remote=nas:/x HEAD',
+                     'git archive --remote "$H:/x" HEAD', 'git submodule add nas:/x', 'git submodule add -b main "$H:/x" sub',
+                     "lines.append('\"ssh\" -p 22 \"$H\" true')", "cmd = f'\"ssh\" -T {h}'", 'timeout 5 "ssh" nas', 'env "ssh" nas',
+                     'nohup "ssh" nas true', 'time "ssh" nas true', 'out += \'\\n"ssh" -T "$H"\'', '{ "ssh" nas true; }', "f'rsync -a src/ {host}:dst/'",
+                     "f'git clone {host}:/srv/r.git'", "f'borg list {user}@{host}:/repo'", "f'rsync -a src/ {self.host}:dst/'"):
             with self.subTest(line=line):
                 stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
                 self.assertEqual({x.split(':')[0] for x in stray}, {'new.py', 'sub/new.py'}, stray)
@@ -557,7 +571,11 @@ class SiteGuard(unittest.TestCase):
                      'git remote add origin https://forge/x.git', 'BORG_REPO=/srv/borg borg list', 'export RESTIC_REPOSITORY="$repo"',
                      'RESTIC_REPOSITORY=s3:bucket/x restic snapshots', "if kind == 'ssh':", '"ssh" is the kind', "'ssh' in kinds",
                      "if 'ssh' == kind:", "if 'ssh' != kind:",
-                     'which ssh >/dev/null || exit 1', 'rsync -a "$USER/" "$want/"'):
+                     'which ssh >/dev/null || exit 1', 'rsync -a "$USER/" "$want/"',
+                     # nor git to a refspec after an option that takes no value, nor a quoted ssh that is a dict key or in prose, nor
+                     # rsync between f-string paths (a quoted ssh in a list or tuple is found: it reads as argv, so a kind there is covered)
+                     'git push -u origin HEAD:main', 'git fetch --prune origin', 'git fetch -j 4 origin', "x = {'ssh': 1, 'sftp': 2}",
+                     'f"{kind!r}: \'ssh\' is the kind"', "'\"ssh\" is the kind'", "f'rsync -a {src}/ {dst}/'"):
             with self.subTest(line=line):
                 self.assertEqual(self.scan([('new.py', line)])[0], [])
 
