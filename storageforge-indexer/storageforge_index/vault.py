@@ -282,7 +282,7 @@ def _asked(fn, *a, **kw):
             raise ChainBroken(f'key enclave: {exc}') from None
         if exc.code == 'policy':
             raise NotReleased(f'key enclave: {exc}') from None
-        if exc.code in ('locked', 'lockdown', 'down', 'auth', 'rate'):
+        if exc.code in ('locked', 'lockdown', 'down', _enclave.OLD_IMAGE_CODE, 'auth', 'rate'):   # an old image answers no request, as one down
             raise VaultLocked(f'key enclave: {exc}') from None
         raise VaultError(f'key enclave: {exc}') from None
 

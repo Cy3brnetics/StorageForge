@@ -359,6 +359,28 @@ class OldEnclaveImage(unittest.TestCase):
         self.assertNotIn('no key enclave answered', said[0])
         self.assertEqual(self.old.bad - before, 1, 'the starter stops at the first look instead of pushing the old image into lockdown')
 
+    def test_an_old_image_is_a_locked_vault_to_its_callers(self):
+        # As 'down' was before the marker: every caller that handles a locked vault (the audit chain's MAC, the unlock) handles it.
+        from storageforge_index import vault
+        db, conn = migrated(self, self.tmp)
+        with self.assertRaises(vault.VaultLocked) as got:
+            vault._asked(self.enclave.Enclave(self.address, timeout=5).status)
+        self.assertIn(self.enclave.OLD_IMAGE, str(got.exception))
+        log = vault.AuditLog(db, conn, vault.EnclaveMacKey(self.address))
+        log.append('system', 'probe', 'ok', None, None, {})
+        self.assertEqual([r[0] for r in conn.all('SELECT hash_alg FROM audit_log')], ['sha256'])
+        self.assertEqual(log.head_check()['ok'], None)                  # it cannot be asked, and says so instead of raising
+
+    def test_the_owner_can_still_sign_in(self):
+        from storageforge_index import server, users
+        db, conn = migrated(self, self.tmp)
+        users.create(conn, 'admin', 'pw-long-enough-123!', 'admin')
+        client = server.create_app(server.App(db), 's' * 48).test_client()
+        r = client.post('/api/login', json={'username': 'admin', 'password': 'pw-long-enough-123!'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(r.get_json()['username'], 'admin')
+        self.assertIn('web.login', [a for (a,) in conn.all('SELECT action FROM audit_log')])
+
     def test_the_keys_page_names_it(self):
         from storageforge_index import enclave_vm
         with mock.patch.object(enclave_vm, 'missing', return_value=None):
