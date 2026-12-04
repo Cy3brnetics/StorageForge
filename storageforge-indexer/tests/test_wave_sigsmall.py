@@ -625,7 +625,15 @@ class SignerNoteReadsLines(unittest.TestCase):
                  'valid-before="20200101"', 'valid-before="20991231"', 'valid-after="20991231"', 'valid-after="20200101"',
                  'valid-after="20200101Z",valid-before="20991231UTC"', 'VALID-BEFORE="209912312359"', 'valid-before="20991231235959z"',
                  'valid-before="2020"', 'valid-before="0"', 'valid-after="20300101",valid-before="20250101"',
-                 'valid-before="20991231",valid-before="20991231"', 'namespaces="storageforge-evidence",valid-after="20200101"')
+                 'valid-before="20991231",valid-before="20991231"', 'namespaces="storageforge-evidence",valid-after="20200101"',
+                 # An empty option, at the start or between two commas, is passed over; a lone comma or one at the end is refused.
+                 ',namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence",,valid-before="20991231"',
+                 ',,valid-after="20200101"', ',namespaces="storageforge-*,*,"', ',,namespaces="storageforge-deploy"', ',', ',,',
+                 'namespaces="storageforge-evidence",,', ',bogus',
+                 # A time before the epoch wraps round in sshsigopt_parse's unsigned field: a valid-before then never expires,
+                 # and a valid-after is never reached.
+                 ',valid-before="19690101"', 'valid-before="00000101"', 'valid-after="19690101"', 'valid-after="00000101"',
+                 'valid-after="19690101",valid-before="20991231"', 'valid-after="20200101",valid-before="19690101"')
         for options in cases:
             line = f'p {options} {self.pub}'.replace('  ', ' ')
             with self.subTest(options[:80]):
@@ -633,6 +641,32 @@ class SignerNoteReadsLines(unittest.TestCase):
                 counted = bool(pqsign._ssh_keys_for(line, self.NS))
                 self.assertLess(time.monotonic() - started, 1)
                 self.assertEqual(counted, self.ssh_keygen_takes(line), line[:200])
+
+    def test_the_note_takes_the_keys_ssh_keygen_takes(self):
+        # The key itself is read as ssh-keygen reads it (sshkey_read): a blob that holds only the key type, a key cut short or one
+        # with bytes after it is no key, right after the principals or after options. Each line goes before the line of the key
+        # that signed, under the same principal, and ssh-keygen says ':1: invalid key' exactly when it did not read a key there.
+        kind, body = self.pub.split()
+        blob = base64.b64decode(body)
+        ssh = lambda raw: base64.b64encode(raw).decode()  # noqa: E731
+        other = ssh(blob[:19] + b'\x07' * 32)
+        bodies = (('the key type alone', ssh(blob[:15]), False), ('a key cut short', ssh(blob[:-1]), False),
+                  ('a key with a byte after it', ssh(blob + b'\0'), False), ('a key with a string after it', ssh(blob + b'\0' * 4), False),
+                  ('another key', other, True), ('the key unpadded', other.rstrip('='), True), ('not base64', 'AAAA!AAA', False),
+                  ('the type of another key', ssh(b'\0\0\0\x13ecdsa-sha2-nistp256' + blob[15:]), False))
+        for name, b64, takes in bodies:
+            for options in ('', ' namespaces="storageforge-evidence"', ' ,namespaces="storageforge-evidence"'):
+                line = f'p{options} {kind} {b64}'
+                with self.subTest(name, options=options):
+                    (self.tmp / 'signers').write_text(f'{line}\np {self.pub}\n')
+                    with open(self.tmp / 'm', 'rb') as m:
+                        p = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(self.tmp / 'signers'), '-I', 'p', '-n', self.NS,
+                                            '-s', str(self.tmp / 'm.sig')], stdin=m, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(':1: invalid key' not in p.stderr, takes, p.stderr)
+                    self.assertEqual(len(pqsign._ssh_keys_for(line, self.NS)), int(takes), line)
+                    # With the key that signed: one key, or two when this line's is another.
+                    self.assertEqual(len(pqsign._ssh_keys_for(f'{line}\np {self.pub}', self.NS)), 1 + (takes and b64 != body))
 
     def test_a_cert_authority_is_counted_with_the_options_it_takes(self):
         # A certificate authority line vouches for any key it certifies, so the note counts it as a key that can sign for the
@@ -789,7 +823,9 @@ class EvidenceRecipe(unittest.TestCase):
         # listed twice, or listed once more for another namespace only, is still one key, so the genuine signer is named alone.
         r = self.export()
         pub, real = r['public_key'], r['signers'].split('\n')[0]
-        other = 'ssh-ed25519 ' + base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'\x07' * 32).decode()
+        raw = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'\x07' * 32
+        wire = lambda blob: base64.b64encode(blob).decode()  # noqa: E731
+        other = 'ssh-ed25519 ' + wire(raw)
         cases = (('the same line twice', real + '\n', None),
                  ('the same key again for another namespace', f'storageforge namespaces="storageforge-deploy" {pub}\n', None),
                  ('the same key again under another principal', f'auditor namespaces="storageforge-evidence" {pub}\n', None),
@@ -802,7 +838,15 @@ class EvidenceRecipe(unittest.TestCase):
                  ('another key under an option ssh-keygen refuses', f'x "namespaces=storageforge-deploy" {other}\n', None),
                  ('another key whose valid-before has passed', f'x valid-before="20200101" {other}\n', None),
                  ('another key whose list has a subpattern of 1023 characters', f'x namespaces="{"x" * 1100},storageforge-evidence" {other}\n', None),
-                 ('another key behind an escaped quote', f'x namespaces="a\\"b,storageforge-evidence" {other}\n', 2))
+                 ('another key behind an escaped quote', f'x namespaces="a\\"b,storageforge-evidence" {other}\n', 2),
+                 ('another key behind an empty option', f'x ,namespaces="storageforge-evidence",,valid-after="20200101" {other}\n', 2),
+                 ('another key whose valid-before is before 1970 (it never expires)', f'x valid-before="19690101" {other}\n', 2),
+                 ('another key whose valid-after is before 1970 (it is never reached)', f'x valid-after="19690101" {other}\n', None),
+                 # A key ssh-keygen does not read ('invalid key'): the blob holds the key type alone, or the key cut short, or
+                 # bytes after it.
+                 ('the key type alone', f'x namespaces="storageforge-evidence" ssh-ed25519 {wire(raw[:15])}\n', None),
+                 ('another key cut short', f'x ssh-ed25519 {wire(raw[:-1])}\n', None),
+                 ('another key with bytes after it', f'x ssh-ed25519 {wire(raw + bytes(4))}\n', None))
         fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=pub, capture_output=True, text=True).stdout.split()[1]
         for name, extra, count in cases:
             with self.subTest(name):
