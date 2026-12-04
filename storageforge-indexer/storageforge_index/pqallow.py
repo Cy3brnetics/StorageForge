@@ -438,7 +438,8 @@ def say_legacy(g: dict) -> tuple[str, str]:
     # a change plan's marker goes with its restore tests, by name (legacy_cover), not with an apply of its plan as it reads now
     tests = [t for e in g['items'] if e['kind'] == 'changes' and e.get('tests') for t in e['tests']]
     lost = any(e['kind'] == 'changes' and 'tests' in e and e['tests'] is None for e in g['items'])
-    off = ' '.join(shlex.quote(timer(t)) for t in dict.fromkeys(tests))
+    distinct = list(dict.fromkeys(tests))         # a test two markers name is one timer
+    off, ts = ' '.join(shlex.quote(timer(t)) for t in distinct), 's' if len(distinct) != 1 else ''
     return title, (f'{what}. Installed before the SSH key exchange policy, they pass no key exchange list, so any ssh they run takes '
                    'OpenSSH\'s default, which falls back to classical key exchange with a server that offers nothing else, and no exception '
                    'stands behind that. Deploy each again, then acknowledge what is left once you have checked the host.'
@@ -446,8 +447,8 @@ def say_legacy(g: dict) -> tuple[str, str]:
                       'the units StorageForge wrote; one deployed as jobs installed no units of its own (its job plan is listed apart), so '
                       'acknowledge it.' if moved else '')
                    + (' A change plan: its marker clears once a change plan applied on this host writes each restore test it names '
-                      'again, or runs it with Run it again set to none. Otherwise remove the timer by hand '
-                      f'(systemctl disable --now {off}), then acknowledge.' if tests else '')
+                      'again, or runs it with Run it again set to none. '
+                      f'Otherwise remove the timer{ts} by hand (systemctl disable --now {off}), then acknowledge.' if tests else '')
                    + (' A change plan whose restore tests are not known (it was deleted before they were noted): only an '
                       'acknowledgment clears it, once you have removed its timers by hand (systemctl list-timers \'sf-restore-test-*\' '
                       'lists them; systemctl disable --now each).' if lost else ''))

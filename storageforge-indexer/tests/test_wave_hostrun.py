@@ -556,6 +556,24 @@ class Legacy(unittest.TestCase):
         self.assertNotIn('changes', [k for k, _ in self.listed()['pc']])
         self.assertNotIn('Run it again', alerts.problems(self.conn)['pq-legacy:pc'][3])
 
+    def test_a_change_plans_marker_with_two_restore_tests_says_timers(self):
+        """RT held rt1 and rt2 when v0.6.11 deployed it: what the alert and the row say to remove by hand is plural, as the label is."""
+        self.migrate_to(self.V0611_LAST)
+        self.v0611(int(time.time()) - 86400)
+        rt2 = {**self.RT_PLAN['tasks'][0], 'params': {**self.RT_PLAN['tasks'][0]['params'], 'name': 'rt2'}}
+        self.conn.execute('UPDATE change_plans SET body_json = :b WHERE plan_id = :i',
+                          {'b': json.dumps({**self.RT_PLAN, 'tasks': [*self.RT_PLAN['tasks'], rt2]}), 'i': self.ids['RT']})
+        self.db.migrate(self.conn)
+        row = inventory_ids(self.conn, 'ssh-kex-legacy:')['ssh-kex-legacy:pc']
+        for said in (row['detail'], alerts.problems(self.conn)['pq-legacy:pc'][3]):
+            self.assertIn('restore tests rt1, rt2: timers sf-restore-test-rt1.timer, sf-restore-test-rt2.timer', said)
+            self.assertIn('Otherwise remove the timers by hand (systemctl disable --now sf-restore-test-rt1.timer sf-restore-test-rt2.timer), '
+                          'then acknowledge.', said)
+        # the same test named by two markers on one host is one timer
+        one = {'host': 'pc', 'items': [{'kind': 'changes', 'label': f'{n} (restore test rt1: timer sf-restore-test-rt1.timer)', 'tests': ['rt1']}
+                                       for n in ('A', 'B')]}
+        self.assertIn('Otherwise remove the timer by hand (systemctl disable --now sf-restore-test-rt1.timer), then', pqallow.say_legacy(one)[1])
+
     def test_a_change_plan_deleted_before_the_pin_clears_only_by_acknowledgment(self):
         self.upgraded()
         # gone before anything read the markers (delete_plan pins first: here a pin that failed, then the plan went)
