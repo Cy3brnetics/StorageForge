@@ -2,14 +2,18 @@
 lines an earlier release wrote repaired), the TLS group a session is credited with only from the stack's own nginx, the default
 proxy's group tuples, WireGuard peers outside SFNet and the controller's own TLS clients. Run against stand-ins, the real openssl and
 a temporary database."""
+import contextlib
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,7 +27,7 @@ try:
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
     from tests import test_routers, test_sfcontroller, test_sfnetwork, test_wave_pqnet as pqnet
-from storageforge_index import changes, cryptoinventory, netdevice, rostranspiler, secretstore, server, steps_infra, tbadapters, users, vault
+from storageforge_index import alerts, apiconn, changes, cryptoinventory, netdevice, rostranspiler, secretstore, server, steps_infra, tbadapters, tlspeers, users, vault
 from storageforge_index.db import Database
 
 key = pqnet.key
@@ -550,3 +554,118 @@ class WinBoxPsk(unittest.TestCase):
                          {f'device-wg-peer:gw:wg0:{self.PEER}': 'hybrid', f'device-wg-peer:gw:wg0:{"C" * 43}=': 'needs-action'},
                          'a change only reported, never applied, is not on the device')
         self.assertIn('X25519 alone', got[f'device-wg-peer:gw:wg0:{"C" * 43}=']['detail'])
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'needs openssl')
+class TlsClients(unittest.TestCase):
+    """The controller's own TLS clients (API connections, alert webhooks, the release check) against the real openssl s_server: the
+    hybrid groups offered first, what each connection took recorded, a bounded check of each endpoint, and every endpoint in the
+    crypto inventory: hybrid, classical with the endpoint named, or not checked."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp(prefix='fixnet-tls-'))
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-subj', '/CN=peer',
+                        '-keyout', str(cls.dir / 'key.pem'), '-out', str(cls.dir / 'cert.pem')], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(f'sqlite:///{tmp.name}/t.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        tlspeers._seen.clear()
+
+    def serve(self, *flags) -> int:
+        port = pqnet.free_port()
+        p = subprocess.Popen(['openssl', 's_server', '-accept', f'127.0.0.1:{port}', '-cert', str(self.dir / 'cert.pem'), '-key', str(self.dir / 'key.pem'),
+                              '-quiet', *flags], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        for _ in range(100):
+            try:
+                socket.create_connection(('127.0.0.1', port), timeout=0.2).close()
+                return port
+            except OSError:
+                time.sleep(0.05)
+        self.fail('openssl s_server did not start')
+
+    def test_the_check_tells_a_hybrid_endpoint_from_a_classical_one_and_never_waits_long(self):
+        hybrid = self.serve('-tls1_3', '-groups', 'X25519MLKEM768:X25519')
+        x25519 = self.serve('-tls1_3', '-groups', 'X25519')
+        old = self.serve('-tls1_2')
+        self.assertEqual(tlspeers.probe(f'127.0.0.1:{hybrid}'), (True, 'X25519MLKEM768'))
+        for port in (x25519, old):
+            got, why = tlspeers.probe(f'127.0.0.1:{port}')
+            self.assertIs(got, False, why)
+            self.assertIn('no TLS 1.3 handshake with a hybrid group', why)
+        closed = pqnet.free_port()
+        started = time.monotonic()
+        self.assertEqual(tlspeers.probe(f'127.0.0.1:{closed}')[0], None)
+        self.assertLess(time.monotonic() - started, tlspeers.PROBE_TIMEOUT + 2)
+        for bad in ('-servername:1', 'a b:1', '127.0.0.1', '', 'x:1;reboot'):
+            self.assertEqual(tlspeers.probe(bad), (None, 'not a host:port'), bad)
+
+    def test_the_platform_client_offers_the_hybrids_first_and_records_what_it_took(self):
+        only_pq = self.serve('-tls1_3', '-groups', 'X25519MLKEM768')
+        with socket.create_connection(('127.0.0.1', only_pq), timeout=5) as raw, apiconn._context().wrap_socket(raw) as s:
+            self.assertEqual(s.version(), 'TLSv1.3', 'a server that takes only the hybrid is reached: the client offers it')
+        classical = self.serve('-tls1_2')
+        der = ssl.PEM_cert_to_DER_cert((self.dir / 'cert.pem').read_text())
+        row = {'conn_id': 7, 'kind': 'pve', 'name': 'pve1', 'base_url': f'https://127.0.0.1:{classical}', 'token_id': 'root@pam!sf',
+               'cert_sha256': apiconn.fingerprint(der)}
+        client = apiconn.Client(row, 'secret-value')
+        client._pinned().close()
+        tlspeers.flush(self.conn)
+        got = {p['peer']: p for p in tlspeers.listing(self.conn)}['api:7']
+        self.assertEqual((got['what'], got['label'], got['address'], got['protocol'], got['hybrid']),
+                         ('api-connection', 'pve1 (pve)', f'127.0.0.1:{classical}', 'TLSv1.2', 0), 'TLS 1.2 carries no hybrid: classical, recorded')
+        inv = {r['id']: r for r in cryptoinventory._tls_clients(self.conn)}
+        self.assertEqual(inv['tls-peer:api:7']['status'], 'classical-no-pq')
+        self.assertIn(f'127.0.0.1:{classical}', inv['tls-peer:api:7']['detail'])
+        self.assertEqual(inv['tls-clients']['status'], 'classical-no-pq')
+
+    def test_a_webhook_and_the_release_check_are_recorded_as_themselves(self):
+        port = self.serve('-tls1_3', '-groups', 'X25519MLKEM768:X25519')
+        plain = alerts._CheckedHTTPS('127.0.0.1', port, timeout=5)
+        self.assertEqual(plain._context.verify_mode, ssl.CERT_REQUIRED, 'the default context still checks the certificate')
+        insecure = ssl.create_default_context()
+        insecure.check_hostname, insecure.verify_mode = False, ssl.CERT_NONE
+        for using in (None, ('self-update', 'selfupdate', 'release check (127.0.0.1)')):
+            c = alerts._CheckedHTTPS('127.0.0.1', port, timeout=5, context=insecure)
+            c._create_connection = socket.create_connection      # alerts refuse this container itself: the stand-in is here
+            with tlspeers.using(*using) if using else contextlib.nullcontext():
+                c.connect()
+            c.close()
+        tlspeers.flush(self.conn)
+        got = {p['peer']: p for p in tlspeers.listing(self.conn)}
+        self.assertEqual(set(got), {f'webhook:127.0.0.1:{port}', 'selfupdate'})
+        self.assertEqual((got['selfupdate']['what'], got['selfupdate']['protocol']), ('self-update', 'TLSv1.3'))
+        # TLS 1.3 with the group not named (Python before 3.15): not checked until the probe says
+        expect = None if not hasattr(ssl.SSLSocket, 'group') else 1
+        self.assertEqual(got['selfupdate']['hybrid'], expect)
+        if expect is None:
+            inv = {r['id']: r for r in cryptoinventory._tls_clients(self.conn)}
+            self.assertEqual((inv['tls-peer:selfupdate']['mechanism'], inv['tls-peer:selfupdate']['status']), ('not checked', 'needs-action'))
+            self.assertEqual(tlspeers.tick(self.db), 2, 'the security loop checks each endpoint in use')
+        inv = {r['id']: r for r in cryptoinventory._tls_clients(self.conn)}
+        self.assertEqual({inv[f'tls-peer:{p}']['status'] for p in got}, {'hybrid'})
+        self.assertEqual(inv['tls-clients']['status'], 'hybrid')
+        # an endpoint nobody has used for 30 days is dropped
+        self.conn.execute('UPDATE tls_peers SET seen_at = 1, checked_at = 1')
+        tlspeers.tick(self.db)
+        self.assertEqual(tlspeers.listing(self.conn), [])
+
+    def test_offer_sets_the_groups_where_the_python_can(self):
+        ctx = mock.Mock(spec=['set_groups'])
+        tlspeers.offer(ctx)
+        ctx.set_groups.assert_called_once_with('X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:X25519:secp384r1:secp256r1')
+        old = mock.Mock(spec=['set_ciphers'])
+        self.assertIs(tlspeers.offer(old), old, 'a Python without set_groups keeps OpenSSL\'s defaults, hybrid first from 3.5')
+        refused = mock.Mock(spec=['set_groups'])
+        refused.set_groups.side_effect = ssl.SSLError('unknown group')
+        tlspeers.offer(refused)

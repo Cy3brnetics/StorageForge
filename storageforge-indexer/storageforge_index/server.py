@@ -426,6 +426,8 @@ class App:
             from . import agentconsole, apiread, backupjobs
             done['agent_console'] = agentconsole.sweep(self.db)
             done['platforms'] = apiread.tick(self.db)       # platform API connections due a read, with the read-back of each token
+            from . import tlspeers
+            tlspeers.tick(self.db)          # what the controller's own TLS clients met, and a daily check of each endpoint (no wake)
             done['backups'] = backupjobs.tick(self.db)      # backup jobs whose key is released at each run: nothing on their host starts them
             done['jobs'] = jobs.catchup(self.db, startup=False)
             if any(done.values()):

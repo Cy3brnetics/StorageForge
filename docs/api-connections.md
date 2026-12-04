@@ -132,6 +132,8 @@ The platform's certificate is pinned by its SHA-256 fingerprint, the way SSH hos
 
 The check is the fingerprint alone, not a certificate authority or the host name: it is stricter (one certificate, not any a CA signed) and works with the self-signed certificates these platforms make at install. An ACME certificate renews every few months, and each renewal has to be accepted again.
 
+**The key exchange.** StorageForge offers the hybrid post-quantum groups first (`X25519MLKEM768`, then the NIST-curve hybrids) and takes a classical one when the platform has nothing else: TLS 1.2 stays allowed, as some platforms have nothing newer. What each connection took is recorded. When the connection is added or read, and once a day after that, StorageForge also checks whether the platform finishes a TLS 1.3 handshake with a hybrid group alone (`openssl s_client`, 8 seconds at most). The answer is in `POST /api/keys/platforms` and the read's answer as `tls` (`hybrid`: true, false, or null when it could not be told, and `note`), and in the [crypto inventory](security.md#crypto-inventory), where a platform without one is listed by name as classical.
+
 ## Limits and timeouts
 
 Each request has a 15 second timeout, at most 10 requests a second go to one platform, one read sends at most 3000 requests and reads at most 5000 backups or snapshots, and an answer larger than 32 MiB is not read. A read is retried only where a retry can help (a dropped connection, 429, 502, 503, 504), never for a refused token or a changed certificate.

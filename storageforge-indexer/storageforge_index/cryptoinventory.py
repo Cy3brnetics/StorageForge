@@ -336,8 +336,41 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
             h['kind'], f'Its last {h["endpoint"]} report came with {h["group"]}.')
         out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',
                        'Upgrade OpenSSL (and curl) on the host to 3.5 or later.' if status == 'needs-action' else '', host=h['host']))
+    out += _tls_clients(conn)
     out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    return out
+
+
+def _tls_clients(conn) -> list[dict]:
+    """The controller's own TLS clients (tlspeers.py): what it offers, then each endpoint in use, by what it was seen or checked to take."""
+    from . import tlspeers
+    try:
+        tlspeers.flush(conn)
+    except Exception:
+        pass
+    peers = tlspeers.listing(conn)
+    what = {'api-connection': 'API connection', 'webhook': 'alert webhook', 'self-update': 'release check'}
+    classical = [p for p in peers if p['hybrid'] == 0]
+    out = [row('tls-clients', 'TLS', 'The controller\'s own TLS clients (API connections, alert webhooks, the release check)',
+               f'{", ".join(tlspeers.HYBRIDS)} offered first, then X25519, secp384r1, secp256r1', 'classical-no-pq' if classical else 'hybrid',
+               'The other end is someone else\'s server: StorageForge offers the hybrid groups first and takes what the server has, '
+               f'and lists each endpoint below. {len(peers)} in use: {sum(1 for p in peers if p["hybrid"] == 1)} take a hybrid group, '
+               f'{len(classical)} do not, {sum(1 for p in peers if p["hybrid"] is None)} not checked yet.')]
+    for p in peers:
+        item = f'{what.get(p["what"], p["what"])} {p["label"]}'
+        seen = f'Last connection {p["protocol"] or "TLS"}{", " + p["group"] if p["group"] else ""} ({_day(p["seen_at"])}).' if p['seen_at'] else ''
+        if p['hybrid'] == 1:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or 'a hybrid group', 'pq' if p['group'] in PURE_PQ_TLS else 'hybrid',
+                           f'{p["address"]} takes a hybrid key exchange. {seen}'.strip()))
+        elif p['hybrid'] == 0:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p['protocol'] or 'classical', 'classical-no-pq',
+                           f'{p["address"]} offers no hybrid group, so its connections use a classical key exchange: {p["note"] or "its TLS has no ML-KEM"}. {seen}'.strip(),
+                           'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM); it is checked again daily.'))
+        else:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
+                           f'Whether {p["address"]} takes a hybrid group is not known yet: {p["note"] or "not checked"}. {seen}'.strip(),
+                           'It is checked when the connection is saved or read, and daily; make sure the controller can reach it.'))
     return out
 
 
@@ -590,6 +623,7 @@ ACCOUNTED = {
     'storageforge_index/steps_vm.py': _SSH_KEYS,
     'storageforge_index/steps_xo.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/tbadapters.py': {'x25519': 'wireguard-peers'},
+    'storageforge_index/tlspeers.py': {'x25519': 'tls-clients', 'nist-curve': 'tls-clients'},     # what the controller's TLS clients offer after the hybrids
     'storageforge_index/tbadapters_a.py': {'nebula': 'nebula'},
     'storageforge_index/tbadapters_c.py': {'pgp': 'third-party-tools', 'age': 'third-party-tools'},
     'storageforge_index/tbbundles.py': {'nebula': 'nebula'},

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -22,7 +23,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import errlog
+from . import errlog, tlspeers
 from .db import Conn, epoch, loads
 from .when import moment
 
@@ -207,8 +208,16 @@ class _CheckedHTTP(http.client.HTTPConnection):
 
 class _CheckedHTTPS(http.client.HTTPSConnection):     # the certificate is still checked against the name
     def __init__(self, *args, **kwargs):
+        if kwargs.get('context') is None:   # the default checks, with the hybrid groups offered first (tlspeers.offer)
+            kwargs['context'] = tlspeers.offer(ssl.create_default_context())
         super().__init__(*args, **kwargs)
         self._create_connection = _connect
+
+    def connect(self):
+        super().connect()
+        # what the endpoint took, for the crypto inventory: a webhook's, or the release check's (selfupdate, through tlspeers.using)
+        address = tlspeers.address_of(self.host, self.port)
+        tlspeers.observe(*tlspeers.purpose('webhook', f'webhook:{address}', address), address, self.sock)
 
 
 class _HTTP(urllib.request.HTTPHandler):
