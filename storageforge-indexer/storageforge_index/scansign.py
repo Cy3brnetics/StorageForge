@@ -20,7 +20,8 @@ meaning anything to SSH, git or anything else that verifies SSHSIG.
 Both ends are StorageForge's, so by the owner's post-quantum directive the signature is hybrid wherever the host can make it: the
 SSHSIG block, then the SFSIG-MLDSA87 v1 block (pqsign.py) by the ML-DSA-87 key the same setup made beside the scan signing key
 (scan-sign-mldsa87, openssl genpkey). Its raw public half is pinned beside the Ed25519 key, by the setup or by the first hybrid
-signature the pinned Ed25519 key vouched for. Once pinned it is required, as pqsign's verification rule says: a payload with the
+signature whose Ed25519 half the pinned key made: trust on first use, as for the Ed25519 key itself, since the SSHSIG covers the nonce
+and the payload's hash and never the ML-DSA-87 key. Once pinned it is required, as pqsign's verification rule says: a payload with the
 Ed25519 half alone is refused, and only forgetting the host's signing key (an admin action) lets it back to Ed25519 alone. A host whose
 openssl is older than 3.5 signs with Ed25519 alone and says why; the crypto inventory lists it as needing action.
 
@@ -170,6 +171,28 @@ def _valid_alone(msg: bytes, armored: str) -> bool:
         return p.returncode == 0
 
 
+def _said(text: str) -> str:
+    """What a host says of itself (why it did not sign, or signed with Ed25519 alone), as it is kept and shown: printable ASCII, and
+    short. It is the host's own text, and goes to a terminal (access signing), the database and error messages."""
+    out = ''.join(c if 0x20 <= ord(c) < 0x7f else ' ' for c in str(text))
+    out = ' '.join(out.split())
+    return out if len(out) <= 200 else out[:197] + '...'
+
+
+def _mldsa_part(text: str) -> tuple[bool, bytes]:
+    """Whether text carries any of the ML-DSA block's armor, and the public key its block names (b'' where it cannot be read). Only a
+    proposal of the key to pin: verify_mldsa judges the block by pqsign's own grammar, and must find it made by this very key. Read
+    here, and not from pqsign.split's parts, so the check holds whatever shape pqsign gives them."""
+    if pqsign.BEGIN[5:-5] not in text and pqsign.END[5:-5] not in text:
+        return False, b''
+    lines = [line.strip() for line in text.splitlines()]
+    try:
+        at = lines.index(pqsign.BEGIN)
+        return True, pqsign.decode_block(''.join(lines[at + 1:lines.index(pqsign.END, at)]))[1]
+    except ValueError:                                  # a marker missing, or a block pqsign cannot read (PQSignError)
+        return True, b''
+
+
 class Signing:
     """What one scan of one host needs to check its payloads, and what it found. Created by whoever opens the Transport.
 
@@ -177,7 +200,8 @@ class Signing:
     known_hosts. require: refuse unsigned payloads. pin(key_line): called once, when a host with no pinned key signs for the first
     time with a key that is not one of its host keys (trust on first use, as for the host key itself). mldsa: the raw ML-DSA-87 public
     key pinned for this host, or None; once there, every payload needs its signature too. pin_mldsa(raw): called once, when the first
-    hybrid signature arrives from a host with none pinned, its Ed25519 half by the pinned key. note_pq(why): called once a scan, with why
+    hybrid signature arrives from a host with none pinned, its Ed25519 half by the pinned key (trust on first use: the Ed25519 signature
+    does not cover the ML-DSA-87 key). note_pq(why): called once a scan, with why
     a host with no ML-DSA-87 key pinned signed with Ed25519 alone."""
 
     def __init__(self, host_keys, pinned: str | None = None, require: bool = False, pin=None, key_paths=KEY_PATHS,
@@ -199,7 +223,7 @@ class Signing:
         """Raises BadSignature when the payload must not be used; otherwise returns 'signed' or 'unsigned'."""
         mark = next((line for line in reversed(list(stderr_tail)) if line.startswith((MARK_SIGNED, MARK_UNSIGNED))), None)
         if mark is None or mark.startswith(MARK_UNSIGNED):
-            reason = mark[len(MARK_UNSIGNED):] if mark else 'no signature came back with it'
+            reason = _said(mark[len(MARK_UNSIGNED):]) if mark else 'no signature came back with it'
             if (self.pinned or self.host_key_signed) and not self.require:
                 # a host that has signed and now does not is a downgrade, not a host that never could: someone made signing fail, or
                 # replaced the host. A person decides (forget its key), whatever scans.require_signed says.
@@ -214,11 +238,16 @@ class Signing:
             return 'unsigned'
         try:
             claimed, b64, *why = mark[len(MARK_SIGNED):].split(' ', 2)
+            why = _said(why[0]) if why else ''
             armored = base64.b64decode(b64, validate=True).decode()
-            parts = pqsign.split(armored)
-            if parts.ssh is None or parts.ssh_count != 1 or len(armored.encode()) > pqsign.MAX_TEXT:
-                raise ValueError('it holds no single SSH signature, or is over 16 KiB')
-            key = signer_key(parts.ssh)
+            if len(armored.encode()) > pqsign.MAX_TEXT:
+                raise ValueError('it is over 16 KiB')
+            # Only .ssh of pqsign.split's parts is read: the rest of its shape is pqsign's own (verify_mldsa reads it), and a split
+            # that refuses a text (PQSignError, a ValueError) refuses it here. Two SSH blocks are refused whichever pqsign it is.
+            ssh = pqsign.split(armored).ssh
+            if ssh is None or sum(line.strip() == pqsign.SSH_BEGIN for line in armored.splitlines()) != 1:
+                raise ValueError('it holds no single SSH signature')
+            key = signer_key(ssh)
         except (ValueError, UnicodeDecodeError) as exc:
             raise BadSignature(f'{what}: the signature that came back cannot be read ({exc}). Nothing it sent was used') from None
         if not names.SHA256_HEX.fullmatch(claimed) or claimed != digest:
@@ -227,14 +256,14 @@ class Signing:
         host_keys = list(self._host_keys() if callable(self._host_keys) else self._host_keys)
         allowed = host_keys + ([self.pinned] if self.pinned else [])
         first_host_key = first_key = False
-        if key in allowed and _verify(msg, parts.ssh, [key]):
+        if key in allowed and _verify(msg, ssh, [key]):
             first_host_key = key in host_keys and not self.pinned and not self.host_key_signed
-        elif not self.pinned and not self.host_key_signed and key not in host_keys and _valid_alone(msg, parts.ssh):
+        elif not self.pinned and not self.host_key_signed and key not in host_keys and _valid_alone(msg, ssh):
             first_key = True
         else:
             raise BadSignature(f'{what}: signed with a key that is not pinned for this host ({fingerprint(key)}), or the signature does not '
                                'verify. If the host was rebuilt, forget its scan signing key and scan again. Nothing it sent was used')
-        pq = self._check_mldsa(msg, armored, parts, why[0].strip() if why else '', what)
+        pq = self._check_mldsa(msg, armored, why, what)
         # Only now, with both halves checked, is anything pinned: a payload refused for its ML-DSA half leaves no trace.
         if first_host_key:
             # signed with the SSH host key (a root scan): pinned too, so a different signer is a mismatch from now on
@@ -246,34 +275,33 @@ class Signing:
             if self._pin:
                 self._pin(key)
         if pq is not None and self.mldsa is None:
-            self.mldsa = pq                        # the first hybrid signature, its Ed25519 half by the key pinned for the host
+            self.mldsa = pq                        # the first hybrid signature (its Ed25519 half by the key pinned for the host): trust on first use
             if self._pin_mldsa:
                 self._pin_mldsa(pq)
+        elif pq is None:
+            # said after the pin above, so a host's first signed scan keeps why too: the note goes on the row the pin made
+            self._note(why or 'Ed25519 alone: the host sent no ML-DSA-87 signature')
         self.signed += 1
         self.keys.add(fingerprint(key))
         if pq is not None:
             self.keys.add(MLDSA_TAG + pqsign.fingerprint(pq))   # by which keys: the ML-DSA-87 one too, named so (no space: keys are space-joined)
         return 'signed'
 
-    def _check_mldsa(self, msg: bytes, armored: str, parts, why: str, what: str) -> bytes | None:
+    def _check_mldsa(self, msg: bytes, armored: str, why: str, what: str) -> bytes | None:
         """The ML-DSA-87 half, after the SSHSIG half verified: the raw key of a block that verified, or None for Ed25519 alone from a
         host with no ML-DSA-87 key pinned. A pinned host's payload without a good block, or a block that does not verify, is refused."""
+        carried, public = _mldsa_part(armored)
         if self.mldsa is not None:
             signers = pqsign.Signers('', [pqsign.Signer('scan', (NAMESPACE,), bytes(self.mldsa))])
-        elif parts.blocks or parts.broken:
+        elif carried:
             # nothing pinned yet: the block must hold up with the key it carries, and that key is what gets pinned
-            try:
-                public = pqsign.decode_block(parts.blocks[0])[1] if len(parts.blocks) == 1 else b''
-            except pqsign.PQSignError:
-                public = b''
             signers = pqsign.Signers('', [pqsign.Signer('scan', (NAMESPACE,), public)])
         else:
-            self._note(why or 'Ed25519 alone: the host sent no ML-DSA-87 signature')
             return None
         try:
             pqsign.verify_mldsa(msg, armored, signers, NAMESPACE)
         except pqsign.PQSignError as exc:
-            if self.mldsa is not None and not parts.blocks and not parts.broken:
+            if self.mldsa is not None and not carried:
                 raise BadSignature(f'{what}: this host pinned an ML-DSA-87 scan signing key, and this payload is signed with Ed25519 alone'
                                    f'{" (" + why + ")" if why else ""}. Nothing it sent was used. If the host can no longer sign with '
                                    'ML-DSA-87 (its openssl is older than 3.5 again, or the key is gone), forget its scan signing key '
@@ -352,7 +380,8 @@ def pinned_mldsa(conn, host: str, port: int) -> bytes | None:
 
 
 def pin_mldsa(conn, host: str, port: int, raw: bytes, how: str):
-    """Pins the ML-DSA-87 key beside the Ed25519 key already pinned for host:port (the first hybrid signature it vouched for)."""
+    """Pins the ML-DSA-87 key beside the Ed25519 key already pinned for host:port, from the first hybrid signature whose Ed25519 half
+    that key made (trust on first use: the Ed25519 signature does not cover the ML-DSA-87 key)."""
     b64 = pqsign.public_b64(pqsign.public_raw(f'{pqsign.KIND} {pqsign.public_b64(bytes(raw))}'))
     conn.execute('UPDATE scan_signers SET mldsa_public = :m, mldsa_pinned_at = :t, mldsa_note = :h WHERE address = :a AND mldsa_public IS NULL',
                  {'a': address(host, port), 'm': b64, 't': int(time.time()), 'h': how[:300]})
@@ -360,6 +389,7 @@ def pin_mldsa(conn, host: str, port: int, raw: bytes, how: str):
 
 def note_mldsa(conn, host: str, port: int, why: str):
     """Why host:port signs with Ed25519 alone, as its setup or its last scan said: what the crypto inventory shows beside its row."""
+    why = why.removeprefix('Ed25519 alone: ')       # the inventory and access signing say 'alone' themselves
     conn.execute('UPDATE scan_signers SET mldsa_note = :n WHERE address = :a AND mldsa_public IS NULL', {'a': address(host, port), 'n': why[:300]})
 
 
@@ -403,7 +433,7 @@ def for_scan(conn, host: str, port: int, known_hosts: str | None) -> Signing:
     """The Signing a scan of host:port opens its Transport with."""
     return Signing(lambda: known_host_lines(host, port, known_hosts), pinned_key(conn, host, port), required(conn),
                    pin=lambda key: pin(conn, host, port, key, 'first signed scan'), mldsa=pinned_mldsa(conn, host, port),
-                   pin_mldsa=lambda raw: pin_mldsa(conn, host, port, raw, 'first hybrid signed scan, vouched for by the pinned key'),
+                   pin_mldsa=lambda raw: pin_mldsa(conn, host, port, raw, 'first hybrid signed scan (trust on first use; its Ed25519 half by the pinned key)'),
                    note_pq=lambda why: note_mldsa(conn, host, port, why))
 
 

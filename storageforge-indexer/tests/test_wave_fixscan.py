@@ -13,7 +13,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
@@ -52,6 +54,31 @@ def mldsa_key(path: Path) -> bytes:
     subprocess.run([OPENSSL, 'genpkey', '-algorithm', 'ML-DSA-87', '-out', str(path)], check=True, capture_output=True)
     der = subprocess.run([OPENSSL, 'pkey', '-in', str(path), '-pubout', '-outform', 'DER'], check=True, capture_output=True).stdout
     return serialization.load_der_public_key(der).public_bytes_raw()
+
+
+def count(text: str, marker: str) -> int:
+    return sum(line.strip() == marker for line in text.splitlines())
+
+
+def armored(text: str, begin: str, end: str) -> list[str] | None:
+    """The lines of text from its begin marker to its end marker, both included, or None. Read here, apart from pqsign.split, so these
+    tests hold whatever shape pqsign gives its parts (fixsig changes them)."""
+    lines = [line.strip() for line in text.splitlines()]
+    if begin not in lines or end not in lines[lines.index(begin):]:
+        return None
+    at = lines.index(begin)
+    return lines[at:lines.index(end, at) + 1]
+
+
+def ssh_of(text: str) -> str | None:
+    lines = armored(text, pqsign.SSH_BEGIN, pqsign.SSH_END)
+    return '\n'.join(lines) + '\n' if lines else None
+
+
+def block_of(text: str) -> str | None:
+    """The base64 body of the ML-DSA block, as decode_block takes it, or None."""
+    lines = armored(text, pqsign.BEGIN, pqsign.END)
+    return ''.join(lines[1:-1]) if lines else None
 
 
 def sigcheck():
@@ -123,16 +150,15 @@ class HostSignsBoth(Keys):
         self.assertEqual((s.signed, s.hybrid, s.summary()['hybrid']), (1, 1, 1))
         self.assertIn(scansign.MLDSA_TAG + pqsign.fingerprint(self.pq_raw), s.summary()['keys'], 'the scan says it was signed by both keys')
         text = self.text_of(mark)
-        parts = pqsign.split(text)
-        self.assertEqual((parts.ssh_count, len(parts.blocks), parts.broken), (1, 1, False))
-        ns, public, sig = pqsign.decode_block(parts.blocks[0])
+        self.assertEqual([count(text, m) for m in (pqsign.SSH_BEGIN, pqsign.SSH_END, pqsign.BEGIN, pqsign.END)], [1, 1, 1, 1])
+        ns, public, sig = pqsign.decode_block(block_of(text))
         self.assertEqual((ns, public, len(sig)), (scansign.NAMESPACE, self.pq_raw, pqsign.SIGNATURE_LEN))
         self.assertTrue(all(len(line) <= 70 for line in text.splitlines()))
 
     def test_the_signature_verifies_with_cryptography_and_openssl_over_m_prime(self):
         s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
         _, nonce, digest, mark = self.run_kept(s)
-        _, public, sig = pqsign.decode_block(pqsign.split(self.text_of(mark)).blocks[0])
+        _, public, sig = pqsign.decode_block(block_of(self.text_of(mark)))
         m = pqsign.message(scansign.NAMESPACE, scansign.message(nonce, digest))
         self.assertEqual(m[:24], b'STORAGEFORGE-MLDSA87-V1\x00')
         mldsa.MLDSA87PublicKey.from_public_bytes(public).verify(sig, m)              # pure, empty context: raises if not
@@ -143,7 +169,7 @@ class HostSignsBoth(Keys):
                              '-in', str(self.tmp / 'mp'), '-sigfile', str(self.tmp / 'sig')], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         two = self.text_of(self.run_kept(self.signing(pinned=self.pub, mldsa=self.pq_raw))[3])
-        self.assertNotEqual(pqsign.split(two).blocks[0], pqsign.split(self.text_of(mark)).blocks[0], 'a new nonce, a new signature')
+        self.assertNotEqual(block_of(two), block_of(self.text_of(mark)), 'a new nonce, a new signature')
 
     def test_the_whole_text_verifies_with_pqsign_verify_against_a_signers_file(self):
         s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
@@ -200,7 +226,7 @@ class Refusals(Keys):
     def test_a_block_stripped_on_the_way_is_refused_even_when_signed_scans_are_not_required(self):
         s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
         _, nonce, digest, mark = self.run_kept(s)
-        ssh_only = pqsign.split(self.text_of(mark)).ssh
+        ssh_only = ssh_of(self.text_of(mark))
         for why in ('', 'Ed25519 alone: the openssl here is older than 3.5'):
             with self.assertRaisesRegex(BadSignature, 'Ed25519 alone'):
                 self.signing(pinned=self.pub, mldsa=self.pq_raw).check(nonce, digest, [self.mark_of(digest, ssh_only, why)])
@@ -209,13 +235,13 @@ class Refusals(Keys):
         s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
         _, nonce, digest, mark = self.run_kept(s)
         text = self.text_of(mark)
-        parts = pqsign.split(text)
-        ns, public, sig = pqsign.decode_block(parts.blocks[0])
-        flipped = parts.ssh + pqsign.encode_block(ns, public, sig[:-1] + bytes([sig[-1] ^ 1]))
-        other_ns = parts.ssh + pqsign.encode_block('storageforge-agentctl', public, sig)
+        ssh = ssh_of(text)
+        ns, public, sig = pqsign.decode_block(block_of(text))
+        flipped = ssh + pqsign.encode_block(ns, public, sig[:-1] + bytes([sig[-1] ^ 1]))
+        other_ns = ssh + pqsign.encode_block('storageforge-agentctl', public, sig)
         two = text + pqsign.encode_block(ns, public, sig)
         for bad, why in ((flipped, 'does not verify'), (other_ns, 'not storageforge-scan'), (two, 'over 16 KiB|2 ML-DSA blocks'),
-                         (parts.ssh + text[len(parts.ssh):][:-60], 'broken|cut short|not base64')):
+                         (ssh + text[len(ssh):][:-60], 'broken|cut short|not base64')):
             with self.assertRaisesRegex(BadSignature, why):
                 self.signing(pinned=self.pub, mldsa=self.pq_raw).check(nonce, digest, [self.mark_of(digest, bad)])
         # nothing pinned yet: a block that does not hold up is refused too, and nothing gets pinned
@@ -229,7 +255,7 @@ class Refusals(Keys):
         s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
         _, _, _, old = self.run_kept(s, 'printf "payload\\n"')
         _, nonce, digest, new = self.run_kept(s, 'printf "payload\\n"')
-        mixed = pqsign.split(self.text_of(new)).ssh + pqsign.BEGIN + '\n' + pqsign.split(self.text_of(old)).blocks[0] + '\n' + pqsign.END + '\n'
+        mixed = ssh_of(self.text_of(new)) + pqsign.BEGIN + '\n' + block_of(self.text_of(old)) + '\n' + pqsign.END + '\n'
         with self.assertRaisesRegex(BadSignature, 'does not verify'):
             self.signing(pinned=self.pub, mldsa=self.pq_raw).check(nonce, digest, [self.mark_of(digest, mixed)])
 
@@ -237,9 +263,9 @@ class Refusals(Keys):
         ed, pq = [], []
         s = self.signing(pin=ed.append, pin_mldsa=pq.append)
         _, nonce, digest, mark = self.run_kept(self.signing())
-        parts = pqsign.split(self.text_of(mark))
-        ns, public, sig = pqsign.decode_block(parts.blocks[0])
-        bad = parts.ssh + pqsign.encode_block(ns, public, bytes(len(sig)))
+        text = self.text_of(mark)
+        ns, public, sig = pqsign.decode_block(block_of(text))
+        bad = ssh_of(text) + pqsign.encode_block(ns, public, bytes(len(sig)))
         with self.assertRaises(BadSignature):
             s.check(nonce, digest, [self.mark_of(digest, bad)])
         self.assertEqual((ed, pq, s.pinned, s.mldsa), ([], [], None, None))
@@ -260,7 +286,7 @@ class OldOpenssl(Keys):
         out, nonce, digest, mark = self.run_kept(s)
         self.assertEqual(out, 'payload\n')
         self.assertEqual((s.signed, s.hybrid), (1, 0))
-        self.assertEqual(pqsign.split(self.text_of(mark)).blocks, [])
+        self.assertIsNone(block_of(self.text_of(mark)))
         self.assertIn('older than 3.5', mark)
         self.assertEqual(len(notes), 1)
         self.assertIn('older than 3.5', notes[0])
@@ -431,7 +457,9 @@ class Records(unittest.TestCase):
         s._pin_mldsa(self.raw)
         self.assertEqual(scansign.pinned_mldsa(self.conn, 'nas', 22), self.raw)
         s._note('later')                                                             # a note never overwrites how it was pinned
-        self.assertIn('vouched for by the pinned key', scansign.pinned_list(self.conn)[0]['mldsa_note'])
+        how = scansign.pinned_list(self.conn)[0]['mldsa_note']
+        self.assertIn('trust on first use', how)
+        self.assertNotIn('vouch', how, 'the SSHSIG covers the nonce and the payload hash, never the ML-DSA-87 key: it vouches for nothing')
 
     def test_a_short_or_garbled_key_from_the_setup_is_not_pinned(self):
         res = self.grant(f'SFSIGNKEY {self.ed}\nSFSIGNMLDSA {pqsign.public_b64(self.raw[:-1])}\n')
@@ -497,9 +525,146 @@ class AgentVerifierAgrees(Keys):
         (self.tmp / 'message').write_bytes(scansign.message('0' * 32, digest))     # another request
         self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 1)
         (self.tmp / 'message').write_bytes(scansign.message(nonce, digest))
-        (self.tmp / 'signature').write_text(pqsign.split(self.text_of(mark)).ssh)  # the ML-DSA half stripped
+        (self.tmp / 'signature').write_text(ssh_of(self.text_of(mark)))  # the ML-DSA half stripped
         p = subprocess.run(argv, capture_output=True, text=True)
         self.assertEqual(p.returncode, 1, p.stderr)
+
+
+@dataclass
+class OldParts:
+    """pqsign.Parts as it is at 649acd0: never raises, and leaves the judging to the verifier."""
+    ssh: str | None
+    ssh_count: int
+    blocks: list
+    broken: bool
+
+
+@dataclass
+class NewParts:
+    """pqsign.Parts as fixsig makes it: the two blocks of a text whose shape passed, and PQSignError for any other."""
+    ssh: str
+    pq: str | None = None
+
+
+def old_split(text):
+    body = block_of(text)
+    return OldParts(ssh_of(text), count(text, pqsign.SSH_BEGIN), [body] if body is not None else [],
+                    count(text, pqsign.BEGIN) != count(text, pqsign.END))
+
+
+def new_split(text):
+    if count(text, pqsign.SSH_BEGIN) != 1 or count(text, pqsign.BEGIN) > 1 or count(text, pqsign.BEGIN) != count(text, pqsign.END):
+        raise pqsign.PQSignError('the signature text is not in the shape it may have')
+    return NewParts(ssh_of(text), block_of(text))
+
+
+def pqsign_with(split) -> types.ModuleType:
+    """pqsign as scansign sees it, with another split: verify_mldsa and the rest stay the real ones, with their own split."""
+    m = types.ModuleType('pqsign')
+    m.__dict__.update({k: v for k, v in vars(pqsign).items() if not k.startswith('__')})
+    m.split = split
+    return m
+
+
+@NEEDS
+class EitherPqsignShape(Keys):
+    """fixsig changes what pqsign.split returns (Parts(ssh, pq), and PQSignError for a text of another shape), and git merges the two
+    packages without a conflict. The scan check reads no more of a split than both shapes have, so it holds with either."""
+
+    def each(self):
+        for name, split in (('as at 649acd0', old_split), ('as fixsig makes it', new_split)):
+            with self.subTest(split=name), mock.patch.object(scansign, 'pqsign', pqsign_with(split)):
+                yield
+
+    def test_an_ed25519_only_payload_from_an_old_host_is_used(self):
+        for _ in self.each():
+            s = self.signing(pinned=self.pub, openssl=str(self.old_openssl))
+            self.assertEqual(self.run_kept(s)[0], 'payload\n')
+            self.assertEqual((s.signed, s.hybrid), (1, 0))
+
+    def test_a_first_hybrid_payload_pins_the_key_it_carries_and_then_needs_it(self):
+        for _ in self.each():
+            pinned = []
+            s = self.signing(pinned=self.pub, pin_mldsa=pinned.append)
+            self.assertEqual(self.run_kept(s)[0], 'payload\n')
+            self.assertEqual((s.hybrid, pinned, s.mldsa), (1, [self.pq_raw], self.pq_raw))
+            s.openssl = str(self.old_openssl)
+            with self.assertRaisesRegex(BadSignature, 'Ed25519 alone'):
+                self.run_kept(s)
+
+    def test_a_text_of_another_shape_is_refused_not_an_exception(self):
+        for _ in self.each():
+            _, nonce, digest, mark = self.run_kept(self.signing(pinned=self.pub, mldsa=self.pq_raw))
+            text = self.text_of(mark)
+            for bad in (ssh_of(text) + text, text + pqsign.BEGIN + '\n'):
+                s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
+                with self.assertRaisesRegex(BadSignature, 'cannot be read|broken'):
+                    s.check(nonce, digest, [self.mark_of(digest, bad)])
+                self.assertEqual(s.signed, 0)
+            s = self.signing(pinned=self.pub)
+            with self.assertRaisesRegex(BadSignature, 'cannot be read|broken'):    # nothing pinned yet: still judged, never taken as Ed25519 alone
+                s.check(nonce, digest, [self.mark_of(digest, text + pqsign.BEGIN + '\n')])
+            self.assertIsNone(s.mldsa)
+
+
+@unittest.skipUnless(HAVE_SIGN and OPENSSL, 'needs ssh-keygen -Y sign and openssl')
+class WhatAHostSays(Keys):
+    """The reason a host gives after its signature is its own text: printable and short before it is kept, shown or put in an error."""
+
+    def setUp(self):
+        if not HAVE_MLDSA:
+            self.skipTest('this openssl cannot make the ML-DSA-87 key the other host has')
+        super().setUp()
+        self.hostile = '\x1b[31mred\x1b[0m \x07\x9b2J' + 'A' * 5000
+
+    def assertTame(self, text: str):
+        self.assertLessEqual(len(text), 300)
+        self.assertTrue(all(0x20 <= ord(c) < 0x7f for c in text), repr(text[:80]))
+
+    def test_the_reason_after_a_signature_is_kept_printable_and_short(self):
+        _, nonce, digest, mark = self.run_kept(self.signing(pinned=self.pub, openssl=str(self.old_openssl)))
+        ssh = ssh_of(self.text_of(mark))
+        notes = []
+        s = self.signing(pinned=self.pub, note_pq=notes.append)
+        self.assertEqual(s.check(nonce, digest, [self.mark_of(digest, ssh, self.hostile)]), 'signed')
+        self.assertEqual(len(notes), 1)
+        self.assertTame(notes[0])
+        self.assertIn('red', notes[0])
+        s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
+        with self.assertRaises(BadSignature) as cm:
+            s.check(nonce, digest, [self.mark_of(digest, ssh, self.hostile)])
+        self.assertNotIn('\x1b', str(cm.exception))
+        self.assertLess(len(str(cm.exception)), 1000)
+
+    def test_the_reason_a_host_did_not_sign_is_kept_printable_and_short(self):
+        s = self.signing()
+        self.assertEqual(s.check('n', 'd' * 64, ['SFSIG0 ' + self.hostile]), 'unsigned')
+        self.assertTame(s.summary()['reasons'][0])
+
+
+@unittest.skipUnless(HAVE_SIGN and OPENSSL, 'needs ssh-keygen -Y sign and openssl')
+class FirstScanOfAnOldHost(Keys):
+    """A host set up by hand, whose openssl is older than 3.5: its first signed scan pins its Ed25519 key and keeps why it has no
+    ML-DSA-87 key, so the inventory says the right thing from that scan on."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = dbfactory.make(self, self.tmp / 'idx.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+
+    def test_the_first_scan_keeps_why_it_signs_with_ed25519_alone(self):
+        s = scansign.for_scan(self.conn, 'box', 22, None)
+        s.key_paths, s.mldsa_key, s.openssl = (str(self.key),), str(self.pq), str(self.old_openssl)
+        self.assertEqual(self.run_kept(s)[0], 'payload\n')
+        row = scansign.pinned_list(self.conn)[0]
+        self.assertEqual((row['fingerprint'], row['signatures']), (scansign.fingerprint(self.pub), 'ed25519'))
+        self.assertIn('older than 3.5', row['mldsa_note'] or '')
+        rows = {r['id']: r for sec in cryptoinventory.inventory(self.conn)['sections'] for r in sec['rows']}
+        detail = rows['scan-signing:box']['detail']
+        self.assertIn('older than 3.5', detail)
+        self.assertEqual(detail.count('alone'), 1, detail)
 
 
 if __name__ == '__main__':
