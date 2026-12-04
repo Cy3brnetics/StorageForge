@@ -571,6 +571,18 @@ class Legacy(unittest.TestCase):
         self.assertIn(('changes', unknown[1]), [(d['kind'], d['label']) for d in pqallow.acknowledge_legacy(self.conn, 'pc')])
         self.assertNotIn('pc', self.listed())
 
+    def test_only_a_pinned_change_plans_marker_carries_tests(self):
+        """legacy()'s entries as its docstring gives them: say_legacy tells known tests from unknown ones by this key alone."""
+        self.upgraded()
+        got = {(e['host'], e['kind']): e.get('tests', 'absent') for e in pqallow.legacy(self.conn)}
+        self.assertEqual(got.pop(('pc', 'changes')), ['rt1'])
+        self.assertEqual(set(got.values()), {'absent'}, 'no other kind of marker has restore tests')
+
+    def test_a_change_plans_marker_whose_tests_are_not_known_carries_none(self):
+        self.upgraded()
+        self.conn.execute('DELETE FROM change_plans WHERE plan_id = :i', {'i': self.ids['RT']})
+        self.assertEqual([e['tests'] for e in pqallow.legacy(self.conn) if e['kind'] == 'changes'], [None])
+
     def pinned(self):
         return sorted((k, i, h) for k, i, h in self.conn.all("SELECT kind, item, host FROM pq_legacy WHERE kind IN ('moves', 'changes', 'shares')"))
 
