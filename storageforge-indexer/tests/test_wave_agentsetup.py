@@ -437,6 +437,8 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertTrue(got['warning'].endswith('It is stopped, so nothing was applied: save its Plugins, which puts a manifest in place and starts it'),
                         got['warning'])
         self.assertFalse(sfagent.lifecycle(self.db, 'nas', 'status', 'test')['running'])
+        listed = {a['host']: a for a in sfagent.view(self.conn)}['nas']
+        self.assertEqual((listed['state'], listed['manifest_sha']), ('stopped', None), 'what Keys → Agents reads to offer its Plugins (Page)')
         got = sfagent.apply(self.db, 'nas', [self.plugin('probe')], actor='test')
         self.assertEqual((got['state'], got['mldsa']), ('running', 'pinned-now'), got)
         self.assertGreater(got['counter'], lost['counter'])
@@ -1282,6 +1284,32 @@ class Page(unittest.TestCase):
         got = test_wave_agent.run_page(self, script, routes)
         self.assertEqual(got['notes'][-1]['kind'], 'error', got['notes'])
         self.assertIn('runs nothing until its Plugins are saved', got['notes'][-1]['msg'])
+
+    def test_a_stopped_agent_with_no_manifest_is_offered_its_plugins_as_its_line_says(self):
+        """The line of a stopped agent left with no manifest names one step, saving its Plugins: the page offers them there, open, says
+        that saving them starts it, and posts them as on a running agent. A stopped agent with a manifest in force is started first, as
+        before: saving its Plugins would start it as a side effect."""
+        said = ('set up again: nas ran a manifest this controller holds no copy of (sha256 ab, counter 4): the agent is enrolled with no manifest '
+                'and runs nothing until its Plugins are saved. It is stopped, so nothing was applied: save its Plugins, which puts a manifest in '
+                'place and starts it')
+        nas = test_wave_agent.agent('nas', 'stopped', mldsa_key='SHA256:x', manifest_sha=None, detail=said)
+        held = test_wave_agent.agent('web', 'stopped', mldsa_key='SHA256:y', manifest_sha='c' * 64)
+        run = test_wave_agent.agent('run', 'running', mldsa_key='SHA256:z', manifest_sha='d' * 64)
+        listing = {'body': {'agents': [nas, held, run], 'plugins': [{'name': 'heartbeat', 'note': 'beats', 'needs': {}}]}}
+        routes = {'GET /api/agents': listing,
+                  'POST /api/agents/nas/plugins': {'body': {'host': 'nas', 'state': 'running', 'counter': 5, 'mldsa': 'pinned-now'}}}
+        script = ("await loadAgents(); const forms = (h) => T.hostButtons(h).filter((b) => b.textContent === 'Run these plugins');"
+                  "const d = forms('nas')[0].parent.parent; const seen = {nas: forms('nas').length, web: forms('web').length, run: forms('run').length,"
+                  " open: d.open, text: d.textContent}; d.all((e) => e.tagName === 'INPUT')[0].checked = true;"
+                  "await T.submit(d.all((e) => e.tagName === 'FORM')[0]); return seen;")
+        got = test_wave_agent.run_page(self, script, routes)
+        seen = got['result']
+        self.assertEqual((seen['nas'], seen['web'], seen['run']), (1, 0, 1), seen)
+        self.assertTrue(seen['open'], 'open where it is the step the line names')
+        self.assertIn('stopped: saving them puts a manifest in place and starts it', seen['text'])
+        posts = [r for r in got['requests'] if r['method'] == 'POST']
+        self.assertEqual([(r['path'], r['body']) for r in posts], [('/api/agents/nas/plugins', {'plugins': ['heartbeat']})])
+        self.assertEqual(got['notes'][-1], {'msg': 'nas: plugins set (manifest 5).', 'kind': 'info'})
 
     def test_saving_plugins_that_pinned_nothing_is_no_plain_success(self):
         a = test_wave_agent.agent('nas', 'running', mldsa_key='SHA256:x')

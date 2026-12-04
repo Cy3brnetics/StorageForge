@@ -445,8 +445,14 @@ async function loadAgents() {
       if (!enrolledNow) kids.push(agentMonitoringSetup(a.host));
       else if (a.fingerprint) kids.push(agentMonitoringSetup(a.host, true, a.setup_again || !a.mldsa_key));
     }
-    if (a.state === 'running' && can('keys.manage') && (d.plugins || []).length) {
-      const det = sfNode('details', {}, sfNode('summary', {}, 'Plugins'), agentPluginsForm(a.host, d.plugins, a.plugins || []));
+    // a stopped agent with no manifest in place (its first apply failed, or Set up again set one aside or found none) starts with
+    // nothing to run, so its line names one step, saving its Plugins: an apply makes its container again and starts it. One with a
+    // manifest in force is started first, as before, so that saving its plugins never starts it as a side effect
+    const bare = a.state === 'stopped' && !a.manifest_sha;
+    if ((a.state === 'running' || bare) && can('keys.manage') && (d.plugins || []).length) {
+      const det = sfNode('details', { open: bare }, sfNode('summary', {}, 'Plugins'),
+        bare ? sfNode('p', { class: 'muted small' }, 'The agent is stopped: saving them puts a manifest in place and starts it.') : null,
+        agentPluginsForm(a.host, d.plugins, a.plugins || []));
       kids.push(det);
     }
   }
