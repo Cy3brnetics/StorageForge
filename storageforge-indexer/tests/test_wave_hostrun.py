@@ -281,6 +281,17 @@ class Routes(WebBase):
         self.assertEqual(len(self.audits('crypto.ssh_kex.acknowledge')), 1)
 
 
+class AckHint(Jobs):
+
+    def test_the_cli_hint_quotes_what_the_shell_would_expand(self):
+        pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
+        pqallow.record(self.conn, 'task', 1, 'nas', [('name', '*', None)])
+        pqpolicy.set_policy_mode(self.conn, 'strict', 'gabe')
+        row = inventory_ids(self.conn, 'ssh-kex-installed:')['ssh-kex-installed:nas:*']
+        self.assertIn("crypto acknowledge nas --destination '*'.", row['action'])
+        self.assertEqual(row['ack'], {'host': 'nas', 'destination': '*'}, 'the button sends the name itself')
+
+
 class Card(unittest.TestCase):
     """The crypto inventory card (cryptoinventoryview.js) under node: Acknowledge on a row that carries ack, for settings.manage only."""
 

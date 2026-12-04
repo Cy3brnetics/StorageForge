@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -391,7 +392,7 @@ def _installed(conn) -> list[dict]:
                 'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
                 'Deploy each of them again: the job\'s plan, the task, the share, the schedule or the change plan; a move plan: run its new script '
                 'with --install there. Or grant the destination an exception again, if it should go on. '
-                + ack.format(host=g['host'], how=f'--destination {g["destination"]}'), host=g['host'])
+                + ack.format(host=shlex.quote(g['host']), how=f'--destination {shlex.quote(g["destination"])}'), host=g['host'])
         r['ack'] = {'host': g['host'], 'destination': g['destination']}
         out.append(r)
     for g in pqallow.legacy_by_host(conn):
@@ -401,7 +402,7 @@ def _installed(conn) -> list[dict]:
                 'Deploy each of them again: the job\'s plan, the send, the task, the share, the schedule or the change plan. A move plan: if '
                 'its script was run here with --install, run its new script with --install on this host, which replaces the units StorageForge '
                 'wrote; one deployed as jobs installed no units of its own; then acknowledge it. '
-                + ack.format(host=g['host'], how='--legacy'), host=g['host'])
+                + ack.format(host=shlex.quote(g['host']), how='--legacy'), host=g['host'])
         r['ack'] = {'host': g['host'], 'legacy': True}
         out.append(r)
     by_runner: dict[tuple, list] = {}
