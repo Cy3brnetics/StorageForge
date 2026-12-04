@@ -465,6 +465,15 @@ class BatchVector(unittest.TestCase):
         self.assertEqual(kind(self.pq, body, other_ns), 'pq-signature', 'made for another namespace')
         self.assertEqual(kind(self.pq, body, text + 'x' * agenttunnel.MAX_BATCH_SIGNATURE), 'signature', 'over 16 KiB')
         self.assertEqual(kind(self.pq, body, ssh_only + 'junk\n'), 'signature')
+        # the text is exactly the SSH block and then one ML-DSA-87 block: nothing after it, and no second block
+        self.assertEqual(kind(self.pq, body, text + 'junk\n'), 'signature', 'something after the ML-DSA-87 block')
+        self.assertEqual(kind(self.pq, body, text + '\u00e9' * 100), 'signature', 'text after the block that is not even ASCII')
+        self.assertEqual(kind(self.pq, body, text.rstrip('\n') + f'\n{pqsign.BEGIN}\nAAAA\n{pqsign.END}\n'), 'signature',
+                         'a second ML-DSA-87 block, small enough to be under the cap')
+        self.assertEqual(kind(self.pq, body, ssh_only + f'{pqsign.BEGIN}\nAAAA\n{pqsign.END}\n' + text[text.index(pqsign.BEGIN):]),
+                         'signature', 'and one before the real one')
+        self.assertEqual(kind(self.pq, body, text[:-1] + 'junk' + text[-1:]), 'signature', 'its END line not on a line of its own')
+        self.assertIsNone(agenttunnel.check_batch(self.ed, self.pq, body, '\n' + text + '\n\n'), 'blank lines around it are not content')
         self.assertEqual(kind(b'', body, text), 'pq-signature', 'a pinned value that is no key matches nothing')
 
 

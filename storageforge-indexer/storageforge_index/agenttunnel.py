@@ -356,6 +356,7 @@ def _s(b: bytes) -> bytes:
 MAX_BATCH_SIGNATURE = 16 * 1024        # the whole signature text, both blocks: SFSIG-MLDSA87 v1's cap
 SSH_END = '-----END SSH SIGNATURE-----'
 PQ_BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'
+PQ_END = '-----END STORAGEFORGE MLDSA87 SIGNATURE-----'
 
 
 class BatchRefused(ValueError):
@@ -414,8 +415,10 @@ def check_batch(public: bytes, mldsa: bytes | None, body: bytes, armored: str) -
                                           '(saving its Plugins does)')
     if not rest:
         raise BatchRefused('pq-missing', 'the batch has no ML-DSA-87 signature, and this agent\'s ML-DSA-87 key is pinned')
-    if not rest.startswith(PQ_BEGIN):
-        raise BatchRefused('signature', 'there is something after the SSH signature that is not an ML-DSA-87 signature')
+    lines = rest.split('\n')
+    # exactly one ML-DSA-87 block and nothing after it, as strict as the SSH half: pqsign.split would pass over lines outside a block
+    if lines[0] != PQ_BEGIN or lines[-1] != PQ_END or any(line.startswith('-----') for line in lines[1:-1]):
+        raise BatchRefused('signature', 'what follows the SSH signature is not exactly one ML-DSA-87 signature')
     try:
         signer = pqsign.signer_line('agent', NS_BATCH, bytes(mldsa))
         if pqsign.verify_mldsa(body, rest, signer, NS_BATCH) is None:
