@@ -80,9 +80,15 @@ class Fresh(FreshDb):
         json.dumps(inv)
 
     def test_what_a_fresh_install_has_to_do(self):
-        """The release signers hold no ML-DSA key yet: nothing else needs action (agent batches are hybrid, and no agent is enrolled)."""
+        """The release signers hold no ML-DSA key yet: nothing else needs action (agent batches are hybrid, and no agent is enrolled).
+        That is a fresh Docker install, whose compose has the app believe the proxy's TLS headers; without them (an install behind
+        a proxy of its own that does not set them) the proxy's groups are not known either, and say so (tlstruth)."""
+        os.environ.update(STORAGEFORGE_PROXY_TLS_HEADERS='1', STORAGEFORGE_PROXY_HOST='proxy', STORAGEFORGE_PROXY_HOPS='1')
         need = sorted(r['id'] for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['status'] == 'needs-action')
         self.assertEqual(need, ['release-signers-agent', 'release-signers-catalog', 'release-signers-enclave'])
+        os.environ.pop('STORAGEFORGE_PROXY_TLS_HEADERS')
+        need = sorted(r['id'] for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['status'] == 'needs-action')
+        self.assertEqual(need, ['release-signers-agent', 'release-signers-catalog', 'release-signers-enclave', 'tls-proxy'])
         got = by_id(cryptoinventory.inventory(self.conn))
         self.assertIn('pqsign keygen', got['release-signers-catalog']['action'])
         self.assertEqual((got['agent-tunnel']['mechanism'], got['enclave-channel']['mechanism']),

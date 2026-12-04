@@ -642,9 +642,13 @@ class _FromProxy:
         self.plain, self.fixed, self.proxy_host = app, ProxyFix(app, x_for=hops, x_proto=1), proxy_host
         self.hops = hops
         # X-SF-TLS-Group and -Protocol are safe only from a proxy that overwrites them, which the stack's nginx does and Caddy,
-        # Traefik or a host's own nginx do not unless told to: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the named proxy is such a one
+        # Traefik or a host's own nginx do not unless told to: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the named proxy is such a one.
+        # Only from the proxy that met the client, too (one hop). pqtls.headers_trusted is that condition, which the crypto
+        # inventory asks as well, so the two never disagree
         self.tls_headers = tls_headers
+        self.trusted = pqtls.headers_trusted(tls_headers, proxy_host, hops)
         self.addrs: frozenset[str] = frozenset()
+        self.own: frozenset[str] = frozenset()     # this container's addresses toward the proxy: see _from_here
         self.at = 0.0
         self._busy = threading.Lock()
         if proxy_host:
@@ -656,9 +660,36 @@ class _FromProxy:
         try:
             from .vault import resolve_ips
             self.addrs = frozenset(ip.compressed for ip in resolve_ips(self.proxy_host, timeout=self.LOOKUP_SECS))
+            self.own = self._own_toward(self.addrs)
             self.at = time.time()
         finally:
             self._busy.release()
+
+    @staticmethod
+    def _own_toward(addrs) -> frozenset[str]:
+        """The address this process sends from to each of the proxy's: a UDP socket's connect picks the route and sends nothing."""
+        own = set()
+        for a in addrs:
+            try:
+                with socket.socket(socket.AF_INET6 if ':' in a else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect((a, 9))
+                    own.add(ipaddress.ip_address(s.getsockname()[0].split('%')[0]).compressed)
+            except (OSError, ValueError):
+                pass
+        return frozenset(own)
+
+    def _from_here(self, environ) -> bool:
+        """Whether the client the proxy met is this container itself. The stack's tailscale sidecar shares this container's network,
+        so a sidecar pointed at the proxy's published listener by name (proxy:8443, an .env from v0.6.11) reaches nginx from here,
+        and the group nginx saw is the sidecar's own connection's, not the tailnet browser's: such a request reads relayed. The
+        route through a port published on the host shows the Docker gateway instead, which this cannot tell from a LAN client: the
+        sidecar's entrypoint refuses that upstream (docker/tailscale/entrypoint.sh). Only the last X-Forwarded-For entry counts,
+        the one the proxy appended (hops is 1 wherever the headers are believed)."""
+        last = environ.get('HTTP_X_FORWARDED_FOR', '').rsplit(',', 1)[-1].strip()
+        try:
+            return bool(last) and ipaddress.ip_address(last.split('%')[0]).compressed in self.own
+        except ValueError:
+            return False
 
     def _is_proxy(self, peer: str) -> bool:
         now = time.time()
@@ -679,7 +710,7 @@ class _FromProxy:
         if self._is_proxy(environ.get('REMOTE_ADDR', '')):
             # the TLS group and protocol the proxy set (pqtls.py): only from the named proxy, only when it is one that overwrites them,
             # and only where it is the proxy that met the client
-            environ[pqtls.TRUSTED] = self.tls_headers and self.hops == 1
+            environ[pqtls.TRUSTED] = pqtls.RELAYED_HERE if self.trusted and self._from_here(environ) else self.trusted
             return self.fixed(environ, start_response)
         return self.plain(environ, start_response)
 

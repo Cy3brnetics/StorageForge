@@ -6,8 +6,10 @@ of these hold: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the proxy is one that overw
 Traefik or a host's own nginx do not unless told to; STORAGEFORGE_PROXY_HOST names it and the request came from it; and it is the
 proxy that met the client (STORAGEFORGE_PROXY_HOPS=1), since behind a second proxy the group is that of the hop between the two.
 The stack's tailscale sidecar is such a second proxy: nginx serves it on a listener of its own (8444) that sets the group to
-"relayed", read here as "not known (through the tailnet)". Anything else is "unknown", never a guess.
+"relayed", read here as "not known (through the tailnet)"; and a request the proxy met from this container's own address, where
+the sidecar sits, is read the same way whatever listener it came in on. Anything else is "unknown", never a guess.
 
+    headers_trusted()           whether this process believes the headers at all: the condition _FromProxy applies, from the environment
     describe(group, protocol)   {'group', 'protocol', 'kind': 'post-quantum' | 'classical' | 'unknown', 'text'} from header values
     of_request(environ, headers)  the same for one request, or UNKNOWN when the headers are not to be believed
     record_host(conn, host, info, endpoint)   the group a host's report came with, kept per host (host_tls, migration 083)
@@ -18,6 +20,7 @@ are read here.
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 
@@ -39,6 +42,24 @@ _GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
 _PROTOCOL = re.compile(r'TLSv1(\.[0-3])?|SSLv3')
 UNKNOWN = {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (not through the proxy)'}
 RELAYED = 'relayed'         # what nginx's listener for the tailscale sidecar sets: the group it saw is the sidecar's, not the client's
+RELAYED_HERE = 'relayed-here'   # TRUSTED's value for a request the proxy met from this container itself (server._FromProxy._from_here)
+
+
+def headers_trusted(tls_headers=None, proxy_host=None, hops=None) -> bool:
+    """Whether the TLS headers can be believed at all, from what server.serve reads (each value left out comes from the environment):
+    STORAGEFORGE_PROXY_TLS_HEADERS on, STORAGEFORGE_PROXY_HOST set, and STORAGEFORGE_PROXY_HOPS=1. server._FromProxy applies exactly
+    this to each request from the proxy, and the crypto inventory asks it too, so the web path and the command line never disagree
+    about whether an empty list of classical hosts means anything."""
+    if tls_headers is None:
+        tls_headers = os.environ.get('STORAGEFORGE_PROXY_TLS_HEADERS', '0').lower() in ('1', 'true', 'yes')
+    if proxy_host is None:
+        proxy_host = os.environ.get('STORAGEFORGE_PROXY_HOST', '')
+    if hops is None:
+        try:
+            hops = int(os.environ.get('STORAGEFORGE_PROXY_HOPS', '0'))
+        except ValueError:
+            hops = 0
+    return bool(tls_headers) and bool(proxy_host) and hops == 1
 
 
 def group_name(value) -> str | None:
@@ -78,8 +99,13 @@ def describe(group, protocol) -> dict:
 def of_request(environ, headers) -> dict:
     """The TLS of the request in hand. Without the mark _FromProxy sets, the headers came from whoever reached the app directly
     and are ignored."""
-    if not environ.get(TRUSTED):
+    mark = environ.get(TRUSTED)
+    if not mark:
         return dict(UNKNOWN)
+    if mark == RELAYED_HERE:
+        # the proxy met this container itself, as it meets the tailscale sidecar that shares its network: the group it saw is that
+        # relay's own connection's
+        return dict(UNKNOWN, text='not known (relayed from this server\'s own address, as through the tailnet)')
     return describe(headers.get(HEADER_GROUP), headers.get(HEADER_PROTOCOL))
 
 

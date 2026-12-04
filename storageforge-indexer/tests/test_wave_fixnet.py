@@ -689,17 +689,20 @@ class TlsClients(unittest.TestCase):
         hybrid = self.serve('-tls1_3', '-groups', 'X25519MLKEM768:X25519')
         x25519 = self.serve('-tls1_3', '-groups', 'X25519')
         old = self.serve('-tls1_2')
-        self.assertEqual(tlspeers.probe(f'127.0.0.1:{hybrid}'), (True, 'X25519MLKEM768'))
-        for port in (x25519, old):
-            got, why = tlspeers.probe(f'127.0.0.1:{port}')
-            self.assertIs(got, False, why)
-            self.assertIn('no TLS 1.3 handshake with a hybrid group', why)
+        # the check offers what the clients offer (tlstruth): the group the server takes from that, TLS 1.2 counted as classical
+        got = tlspeers.probe(f'127.0.0.1:{hybrid}')
+        self.assertEqual(got[:2], (True, 'X25519MLKEM768'))
+        self.assertIn('negotiates TLSv1.3, X25519MLKEM768', got[2])
+        for port, why in ((x25519, 'takes no hybrid group'), (old, 'TLSv1.2 carries no hybrid group')):
+            got, group, note = tlspeers.probe(f'127.0.0.1:{port}')
+            self.assertEqual((got, group), (False, 'X25519'), note)
+            self.assertIn(why, note)
         closed = pqnet.free_port()
         started = time.monotonic()
         self.assertEqual(tlspeers.probe(f'127.0.0.1:{closed}')[0], None)
         self.assertLess(time.monotonic() - started, tlspeers.PROBE_TIMEOUT + 2)
         for bad in ('-servername:1', 'a b:1', '127.0.0.1', '', 'x:1;reboot'):
-            self.assertEqual(tlspeers.probe(bad), (None, 'not a host:port'), bad)
+            self.assertEqual(tlspeers.probe(bad), (None, None, 'not a host:port'), bad)
 
     def test_the_platform_client_offers_the_hybrids_first_and_records_what_it_took(self):
         only_pq = self.serve('-tls1_3', '-groups', 'X25519MLKEM768')
@@ -742,7 +745,13 @@ class TlsClients(unittest.TestCase):
         if expect is None:
             inv = {r['id']: r for r in cryptoinventory._tls_clients(self.conn)}
             self.assertEqual((inv['tls-peer:selfupdate']['mechanism'], inv['tls-peer:selfupdate']['status']), ('not checked', 'needs-action'))
-            self.assertEqual(tlspeers.tick(self.db), 2, 'the security loop checks each endpoint in use')
+            # a webhook's and the release check's endpoint is checked under the alerts' target rule (tlstruth): the stand-in is on
+            # loopback, which they refuse, so it is not sent a handshake until that rule is set aside here
+            self.assertEqual(tlspeers.tick(self.db), 0)
+            self.assertTrue(all(p['note'].startswith('not an allowed destination') for p in tlspeers.listing(self.conn)))
+            self.conn.execute('UPDATE tls_peers SET checked_at = NULL')
+            with mock.patch.object(alerts, '_refused', lambda addr: False):
+                self.assertEqual(tlspeers.tick(self.db), 2, 'the security loop checks each endpoint in use')
         inv = {r['id']: r for r in cryptoinventory._tls_clients(self.conn)}
         self.assertEqual({inv[f'tls-peer:{p}']['status'] for p in got}, {'hybrid'})
         self.assertEqual(inv['tls-clients']['status'], 'hybrid')
