@@ -355,6 +355,8 @@ def cmd_crypto(args) -> int:
                         print(f'{"":<8}{_pq_shared(ex)}')
                     if ex.get('orphan'):
                         print(f'{"":<8}no {ex["subject_type"]} of this name is known any more: remove it, or a new machine of that name is reached under it')
+                    if ex.get('regrant'):
+                        print(f'{"":<8}no effect: written as no address is matched any more; grant it again as {ex["regrant"]} (which replaces this one), or remove it')
                 return 0
             if c == 'probe':
                 t = 'device' if args.device else 'host'

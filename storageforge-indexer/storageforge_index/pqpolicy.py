@@ -323,6 +323,8 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
     with conn.tx():
         conn.execute('DELETE FROM pq_exceptions WHERE kind = :k AND subject_type = :t AND lower(subject) = lower(:s)',
                      {'k': KIND, 't': subject_type, 's': name})
+        for old in _old_spellings(conn, name) if subject_type == 'address' else []:    # the same address, stored as typed before
+            conn.execute('DELETE FROM pq_exceptions WHERE exception_id = :i', {'i': old['id']})
         conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at, expires_at)
                         VALUES (:k, :t, :s, :r, :a, :n, :e)""",
                      {'k': KIND, 't': subject_type, 's': name, 'r': why, 'a': str(actor)[:80], 'n': now, 'e': expires})
@@ -337,18 +339,31 @@ def revoke(conn, subject_type: str, subject: str) -> dict | None:
     form (0x0a.0.0.5, nas.lan.) is found by the spelling it was stored with too."""
     subject_type, s = _subject(subject_type, subject)
     raw = str(subject or '').strip()
-    row = conn.one("""SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
-                      WHERE kind = :k AND subject_type = :t AND (subject = :s OR lower(subject) = lower(:s) OR subject = :r)""",
-                   {'k': KIND, 't': subject_type, 's': s, 'r': raw})
+    pick = """SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
+              WHERE kind = :k AND subject_type = :t AND {} ORDER BY exception_id LIMIT 1"""
+    # the spelling it was stored with first, so removing an old spelling by its name leaves the one granted again beside it
+    row = (conn.one(pick.format('subject = :r'), {'k': KIND, 't': subject_type, 'r': raw})
+           or conn.one(pick.format('lower(subject) = lower(:s)'), {'k': KIND, 't': subject_type, 's': s}))
+    if not row and subject_type == 'address':
+        row = next((r for r in _old_spellings(conn, s)), None)
     if row:
         conn.execute('DELETE FROM pq_exceptions WHERE exception_id = :i', {'i': row['id']})
     return row
 
 
+def _old_spellings(conn, address: str) -> list[dict]:
+    """The address exceptions stored before addresses had one form (printer.lan., ::ffff:a00:14, fd00:0:0::7, 0x0a.0.0.5) whose one form
+    is address. None of them matches a destination: exception_of compares the one form."""
+    rows = conn.dicts("""SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
+                         WHERE kind = :k AND subject_type = 'address' ORDER BY exception_id""", {'k': KIND})
+    return [r for r in rows if r['subject'].lower() != address.lower() and canon_address(r['subject']) == address]
+
+
 def exceptions(conn, now: int | None = None, include_expired: bool = True) -> list[dict]:
     """Every exception, each with expired, shared_with (the machines at its address that have none, so its address cannot widen a
-    script that runs on a host and reaches that address) and orphan (its host or device is gone: remove it before a new machine of
-    that name is reached under it)."""
+    script that runs on a host and reaches that address), orphan (its host or device is gone: remove it before a new machine of
+    that name is reached under it) and regrant (an address exception stored in a spelling from before addresses had one form: it
+    matches nothing, and is the one form to grant it to again, which replaces it; else None)."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k ORDER BY subject_type, subject""", {'k': KIND})
@@ -358,6 +373,8 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     for r in rows:
         r['shared_with'] = [] if r['expired'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
         r['orphan'] = False
+        one = canon_address(r['subject']) if r['subject_type'] == 'address' else r['subject'].lower()
+        r['regrant'] = one if one != r['subject'].lower() and SUBJECT_RE.fullmatch(one) else None
         if r['subject_type'] in ('host', 'device') and not r['expired']:       # left behind, and not yet ended (migration 089 ends those)
             try:
                 known_subject(conn, r['subject_type'], r['subject'])

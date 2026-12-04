@@ -191,6 +191,40 @@ class AddressForms(Db):
         self.assertEqual(pqpolicy.revoke(self.conn, 'address', '0x0a.0.0.5')['subject'], '0x0a.0.0.5')
         self.assertEqual(pqpolicy.exceptions(self.conn), [])
 
+    def test_an_exception_stored_in_an_old_spelling_says_it_has_no_effect_until_granted_again(self):
+        # v0.6.11 stored an address exception as it was typed: each of these now matches no destination (strict), and says so
+        for i, (old, canon) in enumerate((('printer.lan.', 'printer.lan'), ('::ffff:a00:14', '10.0.0.20'), ('fd00:0:0::7', 'fd00::7'),
+                                          ('0x0a.0.0.21', '10.0.0.21'))):
+            self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                                 VALUES ('ssh-kex', 'address', :s, 'from before', 'gabe', :i)""", {'s': old, 'i': i + 1})
+            self.assertEqual(pqpolicy.mode_for(self.conn, canon), 'strict', old)
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', 'Scanner.LAN', 'from before', 'gabe', 9)""")
+        self.assertEqual(pqpolicy.mode_for(self.conn, 'scanner.lan'), 'prefer', 'another case is the same spelling, and still works')
+        ex = {x['subject']: x for x in pqpolicy.exceptions(self.conn)}
+        self.assertEqual({k: x['regrant'] for k, x in ex.items()}, {'printer.lan.': 'printer.lan', '::ffff:a00:14': '10.0.0.20',
+                                                                    'fd00:0:0::7': 'fd00::7', '0x0a.0.0.21': '10.0.0.21', 'Scanner.LAN': None})
+        inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        r = inv['ssh-kex-exception:address:printer.lan.']
+        self.assertEqual((r['status'], r['address']), ('needs-action', 'printer.lan.'))
+        self.assertIn('no effect', r['detail'])
+        self.assertIn('printer.lan', r['action'])
+        self.assertEqual(inv['ssh-kex-exception:address:Scanner.LAN']['status'], 'classical-exception')
+        # granting it again in its one form replaces the old spelling; removing by the plain form finds an old one too
+        pqpolicy.grant(self.conn, 'address', 'printer.lan', 'from before', 'gabe')
+        self.assertEqual(pqpolicy.mode_for(self.conn, 'printer.lan.'), 'prefer')
+        self.assertNotIn('printer.lan.', {x['subject'] for x in pqpolicy.exceptions(self.conn)})
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', '10.0.0.20')['subject'], '::ffff:a00:14')
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'fd00::7')['subject'], 'fd00:0:0::7')
+
+    def test_removing_an_old_spelling_by_name_leaves_the_one_granted_again(self):
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', 'fd00::7', 'granted again', 'gabe', 2)""")
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', 'fd00:0:0::7', 'from before', 'gabe', 1)""")
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'fd00:0:0::7')['reason'], 'from before')
+        self.assertEqual(pqpolicy.exception_of(self.conn, 'address', 'fd00::7')['reason'], 'granted again')
+
 
 class PreferWords(Db):
     """pm-sshseam-5: SF_KEX_PREFER carries each address in its canonical form, and as the host is stored when that is another word for

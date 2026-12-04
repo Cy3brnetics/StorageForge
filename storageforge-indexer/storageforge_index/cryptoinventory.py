@@ -314,11 +314,17 @@ def _ssh(conn, seen=None) -> list[dict]:
         who = ex['subject_type']
         shared = (f' Its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that runs on a host and '
                   'reaches that address stays post-quantum only.' if ex.get('shared_with') else '')
+        granted = f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
+        if one := ex.get('regrant'):        # stored as typed before addresses had one form: it allows nothing, and must not look as if it did
+            out.append(row(f'ssh-kex-exception:{who}:{ex["subject"]}', 'SSH', f'{who} {ex["subject"]}: key exchange exception', 'none (no effect)',
+                           'needs-action', f'{granted} It is written as no destination is matched any more, so it has no effect: the address '
+                           f'is {one}, which stays post-quantum only.',
+                           f'Grant the exception again to {one} (which replaces this one), or remove it.', **{who: ex['subject']}))
+            continue
         out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
                        f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
                        'classical after post-quantum', 'classical-exception',
-                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
-                       + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
+                       granted + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
                        **{who: ex['subject']}))       # host, device, or address: what the web's filter reads
     remedy = pqpolicy.REMEDY
     for st in o['subjects']:
