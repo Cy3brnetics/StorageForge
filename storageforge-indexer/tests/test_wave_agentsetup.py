@@ -407,8 +407,9 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         got = sfagent.setup_again(self.db, 'nas', 'test')
         self.assertEqual((got['state'], got['manifest']['outcome']), ('stopped', 'set-aside'))
         self.assertIn(f'counter {lost["counter"]}', got['warning'])
-        self.assertIn('It is stopped, so nothing was applied: start it (it starts with nothing to run), then save its Plugins', got['warning'])
+        self.assertIn('It is stopped, so nothing was applied: save its Plugins, which puts a manifest in place and starts it', got['warning'])
         self.assertNotIn('both ways', got['warning'])
+        self.assertNotIn('start it', got['warning'], 'with no manifest in place starting it is no step forward')
         self.assert_set_aside(lost)
         self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], 'set up again: ' + got['warning'])
         checked = agentguard.check(self.db, 'nas', 'test')
@@ -424,6 +425,28 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertGreater(got['counter'], lost['counter'])
         self.assert_post_quantum_both_ways(before)
         self.assertNotIn('warning', sfagent.lifecycle(self.db, 'nas', 'restart', 'test'), 'a manifest is in force again')
+
+    def test_a_lost_apply_answer_on_a_stopped_agent_takes_its_plugins_as_its_line_says(self):
+        """The line names one step, saving its Plugins, and nothing about starting it: that one step puts a manifest in place and starts
+        the agent, signed above the counter the host holds of the manifest set aside."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        before = self.v0611()
+        lost = self.lost_answer()
+        sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertTrue(got['warning'].endswith('It is stopped, so nothing was applied: save its Plugins, which puts a manifest in place and starts it'),
+                        got['warning'])
+        self.assertFalse(sfagent.lifecycle(self.db, 'nas', 'status', 'test')['running'])
+        got = sfagent.apply(self.db, 'nas', [self.plugin('probe')], actor='test')
+        self.assertEqual((got['state'], got['mldsa']), ('running', 'pinned-now'), got)
+        self.assertGreater(got['counter'], lost['counter'])
+        status = sfagent.lifecycle(self.db, 'nas', 'status', 'test')
+        self.assertTrue(status['running'] and status['key_matches'], status)
+        self.assertEqual(status['counter'], got['counter'], 'taken')
+        self.assertEqual(self.agent_check()[1]['tamper'], [])
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+        self.assert_post_quantum_both_ways(before)
+        self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], '', 'what was to be done is done')
 
     def test_a_delivery_ahead_of_manifest_sha_is_signed_again_by_its_own_digest(self):
         """The controller stopped between save_delivery and the manifest_sha update of a v0.6.11 apply: agent_deliveries holds what
@@ -540,6 +563,48 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertIn('in its place', got['warning'])
         self.assert_post_quantum_both_ways(before)
         self.assertEqual(sfagent.get(self.conn, 'nas')['host_key'], f'ssh-ed25519 {key}')
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_a_stopped_monitoring_only_host_set_up_again_by_hand_has_its_delivery_signed_for_the_signers_it_pinned(self):
+        """The controller keeps nothing of the signature the download made, and a stopped agent has no apply to follow: what the receiver
+        hands the agent is signed again when the line is taken, over the same bytes, so the signers the host pinned take it."""
+        self.v0611()
+        self.monitoring()
+        manifest = self.manifest_files()[0]
+        sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
+        setup = agentmonitor.setup(self.db, 'nas', 'test')
+        p = self.host.run_setup(setup['script'], self.program)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.old = False
+        got = agentmonitor.adopt_again(self.db, 'nas', p.stdout.decode().splitlines()[-1], 'test')
+        sha = hashlib.sha256(manifest).hexdigest()
+        self.assertEqual((got['state'], got['manifest']), ('stopped', {'outcome': 'signed-again', 'sha256': sha, 'counter': json.loads(manifest)['counter']}))
+        text, signature = self.conn.all("SELECT manifest, signature FROM agent_deliveries WHERE host = 'nas'")[0]
+        self.assertEqual(text.encode(), manifest, 'the same manifest')
+        self.assertIsNotNone(pqsign.split(signature).pq)
+        pqsign.verify(text.encode(), signature, self.signers().read_text(), sfagent.NS_MANIFEST, 'controller')
+        self.assertEqual(self.audited('ok')['resigned'], {'sha256': sha, 'counter': json.loads(manifest)['counter']})
+
+    def test_a_setup_run_by_hand_after_an_apply_since_its_download_says_so(self):
+        """The download signed again the manifest in force then; an apply since replaced it, so the setup sets the host's aside. It is
+        this controller's own, and the line says so, and that the setup was written before it, rather than that it does not verify."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.install()
+        self.monitoring()
+        setup = agentmonitor.setup(self.db, 'nas', 'test')
+        sfagent.apply(self.db, 'nas', [], actor='test')
+        text = self.manifest_files()[0]
+        sha, counter = hashlib.sha256(text).hexdigest(), json.loads(text)['counter']
+        p = self.host.run_setup(setup['script'], self.program)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        line = p.stdout.decode().splitlines()[-1]
+        self.assertTrue(line.endswith(f' manifest=set-aside:{sha}:{counter}'), line)
+        got = agentmonitor.adopt_again(self.db, 'nas', line, 'test')
+        self.assertEqual(got['manifest'], {'outcome': 'set-aside', 'sha256': sha, 'counter': counter})
+        self.assertIn(f'nas ran this controller\'s own manifest (sha256 {sha}, counter {counter}), but the setup run there by hand was written '
+                      'before it was applied', got['warning'])
+        self.assertNotIn('does not verify', got['warning'])
+        self.assertIn(f'put manifest {counter + 1} in its place', got['warning'])
         self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
 
     def test_a_line_that_names_no_ml_dsa_key_of_this_vault_takes_nothing_back(self):
@@ -710,7 +775,8 @@ class RealV0611(LostAnswer, test_agent.Base):
         sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
         got = sfagent.setup_again(self.db, 'nas', 'test')
         self.assertEqual((got['state'], got['manifest']), ('stopped', {'outcome': 'set-aside', 'sha256': lost['sha'], 'counter': lost['counter']}))
-        self.assertIn('start it (it starts with nothing to run), then save its Plugins', got['warning'])
+        self.assertIn('save its Plugins, which puts a manifest in place and starts it', got['warning'])
+        self.assertNotIn('start it', got['warning'])
         self.assert_set_aside(lost)
         self.assertEqual(self.host.agentctl().read_bytes(), self.new_program)
         self.assertEqual(pqsign.pinned(self.conn, 'agent', 'nas')['mode'], 'required')
