@@ -418,10 +418,14 @@ class CiSigning(unittest.TestCase):
         (self.tree / 'storageforge_index').symlink_to(ROOT / 'storageforge_index')
         shim = self.tmp / 'bin'
         shim.mkdir()
+        # Each program the step starts notes which of the two secrets its environment holds (${X+X} is X when X is set, even empty).
+        seen = f'echo "$(basename "$0") ${{RELEASE_KEY+RELEASE_KEY}} ${{RELEASE_MLDSA_KEY+RELEASE_MLDSA_KEY}}" >> {self.tmp}/child-env\n'
         for name in ('python', 'python3'):
-            (shim / name).write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "-m pip install" ] && echo "$@" >> {self.tmp}/pip-calls && exit 0\n'
+            (shim / name).write_text(f'#!/bin/sh\n{seen}[ "$1 $2 $3" = "-m pip install" ] && echo "$@" >> {self.tmp}/pip-calls && exit 0\n'
                                      f'exec {sys.executable} "$@"\n')
             (shim / name).chmod(0o755)
+        (shim / 'ssh-keygen').write_text(f'#!/bin/sh\n{seen}exec {shutil.which("ssh-keygen")} "$@"\n')
+        (shim / 'ssh-keygen').chmod(0o755)
         self.path = f'{shim}:{os.environ["PATH"]}'
         for out in ('enclave-a', 'enclave-arm64'):
             d = self.work / out
@@ -451,21 +455,58 @@ class CiSigning(unittest.TestCase):
         self.assertEqual(self.env_names, {'RELEASE_KEY': '${{ secrets.STORAGEFORGE_RELEASE_KEY }}',
                                           'RELEASE_MLDSA_KEY': '${{ secrets.STORAGEFORGE_RELEASE_MLDSA_KEY }}'})
 
-    def test_nothing_is_installed_beside_the_secrets(self):
-        # What pip fetches (cryptography's own dependencies, unpinned) runs in a step of its own before the signing step, whose env
-        # holds no secret; the signing step itself installs nothing.
+    def install_steps(self):
+        import yaml
+        for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+            steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
+            at = [st.get('name') for st in steps].index('Signed with the release key')
+            yield path, steps, [st for st in steps[:at] if 'pip install' in str(st.get('run', ''))]
+
+    def test_what_the_signing_step_imports_is_pinned_by_hash_as_wheels(self):
+        # The one install before the signing step takes the hash-pinned file and wheels only, in a step that holds no secret, and
+        # the signing step itself installs nothing.
+        import shlex
+        for path, steps, installs in self.install_steps():
+            with self.subTest(path):
+                self.assertEqual(len(installs), 1)
+                self.assertEqual(shlex.split(installs[0]['run']), ['python', '-m', 'pip', 'install', '--quiet', '--require-hashes',
+                                                                   '--only-binary=:all:', '-r', 'enclave/image/sign-requirements.txt'])
+                self.assertNotIn('secrets.', json.dumps(installs[0]))
+                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and 'pip' in str(st.get('run', ''))])
         p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse((self.tmp / 'pip-calls').exists(), 'the signing step ran pip install')
-        import yaml
-        for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
-            with self.subTest(path):
-                steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
-                at = [st.get('name') for st in steps].index('Signed with the release key')
-                installs = [st for st in steps[:at] if 'cryptography==' in str(st.get('run', ''))]
-                self.assertEqual(len(installs), 1)
-                self.assertNotIn('secrets.', json.dumps(installs[0]))
-                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and 'pip' in str(st.get('run', ''))])
+
+    def test_the_signing_requirements_are_the_locks_entries(self):
+        # cryptography, cffi and pycparser with the lock's versions, markers and hashes, and nothing else: the two cannot drift, and
+        # pip's --require-hashes takes no dependency that is not in the file.
+        import re
+
+        def entries(path):
+            text = re.sub(r'\\\n', ' ', path.read_text())
+            out = {}
+            for line in text.splitlines():
+                if line.strip() and not line.lstrip().startswith('#'):
+                    spec, *hashes = [part.strip() for part in line.split('--hash=')]
+                    out[re.match(r'[A-Za-z0-9_.-]+', spec)[0].lower()] = (spec, sorted(hashes))
+            return out
+        mine = entries(ROOT / 'enclave' / 'image' / 'sign-requirements.txt')
+        lock = entries(ROOT / 'docker' / 'requirements.lock')
+        self.assertEqual(sorted(mine), ['cffi', 'cryptography', 'pycparser'])
+        for name, (spec, hashes) in mine.items():
+            with self.subTest(name):
+                self.assertTrue(hashes and all(re.fullmatch(r'sha256:[0-9a-f]{64}', h) for h in hashes), hashes)
+                self.assertEqual((spec, hashes), lock[name])
+
+    def test_the_secrets_do_not_reach_what_signs(self):
+        # Once the key files are written the step unsets both secrets: sign.sh's ssh-keygen and Python get the files they sign with
+        # and nothing else, so what they import cannot read the secrets from their environment.
+        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        seen = (self.tmp / 'child-env').read_text().splitlines()
+        self.assertEqual(sorted({line.split()[0] for line in seen}), ['python3', 'ssh-keygen'], seen)
+        self.assertEqual([line for line in seen if 'RELEASE' in line], [])
+        self.assertIn(pqsign.BEGIN, self.sig())
 
     def test_no_key_signs_nothing(self):
         p = self.step()
@@ -509,6 +550,22 @@ class CiSigning(unittest.TestCase):
         self.assertIn('STORAGEFORGE_RELEASE_MLDSA_KEY', row['action'])
         self.assertLess(row['action'].index('STORAGEFORGE_RELEASE_MLDSA_KEY'), row['action'].index('enclave/image/allowed_signers'))
 
+
+    def test_the_security_page_row_says_to_give_ci_the_seed_first_too(self):
+        # integ#4: security.md's needs-action row for the release signers gives the order the inventory and the toolbox give: the
+        # seed into CI's secrets before the mldsa87 line goes into the enclave's signers, with a link to the owner's steps that resolves.
+        import re
+        doc = (ROOT.parent / 'docs' / 'security.md').read_text()
+        row, = [line for line in doc.splitlines() if line.startswith('| Release signers (')]
+        seed = row.index('STORAGEFORGE_RELEASE_MLDSA_KEY')
+        self.assertIn('both forges', row)
+        for later in ('`enclave/image/allowed_signers`', 'STORAGEFORGE_ENCLAVE_SIGNERS', 'printed `mldsa87` line'):
+            self.assertLess(seed, row.index(later), later)
+        link = re.search(r'\(toolbox\.md#([a-z0-9-]+)\)', row)
+        self.assertIsNotNone(link, row)
+        slugs = {re.sub(r'[^a-z0-9 -]', '', h.lower()).replace(' ', '-')
+                 for h in re.findall(r'^#+ (.+)$', (ROOT.parent / 'docs' / 'toolbox.md').read_text(), re.M)}
+        self.assertIn(link[1], slugs)
 
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
