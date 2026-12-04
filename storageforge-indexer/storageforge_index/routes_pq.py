@@ -1,11 +1,13 @@
 """Web routes: post-quantum SSH key exchange (pqpolicy.py). Reading the policy, the exceptions and what each host offers takes security.view;
 the hosts in it are shown only to those who also hold hosts.view, and the devices (and addresses probed before they were anything) only to
-those who hold devices.view, as one host's or device's line takes hosts.view or devices.view, as its page does. Changing the policy and granting or removing an exception
-take settings.manage, a fresh password and, for those who enrolled one, a touch on a hardware key, and each is in the audit log with its
-reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. Check all runs in the
-background, PROBE_ALL_POOL at a time and one at a time per server, and the page reads its progress and results from GET /api/crypto/ssh. The crypto inventory
-(cryptoinventory.py) takes security.view, as the policy does, and shows its rows about hosts and devices on the same terms: it reads what is
-recorded and opens no connection to a host. The command line and internal callers keep everything."""
+those who hold devices.view, as one host's or device's line takes hosts.view or devices.view, as its page does. Changing the policy takes
+settings.manage, a fresh password and, for those who enrolled one, a touch on a hardware key; granting or removing an exception, and
+acknowledging what is stale on a host, take the same and the view of the machine they are about (hosts.view, devices.view). Each is in the
+audit log with its reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. Check
+all runs in the background, PROBE_ALL_POOL at a time and one at a time per server, and the page reads its progress and results from
+GET /api/crypto/ssh. The crypto inventory (cryptoinventory.py) takes security.view, as the policy does, and shows its rows about hosts and
+devices on the same terms: it reads what is recorded and opens no connection to a host. The command line and internal callers keep
+everything."""
 from __future__ import annotations
 
 import threading
@@ -68,6 +70,14 @@ def visible_inventory(inv: dict, perms) -> dict:
         return not (('host' in hide and (r.get('host') or r.get('address') or r.get('hosts'))) or ('device' in hide and r.get('device')))
     sections = [s | {'rows': [r for r in s['rows'] if shown(r)]} for s in inv['sections']]
     return inv | {'sections': sections, 'summary': cryptoinventory.summary(sections)}
+
+
+def device_named(c, host: str, dest: str) -> bool:
+    """Whether the destination of what is installed on host is a device's (cryptoinventory.device_at, as its row says)."""
+    from . import pqallow
+    g = next((g for g in pqallow.by_destination(c) if g['host'].lower() == host.lower() and g['destination'].lower() == dest.lower()),
+             {'destination': dest, 'artifacts': []})
+    return bool(cryptoinventory.device_at(c, g))
 
 
 def register(web, ctx):
@@ -159,13 +169,20 @@ def register(web, ctx):
         nothing installed there by an earlier version still runs ssh with OpenSSH's default key exchange. The admin checked the host:
         only what is stale now is dropped (pqallow.acknowledge, acknowledge_legacy), and the audit entry says what."""
         from . import pqallow
+        need('hosts.view')      # what is installed on a host is shown only with hosts.view, as its inventory row is
         body = json_body()
         host = str(body.get('host') or '').strip()
         dest = str(body.get('destination') or '').strip()
         if not host or bool(dest) == bool(body.get('legacy')):
             return jsonify(error='name the host, and either the destination (a stale allowance) or legacy: true (scripts from an '
                                  'earlier version)'), 400
-        dropped = pqallow.acknowledge_legacy(conn(), host) if body.get('legacy') else pqallow.acknowledge(conn(), host, dest)
+        if body.get('legacy'):
+            dropped = pqallow.acknowledge_legacy(conn(), host)
+        elif 'device' in hidden(current_user.permissions) and device_named(conn(), host, dest):
+            dropped = []        # a row about a device is shown only with devices.view, so it is acknowledged only with it, and answered
+                                # as nothing there, so the answer tells nothing of which names are devices
+        else:
+            dropped = pqallow.acknowledge(conn(), host, dest)
         if not dropped:
             return jsonify(error=f'nothing on {host[:80]} is stale' + (f' to {dest[:80]}' if dest else ' from an earlier version')
                                  + ': nothing to acknowledge'), 404

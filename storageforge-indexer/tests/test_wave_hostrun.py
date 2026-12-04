@@ -262,6 +262,43 @@ class Routes(WebBase):
         self.assertEqual(len(pqallow.stale(self.conn)), 1, 'nothing was dropped')
         self.assertEqual(self.audits('crypto.ssh_kex.acknowledge'), [])
 
+    def test_acknowledge_takes_the_view_of_what_its_row_is_about(self):
+        """The row of what is installed on a host shows only with hosts.view, and also with devices.view when its destination is a
+        device's (by name or address): acknowledging takes the same, and a device's is answered as nothing there, naming no device."""
+        self.stale_task()
+        self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                             VALUES ('sw1', 'routeros', '10.0.0.9', 22, 'default', 'admin', 0, 'test', 1)""")
+        pqpolicy.grant(self.conn, 'device', 'sw1', 'RouterOS 7 has none', 'gabe')
+        pqallow.record(self.conn, 'task', 5, 'nas', [('device', 'sw1', None)])
+        pqallow.record(self.conn, 'task', 6, 'nas', [('address', '10.0.0.9', None)])
+        pqpolicy.revoke(self.conn, 'device', 'sw1')
+        stale = lambda: sorted(n for r in pqallow.stale(self.conn) for n in r['lost'])      # noqa: E731
+        self.assertEqual(stale(), ['10.0.0.9', 'old', 'sw1'])
+
+        def as_role(*perms):
+            new = not self.conn.scalar("SELECT count(*) FROM roles WHERE name = 'acker'")
+            users.save_role(self.conn, 'acker', 'custom', ['security.view', 'settings.manage', *perms], 'test', new)
+            if new:
+                users.create(self.conn, 'ack1', PW, 'acker')
+            self.login('ack1')
+
+        def ack(dest):
+            return self.client.post('/api/crypto/ssh/acknowledge', json={'host': 'nas', 'destination': dest})
+        as_role()
+        self.assertEqual(ack('old').status_code, 403, 'a host is acknowledged only by an account that may see hosts')
+        self.assertEqual(self.client.post('/api/crypto/ssh/acknowledge', json={'host': 'nas', 'legacy': True}).status_code, 403)
+        as_role('hosts.view')
+        for dest in ('sw1', '10.0.0.9'):
+            r = ack(dest)
+            self.assertEqual(r.status_code, 404, (dest, r.get_json()))
+            self.assertNotIn('device', r.get_json()['error'])
+        self.assertEqual(stale(), ['10.0.0.9', 'old', 'sw1'], 'nothing about the device was dropped')
+        self.assertEqual(ack('old').status_code, 200)
+        as_role('hosts.view', 'devices.view')
+        self.assertEqual([ack(d).status_code for d in ('sw1', '10.0.0.9')], [200, 200])
+        self.assertEqual(stale(), [])
+        self.assertEqual([a['destination'] for a in self.audits('crypto.ssh_kex.acknowledge')], ['old', 'sw1', '10.0.0.9'])
+
     def test_acknowledging_scripts_from_an_earlier_version(self):
         self.conn.execute("""INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES ('tasks', 'nightly', 'nas', '{"name": "Nightly"}', 1)""")
         self.assertEqual(self.client.post('/api/crypto/ssh/acknowledge', json={'host': 'nas', 'legacy': True, 'destination': 'old'}).status_code, 400)

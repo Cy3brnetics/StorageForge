@@ -435,9 +435,10 @@ def _remote_tunnel(conn) -> list[dict]:
     return out
 
 
-def _device_at(conn, g: dict) -> str | None:
+def device_at(conn, g: dict) -> str | None:
     """The device a pqallow destination names, if any: recorded as one, or a word (a name or an address) that is a device's, so that
-    the row goes with devices.view too. A device removed since is still named as one by what was recorded."""
+    the row goes with devices.view too (and acknowledging it takes devices.view: routes_pq). A device removed since is still named as one
+    by what was recorded. g is one of pqallow.by_destination's entries, or {'destination': name, 'artifacts': []}."""
     from . import pqpolicy
     d = g['destination']
     if d == '*':
@@ -463,7 +464,7 @@ def _installed(conn) -> list[dict]:
                 'Deploy each of them again: the job\'s plan, the task, the share, the schedule or the change plan; a move plan: run its new script '
                 'with --install there. Or grant the destination an exception again, if it should go on. '
                 + ack.format(host=shlex.quote(g['host']), how=f'--destination {shlex.quote(g["destination"])}'), host=g['host'],
-                device=_device_at(conn, g))
+                device=device_at(conn, g))
         r['ack'] = {'host': g['host'], 'destination': g['destination']}
         out.append(r)
     for g in pqallow.legacy_by_host(conn):
