@@ -1,6 +1,7 @@
 """Shared pieces of the Bash scripts StorageForge writes (moves, share deployment): output in storage-setup.sh's
 style (ok / missing / conflict / ->), and --host, which copies the script to another machine and runs it there
 with sudo, forwarding your SSH agent."""
+import base64
 import datetime as dt
 import re
 
@@ -353,11 +354,13 @@ recv_serve() { # id "ssh command": the whole line is checked before it is split,
 # A send's other side, for the scripts on the sending host (needs RECEIVE_KIT). On this host the verbs run here. On another each is one line
 # over this send's own key, which that host's forced command takes and nothing else; the host key is the one StorageForge pinned.
 SEND_KIT = r"""SENDS=/etc/storageforge/sends
-S_TOOL= S_ID=local S_ADDR= S_PORT=22 S_ROOT= S_PREFIX= S_KEEP=0 S_REC=0
-send_to() { S_TOOL=$1 S_ID=$2 S_ADDR=$3 S_PORT=$4 S_ROOT=$5 S_PREFIX=${6:-} S_KEEP=${7:-0} S_REC=${8:-0}; }
+S_TOOL= S_ID=local S_ADDR= S_PORT=22 S_ROOT= S_PREFIX= S_KEEP=0 S_REC=0 S_KEX=
+# SEND_KEX, set by the writer on the call (SEND_KEX=prefer@UNTIL send_btrfs ...), is the mode StorageForge decided for the receiver when
+# it wrote the script; without it the receiver's address is looked up in SF_KEX_PREFER as this runs
+send_to() { S_TOOL=$1 S_ID=$2 S_ADDR=$3 S_PORT=$4 S_ROOT=$5 S_PREFIX=${6:-} S_KEEP=${7:-0} S_REC=${8:-0} S_KEX=${SEND_KEX:-}; }
 there_ssh() { # one line. The forced command over there checks it, runs it, and can run nothing else
   local kex
-  kex=$(sf_kex_opt "$(sf_kex_for "$S_ADDR")") || return 255
+  kex=$(sf_kex_opt "${S_KEX:-$(sf_kex_for "$S_ADDR")}") || return 255
   ssh "$kex" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$SENDS/$S_ID.key" -p "$S_PORT" \
     -o HostKeyAlias=storageforge-source -o "UserKnownHostsFile=$SENDS/$S_ID.hostkey" -o StrictHostKeyChecking=yes -- "storageforge-deploy@$S_ADDR" "$1"
 }
@@ -430,6 +433,60 @@ sf_remote_compress_cmd() { # codec -> self-contained bash snippet for a host wit
 }
 """
 assert "'" not in COMPRESS_KIT
+
+# What an installed unit or mount starts in place of ssh (rsync -e, rsnapshot's cmd_ssh, GIT_SSH_COMMAND, sshfs ssh_command): a unit
+# file cannot look at a clock, so the key exchange is worked out at each connection, by this host's OpenSSH and clock. Its first word
+# is the mode (sf_kex_opt's), or the path of a file that holds it: a unit that names the file stays the same when a new plan changes
+# the mode. A file that is missing or unreadable is strict.
+KEX_SSH_PATH = '/usr/local/lib/storageforge/sf-kex-ssh'
+KEX_SSH = ('#!/bin/bash\n# Written by StorageForge: ssh with the key exchange its policy allows. sf-kex-ssh MODE|/MODE-FILE [ssh arguments...]\n'
+           'set -u\n' + pqpolicy.SHELL_FN + r"""m=${1:-strict}
+shift
+if [[ $m == /* ]]; then f=$m m=strict; [[ -r $f ]] && { read -r m <"$f" || true; }; fi
+kex=$(sf_kex_opt "${m:-strict}") || exit 255
+exec ssh "$kex" "$@"
+""")
+KEX_SSH_FN = r"""sf_kex_ssh_install() { # -> @PATH@ on this host, as StorageForge wrote it, for an installed unit or mount to start in place of ssh
+  local f=@PATH@ t rc=0
+  t=$(mktemp) || return 1
+  printf %s "@B64@" | base64 -d >"$t" || { rm -f -- "$t"; return 1; }
+  if [[ -x $f ]] && cmp -s -- "$t" "$f"; then rm -f -- "$t"; return 0; fi
+  { mkdir -p -- "${f%/*}" && install -m 0755 -- "$t" "$f"; } || rc=1
+  rm -f -- "$t"
+  ((rc == 0)) && declare -F label_exec >/dev/null && label_exec "$f"
+  return $rc
+}
+sf_kex_mode_file() { # file mode -> writes the mode an installed unit reads through @PATH@ (replaced at each install: a new plan changes it)
+  mkdir -p -- "${1%/*}" && printf "%s\n" "$2" >"$1"
+}
+""".replace('@PATH@', KEX_SSH_PATH).replace('@B64@', base64.b64encode(KEX_SSH.encode()).decode())
+assert "'" not in KEX_SSH_FN
+
+# For a tool that starts ssh from a command line it is given (Borg's BORG_RSH): that command line, with the key exchange the policy
+# allows for the mode StorageForge decided (sf_kex_opt). Needs SHELL_FN.
+KEX_RSH_FN = r"""sf_kex_rsh() { # strict|prefer|prefer@UNTIL -> the ssh command line with the policy word, or nothing and 1 when the policy leaves nothing here
+  local kex w
+  kex=$(sf_kex_opt "${1:-strict}") || return 1
+  w=(ssh "$kex")
+  printf "%s\n" "${w[*]}"
+}
+"""
+assert "'" not in KEX_RSH_FN
+
+# GIT_SSH_COMMAND for a git whose remotes are known only on the host (a git sync): ssh with the key exchange the policy allows for the
+# host each connection reaches, worked out from git's ssh arguments (sf_kex_for with SF_KEX_PREFER). A script writes it to a file with
+# the functions and SF_KEX_PREFER before it (gitrepos).
+GIT_SSH_BODY = r"""a=("$@") h=
+while (($#)); do
+  case $1 in
+    -[bcDEeFIiJLlmOopQRSWw]) shift 2 ;;
+    -*) shift ;;
+    *) h=$1; break ;;
+  esac
+done
+kex=$(sf_kex_opt "$(sf_kex_for "$h")") || exit 255
+exec ssh "$kex" "${a[@]}"
+"""
 
 REMOTE = r"""# ── remote: copy this script over, run it there with sudo, clean up (like storage-setup.sh --host) ──
 if [[ -n $HOST ]]; then

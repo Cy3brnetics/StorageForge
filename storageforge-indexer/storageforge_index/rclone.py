@@ -58,12 +58,16 @@ rc_install() { # rclone and FUSE, from the package manager of this host
   [[ -n $(rc_bin) ]] || { conflict "could not install rclone with $m"; return 1; }
   ok "installed rclone $(rclone version 2>/dev/null | head -n 1 | cut -d" " -f2)"
 }
+# -> 0 when this rclone honours an sftp key_exchange line. rclone before 1.61 has no such option and ignores the line, as it ignores
+# any key it does not know, so it would connect with its classical defaults: under the policy that is refused, never let through
+rc_kex_known() { [[ $("$(rc_bin)" help backend sftp 2>/dev/null) == *--sftp-key-exchange* ]]; }
 rc_secret() { local d=/run/storageforge/secrets; ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}; echo "$d/$1"; }
-# NAME BACKEND OPTIONS SECRET CRYPT CRYPT_SECRET FNENC REMOTE_PATH -> /etc/storageforge/rclone/NAME.conf, rewritten when its inputs
-# changed. 0: written now, 1: as it was, 2: could not (said why).
+# NAME BACKEND OPTIONS SECRET CRYPT CRYPT_SECRET FNENC REMOTE_PATH [LINES] -> /etc/storageforge/rclone/NAME.conf, rewritten when its
+# inputs changed. LINES: whole "key = value" lines of the remote for a value OPTIONS cannot carry (it splits at commas and spaces), such
+# as an sftp key_exchange list. 0: written now, 1: as it was, 2: could not (said why).
 rc_config() {
-  local name=$1 backend=$2 opts=$3 secret=$4 crypt=$5 csecret=$6 fnenc=${7:-standard} rpath=$8
-  local dir=${SF_RCLONE_DIR:-/etc/storageforge/rclone} conf src csrc sum kv p p2 tmp
+  local name=$1 backend=$2 opts=$3 secret=$4 crypt=$5 csecret=$6 fnenc=${7:-standard} rpath=$8 lines=${9:-}
+  local dir=${SF_RCLONE_DIR:-/etc/storageforge/rclone} conf src csrc sum kv p p2 tmp skip
   conf=$dir/$name.conf
   src=$(rc_secret "$secret"); csrc=
   [[ -z $secret || -s $src ]] || { conflict "the vault secret $secret is not on this host: apply this from StorageForge, which brings it"; return 2; }
@@ -73,7 +77,7 @@ rc_config() {
     [[ -s $csrc ]] || { conflict "the vault secret $csecret is not on this host: apply this from StorageForge, which brings it"; return 2; }
     grep -qE "^password *= *[^ ]" "$csrc" || { conflict "the vault secret $csecret has no password = line"; return 2; }
   fi
-  sum=$( { printf "%s\n" "$name" "$backend" "$opts" "$crypt" "$fnenc" "$rpath"; [[ -z $secret ]] || cat -- "$src"; [[ -z $csrc ]] || cat -- "$csrc"; } | sha256sum | cut -d" " -f1)
+  sum=$( { printf "%s\n" "$name" "$backend" "$opts" "$crypt" "$fnenc" "$rpath"; [[ -z $lines ]] || printf "%s\n" "$lines"; [[ -z $secret ]] || cat -- "$src"; [[ -z $csrc ]] || cat -- "$csrc"; } | sha256sum | cut -d" " -f1)
   if [[ -s $conf && $(cat "$conf.inputs" 2>/dev/null) == "$sum" ]]; then ok "$conf"; return 1; fi
   act "write the rclone config $conf (root only)" || return 1
   (umask 077; mkdir -p "$dir") && chmod 700 "$dir"
@@ -81,7 +85,11 @@ rc_config() {
   {
     printf "[%s]\ntype = %s\n" "$name" "$backend"
     for kv in ${opts//,/ }; do printf "%s = %s\n" "${kv%%=*}" "${kv#*=}"; done
-    [[ -z $secret ]] || grep -vE "^\s*(\[|type *=)" "$src" || true
+    [[ -z $lines ]] || printf "%s\n" "$lines"
+    # rclone takes the last value of a key, so a key_exchange the options or LINES set is not left for the secret to undo, nor an ssh
+    # (an external ssh command, which would not use key_exchange at all)
+    skip="^\s*(\[|type *=)"; [[ " ${opts//,/ } " == *" key_exchange="* || $lines == *key_exchange* ]] && skip="^\s*(\[|type *=|key_exchange *=|ssh *=)"
+    [[ -z $secret ]] || grep -vE "$skip" "$src" || true
     if [[ -n $csrc ]]; then
       p=$(sed -n "s/^password *= *//p" "$csrc" | head -n 1); p2=$(sed -n "s/^password2 *= *//p" "$csrc" | head -n 1)
       printf "\n[%s-crypt]\ntype = crypt\nremote = %s:%s\nfilename_encryption = %s\ndirectory_name_encryption = %s\n" "$name" "$name" "$rpath" "$fnenc" "$([[ $fnenc == off ]] && echo false || echo true)"
@@ -184,12 +192,40 @@ t_rclone_mount() { local name=$1 backend=$2 rpath=$3 opts=$4 secret=$5 crypt=$6 
   fi
   if ((!APPLY)); then rc_mount_report "$unit" "$target" "$name ($backend) at $target"; return 0; fi
   rc_install || return 0
+  if [[ $backend == sftp && " ${opts//,/ } " == *" key_exchange="* ]] && ! rc_kex_known; then
+    conflict "$("$(rc_bin)" version 2>/dev/null | head -n 1) has no sftp key_exchange option (rclone 1.61 added it) and would ignore the key_exchange in the settings, connecting with classical key exchange: $name is not mounted. Install a newer rclone here (rclone selfupdate, or the package from rclone.org)"
+    return 0
+  fi
   rc=0; rc_config "$name" "$backend" "$opts" "$secret" "$crypt" "$csecret" "$fnenc" "$rpath" || rc=$?   # set -e: 1 and 2 are answers
   ((rc == 2)) && return 0
   if [[ -n $crypt ]]; then remote="$name-crypt:"; else remote="$name:$rpath"; fi
   rc_mount_unit "$unit" "$remote" "$target" "$conf" "$owner" "$cache" "$name ($backend$([[ -n $crypt ]] && echo ", encrypted")) at $target" "$([[ $rc == 0 ]] && echo 1 || echo 0)"
 }
 """
+
+
+def _check_sftp_kex(conn, opts: list, say) -> None:
+    """A remote of the user's own: rclone has its own SSH client, which StorageForge does not start, so the policy reaches it only through
+    the remote's key_exchange option. Under strict for its host (pqpolicy.decision_for), anything but post-quantum names there is
+    critical; with an allowance of classical key exchange, a missing one is a warning."""
+    from . import pqpolicy
+    kv = dict(o.split('=', 1) for o in opts if '=' in o)
+    host = kv.get('host', '')
+    d = pqpolicy.host_decision(conn, address=host) if host else {'mode': 'strict', 'until': None}
+    names = kv.get('key_exchange', '').split()
+    fix = ('Add key_exchange=mlkem768x25519-sha256 to the options (the post-quantum key exchange rclone\'s SSH client knows). It must be '
+           'in the options, where the plan shows it: a key_exchange or ssh line in the vault secret is then left out of the config. An '
+           'rclone before 1.61, which has no key_exchange and would ignore it, is refused on the host rather than connect classical, '
+           'as is one whose SSH client has no ML-KEM')
+    if d['mode'] == 'strict' and kv.get('ssh'):
+        say('crit', f'rclone sftp to {host or "its host"} runs an external ssh command (ssh=), which ignores key_exchange, and the policy for '
+                    f'it is strict: drop ssh= so rclone\'s own SSH client connects. {fix}')
+    elif d['mode'] == 'strict' and (not names or any(n not in pqpolicy.PQ_KEX for n in names)):
+        say('crit', f'rclone sftp to {host or "its host"} is not limited to post-quantum key exchange, and the policy for it is strict: '
+                    f'rclone has its own SSH client, which would use classical key exchange with no exception. {fix}')
+    elif d['mode'] != 'strict' and not names:
+        say('warn', f'rclone sftp to {host or "its host"} uses rclone\'s own SSH client, which may use classical key exchange (the policy '
+                    f'allows it to this host, and nothing records it). {fix}')
 
 
 def _check(conn, c, h, p, say):
@@ -213,9 +249,8 @@ def _check(conn, c, h, p, say):
         return
     if not p.get('secret') and p.get('backend') not in ('http', 'local', 'alias', 'union', 'combine'):
         say('warn', f'no vault secret: {p.get("backend")} usually needs a token, keys or a password (keep its rclone config lines in one secret)')
-    if p.get('backend') == 'sftp':     # rclone has its own SSH client: the policy (pqpolicy) cannot set it
-        say('warn', 'rclone sftp is outside the SSH key exchange policy: rclone has its own SSH client, which may use classical key exchange. '
-                    'Add key_exchange=mlkem768x25519-sha256 to the options where the rclone on the host knows that algorithm')
+    if p.get('backend') == 'sftp':
+        _check_sftp_kex(conn, opts, say)
     if p.get('backend') == 'drive':
         say('note', 'Google Drive takes your own OAuth client: rclone\'s shared one is being retired during 2026. The secret holds client_id, '
                     'client_secret and the token `rclone authorize "drive" "CLIENT_ID" "CLIENT_SECRET"` printed (docs/network-filesystems.md)')

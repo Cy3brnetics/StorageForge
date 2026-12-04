@@ -14,7 +14,7 @@ import re
 import shlex
 import time
 
-from . import __version__
+from . import __version__, pqpolicy
 from .hostconfig import CONFIG_PATH, REBUILT_MARK
 from .moves import host_slug
 from .scriptkit import CIFS_KERNEL, HELPERS, PACKAGES, REMOTE, comments, need_tuple, one_line
@@ -290,8 +290,9 @@ def _nfs_has_shares(files: dict) -> bool:
     return any((p == '/etc/exports' or p.startswith('/etc/exports.d/')) and re.search(r'^\s*[^#\s]', t, re.M) for p, t in files.items())
 
 
-def script(version: dict) -> str:
-    """The Bash script for a stored version: {'host', 'config_id', 'captured_at', 'body'}."""
+def script(version: dict, conn=None) -> str:
+    """The Bash script for a stored version: {'host', 'config_id', 'captured_at', 'body'}. conn: the database the SSH key exchange
+    policy is read from for --host (pqpolicy.shell_vars); None, every destination is strict."""
     b = version['body']
     name, at = version['host'], version.get('captured_at') or int(time.time())
     when = moment(at)
@@ -316,7 +317,10 @@ def script(version: dict) -> str:
         for d in drives:
             head.append(f'#   {d["uuid"]}  {d["fstype"]}  {d.get("label") or "-"}  {d.get("dev") or ""}  {d.get("model") or ""}  {d.get("serial") or ""}')
     out = [comments(head, ''), '', USAGE.replace('@@FILE@@', file_name), 'set -u']
-    body = (BODY.replace('@@REMOTE@@', REMOTE).replace('@@HELPERS@@', HELPERS).replace('@@PACKAGES@@', PACKAGES + CIFS_KERNEL)
+    if conn is not None:        # which hosts --host may reach with classical key exchange too
+        out.append(pqpolicy.shell_vars(conn).rstrip('\n'))
+    # --host runs before HELPERS: the key exchange functions it calls come with it
+    body = (BODY.replace('@@REMOTE@@', pqpolicy.SHELL_FN + REMOTE).replace('@@HELPERS@@', HELPERS).replace('@@PACKAGES@@', PACKAGES + CIFS_KERNEL)
             .replace('@@MARK@@', REBUILT_MARK).replace('@@WHEN@@', when).replace('@@NOTE@@', note).replace('@@NAME@@', re.sub(r'[^A-Za-z0-9._-]', '_', name)).replace('@@QNAME@@', _q(name)))
     out.append(body)
     out.append(f'LAYERED={int(bool(b.get("has_md") or b.get("has_lvm") or b.get("crypt")))}\n')

@@ -275,13 +275,20 @@ def _ssh(conn) -> list[dict]:
     o = pqpolicy.overview(conn)
     if o['policy'] == 'strict':
         out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'strict: ' + ', '.join(pqpolicy.PQ_KEX), 'hybrid',
-                       f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}). '
-                       'rclone\'s own sftp client cannot take the policy: the plan check says so where a job uses one.'))
+                       f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}).'))
     else:
         out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'prefer: post-quantum first, then classical', 'needs-action',
                        'Classical key exchange is allowed to every host that offers nothing else, and flagged.',
                        'Set the policy to strict (Admin → SSH key exchange, or storageforge-index crypto ssh-policy strict), with an exception for each '
                        'machine that cannot offer post-quantum key exchange yet.'))
+    out.append(row('ssh-kex-rclone', 'SSH', 'rclone sftp', 'rclone serve sftp: mlkem768x25519-sha256 with classical beside it', 'classical-no-pq',
+                   'rclone has its own SSH client, which the policy reaches through key_exchange: the client of an rclone share served as sftp '
+                   'takes the post-quantum names under strict (a client whose rclone is before 1.61, which ignores key_exchange, or has no post-quantum '
+                   'name is refused at deploy), and the plan check of an '
+                   'rclone mount to a remote of your own is critical under strict when its key_exchange is not post-quantum only. rclone serve '
+                   'sftp itself has no option to limit what it offers: anything outside StorageForge can still connect to it with classical key '
+                   'exchange, diffie-hellman-group14-sha1 included, so the share\'s clients field should name StorageForge\'s clients alone '
+                   '(it opens the port to them only).'))
     mine = o['controller']['pq']
     if mine:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh StorageForge starts here knows.'))
@@ -334,6 +341,7 @@ def _ssh(conn) -> list[dict]:
             if verdict == 'fail':
                 out.append(row(f'sshd:{name}', 'SSH', f'host {name}: its sshd', 'classical still offered', 'needs-action', why[0].upper() + why[1:] + '.',
                                'Stage the ssh-pq-kex step on it (upgrade OpenSSH first where it has no post-quantum key exchange).', host=name))
+    out += _installed(conn)
     no_pq = 'OpenSSH has no post-quantum signature algorithm yet, so every SSH key and certificate signs classically. The key exchange above is what protects recorded sessions.'
     keys = _counts(conn, "SELECT key_type, count(*) FROM ssh_keys WHERE key_type <> 'mldsa87' GROUP BY key_type")
     out.append(row('ssh-user-keys', 'SSH', 'SSH keys in the vault', 'Ed25519, RSA, ECDSA', 'classical-no-pq', f'{_plural(keys)}. {no_pq}'))
@@ -362,6 +370,27 @@ def _remote_tunnel(conn) -> list[dict]:
     for n, why in old:
         out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
                        'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
+
+
+def _installed(conn) -> list[dict]:
+    """What scripts installed on hosts still allow of classical key exchange with no allowance behind it now (pqallow), and the jobs
+    whose conf is from before the policy (jobs.stale_confs)."""
+    from . import jobs, pqallow
+    out = []
+    for g in pqallow.by_destination(conn):
+        title, text = pqallow.say(g)
+        dest = 'every host' if g['destination'] == '*' else g['destination']
+        out.append(row(f'ssh-kex-installed:{g["host"]}:{g["destination"]}', 'SSH', f'host {g["host"]}: installed scripts to {dest}',
+                       'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
+                       'Deploy each of them again: the job\'s plan, the task, the move plan, the share or the send. Or grant the destination an '
+                       'exception again, if it should go on.', host=g['host']))
+    old = jobs.stale_confs(conn)
+    if old:
+        names = ', '.join(j['id'] for j in old[:8]) + (' …' if len(old) > 8 else '')
+        out.append(row('ssh-kex-old-confs', 'SSH', 'Job confs from before the key exchange policy', 'post-quantum only (strict)', 'needs-action',
+                       f'{len(old)} job(s) were deployed before the post-quantum policy, and their confs say nothing of key exchange: {names}. '
+                       'storageforge-job runs them post-quantum only (strict), whatever an exception or the prefer policy says, and its run log '
+                       'says so.', 'Deploy their plans again, so each conf carries the key exchange decided for its hosts.'))
     return out
 
 
@@ -581,7 +610,9 @@ ACCOUNTED = {
     'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing'), 'ecdsa': 'toolbox-operator-signers',
                                      'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
-    'storageforge_index/rclone.py': {'x25519': 'ssh-kex-policy'},
+    'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/share_rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/steps_restoretest.py': {'x25519': 'ssh-kex-rclone'},    # the plan check of an rclone: repository
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
     'storageforge_index/rotation.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula'},

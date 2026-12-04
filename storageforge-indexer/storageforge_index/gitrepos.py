@@ -15,8 +15,10 @@ import shlex
 import threading
 import time
 
+from . import pqpolicy
 from .db import Conn
 from .scanner import _raw_names
+from .scriptkit import GIT_SSH_BODY
 from .stream import decode
 
 MAX_REPOS = 3000
@@ -301,6 +303,8 @@ if ! g rev-parse --git-dir >/dev/null 2>&1; then
   printf 'error\tnot a git repository\n'
   exit 0
 fi
+sc=$(g config --get core.sshCommand 2>/dev/null || true)
+[ -z "$sc" ] || echo "Notice: this repository sets core.sshCommand ($sc): StorageForge runs its own ssh instead, which takes the SSH key exchange policy"
 bare=$(g rev-parse --is-bare-repository 2>/dev/null)
 printf 'bare\t%s\n' "$bare"
 printf 'branch\t%s\n' "$(g symbolic-ref --short -q HEAD 2>/dev/null || g describe --tags --exact-match 2>/dev/null || g rev-parse --short HEAD 2>/dev/null)"
@@ -482,10 +486,24 @@ def repo_status(db, host_name: str, path: str, actor: str | None = None) -> dict
 
 # Runs as root through the signed runner, so the work happens as whoever owns the repository's config: its hooks, filters
 # and credentials can then do nothing that person could not do anyway, and new files keep their owner.
-_SYNC_BASH = r"""set -e
+# Every ssh git starts for a remote takes the key exchange the policy allows for the remote's host (pqpolicy: sf_kex_opt, and sf_kex_for
+# with the SF_KEX_PREFER the caller writes, since the remotes are known only on the host). GIT_SSH_COMMAND names a wrapper of the run's
+# own, which works the destination out of git's ssh arguments; it wins over the repository's or its owner's core.sshCommand and over
+# GIT_SSH on purpose, and the run says so when the repository sets one.
+_SYNC_BASH = pqpolicy.SHELL_FN + r"""set -e
 export GIT_TERMINAL_PROMPT=0
 export GIT_ASKPASS=
 export SSH_ASKPASS=
+sfssh=$(mktemp -d) || { echo "Error: could not make a temporary folder" >&2; exit 5; }
+trap 'rm -rf -- "$sfssh"' EXIT
+{
+  printf '#!/bin/bash\n# Written by a StorageForge git sync: ssh with the key exchange the policy allows for the remote it reaches\nset -u\n'
+  declare -f sf_kex_opt sf_kex_mode sf_kex_for
+  printf 'SF_KEX_PREFER=%q\n' "${SF_KEX_PREFER:-}"
+  cat <<'SFEOF'
+@GIT_SSH_BODY@SFEOF
+} >"$sfssh/ssh"
+chmod 755 "$sfssh" "$sfssh/ssh"
 cfg=$R/.git/config
 [ -e "$cfg" ] || cfg=$R/.git
 [ -e "$cfg" ] || cfg=$R/config
@@ -497,9 +515,10 @@ fi
 if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then
   command -v runuser >/dev/null 2>&1 || { echo "Error: runuser is needed to work as $owner" >&2; exit 4; }
   home=$(getent passwd "$owner" | cut -d: -f6)
-  g() { runuser -u "$owner" -- env HOME="$home" GIT_TERMINAL_PROMPT=0 timeout 60 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C "$R" "$@"; }
+  # runuser passes on only what env names: the wrapper with it
+  g() { runuser -u "$owner" -- env -u GIT_SSH HOME="$home" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$sfssh/ssh" GIT_SSH_VARIANT=ssh timeout 60 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C "$R" "$@"; }
 else
-  g() { timeout 60 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C "$R" "$@"; }
+  g() { env -u GIT_SSH GIT_SSH_COMMAND="$sfssh/ssh" GIT_SSH_VARIANT=ssh timeout 60 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C "$R" "$@"; }
 fi
 
 if ! g rev-parse --git-dir >/dev/null 2>&1; then
@@ -507,6 +526,8 @@ if ! g rev-parse --git-dir >/dev/null 2>&1; then
   exit 1
 fi
 
+sc=$(g config --get core.sshCommand 2>/dev/null || true)
+[ -z "$sc" ] || echo "Notice: this repository sets core.sshCommand ($sc): StorageForge runs its own ssh instead, which takes the SSH key exchange policy"
 bare=$(g rev-parse --is-bare-repository 2>/dev/null)
 remotes=$(g remote 2>/dev/null | tr '\n' ' ')
 
@@ -573,7 +594,7 @@ case "$ACT" in
     ;;
 esac
 echo "Done."
-"""
+""".replace('@GIT_SSH_BODY@', GIT_SSH_BODY)
 
 
 def repo_sync(db, host_name: str, path: str, action: str = 'sync', actor: str | None = None) -> dict:
@@ -593,7 +614,7 @@ def repo_sync(db, host_name: str, path: str, action: str = 'sync', actor: str | 
         _known_repo(conn, canonical_name, path)
         if not deploy.ready(conn, canonical_name):
             raise deploy.DeployError(f'{canonical_name} is not set up for deploys yet: syncing changes the host, so it needs deploy access')
-        script = f'R={_sh_path(path)}\nACT={shlex.quote(action)}\n' + _SYNC_BASH
+        script = f'R={_sh_path(path)}\nACT={shlex.quote(action)}\n' + pqpolicy.shell_vars(conn) + _SYNC_BASH
         run = deploy.run(db, canonical_name, script, kind='git_sync', ref=path[:200], mode='apply', actor=actor, timeout=300)
         ok = run['status'] in deploy.FINISHED
         out = run['output']

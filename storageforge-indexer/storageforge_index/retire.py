@@ -42,6 +42,7 @@ HOST_TABLES = (
     ('host_checks', 'host', None),
     ('toolbox_status', 'host', None),
     ('host_tls', 'host', None),                         # the key exchange its last report came with (pqtls.py)
+    ('pq_allowances', 'host', None),                    # what its installed scripts allowed of classical key exchange (pqallow.py)
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
 )
 # Tables that name a machine by (subject_type, subject) rather than a host column: retire removes the host's rows, as netdevice.remove

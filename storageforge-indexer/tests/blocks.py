@@ -276,6 +276,7 @@ MEDIUM = {
     'test_wave_fixsig.OneGrammar',          # every signature vector through Python, the agent (cargo), the hosts' bash and the pull script
     'test_wave_fixsig.SfnetSticky',         # bash running the sfnet-directory step and the pull script, with ssh-keygen and openssl
     'test_wave_fixsig.PreferredRunners',    # the real runner behind a stand-in ssh, with a stand-in openssl and the real one, per deploy
+    'test_wave_fixsshsites.RcloneSftp',     # the share's client in bash with the real rclone, against a real rclone serve sftp
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

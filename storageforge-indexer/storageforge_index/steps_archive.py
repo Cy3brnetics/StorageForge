@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import posixpath
 
-from . import changes, steps_storage
+from . import changes, pqpolicy, steps_storage
 from .changes import F
 from .db import Conn
 from .fsmap import SYSTEM_DIRS
@@ -53,8 +53,14 @@ def _resolve_worker(conn: Conn, task: dict) -> tuple[dict | None, str, int]:
 
 
 def _args_archive(conn: Conn, task: dict) -> list[str]:
-    _, login, port = _resolve_worker(conn, task)
-    return [login, str(port) if login else '']
+    wh, login, port = _resolve_worker(conn, task)
+    if not login:
+        return ['', '', '']
+    # the key exchange of the compression host, decided now for the host the task names (whatever login reaches it), with when a
+    # prefer ends: sf_kex_opt takes it as it is
+    raw = str((task.get('params') or {}).get('compress_host') or '').strip()
+    kex = pqpolicy.host_mode(conn, subject_type='host', subject=wh['name']) if wh else pqpolicy.host_mode(conn, address=raw)
+    return [login, str(port), kex]
 
 
 # Uses need, act, try, later, ok, conflict, info, human and t_trash from changes.py. Avoid apostrophes in bash text.
@@ -115,7 +121,7 @@ sf_check_tar_members() { # reads tar -tf lines on stdin -> 0 if every path is re
   "
 }
 
-t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5:-} comp_host_raw=${6:-} comp_login=${7:-} comp_port=${8:-22}
+t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5:-} comp_host_raw=${6:-} comp_login=${7:-} comp_port=${8:-22} comp_kex=${9:-strict}
   src=$(realpath -m -s -- "$src" 2>/dev/null) || { conflict "cannot work out the path $1"; return 0; }    # //proc is /proc
   case $src in
     /|/proc|/sys|/dev|/run) conflict "refusing to archive virtual or root filesystem $src"; return 0 ;;
@@ -143,7 +149,7 @@ t_archive() { local src=$1 dst=$2 codec=${3:-zstd-ultra} verify=${4-1} trash=${5
     [[ $codec == 7z-ultra ]] && { conflict "7z-ultra writes a seekable solid archive and cannot stream to remote compressor $comp_login; use zstd-ultra, xz-extreme or zstd-high"; return 0; }
     need tar tar || return 0
     tool=zstd; [[ $codec == xz-extreme ]] && tool=xz
-    kex=$(sf_kex_opt "$(sf_kex_for "$comp_login")") || { conflict "no post-quantum SSH key exchange to $comp_login from here"; return 0; }
+    kex=$(sf_kex_opt "$comp_kex") || { conflict "no post-quantum SSH key exchange to $comp_login from here"; return 0; }
     if ! ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${comp_port:-22}" "$comp_login" "command -v tar >/dev/null && command -v $tool >/dev/null" 2>/dev/null; then
       conflict "cannot reach remote compression host $comp_login over SSH or $tool/tar is not installed there"
       return 0
@@ -389,8 +395,9 @@ def _ansible_archive(t: dict, conn: Conn | None = None) -> dict:
     """The playbook runs t_archive itself, with the change script's t_trash and the helpers it calls, so it checks the archive
     (on the compression host, when there is one) before it writes the checksum and moves the source to the trash, as the
     plan's script does."""
-    more = _args_archive(conn, t) if conn is not None else ['', '']
-    return steps_storage.ansible_run(t, 't_archive', BASH, ('fs_top', 'trash_home', 't_trash'), more)
+    more = _args_archive(conn, t) if conn is not None else ['', '', '']
+    # through a compression host, t_archive starts ssh with sf_kex_opt: the playbook carries it, as a change plan does
+    return steps_storage.ansible_run(t, 't_archive', (pqpolicy.SHELL_FN if more[0] else '') + BASH, ('fs_top', 'trash_home', 't_trash'), more)
 
 
 def _ansible_extract(t: dict) -> dict:

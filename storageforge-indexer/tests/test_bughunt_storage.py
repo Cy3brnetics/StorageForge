@@ -159,7 +159,9 @@ class AnsibleExport(Stubs):
         with mock.patch.object(steps_archive, '_resolve_worker', return_value=(None, 'root@beefy', 2222)):
             cmd = changes._ansible_task(t, None, object())['ansible.builtin.shell']['cmd']
         self.assertIn('sf_remote_compress_cmd() {', cmd)
-        self.assertTrue(cmd.endswith(" root@beefy 2222\n"), cmd[-200:])
+        # the worker's key exchange comes last, decided when the export is written (no database here: strict)
+        self.assertTrue(cmd.endswith(" root@beefy 2222 strict\n"), cmd[-200:])
+        self.assertIn('sf_kex_opt() {', cmd)
 
     def test_network_steps_carry_their_helpers_and_refuse_a_rollback(self):
         if not Path('/sys/class/net/lo/mtu').exists():

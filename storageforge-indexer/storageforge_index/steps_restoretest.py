@@ -30,10 +30,10 @@ import posixpath
 import re
 import shlex
 
-from . import changes, toolbox
+from . import changes, pqpolicy, toolbox
 from .changes import F
 from .db import loads
-from .scriptkit import RELOAD_SYSTEMD
+from .scriptkit import KEX_RSH_FN, RELOAD_SYSTEMD
 
 ARGS = ('name', 'tool', 'repo', 'secret', 'source', 'scratch', 'sample', 'schedule')     # the job, when named, comes after (_args_of)
 TOOLS = ('restic', 'borg', 'kopia')
@@ -46,7 +46,7 @@ UNITS = '/etc/systemd/system'
 REPO = re.compile(r'[A-Za-z0-9_./][A-Za-z0-9_.:/@+=~-]{0,299}')
 JOB = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')       # a job id, as storageforge-job allows it
 
-BASH = r"""
+BASH = KEX_RSH_FN + r"""
 # ── restore tests (steps_restoretest.py) ─
 rt_done() { # verdict message: the line the adapter reads, and the scratch folder removed
   local line
@@ -56,9 +56,10 @@ rt_done() { # verdict message: the line the adapter reads, and the scratch folde
   if [[ $1 == ok ]]; then ok "restore test $RT_NAME: $2"; else conflict "restore test $RT_NAME FAILED: $2"; fi
   return 0
 }
-rt_restore_test() { # name tool repo keyfile source scratch sample [job]: restore the latest snapshot of source, compare SHA-256, record the result
+rt_restore_test() { # name tool repo keyfile source scratch sample [job] [kex]: restore the latest snapshot of source, compare SHA-256, record the result
+  # kex: for a repository reached over SSH, the mode StorageForge decided for its host when it wrote this (strict, prefer, prefer@UNTIL)
   RT_NAME=$1 RT_TOOL=$2 RT_SCRATCH=$6 RT_WORK= RT_COMPARED=0 RT_BAD=0 RT_ABSENT=0
-  local repo=$3 key=$4 source=${5%/} sample=${7:-200} job=${8:-} snap= se rc=0 out f got want archive line bad= kc kw=()
+  local repo=$3 key=$4 source=${5%/} sample=${7:-200} job=${8:-} snap= se rc=0 out f got want archive line bad= kc kw=() kex= ro=() rsh=
   [[ $sample =~ ^[0-9]+$ ]] && ((sample > 0)) || sample=200
   command -v "$RT_TOOL" >/dev/null || { rt_done failed "$RT_TOOL is not installed here"; return 0; }
   if [[ -n $job ]]; then
@@ -67,6 +68,10 @@ rt_restore_test() { # name tool repo keyfile source scratch sample [job]: restor
     [[ -r $key ]] || { rt_done failed "the repository key is not on this host"; return 0; }
   fi
   [[ -d $source ]] || { rt_done failed "$source is not a folder here, and it is what the restore is compared with"; return 0; }
+  if [[ -n ${9:-} && -z $job ]]; then    # restic sftp.args and Borg BORG_RSH: the ssh they start takes the policy key exchange
+    kex=$(sf_kex_opt "$9") || { rt_done failed "no post-quantum SSH key exchange to the repository from here"; return 0; }
+    ro=(-o "sftp.args=$kex") rsh=$(sf_kex_rsh "$9")
+  fi
   # a folder that is there is not ours to chmod: only the sf-restore-XXXXXX folder inside it is made private
   [[ -d $RT_SCRATCH ]] || install -d -m 0700 -- "$RT_SCRATCH" || { rt_done failed "could not make $RT_SCRATCH"; return 0; }
   RT_WORK=$(mktemp -d "$RT_SCRATCH/sf-restore-XXXXXX") || { RT_WORK=; rt_done failed "could not make a scratch folder in $RT_SCRATCH"; return 0; }
@@ -77,15 +82,15 @@ rt_restore_test() { # name tool repo keyfile source scratch sample [job]: restor
   else
   case $RT_TOOL in
     restic)
-      snap=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic snapshots --json --latest 1 --path "$source" 2>/dev/null | grep -o "\"time\":\"[^\"]*\"" | tail -n 1 | cut -d\" -f4) || true
+      snap=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic ${ro[@]+"${ro[@]}"} snapshots --json --latest 1 --path "$source" 2>/dev/null | grep -o "\"time\":\"[^\"]*\"" | tail -n 1 | cut -d\" -f4) || true
       [[ -n $snap ]] || { rt_done failed "no snapshot of $source in the repository, or the repository cannot be read"; return 0; }
-      out=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic restore latest --path "$source" --target "$RT_WORK" 2>&1) || rc=$?
+      out=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic ${ro[@]+"${ro[@]}"} restore latest --path "$source" --target "$RT_WORK" 2>&1) || rc=$?
       ;;
     borg)
-      line=$(BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" borg list --last 1 --format "{archive}{TAB}{time}{NL}" 2>/dev/null | tail -n 1) || true
+      line=$(BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" BORG_RSH=${rsh:-ssh} borg list --last 1 --format "{archive}{TAB}{time}{NL}" 2>/dev/null | tail -n 1) || true
       IFS=$'\t' read -r archive snap <<<"$line"
       [[ -n $archive && -n $snap ]] || { rt_done failed "no archive in the repository, or the repository cannot be read"; return 0; }
-      out=$(cd "$RT_WORK" && BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" borg extract "::$archive" "${source#/}" 2>&1) || rc=$?
+      out=$(cd "$RT_WORK" && BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" BORG_RSH=${rsh:-ssh} borg extract "::$archive" "${source#/}" 2>&1) || rc=$?
       ;;
     kopia)   # a folder repository, connected with a config file of this run, inside the scratch folder; the key in its environment only
       kc=$RT_WORK/.sf-kopia
@@ -116,7 +121,7 @@ rt_restore_test() { # name tool repo keyfile source scratch sample [job]: restor
   if ((!RT_COMPARED)); then rt_done failed "nothing to compare: no file of $source older than the snapshot is in the restore"; return 0; fi
   rt_done ok "$RT_COMPARED files compared, their SHA-256 match$( ((RT_ABSENT)) && echo "; $RT_ABSENT older files are not in the backup (an exclude rule?)")"
 }
-rt_schedule() { # name tool repo keyfile source scratch sample schedule [job]: a script of the same function and a timer, or none
+rt_schedule() { # name tool repo keyfile source scratch sample schedule [job] [kex]: a script of the same function and a timer, or none
   local name=$1 schedule=$8 script=@RTLIB@/restore-test-$1.sh unit=@UNITS@/sf-restore-test-$1 new changed=0 p=${PROBLEMS:-0}
   if [[ $schedule == none ]]; then
     if [[ -e $unit.timer ]] && act "remove the timer of restore test $name"; then
@@ -136,8 +141,10 @@ APPLY=1 PROBLEMS=0
 ok() { echo "ok: $*"; }; info() { echo "info: $*"; }; conflict() { echo "conflict: $*"; PROBLEMS=$((PROBLEMS + 1)); }
 RTEOF
     declare -f rt_done rt_restore_test
+    [[ -z ${10:-} ]] || declare -f sf_kex_opt sf_kex_mode sf_kex_rsh    # the timer works the key exchange out at each run (a prefer ends at its until)
     printf "rt_restore_test %q %q %q %q %q %q %q" "$1" "$2" "$3" "$4" "$5" "$6" "$7"
-    [[ -n ${9:-} ]] && printf " %q" "$9"
+    [[ -n ${9:-} || -n ${10:-} ]] && printf " %q" "${9:-}"
+    [[ -n ${10:-} ]] && printf " %q" "${10}"
     printf "\nexit \$((PROBLEMS > 0))\n"
   } >"$new"
   if [[ -f $script ]] && cmp -s "$new" "$script"; then ok "$script is the restore test this plan makes"
@@ -161,7 +168,7 @@ RTEOF
   fi
   return 0
 }
-t_restore_test() { local name=$1 tool=$2 repo=$3 secret=$4 source=$5 scratch=$6 sample=${7:-200} schedule=${8:-none} job=${9:-} d=/run/storageforge/secrets key tmp
+t_restore_test() { local name=$1 tool=$2 repo=$3 secret=$4 source=$5 scratch=$6 sample=${7:-200} schedule=${8:-none} job=${9:-} kex=${10:-} d=/run/storageforge/secrets key tmp
   ((EUID != 0)) && d=${SF_SECRET_DIR:-$d}
   key=@RTDIR@/$name.key
   if ((!APPLY)); then
@@ -189,8 +196,8 @@ t_restore_test() { local name=$1 tool=$2 repo=$3 secret=$4 source=$5 scratch=$6 
   elif [[ ! -r $key ]]; then conflict "the secret $secret is not on this host: apply this plan from StorageForge, which brings it on the runner stdin"; return 0; fi
   if [[ -n $job ]]; then act "restore test $name: $source from backup job $job" || return 0
   else act "restore test $name: $source from $repo" || return 0; fi
-  rt_restore_test "$name" "$tool" "$repo" "$key" "$source" "$scratch" "$sample" "$job"
-  rt_schedule "$name" "$tool" "$repo" "$key" "$source" "$scratch" "$sample" "$schedule" "$job"
+  rt_restore_test "$name" "$tool" "$repo" "$key" "$source" "$scratch" "$sample" "$job" "$kex"
+  rt_schedule "$name" "$tool" "$repo" "$key" "$source" "$scratch" "$sample" "$schedule" "$job" "$kex"
 }
 """.replace('@RTDIR@', RT_DIR).replace('@RTLIB@', RT_LIB).replace('@UNITS@', UNITS)
 
@@ -241,6 +248,14 @@ def _check(conn, c, h, p, say):
         say('crit', 'the repository is a folder or a restic or Borg repository address, with no space or quote')
     elif p.get('tool') == 'kopia' and not (p.get('repo') or '').startswith('/'):
         say('crit', 'a Kopia repository named here is a folder: for one in a storage service or on another host, test the backup job that writes it')
+    elif ssh_host(p.get('tool') or '', p.get('repo') or ''):
+        host = ssh_host(p['tool'], p['repo'])
+        mode = pqpolicy.host_decision(conn, address=host)['mode']
+        say('note', f'the repository is reached over SSH at {host}: its ssh takes the key exchange the policy allows for it ('
+                    + ('post-quantum only' if mode == 'strict' else 'post-quantum first, then classical') + '), decided when the plan is written')
+    elif (p.get('repo') or '').startswith('rclone:'):
+        say('warn', 'an rclone: repository goes through rclone, whose own SSH client is outside the SSH key exchange policy for an sftp remote: '
+                    'set key_exchange=mlkem768x25519-sha256 in that remote, or test the backup job that writes it')
     for what in ('source', 'scratch'):
         path = p.get(what) or ''
         if not path.startswith('/') or posixpath.normpath(path) != path.rstrip('/') or any(ch in path for ch in '\n\t\0'):
@@ -279,9 +294,30 @@ def _validate(p: dict, where: str):
             raise ValueError(f'{where}: {label} is required')
 
 
+def ssh_host(tool: str, repo: str) -> str | None:
+    """The host a repository is reached at over SSH (restic sftp:, Borg ssh:// and user@host:path), or None."""
+    m = (re.match(r'sftp:(?://)?(?:[^@/]+@)?(\[[^\]]+\]|[^:/@]+)', repo) if tool == 'restic'
+         else re.match(r'ssh://(?:[^@/]+@)?(\[[^\]]+\]|[^:/@]+)', repo) or re.match(r'(?:[^@/:]+@)?(\[[^\]]+\]|[^:/@]+):', repo)
+         if tool == 'borg' else None)
+    return m.group(1).strip('[]') if m else None
+
+
 def _args_of(conn, t) -> list[str]:
-    """The job, after the other words, only when the test names one: a test saved before the field gets the same call as before."""
-    return [t['params']['job']] if t['params'].get('job') else []
+    """The job, after the other words, only when the test names one: a test saved before the field gets the same call as before. For a
+    repository reached over SSH, then the key exchange of its host, decided now (pqpolicy), with when a prefer ends; what a scheduled
+    test allows of classical key exchange is recorded (pqallow)."""
+    p = t['params']
+    if p.get('job'):
+        return [p['job']]
+    host = ssh_host(p.get('tool') or '', p.get('repo') or '')
+    if not host:
+        return []
+    from . import pqallow
+    d = pqpolicy.host_decision(conn, address=host)
+    if t.get('host') and p.get('name'):
+        keep = d['mode'] == 'prefer' and p.get('schedule') not in (None, '', 'none')
+        pqallow.record(conn, 'restore-test', p['name'], t['host'], [('address', host, d['until'])] if keep else [])
+    return ['', pqpolicy.mode_word(d['mode'], d['until'])]
 
 
 def _title(p) -> str:
@@ -294,8 +330,11 @@ def _ansible(t, conn=None):
     p = t['params']
     head = ('APPLY=1; ok() { echo "ok: $*"; }; missing() { echo "missing: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { echo "$*"; }\n'
             'later() { conflict "$*"; }; act() { echo "changed: $*"; }; try() { "$@" || { conflict "failed: $*"; return 1; }; }; durable() { sync; }\n')
-    words = changes.words_of(p, ARGS) + _args_of(conn, t)
-    return changes.shell_task(t, head + RELOAD_SYSTEMD + BASH + '\nt_restore_test ' + ' '.join(q(w) for w in words) + '\n')
+    extra = _args_of(conn, t)
+    words = changes.words_of(p, ARGS) + extra
+    # a repository over SSH: its ssh takes sf_kex_opt, which the playbook then carries, as a change plan does
+    return changes.shell_task(t, head + RELOAD_SYSTEMD + (pqpolicy.SHELL_FN if len(extra) > 1 else '') + BASH
+                              + '\nt_restore_test ' + ' '.join(q(w) for w in words) + '\n')
 
 
 def for_job(conn, jid: str, values: dict, actor: str) -> dict:

@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import re
 
-from . import netshares, rclone
+from . import netshares, pqpolicy, rclone
 from .netshares import Driver, Field
 
 SERVE_AS = ('webdav', 'sftp', 's3', 'http')
+# The post-quantum SSH key exchange Go's SSH (golang.org/x/crypto/ssh), and so rclone, knows, in the policy's order
+RC_PQ_KEX = tuple(k for k in pqpolicy.PQ_KEX if k in ('mlkem768x25519-sha256',))
 BACKEND_OF = {'webdav': 'webdav', 'sftp': 'sftp', 's3': 's3', 'http': 'http'}
 NAME = rclone.NAME
 SAFE_PATH = re.compile(r'/[A-Za-z0-9_./+@: -]*')
@@ -125,7 +127,7 @@ Type=simple"
   rcs_drop_files "${keep[@]}"
 }
 client_rclone() {
-  local i=$1 t=${C_TARGET[$1]} as port secret cache unit rn conf backend opts rc=0 changed=0 re_n="^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$"
+  local i=$1 t=${C_TARGET[$1]} as port secret cache unit rn conf backend opts lines= mode= rc=0 changed=0 re_n="^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$"
   as=$(par serve_as "${C_PARAM[$i]}"); port=$(par port "${C_PARAM[$i]}"); secret=$(par secret "${C_PARAM[$i]}"); cache=$(par cache "${C_PARAM[$i]}")
   unit=$(share_unit "$t").service; rn=$(rcs_client_name "$i"); conf=$RCLONE_DIR/$rn.conf
   section "mount ${C_SOURCE[$i]} at $t (rclone, $as)"
@@ -135,7 +137,13 @@ client_rclone() {
   case $as in
     webdav) backend=webdav; opts="url=http://$SERVER_ADDR:$port,vendor=other" ;;
     http) backend=http; opts="url=http://$SERVER_ADDR:$port" ;;
-    sftp) backend=sftp; opts="host=$SERVER_ADDR,port=$port" ;;
+    sftp) backend=sftp; opts="host=$SERVER_ADDR,port=$port"
+      # rclone has its own SSH client: the policy reaches it through key_exchange, decided by StorageForge for the server when it wrote
+      # this script. A config cannot look at a clock, so a prefer that ends is worked out now (sf_kex_mode), and a later end reaches
+      # the client only with a new deploy (the controller records it and shows it once it lapses)
+      mode=$(par kex "${C_PARAM[$i]}"); [[ -n $mode ]] || mode=$(sf_kex_for "$SERVER_ADDR")
+      mode=$(sf_kex_mode "$mode")
+      lines="key_exchange = @RC_PQ@"; [[ $mode == prefer ]] && lines+=" @RC_CLASSICAL@" ;;
     s3) backend=s3; opts="provider=Other,endpoint=http://$SERVER_ADDR:$port,env_auth=false" ;;
   esac
   if ((!APPLY)); then
@@ -145,10 +153,29 @@ client_rclone() {
     return 0
   fi
   rc_install || return 0
-  rc_config "$rn" "$backend" "$opts" "$secret" "" "" standard "" || rc=$?   # set -e: 1 and 2 are answers
+  rc_config "$rn" "$backend" "$opts" "$secret" "" "" standard "" "$lines" || rc=$?   # set -e: 1 and 2 are answers
   ((rc == 2)) && return 0
   [[ $rc == 0 ]] && changed=1
+  if [[ $as == sftp && $mode == strict ]]; then rcs_kex_ok "$conf" "$rn" || return 0; fi
   rc_mount_unit "$unit" "$rn:" "$t" "$conf" root "${cache:-writes}" "${C_NAME[$i]} of $SERVER ($as) at $t" "$changed"
+}
+rcs_kex_ok() { # CONF REMOTE -> 1 when this rclone, or the server, has no post-quantum key exchange (said why); 0 otherwise, also when the
+  # server cannot be reached now: the mount then fails by itself, as its key_exchange holds post-quantum names only. rclone drops the
+  # names its SSH client does not know, and with none left it offers nothing, which "we offered" shows
+  local out ver
+  ver=$("$(rc_bin)" version 2>/dev/null | head -n 1)
+  if ! rc_kex_known; then
+    conflict "${ver:-this rclone} has no sftp key_exchange option (rclone 1.61 added it) and would ignore the post-quantum names in its config, connecting with classical key exchange, and the policy is strict for $SERVER: the mount is refused. Install a newer rclone here (rclone selfupdate, or the package from rclone.org), or give $SERVER an ssh-kex exception"
+    return 1
+  fi
+  out=$(timeout 40 "$(rc_bin)" lsf --config "$1" "$2:" --max-depth 1 --low-level-retries 1 --retries 1 2>&1 >/dev/null) && return 0
+  [[ $out == *"no common algorithm for key exchange"* ]] || return 0
+  if [[ $out != *"we offered: ["*"@RC_PQ_FIRST@"* ]]; then
+    conflict "${ver:-this rclone} has no post-quantum SSH key exchange (@RC_PQ@), and the policy is strict for $SERVER: the mount is refused rather than use classical key exchange. Install a newer rclone here (rclone selfupdate, or the package from rclone.org), or give $SERVER an ssh-kex exception"
+  else
+    conflict "the rclone serve sftp on $SERVER offers no post-quantum SSH key exchange, and the policy is strict for it: the mount is refused. Install a newer rclone on $SERVER, or give it an ssh-kex exception"
+  fi
+  return 1
 }
 cleanup_rclone() { # the remote configs of mounts of this server that the design no longer has (their units go with driver_units_cleanup)
   local i f base nm keep=" " pre
@@ -163,10 +190,16 @@ cleanup_rclone() { # the remote configs of mounts of this server that the design
   done
   return 0
 }
-"""
+""".replace('@RC_PQ_FIRST@', RC_PQ_KEX[0]).replace('@RC_PQ@', ' '.join(RC_PQ_KEX)).replace('@RC_CLASSICAL@', ' '.join(pqpolicy.CLASSICAL_KEX))
 
 
 class RcloneServe(Driver):
+    kex_clock = False       # a client's rclone config cannot end a prefer by itself: pqallow shows it once its basis is gone
+
+    def ssh_kex(self, e: dict) -> bool:
+        """Served as sftp, a client reaches the server over SSH: shares.script writes the key exchange decided for the server (kex)."""
+        return self.st(e)['serve_as'] == 'sftp'
+
     def normalize(self, s: dict) -> dict:
         out = netshares.clean(self.fields, s)
         if out.get('remote_path') and not rclone.REMOTE_PATH.fullmatch(out['remote_path']):
@@ -221,8 +254,16 @@ class RcloneServe(Driver):
         if s['serve_as'] in ('webdav', 'http', 's3'):
             say('warn', f'{s["serve_as"]} is plain HTTP here: the password crosses the network in the clear (basic auth). Keep it on a trusted LAN or put a TLS proxy or Tailscale in front')
         else:
-            say('note', 'sftp is encrypted, but the client does not pin the server host key (rclone only checks one when a known hosts file is set), '
-                        'and its key exchange is rclone\'s own, outside the SSH key exchange policy')
+            say('note', 'sftp is encrypted, but the client does not pin the server host key (rclone only checks one when a known hosts file is set)')
+            d = pqpolicy.host_decision(conn, subject_type='host', subject=srv['name'])
+            if d['mode'] == 'strict':
+                say('note', f'clients mount with key_exchange = {" ".join(RC_PQ_KEX)} only (the policy is strict for {srv["name"]}): a client '
+                            'whose rclone has no post-quantum key exchange is refused at deploy, which names its version. rclone serve sftp '
+                            'itself cannot be limited, and still offers classical key exchange to anything outside StorageForge')
+            else:
+                say('warn', f'the policy allows classical key exchange to {srv["name"]}, so clients mount with classical key exchange after the '
+                            'post-quantum one' + (', until the exception ends: a client cannot end it by itself, so deploy the share again '
+                                                  'then (the crypto inventory says when)' if d['until'] else ''))
         if not (e.get('clients') or '').strip():
             say('warn', 'no clients named: the port is opened to anyone who can reach this host')
         try:

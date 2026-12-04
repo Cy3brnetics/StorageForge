@@ -51,7 +51,7 @@ def _script_for(conn, t) -> str:
     except LookupError:
         return ''
     also = [x for x in (t['params'].get('also') or '').split(',') if x]
-    return pkglist.script(pk, pk['host'], pk.get('collected_at') or '', also=also) if pk else ''
+    return pkglist.script(pk, pk['host'], pk.get('collected_at') or '', also=also, conn=conn) if pk else ''
 
 
 def _args(conn, t) -> list[str]:

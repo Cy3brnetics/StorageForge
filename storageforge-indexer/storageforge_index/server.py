@@ -2930,7 +2930,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not v:
             return jsonify(error=f'nothing captured for {host}: scan it first'), 404
         core.audit(conn(), actor(), 'hostconfig.script', 'ok', v['host'], {'version': v['config_id']})
-        return download(site.stamp(conn(), reinstall.script(v)).encode('utf-8', 'surrogateescape'), f'reinstall-{moves.host_slug(v["host"])}.sh')
+        return download(site.stamp(conn(), reinstall.script(v, conn())).encode('utf-8', 'surrogateescape'), f'reinstall-{moves.host_slug(v["host"])}.sh')
 
     @web.get('/api/hostconfigs/packages')
     @login_required

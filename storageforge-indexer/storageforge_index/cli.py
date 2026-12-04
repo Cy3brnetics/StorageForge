@@ -815,7 +815,7 @@ def cmd_config(args) -> int:
             print(f'using version {v["config_id"]}, from before the reinstall: version {v["instead_of"]["config_id"]} is a scan of '
                   'the new install. --id picks another', file=sys.stderr)
         from . import site
-        text = site.stamp(conn, reinstall.script(v))
+        text = site.stamp(conn, reinstall.script(v, conn))
         if args.output:
             Path(args.output).write_text(text, errors='surrogateescape')
             os.chmod(args.output, 0o755)

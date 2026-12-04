@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import site
-from . import backadopt, backtakeover, backupjobs, backuptools, deploy, moves, pqpolicy, secretstore, snapjobs
+from . import backadopt, backtakeover, backupjobs, backuptools, deploy, errlog, moves, pqpolicy, secretstore, snapjobs
 from .confirm import jsonl_dicts
 from .db import Conn
 from .jobscript import JOB_SCRIPT
@@ -119,10 +119,12 @@ def period(schedule: str | None) -> int:
 
 
 # ── plan steps → job specs ──────────────────────────────────────────
-def specs(conn: Conn, plan: dict) -> list[dict]:
-    """Every step of a saved plan as a job, with the hosts and paths resolved from the index."""
+def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
+    """Every step of a saved plan as a job, with the hosts and paths resolved from the index. chk: the plan's check, when the caller
+    has just made it (moves.check, for other_job_items), so the index is not compared twice; made here when its steps are not these."""
     norm = moves.normalize(plan)
-    chk = moves.check(conn, norm)
+    if chk is None or [c.get('id') for c in chk.get('steps') or []] != [s['id'] for s in norm['steps']]:
+        chk = moves.check(conn, norm, others=False)
     hs = moves.hosts(conn)
     paused = {r[0] for r in conn.all('SELECT job_id FROM jobs WHERE paused = 1')}
     out = []
@@ -182,16 +184,82 @@ def specs(conn: Conn, plan: dict) -> list[dict]:
             'hostkey': pinned_key(sh) if sh['name'] != dh['name'] else '',
         })
     for x in out:          # the key exchange each destination may use, decided now: the conf carries it to storageforge-job (SRC_KEX...)
-        x['src_kex'] = pqpolicy.script_mode(conn, 'host', x['source']) if not x['local'] else 'strict'
-        if x.get('compressor'):
-            x['comp_kex'] = pqpolicy.script_mode(conn, 'host', x['compressor'])
-        if x.get('repo_server'):
-            x['repo_kex'] = x['backup']['repo_kex'] = pqpolicy.script_mode(conn, 'host', x['repo_server'])
+        decide_kex(conn, x)
     retains = [x['id'] for x in out if x.get('retain_of')]
     for x in out:
         if not x.get('retain_of') and x['id'] in retains:
             raise ValueError(f'step {x["step"]}: its job would be {x["id"]}, the retention job of another backup step: give the step another id')
     return out
+
+
+# A job's conf names each host its ssh reaches with the mode decided for it and when a prefer ends: (conf line, spec field, spec host field)
+KEX_FIELDS = (('SRC_KEX', 'src_kex', 'source'), ('COMP_KEX', 'comp_kex', 'compressor'), ('REPO_KEX', 'repo_kex', 'repo_server'))
+
+
+def decide_kex(conn: Conn, x: dict) -> dict:
+    """The key exchange of each host a job's ssh reaches, decided now (pqpolicy.host_decision): src_kex, comp_kex and repo_kex, each with
+    its _until (when a prefer ends; None when it does not). A host the job does not reach is strict. kex_conf marks a spec whose conf
+    carries them all, so a job deployed before is told apart (stale_confs)."""
+    for _, f, who in KEX_FIELDS:
+        host = x.get(who)
+        d = pqpolicy.host_decision(conn, subject_type='host', subject=host) if host and not (f == 'src_kex' and x.get('local')) else {}
+        x[f] = 'prefer' if d.get('mode') == 'prefer' else 'strict'
+        x[f + '_until'] = d.get('until') if x[f] == 'prefer' else None
+    if x.get('backup') is not None:
+        x['backup']['repo_kex'] = x['repo_kex']
+    x['kex_conf'] = 1
+    return x
+
+
+def kex_destinations(spec: dict) -> list[tuple[str, str, int | None]]:
+    """What a job's conf allows classical key exchange to: ('host', name, until) for each host it reaches in prefer mode."""
+    return [('host', spec[who], spec.get(f + '_until')) for _, f, who in KEX_FIELDS if spec.get(f) == 'prefer' and spec.get(who)]
+
+
+def other_jobs(conn: Conn, host: str, exclude=(), plan_id=None, report_url: str | None = None) -> list[dict]:
+    """The active jobs that run on host and are not deployed by this plan, for a plan that writes storageforge-job there: the new script
+    reads every conf on the host, so each is written again from its stored spec with the key exchange decided now, and none goes strict
+    or classical by surprise. Each is {'spec' (re-decided), 'conf'} or, when the stored spec cannot make a conf (a spec from an older
+    version missing a field the conf needs, or one that no longer reads), {'spec', 'error'}: that job runs strict until its own plan is
+    deployed again. Imported jobs are the host's own and have no conf of StorageForge's."""
+    out = []
+    try:
+        rows = conn.all('SELECT job_id, plan_id, spec_json FROM jobs WHERE runner_host = :h AND removed_at IS NULL ORDER BY job_id', {'h': host})
+    except Exception:
+        return []
+    for jid, pid, spec_json in rows:
+        if jid in exclude or (plan_id is not None and pid == plan_id):
+            continue
+        try:
+            spec = json.loads(spec_json or '{}')
+        except ValueError:
+            spec = None
+        if isinstance(spec, dict) and (spec.get('imported') or spec.get('missing')):
+            continue
+        if not isinstance(spec, dict) or spec.get('id') != jid:
+            out.append({'spec': {'id': jid, 'plan_id': pid, 'name': jid}, 'error': 'its stored spec does not read'})
+            continue
+        spec = decide_kex(conn, dict(spec, backup=dict(spec['backup']) if isinstance(spec.get('backup'), dict) else spec.get('backup')))
+        try:
+            out.append({'spec': spec, 'conf': conf_text(spec, report_url)})
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            out.append({'spec': spec, 'error': f'its stored spec lacks what a conf needs ({type(exc).__name__}: {str(exc)[:80]})'})
+    return out
+
+
+def _other_jobs_section(others: list[dict]) -> str:
+    q = shlex.quote
+    if not others:
+        return ''
+    parts = ['section "the other jobs here: their confs again, with the key exchange decided now"\n']
+    for o in others:
+        s = o['spec']
+        if 'conf' in o:
+            parts.append(f'info {q("job " + s["id"] + " (plan " + str(s.get("plan_id")) + "): " + str(s.get("name") or ""))}\n')
+            parts.append(_heredoc(f'other_conf {q("/etc/storageforge/jobs/" + s["id"] + ".conf")}', o['conf']))
+        else:
+            parts.append(f'info {q("job " + s["id"] + ": " + o["error"] + ", so its conf stays as it is and it runs post-quantum only (strict) until its plan is deployed again")}\n')
+    return ''.join(parts)
 
 
 def _repo_addr(host: dict) -> str:
@@ -299,8 +367,11 @@ def conf_text(spec: dict, report_url: str | None) -> str:
          'DEDUP_MIN': str((spec.get('dedup_min_kb') or 1024) * 1024), 'HASH': spec.get('hash') or 'sha256',
          'TRANSPORT': spec.get('transport') or 'rsync', 'PREFLIGHT': '1' if spec.get('preflight') else '0',
          'INDEXED_BYTES': str(spec.get('source_bytes') or 0), 'RESERVE_GB': str(spec.get('reserve_gb', 1))}
-    # the key exchange each destination may use (pqpolicy): only a prefer is written, as storageforge-job takes strict when a line is missing
-    v.update({k: 'prefer' for k, f in (('SRC_KEX', 'src_kex'), ('COMP_KEX', 'comp_kex'), ('REPO_KEX', 'repo_kex')) if spec.get(f) == 'prefer'})
+    # the key exchange each destination may use (pqpolicy), strict ones too, and when a prefer ends (storageforge-job checks it on the
+    # host's clock): a conf with none of these lines is from before the policy, which storageforge-job runs strict and says so
+    for k, f, _ in KEX_FIELDS:
+        v[k] = 'prefer' if spec.get(f) == 'prefer' else 'strict'
+        v[k + '_UNTIL'] = str(int(spec[f + '_until'])) if v[k] == 'prefer' and spec.get(f + '_until') is not None else ''
     routes = [f'{r["via"]}|{r["address"]}|{r["iface"] or ""}' for r in spec.get('routes') or []] if not spec['local'] or spec.get('repo_server') else []
     return ('# StorageForge job: written by deploys, replaced by the next one\n'
             + ''.join(f'{k}={q(val)}\n' for k, val in v.items())
@@ -420,6 +491,18 @@ want_file() { # path mode, content on stdin -> ok | would write | written
     if [[ -e $p && $p != "$SELF_BIN" ]] && command -v diff >/dev/null; then diff -u "$p" "$tmp" | sed -n '3,40p' | sed 's/^/            /'; fi
   fi
   rm -f "$tmp"
+}
+other_conf() { # path, content on stdin: the job conf of another plan, written as want_file writes it but left out of the job records
+  # of this plan. The records of the plan that owns it name it as it was: once it holds what this signed run brought, they take its new
+  # sum, as that is no change by hand (and it never lands in the records of this plan, which would call it removed by hand once its own
+  # plan drops it). No apostrophes here: the scripts are checked for values that could end a quoted word
+  local p=$1 n=${#WANT[@]} tmp sum f; tmp=$(mktemp); cat >"$tmp"
+  want_file "$p" 0644 <"$tmp"; WANT=("${WANT[@]:0:n}")
+  if ((APPLY)) && cmp -s "$tmp" "$p"; then
+    sum=$(sha256sum "$p" | cut -d" " -f1)
+    for f in "$MANAGED"/jobs-*.sha256; do [[ -e $f ]] && sed -i "s|^[0-9a-f]\{64\}  $p\$|$sum  $p|" "$f"; done
+  fi
+  rm -f "$tmp"; return 0
 }
 secret_file() { # path, content on stdin (apply only)
   local p=$1 tmp; tmp=$(mktemp); cat >"$tmp"; WANT+=("$p")
@@ -588,11 +671,12 @@ def _heredoc(cmd: str, body: str) -> str:
 
 def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: list[dict], report_url: str | None,
                 secrets_: dict | None = None, compressor_specs: list[dict] | None = None, backups: bool = False,
-                repo_specs: list[dict] | None = None) -> str:
+                repo_specs: list[dict] | None = None, others: list[dict] | None = None) -> str:
     """The deploy script for one host and one plan. secrets_ (apply only): {job id: {'key': private, 'pub': public,
     'token': token, ...}}. backups: the plan has or had a backup job, so a removed one's key file goes with it. A backup job's
     repository key is not in secrets_: it comes on stdin, after the signed request (deploy_items). repo_specs: the backup jobs whose
-    repository this host holds (BK-08): their serve confs and their keys' lines, nothing else of theirs."""
+    repository this host holds (BK-08): their serve confs and their keys' lines, nothing else of theirs. others: the other jobs that run
+    here (other_jobs), whose confs are written again with storageforge-job."""
     compressor_specs = list(compressor_specs or ())
     repo_specs = list(repo_specs or ())
     q = shlex.quote
@@ -664,6 +748,7 @@ def host_script(plan: dict, host: str, runner_specs: list[dict], source_specs: l
         parts.append(need_line('xz'))
     if runner_specs or source_specs or compressor_specs or repo_specs:
         parts.append('section "storageforge-job"\n' + _heredoc(f'want_file {deploy.JOBBIN} 0755', JOB_SCRIPT))
+        parts.append(_other_jobs_section(others or []))
         ca = report_ca(report_url) if runner_specs else None
         if ca:          # public: lets reports check StorageForge's self-signed certificate
             parts.append(_heredoc(f'want_file {REPORT_CA} 0644', ca))
@@ -1126,17 +1211,20 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
             conn.execute('UPDATE jobs SET removed_at = :t WHERE job_id = :j', {'t': now, 'j': jid})
     items = []
     for h in order:
+        # every host that gets storageforge-job gets the confs of its other jobs again (other_jobs)
+        others = other_jobs(conn, h, {s['id'] for s in sp}, plan['id'], report_url) if h in serving else []
         # a retention job has no pre or post commands or snapshot, so no serve conf: its source is the repository it runs on
         script = site.stamp(conn, host_script(plan, h, [s for s in sp if s['runner'] == h], [s for s in sp if s['source'] == h and not s.get('retain_of')],
                                               report_url, sec, [s for s in sp if s.get('compressor') == h], backups,
-                                              [s for s in sp if s.get('repo_server') == h]))
+                                              [s for s in sp if s.get('repo_server') == h], others))
 
-        def done(res, h=h):
+        def done(res, h=h, others=others):
             with deploy.hook_conn(db) as c:
                 if h in serving:
                     deploy.mark_deployed(c, h, 'jobs', ref, plan_hash(plan), {'jobs': [s['id'] for s in sp if h in (s['runner'], s['source'], s.get('compressor'), s.get('repo_server'))], 'hosts': serving}, actor)
                 else:   # its jobs have just been removed: a mark would keep the plan from being deleted, and the host from being retired
                     deploy.forget_deployed(c, h, 'jobs', ref)
+                record_confs(c, h, [s for s in sp if s['runner'] == h], others)
         carried = mode == 'apply' and h in wants
         items.append({'host': h, 'script': script, 'args': (['--apply'] + (['--secrets-stdin'] if carried else [])) if mode == 'apply' else [],
                       'kind': 'jobs', 'ref': ref, 'mode': mode, 'phase': phase[h],
@@ -1166,6 +1254,99 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
                 items.append({'host': h, 'kind': 'job-test', 'ref': ref, 'mode': 'apply', 'phase': 3,
                               'script': ''.join(f'{deploy.JOBBIN} test {j} || rc=1\n' for j in retain) + 'exit ${rc:-0}\n'})
     return items
+
+
+def record_confs(conn: Conn, host: str, written: list[dict], others: list[dict]) -> None:
+    """After a deploy wrote job confs on host: what each allows of classical key exchange (pqallow), and the stored spec of each other
+    job whose conf it wrote again, so it carries the key exchange that conf now says. The records of jobs that no longer run there go."""
+    from . import pqallow
+    for o in others:
+        if 'conf' in o:
+            try:
+                row = conn.one('SELECT spec_json FROM jobs WHERE job_id = :j AND removed_at IS NULL', {'j': o['spec']['id']})
+                if row:
+                    stored = json.loads(row['spec_json'] or '{}')
+                    stored.update({k: o['spec'].get(k) for _, f, _ in KEX_FIELDS for k in (f, f + '_until')}, kex_conf=1)
+                    if isinstance(stored.get('backup'), dict):
+                        stored['backup']['repo_kex'] = o['spec'].get('repo_kex')
+                    conn.execute('UPDATE jobs SET spec_json = :s WHERE job_id = :j', {'s': json.dumps(stored), 'j': o['spec']['id']})
+            except Exception:
+                errlog.trace()
+    for s in written + [o['spec'] for o in others if 'conf' in o]:
+        pqallow.record(conn, 'job', s['id'], host, kex_destinations(s))
+    # a job removed from its plan, or now run by another host, had its conf taken off here: its record goes with it
+    try:
+        pqallow.keep_only(conn, 'job', host, [r[0] for r in conn.all('SELECT job_id FROM jobs WHERE runner_host = :h AND removed_at IS NULL',
+                                                                      {'h': host})])
+    except Exception:
+        errlog.trace()
+
+
+def stale_confs(conn: Conn) -> list[dict]:
+    """The deployed jobs whose conf was written before the post-quantum policy (no kex_conf in the stored spec) and whose ssh reaches
+    another host: storageforge-job runs them strict and says so in the run log; the crypto inventory says to plan them again."""
+    out = []
+    try:
+        rows = conn.all('SELECT job_id, name, runner_host, spec_json FROM jobs WHERE removed_at IS NULL ORDER BY job_id')
+    except Exception:
+        return []
+    for jid, name, runner, spec_json in rows:
+        try:
+            s = json.loads(spec_json or '{}')
+        except ValueError:
+            continue
+        if s.get('imported') or s.get('missing') or s.get('kex_conf'):
+            continue
+        if not s.get('local', True) or s.get('compressor') or s.get('repo_server'):
+            out.append({'id': jid, 'name': name, 'runner': runner})
+    return out
+
+
+def other_job_items(conn: Conn, plan: dict, chk: dict | None = None) -> list[tuple]:
+    """For moves.check: (step id, item) for what deploying this plan's jobs does to the other jobs on the hosts it writes storageforge-job
+    to. Each host's other jobs are listed once; a job whose destination offers classical key exchange only, which the policy now
+    refuses, and a job whose conf cannot be written again, are said as warnings."""
+    try:
+        sp = specs(conn, plan, chk) if plan.get('steps') else []
+    except Exception:
+        return []
+    seen, out = set(), []
+    report_url = None
+    try:
+        from .alerts import get_setting
+        report_url = get_setting(conn, 'report_url')
+    except Exception:
+        pass
+    for s in sp:
+        for h in (s['runner'], s['source'], s.get('compressor'), s.get('repo_server')):
+            if not h or h in seen:
+                continue
+            seen.add(h)
+            others = other_jobs(conn, h, {x['id'] for x in sp}, plan.get('id'), report_url)
+            if not others:
+                continue
+            out.append((s['step'], {'level': 'note', 'text': f'deploying this writes storageforge-job on {h} again, and with it the confs of its other '
+                                    f'jobs, with the key exchange decided now: {", ".join(o["spec"]["id"] for o in others)}'}))
+            for o in others:
+                j = o['spec']
+                if 'error' in o:
+                    out.append((s['step'], {'level': 'warn', 'text': f'job {j["id"]} on {h} will run strict: {o["error"]}, so its conf cannot be '
+                                            'written again and it runs post-quantum only until its plan is deployed again'}))
+                    continue
+                for _, f, who in KEX_FIELDS:
+                    dest = j.get(who)
+                    if not dest or (f == 'src_kex' and j.get('local')) or j.get(f) == 'prefer':
+                        continue
+                    try:
+                        st = pqpolicy.subject_state(conn, 'host', dest)
+                    except Exception:
+                        continue
+                    if st['status'] == 'refused':
+                        offer = ','.join(((st.get('offer') or {}).get('classical') or [])[:4])
+                        out.append((s['step'], {'level': 'warn', 'text': f'job {j["id"]} on {h} reaches {dest}, which offers classical key exchange only '
+                                                f'({offer}): with its conf written again under the strict policy it refuses at its first ssh. '
+                                                + pqpolicy.REMEDY}))
+    return out
 
 
 # ── actions on one deployed job ─────────────────────────────────────

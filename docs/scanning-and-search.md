@@ -168,6 +168,8 @@ Repositories with the same first commit hold the same history, so copies are mat
 
 **Archive to…** adds a `git` step to a move plan (see [Data moves](plans-and-scripts.md#data-moves)).
 
+**Git sync** (fetch, pull, push or sync) runs on the host as the repository's owner, through the signed runner. git reaches an SSH remote through a wrapper of the run's own, given as `GIT_SSH_COMMAND`, with the key exchange the policy allows for the remote's host ([Post-quantum key exchange](security.md#post-quantum-key-exchange)). It overrides the repository's or its owner's `core.sshCommand` and `GIT_SSH` on purpose, and the run says so when the repository sets one.
+
 ## Docker and compose stacks
 
 After the walk, each scan asks the host's engine what is there. It tries Docker, then Podman, directly or through `sudo -n`. It records every container's name, image, state, compose labels and mounts; every volume and its size; and the engine's data directory. It then reads the compose files the index found and keeps only services, images, container names and volume definitions. Environment sections, `.env` files and passwords in volume options are never stored.

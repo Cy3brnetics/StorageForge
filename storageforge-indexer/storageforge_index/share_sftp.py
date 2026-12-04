@@ -15,6 +15,7 @@ import re
 
 from . import names, netshares
 from .netshares import Driver, Field
+from .scriptkit import KEX_SSH_PATH
 
 ACCOUNT = names.LOGIN
 PUBKEY = re.compile(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]{40,2000}( [^\x00-\x1f\x7f]{0,200})?')
@@ -22,6 +23,7 @@ UMASK = re.compile(r'0?[0-7]{3}')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,40}')
 
 BASH = r"""
+KEX_SSH=@KEX_SSH@
 SFTP_ROOT=${SF_SFTP_ROOT:-/srv/storageforge-sftp}
 SFTP_CONF=${SF_SFTP_CONF:-/etc/ssh/sshd_config.d/50-storageforge-sftp.conf}
 sftp_bind_unit() { echo "storageforge-sftp-bind-$(systemd-escape -p "$1").service"; }   # the chroot path -> its bind unit
@@ -94,19 +96,26 @@ sftp_keys() { # share index -> each client mount public key in its account autho
   done
 }
 client_sftp() {
-  local i=$1 t=${C_TARGET[$1]} u key kh unit dir=/etc/storageforge/sftp opts body kex
+  local i=$1 t=${C_TARGET[$1]} u key kh unit dir=${SF_SFTP_DIR:-/etc/storageforge/sftp} opts body kex mode floor
   u=$(par user "${C_PARAM[$i]}"); key=$(par key_secret "${C_PARAM[$i]}"); unit=$(share_unit "$t").service
   section "mount ${C_SOURCE[$i]} at $t (sshfs)"
   need_cmd sshfs "sshfs" sshfs fuse-sshfs sshfs sshfs || return 0
-  # the key exchange the policy allows to the server, worked out with this host's OpenSSH. It goes in an ssh config file of the
-  # mount's own (sshfs -F): sshfs splits its -o options at commas, and the list has them
-  kex=$(sf_kex_opt "$(sf_kex_for "$SERVER_ADDR")") || { conflict "no post-quantum SSH key exchange to $SERVER_ADDR from here: the mount would be refused"; return 0; }
+  # the key exchange the policy allows to the server, as StorageForge decided it for the server when it wrote this script (strict,
+  # prefer, prefer@UNTIL; a script without it looks the address up in SF_KEX_PREFER), checked here with this host's OpenSSH
+  mode=$(par kex "${C_PARAM[$i]}"); [[ -n $mode ]] || mode=$(sf_kex_for "$SERVER_ADDR")
+  kex=$(sf_kex_opt "$mode") || { conflict "no post-quantum SSH key exchange to $SERVER_ADDR from here: the mount would be refused"; return 0; }
+  floor=$(sf_kex_opt strict 2>/dev/null) || floor=$kex
   if ((APPLY)); then
     local src; src=$(secret "$key")
     [[ -n $src ]] || { conflict "the vault secret $key (the private key for $u) is not on this host: deploy from StorageForge, which brings it"; return 0; }
+    sf_kex_ssh_install || { conflict "could not write $KEX_SSH"; return 0; }
     (umask 077; mkdir -p "$dir") && install -m 600 -- "$src" "$dir/$SERVER-$u.key"
     (umask 022; par known_hosts "${C_PARAM[$i]}" | tr "|" "\n" >"$dir/$SERVER.known_hosts")
-    (umask 022; printf "# Written by StorageForge: the key exchange this mount may use (its policy)\nKexAlgorithms %s\n" "${kex#-oKexAlgorithms=}" >"$dir/$SERVER-$u.ssh_config")
+    # The mount starts ssh through the wrapper, which works the key exchange out at each connection from the mode file (a prefer ends at
+    # its until) and puts it first on the command line, where it wins. The post-quantum list is also in an ssh config file of the
+    # mount's own (sshfs -F), the floor of anything that reads only the file: sshfs splits its -o options at commas, and the list has them
+    (umask 022; printf "%s\n" "$mode" >"$dir/$SERVER-$u.kex")
+    (umask 022; printf "# Written by StorageForge: the key exchange this mount may use (its policy; %s puts the list for the server first)\nKexAlgorithms %s\n" "$KEX_SSH" "${floor#-oKexAlgorithms=}" >"$dir/$SERVER-$u.ssh_config")
   fi
   opts="allow_other,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,IdentityFile=$dir/$SERVER-$u.key,UserKnownHostsFile=$dir/$SERVER.known_hosts,StrictHostKeyChecking=yes,Port=$(par port "${C_PARAM[$i]}")"
   [[ -z ${C_OPTS[$i]} ]] || opts+=,${C_OPTS[$i]}
@@ -119,7 +128,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/mkdir -p \"$t\"
-ExecStart=/usr/bin/sshfs -f -F $dir/$SERVER-$u.ssh_config -o $opts $u@$SERVER_ADDR:/${C_NAME[$i]} \"$t\"
+ExecStart=/usr/bin/sshfs -f -F $dir/$SERVER-$u.ssh_config -o $opts -o \"ssh_command=$KEX_SSH $dir/$SERVER-$u.kex\" $u@$SERVER_ADDR:/${C_NAME[$i]} \"$t\"
 ExecStop=/bin/sh -c \"fusermount3 -uz \\\"$t\\\" 2>/dev/null || fusermount -uz \\\"$t\\\"\"
 Restart=on-failure
 RestartSec=15
@@ -134,10 +143,34 @@ WantedBy=multi-user.target"
   if timeout -k 2 10 mountpoint -q "$t"; then ok "mounted"; elif ((APPLY)); then sleep 2; timeout -k 2 10 mountpoint -q "$t" && ok "mounted" || conflict "$t is not mounted: journalctl -u $unit"; else missing "not mounted"; fi
 }
 cleanup_sftp() { return 0; }    # its client units go with driver_units_cleanup; the key and known_hosts files are the next mount's
-"""
+""".replace('@KEX_SSH@', KEX_SSH_PATH)
+
+# Mount options that would take the mount's ssh away from the policy or from its pinned host keys, compared without regard to case:
+# sshfs passes an ssh option on as -oNAME=VALUE, which comes before the mount's own -F file and wins (KexAlgorithms in any form,
+# + - ^ included); ssh_command and ssh_protocol replace the ssh that takes the policy; directport and passive (slave) leave ssh out
+# altogether, with no encryption; the rest point ssh at another config, proxy, connection or host key file than StorageForge's.
+REFUSED_OPTS = frozenset(('kexalgorithms', 'ssh_command', 'ssh_protocol', 'directport', 'passive', 'slave', 'proxycommand', 'proxyjump',
+                          'stricthostkeychecking', 'userknownhostsfile', 'globalknownhostsfile', 'knownhostscommand', 'hostkeyalias',
+                          'controlpath', 'controlmaster', 'controlpersist', 'include', 'identityfile', 'port', 'f', 'configfile'))
 
 
 class Sftp(Driver):
+    kex_clock = True        # the mount's wrapper ends a prefer at its until, by the client's clock
+
+    @staticmethod
+    def ssh_kex(e: dict) -> bool:
+        """The client reaches the server over SSH: shares.script writes the key exchange decided for the server (kex)."""
+        return True
+
+    @staticmethod
+    def check_options(opts: list) -> None:
+        """Refuses a mount option that would undo the policy's key exchange or the pinned host keys (REFUSED_OPTS), or any that is a
+        command-line flag (-F and the like)."""
+        bad = [o for o in opts if o.startswith('-') or o.split('=', 1)[0].strip().lower() in REFUSED_OPTS]
+        if bad:
+            raise ValueError(f'{", ".join(bad)} cannot be set on an SFTP mount: StorageForge sets its ssh itself (the key exchange the '
+                             'policy allows, the pinned host keys, the key and the port), and an option here would override it')
+
     def normalize(self, s: dict) -> dict:
         out = netshares.clean(self.fields, s)
         if out.get('umask') and not UMASK.fullmatch(out['umask']):

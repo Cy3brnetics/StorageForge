@@ -29,7 +29,7 @@ import shlex
 from . import backuptools, hostid, planstore, pqpolicy, site
 from .db import Conn
 from .paths import deepest, is_under
-from .scriptkit import CODEC_EXT, COMPRESS_KIT, HELPERS, REMOTE, STREAM_CODECS, codec_tool, comments, host_name, one_line, package_check
+from .scriptkit import CODEC_EXT, COMPRESS_KIT, HELPERS, KEX_SSH_FN, KEX_SSH_PATH, REMOTE, STREAM_CODECS, codec_tool, comments, host_name, one_line, package_check
 from .when import now_text
 
 METHODS = ('copy', 'move', 'mirror', 'rsnapshot', 'git', 'archive', 'backup')
@@ -455,8 +455,9 @@ def _relset(conn: Conn, mount: dict, path: str, limit: int):
     return {(posixpath.join(par, fn)[cut:], size) for par, fn, size in rows}
 
 
-def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
-    """Everything the index can say about a plan before anything runs. Levels: ok, note, warn, crit."""
+def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = True) -> dict:
+    """Everything the index can say about a plan before anything runs. Levels: ok, note, warn, crit. others: also what deploying its
+    jobs does to the other jobs on their hosts (jobs.other_job_items; jobs.specs, which that reads, leaves it out)."""
     hs = hosts(conn)
     out, space = [], {}
     moved_away: list[tuple[str, str]] = []
@@ -697,6 +698,11 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000) -> dict:
             for st in out:
                 if st['step'] in sp['steps']:
                     st['items'].append({'level': 'warn', 'text': f'{sp["mount"]} on {sp["host"]} will be over 80% full'})
+    from .jobs import other_job_items       # deploying the jobs rewrites the confs of the other jobs on their hosts
+    for sid, item in (other_job_items(conn, plan, {'steps': out}) if others else ()):
+        st = next((x for x in out if x.get('id') == sid), None)
+        if st is not None:
+            st['items'].append(item)
     levels = [it['level'] for st in out for it in st['items']]
     return {'steps': out, 'space': list(space.values()), 'crit': levels.count('crit'), 'warn': levels.count('warn'),
             'bytes': sum((st.get('src') or {}).get('bytes', 0) for st in out),
@@ -961,19 +967,23 @@ def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) ->
 
 
 def delete_plan(conn: Conn, plan_id: int):
+    from . import pqallow
     conn.execute('DELETE FROM move_plans WHERE plan_id = :i', {'i': plan_id})
+    # a deleted plan cannot be planned again, so its record would stay for good: its timers are no longer StorageForge's (docs/security.md)
+    pqallow.forget(conn, 'moves', plan_id)
 
 
 # ── the script ─────────────────────────────────────────────────────────
 @site.stamped
 def script(conn: Conn, plan: dict) -> str:
+    pid = plan.get('id')         # normalize keeps the body only
     plan = normalize(plan)
     hs, chk = hosts(conn), check(conn, plan)
     q = shlex.quote
-    arrays = {k: [] for k in ('S_METHOD', 'S_RUNNER', 'S_SRC_HOST', 'S_SRC', 'S_SRC_LOGIN', 'S_SRC_PORT',
-                              'S_COMP_HOST', 'S_COMP_LOGIN', 'S_COMP_PORT', 'S_DST',
+    arrays = {k: [] for k in ('S_METHOD', 'S_RUNNER', 'S_SRC_HOST', 'S_SRC', 'S_SRC_LOGIN', 'S_SRC_PORT', 'S_SRC_KEX',
+                              'S_COMP_HOST', 'S_COMP_LOGIN', 'S_COMP_PORT', 'S_COMP_KEX', 'S_DST',
                               'S_REMOTE_FILE', 'S_DST_MOUNT', 'S_BYTES', 'S_FILES', 'S_EXCLUDES', 'S_ONLY', 'S_FLAGS', 'S_SCHEDULE', 'S_KEEP', 'S_DESC')}
-    summary = []
+    summary, timers = [], {}
     for s, c in zip(plan['steps'], chk['steps']):
         sh, dh = find_host(hs, s['src']['host']), find_host(hs, s['dst']['host'])
         o = s['options']
@@ -989,6 +999,17 @@ def script(conn: Conn, plan: dict) -> str:
             flags += f' compress={o["compress"]}'
         if s['method'] == 'archive':
             flags += f' codec={o.get("archive_codec") or "zstd-ultra"} comp_on={o.get("compress_on") or "source"}'
+        src_kex = pqpolicy.host_mode(conn, subject_type='host', subject=sh['name']) if sh else pqpolicy.host_mode(conn, address=s['src']['host'])
+        comp_kex = 'strict'
+        if o.get('compress_on') == 'worker' and o.get('compress_host'):
+            comp_kex = (pqpolicy.host_mode(conn, subject_type='host', subject=wh['name']) if wh
+                        else pqpolicy.host_mode(conn, address=o['compress_host']))
+        if s['method'] in ('mirror', 'rsnapshot', 'git') and o['schedule'] and not (sh and dh and sh['id'] == dh['id']):     # a timer keeps it
+            d = (pqpolicy.host_decision(conn, subject_type='host', subject=sh['name']) if sh
+                 else pqpolicy.host_decision(conn, address=s['src']['host']))
+            if d['mode'] == 'prefer':
+                timers.setdefault(dh['name'] if dh else s['dst']['host'], []).append(('host', sh['name'], d['until']) if sh
+                                                                                      else ('address', s['src']['host'], d['until']))
         vals = {
             'S_METHOD': s['method'], 'S_RUNNER': host_slug(dh['name'] if dh else s['dst']['host']),
             'S_SRC_HOST': host_slug(sh['name'] if sh else s['src']['host']), 'S_SRC': s['src']['path'],
@@ -996,6 +1017,10 @@ def script(conn: Conn, plan: dict) -> str:
             'S_COMP_HOST': host_slug(wh['name'] if wh else (o.get('compress_host') or '')) if o.get('compress_on') == 'worker' else '',
             'S_COMP_LOGIN': (c.get('compress_login') or o.get('compress_login') or (f'root@{o["compress_host"]}' if o.get('compress_host') else '')) if o.get('compress_on') == 'worker' else '',
             'S_COMP_PORT': str((wh or {}).get('ssh_port') or 22) if o.get('compress_on') == 'worker' else '22',
+            # the key exchange of each host a step's ssh reaches, decided now for the host the step names (whatever login reaches it),
+            # with when a prefer ends: sf_kex_opt takes it as it is (strict, prefer, prefer@UNTIL)
+            'S_SRC_KEX': src_kex,
+            'S_COMP_KEX': comp_kex,
             'S_REMOTE_FILE': re.sub(r'([*?\[\\])', r'\\\1', s['src']['path']) if s.get('single_file') else '',
             'S_DST': dst_out, 'S_DST_MOUNT': dst_mount,
             'S_BYTES': str((c.get('src') or {}).get('bytes') or 0), 'S_FILES': str((c.get('src') or {}).get('files') or 0),
@@ -1013,6 +1038,12 @@ def script(conn: Conn, plan: dict) -> str:
     problems = [f'#   step {st["step"]}: {it["level"].upper()}: {it["text"]}' for st in chk['steps'] for it in st['items']
                 if it['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in arrays.items())
+    if pid:      # what the timers a run of this script installs allow of classical key exchange (pqallow), as it is written
+        from . import pqallow
+        pqallow.forget(conn, 'moves', pid)       # a host no step names now: this script no longer installs anything there
+        for h in {s['dst']['host'] for s in plan['steps']} | set(timers):
+            hh = find_host(hs, h)
+            pqallow.record(conn, 'moves', pid, hh['name'] if hh else h, timers.get(hh['name'] if hh else h, []))
     return (SCRIPT_HEAD.format(name=one_line(plan['name']), slug=slug(plan['name']),
                                date=now_text(), steps=comments(summary, '#   (no steps)'),
                                problems=comments(problems, '#   none'),
@@ -1070,7 +1101,7 @@ while (($#)); do
   shift
 done
 
-""" + HELPERS + r"""has() { [[ " ${S_FLAGS[$1]} " == *" $2 "* ]]; }
+""" + HELPERS + KEX_SSH_FN + r"""has() { [[ " ${S_FLAGS[$1]} " == *" $2 "* ]]; }
 flag_val() { tr ' ' '\n' <<<"${S_FLAGS[$1]}" | sed -n "s/^$2=//p"; }
 
 """ + REMOTE + r"""
@@ -1103,10 +1134,18 @@ src_spec() {
     return
   fi
   if src_is_local "$1"; then printf '%s/' "${S_SRC[$1]%/}"; else printf '%s:%s/' "${S_SRC_LOGIN[$1]}" "${S_SRC[$1]%/}"; fi; }
-# Every ssh here takes the key exchange the policy allows for its destination (sf_kex_opt, sf_kex_for): none, and ssh never starts
-kex_src() { sf_kex_opt "$(sf_kex_for "${S_SRC_LOGIN[$1]}")"; }
+# Every ssh here takes the key exchange the policy allows for its destination, as StorageForge decided it for each step's hosts when it
+# wrote this script (S_SRC_KEX, S_COMP_KEX; a prefer ends at its until): none, and ssh never starts
+kex_src() { sf_kex_opt "${S_SRC_KEX[$1]:-strict}"; }
+# what an installed timer starts in place of ssh, and the file with its mode, which each install writes again (sf_kex_ssh_install)
+KEX_SSH=""" + KEX_SSH_PATH + r""" KEX_DIR=/etc/storageforge/kex
+timer_ssh() { # step unit -> installs the wrapper and the mode file of the unit; prints the wrapper and the file, for a unit to start
+  sf_kex_ssh_install || { conflict "could not write $KEX_SSH"; return 1; }
+  sf_kex_mode_file "$KEX_DIR/$2" "${S_SRC_KEX[$1]:-strict}" || { conflict "could not write $KEX_DIR/$2"; return 1; }
+  printf "%s %s" "$KEX_SSH" "$KEX_DIR/$2"
+}
 ssh_src() { local i=$1 kex; shift; kex=$(kex_src "$i") || return 255; ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_SRC_PORT[$i]}" "${S_SRC_LOGIN[$i]}" "$@"; }
-ssh_comp() { local i=$1 kex; shift; kex=$(sf_kex_opt "$(sf_kex_for "${S_COMP_LOGIN[$i]}")") || return 255; ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_COMP_PORT[$i]}" "${S_COMP_LOGIN[$i]}" "$@"; }
+ssh_comp() { local i=$1 kex; shift; kex=$(sf_kex_opt "${S_COMP_KEX[$i]:-strict}") || return 255; ssh "$kex" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "${S_COMP_PORT[$i]}" "${S_COMP_LOGIN[$i]}" "$@"; }
 """ + COMPRESS_KIT + r"""rsync_args() { # step [extra...] -> RS array
   local i=$1; shift
   RS=(rsync -aHAXS '--filter=-x_system.*' --filter=-x_security.selinux --numeric-ids --protect-args --partial --partial-dir=.rsync-partial --human-readable)
@@ -1117,7 +1156,9 @@ ssh_comp() { local i=$1 kex; shift; kex=$(sf_kex_opt "$(sf_kex_for "${S_COMP_LOG
   rsync_compress_flags "$(flag_val "$i" compress)"
   if ! src_is_local "$i"; then
     local kex; kex=$(kex_src "$i") || { RS=(false); return 1; }      # what runs RS then fails, and says why above
-    RS+=(-e "ssh $kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p ${S_SRC_PORT[$i]}")
+    # a timer's rsync starts the wrapper, which works the key exchange out at each run (a prefer ends at its until)
+    if [[ -n ${TIMER_UNIT:-} ]]; then kex=$(timer_ssh "$i" "$TIMER_UNIT") || { RS=(false); return 1; }; RS+=(-e "$kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p ${S_SRC_PORT[$i]}")
+    else RS+=(-e "ssh $kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p ${S_SRC_PORT[$i]}"); fi
     has "$i" sudo && RS+=(--rsync-path="sudo -n rsync")
   fi
   local x; while IFS= read -r x; do [[ -n $x ]] && RS+=(--exclude="$x"); done <<<"${S_EXCLUDES[$i]}"
@@ -1145,9 +1186,11 @@ dst_guard() { # step -> 0 if the destination mount is really there
 }
 
 git_url() { if src_is_local "$1"; then printf '%s' "${S_SRC[$1]}"; else printf 'ssh://%s:%s%s' "${S_SRC_LOGIN[$1]}" "${S_SRC_PORT[$1]}" "${S_SRC[$1]}"; fi; }
-git_ssh() { # step -> GIT_SSH_COMMAND for that step's source, with the key exchange the policy allows for it
+git_ssh() { # step [unit] -> GIT_SSH_COMMAND for that step's source, with the key exchange the policy allows for it. For a timer's unit:
+  # the wrapper, which works it out at each run
   local kex; kex=$(kex_src "$1") || return 1
-  export GIT_SSH_COMMAND="ssh $kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+  if [[ -n ${2:-} ]]; then kex=$(timer_ssh "$1" "$2") || return 1; export GIT_SSH_COMMAND="$kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+  else export GIT_SSH_COMMAND="ssh $kex -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"; fi
 }
 # The source repo belongs to another user and git refuses "dubious ownership" even for root. A -c option does not
 # reach the upload-pack git spawns for local clones, but a global config file does.
@@ -1414,7 +1457,7 @@ install_step() {
   case ${S_METHOD[$i]} in
     mirror)
       root_key_ok "$i" || return 1
-      TIMER_BUILD=1 rsync_args "$i" --info=stats2
+      TIMER_BUILD=1 TIMER_UNIT=$u rsync_args "$i" --info=stats2
       local fileguard= execline; execline=$(sd_words "${RS[@]}")
       has "$i" keepold && execline=$(sd_words /bin/bash -c 'exec "$0" "--suffix=.sf-replaced-$(date +%Y%m%d)" "$@"' "${RS[@]}")
       if has "$i" singlefile; then
@@ -1452,9 +1495,14 @@ WantedBy=timers.target"
       src=$(src_spec "$i")
       has "$i" onefs && rsargs+=" --one-file-system"
       if ! src_is_local "$i" && has "$i" sudo; then ensure_sudo_rsync "$i" || return 1; rsargs+=" --rsync-path=$SUDO_RSYNC"; fi
-      local kex=; src_is_local "$i" || kex=$(kex_src "$i") || { conflict "no post-quantum SSH key exchange to ${S_SRC_LOGIN[$i]}"; return 1; }
-      local body; body=$(printf 'config_version\t1.2\nsnapshot_root\t%s/\nno_create_root\t1\ncmd_rsync\t%s\ncmd_ssh\t%s\nssh_args\t%s-o BatchMode=yes -p %s\nrsync_short_args\t-aHAXS\nrsync_long_args\t%s\nlockfile\t/run/%s.pid\n' \
-        "${S_DST[$i]%/}" "$(command -v rsync)" "$(command -v ssh)" "${kex:+$kex }" "${S_SRC_PORT[$i]}" "$rsargs" "$u")
+      local kex= body fmt='config_version\t1.2\nsnapshot_root\t%s/\nno_create_root\t1\ncmd_rsync\t%s\ncmd_ssh\t%s\nssh_args\t%s-o BatchMode=yes -p %s\nrsync_short_args\t-aHAXS\nrsync_long_args\t%s\nlockfile\t/run/%s.pid\n'
+      if src_is_local "$i"; then      # no ssh at all
+        body=$(printf "$fmt" "${S_DST[$i]%/}" "$(command -v rsync)" "$(command -v ssh)" "${kex:+$kex }" "${S_SRC_PORT[$i]}" "$rsargs" "$u")
+      else      # rsnapshot starts the wrapper as its ssh, the unit's mode file first: the key exchange is worked out at each run
+        kex_src "$i" >/dev/null || { conflict "no post-quantum SSH key exchange to ${S_SRC_LOGIN[$i]}"; return 1; }
+        kex=$(timer_ssh "$i" "$u") || return 1
+        body=$(printf "$fmt" "${S_DST[$i]%/}" "$(command -v rsync)" "${kex%% *}" "${kex#* } " "${S_SRC_PORT[$i]}" "$rsargs" "$u")
+      fi
       for kv in ${S_KEEP[$i]}; do body+=$(printf '\nretain\t%s\t%s' "${kv%=*}" "${kv#*=}"); done
       while IFS= read -r x; do [[ -n $x ]] && body+=$(printf '\nexclude\t%s' "$x"); done <<<"${S_EXCLUDES[$i]}"
       body+=$(printf '\nbackup\t%s\t%s/' "$src" "$(basename "${S_SRC[$i]%/}")")
@@ -1488,7 +1536,7 @@ WantedBy=timers.target"
     git)
       root_key_ok "$i" || return 1
       [[ -d ${S_DST[$i]} ]] || { conflict "run --run first to create the archive"; return 1; }
-      GIT_SSH_COMMAND=; src_is_local "$i" || git_ssh "$i" || return 1
+      GIT_SSH_COMMAND=; src_is_local "$i" || git_ssh "$i" "$u" || return 1
       write_new "/etc/systemd/system/$u.service" "[Unit]
 Description=StorageForge git archive: ${S_DESC[$i]}
 After=network-online.target
