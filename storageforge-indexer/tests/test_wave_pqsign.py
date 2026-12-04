@@ -1025,8 +1025,8 @@ class SfnetDirectory(SfnetDirectoryCase):
     def test_a_member_checks_both_and_writes_only_what_verifies(self):
         self.sign(self.client())
         good = self.words()
-        self.assertTrue(good[-1], 'the plan carries the twin')
-        bad = good[:-1] + [pqsign.public_b64(pq_raw(mldsa.MLDSA87PrivateKey.generate()))]
+        self.assertTrue(good[6], 'the plan carries the twin')                 # then whether the member is required from the start (fixsig)
+        bad = good[:6] + [pqsign.public_b64(pq_raw(mldsa.MLDSA87PrivateKey.generate()))] + good[7:]
         out = self.step(*bad)
         self.assertIn('post-quantum (ML-DSA-87) signature of the directory is not for storageforge-sfnet-directory, or not by the key pinned here', out)
         self.assertFalse((self.state / 'directory.json').exists())

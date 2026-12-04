@@ -404,6 +404,140 @@ class PreferredRunners(unittest.TestCase):
         self.assertEqual(self.view()[0]['openssl_mldsa'], False, 'a required runner reports nothing, so the record is left alone')
 
 
+class SfnetSticky(wpq.SfnetDirectoryCase):
+    """downgrade-12, sig-7, sig-8: the SFNet directory's ML-DSA-87 check is sticky on members and roaming peers, starts out required
+    where the controller knows the member's openssl can, a missing openssl is reported and not a crash, and an Ansible run shows the
+    note. The real step and pull script in bash, with ssh-keygen, the real openssl and a stand-in from before 3.5."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / 'state'
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        (self.bin / 'wg').write_text('#!/bin/bash\nexit 0\n')
+        (self.bin / 'wg').chmod(0o755)
+        self.env = {**os.environ, 'SFNET_STATE': str(self.state), 'PATH': f'{self.bin}:{os.environ["PATH"]}'}
+        # a PATH with what the pull script needs and no openssl at all, as on a minimal Alpine peer
+        self.bare = self.tmp / 'bare'
+        self.bare.mkdir()
+        for tool in ('bash', 'env', 'python3', 'ssh-keygen', 'curl', 'mktemp', 'rm', 'mkdir', 'cat'):
+            (self.bare / tool).symlink_to(shutil.which(tool))
+        (self.bare / 'wg').symlink_to(self.bin / 'wg')
+
+    def step(self, *words, env=None):
+        import shlex
+
+        from storageforge_index import steps_infra
+        script = wpq.STEP_HARNESS + 'APPLY=1\n' + steps_infra.SFNET_DIR_BASH + '\nt_sfnet_directory ' + ' '.join(shlex.quote(w) for w in words) + '\n'
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=env or self.env, timeout=30).stdout
+
+    def words(self, host='nas'):
+        from storageforge_index import steps_infra
+        return ['present', *steps_infra._sfnet_directory_args(self.conn, {'host': host, 'params': {'state': 'present'}})]
+
+    def fresh(self):
+        """The member's copy gone, its marker kept: the next step writes again."""
+        for f in ('directory.json', 'seq'):
+            (self.state / f).unlink(missing_ok=True)
+
+    @unittest.skipUnless(wpq.MLDSA_OPENSSL, 'needs openssl 3.5 or later')
+    def test_a_member_that_checked_once_refuses_what_it_cannot_check(self):
+        self.sign(self.client())
+        out = self.step(*self.words())
+        self.assertIn('directory.json holds the signed directory, seq 1', out)
+        self.assertTrue((self.state / 'pq_required').exists(), 'the first ML-DSA check leaves the marker')
+        self.fresh()
+        wpq.no_mldsa_openssl(self.bin)
+        out = self.step(*self.words())
+        self.assertIn('this member requires the post-quantum signature', out)
+        self.assertFalse((self.state / 'directory.json').exists())
+        out = self.step(*self.words()[:6], '', '')         # a plan with no ML-DSA key in it
+        self.assertIn('the directory this plan brings has none', out)
+        self.assertFalse((self.state / 'directory.json').exists())
+
+    def test_a_member_the_controller_knows_can_check_starts_required(self):
+        from storageforge_index import deploy as d
+        self.sign(self.client())
+        self.assertEqual(self.words()[-1], '', 'nothing known about nas: not required')
+        d.set_access(self.conn, 'nas', 'ready', '', 'test')
+        pqsign.record(self.conn, 'deploy', 'nas', mode='preferred', public='ab' * 32, capable=False)
+        self.assertEqual(self.words()[-1], '')
+        pqsign.checked(self.conn, 'deploy', 'nas', True)
+        self.assertEqual(self.words()[-1], 'required')
+        self.assertEqual(self.words('web')[-1], '')
+        wpq.no_mldsa_openssl(self.bin)
+        out = self.step(*self.words())
+        self.assertIn('this member requires the post-quantum signature', out)
+        self.assertFalse((self.state / 'directory.json').exists())
+        out = self.step(*self.words('web'))
+        self.assertIn('the post-quantum signature is not checked on this host', out)
+        self.assertIn('directory.json holds the signed directory, seq 1', out)
+        self.assertFalse((self.state / 'pq_required').exists(), 'nothing was checked, so nothing is required')
+
+    def test_an_ansible_run_shows_the_note(self):
+        from storageforge_index import steps_infra
+        self.sign(self.client())
+        wpq.no_mldsa_openssl(self.bin)
+        task = steps_infra._ansible_sfnet_directory({'type': 'sfnet-directory', 'host': 'web', 'params': {'state': 'present'}}, self.conn)
+        p = subprocess.run(['bash', '-c', task['ansible.builtin.shell']['cmd']], capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('info: openssl here cannot verify ML-DSA-87', p.stdout)
+        self.assertIn('the post-quantum signature is not checked', p.stdout)
+
+    def pull(self, path=None, keys=None, **kw):
+        from storageforge_index import sfnet
+        twin = pqsign.twin_public(self.conn, wpq.deploy.SIGNING_KEY)
+        script = sfnet.mirror_pull_script(['http://127.0.0.1:9/x.json'], [self.signer], mldsa_signers=[twin] if keys is None else keys, **kw)
+        env = {**self.env, 'PATH': str(path)} if path else self.env
+        return subprocess.run([shutil.which('bash'), '-c', script], capture_output=True, text=True, env=env, timeout=60)
+
+    def test_a_peer_without_openssl_says_so_and_takes_the_directory(self):
+        self.sign(self.client(), public=True)
+        wpq.no_mldsa_openssl(self.bin)
+        self.step(*self.words('web'))                     # the copy the peer falls back on
+        p = self.pull(self.bare)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('openssl is not installed here', p.stderr)
+        self.assertNotIn('Traceback', p.stderr)
+        self.assertIn('took the signed directory, seq 1', p.stdout)
+        self.assertFalse((self.state / 'pq_required').exists())
+
+    @unittest.skipUnless(wpq.MLDSA_OPENSSL, 'needs openssl 3.5 or later')
+    def test_a_peer_that_checked_once_requires_it(self):
+        self.sign(self.client(), public=True)
+        self.step(*self.words('web'))
+        p = self.pull()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue((self.state / 'pq_required').exists())
+        p = self.pull(self.bare)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('openssl is not installed here (OpenSSL 3.5 or later verifies ML-DSA-87), and this peer requires', p.stderr)
+        wpq.no_mldsa_openssl(self.bin)
+        p = self.pull()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), and this peer requires', p.stderr)
+        p = self.pull(keys=[])
+        self.assertNotEqual(p.returncode, 0, 'a script with no ML-DSA key pinned is refused once the peer requires one')
+        self.assertIn('download it again', p.stderr)
+
+    def test_a_script_made_required_refuses_from_its_first_run(self):
+        from storageforge_index import sfnet
+        admin = self.client()
+        self.sign(admin, public=True)
+        wpq.no_mldsa_openssl(self.bin)
+        self.step(*self.words('web'))
+        p = self.pull(require_pq=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('this peer requires the post-quantum signature', p.stderr)
+        with self.assertRaisesRegex(sfnet.NetworkError, 'needs the ML-DSA-87 key pinned'):
+            sfnet.mirror_pull_script(['http://127.0.0.1:9/x.json'], [self.signer], require_pq=True)
+        for query, refused in (('', False), ('&require_pq=1', True)):     # the download route, run as a peer runs what it downloaded
+            r = admin.get('/api/sfnet/directory?script=1&url=http://127.0.0.1:9/x.json' + query)
+            self.assertEqual(r.status_code, 200)
+            p = subprocess.run([shutil.which('bash'), '-c', r.get_data(as_text=True)], capture_output=True, text=True, env=self.env, timeout=60)
+            self.assertEqual(p.returncode != 0, refused, p.stderr)
+
+
 def secplus_recipe() -> list[str]:
     """The command of secplus.EVIDENCE_VERIFY, as words, without the note after it."""
     from storageforge_index import secplus

@@ -1521,10 +1521,12 @@ changes.register('zfs-rollback', {'group': 'ZFS', 'label': 'Roll back to a snaps
 # own script falls back on it, and a member that serves the file over HTTP is a mirror. The record comes from the controller when the
 # script is written (args_of), so a plan saved last week writes today's directory. It is checked against the signing key before it is
 # written where ssh-keygen is there, and against the signing key's ML-DSA-87 twin where it was signed with one and this openssl can
-# (3.5 or later; else the step says it was not checked, as storageforge-run does with pq_signatures=preferred). An older directory
-# never replaces a newer one. It holds no apostrophe, as no change-plan text may.
+# (3.5 or later; else the step says it was not checked, as storageforge-run does with pq_signatures=preferred). That is sticky: after
+# its first ML-DSA check a member keeps a marker ($d/pq_required) and from then on refuses a directory it cannot check, and a member
+# the controller knows can check (its deploy runner reported an openssl that verifies ML-DSA-87) is sent "required" from the start.
+# An older directory never replaces a newer one. It holds no apostrophe, as no change-plan text may.
 SFNET_DIR_BASH = pqsign.BASH_VERIFY + r"""
-t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} pq=${7:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} w have why
+t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${4:-} signer=${5:-} seq=${6:-} pq=${7:-} req=${8:-} d=${SFNET_STATE:-/var/lib/storageforge-sfnet} w have why checked=
   if [[ $state == absent ]]; then
     [[ -e $d/directory.json ]] || { ok "there is no copy of the signed directory here"; return 0; }
     act "remove $d/directory.json" && try rm -f -- "$d/directory.json" && ok "removed the copy of the signed directory"
@@ -1534,6 +1536,10 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
   have=$(cat -- "$d/seq" 2>/dev/null || true); [[ $have =~ ^[0-9]+$ ]] || have=0
   if ((have > seq)); then ok "holds a newer signed directory (seq $have) than this plan brings (seq $seq): left as it is"; return 0; fi
   if ((have == seq)) && [[ -f $d/directory.json ]]; then ok "holds the signed directory, seq $seq"; return 0; fi
+  [[ -e $d/pq_required ]] && req=required
+  if [[ $req == required && -z $pq ]]; then
+    conflict "this member requires the post-quantum (ML-DSA-87) signature, and the directory this plan brings has none: sign the directory again"; return 0
+  fi
   act "write the signed directory, seq $seq, to $d/directory.json" || return 0
   w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
   if ! { printf "%s" "$rec" | base64 -d >"$w/rec" && printf "%s" "$payload" | base64 -d >"$w/payload" && printf "%s" "$sig" | base64 -d >"$w/sig"; }; then
@@ -1552,13 +1558,19 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
     printf "%s\n" "$pq" >"$w/pq.pub"
     why=$(sf_mldsa_verify "$w/sig" "$w/payload" "$w/pq.pub" storageforge-sfnet-directory "$w")
     case $? in
-      0) ;;
-      2) info "openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), so the post-quantum signature is not checked on this host" ;;
+      0) checked=yes ;;
+      2) if [[ $req == required ]]; then
+           rm -rf -- "$w"; conflict "openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), and this member requires the post-quantum signature (it checked one before, or the controller knows its openssl could): nothing is written"; return 0
+         fi
+         info "openssl here cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), so the post-quantum signature is not checked on this host" ;;
       *) rm -rf -- "$w"; conflict "the post-quantum (ML-DSA-87) signature of the directory ${why:-does not verify}: nothing is written"; return 0 ;;
     esac
   fi
   if mkdir -p -- "$d" && cp -- "$w/rec" "$d/.directory.json.part" && chmod 0644 -- "$d/.directory.json.part" && mv -f -- "$d/.directory.json.part" "$d/directory.json" \
      && printf "%s\n" "$seq" >"$d/seq"; then ok "$d/directory.json holds the signed directory, seq $seq"
+    if [[ -n $checked && ! -e $d/pq_required ]]; then
+      printf "%s\n" "this member checked an ML-DSA-87 signature: from now on it takes no directory it cannot check" >"$d/pq_required" || info "could not write $d/pq_required"
+    fi
   else rm -f -- "$d/.directory.json.part"; conflict "could not write $d/directory.json"; fi
   rm -rf -- "$w"
 }
@@ -1566,19 +1578,22 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
 
 
 def _sfnet_directory_args(conn, t) -> list[str]:
-    """The published record, the signed text and its signature (each base64, as one word each), the signer key, the seq and the
-    signer's ML-DSA-87 twin (base64 of its raw key, empty for a directory signed before it): all public, read from the controller
-    when the script is written."""
+    """The published record, the signed text and its signature (each base64, as one word each), the signer key, the seq, the
+    signer's ML-DSA-87 twin (base64 of its raw key, empty for a directory signed before it), and "required" where the host's deploy
+    runner last said its openssl verifies ML-DSA-87: all public, read from the controller when the script is written."""
     import base64
     import json
     from . import sfnetwork
     rec = sfnetwork.cached_directory(conn) if conn is not None else None
     if not rec or not rec.get('directory_json') or not rec.get('signature'):
-        return ['', '', '', '', '', '']
+        return ['', '', '', '', '', '', '']
     b64 = lambda text: base64.b64encode(text.encode()).decode()
     public = {'directory_json': rec['directory_json'], 'signature': rec['signature'], 'namespace': rec.get('namespace')}
+    from .deploy import canonical
+    row = pqsign.pinned(conn, 'deploy', canonical(conn, str(t.get('host') or ''))) if rec.get('signer_mldsa87') and t.get('host') else None
+    required = 'required' if row and row.get('mldsa_capable') else ''      # its runner's openssl verifies ML-DSA-87 (deploy.record_run_pq)
     return [b64(json.dumps(public)), b64(rec['directory_json']), b64(rec['signature']), ' '.join(str(rec.get('signer_public') or '').split()[:2]),
-            str(int(rec['directory']['seq'])), pqsign.public_b64(rec['signer_mldsa87']) if rec.get('signer_mldsa87') else '']
+            str(int(rec['directory']['seq'])), pqsign.public_b64(rec['signer_mldsa87']) if rec.get('signer_mldsa87') else '', required]
 
 
 def _check_sfnet_directory(conn, c, h, p, say):
@@ -1592,11 +1607,12 @@ def _check_sfnet_directory(conn, c, h, p, say):
         return
     say('note', f'writes the signed directory as it is when the plan runs (now seq {rec["directory"]["seq"]}) to /var/lib/storageforge-sfnet/directory.json, '
                 'checked against the signing key where ssh-keygen is there, and against its ML-DSA-87 twin where openssl can (3.5 or later). '
+                'A member that checked the ML-DSA-87 signature once, or whose openssl the controller knows can, refuses a copy it cannot check. '
                 'A newer copy on the host is left as it is')
 
 
 def _ansible_sfnet_directory(t, conn=None):
-    head = ('APPLY=1; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { :; }; act() { echo "changed: $*"; }; '
+    head = ('APPLY=1; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { echo "info: $*"; }; act() { echo "changed: $*"; }; '
             'try() { "$@" || { conflict "failed: $*"; return 1; }; }\n')
     words = changes.words_of(t['params'], ('state',)) + _sfnet_directory_args(conn, t)
     return changes.shell_task(t, head + SFNET_DIR_BASH + '\nt_sfnet_directory ' + ' '.join(shlex.quote(w) for w in words) + '\n')
