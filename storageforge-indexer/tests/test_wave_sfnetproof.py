@@ -178,7 +178,7 @@ class RealLinkProof(test_sfcontroller.Base):
         self.assertNotIn(key(2), sfcontroller.report()['refs'])
         detail = sfnetwork.problems(self.conn)['sfnet-link'][3]
         self.assertIn('could not be set', detail)
-        for words in ('docker compose logs sfnet', 'journalctl -u storageforge-sfnet-link', 'network page', 'apply the controller again'):
+        for words in ('docker compose -f docker-compose.yml -f docker-compose.sfnet.yml logs sfnet', 'journalctl -u storageforge-sfnet-link', 'network page', 'apply the controller again'):
             self.assertIn(words, detail, 'the error says what went wrong, and this says where to look and what then')
         self.failing_set(False)
         self.assertEqual(self.link()[0], 0)
