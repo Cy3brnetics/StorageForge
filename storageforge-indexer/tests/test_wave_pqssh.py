@@ -369,36 +369,46 @@ class ControllerSites(Db):
 
 
 class SiteGuard(unittest.TestCase):
-    """Every place in storageforge_index that starts ssh, scp, sftp, sshfs or ssh-copy-id, in Python argv or in generated bash, is one of
-    these, each with how it takes the policy. A new site fails here until it takes the policy and is added."""
-    FOUND = re.compile(r"""\[\s*['"](ssh|scp|sftp|sshfs|ssh-copy-id)['"]\s*(,|\]\s*\+)"""
-                       r"""|(?<![\w./-])(ssh|scp|sshfs|ssh-copy-id)\s+(-[a-zA-Z]|"\$|\$\w|\$\{|\$\()"""
+    """Every place in storageforge_index (every module, subpackages too) that starts ssh, scp, sftp, sshfs, ssh-copy-id or ssh-keyscan,
+    in Python argv or in generated bash, is one of these, each with how it takes the policy. A new site fails here until it takes the
+    policy and is added. Each occurrence on a line is matched on its own: a covered ssh does not cover another one beside it."""
+    BIN = r'(ssh|scp|sftp|sshfs|ssh-copy-id|ssh-keyscan)'
+    FOUND = re.compile(rf"""(?<![\w\])])\[\s*['"]{BIN}['"]\s*[,\]]"""                    # a list that starts with it: ['ssh', ...], ['ssh'] + ...
+                       rf"""|(?:^\s*|[(,]\s*)['"]{BIN}['"]\s*,\s*f?['"]-"""            # a tuple, a later element, or a list's own line, then an option
+                       rf"""|which\(\s*['"]{BIN}['"]"""                                # shutil.which('ssh')
+                       rf"""|(?<![\w./-]){BIN}\s+(-[a-zA-Z]|"\$|\$\w|\$\{{|\$\(|[\w.-]+@)"""   # bash: ssh -o, ssh "$x", ssh $x, ssh user@host
+                       r"""|-e\s+["']?ssh\b|GIT_SSH_COMMAND=["']?ssh\b"""             # rsync -e ssh, git's ssh
                        r"""|command -v ssh\)|/usr/bin/sshfs\s""")
     COVERED = {
         'access.py': [r"\['ssh', .*\*kex, "],                                                  # kex = pqpolicy.kex_args(conn, host, port, ...)
+        'apidockhand.py': [r"'seen_by': \['ssh'\]"], 'apitruenas.py': [r"else \['ssh'\]"],      # a label: what the scan saw
+        'apiviews.py': [r"'seen_by': \['ssh'\]"], 'apixo.py': [r"'seen_by': \['ssh'\]"],
         'backuptools.py': [r"\['ssh'\] \+ \(\[word\(job\.get\('repo_kex'\)",                   # the Python mirror of BK_SSH
                            r"\['sftp', '--path=/'",                                             # Kopia: its ssh program (below) adds BK_KEX
                            r'rclone\.program=ssh -o "rclone\.args=\$\{BK_SSH\[\*\]:1\}',
                            r'exec ssh "\$\{w\[@\]\}"'],                                         # w starts with BK_KEX
-        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)"],                           # help text
+        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host'],     # help text
         'console.py': [r"\['ssh', '-F', '/dev/null', '-tt', '-p', str\(port\), \*kex"],
         'deploy.py': [r'ssh -V'],                                                               # the version, no connection
         'hostkeys.py': [r"\['ssh', .*\*kex"],
         'jobs.py': [r'ssh -G'],                                                                 # reads ssh's config, connects nowhere
         'jobscript.py': [r'"\$\{SSHO\[@\]\}"', r'\$\{SSHO\[\*\]\}', r'"\$\{COMP_SSHO\[@\]\}"',  # both start with kex_for's word
-                         r'"\$\(command -v ssh\)" "\$\{SSHO\[\*\]\}"'],
-        'keyinstall.py': [r"\['ssh-copy-id', .*\*kex", r'# ssh-copy-id -f appends'],
+                         r'"\$\(command -v ssh\)" "\$\{SSHO\[\*\]\}"', r'-e "ssh \$\{SSHO\[\*\]\}"',
+                         r'GIT_SSH_COMMAND="ssh \$\{SSHO\[\*\]\}"'],
+        'keyinstall.py': [r"\['ssh-copy-id', .*\*kex", r'# ssh-copy-id -f appends', r"if not shutil\.which\('ssh-copy-id'\)"],   # is it there
         'moves.py': [r'ssh "\$kex"', r'"ssh \$kex ', r'ssh-copy-id \$\{S_SRC_LOGIN', r'sudo ssh-copy-id',      # advice to a person
                      r'"\$\(command -v ssh\)" "\$\{kex:\+\$kex \}"'],
         'nettransport.py': [r"\['ssh', '-Q', kind\]", r'"""ssh -o values', r'"""ssh -tt, for a device',
-                            r"argv = \['ssh', '-F', '/dev/null', '-tt'"],                       # argv\[1:1\] = kex, from pqpolicy.kex_args
+                            r"argv = \['ssh', '-F', '/dev/null', '-tt'",                        # argv\[1:1\] = kex, from pqpolicy.kex_args
+                            r'with no terminal: ssh admin@router'],                            # a docstring's example of a device command
         'overlaykeys.py': [r"\['ssh', \*pqpolicy\.kex_args"],
         'pqpolicy.py': [r'ssh -Q kex', r'ssh -V'],
         'preflight.py': [r'ssh -V', r"\['ssh', .*\*kex"],
         'receiving.py': [r'btrfs send \| ssh -i <key>'],                                        # the module's docstring
         'remote.py': [r"return \['ssh', '-p', str\(self\.port\)", r'ssh -V'],                    # argv() adds kex_opts(); close() is -O exit
-        'remotes.py': [r'exec \$\(command -v ssh\) .* \$KEX ', r'command -v ssh >/dev/null && ok'],
+        'remotes.py': [r'exec \$\(command -v ssh\) .* \$KEX ', r'ok "ssh client: \$\(command -v ssh\)"'],
         'runner.py': [r'ssh -o IdentityAgent=<sock>'],                                          # docstring
+        'sfagent.py': [r'──ssh storageforge-agentctl@host──►'],                               # the module docstring's picture
         'scriptkit.py': [r'ssh "\$kex"', r'ssh -o ControlPath="\$CTL/s" -O exit', r'ssh "\$\{SSHO\[@\]\}"', r'scp -q "\$KEX"'],
         'share_sftp.py': [r'# mount.s own \(sshfs -F\)', r'/usr/bin/sshfs -f -F \$dir/'],
         'steps_archive.py': [r'ssh "\$kex"'],
@@ -407,22 +417,44 @@ class SiteGuard(unittest.TestCase):
         'tbadapters.py': [r"f'ssh -L "], 'toolbox.py': [r'\(ssh -L '],                         # text shown to a person
     }
 
-    def test_every_ssh_site_takes_the_policy(self):
+    def scan(self, sources) -> tuple[list, dict]:
+        """(stray sites, the covered patterns seen per file) for (name, text) pairs."""
         seen = {f: set() for f in self.COVERED}
         stray = []
-        for path in sorted(PKG.glob('*.py')):
-            for n, line in enumerate(path.read_text().splitlines(), 1):
-                if not self.FOUND.search(line):
-                    continue
-                pats = self.COVERED.get(path.name, [])
-                hit = [p for p in pats if re.search(p, line)]
-                if hit:
-                    seen[path.name].update(hit)
-                else:
-                    stray.append(f'{path.name}:{n}: {line.strip()[:160]}')
+        for name, text in sources:
+            pats = self.COVERED.get(name, [])
+            for n, line in enumerate(text.splitlines(), 1):
+                for m in self.FOUND.finditer(line):
+                    # covered only by a pattern whose match takes in this occurrence
+                    hit = [p for p in pats if any(x.start() < m.end() and m.start() < x.end() for x in re.finditer(p, line))]
+                    if hit:
+                        seen[name].update(hit)
+                    else:
+                        stray.append(f'{name}:{n}: {m.group(0)!r} in {line.strip()[:160]}')
+        return stray, seen
+
+    def test_every_ssh_site_takes_the_policy(self):
+        stray, seen = self.scan((path.relative_to(PKG).as_posix(), path.read_text()) for path in sorted(PKG.rglob('*.py')))
         self.assertEqual(stray, [], 'an ssh site the policy (pqpolicy) does not cover: give it kex_args or sf_kex_opt, then list it here')
         unused = [f'{f}: {p}' for f, ps in self.COVERED.items() for p in ps if p not in seen[f]]
         self.assertEqual(unused, [], 'a covered site that is no longer there: take it off the list')
+
+    def test_the_ways_of_starting_ssh_it_finds(self):
+        # ssh-10: each of these starts ssh (or names it to start), and none takes the policy
+        for line in ("argv = ['ssh']", "argv = ('ssh', '-p', str(port), host)", "    'ssh', '-p', str(port), host]", "cmd = ['sudo', 'ssh', '-T', h]",
+                     "exe = shutil.which('ssh')", "found = shutil.which('ssh-keyscan')", 'rsync -a -e ssh src/ "$H:dst/"', "rsync -e 'ssh -i k' a b",
+                     'GIT_SSH_COMMAND=ssh git fetch', 'sftp -b - "$H"', 'ssh-keyscan -p 22 "$H"', 'ssh root@$HOST true', "['scp', '-q', a, b]"):
+            with self.subTest(line=line):
+                stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
+                self.assertEqual(len(stray), 2, stray)
+        # a covered ssh covers itself, not another one beside it on the line
+        stray, _ = self.scan([('moves.py', 'ssh "$kex" -p 22 a; ssh -o BatchMode=yes b')])
+        self.assertEqual(stray, ["moves.py:1: 'ssh -o' in ssh \"$kex\" -p 22 a; ssh -o BatchMode=yes b"])
+        self.assertEqual(self.scan([('moves.py', 'ssh "$kex" -p 22 a')])[0], [])
+        # and what only names it is not a site
+        for line in ("return saved['ssh']", "kind in ('ssh', 'serial')", "'ssh': ssh_status", 'echo "use ssh to log in"'):
+            with self.subTest(line=line):
+                self.assertEqual(self.scan([('new.py', line)])[0], [])
 
 
 # ── pqssh-sites: scripts that run on a host ──────────────────────────
