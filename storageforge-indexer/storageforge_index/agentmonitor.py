@@ -268,7 +268,10 @@ def adopt_again(db: Database, name: str, line: str, actor: str) -> dict:
         except Exception as exc:
             sfagent._save(conn, name, actor, detail=f'set up again: {exc}')
             sfagent._audit(db, conn, actor, 'agent.setup-again', 'failed', name, row['fingerprint'],
-                           {'how': 'adopt-line', 'error': str(exc)[:500], 'manifest': getattr(exc, 'manifest', None)})
+                           {'how': 'adopt-line', 'error': str(exc)[:500], 'manifest': getattr(exc, 'manifest', None),
+                            # taking the line signs the controller's copy again where the setup did (finish_setup_again), and stores it
+                            # for the receiver to hand out before the apply that may fail
+                            'resigned': sfagent._resigned(getattr(exc, 'resigned', None))})
             raise
     finally:
         conn.close()

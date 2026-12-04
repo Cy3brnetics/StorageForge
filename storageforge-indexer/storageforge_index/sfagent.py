@@ -86,12 +86,14 @@ PODMAN_NOTICE = ('This host has no container runtime. The agent needs one, so Po
 
 class AgentError(RuntimeError):
     """Something the agent's setup could not do. code is storageforge-agentctl's own word for it where it gave one. manifest: what
-    setting the agent up again did to the manifest on the host before it went wrong, for the audit log (finish_setup_again)."""
+    setting the agent up again did to the manifest on the host before it went wrong, and resigned: the copy the controller signed
+    again for it (resigned_in_force), both for the audit log (finish_setup_again)."""
 
-    def __init__(self, text: str, code: str | None = None, manifest: dict | None = None):
+    def __init__(self, text: str, code: str | None = None, manifest: dict | None = None, resigned: dict | None = None):
         super().__init__(text)
         self.code = code
         self.manifest = manifest
+        self.resigned = resigned
 
 
 # ── what goes on the host ───────────────────────────────────────────
@@ -1280,11 +1282,11 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
                 resigned = resigned_in_force(v, conn, name)
         if not copy or copy['sha'] != outcome['sha256'] or (resigned and resigned['sha'] != outcome['sha256']):
             raise AgentError(f'{name}: the setup said it signed again a manifest ({outcome["sha256"]}) that is not the copy this controller handed it, '
-                             f'so nothing was recorded: {again}', manifest=outcome)
+                             f'so nothing was recorded: {again}', manifest=outcome, resigned=resigned)
         outcome = outcome | {'counter': copy['counter']}
     elif resigned and outcome['sha256'] == resigned['sha']:
         raise AgentError(f'{name}: the setup said it set aside the very manifest it was handed signed again ({outcome["sha256"]}), so nothing was '
-                         f'recorded: {again}', manifest=outcome)
+                         f'recorded: {again}', manifest=outcome, resigned=resigned)
     stale = False
     if outcome['outcome'] == 'set-aside' and how == 'adopt-line' and outcome['sha256'] == held_sha:
         # a setup run by hand carries the copy signed again as it was when it was downloaded: an apply since then makes it stale
@@ -1326,9 +1328,10 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
         except AgentError as exc:
             if empty:
                 raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now. {nothing}. '
-                                 f'Applying its plugins again failed: {exc}. Save its Plugins to put a manifest in place', exc.code, outcome) from None
+                                 f'Applying its plugins again failed: {exc}. Save its Plugins to put a manifest in place', exc.code, outcome,
+                                 resigned) from None
             raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now, but its plugins were not '
-                             f'applied again: {exc}. Save its Plugins to apply them', exc.code, outcome) from None
+                             f'applied again: {exc}. Save its Plugins to apply them', exc.code, outcome, resigned) from None
         if aside:
             # the apply replaced it, with the plugins on record here, which need not be the ones the manifest set aside named
             where = 'in its place' if outcome['outcome'] == 'set-aside' else 'in place'
@@ -1383,7 +1386,8 @@ def setup_again(db: Database, host: str, actor: str | None = None, group_id: str
         if row or (get(conn, name) or {}).get('detail') == SETTING_UP:
             _save(conn, name, actor, detail=f'set up again: {exc}')
         _audit(db, conn, actor, 'agent.setup-again', 'failed', name, (row or {}).get('fingerprint'),
-               {'how': 'deploy', 'error': str(exc)[:500], 'manifest': getattr(exc, 'manifest', None), 'resigned': _resigned(resigned)})
+               {'how': 'deploy', 'error': str(exc)[:500], 'manifest': getattr(exc, 'manifest', None),
+                'resigned': _resigned(getattr(exc, 'resigned', None) or resigned)})
         raise
     finally:
         conn.close()

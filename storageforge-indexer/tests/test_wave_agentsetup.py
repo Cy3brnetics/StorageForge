@@ -247,6 +247,7 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
             with self.assertRaisesRegex(sfagent.AgentError, 'not applied again: stand-in: .*Save its Plugins'):
                 sfagent.setup_again(self.db, 'nas', 'test')
         self.assert_in_force_signed_both_ways(manifest)
+        self.assertEqual(self.audited('failed')['resigned'], {'sha256': hashlib.sha256(manifest).hexdigest(), 'counter': json.loads(manifest)['counter']})
         self.conn.execute("UPDATE agents SET checked_at = NULL WHERE host = 'nas'")
         self.assertEqual(agentguard.due(self.conn), ['nas'])
         self.assertEqual(agentguard.tick(self.db), 1)
@@ -637,6 +638,29 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertIsNotNone(pqsign.split(signature).pq)
         pqsign.verify(text.encode(), signature, self.signers().read_text(), sfagent.NS_MANIFEST, 'controller')
         self.assertEqual(self.audited('ok')['resigned'], {'sha256': sha, 'counter': json.loads(manifest)['counter']})
+
+    def test_an_adopt_line_whose_apply_fails_names_what_the_controller_signed_again_in_the_audit_log(self):
+        """Taking the line signed the controller's copy again and stored it for the receiver to hand out before the apply failed: the
+        failed entry names that signature, as the deploy path's does."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.v0611()
+        self.monitoring()
+        manifest = self.manifest_files()[0]
+        before = self.conn.scalar("SELECT signature FROM agent_deliveries WHERE host = 'nas'")
+        setup = agentmonitor.setup(self.db, 'nas', 'test')
+        p = self.host.run_setup(setup['script'], self.program)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.old = False
+        with mock.patch.object(sfagent, 'apply', side_effect=sfagent.AgentError('stand-in: the image signature did not verify', 'image')):
+            with self.assertRaisesRegex(sfagent.AgentError, 'not applied again: stand-in'):
+                agentmonitor.adopt_again(self.db, 'nas', p.stdout.decode().splitlines()[-1], 'test')
+        stored = self.conn.scalar("SELECT signature FROM agent_deliveries WHERE host = 'nas'")
+        self.assertNotEqual(stored, before)
+        self.assertIsNotNone(pqsign.split(stored).pq, 'signed again, both ways, for the receiver to hand out')
+        sha, counter = hashlib.sha256(manifest).hexdigest(), json.loads(manifest)['counter']
+        detail = self.audited('failed')
+        self.assertEqual((detail['how'], detail['manifest']), ('adopt-line', {'outcome': 'signed-again', 'sha256': sha, 'counter': counter}))
+        self.assertEqual(detail['resigned'], {'sha256': sha, 'counter': counter})
 
     def test_a_setup_run_by_hand_after_an_apply_since_its_download_says_so(self):
         """The download signed again the manifest in force then; an apply since replaced it, so the setup sets the host's aside. It is
