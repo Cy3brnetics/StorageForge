@@ -398,8 +398,9 @@ def _installed(conn) -> list[dict]:
         title, text = pqallow.say_legacy(g)
         r = row(f'ssh-kex-legacy:{g["host"]}', 'SSH', f'host {g["host"]}: scripts installed by an earlier version',
                 "OpenSSH's default key exchange, classical included", 'needs-action', title[0].upper() + title[1:] + '. ' + text,
-                'Deploy each of them again: the job\'s plan, the send, the task, the share, the schedule or the change plan; a move plan: run '
-                'its new script with --install on this host, which replaces the units StorageForge wrote, then acknowledge it. '
+                'Deploy each of them again: the job\'s plan, the send, the task, the share, the schedule or the change plan. A move plan: if '
+                'its script was run here with --install, run its new script with --install on this host, which replaces the units StorageForge '
+                'wrote; one deployed as jobs installed no units of its own; then acknowledge it. '
                 + ack.format(host=g['host'], how='--legacy'), host=g['host'])
         r['ack'] = {'host': g['host'], 'legacy': True}
         out.append(r)

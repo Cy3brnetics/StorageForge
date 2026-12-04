@@ -1051,6 +1051,9 @@ def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None, ty
         except LookupError:
             pass
     plan = normalize(prepare(conn, body), saving=typed, kept=kept)
+    if plan_id is not None:     # the restore tests an earlier version installed, kept before an edit can drop them (pqallow.legacy_pin)
+        from . import pqallow
+        pqallow.legacy_pin(conn)
     with conn.tx():
         lock_plan_versions(conn, plan)
         return planstore.save(conn, 'change_plans', plan, actor, plan_id,
@@ -1069,6 +1072,8 @@ def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 
 
 
 def delete_plan(conn: Conn, plan_id: int):
+    from . import pqallow
+    pqallow.legacy_pin(conn)        # the timers it installed stay on their hosts: their names are kept for a plan that replaces them
     conn.execute('DELETE FROM change_plans WHERE plan_id = :i', {'i': plan_id})
     conn.execute("DELETE FROM deployed WHERE kind = 'changes' AND ref = :r", {'r': str(plan_id)})    # ids can be reused
 
@@ -1158,12 +1163,24 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
             args += ['--accept', rid]
     before, after = receiving.items(db, conn, sends(conn, plan, owner), owner, mode, actor, plan['name'], one_off=True)
 
-    def mark(host):
+    # the restore tests the script writes or takes off on each host: a run that ends clean replaces each one's timer, an earlier version's included
+    tests: dict[str, list] = {}
+    for t in plan['tasks']:
+        if t['type'] == 'restore-test' and (t.get('params') or {}).get('name'):
+            tests.setdefault((find_host(hs, t['host']) or {}).get('name') or t['host'], []).append(t['params']['name'])
+
+    def mark(host, script=True):
+        """script: the hook of the host's script. A step the controller carries out on that host installs nothing there: what the
+        host's restore tests allow is left to the script's own run, which may still fail."""
         def hook(res):
-            if any(k[2] == host for k in allows):        # what its steps installed there (a scheduled restore test) allows now
+            if script and (any(k[2] == host for k in allows) or host in tests):
                 from . import pqallow
                 with deploy.hook_conn(db) as c0:
-                    pqallow.installed(c0, allows, host, res.get('status', 'ok'))
+                    if any(k[2] == host for k in allows):        # what its steps installed there (a scheduled restore test) allows now
+                        pqallow.installed(c0, allows, host, res.get('status', 'ok'))
+                    if res.get('status', 'ok') == 'ok' and 'destructive, skipped' not in res['output'] \
+                            and ' not accepted: rerun with --accept ' not in res['output']:
+                        pqallow.legacy_cover(c0, host, tests.get(host))
             if 'FW-ROLLBACK armed' in res['output']:     # the second signed run: getting through at all is the proof
                 from .steps_infra import CONFIRM_SCRIPT
                 done = deploy.run(db, host, CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm', mode='apply', actor=actor, timeout=60)
@@ -1202,7 +1219,7 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
                         'work': lambda c, out, t=r: (out.append(f'\n{title(t)}\n  skipped   destructive, skipped (enable destructive deploys to run)\n'), 0)[1],
                         'kind': 'changes', 'ref': plan['name'], 'mode': mode}
             return {'host': r['host'], 'work': lambda c, out, t=r: CONTROLLER[t['type']](db, c, plan, t, mode, actor, out), 'kind': 'changes', 'ref': plan['name'],
-                    'mode': mode, **({'on_ok': mark(r['host'])} if mode == 'apply' and plan_id else {})}
+                    'mode': mode, **({'on_ok': mark(r['host'], script=False)} if mode == 'apply' and plan_id else {})}
         return {'host': r, 'script': text, 'args': args + (['--secrets-stdin'] if r in carried else []), 'kind': 'changes', 'ref': plan['name'],
                 'mode': mode, **long_run, **carried.get(r, {}), **({'on_ok': mark(r)} if mode == 'apply' and plan_id else {}), **heard(r)}
     return [*before, *(item(r) for r in runs), *after]

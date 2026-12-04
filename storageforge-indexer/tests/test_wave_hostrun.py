@@ -111,6 +111,24 @@ class Recording(Jobs):
         self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('restore-test', 'rt1', 'pc', [['address', 'old', until]]))
         self.assertEqual(changes.allows_of(self.conn, plan), allows, 'the playbook allows what the script does')
 
+    def test_a_controller_step_on_the_restore_tests_host_does_not_stand_for_its_script(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        steps = [{'type': 'api-pve-snapshot', 'host': 'pc', 'params': {'vmid': '100', 'op': 'create', 'snapshot': 'pre'}}, self.restore_test()]
+        pid = changes.save_plan(self.conn, {'name': 'rt', 'tasks': steps}, 'test')
+        run_items(changes.deploy_items(self.db, self.conn, changes.get_plan(self.conn, pid), 'apply', 'test'))
+        self.assertEqual([(r['host'], r['destinations']) for r in pqallow.recorded(self.conn)], [('pc', [['address', 'old', None]])])
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        items = changes.deploy_items(self.db, self.conn, changes.get_plan(self.conn, pid), 'apply', 'test')
+        ctrl, = [i for i in items if 'work' in i]
+        scr, = [i for i in items if 'script' in i]
+        ctrl['on_ok']({'status': 'ok', 'output': ''})               # the snapshot on pc was taken
+        if scr.get('on_fail'):                                      # pc's script failed (no on_ok): the timer there is the old one
+            scr['on_fail']({'status': 'failed', 'output': ''})
+        self.assertEqual([(r['host'], r['lost']) for r in pqallow.stale(self.conn)], [('pc', ['old'])])
+        self.assertIn('ssh-kex-installed:pc:old', inventory_ids(self.conn, 'ssh-kex-installed:'))
+        scr['on_ok']({'status': 'ok', 'output': ''})
+        self.assertEqual(pqallow.recorded(self.conn), [], 'its script ran: what it installed allows nothing now')
+
     def test_a_handed_out_script_merges_and_says_so(self):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
         week = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
@@ -331,17 +349,19 @@ class Legacy(unittest.TestCase):
         self.upgraded()
         self.assertEqual(self.listed(), {
             'nas': [('jobs', 'p3'), ('moves', 'pull'), ('schedules', 'nightly'), ('tasks', 'Nightly')],
-            'old': [('shares', 'old')],
-            'pc': [('changes', 'RT'), ('moves', 'pull'), ('sends', 'Send')]})
+            'pc': [('changes', 'RT'), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')]},
+            "the share's marker is on the client whose mounts run the ssh, not on the server v0.6.11 marked it on")
         rows = inventory_ids(self.conn, 'ssh-kex-legacy:')
-        self.assertEqual(sorted(rows), ['ssh-kex-legacy:nas', 'ssh-kex-legacy:old', 'ssh-kex-legacy:pc'])
+        self.assertEqual(sorted(rows), ['ssh-kex-legacy:nas', 'ssh-kex-legacy:pc'])
         nas = rows['ssh-kex-legacy:nas']
         self.assertEqual((nas['status'], nas['host'], nas['ack']), ('needs-action', 'nas', {'host': 'nas', 'legacy': True}))
         self.assertIn("OpenSSH's default key exchange, classical included", nas['detail'])
         self.assertIn('crypto acknowledge nas --legacy', nas['action'])
         got = alerts.problems(self.conn)
-        self.assertEqual(sorted(k for k in got if k.startswith('pq-legacy:')), ['pq-legacy:nas', 'pq-legacy:old', 'pq-legacy:pc'])
-        self.assertEqual(got['pq-legacy:old'][4], 'warn')
+        self.assertEqual(sorted(k for k in got if k.startswith('pq-legacy:')), ['pq-legacy:nas', 'pq-legacy:pc'])
+        self.assertEqual(got['pq-legacy:pc'][4], 'warn')
+        self.assertIn('if its script was run here with --install', rows['ssh-kex-legacy:pc']['action'])
+        self.assertIn('one deployed as jobs installed no units of its own', got['pq-legacy:pc'][3])
 
     def test_they_clear_on_a_successful_redeploy(self):
         self.upgraded()
@@ -352,8 +372,44 @@ class Legacy(unittest.TestCase):
         self.assertNotIn(('tasks', 'Nightly'), self.listed()['nas'], 'installed again under its new name: the old one is replaced')
         deploy.mark_deployed(self.conn, 'nas', 'jobs', 'p12', 'x', {}, 'test')      # any jobs plan that writes storageforge-job there
         self.assertEqual(self.listed()['nas'], [('moves', 'pull'), ('schedules', 'nightly')])
-        deploy.mark_deployed(self.conn, 'pc', 'changes', str(self.ids['RT']), 'x', {}, 'test')
-        self.assertEqual(self.listed()['pc'], [('moves', 'pull'), ('sends', 'Send')])
+        self.apply_rt()
+        self.assertEqual(self.listed()['pc'], [('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')])
+
+    def apply_rt(self, status='ok'):
+        """An apply of the change plan RT as it is stored now, its script on pc ending with status."""
+        run_items(changes.deploy_items(self.db, self.conn, changes.get_plan(self.conn, self.ids['RT']), 'apply', 'test'), status)
+
+    def test_an_edit_that_installs_nothing_moves_no_marker(self):
+        self.upgraded()
+        plan = moves.get_plan(self.conn, self.ids['pull'])
+        plan['steps'] = plan['steps'][:1]           # the step old -> pc taken out: the timer v0.6.11 installed on pc stays
+        moves.save_plan(self.conn, plan, 'test', self.ids['pull'])
+        plan = moves.get_plan(self.conn, self.ids['pull'])
+        plan['steps'][0]['method'] = 'copy'         # nor does a copy take the mirror timer off nas
+        moves.save_plan(self.conn, plan, 'test', self.ids['pull'])
+        rt = changes.get_plan(self.conn, self.ids['RT'])
+        rt['tasks'][0]['params'].update(schedule='none', repo='/srv/restic')       # a plan does not undo a step taken out of it
+        changes.save_plan(self.conn, rt, 'test', self.ids['RT'])
+        self.assertEqual(self.listed(), {
+            'nas': [('jobs', 'p3'), ('moves', 'pull'), ('schedules', 'nightly'), ('tasks', 'Nightly')],
+            'pc': [('changes', 'RT'), ('moves', 'pull'), ('sends', 'Send'), ('shares', 'old (its mounts here)')]})
+        rt['tasks'] = [{'type': 'dir', 'host': 'pc', 'params': {'path': '/srv/y'}}]
+        changes.save_plan(self.conn, rt, 'test', self.ids['RT'])
+        self.assertIn(('changes', 'RT'), self.listed()['pc'])
+        self.assertEqual(sorted(inventory_ids(self.conn, 'ssh-kex-legacy:')), ['ssh-kex-legacy:nas', 'ssh-kex-legacy:pc'])
+
+    def test_a_change_plans_marker_goes_only_with_a_run_that_writes_its_restore_test_again(self):
+        self.upgraded()
+        rt = changes.get_plan(self.conn, self.ids['RT'])
+        test = rt['tasks'][0]
+        changes.save_plan(self.conn, {**rt, 'tasks': [{'type': 'dir', 'host': 'pc', 'params': {'path': '/srv/y'}}]}, 'test', self.ids['RT'])
+        self.apply_rt()
+        self.assertIn(('changes', 'RT'), self.listed()['pc'], 'applied without its restore test: the old timer is still there')
+        changes.save_plan(self.conn, {**rt, 'tasks': [test]}, 'test', self.ids['RT'])
+        self.apply_rt(status='incomplete')
+        self.assertIn(('changes', 'RT'), self.listed()['pc'], 'steps were left: it may not have reached the timer')
+        self.apply_rt()
+        self.assertNotIn(('changes', 'RT'), self.listed()['pc'], 'its timer was written again')
 
     def test_they_clear_on_acknowledgment_and_a_move_plans_other_host_keeps_its_own(self):
         self.upgraded()
@@ -362,7 +418,8 @@ class Legacy(unittest.TestCase):
         self.assertNotIn('nas', self.listed())
         self.assertIn(('moves', 'pull'), self.listed()['pc'], "the plan's timers on pc are not acknowledged by nas")
         moves.delete_plan(self.conn, self.ids['pull'])
-        self.assertEqual(self.listed()['pc'], [('changes', 'RT'), ('sends', 'Send')], 'a deleted move plan takes its markers')
+        self.assertEqual(self.listed()['pc'], [('changes', 'RT'), ('sends', 'Send'), ('shares', 'old (its mounts here)')],
+                         'a deleted move plan takes its markers')
         self.assertEqual(pqallow.acknowledge_legacy(self.conn, 'nas'), [])
 
     def test_the_old_confs_rows_tell_the_old_storageforge_job_from_the_new(self):

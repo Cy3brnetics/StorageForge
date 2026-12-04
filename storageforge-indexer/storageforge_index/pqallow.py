@@ -19,9 +19,11 @@ A record stays until it is resolved: StorageForge installs that artifact again, 
 who checked the host acknowledges what is stale on it (acknowledge: the stale destinations only, never one still allowed).
 
 What StorageForge installed before the policy (schema v90) passes no key exchange list at all, so its ssh uses OpenSSH's default, classical
-included. Migration 092 marks it (pq_legacy); legacy() lists it per host, as needs-action rows and one alert per host, until StorageForge
-installs it again (deploy.mark_deployed, legacy_clear), takes it off, the move plan is deleted, or an admin acknowledges it
-(acknowledge_legacy).
+included. Migration 092 marks it (pq_legacy); legacy() lists it per host, as needs-action rows and one alert per host. Where each marker
+applies is settled once, from what the plans held then (legacy_pin), so an edit that installs nothing never moves one. A marker goes when
+StorageForge installs that artifact there again and sees it succeed (deploy.mark_deployed, legacy_clear; a change plan's restore tests by
+name, legacy_cover), takes it off (a receive setup removed, a host's last job gone, a host retired), when the move plan is deleted, or when
+an admin acknowledges it (acknowledge_legacy). A move plan's script is run by hand, so its markers go only those two last ways.
 
 A destination is (type, name, until): type host or device for a destination the artifact names (decided with decision_for), address for one
 it reaches by an address no host or device has (decision_for by address), or name for a word of SF_KEX_PREFER (* when it was the prefer policy), compared with prefer_entries. until is when its allowance ends, None for no end.
@@ -258,58 +260,110 @@ def _plan(conn, table: str, item) -> dict | None:
         return None
 
 
-def _restore_tests_over_ssh(conn, plan: dict, host: str) -> bool:
-    """A change plan installs on host a scheduled restore test whose repository is reached over SSH (one of a backup job runs the job's
-    storageforge-job, which the job's own marker covers)."""
+def _restore_tests_over_ssh(conn, plan: dict, host: str) -> list[str]:
+    """The names of the scheduled restore tests a change plan installs on host whose repository is reached over SSH (one of a backup job
+    runs the job's storageforge-job, which the job's own marker covers)."""
     from .moves import find_host, hosts
     from .steps_restoretest import ssh_host
-    hs = hosts(conn)
+    hs, out = hosts(conn), []
     for t in plan.get('tasks') or []:
         p = t.get('params') or {}
         h = find_host(hs, t.get('host') or '')
-        if (t.get('type') == 'restore-test' and ((h['name'] if h else t.get('host')) or '').lower() == host.lower()
+        if (t.get('type') == 'restore-test' and ((h['name'] if h else t.get('host')) or '').lower() == host.lower() and p.get('name')
                 and p.get('schedule') not in (None, '', 'none') and not p.get('job') and ssh_host(p.get('tool') or '', p.get('repo') or '')):
-            return True
-    return False
+            out.append(str(p['name']))
+    return out
+
+
+def _detail(raw) -> dict:
+    try:
+        d = json.loads(raw or '{}')
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def legacy_pin(conn) -> None:
+    """Where each marker of migration 092 applies, worked out once from what the plans held then, and kept: a move plan's (host '')
+    becomes one marker per host its steps install timers on; a change plan's keeps the names of the scheduled restore tests over SSH it
+    installed on its host, and goes when it holds none; a share's moves to each client that mounts it, whose mounts run the ssh. After
+    that, what a plan holds now never moves a marker: an edit installs nothing, and the timers an earlier version installed stay on their
+    hosts until each is installed again, taken off, or acknowledged. Called at each read (legacy) and before a move or change plan is
+    saved. Never raises."""
+    try:
+        rows = conn.dicts("SELECT kind, item, host, detail, installed_at FROM pq_legacy WHERE kind IN ('moves', 'changes', 'shares')")
+    except Exception:
+        return              # before migration 092
+    todo = [(r, _detail(r['detail'])) for r in rows]
+    todo = [(r, d) for r, d in todo if (r['host'] == '' if r['kind'] == 'moves' else not d.get('pinned'))]
+    if not todo:
+        return
+    try:
+        with conn.tx():
+            for r, d in todo:
+                key = {'k': r['kind'], 'i': str(r['item']), 'h': r['host']}
+                put: list[tuple[str, dict]] = []
+                if r['kind'] == 'moves':
+                    from . import moves
+                    plan = _plan(conn, 'move_plans', r['item'])
+                    put = [(h, {'name': plan['name'], 'pinned': True}) for h in moves.timer_hosts(conn, plan)] if plan else []
+                elif r['kind'] == 'changes':
+                    plan = _plan(conn, 'change_plans', r['item'])
+                    tests = _restore_tests_over_ssh(conn, plan, r['host']) if plan is not None else None
+                    # a plan deleted since: which tests it installed is not known, so only an acknowledgment clears it
+                    put = [(r['host'], {**d, 'name': d.get('name') or (plan or {}).get('name'), 'tests': tests, 'pinned': True})] if tests != [] else []
+                else:       # the server's side runs no ssh; a share no host mounted left nothing that does
+                    clients = [c for c in dict.fromkeys(str(c) for c in d.get('clients') or [] if c) if c.lower() != r['host'].lower()]
+                    put = [(c, {'name': f'{r["item"]} (its mounts here)', 'server': r['host'], 'pinned': True}) for c in clients]
+                conn.execute('DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', key)
+                for h, detail in put:
+                    conn.execute('DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', {**key, 'h': h})
+                    conn.execute('INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES (:k, :i, :h, :d, :t)',
+                                 {**key, 'h': h, 'd': json.dumps(detail), 't': r['installed_at']})
+    except Exception:
+        from . import errlog
+        errlog.trace()
 
 
 def legacy(conn) -> list[dict]:
-    """Every artifact StorageForge installed before the policy and has not installed since: [{kind, item, host, label, installed_at, row}],
-    row being the host the marker names ('' for a move plan's, whose hosts are where its steps install timers that reach another host).
-    A change plan's counts only while it holds a scheduled restore test over SSH on that host; a move plan's only while its steps install
-    such timers there."""
+    """Every artifact StorageForge installed before the policy and has not installed since: [{kind, item, host, label, installed_at}].
+    Where each applies was settled once (legacy_pin): a move plan's names each host its steps installed timers on, a change plan's the
+    restore tests it installed, a share's each client that mounts it. A job marker an admin acknowledged is kept, out of this list, for
+    acknowledged_jobs."""
+    legacy_pin(conn)
     try:
         rows = conn.dicts('SELECT kind, item, host, detail, installed_at FROM pq_legacy ORDER BY host, kind, item')
     except Exception:
         return []           # before migration 092
     out = []
     for r in rows:
-        try:
-            detail = json.loads(r['detail'] or '{}')
-        except ValueError:
-            detail = {}
-        label = detail.get('name') if isinstance(detail, dict) else None
-        hosts_ = [r['host']]
+        detail = _detail(r['detail'])
+        if detail.get('acknowledged'):
+            continue
+        label, there = detail.get('name'), [r['host']]
         if r['kind'] == 'moves':
-            from . import moves
             plan = _plan(conn, 'move_plans', r['item'])
-            if not plan:
-                continue
-            label = plan['name']
-            there = moves.timer_hosts(conn, plan)
-            hosts_ = there if not r['host'] else [h for h in there if h.lower() == r['host'].lower()]
+            label = (plan or {}).get('name') or label
+            if not r['host']:       # not pinned yet (legacy_pin failed and said why): where its steps install timers now
+                from . import moves
+                there = moves.timer_hosts(conn, plan) if plan else []
         elif r['kind'] == 'changes':
-            plan = _plan(conn, 'change_plans', r['item'])
-            if plan is not None and not _restore_tests_over_ssh(conn, plan, r['host']):
-                continue
-            label = label or (plan or {}).get('name')
+            label = label or (_plan(conn, 'change_plans', r['item']) or {}).get('name')
         elif r['kind'] == 'jobs' and str(r['item']).startswith('p'):
-            plan = _plan(conn, 'move_plans', str(r['item'])[1:])
-            label = plan['name'] if plan else None
-        for h in hosts_:
-            out.append({'kind': r['kind'], 'item': r['item'], 'host': h, 'label': label or str(r['item']), 'installed_at': r['installed_at'],
-                        'row': r['host']})
+            label = (_plan(conn, 'move_plans', str(r['item'])[1:]) or {}).get('name')
+        out.extend({'kind': r['kind'], 'item': r['item'], 'host': h, 'label': label or str(r['item']), 'installed_at': r['installed_at']}
+                   for h in there)
     return out
+
+
+def acknowledged_jobs(conn) -> set[str]:
+    """The hosts (lower case) whose storageforge-job from an earlier version an admin acknowledged as checked, and no plan has written
+    again since: no StorageForge install says which one runs there now (jobs.stale_confs)."""
+    try:
+        rows = conn.all("SELECT host, detail FROM pq_legacy WHERE kind = 'jobs'")
+    except Exception:
+        return set()
+    return {h.lower() for h, d in rows if _detail(d).get('acknowledged')}
 
 
 def legacy_by_host(conn) -> list[dict]:
@@ -326,22 +380,54 @@ def say_legacy(g: dict) -> tuple[str, str]:
     what = ', '.join(f'{LEGACY_KINDS.get(e["kind"], e["kind"])} {e["label"]}' for e in g['items'][:8]) + (' …' if n > 8 else '')
     title = (f'{n} script{"s" if n != 1 else ""} on {g["host"]} installed by an earlier version: {"their" if n != 1 else "its"} ssh uses '
              f'OpenSSH\'s default key exchange, classical included: plan {"them" if n != 1 else "it"} again')
+    moved = any(e['kind'] == 'moves' for e in g['items'])
     return title, (f'{what}. Installed before the SSH key exchange policy, they pass no key exchange list, so any ssh they run takes '
                    'OpenSSH\'s default, which falls back to classical key exchange with a server that offers nothing else, and no exception '
-                   'stands behind that. Deploy each again (a move plan: run its new script with --install there, which replaces the units '
-                   'StorageForge wrote), then acknowledge what is left once you have checked the host.')
+                   'stands behind that. Deploy each again, then acknowledge what is left once you have checked the host.'
+                   + (' A move plan: if its script was run there with --install, run its new script with --install there, which replaces '
+                      'the units StorageForge wrote; one deployed as jobs installed no units of its own (its job plan is listed apart), so '
+                      'acknowledge it.' if moved else ''))
 
 
 def legacy_clear(conn, host: str, kind: str, item=None) -> None:
     """StorageForge installed (kind, item) on host again and saw it succeed, or took it off: its marker goes (every marker of kind there
-    when item is None: a plan or receive setup that writes storageforge-job brings every job conf there with it). Never raises."""
+    when item is None: a plan or receive setup that writes storageforge-job brings every job conf there with it). A share's markers are on
+    its clients, and its deploy is marked on the server once every client ran it: they all go. Never raises."""
     try:
-        if item is None:
+        if kind == 'shares' and item is not None:
+            conn.execute("DELETE FROM pq_legacy WHERE kind = 'shares' AND item = :i", {'i': str(item)})
+        elif item is None:
             conn.execute('DELETE FROM pq_legacy WHERE host = :h AND kind = :k', {'h': host, 'k': kind})
         else:
             conn.execute('DELETE FROM pq_legacy WHERE host = :h AND kind = :k AND item = :i', {'h': host, 'k': kind, 'i': str(item)})
     except Exception:
         pass
+
+
+def legacy_cover(conn, host: str, tests) -> None:
+    """A change plan's apply wrote, or took off, the restore tests named on host and ran to the end: the timer an earlier version
+    installed under each of those names is replaced, whichever plan installed it. A change plan's marker goes once every test it
+    installed there is; one whose tests are not known (its plan was deleted) waits for an acknowledgment. Never raises."""
+    names = {str(t) for t in tests or ()}
+    if not names:
+        return
+    legacy_pin(conn)
+    try:
+        with conn.tx():
+            for item, detail in conn.all("SELECT item, detail FROM pq_legacy WHERE kind = 'changes' AND host = :h", {'h': host}):
+                d = _detail(detail)
+                if d.get('tests') is None:
+                    continue
+                left = [t for t in d['tests'] if t not in names]
+                p = {'i': item, 'h': host}
+                if not left:
+                    conn.execute("DELETE FROM pq_legacy WHERE kind = 'changes' AND item = :i AND host = :h", p)
+                elif left != d['tests']:
+                    conn.execute("UPDATE pq_legacy SET detail = :d WHERE kind = 'changes' AND item = :i AND host = :h",
+                                 {**p, 'd': json.dumps({**d, 'tests': left})})
+    except Exception:
+        from . import errlog
+        errlog.trace()
 
 
 def legacy_forget(conn, kind: str, item) -> None:
@@ -354,20 +440,18 @@ def legacy_forget(conn, kind: str, item) -> None:
 
 def acknowledge_legacy(conn, host: str) -> list[dict]:
     """An admin checked host, and nothing installed there by an earlier version still runs ssh with OpenSSH's default key exchange: its
-    markers go. A move plan's marker names no host, so the plan's other hosts keep theirs. Returns what was dropped."""
+    markers go (a move plan's on this host only; its other hosts keep theirs). A job marker is kept, out of the list, so the job confs
+    from before the policy can say that no plan wrote the storageforge-job there (acknowledged_jobs). Returns what was dropped."""
     gone = [e for e in legacy(conn) if e['host'].lower() == host.lower()]
     with conn.tx():
         for e in gone:
-            p = {'k': e['kind'], 'i': str(e['item'])}
-            if e['row'] == '':
-                from . import moves
-                others = [h for h in moves.timer_hosts(conn, _plan(conn, 'move_plans', e['item']) or {}) if h.lower() != host.lower()]
-                conn.execute("DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = ''", p)
-                for h in others:
-                    conn.execute('INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES (:k, :i, :h, :d, :t)',
-                                 {**p, 'h': h, 'd': '{}', 't': e['installed_at']})
+            p = {'k': e['kind'], 'i': str(e['item']), 'h': e['host']}
+            if e['kind'] == 'jobs':
+                d = _detail(conn.scalar('SELECT detail FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', p))
+                conn.execute('UPDATE pq_legacy SET detail = :d WHERE kind = :k AND item = :i AND host = :h',
+                             {**p, 'd': json.dumps({**d, 'acknowledged': True})})
             else:
-                conn.execute('DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', {**p, 'h': e['row']})
+                conn.execute('DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', p)
     return [{'kind': e['kind'], 'item': e['item'], 'label': e['label']} for e in gone]
 
 

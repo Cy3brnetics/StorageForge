@@ -962,6 +962,9 @@ def copy_plan(conn: Conn, plan_id: int, actor: str) -> int:
 
 
 def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
+    from . import pqallow
+    if plan_id is not None:     # the hosts an earlier version's timers are on, kept before an edit can move them (pqallow.legacy_pin)
+        pqallow.legacy_pin(conn)
     return planstore.save(conn, 'move_plans', normalize(body), actor, plan_id,
                           exists='a plan named "{name}" already exists', missing='no move plan #{id}')
 

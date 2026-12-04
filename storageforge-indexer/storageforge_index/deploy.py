@@ -937,8 +937,11 @@ def mark_deployed(conn, host: str, kind: str, ref: str, deploy_hash: str, detail
                     VALUES (:h, :k, :r, :d, :j, :t, :a)""",
                  {'h': host, 'k': kind, 'r': ref, 'd': deploy_hash, 'j': json.dumps(detail), 't': int(time.time()), 'a': actor})
     # installed again, and seen to succeed: what an earlier version installed under this name is replaced (pqallow.legacy). A jobs
-    # plan writes storageforge-job, and with it every job conf on the host: every job marker there goes
-    pqallow.legacy_clear(conn, host, kind, None if kind == 'jobs' else ref)
+    # plan writes storageforge-job, and with it every job conf on the host: every job marker there goes. A change plan's marker is its
+    # restore tests' timers, which only a run of its script that wrote or took off each of them replaces (pqallow.legacy_cover): a plan
+    # applied without one, or a step the controller carries out, leaves the old timer where it is
+    if kind != 'changes':
+        pqallow.legacy_clear(conn, host, kind, None if kind == 'jobs' else ref)
 
 
 def finished_at(marks: list[dict], ref: str, digest: str) -> int | None:
