@@ -1,10 +1,12 @@
 """Which key exchange a TLS connection to StorageForge used, as the proxy saw it (docs/security.md, "TLS").
 
 The proxy (docker/nginx.conf) terminates TLS and passes what it negotiated in two headers it sets itself, whatever the client
-sent: X-SF-TLS-Group ($ssl_curve) and X-SF-TLS-Protocol ($ssl_protocol). Those are believed only on a request that came from the
-proxy, which server.py's _FromProxy decides as it does for X-Forwarded-For, and only when that proxy is the one that met the
-client (STORAGEFORGE_PROXY_HOPS=1): behind a second proxy, the group is that of the hop between the two, not the client's. Anything
-else is "unknown", never a guess.
+sent: X-SF-TLS-Group ($ssl_curve) and X-SF-TLS-Protocol ($ssl_protocol). Those are believed (server.py's _FromProxy) only when all
+of these hold: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the proxy is one that overwrites them, as the stack's nginx does and Caddy,
+Traefik or a host's own nginx do not unless told to; STORAGEFORGE_PROXY_HOST names it and the request came from it; and it is the
+proxy that met the client (STORAGEFORGE_PROXY_HOPS=1), since behind a second proxy the group is that of the hop between the two.
+The stack's tailscale sidecar is such a second proxy: nginx serves it on a listener of its own (8444) that sets the group to
+"relayed", read here as "not known (through the tailnet)". Anything else is "unknown", never a guess.
 
     describe(group, protocol)   {'group', 'protocol', 'kind': 'post-quantum' | 'classical' | 'unknown', 'text'} from header values
     of_request(environ, headers)  the same for one request, or UNKNOWN when the headers are not to be believed
@@ -36,6 +38,7 @@ _NAMES = {n.lower(): n for n in POST_QUANTUM + CLASSICAL}
 _GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
 _PROTOCOL = re.compile(r'TLSv1(\.[0-3])?|SSLv3')
 UNKNOWN = {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (not through the proxy)'}
+RELAYED = 'relayed'         # what nginx's listener for the tailscale sidecar sets: the group it saw is the sidecar's, not the client's
 
 
 def group_name(value) -> str | None:
@@ -59,9 +62,11 @@ def kind_of(group: str | None) -> str:
 def describe(group, protocol) -> dict:
     """What the proxy said about one connection. A value that is not the shape a group or a protocol has is dropped, so nothing a
     client managed to put there reaches a page or the audit log."""
-    name = group_name(group)
     proto = str(protocol or '').strip()
     proto = proto if _PROTOCOL.fullmatch(proto) else None
+    if str(group or '').strip().lower() == RELAYED:
+        return dict(UNKNOWN, text='not known (through the tailnet)')
+    name = group_name(group)
     kind = kind_of(name)
     if name is None and proto is None:
         return dict(UNKNOWN, text='not known (the proxy did not say)')

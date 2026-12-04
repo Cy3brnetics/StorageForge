@@ -144,7 +144,7 @@ class ProxyTls(unittest.TestCase):
 
     def test_the_proxy_overwrites_the_tls_headers_with_what_it_negotiated(self):
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
-            self.assertEqual(nginx_tls(name)['headers'], {'X-SF-TLS-Group': '$ssl_curve', 'X-SF-TLS-Protocol': '$ssl_protocol'})
+            self.assertEqual(nginx_tls(name)['headers'], {'X-SF-TLS-Group': '$sf_tls_group', 'X-SF-TLS-Protocol': '$ssl_protocol'})
 
     @unittest.skipUnless(shutil.which('nginx'), 'nginx is not installed here: the Dockerfile\'s proxy-check stage runs nginx -t')
     def test_nginx_takes_both_configurations(self):
@@ -176,7 +176,7 @@ class GroupNames(unittest.TestCase):
         self.assertEqual(pqtls.describe('', '')['kind'], 'unknown')
 
 
-class Visible(unittest.TestCase):
+class VisibleBase(unittest.TestCase):
     """The group reaches the app only from the proxy: a direct client's header is ignored, and so is the proxy's when another proxy
     stands in front of it (it then saw the hop between the two, not the client)."""
 
@@ -189,8 +189,8 @@ class Visible(unittest.TestCase):
         self.db.migrate(self.conn)
         users.create(self.conn, 'alice', PW, 'admin')
 
-    def app(self, hops=1, proxy='127.0.0.2'):
-        return server.create_app(server.App(self.db), SECRET, secure_cookies=False, proxy_hops=hops, proxy_host=proxy)
+    def app(self, hops=1, proxy='127.0.0.2', tls_headers=True):
+        return server.create_app(server.App(self.db), SECRET, secure_cookies=False, proxy_hops=hops, proxy_host=proxy, proxy_tls_headers=tls_headers)
 
     def login(self, web, peer, group='0x11ec', protocol='TLSv1.3', password=PW):
         client = web.test_client()
@@ -205,6 +205,8 @@ class Visible(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         return r.get_json()['tls']
 
+
+class Visible(VisibleBase):
     def test_sign_in_through_the_proxy_records_the_group(self):
         client, r, last = self.login(self.app(), '127.0.0.2')
         self.assertEqual(r.status_code, 200)

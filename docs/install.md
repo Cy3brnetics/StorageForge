@@ -326,7 +326,8 @@ storageforge-index serve --listen 127.0.0.1 --port 8080
 
 - **The database** is `~/.local/share/storageforge/index.db`.
 - **The session secret:** without `STORAGEFORGE_SESSION_SECRET`, everyone is signed out at each restart.
-- **Plain HTTP** is fine on loopback only. For anything else, put a TLS proxy in front and set `STORAGEFORGE_COOKIE_SECURE=1` and `STORAGEFORGE_PROXY_HOPS=1`.
+- **Plain HTTP** is fine on loopback only. For anything else, put a TLS proxy in front and set `STORAGEFORGE_COOKIE_SECURE=1`, `STORAGEFORGE_PROXY_HOPS=1` and `STORAGEFORGE_PROXY_HOST` to the proxy's address (`127.0.0.1` when it runs on the same machine), so nothing else can claim a client address.
+- **The TLS key exchange of each session** (the sidebar's post-quantum badge, the sign-in audit, the hosts listed by the group of their reports) is known only when your proxy sets `X-SF-TLS-Group` and `X-SF-TLS-Protocol` itself and you set `STORAGEFORGE_PROXY_TLS_HEADERS=1`. For nginx that is two `proxy_set_header` lines, in [Post-quantum TLS](operations.md#post-quantum-tls). Without them it shows as "not known", which is what you want from a proxy that passes a client's own headers on.
 
 ## 6. Upgrade
 

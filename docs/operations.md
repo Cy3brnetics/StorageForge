@@ -37,6 +37,7 @@ Everything is set with environment variables. In Docker, put them in `.env` next
 | `STORAGEFORGE_LOG_COUNT_KEEP_DAYS` | `400` | How long the counts per unit, level and 5 minutes are kept: they outlive the lines, and the [anomalies](deployments.md#reporting-alerts-and-drift) are worked out from them |
 | `STORAGEFORGE_NETCONSOLE_LISTEN` | off | Where the [netconsole](deployments.md#kernel-messages-over-netconsole) receiver listens for kernel messages over UDP, such as `0.0.0.0:6666`. With compose, publish the UDP port as well |
 | `STORAGEFORGE_PROXY_HOST` | none (`proxy` in compose) | Believe those headers only on requests from this host (name or address), not from anything else that can reach the app |
+| `STORAGEFORGE_PROXY_TLS_HEADERS` | `0` (`1` in compose) | The proxy named by `STORAGEFORGE_PROXY_HOST` overwrites `X-SF-TLS-Group` and `X-SF-TLS-Protocol`, so believe them: each session's and host report's TLS key exchange is shown and recorded. Takes `STORAGEFORGE_PROXY_HOST` and `STORAGEFORGE_PROXY_HOPS=1`. Only for a proxy that does overwrite them: the stack's nginx, or your own with the lines in [Post-quantum TLS](#post-quantum-tls) |
 | `STORAGEFORGE_SCAN_INTERVAL` | off (`6h` in compose) | Rescan bound hosts this often (`90m`, `6h`, `1d`) |
 | `STORAGEFORGE_SCAN_WORKERS` | `4` | Hosts scanned at once; further scan jobs wait for a free worker |
 | `STORAGEFORGE_INCLUDE_FSTYPES` | | Comma list of normally skipped filesystem types the server's scans walk (e.g. `overlay`) |
@@ -262,7 +263,27 @@ Both are checked with `nginx -t` when the image is built. To switch, set the var
 - **Your hosts.** Hosts post job, scheduler and security reports to the proxy with their own `curl`. The group each host's last report came with is kept per host (`host_tls`). A host whose reports still arrive over plain `X25519` has a `curl` with OpenSSL older than 3.5, and its reports stop when the proxy goes pq-only: update its OpenSSL first, or keep the default.
 - **Anything else that calls the API**, such as scripts and monitoring. From a machine, `openssl s_client -connect storageforge.lan:8443 -groups X25519MLKEM768 </dev/null` (OpenSSL 3.5 or later) prints `Negotiated TLS1.3 group: X25519MLKEM768` when the proxy and that machine agree on a hybrid.
 
-The group is known only when the app is reached through the stack's proxy and `STORAGEFORGE_PROXY_HOPS=1` (compose sets both). With another proxy in front, the group shown would be that of the hop between the two proxies, so the app shows "not known" instead.
+**When the group is known.** The app believes the two headers the proxy sets only when all of these hold, and otherwise shows "not known":
+
+- `STORAGEFORGE_PROXY_TLS_HEADERS=1`, which says the proxy overwrites the headers whatever a client sent. Without it, a client could send its own, through any proxy that passes them on (Caddy, Traefik, or nginx without the lines below do).
+- `STORAGEFORGE_PROXY_HOST` names the proxy, and the request came from it. With no proxy named, the group is never believed, though `X-Forwarded-For` still is.
+- `STORAGEFORGE_PROXY_HOPS=1`. With another proxy in front, the group the stack's proxy saw is that of the hop between the two.
+
+Compose sets all three. The stack's own Tailscale sidecar is a second proxy too: it ends the tailnet browser's TLS and opens its own connection to nginx. So nginx serves it on a listener of its own, port 8444, which is not published, and tells the app `relayed` there. A session through the tailnet shows "not known (through the tailnet)". If you point `STORAGEFORGE_TS_UPSTREAM` at the published port 8443 instead, tailnet sessions are credited with the sidecar's group, not the browser's.
+
+Behind your own nginx (the install without Docker), make it set both headers on every request, then set the opt-in with the other two:
+
+```nginx
+# in the server block that terminates TLS for StorageForge; ssl_ecdh_curve as in docker/nginx.conf
+proxy_set_header X-SF-TLS-Group    $ssl_curve;
+proxy_set_header X-SF-TLS-Protocol $ssl_protocol;
+```
+
+```bash
+STORAGEFORGE_PROXY_HOPS=1 STORAGEFORGE_PROXY_HOST=127.0.0.1 STORAGEFORGE_PROXY_TLS_HEADERS=1
+```
+
+With a proxy that cannot set them, leave `STORAGEFORGE_PROXY_TLS_HEADERS` off: the group then shows as "not known", and no host is listed by the group of its reports.
 
 ## Retiring a host
 

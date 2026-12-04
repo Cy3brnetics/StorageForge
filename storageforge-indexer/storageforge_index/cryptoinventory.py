@@ -319,7 +319,8 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
         kind = request_tls.get('kind')
         if kind == 'unknown':
             out.append(row('tls-session', 'TLS', 'This session', 'not known', 'needs-action', request_tls.get('text') or 'not known',
-                           'Reach StorageForge through its proxy (https): only the proxy says which key exchange a connection used.'))
+                           'Reach StorageForge through its proxy (https), not through the tailnet: only a proxy that sets the TLS headers itself '
+                           '(STORAGEFORGE_PROXY_TLS_HEADERS, docs/operations.md "Post-quantum TLS") says which key exchange a connection used.'))
         else:
             out.append(row('tls-session', 'TLS', 'This session', request_tls.get('group') or '', _tls_status(request_tls.get('group'), kind), request_tls.get('text') or '',
                            'Use a browser with ML-KEM (Chrome and Edge 131+, Firefox 132+, Safari 26+).' if kind == 'classical' else ''))

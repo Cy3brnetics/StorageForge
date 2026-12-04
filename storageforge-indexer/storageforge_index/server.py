@@ -635,10 +635,13 @@ class _FromProxy:
 
     LOOKUP_SECS = 2.0
 
-    def __init__(self, app, hops: int, proxy_host: str):
+    def __init__(self, app, hops: int, proxy_host: str, tls_headers: bool = False):
         # Proto from the nearest proxy only: it is the one that terminated TLS
         self.plain, self.fixed, self.proxy_host = app, ProxyFix(app, x_for=hops, x_proto=1), proxy_host
         self.hops = hops
+        # X-SF-TLS-Group and -Protocol are safe only from a proxy that overwrites them, which the stack's nginx does and Caddy,
+        # Traefik or a host's own nginx do not unless told to: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the named proxy is such a one
+        self.tls_headers = tls_headers
         self.addrs: frozenset[str] = frozenset()
         self.at = 0.0
         self._busy = threading.Lock()
@@ -667,9 +670,14 @@ class _FromProxy:
         # until then the name doesn't exist, and a DNS server that is slow to say so would time out the health check
         if environ.get('PATH_INFO') == '/healthz':
             return self.plain(environ, start_response)
-        if not self.proxy_host or self._is_proxy(environ.get('REMOTE_ADDR', '')):
-            # the TLS group and protocol the proxy set (pqtls.py): only its own, and only where it is the proxy that met the client
-            environ[pqtls.TRUSTED] = self.hops == 1
+        if not self.proxy_host:
+            # X-Forwarded-For is safe from any proxy, which appends to it. The TLS headers are not: with no proxy named, whoever
+            # reached the app could have set them, so the group of these requests is not known (pqtls.py)
+            return self.fixed(environ, start_response)
+        if self._is_proxy(environ.get('REMOTE_ADDR', '')):
+            # the TLS group and protocol the proxy set (pqtls.py): only from the named proxy, only when it is one that overwrites them,
+            # and only where it is the proxy that met the client
+            environ[pqtls.TRUSTED] = self.tls_headers and self.hops == 1
             return self.fixed(environ, start_response)
         return self.plain(environ, start_response)
 
@@ -730,10 +738,10 @@ def session_cookie_name(secure: bool) -> str:
 
 
 def create_app(core: App, session_secret: str, secure_cookies: bool = False, proxy_hops: int = 0,
-               proxy_host: str = '') -> Flask:
+               proxy_host: str = '', proxy_tls_headers: bool = False) -> Flask:
     web = Flask(__name__, static_folder=None)
     if proxy_hops:   # trust X-Forwarded-For from this many proxies, so limits and audit see the real client
-        web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host)
+        web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers)
     web.config.update(
         SECRET_KEY=session_secret, MAX_CONTENT_LENGTH=MAX_BODY,
         # __Host-: browsers only accept it over https, for Path=/ and without Domain, so no other site or subdomain can set it
@@ -3478,8 +3486,12 @@ def serve(db: Database, host: str, port: int, scan_interval: int | None, paralle
     web_core = App(db, scan_interval, parallel, timers=True)
     holder.append(web_core)
     session_master = session_secret_from_env()
-    web = create_app(web_core, session_master, secure, hops,
-                     os.environ.get('STORAGEFORGE_PROXY_HOST', ''))
+    proxy_host = os.environ.get('STORAGEFORGE_PROXY_HOST', '')
+    tls_headers = os.environ.get('STORAGEFORGE_PROXY_TLS_HEADERS', '0').lower() in ('1', 'true', 'yes')
+    if tls_headers and not (proxy_host and hops == 1):
+        print('warning: STORAGEFORGE_PROXY_TLS_HEADERS takes STORAGEFORGE_PROXY_HOST and STORAGEFORGE_PROXY_HOPS=1: '
+              'the TLS group of each session and host report shows as not known', file=sys.stderr)
+    web = create_app(web_core, session_master, secure, hops, proxy_host, tls_headers)
     # keys that rotate by themselves (rotate_keys.py): the session-signing key, and the vault key by rewrapping
     rotate_audit = lambda c, action, outcome, detail: web_core.audit(c, 'system', action, outcome, None, detail)          # noqa: E731
     try:

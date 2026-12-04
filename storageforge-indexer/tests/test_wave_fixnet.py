@@ -322,3 +322,64 @@ class PskNotRotated(pqnet.PskBase):
         self.assertTrue(any('add the peer again' in b for b in ss.rotate_plan(self.conn, 'wg-psk-0123456789abcdef-1')['blocked']))
         self.assertEqual(ss.rotate_plan(self.conn, 'my-wireguard-key')['blocked'], [], 'any other WireGuard key still rotates')
         self.assertEqual(ss.rotate_plan(self.conn, 'wg-psk-but-not-for-wg')['blocked'], [])
+
+
+def nginx_group_header(port: int) -> str:
+    """What the stack's nginx sends the app as X-SF-TLS-Group on a connection to this port, worked out from nginx-http.conf the way
+    nginx's rewrite module runs it: the server's set and if ($server_port = N) lines in order, then the header's variable."""
+    text = re.sub(r'#[^\n]*', '', (pqnet.DOCKER / 'nginx-http.conf').read_text())
+    server = text[text.index('server {'):]
+    listens = [int(p) for p in re.findall(r'^\s*listen\s+(\d+)\s+ssl;', server, re.M)]
+    if port not in listens:
+        raise AssertionError(f'nginx does not listen on {port}: {listens}')
+    head = server[:server.index('location /')]
+    seen = {'$ssl_curve': '<negotiated>', '$server_port': str(port)}
+    for m in re.finditer(r'if \(\$server_port = (\d+)\)\s*\{([^}]*)\}|^\s*set\s+(\$\w+)\s+(\S+);', head, re.M):
+        if m[1]:
+            if m[1] == str(port):
+                for var, value in re.findall(r'set\s+(\$\w+)\s+(\S+);', m[2]):
+                    seen[var] = seen.get(value, value)
+        else:
+            seen[m[3]] = seen.get(m[4], m[4])
+    var = dict(re.findall(r'proxy_set_header\s+(X-SF-TLS-[A-Za-z]+)\s+(\S+);', server))['X-SF-TLS-Group']
+    return seen.get(var, var)
+
+
+class TlsHeadersTrusted(pqnet.VisibleBase):
+    """X-SF-TLS-* is believed only from the stack's own nginx: a named proxy that is the peer, one hop, and the opt-in that says the
+    proxy overwrites the headers. A request the tailscale sidecar relays is told apart by nginx, never by the client."""
+
+    def test_with_no_proxy_named_a_spoofed_header_is_not_believed(self):
+        for tls_headers in (False, True):
+            client, r, last = self.login(self.app(hops=1, proxy='', tls_headers=tls_headers), '10.0.0.9')
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(last['detail']['tls'], 'signed in over not known (not through the proxy)')
+            self.assertEqual(self.me(client, '10.0.0.9')['kind'], 'unknown')
+
+    def test_a_named_proxy_without_the_opt_in_is_not_believed_either(self):
+        client, r, last = self.login(self.app(tls_headers=False), '127.0.0.2')
+        self.assertEqual(last['detail']['tls'], 'signed in over not known (not through the proxy)')
+        self.assertEqual(self.me(client, '127.0.0.2')['kind'], 'unknown')
+
+    def test_a_host_report_through_an_untrusted_proxy_records_nothing(self):
+        import hashlib
+        token = 'r' * 40
+        pqnet.alerts.set_setting(self.conn, 'security.host:nas', {'token_sha': hashlib.sha256(token.encode()).hexdigest(), 'host': 'nas'}, 'test')
+        for web, peer in ((self.app(hops=1, proxy=''), '10.0.0.9'), (self.app(tls_headers=False), '127.0.0.2')):
+            r = web.test_client().post('/api/security/report', json={'lines': []}, environ_base={'REMOTE_ADDR': peer},
+                                       headers={'Authorization': f'Bearer {token}', 'X-SF-TLS-Group': '0x11ec', 'X-SF-TLS-Protocol': 'TLSv1.3'})
+            self.assertEqual(r.status_code, 200)
+        self.assertEqual(pqnet.pqtls.hosts(self.conn), [])
+
+    def test_the_tailnet_listener_marks_its_requests_relayed_and_the_app_says_so(self):
+        self.assertEqual(nginx_group_header(8443), '<negotiated>')
+        self.assertEqual(nginx_group_header(8444), 'relayed')
+        compose = (pqnet.ROOT / 'docker-compose.yml').read_text()
+        self.assertIn('STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}', compose)
+        self.assertIn('STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}', (pqnet.DOCKER / 'tailscale' / 'entrypoint.sh').read_text())
+        self.assertNotIn(':8444"', compose, '8444 is not published: only the sidecar, in the stack\'s network, reaches it')
+        self.assertRegex(compose, r'STORAGEFORGE_PROXY_TLS_HEADERS: "1"')
+        client, r, last = self.login(self.app(), '127.0.0.2', group='relayed')
+        self.assertEqual(last['detail']['tls'], 'signed in over not known (through the tailnet)')
+        self.assertEqual(self.me(client, '127.0.0.2', 'relayed'), {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (through the tailnet)'})
+        self.assertEqual(self.me(client, '127.0.0.2', 'RELAYED')['kind'], 'unknown')

@@ -67,7 +67,7 @@ class Entrypoint(unittest.TestCase):
         for flag in ('--accept-dns=false', '--accept-routes=false', '--netfilter-mode=off', '--hostname=storageforge', '--authkey=tskey-auth-abc123'):
             self.assertIn(flag, up)
         self.assertNotIn('exit-node', up)
-        self.assertIn('serve --bg --https=443 https+insecure://proxy:8443', log)
+        self.assertIn('serve --bg --https=443 https+insecure://proxy:8444', log)   # nginx's listener for the sidecar (net-6)
         self.assertNotIn('tskey', r.stdout + r.stderr, 'the key is never printed')
 
     def test_only_the_web_ui_comes_in_from_the_tailnet(self):
