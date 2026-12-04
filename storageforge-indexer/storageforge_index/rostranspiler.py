@@ -753,8 +753,8 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         """Each option that holds a secret goes in through `uci batch`, which reads it from a quoted heredoc: the shell expands nothing
         in it, and the key is in no command line, here or on the router, where `uci set` would hold it in its argv while it ran.
         target names the section without a shell variable (network.wg0, or network.@wireguard_wg0[-1] right after its uci add). A
-        value that is not a WireGuard key, or a vault reference a report shows, goes nowhere. uci batch says nothing of a line it
-        could not take, so each option is read back (into nothing) before the script goes on."""
+        value that is neither a WireGuard key nor the vault reference a report shows in a preshared key's place goes nowhere. uci batch
+        says nothing of a line it could not take, so each option is read back (into nothing) before the script goes on."""
         lines = []
         for k, v in values.items():
             if not (WGKEY32.fullmatch(v) or (k == 'preshared_key' and v.startswith(VAULT_REF) and names.SECRET.fullmatch(v[len(VAULT_REF):]))):
