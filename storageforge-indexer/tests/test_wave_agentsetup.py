@@ -451,6 +451,91 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assert_post_quantum_both_ways(before)
         self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], '', 'what was to be done is done')
 
+    def v0611_running_probe(self) -> dict:
+        """v0.6.11's install whose manifest N names the release plugin probe, as an apply of that controller left it: the plugin is in
+        the release folder, its files on the host."""
+        before = self.v0611()
+        desc, sig, _kind = self.plugin('probe')
+        d = self.tmp / 'agentdir/plugins' / sfagent.host_arch(self.conn, 'nas')
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'probe.plugin.json').write_bytes(desc)
+        (d / 'probe.plugin.sig').write_text(sig)
+        with as_v0611():
+            sfagent.apply(self.db, 'nas', [sfagent.release_plugin(sfagent.host_arch(self.conn, 'nas'), 'probe')], actor='test')
+        self.put_plugin(desc, sig)
+        self.conn.execute("UPDATE agents SET mldsa_key = NULL WHERE host = 'nas'")
+        self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), ['probe'])
+        return before
+
+    def test_a_manifest_set_aside_whose_apply_failed_keeps_its_plugins_for_the_next_set_up_again(self):
+        """The delivery was the controller's only record of what the agent ran. Set up again takes it away with the manifest it sets aside,
+        and keeps the plugins on record until an apply lands: the next Set up again (the page's primary button, since the agent's key is
+        still not pinned) applies them and says what was set aside, never a plain success on an agent that ran plugins before."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        before = self.v0611_running_probe()
+        lost = self.lost_answer()
+        with mock.patch.object(sfagent, 'apply', side_effect=sfagent.AgentError('stand-in: the image signature did not verify', 'image')):
+            with self.assertRaises(sfagent.AgentError) as cm:
+                sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertIn('(the plugins this controller last applied there: probe)', str(cm.exception))
+        self.assert_set_aside(lost)
+        self.assertEqual(agentwatch.plugins_by_host(self.conn, 'nas'), {}, 'the agent runs none of them: nothing is expected of them meanwhile')
+        self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), ['probe'], 'the record of what it ran is kept')
+        listed = {a['host']: a for a in sfagent.view(self.conn)}['nas']
+        self.assertEqual((listed['plugins'], listed['mldsa_key'], listed['manifest_sha']), (['probe'], None, None))
+        self.assertEqual(listed['manifest_aside'], {'outcome': 'set-aside', 'sha256': lost['sha'], 'counter': lost['counter'], 'plugins': ['probe']})
+        self.assertEqual(self.audited('failed')['manifest']['outcome'], 'set-aside')
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertEqual((got['state'], got['mldsa'], got['manifest']['outcome'], got['plugins']), ('running', 'pinned-now', 'none', ['probe']), got)
+        m = json.loads(self.manifest_files()[0])
+        self.assertEqual([e['name'] for e in m['plugins']], ['probe'], 'the plugins it ran, applied again')
+        self.assertGreater(m['counter'], lost['counter'])
+        self.assertIn(f'nas still holds no manifest: an earlier Set up again set aside the one it ran (sha256 {lost["sha"]}, counter {lost["counter"]}; '
+                      f'{sfagent.SET_ASIDE} on the host), and no apply has put one in its place since', got['warning'])
+        self.assertIn(f'put manifest {m["counter"]} in its place, with the plugins this controller held on record (probe): look at its Plugins', got['warning'])
+        row = sfagent.get(self.conn, 'nas')
+        self.assertEqual(row['detail'], 'set up again: ' + got['warning'])
+        self.assertIsNone(row['manifest_aside'], 'a manifest is in place: nothing set aside stands')
+        detail = self.audited('ok')
+        self.assertEqual((detail['plugins'], detail['aside'], detail['manifest']['outcome']), (['probe'], None, 'none'))
+        self.assert_post_quantum_both_ways(before)
+        self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), ['probe'], 'from its delivery again')
+
+    def test_a_stopped_agent_whose_manifest_was_set_aside_is_offered_the_plugins_its_line_names(self):
+        """Keys → Agents, from the listing view() really gives: the Plugins of a stopped agent whose manifest was set aside are open, ticked
+        with the plugins its line names, and saving them as they are applies them. A second Set up again meanwhile still names them."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        before = self.v0611_running_probe()
+        lost = self.lost_answer()
+        sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertIn('(the plugins this controller last applied there: probe). It is stopped, so nothing was applied: save its Plugins', got['warning'])
+        listing = {'body': json.loads(json.dumps({'agents': sfagent.view(self.conn), 'plugins': sfagent.release_plugins()}))}
+        routes = {'GET /api/agents': listing,
+                  'POST /api/agents/nas/plugins': {'body': {'host': 'nas', 'state': 'running', 'counter': lost['counter'] + 1, 'mldsa': 'pinned-now'}}}
+        script = ("await loadAgents(); const go = T.hostButtons('nas').filter((b) => b.textContent === 'Run these plugins'); const d = go[0].parent.parent;"
+                  "const seen = {forms: go.length, open: d.open, text: d.textContent,"
+                  " ticked: d.all((e) => e.tagName === 'INPUT').filter((b) => b.checked).map((b) => b.value)};"
+                  "await T.submit(d.all((e) => e.tagName === 'FORM')[0]); return seen;")
+        page = test_wave_agent.run_page(self, script, routes)
+        seen = page['result']
+        self.assertEqual((seen['forms'], seen['open'], seen['ticked']), (1, True, ['probe']), seen)
+        self.assertIn('Ticked: the plugins this controller last applied there (probe)', seen['text'])
+        posts = [r for r in page['requests'] if r['method'] == 'POST']
+        self.assertEqual([(r['path'], r['body']) for r in posts], [('/api/agents/nas/plugins', {'plugins': ['probe']})], 'saved as they are')
+        again = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertEqual((again['state'], again['manifest']['outcome']), ('stopped', 'none'))
+        self.assertIn('nas still holds no manifest: an earlier Set up again set aside the one it ran', again['warning'])
+        self.assertIn('(the plugins this controller last applied there: probe)', again['warning'])
+        self.assertNotIn('start it', again['warning'])
+        self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], 'set up again: ' + again['warning'])
+        # what the page posts, applied: a manifest in place, signed above the one set aside, and the record is the delivery's again
+        got = sfagent.apply(self.db, 'nas', [sfagent.release_plugin(sfagent.host_arch(self.conn, 'nas'), 'probe')], actor='test')
+        self.assertGreater(got['counter'], lost['counter'])
+        self.assertIsNone(sfagent.get(self.conn, 'nas')['manifest_aside'])
+        self.assertEqual((sfagent.plugins_of(self.conn, 'nas'), agentwatch.plugins_by_host(self.conn, 'nas')), (['probe'], {'nas': ['probe']}))
+        self.assert_post_quantum_both_ways(before)
+
     def no_manifest_on_the_host(self, recorded: bool):
         """No manifest on the host. recorded=False: as a v0.6.11 install whose first apply failed leaves it (its except path put the
         delivery back to none, and manifest_sha was never written); True: the controller recorded one the host no longer holds."""
@@ -1045,6 +1130,29 @@ class Texts(trust.Base):
     def setUp(self):
         super().setUp()
         vault.Vault(self.db, self.conn, trust.SECRET).init()
+
+    def test_what_set_up_again_set_aside_is_read_strictly_and_goes_with_the_agent(self):
+        """agents.manifest_aside read back: its plugins are the ones on record while no delivery names any, a value of another shape is
+        still a manifest set aside (never nothing set aside), and it goes when the agent is removed."""
+        self.enroll()
+        aside = {'outcome': 'set-aside', 'sha256': 'a' * 64, 'counter': 7, 'plugins': ['probe', 'disks']}
+        self.conn.execute("UPDATE agents SET manifest_sha = NULL, manifest_aside = :a WHERE host = 'nas'", {'a': json.dumps(aside)})
+        self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), ['probe', 'disks'])
+        self.assertEqual({a['host']: a for a in sfagent.view(self.conn)}['nas']['manifest_aside'], aside)
+        self.assertEqual(agentwatch.plugins_by_host(self.conn), {}, 'what the agent runs is the delivery alone')
+        # a delivery (an apply in flight leaves one before it is recorded) is what the agent is to run: it comes first
+        self.conn.execute("INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at) "
+                          "VALUES ('nas', 'SHA256:nas', 8, :m, 'sig', '[]', 1)", {'m': json.dumps({'plugins': [{'name': 'heartbeat'}]})})
+        self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), ['heartbeat'])
+        self.assertIsNone(sfagent.aside_of(None))
+        self.assertEqual(sfagent.aside_of('not json'), {'outcome': 'set-aside', 'sha256': None, 'counter': None, 'plugins': []})
+        self.assertEqual(sfagent.aside_of(json.dumps({'outcome': 'none', 'sha256': 'X' * 64, 'counter': True, 'plugins': ['a', 3, '', {'b': 1}]})),
+                         {'outcome': 'none', 'sha256': None, 'counter': None, 'plugins': ['a']})
+        self.assertEqual(sfagent.aside_of(json.dumps(['probe']))['plugins'], [], 'not the object it is: no plugins known')
+        with mock.patch.object(sfagent, 'call', side_effect=sfagent.AgentError('stand-in: the host is not reached')):
+            sfagent.remove(self.db, 'nas', 'test')
+        self.assertIsNone(sfagent.get(self.conn, 'nas')['manifest_aside'])
+        self.assertEqual(sfagent.plugins_of(self.conn, 'nas'), [])
 
     def test_the_line_the_notification_and_the_inventory_tell_the_two_cases_apart(self):
         self.enroll()

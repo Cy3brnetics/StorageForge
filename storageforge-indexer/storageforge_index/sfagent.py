@@ -696,7 +696,7 @@ def runtime_hint(conn, name: str) -> dict:
 # ── the table ───────────────────────────────────────────────────────
 COLUMNS = ('host', 'enabled', 'state', 'public_key', 'fingerprint', 'runtime', 'image', 'counter', 'manifest_sha', 'detail',
            'enrolled_at', 'updated_at', 'updated_by', 'receiver_key', 'endpoint', 'checked_at', 'check_json', 'wiped_at', 'mode', 'host_key',
-           'mldsa_key', 'mldsa_pending')
+           'mldsa_key', 'mldsa_pending', 'manifest_aside')
 
 
 def get(conn, name: str) -> dict | None:
@@ -713,14 +713,41 @@ def view(conn) -> list[dict]:
         out.append(d | {'enabled': bool(d['enabled']), 'state': d['state'] or 'off', 'counter': d['counter'] or 0, 'public_key': None,
                         'mode': d['mode'] or 'ssh', 'deploy_ready': deploy.ready(conn, d['host']), 'plugins': plugins_of(conn, d['host']),
                         'mldsa_key': _mldsa_fp(d['mldsa_key']), 'mldsa_pending': _mldsa_fp(d['mldsa_pending']),
+                        # what Set up again set aside, until an apply puts a manifest in place: plugins are then the ones on record
+                        'manifest_aside': aside_of(d['manifest_aside']),
                         # its storageforge-agentctl predates ML-DSA-87: Set up again is the action, and apply is refused until then
                         'setup_again': bool(d['fingerprint'] and d['state'] in ('running', 'stopped') and old_agentctl(conn, d['host']))})
     return out
 
 
 def plugins_of(conn, name: str) -> list[str]:
-    """The plugins the manifest last signed for the host names."""
-    return agentwatch.plugins_by_host(conn, name).get(name, [])
+    """The plugins on record for the host, which saving its Plugins unchanged and Set up again apply: those its delivered manifest
+    names, or, where Set up again set the host's manifest aside and no apply has put one in place since (so there is no delivery),
+    those this controller had on record then. What the agent runs now is the delivery alone (agentwatch.plugins_by_host)."""
+    delivered = agentwatch.plugins_by_host(conn, name)
+    if name in delivered:
+        return delivered[name]
+    aside = aside_of(conn.scalar('SELECT manifest_aside FROM agents WHERE host = :h', {'h': name}))
+    return aside['plugins'] if aside else []
+
+
+def aside_of(text: str | None) -> dict | None:
+    """agents.manifest_aside read back: what Set up again set aside on the host (outcome, sha256, counter) and the plugins this
+    controller had on record then, or None where nothing was set aside since the last apply. A value not of that shape is read as
+    a manifest set aside with no plugins known, never as nothing set aside, so the agent's line keeps saying so."""
+    if text is None:
+        return None
+    try:
+        got = json.loads(text)
+    except ValueError:
+        got = None
+    got = got if isinstance(got, dict) else {}
+    plugins = got.get('plugins') if isinstance(got.get('plugins'), list) else []
+    sha, counter = got.get('sha256'), got.get('counter')
+    return {'outcome': 'none' if got.get('outcome') == 'none' else 'set-aside',
+            'sha256': sha if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha) else None,
+            'counter': counter if isinstance(counter, int) and not isinstance(counter, bool) and counter >= 0 else None,
+            'plugins': [str(n) for n in plugins if isinstance(n, str) and n][:64]}
 
 
 def _mldsa_fp(b64: str | None) -> str | None:
@@ -989,8 +1016,9 @@ def enroll_set_up(db: Database, conn, name: str, row: dict, actor: str, image: s
         raise AgentError(f'{name}: what came back from the enrollment is not an agent key')
     fp = fingerprint(public)
     mldsa = mldsa_of(got)          # its ML-DSA-87 key, pinned with the Ed25519 one; an agent enrolled anew has both anew
+    # an agent enrolled anew holds no manifest, and nothing an earlier agent's Set up again set aside is its own (manifest_aside)
     _save(conn, name, actor, public_key=public, fingerprint=fp, runtime=_runtime(got), image=image, enrolled_at=int(time.time()), manifest_sha=None,
-          wiped_at=None, checked_at=None, check_json=None, mldsa_key=mldsa, mldsa_pending=None)
+          wiped_at=None, checked_at=None, check_json=None, mldsa_key=mldsa, mldsa_pending=None, manifest_aside=None)
     _audit(db, conn, actor, 'agent.enroll', 'ok', name, fp, {'runtime': _runtime(got), 'image': image, 'podman_installed': bool(install_podman and not runtimes),
                                                              'after_wipe': bool(row.get('wiped_at')), 'mldsa': _mldsa_fp(mldsa)})
     applied = apply(db, name, [], actor=actor, group_id=group_id)
@@ -1050,7 +1078,8 @@ def apply(db: Database, host: str, plugins: list[tuple[bytes, str, str]], actor:
             _audit(db, conn, actor, 'agent.apply', 'failed', name, row['fingerprint'], {'counter': counter, 'error': str(exc)[:500]})
             raise
         sha = hashlib.sha256(text.encode()).hexdigest()
-        _save(conn, name, actor, state='running', runtime=_runtime(got), manifest_sha=sha, image=image, detail='',
+        # a manifest is in place: what Set up again set aside is replaced, and the delivery is the record of its plugins again
+        _save(conn, name, actor, state='running', runtime=_runtime(got), manifest_sha=sha, image=image, detail='', manifest_aside=None,
               **({'receiver_key': tunnel['key'], 'endpoint': tunnel['endpoint']} if tunnel else {}))
         learned = learn_mldsa(db, conn, name, actor, row, got)
         _audit(db, conn, actor, 'agent.apply', 'ok', name, row['fingerprint'],
@@ -1107,7 +1136,7 @@ def remove(db: Database, host: str, actor: str | None = None, group_id: str | No
             raise AgentError(f'{name} has no agent')
         fp = row['fingerprint']
         _save(conn, name, actor, state='removed', public_key=None, fingerprint=None, manifest_sha=None, runtime=None, detail='', receiver_key=None, endpoint=None,
-              mldsa_key=None, mldsa_pending=None)
+              mldsa_key=None, mldsa_pending=None, manifest_aside=None)
         conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': name})
         _audit(db, conn, actor, 'agent.remove', 'ok', name, fp, {})
         problems = []
@@ -1210,10 +1239,19 @@ def no_manifest(conn, name: str) -> str:
     return f'the agent on {name} has no manifest, so it runs nothing until its Plugins are saved: {then}save its Plugins'
 
 
-def _aside(name: str, manifest: dict, held_sha: str | None, stale: bool = False) -> str:
+def _aside(name: str, manifest: dict, held_sha: str | None, stale: bool = False, earlier: dict | None = None) -> str:
     """What the setup found, in words, where it was not this controller's own copy: another manifest, set aside, or none. held_sha:
     the digest of what agent_deliveries held, which, when it is the one set aside, was there but not a copy this controller could
-    vouch for (in_force_copy); stale: it is one it vouches for now, and the setup run by hand was written before it was applied."""
+    vouch for (in_force_copy); stale: it is one it vouches for now, and the setup run by hand was written before it was applied;
+    earlier: what an earlier Set up again set aside (agents.manifest_aside), where no apply has put a manifest in place since."""
+    if manifest['outcome'] == 'none' and earlier:
+        # the host is as that Set up again left it: still no manifest, which is no state Install leaves, and is said until an apply lands
+        if earlier['outcome'] == 'none':
+            return (f'{name} still holds no manifest: an earlier Set up again found none there where this controller had recorded one, and no '
+                    'apply has put one in place since')
+        return (f'{name} still holds no manifest: an earlier Set up again set aside the one it ran (sha256 {earlier["sha256"] or "not named"}, '
+                f'counter {earlier["counter"] if earlier["counter"] is not None else "not named"}; {SET_ASIDE} on the host), and no apply has '
+                'put one in its place since')
     if manifest['outcome'] == 'none':
         return f'{name} holds no manifest'
     counter = manifest['counter'] if manifest['counter'] is not None else 'not named'
@@ -1233,8 +1271,9 @@ def _runs_nothing(plugins: list[str]) -> str:
 
 
 def again_plugins(conn, name: str) -> tuple[list[tuple[bytes, str, str]], list[str]]:
-    """The plugins the host's last manifest named, from the release as it is now, as saving its Plugins unchanged would send them;
-    and the names the release no longer has, which are left out (and said) rather than holding the setup up."""
+    """The plugins on record for the host (plugins_of: its last manifest's, or those kept while one set aside stands unreplaced), from
+    the release as it is now, as saving its Plugins unchanged would send them; and the names the release no longer has, which are
+    left out (and said) rather than holding the setup up."""
     arch, chosen, gone = host_arch(conn, name), [], []
     for plugin in plugins_of(conn, name):
         try:
@@ -1263,7 +1302,9 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
     follow the outcome, and the agent's plugins are applied again, which pins its ML-DSA-87 key and moves it to the current image.
     signed-again: the manifest in force is this controller's own copy, by its digest. set-aside or none: the host holds no manifest, so
     the agent is enrolled and runs nothing; its records say so (no manifest_sha, no delivery), and the apply is what puts a manifest in
-    place. Where none follows (a stopped agent) or it fails, the agent's line says so, and to save its Plugins."""
+    place. Where none follows (a stopped agent) or it fails, the agent's line says so, and to save its Plugins. What was set aside, and
+    the plugins on record then, are kept (agents.manifest_aside) until an apply puts a manifest in place: the delivery that named them
+    is gone, and saving its Plugins unchanged, a later Set up again and the line all go on from them."""
     if not _twin_named(conn, text):
         raise AgentError(f'{name}: the setup did not say it pinned {PQ_KEY} of this vault (its storageforge-agent-adopt line names no '
                          'mldsa87= of it), so nothing was recorded: run the setup this controller hands out now, and give its last line')
@@ -1273,6 +1314,7 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
                          f'on its storageforge-agent-adopt line), so nothing was recorded: {again}')
     held = conn.scalar('SELECT manifest FROM agent_deliveries WHERE host = :h', {'h': name})
     held_sha = hashlib.sha256(held.encode()).hexdigest() if held else None
+    earlier = aside_of(conn.scalar('SELECT manifest_aside FROM agents WHERE host = :h', {'h': name}))
     if outcome['outcome'] == 'signed-again':
         with Vault(db, conn).unlock() as v:
             copy = in_force_copy(v, conn, name)
@@ -1294,23 +1336,27 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
             stale = in_force_copy(v, conn, name) is not None
     controller = record_pq(conn, name, text, actor)
     chosen, gone = again_plugins(conn, name)
-    aside, before, empty = None, [], outcome['outcome'] != 'signed-again'      # empty: the host holds no manifest now
+    aside, kept, before, empty = None, None, [], outcome['outcome'] != 'signed-again'      # empty: the host holds no manifest now
     if outcome['outcome'] == 'signed-again':
         if resigned:          # what the receiver hands the agent carries a signature the signers pinned now take, as the host's does
             conn.execute('UPDATE agent_deliveries SET signature = :s WHERE host = :h', {'s': resigned['signature'], 'h': name})
-        _save(conn, name, actor, manifest_sha=outcome['sha256'])
+        _save(conn, name, actor, manifest_sha=outcome['sha256'], manifest_aside=None)
     else:
-        before = plugins_of(conn, name)
+        before = plugins_of(conn, name)          # its delivery's, or what an earlier Set up again kept of them
         conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': name})
         _save(conn, name, actor, manifest_sha=None)
         if outcome['counter']:
             # apply raises the counter for every manifest it signs, taken or not, so the one set aside is at or below it already; a counter
             # brought back (the controller's database restored from before) is raised past it, or the host would refuse every apply
             conn.execute('UPDATE agents SET counter = :c WHERE host = :h AND counter < :c', {'c': outcome['counter'], 'h': name})
-        if outcome['outcome'] == 'set-aside' or row.get('manifest_sha') or held:
+        if outcome['outcome'] == 'set-aside' or row.get('manifest_sha') or held or earlier:
             # said, where the host's state is not the one on record here; none where none was recorded either (its first apply failed)
-            # is as Install leaves an agent, and the apply that follows is all there is to it
-            aside = _aside(name, outcome, held_sha, stale)
+            # is as Install leaves an agent, and the apply that follows is all there is to it. Kept until an apply lands, with the plugins
+            # on record: the delivery was their only record, and none, as this leaves the host for a later Set up again, is no Install state
+            kept = earlier if outcome['outcome'] == 'none' and earlier else outcome
+            _save(conn, name, actor, manifest_aside=json.dumps({'outcome': kept['outcome'], 'sha256': kept['sha256'], 'counter': kept['counter'],
+                                                                'plugins': before}))
+            aside = _aside(name, outcome, held_sha, stale, earlier if kept is earlier else None)
     nothing = f'{aside}: {_runs_nothing(before)}' if aside else ('T' + _runs_nothing(before)[1:] if empty else None)
     if row['state'] == 'stopped':
         # an apply makes the container again and starts it: a stopped agent stays stopped, and is applied to once it is started
@@ -1334,7 +1380,7 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
                              f'applied again: {exc}. Save its Plugins to apply them', exc.code, outcome, resigned) from None
         if aside:
             # the apply replaced it, with the plugins on record here, which need not be the ones the manifest set aside named
-            where = 'in its place' if outcome['outcome'] == 'set-aside' else 'in place'
+            where = 'in its place' if kept['outcome'] == 'set-aside' else 'in place'
             applied = applied | {'warning': '; '.join(w for w in (f'{aside}; applying its plugins again put manifest {applied["counter"]} {where}, '
                                                                   f'with the plugins this controller held on record ({", ".join(before) or "none"}): '
                                                                   'look at its Plugins', applied.get('warning')) if w)}
@@ -1342,11 +1388,13 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
     # what is to be done still stays on the agent's line, where the page reads how a set-up-again job ended (it has no other answer)
     _save(conn, name, actor, detail=('set up again: ' + '; '.join(warnings)) if warnings else '')
     out = {'host': name, 'state': applied['state'], 'controller_mldsa': controller['mldsa_sha256'] if controller else None,
-           'mldsa': applied.get('mldsa'), 'mldsa_key': _mldsa_fp((get(conn, name) or {}).get('mldsa_key')), 'plugins': plugins_of(conn, name),
-           'manifest': outcome, 'warning': '; '.join(warnings) or None}
+           # plugins: what the manifest in place names, none where there is none (the ones on record are in the warning and under Plugins)
+           'mldsa': applied.get('mldsa'), 'mldsa_key': _mldsa_fp((get(conn, name) or {}).get('mldsa_key')),
+           'plugins': agentwatch.plugins_by_host(conn, name).get(name, []), 'manifest': outcome, 'warning': '; '.join(warnings) or None}
     _audit(db, conn, actor, 'agent.setup-again', 'ok', name, row['fingerprint'],
            {'how': how, 'controller_mldsa': out['controller_mldsa'], 'mldsa': out['mldsa'], 'mldsa_key': out['mldsa_key'], 'plugins': out['plugins'],
-            'left_out': gone, 'manifest': outcome, 'resigned': _resigned(resigned)})
+            'left_out': gone, 'manifest': outcome, 'resigned': _resigned(resigned),
+            'aside': aside_of(conn.scalar('SELECT manifest_aside FROM agents WHERE host = :h', {'h': name}))})
     return out
 
 

@@ -12,8 +12,10 @@ function agentPluginRow(p, on) {
   warn || sfNode('span', { class: 'muted small' }, p.note));
 }
 
-function agentPluginsForm(host, plugins, running) {
-  const rows = plugins.map((p) => agentPluginRow(p, running.includes(p.name)));
+// running: the plugins its manifest in force names, which switching on again asks nothing; ticked: the ones on record, which are those,
+// or, while a manifest Set up again set aside stands unreplaced, the ones this controller last applied there (sfagent.plugins_of)
+function agentPluginsForm(host, plugins, running, ticked = running) {
+  const rows = plugins.map((p) => agentPluginRow(p, ticked.includes(p.name)));
   const go = sfNode('button', { type: 'submit', class: 'btn pri sm' }, 'Run these plugins');
   const form = sfNode('form', { class: 'stack' }, ...rows, go);
   form.addEventListener('submit', async (ev) => {
@@ -449,10 +451,15 @@ async function loadAgents() {
     // nothing to run, so its line names one step, saving its Plugins: an apply makes its container again and starts it. One with a
     // manifest in force is started first, as before, so that saving its plugins never starts it as a side effect
     const bare = a.state === 'stopped' && !a.manifest_sha;
+    // a manifest set aside: the agent runs none of its plugins, and the ones ticked are those it ran before, to save as they are
+    const aside = a.manifest_aside && !a.manifest_sha ? a.manifest_aside : null;
     if ((a.state === 'running' || bare) && can('keys.manage') && (d.plugins || []).length) {
-      const det = sfNode('details', { open: bare }, sfNode('summary', {}, 'Plugins'),
+      const det = sfNode('details', { open: bare || !!aside }, sfNode('summary', {}, 'Plugins'),
         bare ? sfNode('p', { class: 'muted small' }, 'The agent is stopped: saving them puts a manifest in place and starts it.') : null,
-        agentPluginsForm(a.host, d.plugins, a.plugins || []));
+        aside ? sfNode('p', { class: 'muted small' }, (a.plugins || []).length
+          ? `Ticked: the plugins this controller last applied there (${a.plugins.join(', ')}). Its manifest was set aside, so it runs none of them until these are saved.`
+          : 'Its manifest was set aside, so it runs nothing until these are saved.') : null,
+        agentPluginsForm(a.host, d.plugins, aside ? [] : a.plugins || [], a.plugins || []));
       kids.push(det);
     }
   }
