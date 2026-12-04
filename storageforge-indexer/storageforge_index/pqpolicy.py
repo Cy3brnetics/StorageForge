@@ -314,7 +314,8 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
         if isinstance(days, int) and not isinstance(days, bool):
             d = days
         elif isinstance(days, str) and days.strip().isascii() and days.strip().isdigit():
-            d = int(days.strip())
+            digits = days.strip().lstrip('0') or '0'
+            d = int(digits) if len(digits) <= 4 else 10 ** 4      # more is out of range, and past 4300 digits int() refuses on its own terms
         else:
             raise ValueError('days is a whole number')
         if not 1 <= d <= 3650:

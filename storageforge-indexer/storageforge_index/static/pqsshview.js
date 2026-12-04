@@ -61,9 +61,10 @@ function pqGrantForm(type, name, done) {
       const r = reason.value.trim();
       if (r.length < 3) throw new Error('give a reason');
       if (days.validity && days.validity.badInput) throw new Error('days is a whole number');
-      // anything but digits goes as typed, for the server to refuse: 1e309 as a number would be Infinity, which JSON sends as null (no expiry)
+      // anything but a few digits goes as typed, for the server to refuse: 1e309 as a number would be Infinity, which JSON sends as null
+      // (no expiry), and 22 digits or more would go as 1e+21, which the server reads as no whole number
       const d = days.value.trim();
-      await pqStepped('/api/crypto/ssh/exceptions', pqJSON('POST', { type, subject: name, reason: r, days: d === '' ? null : /^[0-9]+$/.test(d) ? Number(d) : d }));
+      await pqStepped('/api/crypto/ssh/exceptions', pqJSON('POST', { type, subject: name, reason: r, days: d === '' ? null : /^[0-9]{1,9}$/.test(d) ? Number(d) : d }));
       done();
     } catch (err) { msg.textContent = err.message; msg.className = 'st-failed small'; }
   }, 'btn sm pri'), pqBtn('Cancel', () => box.remove(), 'btn sm ghost'), msg);

@@ -289,6 +289,12 @@ class Days(Base):
             self.assertEqual(None if ex['expires_at'] is None else round((ex['expires_at'] - ex['granted_at']) / 86400), want, days)
         self.assertEqual(self.post('0').status_code, 400)
         self.assertEqual(self.post('3651').status_code, 400)
+        self.assertEqual(self.post('"0000030"').status_code, 201, 'leading zeros are the same number')
+        for days in ('"%s"' % ('9' * 22), '"00003651"', '10' + '0' * 30):
+            r = self.post(days)
+            self.assertEqual((r.status_code, r.get_json()['error']), (400, 'an exception lasts 1 to 3650 days, or until it is removed'), days[:30])
+        with self.assertRaisesRegex(ValueError, '^an exception lasts 1 to 3650 days'):      # past int()'s own 4300 digits (the route's body limit is less)
+            pqpolicy.grant(self.conn, 'host', 'nas', 'x y z', 'gabe', '9' * 5000)
 
     def test_the_grant_form_sends_what_grant_takes(self):
         def sent(typed):
@@ -296,7 +302,9 @@ class Days(Base):
                            LINE.replace("value = '30'", f'value = {typed!r}'))
             grant, = [s for s in got['sent'] if s['path'] == '/api/crypto/ssh/exceptions']
             return grant['body']['days']
-        self.assertEqual([sent(t) for t in ('30', ' 7 ', '', '1e309', '1.5')], [30, 7, None, '1e309', '1.5'])
+        self.assertEqual([sent(t) for t in ('30', ' 7 ', '', '1e309', '1.5', '9' * 22)], [30, 7, None, '1e309', '1.5', '9' * 22])
+        r = self.post('"%s"' % ('9' * 22))
+        self.assertEqual((r.status_code, r.get_json()['error']), (400, 'an exception lasts 1 to 3650 days, or until it is removed'))
         self.assertEqual(self.post('"1e309"').status_code, 400)
 
 
