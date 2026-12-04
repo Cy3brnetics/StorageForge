@@ -794,20 +794,38 @@ def _verify(args) -> int:
     return 0
 
 
-def _ssh_fingerprint(line: str) -> str:
-    """SHA256:... of the key in an allowed-signers line, as ssh-keygen -l prints it."""
-    words = re.sub(r'"[^"]*"', '""', line).split()          # parse_signers took the line, so its key is where it reads it
-    return 'SHA256:' + base64.b64encode(hashlib.sha256(base64.b64decode(words[_key_type_at(words) + 1])).digest()).decode().rstrip('=')
+def _ssh_string(blob: bytes, at: int) -> tuple[bytes, int]:
+    """One SSH wire string (a 4-byte length, then that many bytes) of blob at offset at, and the offset after it."""
+    n = int.from_bytes(blob[at:at + 4], 'big')
+    if at + 4 > len(blob) or at + 4 + n > len(blob):
+        raise PQSignError('the SSH signature is cut short')
+    return blob[at + 4:at + 4 + n], at + 4 + n
+
+
+def _sshsig_key(text: str) -> tuple[str, str]:
+    """The key type and the SHA256:... fingerprint (as ssh-keygen -l prints it) of the public key an SSHSIG block carries: the key
+    that made it, once ssh-keygen verified it (PROTOCOL.sshsig: the magic, a version, then the public key)."""
+    blob = base64.b64decode(sig_shape(text)[0])
+    if blob[:6] != b'SSHSIG':
+        raise PQSignError('the SSH signature is not an SSHSIG blob')
+    public, _ = _ssh_string(blob, 10)
+    kind, _ = _ssh_string(public, 0)
+    return kind.decode('ascii', 'replace'), 'SHA256:' + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip('=')
+
+
+SSH_KEY_NAMES = {'ssh-ed25519': 'Ed25519', 'sk-ssh-ed25519@openssh.com': 'Ed25519 (security key)'}
 
 
 def _verify_evidence(args) -> int:
     """`verify-evidence EXPORT`: the security evidence export the Security page saves, checked as it is, with nothing extracted by
     hand: its "document" (the exact bytes that were signed), its "signature" and its "signers", or the signers file --signers names.
-    Both halves are required, as every export is signed with both. The fingerprints printed are what the auditor compares with keys
-    they trust, since signers carried in the same file prove only that it is unchanged since whoever holds those keys signed it."""
+    Both halves are required, as every export is signed with both. The fingerprints printed are those of the two keys that made the
+    signatures, taken from the signatures themselves: what the auditor compares with keys they trust, since signers carried in the
+    same file prove only that it is unchanged since whoever holds those keys signed it. The file comes from another machine, so
+    whatever it holds ends in 'refused', never a traceback; it is read whole, as an export has no size limit."""
     import json
     with open(args.file, 'rb') as f:
-        raw = f.read(4 << 20)
+        raw = f.read()
     try:
         export = json.loads(raw.decode('utf-8'))
         document, text, signers = (export[k] for k in ('document', 'signature', 'signers'))
@@ -819,18 +837,23 @@ def _verify_evidence(args) -> int:
     if args.signers:
         signers = read_signers(args.signers)
     namespace = 'storageforge-evidence'
-    data = document.encode('utf-8')
     try:
+        try:
+            data = document.encode('utf-8')
+        except UnicodeError:
+            raise PQSignError('its "document" is not text that was ever signed (it holds a lone UTF-16 surrogate)') from None
         who = verify(data, text, signers, namespace)
         if verify_mldsa(data, text, signers, namespace) is None:
             raise PQSignError(f'the signers name no ML-DSA-87 key for {namespace}, and every export is signed with both')
         _, public, _ = decode_block(split(text).pq)
-        parsed = parse_signers(signers)
-    except PQSignError as exc:
+        kind, ed = _sshsig_key(text)
+        carried = sum(1 for line in parse_signers(signers).ssh.split('\n') if line.strip())
+    except (PQSignError, ValueError) as exc:
         print(f'refused: {exc}', file=sys.stderr)
         return 1
-    eds = ', '.join(_ssh_fingerprint(line) for line in parsed.ssh.split('\n') if line.strip())
-    print(f'Good "{namespace}" signature for {who}: Ed25519 and ML-DSA-87. Keys: Ed25519 {eds}; ML-DSA-87 {fingerprint(public)}')
+    name = SSH_KEY_NAMES.get(kind, kind)
+    more = f' (the signers carry {carried} SSH keys; this is the one that signed)' if carried > 1 else ''
+    print(f'Good "{namespace}" signature for {who}: {name} and ML-DSA-87. Keys: {name} {ed}{more}; ML-DSA-87 {fingerprint(public)}')
     return 0
 
 

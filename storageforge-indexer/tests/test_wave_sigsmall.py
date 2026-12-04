@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -562,6 +563,85 @@ class EvidenceRecipe(unittest.TestCase):
         p = self.run_sh(f'{command} --signers trusted')
         self.assertEqual(p.returncode, 1, p.stdout)
         self.assertIn('not among the signers', p.stderr)
+
+    def verify_saved(self, r=None, extra: str = '') -> subprocess.CompletedProcess:
+        from storageforge_index import secplus
+        if r is not None:
+            (self.tmp / secplus.EVIDENCE_FILE).write_text(json.dumps(r))
+        return self.run_sh(f'{secplus.EVIDENCE_VERIFY.split("   (")[0]} {extra}')
+
+    def test_a_large_export_verifies(self):
+        # An export has no size limit, and the page escapes it once more: one far above the 4 MiB once read is checked whole.
+        from storageforge_index import secplus
+        now = int(time.time())
+        with self.conn.tx():
+            for i in range(2200):
+                self.conn.execute('INSERT INTO security_events (uuid, host, kind, severity, occurred_at, received_at, via, summary) '
+                                  "VALUES (:u, 'nas', 'fim', 'warn', :o, :o, 'agent', :m)",
+                                  {'u': f'00000000-0000-4000-8000-{i:012d}', 'o': now - 1000 - i, 'm': 'a file changed: "' + 'x' * 2500 + '"'})
+        r = self.export()
+        self.assertGreater((self.tmp / secplus.EVIDENCE_FILE).stat().st_size, 5 << 20)
+        p = self.verify_saved()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(r['mldsa87_fingerprint'], p.stdout)
+
+    def test_a_malformed_export_is_refused_not_a_traceback(self):
+        r = self.export()
+        cases = (('a lone surrogate in the document', {**r, 'document': r['document'] + '\ud800'}),
+                 ('a lone surrogate in the signature', {**r, 'signature': r['signature'] + '\udfff'}),
+                 ('a lone surrogate in the signers', {**r, 'signers': r['signers'] + '\ud800'}))
+        for name, export in cases:
+            with self.subTest(name):
+                p = self.verify_saved(export)
+                self.assertNotIn('Traceback', p.stderr)
+                self.assertTrue(p.stderr.startswith('refused: '), p.stderr)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # An extra SSH line whose key is not base64, after the real one: the grammar and ssh-keygen take the file, as pqsign verify
+        # does, so it verifies; what is printed is the key that signed, read from the signature, and no line of the signers is decoded.
+        with self.subTest('an SSH line whose key is not base64'):
+            p = self.verify_saved({**r, 'signers': r['signers'] + 'x namespaces="storageforge-evidence" ssh-ed25519 AAAAA\n'})
+            self.assertNotIn('Traceback', p.stderr)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=r['public_key'], capture_output=True, text=True).stdout.split()[1]
+            self.assertIn(f'Ed25519 {fp} (the signers carry 2 SSH keys; this is the one that signed)', p.stdout)
+
+    def test_the_key_named_is_the_one_that_signed(self):
+        # A forged export whose signers list the forger's key beside the real deploy key: the fingerprint printed is the forger's,
+        # read from the signature, so an auditor comparing it with Keys → Vault sees no match.
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        r = self.export()
+        forger, forger_pq = ed25519.Ed25519PrivateKey.generate(), pqsign.LocalSigner.from_seed(b'\x05' * 32)
+        doc = r['document'].replace('auditor', 'forger!')
+        sig = self.deploy.sshsig(forger, doc.encode(), 'storageforge-evidence') + pqsign.sign(forger_pq, 'storageforge-evidence', doc.encode())
+        pub = forger.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+        signers = (f'storageforge namespaces="storageforge-evidence" {pub}\n' + r['signers'].split('\n')[0] + '\n'
+                   + pqsign.signer_line('storageforge', ['storageforge-evidence'], forger_pq.public) + '\n')
+        p = self.verify_saved({**r, 'document': doc, 'signature': sig, 'signers': signers})
+        self.assertEqual(p.returncode, 0, p.stderr)              # it is signed: by keys the auditor must not trust
+        fp = lambda key: subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=key, capture_output=True, text=True).stdout.split()[1]  # noqa: E731
+        self.assertNotIn(fp(r['public_key']), p.stdout)
+        self.assertIn(f'Ed25519 {fp(pub)}', p.stdout)
+        self.assertIn('the signers carry 2 SSH keys; this is the one that signed', p.stdout)
+        self.assertIn(pqsign.fingerprint(forger_pq.public), p.stdout)
+        p = self.verify_saved(r)                                    # the genuine export names its one key and says nothing more
+        self.assertIn(f'Ed25519 {fp(r["public_key"])};', p.stdout)
+
+    def test_a_host_export_names_the_file_it_is_saved_as(self):
+        from storageforge_index import secplus
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port) VALUES ('nas', '10.0.0.3', 22)")
+        with vault_unlocked(self) as v:
+            self.deploy.ensure_keys(v)
+        r = secplus.evidence(self.db, self.conn, 'nas', None, None, 'auditor')
+        (self.tmp / 'storageforge-evidence-nas.json').write_text(json.dumps(r, indent=1))     # the name securitymore.js saves it under
+        self.assertNotIn(secplus.EVIDENCE_FILE + ' ', r['verify'])
+        p = self.run_sh(r['verify'].split('   (')[0])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        if shutil.which('jq'):
+            for line in secplus.evidence_by_hand('storageforge-evidence-nas.json'):
+                self.assertIn(line, r['verify'])
+                p = self.run_sh(line)
+                self.assertEqual(p.returncode, 0, f'{line}: {p.stdout}{p.stderr}')
 
     @unittest.skipUnless(shutil.which('jq'), 'needs jq')
     def test_the_recipe_by_hand_works_as_written_with_jq(self):
