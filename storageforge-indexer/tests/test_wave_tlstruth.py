@@ -6,12 +6,14 @@
 - The proxy row tells "nothing classical seen" from "cannot see" (pm-inventory-2).
 - The tailscale sidecar never credits a tailnet session with its own group (pm-inventory-3, pm-upgrade-3).
 """
+import contextlib
 import os
 import shutil
 import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -276,6 +278,87 @@ class ConnectionWins(Served):
         row = self.peers()['api:1']
         self.assertEqual((row['hybrid'], row['group'], row['checked_group']), (0, 'X25519', 'X25519MLKEM768'))
         self.assertRegex(self.inv()['tls-peer:api:1']['detail'], r'Last connection TLSv1\.3, X25519 \(')
+
+
+class OneWriterAtATime(Db):
+    """flush() (a web request's, on every inventory read) and check() (the security loop's) each read a peer's row, work hybrid out
+    from it and write it back: each does so in one transaction, so neither puts back an answer the other has just replaced, and
+    the probe itself holds nothing."""
+    HYBRID = (True, 'X25519MLKEM768', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519MLKEM768')
+    CLASSICAL = (False, 'X25519', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519; it takes no hybrid group (its TLS has no ML-KEM)')
+
+    def other(self):
+        c = self.db.connect()
+        self.addCleanup(c.close)
+        return c
+
+    def test_a_check_that_finishes_between_flushs_read_and_its_write_is_never_written_over(self):
+        peer, addr, label = 'api:21', '192.0.2.21:8006', 'pve21 (pve)'
+        with mock.patch.object(tlspeers, 'probe', return_value=self.HYBRID):
+            tlspeers.check(self.conn, 'api-connection', peer, label, addr)
+        self.assertEqual(self.peers()[peer]['hybrid'], 1)
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))     # names no group: flush reads the check's answer
+        other, real, main, state = self.other(), tlspeers._upsert, threading.get_ident(), {}
+
+        def check_now():
+            try:
+                state['got'] = tlspeers.check(other, 'api-connection', peer, label, addr)
+            except Exception as exc:        # noqa: BLE001 - asserted below
+                state['error'] = exc
+
+        def between_read_and_write(conn, *a, **kw):
+            if threading.get_ident() == main and 'thread' not in state:
+                state['thread'] = threading.Thread(target=check_now, daemon=True)
+                state['thread'].start()
+                # code that lets the check in commits its new answer here; with the row held, the check waits for flush, so this
+                # wait is bounded and flush then goes on
+                state['thread'].join(timeout=1.5)
+            return real(conn, *a, **kw)
+
+        with mock.patch.object(tlspeers, 'probe', return_value=self.CLASSICAL), mock.patch.object(tlspeers, '_upsert', between_read_and_write):
+            tlspeers.flush(self.conn)
+            state['thread'].join(timeout=60)
+        self.assertFalse(state['thread'].is_alive(), 'the check finished once flush had')
+        self.assertNotIn('error', state)
+        row = self.peers()[peer]
+        self.assertEqual((row['hybrid'], row['checked_group'], row['protocol']), (0, 'X25519', 'TLSv1.3'), "the check's new answer")
+        inv = self.inv()['tls-peer:' + peer]
+        self.assertEqual((inv['status'], inv['mechanism']), ('classical-no-pq', 'X25519'))
+        self.assertNotIn('takes a hybrid key exchange', inv['detail'])
+
+    def test_two_first_writes_of_a_new_peer_at_once_leave_one_row(self):
+        peer, addr, label = 'api:22', '192.0.2.22:8006', 'pve22 (pve)'
+        conns, gate, errors = (self.other(), self.other()), threading.Barrier(2, timeout=1.5), []
+        for c in conns:
+            def first_insert_together(sql, params=None, real=c.execute, done=[]):   # noqa: B006 - one list per connection
+                if not done and sql.lstrip().startswith('INSERT INTO tls_peers'):
+                    done.append(1)
+                    # both writers have read and found no row, then insert at once; a writer that waits for the other's
+                    # transaction instead never arrives, and the first goes on when the wait runs out
+                    with contextlib.suppress(threading.BrokenBarrierError):
+                        gate.wait()
+                return real(sql, params)
+            c.execute = first_insert_together
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+
+        def run(fn, *a):
+            try:
+                fn(*a)
+            except Exception as exc:        # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with mock.patch.object(tlspeers, 'probe', return_value=self.HYBRID):
+            threads = [threading.Thread(target=run, args=(tlspeers.flush, conns[0]), daemon=True),
+                       threading.Thread(target=run, args=(tlspeers.check, conns[1], 'api-connection', peer, label, addr), daemon=True)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.conn.scalar('SELECT count(*) FROM tls_peers WHERE peer = :p', {'p': peer}), 1)
+        row = self.peers()[peer]
+        # in either order: the connection named no group, so the answer is the check's
+        self.assertEqual((row['hybrid'], row['checked_group'], row['protocol']), (1, 'X25519MLKEM768', 'TLSv1.3'))
 
 
 class WebhookTarget(Served):
