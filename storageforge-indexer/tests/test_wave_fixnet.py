@@ -91,6 +91,21 @@ class WgPskLine(pqnet.PskStepBase):
                 self.assertEqual(self.apply().count('changed:'), 0, 'once put right, a run changes nothing')
                 self.program.unlink()
 
+    @unittest.skipUnless(shutil.which('wg-quick'), 'wg-quick is not installed here (CI has it)')
+    def test_wg_quick_itself_strips_the_written_configuration(self):
+        if os.geteuid() != 0 and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode != 0:
+            self.skipTest('wg-quick strip runs itself under sudo, which asks for a password here')
+        self.broken_member(OLD_LINE)
+        self.apply()
+        conf = self.tmp / 'strip' / 'sf0.conf'
+        conf.parent.mkdir(exist_ok=True)
+        conf.write_text((self.t / 'etc' / 'sf0.conf').read_text())
+        conf.chmod(0o600)
+        r = subprocess.run(['wg-quick', 'strip', str(conf)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('[Interface]', r.stdout)
+        self.assertNotIn('PostUp', r.stdout, 'wg-quick took the PostUp lines as its own, whole')
+
     def test_a_program_left_by_another_release_is_written_again(self):
         self.broken_member(f'PostUp = {self.program} %i {self.t / "etc"}')
         self.program.write_text('#!/bin/sh\nexit 1\n')
