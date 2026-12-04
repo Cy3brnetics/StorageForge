@@ -37,14 +37,15 @@ TIMEOUT = 300       # the setup may install a package first, on a small VM with 
 # inside SETUP, as root, with D the folder and G the scan group. The raw public key it prints is the DER SubjectPublicKeyInfo minus
 # its 22-byte header (pqsign.SPKI_PREFIX). Readable by the scan group, as scan-sign is, since the scan account signs with it. An older
 # openssl leaves the host on Ed25519 alone, and the line it prints says so.
-MLDSA_SETUP = r"""  if command -v openssl >/dev/null 2>&1 && openssl list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" \
-     && { [ -f "$D/scan-sign-mldsa87" ] || (umask 077; openssl genpkey -algorithm ML-DSA-87 -out "$D/scan-sign-mldsa87") >/dev/null 2>&1; } \
+MLDSA_SETUP = r"""  if ! command -v openssl >/dev/null 2>&1 || ! openssl list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87"; then
+    echo "SFSIGNMLDSA0 the openssl here is older than 3.5 (or missing), so this host signs its scans with Ed25519 alone: upgrade it and run this setup again"
+  elif { [ -f "$D/scan-sign-mldsa87" ] || (umask 077; openssl genpkey -algorithm ML-DSA-87 -out "$D/scan-sign-mldsa87") >/dev/null 2>&1; } \
      && pq=$(openssl pkey -in "$D/scan-sign-mldsa87" -pubout -outform DER 2>/dev/null | tail -c +23 | base64 | tr -d '\n') && [ ${#pq} -eq 3456 ]; then
     chown root:"$G" "$D/scan-sign-mldsa87"
     chmod 0640 "$D/scan-sign-mldsa87"
     echo "SFSIGNMLDSA $pq"
   else
-    echo "SFSIGNMLDSA0 the openssl here is older than 3.5 (or missing), so this host signs its scans with Ed25519 alone: upgrade it and run this setup again"
+    echo "SFSIGNMLDSA0 the openssl here could not make or read the ML-DSA-87 key $D/scan-sign-mldsa87, so this host signs its scans with Ed25519 alone: remove that file and run this setup again"
   fi"""
 
 SETUP = r"""set -eu

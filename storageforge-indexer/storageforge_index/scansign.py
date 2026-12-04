@@ -54,6 +54,7 @@ MLDSA_KEY = SIGNING_KEY + '-mldsa87'                           # its ML-DSA-87 t
 KEY_PATHS = (SIGNING_KEY, '/etc/ssh/ssh_host_ed25519_key', '/etc/ssh/ssh_host_ecdsa_key', '/etc/ssh/ssh_host_rsa_key')      # tried in order
 REQUIRE = 'scans.require_signed'
 MARK_SIGNED, MARK_UNSIGNED = 'SFSIG1 ', 'SFSIG0 '
+MLDSA_TAG = 'ML-DSA-87:'                                        # before an ML-DSA-87 key's fingerprint among a scan's keys
 
 # Run on the host around a scan command. %(cmd)s is the command, %(nonce)s a hex nonce. POSIX sh: the scan may land in dash,
 # busybox or bash. The command keeps its own stdin (the checksum pass and the git survey read theirs) and its exit status. After the
@@ -250,6 +251,8 @@ class Signing:
                 self._pin_mldsa(pq)
         self.signed += 1
         self.keys.add(fingerprint(key))
+        if pq is not None:
+            self.keys.add(MLDSA_TAG + pqsign.fingerprint(pq))   # by which keys: the ML-DSA-87 one too, named so (no space: keys are space-joined)
         return 'signed'
 
     def _check_mldsa(self, msg: bytes, armored: str, parts, why: str, what: str) -> bytes | None:

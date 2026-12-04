@@ -121,6 +121,7 @@ class HostSignsBoth(Keys):
         out, nonce, digest, mark = self.run_kept(s)
         self.assertEqual(out, 'payload\n')
         self.assertEqual((s.signed, s.hybrid, s.summary()['hybrid']), (1, 1, 1))
+        self.assertIn(scansign.MLDSA_TAG + pqsign.fingerprint(self.pq_raw), s.summary()['keys'], 'the scan says it was signed by both keys')
         text = self.text_of(mark)
         parts = pqsign.split(text)
         self.assertEqual((parts.ssh_count, len(parts.blocks), parts.broken), (1, 1, False))
@@ -310,6 +311,15 @@ class Setup(unittest.TestCase):
         self.assertEqual(pqsign.public_raw(f'mldsa87 {b64}'), serialization.load_der_public_key(der).public_bytes_raw())
         again = run_setup(self.tmp / 'host')                                        # a second run keeps the key it made
         self.assertIn(f'SFSIGNMLDSA {b64}', again.stdout)
+
+    def test_a_key_it_cannot_read_is_named_not_blamed_on_the_openssl(self):
+        (self.tmp / 'host').mkdir()
+        (self.tmp / 'host' / 'scan-sign-mldsa87').write_text('not a key\n')
+        p = run_setup(self.tmp / 'host')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertRegex(p.stdout, r'(?m)^SFSIGNMLDSA0 .*could not make or read the ML-DSA-87 key .*remove that file')
+        self.assertNotIn('older than 3.5', p.stdout)
+        self.assertNotIn('SFSIGNMLDSA ', p.stdout)
 
     def test_the_setup_script_carries_it_and_still_passes_shellcheck(self):
         s = access.setup_script('scanuser')
