@@ -506,6 +506,7 @@ class CiSigning(unittest.TestCase):
         # The one install before the signing step makes a virtualenv anew in RUNNER_TEMP and installs into it with its own pip, from
         # the hash-pinned file and wheels only, in a step that holds no secret; the runner's own python installs nothing.
         rt = self.runner_temp
+        self.assertIsNone(self.install_env, 'the install step is given no environment of its own, so no secret')
         self.assertEqual(self.installed, [f'runner-python -m venv --clear {rt}/sign-venv',
                                           'venv-python -m pip install --quiet --require-hashes --only-binary=:all: -r '
                                           'enclave/image/sign-requirements.txt'])
