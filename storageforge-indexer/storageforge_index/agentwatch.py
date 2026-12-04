@@ -28,7 +28,8 @@ host through a person.
                                     from its address failed as an old agent's do. A host with SSH access is reached over SSH until
                                     its new image is installed; a monitoring-only host is not heard from at all (critical)
         agent-batch-pq:HOST         the agent's batches are refused for their ML-DSA-87 signature: its key is not pinned yet (an
-                                    apply pins it), or batches came without the pinned key's signature (batch_signatures)
+                                    apply pins it, once the agent is set up again where its storageforge-agentctl predates
+                                    ML-DSA-87), or batches came without the pinned key's signature (batch_signatures)
         security-agent-mldsa:HOST   the agent came back with another ML-DSA-87 key than the pinned one: held for an admin to accept
 
 The health plugin's readings are taken (take_health, take_ssh, from agentplugins) into the newest reading per host, health(conn, host),
@@ -63,8 +64,8 @@ NEEDS_PQ = 'needs the post-quantum tunnel: install the new agent image'
 # What becomes of a host while the receiver refuses its old agent: SSH covers it, unless it is monitoring only, where the agent is the
 # only way the controller hears of it (agentmonitor.py) and nothing falls back
 MEANWHILE = {'ssh': 'the host is reached over SSH meanwhile',
-             'monitoring': 'monitoring only: nothing is heard from this host until the new agent image is installed (save its Plugins to apply '
-                           'the image through storageforge-agentctl)'}
+             'monitoring': 'monitoring only: nothing is heard from this host until the new agent image is installed (Set up again on its line '
+                           'applies it; where its storageforge-agentctl is already this release\'s, saving its Plugins does)'}
 
 
 def meanwhile(mode: str | None) -> str:
@@ -150,13 +151,18 @@ def _old_tunnels(conn: Conn, now: float | None = None) -> dict:
 
 
 PQ_REFUSED = ('pq-unpinned', 'pq-signature')    # the receiver's events for batches refused for their ML-DSA-87 half (agentreceiver.py)
-PIN_MLDSA = 'save its Plugins to apply the agent image again, which pins the key the agent made'
+# What pins it, by the host's storageforge-agentctl (sfagent.old_agentctl): one from before ML-DSA-87 reports no key, and an apply
+# does not replace it, so the agent is set up again in place; a newer one reports it in the answer to the next apply
+PIN_MLDSA = 'save its Plugins: the apply pins the key the agent made (it makes it on its first start with the new image)'
+PIN_MLDSA_OLD = ('its storageforge-agentctl predates ML-DSA-87 and cannot report the key, and saving its Plugins is refused until it is '
+                 'replaced: set the agent up again ({how}), which keeps its identity, installs the new storageforge-agentctl and pins the key')
 
 
 def batch_signatures(conn: Conn, now: float | None = None) -> dict:
     """{host: {'state', 'note', 'mode'}} for each enrolled agent whose batches the receiver does not take with both signatures (its
     identity key's and its ML-DSA-87 key's, sfagent.learn_mldsa):
-        unpinned   no ML-DSA-87 key is pinned for it yet, so every batch it sends is refused (with retry) until one is
+        unpinned   no ML-DSA-87 key is pinned for it yet, so every batch it sends is refused (with retry) until one is; old_agentctl
+                   says whether its storageforge-agentctl predates ML-DSA-87 (set it up again) or not (save its Plugins)
         changed    it came back with another ML-DSA-87 key than the pinned one, held for an admin to accept (sfagent.accept_mldsa)
         refused    its key is pinned, and batches came in the last day without that key's signature
     note is the finished sentence the agent's line, the notification and the inventory show; tunnel, whether it has a receiver to send
@@ -169,14 +175,17 @@ def batch_signatures(conn: Conn, now: float | None = None) -> dict:
     except Exception:             # before migration 086
         return out
     fp = _mldsa_fp
+    from . import sfagent
     for host, pinned, pending, mode, endpoint in rows:
         e = events(conn, host, now - RECENT_SECS, PQ_REFUSED)
         if not pinned:
             refused = f' ({e.get("pq-unpinned", 0)} refused in the last day)' if e.get('pq-unpinned') else ''
             cost = ('this host is monitoring only, so nothing is heard from it meanwhile' if mode == 'monitoring'
                     else 'what it reports waits on the host meanwhile, and SSH scans go on')
-            out[host] = {'state': 'unpinned', 'mode': mode, 'tunnel': bool(endpoint),
-                         'note': f'its ML-DSA-87 key is not pinned yet, so the receiver refuses its batches{refused}: {PIN_MLDSA}; {cost}'}
+            old = sfagent.old_agentctl(conn, host)
+            pin = PIN_MLDSA_OLD.format(how=sfagent.SETUP_AGAIN_HOW.format(host=host)) if old else PIN_MLDSA
+            out[host] = {'state': 'unpinned', 'mode': mode, 'tunnel': bool(endpoint), 'old_agentctl': old,
+                         'note': f'its ML-DSA-87 key is not pinned yet, so the receiver refuses its batches{refused}: {pin}; {cost}'}
         elif pending:
             out[host] = {'state': 'changed', 'mode': mode, 'tunnel': bool(endpoint),
                          'note': f'it came back with another ML-DSA-87 key ({fp(pending)}) than the pinned one ({fp(pinned)}): batches signed with '

@@ -62,8 +62,10 @@ class Adopt(test_agent.Base):
             with self.assertRaises(agentmonitor.MonitoringError):
                 agentmonitor.adopt(self.db, 'nas', bad, 'test')
         known_hosts_path().write_text('10.0.0.3 ssh-ed25519 ' + 'A' * 68 + '\n')
+        # a line of this release's setup names the twin it pinned (one that names none is refused before the host key is looked at)
+        line = f'storageforge-agent-adopt {test_agent.MACHINE} ssh-ed25519 {self.host_key} mldsa87={pqsign.sha256_hex(self.pq_key())}'
         with self.assertRaises(agentmonitor.MonitoringError) as e:
-            agentmonitor.adopt(self.db, 'nas', f'storageforge-agent-adopt {test_agent.MACHINE} ssh-ed25519 {self.host_key}', 'test')
+            agentmonitor.adopt(self.db, 'nas', line, 'test')
         self.assertIn('another host key', str(e.exception))
         self.assertEqual(sfagent.get(self.conn, 'nas')['state'], 'on', 'nothing was enrolled')
 

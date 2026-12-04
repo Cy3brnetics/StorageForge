@@ -863,7 +863,9 @@ class AgentSignatures(unittest.TestCase):
         self.assertNotIn('mldsa87=', p.stdout.decode())
         self.assertIsNone(sfagent.record_pq(self.conn, 'nas', p.stdout.decode(), 'test'))
         self.conn.execute("INSERT INTO agents (host, enabled, state, fingerprint, updated_at, updated_by) VALUES ('nas', 1, 'running', 'SHA256:x', 1, 'test')")
-        self.assertEqual([(f['host'], f['setup_again']) for f in sfagent.pq_flagged(self.conn)], [('nas', 'set the agent up again to get post-quantum signatures')])
+        self.assertEqual([(f['host'], f['setup_again']) for f in sfagent.pq_flagged(self.conn)], [('nas', pqsign.SETUP_AGAIN['agent'])])
+        # an action that works on an enrolled agent: Set up again, in place (sfagent.setup_again), never Install, which refuses it
+        self.assertIn('storageforge-index agent setup-again HOST', pqsign.SETUP_AGAIN['agent'])
 
     def test_adding_the_twin_to_a_host_set_up_before_is_no_change_of_key_and_taking_it_away_is(self):
         h = self.host()

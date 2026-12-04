@@ -412,7 +412,8 @@ def check_batch(public: bytes, mldsa: bytes | None, body: bytes, armored: str) -
         raise BatchRefused('signature', 'the batch is not signed by this agent\'s key')
     if mldsa is None:
         raise BatchRefused('pq-unpinned', 'this agent\'s ML-DSA-87 key is not pinned yet: its batches are taken once the controller pins it '
-                                          '(saving its Plugins does)')
+                                          '(Set up again on its line does where its storageforge-agentctl predates ML-DSA-87, else saving '
+                                          'its Plugins does)')
     if parts.pq is None:
         raise BatchRefused('pq-missing', 'the batch has no ML-DSA-87 signature, and this agent\'s ML-DSA-87 key is pinned')
     try:

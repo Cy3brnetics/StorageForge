@@ -24,7 +24,9 @@ function agentPluginsForm(host, plugins, running) {
       body: `${root.map((p) => p.note).join('\n\n')}\n\nIt is written to the audit log with your name, and only an admin can do it.` }))) return;
     try {
       const got = await (await postJSON(`/api/agents/${encodeURIComponent(host)}/plugins`, { plugins: chosen }, { busy: go })).json();
-      notify(got.warning ? `${host}: plugins set. ${got.warning}` : `${host}: plugins set (manifest ${got.counter}).`);
+      // an ML-DSA-87 key the apply could not pin is never a plain success (sfagent.learn_mldsa)
+      const pqBad = AGENT_MLDSA_WARN.includes(got.mldsa);
+      notify(got.warning ? `${host}: plugins set. ${got.warning}` : `${host}: plugins set (manifest ${got.counter}).`, pqBad ? 'error' : 'info');
     } catch (err) { notify(err.message, 'error'); }
     loadAgents();
   });
@@ -68,7 +70,10 @@ function agentMonitoringForm() {
   return sfNode('details', {}, sfNode('summary', {}, 'Register a monitoring-only Linux host'), form);
 }
 
-function agentMonitoringSetup(host) {
+// again: the host's agent is enrolled, and is being set up again in place (routes_agent.api_agent_setup_again): the same setup, run by
+// hand, and its line sent to setup-again, which takes it only from the same machine and keeps the agent's identity. keys.manage.
+// Otherwise the line adopts the host, which pins its host key and takes an admin. open: shown open, where Set up again is the action.
+function agentMonitoringSetup(host, again = false, open = false) {
   const path = `/api/agents/${encodeURIComponent(host)}`;
   const panel = sfNode('div', { class: 'stack' });
   const load = button('Get setup instructions', async () => {
@@ -87,8 +92,25 @@ function agentMonitoringSetup(host) {
       panel.replaceChildren(sfNode('p', {}, setup.how), sfNode('div', { class: 'row wrap' }, script, program));
     } catch (err) { panel.replaceChildren(sfNode('p', { class: 'st-failed' }, err.message)); }
   }, 'btn ghost sm');
-  const kids = [sfNode('summary', {}, 'Set up monitoring'), load, panel];
-  if (can('agent.privilege')) {
+  const kids = [sfNode('summary', {}, again ? 'Set up again' : 'Set up monitoring'), load, panel];
+  if (again) {
+    kids.splice(1, 0, sfNode('p', { class: 'muted small' }, 'Run this release\'s setup on the host by hand, then paste the line it prints. The agent '
+      + 'stays enrolled with its keys: the line is taken only from the machine and host key on record, the controller\'s ML-DSA-87 key is pinned '
+      + 'there, and its plugins are applied again.'));
+    const line = sfNode('textarea', { required: true, maxlength: 2000, rows: 2, spellcheck: false, autocomplete: 'off' });
+    const submit = sfNode('button', { type: 'submit', class: 'btn pri sm' }, 'Set up again');
+    const form = sfNode('form', { class: 'stack' },
+      sfNode('label', { class: 'sf-field' }, sfNode('span', {}, 'Line beginning storageforge-agent-adopt'), line), submit);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      try {
+        const got = await (await postJSON(`${path}/setup-again`, { line: line.value.trim() }, { busy: submit })).json();
+        agentSetUpAgainSaid(got.host, got.mldsa_key, got.warning);
+        await loadAgents();
+      } catch (err) { notify(err.message, 'error'); }
+    });
+    kids.push(form);
+  } else if (can('agent.privilege')) {
     const line = sfNode('textarea', { required: true, maxlength: 2000, rows: 2, spellcheck: false, autocomplete: 'off' });
     const confirmed = sfNode('input', { type: 'checkbox', required: true });
     const submit = sfNode('button', { type: 'submit', class: 'btn pri sm' }, 'Adopt host');
@@ -107,7 +129,44 @@ function agentMonitoringSetup(host) {
     });
     kids.push(form);
   }
-  return sfNode('details', { class: 'stack' }, ...kids);
+  const box = sfNode('details', { class: 'stack' }, ...kids);
+  if (open) box.open = true;
+  return box;
+}
+
+// What learn_mldsa answers when it pinned nothing: an agentctl from before ML-DSA-87, no key made yet, or a key that is not one
+const AGENT_MLDSA_WARN = ['old-agentctl', 'none', 'refused'];
+
+// warning: the answer's, or the agent's line where a set-up-again job ended (it keeps what is to be done still, as 'set up again: ...')
+function agentSetUpAgainSaid(host, mldsaKey, warning) {
+  warning = String(warning || '').replace(/^set up again: /, '');
+  if (warning || !mldsaKey) notify(`${host}: set up again. ${warning || 'The agent\'s ML-DSA-87 key is not pinned yet.'}`, 'error');
+  else notify(`${host}: set up again: post-quantum signatures both ways (the agent's ML-DSA-87 key ${mldsaKey}).`);
+}
+
+/* Set up again through deploy access runs as a background job (sfagent.start_setup_again). Its line says `detail` (the answer's) until
+   it ends; the end leaves nothing there, or what went wrong, or what is to be done still (a stopped agent, a plugin left out). Polled
+   from /api/agents, as an install is. */
+async function agentSetUpAgain(a) {
+  if (!(await confirmDialog({ title: `Set the agent on ${a.host} up again?`, confirm: 'Set up again',
+    body: 'The setup runs again as a signed deploy through the host\'s deploy access: it installs this release\'s storageforge-agentctl and pins the '
+      + 'controller\'s ML-DSA-87 key beside the key it pinned before. Then the agent\'s plugins are applied again, which pins its own ML-DSA-87 key and '
+      + 'moves it to the current image. The agent stays enrolled with its keys; a host that pinned another controller is refused.' }))) return;
+  try {
+    const r = await (await postJSON(`/api/agents/${encodeURIComponent(a.host)}/setup-again`, {})).json();
+    notify(`${r.host}: setting the agent up again (job group ${r.group_id}).`);
+    await loadAgents();
+    for (let i = 0; i < AGENT_POLL_MAX; i++) {
+      await new Promise((ok) => setTimeout(ok, AGENT_POLL_MS));
+      let now;
+      try { now = ((await getJSON('/api/agents')).agents || []).find((x) => x.host === r.host); } catch { continue; }
+      if (!now || now.detail === r.detail) continue;
+      agentSetUpAgainSaid(r.host, now.mldsa_key, now.detail);
+      await loadAgents();
+      return;
+    }
+    notify(`${r.host}: setting up again (job group ${r.group_id}) is still running. Its runs are listed on the Deploy page.`);
+  } catch (err) { notify(err.message, 'error'); }
 }
 
 // The states sfagent.switch can turn off and sfagent.start_install sets up from. A wiped host takes an admin as well (roadmap 11.3).
@@ -229,15 +288,24 @@ function agentLifecycle(a) {
   }
   if (['running', 'stopped', 'failed'].includes(a.state) && a.fingerprint) btns.push(button('Status', () => runOp('status'), 'btn ghost sm'));
   if (a.state === 'running' || a.state === 'stopped') btns.push(button('Check', () => runOp('check'), 'btn ghost sm'));
+  // in place, keeping the agent's identity: prominent where its storageforge-agentctl predates ML-DSA-87 or its key is not pinned.
+  // A monitoring-only host is set up again by hand, from the panel under its line
+  if (a.mode !== 'monitoring' && (a.state === 'running' || a.state === 'stopped') && a.fingerprint) {
+    btns.unshift(button('Set up again', () => agentSetUpAgain(a), a.setup_again || !a.mldsa_key ? 'btn pri sm' : 'btn ghost sm'));
+  }
   if (a.mldsa_pending && can('agent.privilege')) {
     btns.push(button('Accept new ML-DSA-87 key', async () => {
       if (!(await confirmDialog({ title: `Accept another ML-DSA-87 key for the agent on ${a.host}?`, confirm: 'Accept', danger: true,
         body: `The agent came back with ${a.mldsa_pending}; ${a.mldsa_key || 'no key'} is pinned. From the next batch on only the new key's signatures count. Accept it only if you know why the agent's key changed.` }))) return;
       try {
-        await postJSON(`/api/agents/${enc}/mldsa/accept`, {});
+        // the key shown here, and no other: one that changed since is refused (409) and the list is read again
+        await postJSON(`/api/agents/${enc}/mldsa/accept`, { expect: a.mldsa_pending });
         notify(`${a.host}: the agent's new ML-DSA-87 key is pinned.`);
         await loadAgents();
-      } catch (err) { notify(err.message, 'error'); }
+      } catch (err) {
+        notify(err.message, 'error');
+        await loadAgents();          // the key waiting may have changed: the line then shows the one there is now, to ask again
+      }
     }, 'btn ghost sm danger'));
   }
   if (a.mode !== 'monitoring' && AGENT_UNENROLLED.includes(a.state)) btns.push(button('Switch off', () => agentSwitch(a.host, false), 'btn ghost sm'));
@@ -369,7 +437,11 @@ async function loadAgents() {
     const ops = agentLifecycle(a);
     if (ops) kids.push(ops);
     if (can('hosts.view')) kids.push(agentRecords(a.host));
-    if (a.mode === 'monitoring' && a.state !== 'running' && can('keys.manage')) kids.push(agentMonitoringSetup(a.host));
+    const enrolledNow = a.state === 'running' || a.state === 'stopped';
+    if (a.mode === 'monitoring' && can('keys.manage')) {
+      if (!enrolledNow) kids.push(agentMonitoringSetup(a.host));
+      else if (a.fingerprint) kids.push(agentMonitoringSetup(a.host, true, a.setup_again || !a.mldsa_key));
+    }
     if (a.state === 'running' && can('keys.manage') && (d.plugins || []).length) {
       const det = sfNode('details', {}, sfNode('summary', {}, 'Plugins'), agentPluginsForm(a.host, d.plugins, a.plugins || []));
       kids.push(det);

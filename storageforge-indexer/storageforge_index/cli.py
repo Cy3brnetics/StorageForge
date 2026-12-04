@@ -525,10 +525,10 @@ def _agent_wait(db, gid: str) -> None:
 
 
 def cmd_agent(args) -> int:
-    """`agent list|on|off|install|start|stop|restart|status|check|remove` (docs/agent.md): the routes of Keys → Agents from a shell, each
-    in the audit log under the shell's user. They refuse what the routes refuse, through the same functions; enrolling an agent again
-    where one was wiped takes --after-wipe, as it takes agent.privilege on the web."""
-    from . import agentguard, sfagent
+    """`agent list|on|off|install|setup-again|start|stop|restart|status|check|remove` (docs/agent.md): the routes of Keys → Agents from a
+    shell, each in the audit log under the shell's user. They refuse what the routes refuse, through the same functions; enrolling an
+    agent again where one was wiped takes --after-wipe, as it takes agent.privilege on the web."""
+    from . import agentguard, agentmonitor, sfagent
     from .vault import actor_name
     db, conn = open_db(args)
     with closing(conn):
@@ -557,6 +557,8 @@ def cmd_agent(args) -> int:
                 row = sfagent.get(conn, name) or {}
                 print(f'{name}: {row.get("state")}' + (f': {row["detail"]}' if row.get('detail') else ''))
                 return 0 if row.get('state') == 'running' else 1
+            if a == 'setup-again':
+                return _agent_setup_again(db, conn, args, who)
             if a == 'check':
                 got = agentguard.check(db, args.host, who)
                 sfagent._audit(db, conn, who, 'agent.check', 'ok' if got.get('checked') else 'failed', got['host'], None,
@@ -588,9 +590,32 @@ def cmd_agent(args) -> int:
                 return 0 if got['running'] and got['key_matches'] and got['enrolled_there'] else 1
             print(f'{got["host"]}: {got["state"]}')
             return 0
-        except (LookupError, sfagent.AgentError) as exc:
+        except (LookupError, sfagent.AgentError, agentmonitor.MonitoringError) as exc:
             print(f'error: {exc}', file=sys.stderr)
             return 2
+
+
+def _agent_setup_again(db, conn, args, who: str) -> int:
+    """`agent setup-again HOST [--line LINE]`: through deploy access, here and now; on a monitoring-only host, from the line its setup
+    printed when it was run there by hand (--line -: read from stdin). Exit 1 when it ended with a warning (the agent's ML-DSA-87
+    key not pinned yet, a plugin left out), 0 when the agent has post-quantum signatures both ways."""
+    from . import agentmonitor, sfagent
+    name = sfagent.setup_again_precheck(conn, args.host)
+    if (sfagent.get(conn, name) or {}).get('mode') == 'monitoring':
+        line = sys.stdin.read(4096) if args.line == '-' else (args.line or '')
+        if not line.strip():
+            raise sfagent.AgentError(f'{name} is monitoring only: run the setup on it by hand (Keys → Agents, Set up again, Get setup instructions) '
+                                     'and give the line it prints, beginning storageforge-agent-adopt, with --line')
+        got = agentmonitor.adopt_again(db, name, line[:2000], who)
+    else:
+        if args.line:
+            raise sfagent.AgentError(f'{name} is set up again through its deploy access: there is no line to give')
+        got = sfagent.setup_again(db, name, who)
+    print(f'{got["host"]}: set up again ({got["state"]}): requests and manifests signed with Ed25519 + ML-DSA-87; '
+          + (f'the agent\'s ML-DSA-87 key {got["mldsa_key"]}' if got.get('mldsa_key') else 'the agent\'s ML-DSA-87 key is not pinned yet'))
+    if got.get('warning'):
+        print(f'warning: {got["warning"]}', file=sys.stderr)
+    return 0 if got.get('mldsa_key') and not got.get('warning') else 1
 
 
 def deploy_name(conn, host: str) -> str:
@@ -2735,6 +2760,10 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument('--install-podman', action='store_true', help='install Podman with the host\'s package manager if it has no runtime')
     ai.add_argument('--accept-new-key', action='store_true', help='let the host take a controller key other than the one it pinned')
     ai.add_argument('--after-wipe', action='store_true', help='enroll an agent again on a host whose agent was wiped, having looked at the host')
+    sa = ags.add_parser('setup-again', help='set an enrolled agent up again in place, keeping its identity: the new storageforge-agentctl, the '
+                                             'controller\'s ML-DSA-87 key pinned there, its plugins applied again (post-quantum signatures)')
+    sa.add_argument('host')
+    sa.add_argument('--line', help='a monitoring-only host: the storageforge-agent-adopt line its setup printed when you ran it there by hand (- reads stdin)')
     ag.set_defaults(fn=cmd_agent)
 
     sh = sub.add_parser('shares', help="deploy the NFS/SMB shares in a host's design")

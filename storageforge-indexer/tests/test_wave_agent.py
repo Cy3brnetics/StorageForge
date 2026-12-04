@@ -164,8 +164,9 @@ class PageLifecycle(unittest.TestCase):
         self.assertNotIn('Enroll again', got['e'], 'a wiped host takes agent.privilege')
         self.assertFalse({'Install', 'Switch off'} & set(got['f'] + got['g'] + got['m']))
         self.assertNotIn('Remove', got['d'], 'a removed agent is removed already')
-        self.assertEqual(got['f'], ['Restart', 'Stop', 'Status', 'Check', 'Remove', 'Load recent records'])
-        self.assertEqual(got['g'], ['Start', 'Status', 'Check', 'Remove', 'Load recent records'])
+        # Set up again, in place, for an enrolled agent (sfagent.setup_again): first, as these have no ML-DSA-87 key pinned
+        self.assertEqual(got['f'], ['Set up again', 'Restart', 'Stop', 'Status', 'Check', 'Remove', 'Load recent records'])
+        self.assertEqual(got['g'], ['Set up again', 'Start', 'Status', 'Check', 'Remove', 'Load recent records'])
         self.assertIn('Status', got['c'], 'a failed host can be asked how it is')
         admin = run_page(self, script, {'GET /api/agents': listing(*hosts)}, perms=('keys.view', 'keys.manage', 'agent.privilege'))['result']
         self.assertIn('Enroll again', admin['e'])
@@ -331,7 +332,7 @@ class Routes(trust.Base):
         self.conn.execute('UPDATE agents SET state = :s, wiped_at = :w WHERE host = :h', {'s': state, 'w': 1 if wiped else None, 'h': 'nas'})
         deploy.set_access(self.conn, 'nas', 'ready', '', 'test')
         for f in ('agent_image', 'image_signature', 'agentctl_program'):
-            p = mock.patch.object(sfagent, f, return_value=b'x' if f == 'agentctl_program' else 'x')
+            p = mock.patch.object(sfagent, f, return_value=b'\x7fELF STORAGEFORGE-MLDSA87-V1' if f == 'agentctl_program' else 'x')   # a program of this release
             p.start()
             self.addCleanup(p.stop)
 
@@ -408,7 +409,7 @@ class Commands(trust.Base):
     def releases(self):
         deploy.set_access(self.conn, 'nas', 'ready', '', 'test')
         for f in ('agent_image', 'image_signature', 'agentctl_program'):
-            p = mock.patch.object(sfagent, f, return_value=b'x' if f == 'agentctl_program' else 'x')
+            p = mock.patch.object(sfagent, f, return_value=b'\x7fELF STORAGEFORGE-MLDSA87-V1' if f == 'agentctl_program' else 'x')   # a program of this release
             p.start()
             self.addCleanup(p.stop)
 
