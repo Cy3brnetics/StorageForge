@@ -238,6 +238,11 @@ def _ssh(conn) -> list[dict]:
     mine = o['controller']['pq']
     if mine:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh StorageForge starts here knows.'))
+    elif why := o['controller'].get('error'):
+        out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'could not run ssh -Q kex', 'needs-action',
+                       f'StorageForge could not run `ssh -Q kex` here ({why}), so it cannot tell which key exchange its OpenSSH offers: no SSH '
+                       'connection is made until it can, and it is asked again in a few seconds.',
+                       'Check that the OpenSSH client here runs (`ssh -Q kex`), as the user StorageForge runs as.'))
     else:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'no post-quantum key exchange', 'needs-action',
                        'The ssh here knows no post-quantum key exchange, so under the strict policy it reaches nothing.',

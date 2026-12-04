@@ -379,7 +379,9 @@ def cmd_crypto(args) -> int:
                 _pq_audit(db, conn, 'crypto.ssh_kex.probe', None, {'count': len(targets)})
                 return 1 if bad else 0
             o = pqpolicy.overview(conn)
-            print(f'SSH key exchange policy: {o["policy"]}. This controller\'s ssh offers: {", ".join(o["controller"]["pq"]) or "no post-quantum key exchange"}')
+            mine = ", ".join(o["controller"]["pq"]) or (f'nothing: it could not run ssh -Q kex ({o["controller"]["error"]})' if o['controller'].get('error')
+                                                        else 'no post-quantum key exchange')
+            print(f'SSH key exchange policy: {o["policy"]}. This controller\'s ssh offers: {mine}')
             for st in o['subjects']:
                 print(_pq_line(st))
             return 1 if any(st['status'] == 'refused' for st in o['subjects']) else 0

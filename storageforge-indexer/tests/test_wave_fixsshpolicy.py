@@ -5,6 +5,8 @@ share is widened only when every one of them has an exception; a host never scan
 becomes the host's at its first scan; the state a page shows comes from the port StorageForge uses; a failed `ssh -Q kex` is asked
 again; Check all runs in the background, one at a time; a retired host or removed device takes its exception with it; the routes show
 each subject only to those who may see it; no operator option adds a hop outside the policy; the tunnel sshd is post-quantum only."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -79,6 +81,32 @@ class LocalClient(Db):
         with self.assertRaisesRegex(pqpolicy.NoPQKex, 'needs OpenSSH 9.0 or later'):
             pqpolicy.kex_list('strict')
         self.assertIsNone(pqpolicy.local_error())
+
+    def inventory_row(self) -> dict:
+        r, = [r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'] == 'ssh-kex-controller']
+        return r
+
+    def test_the_inventory_and_the_cli_tell_the_two_apart(self):
+        from storageforge_index import cli
+        self.flaky(100)
+        o = pqpolicy.overview(self.conn)
+        self.assertEqual((o['controller']['pq'], o['controller']['error']), ([], 'it exited with 1'))
+        r = self.inventory_row()
+        self.assertEqual((r['status'], r['mechanism']), ('needs-action', 'could not run ssh -Q kex'))
+        self.assertIn('(it exited with 1)', r['detail'])
+        self.assertNotIn('9.0', r['detail'] + r['action'], 'not blamed on the OpenSSH version')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(['--db', self.db.url, 'crypto'])
+        self.assertIn("This controller's ssh offers: nothing: it could not run ssh -Q kex (it exited with 1)", out.getvalue())
+        self.use(tuple(k for k in OPENSSH_10 if k not in pqpolicy.PQ_KEX), 'OpenSSH_8.4p1')
+        self.assertIsNone(pqpolicy.overview(self.conn)['controller']['error'])
+        r = self.inventory_row()
+        self.assertEqual((r['status'], r['mechanism']), ('needs-action', 'no post-quantum key exchange'))
+        self.assertIn('9.0', r['action'])
+        self.use()
+        r = self.inventory_row()
+        self.assertEqual((r['status'], r['mechanism']), ('hybrid', ', '.join(pqpolicy.PQ_KEX)))
 
 
 

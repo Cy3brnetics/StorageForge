@@ -323,7 +323,7 @@ The sections are: our channels (the agent tunnel, one row per agent still on the
 | The key enclave channel | rebuild the enclave image when the running one speaks an older protocol |
 | The SFNet directory | sign it again: one signed before post-quantum signatures carries Ed25519 alone |
 | The SSH policy is `prefer` | set it back to `strict`, with an exception for each machine that cannot offer post-quantum key exchange yet |
-| This controller's ssh | upgrade OpenSSH to 9.0 or later (the image has 10.6p1) |
+| This controller's ssh | upgrade OpenSSH to 9.0 or later (the image has 10.6p1); when the row says it *could not run ssh -Q kex*, make the ssh client here run instead |
 | A host or device offering classical key exchange only | upgrade OpenSSH on it (or run the `ssh-pq-kex` step), or grant it an exception with a reason |
 | A host or device not probed | **Check now**, or `storageforge-index crypto probe NAME [--device]` |
 | A host's sshd still offering classical key exchange | stage the `ssh-pq-kex` step on it |

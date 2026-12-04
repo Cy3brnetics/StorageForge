@@ -387,7 +387,9 @@ class SiteGuard(unittest.TestCase):
                            r"\['sftp', '--path=/'",                                             # Kopia: its ssh program (below) adds BK_KEX
                            r'rclone\.program=ssh -o "rclone\.args=\$\{BK_SSH\[\*\]:1\}',
                            r'exec ssh "\$\{w\[@\]\}"'],                                         # w starts with BK_KEX
-        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host'],     # help text
+        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host',     # help text
+                   r'could not run ssh -Q kex'],                                               # a message: ssh -Q kex failed
+        'cryptoinventory.py': [r'ssh -Q kex'],                                                  # its row says ssh -Q kex failed
         'console.py': [r"\['ssh', '-F', '/dev/null', '-tt', '-p', str\(port\), \*kex"],
         'deploy.py': [r'ssh -V'],                                                               # the version, no connection
         'hostkeys.py': [r"\['ssh', .*\*kex"],

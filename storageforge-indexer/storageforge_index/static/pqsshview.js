@@ -164,7 +164,9 @@ async function pqPolicyCard(reload) {
   return sfNode('div', { class: 'card stack', id: 'pq-ssh-card' },
     pqT('h3', 'SSH key exchange'),
     pqT('p', `Every SSH connection StorageForge opens, from here and from host to host, uses post-quantum key exchange (${(o.pq_kex || []).join(', ')}). `
-      + `This controller's ssh offers ${(o.controller && o.controller.pq || []).join(', ') || 'none of them: it needs OpenSSH 9.0 or later'}.`, 'muted small'),
+      + (o.controller && o.controller.error && !(o.controller.pq || []).length
+        ? `This controller could not run ssh -Q kex (${o.controller.error}), so no SSH connection is made until it can.`
+        : `This controller's ssh offers ${(o.controller && o.controller.pq || []).join(', ') || 'none of them: it needs OpenSSH 9.0 or later'}.`), 'muted small'),
     sfNode('div', { class: 'row wrap' }, modeSel, save, msg),
     summary ? pqT('p', summary, 'small') : null,
     checkAll || o.probe_all ? sfNode('div', { class: 'row wrap' }, checkAll, allNote) : null,

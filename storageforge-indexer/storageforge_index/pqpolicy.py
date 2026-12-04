@@ -927,7 +927,8 @@ def overview(conn) -> dict:
     except Exception:
         local = []
     return {'policy': mode, 'modes': list(MODES), 'pq_kex': list(PQ_KEX), 'classical_kex': list(CLASSICAL_KEX),
-            'controller': {'kex': local, 'pq': [k for k in PQ_KEX if k in local]},
+            'controller': {'kex': local, 'pq': [k for k in PQ_KEX if k in local],
+                           'error': None if local else local_error()},     # could not run `ssh -Q kex`: not the same as an old OpenSSH
             'exceptions': exceptions(conn), 'subjects': subjects,
             'unmatched': [r for r in rows if r['subject_type'] == 'address']}
 
