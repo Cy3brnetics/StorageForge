@@ -301,6 +301,8 @@ class OldLink(test_sfcontroller.Base):
         self.assertEqual(len(rows), 2)
         for r in rows:
             self.assertEqual((r['status'], r['action']), ('needs-action', cryptoinventory.RELINK))
+        for words in ('storageforge-index sfnet link', 'restart storageforge-sfnet-link', 'in Docker, recreate the sfnet service with the stack'):
+            self.assertIn(words, rows[0]['action'], 'both ways a controller runs its link')
         # a link of this release that has not yet said it took the keys: the row says to plan and apply, as for any pair
         self.said(f'i\tsf0\t{key(1)}\t51903', *(f'k\tsf0\t{key(i)}\t1' for i in (2, 3)))
         rows = [r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'].startswith(f'sfnet-pair:{NAME}|')]

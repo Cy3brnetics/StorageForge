@@ -479,7 +479,8 @@ def _tls_clients(conn) -> list[dict]:
 
 
 # ── 5. WireGuard ────────────────────────────────────────────────────
-RELINK = ('Install the controller\'s link again (storageforge-index sfnet link, as root, then restart storageforge-sfnet-link), '
+RELINK = ('Install the controller\'s link again (storageforge-index sfnet link, as root, then restart storageforge-sfnet-link; '
+          'in Docker, recreate the sfnet service with the stack, docker-compose.sfnet.yml included), '
           'then save the SFNet plan, deploy it to every member and apply the controller.')
 
 
