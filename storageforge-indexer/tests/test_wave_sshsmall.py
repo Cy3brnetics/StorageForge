@@ -11,7 +11,8 @@ import unittest
 from unittest import mock
 
 from storageforge_index import deploy, pqpolicy, vault
-from test_wave_pqssh import REFUSAL, Db
+from test_security import Base
+from test_wave_pqssh import LINE, REFUSAL, Db, Page, run_page
 
 SECRET = b'correct horse battery staple, but longer than 32'
 vault.KDF_DEFAULTS = {'time_cost': 1, 'memory_kib': 8192, 'lanes': 1}   # fast Argon2id for tests
@@ -208,6 +209,45 @@ class PreferWords(Db):
         pqpolicy.grant(self.conn, 'host', 'old', 'old appliance', 'gabe')
         pqpolicy.grant(self.conn, 'host', 'pc', 'old appliance', 'gabe')
         self.assertEqual(pqpolicy.prefer_names(self.conn), ['old', '10.0.0.6', '012.0.0.6', 'pc', 'pc.lan', 'pc.lan.'])
+
+
+class Days(Base):
+    """pm-sshseam-7: days is a whole number, as a JSON integer or a string of digits; anything else is a 400 that changes nothing."""
+
+    def setUp(self):
+        super().setUp()
+        pqpolicy.forget_local()
+        self.addCleanup(pqpolicy.forget_local)
+        self.addCleanup(pqpolicy.bind, None)
+
+    def post(self, days: str):
+        return self.client.post('/api/crypto/ssh/exceptions', content_type='application/json',
+                                data='{"type": "host", "subject": "nas", "reason": "x y z", "days": %s}' % days)
+
+    def test_infinity_nan_true_and_fractions_are_refused(self):
+        for days in ('1e309', '-1e309', 'NaN', 'Infinity', 'true', 'false', '1.9', '30.0', '"1.5"', '"1e3"', '"\u0661"', '[30]'):
+            r = self.post(days)
+            self.assertEqual((r.status_code, r.get_json()['error']), (400, 'days is a whole number'), days)
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'crypto.ssh_kex.exception'"), 0)
+
+    def test_a_whole_number_or_its_digits_is_taken(self):
+        for days, want in (('30', 30), ('"14"', 14), ('" 7 "', 7), ('null', None), ('""', None)):
+            r = self.post(days)
+            self.assertEqual(r.status_code, 201, (days, r.get_json()))
+            ex = r.get_json()
+            self.assertEqual(None if ex['expires_at'] is None else round((ex['expires_at'] - ex['granted_at']) / 86400), want, days)
+        self.assertEqual(self.post('0').status_code, 400)
+        self.assertEqual(self.post('3651').status_code, 400)
+
+    def test_the_grant_form_sends_what_grant_takes(self):
+        def sent(typed):
+            got = run_page(['hosts.view', 'settings.manage'], {'/api/crypto/ssh/host/nas': Page.REFUSED},
+                           LINE.replace("value = '30'", f'value = {typed!r}'))
+            grant, = [s for s in got['sent'] if s['path'] == '/api/crypto/ssh/exceptions']
+            return grant['body']['days']
+        self.assertEqual([sent(t) for t in ('30', ' 7 ', '', '1e309', '1.5')], [30, 7, None, '1e309', '1.5'])
+        self.assertEqual(self.post('"1e309"').status_code, 400)
 
 
 if __name__ == '__main__':

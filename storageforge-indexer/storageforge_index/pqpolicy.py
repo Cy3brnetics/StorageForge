@@ -305,10 +305,13 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
     now = int(now if now is not None else time.time())
     expires = None
     if days not in (None, ''):
-        try:
-            d = int(days)
-        except (TypeError, ValueError):
-            raise ValueError('days is a whole number') from None
+        # a JSON number is an int or a float: true, 1.9, NaN and 1e309 (infinity) are no whole number of days, and never reach int()
+        if isinstance(days, int) and not isinstance(days, bool):
+            d = days
+        elif isinstance(days, str) and days.strip().isascii() and days.strip().isdigit():
+            d = int(days.strip())
+        else:
+            raise ValueError('days is a whole number')
         if not 1 <= d <= 3650:
             raise ValueError('an exception lasts 1 to 3650 days, or until it is removed')
         expires = now + d * 86400
