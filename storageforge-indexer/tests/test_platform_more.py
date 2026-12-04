@@ -629,8 +629,14 @@ class Evidence(Base):
             self.skipTest('needs ssh-keygen')
         from storageforge_index import vault
         from cryptography.hazmat.primitives.asymmetric import ed25519
-        key = ed25519.Ed25519PrivateKey.generate()
-        with mock.patch.object(vault.Vault, 'unlock'), mock.patch.object(deploy, '_signer', return_value=key):
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        from storageforge_index import pqsign
+        key, twin = ed25519.Ed25519PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate()
+        line = pqsign.public_line(twin.public_key().public_bytes_raw())
+        # the export is signed twice now (test_wave_fixsig.Evidence checks both halves with a real vault); ssh-keygen still reads the first
+        with mock.patch.object(vault.Vault, 'unlock'), mock.patch.object(deploy, '_signer', return_value=key), \
+                mock.patch.object(deploy, 'ensure_pq_key', return_value=line), mock.patch.object(pqsign, 'twin_signer', return_value=twin):
             self.hold()
             r = secplus.evidence(self.db, self.conn, 'nas', None, None, 'a')
         doc = json.loads(r['document'])

@@ -675,13 +675,27 @@ def evidence(db, conn: Conn, host: str | None, since: int | None, until: int | N
     doc = {'kind': 'storageforge-evidence/v1', 'statement': STATEMENT, 'generated_at': NOW(), 'generated_by': actor, 'host': name, 'from': since, 'to': until, 'holds': holds, 'events': events, 'audit': audit,
            'audit_chain_head': conn.scalar('SELECT entry_hash FROM audit_log ORDER BY audit_id DESC LIMIT 1')}
     text = json.dumps(doc, sort_keys=True, separators=(',', ':'))
+    from cryptography.hazmat.primitives import serialization
+    from . import pqsign
+    # Signed twice, as every signature StorageForge makes for itself: an auditor keeps this file for years, so it must stay
+    # provable after Ed25519 can be forged. The deploy key's ML-DSA-87 twin is made here if no host has needed it yet.
     with Vault(db, conn).unlock() as v:
         key = deploy._signer(v)
-        signature = deploy.sshsig(key, text.encode(), namespace='storageforge-evidence')
-        from cryptography.hazmat.primitives import serialization
+        twin = deploy.ensure_pq_key(v)
+        signature = pqsign.hybrid(key, pqsign.twin_signer(v, deploy.SIGNING_KEY), text.encode(), EVIDENCE_NAMESPACE, pqsign.public_raw(twin))
         pub = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
-    return {'document': text, 'signature': signature, 'public_key': pub,
-            'verify': 'echo "storageforge namespaces=\\"storageforge-evidence\\" <public_key>" >signers; ssh-keygen -Y verify -f signers -I storageforge -n storageforge-evidence -s evidence.sig <evidence.json'}
+    pq_line = pqsign.signer_line('storageforge', [EVIDENCE_NAMESPACE], twin, 'storageforge:signing-mldsa87')
+    signers = f'storageforge namespaces="{EVIDENCE_NAMESPACE}" {pub}\n{pq_line}\n'
+    return {'document': text, 'signature': signature, 'public_key': pub, 'signer_mldsa87': pq_line, 'signers': signers,
+            'mldsa87_fingerprint': pqsign.fingerprint(twin), 'verify': EVIDENCE_VERIFY}
+
+
+EVIDENCE_NAMESPACE = 'storageforge-evidence'
+# Both halves, with the signers of this file saved as `signers`, its document as evidence.json and its signature as evidence.sig.
+# ssh-keygen alone checks the Ed25519 half and says nothing of the ML-DSA-87 one, so it is not offered as the check.
+EVIDENCE_VERIFY = ('python -m storageforge_index.pqsign verify --signers signers --namespace storageforge-evidence '
+                   '--signature evidence.sig evidence.json   (checks the Ed25519 and the ML-DSA-87 signature; signers, evidence.json and '
+                   'evidence.sig are the file\'s "signers", "document" and "signature")')
 
 
 # ── identity: who is connected to Samba, sampled ─────────────────────

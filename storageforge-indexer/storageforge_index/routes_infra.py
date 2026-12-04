@@ -550,7 +550,8 @@ def register(web, ctx):
                 raise ValueError('a mirror is an http:// or https:// URL')
             base = (alerts.settings(conn()).get('report_url') or request.url_root).rstrip('/') + '/sfnet/directory.json'
             script = sfnet.mirror_pull_script(mirrors if request.args.get('url') else [base] + mirrors, [cached['signer_public']], iface=sfnet.INTERFACE,
-                                              mldsa_signers=[cached['signer_mldsa87']] if cached.get('signer_mldsa87') else [])
+                                              mldsa_signers=[cached['signer_mldsa87']] if cached.get('signer_mldsa87') else [],
+                                              require_pq=request.args.get('require_pq') == '1')
             return ctx.download(script, 'sfnet-directory-pull.sh')
         if cached:
             return jsonify(cached)

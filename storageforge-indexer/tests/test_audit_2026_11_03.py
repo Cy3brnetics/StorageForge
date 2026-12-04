@@ -179,9 +179,24 @@ class Evidence(Accounts):
     """SF-47: signing takes more than reading, and is never a GET."""
 
     def signed(self):
-        key = ed25519.Ed25519PrivateKey.generate()
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        from storageforge_index import pqsign
+        key, twin = ed25519.Ed25519PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate()
+        line = pqsign.public_line(twin.public_key().public_bytes_raw())
         unlock = mock.patch.object(Vault, 'unlock')
-        return unlock, mock.patch.object(deploy, '_signer', return_value=key)
+
+        class Keys:                     # the deploy key and its ML-DSA-87 twin: the export is signed with both (fixsig)
+            def __enter__(self):
+                self.patches = [mock.patch.object(deploy, '_signer', return_value=key), mock.patch.object(deploy, 'ensure_pq_key', return_value=line),
+                                mock.patch.object(pqsign, 'twin_signer', return_value=twin)]
+                for p in self.patches:
+                    p.start()
+
+            def __exit__(self, *exc):
+                for p in self.patches:
+                    p.stop()
+        return unlock, Keys()
 
     def test_a_viewer_cannot_and_a_get_does_nothing(self):
         before = self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'security.evidence'")

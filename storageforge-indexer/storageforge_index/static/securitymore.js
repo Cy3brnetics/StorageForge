@@ -51,7 +51,7 @@ SEC_MORE.policy = async function secPolicy() {
   }
   const from = secInput('days back', '90'), ev = el('div', { class: 'stack' });
   kids.push(secCard('Expiry', secHeatmap(w.holds), text('p', 'One square a day for the next 90 days. Darker means more holds expire that day.', 'muted small')));
-  if (secCan('audit.verify') && secCan('audit.view')) kids.push(secCard('Evidence', text('p', 'A signed record of holds, alarms and what was done, to hand to an auditor. It is evidence and not a certificate: only an auditor can attest. It can be checked with ssh-keygen and the key in the file.', 'muted small'),
+  if (secCan('audit.verify') && secCan('audit.view')) kids.push(secCard('Evidence', text('p', 'A signed record of holds, alarms and what was done, to hand to an auditor. It is evidence and not a certificate: only an auditor can attest. It is signed twice, Ed25519 and ML-DSA-87 (post-quantum), and the file holds both signer lines and the command that checks both.', 'muted small'),
     secField('Days back', from), button('Download', async () => {
       try {
         const r = await (await postJSON('/api/security/evidence', { ...(host ? { host } : {}), from: Math.floor(Date.now() / 1000) - Number(from.value || 90) * 86400 })).json();

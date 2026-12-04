@@ -166,7 +166,12 @@ def _signatures(conn) -> list[dict]:
         verifiers = []
     for v in verifiers:
         what = f'host {v["host"]}: {v["verifier"]}'
-        if v['setup_again']:
+        if v.get('needs') == 'openssl':
+            out.append(row(f'verifier:{v["kind"]}:{v["host"]}', 'Signatures', what, 'Ed25519 alone (ML-DSA-87 pinned, not checked)', 'needs-action',
+                           f'Set up preferred: its openssl cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), so every run is checked with the '
+                           f'Ed25519 signature alone. Pinned ML-DSA-87 key SHA-256 {v["mldsa_sha256"][:16]}…; its last run or probe said so.',
+                           v['setup_again'][0].upper() + v['setup_again'][1:] + '.', host=v['host']))
+        elif v['setup_again']:
             out.append(row(f'verifier:{v["kind"]}:{v["host"]}', 'Signatures', what, 'Ed25519 alone', 'needs-action',
                            'Set up before post-quantum signatures: it pinned the Ed25519 key only, so it is sent Ed25519 signatures alone.',
                            v['setup_again'][0].upper() + v['setup_again'][1:] + '.', host=v['host']))
@@ -187,6 +192,9 @@ def _signatures(conn) -> list[dict]:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', 'Ed25519 alone', 'needs-action',
                        'The directory on record was signed before post-quantum signatures, with Ed25519 alone.',
                        'Sign the directory again (SFNet page): it then carries the ML-DSA-87 signature too.'))
+    out.append(row('evidence-signatures', 'Signatures', 'Security evidence export', mech + ', namespace storageforge-evidence', 'hybrid',
+                   'Every export is signed with both keys, and hands out both signer lines and the command that checks both '
+                   '(python -m storageforge_index.pqsign verify). The twin is made with the first export if no host needed it yet.'))
     try:
         agent_text = AGENT_RELEASE_SIGNERS.read_text()
     except OSError:
@@ -502,7 +510,9 @@ ACCOUNTED = {
     'storageforge_index/pkglist.py': {'pgp': 'upstream-signatures'},
     'storageforge_index/pqpolicy.py': {'x25519': 'ssh-kex-policy', 'curve25519': 'ssh-kex-policy', 'ecdh': 'ssh-kex-policy', 'nist-curve': 'ssh-kex-policy',
                                        'dh': 'ssh-kex-policy'},
-    'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing')},
+    # pqsign.SSH_KEY_TYPES names the ECDSA and RSA key types ssh-keygen reads in a signers file: an operator's signers (toolbox)
+    'storageforge_index/pqsign.py': {'ed25519': ('deploy-signing', 'agent-signing'), 'ecdsa': 'toolbox-operator-signers',
+                                     'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-policy'},
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
@@ -513,7 +523,7 @@ ACCOUNTED = {
     'storageforge_index/routes_secplus.py': {'webauthn': 'webauthn'},
     'storageforge_index/routes_sshca.py': {'nebula': 'nebula'},
     'storageforge_index/scansign.py': {'ed25519': 'scan-signing', 'ecdsa': 'scan-signing', 'rsa': 'scan-signing'},
-    'storageforge_index/secplus.py': {'pgp': 'upstream-signatures'},
+    'storageforge_index/secplus.py': {'pgp': 'upstream-signatures', 'ed25519': 'evidence-signatures'},
     'storageforge_index/server.py': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
     'storageforge_index/sfagent.py': {'ed25519': ('agent-signing', 'ssh-user-keys')},
     'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
@@ -531,7 +541,7 @@ ACCOUNTED = {
     'storageforge_index/static/osinstallview.js': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/static/planner.js': {'x25519': 'third-party-tools'},                  # a design's backup labelled "age X25519"
     'storageforge_index/static/pqsshview.js': {'x25519': 'ssh-kex-policy', 'webauthn': 'webauthn'},
-    'storageforge_index/static/securitymore.js': {'webauthn': 'webauthn'},
+    'storageforge_index/static/securitymore.js': {'ed25519': 'evidence-signatures', 'webauthn': 'webauthn'},
     'storageforge_index/static/securityview.js': {'webauthn': 'webauthn'},
     'storageforge_index/static/sfnetview.js': {'x25519': 'wireguard-sfnet'},
     'storageforge_index/static/sshcaview.js': {'ed25519': 'ssh-ca', 'x25519': 'nebula', 'nebula': 'nebula'},

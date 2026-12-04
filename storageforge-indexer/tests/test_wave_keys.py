@@ -942,7 +942,10 @@ class SfnetDirectoryOnAHost(SfnetDirectoryCase):
 
     def pull(self):
         from storageforge_index import sfnet
-        script = sfnet.mirror_pull_script(['http://127.0.0.1:9/sfnet/directory.json'], [self.signer])
+        from storageforge_index import pqsign
+        # with the twin pinned, as the download gives it: the step on this host checked ML-DSA-87, so the folder now requires it (fixsig)
+        twin = pqsign.twin_public(self.conn, deploy.SIGNING_KEY)
+        script = sfnet.mirror_pull_script(['http://127.0.0.1:9/sfnet/directory.json'], [self.signer], mldsa_signers=[twin] if twin else [])
         return subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=self.env, timeout=60)
 
     def test_the_step_writes_the_copy_and_the_pull_script_takes_it(self):
@@ -963,7 +966,7 @@ class SfnetDirectoryOnAHost(SfnetDirectoryCase):
         self.assertIn('holds a newer signed directory (seq 2)', self.step(*first))
         # one signed by another key is refused before anything is written
         before = (self.state / 'directory.json').read_text()
-        forged = first[:4] + [' '.join(ed25519_line().split()[:2]), '3']
+        forged = first[:4] + [' '.join(ed25519_line().split()[:2]), '3'] + first[6:]     # the twin kept: this member checked ML-DSA-87 once and requires it now
         self.assertIn('does not verify with the controller signing key', self.step(*forged))
         self.assertEqual((self.state / 'directory.json').read_text(), before)
         # the pull script: no mirror answers, so it reads the copy the step wrote

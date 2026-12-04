@@ -615,7 +615,8 @@ def verify(data: str | bytes, armored: str | None, signers: str) -> str | None:
     from .pqsign import MAX_TEXT
     if not armored or len(armored) > MAX_TEXT or '-----BEGIN SSH SIGNATURE-----' not in armored:
         return None
-    return _verify_cached(data.encode() if isinstance(data, str) else data, armored.strip() + '\n', signers)
+    # the text as it came: the grammar alone says which whitespace it takes (str.strip would take away NBSP, VT or U+2028 it refuses)
+    return _verify_cached(data.encode() if isinstance(data, str) else data, armored, signers)
 
 
 def _signer_lines(keys: list[tuple[str, str]]) -> str:

@@ -7,7 +7,8 @@ runner, the SFNet directory step and the agent's setup are run by bash, unprivil
 enclave is a fake that answers per the contract with pqsign-rs; the vault, its sealing and the database are real.
 
 tests/vectors/pqsign/ holds cases for the Rust verifier to be checked against (pqsign-rs): `python tests/test_wave_pqsign.py
---write-vectors` writes them again with fresh signatures (ML-DSA signing is hedged, so the bytes differ each time)."""
+--write-vectors` writes the cases that have no file yet, with fresh signatures (ML-DSA signing is hedged, so the bytes differ each
+time; delete a file to write it again)."""
 import base64
 import hashlib
 import json
@@ -112,21 +113,95 @@ def make_cases() -> list[dict]:
         ('oversized', both, oversized, 'refuse', 'a text over 16 KiB'),
         ('ed25519-fails-mldsa-good', both, pqsign.hybrid(other_ed, pq, msg, NS), 'refuse', 'a good ML-DSA block does not stand in for the Ed25519 signature'),
         ('mldsa-over-other-message', both, ssh_part + pqsign.sign(pq, NS, msg + b'x'), 'refuse', 'the ML-DSA signature is of other bytes'),
-    ]
-    return [{'name': n, 'namespace': NS, 'message_b64': base64.b64encode(msg).decode(), 'signers': s, 'signature': t, 'verdict': v, 'why': w}
+    ] + shape_cases(ssh_part, pq_part, both, ed_only) + signers_cases(ed, pq, ssh_part)
+    return [{'name': n, 'namespace': NS, 'message_b64': base64.b64encode(msg).decode(), 'signers': s, 'signature': t, 'verdict': v, 'why': w,
+             **({'signers_grammar': True} if n.startswith('signers-') else {})}
             for n, s, t, v, w in cases]
+
+
+def signers_cases(ed, pq, ssh_part: str) -> list[tuple]:
+    """A signers file with an mldsa87 line written wrong, beside an Ed25519 signature alone (findings sig-1, downgrade-5): the whole
+    file is refused, by Python and the agent alike, rather than read as one with no ML-DSA key, which would take Ed25519 alone."""
+    ed_only = signers_text(ed)
+    b64 = base64.b64encode(pq_raw(pq)).decode()
+    wrong = [('signers-option-before-namespaces', f'storageforge valid-after="20270101" namespaces="{NS}" mldsa87 {b64}'),
+             ('signers-option-after-namespaces', f'storageforge namespaces="{NS}" valid-after="20270101" mldsa87 {b64}'),
+             ('signers-cert-authority', f'storageforge cert-authority namespaces="{NS}" mldsa87 {b64}'),
+             ('signers-key-type-upper-case', f'storageforge namespaces="{NS}" MLDSA87 {b64}'),
+             ('signers-key-type-ml-dsa-87', f'storageforge namespaces="{NS}" ML-DSA-87 {b64}'),
+             ('signers-key-type-mldsa-87', f'storageforge namespaces="{NS}" mldsa-87 {b64}'),
+             ('signers-key-type-mldsa65', f'storageforge namespaces="{NS}" mldsa65 {b64}'),
+             ('signers-namespace-upper-case', f'storageforge namespaces="Storageforge-Test" mldsa87 {b64}'),
+             ('signers-type-glued-to-key', f'storageforge namespaces="{NS}" mldsa87{b64}'),
+             ('signers-type-missing', f'storageforge namespaces="{NS}" {b64}'),
+             ('signers-type-quoted', f'storageforge namespaces="{NS}" "mldsa87" {b64}'),
+             ('signers-type-dilithium5', f'storageforge namespaces="{NS}" dilithium5 {b64}'),
+             ('signers-ed25519-type-mldsa-key', f'storageforge namespaces="{NS}" ssh-ed25519 {b64}')]
+    out = [(name, ed_only + line + '\n', ssh_part, 'refuse', 'an mldsa87 line written wrong refuses the whole file') for name, line in wrong]
+    out.append(('signers-comment-names-mldsa', ed_only.rstrip('\n') + ' the release key, beside its mldsa87 twin\n', ssh_part, 'accept',
+                'a comment after the key is not read'))
+    return out
+
+
+def shape_cases(ssh_part: str, pq_part: str, both: str, ed_only: str) -> list[tuple]:
+    """The grammar of the signature text (pqsign.SHAPE_PY, docs/security.md): each case is a good signature reformatted, never a
+    forgery, and every verifier (Python, the agent, the bash of the hosts, the pull script) gives it the same verdict. Before the
+    grammar was written down, each of these got different verdicts from different verifiers (finding sig-2, and block-before-ssh)."""
+    good = ssh_part + pq_part
+    ssh_b64 = ''.join(ssh_part.splitlines()[1:-1])
+    pq_b64 = ''.join(pq_part.splitlines()[1:-1])
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    tail = ssh_b64.rstrip('=')
+    assert tail != ssh_b64, 'the SSH signature of this namespace is padded'
+    flipped = tail[:-1] + alphabet[alphabet.index(tail[-1]) ^ 1] + ssh_b64[len(tail):]       # a bit after the last whole byte
+    assert base64.b64decode(flipped) == base64.b64decode(ssh_b64)
+    raw = base64.b64decode(pq_b64)
+    halves = pqsign.BEGIN + '\n' + base64.b64encode(raw[:1000]).decode() + '\n' + base64.b64encode(raw[1000:]).decode() + '\n' + pqsign.END + '\n'
+    ssh_end = ssh_part.rstrip('\n')[:-len(pqsign.SSH_END)]
+    return [
+        ('shape-crlf', both, good.replace('\n', '\r\n'), 'accept', 'CRLF line ends'),
+        ('shape-indented', both, ''.join(f'  {line}\t\n' for line in good.splitlines()), 'accept', 'every line indented, a tab after it'),
+        ('shape-blank-lines', both, '\n\n' + ssh_part + '\n \n' + pq_part + '\n\n', 'accept', 'blank lines before, between and after'),
+        ('shape-no-final-newline', both, good.rstrip('\n'), 'accept', 'no LF after the last END line'),
+        ('shape-junk-before', both, 'hello\n' + good, 'refuse', 'a line before the SSH signature'),
+        ('shape-junk-between', both, ssh_part + 'hello\n' + pq_part, 'refuse', 'a line between the blocks'),
+        ('shape-junk-after', both, good + 'hello\n', 'refuse', 'a line after the ML-DSA block'),
+        ('shape-block-before-ssh', both, pq_part + ssh_part, 'refuse', 'the ML-DSA block before the SSH signature'),
+        ('shape-second-block-indented', both, good + '  ' + pqsign.BEGIN + '\nAAAA\n' + pqsign.END + ' \n', 'refuse',
+         'a second ML-DSA block, its markers indented or with a space after'),
+        ('shape-two-ssh-blocks', both, ssh_part + ssh_part + pq_part, 'refuse', 'the SSH signature twice'),
+        ('shape-two-ssh-blocks-ed25519-only', ed_only, ssh_part + ssh_part, 'refuse', 'the SSH signature twice, with no mldsa87 signer'),
+        ('shape-ssh-end-and-block-begin-on-one-line', both, ssh_end + pqsign.SSH_END + pqsign.BEGIN + '\n' + pq_part.split('\n', 1)[1], 'refuse',
+         'the SSH END and the ML-DSA BEGIN on the same line'),
+        ('shape-marker-with-text', both, good.replace(pqsign.END, pqsign.END + ' x'), 'refuse', 'text after a marker on its line'),
+        ('shape-vertical-tab', both, good.replace('\n', '\x0b\n', 3), 'refuse', 'a vertical tab, which is not one of the four whitespace bytes'),
+        ('shape-no-break-space', both, good.replace('\n', '\u00a0\n', 3), 'refuse', 'a no-break space: not ASCII'),
+        ('shape-line-separator', both, good.replace('\n', '\u2028\n', 3), 'refuse', 'U+2028: not ASCII'),
+        ('shape-non-canonical-base64', both, pqsign.SSH_BEGIN + '\n' + flipped + '\n' + pqsign.SSH_END + '\n' + pq_part, 'refuse',
+         'the last character of the SSH body has a bit set after the last whole byte: the same bytes, not canonical'),
+        ('shape-padded-halves', both, ssh_part + halves, 'refuse', 'the ML-DSA body as two separately padded halves'),
+        ('shape-padded-halves-ed25519-only', ed_only, ssh_part + halves, 'refuse', 'the shape is checked even where the block is not read'),
+        ('shape-empty-block', ed_only, ssh_part + pqsign.BEGIN + '\n' + pqsign.END + '\n', 'refuse', 'an ML-DSA block with nothing in it'),
+        ('shape-spaces-inside-a-line', both, good.replace(pq_b64[:8], pq_b64[:4] + ' \t' + pq_b64[4:8], 1), 'accept',
+         'spaces and tabs inside a base64 line are not read'),
+    ]
 
 
 def write_vectors(folder: Path = VECTORS) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     cases = make_cases()
     for c in cases:
-        (folder / f'{c["name"]}.json').write_text(json.dumps(c, indent=1) + '\n')
+        if not (folder / f'{c["name"]}.json').exists():       # a case written before is kept as it is: delete its file to make it again
+            (folder / f'{c["name"]}.json').write_text(json.dumps(c, indent=1) + '\n')
     (folder / 'index.json').write_text(json.dumps({
         'format': 'SFSIG-MLDSA87 v1 cases (docs/security.md, storageforge_index/pqsign.py). Each case file: namespace, message_b64 (the '
                   'signed bytes), signers (an allowed-signers text with ssh-ed25519 and mldsa87 lines), signature (the whole signature '
                   'text), verdict (accept or refuse) and why. A verifier accepts a case only when the SSHSIG block verifies with an '
-                  'ssh-ed25519 signer and the ML-DSA rule holds; any principal may sign. Keys come from fixed seeds (tests/test_wave_pqsign.py '
+                  'ssh-ed25519 signer and the ML-DSA rule holds; any principal may sign. The shape of the signature text is one grammar '
+                  '(docs/security.md, pqsign.SHAPE_PY, agent/src/sig.rs): the shape-* cases are good signatures reformatted, each with one '
+                  'verdict for every verifier, checked whatever the signers name. The signers-* cases (signers_grammar: true) hold an '
+                  'mldsa87 line written wrong, which refuses the whole file; hosts read no signers file, so only Python and the agent run them. '
+                  'Keys come from fixed seeds (tests/test_wave_pqsign.py '
                   'fixed_keys); the ML-DSA signatures are hedged, so writing the cases again gives other bytes and the same verdicts.',
         'cases': [c['name'] for c in cases]}, indent=1) + '\n')
 
@@ -153,8 +228,8 @@ class Format(unittest.TestCase):
         self.assertEqual(pqsign.verify(data, text, signers_text(self.ed, self.pq), NS), 'storageforge')
         self.assertEqual(pqsign.verify_mldsa(data, text, signers_text(self.ed, self.pq), NS), 'storageforge')
         parts = pqsign.split(text)
-        self.assertEqual((parts.ssh_count, len(parts.blocks), parts.broken), (1, 1, False))
-        ns, public, sig = pqsign.decode_block(parts.blocks[0])
+        self.assertEqual(parts.ssh, text[:text.index(pqsign.BEGIN)], 'the SSH half armored again is the one signed: canonical, 70 columns')
+        ns, public, sig = pqsign.decode_block(parts.pq)
         self.assertEqual((ns, public, len(sig)), (NS, pq_raw(self.pq), pqsign.SIGNATURE_LEN))
         self.assertTrue(all(len(line) <= 70 for line in text.splitlines()))
         m = pqsign.message(NS, data)
@@ -180,16 +255,23 @@ class Format(unittest.TestCase):
 
     def test_every_case_gets_its_verdict_with_the_reason(self):
         reasons = {'missing-block': 'there is none', 'wrong-namespace': 'is for storageforge-other', 'key-not-among-signers': 'not among the signers',
-                   'flipped-signature-byte': 'does not verify', 'truncated-block': 'not base64', 'unterminated-block': 'broken',
+                   'flipped-signature-byte': 'does not verify', 'truncated-block': 'not base64', 'unterminated-block': 'no END line',
                    'two-blocks': 'over 16 KiB',                     # two whole blocks never fit in 16 KiB; the count is checked below as well
-                   'oversized': 'over 16 KiB', 'ed25519-fails-mldsa-good': 'Ed25519', 'mldsa-over-other-message': 'does not verify'}
+                   'oversized': 'over 16 KiB', 'ed25519-fails-mldsa-good': 'Ed25519', 'mldsa-over-other-message': 'does not verify',
+                   'shape-junk-before': 'before the SSH signature', 'shape-junk-between': 'after the SSH signature that is not',
+                   'shape-junk-after': 'after the ML-DSA-87 block', 'shape-block-before-ssh': 'comes before the SSH signature',
+                   'shape-second-block-indented': 'more than one ML-DSA-87 block', 'shape-two-ssh-blocks': 'more than one SSH signature',
+                   'shape-two-ssh-blocks-ed25519-only': 'more than one SSH signature', 'shape-ssh-end-and-block-begin-on-one-line': 'is not base64',
+                   'shape-marker-with-text': 'is not base64', 'shape-vertical-tab': 'not printable ASCII', 'shape-no-break-space': 'not printable ASCII',
+                   'shape-line-separator': 'not printable ASCII', 'shape-non-canonical-base64': 'canonical', 'shape-padded-halves': 'canonical',
+                   'shape-padded-halves-ed25519-only': 'canonical', 'shape-empty-block': 'canonical'}
         for case in make_cases():
             with self.subTest(case['name']):
                 self.assertEqual(verdict(case), case['verdict'], case['why'])
                 if case['verdict'] == 'refuse':
                     with self.assertRaises(pqsign.PQSignError) as got:
                         pqsign.verify(base64.b64decode(case['message_b64']), case['signature'], case['signers'], NS)
-                    self.assertIn(reasons[case['name']], str(got.exception))
+                    self.assertIn(reasons.get(case['name']) or 'names an ML-DSA key and is not', str(got.exception))
 
     def test_the_vector_files_hold_their_verdicts(self):
         index = json.loads((VECTORS / 'index.json').read_text())
@@ -226,7 +308,7 @@ class Format(unittest.TestCase):
             text = ssh_part + pqsign.BEGIN + '\n' + body + '\n' + pqsign.END + '\n'
             with self.subTest(body[:20]), self.assertRaises(pqsign.PQSignError):
                 pqsign.verify(b'x', text, both, NS)
-        with self.assertRaisesRegex(pqsign.PQSignError, 'holds 2 ML-DSA blocks'):       # a second block that fits under 16 KiB
+        with self.assertRaisesRegex(pqsign.PQSignError, 'more than one ML-DSA-87 block'):       # a second block that fits under 16 KiB
             pqsign.verify(b'x', good + pqsign.BEGIN + '\nAAAA\n' + pqsign.END + '\n', both, NS)
         for text in ('', 'hello', '\x00' * 100, pqsign.END + '\n' + good, good.replace(pqsign.SSH_END, pqsign.BEGIN)):
             with self.subTest(text[:20]), self.assertRaises(pqsign.PQSignError):
@@ -477,9 +559,9 @@ class Runner(unittest.TestCase):
         self.refused(self.assemble(lambda p: deploy.sshsig(self.key, p) + pqsign.sign(self.pq, ns, p + b'x')), 'post-quantum (ML-DSA-87) signature does not verify')
         self.refused(self.assemble(lambda p: pqsign.hybrid(self.key, self.pq, p, ns) + pqsign.sign(self.pq, ns, p)), 'over 16 KiB')
         two = self.assemble(lambda p: pqsign.hybrid(self.key, self.pq, p, ns) + pqsign.BEGIN + '\nAAAA\n' + pqsign.END + '\n')
-        self.refused(two, 'holds 2 ML-DSA-87 blocks')
+        self.refused(two, 'holds more than one ML-DSA-87 block')
         self.refused(self.assemble(lambda p: pqsign.hybrid(self.other, self.pq, p, ns)), 'the signature does not verify')
-        self.refused(self.assemble(lambda p: pqsign.hybrid(self.key, self.pq, p, ns).replace(pqsign.END + '\n', '')), 'is missing')
+        self.refused(self.assemble(lambda p: pqsign.hybrid(self.key, self.pq, p, ns).replace(pqsign.END + '\n', '')), 'no END line')
         # the payload changed after it was signed, by the same length: the Ed25519 half fails, and with it the whole
         req = self.v2(script='true # ' + 'x' * len(self.script))
         self.refused(req.replace(b'true # ' + b'x' * len(self.script), (self.script + '#' * 7).encode()), 'does not verify')
@@ -896,7 +978,7 @@ class ReleaseSignatures(unittest.TestCase):
         subprocess.run(['sh', str(sign), str(image), str(self.tmp / 'release')], check=True, capture_output=True, env=env)
         no = verify()
         self.assertEqual(no.returncode, 1)
-        self.assertIn('no ML-DSA-87 signature', no.stderr)
+        self.assertIn('(ML-DSA-87) signature is required here, and there is none', no.stderr)
 
 
 # ── the SFNet directory ─────────────────────────────────────────────
@@ -948,8 +1030,8 @@ class SfnetDirectory(SfnetDirectoryCase):
     def test_a_member_checks_both_and_writes_only_what_verifies(self):
         self.sign(self.client())
         good = self.words()
-        self.assertTrue(good[-1], 'the plan carries the twin')
-        bad = good[:-1] + [pqsign.public_b64(pq_raw(mldsa.MLDSA87PrivateKey.generate()))]
+        self.assertTrue(good[6], 'the plan carries the twin')                 # then whether the member is required from the start (fixsig)
+        bad = good[:6] + [pqsign.public_b64(pq_raw(mldsa.MLDSA87PrivateKey.generate()))] + good[7:]
         out = self.step(*bad)
         self.assertIn('post-quantum (ML-DSA-87) signature of the directory is not for storageforge-sfnet-directory, or not by the key pinned here', out)
         self.assertFalse((self.state / 'directory.json').exists())
