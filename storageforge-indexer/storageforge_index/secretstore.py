@@ -142,8 +142,8 @@ def make(v, conn, name: str, kind: str, length=None, policy: dict | None = None,
         raise SecretError('a secret name is letters, digits, dot, dash and underscore, up to 64, starting with a letter or digit')
     if kind == WG_PSK and not internal:
         # one made here would be held to a peer that does not exist: never rotated, never given a new value
-        raise SecretError(f'a WireGuard preshared key is made with its peer (Toolbox, WireGuard, Add a peer) or its StorageForge network pair, '
-                          f'not on its own: kind is one of {", ".join(k["kind"] for k in kinds())}')
+        raise SecretError(f'a WireGuard preshared key is made with its peer (Toolbox, WireGuard, Add a peer, or WinBox, New WireGuard Peer for a device) '
+                          f'or its StorageForge network pair, not on its own: kind is one of {", ".join(k["kind"] for k in kinds())}')
     n = length_of(kind, length)
     if conn.scalar('SELECT COUNT(*) FROM device_credentials WHERE name = :n', {'n': name}):
         raise SecretError(f'there is already a secret or device credential named {name}: rotate it, or remove it first')

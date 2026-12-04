@@ -397,6 +397,17 @@ class InternalKind(test_secretstore.Db):
         self.assertIsNone(secretstore.meta(self.conn, 'grafana-db'), 'nothing was made')
         self.assertEqual(c.post('/api/keys/secrets', json={'name': 'grafana-db', 'kind': 'wireguard', 'hosts': 'web'}).status_code, 201)
 
+    def test_the_refusal_names_each_place_a_key_is_made_and_the_device_path_makes_one(self):
+        c = self.client()
+        said = c.post('/api/keys/secrets', json={'name': 'gw-psk', 'kind': secretstore.WG_PSK, 'hosts': 'gw'}).get_json()['error']
+        for where in ('Toolbox, WireGuard, Add a peer', 'WinBox, New WireGuard Peer', 'StorageForge network pair'):
+            self.assertIn(where, said)
+        # and the WinBox path it points to does make one, for a scanned host as for a device
+        self.conn.execute("INSERT INTO hosts (hostname) VALUES ('gw')")
+        r = c.post('/api/dsl/wg-psk', json={'machine': 'gw', 'iface': 'wg0', 'pubkey': PEER})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(secretstore.meta(self.conn, r.get_json()['name'])['kind'], secretstore.WG_PSK)
+
     def test_an_unknown_kind_lists_only_the_kinds_a_person_may_make(self):
         with self.assertRaises(secretstore.SecretError) as caught:
             secretstore.make(self.v, self.conn, 'x', 'ssh')
