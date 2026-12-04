@@ -81,7 +81,10 @@ rt_restore_test() { # name tool repo keyfile source scratch sample [job] [kex]: 
     [[ -n $snap ]] || ((rc)) || { rt_done failed "no snapshot of backup job $job was restored"; return 0; }
   else
   case $RT_TOOL in
-    restic)
+    restic)   # sftp.args only with the policy word in it, as BORG_RSH below: never restic's own plain ssh
+      if [[ ${#ro[@]} -eq 0 && $repo == sftp:* ]]; then
+        rt_done failed "$repo is reached over SSH, and this test was written without the key exchange for its host: plan it again"; return 0
+      fi
       snap=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic ${ro[@]+"${ro[@]}"} snapshots --json --latest 1 --path "$source" 2>/dev/null | grep -o "\"time\":\"[^\"]*\"" | tail -n 1 | cut -d\" -f4) || true
       [[ -n $snap ]] || { rt_done failed "no snapshot of $source in the repository, or the repository cannot be read"; return 0; }
       out=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic ${ro[@]+"${ro[@]}"} restore latest --path "$source" --target "$RT_WORK" 2>&1) || rc=$?

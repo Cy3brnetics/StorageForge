@@ -310,7 +310,8 @@ class Days(Base):
 
 class BorgRsh(Sites):
     """pm-sshseam-8: a restore test sets BORG_RSH only to sf_kex_rsh's ssh word: a Borg repository over SSH never falls back to the plain
-    ssh Borg starts by default, and one written without the key exchange for its host is refused before Borg runs."""
+    ssh Borg starts by default, and one written without the key exchange for its host is refused before Borg runs. So is a restic sftp:
+    repository written without it, which would otherwise get restic's own plain ssh."""
     stand_in = RestoreTests.stand_in
     run_test = RestoreTests.run_test
 
@@ -330,13 +331,15 @@ class BorgRsh(Sites):
         src, key = self.tmp / 'src', self.tmp / 'key'
         src.mkdir()
         key.write_text('k')
-        for repo in ('ssh://backup@old:2222/./borg', 'backup@old:/borg', '[fd00::6]:/borg'):
+        self.stand_in('restic')
+        for tool, repo in (('borg', 'ssh://backup@old:2222/./borg'), ('borg', 'backup@old:/borg'), ('borg', '[fd00::6]:/borg'),
+                           ('restic', 'sftp:backup@old:/restic'), ('restic', 'sftp://backup@old:2222//restic')):
             body = ('set -u\nAPPLY=1\n' + pqpolicy.SHELL_FN + 'ok() { :; }; info() { :; }; conflict() { echo "CONFLICT $*"; }\n'
                     + steps_restoretest.BASH.replace(steps_restoretest.RT_DIR, str(self.tmp / 'rt'))
-                    + f'rt_restore_test rt1 borg {repo} {key} {src} {self.tmp / "scratch"} 5\n')
+                    + f'rt_restore_test rt1 {tool} {repo} {key} {src} {self.tmp / "scratch"} 5\n')
             r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=60)
             self.assertIn('is reached over SSH, and this test was written without the key exchange for its host: plan it again', r.stdout, repo)
-            self.assertEqual([c for c in calls(self.bin / 'calls') if c[0] == 'borg'], [], repo)
+            self.assertEqual([c for c in calls(self.bin / 'calls') if c[0] == tool], [], repo)
 
 
 class CheckAllEnds(Base):
