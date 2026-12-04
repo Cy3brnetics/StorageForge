@@ -271,6 +271,7 @@ MEDIUM = {
     'test_wave_pqssh.Page',
     'test_wave_fixsshpolicy.AddressException',   # a whole scan of this machine, as if over SSH, moves an address's exception to its host
     'test_wave_fixsshpolicy.Routes',             # the web app per test, Check all in a background thread, a probe that runs into its timeout
+    'test_wave_sshsmall.WhoSeesWhat',            # the web app per test, custom roles reading the crypto inventory and one machine's state
     'test_wave_pqsign.DeployFlow',          # the real runner behind a stand-in ssh, with ssh-keygen and openssl, per deploy
     'test_wave_pqsign.AgentSignatures',     # the agent setup in bash on a stand-in host, and ML-DSA signing per request
     'test_wave_pqsign.SfnetDirectory',      # bash running the sfnet-directory step and the pull script, with ssh-keygen and openssl

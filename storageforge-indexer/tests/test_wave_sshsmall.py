@@ -12,7 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from storageforge_index import deploy, pqpolicy, server, steps_restoretest, vault
+from storageforge_index import cryptoinventory, deploy, pqpolicy, routes_pq, server, steps_restoretest, users, vault
+from test_security import PW
 from test_security import Base
 from test_wave_fixsshsites import RestoreTests, Sites
 from test_wave_pqssh import LINE, REFUSAL, STRICT, Db, Page, calls, run_page
@@ -335,6 +336,106 @@ class CheckAllEnds(Base):
         self.assertEqual((outcome, detail['error']), ('failed', 'no threads left'))
         self.run_once(quick)
         self.assertEqual(len(self.audits()), 3)
+
+
+class WhoSeesWhat(Base):
+    """pm-sshseam-10, pm-inventory-4: the web shows a host only to hosts.view and a device only to devices.view: in one machine's state
+    (the other machines at its address) and in the crypto inventory, whose summary is counted from what is shown. Host old shares
+    10.0.0.6 with device sw2; device core_sw has an exception and a WireGuard peer StorageForge applied; 10.0.0.50 is an address
+    exception; Base set up deploy access to nas before post-quantum signatures."""
+    PEER = 'B' * 43 + '='
+
+    def setUp(self):
+        super().setUp()
+        pqpolicy.forget_local()
+        self.addCleanup(pqpolicy.forget_local)
+        self.addCleanup(pqpolicy.bind, None)
+        self.add_host('old')
+        self.conn.execute("UPDATE hosts SET ssh_host = '10.0.0.6' WHERE hostname = 'old'")
+        for name, addr in (('core_sw', '10.0.0.9'), ('sw2', '10.0.0.6')):
+            self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                                 VALUES (:n, 'routeros', :a, 22, 'default', 'admin', 0, 'test', 1)""", {'n': name, 'a': addr})
+        pqpolicy.record(self.conn, 'host', 'nas', 22, 'nas', ['mlkem768x25519-sha256', 'curve25519-sha256'], 'SSH-2.0-OpenSSH_10.0')
+        pqpolicy.record(self.conn, 'device', 'core_sw', 22, '10.0.0.9', ['curve25519-sha256'], 'SSH-2.0-ROSSSH')
+        pqpolicy.grant(self.conn, 'device', 'core_sw', 'RouterOS 7 has none', 'gabe')
+        pqpolicy.grant(self.conn, 'host', 'old', 'QNAP firmware 5.1', 'gabe')
+        pqpolicy.grant(self.conn, 'address', '10.0.0.50', 'not scanned yet', 'gabe')
+        self.conn.execute("INSERT INTO network_changes (device, dsl, report_json, status, actor, created_at) VALUES ('core_sw', :d, '{}', 'confirmed', 'a', 1)",
+                          {'d': json.dumps([f'/interface wireguard peers add interface=wg0 public-key={self.PEER} allowed-address=10.8.0.3/32'])})
+
+    def as_role(self, *perms):
+        users.save_role(self.conn, 'auditor', 'custom', ['security.view', *perms], 'test', not users_role_exists(self.conn, 'auditor'))
+        if not self.conn.scalar("SELECT count(*) FROM users WHERE username = 'audit1'"):
+            users.create(self.conn, 'audit1', PW, 'auditor')
+        self.login('audit1')
+
+    def inventory(self) -> tuple[dict, dict]:
+        r = self.client.get('/api/crypto/inventory')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        inv = r.get_json()
+        self.assertEqual(inv['summary'], cryptoinventory.summary(inv['sections']), 'the counts are of the rows shown')
+        return inv, {x['id']: x for x in cryptoinventory.rows(inv)}
+
+    def test_security_view_alone_sees_no_host_device_or_address(self):
+        self.as_role()
+        inv, rows = self.inventory()
+        self.assertEqual([i for i, x in rows.items() if x.get('host') or x.get('device') or x.get('address') or x.get('hosts')], [])
+        for gone in ('verifier:deploy:nas', 'ssh-kex:host:nas', 'ssh-kex:device:core_sw', 'ssh-kex-exception:device:core_sw',
+                     'ssh-kex-exception:host:old', 'ssh-kex-exception:address:10.0.0.50', f'device-wg-peer:core_sw:wg0:{self.PEER}'):
+            self.assertNotIn(gone, rows)
+        text = json.dumps(inv)
+        for name in ('core_sw', 'sw2', 'QNAP', 'RouterOS', '10.0.0.50'):
+            self.assertNotIn(name, text)
+        self.assertIn('ssh-kex-policy', rows)
+        self.assertIn('tls-clients', rows, 'the controller\'s own endpoints are no host or device')
+        self.assertEqual(self.client.get('/api/crypto/ssh/host/old').status_code, 403)
+        self.assertEqual(self.client.get('/api/crypto/ssh/device/sw2').status_code, 403)
+
+    def test_hosts_view_sees_the_hosts_and_addresses_and_no_device(self):
+        self.as_role('hosts.view')
+        inv, rows = self.inventory()
+        for there in ('verifier:deploy:nas', 'ssh-kex:host:nas', 'ssh-kex-exception:host:old', 'ssh-kex-exception:address:10.0.0.50'):
+            self.assertIn(there, rows)
+        self.assertEqual(rows['ssh-kex-exception:address:10.0.0.50']['address'], '10.0.0.50')
+        self.assertEqual([i for i, x in rows.items() if x.get('device')], [])
+        self.assertNotIn('core_sw', json.dumps(inv))
+        self.assertNotIn('sw2', json.dumps(inv), 'not even as the machine old shares its address with')
+        st = self.client.get('/api/crypto/ssh/host/old').get_json()
+        self.assertEqual((st['shared'], st['shared_with']), ([], []))
+        self.assertEqual(self.client.get('/api/crypto/ssh/device/sw2').status_code, 403)
+
+    def test_devices_view_sees_the_devices_and_no_host(self):
+        self.as_role('devices.view')
+        inv, rows = self.inventory()
+        for there in ('ssh-kex:device:core_sw', 'ssh-kex-exception:device:core_sw', f'device-wg-peer:core_sw:wg0:{self.PEER}'):
+            self.assertIn(there, rows)
+        self.assertEqual([i for i, x in rows.items() if x.get('host') or x.get('address') or x.get('hosts')], [])
+        self.assertNotIn('QNAP', json.dumps(inv))
+        st = self.client.get('/api/crypto/ssh/device/sw2').get_json()
+        self.assertEqual((st['shared'], st['shared_with']), ([], []))
+        self.assertEqual(self.client.get('/api/crypto/ssh/host/old').status_code, 403)
+
+    def test_an_account_with_both_sees_everything_and_the_command_line_too(self):
+        inv, rows = self.inventory()
+        self.assertIn('ssh-kex:device:core_sw', rows)
+        self.assertIn('ssh-kex-exception:address:10.0.0.50', rows)
+        self.assertIn('device sw2', rows['ssh-kex-exception:host:old']['detail'])
+        st = self.client.get('/api/crypto/ssh/host/old').get_json()
+        self.assertEqual(st['shared_with'], ['device sw2'])
+        self.assertIn('ssh-kex:device:core_sw', {x['id'] for x in cryptoinventory.rows(cryptoinventory.inventory(self.conn))})
+
+    def test_a_row_about_several_hosts_needs_hosts_view(self):
+        inv = {'generated_at': 1, 'summary': {}, 'sections': [{'key': 'wireguard', 'title': 'WireGuard', 'rows': [
+            cryptoinventory.row('sfnet-pair:a|b', 'WireGuard', 'SFNet a ↔ b', 'x', 'hybrid', peer='a ↔ b', hosts=['a', 'b']),
+            cryptoinventory.row('wireguard-sfnet', 'WireGuard', 'SFNet tunnels', 'x', 'hybrid')]}]}
+        got = routes_pq.visible_inventory(inv, {'security.view', 'devices.view'})
+        self.assertEqual([r['id'] for r in got['sections'][0]['rows']], ['wireguard-sfnet'])
+        self.assertEqual(got['summary']['hybrid'], 1)
+        self.assertIs(routes_pq.visible_inventory(inv, {'security.view', 'devices.view', 'hosts.view'}), inv)
+
+
+def users_role_exists(conn, name: str) -> bool:
+    return bool(conn.scalar('SELECT count(*) FROM roles WHERE name = :n', {'n': name}))
 
 
 if __name__ == '__main__':

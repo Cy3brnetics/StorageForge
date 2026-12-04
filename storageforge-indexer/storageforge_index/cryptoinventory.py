@@ -42,7 +42,9 @@ SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; th
 
 
 def row(id: str, area: str, item: str, mechanism: str, status: str, detail: str = '', action: str = '', **where) -> dict:
-    """One line of the inventory. where: host, device or peer, when the row is about one."""
+    """One line of the inventory. where: host, device, address (a host not scanned yet) or peer, when the row is about one, and hosts
+    when it is about several. The web shows a row with host, address or hosts only to hosts.view, and with device only to devices.view
+    (routes_pq.visible_inventory): a row about a machine must say which."""
     assert status in STATUSES, status
     return {'id': id, 'area': area, 'item': item, 'mechanism': mechanism, 'status': status, 'detail': detail, 'action': action,
             **{k: v for k, v in where.items() if v is not None}}
@@ -271,10 +273,12 @@ def _scan_signing(conn) -> list[dict]:
 
 
 # ── 3. SSH ──────────────────────────────────────────────────────────
-def _ssh(conn) -> list[dict]:
+def _ssh(conn, seen=None) -> list[dict]:
+    """seen: what an account may see of pqpolicy.overview (routes_pq.visible), for a web request; None, all of it."""
     from . import pqpolicy, security
     out = []
     o = pqpolicy.overview(conn)
+    o = seen(o) if seen else o
     if o['policy'] == 'strict':
         out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'strict: ' + ', '.join(pqpolicy.PQ_KEX), 'hybrid',
                        f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}).'))
@@ -315,7 +319,7 @@ def _ssh(conn) -> list[dict]:
                        'classical after post-quantum', 'classical-exception',
                        f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
                        + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
-                       **({who: ex['subject']} if who in ('host', 'device') else {})))
+                       **{who: ex['subject']}))       # host, device, or address: what the web's filter reads
     remedy = pqpolicy.REMEDY
     for st in o['subjects']:
         t, name = st['subject_type'], st['subject']
@@ -496,18 +500,18 @@ def _wireguard(conn) -> list[dict]:
     for p in pairs:
         a, b = p['hosts']
         if p['ok']:
-            out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}'))
+            out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}', hosts=[a, b]))
         else:
             lacking = [h for h, on in p['ends'].items() if on is not True]
             if p.get('pending'):        # a key on each end, the current one not yet proved: so every pair reads after the upgrade
                 out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'needs-action',
                                f'A preshared key is on each end, not yet confirmed as the pair\'s current one ({p["secret"]}) on {", ".join(lacking)}: '
                                'no apply has said wg took it, so it may be an old key.',
-                               'Save the SFNet plan, deploy it to every member, then apply the controller.', peer=f'{a} ↔ {b}'))
+                               'Save the SFNet plan, deploy it to every member, then apply the controller.', peer=f'{a} ↔ {b}', hosts=[a, b]))
                 continue
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
-                           'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.', peer=f'{a} ↔ {b}'))
+                           'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.', peer=f'{a} ↔ {b}', hosts=[a, b]))
     try:
         peers = tbadapters.wg_peers(conn)
     except Exception:
@@ -593,11 +597,12 @@ def _symmetric(conn) -> list[dict]:
     ]
 
 
-def inventory(conn, request_tls: dict | None = None) -> dict:
+def inventory(conn, request_tls: dict | None = None, overview=None) -> dict:
     """{generated_at, summary: {pq, hybrid, classical_exception, classical_no_pq, needs_action}, sections: [{key, title, rows}]}.
-    request_tls: pqtls.of_request for a web request, which adds the session's own row; None from the command line."""
+    request_tls: pqtls.of_request for a web request, which adds the session's own row; None from the command line. overview: what an
+    account may see of the SSH policy's overview (routes_pq.visible); None, all of it."""
     from . import errlog
-    builders = {'channels': _channels, 'signatures': _signatures, 'ssh': _ssh, 'tls': lambda c: _tls(c, request_tls), 'wireguard': _wireguard,
+    builders = {'channels': _channels, 'signatures': _signatures, 'ssh': lambda c: _ssh(c, overview), 'tls': lambda c: _tls(c, request_tls), 'wireguard': _wireguard,
                 'other': _other, 'symmetric': _symmetric}
     sections = []
     for key, title in SECTIONS:
@@ -608,11 +613,16 @@ def inventory(conn, request_tls: dict | None = None) -> dict:
             rows = [row(f'{key}-unreadable', title, f'{title}: could not be read', 'not known', 'needs-action', f'Not known: {type(exc).__name__}: {str(exc)[:200]}',
                         'See the server log for the error.')]
         sections.append({'key': key, 'title': title, 'rows': rows})
-    summary = {s.replace('-', '_'): 0 for s in STATUSES}
+    return {'generated_at': int(time.time()), 'summary': summary(sections), 'sections': sections}
+
+
+def summary(sections) -> dict:
+    """How many rows of each status the sections hold."""
+    out = {s.replace('-', '_'): 0 for s in STATUSES}
     for s in sections:
         for r in s['rows']:
-            summary[r['status'].replace('-', '_')] += 1
-    return {'generated_at': int(time.time()), 'summary': summary, 'sections': sections}
+            out[r['status'].replace('-', '_')] += 1
+    return out
 
 
 def rows(inv: dict) -> list[dict]:

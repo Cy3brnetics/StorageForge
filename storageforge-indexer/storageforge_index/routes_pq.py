@@ -4,7 +4,8 @@ those who hold devices.view, as one host's or device's line takes hosts.view or 
 take settings.manage, a fresh password and, for those who enrolled one, a touch on a hardware key, and each is in the audit log with its
 reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. Check all runs in the
 background, PROBE_ALL_POOL at a time and one at a time per server, and the page reads its progress and results from GET /api/crypto/ssh. The crypto inventory
-(cryptoinventory.py) takes security.view, as the policy does: it reads what is recorded and opens no connection to a host."""
+(cryptoinventory.py) takes security.view, as the policy does, and shows its rows about hosts and devices on the same terms: it reads what is
+recorded and opens no connection to a host. The command line and internal callers keep everything."""
 from __future__ import annotations
 
 import threading
@@ -20,21 +21,52 @@ PROBE_ALL_POOL = 8              # probes at once
 PROBE_ALL_RETRY = 30            # seconds a second Check all is told to wait
 
 
+HIDDEN_WITHOUT = (('host', 'hosts.view'), ('address', 'hosts.view'), ('device', 'devices.view'))
+
+
+def hidden(perms) -> set:
+    """The kinds of machine an account may not see: hosts (and the addresses of hosts not scanned yet) without hosts.view, devices (and
+    addresses probed before they were anything) without devices.view, as on their own pages."""
+    return {t for t, perm in HIDDEN_WITHOUT if perm not in perms}
+
+
+def names(labels, hide) -> list:
+    """The '<type> <name>' labels (pqpolicy's shared and shared_with) of the machines an account may see."""
+    return [x for x in labels or [] if x.split(' ', 1)[0] not in hide]
+
+
 def visible(o: dict, perms) -> dict:
     """The overview as an account may see it: hosts with hosts.view, devices (and probed addresses) with devices.view."""
-    hide = {t for t, perm in (('host', 'hosts.view'), ('address', 'hosts.view'), ('device', 'devices.view')) if perm not in perms}
+    hide = hidden(perms)
     if not hide:
         return o
-
-    def names(labels):
-        return [x for x in labels or [] if x.split(' ', 1)[0] not in hide]
     o = dict(o)
-    o['subjects'] = [x | {'shared': names(x.get('shared')), 'shared_with': names(x.get('shared_with'))}
+    o['subjects'] = [x | {'shared': names(x.get('shared'), hide), 'shared_with': names(x.get('shared_with'), hide)}
                      for x in o['subjects'] if x['subject_type'] not in hide]
-    o['exceptions'] = [x | {'shared_with': names(x.get('shared_with'))} for x in o['exceptions'] if x['subject_type'] not in hide]
+    o['exceptions'] = [x | {'shared_with': names(x.get('shared_with'), hide)} for x in o['exceptions'] if x['subject_type'] not in hide]
     if 'device' in hide:
         o['unmatched'] = []
     return o
+
+
+def visible_state(st: dict, perms) -> dict:
+    """One host's or device's state as an account may see it: the other machines at its address only of the kinds it may see."""
+    hide = hidden(perms)
+    return st | {'shared': names(st.get('shared'), hide), 'shared_with': names(st.get('shared_with'), hide)} if hide else st
+
+
+def visible_inventory(inv: dict, perms) -> dict:
+    """The crypto inventory as an account may see it: a row about a host or an address (host, address or hosts set) only with
+    hosts.view, a row about a device (device set) only with devices.view, and the summary counted again from what is left, so it tells
+    nothing of what is hidden. The controller's own endpoints (the tls-peer rows) are no host or device, and stay."""
+    hide = hidden(perms)
+    if not hide:
+        return inv
+
+    def shown(r: dict) -> bool:
+        return not (('host' in hide and (r.get('host') or r.get('address') or r.get('hosts'))) or ('device' in hide and r.get('device')))
+    sections = [s | {'rows': [r for r in s['rows'] if shown(r)]} for s in inv['sections']]
+    return inv | {'sections': sections, 'summary': cryptoinventory.summary(sections)}
 
 
 def register(web, ctx):
@@ -64,17 +96,19 @@ def register(web, ctx):
     @web.get('/api/crypto/inventory')
     @login_required
     def api_crypto_inventory():
-        return jsonify(cryptoinventory.inventory(conn(), request_tls=pqtls.of_request(request.environ, request.headers)))
+        perms = current_user.permissions
+        inv = cryptoinventory.inventory(conn(), request_tls=pqtls.of_request(request.environ, request.headers), overview=lambda o: visible(o, perms))
+        return jsonify(visible_inventory(inv, perms))
 
     @web.get('/api/crypto/ssh/host/<name>')
     @login_required
     def api_crypto_ssh_host(name):
-        return jsonify(pqpolicy.subject_state(conn(), 'host', pqpolicy.known_subject(conn(), 'host', name)))
+        return jsonify(visible_state(pqpolicy.subject_state(conn(), 'host', pqpolicy.known_subject(conn(), 'host', name)), current_user.permissions))
 
     @web.get('/api/crypto/ssh/device/<name>')
     @login_required
     def api_crypto_ssh_device(name):
-        return jsonify(pqpolicy.subject_state(conn(), 'device', pqpolicy.known_subject(conn(), 'device', name)))
+        return jsonify(visible_state(pqpolicy.subject_state(conn(), 'device', pqpolicy.known_subject(conn(), 'device', name)), current_user.permissions))
 
     @web.put('/api/crypto/ssh/policy')
     @login_required
