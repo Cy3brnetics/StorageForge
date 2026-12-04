@@ -354,11 +354,13 @@ recv_serve() { # id "ssh command": the whole line is checked before it is split,
 # A send's other side, for the scripts on the sending host (needs RECEIVE_KIT). On this host the verbs run here. On another each is one line
 # over this send's own key, which that host's forced command takes and nothing else; the host key is the one StorageForge pinned.
 SEND_KIT = r"""SENDS=/etc/storageforge/sends
-S_TOOL= S_ID=local S_ADDR= S_PORT=22 S_ROOT= S_PREFIX= S_KEEP=0 S_REC=0
-send_to() { S_TOOL=$1 S_ID=$2 S_ADDR=$3 S_PORT=$4 S_ROOT=$5 S_PREFIX=${6:-} S_KEEP=${7:-0} S_REC=${8:-0}; }
+S_TOOL= S_ID=local S_ADDR= S_PORT=22 S_ROOT= S_PREFIX= S_KEEP=0 S_REC=0 S_KEX=
+# SEND_KEX, set by the writer on the call (SEND_KEX=prefer@UNTIL send_btrfs ...), is the mode StorageForge decided for the receiver when
+# it wrote the script; without it the receiver's address is looked up in SF_KEX_PREFER as this runs
+send_to() { S_TOOL=$1 S_ID=$2 S_ADDR=$3 S_PORT=$4 S_ROOT=$5 S_PREFIX=${6:-} S_KEEP=${7:-0} S_REC=${8:-0} S_KEX=${SEND_KEX:-}; }
 there_ssh() { # one line. The forced command over there checks it, runs it, and can run nothing else
   local kex
-  kex=$(sf_kex_opt "$(sf_kex_for "$S_ADDR")") || return 255
+  kex=$(sf_kex_opt "${S_KEX:-$(sf_kex_for "$S_ADDR")}") || return 255
   ssh "$kex" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o IdentitiesOnly=yes -i "$SENDS/$S_ID.key" -p "$S_PORT" \
     -o HostKeyAlias=storageforge-source -o "UserKnownHostsFile=$SENDS/$S_ID.hostkey" -o StrictHostKeyChecking=yes -- "storageforge-deploy@$S_ADDR" "$1"
 }

@@ -9,13 +9,14 @@ The scripts run in bash against stand-in ssh, scp, git, restic, borg and rclone 
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
 import unittest
 from pathlib import Path
 
-from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, pkglist, pqallow, pqpolicy, receiving, reinstall, scriptkit
+from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, netshares, pkglist, pqallow, pqpolicy, receiving, reinstall, scriptkit, share_sftp, shares, steps_archive, tasks
 from test_wave_pqssh import OPENSSH_10, PREFER, SHELLCHECK, STRICT, Db, calls, kex_of, stand_ins
 
 
@@ -428,6 +429,170 @@ class MoveSteps(Sites):
         plan['steps'][0]['method'] = 'copy'
         moves.script(self.conn, plan)
         self.assertEqual(pqallow.recorded(self.conn), [], 'a copy installs no timer: nothing stays on the host')
+
+
+# ── ssh-12: a task's logins, an archive's compression host and a send's receiver are decided when the script is written ──
+class TaskLogins(Sites):
+    """The mode of each destination a task block, an archive or a send names is decided in Python for that host, whatever login or case
+    reaches it; what a scheduled task allows is recorded."""
+
+    def run_task(self, task: dict):
+        """The task run without --run: it says each command it would run, rsync with its -e, after working the key exchange out."""
+        self.use()
+        f = self.write('t.sh', tasks.script(self.conn, task))
+        r = run_bash(f, env={'STORAGEFORGE_TASK_STATE': str(self.tmp / 'state')}, cwd=self.tmp)
+        out = []
+        for line in r.stdout.splitlines():
+            if 'rsync -aHAXS' in line:
+                words = shlex.split(line.split('->', 1)[1])
+                e = words[words.index('-e') + 1].split()
+                out.append((words[-2].split(':')[0], [x[2:] for x in e if x.startswith('-oKexAlgorithms=')]))
+        return r, out
+
+    def test_a_tasks_rsync_takes_the_mode_of_the_host_it_names(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        (self.tmp / 'dst').mkdir()
+        task = {'name': 'T', 'host': '', 'blocks': [
+            {'type': 'rsync', 'params': {'src_host': 'root@OLD', 'src': '/srv/a', 'dst': str(self.tmp / 'dst')}},
+            {'type': 'rsync', 'params': {'src_host': 'root@NAS', 'src': '/srv/b', 'dst': str(self.tmp / 'dst')}}]}
+        r, got = self.run_task(task)
+        self.assertEqual(got, [('root@OLD', [PREFER]), ('root@NAS', [STRICT])], r.stdout + r.stderr)
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        r, got = self.run_task(task)
+        self.assertEqual(got, [('root@OLD', [STRICT]), ('root@NAS', [STRICT])], r.stdout + r.stderr)
+
+    def test_a_scheduled_tasks_allowance_is_recorded(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        task = {'id': 4, 'name': 'Nightly', 'host': 'nas', 'schedule': 'daily', 'blocks': [
+            {'type': 'rsync', 'params': {'src_host': 'root@old', 'src': '/srv/a', 'dst': '/mnt/b'}}]}
+        tasks.script(self.conn, task)
+        r, = pqallow.recorded(self.conn)
+        self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('task', '4', 'nas', [['host', 'old', until]]))
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('nas', 'old')])
+        tasks.script(self.conn, task)
+        self.assertEqual(pqallow.recorded(self.conn), [])
+
+    def test_an_archives_compression_host_is_decided_for_that_host(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        args = lambda h: steps_archive._args_archive(self.conn, {'host': 'nas', 'params': {'compress_host': h}})  # noqa: E731
+        self.assertEqual(args('OLD'), ['scan@10.0.0.6', '22', 'prefer'])
+        self.assertEqual(args('pc'), ['scan@10.0.0.7', '22', 'strict'])
+        self.assertEqual(args(''), ['', '', ''])
+        # the function as a change plan runs it, with a stand-in ssh: the third word is the mode
+        log = self.use()
+        src = self.tmp / 'src'
+        src.mkdir()
+        (src / 'a').write_text('x')
+        body = ('set -u\n' + pqpolicy.SHELL_FN + 'conflict() { echo "CONFLICT $*"; }; act() { return 1; }; need() { return 0; }; '
+                'later() { :; }; ok() { :; }\n' + steps_archive.BASH.replace('@@COMPRESS_KIT@@', scriptkit.COMPRESS_KIT)
+                + f'\nt_archive {src} {self.tmp / "a.tar.zst"} zstd-ultra 1 "" OLD scan@10.0.0.6 22 prefer\n'
+                + f't_archive {src} {self.tmp / "b.tar.zst"} zstd-ultra 1 "" pc scan@10.0.0.7 22\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30)
+        got = [(c[-2], kex_of(c)) for c in calls(log) if c[0] == 'ssh']
+        self.assertEqual(got, [('scan@10.0.0.6', [PREFER]), ('scan@10.0.0.7', [STRICT])], r.stdout + r.stderr)
+
+    def test_a_send_takes_the_mode_written_with_its_call(self):
+        log = self.use()
+        body = ('set -u\n' + pqpolicy.SHELL_FN + scriptkit.SEND_KIT
+                + 'SEND_KEX=prefer send_to btrfs s1 OldNAS.lan 22 /r; there_ssh recv-probe\n'
+                + 'send_to btrfs s2 10.0.0.6 22 /r; there_ssh recv-probe\n'
+                + 'SF_KEX_PREFER=10.0.0.6; send_to btrfs s3 10.0.0.6 22 /r; there_ssh recv-probe\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30)
+        got = [(c[-2], kex_of(c)) for c in calls(log) if c[0] == 'ssh']
+        self.assertEqual(got, [('storageforge-deploy@OldNAS.lan', [PREFER]), ('storageforge-deploy@10.0.0.6', [STRICT]),
+                               ('storageforge-deploy@10.0.0.6', [PREFER])], r.stderr)
+        snd = tasks.script(self.conn, {'name': 'S', 'host': 'nas', 'blocks': [
+            {'type': 'btrfs_send', 'params': {'into': '/mnt/p/.snapshots', 'prefix': 'auto', 'dst_host': 'old', 'dst': '/mnt/b', 'keep': 3}}]})
+        self.assertRegex(snd, r'(?m)^ +SEND_KEX=strict send_btrfs ')
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        snd = tasks.script(self.conn, {'name': 'S', 'host': 'nas', 'blocks': [
+            {'type': 'btrfs_send', 'params': {'into': '/mnt/p/.snapshots', 'prefix': 'auto', 'dst_host': 'old', 'dst': '/mnt/b', 'keep': 3}}]})
+        self.assertRegex(snd, r'(?m)^ +SEND_KEX=prefer send_btrfs ')
+
+
+# ── bash-4, downgrade-1 (a): an SFTP mount takes no option that undoes its ssh, and its key exchange is worked out at each connection ──
+SFTP_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl backup@pc'
+SFTP_SHARE = {'protocol': 'SFTP', 'name': 'photos', 'path': '/mnt/pool/photos', 'clients': 'backup', 'settings': {},
+              'mounts': [{'host': 'pc', 'path': '/mnt/photos', 'settings': {'user': 'backup', 'key_secret': 'pc-sftp-key', 'public_key': SFTP_KEY}}]}
+
+
+class SftpMount(Sites):
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute("UPDATE hosts SET host_keys = :k WHERE hostname = 'old'", {'k': json.dumps(['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBASE64'])})
+
+    def share(self, options: str = '') -> dict:
+        m = {**SFTP_SHARE['mounts'][0], **({'options': options} if options else {})}
+        return {**SFTP_SHARE, 'mounts': [m]}
+
+    def test_options_that_would_undo_its_ssh_are_refused_everywhere(self):
+        for bad in ('KexAlgorithms=curve25519-sha256', 'kexalgorithms=+diffie-hellman-group14-sha256', 'KEXALGORITHMS=-mlkem768x25519-sha256',
+                    'KexAlgorithms=^curve25519-sha256', 'ssh_command=/bin/ssh', 'ssh_protocol=1', 'directport=22', 'passive',
+                    'ProxyCommand=nc', 'UserKnownHostsFile=/dev/null', 'StrictHostKeyChecking=no', 'ControlPath=/tmp/c', '-F=/tmp/x'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                shares.save_export(self.db, self.conn, 'old', self.share('reconnect,' + bad), None, 'test')
+            with self.assertRaisesRegex(ValueError, 'cannot be set on an SFTP mount' if '^' not in bad else 'fstab cannot take'):
+                shares.validate(self.conn, 'old', self.share(bad))
+        saved = shares.save_export(self.db, self.conn, 'old', self.share('cache=yes,idmap=user,uid=1000'), None, 'test')['export']
+        self.assertEqual(saved['mounts'][0]['options'], 'cache=yes,idmap=user,uid=1000')
+        # a design saved before the hook: the script refuses to carry it
+        self.conn.execute("UPDATE host_design_sections SET body_json = replace(body_json, 'cache=yes', 'KexAlgorithms=curve25519-sha256')")
+        self.assertTrue(any(x['level'] == 'crit' and 'cannot be set on an SFTP mount' in x['text'] for x in shares.check(self.conn, 'old')['items']))
+        with self.assertRaises(ValueError):
+            shares.script(self.conn, 'old')
+
+    def mount(self, now: int | None = None):
+        """client_sftp of the generated script, run with --apply's writes into a folder of the test; then the unit's ssh_command, run as
+        sshfs runs it, with the stand-in ssh. Returns the key exchange ssh was given."""
+        log = self.use()
+        text = shares.script(self.conn, 'old')
+        wrapper = self.tmp / 'sf-kex-ssh'
+        units, sftp = self.tmp / 'units', self.tmp / 'sftp'
+        units.mkdir(exist_ok=True)
+        (self.tmp / 'key').write_text('KEY')
+        decl = re.search(r'(?ms)^SERVER=.*?^SF_KEX_PREFER=[^\n]*$', text).group(0)       # the values the script was written with
+        mp = self.bin / 'mountpoint'
+        mp.write_text('#!/bin/sh\nexit 0\n')
+        mp.chmod(0o755)
+        body = ('set -u\nAPPLY=1\n' + pqpolicy.SHELL_FN + scriptkit.KEX_SSH_FN.replace(scriptkit.KEX_SSH_PATH, str(wrapper)) + netshares.BASH
+                + 'section() { :; }; need_cmd() { return 0; }; ok() { :; }; missing() { :; }; conflict() { echo "CONFLICT $*"; }\n'
+                + f'secret() {{ echo {self.tmp}/key; }}; unit_file() {{ printf "%s\\n" "$2" >"{units}/$1"; }}; systemctl() {{ return 0; }}\n'
+                + share_sftp.BASH.replace(scriptkit.KEX_SSH_PATH, str(wrapper)) + decl + '\nclient_sftp 0\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30, env={**os.environ, 'SF_SFTP_DIR': str(sftp)})
+        self.assertNotIn('CONFLICT', r.stdout, r.stdout + r.stderr)
+        self.assertEqual(len(list(units.iterdir())), 1, r.stdout + r.stderr)
+        unit, = units.iterdir()
+        exec_start = next(ln for ln in unit.read_text().splitlines() if ln.startswith('ExecStart='))
+        words = shlex.split(exec_start[len('ExecStart='):])
+        cmd = next(w for w in words if w.startswith('ssh_command=')).split('=', 1)[1].split()
+        self.assertEqual(cmd[0], str(wrapper))
+        if now is not None:
+            (self.bin / 'date').write_text(f'#!/bin/sh\necho {now}\n')
+            (self.bin / 'date').chmod(0o755)
+        subprocess.run(['bash', *cmd, '-F', words[words.index('-F') + 1], '-oPort=22', 'backup@10.0.0.6', '-s', 'sftp'], timeout=30)
+        cfg = (sftp / f'{words[words.index("-F") + 1].rsplit("/", 1)[1]}').read_text()
+        return [kex_of(c) for c in calls(log) if c[0] == 'ssh'], cfg
+
+    def test_the_mount_works_its_key_exchange_out_at_each_connection(self):
+        shares.save_export(self.db, self.conn, 'old', self.share(), None, 'test')
+        got, cfg = self.mount()
+        self.assertEqual(got, [[STRICT]])
+        self.assertIn('KexAlgorithms ' + STRICT.split('=', 1)[1], cfg, 'the config file holds the post-quantum floor')
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        got, _ = self.mount()
+        self.assertEqual(got, [[PREFER]], 'the exception: the policy list for old first on the command line')
+        got, _ = self.mount(now=until + 1)
+        self.assertEqual(got, [[STRICT]], 'the same mount after the exception ended: strict by the client clock')
+        r, = pqallow.recorded(self.conn)
+        self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('share', 'old', 'pc', [['host', 'old', until]]))
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('pc', 'old')])
+        shares.script(self.conn, 'old')
+        self.assertEqual(pqallow.recorded(self.conn), [])
 
 
 if __name__ == '__main__':

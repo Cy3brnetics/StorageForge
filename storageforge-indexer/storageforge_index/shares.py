@@ -25,7 +25,7 @@ from . import netshares, pqpolicy, site
 from .db import Conn, loads
 from .moves import _subtree_sql, find_host, host_slug, hosts, mount_of
 from .payloads import is_designed, share_key
-from .scriptkit import CIFS_KERNEL, FSTAB_ERRORS, HELPERS, PACKAGES, REMOTE, comments, host_name, one_line, package_check
+from .scriptkit import CIFS_KERNEL, FSTAB_ERRORS, HELPERS, KEX_SSH_FN, PACKAGES, REMOTE, comments, host_name, one_line, package_check
 from .when import now_text
 from . import secretstore
 
@@ -141,14 +141,17 @@ def _whole(v, what: str, lo: int, hi: int) -> int:
     return n
 
 
-def client_options(m: dict) -> tuple[str, bool]:
-    """(extra fstab options, automount) for one client mount. The script adds the ones it manages itself."""
+def client_options(m: dict, drv=None) -> tuple[str, bool]:
+    """(extra fstab options, automount) for one client mount. The script adds the ones it manages itself. drv: the share's driver,
+    whose check_options refuses what it cannot take (the API save, the design check and the script all come through here)."""
     opts = ','.join(o for o in (x.strip() for x in str(m.get('options') or '').split(',')) if o)
     if not MOUNT_OPTS.fullmatch(opts):
         raise ValueError(f'mount options {opts!r} hold characters fstab cannot take')
     taken = [o for o in opts.split(',') if o.startswith(MANAGED_OPTS)]
     if taken:
         raise ValueError(f'{", ".join(taken)} is set for you: use the automount and idle fields, or leave it out')
+    if drv is not None and hasattr(drv, 'check_options'):
+        drv.check_options([o for o in opts.split(',') if o])
     idle = m.get('idle_min')
     if idle:
         opts = ','.join(x for x in (opts, f'x-systemd.idle-timeout={_whole(idle, "idle minutes", 1, 10080)}min') if x)
@@ -414,7 +417,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
             ch = find_host(hs, mt['host'])
             target = mt['path'].rstrip('/') or '/'
             try:
-                extra, _auto = client_options(mt)
+                extra, _auto = client_options(mt, drv)
                 if 'soft' in extra.split(','):
                     say(i, 'warn', f'soft mount on {mt["host"]}:{target}: programs get errors when the server is slow, and writes can be lost')
                 if e['proto'] == 'NFS' and any(x.startswith('vers=') for x in extra.split(',')) and e.get('nfs_version') == 3:
@@ -504,7 +507,7 @@ def normalize_export(body: dict) -> dict:
             continue
         mt = {'host': host_name(m['host'], 'a client host'), 'path': _path(m.get('path'), f'the mount point on {m["host"]}'),
               **{k: m[k] for k in ('options', 'idle_min') if m.get(k)}, **({'automount': False} if m.get('automount') is False else {})}
-        client_options(mt)
+        client_options(mt, drv)
         if drv:
             ms = drv.normalize_mount(m.get('settings') or {})
             if ms:
@@ -659,6 +662,20 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
     c_arrays = {k: [] for k in ('C_HOST', 'C_TARGET', 'C_PROTO', 'C_SOURCE', 'C_NAME', 'C_FS', 'C_OPTS', 'C_AUTO', 'C_SET', 'C_PARAM')}
     lines, peers = [], []
     srv = with_keys(conn, find_host(hs, c['host']))
+    allowed: dict[str, list] = {}
+
+    def kex_param(e: dict, mt: dict) -> dict:
+        """For a driver whose client reaches the server over SSH (drv.ssh_kex(e)): the key exchange to it, decided now for the server
+        (strict, prefer, prefer@UNTIL), with whether the client can end a prefer by its own clock. What allows classical is recorded."""
+        drv = netshares.driver(e['proto'])
+        if not (srv and getattr(drv, 'ssh_kex', None) and drv.ssh_kex(e)):
+            return {}
+        d = pqpolicy.host_decision(conn, subject_type='host', subject=srv['name'])
+        if d['mode'] == 'prefer':
+            ch = find_host(hs, mt['host'])
+            dest = ['host', srv['name'], d['until']] + ([] if drv.kex_clock else [False])
+            allowed.setdefault(ch['name'] if ch else mt['host'], []).append(dest)
+        return {'kex': pqpolicy.mode_word(d['mode'], d['until'])}
     for e in c['exports']:
         drv = netshares.driver(e['proto'])
         for k, v in (('E_PROTO', e['proto']), ('E_NAME', e['name'] or e['path']), ('E_PATH', e['path']),
@@ -677,7 +694,7 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
             ch = find_host(hs, mt['host'])
             src = (drv.client_source(e, c['address']) if drv else f'{c["address"]}:{e["path"]}' if e['proto'] == 'NFS'
                    else f'//{c["address"]}/{e["name"]}')
-            extra, auto = client_options(mt)
+            extra, auto = client_options(mt, drv)
             v3 = e.get('nfs_version') == 3
             if v3 and 'vers=' not in extra:
                 extra = ','.join(x for x in ('vers=3', extra) if x)
@@ -685,18 +702,23 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
                          ('C_PROTO', e['proto']), ('C_SOURCE', src), ('C_NAME', e['name'] or 'share'),
                          ('C_FS', drv.key.lower() if drv else 'nfs' if v3 else 'nfs4'), ('C_OPTS', extra), ('C_AUTO', '1' if auto else '0'),
                          ('C_SET', '1' if extra or not auto else '0'),
-                         ('C_PARAM', netshares.params_blob(drv.client_params(e, mt, srv, hs)) if drv else '')):
+                         ('C_PARAM', netshares.params_blob({**drv.client_params(e, mt, srv, hs), **kex_param(e, mt)}) if drv else '')):
                 c_arrays[k].append(v)
             lines.append(f'#       mounted on {mt["host"]}:{mt["path"]}')
     problems = [f'#   {x["level"].upper()}: {x["text"]}' for x in c['items'] if x['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in {**e_arrays, **c_arrays}.items())
+    if srv:         # what the client mounts of this server's shares allow of classical key exchange, as they are written (pqallow)
+        from . import pqallow
+        pqallow.forget(conn, 'share', srv['name'])
+        for client, dests in allowed.items():
+            pqallow.record(conn, 'share', srv['name'], client, dests)
     return (SHARES_HEAD.format(host=one_line(c['host']), slug=host_slug(c['host']), date=now_text(),
                                shares=comments(lines, '#   (no exports in the design)'), problems=comments(problems, '#   none'))
             + f'SERVER={q(host_slug(c["host"]))}\nSERVER_ADDR={q(c["address"])}\n{decl}\n'
             + f'PREV_CLIENTS=({" ".join(q(host_slug(h)) for h in prev_clients or [])})\n'
             + f'P_HOST=({" ".join(q(h) for h, _ in peers)})\nP_IDX=({" ".join(q(i) for _, i in peers)})\n'
             + pqpolicy.shell_vars(conn)      # which servers an sshfs client may reach with classical key exchange too
-            + SHARES_BODY_1 + HELPERS + SHARES_BODY_2 + REMOTE
+            + SHARES_BODY_1 + HELPERS + KEX_SSH_FN + SHARES_BODY_2 + REMOTE
             + SHARES_BODY_3.replace('@@PACKAGES@@\n', PACKAGES + CIFS_KERNEL)
                            .replace('@@SECRETS@@\n', secretstore.BASH)
                            .replace('@@FSTAB_ERRORS@@\n', FSTAB_ERRORS)

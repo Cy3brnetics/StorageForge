@@ -597,6 +597,7 @@ class _Emit:
     def __init__(self, conn: Conn, hs: dict, task: dict, owner: str):
         self.conn, self.hs, self.task, self.owner, self.lines, self.n = conn, hs, task, owner, [], 0
         self.home = find_host(hs, task['host']) if task['host'] else None
+        self.allowed = []
 
     def local(self, name: str) -> bool:
         if not name:
@@ -607,15 +608,27 @@ class _Emit:
     def w(self, depth: int, line: str):
         self.lines.append('  ' * depth + line)
 
+    def kex(self, name: str) -> str:
+        """The mode for a destination a block names (a host, [user@]host or an address), decided now: strict, prefer or prefer@UNTIL.
+        Each one that allows classical is kept for the record of what the installed task allows (pqallow)."""
+        dest = name.split('@')[-1]
+        h = find_host(self.hs, dest)
+        d = (pqpolicy.host_decision(self.conn, subject_type='host', subject=h['name']) if h
+             else pqpolicy.host_decision(self.conn, address=dest))
+        if d['mode'] == 'prefer':
+            self.allowed.append(('host', h['name'], d['until']) if h else ('address', dest, d['until']))
+        return pqpolicy.mode_word(d['mode'], d['until'])
+
     def rsync_side(self, host: str, path: str, sudo: bool, d: int = 1) -> tuple[str, list[str]]:
         q = shlex.quote
         p = path.rstrip('/') + '/'
         if self.local(host):
             return q(p), []
         login, port = _login(self.hs, host)
-        # The key exchange is worked out on the host as the task runs (sf_kex_opt), for this destination as StorageForge decided it,
-        # on a line of its own: a host whose OpenSSH has no post-quantum key exchange stops the step there, never runs ssh without it
-        self.w(d, f'kex=$(sf_kex_opt "$(sf_kex_for {q(login)})") || fail {q("no post-quantum SSH key exchange to " + login)}')
+        # The key exchange is worked out on the host as the task runs (sf_kex_opt), with the mode StorageForge decided now for the host
+        # the block names (whatever login reaches it), on a line of its own: a host whose OpenSSH has no post-quantum key exchange stops
+        # the step there, never runs ssh without it
+        self.w(d, f'kex=$(sf_kex_opt {self.kex(host)}) || fail {q("no post-quantum SSH key exchange to " + login)}')
         args = ['-e', f'"ssh $kex -p {int(port)} -o BatchMode=yes -o ConnectTimeout=15"']
         if sudo:
             args.append(q('--rsync-path=sudo rsync'))
@@ -707,11 +720,14 @@ class _Emit:
         elif t == 'zfs_prune':
             self.w(d, f'prune_zfs {q(p["dataset"])} {q(p["prefix"])} {int(p["keep"])} {1 if p["recursive"] else 0} || fail "prune failed"')
         elif t in ('btrfs_send', 'zfs_send'):
-            sid, addr, port = receiving.script_args(block_send(self.conn, self.hs, self.home, self.task, b, self.owner))
+            snd = block_send(self.conn, self.hs, self.home, self.task, b, self.owner)
+            sid, addr, port = receiving.script_args(snd)
+            # the receiver's key exchange, decided now for the host the send names (sf_kex_opt ends a prefer at its until)
+            kex = self.kex(snd['receiver']) if snd.get('receiver') and not snd.get('local') else 'strict'
             if t == 'btrfs_send':
-                self.w(d, f'send_btrfs {q(p["into"])} {q(p["prefix"])} {q(sid)} {q(addr)} {int(port)} {q(p["dst"])} {int(p["keep"])} || fail "send failed"')
+                self.w(d, f'SEND_KEX={kex} send_btrfs {q(p["into"])} {q(p["prefix"])} {q(sid)} {q(addr)} {int(port)} {q(p["dst"])} {int(p["keep"])} || fail "send failed"')
             else:
-                self.w(d, f'send_zfs {q(p["dataset"])} {q(p["prefix"])} {q(sid)} {q(addr)} {int(port)} {q(p["dst"])} {int(p["keep"])} '
+                self.w(d, f'SEND_KEX={kex} send_zfs {q(p["dataset"])} {q(p["prefix"])} {q(sid)} {q(addr)} {int(port)} {q(p["dst"])} {int(p["keep"])} '
                           f'{1 if p["recursive"] else 0} {1 if p["raw"] else 0} || fail "send failed"')
         elif t == 'vm_snapshot':
             self.w(d, f'vm_snapshot {q(p["vms"])} {q(p["prefix"])} {q(p["quiesce"])} {int(p["keep"])} || fail "a VM snapshot failed"')
@@ -796,6 +812,10 @@ def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] 
     em.lines = []
     em.blocks(task['on_fail'], 1)
     fail_body = '\n'.join(em.lines) or '  :'
+    if tid and task['host']:      # what the installed task (a schedule's timer runs it) allows of classical key exchange, as it is written
+        from . import pqallow
+        h = find_host(hs, task['host'])
+        pqallow.record(conn, 'task', tid, h['name'] if h else task['host'], em.allowed if task['schedule'] else [])
     problems = [f'#   {x["level"].upper()}: {b["label"]}: {x["text"]}' for b in chk['blocks'] for x in b['items']
                 if x['level'] in ('crit', 'warn')] + [f'#   {x["level"].upper()}: {x["text"]}' for x in chk['general']
                                                       if x['level'] in ('crit', 'warn')]
