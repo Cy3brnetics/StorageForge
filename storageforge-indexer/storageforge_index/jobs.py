@@ -1233,6 +1233,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
                     deploy.mark_deployed(c, h, 'jobs', ref, plan_hash(plan), {'jobs': [s['id'] for s in sp if h in (s['runner'], s['source'], s.get('compressor'), s.get('repo_server'))], 'hosts': serving}, actor)
                 else:   # its jobs have just been removed: a mark would keep the plan from being deleted, and the host from being retired
                     deploy.forget_deployed(c, h, 'jobs', ref)
+                    from . import pqallow
+                    pqallow.legacy_clear(c, h, 'jobs', ref)     # and the confs an earlier version wrote for this plan there with them
                 record_confs(c, h, [s for s in sp if s['runner'] == h], others)
         carried = mode == 'apply' and h in wants
         items.append({'host': h, 'script': script, 'args': (['--apply'] + (['--secrets-stdin'] if carried else [])) if mode == 'apply' else [],

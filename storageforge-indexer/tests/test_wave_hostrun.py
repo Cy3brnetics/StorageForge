@@ -472,6 +472,45 @@ class Legacy(unittest.TestCase):
         self.assertEqual(pqallow.legacy(self.conn), [])
 
 
+class TakenOff(Jobs):
+    """A marker of what an earlier version installed goes when StorageForge takes the artifact off its host, as it goes when it installs it
+    again: a receive setup removed, a host that left a job plan, a host retired."""
+
+    def mark(self, kind, item, host, detail='{}'):
+        self.conn.execute('INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES (:k, :i, :h, :d, 1)',
+                          {'k': kind, 'i': item, 'h': host, 'd': detail})
+        self.conn.execute("""INSERT INTO deployed (host, kind, ref, deploy_hash, detail_json, deployed_at, deployed_by)
+                             VALUES (:h, :k, :r, 'x', '{}', 1, 'x')""", {'h': host, 'k': kind, 'r': item})
+
+    def markers(self):
+        return sorted((e['kind'], e['item'], e['host']) for e in pqallow.legacy(self.conn))
+
+    def test_a_receive_setup_removed(self):
+        from storageforge_index import receiving
+        self.mark('sends', 'c5-', 'pc')
+        self.mark('sends', 'c6-', 'pc')
+        with mock.patch.object(deploy, 'ready', return_value=True):
+            item, = receiving._removals(self.db, self.conn, ['pc'], 'c5-', 'test', 'Send')
+        item['on_ok']({'status': 'ok', 'output': ''})
+        self.assertEqual(self.markers(), [('sends', 'c6-', 'pc')], 'only the setup taken off')
+
+    def test_a_host_that_left_a_job_plan(self):
+        self.mark('jobs', 'p3', 'pc')
+        self.mark('jobs', 'p4', 'pc')
+        items = jobs.deploy_items(self.db, self.conn, mirror_plan(3), 'apply', None, 'test')
+        pc, = [it for it in items if it['host'] == 'pc' and it.get('on_ok')]
+        pc['on_ok']({'status': 'ok', 'output': ''})
+        self.assertEqual(self.markers(), [('jobs', 'p4', 'pc')], "p3's confs were taken off pc; p4's are still the earlier version's")
+
+    def test_a_move_plans_marker_goes_with_its_host(self):
+        from storageforge_index import retire
+        pid = moves.save_plan(self.conn, Legacy.MOVE, 'test')
+        self.conn.execute("INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES ('moves', :i, '', '{}', 1)", {'i': str(pid)})
+        self.assertEqual(self.markers(), [('moves', str(pid), 'nas'), ('moves', str(pid), 'pc')])
+        retire.retire(self.conn, 'pc')
+        self.assertEqual(self.markers(), [('moves', str(pid), 'nas')])
+
+
 # ── the extra item: a move plan's --install replaces the units StorageForge wrote ──
 V0611_SERVICE = """[Unit]
 Description=StorageForge mirror: mirror old:/srv/a -> nas:/mnt/a

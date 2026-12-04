@@ -383,7 +383,9 @@ def _removals(db, conn, hosts_: list[str], prefix: str, actor: str, title: str) 
 
     def forgotten(host):
         def hook(_res):
+            from . import pqallow
             with deploy.hook_conn(db) as c:
                 deploy.forget_deployed(c, host, KIND, prefix)
+                pqallow.legacy_clear(c, host, KIND, prefix)      # taken off: what an earlier version set up under this prefix is gone
         return hook
     return [{**_item(conn, h, _head(prefix, title, h, 'removal') + 'take_off\n', ['--remove'], prefix, 'apply'), 'on_ok': forgotten(h)} for h in hosts_ if deploy.ready(conn, h)]

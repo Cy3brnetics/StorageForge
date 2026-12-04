@@ -22,7 +22,7 @@ What StorageForge installed before the policy (schema v90) passes no key exchang
 included. Migration 092 marks it (pq_legacy); legacy() lists it per host, as needs-action rows and one alert per host. Where each marker
 applies is settled once, from what the plans held then (legacy_pin), so an edit that installs nothing never moves one. A marker goes when
 StorageForge installs that artifact there again and sees it succeed (deploy.mark_deployed, legacy_clear; a change plan's restore tests by
-name, legacy_cover), takes it off (a receive setup removed, a host's last job gone, a host retired), when the move plan is deleted, or when
+name, legacy_cover), takes it off (a receive setup removed, a host taken out of a job plan, a host retired), when the move plan is deleted, or when
 an admin acknowledges it (acknowledge_legacy). A move plan's script is run by hand, so its markers go only those two last ways.
 
 A destination is (type, name, until): type host or device for a destination the artifact names (decided with decision_for), address for one
