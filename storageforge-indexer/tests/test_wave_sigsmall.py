@@ -392,7 +392,6 @@ class OldEnclaveImage(unittest.TestCase):
 
 
 
-@unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
 def enclave_steps(name: str) -> tuple[dict, str]:
     """The env and the script of the enclave job's step called name, the same in both CI workflows."""
     import yaml
@@ -411,6 +410,7 @@ def run_step(script: str, cwd: Path, env: dict) -> subprocess.CompletedProcess:
                           text=True, timeout=300)
 
 
+@unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
 class CiSigning(unittest.TestCase):
     """pm-inventory-9: the "Signed with the release key" step of both CI workflows signs the enclave image with the ML-DSA-87 half
     too when it is given STORAGEFORGE_RELEASE_MLDSA_KEY, and stops with a clear message when allowed_signers names an mldsa87 key and
@@ -747,6 +747,30 @@ class CiSigningVirtualenv(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn('DO NOT MATCH THE HASHES', p.stdout + p.stderr)
         self.assertNotIn('already satisfied', p.stdout + p.stderr)
+
+
+class CiSigningSkips(unittest.TestCase):
+    """Where ssh-keygen and sha256sum are missing, CiSigning, which signs with them, is skipped, and nothing else is:
+    CiSigningVirtualenv needs only python's venv and pip, and reads the install step without either. This module is imported in a
+    python whose PATH holds neither."""
+
+    def test_only_the_class_that_signs_needs_ssh_keygen(self):
+        tmp = Path(tempfile.mkdtemp(prefix='sigsmall-path-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        code = ('import shutil, unittest, test_wave_sigsmall as t\n'
+                'assert not shutil.which("ssh-keygen") and not shutil.which("sha256sum")\n'
+                'print("CiSigning", getattr(t.CiSigning, "__unittest_skip__", False), t.CiSigning.__dict__.get("__unittest_skip_why__"))\n'
+                'print("CiSigningVirtualenv", getattr(t.CiSigningVirtualenv, "__unittest_skip__", False))\n'
+                'try:\n'
+                '    env, run = t.enclave_steps("Python\'s cryptography, with ML-DSA")\n'
+                '    print("enclave_steps", "-m pip install" in run)\n'
+                'except unittest.SkipTest as e:\n'
+                '    print("enclave_steps skipped:", e)\n')
+        p = subprocess.run([sys.executable, '-c', code], cwd=tmp, capture_output=True, text=True, timeout=120,
+                           env={'PATH': str(tmp), 'HOME': str(tmp), 'PYTHONPATH': os.pathsep.join((str(ROOT), str(HERE)))})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines(), ['CiSigning True needs ssh-keygen and sha256sum', 'CiSigningVirtualenv False',
+                                                 'enclave_steps True'])
 
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
