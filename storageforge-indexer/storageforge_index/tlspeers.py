@@ -155,7 +155,7 @@ def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | None = No
     (True, group, note) for a post-quantum group, (False, group, note) for a classical one or TLS 1.2, (None, None, why) when it
     could not be told (unreachable, no openssl, no handshake). A classical answer is checked once more offering the hybrids alone,
     so the note says whether the server could have done better. connect: where openssl connects instead of address (a checked IP),
-    with address's name still sent for SNI. Bounded: each handshake gives up after timeout."""
+    with address's name still sent for SNI. Bounded: both handshakes together never take longer than timeout."""
     if not _ADDRESS.fullmatch(address or '') or address.startswith('-') or connect is not None and not _ADDRESS.fullmatch(connect):
         return None, None, 'not a host:port'
     if not shutil.which('openssl'):
@@ -163,6 +163,7 @@ def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | None = No
     host = address.rsplit(':', 1)[0]
     name = [] if host.startswith('[') or re.fullmatch(r'[\d.]+', host) else ['-servername', host]
     target = connect or address
+    deadline = time.monotonic() + timeout
     try:
         code, out = _handshake(target, name, CLIENT_GROUPS, timeout)
         protocol, group = _negotiated(out)
@@ -173,8 +174,11 @@ def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | None = No
             why = 'it takes no hybrid group (its TLS has no ML-KEM)'
             if protocol != 'TLSv1.3':
                 why = f'{protocol} carries no hybrid group'
-            else:
-                code2, out2 = _handshake(target, name, ':'.join(HYBRIDS), timeout, '-tls1_3')
+            elif deadline - time.monotonic() > 0.5:         # the second handshake in what is left of the same bound
+                try:
+                    code2, out2 = _handshake(target, name, ':'.join(HYBRIDS), deadline - time.monotonic(), '-tls1_3')
+                except subprocess.TimeoutExpired:
+                    code2, out2 = 1, ''
                 hybrid = _negotiated(out2)[1]
                 if code2 == 0 and pqtls.kind_of(hybrid) == 'post-quantum':
                     why = f'it can do {hybrid} but picks {group or "a classical group"} when classical groups are offered too'
