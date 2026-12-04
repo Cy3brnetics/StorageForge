@@ -306,7 +306,7 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     for r in rows:
         r['shared_with'] = [] if r['expired'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
         r['orphan'] = False
-        if r['subject_type'] in ('host', 'device'):       # left by a retire or a removal from before they took it along
+        if r['subject_type'] in ('host', 'device') and not r['expired']:       # left behind, and not yet ended (migration 089 ends those)
             try:
                 known_subject(conn, r['subject_type'], r['subject'])
             except ValueError:

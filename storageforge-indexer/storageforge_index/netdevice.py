@@ -140,6 +140,7 @@ def remove(conn: Conn, name: str) -> dict:
         conn.execute('DELETE FROM traffic_samples WHERE host = :h', {'h': d['name']})      # else its last anomaly is shown for a device that is gone
         from .pqpolicy import forget_machine         # its SSH key exchange exception goes with it, never to a later device of that name
         ex = forget_machine(conn, 'device', d['name'], (d.get('address'),))
+        ex = forget_machine(conn, 'host', d['name']) or ex      # and the host row its readings made, should that have been given one
     return {'ok': True, 'name': d['name'], **({'kex_exception': ex} if ex else {})}
 
 

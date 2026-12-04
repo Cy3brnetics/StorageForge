@@ -349,6 +349,46 @@ class RetireTakesIt(Db):
         ex, = pqpolicy.exceptions(self.conn)
         self.assertTrue(ex['orphan'])
 
+    def test_the_upgrade_ends_an_exception_left_from_before(self):
+        """Migration 089 ends an exception whose host or device was retired or removed before they took it along, so a later machine of
+        that name is strict; the row stays, expired, with who granted it and why. The others are untouched."""
+        from storageforge_index import db as dbmod
+        real = dbmod.MIGRATIONS
+        old = self.tmp / 'migrations'
+        shutil.copytree(real, old)
+        (old / 'sqlite' / '089_remote_node_script.sql').unlink()
+        d = dbmod.Database(f'sqlite:///{self.tmp}/up.db')
+        c = d.connect()
+        self.addCleanup(c.close)
+        with mock.patch.object(dbmod, 'MIGRATIONS', old):
+            d.migrate(c)
+        c.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES ('nas', '10.0.0.5', 22, 'scan', '{}')")
+        c.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                     VALUES ('sw', 'routeros', '10.0.0.9', 22, 'default', 'admin', 1, 'test', 1)""")
+        later = int(time.time()) + 86400
+        for t, s, e in (('host', 'nas', None), ('host', 'Old', None), ('host', 'gone', later), ('host', 'ended', 1000),
+                        ('device', 'sw', None), ('device', 'old-sw', None), ('address', '10.0.0.20', None)):
+            c.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at, expires_at)
+                         VALUES ('ssh-kex', :t, :s, 'RHEL 8', 'gabe', 1, :e)""", {'t': t, 's': s, 'e': e})
+        self.assertEqual(d.migrate(c), ['089_remote_node_script.sql'])
+        live = {(r['subject_type'], r['subject']) for r in pqpolicy.exceptions(c, include_expired=False)}
+        self.assertEqual(live, {('host', 'nas'), ('device', 'sw'), ('address', '10.0.0.20')})
+        ended = {r['subject']: r for r in pqpolicy.exceptions(c) if r['expired']}
+        self.assertEqual(set(ended), {'Old', 'gone', 'ended', 'old-sw'})
+        self.assertEqual(ended['ended']['expires_at'], 1000, 'one already over keeps its own end')
+        self.assertEqual((ended['Old']['granted_by'], ended['Old']['reason']), ('gabe', 'RHEL 8'))
+        c.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES ('old', '10.0.0.77', 22, 'scan', '{}')")
+        self.assertEqual(pqpolicy.decision_for(c, '10.0.0.77', port=22)['mode'], 'strict')
+        self.assertIsNone(pqpolicy.exception_of(c, 'host', 'old'))
+        self.assertFalse(any(r['orphan'] for r in pqpolicy.exceptions(c)))
+
+    def test_a_removed_device_takes_the_exception_of_the_host_its_readings_made(self):
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES ('sw', '10.0.0.9', 22, 'admin', '{}')")
+        pqpolicy.grant(self.conn, 'host', 'sw', 'RouterOS 7 has none', 'gabe')
+        res = netdevice.remove(self.conn, 'sw')
+        self.assertEqual(res['kex_exception']['reason'], 'RouterOS 7 has none')
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+
     def test_every_table_naming_a_machine_by_subject_is_handled(self):
         tables = set()
         for (table,) in self.conn.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
