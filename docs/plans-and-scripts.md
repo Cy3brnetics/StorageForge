@@ -161,6 +161,8 @@ echo 'rocks ALL=(root) NOPASSWD: /usr/bin/rsync --server --sender *' | sudo tee 
 
 Timers run as root without your SSH agent, so for scheduled steps root on the destination needs its own key on the source; `--install` checks this. [Deployed jobs](deployments.md#deployed-jobs) avoid that by giving each job its own key, limited to its own folder.
 
+`--install` again replaces the units and rsnapshot confs the script wrote before (each starts with a line saying so, with the SHA-256 of the rest; one an earlier version wrote is recognised by its lines), reloads systemd and restarts a replaced timer, so a new script's key exchange reaches what is already installed. A unit someone else wrote, or one changed by hand, is left alone and reported as a conflict: move it aside and run `--install` again to get StorageForge's, or keep yours and acknowledge the host in the crypto inventory. See [Scripts that run on a host](security.md#post-quantum-key-exchange).
+
 ## NFS and SMB shares
 
 Shares you add to a host's design can be deployed; shares a scan found are only reported. **+ Export**, or **Share this…** on a mount point, opens the share wizard:

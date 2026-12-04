@@ -653,8 +653,10 @@ def remove_export(db, conn: Conn, host: str, index: int, was: dict | None = None
 
 
 @site.stamped
-def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
-    """prev_clients: hosts the last deployment mounted shares on; they run the cleanup even when the design dropped them."""
+def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows: dict | None = None) -> str:
+    """prev_clients: hosts the last deployment mounted shares on; they run the cleanup even when the design dropped them. allows: when
+    given, what each client's mounts allow of classical key exchange ({('share', server, client): destinations}, pqallow), for the caller
+    to record once a client has run it, or to merge when the script is handed out. Writing it records nothing."""
     c = check(conn, host)
     hs = hosts(conn)
     q = shlex.quote
@@ -707,11 +709,10 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None) -> str:
             lines.append(f'#       mounted on {mt["host"]}:{mt["path"]}')
     problems = [f'#   {x["level"].upper()}: {x["text"]}' for x in c['items'] if x['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in {**e_arrays, **c_arrays}.items())
-    if srv:         # what the client mounts of this server's shares allow of classical key exchange, as they are written (pqallow)
-        from . import pqallow
-        pqallow.forget(conn, 'share', srv['name'])
-        for client, dests in allowed.items():
-            pqallow.record(conn, 'share', srv['name'], client, dests)
+    if srv and allows is not None:      # what the client mounts of this server's shares allow of classical key exchange, as they are written
+        mounted = {(find_host(hs, mt['host']) or {}).get('name') or mt['host'] for e in c['exports'] for mt in e['mounts']}
+        for client in mounted | {(find_host(hs, h) or {}).get('name') or h for h in prev_clients or []} | set(allowed):
+            allows[('share', srv['name'], client)] = allowed.get(client, [])
     return (SHARES_HEAD.format(host=one_line(c['host']), slug=host_slug(c['host']), date=now_text(),
                                shares=comments(lines, '#   (no exports in the design)'), problems=comments(problems, '#   none'))
             + f'SERVER={q(host_slug(c["host"]))}\nSERVER_ADDR={q(c["address"])}\n{decl}\n'
@@ -756,7 +757,8 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
         bare = [e['path'] for e in c['exports'] if e['proto'] == 'NFS' and not e['clients']]
         if bare:
             raise ValueError(f'the NFS share(s) {", ".join(bare)} name no clients: add the hosts or subnets that mount them, or "*" for every host')
-    text = script(conn, srv, prev)
+    allows: dict = {}
+    text = script(conn, srv, prev, allows=allows)
     digest = design_hash(conn, srv)
 
     peers = sorted(set(clients) | (set(prev) - {srv}))     # the clients need the server, not each other
@@ -767,6 +769,9 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
 
     def done_for(who: str | None):
         def done(res):
+            from . import pqallow
+            with deploy.hook_conn(db) as c1:      # this host's mounts are what the script wrote, whatever the other hosts did
+                pqallow.installed(c1, allows, who or srv, res['status'])
             if res['status'] != 'ok':       # steps left: the next apply must still see this design as not deployed
                 return
             c2 = db.connect()

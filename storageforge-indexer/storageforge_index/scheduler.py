@@ -1186,6 +1186,19 @@ ls /etc/storageforge/scheduler/*.json >/dev/null 2>&1 || rm -f /usr/local/sbin/s
 """
 
 
+def handed_out_install_script(conn: Conn, schedule: dict, report_url: str | None, token: str) -> str:
+    """generate_install_script for a person to run by hand (the install-script view, `schedule install-script`): what its copy allows of
+    classical key exchange is added to the schedule's record on its host, never taken away, as StorageForge cannot see whether it is
+    installed (pqallow.merge)."""
+    from . import pqallow, pqpolicy
+    with pqpolicy.collecting() as allowed:
+        text = generate_install_script(conn, schedule, report_url, token)
+    home = find_host(hosts(conn), schedule['host'])
+    if schedule.get('schedule_id') and schedule.get('host'):
+        pqallow.merge(conn, 'schedule', schedule['schedule_id'], home['name'] if home else schedule['host'], allowed)
+    return text
+
+
 @site.stamped
 def generate_install_script(conn: Conn, schedule: dict, report_url: str | None, token: str) -> str:
     """The script that puts a schedule on its host. With no flags it only reports, like every script StorageForge writes.
@@ -1360,6 +1373,7 @@ def deploy_items(db, conn: Conn, schedule: dict, mode: str, report_url: str | No
                 if gone:
                     deploy.forget_deployed(c, target_host, 'schedules', ref)
                     pqallow.forget(c, 'schedule', sid, target_host)
+                    pqallow.legacy_clear(c, target_host, 'schedules', ref)
                 else:
                     pqallow.record(c, 'schedule', sid, target_host, allowed)
                     if promote:
@@ -1445,6 +1459,7 @@ def orphan_items(db, conn: Conn, schedule_id: int, mode: str, actor: str) -> lis
                 deploy.forget_deployed(c, host, 'schedules', ref)
                 from . import pqallow
                 pqallow.forget(c, 'schedule', sid, host)
+                pqallow.legacy_clear(c, host, 'schedules', ref)
         return hook
 
     hosts_with = [d['host'] for d in deploy.deployed(conn, kind='schedules') if d['ref'] == ref]

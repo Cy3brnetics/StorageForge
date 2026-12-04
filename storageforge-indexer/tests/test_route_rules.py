@@ -167,6 +167,7 @@ FRESH_PASSWORD = {
     ('PUT', '/api/crypto/ssh/policy'),           # strict or prefer for every SSH connection
     ('POST', '/api/crypto/ssh/exceptions'),      # classical key exchange for one machine
     ('DELETE', '/api/crypto/ssh/exceptions/<kind>/<name>'),
+    ('POST', '/api/crypto/ssh/acknowledge'),     # drops what is stale of what a host's scripts allow (pqallow)
     ('POST', '/api/sfnet/directory'),
     ('POST', '/api/map/placeholders/<path:node_id>/promote'),
     ('POST', '/api/map/manual'),

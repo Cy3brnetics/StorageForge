@@ -1051,6 +1051,9 @@ def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None, ty
         except LookupError:
             pass
     plan = normalize(prepare(conn, body), saving=typed, kept=kept)
+    if plan_id is not None:     # the restore tests an earlier version installed, kept before an edit can drop them (pqallow.legacy_pin)
+        from . import pqallow
+        pqallow.legacy_pin(conn)
     with conn.tx():
         lock_plan_versions(conn, plan)
         return planstore.save(conn, 'change_plans', plan, actor, plan_id,
@@ -1069,6 +1072,8 @@ def stage(conn: Conn, name: str, tasks: list[dict], actor: str, on_clash: str = 
 
 
 def delete_plan(conn: Conn, plan_id: int):
+    from . import pqallow
+    pqallow.legacy_pin(conn)        # the timers it installed stay on their hosts: their names are kept for a plan that replaces them
     conn.execute('DELETE FROM change_plans WHERE plan_id = :i', {'i': plan_id})
     conn.execute("DELETE FROM deployed WHERE kind = 'changes' AND ref = :r", {'r': str(plan_id)})    # ids can be reused
 
@@ -1150,15 +1155,32 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
         if name not in scripted:
             scripted.add(name)
             runs.append(name)
-    text = script(conn, plan, owner=owner)
+    allows: dict = {}
+    text = script(conn, plan, owner=owner, allows=allows)
     args = (['--apply'] + (['--destructive'] if destructive else [])) if mode == 'apply' else []
     if mode == 'apply' and destructive:          # the risks accepted when the plan was made; any other still stops its step
         for rid in plan.get('accepted') or []:
             args += ['--accept', rid]
     before, after = receiving.items(db, conn, sends(conn, plan, owner), owner, mode, actor, plan['name'], one_off=True)
 
-    def mark(host):
+    # the restore tests the script writes or takes off on each host: a run that ends clean replaces each one's timer, an earlier version's included
+    tests: dict[str, list] = {}
+    for t in plan['tasks']:
+        if t['type'] == 'restore-test' and (t.get('params') or {}).get('name'):
+            tests.setdefault((find_host(hs, t['host']) or {}).get('name') or t['host'], []).append(t['params']['name'])
+
+    def mark(host, script=True):
+        """script: the hook of the host's script. A step the controller carries out on that host installs nothing there: what the
+        host's restore tests allow is left to the script's own run, which may still fail."""
         def hook(res):
+            if script and (any(k[2] == host for k in allows) or host in tests):
+                from . import pqallow
+                with deploy.hook_conn(db) as c0:
+                    if any(k[2] == host for k in allows):        # what its steps installed there (a scheduled restore test) allows now
+                        pqallow.installed(c0, allows, host, res.get('status', 'ok'))
+                    if res.get('status', 'ok') == 'ok' and 'destructive, skipped' not in res['output'] \
+                            and ' not accepted: rerun with --accept ' not in res['output']:
+                        pqallow.legacy_cover(c0, host, tests.get(host))
             if 'FW-ROLLBACK armed' in res['output']:     # the second signed run: getting through at all is the proof
                 from .steps_infra import CONFIRM_SCRIPT
                 done = deploy.run(db, host, CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm', mode='apply', actor=actor, timeout=60)
@@ -1197,15 +1219,37 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
                         'work': lambda c, out, t=r: (out.append(f'\n{title(t)}\n  skipped   destructive, skipped (enable destructive deploys to run)\n'), 0)[1],
                         'kind': 'changes', 'ref': plan['name'], 'mode': mode}
             return {'host': r['host'], 'work': lambda c, out, t=r: CONTROLLER[t['type']](db, c, plan, t, mode, actor, out), 'kind': 'changes', 'ref': plan['name'],
-                    'mode': mode, **({'on_ok': mark(r['host'])} if mode == 'apply' and plan_id else {})}
+                    'mode': mode, **({'on_ok': mark(r['host'], script=False)} if mode == 'apply' and plan_id else {})}
         return {'host': r, 'script': text, 'args': args + (['--secrets-stdin'] if r in carried else []), 'kind': 'changes', 'ref': plan['name'],
                 'mode': mode, **long_run, **carried.get(r, {}), **({'on_ok': mark(r)} if mode == 'apply' and plan_id else {}), **heard(r)}
     return [*before, *(item(r) for r in runs), *after]
 
 
+def _allowed(hs: dict, t: dict, words: list[str], allows: dict | None) -> None:
+    """What a step that installs something persistent (EXTRA[type]['allows'], a scheduled restore test) allows of classical key exchange,
+    from the words its args_of gave, into allows ({(kind, item, host): destinations}, pqallow)."""
+    fn = (EXTRA.get(t['type']) or {}).get('allows')
+    got = fn(t, words) if fn and allows is not None and t.get('host') else None
+    if got:
+        h = find_host(hs, t['host'])
+        allows[(got[0], got[1], h['name'] if h else t['host'])] = got[2]
+
+
+def allows_of(conn: Conn, plan: dict) -> dict:
+    """What the steps of a stored plan install allow of classical key exchange, for a script that is handed out another way than script()
+    (its playbook): {(kind, item, host): destinations}."""
+    plan, hs, out = normalize(plan), hosts(conn), {}
+    for t in plan['tasks']:
+        if t['type'] not in CONTROLLER and (EXTRA.get(t['type']) or {}).get('allows') and (EXTRA[t['type']] or {}).get('args_of'):
+            _allowed(hs, t, EXTRA[t['type']]['args_of'](conn, t), out)
+    return out
+
+
 @site.stamped
-def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
-    """owner: whose sends these are, when a schedule runs this plan and keeps its own keys."""
+def script(conn: Conn, plan: dict, owner: str | None = None, allows: dict | None = None) -> str:
+    """owner: whose sends these are, when a schedule runs this plan and keeps its own keys. allows: when given, what the steps it installs
+    allow of classical key exchange ({(kind, item, host): destinations}, pqallow), for the caller to record once a host has run it, or to
+    merge when a stored plan's script is handed out. Writing it records nothing."""
     owner = owner or f'c{plan.get("id") or 0}'
     plan = normalize(plan)
     hs, chk = hosts(conn), check(conn, plan)
@@ -1222,7 +1266,9 @@ def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
             sid, address, port = receiving.script_args(step_send(conn, hs, t, owner))
             args += [sid, address, str(port)]
         if (EXTRA.get(t['type']) or {}).get('args_of'):
-            args += EXTRA[t['type']]['args_of'](conn, t)
+            more = EXTRA[t['type']]['args_of'](conn, t)
+            args += more
+            _allowed(hs, t, more, allows)
         calls.append(f'run {i} {q(host_slug(h["name"] if h else t["host"]))} {t["type"]} {q(title(t))} ' + ' '.join(q(a) for a in args))
         summary.append(f'#   {i:>2}. [{t["host"]}] {title(t)}' + ('   (destructive)' if TYPES[t['type']].get('destructive') else ''))
     problems = [f'#   task {x["task"]}: {it["level"].upper()}: {it["text"]}' for x in chk['tasks'] for it in x['items']

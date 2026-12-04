@@ -799,9 +799,11 @@ SAFE_REF = re.compile(r'[a-z0-9_-]{1,120}')
 
 
 @site.stamped
-def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] | None = None) -> str:
+def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] | None = None, allows: dict | None = None) -> str:
     """owner: whose sends these are, when a schedule runs this task and keeps its own keys. retired: names this task
-    went by on the host (the slug of before, a name from before a rename): install and uninstall take them off."""
+    went by on the host (the slug of before, a name from before a rename): install and uninstall take them off. allows: when given, what
+    the installed task allows of classical key exchange ({('task', id, host): destinations}, pqallow), for the caller to record once it is
+    installed, or to merge when the script of a stored task is handed out. Writing it records nothing."""
     owner = owner or f't{task.get("id") or 0}'
     tid = task.get('id')
     task = normalize(task)
@@ -816,10 +818,9 @@ def script(conn: Conn, task: dict, owner: str | None = None, retired: list[str] 
     fail_body = '\n'.join(em.lines) or '  :'
     # what the installed task (its own schedule's timer runs it) allows of classical key exchange, as it is written. Not for a schedule
     # (owner s…), whose copy is its own artifact: the schedule records what that allows, and this task's record stays as it is
-    if tid and task['host'] and owner == f't{tid}':
-        from . import pqallow
+    if allows is not None and tid and task['host'] and owner == f't{tid}':
         h = find_host(hs, task['host'])
-        pqallow.record(conn, 'task', tid, h['name'] if h else task['host'], em.allowed if task['schedule'] else [])
+        allows[('task', tid, h['name'] if h else task['host'])] = em.allowed if task['schedule'] else []
     problems = [f'#   {x["level"].upper()}: {b["label"]}: {x["text"]}' for b in chk['blocks'] for x in b['items']
                 if x['level'] in ('crit', 'warn')] + [f'#   {x["level"].upper()}: {x["text"]}' for x in chk['general']
                                                       if x['level'] in ('crit', 'warn')]
@@ -880,19 +881,24 @@ def deploy_items(db, conn: Conn, task: dict, mode: str, actor: str, run_now: boo
     # the bare slug is this task's old name unless the row under it says it is another task's: never take another task's unit
     theirs = any(d['ref'] == sl and d['detail'].get('id') not in (None, tid) for d in deployed_rows)
     retired = sorted({d['ref'] for d in mine} | ({sl} if tid and not theirs else set()))
-    text = script(conn, {**task, 'id': tid}, owner=owner, retired=retired)
+    allows: dict = {}
+    text = script(conn, {**task, 'id': tid}, owner=owner, retired=retired, allows=allows)
     wanted = sends(conn, task, owner)
     refs = [key, *retired]
 
     def mark(host, gone=False):
-        def hook(_res):
+        def hook(res):
+            from . import pqallow
             with deploy.hook_conn(db) as c:
                 for r in (refs if gone else retired):
                     deploy.forget_deployed(c, host, 'tasks', r)
+                    pqallow.legacy_clear(c, host, 'tasks', r)       # its name from before: what was installed under it is gone
                 if gone and tid:          # uninstalled there: what it allowed went with it
-                    from . import pqallow
                     pqallow.forget(c, 'task', tid, host)
-                if not gone:
+                if gone:
+                    pqallow.legacy_clear(c, host, 'tasks', key)
+                if not gone:          # installed: what it allows is what this script allows
+                    pqallow.installed(c, allows, host, (res or {}).get('status', 'ok'))
                     deploy.mark_deployed(c, host, 'tasks', key, task_hash(task),
                                          {'name': task['name'], 'schedule': task['schedule'], 'id': tid}, actor)
         return hook

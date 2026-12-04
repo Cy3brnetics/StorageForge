@@ -1233,6 +1233,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, report_url: str | None, 
                     deploy.mark_deployed(c, h, 'jobs', ref, plan_hash(plan), {'jobs': [s['id'] for s in sp if h in (s['runner'], s['source'], s.get('compressor'), s.get('repo_server'))], 'hosts': serving}, actor)
                 else:   # its jobs have just been removed: a mark would keep the plan from being deleted, and the host from being retired
                     deploy.forget_deployed(c, h, 'jobs', ref)
+                    from . import pqallow
+                    pqallow.legacy_clear(c, h, 'jobs', ref)     # and the confs an earlier version wrote for this plan there with them
                 record_confs(c, h, [s for s in sp if s['runner'] == h], others)
         carried = mode == 'apply' and h in wants
         items.append({'host': h, 'script': script, 'args': (['--apply'] + (['--secrets-stdin'] if carried else [])) if mode == 'apply' else [],
@@ -1293,12 +1295,19 @@ def record_confs(conn: Conn, host: str, written: list[dict], others: list[dict])
 
 def stale_confs(conn: Conn) -> list[dict]:
     """The deployed jobs whose conf was written before the post-quantum policy (no kex_conf in the stored spec) and whose ssh reaches
-    another host: storageforge-job runs them strict and says so in the run log; the crypto inventory says to plan them again."""
+    another host, each with old_script: its runner still has the storageforge-job an earlier version installed (its job marker, pqallow.legacy),
+    which passes no key exchange list, so its ssh takes OpenSSH's default, classical included. Without it, the runner got the new
+    storageforge-job, which runs the conf strict and says so in the run log, but the conf could not be written again; unless an admin
+    acknowledged the runner's marker instead (acknowledged): then no plan wrote storageforge-job there, and which one runs is what the admin
+    checked. The crypto inventory says to plan them again either way."""
+    from . import pqallow
     out = []
     try:
         rows = conn.all('SELECT job_id, name, runner_host, spec_json FROM jobs WHERE removed_at IS NULL ORDER BY job_id')
     except Exception:
         return []
+    old = {e['host'].lower() for e in pqallow.legacy(conn) if e['kind'] == 'jobs'}
+    acked = pqallow.acknowledged_jobs(conn) - old
     for jid, name, runner, spec_json in rows:
         try:
             s = json.loads(spec_json or '{}')
@@ -1307,7 +1316,8 @@ def stale_confs(conn: Conn) -> list[dict]:
         if s.get('imported') or s.get('missing') or s.get('kex_conf'):
             continue
         if not s.get('local', True) or s.get('compressor') or s.get('repo_server'):
-            out.append({'id': jid, 'name': name, 'runner': runner})
+            out.append({'id': jid, 'name': name, 'runner': runner, 'old_script': (runner or '').lower() in old,
+                        'acknowledged': (runner or '').lower() in acked})
     return out
 
 

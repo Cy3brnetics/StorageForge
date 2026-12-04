@@ -173,7 +173,7 @@ def register(web, ctx):
             need_to_read_commands(sched)
             # A GET changes nothing, so this carries no token and the host reports through scans. To report directly, rotate
             # the token and add it to the config on the host, or deploy over SSH
-            scr = scheduler.generate_install_script(c, sched, alerts.get_setting(c, 'report_url'), '')
+            scr = scheduler.handed_out_install_script(c, sched, alerts.get_setting(c, 'report_url'), '')
             core.audit(c, actor(), 'scheduler.install-script', 'ok', sched['host'], {'schedule_id': schedule_id})
             return ctx.download(scr, f'install-schedule-{schedule_id}.sh')
         except LookupError as exc:

@@ -962,6 +962,9 @@ def copy_plan(conn: Conn, plan_id: int, actor: str) -> int:
 
 
 def save_plan(conn: Conn, body: dict, actor: str, plan_id: int | None = None) -> int:
+    from . import pqallow
+    if plan_id is not None:     # the hosts an earlier version's timers are on, kept before an edit can move them (pqallow.legacy_pin)
+        pqallow.legacy_pin(conn)
     return planstore.save(conn, 'move_plans', normalize(body), actor, plan_id,
                           exists='a plan named "{name}" already exists', missing='no move plan #{id}')
 
@@ -971,11 +974,36 @@ def delete_plan(conn: Conn, plan_id: int):
     conn.execute('DELETE FROM move_plans WHERE plan_id = :i', {'i': plan_id})
     # a deleted plan cannot be planned again, so its record would stay for good: its timers are no longer StorageForge's (docs/security.md)
     pqallow.forget(conn, 'moves', plan_id)
+    pqallow.legacy_forget(conn, 'moves', plan_id)
+
+
+def _timer_step(s: dict, sh, dh) -> bool:
+    """A step whose --install leaves a timer that reaches another host over SSH (its mirror, rsnapshot or git units)."""
+    return s['method'] in ('mirror', 'rsnapshot', 'git') and bool(s['options']['schedule']) and not (sh and dh and sh['id'] == dh['id'])
+
+
+def timer_hosts(conn: Conn, plan: dict) -> list[str]:
+    """The hosts where a run of this plan's script with --install leaves timers that reach another host over SSH: what it installs that
+    stays (pqallow.legacy). [] for a plan that cannot be read."""
+    try:
+        body = normalize(plan)
+    except Exception:
+        return []
+    hs = hosts(conn)
+    out = []
+    for s in body['steps']:
+        sh, dh = find_host(hs, s['src']['host']), find_host(hs, s['dst']['host'])
+        name = dh['name'] if dh else s['dst']['host']
+        if _timer_step(s, sh, dh) and name not in out:
+            out.append(name)
+    return out
 
 
 # ── the script ─────────────────────────────────────────────────────────
 @site.stamped
-def script(conn: Conn, plan: dict) -> str:
+def script(conn: Conn, plan: dict, allows: dict | None = None) -> str:
+    """allows: when given, what the timers a run of it with --install leaves allow of classical key exchange, per host its steps name
+    ({('moves', plan id, host): destinations}, pqallow): a stored plan's script is handed out, and the caller merges it (pqallow.handed_out)."""
     pid = plan.get('id')         # normalize keeps the body only
     plan = normalize(plan)
     hs, chk = hosts(conn), check(conn, plan)
@@ -1004,7 +1032,7 @@ def script(conn: Conn, plan: dict) -> str:
         if o.get('compress_on') == 'worker' and o.get('compress_host'):
             comp_kex = (pqpolicy.host_mode(conn, subject_type='host', subject=wh['name']) if wh
                         else pqpolicy.host_mode(conn, address=o['compress_host']))
-        if s['method'] in ('mirror', 'rsnapshot', 'git') and o['schedule'] and not (sh and dh and sh['id'] == dh['id']):     # a timer keeps it
+        if _timer_step(s, sh, dh):     # a timer keeps it
             d = (pqpolicy.host_decision(conn, subject_type='host', subject=sh['name']) if sh
                  else pqpolicy.host_decision(conn, address=s['src']['host']))
             if d['mode'] == 'prefer':
@@ -1038,12 +1066,10 @@ def script(conn: Conn, plan: dict) -> str:
     problems = [f'#   step {st["step"]}: {it["level"].upper()}: {it["text"]}' for st in chk['steps'] for it in st['items']
                 if it['level'] in ('crit', 'warn')]
     decl = '\n'.join(f'{k}=({" ".join(q(v) for v in vs)})' for k, vs in arrays.items())
-    if pid:      # what the timers a run of this script installs allow of classical key exchange (pqallow), as it is written
-        from . import pqallow
-        pqallow.forget(conn, 'moves', pid)       # a host no step names now: this script no longer installs anything there
+    if pid and allows is not None:      # what the timers a run of this script installs allow of classical key exchange, as it is written
         for h in {s['dst']['host'] for s in plan['steps']} | set(timers):
             hh = find_host(hs, h)
-            pqallow.record(conn, 'moves', pid, hh['name'] if hh else h, timers.get(hh['name'] if hh else h, []))
+            allows[('moves', pid, hh['name'] if hh else h)] = timers.get(hh['name'] if hh else h, [])
     return (SCRIPT_HEAD.format(name=one_line(plan['name']), slug=slug(plan['name']),
                                date=now_text(), steps=comments(summary, '#   (no steps)'),
                                problems=comments(problems, '#   none'),
@@ -1445,10 +1471,42 @@ ensure_sudo_rsync() { # step -> the wrapper exists on the source (only creates)
   printf '#!/bin/sh\nexec sudo -n rsync "$@"\n' | ssh_src "$1" "sudo -n tee $SUDO_RSYNC >/dev/null && sudo -n chmod 755 $SUDO_RSYNC" \
     || { conflict "could not create $SUDO_RSYNC on the source (sudo needs a password?)"; return 1; }
 }
-write_new() { # file content -> creates it, or reports a conflict if it exists with other content
+# Each unit and rsnapshot conf this script writes starts with a line that says StorageForge wrote it, with the SHA-256 of the rest: a later
+# --install replaces it while it is unchanged, so what it runs (its ssh, its key exchange) is the new script's. One written by an earlier
+# version, before that line, is recognised by holding only lines this script writes there; one written or changed by hand is left alone.
+REPLACED=()
+sf_mark() { # content -> the content with the line that says StorageForge wrote it first
+  local sum; sum=$(printf '%s\n' "$1" | sha256sum); sum=${sum%% *}
+  printf '# Written by StorageForge (move plan %s): its next --install replaces it while it is unchanged. sha256=%s\n%s' "$PLAN" "$sum" "$1"
+}
+own_file() { # file -> 0 when this script, or an earlier version of it, wrote it and nobody changed it since
+  local f=$1 first='' sum
+  IFS= read -r first <"$f" || true
+  if [[ $first == '# Written by StorageForge (move plan '*' sha256='* ]]; then
+    sum=$(tail -n +2 -- "$f" | sha256sum); [[ ${first##*sha256=} == "${sum%% *}" ]]; return
+  fi
+  case $f in
+    *.conf) grep -qxF "lockfile"$'\t'"/run/$(basename "$f" .conf).pid" "$f" \
+              && ! grep -qvE $'^(config_version|snapshot_root|no_create_root|cmd_rsync|cmd_ssh|ssh_args|rsync_short_args|rsync_long_args|lockfile|retain|exclude|backup)\t' "$f" ;;
+    *.service|*.timer) [[ $first == '[Unit]' ]] && sed -n 2p "$f" | grep -qE '^Description=StorageForge (mirror|rsnapshot|git archive)' \
+              && ! grep -qvE '^(\[(Unit|Service|Timer|Install)\]|Description=StorageForge .*|After=network-online\.target|Wants=network-online\.target|RequiresMountsFor=.*|Type=oneshot|Nice=10|IOSchedulingClass=idle|ExecStartPre=.*|ExecStart=.*|Environment=.*|OnCalendar=.*|Persistent=true|RandomizedDelaySec=10min|WantedBy=timers\.target|)$' "$f" ;;
+    *) return 1 ;;
+  esac
+}
+write_new() { # file content -> creates it; replaces one StorageForge wrote (own_file); reports a conflict for any other with other content
+  local body; body=$(sf_mark "$2")
   if [[ -e $1 ]]; then
-    if [[ $(cat "$1") == "$2" ]]; then ok "$1"; else conflict "$1 exists with different content; not touched"; fi
-  else doing "write $1"; printf '%s\n' "$2" >"$1"; fi
+    if [[ $(cat "$1") == "$body" ]]; then ok "$1"
+    elif own_file "$1"; then doing "replace $1 (StorageForge wrote it)"; printf '%s\n' "$body" >"$1" && REPLACED+=("$1")
+    else conflict "$1 exists with different content, not as StorageForge wrote it; not touched: move it aside and run --install again to get StorageForge's (with the key exchange the policy allows), or keep yours and acknowledge this host in the crypto inventory once you have checked what its ssh uses"; fi
+  else doing "write $1"; printf '%s\n' "$body" >"$1"; fi
+}
+restart_replaced() { # the timers write_new replaced: the reload read them, a restart arms what they say now
+  local f; for f in "${REPLACED[@]}"; do
+    [[ $f == *.timer ]] || continue
+    if systemctl restart "$(basename "$f")"; then ok "restarted $(basename "$f")"; else conflict "could not restart $(basename "$f")"; fi
+  done
+  REPLACED=()
 }
 install_step() {
   local i=$1 u; u=$(unit_name "$i")
@@ -1486,7 +1544,8 @@ RandomizedDelaySec=10min
 [Install]
 WantedBy=timers.target"
       reload_systemd || return 0
-      if systemctl enable --now "$u.timer"; then ok "timer $u.timer (${S_SCHEDULE[$i]})"; else conflict "could not enable $u.timer"; fi ;;
+      if systemctl enable --now "$u.timer"; then ok "timer $u.timer (${S_SCHEDULE[$i]})"; else conflict "could not enable $u.timer"; fi
+      restart_replaced ;;
     rsnapshot)
       command -v rsnapshot >/dev/null || { conflict "rsnapshot is not installed"; return 1; }
       root_key_ok "$i" || return 1
@@ -1532,7 +1591,8 @@ WantedBy=timers.target"
       reload_systemd || return 0
       local bad=0
       for kv in ${S_KEEP[$i]}; do ((${kv#*=} > 0)) || continue; systemctl enable --now "$u-${kv%=*}.timer" || { conflict "could not enable $u-${kv%=*}.timer"; bad=1; }; done
-      ((bad)) || ok "rsnapshot timers enabled" ;;
+      ((bad)) || ok "rsnapshot timers enabled"
+      restart_replaced ;;
     git)
       root_key_ok "$i" || return 1
       [[ -d ${S_DST[$i]} ]] || { conflict "run --run first to create the archive"; return 1; }
@@ -1559,7 +1619,8 @@ RandomizedDelaySec=10min
 [Install]
 WantedBy=timers.target"
       reload_systemd || return 0
-      if systemctl enable --now "$u.timer"; then ok "timer $u.timer (${S_SCHEDULE[$i]})"; else conflict "could not enable $u.timer"; fi ;;
+      if systemctl enable --now "$u.timer"; then ok "timer $u.timer (${S_SCHEDULE[$i]})"; else conflict "could not enable $u.timer"; fi
+      restart_replaced ;;
     *) info "nothing to install for a ${S_METHOD[$i]} step" ;;
   esac
 }
