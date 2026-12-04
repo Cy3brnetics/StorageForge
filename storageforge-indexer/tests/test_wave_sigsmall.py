@@ -567,6 +567,86 @@ class CiSigning(unittest.TestCase):
                  for h in re.findall(r'^#+ (.+)$', (ROOT.parent / 'docs' / 'toolbox.md').read_text(), re.M)}
         self.assertIn(link[1], slugs)
 
+    def test_the_toolbox_step_says_what_to_add_and_what_the_pin_limits(self):
+        # The owner's step tells them to add the seed by name (no "it" that a sentence in between makes read as something else), and
+        # what it says of the pin is true: it limits the packages the step's Python imports, beside the standard library and pqsign.
+        import re
+        doc = (ROOT.parent / 'docs' / 'toolbox.md').read_text()
+        step, = [line for line in doc.splitlines() if line.startswith('2. **Give CI the seed first**')]
+        sentences = re.split(r'(?<=[.;])\s+(?=[A-Z`])', step)
+        add, = [x for x in sentences if 'secrets in both forges' in x]
+        self.assertTrue(add.startswith('Add the seed to '), add)
+        pin, = [x for x in sentences if 'pycparser' in x]
+        for named in ('standard library', '`storageforge_index.pqsign`', 'cryptography, cffi and pycparser', '`docker/requirements.lock`',
+                      '`enclave/image/sign-requirements.txt`'):
+            self.assertIn(named, pin)
+
+
+@unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
+class SignerNoteReadsLines(unittest.TestCase):
+    """sigsmall#3: the note verify-evidence prints beside the Ed25519 fingerprint counts the SSH keys the signers allow for
+    storageforge-evidence, reading each line's options as ssh-keygen does. Each line is given to the real ssh-keygen (10.6p2 here)
+    with a signature its key made, and the note's reader must take exactly the lines ssh-keygen takes."""
+
+    NS = 'storageforge-evidence'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-note-'))
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(cls.tmp / 'k')], check=True)
+        cls.pub = ' '.join((cls.tmp / 'k.pub').read_text().split()[:2])
+        (cls.tmp / 'm').write_bytes(b'evidence')
+        subprocess.run(['ssh-keygen', '-q', '-Y', 'sign', '-f', str(cls.tmp / 'k'), '-n', cls.NS, str(cls.tmp / 'm')], check=True,
+                       capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def ssh_keygen_takes(self, line: str) -> bool:
+        (self.tmp / 'signers').write_text(line + '\n')
+        with open(self.tmp / 'm', 'rb') as m:
+            return subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(self.tmp / 'signers'), '-I', 'p', '-n', self.NS,
+                                   '-s', str(self.tmp / 'm.sig')], stdin=m, capture_output=True).returncode == 0
+
+    def test_the_note_takes_the_lines_ssh_keygen_takes(self):
+        long = 'x' * 1100
+        cases = ('', 'namespaces="storageforge-evidence"', 'NAMESPACES="storageforge-evidence"', 'namespaces="Storageforge-evidence"',
+                 'namespaces="storageforge-*"', 'namespaces="storageforge-?vidence"', 'namespaces="*,!storageforge-evidence"',
+                 'namespaces="!storageforge-evidence,*"', 'namespaces=""', 'namespaces=","', 'namespaces="!"',
+                 'namespaces="storageforge-deploy,storageforge-evidence,"', 'namespaces=",storageforge-evidence"',
+                 f'namespaces="{long},storageforge-evidence"', f'namespaces="storageforge-evidence,{long}"',
+                 f'namespaces="{"x" * 1022},storageforge-evidence"', f'namespaces="{"x" * 1023},storageforge-evidence"',
+                 f'namespaces="!{"x" * 1023},storageforge-evidence"', f'namespaces="{"*" * 40}X"', f'namespaces="{"*" * 40}e"',
+                 'namespaces="*e*v*i*d*e*n*c*e"', 'namespaces="a\\"b,storageforge-evidence"', 'namespaces="storageforge-evidence\\""',
+                 '"namespaces=storageforge-evidence"', 'namespaces=storageforge-evidence', 'namespaces="storageforge-evidence",',
+                 'namespaces="storageforge-evidence"x', 'namespaces="storageforge-evidence",namespaces="storageforge-evidence"',
+                 'namespaces="storageforge-evidence",bogus="x"', 'no-cert-authority', 'cert-authorityx',
+                 'valid-before="20200101"', 'valid-before="20991231"', 'valid-after="20991231"', 'valid-after="20200101"',
+                 'valid-after="20200101Z",valid-before="20991231UTC"', 'VALID-BEFORE="209912312359"', 'valid-before="20991231235959z"',
+                 'valid-before="2020"', 'valid-before="0"', 'valid-after="20300101",valid-before="20250101"',
+                 'valid-before="20991231",valid-before="20991231"', 'namespaces="storageforge-evidence",valid-after="20200101"')
+        for options in cases:
+            line = f'p {options} {self.pub}'.replace('  ', ' ')
+            with self.subTest(options[:80]):
+                started = time.monotonic()
+                counted = bool(pqsign._ssh_keys_for(line, self.NS))
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertEqual(counted, self.ssh_keygen_takes(line), line[:200])
+
+    def test_a_cert_authority_is_counted_with_the_options_it_takes(self):
+        # A certificate authority line vouches for any key it certifies, so the note counts it as a key that can sign for the
+        # namespace; its options are read as for any other line.
+        for options, counted in (('cert-authority', 1), ('CERT-AUTHORITY,namespaces="storageforge-evidence"', 1),
+                                 ('cert-authority,namespaces="storageforge-deploy"', 0), ('cert-authority,bogus', 0)):
+            with self.subTest(options):
+                self.assertEqual(len(pqsign._ssh_keys_for(f'p {options} {self.pub}', self.NS)), counted)
+
+    def test_a_long_list_is_read_in_linear_time(self):
+        started = time.monotonic()
+        self.assertEqual(pqsign._ssh_keys_for(f'p namespaces="{",".join(["*" * 30 + "X"] * 200000)}" {self.pub}', self.NS), set())
+        self.assertLess(time.monotonic() - started, 10)
+
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
 class EvidenceRecipe(unittest.TestCase):
@@ -600,8 +680,10 @@ class EvidenceRecipe(unittest.TestCase):
         return r
 
     def run_sh(self, line: str) -> subprocess.CompletedProcess:
+        # The timeout turns a hang on a hostile file into a failure rather than a run that never ends.
         line = line.replace('python -m', f'{sys.executable} -m', 1)
-        return subprocess.run(['sh', '-c', line], cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(ROOT)})
+        return subprocess.run(['sh', '-c', line], cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(ROOT)},
+                              timeout=60)
 
     def test_an_install_with_no_deploy_key_cannot_export_and_says_why(self):
         from storageforge_index import deploy, secplus
@@ -682,13 +764,14 @@ class EvidenceRecipe(unittest.TestCase):
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
                 self.assertTrue(p.stderr.startswith('refused: ') and 'is not a StorageForge evidence export' in p.stderr, p.stderr)
         # An extra SSH line whose key is not base64, after the real one: the grammar and ssh-keygen take the file, as pqsign verify
-        # does, so it verifies; what is printed is the key that signed, read from the signature, and no line of the signers is decoded.
+        # does, so it verifies; what is printed is the key that signed, read from the signature, and the note leaves the line out, as
+        # ssh-keygen reads no key from it.
         with self.subTest('an SSH line whose key is not base64'):
             p = self.verify_saved({**r, 'signers': r['signers'] + 'x namespaces="storageforge-evidence" ssh-ed25519 AAAAA\n'})
             self.assertNotIn('Traceback', p.stderr)
             self.assertEqual(p.returncode, 0, p.stderr)
             fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=r['public_key'], capture_output=True, text=True).stdout.split()[1]
-            self.assertIn(f'Ed25519 {fp} (the signers carry 2 SSH keys for storageforge-evidence; this is the one that signed)', p.stdout)
+            self.assertIn(f'Ed25519 {fp}; ML-DSA-87 ', p.stdout)
 
     def test_a_file_saved_again_with_a_byte_order_mark_verifies(self):
         # A Windows editor that saves the export again puts a UTF-8 BOM before the JSON: outside the document, so it changes no
@@ -714,7 +797,12 @@ class EvidenceRecipe(unittest.TestCase):
                  ('another key that a ! pattern excludes', f'x namespaces="storageforge-*,!storageforge-evidence" {other}\n', None),
                  ('another key for storageforge-evidence', f'x namespaces="storageforge-evidence" {other}\n', 2),
                  ('another key a pattern takes', f'x namespaces="storageforge-ev*" {other}\n', 2),
-                 ('another key with no namespaces option (every namespace)', f'x {other}\n', 2))
+                 ('another key with no namespaces option (every namespace)', f'x {other}\n', 2),
+                 # Lines ssh-keygen refuses or that it would not take for the namespace now are not counted (see SignerNoteReadsLines).
+                 ('another key under an option ssh-keygen refuses', f'x "namespaces=storageforge-deploy" {other}\n', None),
+                 ('another key whose valid-before has passed', f'x valid-before="20200101" {other}\n', None),
+                 ('another key whose list has a subpattern of 1023 characters', f'x namespaces="{"x" * 1100},storageforge-evidence" {other}\n', None),
+                 ('another key behind an escaped quote', f'x namespaces="a\\"b,storageforge-evidence" {other}\n', 2))
         fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=pub, capture_output=True, text=True).stdout.split()[1]
         for name, extra, count in cases:
             with self.subTest(name):
@@ -725,6 +813,15 @@ class EvidenceRecipe(unittest.TestCase):
                     self.assertNotIn('the signers carry', p.stdout)
                 else:
                     self.assertIn(f'Ed25519 {fp} (the signers carry {count} SSH keys for storageforge-evidence; this is the one that signed)', p.stdout)
+        # A namespaces pattern built to make a backtracking matcher take exponential time, from whoever edited the export: it is
+        # read in linear time, takes nothing, and the export verifies at once (a regex took minutes for 40 stars).
+        for stars in (40, 100000):
+            with self.subTest('a pathological pattern', stars=stars):
+                started = time.monotonic()
+                p = self.verify_saved({**r, 'signers': r['signers'] + f'x namespaces="{"*" * stars}X" {other}\n'})
+                self.assertLess(time.monotonic() - started, 20)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(f'Ed25519 {fp}; ML-DSA-87 ', p.stdout)
 
     def test_the_key_named_is_the_one_that_signed(self):
         # A forged export whose signers list the forger's key beside the real deploy key: the fingerprint printed is the forger's,

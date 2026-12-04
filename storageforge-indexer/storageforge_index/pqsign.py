@@ -817,35 +817,176 @@ def _sshsig_key(text: str) -> tuple[str, str]:
     return kind.decode('ascii', 'replace'), 'SHA256:' + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip('=')
 
 
+def _glob(s: str, p: str) -> bool:
+    """Whether s matches the pattern p (* any run of characters, ? any one), as OpenSSH's match_pattern decides, in time linear in
+    len(s) * len(p): on a mismatch only the last * is moved on. A backtracking matcher (a regex, or match_pattern itself) retries
+    every earlier * as well, which takes exponential time on a pattern of many * that never matches, and the patterns come from
+    whoever edited the file."""
+    if '*' not in p and '?' not in p:
+        return s == p
+    p = re.sub(r'\*+', '*', p)
+    i = j = 0
+    star = mark = -1
+    while i < len(s):
+        if j < len(p) and p[j] in ('?', s[i]):
+            i, j = i + 1, j + 1
+        elif j < len(p) and p[j] == '*':
+            star, mark, j = j, i, j + 1
+        elif star >= 0:
+            mark += 1
+            i, j = mark, star + 1
+        else:
+            return False
+    return p[j:] in ('', '*')
+
+
 def _namespace_allowed(patterns: str, namespace: str) -> bool:
     """Whether an allowed-signers namespaces="..." list takes namespace, as ssh-keygen reads it (match_pattern_list): comma-separated
-    patterns with * and ?, where a pattern after ! that matches excludes it whatever else matches."""
+    patterns with * and ?, case-sensitive, read in order, where a pattern after ! that matches excludes it whatever else matches,
+    and a pattern of 1023 characters or more (its ! not counted) makes the whole list take nothing from there on."""
     found = False
     for pattern in patterns.split(','):
         negated = pattern.startswith('!')
-        rx = re.escape(pattern[1:] if negated else pattern).replace(r'\*', '.*').replace(r'\?', '.')
-        if re.fullmatch(rx, namespace, re.S):
+        pattern = pattern[1:] if negated else pattern
+        if len(pattern) >= 1023:
+            return False
+        if _glob(namespace, pattern):
             if negated:
                 return False
             found = True
     return found
 
 
-def _ssh_keys_for(ssh: str, namespace: str) -> set[tuple[str, str]]:
-    """The distinct SSH keys (key type and key) the SSH lines of a signers file allow for namespace: a line with no namespaces option
-    allows every namespace, as in ssh-keygen. A key listed twice, or listed again for another namespace only, is one key or none."""
+# One allowed-signers option value as OpenSSH's opt_dequote reads it: a quoted run in which \" is a quote and ends nothing, taken
+# possessively, since opt_dequote never goes back to end the value at a quote it has already read past as \".
+_SSH_QUOTED = re.compile(r'"((?:\\"|[^"])*+)"')
+# The options word of an allowed-signers line, as sshkey_advance_past_options skips it: up to the first space or tab outside quotes,
+# \" ending no quote.
+_SSH_OPTIONS = re.compile(r'(?:\\"|"(?:\\"|[^"])*+"|[^ \t"])*+')
+# The fields of a valid-after or valid-before time (YYYYMMDD[HHMM[SS]]) with the ranges glibc's strptime takes for each.
+_SSH_TIME_FIELDS = ((0, 4, 0, 9999), (4, 2, 1, 12), (6, 2, 1, 31), (8, 2, 0, 23), (10, 2, 0, 59), (12, 2, 0, 61))
+
+
+def _ssh_time(value: str) -> int | None:
+    """A valid-after or valid-before time as seconds since the epoch, read as OpenSSH's parse_absolute_time reads it: YYYYMMDD,
+    YYYYMMDDHHMM or YYYYMMDDHHMMSS in local time, or in UTC with a Z or UTC suffix (any case); None for what it refuses (the epoch
+    itself included, as sshsigopt_parse refuses a time of 0)."""
+    import calendar
+    import time
+    s, utc = value, False
+    if len(s) > 1 and s[-1:].lower() == 'z':
+        s, utc = s[:-1], True
+    elif len(s) > 3 and s[-3:].lower() == 'utc':
+        s, utc = s[:-3], True
+    if len(s) not in (8, 12, 14):
+        return None
+    fields = []
+    for at, n, low, high in _SSH_TIME_FIELDS[:{8: 3, 12: 5, 14: 6}[len(s)]]:
+        m = re.fullmatch(r'[ \t\n\v\f\r]*([0-9]+)', s[at:at + n])           # strptime skips white space before a number
+        if m is None or not low <= int(m[1]) <= high:
+            return None
+        fields.append(int(m[1]))
+    tm = (*fields, *[0] * (6 - len(fields)), 0, 0, 0)                     # tm_isdst 0, as the struct tm is zeroed
+    try:
+        t = calendar.timegm(tm) if utc else int(time.mktime(tm))
+    except (OverflowError, ValueError):
+        return None
+    return t if t > 0 else None
+
+
+def _ssh_options(options: str) -> tuple[str | None, int, int] | None:
+    """The namespaces list (None when there is none), valid-after and valid-before (0 when absent) of an allowed-signers options
+    word, read as OpenSSH's sshsigopt_parse reads it, or None for a word it refuses: an option other than cert-authority (a flag),
+    namespaces, valid-after and valid-before (names in any case, values quoted), one given twice, anything but a comma between two,
+    a comma at the end, a time it cannot read, or a valid-before not after the valid-after."""
+    namespaces, times = None, {'valid-after': 0, 'valid-before': 0}
+    lower, at = options.lower(), 0
+    while at < len(options):
+        if lower.startswith('cert-authority', at):
+            at += len('cert-authority')
+        else:
+            name = next((n for n in ('namespaces', 'valid-after', 'valid-before') if lower.startswith(n + '=', at)), None)
+            m = name and _SSH_QUOTED.match(options, at + len(name) + 1)
+            if not m:
+                return None
+            value = re.sub(r'\\"', '"', m[1])
+            at = m.end()
+            if name == 'namespaces':
+                if namespaces is not None:
+                    return None
+                namespaces = value
+            else:
+                if times[name] or (t := _ssh_time(value)) is None:
+                    return None
+                times[name] = t
+        if at == len(options):
+            break
+        if options[at] != ',' or at + 1 == len(options):
+            return None
+        at += 1
+    after, before = times['valid-after'], times['valid-before']
+    if after and before and before <= after:
+        return None
+    return namespaces, after, before
+
+
+def _ssh_key(text: str) -> tuple[str, str] | None:
+    """The key (key type and base64) at the start of text, followed by a space or tab or the end, as sshkey_read reads one, or None."""
+    m = re.match(r'([^ \t]+)[ \t]+([^ \t]+)', text)
+    if m is None or m[1] not in SSH_KEY_TYPES:
+        return None
+    try:
+        kind, _ = _ssh_string(base64.b64decode(m[2], validate=True), 0)
+    except (binascii.Error, ValueError, PQSignError):
+        return None
+    return (m[1], m[2]) if kind == m[1].encode() else None
+
+
+def _ssh_line(line: str) -> tuple[str, tuple[str, str]] | None:
+    """The options word ('' for none) and the key of one allowed-signers line, split as ssh-keygen splits it
+    (parse_principals_key_and_options), or None for a line it skips or refuses."""
+    s = line.lstrip(' \t\r\n')
+    if not s or s.startswith('#'):
+        return None
+    # The principals: up to a space or tab, or a run quoted from a quote before any (strdelimw).
+    m = re.search(r'[ \t\r\n"]', s)
+    if m is None:
+        return None
+    end = s.find('"', m.start() + 1) if m[0] == '"' else m.start()
+    if end < 0:
+        return None
+    rest = s[end + 1:].lstrip(' \t\r\n')
+    key = _ssh_key(rest)
+    if key is not None:
+        return '', key
+    # No key there, so options first, then the key.
+    end = _SSH_OPTIONS.match(rest).end()
+    if rest[end:end + 1] not in (' ', '\t'):
+        return None                         # an unclosed quote, or no key after the options
+    key = _ssh_key(rest[end:].lstrip(' \t'))
+    return None if key is None else (rest[:end], key)
+
+
+def _ssh_keys_for(ssh: str, namespace: str, now: float | None = None) -> set[tuple[str, str]]:
+    """The distinct SSH keys (key type and key) the SSH lines of a signers file allow for namespace at now, line by line as
+    ssh-keygen reads them: a line it refuses (an unknown option, an unclosed quote, a bad time) allows nothing, one with no
+    namespaces option allows every namespace, and one outside its valid-after and valid-before allows nothing. A cert-authority
+    line counts as its key, which vouches for the keys it certifies. A key listed twice, or listed again for another namespace
+    only, is one key or none."""
+    import time
+    now = time.time() if now is None else now
     keys = set()
     for line in ssh.split('\n'):
-        words = re.findall(r'(?:[^\s"]|"[^"]*")+', line)
-        if not words:
+        parsed = _ssh_line(line)
+        options = parsed and _ssh_options(parsed[0])
+        if not options:
             continue
-        at = _key_type_at(words)
-        if len(words) < at + 2:
+        patterns, after, before = options
+        if patterns is not None and not _namespace_allowed(patterns, namespace):
             continue
-        options = words[1] if at == 2 else ''
-        m = re.search(r'(?:^|,)namespaces="([^"]*)"', options, re.I)
-        if m is None or _namespace_allowed(m[1], namespace):
-            keys.add((words[at], words[at + 1]))
+        if (after and now < after) or (before and now > before):
+            continue
+        keys.add(parsed[1])
     return keys
 
 

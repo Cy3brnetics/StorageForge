@@ -147,8 +147,9 @@ jobs:
         with:
           python-version: "3.14"
       # cryptography and its dependencies at the versions and hashes of docker/requirements.lock, as wheels only: the signing step
-      # imports them beside the release key files, so the code it runs is only what was pinned (no floating dependency, no sdist's
-      # build code). The install is a step of its own, whose environment holds no secret.
+      # imports them beside the release key files, so the only packages it imports besides the standard library and pqsign from this
+      # checkout are the ones pinned here (no floating dependency, no sdist's build code). The install is a step of its own, whose
+      # environment holds no secret.
       - name: Python's cryptography, with ML-DSA
         run: |
           python -m pip install --quiet --require-hashes --only-binary=:all: -r enclave/image/sign-requirements.txt
