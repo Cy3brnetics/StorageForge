@@ -296,7 +296,7 @@ class Signers:
         return [s for s in self.mldsa if namespace in s.namespaces]
 
 
-# The key types ssh-keygen 10 reads in an allowed-signers file (`ssh -Q key`). A line whose key type is none of these and is not
+# The key types ssh-keygen 10 reads in an allowed-signers file (what OpenSSH 10 lists as its key types). A line whose key type is none of these and is not
 # mldsa87 is refused: ssh-keygen would skip it, and a skipped line can be an ML-DSA key written wrong (mldsa87 glued to its key, left
 # out, quoted, called dilithium5), which would make a required signature optional.
 SSH_KEY_TYPES = frozenset({
