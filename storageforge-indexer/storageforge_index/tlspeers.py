@@ -16,7 +16,7 @@ and some appliances no TLS 1.3. What the controller does instead:
   is the openssl command's, whose library may differ from the one Python links, so it is kept apart from what a connection
   reported (checked_group, not tls_group), and never overrides it;
 - a webhook's and the release check's endpoint is checked under the alerts' target rule: the name resolved once, refused when it
-  answers loopback, link-local, multicast or reserved, and openssl sent to the checked address;
+  answers loopback, link-local, multicast or reserved, and openssl sent to the checked addresses in turn;
 - and the crypto inventory lists each endpoint: hybrid, classical (named, with why), or not checked yet. Nothing falls back in
   silence.
 
