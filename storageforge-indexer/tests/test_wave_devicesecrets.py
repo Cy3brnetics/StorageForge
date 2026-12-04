@@ -197,6 +197,156 @@ class DeviceApply(test_secretstore.Db):
         self.assert_off_every_command_line(sent)
 
 
+# A uci that keeps its sections in a JSON file and writes down each call: its command line, and its stdin for `uci batch`. It takes
+# what the change's script uses (add, set, add_list, batch of set lines, -q get, commit) and resolves @type[-1] as uci does.
+UCI = r"""#!@PY@
+import json, os, re, sys
+here = os.path.dirname(os.path.abspath(__file__))
+state_path = os.path.join(here, 'uci.json')
+st = json.load(open(state_path)) if os.path.exists(state_path) else {'sections': {}, 'order': []}
+args = [a for a in sys.argv[1:] if a != '-q']
+rec = {'argv': sys.argv[1:], 'cmdline': open('/proc/self/cmdline', 'rb').read().decode('utf-8', 'replace'), 'stdin': None}
+
+def where(ref):
+    pkg, sec, *opt = ref.split('.', 2)
+    m = re.fullmatch(r'@([\w-]+)\[(-?\d+)\]', sec)
+    if m:
+        of = [n for n in st['order'] if n.startswith(pkg + '.') and st['sections'][n]['.type'] == m[1]]
+        sec = of[int(m[2])].split('.', 1)[1]
+    return f'{pkg}.{sec}', (opt[0] if opt else None)
+
+def put(ref, value, add=False):
+    name, opt = where(ref)
+    if opt is None:
+        st['sections'].setdefault(name, {})['.type'] = value
+        if name not in st['order']:
+            st['order'].append(name)
+        return
+    sec = st['sections'][name]
+    sec[opt] = (sec.get(opt) or []) + [value] if add else value
+
+code = 0
+if args[0] == 'add':
+    name = f'{args[1]}.cfg{len(st["order"]):02d}'
+    st['sections'][name] = {'.type': args[2]}
+    st['order'].append(name)
+    print(name.split('.', 1)[1])
+elif args[0] in ('set', 'add_list'):
+    ref, _, value = args[1].partition('=')
+    put(ref, value, args[0] == 'add_list')
+elif args[0] == 'batch':
+    rec['stdin'] = sys.stdin.read()
+    for line in rec['stdin'].splitlines():
+        m = re.fullmatch(r"set ([^=]+)='([^']*)'", line)
+        if m:
+            put(m[1], m[2])
+        else:
+            print('uci: Parse error', file=sys.stderr)
+elif args[0] == 'get':
+    name, opt = where(args[1])
+    value = st['sections'].get(name, {}).get(opt)
+    code = 0 if value is not None else 1
+elif args[0] == 'commit':
+    st.setdefault('committed', []).append(args[1])
+with open(os.path.join(here, 'log'), 'a') as f:
+    f.write(json.dumps(rec) + '\n')
+json.dump(st, open(state_path, 'w'))
+sys.exit(code)
+"""
+
+
+class OpenWrtUciBatch(test_secretstore.Db):
+    """devicesecrets#2: on OpenWrt a change sets each option that holds a secret (a WireGuard interface's private_key, a peer's
+    preshared_key) through `uci batch` on a quoted heredoc, so no key is in a command line on the router either. The change's script
+    runs here, as OpenWrtApply sends it (set -e, inside the braces sh -s reads), in POSIX sh against a uci stand-in."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        (self.bin / 'uci').write_text(UCI.replace('@PY@', sys.executable))
+        (self.bin / 'uci').chmod(0o755)
+        netdevice.add(self.conn, {'name': 'wrt', 'platform': 'openwrt', 'address': '10.77.0.31'}, 'a')
+
+    def run_on_router(self, script: str) -> str:
+        r = subprocess.run(['sh', '-s'], input='{\n' + script + '\n} </dev/null\n', capture_output=True, text=True, timeout=60, cwd=self.tmp,
+                           env={**os.environ, 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}', 'POSIXLY_CORRECT': '1'})
+        return r.stdout + r.stderr
+
+    def calls(self) -> list[dict]:
+        f = self.bin / 'log'
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def state(self) -> dict:
+        return json.loads((self.bin / 'uci.json').read_text())
+
+    def check_sh(self, script: str):
+        self.assertEqual(subprocess.run(['sh', '-n'], input=script, capture_output=True, text=True).returncode, 0)
+        sc = shutil.which('shellcheck') or shutil.which('shellcheck', path=str(Path(sys.executable).parent))
+        if sc:
+            r = subprocess.run([sc, '--severity=warning', '-s', 'sh', '-'], input=script, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_no_key_is_an_argument_of_uci_and_the_batch_sets_them(self):
+        private, psk = wg_key(), wg_key()
+        text = (f'/interface wireguard add name=wg0 listen-port=51820 private-key={private}\n'
+                f'/interface wireguard peers add interface=wg0 public-key={PEER} allowed-address=10.8.0.2/32,10.8.0.3/32 preshared-key=vault:k1\n'
+                f'/interface wireguard peers add interface=wg0 public-key={"C" * 43}= allowed-address=10.8.0.4/32')
+        compiled = netdevice.compile_for(self.conn, 'wrt', text, value_of={'k1': psk}.__getitem__)
+        self.check_sh(compiled['text'])
+        said = []
+        netdevice.OpenWrtApply(7).apply(lambda script: said.append(self.run_on_router(script)) or said[-1], compiled)
+        self.assertIn('applied', said[0])
+        calls = self.calls()
+        for c in calls:
+            for v in (private, psk):
+                self.assertNotIn(v, ' '.join(c['argv']) + c['cmdline'], c['argv'][:2])
+        batches = [c['stdin'] for c in calls if c['argv'] == ['batch']]
+        self.assertEqual(batches, [f"set network.wg0.private_key='{private}'\n", f"set network.@wireguard_wg0[-1].preshared_key='{psk}'\n"])
+        st = self.state()
+        self.assertEqual(st['sections']['network.wg0'], {'.type': 'interface', 'proto': 'wireguard', 'listen_port': '51820', 'private_key': private})
+        peers = [st['sections'][n] for n in st['order'] if st['sections'][n]['.type'] == 'wireguard_wg0']
+        self.assertEqual(peers, [{'.type': 'wireguard_wg0', 'public_key': PEER, 'allowed_ips': ['10.8.0.2/32', '10.8.0.3/32'], 'preshared_key': psk},
+                                 {'.type': 'wireguard_wg0', 'public_key': 'C' * 43 + '=', 'allowed_ips': ['10.8.0.4/32']}],
+                         'each key on its own peer, and a peer without one has none')
+        self.assertEqual(st['committed'], ['network'])
+        # the report shows the batch with the keys hidden, and the vault reference as it is
+        shown = netdevice.compile_for(self.conn, 'wrt', text)
+        self.assertIn("set network.@wireguard_wg0[-1].preshared_key='vault:k1'", shown['text'])
+        self.assertNotIn(private, rostranspiler.redact_text(shown['text'], rostranspiler.parse(text)))
+
+    def test_settings_without_a_secret_are_set_as_before(self):
+        text = ('/ip firewall filter add chain=input protocol=tcp dst-port=22 in-interface=lan action=accept comment=ssh\n'
+                '/ip dhcp-server lease add address=10.0.0.9 mac-address=AA:BB:CC:00:11:22 comment=nas\n'
+                '/interface wireguard add name=wg1 listen-port=51821')
+        compiled = netdevice.compile_for(self.conn, 'wrt', text)
+        self.check_sh(compiled['text'])
+        self.assertNotIn('batch', compiled['text'])
+        self.assertIn('applied', self.run_on_router('set -e\n' + compiled['text'] + 'echo applied\n'))
+        st = self.state()
+        kinds = {st['sections'][n]['.type']: st['sections'][n] for n in st['order']}
+        self.assertEqual(kinds['rule'], {'.type': 'rule', 'name': 'ssh', 'target': 'ACCEPT', 'proto': 'tcp', 'dest_port': '22', 'src': 'lan'})
+        self.assertEqual(kinds['host'], {'.type': 'host', 'name': 'nas', 'mac': 'AA:BB:CC:00:11:22', 'ip': '10.0.0.9'})
+        self.assertEqual(st['sections']['network.wg1'], {'.type': 'interface', 'proto': 'wireguard', 'listen_port': '51821'})
+        self.assertEqual(sorted(st['committed']), ['dhcp', 'firewall', 'network'])
+
+    def test_a_value_that_is_not_a_key_goes_nowhere(self):
+        short = 'Q' * 42 + '='                      # the language takes it as a key, and it is not 32 bytes
+        with self.assertRaisesRegex(rostranspiler.DslError, 'line 1: private_key: not a WireGuard key') as caught:
+            netdevice.compile_for(self.conn, 'wrt', f'/interface wireguard add name=wg0 private-key={short}')
+        self.assertNotIn(short, str(caught.exception))
+        self.assertIn('wg genkey', str(caught.exception))
+        stmts = rostranspiler.parse(f'/interface wireguard peers add interface=wg0 public-key={PEER} preshared-key=vault:k1')
+        for bad in ("A' ; reboot ; '" + 'A' * 30 + '=', 'X' * 43 + '=', 'vault:k1'):
+            put = [rostranspiler.Stmt(s.path, s.verb, {**s.attrs, 'preshared-key': bad}, s.line) for s in stmts]
+            if bad.startswith('vault:'):
+                self.assertIn("preshared_key='vault:k1'", rostranspiler.emit(put, 'openwrt')['text'], 'a report shows the reference')
+                continue
+            with self.assertRaisesRegex(rostranspiler.DslError, 'not a WireGuard key', msg=bad):
+                rostranspiler.emit(put, 'openwrt')
+        self.assertEqual(self.calls(), [])
+
+
 class OneTransportTwoThreads(unittest.TestCase):
     """Two commands run at once on one DirectTransport each send their own line: the ssh_config file a run writes is that run's,
     not something the transport holds between calls, so neither run sends the other's line, or finds its file gone."""

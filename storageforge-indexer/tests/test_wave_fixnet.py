@@ -629,11 +629,11 @@ class WinBoxPsk(unittest.TestCase):
         with self.assertRaisesRegex(rostranspiler.DslError, 'not a WireGuard key'):
             rostranspiler.resolve(stmts, lambda name: 'not a key; reboot')
         both = '/interface wireguard add name=wg0\n' + self.peer_line('vault:k1')
-        put = rostranspiler.resolve(rostranspiler.parse(both), lambda n: 'X' * 43 + '=')
-        self.assertIn(f'PresharedKey={"X" * 43}=', rostranspiler.emit(put, 'networkd')['files']['50-wg0.netdev'])
-        uci = rostranspiler.emit(rostranspiler.resolve(rostranspiler.parse(both), lambda n: 'X' * 43 + '='), 'openwrt')['text']
-        self.assertIn('preshared_key=', uci)
-        self.assertIn('X' * 43, uci)
+        psk = 'X' * 42 + 'Q='                   # 32 bytes: OpenWrt's uci batch takes nothing else (test_wave_devicesecrets.OpenWrtUciBatch)
+        put = rostranspiler.resolve(rostranspiler.parse(both), lambda n: psk)
+        self.assertIn(f'PresharedKey={psk}', rostranspiler.emit(put, 'networkd')['files']['50-wg0.netdev'])
+        uci = rostranspiler.emit(rostranspiler.resolve(rostranspiler.parse(both), lambda n: psk), 'openwrt')['text']
+        self.assertIn(f"preshared_key='{psk}'", uci)
         self.assertTrue(any('names a vault secret' in n for n in rostranspiler.compile_text(both, 'routeros')['notes']))
 
     def test_the_route_makes_the_key_for_that_machine_and_shows_it_once(self):

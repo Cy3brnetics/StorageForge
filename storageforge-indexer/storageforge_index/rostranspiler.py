@@ -19,6 +19,7 @@ NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$')
 COMMENT = re.compile(r'^[^\x00-\x1f\x7f"\'`$\\<>;&|\[\]{}]{0,120}$')     # [ ] is a command to RouterOS, and { } to its scripts
 MAC = re.compile(r'^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$')
 WGKEY = re.compile(r'^[A-Za-z0-9+/]{42,43}=$')
+WGKEY32 = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')    # exactly 32 bytes, as wg genkey prints: what goes into a uci batch line
 PROTOS = {'tcp', 'udp', 'icmp', 'icmpv6', 'gre', 'esp', 'ah', 'ospf', 'any'}
 ACTIONS = {'accept', 'drop', 'reject', 'jump', 'return', 'log', 'passthrough', 'fasttrack-connection'}
 NAT_ACTIONS = {'dst-nat', 'src-nat', 'masquerade', 'redirect'}
@@ -740,6 +741,7 @@ def to_ufw(stmts, **_) -> dict:
 # ── OpenWrt ─────────────────────────────────────────────────────────
 def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
     """zones: {interface: fw4 zone}. A firewall rule speaks in zones; an interface with no zone given is taken as the zone's name."""
+    from . import names, openwrt
     o = Out('openwrt')
     zones = zones or {}
 
@@ -747,14 +749,35 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         return zones.get(i, i)
     add = o.lines.append
 
-    def section(pkg, kind, values):
+    def secrets(target, values, s):
+        """Each option that holds a secret goes in through `uci batch`, which reads it from a quoted heredoc: the shell expands nothing
+        in it, and the key is in no command line, here or on the router, where `uci set` would hold it in its argv while it ran.
+        target names the section without a shell variable (network.wg0, or network.@wireguard_wg0[-1] right after its uci add). A
+        value that is not a WireGuard key, or a vault reference a report shows, goes nowhere. uci batch says nothing of a line it
+        could not take, so each option is read back (into nothing) before the script goes on."""
+        lines = []
+        for k, v in values.items():
+            if not (WGKEY32.fullmatch(v) or (k == 'preshared_key' and v.startswith(VAULT_REF) and names.SECRET.fullmatch(v[len(VAULT_REF):]))):
+                raise DslError(f'line {s.line}: {k}: not a WireGuard key, which is 44 characters of base64 ending in \'=\' as wg genkey prints it: '
+                               'write the private key itself, and name a preshared key from the vault (WinBox: New WireGuard Peer, preshared key: generate)')
+            lines.append(f"set {target}.{k}='{v}'")
+        add("uci batch <<'SFEOF'\n" + '\n'.join(lines) + '\nSFEOF')
+        for k in values:
+            add(f'uci -q get {_q(f"{target}.{k}")} >/dev/null || {{ echo {_q(f"uci did not take {target}.{k}")} >&2; exit 1; }}')
+
+    def section(pkg, kind, values, s=None):
         add(f'r=$(uci add {pkg} {kind})')
+        hidden = {}
         for k, v in values.items():
             if isinstance(v, list):
                 for x in v:
                     add(f'uci add_list {pkg}.$r.{k}={_q(x)}')
+            elif v not in (None, '') and openwrt.secret_option(k):
+                hidden[k] = str(v)
             elif v not in (None, ''):
                 add(f'uci set {pkg}.$r.{k}={_q(str(v))}')
+        if hidden:
+            secrets(f'{pkg}.@{kind}[-1]', hidden, s)
     touched = set()
     for s in stmts:
         p = s.path
@@ -814,12 +837,14 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         elif p == ('interface', 'wireguard'):
             touched.add('network')
             logical = re.sub(r'[^A-Za-z0-9_]', '_', s['name'])
-            add(f'uci set network.{logical}=interface; uci set network.{logical}.proto=wireguard' + (f'; uci set network.{logical}.private_key={_q(s["private-key"])}' if s.get('private-key') else '') + (f'; uci set network.{logical}.listen_port={_q(s["listen-port"])}' if s.get('listen-port') else ''))
+            add(f'uci set network.{logical}=interface; uci set network.{logical}.proto=wireguard' + (f'; uci set network.{logical}.listen_port={_q(s["listen-port"])}' if s.get('listen-port') else ''))
+            if s.get('private-key'):
+                secrets(f'network.{logical}', {'private_key': s['private-key']}, s)
         elif p == ('interface', 'wireguard', 'peers'):
             touched.add('network')
             logical = re.sub(r'[^A-Za-z0-9_]', '_', s['interface'])
             section('network', f'wireguard_{logical}', {'public_key': s['public-key'], 'allowed_ips': (s.get('allowed-address') or '').split(','),
-                                                        'preshared_key': s.get('preshared-key')})
+                                                        'preshared_key': s.get('preshared-key')}, s)
         else:
             o.no(s, 'no UCI form for this here')
     for pkg in sorted(touched):
