@@ -459,6 +459,14 @@ class RetireTakesIt(Db):
         self.assertEqual(res['kex_exception']['reason'], 'RouterOS 7 has none')
         self.assertEqual(pqpolicy.exceptions(self.conn), [])
 
+    def test_a_removed_device_reports_its_own_exception_before_its_hosts(self):
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES ('sw', '10.0.0.9', 22, 'admin', '{}')")
+        pqpolicy.grant(self.conn, 'device', 'sw', 'the device itself', 'gabe')
+        pqpolicy.grant(self.conn, 'host', 'sw', 'its readings host', 'gabe')
+        res = netdevice.remove(self.conn, 'sw')
+        self.assertEqual(res['kex_exception']['reason'], 'the device itself')
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+
     def test_every_table_naming_a_machine_by_subject_is_handled(self):
         tables = set()
         for (table,) in self.conn.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
