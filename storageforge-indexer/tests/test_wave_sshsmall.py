@@ -16,7 +16,7 @@ from storageforge_index import cryptoinventory, deploy, pqpolicy, routes_pq, ser
 from test_security import PW
 from test_security import Base
 from test_wave_fixsshsites import RestoreTests, Sites
-from test_wave_pqssh import LINE, REFUSAL, STRICT, Db, Page, calls, run_page
+from test_wave_pqssh import LINE, REFUSAL, STRICT, Db, FakeServer, Page, calls, free_port, kexinit_packet, run_page
 
 SECRET = b'correct horse battery staple, but longer than 32'
 vault.KDF_DEFAULTS = {'time_cost': 1, 'memory_kib': 8192, 'lanes': 1}   # fast Argon2id for tests
@@ -436,6 +436,79 @@ class WhoSeesWhat(Base):
 
 def users_role_exists(conn, name: str) -> bool:
     return bool(conn.scalar('SELECT count(*) FROM roles WHERE name = :n', {'n': name}))
+
+
+class TunnelRow(Db):
+    """pm-inventory-5 (the remote-tunnel row): where the tunnel is in use, the inventory reads what the running tunnel sshd offers on
+    127.0.0.1, within TUNNEL_PROBE_TIMEOUT and kept TUNNEL_PROBE_TTL seconds, and an image that still takes classical key exchange is
+    needs-action with the rebuild to do."""
+
+    def setUp(self):
+        super().setUp()
+        cryptoinventory._tunnel_seen.update(at=None, got=None)
+        self.addCleanup(cryptoinventory._tunnel_seen.update, at=None, got=None)
+
+    def tunnel(self) -> dict:
+        return next(r for r in cryptoinventory._remote_tunnel(self.conn) if r['id'] == 'remote-tunnel')
+
+    def offering(self, names, **kw):
+        srv = FakeServer(b'SSH-2.0-OpenSSH_9.6\r\n' + kexinit_packet(names), **kw)
+        return srv, mock.patch.object(cryptoinventory, 'TUNNEL_PORT', srv.port)
+
+    def test_not_in_use_it_is_not_probed(self):
+        def never(*a, **k):
+            raise AssertionError('no tunnel here: nothing to probe')
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(pqpolicy, 'probe', never):
+            os.environ.pop('STORAGEFORGE_TUNNEL_KEYS', None)
+            r = self.tunnel()
+        self.assertEqual(r['status'], 'hybrid')
+        self.assertNotIn('running tunnel', r['detail'])
+
+    def test_an_old_image_that_takes_classical_key_exchange_is_needs_action(self):
+        srv, port = self.offering(['curve25519-sha256', 'diffie-hellman-group14-sha256', 'kex-strict-s-v00@openssh.com'])
+        with srv, port, mock.patch.dict(os.environ, {'STORAGEFORGE_TUNNEL_KEYS': '/run/sf-tunnel-keys'}):
+            r = self.tunnel()
+        self.assertEqual((r['status'], r['mechanism']), ('needs-action', 'classical only: curve25519-sha256, diffie-hellman-group14-sha256'))
+        self.assertEqual(r['action'], cryptoinventory.TUNNEL_REBUILD)
+        self.assertIn('docker-compose.remote.yml up -d --build', r['action'])
+        cryptoinventory._tunnel_seen.update(at=None)
+        srv, port = self.offering(['mlkem768x25519-sha256', 'curve25519-sha256'])
+        with srv, port, mock.patch.dict(os.environ, {'STORAGEFORGE_TUNNEL_KEYS': '/run/sf-tunnel-keys'}):
+            r = self.tunnel()
+        self.assertEqual((r['status'], r['mechanism']), ('needs-action', 'classical too: curve25519-sha256'))
+
+    def test_a_post_quantum_only_tunnel_says_what_it_offers_and_is_asked_again_only_after_a_while(self):
+        srv, port = self.offering(['mlkem768x25519-sha256', 'sntrup761x25519-sha512', 'kex-strict-s-v00@openssh.com'])
+        real, asked = pqpolicy.probe, []
+
+        def counted(*a, **k):
+            asked.append(a)
+            return real(*a, **k)
+        with srv, port, mock.patch.dict(os.environ, {'STORAGEFORGE_TUNNEL_KEYS': '/run/sf-tunnel-keys'}), mock.patch.object(pqpolicy, 'probe', counted):
+            r = self.tunnel()
+            self.assertEqual(r['status'], 'hybrid')
+            self.assertIn('The running tunnel offers mlkem768x25519-sha256, sntrup761x25519-sha512.', r['detail'])
+            self.assertEqual(self.tunnel()['detail'], r['detail'])
+            self.assertEqual(asked, [('127.0.0.1', srv.port, cryptoinventory.TUNNEL_PROBE_TIMEOUT)], 'kept, not asked again')
+            cryptoinventory._tunnel_seen['at'] -= cryptoinventory.TUNNEL_PROBE_TTL + 1
+            self.tunnel()
+            self.assertEqual(len(asked), 2)
+        self.assertLessEqual(cryptoinventory.TUNNEL_PROBE_TIMEOUT, 2.0)
+
+    def test_a_tunnel_that_cannot_be_read_costs_at_most_the_timeout_and_says_so(self):
+        with mock.patch.object(cryptoinventory, 'TUNNEL_PORT', free_port()), \
+                mock.patch.dict(os.environ, {'STORAGEFORGE_TUNNEL_KEYS': '/run/sf-tunnel-keys'}):
+            r = self.tunnel()
+        self.assertEqual(r['status'], 'hybrid')
+        self.assertIn('The running tunnel could not be read just now', r['detail'])
+        cryptoinventory._tunnel_seen.update(at=None)
+        with FakeServer(b'SSH-2.0-', hold=0.8) as srv, mock.patch.object(cryptoinventory, 'TUNNEL_PORT', srv.port), \
+                mock.patch.object(cryptoinventory, 'TUNNEL_PROBE_TIMEOUT', 0.3), \
+                mock.patch.dict(os.environ, {'STORAGEFORGE_TUNNEL_KEYS': '/run/sf-tunnel-keys'}):
+            started = time.monotonic()
+            r = self.tunnel()
+            self.assertLess(time.monotonic() - started, 0.7)
+        self.assertIn('timed out', r['detail'])
 
 
 if __name__ == '__main__':

@@ -362,17 +362,49 @@ def _ssh(conn, seen=None) -> list[dict]:
     return out
 
 
+TUNNEL_PORT = 2222            # docker/tunnel/sshd_config's Port: the tunnel shares the server's network, so it is on this loopback
+TUNNEL_PROBE_TIMEOUT = 2.0    # the inventory waits no longer than this for it
+TUNNEL_PROBE_TTL = 300        # seconds an answer is kept, so reading the inventory again costs nothing
+TUNNEL_REBUILD = ('Rebuild the tunnel image from this release and recreate it, with its overlay and every other one you use: '
+                  'docker compose -f docker-compose.yml -f docker-compose.remote.yml up -d --build')
+_tunnel_seen: dict = {'at': None, 'got': None}
+
+
+def _tunnel_offer() -> dict | None:
+    """What the running tunnel sshd offers (pqpolicy.probe of 127.0.0.1:TUNNEL_PORT), kept TUNNEL_PROBE_TTL seconds; None when the
+    tunnel is not in use here (no STORAGEFORGE_TUNNEL_KEYS: the stack runs without docker-compose.remote.yml)."""
+    from . import pqpolicy
+    if not os.environ.get('STORAGEFORGE_TUNNEL_KEYS'):
+        return None
+    now = time.monotonic()
+    if _tunnel_seen['at'] is None or now - _tunnel_seen['at'] > TUNNEL_PROBE_TTL:
+        _tunnel_seen.update(at=now, got=pqpolicy.probe('127.0.0.1', TUNNEL_PORT, TUNNEL_PROBE_TIMEOUT))
+    return _tunnel_seen['got']
+
+
 def _remote_tunnel(conn) -> list[dict]:
-    """The remote nodes' tunnel: its sshd takes post-quantum key exchange only, and a node installed before that is listed."""
+    """The remote nodes' tunnel: its sshd takes post-quantum key exchange only, and a node installed before that is listed. Where the
+    tunnel is in use, what the running sshd offers is read too: an image built before its KexAlgorithms line still takes classical
+    key exchange from every node."""
     from . import pqpolicy, remotes
     try:
         nodes = conn.dicts('SELECT node_id AS id, name, expires_at, adopted_at, script_version FROM remote_nodes WHERE revoked_at IS NULL ORDER BY node_id')
     except Exception:
         nodes = []
     old = [(n, why) for n in nodes if (why := remotes.reinstall(n))]
-    out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid',
-               f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
-               f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')]
+    said = (f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
+            f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')
+    got = _tunnel_offer()
+    classical = [k for k in (got or {}).get('offered') or [] if k not in pqpolicy.PQ_KEX and not pqpolicy.PSEUDO_KEX.match(k)]
+    if got and classical:
+        out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ('classical too: ' if got['pq'] else 'classical only: ') + ', '.join(classical[:4]),
+                   'needs-action', f'The running tunnel sshd offers {", ".join(got["offered"][:8])}: its image was built before the tunnel took '
+                   f'post-quantum key exchange only, so every remote node may still reach it with classical key exchange. {len(nodes)} remote '
+                   f'node(s), {len(old)} installed with a script from before that.', TUNNEL_REBUILD)]
+    else:
+        seen = ('' if got is None else f' The running tunnel offers {", ".join(got["pq"])}.' if got['pq'] and not got['error'] else
+                f' The running tunnel could not be read just now ({got["error"] or "it offered no key exchange"}): this is what its image is built to take.')
+        out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid', said + seen)]
     for n, why in old:
         out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
                        'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
