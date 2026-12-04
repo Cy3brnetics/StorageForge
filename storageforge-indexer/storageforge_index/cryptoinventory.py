@@ -35,6 +35,11 @@ AGENT_RELEASE_SIGNERS = Path(__file__).resolve().parent.parent / 'agent' / 'rele
 AGENT_RELEASE_NAMESPACES = ('storageforge-plugin', 'storageforge-agent-image')
 RELEASE_KEY_ACTION = ('Make an ML-DSA-87 release key (python -m storageforge_index.pqsign keygen --out release.mldsa87), add the line it '
                       'prints to {where} beside the ssh-ed25519 line, and sign again with both keys')
+# The enclave image is signed by CI, which stops once allowed_signers names an mldsa87 key it was given no seed for: the seed first.
+RELEASE_KEY_ACTION_CI = ('Make an ML-DSA-87 release key (python -m storageforge_index.pqsign keygen --out release.mldsa87), add its seed '
+                         'to CI\'s secrets in both forges (STORAGEFORGE_RELEASE_MLDSA_KEY), then the line it prints to {where} beside the '
+                         'ssh-ed25519 line, and sign again with both keys: until CI has the seed, the images it publishes carry Ed25519 '
+                         'alone, which a server that pinned the line refuses')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange StorageForge allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
@@ -153,10 +158,10 @@ def _signing_key(conn, id: str, item: str, name: str, setup: str) -> dict:
     return row(id, 'Signatures', item, mech, 'hybrid', 'Not made yet: both keys are made together the first time they are needed.')
 
 
-def _release(id: str, item: str, text: str | None, namespaces, where: str, missing: str) -> dict:
+def _release(id: str, item: str, text: str | None, namespaces, where: str, missing: str, action: str | None = None) -> dict:
     from . import pqsign
     mech = 'Ed25519 (SSHSIG) + ML-DSA-87 where an mldsa87 line is there'
-    action = RELEASE_KEY_ACTION.format(where=where)
+    action = (action or RELEASE_KEY_ACTION).format(where=where)
     if text is None:
         return row(id, 'Signatures', item, mech, 'needs-action', missing, action)
     try:
@@ -234,7 +239,8 @@ def _signatures(conn) -> list[dict]:
         enclave_text = None
     out.append(_release('release-signers-enclave', 'Key enclave image: release signers', enclave_text, (enclave_vm.SIGN_NAMESPACE,),
                         f'the {enclave_vm.SIGNERS_ENV} file (enclave/image/allowed_signers)',
-                        f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.'))
+                        f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.',
+                        RELEASE_KEY_ACTION_CI))
     out += _scan_signing(conn)
     ops = int(_scalar(conn, 'SELECT count(*) FROM toolbox_signers', default=0))
     out.append(row('toolbox-operator-signers', 'Signatures', 'Toolbox: operator-signed catalog entries', 'SSHSIG (an operator\'s SSH key)', 'classical-no-pq',

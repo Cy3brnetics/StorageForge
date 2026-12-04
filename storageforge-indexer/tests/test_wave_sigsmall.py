@@ -367,5 +367,108 @@ class OldEnclaveImage(unittest.TestCase):
         self.assertIn(self.enclave.OLD_IMAGE, got['detail'])
 
 
+
+@unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
+class CiSigning(unittest.TestCase):
+    """pm-inventory-9: the "Signed with the release key" step of both CI workflows signs the enclave image with the ML-DSA-87 half
+    too when it is given STORAGEFORGE_RELEASE_MLDSA_KEY, and stops with a clear message when allowed_signers names an mldsa87 key and
+    it is not. The step's own script is run, as the runner runs it (bash -eo pipefail), in a copy of the tree with its /tmp paths
+    moved into a folder of this test, beside a python that takes pip install for done."""
+
+    def setUp(self):
+        import yaml
+        self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        scripts = []
+        for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+            steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
+            step, = [st for st in steps if st.get('name') == 'Signed with the release key']
+            scripts.append((step['env'], step['run']))
+        self.assertEqual(scripts[0], scripts[1], 'both forges sign the same way')
+        self.env_names, run = scripts[0]
+        self.work = self.tmp / 'tmp'
+        self.work.mkdir()
+        self.script = run.replace('/tmp/', f'{self.work}/')
+        self.tree = self.tmp / 'tree'
+        (self.tree / 'enclave' / 'image').mkdir(parents=True)
+        shutil.copy(ROOT / 'enclave' / 'image' / 'sign.sh', self.tree / 'enclave' / 'image' / 'sign.sh')
+        (self.tree / 'storageforge_index').symlink_to(ROOT / 'storageforge_index')
+        shim = self.tmp / 'bin'
+        shim.mkdir()
+        for name in ('python', 'python3'):
+            (shim / name).write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "-m pip install" ] && exit 0\nexec {sys.executable} "$@"\n')
+            (shim / name).chmod(0o755)
+        self.path = f'{shim}:{os.environ["PATH"]}'
+        for out in ('enclave-a', 'enclave-arm64'):
+            d = self.work / out
+            d.mkdir()
+            (d / 'vmlinux').write_text(f'a kernel for {out}')
+            (d / 'SHA256SUMS').write_text(subprocess.run(['sha256sum', 'vmlinux'], cwd=d, capture_output=True, text=True).stdout)
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', str(self.tmp / 'release')], check=True)
+        self.release_key = (self.tmp / 'release').read_text()
+        self.ed_line = 'storageforge namespaces="storageforge-enclave" ' + ' '.join((self.tmp / 'release.pub').read_text().split()[:2])
+        self.seed_text = pqsign.SEED_HEADER + ' ' + base64.b64encode(b'\x09' * 32).decode()
+        self.pq_line = pqsign.signer_line('storageforge', 'storageforge-enclave', pqsign.LocalSigner.from_seed(b'\x09' * 32).public)
+
+    def step(self, signers: str | None = None, **secrets):
+        if signers is not None:
+            (self.tree / 'enclave' / 'image' / 'allowed_signers').write_text(signers)
+        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RELEASE_KEY': secrets.get('key', ''), 'RELEASE_MLDSA_KEY': secrets.get('mldsa', '')}
+        p = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', self.script], cwd=self.tree, env=env,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(sorted(x.name for x in self.work.iterdir()), ['enclave-a', 'enclave-arm64'], 'no key is left behind')
+        self.assertNotIn(self.seed_text.split()[1], p.stdout + p.stderr, 'the seed is never printed')
+        return p
+
+    def sig(self, out='enclave-a') -> str:
+        return (self.work / out / 'SHA256SUMS.sig').read_text()
+
+    def test_it_reads_the_mldsa_secret(self):
+        self.assertEqual(self.env_names, {'RELEASE_KEY': '${{ secrets.STORAGEFORGE_RELEASE_KEY }}',
+                                          'RELEASE_MLDSA_KEY': '${{ secrets.STORAGEFORGE_RELEASE_MLDSA_KEY }}'})
+
+    def test_no_key_signs_nothing(self):
+        p = self.step()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('not signed', p.stdout)
+        self.assertFalse((self.work / 'enclave-a' / 'SHA256SUMS.sig').exists())
+
+    def test_ed25519_alone_where_no_mldsa87_line_is_pinned(self):
+        p = self.step(f'{self.ed_line}\n', key=self.release_key)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn(pqsign.BEGIN, self.sig())
+
+    def test_both_halves_with_the_mldsa_secret_and_the_verify_takes_them(self):
+        p = self.step(f'{self.ed_line}\n{self.pq_line}\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for out in ('enclave-a', 'enclave-arm64'):
+            self.assertIn(pqsign.BEGIN, self.sig(out))
+            data = (self.work / out / 'SHA256SUMS').read_bytes()
+            self.assertEqual(pqsign.verify_mldsa(data, self.sig(out), f'{self.ed_line}\n{self.pq_line}\n', 'storageforge-enclave'), 'storageforge')
+        self.assertIn('signed by storageforge, and every file is the one that was signed', p.stdout)
+
+    def test_an_mldsa87_line_without_the_secret_stops_with_what_to_do(self):
+        p = self.step(f'{self.ed_line}\n{self.pq_line}\n', key=self.release_key)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('no STORAGEFORGE_RELEASE_MLDSA_KEY', p.stdout)
+        self.assertIn('in both forges', p.stdout)
+        self.assertFalse((self.work / 'enclave-a' / 'SHA256SUMS.sig').exists(), 'nothing is signed')
+        # a comment that names mldsa87 is not such a line
+        p = self.step(f'# the mldsa87 line goes here once CI has its seed\n{self.ed_line}\n', key=self.release_key)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_the_inventory_says_to_give_ci_the_seed_first(self):
+        from storageforge_index import cryptoinventory
+        _, conn = migrated(self, self.tmp)
+        signers = self.tmp / 'allowed_signers'
+        signers.write_text(f'{self.ed_line}\n')
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_ENCLAVE_SIGNERS': str(signers), 'STORAGEFORGE_ENCLAVE': ''}):
+            row = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(conn))}['release-signers-enclave']
+        self.assertEqual(row['status'], 'needs-action')
+        self.assertIn('pqsign keygen', row['action'])
+        self.assertIn('STORAGEFORGE_RELEASE_MLDSA_KEY', row['action'])
+        self.assertLess(row['action'].index('STORAGEFORGE_RELEASE_MLDSA_KEY'), row['action'].index('enclave/image/allowed_signers'))
+
+
 if __name__ == '__main__':
     unittest.main()
