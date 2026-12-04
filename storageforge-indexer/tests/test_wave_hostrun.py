@@ -156,6 +156,22 @@ class Recording(Jobs):
         self.assertIn(['host', 'old', None], [d for x in pqallow.recorded(self.conn) if x['host'] == 'nas' for d in x['destinations']],
                       'the later end (none) is kept')
 
+    def test_the_handed_out_sentence_never_says_it_allows_a_destination_it_does_not(self):
+        for h in ('old', 'pc'):
+            pqpolicy.grant(self.conn, 'host', h, 'appliance with OpenSSH 8.4', 'gabe')
+        tid = tasks.save_task(self.conn, {**NIGHTLY, 'name': 'Two', 'blocks': NIGHTLY['blocks'] + [
+            {'type': 'rsync', 'params': {'src_host': 'root@pc', 'src': '/srv/c', 'dst': '/mnt/d'}}]}, 'test')
+        run_items(tasks.deploy_items(self.db, self.conn, tasks.get_task(self.conn, tid), 'apply', 'test'))
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual(run_cli(self.db, 'tasks', 'script', str(tid))[0], 0)       # it allows pc alone, and merges that
+        r, = pqallow.recorded(self.conn)
+        self.assertTrue(r['handed_out_at'])
+        g, = pqallow.by_destination(self.conn)
+        self.assertEqual(g['destination'], 'old')
+        text = pqallow.say(g)[1]
+        self.assertNotIn('allows it', text)
+        self.assertIn(f'was handed out on {time.strftime("%Y-%m-%d", time.gmtime())}: if it was installed by hand there', text)
+
     def test_an_install_that_left_steps_only_adds(self):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
         task = self.task()

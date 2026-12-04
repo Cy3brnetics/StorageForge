@@ -236,9 +236,11 @@ def say(g: dict) -> tuple[str, str]:
     dest = 'every host (the prefer policy)' if g['destination'] == '*' else g['destination']
     what = ', '.join(f'{KINDS.get(a["kind"], a["kind"])} {a["item"]}' for a in g['artifacts'][:6]) + (' …' if n > 6 else '')
     title = f'{n} installed script{"s" if n != 1 else ""} on {g["host"]} still allow{"" if n != 1 else "s"} classical key exchange to {dest}: plan {"them" if n != 1 else "it"} again'
+    # handed_out_at is the record's, not this destination's: a handed-out script may have added only another one, so the text says when
+    # one was handed out, never that it allows this destination
     handed = [a for a in g['artifacts'] if a.get('handed_out_at')]
-    told = ''.join(f' A script of {KINDS.get(a["kind"], a["kind"])} {a["item"]} handed out on {_day(a["handed_out_at"])} allows it; if it was '
-                   'installed by hand, run its new script there, then acknowledge.' for a in handed[:3])
+    told = ''.join(f' A script of {KINDS.get(a["kind"], a["kind"])} {a["item"]} was handed out on {_day(a["handed_out_at"])}: if it was '
+                   'installed by hand there, run its new script there, then acknowledge.' for a in handed[:3])
     return title, (f'{what}. The allowance they were written with is gone (the exception was removed or shortened, or the policy is strict '
                    'again), and a host learns that only from a new plan: deploy each again.' + told)
 
