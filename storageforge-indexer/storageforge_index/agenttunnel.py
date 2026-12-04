@@ -292,14 +292,14 @@ def initiate(sock, local: bytes, remote: bytes, payload: bytes = b'', ephemeral:
 def respond(sock, local: bytes, admit, answer) -> tuple[Session, bytes]:
     """The receiver's side. admit(static key) is asked as soon as the initiator's static key is known, after one DH and before any
     more work; answer(static key, payload) gives what goes back. OldHandshake for a first message of the one size an agent from
-    before the post-quantum tunnel sent, HandshakeFailed for one too short for this tunnel or that does not open before the key is
-    known, TunnelError for a key not admitted or anything else no honest agent sends."""
+    before the post-quantum tunnel sent, HandshakeFailed for one of any other size too short for this tunnel or that does not open
+    before the key is known, TunnelError for a frame too long, a key not admitted or anything else no honest agent sends."""
     n = struct.unpack('>I', read_exact(sock, 4))[0]
     if not FIRST_LEAST <= n <= FIRST_LEAST + MAX_HANDSHAKE_PAYLOAD:
         if n == CLASSICAL_FIRST:
             read_exact(sock, n)     # the whole message, so that a bare length is not taken for an old agent
             raise OldHandshake(f'a first message of {n} bytes, as the classical handshake sent: {OLD_AGENT}')
-        if CLASSICAL_FIRST < n < FIRST_LEAST:
+        if n < FIRST_LEAST:
             raise HandshakeFailed(f'a first message of {n} bytes, too short for the post-quantum tunnel and not what an old agent sent')
         raise TunnelError(f'a frame of {n} bytes is outside what is accepted')
     first = read_exact(sock, n)

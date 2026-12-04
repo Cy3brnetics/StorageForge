@@ -175,12 +175,13 @@ class TunnelRefusals(unittest.TestCase):
     def test_only_the_one_size_old_agents_sent_is_taken_for_an_old_agent(self):
         """Every agent before the post-quantum tunnel sent 96 bytes: Noise_IK_25519 with an empty payload. Nothing else is one."""
         self.assertEqual(t.CLASSICAL_FIRST, 96)
-        for n in (97, 500, 1000, t.FIRST_LEAST - 1):
+        # any other size too short for the new tunnel, shorter than 96 bytes too, is a handshake that failed (the decision for noise-3)
+        for n in (0, 10, 95, 97, 500, 1000, t.FIRST_LEAST - 1):
             with self.assertRaises(t.HandshakeFailed, msg=n) as cm:
                 self.respond(os.urandom(n))
             self.assertNotIsInstance(cm.exception, t.OldHandshake, n)
             self.assertIn('not what an old agent sent', str(cm.exception))
-        for n in (0, 10, 95, t.FIRST_LEAST + t.MAX_HANDSHAKE_PAYLOAD + 1):
+        for n in (t.FIRST_LEAST + t.MAX_HANDSHAKE_PAYLOAD + 1, 1 << 20):     # a frame too long is no handshake at all
             with self.assertRaises(t.TunnelError, msg=n) as cm:
                 self.respond(raw=struct.pack('>I', n) + bytes(min(n, 100)))
             self.assertNotIsInstance(cm.exception, t.HandshakeFailed, n)
@@ -261,6 +262,13 @@ class ReceiverRecords(test_agent_receiver.Base):
             t.initiate(sock, t.x25519_of_seed(a.seed), t.public_of(os.urandom(32)))     # pinned another receiver key
         detail = self.flushed('handshake-failed')[0][2]
         self.assertIn('a wrong key, or an agent from before the post-quantum tunnel, which must be upgraded', detail)
+
+    def test_a_first_message_shorter_than_an_old_agents_is_a_handshake_that_failed(self):
+        test_agent_receiver.Agent(self, 'nas')
+        self.raw(os.urandom(40))
+        detail = self.flushed('handshake-failed')[0][2]
+        self.assertIn('from 127.0.0.1', detail)
+        self.assertEqual(self.events('old-tunnel'), [], 'never taken for an old agent')
 
     def test_a_session_records_the_post_quantum_tunnel_and_the_web_app_reads_it(self):
         a = test_agent_receiver.Agent(self, 'nas')
