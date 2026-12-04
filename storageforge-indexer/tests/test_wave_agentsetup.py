@@ -1019,6 +1019,23 @@ class Routes(trust.Routes):
         self.assertEqual(adopt.call_args.args[1:3], ('nas', 'storageforge-agent-adopt x'))
         self.assertEqual(self.started, [])
 
+    def test_the_setup_download_of_an_enrolled_host_signs_again_and_says_so_in_the_audit_log(self):
+        """GET setup of an enrolled monitoring-only host carries the manifest it runs signed again: a signature on every download."""
+        self.conn.execute("UPDATE agents SET mode = 'monitoring' WHERE host = 'nas'")
+        with vault.Vault(self.db, self.conn, trust.SECRET).unlock() as v:
+            sfagent.ensure_keys(v)
+            sfagent.ensure_pq_key(v)
+        with mock.patch.object(sfagent, 'resigned_in_force', return_value={'sha': 'a' * 64, 'counter': 7, 'signature': 'SIGNED AGAIN'}):
+            got = self.client('keeper').get('/api/agents/nas/setup')
+        self.assertEqual(got.status_code, 200, got.get_json())
+        self.assertIn('SIGNED AGAIN', got.get_json()['script'])
+        rows = self.conn.all("SELECT actor, outcome, target_host, detail_json FROM audit_log WHERE action = 'agent.manifest-resign'")
+        self.assertEqual([(a, o, t, json.loads(d)) for a, o, t, d in rows], [('web:keeper', 'ok', 'nas', {'how': 'setup-download', 'sha256': 'a' * 64, 'counter': 7})])
+        with mock.patch.object(sfagent, 'resigned_in_force', return_value=None):
+            self.assertEqual(self.client('keeper').get('/api/agents/nas/setup').status_code, 200)
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM audit_log WHERE action = 'agent.manifest-resign'"), 1, 'nothing signed, nothing to say')
+        self.assertEqual(self.client('viewer').get('/api/agents/nas/setup').status_code, 403)
+
     def test_the_plugins_answer_keeps_the_apply_warning_beside_the_files_note(self):
         with mock.patch.object(sfagent, 'apply', return_value={'host': 'nas', 'state': 'running', 'mldsa': 'old-agentctl', 'warning': 'set the agent up again'}):
             release = self.tmp / 'release' / 'x86_64'
@@ -1138,6 +1155,15 @@ class Page(unittest.TestCase):
         self.assertEqual([(r['path'], r['body']) for r in posts], [('/api/agents/mon/setup-again', {'line': 'storageforge-agent-adopt l'})])
         self.assertIn('both ways', got['notes'][-1]['msg'])
 
+    def test_a_start_with_no_manifest_says_to_save_plugins_as_an_error(self):
+        a = test_wave_agent.agent('nas', 'stopped', mldsa_key='SHA256:x')
+        said = 'the agent on nas has no manifest, so it runs nothing until its Plugins are saved: save its Plugins'
+        routes = {'GET /api/agents': test_wave_agent.listing(a), 'POST /api/agents/nas/start': {'body': {'host': 'nas', 'state': 'running', 'warning': said}}}
+        script = "await loadAgents(); await T.click(T.hostButtons('nas').find((b) => b.textContent === 'Start')); for (let i = 0; i < 20 && !T.out.notes.length; i++) await T.settle();"
+        got = test_wave_agent.run_page(self, script, routes)
+        self.assertEqual(got['notes'][-1]['kind'], 'error', got['notes'])
+        self.assertIn('runs nothing until its Plugins are saved', got['notes'][-1]['msg'])
+
     def test_saving_plugins_that_pinned_nothing_is_no_plain_success(self):
         a = test_wave_agent.agent('nas', 'running', mldsa_key='SHA256:x')
         routes = {'GET /api/agents': {'body': {'agents': [a], 'plugins': [{'name': 'heartbeat', 'note': 'beats', 'needs': {}}]}},
@@ -1182,6 +1208,19 @@ class Commands(trust.Base):
         self.assertEqual((code, 'warning: start it' in err), (1, True))
         code, _out, err = self.run_cli('setup-again', 'nas', '--line', 'x')
         self.assertEqual((code, 'no line to give' in err), (2, True))
+        aside = {'outcome': 'set-aside', 'sha256': 'b' * 64, 'counter': 5}
+        with mock.patch.object(sfagent, 'setup_again', return_value={'host': 'nas', 'state': 'running', 'mldsa_key': 'SHA256:pq', 'manifest': aside,
+                                                                    'warning': 'nas ran a manifest this controller holds no copy of'}):
+            code, out, err = self.run_cli('setup-again', 'nas')
+        self.assertEqual(code, 1)
+        self.assertIn(f'the manifest on the host: set-aside {"b" * 64} (counter 5)', out)
+        self.assertIn('warning: nas ran a manifest', err)
+
+    def test_a_start_with_no_manifest_says_so(self):
+        with mock.patch.object(sfagent, 'lifecycle', return_value={'host': 'nas', 'state': 'running', 'warning': 'it runs nothing until its Plugins are saved'}):
+            code, out, err = self.run_cli('start', 'nas')
+        self.assertEqual((code, out.strip()), (0, 'nas: running'))
+        self.assertIn('warning: it runs nothing until its Plugins are saved', err)
 
     def test_a_monitoring_only_host_takes_its_line(self):
         self.conn.execute("UPDATE agents SET mode = 'monitoring' WHERE host = 'nas'")

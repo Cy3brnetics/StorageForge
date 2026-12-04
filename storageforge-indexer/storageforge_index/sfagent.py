@@ -25,7 +25,10 @@ An apply never replaces storageforge-agentctl: only the setup does. A host set u
 storageforge-agentctl of then, which checks Ed25519 alone and reports no ML-DSA-87 key, so apply refuses it (old_agentctl) and the
 action is setup_again: the setup run again in place through deploy access (or by hand on a monitoring-only host, then
 agentmonitor.adopt_again with the line it printed), which installs the new program and pins the controller's twin, then the agent's
-plugins applied again, which pins the agent's key. The agent keeps its identity throughout.
+plugins applied again, which pins the agent's key. The agent keeps its identity throughout. As the setup pins the twin it decides about
+the manifest on the host by its digest, so that nothing there stands behind signers that refuse it: this controller's own copy is
+signed again (in_force_copy, resigned_in_force), anything else is set aside and the agent runs nothing until a manifest is applied,
+and the controller follows what it says (setup_outcome, adopt_outcome, finish_setup_again).
 
 What is built here is the lifecycle, enrollment, and what the tunnel needs from the web app's side: `apply` names the receiver the
 agent dials (its address and its key, which the host pins) in the signed request, and leaves the signed manifest and the signed
@@ -1285,7 +1288,7 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
         conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': name})
         _save(conn, name, actor, manifest_sha=None)
         if outcome['counter']:
-            # apply raises the counter for every manifest it signs, taken or not, so the one set aside is below it already; a counter
+            # apply raises the counter for every manifest it signs, taken or not, so the one set aside is at or below it already; a counter
             # brought back (the controller's database restored from before) is raised past it, or the host would refuse every apply
             conn.execute('UPDATE agents SET counter = :c WHERE host = :h AND counter < :c', {'c': outcome['counter'], 'h': name})
         aside = _aside(name, outcome, held_sha)
@@ -1310,7 +1313,8 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
                              f'applied again: {exc}. Save its Plugins to apply them', exc.code, outcome) from None
         if aside:
             # the apply replaced it, with the plugins on record here, which need not be the ones the manifest set aside named
-            applied = applied | {'warning': '; '.join(w for w in (f'{aside}; applying its plugins again put manifest {applied["counter"]} in its place, '
+            where = 'in its place' if outcome['outcome'] == 'set-aside' else 'in place'
+            applied = applied | {'warning': '; '.join(w for w in (f'{aside}; applying its plugins again put manifest {applied["counter"]} {where}, '
                                                                   f'with the plugins this controller held on record ({", ".join(before) or "none"}): '
                                                                   'look at its Plugins', applied.get('warning')) if w)}
     warnings = [w for w in (applied.get('warning'), f'the release has no plugin {", ".join(gone)} any more: it was left out' if gone else None) if w]
