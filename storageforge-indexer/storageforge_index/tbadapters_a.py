@@ -79,14 +79,17 @@ def read_access(lines: list[str]) -> dict:
             m = SA.fullmatch(f[1])
             if m:
                 (out['child'] if m[1] else out['ike']).append({'name': m[2], 'id': digits.read(m[3], digits.COUNT), 'state': m[4]})
-        elif f[0] == 'hs' and len(f) == 3 and digits.COUNT.fullmatch(f[1].strip()) and digits.COUNT.fullmatch(f[2].strip()):
-            out['headscale'] = {'online': int(f[1]), 'nodes': int(f[2])}
+        elif f[0] == 'hs' and len(f) == 3:
+            # the number is the text matched: strip() takes U+001F off, which int() refuses
+            online, nodes = digits.read(f[1].strip(), digits.COUNT), digits.read(f[2].strip(), digits.COUNT)
+            if online is not None and nodes is not None:
+                out['headscale'] = {'online': online, 'nodes': nodes}
         elif f[0] == 'zt' and len(f) == 2:
             m = re.fullmatch(r'200 info ([0-9a-f]{10}) (\d+\.\d+\.\d+) (ONLINE|OFFLINE|TUNNELED)', f[1].strip())
             if m:
                 out['zerotier'] = {'address': m[1], 'version': m[2], 'state': m[3]}
         elif f[0] == 'ca' and len(f) == 3 and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', f[1]) and digits.COUNT.fullmatch(f[2].strip()):
-            out['sshca'] = {'fingerprint': f[1], 'users': int(f[2])}
+            out['sshca'] = {'fingerprint': f[1], 'users': int(f[2].strip())}
     return out
 
 

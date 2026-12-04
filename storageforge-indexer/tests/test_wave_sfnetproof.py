@@ -560,6 +560,25 @@ class ScanDigits(unittest.TestCase):
         self.assertEqual(tb['api']['prometheus'], {'up': 0, 'down': 3, 'unknown': 0})
         self.assertEqual([(t['name'], t['compared'], t['differ'], t['absent']) for t in tb['c']['restore_tests']], [('nightly', 0, 0, 3)])
 
+    def test_a_count_with_a_character_strip_removes(self):
+        # U+001F is taken off by str.strip() and refused by int(), and splitlines() keeps it in the line: the number read is the text
+        # the bound matched (as CrowdSec, fail2ban and Suricata read theirs), so the scan is recorded with those counts and sizes, and
+        # the storage beside them stays as it was
+        sections = {
+            'tools': ['pvesm'],
+            'proxmox_node': ['s\tlocal\tdir\tactive\t\x1f1000\t10', 's\tbig\tdir\tactive\t2000\t20\x1f', 's\tfast\tdir\tactive\t3000\t30',
+                             f's\tvast\tdir\tactive\t\x1f{"9" * 5000}\t1'],
+            'tb_access': ['hs\t\x1f5\t3', f'ca\tSHA256:{"A" * 43}\t2\x1f'],
+        }
+        m = self.measure(''.join(f'@@{k}\n' + '\n'.join(v) + '\n' for k, v in sections.items()) + '@@end\n')
+        self.assertEqual(m['toolbox']['access_a']['headscale'], {'online': 5, 'nodes': 3})
+        self.assertEqual(m['toolbox']['access_a']['sshca']['users'], 2)
+        self.assertEqual({s['name']: (s['total_kib'], s['used_kib']) for s in m['proxmox_node']['storages']},
+                         {'local': (1000, 10), 'big': (2000, 20), 'fast': (3000, 30), 'vast': (None, 1)})
+        # one count past its bound, with the same character, leaves the Headscale line out
+        m = self.measure(f'@@tb_access\nhs\t5\t\x1f{"9" * 5000}\n@@end\n')
+        self.assertNotIn('headscale', m['toolbox']['access_a'])
+
     def test_nft_ports_written_as_text(self):
         # nft's JSON gives a range's ends as numbers; one given as text that is not a bounded port makes that rule's ports unknown
         def rule(handle, right):

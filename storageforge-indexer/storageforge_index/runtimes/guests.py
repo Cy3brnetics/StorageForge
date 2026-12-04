@@ -40,7 +40,7 @@ def parse_domain(text: str | None) -> dict | None:
     mib = None
     if mem is not None and digits.SIZE.fullmatch((mem.text or '').strip()):
         unit = (mem.get('unit') or 'KiB').lower()
-        mib = int(mem.text) * {'b': 1 / 1048576, 'kib': 1 / 1024, 'k': 1 / 1024, 'mib': 1, 'm': 1, 'gib': 1024, 'g': 1024}.get(unit, 1 / 1024)
+        mib = int(mem.text.strip()) * {'b': 1 / 1048576, 'kib': 1 / 1024, 'k': 1 / 1024, 'mib': 1, 'm': 1, 'gib': 1024, 'g': 1024}.get(unit, 1 / 1024)
     disks = []
     for d in root.findall('./devices/disk'):
         src = d.find('source')
