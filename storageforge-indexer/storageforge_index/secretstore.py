@@ -76,7 +76,7 @@ def kinds() -> list[dict]:
 
 def length_of(kind: str, length) -> int:
     if kind not in KINDS:
-        raise SecretError(f'kind is one of {", ".join(KINDS)}')
+        raise SecretError(f'kind is one of {", ".join(k["kind"] for k in kinds())}')
     _, _, default, lo, hi = KINDS[kind]
     if length in (None, ''):
         return default
@@ -134,11 +134,16 @@ def listing(conn) -> list[dict]:
     return out
 
 
-def make(v, conn, name: str, kind: str, length=None, policy: dict | None = None) -> tuple[dict, str]:
+def make(v, conn, name: str, kind: str, length=None, policy: dict | None = None, internal: bool = False) -> tuple[dict, str]:
     """A new secret: (what is stored about it, the value). The value goes back to whoever asked, once, and is not kept anywhere
-    but the vault. A name in use is refused: an existing secret changes by rotation, which knows where it was sent."""
+    but the vault. A name in use is refused: an existing secret changes by rotation, which knows where it was sent. internal: the
+    caller is one of the paths that give a peer or a pair its preshared key, the only ones that may make a WG_PSK."""
     if not NAME.fullmatch(name or ''):
         raise SecretError('a secret name is letters, digits, dot, dash and underscore, up to 64, starting with a letter or digit')
+    if kind == WG_PSK and not internal:
+        # one made here would be held to a peer that does not exist: never rotated, never given a new value
+        raise SecretError(f'a WireGuard preshared key is made with its peer (Toolbox, WireGuard, Add a peer, or WinBox, New WireGuard Peer for a device) '
+                          f'or its StorageForge network pair, not on its own: kind is one of {", ".join(k["kind"] for k in kinds())}')
     n = length_of(kind, length)
     if conn.scalar('SELECT COUNT(*) FROM device_credentials WHERE name = :n', {'n': name}):
         raise SecretError(f'there is already a secret or device credential named {name}: rotate it, or remove it first')

@@ -228,13 +228,20 @@ class Transport:
     def env(self) -> dict:
         return child_env()
 
-    def run(self, script: str, timeout: int = 120) -> str:
+    def run(self, script: str, timeout: int = 120, stdin: str | bytes | None = None) -> str:
+        """stdin: what the command reads on its standard input, written by a thread of its own: the way for anything that must stay off
+        every command line. Without it the command reads nothing."""
         sig = None if self.local else self.signing
         if sig:
             nonce = sig.nonce()
             script = sig.wrap(script, nonce)
-        proc = subprocess.Popen(self.argv(script), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                stdin=subprocess.DEVNULL, env=self.env())
+        argv = self.argv(script)
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, env=self.env())
+        feed = None
+        if stdin is not None:
+            feed = threading.Thread(target=_feed, args=(proc.stdin, stdin.encode() if isinstance(stdin, str) else stdin), daemon=True)
+            feed.start()
         expired = threading.Event()
         timer = threading.Timer(timeout, lambda: (expired.set(), proc.kill()))
         timer.start()
@@ -245,13 +252,15 @@ class Transport:
         finally:
             timer.cancel()
             err.join(5)
+            if feed:
+                feed.join(5)
             proc.stdout.close()
             proc.stderr.close()
             if proc.poll() is None:
                 proc.kill()
             proc.wait()           # a run that failed on the way (output over its cap) leaves no zombie
         if expired.is_set():
-            raise subprocess.TimeoutExpired(self.argv(script), timeout)
+            raise subprocess.TimeoutExpired(argv, timeout)
         if rc == 255 and not self.local:
             said = " ".join(err.tail).strip()
             from . import pqpolicy             # a refusal over key exchange says what to do, and the host's offer is recorded
@@ -283,6 +292,20 @@ class Transport:
             subprocess.run(self._base() + ['-O', 'exit', self.target], capture_output=True, env=child_env())
             shutil.rmtree(self._ctl_dir, ignore_errors=True)
             self._ctl_dir = None
+
+
+def _feed(pipe, data: bytes) -> None:
+    """Writes data to a child's stdin and closes it, so the child sees its end. A child that ends without reading it all is
+    no error here: its exit status and its output say what happened."""
+    try:
+        pipe.write(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 class StderrTail(threading.Thread):

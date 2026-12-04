@@ -1535,7 +1535,7 @@ class Devices(unittest.TestCase):
             self.assertIn('StrictHostKeyChecking=yes', argv)
             self.assertNotIn('BatchMode=yes', argv)
             self.assertNotIn('hunter2', ' '.join(argv))
-            self.assertEqual(argv[-1], '/ip/address/print')
+            self.assertEqual(argv[-1], 'u@h', 'the command goes in an ssh_config file run() writes, never on the command line')
             with mock.patch('storageforge_index.keyinstall.askpass_path', return_value='/x'):
                 self.assertEqual(t.env()['STORAGEFORGE_ASKPASS_SECRET'], 'hunter2')
         finally:

@@ -611,7 +611,7 @@ def _make_peer_psk(conn: Conn, host: str, values: dict, open_vault) -> dict:
     try:
         with open_vault() as v:
             _, value = secretstore.make(v, conn, wg_psk_name(host, iface, pubkey, n), secretstore.WG_PSK,
-                                        policy={'hosts': [release_name(host)], 'steps': ['wg-peer']})
+                                        policy={'hosts': [release_name(host)], 'steps': ['wg-peer']}, internal=True)
     except (VaultError, secretstore.SecretError) as exc:
         raise ValueError(f'the preshared key could not be made: {exc}') from None
     return {'name': wg_psk_name(host, iface, pubkey, n), 'value': value, 'line': f'PresharedKey = {value}'}, old

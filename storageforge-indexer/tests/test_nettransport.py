@@ -333,11 +333,12 @@ class Legacy(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_a_direct_command_goes_as_it_is(self):
+        # as it is, but never on ssh's command line: run() puts it in an ssh_config file (test_wave_devicesecrets follows it to sshd)
         t = nt.DirectTransport(host='router', user='admin', extra_opts=['ConnectTimeout=3'])
         self.addCleanup(t.close)
         argv = t.argv('/ip/address/print as-value')
-        self.assertEqual(argv[-1], '/ip/address/print as-value')
-        self.assertEqual(argv[-2], 'admin@router')
+        self.assertEqual(argv[-1], 'admin@router')
+        self.assertFalse(any('/ip/address/print' in a for a in argv))
         self.assertIn('-T', argv)
         with self.assertRaises(ValueError):
             t.argv('/ip/address/print\n/system/reset-configuration')
