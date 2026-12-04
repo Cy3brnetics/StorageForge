@@ -817,6 +817,38 @@ def _sshsig_key(text: str) -> tuple[str, str]:
     return kind.decode('ascii', 'replace'), 'SHA256:' + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip('=')
 
 
+def _namespace_allowed(patterns: str, namespace: str) -> bool:
+    """Whether an allowed-signers namespaces="..." list takes namespace, as ssh-keygen reads it (match_pattern_list): comma-separated
+    patterns with * and ?, where a pattern after ! that matches excludes it whatever else matches."""
+    found = False
+    for pattern in patterns.split(','):
+        negated = pattern.startswith('!')
+        rx = re.escape(pattern[1:] if negated else pattern).replace(r'\*', '.*').replace(r'\?', '.')
+        if re.fullmatch(rx, namespace, re.S):
+            if negated:
+                return False
+            found = True
+    return found
+
+
+def _ssh_keys_for(ssh: str, namespace: str) -> set[tuple[str, str]]:
+    """The distinct SSH keys (key type and key) the SSH lines of a signers file allow for namespace: a line with no namespaces option
+    allows every namespace, as in ssh-keygen. A key listed twice, or listed again for another namespace only, is one key or none."""
+    keys = set()
+    for line in ssh.split('\n'):
+        words = re.findall(r'(?:[^\s"]|"[^"]*")+', line)
+        if not words:
+            continue
+        at = _key_type_at(words)
+        if len(words) < at + 2:
+            continue
+        options = words[1] if at == 2 else ''
+        m = re.search(r'(?:^|,)namespaces="([^"]*)"', options, re.I)
+        if m is None or _namespace_allowed(m[1], namespace):
+            keys.add((words[at], words[at + 1]))
+    return keys
+
+
 SSH_KEY_NAMES = {'ssh-ed25519': 'Ed25519', 'sk-ssh-ed25519@openssh.com': 'Ed25519 (security key)'}
 
 
@@ -826,16 +858,19 @@ def _verify_evidence(args) -> int:
     Both halves are required, as every export is signed with both. The fingerprints printed are those of the two keys that made the
     signatures, taken from the signatures themselves: what the auditor compares with keys they trust, since signers carried in the
     same file prove only that it is unchanged since whoever holds those keys signed it. The file comes from another machine, so
-    whatever it holds ends in 'refused', never a traceback; it is read whole, as an export has no size limit."""
+    whatever it holds ends in 'refused', never a traceback; it is read whole, as an export has no size limit. A UTF-8 byte order mark
+    at its start (a Windows editor adds one when it saves the file again) is read past: it is outside the JSON, so the document and
+    its signed bytes are the same with or without it."""
     import json
     with open(args.file, 'rb') as f:
         raw = f.read()
     try:
-        export = json.loads(raw.decode('utf-8'))
+        export = json.loads(raw.decode('utf-8-sig'))
         document, text, signers = (export[k] for k in ('document', 'signature', 'signers'))
         if not all(isinstance(x, str) for x in (document, text, signers)):
             raise TypeError
-    except (ValueError, KeyError, TypeError, AttributeError):
+    # RecursionError: JSON nested deeper than the interpreter's stack, which a hostile file can be.
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print(f'refused: {args.file} is not a StorageForge evidence export (a JSON file with "document", "signature" and "signers")', file=sys.stderr)
         return 1
     if args.signers:
@@ -851,12 +886,12 @@ def _verify_evidence(args) -> int:
             raise PQSignError(f'the signers name no ML-DSA-87 key for {namespace}, and every export is signed with both')
         _, public, _ = decode_block(split(text).pq)
         kind, ed = _sshsig_key(text)
-        carried = sum(1 for line in parse_signers(signers).ssh.split('\n') if line.strip())
+        carried = len(_ssh_keys_for(parse_signers(signers).ssh, namespace))
     except (PQSignError, ValueError) as exc:
         print(f'refused: {exc}', file=sys.stderr)
         return 1
     name = SSH_KEY_NAMES.get(kind, kind)
-    more = f' (the signers carry {carried} SSH keys; this is the one that signed)' if carried > 1 else ''
+    more = f' (the signers carry {carried} SSH keys for {namespace}; this is the one that signed)' if carried > 1 else ''
     print(f'Good "{namespace}" signature for {who}: {name} and ML-DSA-87. Keys: {name} {ed}{more}; ML-DSA-87 {fingerprint(public)}')
     return 0
 

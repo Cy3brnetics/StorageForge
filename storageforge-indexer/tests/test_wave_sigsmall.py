@@ -613,6 +613,17 @@ class EvidenceRecipe(unittest.TestCase):
                 self.assertNotIn('Traceback', p.stderr)
                 self.assertTrue(p.stderr.startswith('refused: '), p.stderr)
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # JSON nested deeper than Python's stack, alone or inside the document: json.loads raises RecursionError, which is refused too.
+        from storageforge_index import secplus
+        path = self.tmp / secplus.EVIDENCE_FILE
+        deep = '[' * 200000 + ']' * 200000
+        for name, body in (('deep nesting', deep), ('deep nesting in the document', f'{{"document":{deep},"signature":"x","signers":"y"}}')):
+            with self.subTest(name):
+                path.write_text(body)
+                p = self.verify_saved()
+                self.assertNotIn('Traceback', p.stderr)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertTrue(p.stderr.startswith('refused: ') and 'is not a StorageForge evidence export' in p.stderr, p.stderr)
         # An extra SSH line whose key is not base64, after the real one: the grammar and ssh-keygen take the file, as pqsign verify
         # does, so it verifies; what is printed is the key that signed, read from the signature, and no line of the signers is decoded.
         with self.subTest('an SSH line whose key is not base64'):
@@ -620,7 +631,43 @@ class EvidenceRecipe(unittest.TestCase):
             self.assertNotIn('Traceback', p.stderr)
             self.assertEqual(p.returncode, 0, p.stderr)
             fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=r['public_key'], capture_output=True, text=True).stdout.split()[1]
-            self.assertIn(f'Ed25519 {fp} (the signers carry 2 SSH keys; this is the one that signed)', p.stdout)
+            self.assertIn(f'Ed25519 {fp} (the signers carry 2 SSH keys for storageforge-evidence; this is the one that signed)', p.stdout)
+
+    def test_a_file_saved_again_with_a_byte_order_mark_verifies(self):
+        # A Windows editor that saves the export again puts a UTF-8 BOM before the JSON: outside the document, so it changes no
+        # signed byte, and the file verifies as it did.
+        from storageforge_index import secplus
+        r = self.export()
+        (self.tmp / secplus.EVIDENCE_FILE).write_bytes(b'\xef\xbb\xbf' + json.dumps(r, indent=1).encode())
+        p = self.verify_saved()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('Ed25519 and ML-DSA-87. Keys: Ed25519 ', p.stdout)
+        self.assertIn(r['mldsa87_fingerprint'], p.stdout)
+
+    def test_the_note_counts_distinct_keys_for_the_evidence_namespace(self):
+        # The note beside the fingerprint counts the SSH keys the signers allow for storageforge-evidence, each once: the same key
+        # listed twice, or listed once more for another namespace only, is still one key, so the genuine signer is named alone.
+        r = self.export()
+        pub, real = r['public_key'], r['signers'].split('\n')[0]
+        other = 'ssh-ed25519 ' + base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'\x07' * 32).decode()
+        cases = (('the same line twice', real + '\n', None),
+                 ('the same key again for another namespace', f'storageforge namespaces="storageforge-deploy" {pub}\n', None),
+                 ('the same key again under another principal', f'auditor namespaces="storageforge-evidence" {pub}\n', None),
+                 ('another key for another namespace only', f'x namespaces="storageforge-deploy,!storageforge-evidence" {other}\n', None),
+                 ('another key that a ! pattern excludes', f'x namespaces="storageforge-*,!storageforge-evidence" {other}\n', None),
+                 ('another key for storageforge-evidence', f'x namespaces="storageforge-evidence" {other}\n', 2),
+                 ('another key a pattern takes', f'x namespaces="storageforge-ev*" {other}\n', 2),
+                 ('another key with no namespaces option (every namespace)', f'x {other}\n', 2))
+        fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=pub, capture_output=True, text=True).stdout.split()[1]
+        for name, extra, count in cases:
+            with self.subTest(name):
+                p = self.verify_saved({**r, 'signers': r['signers'] + extra})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                if count is None:
+                    self.assertIn(f'Ed25519 {fp}; ML-DSA-87 ', p.stdout)
+                    self.assertNotIn('the signers carry', p.stdout)
+                else:
+                    self.assertIn(f'Ed25519 {fp} (the signers carry {count} SSH keys for storageforge-evidence; this is the one that signed)', p.stdout)
 
     def test_the_key_named_is_the_one_that_signed(self):
         # A forged export whose signers list the forger's key beside the real deploy key: the fingerprint printed is the forger's,
@@ -639,7 +686,7 @@ class EvidenceRecipe(unittest.TestCase):
         fp = lambda key: subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=key, capture_output=True, text=True).stdout.split()[1]  # noqa: E731
         self.assertNotIn(fp(r['public_key']), p.stdout)
         self.assertIn(f'Ed25519 {fp(pub)}', p.stdout)
-        self.assertIn('the signers carry 2 SSH keys; this is the one that signed', p.stdout)
+        self.assertIn('the signers carry 2 SSH keys for storageforge-evidence; this is the one that signed', p.stdout)
         self.assertIn(pqsign.fingerprint(forger_pq.public), p.stdout)
         p = self.verify_saved(r)                                    # the genuine export names its one key and says nothing more
         self.assertIn(f'Ed25519 {fp(r["public_key"])};', p.stdout)
