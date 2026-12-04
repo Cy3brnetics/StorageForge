@@ -404,20 +404,23 @@ class SiteGuard(unittest.TestCase):
                        # and what starts ssh with no ssh word: rsync to a host:path with no -e, Borg or restic at an SSH repository (in its
                        # argument or its variable), git at an scp-like host:path or ssh:// URL. A host is a run of name characters and $var
                        # or ${var} pieces: nas, user@nas, "$USER@$H", an f-string's f'{user}@{host}:/dst/' too. An option's value is a word
-                       # that does not start with -, so a run of options splits only one way and a line with no site is read in linear time
+                       # that does not start with -, so a run of options splits only one way and no line takes exponential time (a line
+                       # with many rsync, Borg or git words takes time that grows with the square of its words: each reads to the end)
                        rf"""|\brsync\b(?!.*(?:\s-e\s|--rsh|RSYNC_RSH)).*?\s(?:f?["'])?{HOST}["']?:(?![\s:]|//|$)"""
                        rf"""|\b(?:borg|restic)\b.*?(?:\bsftp:[^\s,'"]|\bssh://|\s(?:f?["'])?{HOST}["']?:/)"""
                        rf"""|\b(?:BORG_REPO|RESTIC_REPOSITORY)(?:=|['"]\]?\s*[:=]\s*f?)["']?(?:sftp:|ssh://|{HOST}:/)"""   # env={'BORG_REPO': ...} too
                        # git: clone takes -u (its --upload-pack) with a value, where push's -u is --set-upstream; remote add's -t and -m
-                       # take one too (a value that does not start with -, so -t -t -t splits one way)
-                       rf"""|\bgit\b[^;|&#]*?\s(?:clone(?:\s+(?:-u\s+[^-\s]\S*|{GITVAL}\s+[^-\s]\S*|-\S+))*"""
+                       # take one too (a value that does not start with -, so -t -t -t splits one way). The words before the subcommand
+                       # take no other git word, which starts its own match, so a git word tries only the subcommands up to the next
+                       rf"""|\bgit\b(?:(?!\bgit\b)[^;|&#])*?\s(?:clone(?:\s+(?:-u\s+[^-\s]\S*|{GITVAL}\s+[^-\s]\S*|-\S+))*"""
                        rf"""|(?:fetch|pull|push|ls-remote|submodule\s+add){GITOPTS}"""
                        rf"""|remote\s+(?:add|set-url)(?:\s+(?:-[tm]\s+[^-\s]\S*|-[-\w=]+))*\s+[^-\s]\S*{GITOPTS}){GITURL}"""
-                       rf"""|\bgit\b[^;|&#]*?\sarchive\s.*?--remote(?:=|\s+)["']?(?:(?:git\+)?ssh://|{HOST}["']?:(?![\s:]|//|$))"""
+                       rf"""|\bgit\b(?:(?!\bgit\b)[^;|&#])*?\sarchive\s.*?--remote(?:=|\s+)["']?(?:(?:git\+)?ssh://|{HOST}["']?:(?![\s:]|//|$))"""
                        # and git as argv: ['git', 'clone', 'nas:/srv/r.git'], its URL the first element after the options (an option's value
-                       # starts with no space and is no quoted option, so the spaces and the elements split one way)
-                       rf"""|['"]git['"]\s*,[^\]\n]*?['"](?:clone|fetch|pull|push|ls-remote)['"]\s*,"""
-                       rf"""(?:\s*['"]{GITVAL}['"]\s*,\s*(?!f?['"]-)[^,\]\s][^,\]]*,|\s*['"]-[^'"]*['"]\s*,)*\s*f?['"](?:(?:git\+)?ssh://|{HOST}:(?![\s:'"]|//))"""
+                       # starts with no space and is no quoted option, an f-string one too, so the spaces and the elements split one way; the
+                       # elements before the subcommand take no other 'git', as in bash)
+                       rf"""|['"]git['"]\s*,(?:(?!['"]git['"])[^\]\n])*?['"](?:clone|fetch|pull|push|ls-remote)['"]\s*,"""
+                       rf"""(?:\s*['"]{GITVAL}['"]\s*,\s*(?!f?['"]-)[^,\]\s][^,\]]*,|\s*f?['"]-[^'"]*['"]\s*,)*\s*f?['"](?:(?:git\+)?ssh://|{HOST}:(?![\s:'"]|//))"""
                        # a quoted ssh as a command word ("ssh" -p 22 "$H"), at the start of a Python string or line of one (\n) too,
                        # or after a word that runs the command (timeout 5, env, nohup); and ssh found by which and run: $(which ssh) "$H"
                        # (time -p, xargs -0, env A=1, timeout -k 2 5, sudo -u x, exec -a x: with their options); a word of prose after it is an argument when a
@@ -578,7 +581,12 @@ class SiteGuard(unittest.TestCase):
                      # exec with an option that takes a value
                      "subprocess.run(['rsync', '-a', src, f'{host}:{dst}'])", "['rsync', '-a', 'src/', f'{user}@{host}:/dst/']",
                      "['borg', 'list', f'{host}:/repo']", 'sudo -u x "ssh" nas', 'exec -a x "ssh" nas', 'sudo -u "$U" -g g "ssh" nas',
-                     'env -u HOME "ssh" nas'):
+                     'env -u HOME "ssh" nas',
+                     # and these, which that missed: git as argv with an f-string option before the URL; and git with another git word
+                     # between it and the subcommand (the guard reads from the last one)
+                     "['git', 'clone', f'--depth={depth}', f'{host}:/r', d]", "['git', 'fetch', '--depth', '1', f'--branch={b}', 'nas:/r']",
+                     "['git', 'clone', '-c', f'-x', 'nas:/r']", 'git -C /srv/git clone nas:/r', "['git', '-C', 'git', 'clone', 'nas:/r']",
+                     'git -C git archive --remote=nas:/x HEAD'):
             with self.subTest(line=line):
                 stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
                 self.assertEqual({x.split(':')[0] for x in stray}, {'new.py', 'sub/new.py'}, stray)
@@ -622,7 +630,12 @@ class SiteGuard(unittest.TestCase):
         lines = ["cmd = ['git', 'fetch', " + "'--depth', '1', " * n + "remote]", "cmd = ['git', 'fetch', " + "'--depth', " * n + "remote]",
                  "cmd = ['git', 'clone', " + "'-c', " * n + "x]", 'git remote add ' + '-t ' * n + 'x', 'git clone ' + '-u ' * n + 'x',
                  'git fetch ' + '--depth ' * n + 'x', 'timeout ' + '-k ' * n + '5 x', 'sudo ' + '-u ' * n + 'x', 'sudo ' + '-u A=1 ' * n + 'x',
-                 'exec ' + '-a -a ' * n + 'x', 'env ' + 'A=1 ' * n + 'x', 'rsync a ' + '${a}.' * n + ' x', 'ssh ' + 'to ' * n]
+                 'exec ' + '-a -a ' * n + 'x', 'env ' + 'A=1 ' * n + 'x', 'rsync a ' + '${a}.' * n + ' x', 'ssh ' + 'to ' * n,
+                 # and many git words with a subcommand after each: when the words between git and its subcommand could take another
+                 # git, each git tried every later subcommand and from each read to the end of the line, in time that grew with the
+                 # cube of the words (a line of 400 took more than 20 s)
+                 'git ' + 'fetch --depth git --depth ' * 2 * n, "['git', " + "'fetch', '--depth', 'git', '--depth', " * 2 * n + ']',
+                 'git ' + 'clone -b git -b ' * 2 * n, 'git archive --remote x ' * 2 * n]
         child = ('import json, re, sys\n'
                  'found, starts, lines = json.load(sys.stdin)\n'
                  'for line in lines:\n'
