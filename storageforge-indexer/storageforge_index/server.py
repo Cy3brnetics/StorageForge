@@ -642,8 +642,11 @@ class _FromProxy:
         self.plain, self.fixed, self.proxy_host = app, ProxyFix(app, x_for=hops, x_proto=1), proxy_host
         self.hops = hops
         # X-SF-TLS-Group and -Protocol are safe only from a proxy that overwrites them, which the stack's nginx does and Caddy,
-        # Traefik or a host's own nginx do not unless told to: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the named proxy is such a one
+        # Traefik or a host's own nginx do not unless told to: STORAGEFORGE_PROXY_TLS_HEADERS=1 says the named proxy is such a one.
+        # Only from the proxy that met the client, too (one hop). pqtls.headers_trusted is that condition, which the crypto
+        # inventory asks as well, so the two never disagree
         self.tls_headers = tls_headers
+        self.trusted = pqtls.headers_trusted(tls_headers, proxy_host, hops)
         self.addrs: frozenset[str] = frozenset()
         self.at = 0.0
         self._busy = threading.Lock()
@@ -679,7 +682,7 @@ class _FromProxy:
         if self._is_proxy(environ.get('REMOTE_ADDR', '')):
             # the TLS group and protocol the proxy set (pqtls.py): only from the named proxy, only when it is one that overwrites them,
             # and only where it is the proxy that met the client
-            environ[pqtls.TRUSTED] = self.tls_headers and self.hops == 1
+            environ[pqtls.TRUSTED] = self.trusted
             return self.fixed(environ, start_response)
         return self.plain(environ, start_response)
 

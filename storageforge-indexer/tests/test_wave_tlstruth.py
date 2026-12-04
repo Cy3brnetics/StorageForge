@@ -6,6 +6,7 @@
 - The proxy row tells "nothing classical seen" from "cannot see" (pm-inventory-2).
 - The tailscale sidecar never credits a tailnet session with its own group (pm-inventory-3, pm-upgrade-3).
 """
+import os
 import shutil
 import socket
 import ssl
@@ -21,7 +22,7 @@ try:
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
     from tests import dbfactory, test_wave_pqnet as pqnet
-from storageforge_index import alerts, cryptoinventory, tlspeers
+from storageforge_index import alerts, cli, cryptoinventory, pqtls, server, tlspeers
 
 HAS_GROUP = hasattr(ssl.SSLSocket, 'group')     # Python 3.15: a connection names its group
 
@@ -236,6 +237,86 @@ class Upgrade(Db):
         got = {p: (r['group'], r['hybrid'], r['checked_at'], r['checked_group']) for p, r in self.peers().items()}
         self.assertEqual(got, {'api:1': (None, None, None, None), 'api:2': (None, 0, None, None), 'api:3': (None, None, None, None),
                                'api:4': ('X25519MLKEM768', 1, 5, None)})
+
+
+TRUSTED_ENV = {'STORAGEFORGE_PROXY_TLS_HEADERS': '1', 'STORAGEFORGE_PROXY_HOST': 'proxy', 'STORAGEFORGE_PROXY_HOPS': '1'}
+
+
+def proxy_env(**values):
+    """The three settings, the others cleared: a patch of the environment."""
+    env = {k: v for k, v in os.environ.items() if k not in TRUSTED_ENV}
+    env.update({k: v for k, v in values.items() if v is not None})
+    return mock.patch.dict(os.environ, env, clear=True)
+
+
+class ProxyRow(Db):
+    """The proxy row tells "nothing classical seen" from "cannot see" (pm-inventory-2)."""
+
+    def proxy(self):
+        return {r['id']: r for r in cryptoinventory._tls(self.conn, None)}['tls-proxy']
+
+    def test_the_condition_is_the_one_the_web_path_applies(self):
+        for env, want in ((TRUSTED_ENV, True), ({**TRUSTED_ENV, 'STORAGEFORGE_PROXY_TLS_HEADERS': '0'}, False),
+                          ({**TRUSTED_ENV, 'STORAGEFORGE_PROXY_HOST': None}, False), ({**TRUSTED_ENV, 'STORAGEFORGE_PROXY_HOPS': '2'}, False),
+                          ({**TRUSTED_ENV, 'STORAGEFORGE_PROXY_HOPS': 'x'}, False), ({**TRUSTED_ENV, 'STORAGEFORGE_PROXY_TLS_HEADERS': 'yes'}, True), ({}, False)):
+            with proxy_env(**env):
+                self.assertIs(pqtls.headers_trusted(), want, env)
+        hop = server._FromProxy(lambda e, s: [], 1, '', True)
+        self.assertFalse(hop.trusted, 'no proxy named: never')
+        self.assertFalse(server._FromProxy(lambda e, s: [], 2, '127.0.0.2', True).trusted, 'behind a second proxy: never')
+        self.assertTrue(server._FromProxy(lambda e, s: [], 1, '127.0.0.2', True).trusted)
+
+    def test_untrusted_with_no_hosts_is_not_hybrid(self):
+        for env in ({}, {**TRUSTED_ENV, 'STORAGEFORGE_PROXY_TLS_HEADERS': '0'}, {**TRUSTED_ENV, 'STORAGEFORGE_PROXY_HOST': None}):
+            with proxy_env(**env):
+                row = self.proxy()
+            self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not known'), env)
+            self.assertIn('an empty list of classical hosts proves nothing', row['detail'])
+            self.assertIn('openssl s_client -groups X25519MLKEM768', row['action'])
+            self.assertIn('STORAGEFORGE_PROXY_TLS_HEADERS=1', row['action'])
+
+    def test_trusted_with_no_hosts_is_hybrid_and_claims_no_order_it_cannot_see(self):
+        with proxy_env(**TRUSTED_ENV):
+            row = self.proxy()
+        self.assertEqual(row['status'], 'hybrid')
+        self.assertNotIn('first', row['mechanism'])
+        self.assertIn('Which proxy, and which file, runs is not known to the app', row['detail'])
+
+    def test_a_trusted_classical_host_needs_action(self):
+        pqtls.record_host(self.conn, 'nas', pqtls.describe('X25519', 'TLSv1.3'), 'jobs')
+        with proxy_env(**TRUSTED_ENV):
+            row = self.proxy()
+        self.assertEqual(row['status'], 'needs-action')
+        self.assertIn('nginx-pq-only.conf', row['action'])
+
+
+class ProxyRowWebAndCli(pqnet.VisibleBase):
+    """GET /api/crypto/inventory and `crypto inventory` say the same about the proxy, trusted or not."""
+
+    def cli(self):
+        import contextlib
+        import io
+        import json
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(['--db', self.db.url, 'crypto', 'inventory', '--json']), 0)
+        return {r['id']: r for r in cryptoinventory.rows(json.loads(out.getvalue()))}['tls-proxy']
+
+    def web(self, trusted):
+        web = self.app(tls_headers=trusted)
+        client, r, _ = self.login(web, '127.0.0.2')
+        self.assertEqual(r.status_code, 200)
+        got = client.get('/api/crypto/inventory', environ_base={'REMOTE_ADDR': '127.0.0.2'},
+                         headers={'X-SF-TLS-Group': '0x11ec', 'X-SF-TLS-Protocol': 'TLSv1.3', 'X-Forwarded-For': '203.0.113.7'})
+        self.assertEqual(got.status_code, 200, got.get_data(as_text=True))
+        return {r['id']: r for r in cryptoinventory.rows(got.get_json())}
+
+    def test_the_command_line_agrees_with_the_web(self):
+        for trusted, status in ((True, 'hybrid'), (False, 'needs-action')):
+            with proxy_env(**{**TRUSTED_ENV, 'STORAGEFORGE_PROXY_HOST': '127.0.0.2', 'STORAGEFORGE_PROXY_TLS_HEADERS': '1' if trusted else '0'}):
+                rows = self.web(trusted)
+                self.assertEqual(rows['tls-session']['status'], 'hybrid' if trusted else 'needs-action')
+                self.assertEqual((rows['tls-proxy']['status'], self.cli()['status']), (status, status))
 
 
 if __name__ == '__main__':

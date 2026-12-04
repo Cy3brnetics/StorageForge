@@ -8,6 +8,7 @@ proxy that met the client (STORAGEFORGE_PROXY_HOPS=1), since behind a second pro
 The stack's tailscale sidecar is such a second proxy: nginx serves it on a listener of its own (8444) that sets the group to
 "relayed", read here as "not known (through the tailnet)". Anything else is "unknown", never a guess.
 
+    headers_trusted()           whether this process believes the headers at all: the condition _FromProxy applies, from the environment
     describe(group, protocol)   {'group', 'protocol', 'kind': 'post-quantum' | 'classical' | 'unknown', 'text'} from header values
     of_request(environ, headers)  the same for one request, or UNKNOWN when the headers are not to be believed
     record_host(conn, host, info, endpoint)   the group a host's report came with, kept per host (host_tls, migration 083)
@@ -18,6 +19,7 @@ are read here.
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 
@@ -39,6 +41,23 @@ _GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
 _PROTOCOL = re.compile(r'TLSv1(\.[0-3])?|SSLv3')
 UNKNOWN = {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (not through the proxy)'}
 RELAYED = 'relayed'         # what nginx's listener for the tailscale sidecar sets: the group it saw is the sidecar's, not the client's
+
+
+def headers_trusted(tls_headers=None, proxy_host=None, hops=None) -> bool:
+    """Whether the TLS headers can be believed at all, from what server.serve reads (each value left out comes from the environment):
+    STORAGEFORGE_PROXY_TLS_HEADERS on, STORAGEFORGE_PROXY_HOST set, and STORAGEFORGE_PROXY_HOPS=1. server._FromProxy applies exactly
+    this to each request from the proxy, and the crypto inventory asks it too, so the web path and the command line never disagree
+    about whether an empty list of classical hosts means anything."""
+    if tls_headers is None:
+        tls_headers = os.environ.get('STORAGEFORGE_PROXY_TLS_HEADERS', '0').lower() in ('1', 'true', 'yes')
+    if proxy_host is None:
+        proxy_host = os.environ.get('STORAGEFORGE_PROXY_HOST', '')
+    if hops is None:
+        try:
+            hops = int(os.environ.get('STORAGEFORGE_PROXY_HOPS', '0'))
+        except ValueError:
+            hops = 0
+    return bool(tls_headers) and bool(proxy_host) and hops == 1
 
 
 def group_name(value) -> str | None:

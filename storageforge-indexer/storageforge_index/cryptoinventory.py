@@ -418,11 +418,21 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
                    'Connections came in with a classical group alone, so the proxy runs nginx.conf: post-quantum first (a client that offers a '
                    'hybrid gets it), then X25519 and the NIST curves for a client without ML-KEM.',
                    'Upgrade the hosts below whose reports are classical; then set STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf and recreate the proxy.')]
+    elif not pqtls.headers_trusted():
+        # nothing classical seen, because nothing can be seen: no session's or host report's group reaches the app
+        out = [row('tls-proxy', 'TLS', 'The proxy (https)', 'not known', 'needs-action',
+                   'The app does not believe the proxy\'s TLS headers here (STORAGEFORGE_PROXY_TLS_HEADERS=1, STORAGEFORGE_PROXY_HOST and '
+                   'STORAGEFORGE_PROXY_HOPS=1 are not all set), so the groups of sessions and of host reports are not visible: an empty list '
+                   'of classical hosts proves nothing, and the proxy may take X25519 alone (an nginx on OpenSSL before 3.5 offers nothing else).',
+                   'Make the proxy set X-SF-TLS-Group and X-SF-TLS-Protocol (the proxy_set_header lines in docs/operations.md "Post-quantum TLS") '
+                   'and set STORAGEFORGE_PROXY_TLS_HEADERS=1, STORAGEFORGE_PROXY_HOST and STORAGEFORGE_PROXY_HOPS=1; or check each client with '
+                   '`openssl s_client -groups X25519MLKEM768` before switching to nginx-pq-only.conf.')]
     else:
-        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups} first', 'hybrid',
-                   'Which file the proxy runs is not known to the app: nginx.conf (the default) still takes X25519, secp384r1 or secp256r1 alone '
-                   'from a client without ML-KEM, '
-                   'nginx-pq-only.conf (STORAGEFORGE_PROXY_CONF) refuses it. Every classical connection seen is listed here.')]
+        out = [row('tls-proxy', 'TLS', 'The proxy (https)', groups, 'hybrid',
+                   'No host report and no session seen through the proxy came in with a classical group alone; every classical one is listed '
+                   'here. Which proxy, and which file, runs is not known to the app: the stack\'s nginx.conf (the default) offers the hybrids '
+                   'first and still takes X25519, secp384r1 or secp256r1 alone from a client without ML-KEM, nginx-pq-only.conf '
+                   '(STORAGEFORGE_PROXY_CONF) refuses it.')]
     if request_tls is not None:
         kind = request_tls.get('kind')
         if kind == 'unknown':
