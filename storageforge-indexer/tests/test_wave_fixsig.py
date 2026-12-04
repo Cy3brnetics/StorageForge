@@ -670,8 +670,9 @@ class SignatureDocs(unittest.TestCase):
             rows = cryptoinventory.rows(cryptoinventory.inventory(fresh.conn))
         finally:
             fresh.doCleanups()
-        ed_alone = [r['id'] for r in rows if r['status'] == 'needs-action' and r['mechanism'].startswith('Ed25519') and 'ML-DSA' not in r['mechanism']]
-        self.assertIn('agent-batch-signatures', ed_alone)
+        # agent batches are hybrid (fixnoise): their row says so, and an agent whose key is not pinned yet is a needs-action row of its own,
+        # so the section may not count batches among what is made twice for every agent, nor leave them out of what may still be Ed25519 alone
+        self.assertEqual({r['id']: r['status'] for r in rows}.get('agent-batch-signatures'), 'hybrid')
         doc = (HERE.parent.parent / 'docs' / 'security.md').read_text()
         section = doc[doc.index('### Post-quantum signatures'):]
         section = section[:section.index('\n### ', 4)]

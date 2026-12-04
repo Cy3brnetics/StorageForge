@@ -355,8 +355,6 @@ def _s(b: bytes) -> bytes:
 
 MAX_BATCH_SIGNATURE = 16 * 1024        # the whole signature text, both blocks: SFSIG-MLDSA87 v1's cap
 SSH_END = '-----END SSH SIGNATURE-----'
-PQ_BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'
-PQ_END = '-----END STORAGEFORGE MLDSA87 SIGNATURE-----'
 
 
 class BatchRefused(ValueError):
@@ -405,23 +403,21 @@ def check_batch(public: bytes, mldsa: bytes | None, body: bytes, armored: str) -
     from . import pqsign
     if not isinstance(armored, str) or len(armored.encode()) > MAX_BATCH_SIGNATURE:
         raise BatchRefused('signature', 'the batch\'s signature is larger than a signature may be')
-    text = armored.strip()
-    at = text.find(SSH_END)
-    if at < 0 or not _ssh_half(public, body, text[:at + len(SSH_END)]):
+    # the one grammar every verifier keeps (pqsign.split): the SSH signature first, then at most one ML-DSA-87 block, nothing else
+    try:
+        parts = pqsign.split(armored)
+    except pqsign.PQSignError as exc:
+        raise BatchRefused('signature', f'the batch\'s signature is not one: {exc}') from None
+    if not _ssh_half(public, body, parts.ssh.rstrip('\n')):
         raise BatchRefused('signature', 'the batch is not signed by this agent\'s key')
-    rest = text[at + len(SSH_END):].strip()
     if mldsa is None:
         raise BatchRefused('pq-unpinned', 'this agent\'s ML-DSA-87 key is not pinned yet: its batches are taken once the controller pins it '
                                           '(saving its Plugins does)')
-    if not rest:
+    if parts.pq is None:
         raise BatchRefused('pq-missing', 'the batch has no ML-DSA-87 signature, and this agent\'s ML-DSA-87 key is pinned')
-    lines = rest.split('\n')
-    # exactly one ML-DSA-87 block and nothing after it, as strict as the SSH half: pqsign.split would pass over lines outside a block
-    if lines[0] != PQ_BEGIN or lines[-1] != PQ_END or any(line.startswith('-----') for line in lines[1:-1]):
-        raise BatchRefused('signature', 'what follows the SSH signature is not exactly one ML-DSA-87 signature')
     try:
         signer = pqsign.signer_line('agent', NS_BATCH, bytes(mldsa))
-        if pqsign.verify_mldsa(body, rest, signer, NS_BATCH) is None:
+        if pqsign.verify_mldsa(body, armored, signer, NS_BATCH) is None:
             raise pqsign.PQSignError('no ML-DSA-87 key to check it with')
     except pqsign.PQSignError as exc:
         raise BatchRefused('pq-signature', f'the batch\'s ML-DSA-87 signature is refused: {exc}') from None

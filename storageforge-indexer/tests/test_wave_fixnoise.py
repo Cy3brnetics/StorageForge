@@ -458,7 +458,7 @@ class BatchVector(unittest.TestCase):
         self.assertEqual(kind(raw(mldsa_key()), body, text), 'pq-signature', 'another ML-DSA-87 key pinned')
         ssh_only = text[:text.index(pqsign.SSH_END) + len(pqsign.SSH_END)] + '\n'
         self.assertEqual(kind(self.pq, body, ssh_only), 'pq-missing')
-        ns, public, sig = pqsign.decode_block(pqsign.split(text).blocks[0])
+        ns, public, sig = pqsign.decode_block(pqsign.split(text).pq)
         flipped = ssh_only + pqsign.encode_block(ns, public, sig[:-1] + bytes([sig[-1] ^ 1]))
         self.assertEqual(kind(self.pq, body, flipped), 'pq-signature', 'a signature that does not verify')
         other_ns = ssh_only + pqsign.encode_block('storageforge-agentctl', public, sig)
