@@ -233,7 +233,7 @@ class OtherJobs(Jobs):
         return next(it for it in jobs.deploy_items(self.db, self.conn, plan, mode, None, 'test') if it['host'] == 'nas' and it['kind'] == 'jobs')
 
     def conf_in(self, script: str, jid: str) -> str:
-        m = re.search(r"want_file /etc/storageforge/jobs/" + jid + r"\.conf 0644 <<'?(SF_\w+)'?\n(.*?)\n\1\n", script, re.S)
+        m = re.search(r"other_conf /etc/storageforge/jobs/" + jid + r"\.conf <<'?(SF_\w+)'?\n(.*?)\n\1\n", script, re.S)
         self.assertIsNotNone(m, f'the conf of {jid} is written')
         return m.group(2) + '\n'
 
@@ -285,6 +285,34 @@ class OtherJobs(Jobs):
         warns = [it['text'] for st in moves.check(self.conn, plan)['steps'] for it in st['items'] if it['level'] == 'warn']
         self.assertTrue(any(t.startswith(f'job {old_job["id"]} on nas will run strict') for t in warns), warns)
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True).returncode, 0)
+
+    def test_the_owning_plans_records_take_the_new_conf(self):
+        # the host's drift check runs sha256sum -c on every plan's records: another plan's conf written again is no change by hand there,
+        # and stays out of this plan's records, which would call it removed by hand once its own plan drops it
+        old_job = self.deployed(mirror_plan(9))
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=30)
+        section = jobs._other_jobs_section(jobs.other_jobs(self.conn, 'nas'))
+        etc, managed = self.tmp / 'etc', self.tmp / 'managed'
+        conf = etc / f'{old_job["id"]}.conf'
+        etc.mkdir()
+        managed.mkdir()
+        conf.write_text('SRC=old:/srv/a\n')                     # as the plan before the policy wrote it
+        theirs, mine = managed / 'jobs-p9-.sha256', managed / 'jobs-p3-.sha256'
+        subprocess.run(f'sha256sum {conf} >{theirs}', shell=True, check=True)
+        body = ('set -u\n' + jobs.HOST_FUNCS + f'MANAGED={managed}\nAPPLY=1 PREFIX=p3-\n'
+                'install() { local a=("$@"); mkdir -p "${a[-1]%/*}"; cp "${a[-2]}" "${a[-1]}"; }\n'
+                + section.replace('/etc/storageforge/jobs/', f'{etc}/')
+                + f'sums=(); for f in "${{WANT[@]-}}"; do [[ -n $f ]] && sums+=("$f"); done\n'
+                f'if ((${{#sums[@]}})); then sha256sum "${{sums[@]}}" >{mine}; fi\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30)
+        self.assertIn('SRC_KEX=prefer', conf.read_text(), r.stdout + r.stderr)
+        check = subprocess.run(['sha256sum', '-c', str(theirs)], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertFalse(mine.exists() and str(conf) in mine.read_text(), "not in this plan's records")
+        # a conf that is not what this run brought (it could not be written) keeps the record as it was, so the drift still shows
+        conf.write_text('changed by hand\n')
+        subprocess.run(['bash', '-c', body.replace('cp "${a[-2]}" "${a[-1]}"', 'false')], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(subprocess.run(['sha256sum', '-c', str(theirs)], capture_output=True).returncode, 0)
 
     def test_a_receive_setup_writes_them_too(self):
         old_job = self.deployed(mirror_plan(9))

@@ -223,7 +223,8 @@ class OldPlans(unittest.TestCase):
     heredoc tags fixed). The host scripts' hashes changed again with pqssh: the shared helpers gained sf_kex_opt and sf_kex_for (pqpolicy.SHELL_FN),
     nothing else. They changed once more with fixsshsites, with the confs: SHELL_FN gained sf_kex_mode (a prefer ends at its until), and
     every conf now says its key exchange, strict too (SRC_KEX, COMP_KEX, REPO_KEX and their _UNTIL lines), as storageforge-job runs a
-    conf with none of them strict and says it is from before the policy."""
+    conf with none of them strict and says it is from before the policy. And the helpers gained other_conf, which writes another plan's
+    conf and keeps the job records on the host true."""
 
     def test_host_scripts_confs_and_units_are_as_before(self):
         specs = [_old_spec('copy'), _old_spec('mirror'), _old_spec('rsnapshot'), _old_spec('git', verify=None), _old_spec('copy', local=True)]
@@ -244,15 +245,15 @@ class OldPlans(unittest.TestCase):
 
 
 OLD_HASHES = {
-    "apply-a": "9d3f252b5bd2e680a59d03fc805daf01d0f5951a3edf7257cf32a62209983f1a",
-    "apply-b": "f93f589206a7b3c75cce0d95ba36327015086a5241dce166cca31d923db615ab",
+    "apply-a": "897977838c59f9abbfd0d99f6af826a3c3312b55157a256ca3b59bf5ab68a530",
+    "apply-b": "8dbbbd7b3217790cfa47763d97b7da30155ae5ad2affc37971a273af9e39331d",
     "conf-p7-copyFalse": "64a91009a6d9dbf9704b742fea89b296973d512a59696464725e068319ff9636",
     "conf-p7-copyTrue": "e5dd883b87c8eda260c8f5d75c0eec8c777791c0da8ea5900a6f2895a2c90b18",
     "conf-p7-gitFalse": "5867ee556caf96bb76b59badf9f7e8c86bd83957e1a56113fa5a2e8844544aa7",
     "conf-p7-mirrorFalse": "e754a5d79c4b6f78628aac1893e284912f0fc2b801550e9ae9888877d5a47f40",
     "conf-p7-rsnapshotFalse": "d758332f4ea82c47eecda959a9bf2410b185e9b9cd2ed0b2bd0d7d55294c65ad",
-    "report-a": "7d21404b644e3d23458192c1856b041696df9ac403822ed6e88b8eb74e4cab0f",
-    "report-b": "4db31a47e84b7f1bda1e21c97bfb27dd1206bdee91d303633e5f2e4951ece7c9",
+    "report-a": "4a70467d789f25a936a6a646bc9d9d496cd60837a5af2865c5d2f3601670092c",
+    "report-b": "62765ceb8dd5db7ec85c1ccf8380a2c00ded8bf4434fa6de286399c663a2f47f",
     "units-p7-copyFalse": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-copyTrue": "945efb43164880fcfb6d5ace01fa02d3b26e982379494e1821dcad7ff806161b",
     "units-p7-gitFalse": "eae3f444f34748548e7910343d0f08a23446998dc45ac3267cd668d8ca1d8a0c",

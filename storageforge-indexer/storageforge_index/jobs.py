@@ -254,7 +254,7 @@ def _other_jobs_section(others: list[dict]) -> str:
         s = o['spec']
         if 'conf' in o:
             parts.append(f'info {q("job " + s["id"] + " (plan " + str(s.get("plan_id")) + "): " + str(s.get("name") or ""))}\n')
-            parts.append(_heredoc(f'want_file {q("/etc/storageforge/jobs/" + s["id"] + ".conf")} 0644', o['conf']))
+            parts.append(_heredoc(f'other_conf {q("/etc/storageforge/jobs/" + s["id"] + ".conf")}', o['conf']))
         else:
             parts.append(f'info {q("job " + s["id"] + ": " + o["error"] + ", so its conf stays as it is and it runs post-quantum only (strict) until its plan is deployed again")}\n')
     return ''.join(parts)
@@ -489,6 +489,17 @@ want_file() { # path mode, content on stdin -> ok | would write | written
     if [[ -e $p && $p != "$SELF_BIN" ]] && command -v diff >/dev/null; then diff -u "$p" "$tmp" | sed -n '3,40p' | sed 's/^/            /'; fi
   fi
   rm -f "$tmp"
+}
+other_conf() { # path, content on stdin: another plan's job conf, written as want_file writes it but left out of this plan's job records.
+  # The records of the plan that owns it name it as it was: once it holds what this signed run brought, they take its new sum, as that
+  # is no change by hand (and it never lands in this plan's records, which would call it removed by hand when its own plan drops it)
+  local p=$1 n=${#WANT[@]} tmp sum f; tmp=$(mktemp); cat >"$tmp"
+  want_file "$p" 0644 <"$tmp"; WANT=("${WANT[@]:0:n}")
+  if ((APPLY)) && cmp -s "$tmp" "$p"; then
+    sum=$(sha256sum "$p" | cut -d" " -f1)
+    for f in "$MANAGED"/jobs-*.sha256; do [[ -e $f ]] && sed -i "s|^[0-9a-f]\{64\}  $p\$|$sum  $p|" "$f"; done
+  fi
+  rm -f "$tmp"; return 0
 }
 secret_file() { # path, content on stdin (apply only)
   local p=$1 tmp; tmp=$(mktemp); cat >"$tmp"; WANT+=("$p")
