@@ -353,12 +353,24 @@ def _s(b: bytes) -> bytes:
     return struct.pack('>I', len(b)) + b
 
 
-def verify_batch(public: bytes, body: bytes, armored: str) -> bool:
-    """Whether `armored` is an SSH signature of `body` by the ed25519 key `public`, made for batches and nothing else."""
-    if len(armored) > 4096:
-        return False
-    text = armored.strip()
-    if not text.startswith('-----BEGIN SSH SIGNATURE-----') or not text.endswith('-----END SSH SIGNATURE-----'):
+MAX_BATCH_SIGNATURE = 16 * 1024        # the whole signature text, both blocks: SFSIG-MLDSA87 v1's cap
+SSH_END = '-----END SSH SIGNATURE-----'
+PQ_BEGIN = '-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----'
+
+
+class BatchRefused(ValueError):
+    """Why a batch's signature is not taken. kind: 'signature' (the Ed25519 half is not this agent's, or the text is not a signature),
+    'pq-unpinned' (the agent's ML-DSA-87 key is not pinned yet), 'pq-missing' (no ML-DSA-87 block, where the key is pinned) or
+    'pq-signature' (a block that is not the pinned key's, or does not verify)."""
+
+    def __init__(self, kind: str, why: str):
+        super().__init__(why)
+        self.kind, self.why = kind, why
+
+
+def _ssh_half(public: bytes, body: bytes, text: str) -> bool:
+    """Whether `text` (the SSH signature's armor alone) is an SSH signature of `body` by the ed25519 key `public`, for batches."""
+    if not text.startswith('-----BEGIN SSH SIGNATURE-----') or not text.endswith(SSH_END):
         return False
     try:
         raw = base64.b64decode(''.join(text.split('\n')[1:-1]), validate=True)
@@ -384,10 +396,48 @@ def verify_batch(public: bytes, body: bytes, armored: str) -> bool:
         return False
 
 
-def sign_batch(private, body: bytes) -> str:
-    """An agent's signature of a batch, for the tests that play agents: private is an Ed25519PrivateKey."""
-    from . import deploy
-    return deploy.sshsig(private, body, NS_BATCH)
+def check_batch(public: bytes, mldsa: bytes | None, body: bytes, armored: str) -> None:
+    """A batch's signature, as the receiver takes it: the agent's SSH signature by its ed25519 key `public`, then the ML-DSA-87 block
+    by `mldsa`, the key pinned for it (SFSIG-MLDSA87 v1, namespace storageforge-agent-batch). Both are required: an agent whose
+    ML-DSA-87 key is not pinned has its batches refused until it is, so that no state takes an agent's batches on Ed25519 alone.
+    Raises BatchRefused with the reason; returns None when both hold."""
+    from . import pqsign
+    if not isinstance(armored, str) or len(armored.encode()) > MAX_BATCH_SIGNATURE:
+        raise BatchRefused('signature', 'the batch\'s signature is larger than a signature may be')
+    text = armored.strip()
+    at = text.find(SSH_END)
+    if at < 0 or not _ssh_half(public, body, text[:at + len(SSH_END)]):
+        raise BatchRefused('signature', 'the batch is not signed by this agent\'s key')
+    rest = text[at + len(SSH_END):].strip()
+    if mldsa is None:
+        raise BatchRefused('pq-unpinned', 'this agent\'s ML-DSA-87 key is not pinned yet: its batches are taken once the controller pins it '
+                                          '(saving its Plugins does)')
+    if not rest:
+        raise BatchRefused('pq-missing', 'the batch has no ML-DSA-87 signature, and this agent\'s ML-DSA-87 key is pinned')
+    if not rest.startswith(PQ_BEGIN):
+        raise BatchRefused('signature', 'there is something after the SSH signature that is not an ML-DSA-87 signature')
+    try:
+        signer = pqsign.signer_line('agent', NS_BATCH, bytes(mldsa))
+        if pqsign.verify_mldsa(body, rest, signer, NS_BATCH) is None:
+            raise pqsign.PQSignError('no ML-DSA-87 key to check it with')
+    except pqsign.PQSignError as exc:
+        raise BatchRefused('pq-signature', f'the batch\'s ML-DSA-87 signature is refused: {exc}') from None
+
+
+def verify_batch(public: bytes, body: bytes, armored: str, mldsa: bytes | None = None) -> bool:
+    """Whether `armored` is this agent's signature of `body` with both of its keys (check_batch)."""
+    try:
+        check_batch(public, mldsa, body, armored)
+        return True
+    except BatchRefused:
+        return False
+
+
+def sign_batch(private, body: bytes, mldsa=None) -> str:
+    """An agent's signature of a batch, for the tests that play agents: private is an Ed25519PrivateKey, mldsa an MLDSA87PrivateKey
+    (both signatures, as the agent makes them) or None (the SSH signature alone, as an agent from before made it)."""
+    from . import deploy, pqsign
+    return deploy.sshsig(private, body, NS_BATCH) if mldsa is None else pqsign.hybrid(private, mldsa, body, NS_BATCH)
 
 
 def ed25519_of_line(line: str) -> bytes:

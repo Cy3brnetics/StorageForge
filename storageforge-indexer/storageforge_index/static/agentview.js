@@ -32,14 +32,17 @@ function agentPluginsForm(host, plugins, running) {
 }
 
 // oldTunnel: why the agent predates the post-quantum tunnel and what becomes of its host meanwhile, a finished sentence from
-// /api/agents (agentwatch.old_tunnels: SSH, or nothing at all on a monitoring-only host), or nothing
-function agentLine(a, oldTunnel) {
+// /api/agents (agentwatch.old_tunnels: SSH, or nothing at all on a monitoring-only host), or nothing. batchSig: why its batches are
+// refused for their ML-DSA-87 signature (agentwatch.batch_signatures: its key not pinned yet, or another key held for an admin), or nothing
+function agentLine(a, oldTunnel, batchSig) {
   const cls = a.state === 'running' ? 'st-ok' : a.state === 'wiped' || a.state === 'failed' ? 'st-failed' : 'muted';
   const mode = a.mode === 'monitoring' ? 'monitoring only: no change plans, deploys, Moves, sends, clone, holds or quarantine; the console turns SSH on for one session' : 'beside SSH';
   return sfNode('p', {}, sfNode('b', {}, a.host), ' · ', sfNode('span', { class: cls }, a.state), ` · ${mode}`,
     a.runtime ? ` · ${a.runtime}` : '', a.fingerprint ? sfNode('span', { class: 'muted small' }, ` · ${a.fingerprint}`) : null,
+    a.mldsa_key ? sfNode('span', { class: 'muted small' }, ` · ML-DSA-87 ${a.mldsa_key}`) : null,
     a.detail ? sfNode('span', { class: a.state === 'failed' || a.state === 'wiped' ? 'st-failed small' : 'muted small' }, ` · ${a.detail}`) : null,
-    oldTunnel ? sfNode('span', { class: 'st-failed small' }, ` · ${oldTunnel}`) : null);
+    oldTunnel ? sfNode('span', { class: 'st-failed small' }, ` · ${oldTunnel}`) : null,
+    batchSig ? sfNode('span', { class: 'st-failed small' }, ` · ${batchSig.note}`) : null);
 }
 
 function agentMonitoringForm() {
@@ -226,6 +229,17 @@ function agentLifecycle(a) {
   }
   if (['running', 'stopped', 'failed'].includes(a.state) && a.fingerprint) btns.push(button('Status', () => runOp('status'), 'btn ghost sm'));
   if (a.state === 'running' || a.state === 'stopped') btns.push(button('Check', () => runOp('check'), 'btn ghost sm'));
+  if (a.mldsa_pending && can('agent.privilege')) {
+    btns.push(button('Accept new ML-DSA-87 key', async () => {
+      if (!(await confirmDialog({ title: `Accept another ML-DSA-87 key for the agent on ${a.host}?`, confirm: 'Accept', danger: true,
+        body: `The agent came back with ${a.mldsa_pending}; ${a.mldsa_key || 'no key'} is pinned. From the next batch on only the new key's signatures count. Accept it only if you know why the agent's key changed.` }))) return;
+      try {
+        await postJSON(`/api/agents/${enc}/mldsa/accept`, {});
+        notify(`${a.host}: the agent's new ML-DSA-87 key is pinned.`);
+        await loadAgents();
+      } catch (err) { notify(err.message, 'error'); }
+    }, 'btn ghost sm danger'));
+  }
   if (a.mode !== 'monitoring' && AGENT_UNENROLLED.includes(a.state)) btns.push(button('Switch off', () => agentSwitch(a.host, false), 'btn ghost sm'));
   if (a.state !== 'removed') {
     btns.push(button('Remove', async () => {
@@ -351,7 +365,7 @@ async function loadAgents() {
   if (can('keys.manage')) kids.push(agentMonitoringForm());
   if (!enrolled.length) kids.push(sfNode('p', { class: 'muted' }, 'No host runs the agent.'));
   for (const a of enrolled) {
-    kids.push(agentLine(a, (d.old_tunnels || {})[a.host]));
+    kids.push(agentLine(a, (d.old_tunnels || {})[a.host], (d.batch_signatures || {})[a.host]));
     const ops = agentLifecycle(a);
     if (ops) kids.push(ops);
     if (can('hosts.view')) kids.push(agentRecords(a.host));

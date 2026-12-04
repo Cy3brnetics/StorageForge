@@ -20,21 +20,28 @@ The patterns here are derived from the base patterns by that rule and compared w
 token by token from the derived pattern. Python's cryptography cannot encapsulate with fixed randomness, so the vectors' second messages
 are read (and every value they lead to checked), not written; the live checks against agenttunnel.py cover the writing side.
 """
+import base64
 import hashlib
 import hmac
+import json
 import os
+import shutil
 import socket
 import struct
 import threading
+import time
 import unittest
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey, MLKEM1024PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from storageforge_index import agentreceiver, agenttunnel, agentwatch
+from storageforge_index import agentreceiver, agenttunnel, agentwatch, cryptoinventory, pqsign, sfagent, vault
 
+import test_agent
+import test_agent_receiver
 import test_agent_trust
 import test_wave_agent
 
@@ -405,6 +412,262 @@ class OldTunnelMeanwhile(test_agent_trust.Base):
             detail = agentreceiver.FAILED_DETAIL[kind].format(n=1, address='192.0.2.7')
             self.assertIn('A host with SSH access is reached over SSH meanwhile', detail)
             self.assertIn('a monitoring-only host is not heard from at all', detail)
+
+
+# ── the agent's batches, signed with both of its keys (sig-4, downgrade-9) ──────────────────────────────────────────────────────────
+BATCH_VECTOR = ROOT / 'agent' / 'src' / 'batchsig_vector.txt'
+
+
+def mldsa_key(seed: bytes | None = None):
+    return mldsa.MLDSA87PrivateKey.from_seed_bytes(seed or os.urandom(32))
+
+
+def raw(key) -> bytes:
+    return key.public_key().public_bytes_raw()
+
+
+class BatchVector(unittest.TestCase):
+    """A batch signed by the agent's own code (agent/src/batchsig.rs, fixed keys and fixed randomness), checked here by the receiver's
+    check and by pqsign: the two languages agree on the key a seed makes, on M' and on the block."""
+
+    def setUp(self):
+        self.v = vector(BATCH_VECTOR)
+        self.ed = ed25519.Ed25519PrivateKey.from_private_bytes(self.v['ed25519_seed']).public_key().public_bytes_raw()
+        self.pq = raw(mldsa_key(self.v['mldsa87_seed']))
+        self.text = self.v['signature'].decode()
+
+    def test_the_seed_gives_the_same_key_in_both_languages(self):
+        self.assertEqual(self.pq, self.v['mldsa87_public'], "FIPS 204's KeyGen_internal from the same 32 bytes")
+
+    def test_the_receiver_takes_it_with_both_keys_pinned(self):
+        self.assertIsNone(agenttunnel.check_batch(self.ed, self.pq, self.v['body'], self.text))
+        self.assertEqual(self.text.count(pqsign.BEGIN), 1)
+        self.assertLessEqual(len(self.text), agenttunnel.MAX_BATCH_SIGNATURE)
+        signers = (f'agent namespaces="{agenttunnel.NS_BATCH}" ssh-ed25519 {base64.b64encode(agenttunnel._s(b"ssh-ed25519") + agenttunnel._s(self.ed)).decode()}\n'
+                   + pqsign.signer_line('agent', agenttunnel.NS_BATCH, self.pq) + '\n')
+        self.assertEqual(pqsign.verify(self.v['body'], self.text, signers, agenttunnel.NS_BATCH), 'agent', 'and by pqsign with ssh-keygen')
+
+    def test_each_half_is_checked(self):
+        def kind(pq, body, text):
+            with self.assertRaises(agenttunnel.BatchRefused) as cm:
+                agenttunnel.check_batch(self.ed, pq, body, text)
+            return cm.exception.kind
+        body, text = self.v['body'], self.text
+        self.assertEqual(kind(self.pq, body + b' ', text), 'signature', 'other bytes: the SSH half fails first')
+        self.assertEqual(kind(None, body, text), 'pq-unpinned', 'its key not pinned: never taken on Ed25519 alone')
+        self.assertEqual(kind(raw(mldsa_key()), body, text), 'pq-signature', 'another ML-DSA-87 key pinned')
+        ssh_only = text[:text.index(pqsign.SSH_END) + len(pqsign.SSH_END)] + '\n'
+        self.assertEqual(kind(self.pq, body, ssh_only), 'pq-missing')
+        ns, public, sig = pqsign.decode_block(pqsign.split(text).blocks[0])
+        flipped = ssh_only + pqsign.encode_block(ns, public, sig[:-1] + bytes([sig[-1] ^ 1]))
+        self.assertEqual(kind(self.pq, body, flipped), 'pq-signature', 'a signature that does not verify')
+        other_ns = ssh_only + pqsign.encode_block('storageforge-agentctl', public, sig)
+        self.assertEqual(kind(self.pq, body, other_ns), 'pq-signature', 'made for another namespace')
+        self.assertEqual(kind(self.pq, body, text + 'x' * agenttunnel.MAX_BATCH_SIGNATURE), 'signature', 'over 16 KiB')
+        self.assertEqual(kind(self.pq, body, ssh_only + 'junk\n'), 'signature')
+        self.assertEqual(kind(b'', body, text), 'pq-signature', 'a pinned value that is no key matches nothing')
+
+
+class ReceiverBatches(test_agent_receiver.Base):
+    """The receiver takes an agent's batch only with both signatures by the keys pinned for it: until its ML-DSA-87 key is pinned it
+    refuses them with retry, a batch without the pinned key's block is refused, and each refusal is counted and shown on its line."""
+
+    def setUp(self):
+        super().setUp()
+        vault.Vault(self.db, self.conn, test_agent.SECRET).init()
+        p = mock_env({'STORAGEFORGE_VAULT_SECRET': test_agent.SECRET.decode(), 'STORAGEFORGE_DATA_DIR': str(self.tmp / 'data')})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def pin(self, key, row=None):
+        """What sfagent.apply does with the answer of an apply that names the agent's ML-DSA-87 key."""
+        return sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row or sfagent.get(self.conn, 'nas'), {'mldsa_public': pqsign.public_line(raw(key))})
+
+    def wait_pins(self, check):
+        deadline = time.monotonic() + 10
+        while not check() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def count(self, kind):
+        return sum(c for _h, c, _d in self.events(kind))
+
+    def test_an_agent_whose_key_is_not_pinned_is_refused_with_retry_counted_and_taken_once_pinned(self):
+        a = test_agent_receiver.Agent(self, 'nas', pin_mldsa=False)
+        self.conn.execute("UPDATE agents SET endpoint = '10.0.0.1:7843' WHERE host = 'nas'")
+        a.open()
+        a.hello()
+        body = a.body()
+        for _ in range(3):
+            got = a.send(body)
+            self.assertEqual((got['op'], got.get('retry')), ('refused', True), got)      # refused before its counter is read, as over quota
+            self.assertIn('not pinned yet', got['why'])
+        self.assertEqual(self.records(), [], 'nothing taken on Ed25519 alone')
+        self.assertEqual(self.count('pq-unpinned'), 1, 'the first of a session is recorded at once')
+        b = agentwatch.batch_signatures(self.conn)['nas']
+        self.assertEqual(b['state'], 'unpinned')
+        self.assertIn('refuses its batches (1 refused in the last day)', b['note'])
+        self.assertIn('SSH scans go on', b['note'])
+        _kind, _h, title, text, level = agentwatch.problems(self.conn)['agent-batch-pq:nas']
+        self.assertIn('refused for their post-quantum signature', title)
+        self.assertEqual(level, 'warn')
+        inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        self.assertEqual(inv['agent-batch-signatures']['status'], 'hybrid')
+        self.assertEqual(inv['agent-batch-signatures:nas']['status'], 'needs-action')
+        self.assertIn('pins the ML-DSA-87 key', inv['agent-batch-signatures:nas']['action'])
+        # an apply brings the key back: pinned, and the same batch, sent again, is taken
+        self.assertEqual(self.pin(a.mldsa), {'mldsa': 'pinned-now'})
+        self.wait_pins(lambda: self.r.pins.mldsa(agenttunnel.ed25519_to_x25519(a.pub)))
+        self.assertEqual(a.send(body), {'op': 'ack', 'counter': 1})
+        self.assertEqual(len(self.records()), 1)
+        self.assertNotIn('nas', agentwatch.batch_signatures(self.conn))
+        a.sock.close()
+        deadline = time.monotonic() + 10
+        while self.count('pq-unpinned') < 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.count('pq-unpinned'), 3, 'the rest of the session counted when it ends')
+        inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        self.assertNotIn('agent-batch-signatures:nas', inv)
+        self.assertIn('1 agent(s) with both keys pinned, 0 whose batches are refused now', inv['agent-batch-signatures']['detail'])
+
+    def test_a_monitoring_only_host_with_its_key_unpinned_is_critical(self):
+        test_agent_receiver.Agent(self, 'nas', pin_mldsa=False)
+        self.conn.execute("UPDATE agents SET endpoint = '10.0.0.1:7843', mode = 'monitoring' WHERE host = 'nas'")
+        _kind, _h, _title, text, level = agentwatch.problems(self.conn)['agent-batch-pq:nas']
+        self.assertEqual(level, 'crit')
+        self.assertIn('nothing is heard from it meanwhile', text)
+        self.assertNotIn('SSH', text)
+
+    def test_a_batch_without_the_pinned_keys_signature_is_refused_and_counted(self):
+        a = test_agent_receiver.Agent(self, 'nas')
+        a.open()
+        a.hello()
+        body = a.body()
+        got = a.send(body, agenttunnel.sign_batch(a.key, body))
+        self.assertEqual((got['op'], got.get('retry')), ('refused', None), 'the SSH signature alone: not sent again')
+        self.assertIn('no ML-DSA-87 signature', got['why'])
+        got = a.send(body, agenttunnel.sign_batch(a.key, body, mldsa_key()))
+        self.assertIn('not among the signers', got['why'])
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.count('pq-signature'), 1)
+        self.assertEqual(self.peer(a.fp)['malformed'], 0, 'counted as what it is, not as a malformed batch')
+        self.assertEqual(a.send(body), {'op': 'ack', 'counter': 1}, 'the session goes on, and a batch with both is taken')
+        self.assertEqual(agentwatch.batch_signatures(self.conn)['nas']['state'], 'refused')
+        a.sock.close()
+        deadline = time.monotonic() + 10
+        while self.count('pq-signature') < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.count('pq-signature'), 2)
+
+    def test_a_changed_key_is_held_until_an_admin_accepts_it(self):
+        a = test_agent_receiver.Agent(self, 'nas')
+        a.open()
+        a.hello()
+        new = mldsa_key()
+        self.assertEqual(self.pin(a.mldsa), {'mldsa': 'pinned'}, 'the same key again changes nothing')
+        self.assertEqual(self.pin(new), {'mldsa': 'changed'})
+        row = sfagent.get(self.conn, 'nas')
+        self.assertEqual((row['mldsa_key'], row['mldsa_pending']), (a.mldsa_b64, pqsign.public_b64(raw(new))), 'the pinned key stays in force')
+        body = a.body()
+        got = a.send(body, agenttunnel.sign_batch(a.key, body, new))
+        self.assertEqual(got['op'], 'refused', 'signed with the key that came back: refused until it is accepted')
+        b = agentwatch.batch_signatures(self.conn)['nas']
+        self.assertEqual(b['state'], 'changed')
+        self.assertIn(pqsign.fingerprint(raw(new)), b['note'])
+        self.conn.execute("UPDATE agents SET endpoint = '10.0.0.1:7843' WHERE host = 'nas'")
+        self.assertIn('security-agent-mldsa:nas', agentwatch.problems(self.conn))
+        self.assertEqual(sfagent.view(self.conn)[0]['mldsa_pending'], pqsign.fingerprint(raw(new)), 'the page shows its fingerprint, not the key')
+        got = sfagent.accept_mldsa(self.db, 'nas', 'admin')
+        self.assertEqual(got['mldsa_key'], pqsign.fingerprint(raw(new)))
+        self.wait_pins(lambda: self.r.pins.mldsa(agenttunnel.ed25519_to_x25519(a.pub)) == raw(new))
+        self.assertEqual(a.send(body, agenttunnel.sign_batch(a.key, body, new)), {'op': 'ack', 'counter': 1})
+        self.assertEqual(a.send(a.body())['op'], 'refused', 'and the old key counts no more')
+        with self.assertRaisesRegex(sfagent.AgentError, 'no other ML-DSA-87 key waiting'):
+            sfagent.accept_mldsa(self.db, 'nas', 'admin')
+        actions = self.conn.all("SELECT action, outcome FROM audit_log WHERE action LIKE 'agent.mldsa%' ORDER BY audit_id")
+        self.assertEqual([tuple(r) for r in actions], [('agent.mldsa', 'denied'), ('agent.mldsa-accept', 'ok')])
+
+    def test_what_comes_back_as_a_key_and_is_not_one_is_never_pinned(self):
+        test_agent_receiver.Agent(self, 'nas', pin_mldsa=False)
+        row = sfagent.get(self.conn, 'nas')
+        for bad in ('mldsa87 AAAA', 'ssh-ed25519 AAAA', 7, 'mldsa87 ' + 'A' * 5000):
+            self.assertEqual(sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row, {'mldsa_public': bad}), {'mldsa': 'refused'}, bad)
+        self.assertEqual(sfagent.learn_mldsa(self.db, self.conn, 'nas', 'test', row, {}), {'mldsa': 'none'}, 'an agent that has not made it yet')
+        self.assertIsNone(sfagent.get(self.conn, 'nas')['mldsa_key'])
+        with self.assertRaisesRegex(sfagent.AgentError, 'not one'):
+            sfagent.mldsa_of({'mldsa_public': 'mldsa87 AAAA'})
+
+
+def mock_env(values):
+    from unittest import mock
+    return mock.patch.dict(os.environ, values)
+
+
+class AcceptRoute(test_agent_trust.Routes):
+    """POST /api/agents/<host>/mldsa/accept: keys.manage, a fresh password and agent.privilege, like a receiver key that changed."""
+
+    def test_only_an_admin_accepts_another_key(self):
+        new = pqsign.public_b64(raw(mldsa_key()))
+        self.conn.execute('UPDATE agents SET mldsa_key = :k, mldsa_pending = :p WHERE host = \'nas\'', {'k': pqsign.public_b64(raw(mldsa_key())), 'p': new})
+        self.assertEqual(self.client('viewer').post('/api/agents/nas/mldsa/accept', json={}).status_code, 403)
+        got = self.client('keeper').post('/api/agents/nas/mldsa/accept', json={})
+        self.assertEqual((got.status_code, got.get_json()['code']), (403, 'privilege'))
+        root = self.client('root')
+        with root.session_transaction() as s:
+            s['auth_at'] = 0
+        self.assertTrue(root.post('/api/agents/nas/mldsa/accept', json={}).get_json().get('reauth'))
+        self.assertEqual(sfagent.get(self.conn, 'nas')['mldsa_pending'], new, 'nothing changed yet')
+        got = self.client('root').post('/api/agents/nas/mldsa/accept', json={})
+        self.assertEqual(got.status_code, 200, got.get_json())
+        self.assertEqual((sfagent.get(self.conn, 'nas')['mldsa_key'], sfagent.get(self.conn, 'nas')['mldsa_pending']), (new, None))
+        self.assertEqual(self.client('root').post('/api/agents/nas/mldsa/accept', json={}).status_code, 409, 'nothing waiting')
+        listing = self.client('viewer').get('/api/agents').get_json()
+        self.assertEqual(listing['batch_signatures'], {})
+        self.assertEqual(listing['agents'][0]['mldsa_key'], pqsign.fingerprint(base64.b64decode(new)))
+
+
+class BatchPage(unittest.TestCase):
+    """The agent's line says why its batches are refused, and offers an admin the new key."""
+
+    def test_the_note_and_the_button(self):
+        a = test_wave_agent.agent('nas', 'running', mldsa_key='SHA256:old', mldsa_pending='SHA256:new')
+        note = {'state': 'changed', 'note': 'it came back with another ML-DSA-87 key (SHA256:new) than the pinned one (SHA256:old)'}
+        routes = {'GET /api/agents': {'body': {'agents': [a], 'plugins': [], 'batch_signatures': {'nas': note}}},
+                  'POST /api/agents/nas/mldsa/accept': {'body': {'host': 'nas', 'mldsa_key': 'SHA256:new'}}}
+        script = "await loadAgents(); return T.hostButtons('nas').map((b) => b.textContent);"
+        keeper = test_wave_agent.run_page(self, script, routes)
+        self.assertIn('another ML-DSA-87 key (SHA256:new)', keeper['text'])
+        self.assertIn('ML-DSA-87 SHA256:old', keeper['text'])
+        self.assertNotIn('Accept new ML-DSA-87 key', keeper['result'], 'it takes agent.privilege')
+        script = "await loadAgents(); await T.click(T.hostButtons('nas').find((b) => b.textContent === 'Accept new ML-DSA-87 key'));"
+        admin = test_wave_agent.run_page(self, script, routes, perms=('keys.view', 'keys.manage', 'agent.privilege'))
+        self.assertIsNone(admin.get('error'), admin.get('error'))
+        self.assertEqual([r['path'] for r in admin['requests'] if r['method'] == 'POST'], ['/api/agents/nas/mldsa/accept'])
+
+
+@unittest.skipUnless(shutil.which('cargo'), 'needs cargo to build the agent (CI builds it)')
+class RealPinning(test_agent.Base):
+    """Through the real storageforge-agentctl and agent: the ML-DSA-87 key the agent made is pinned at enrollment with its Ed25519 key,
+    an agent enrolled before it had one gets it pinned by the next apply, and a key that came back changed is held."""
+
+    def test_enroll_pins_both_an_apply_pins_a_missing_one_and_holds_a_changed_one(self):
+        self.install()
+        public = self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub'
+        ed_line, pq_line = public.read_text().splitlines()
+        row = sfagent.get(self.conn, 'nas')
+        self.assertEqual((row['public_key'], row['mldsa_key'], row['mldsa_pending']), (ed_line, pqsign.public_b64(pq_line), None))
+        self.assertEqual(oct((self.host.root / 'var/lib/storageforge-agent/state/agent_key').stat().st_mode & 0o777), '0o600')
+        # a controller that pinned no ML-DSA-87 key for it (an agent enrolled before it had one): the apply pins the one it reports
+        self.conn.execute("UPDATE agents SET mldsa_key = NULL WHERE host = 'nas'")
+        self.assertEqual(sfagent.apply(self.db, 'nas', [], actor='test')['mldsa'], 'pinned-now')
+        self.assertEqual(sfagent.get(self.conn, 'nas')['mldsa_key'], pqsign.public_b64(pq_line))
+        # one that pinned another key: the one the agent reports is held, the pinned one stays
+        other = pqsign.public_b64(raw(mldsa_key()))
+        self.conn.execute("UPDATE agents SET mldsa_key = :k WHERE host = 'nas'", {'k': other})
+        self.assertEqual(sfagent.apply(self.db, 'nas', [], actor='test')['mldsa'], 'changed')
+        row = sfagent.get(self.conn, 'nas')
+        self.assertEqual((row['mldsa_key'], row['mldsa_pending']), (other, pqsign.public_b64(pq_line)))
+        self.assertEqual(public.read_text().splitlines(), [ed_line, pq_line], 'the agent made its key once')
+        self.assertIn(('agent.mldsa', 'denied'), self.audit(), 'held, and said so in the audit log')
 
 
 if __name__ == '__main__':

@@ -49,7 +49,7 @@ class Adopt(test_agent.Base):
         self.assertEqual((got['state'], got['mode']), ('running', 'monitoring'))
         row = sfagent.get(self.conn, 'nas')
         self.assertEqual((row['mode'], row['state'], row['host_key']), ('monitoring', 'running', f'ssh-ed25519 {self.host_key}'))
-        self.assertEqual(row['public_key'], (self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub').read_text().strip())
+        self.assertEqual(row['public_key'], (self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub').read_text().splitlines()[0])
         self.assertEqual(self.conn.scalar("SELECT machine_id FROM hosts WHERE hostname = 'nas'"), test_agent.MACHINE)
         # the host key is pinned as a key a person compared: the controller's SSH to storageforge-agentctl checks it from now on
         self.assertEqual(known_host_keys('10.0.0.3', 22, str(known_hosts_path())), [got['host_key']])

@@ -345,8 +345,9 @@ pub fn compare_state(dir: &Path, pinned: &[u8; 32]) -> Vec<String> {
         Err(_) if out.is_empty() => out.push("the agent's key is gone from its state folder".into()),
         Err(_) => {}
     }
-    if let Ok(bytes) = read_small(&dir.join(PUBLIC_FILE), 200) {
-        if String::from_utf8(bytes).ok().and_then(|l| sig::parse_public_line(&l)) != Some(*pinned) {
+    // its first line is the identity key; the ML-DSA-87 key's line after it is the controller's to pin (batchsig)
+    if let Ok(bytes) = read_small(&dir.join(PUBLIC_FILE), crate::batchsig::MAX_PUBLIC_FILE) {
+        if String::from_utf8(bytes).ok().and_then(|t| crate::batchsig::read_public_file(&t)).map(|(ed, _)| ed) != Some(*pinned) {
             out.push("the agent's state folder holds another key than the one enrolled".into());
         }
     }

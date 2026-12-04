@@ -169,6 +169,8 @@ MEDIUM = {
     'test_enclave_channel.Channel',   # the Noise channel and the pinned key, with a relay that reads and changes what crosses
     'test_wave_pqnoise.EnclaveLive',  # the real enclave program and the post-quantum channel: built with cargo the first time
     'test_wave_pqnoise.ReceiverRecords',  # the receiver on a port of its own, an old agent's classical handshake refused and recorded
+    'test_wave_fixnoise.ReceiverBatches',  # the receiver on a port of its own: batches refused until the agent's ML-DSA-87 key is pinned
+    'test_wave_fixnoise.RealPinning',     # the real storageforge-agentctl and agent: the ML-DSA-87 key pinned at enrollment and apply
     'test_rotate_keys.Rewrap',        # the vault key rewrapped on schedule inside the enclave
     # bash, telnet and console sessions run for real
     'test_console.Api',

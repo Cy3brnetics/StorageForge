@@ -80,9 +80,9 @@ class Fresh(FreshDb):
         json.dumps(inv)
 
     def test_what_a_fresh_install_has_to_do(self):
-        """The release signers hold no ML-DSA key yet and the agent signs its batches with Ed25519 alone: nothing else needs action."""
+        """The release signers hold no ML-DSA key yet: nothing else needs action (agent batches are hybrid, and no agent is enrolled)."""
         need = sorted(r['id'] for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['status'] == 'needs-action')
-        self.assertEqual(need, ['agent-batch-signatures', 'release-signers-agent', 'release-signers-catalog', 'release-signers-enclave'])
+        self.assertEqual(need, ['release-signers-agent', 'release-signers-catalog', 'release-signers-enclave'])
         got = by_id(cryptoinventory.inventory(self.conn))
         self.assertIn('pqsign keygen', got['release-signers-catalog']['action'])
         self.assertEqual((got['agent-tunnel']['mechanism'], got['enclave-channel']['mechanism']),

@@ -3,11 +3,12 @@
 //! An ed25519 key the agent makes itself the first time it starts, in its state folder. The private half never leaves that
 //! folder: storageforge-agentctl reads the public half from the host's side of it during enrollment, over the SSH connection
 //! the controller already pinned, and the controller pins it. It is no SSH key of the host's, and nothing but the agent's own
-//! reports is ever signed with it (`sig::NS_BATCH`).
+//! reports is ever signed with it (`sig::NS_BATCH`), together with the ML-DSA-87 key kept on the second line of the same files
+//! (`batchsig`).
 //!
 //! ```text
-//! agent_key       64 hex digits, the seed, mode 0600
-//! agent_key.pub   ssh-ed25519 AAAA... storageforge-agent
+//! agent_key       64 hex digits, the seed, mode 0600; then the ML-DSA-87 seed's line (batchsig)
+//! agent_key.pub   ssh-ed25519 AAAA... storageforge-agent; then the ML-DSA-87 key's line (batchsig)
 //! ```
 
 use std::fs::{File, OpenOptions};
@@ -53,7 +54,7 @@ pub fn write_whole(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> 
 }
 
 fn unhex(text: &str) -> Option<[u8; 32]> {
-    let b = text.trim_end().as_bytes();
+    let b = text.lines().next().unwrap_or("").trim_end().as_bytes();
     if b.len() != 64 {
         return None;
     }
@@ -94,7 +95,7 @@ pub fn load(state: &Path) -> Result<Option<SigningKey>, String> {
     if !meta.is_file() || meta.mode() & 0o077 != 0 {
         return Err("the agent's key is not a file only its owner can read".into());
     }
-    let text = Zeroizing::new(read_small(&path, 80).map_err(|e| format!("cannot read the agent's key: {e}"))?);
+    let text = Zeroizing::new(read_small(&path, crate::batchsig::MAX_KEY_FILE).map_err(|e| format!("cannot read the agent's key: {e}"))?);
     let seed = Zeroizing::new(std::str::from_utf8(&text).ok().and_then(unhex).ok_or("the agent's key file is not a key")?);
     Ok(Some(SigningKey::from_bytes(&seed)))
 }

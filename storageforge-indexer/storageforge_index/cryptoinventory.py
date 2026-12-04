@@ -106,11 +106,24 @@ def _channels(conn) -> list[dict]:
             if live != noise:
                 status, action = 'needs-action', enclave.OLD_IMAGE
     out.append(row('enclave-channel', 'Key enclave', 'Key enclave channel', noise, status, detail, action))
-    out.append(row('agent-batch-signatures', 'Agent', 'What an agent reports', 'Ed25519 (the agent\'s identity key, namespace storageforge-agent-batch)',
-                   'needs-action', 'Each batch an agent sends is signed with its Ed25519 identity key alone, inside the hybrid tunnel. Both ends are '
-                   'StorageForge\'s, so by the directive this signature should be Ed25519 and ML-DSA-87 together.',
-                   'A StorageForge change, not an operator\'s: an ML-DSA-87 identity key for the agent beside its Ed25519 one, pinned at enrollment, '
-                   'and both signatures on every batch.'))
+    try:
+        held = agentwatch.batch_signatures(conn)
+    except Exception:
+        held = {}
+    pinned = int(_scalar(conn, "SELECT count(*) FROM agents WHERE enabled = 1 AND fingerprint IS NOT NULL AND mldsa_key IS NOT NULL "
+                               "AND state NOT IN ('removed', 'wiped')", default=0))
+    batch = 'Ed25519 + ML-DSA-87 (the agent\'s own two keys), SFSIG-MLDSA87 v1, namespace storageforge-agent-batch'
+    out.append(row('agent-batch-signatures', 'Agent', 'What an agent reports', batch, 'hybrid',
+                   'Each batch an agent sends is signed with its Ed25519 identity key and with an ML-DSA-87 key of its own, and the receiver takes '
+                   'it only with both, by the keys pinned for that agent: a batch on Ed25519 alone is refused, whatever the agent\'s state. '
+                   f'{pinned} agent(s) with both keys pinned, {len(held)} whose batches are refused now.'))
+    fix = {'unpinned': 'Save its Plugins (or Install, or Enroll again) to apply the agent image: the apply pins the ML-DSA-87 key the agent made.',
+           'changed': 'An admin who knows why the key changed accepts it on the agent\'s line (Accept new ML-DSA-87 key); otherwise remove the '
+                      'agent and enroll it again.',
+           'refused': 'Run Check on the agent; if something else holds its key, remove the agent and enroll it again.'}
+    for host, b in sorted(held.items()):
+        out.append(row(f'agent-batch-signatures:{host}', 'Agent', f'host {host}: what its agent reports', batch, 'needs-action', b['note'],
+                       fix[b['state']], host=host))
     out.append(row('noise-static-keys', 'Agent', 'Who is speaking on both channels', 'X25519 static keys: the agent\'s Ed25519 identity key used as X25519, '
                    'the enclave\'s pinned X25519 key', 'classical-no-pq',
                    'Noise proves who is speaking with the static X25519 key. The HFS extension adds ML-KEM-1024 to the secrecy of every session, '
@@ -555,6 +568,7 @@ ACCOUNTED = {
     'storageforge_index/vault.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
     'storageforge_index/webauthn.py': {'ecdsa': 'webauthn', 'nist-curve': 'webauthn', 'webauthn': 'webauthn'},
     'agent/examples/sigcheck.rs': {'ed25519': 'agent-signing'},
+    'agent/src/batchsig.rs': {'ed25519': 'agent-batch-signatures'},
     'agent/src/bin/agent.rs': {'ed25519': ('agent-signing', 'release-signers-agent')},
     'agent/src/console.rs': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys'},
     'agent/src/host.rs': {'ed25519': 'ssh-host-keys'},

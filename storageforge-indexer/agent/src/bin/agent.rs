@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use storageforge_agent::supervise::{self, Ended, Outbox, Paths};
-use storageforge_agent::{identity, plugin, sig, tunnel, wipe, VERSION};
+use storageforge_agent::{batchsig, identity, plugin, sig, tunnel, wipe, VERSION};
 
 /// The tunnel stops with this; the plugins stop with it or with `PLUGINS_STOP`.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -167,6 +167,14 @@ fn run(paths: &Paths) -> i32 {
             return 78;
         }
     };
+    // its ML-DSA-87 key beside it, for the batches: made now on the first start of an agent that has none
+    let pq = match batchsig::load_or_generate(&paths.state, &key) {
+        Ok(pq) => pq,
+        Err(why) => {
+            log(why);
+            return 78;
+        }
+    };
     let _ = std::fs::create_dir(paths.plugins());
     let (report, loaded) = supervise::inspect(paths, &key, supervise::now(), true);
     log(format!("version {VERSION}, key {}", report.agent));
@@ -195,9 +203,9 @@ fn run(paths: &Paths) -> i32 {
         // manifest in force that arrive are loaded by starting the agent again, in place. It starts first, so that an agent that
         // finds tampering at once can still say so before it goes.
         let delivered = tunnel.map(|(address, pinned)| {
-            let (outbox, key) = (&outbox, &key);
+            let (outbox, key, pq) = (&outbox, &key, &pq);
             scope.spawn(move || {
-                let names = tunnel::run(paths, key, address, &pinned, outbox, &STOP, &log);
+                let names = tunnel::run(paths, key, pq, address, &pinned, outbox, &STOP, &log);
                 if !names.is_empty() {
                     log(format!("plugins delivered through the tunnel: {}; starting again to load them", names.join(", ")));
                     RELOAD.store(true, Ordering::Relaxed);

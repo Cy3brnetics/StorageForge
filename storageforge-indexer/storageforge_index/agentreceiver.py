@@ -9,12 +9,15 @@ It is the one place where what an agent says enters StorageForge, and it treats 
   keys pinned at enrollment and takes the host from that row. A hostname, address or machine id inside a message is a claim, kept as
   one and never used to decide where anything goes.
 - **It writes about the sender and nothing else**, into three tables that hold nothing but what agents said (agent_peers,
-  agent_records, agent_events). On PostgreSQL its role can write those and read five columns of `agents` and the deliveries; on
+  agent_records, agent_events). On PostgreSQL its role can write those and read six columns of `agents` and the deliveries; on
   SQLite, which has no roles, an authorizer on its connection refuses every other table, which holds as long as the process is not
   itself taken over (the separation that holds then is PostgreSQL's).
-- **Every batch is counted and signed.** The counter only goes up per key; a repeat with the same bytes is a resend and is answered
-  without being stored again, a repeat with other bytes is a replay and is refused, and a gap is recorded. The signature is the
-  agent's own key's, checked before the body is read.
+- **Every batch is counted and signed twice.** The counter only goes up per key; a repeat with the same bytes is a resend and is
+  answered without being stored again, a repeat with other bytes is a replay and is refused, and a gap is recorded. The signature is
+  the agent's own keys': its Ed25519 key's SSH signature and its ML-DSA-87 key's block (agenttunnel.check_batch), both checked before
+  the body is read. An agent whose ML-DSA-87 key is not pinned yet has its batches refused, with retry, until the controller pins it
+  (`pq-unpinned`); a batch without the pinned key's block, or with another key's, is refused (`pq-signature`). Both are counted in
+  agent_events, the first of a session at once and the rest when it ends, and never take a batch on Ed25519 alone.
 - **Limits per agent, off the web threads.** A frame is at most 1 MiB, a batch 512 KiB and 512 records, a record's body 64 KiB and 16
   levels deep. Each key gets a rate of batches and bytes a minute, one session at a time, and a number of rows; past that its own
   oldest rows go, by the time they arrived, and that is recorded. Handshakes are limited per address before any key is known, and the
@@ -36,6 +39,7 @@ It is the one place where what an agent says enters StorageForge, and it treats 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -79,7 +83,7 @@ FAILED_DETAIL = {
                   'upgraded: install the new agent image there. ' + MEANWHILE,
     'handshake-failed': '{n} handshake(s) from {address} that failed: ' + t.OLD_AGENT + '. ' + MEANWHILE,
 }
-READ_COLUMNS = {'agents': ('host', 'enabled', 'state', 'public_key', 'fingerprint'), 'agent_deliveries': None}
+READ_COLUMNS = {'agents': ('host', 'enabled', 'state', 'public_key', 'fingerprint', 'mldsa_key'), 'agent_deliveries': None}
 
 
 class Refused(Exception):
@@ -188,7 +192,8 @@ def read_batch(body: bytes) -> dict:
 
 # ── the pinned keys ─────────────────────────────────────────────────
 class Pins:
-    """The keys of enrolled agents, read from `agents` every few seconds: X25519 key -> (host, fingerprint, ed25519 key)."""
+    """The keys of enrolled agents, read from `agents` every few seconds: X25519 key -> (host, fingerprint, ed25519 key, ML-DSA-87 key or
+    None when it is not pinned yet)."""
 
     def __init__(self, db: Database):
         self.db, self.by_key, self.at, self.lock = db, {}, 0.0, threading.Lock()
@@ -198,15 +203,15 @@ class Pins:
             return
         conn = connect(self.db)
         try:
-            rows = conn.all("SELECT host, public_key, fingerprint FROM agents WHERE enabled = 1 AND public_key IS NOT NULL "
+            rows = conn.all("SELECT host, public_key, fingerprint, mldsa_key FROM agents WHERE enabled = 1 AND public_key IS NOT NULL "
                             "AND fingerprint IS NOT NULL AND state IN ('running', 'stopped')")
         finally:
             conn.close()
         out = {}
-        for host, line, fp in rows:
+        for host, line, fp, mldsa in rows:
             try:
                 ed = t.ed25519_of_line(line)
-                out[t.ed25519_to_x25519(ed)] = (host, fp, ed)
+                out[t.ed25519_to_x25519(ed)] = (host, fp, ed, _mldsa(mldsa))
             except ValueError:
                 continue
         with self.lock:
@@ -216,6 +221,11 @@ class Pins:
         self.refresh()
         with self.lock:
             return self.by_key.get(x25519)
+
+    def mldsa(self, x25519: bytes) -> bytes | None:
+        """The ML-DSA-87 key pinned for the agent now, read again for every batch: one an admin accepted counts from the next batch."""
+        pin = self.get(x25519)
+        return pin[3] if pin else None
 
     def still(self, x25519: bytes, host: str, fp: str) -> bool:
         """Whether the key is still the pinned key of that host: false once the agent is removed, wiped or enrolled anew."""
@@ -420,7 +430,7 @@ class Receiver:
                 self.pins.refresh(force=True)
                 # sessions whose key is no longer pinned end now: removing an agent ends what it has open
                 with self.lock:
-                    live = {fp for (_h, fp, _e) in self.pins.by_key.values()}
+                    live = {pin[1] for pin in self.pins.by_key.values()}
                     for fp, s in list(self.sessions.items()):
                         if fp not in live:
                             _shut(s)
@@ -496,7 +506,7 @@ class Receiver:
                 db_conn = connect(self.db)
                 return json.dumps({'last_counter': self.store.last_counter(db_conn, found['pin'][1]), 'session_ends': int(time.time()) + self.session_secs}).encode()
             s, _ = t.respond(conn, self.secret, admit, answer)
-            host, fp, ed = found['pin']
+            host, fp, ed, _mldsa_key = found['pin']
             x25519 = s.remote
             with self.lock:
                 old = self.sessions.get(fp)
@@ -535,6 +545,19 @@ class Receiver:
         with self.lock:
             rates = self.rates.setdefault(fp, (Bucket(self.bpm), Bucket(self.bytes_pm)))
         malformed = 0
+        pq_refused: dict[str, list] = {}         # kind -> [refusals this session, the last reason]: the first is recorded at once
+        try:
+            self._batches(conn, s, db_conn, host, fp, ed, x25519, ends, rates, malformed, pq_refused)
+        finally:
+            for kind, (n, why) in pq_refused.items():
+                if n > 1:
+                    try:
+                        self.store.event(db_conn, host, fp, kind, n - 1, f'{n - 1} more batch(es) refused in the same session: {why}')
+                    except Exception as exc:          # the session is over either way; the count is what is lost
+                        self.log(f'cannot record refused batches for {host}: {exc}')
+
+    def _batches(self, conn, s: t.Session, db_conn, host: str, fp: str, ed: bytes, x25519: bytes, ends: float, rates, malformed: int,
+                 pq_refused: dict):
         while True:
             if time.monotonic() > ends:
                 s.send_json(conn, {'op': 'bye', 'why': 'the session is over: open another'})
@@ -555,8 +578,10 @@ class Receiver:
                 raw = msg['body'].encode()
                 if not (rates[0].take() and rates[1].take(len(raw))):
                     raise Refused('over-quota', 'more batches or bytes this minute than an agent may send')
-                if not t.verify_batch(ed, raw, msg['signature']):
-                    raise Refused('malformed', 'the batch is not signed by this agent\'s key')
+                try:
+                    t.check_batch(ed, self.pins.mldsa(x25519), raw, msg['signature'])
+                except t.BatchRefused as exc:
+                    raise Refused({'signature': 'malformed', 'pq-unpinned': 'pq-unpinned'}.get(exc.kind, 'pq-signature'), exc.why) from None
                 try:
                     counter = json.loads(raw).get('counter')
                 except (ValueError, AttributeError, RecursionError):
@@ -566,9 +591,16 @@ class Receiver:
             except Refused as r:
                 if r.kind in ('malformed', 'over-quota'):
                     self._count(db_conn, host, fp, r.kind, r.why)
-                # over its quota for this minute: the agent sends the same batch again later, so a burst waits instead of being lost
+                elif r.kind in ('pq-unpinned', 'pq-signature'):
+                    seen = pq_refused.setdefault(r.kind, [0, r.why])
+                    seen[0], seen[1] = seen[0] + 1, r.why
+                    if seen[0] == 1:
+                        self.store.peer(db_conn, fp, host)
+                        self.store.event(db_conn, host, fp, r.kind, 1, r.why)
+                # over its quota for this minute, or its ML-DSA-87 key not pinned yet (an apply pins it within seconds): the agent sends
+                # the same batch again later, so that what it reported waits instead of being lost
                 s.send_json(conn, {'op': 'refused', 'counter': counter if type(counter) is int else None, 'why': r.why}
-                            | ({'retry': True} if r.kind == 'over-quota' else {}))
+                            | ({'retry': True} if r.kind in ('over-quota', 'pq-unpinned') else {}))
                 if r.kind == 'malformed':
                     malformed += 1
                     if malformed >= MALFORMED_LIMIT:
@@ -581,6 +613,17 @@ class Receiver:
         self.store.peer(conn, fp, host)
         self.store.bump(conn, fp, **{column: 1})
         self.store.event(conn, host, fp, kind, 1, why)
+
+
+def _mldsa(value) -> bytes | None:
+    """The pinned ML-DSA-87 key's raw bytes from its base64, None when none is pinned. A value that is not a key is kept as one that
+    matches no signature, so that a broken row refuses batches rather than taking them on Ed25519 alone."""
+    if not value:
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        return b''
 
 
 def _json(frame: bytes) -> dict:

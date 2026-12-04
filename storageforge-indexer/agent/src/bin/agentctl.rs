@@ -37,7 +37,7 @@ use storageforge_agent::request::{self, Request, REFUSED};
 use storageforge_agent::runtime::{self, Kind, Spec, Step, Tools};
 use storageforge_agent::sig::{self, Signers};
 use storageforge_agent::supervise::{now, CONTROLLER_SIGNERS, MANIFEST_FILE, MANIFEST_SIGNATURE, OPERATOR_SIGNERS, SEEN_FILE};
-use storageforge_agent::{console, identity, outside, runner, tunnel, wipe, VERSION};
+use storageforge_agent::{batchsig, console, identity, outside, runner, tunnel, wipe, VERSION};
 
 /// What storageforge-agentctl keeps of the container it made: the spec it was made with, which `check` compares against (the masks
 /// are found on the host when the container is made, and a folder made since is not in the container yet), and under plain LXC the
@@ -361,24 +361,25 @@ impl Ctl {
         let _ = std::fs::remove_file(self.file(SEEN_FILE));
         let (kind, spec) = self.plan(image, &Needs::default())?;
         self.make(kind, &spec, &Needs::default())?;
-        // The agent makes its key as it starts. The public half is read from the host's side of its state folder: one small
-        // plain file, which is all that is ever taken from what the container wrote.
+        // The agent makes its keys as it starts. Their public halves are read from the host's side of its state folder: one small
+        // plain file, which is all that is ever taken from what the container wrote. The identity key is its first line and the
+        // ML-DSA-87 key its second, written a moment later: both are waited for, and both go back to be pinned together.
         let public = state.join(identity::PUBLIC_FILE);
-        let mut key = None;
+        let mut found = None;
         for _ in 0..150 {
-            if let Some(found) = read_small(&public, 200).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|line| sig::parse_public_line(&line)) {
-                key = Some(found);
+            found = read_small(&public, batchsig::MAX_PUBLIC_FILE).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| batchsig::read_public_file(&t));
+            if matches!(found, Some((_, Some(_)))) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        let Some(key) = key else {
+        let Some((key, pq)) = found else {
             let _ = self.act(&runtime::remove(kind, &spec));
             return Err(failed("the agent's container was made and wrote no key in 30 seconds: it was removed again"));
         };
         let line = format!("{} storageforge-agent", sig::public_line(&key));
         self.keep("agent.pub", &line)?;
-        Ok(json!({"public_key": line, "fingerprint": sig::fingerprint(&key), "runtime": kind.name()}))
+        Ok(json!({"public_key": line, "fingerprint": sig::fingerprint(&key), "runtime": kind.name(), "mldsa_public": pq.map(|p| batchsig::public_line(&p))}))
     }
 
     fn anchors(&self, controller: Signers) -> Result<Anchors, Stop> {
@@ -468,7 +469,24 @@ impl Ctl {
             write_whole(&self.host.etc().join(tunnel::TUNNEL_FILE), format!("{text}\n").as_bytes(), 0o644).map_err(|e| failed(format!("cannot write the tunnel file: {e}")))?;
         }
         self.make(kind, &spec, &needs)?;
-        Ok(json!({"counter": m.counter, "manifest": digest, "runtime": kind.name(), "plugins": m.plugins.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "needs": needs, "tunnel": self.tunnel.map(|a| a.to_string())}))
+        let mldsa = self.agent_mldsa();
+        Ok(json!({"counter": m.counter, "manifest": digest, "runtime": kind.name(), "plugins": m.plugins.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "needs": needs, "tunnel": self.tunnel.map(|a| a.to_string()), "mldsa_public": mldsa}))
+    }
+
+    /// The agent's ML-DSA-87 public key, from the second line of its public key file, when the first line is the key enrolled here.
+    /// An agent enrolled before it had one makes it on its first start with this image, a moment after the container is made, so it
+    /// is waited for a while. The controller pins it the first time it comes back, and a key that changed only when a person accepts it.
+    fn agent_mldsa(&self) -> Option<String> {
+        let pinned = self.pinned_agent().ok()?;
+        let public = self.host.state_dir().join(identity::PUBLIC_FILE);
+        for _ in 0..100 {
+            let found = read_small(&public, batchsig::MAX_PUBLIC_FILE).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| batchsig::read_public_file(&t));
+            if let Some((ed, Some(pq))) = found {
+                return (ed == pinned).then(|| batchsig::public_line(&pq));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        None
     }
 
     /// The image and the needs of the manifest in use, read again from the file and checked again; or of an agent that is

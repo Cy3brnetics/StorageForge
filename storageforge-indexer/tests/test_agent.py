@@ -496,8 +496,9 @@ class Lifecycle(Base):
         got = self.install()
         self.assertEqual((got['state'], got['runtime']), ('running', 'docker'))
         row = sfagent.get(self.conn, 'nas')
-        public = (self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub').read_text().strip()
+        public, pq = (self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub').read_text().splitlines()
         self.assertEqual(row['public_key'], public, 'the key the agent itself made')
+        self.assertEqual(row['mldsa_key'], pqsign.public_b64(pq), 'and its ML-DSA-87 key, pinned at the same moment')
         said = subprocess.run(['ssh-keygen', '-lf', str(self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub')], capture_output=True, text=True).stdout.split()[1]
         self.assertEqual(row['fingerprint'], said, 'the fingerprint ssh-keygen shows')
         self.assertEqual(oct((self.host.root / 'var/lib/storageforge-agent/state/agent_key').stat().st_mode & 0o777), '0o600')
@@ -1011,7 +1012,7 @@ class RealDocker(Base):
         got = self.install()
         self.assertEqual((got['state'], got['runtime']), ('running', 'docker'))
         row = sfagent.get(self.conn, 'nas')
-        self.assertEqual(row['public_key'], (self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub').read_text().strip())
+        self.assertEqual(row['public_key'], (self.host.root / 'var/lib/storageforge-agent/state/agent_key.pub').read_text().splitlines()[0])
         self.assertEqual(self.inspect('{{.State.Running}} {{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}}'),
                          f'true {os.getuid()}:{os.getgid()} true none false')
         self.assertEqual(self.inspect('{{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}} {{.HostConfig.SecurityOpt}}'), '[ALL] [] [no-new-privileges]')

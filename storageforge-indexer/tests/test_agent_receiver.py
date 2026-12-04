@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 
 import dbfactory
 from storageforge_index import agentreceiver as ar, agenttunnel as t, deploy, sfagent, vault
@@ -33,23 +33,26 @@ def key_line(pub: bytes) -> str:
 
 
 class Agent:
-    """An agent, played here: its own key, enrolled for `host`, and the things it may send."""
+    """An agent, played here: its own keys, enrolled for `host` (both pinned, unless pin_mldsa is False), and the things it may send."""
 
-    def __init__(self, case, host: str, enroll: bool = True):
+    def __init__(self, case, host: str, enroll: bool = True, pin_mldsa: bool = True):
         self.case, self.host = case, host
         self.seed = os.urandom(32)
         self.key = ed25519.Ed25519PrivateKey.from_private_bytes(self.seed)
         self.pub = self.key.public_key().public_bytes_raw()
         self.line = key_line(self.pub)
         self.fp = sfagent.fingerprint(self.line)
+        self.mldsa = mldsa.MLDSA87PrivateKey.from_seed_bytes(os.urandom(32))
+        self.mldsa_b64 = base64.b64encode(self.mldsa.public_key().public_bytes_raw()).decode()
         self.run, self.seq, self.counter = 7, 0, 0
         if enroll:
-            case.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, updated_at, updated_by)
-                                 VALUES (:h, 1, 'running', :k, :f, 1, 0, 'test')""", {'h': host, 'k': self.line, 'f': self.fp})
+            case.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, mldsa_key, counter, updated_at, updated_by)
+                                 VALUES (:h, 1, 'running', :k, :f, :m, 1, 0, 'test')""",
+                              {'h': host, 'k': self.line, 'f': self.fp, 'm': self.mldsa_b64 if pin_mldsa else None})
             # the receiver reads the pins on its own schedule: on a slow machine the agent would open before it has read this one,
             # and be refused as a stranger. Wait for the receiver's own refresh to show the key, rather than for a time
             deadline = time.monotonic() + 10
-            while not any(fp == self.fp for (_h, fp, _e) in list(case.r.pins.by_key.values())) and time.monotonic() < deadline:
+            while not any(pin[1] == self.fp for pin in list(case.r.pins.by_key.values())) and time.monotonic() < deadline:
                 time.sleep(0.01)
 
     def open(self):
@@ -78,7 +81,7 @@ class Agent:
         return json.dumps({'counter': counter, 'run': self.run, 'sent': int(time.time()), 'dropped': dropped, 'records': recs, **extra}).encode()
 
     def send(self, body: bytes, signature: str | None = None) -> dict:
-        self.s.send_json(self.sock, {'op': 'batch', 'body': body.decode(), 'signature': signature or t.sign_batch(self.key, body)})
+        self.s.send_json(self.sock, {'op': 'batch', 'body': body.decode(), 'signature': signature or t.sign_batch(self.key, body, self.mldsa)})
         return json.loads(self.s.read(self.sock))
 
 
@@ -211,7 +214,7 @@ class Counted(Base):
         a.hello()
         for i in range(ar.MALFORMED_LIMIT):
             body = a.body()
-            got = a.send(body, t.sign_batch(other, body))
+            got = a.send(body, t.sign_batch(other, body, a.mldsa))
             self.assertEqual(got['op'], 'refused')
         with self.assertRaises((ConnectionError, OSError, t.TunnelError)):
             a.send(a.body())
@@ -376,7 +379,7 @@ class Role(unittest.TestCase):
         g = ' '.join(ar.grants('sf_receiver'))
         for table in ('agent_peers', 'agent_records', 'agent_events'):
             self.assertIn(f'ON {table} TO sf_receiver', g)
-        self.assertIn('GRANT SELECT (host, enabled, state, public_key, fingerprint) ON agents', g)
+        self.assertIn('GRANT SELECT (host, enabled, state, public_key, fingerprint, mldsa_key) ON agents', g)
         for never in ('ssh_keys', 'hosts', 'users', 'audit_log', 'ALL'):
             self.assertNotIn(never, g)
         with self.assertRaises(ValueError):

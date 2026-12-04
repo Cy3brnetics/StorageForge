@@ -22,8 +22,9 @@
 //!                       {"op":"plugin","name":N,"descriptor":TEXT,"signature":TEXT}, {"op":"chunk","name":N,"data":B64}..., {"op":"plugin-end","name":N}
 //!                       {"op":"resume","cursors":{"PLUGIN":CURSOR|null,...}}   where it has each plugin's readings up to
 //!                       {"op":"ready"}
-//! agent -> controller   {"op":"batch","body":TEXT,"signature":SSHSIG}     body: {"counter":N,"run":R,"sent":T,"dropped":D,"records":[...]}
-//! controller -> agent   {"op":"ack","counter":N} or {"op":"refused","counter":N,"why":TEXT[,"retry":true]}   retry: over quota, send it again later
+//! agent -> controller   {"op":"batch","body":TEXT,"signature":SSHSIG+MLDSA87}   body: {"counter":N,"run":R,"sent":T,"dropped":D,"records":[...]}
+//!                       signed with the agent's Ed25519 key and its ML-DSA-87 key (batchsig.rs)
+//! controller -> agent   {"op":"ack","counter":N} or {"op":"refused","counter":N,"why":TEXT[,"retry":true]}   retry: over quota or key not pinned yet, send it again later
 //! controller -> agent   {"op":"bye","why":TEXT}                             the session is over: dial again
 //! ```
 //!
@@ -47,6 +48,7 @@ use sha2::{Digest, Sha256};
 use storageforge_wire::noise::{self, NoiseError, Session};
 use zeroize::Zeroizing;
 
+use crate::batchsig::{self, PqKey};
 use crate::identity::{read_small, write_whole};
 use crate::manifest::{self, Manifest};
 use crate::plugin;
@@ -128,7 +130,8 @@ fn last_counter(state: &Path) -> u64 {
     read_small(&state.join(COUNTER_FILE), 32).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| t.trim().parse().ok()).unwrap_or(0)
 }
 
-/// A batch: the records, numbered by a counter that only goes up and is written down before the batch is sent, and signed.
+/// A batch: the records, numbered by a counter that only goes up and is written down before the batch is sent, and signed with both
+/// of the agent's keys.
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub counter: u64,
@@ -138,14 +141,14 @@ pub struct Batch {
 
 /// Makes the next batch from what the outbox holds. Records that do not fit go back to the front of the outbox; a single record
 /// too large for any batch is dropped and counted there.
-pub fn next_batch(state: &Path, key: &SigningKey, outbox: &Outbox, run: u64, floor: u64) -> Result<Batch, String> {
+pub fn next_batch(state: &Path, key: &SigningKey, pq: &PqKey, outbox: &Outbox, run: u64, floor: u64) -> Result<Batch, String> {
     let mut records = outbox.drain(MAX_RECORDS);
     let counter = last_counter(state).max(floor) + 1;
     loop {
         let body = json!({"counter": counter, "run": run, "sent": supervise::now(), "dropped": outbox.dropped(), "records": records}).to_string();
         if body.len() <= MAX_BATCH {
             write_whole(&state.join(COUNTER_FILE), format!("{counter}\n").as_bytes(), 0o600).map_err(|e| format!("cannot record the batch counter: {e}"))?;
-            let signature = sig::sign(key, sig::NS_BATCH, body.as_bytes());
+            let signature = batchsig::sign_batch(key, pq, body.as_bytes())?;
             return Ok(Batch { counter, body, signature });
         }
         if records.len() <= 1 {
@@ -303,7 +306,8 @@ impl Default for Link {
 }
 
 /// One session: dial, handshake, hello, take the delivery, then send batches until the session ends.
-pub fn session(paths: &Paths, key: &SigningKey, address: SocketAddr, pinned: &[u8; 32], outbox: &Outbox, link: &mut Link, stop: &AtomicBool, log: &(dyn Fn(String) + Sync)) -> Over {
+#[allow(clippy::too_many_arguments)]
+pub fn session(paths: &Paths, key: &SigningKey, pq: &PqKey, address: SocketAddr, pinned: &[u8; 32], outbox: &Outbox, link: &mut Link, stop: &AtomicBool, log: &(dyn Fn(String) + Sync)) -> Over {
     let mut conn = match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
         Ok(c) => c,
         Err(e) => return Over::Again(format!("cannot reach the controller at {address}: {e}")),
@@ -424,7 +428,7 @@ pub fn session(paths: &Paths, key: &SigningKey, address: SocketAddr, pinned: &[u
                     Err(e) => return Over::Again(format!("the connection failed: {e}")),
                 }
             }
-            match next_batch(&paths.state, key, outbox, link.run, floor) {
+            match next_batch(&paths.state, key, pq, outbox, link.run, floor) {
                 Ok(b) => link.pending = Some(b),
                 Err(why) => return Over::Refused(why),
             }
@@ -441,9 +445,11 @@ pub fn session(paths: &Paths, key: &SigningKey, address: SocketAddr, pinned: &[u
         match (v["op"].as_str().unwrap_or(""), v["counter"].as_u64()) {
             ("ack", Some(c)) if c == b.counter => link.pending = None,
             // over the agent's quota this minute (refused before the batch is read, so perhaps without its counter: there is one
-            // batch in flight): the same batch goes again in a while, so that a burst waits and is not lost
+            // batch in flight), or its ML-DSA-87 key not pinned yet: the same batch goes again in a while, so that it waits and is
+            // not lost
             ("refused", c) if v["retry"].as_bool() == Some(true) && c.is_none_or(|c| c == b.counter) => {
-                log(format!("the controller is not taking more this minute: batch {} goes again in {RETRY_SECS} s", b.counter));
+                log(format!("the controller is not taking batch {} now ({}): it goes again in {RETRY_SECS} s", b.counter,
+                            runner::plain(v["why"].as_str().unwrap_or(""))));
                 for _ in 0..RETRY_SECS * 2 {
                     if stop.load(Ordering::Relaxed) {
                         return Over::Stopped;
@@ -464,12 +470,13 @@ pub fn session(paths: &Paths, key: &SigningKey, address: SocketAddr, pinned: &[u
 
 /// Keeps the tunnel up until `stop`: a session, and when it ends another, waiting longer each time one fails at once. Returns the
 /// names of plugins written, when the agent should start again to load them.
-pub fn run(paths: &Paths, key: &SigningKey, address: SocketAddr, pinned: &[u8; 32], outbox: &Outbox, stop: &AtomicBool, log: &(dyn Fn(String) + Sync)) -> Vec<String> {
+#[allow(clippy::too_many_arguments)]
+pub fn run(paths: &Paths, key: &SigningKey, pq: &PqKey, address: SocketAddr, pinned: &[u8; 32], outbox: &Outbox, stop: &AtomicBool, log: &(dyn Fn(String) + Sync)) -> Vec<String> {
     let mut link = Link::new();
     let mut wait = 1u64;
     while !stop.load(Ordering::Relaxed) {
         let began = Instant::now();
-        match session(paths, key, address, pinned, outbox, &mut link, stop, log) {
+        match session(paths, key, pq, address, pinned, outbox, &mut link, stop, log) {
             Over::Stopped => break,
             Over::Reload(names) => return names,
             Over::Again(why) => log(why),
