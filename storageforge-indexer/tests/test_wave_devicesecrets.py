@@ -331,19 +331,24 @@ class OpenWrtUciBatch(test_secretstore.Db):
         self.assertEqual(sorted(st['committed']), ['dhcp', 'firewall', 'network'])
 
     def test_a_value_that_is_not_a_key_goes_nowhere(self):
-        short = 'Q' * 42 + '='                      # the language takes it as a key, and it is not 32 bytes
-        with self.assertRaisesRegex(rostranspiler.DslError, 'line 1: private_key: not a WireGuard key') as caught:
-            netdevice.compile_for(self.conn, 'wrt', f'/interface wireguard add name=wg0 private-key={short}')
-        self.assertNotIn(short, str(caught.exception))
-        self.assertIn('wg genkey', str(caught.exception))
+        for short in ('Q' * 42 + '=', 'X' * 43 + '='):   # the language takes each as a key, and neither is 32 bytes
+            self.assertTrue(rostranspiler.WGKEY.fullmatch(short))
+            with self.assertRaisesRegex(rostranspiler.DslError, 'line 1: private-key: not a 32-byte WireGuard key', msg=short) as caught:
+                netdevice.compile_for(self.conn, 'wrt', f'/interface wireguard add name=wg0 private-key={short}')
+            said = str(caught.exception)
+            self.assertNotIn(short, said)
+            self.assertNotIn('private_key', said, 'the attribute the change was written with, not the UCI option')
+            self.assertIn('give the private key wg genkey made', said)
+            self.assertIn('A E I M Q U Y c g k o s w 0 4 8', said, 'what a 32-byte key looks like, which the value given is not')
         stmts = rostranspiler.parse(f'/interface wireguard peers add interface=wg0 public-key={PEER} preshared-key=vault:k1')
         for bad in ("A' ; reboot ; '" + 'A' * 30 + '=', 'X' * 43 + '=', 'vault:k1'):
             put = [rostranspiler.Stmt(s.path, s.verb, {**s.attrs, 'preshared-key': bad}, s.line) for s in stmts]
             if bad.startswith('vault:'):
                 self.assertIn("preshared_key='vault:k1'", rostranspiler.emit(put, 'openwrt')['text'], 'a report shows the reference')
                 continue
-            with self.assertRaisesRegex(rostranspiler.DslError, 'not a WireGuard key', msg=bad):
+            with self.assertRaisesRegex(rostranspiler.DslError, 'line 1: preshared-key: neither a 32-byte WireGuard key .* nor vault:<name>: name a preshared key', msg=bad) as caught:
                 rostranspiler.emit(put, 'openwrt')
+            self.assertNotIn(bad, str(caught.exception))
         self.assertEqual(self.calls(), [])
 
 

@@ -739,6 +739,19 @@ def to_ufw(stmts, **_) -> dict:
 
 
 # ── OpenWrt ─────────────────────────────────────────────────────────
+def _not_wgkey32(line: int, option: str) -> str:
+    """Why a value for a secret UCI option is refused, in the words the change was written in (its attribute, not the option),
+    and what to give instead. The language takes any 42 or 43 characters of base64 and an '=' as a key; uci batch takes only a key
+    of exactly 32 bytes, as wg genkey and wg genpsk print them, whose last character before the '=' is one of sixteen."""
+    attr = option.replace('_', '-')
+    what = ("a 32-byte WireGuard key ({tool} prints one: 44 characters of base64, the last before the '=' one of "
+            "A E I M Q U Y c g k o s w 0 4 8)")
+    if option == 'preshared_key':
+        return (f'line {line}: {attr}: neither {what.format(tool="wg genpsk")} nor vault:<name>: name a preshared key from the vault '
+                '(WinBox: New WireGuard Peer, preshared key: generate), or give the key wg genpsk made')
+    return f'line {line}: {attr}: not {what.format(tool="wg genkey")}: give the private key wg genkey made'
+
+
 def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
     """zones: {interface: fw4 zone}. A firewall rule speaks in zones; an interface with no zone given is taken as the zone's name."""
     from . import names, openwrt
@@ -758,8 +771,7 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         lines = []
         for k, v in values.items():
             if not (WGKEY32.fullmatch(v) or (k == 'preshared_key' and v.startswith(VAULT_REF) and names.SECRET.fullmatch(v[len(VAULT_REF):]))):
-                raise DslError(f'line {s.line}: {k}: not a WireGuard key, which is 44 characters of base64 ending in \'=\' as wg genkey prints it: '
-                               'write the private key itself, and name a preshared key from the vault (WinBox: New WireGuard Peer, preshared key: generate)')
+                raise DslError(_not_wgkey32(s.line, k))
             lines.append(f"set {target}.{k}='{v}'")
         add("uci batch <<'SFEOF'\n" + '\n'.join(lines) + '\nSFEOF')
         for k in values:
