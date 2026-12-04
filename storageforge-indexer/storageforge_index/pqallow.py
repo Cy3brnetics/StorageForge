@@ -8,8 +8,8 @@ compares the record with what the policy allows now (pqpolicy.decision_for and p
 inventory as needs-action, and raises one alert per host and destination (problems, an alerts source, asked on the alerts' own periodic
 check), so a revoke, a policy switch and an end a host cannot check are all caught the same way.
 
-A destination is (type, name, until): type host or device for a destination the artifact names (decided with decision_for), or name for a
-word of SF_KEX_PREFER (* when it was the prefer policy), compared with prefer_entries. until is when its allowance ends, None for no end.
+A destination is (type, name, until): type host or device for a destination the artifact names (decided with decision_for), address for one
+it reaches by an address no host or device has (decision_for by address), or name for a word of SF_KEX_PREFER (* when it was the prefer policy), compared with prefer_entries. until is when its allowance ends, None for no end.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _clean(destinations) -> list[list]:
     out = []
     for d in destinations or ():
         t, name, until = d
-        if t in ('host', 'device', 'name') and name:
+        if t in ('host', 'device', 'address', 'name') and name:
             out.append([t, str(name), None if until is None else int(until)])
     return out
 
@@ -102,7 +102,8 @@ def stale(conn, now: int | None = None) -> list[dict]:
                     continue
                 end = current[name.lower()]
             else:
-                d = pqpolicy.decision_for(conn, subject_type=t, subject=name)
+                d = (pqpolicy.decision_for(conn, address=name) if t == 'address'
+                     else pqpolicy.decision_for(conn, subject_type=t, subject=name))
                 if d['mode'] != 'prefer':
                     lost.append(name)
                     continue

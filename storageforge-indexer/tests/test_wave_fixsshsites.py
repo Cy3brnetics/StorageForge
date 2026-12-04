@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, pkglist, pqallow, pqpolicy, receiving, reinstall
+from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, pkglist, pqallow, pqpolicy, receiving, reinstall, scriptkit
 from test_wave_pqssh import OPENSSH_10, PREFER, SHELLCHECK, STRICT, Db, calls, kex_of, stand_ins
 
 
@@ -347,6 +347,87 @@ class Allowances(Jobs):
         self.assertIn('to every host (the prefer policy)', titles[1])
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
         self.assertEqual([r['kind'] for r in pqallow.stale(self.conn)], ['task'], 'old has an exception now: the job conf is covered')
+
+
+# ── ssh-12, downgrade-1 (a): a move script decides each step's hosts in Python, and a timer works it out at each run ──
+class MoveSteps(Sites):
+    """A move plan's steps carry the mode StorageForge decided for the host each step names, whatever login reaches it; a timer it
+    installs starts the wrapper, which ends a prefer at its until by the host's clock; what the timers allow is recorded."""
+
+    def setUp(self):
+        super().setUp()
+        self.me = os.uname().nodename
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, ssh_user, inventory_json) VALUES (:n, '10.0.0.8', 22, 'scan', '{}')",
+                          {'n': self.me})
+
+    def test_each_step_takes_its_hosts_mode_whatever_the_login(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        plan = moves.normalize({'name': 'p', 'steps': [
+            {'id': 1, 'method': 'copy', 'src': {'host': 'old', 'path': '/srv/a'}, 'dst': {'host': self.me, 'path': str(self.tmp / 'a')},
+             'options': {'src_login': 'root@OLD.lan'}},
+            {'id': 2, 'method': 'copy', 'src': {'host': 'nas', 'path': '/srv/b'}, 'dst': {'host': self.me, 'path': str(self.tmp / 'b')},
+             'options': {'src_login': 'root@NAS'}}]})
+        text = moves.script(self.conn, plan)
+        self.assertEqual(re.search(r'^S_SRC_KEX=\((.*)\)$', text, re.M).group(1).split(), [f'prefer@{until}', 'strict'])
+        log = self.use()
+        run_bash(self.write('move.sh', text), cwd=self.tmp)
+        got = [(c[c.index('-p') + 2], kex_of(c)) for c in calls(log) if c[0] == 'ssh']
+        self.assertEqual({d: k for d, k in got}, {'root@OLD.lan': [PREFER], 'root@NAS': [STRICT]},
+                         'the case of the login and its FQDN do not matter: the step names the host')
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual(re.search(r'^S_SRC_KEX=\((.*)\)$', moves.script(self.conn, plan), re.M).group(1).split(), ['strict', 'strict'])
+
+    def wrapper(self, mode: str | None, now: int | None = None):
+        log = self.use()
+        w = self.write('sf-kex-ssh', scriptkit.KEX_SSH)
+        arg = mode
+        if mode is not None and mode.startswith('file:'):
+            f = self.tmp / 'kex' / 'unit'
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(mode[5:] + '\n')
+            arg = str(f)
+        elif mode is None:
+            arg = str(self.tmp / 'kex' / 'missing')
+        if now is not None:
+            (self.bin / 'date').write_text(f'#!/bin/sh\necho {now}\n')
+            (self.bin / 'date').chmod(0o755)
+        r = run_bash(w, arg, '-o', 'BatchMode=yes', 'root@old', 'true')
+        return r, [kex_of(c) for c in calls(log) if c[0] == 'ssh']
+
+    def test_the_wrapper_works_the_mode_out_at_each_connection(self):
+        now = int(time.time())
+        self.assertEqual(self.wrapper('strict')[1], [[STRICT]])
+        self.assertEqual(self.wrapper('prefer')[1], [[PREFER]])
+        self.assertEqual(self.wrapper(f'file:prefer@{now + 3600}')[1], [[PREFER]])
+        r, got = self.wrapper(f'file:prefer@{now + 3600}', now=now + 3601)
+        self.assertEqual(got, [[STRICT]], 'the same unit, run after the end: strict by the clock of the host')
+        self.assertIn('ended', r.stderr)
+        self.assertEqual(self.wrapper(None)[1], [[STRICT]], 'no mode file: strict')
+        r, got = self.wrapper('file:prefer@x')
+        self.assertEqual(got, [[STRICT]])
+        if SHELLCHECK:
+            r = subprocess.run([SHELLCHECK, '-S', 'warning', '-s', 'bash', str(self.tmp / 'sf-kex-ssh')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_the_timers_allowance_is_recorded(self):
+        plan = mirror_plan(5)
+        moves.script(self.conn, plan)
+        self.assertEqual(pqallow.recorded(self.conn), [], 'strict: nothing to record')
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=30)
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        text = moves.script(self.conn, plan)
+        self.assertIn(f"S_SRC_KEX=(prefer@{until})", text)
+        r, = pqallow.recorded(self.conn)
+        self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('moves', '5', 'nas', [['host', 'old', until]]))
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('nas', 'old')])
+        moves.script(self.conn, plan)
+        self.assertEqual(pqallow.recorded(self.conn), [], 'written again under strict')
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        plan['steps'][0]['method'] = 'copy'
+        moves.script(self.conn, plan)
+        self.assertEqual(pqallow.recorded(self.conn), [], 'a copy installs no timer: nothing stays on the host')
 
 
 if __name__ == '__main__':

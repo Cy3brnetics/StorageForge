@@ -1,6 +1,7 @@
 """Shared pieces of the Bash scripts StorageForge writes (moves, share deployment): output in storage-setup.sh's
 style (ok / missing / conflict / ->), and --host, which copies the script to another machine and runs it there
 with sudo, forwarding your SSH agent."""
+import base64
 import datetime as dt
 import re
 
@@ -430,6 +431,34 @@ sf_remote_compress_cmd() { # codec -> self-contained bash snippet for a host wit
 }
 """
 assert "'" not in COMPRESS_KIT
+
+# What an installed unit or mount starts in place of ssh (rsync -e, rsnapshot's cmd_ssh, GIT_SSH_COMMAND, sshfs ssh_command): a unit
+# file cannot look at a clock, so the key exchange is worked out at each connection, by this host's OpenSSH and clock. Its first word
+# is the mode (sf_kex_opt's), or the path of a file that holds it: a unit that names the file stays the same when a new plan changes
+# the mode. A file that is missing or unreadable is strict.
+KEX_SSH_PATH = '/usr/local/lib/storageforge/sf-kex-ssh'
+KEX_SSH = ('#!/bin/bash\n# Written by StorageForge: ssh with the key exchange its policy allows. sf-kex-ssh MODE|/MODE-FILE [ssh arguments...]\n'
+           'set -u\n' + pqpolicy.SHELL_FN + r"""m=${1:-strict}
+shift
+if [[ $m == /* ]]; then f=$m m=strict; [[ -r $f ]] && { read -r m <"$f" || true; }; fi
+kex=$(sf_kex_opt "${m:-strict}") || exit 255
+exec ssh "$kex" "$@"
+""")
+KEX_SSH_FN = r"""sf_kex_ssh_install() { # -> @PATH@ on this host, as StorageForge wrote it, for an installed unit or mount to start in place of ssh
+  local f=@PATH@ t rc=0
+  t=$(mktemp) || return 1
+  printf %s "@B64@" | base64 -d >"$t" || { rm -f -- "$t"; return 1; }
+  if [[ -x $f ]] && cmp -s -- "$t" "$f"; then rm -f -- "$t"; return 0; fi
+  { mkdir -p -- "${f%/*}" && install -m 0755 -- "$t" "$f"; } || rc=1
+  rm -f -- "$t"
+  ((rc == 0)) && declare -F label_exec >/dev/null && label_exec "$f"
+  return $rc
+}
+sf_kex_mode_file() { # file mode -> writes the mode an installed unit reads through @PATH@ (replaced at each install: a new plan changes it)
+  mkdir -p -- "${1%/*}" && printf "%s\n" "$2" >"$1"
+}
+""".replace('@PATH@', KEX_SSH_PATH).replace('@B64@', base64.b64encode(KEX_SSH.encode()).decode())
+assert "'" not in KEX_SSH_FN
 
 REMOTE = r"""# ── remote: copy this script over, run it there with sudo, clean up (like storage-setup.sh --host) ──
 if [[ -n $HOST ]]; then
