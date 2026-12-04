@@ -469,6 +469,34 @@ class WhoSeesWhat(Base):
         self.assertNotIn('device', rows['ssh-kex-installed:nas:old'])
         self.assertEqual(rows['remote-tunnel:cabin']['host'], 'cabin')
 
+    def test_granting_names_no_machine_the_account_may_not_see(self):
+        def grant(t, subject):
+            return self.client.post('/api/crypto/ssh/exceptions', json={'type': t, 'subject': subject, 'reason': 'x y z'})
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.as_role('hosts.view', 'settings.manage')
+        r = grant('address', '10.0.0.9')
+        self.assertEqual(r.status_code, 400)
+        self.assertNotIn('core_sw', r.get_json()['error'])
+        self.assertIn('a device', r.get_json()['error'])
+        self.assertIn('devices.view', r.get_json()['error'], 'it says who can grant it')
+        self.assertEqual(grant('device', 'core_sw').status_code, 403)
+        self.assertEqual(grant('device', 'ghost').status_code, 403, 'not "not a known device": that would tell which devices exist')
+        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/device/core_sw').status_code, 403)
+        r = grant('host', 'old')
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(r.get_json()['shared_with'], [], 'device sw2 at its address is not named')
+        self.assertEqual(pqpolicy.exception_of(self.conn, 'device', 'core_sw')['reason'], 'RouterOS 7 has none')
+        self.as_role('devices.view', 'settings.manage')
+        self.assertEqual(grant('host', 'old').status_code, 403)
+        self.assertEqual(grant('address', '10.0.0.51').status_code, 403)
+        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 403)
+        self.as_role('hosts.view', 'devices.view', 'settings.manage')
+        self.assertIn('device core_sw', grant('address', '10.0.0.9').get_json()['error'])
+        self.assertEqual(grant('host', 'old').get_json()['shared_with'], ['device sw2'])
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.assertEqual(self.client.post('/api/crypto/ssh/exceptions', json={'type': 'device', 'subject': 'sw2', 'reason': 'x y z'}).get_json()['shared_with'],
+                         ['host old'])
+
     def test_a_row_about_several_hosts_needs_hosts_view(self):
         inv = {'generated_at': 1, 'summary': {}, 'sections': [{'key': 'wireguard', 'title': 'WireGuard', 'rows': [
             cryptoinventory.row('sfnet-pair:a|b', 'WireGuard', 'SFNet a ↔ b', 'x', 'hybrid', peer='a ↔ b', hosts=['a', 'b']),

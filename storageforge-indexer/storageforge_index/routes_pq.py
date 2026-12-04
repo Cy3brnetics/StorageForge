@@ -22,6 +22,7 @@ PROBE_ALL_RETRY = 30            # seconds a second Check all is told to wait
 
 
 HIDDEN_WITHOUT = (('host', 'hosts.view'), ('address', 'hosts.view'), ('device', 'devices.view'))
+SEES = dict(HIDDEN_WITHOUT)     # what granting or removing an exception of each type takes besides settings.manage
 
 
 def hidden(perms) -> set:
@@ -128,10 +129,12 @@ def register(web, ctx):
     def api_crypto_ssh_grant():
         body = json_body()
         t = subject_type(body.get('type'))
-        ex = pqpolicy.grant(conn(), t, body.get('subject'), body.get('reason'), actor(), body.get('days'))
+        need(SEES[t])          # an exception is for a machine the account may see: 'not a known device' would list them otherwise
+        hide = hidden(current_user.permissions)
+        ex = pqpolicy.grant(conn(), t, body.get('subject'), body.get('reason'), actor(), body.get('days'), hide=hide)
         core.audit(conn(), actor(), 'crypto.ssh_kex.exception', 'ok', ex['subject'] if t == 'host' else None,
                    {'type': t, 'subject': ex['subject'], 'reason': ex['reason'], 'expires_at': ex['expires_at']})
-        return jsonify(ex), 201
+        return jsonify(ex | {'shared_with': names(ex.get('shared_with'), hide)}), 201
 
     @web.delete('/api/crypto/ssh/exceptions/<kind>/<name>')
     @login_required
@@ -139,6 +142,7 @@ def register(web, ctx):
     @step_up
     def api_crypto_ssh_revoke(kind, name):
         t = subject_type(kind)
+        need(SEES[t])
         gone = pqpolicy.revoke(conn(), t, name)
         if not gone:
             return jsonify(error=f'{name[:80]} has no key exchange exception'), 404

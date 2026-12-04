@@ -284,16 +284,21 @@ def host_named(conn, value) -> str | None:
         return None
 
 
-def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, now: int | None = None) -> dict:
+def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, now: int | None = None, hide=()) -> dict:
     """An ssh-kex exception for one host or device, or for the address of a host not scanned yet (it becomes that host's at its first
     scan, adopt_address): a reason is required, an expiry is optional (days from now). Granting again replaces the earlier one, so the
-    record says who decided last and why. An address is granted only as plain_address takes it."""
+    record says who decided last and why. An address is granted only as plain_address takes it. hide: the kinds of machine the caller
+    may not see (routes_pq.hidden), which a refusal then does not name."""
     if subject_type == 'address':
         subject = plain_address(subject)
     subject_type, s = _subject(subject_type, subject)
     name = known_subject(conn, subject_type, s)
     if subject_type == 'address':
         mine = [x for x in subjects_of(conn, name) if x[0] != 'address']
+        if any(t in hide for t, _ in mine):
+            kinds = sorted({t for t, _ in mine})
+            raise ValueError(f'{name[:80]} is where {" and ".join("a " + t for t in kinds)} StorageForge knows is reached: an account '
+                             f'with {" and ".join(k + "s.view" for k in kinds)} can grant the exception to it by name')
         if mine:
             raise ValueError(f'{name[:80]} is where {", ".join(_label(t, n) for t, n in mine)} is reached: grant the exception to '
                              f'{"it" if len(mine) == 1 else "each of them"} by name instead')
