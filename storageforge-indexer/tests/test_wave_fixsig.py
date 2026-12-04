@@ -614,9 +614,12 @@ class SfnetSticky(wpq.SfnetDirectoryCase):
     def test_a_peer_that_checked_once_requires_it(self):
         self.sign(self.client(), public=True)
         self.step(*self.words('web'))
+        # the member step seeded the copy the pull falls back on, and wrote its own marker: a roaming peer that is not a member has
+        # only the one its pull script writes, so the marker the refusals below rest on must come from the pull
+        (self.state / 'pq_required').unlink()
         p = self.pull()
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue((self.state / 'pq_required').exists())
+        self.assertTrue((self.state / 'pq_required').exists(), 'the pull script keeps the marker after its first ML-DSA-87 check')
         p = self.pull(self.bare)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('openssl is not installed here (OpenSSL 3.5 or later verifies ML-DSA-87), and this peer requires', p.stderr)
