@@ -137,69 +137,100 @@ _CHECKED = "checked with the controller's offer (the openssl command, whose libr
 
 
 def _handshake(target: str, name: list[str], groups: str, timeout: float, *only) -> tuple[int, str]:
+    """One handshake: openssl's return code and what it said on stderr, where -brief prints the summary and every error. What
+    the server sends after the handshake goes to stdout, which is never read."""
     r = subprocess.run(['openssl', 's_client', '-connect', target, *name, *only, '-groups', groups, '-brief'],
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-    return r.returncode, (r.stdout + r.stderr)[-4000:]
+    return r.returncode, r.stderr
 
 
 def _negotiated(out: str) -> tuple[str | None, str | None]:
     """The protocol and the group a finished handshake took, as openssl prints them: 'Negotiated TLS1.3 group' for a group it
-    names that way (the hybrids among them), 'Peer Temp Key' for an (EC)DH one ('X25519, 253 bits', 'ECDH, prime256v1, 256 bits')."""
-    proto = re.search(r'Protocol version: (TLSv1(?:\.[0-3])?|SSLv3)\b', out)
-    m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out) or re.search(r'Peer Temp Key: (?:ECDH, )?([^,\s]+)', out)
-    return (proto[1] if proto else None), (pqtls.group_name(m[1]) if m else None)
+    names that way (the hybrids among them), 'Peer Temp Key' for an (EC)DH one ('X25519, 253 bits', 'ECDH, prime256v1, 256 bits').
+    Only openssl's own lines count, from the start of a line: the server's certificate subject is printed before them (on the
+    'depth=0' and 'Peer certificate:' lines, a newline in it escaped), and could otherwise name a group the handshake did not take."""
+    proto = re.search(r'^Protocol version: (TLSv1(?:\.[0-3])?|SSLv3)\b', out, re.M)
+    m = re.search(r'^(?:Negotiated TLS1\.3 group: (\S+)|Peer Temp Key: (?:ECDH, )?([^,\s]+))', out, re.M)
+    return (proto[1] if proto else None), (pqtls.group_name(m[1] or m[2]) if m else None)
 
 
-def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | None = None) -> tuple[bool | None, str | None, str]:
-    """What the endpoint negotiates when offered what the controller's clients offer (CLIENT_GROUPS, in that order, TLS 1.2 or 1.3):
-    (True, group, note) for a post-quantum group, (False, group, note) for a classical one or TLS 1.2, (None, None, why) when it
-    could not be told (unreachable, no openssl, no handshake). A classical answer is checked once more offering the hybrids alone,
-    so the note says whether the server could have done better. connect: where openssl connects instead of address (a checked IP),
-    with address's name still sent for SNI. Bounded: both handshakes together never take longer than timeout."""
-    if not _ADDRESS.fullmatch(address or '') or address.startswith('-') or connect is not None and not _ADDRESS.fullmatch(connect):
-        return None, None, 'not a host:port'
-    if not shutil.which('openssl'):
-        return None, None, 'openssl is not installed here, so the endpoint could not be checked'
-    host = address.rsplit(':', 1)[0]
-    name = [] if host.startswith('[') or re.fullmatch(r'[\d.]+', host) else ['-servername', host]
-    target = connect or address
-    deadline = time.monotonic() + timeout
+_UNREACHED = re.compile(r'Connection refused|connect:errno|BIO_lookup|Name or service not known|No route to host|getaddrinfo|timed out')
+_REFUSED = re.compile(r'alert|handshake failure|wrong version|unsupported protocol|no suitable|protocol version', re.I)
+
+
+def _at(target: str, name: list[str], first: float, deadline: float) -> tuple[bool | None, str | None, str] | str:
+    """probe() at one address: its answer, or why it gave none when the address could not be reached, or did not answer within
+    first seconds (the caller tries the next). The hybrid-only handshake, for a classical answer, gets what is left of the deadline."""
     try:
-        code, out = _handshake(target, name, CLIENT_GROUPS, timeout)
-        protocol, group = _negotiated(out)
-        if code == 0 and protocol:
-            took = f'{protocol}, {group}' if group else f'{protocol} with no group named'
-            if pqtls.kind_of(group) == 'post-quantum':
-                return True, group, f'{_CHECKED}: negotiates {took}'
-            why = 'it takes no hybrid group (its TLS has no ML-KEM)'
-            if protocol != 'TLSv1.3':
-                why = f'{protocol} carries no hybrid group'
-            elif deadline - time.monotonic() > 0.5:         # the second handshake in what is left of the same bound
+        code, out = _handshake(target, name, CLIENT_GROUPS, first)
+    except subprocess.TimeoutExpired:
+        return 'no answer'
+    protocol, group = _negotiated(out)
+    if code == 0 and protocol:
+        took = f'{protocol}, {group}' if group else f'{protocol} with no group named'
+        if pqtls.kind_of(group) == 'post-quantum':
+            return True, group, f'{_CHECKED}: negotiates {took}'
+        if protocol != 'TLSv1.3':
+            why = f'{protocol} carries no hybrid group'
+        else:
+            # "no ML-KEM" only when the server refused a hybrid-only offer: a check that did not finish says nothing either way
+            why = 'the hybrid-only check did not finish, so whether it could do better is not known'
+            if deadline - time.monotonic() > 0.5:
                 try:
                     code2, out2 = _handshake(target, name, ':'.join(HYBRIDS), deadline - time.monotonic(), '-tls1_3')
                 except subprocess.TimeoutExpired:
-                    code2, out2 = 1, ''
+                    code2, out2 = None, ''
                 hybrid = _negotiated(out2)[1]
                 if code2 == 0 and pqtls.kind_of(hybrid) == 'post-quantum':
                     why = f'it can do {hybrid} but picks {group or "a classical group"} when classical groups are offered too'
-            return False, group, f'{_CHECKED}: negotiates {took}; {why}'
-    except subprocess.TimeoutExpired:
-        return None, None, f'no answer within {timeout:g} s'
-    except OSError as exc:
-        return None, None, f'openssl could not be run: {exc}'[:200]
-    if re.search(r'Connection refused|connect:errno|BIO_lookup|Name or service not known|No route to host|getaddrinfo|timed out', out):
-        return None, None, 'could not be reached'
-    if re.search(r'alert|handshake failure|wrong version|unsupported protocol|no suitable|protocol version', out, re.I):
+                elif code2 and not _UNREACHED.search(out2) and re.search(r'alert|handshake failure', out2, re.I):
+                    why = 'it takes no hybrid group (its TLS has no ML-KEM)'
+        return False, group, f'{_CHECKED}: negotiates {took}; {why}'
+    if _UNREACHED.search(out):
+        return 'could not be reached'
+    if _REFUSED.search(out):
         return None, None, ("it finishes no TLS handshake with the controller's offer (TLS 1.2 or 1.3, with one of its groups), "
                             'so the controller\'s connections to it fail too')
     return None, None, 'the check gave no clear answer'
 
 
-def _checked_target(address: str) -> tuple[str | None, str | None]:
-    """For an endpoint the alerts' client reaches (a webhook, the release check): the address openssl is to connect to, the name
-    resolved once by the alerts' own rule, which refuses loopback, this container, link-local, multicast and reserved addresses, so
-    a name that has come to answer one of those (rebinding, a domain that changed hands) is not sent a handshake. (connect, None),
-    or (None, why) when it is not to be checked."""
+def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | list[str] | None = None) -> tuple[bool | None, str | None, str]:
+    """What the endpoint negotiates when offered what the controller's clients offer (CLIENT_GROUPS, in that order, TLS 1.2 or 1.3):
+    (True, group, note) for a post-quantum group, (False, group, note) for a classical one or TLS 1.2, (None, None, why) when it
+    could not be told (unreachable, no openssl, no handshake). A classical answer is checked once more offering the hybrids alone,
+    so the note says whether the server could have done better. connect: where openssl connects instead of address (a checked IP,
+    or several, tried in turn as alerts._connect tries them), with address's name still sent for SNI. Bounded: every handshake
+    together never takes longer than timeout, and an address that does not answer takes no more than its share of it."""
+    targets = [connect] if isinstance(connect, str) else list(connect or ()) or [address]
+    if not _ADDRESS.fullmatch(address or '') or address.startswith('-') or not all(_ADDRESS.fullmatch(t or '') for t in targets):
+        return None, None, 'not a host:port'
+    if not shutil.which('openssl'):
+        return None, None, 'openssl is not installed here, so the endpoint could not be checked'
+    host = address.rsplit(':', 1)[0]
+    name = [] if host.startswith('[') or re.fullmatch(r'[\d.]+', host) else ['-servername', host]
+    deadline = time.monotonic() + timeout
+    missed = []
+    try:
+        for i, target in enumerate(targets):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            got = _at(target, name, left / (len(targets) - i), deadline)
+            if not isinstance(got, str):
+                return got
+            missed.append(got)
+    except OSError as exc:
+        return None, None, f'openssl could not be run: {exc}'[:200]
+    if missed and all(m == 'could not be reached' for m in missed):
+        return None, None, 'could not be reached'
+    return None, None, f'no answer within {timeout:g} s'
+
+
+def _checked_target(address: str) -> tuple[list[str] | None, str | None]:
+    """For an endpoint the alerts' client reaches (a webhook, the release check): the addresses openssl is to connect to, in the
+    order the alerts try them, the name resolved once by the alerts' own rule, which refuses loopback, this container, link-local,
+    multicast and reserved addresses, so a name that has come to answer one of those (rebinding, a domain that changed hands) is
+    not sent a handshake. (connects, None), or (None, why) when it is not to be checked."""
     from . import alerts
     if not _ADDRESS.fullmatch(address or '') or address.startswith('-'):
         return None, 'not a host:port'
@@ -210,7 +241,7 @@ def _checked_target(address: str) -> tuple[str | None, str | None]:
         if 'not an allowed' in str(exc):
             return None, f'not an allowed destination, so it was not checked: {exc}'[:300]
         return None, 'could not be reached (its name does not resolve)'
-    return address_of(addrs[0].split('%')[0], int(port)), None
+    return [address_of(a.split('%')[0], int(port)) for a in addrs], None
 
 
 def check(conn, what: str, peer: str, label: str, address: str) -> dict:

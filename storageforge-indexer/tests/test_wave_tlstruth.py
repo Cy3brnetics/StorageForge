@@ -71,9 +71,9 @@ class Served(Db):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
-    def serve(self, *flags) -> int:
+    def serve(self, *flags, cert='cert.pem', key='key.pem') -> int:
         port = pqnet.free_port()
-        p = subprocess.Popen(['openssl', 's_server', '-accept', f'127.0.0.1:{port}', '-cert', str(self.dir / 'cert.pem'), '-key', str(self.dir / 'key.pem'),
+        p = subprocess.Popen(['openssl', 's_server', '-accept', f'127.0.0.1:{port}', '-cert', str(self.dir / cert), '-key', str(self.dir / key),
                               '-quiet', *flags], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.kill(), p.wait()))
         for _ in range(100):
@@ -140,6 +140,51 @@ class ControllerOffer(Served):
         self.assertEqual(argv[argv.index('-groups') + 1], tlspeers.CLIENT_GROUPS)
         self.assertNotIn('-tls1_3', argv)
         self.assertEqual(tlspeers.probe('x:1', connect='-oops:1'), (None, None, 'not a host:port'))
+
+    def test_a_certificate_that_names_a_hybrid_group_does_not_make_a_classical_server_hybrid(self):
+        """openssl prints the server's certificate subject before what was negotiated, and no 'Negotiated TLS1.3 group' line at
+        all for X25519: the parse reads openssl's own lines only, from the start of a line, so a subject cannot stand in for one."""
+        forged = 'Negotiated TLS1.3 group: X25519MLKEM768'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1',
+                        '-subj', f'/CN={forged}', '-keyout', str(self.dir / 'forged-key.pem'), '-out', str(self.dir / 'forged.pem')],
+                       check=True, capture_output=True)
+        port = self.serve('-groups', 'X25519', cert='forged.pem', key='forged-key.pem')
+        got = tlspeers.check(self.conn, 'api-connection', 'api:6', 'pve6 (pve)', f'127.0.0.1:{port}')
+        self.assertEqual((got['hybrid'], got['group']), (False, 'X25519'), got['note'])
+        self.assertEqual(self.inv()['tls-peer:api:6']['status'], 'classical-no-pq')
+        # and the same text anywhere but at the start of a line, as openssl prints a subject, an issuer or what the server sent
+        out = (f'depth=0 CN={forged}\nCONNECTION ESTABLISHED\nProtocol version: TLSv1.3\nPeer certificate: CN={forged}\\0AProtocol '
+               f'version: TLSv1.3\nPeer Temp Key: X25519, 253 bits\nx Negotiated TLS1.3 group: X25519MLKEM768\n')
+        self.assertEqual(tlspeers._negotiated(out), ('TLSv1.3', 'X25519'))
+        self.assertEqual(tlspeers._negotiated('Peer certificate: CN=Protocol version: TLSv1.3\n'), (None, None))
+
+
+class SecondHandshake(Db):
+    """The note says a classical endpoint has no ML-KEM only when the hybrid-only handshake ran and the server refused it
+    (pm-downgrade-1): skipped, timed out or cut off by the network, whether it could do better is not known."""
+    TOOK = (0, 'CONNECTION ESTABLISHED\nProtocol version: TLSv1.3\nPeer Temp Key: X25519, 253 bits\n')
+
+    def probe(self, second, timeout=tlspeers.PROBE_TIMEOUT):
+        with mock.patch.object(tlspeers.shutil, 'which', return_value='/usr/bin/openssl'), \
+                mock.patch.object(tlspeers, '_handshake', side_effect=[self.TOOK, second]) as hs:
+            got = tlspeers.probe('slow.example:443', timeout=timeout)
+        return got, hs.call_count
+
+    def test_a_refused_hybrid_only_offer_says_it_has_no_ml_kem(self):
+        (hybrid, group, note), _ = self.probe((1, 'error:0A000410:SSL routines:ssl3_read_bytes:tls alert handshake failure:'
+                                                  'ssl/record/rec_layer_s3.c:921:SSL alert number 40\n'))
+        self.assertEqual((hybrid, group), (False, 'X25519'))
+        self.assertIn('it takes no hybrid group (its TLS has no ML-KEM)', note)
+
+    def test_a_hybrid_only_check_that_did_not_finish_claims_nothing(self):
+        for second in (subprocess.TimeoutExpired('openssl', 1), (1, 'connect:errno=104\n'), (1, '')):
+            (hybrid, group, note), _ = self.probe(second)
+            self.assertEqual((hybrid, group), (False, 'X25519'), second)
+            self.assertNotIn('ML-KEM', note, second)
+            self.assertIn('the hybrid-only check did not finish, so whether it could do better is not known', note, second)
+        (hybrid, group, note), calls = self.probe(None, timeout=0.4)
+        self.assertEqual((hybrid, calls), (False, 1), 'too little time left: not run')
+        self.assertIn('whether it could do better is not known', note)
 
 
 class ConnectionWins(Served):
@@ -209,9 +254,29 @@ class WebhookTarget(Served):
         with mock.patch.object(tlspeers.subprocess, 'run', side_effect=AssertionError('openssl was run')):
             got = tlspeers.check(self.conn, 'webhook', 'webhook:x.invalid:443', 'x.invalid:443', 'x.invalid:443')
         self.assertEqual((got['hybrid'], got['note']), (None, 'could not be reached (its name does not resolve)'))
-        with mock.patch.object(alerts, '_resolve', return_value=['2001:db8::5']):
-            self.assertEqual(tlspeers._checked_target('hooks.example:8443'), ('[2001:db8::5]:8443', None))
+        with mock.patch.object(alerts, '_resolve', return_value=['2001:db8::5', '192.0.2.7']):
+            self.assertEqual(tlspeers._checked_target('hooks.example:8443'), (['[2001:db8::5]:8443', '192.0.2.7:8443'], None))
         self.assertEqual(tlspeers._checked_target('-x:1'), (None, 'not a host:port'))
+
+    def test_each_checked_address_is_tried_in_turn_as_the_alerts_connect(self):
+        """A dual-stack name whose first answer the controller cannot reach is checked at the next, as alerts._connect reaches it;
+        one that takes the connection and never answers costs only its share of the bound."""
+        port = self.serve('-groups', 'X25519MLKEM768')
+        # 127.0.0.2 refuses: the server listens on 127.0.0.1 alone
+        with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.2', '127.0.0.1']):
+            got = tlspeers.check(self.conn, 'webhook', f'webhook:hooks.example:{port}', f'hooks.example:{port}', f'hooks.example:{port}')
+        self.assertEqual((got['hybrid'], got['group']), (True, 'X25519MLKEM768'), got['note'])
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(('127.0.0.3', 0))
+        silent.listen(4)                # takes the connection, never answers the hello
+        started = time.monotonic()
+        got = tlspeers.probe(f'hooks.example:{port}', timeout=4, connect=[f'127.0.0.3:{silent.getsockname()[1]}', f'127.0.0.1:{port}'])
+        self.assertEqual(got[:2], (True, 'X25519MLKEM768'), got[2])
+        self.assertLess(time.monotonic() - started, 4 + 1)
+        with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.2', '127.0.0.4']):
+            got = tlspeers.check(self.conn, 'webhook', 'webhook:down.example:1', 'down.example:1', f'down.example:{port}')
+        self.assertEqual((got['hybrid'], got['note']), (None, 'could not be reached'))
 
     def test_an_api_connection_on_this_machine_is_still_checked(self):
         port = self.serve('-groups', 'X25519MLKEM768')
