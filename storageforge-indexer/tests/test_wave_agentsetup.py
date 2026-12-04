@@ -448,6 +448,57 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assert_post_quantum_both_ways(before)
         self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], '', 'what was to be done is done')
 
+    def no_manifest_on_the_host(self, recorded: bool):
+        """No manifest on the host. recorded=False: as a v0.6.11 install whose first apply failed leaves it (its except path put the
+        delivery back to none, and manifest_sha was never written); True: the controller recorded one the host no longer holds."""
+        d = self.host.root / 'var/lib/storageforge-agent/manifest'
+        (d / 'manifest.json').unlink()
+        (d / 'manifest.json.sig').unlink()
+        if not recorded:
+            self.conn.execute("DELETE FROM agent_deliveries WHERE host = 'nas'")
+            self.conn.execute("UPDATE agents SET manifest_sha = NULL WHERE host = 'nas'")
+
+    def test_none_where_none_was_recorded_either_is_set_up_again_with_no_word_more(self):
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        before = self.v0611()
+        self.no_manifest_on_the_host(recorded=False)
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertEqual((got['state'], got['mldsa'], got['warning']), ('running', 'pinned-now', None), got)
+        self.assertEqual(got['manifest'], {'outcome': 'none', 'sha256': None, 'counter': None})
+        self.assertIn('storageforge-agent-manifest: none\n', self.setups[-1][2].stdout.decode())
+        self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], '')
+        self.assertEqual((self.audited('ok')['manifest'], self.audited('ok')['resigned']), (got['manifest'], None))
+        self.assert_post_quantum_both_ways(before)
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_none_on_a_stopped_agent_is_said_with_the_one_step_that_puts_a_manifest_in_place(self):
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.v0611()
+        sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
+        self.no_manifest_on_the_host(recorded=False)
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertEqual(got['warning'], 'The agent is enrolled with no manifest and runs nothing until its Plugins are saved. It is stopped, so '
+                                         'nothing was applied: save its Plugins, which puts a manifest in place and starts it')
+        self.assertEqual(sfagent.get(self.conn, 'nas')['detail'], 'set up again: ' + got['warning'])
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+        self.assertEqual(sfagent.apply(self.db, 'nas', [], actor='test')['mldsa'], 'pinned-now')
+
+    def test_none_where_the_controller_recorded_a_manifest_says_the_host_holds_none(self):
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.v0611()
+        sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
+        self.no_manifest_on_the_host(recorded=True)
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        self.assertEqual(got['manifest']['outcome'], 'none')
+        self.assertTrue(got['warning'].startswith('nas holds no manifest: the agent is enrolled with no manifest and runs nothing until its '
+                                                  'Plugins are saved'), got['warning'])
+        self.assertNotIn('start it', got['warning'])
+        row = sfagent.get(self.conn, 'nas')
+        self.assertIsNone(row['manifest_sha'], 'the records follow the host')
+        self.assertEqual(self.conn.scalar("SELECT count(*) FROM agent_deliveries WHERE host = 'nas'"), 0)
+        self.assertIsNotNone(self.audited('ok')['resigned'], 'its copy was signed again for the setup, which found nothing to put it beside')
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
     def test_a_delivery_ahead_of_manifest_sha_is_signed_again_by_its_own_digest(self):
         """The controller stopped between save_delivery and the manifest_sha update of a v0.6.11 apply: agent_deliveries holds what
         the host runs. That copy is signed again, and the records follow the host."""
@@ -898,13 +949,13 @@ class InForceCopy(trust.Base):
             sfagent.ensure_keys(v)
             self.twin = sfagent.ensure_pq_key(v)
 
-    def held(self, agent=None, machine=None, counter=4, pq=False, signer=None, sign_text=None):
+    def held(self, agent=None, machine=None, counter=4, pq=False, signer=None, sign_text=None, namespace=None):
         with vault.Vault(self.db, self.conn, trust.SECRET).unlock() as v:
             pqs = (pqsign.twin_signer(v, sfagent.SIGNING_KEY), pqsign.public_raw(self.twin)) if pq else (None, None)
             text, sig = sfagent.manifest(signer or sfagent._signer(v), agent or self.fp, machine or trust.MACHINE, counter, test_agent.IMAGE, [],
                                          pq=pqs[0], pq_public=pqs[1])
-            if sign_text is not None:
-                sig = sfagent._sign(signer or sfagent._signer(v), sign_text.encode(), sfagent.NS_MANIFEST, *pqs)
+            if sign_text is not None or namespace:
+                sig = sfagent._sign(signer or sfagent._signer(v), (text if sign_text is None else sign_text).encode(), namespace or sfagent.NS_MANIFEST, *pqs)
         self.conn.execute('DELETE FROM agent_deliveries')
         sfagent.save_delivery(self.conn, 'nas', self.fp, counter, text, sig, [], tunnel=False)
         return text
@@ -922,7 +973,9 @@ class InForceCopy(trust.Base):
     def test_anything_else_is_no_copy(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
         cases = {'another agent': dict(agent='SHA256:other'), 'another machine': dict(machine='f' * 32),
-                 'a signature over other bytes': dict(sign_text='{"other":1}'), 'another key': dict(signer=ed25519.Ed25519PrivateKey.generate())}
+                 'a signature over other bytes': dict(sign_text='{"other":1}'), 'another key': dict(signer=ed25519.Ed25519PrivateKey.generate()),
+                 'its own key in the request namespace': dict(namespace=sfagent.NS_REQUEST),
+                 'both its keys in the request namespace': dict(namespace=sfagent.NS_REQUEST, pq=True)}
         for why, kw in cases.items():
             self.held(**kw)
             self.assertIsNone(self.copy(), why)

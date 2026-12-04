@@ -1292,7 +1292,7 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
             stale = in_force_copy(v, conn, name) is not None
     controller = record_pq(conn, name, text, actor)
     chosen, gone = again_plugins(conn, name)
-    aside = None
+    aside, before, empty = None, [], outcome['outcome'] != 'signed-again'      # empty: the host holds no manifest now
     if outcome['outcome'] == 'signed-again':
         if resigned:          # what the receiver hands the agent carries a signature the signers pinned now take, as the host's does
             conn.execute('UPDATE agent_deliveries SET signature = :s WHERE host = :h', {'s': resigned['signature'], 'h': name})
@@ -1305,14 +1305,17 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
             # apply raises the counter for every manifest it signs, taken or not, so the one set aside is at or below it already; a counter
             # brought back (the controller's database restored from before) is raised past it, or the host would refuse every apply
             conn.execute('UPDATE agents SET counter = :c WHERE host = :h AND counter < :c', {'c': outcome['counter'], 'h': name})
-        aside = _aside(name, outcome, held_sha, stale)
+        if outcome['outcome'] == 'set-aside' or row.get('manifest_sha') or held:
+            # said, where the host's state is not the one on record here; none where none was recorded either (its first apply failed)
+            # is as Install leaves an agent, and the apply that follows is all there is to it
+            aside = _aside(name, outcome, held_sha, stale)
+    nothing = f'{aside}: {_runs_nothing(before)}' if aside else ('T' + _runs_nothing(before)[1:] if empty else None)
     if row['state'] == 'stopped':
         # an apply makes the container again and starts it: a stopped agent stays stopped, and is applied to once it is started
         mldsa = 'pinned' if row.get('mldsa_key') else 'none'
-        if aside:
+        if empty:
             # no "start it": with no manifest in place that is no step forward, and saving its Plugins starts it as it applies them
-            warning = (f'{aside}: {_runs_nothing(before)}. It is stopped, so nothing was applied: save its Plugins, which puts a manifest in '
-                       'place and starts it')
+            warning = f'{nothing}. It is stopped, so nothing was applied: save its Plugins, which puts a manifest in place and starts it'
         else:
             warning = None if row.get('mldsa_key') else ('the agent is stopped, so its plugins were not applied again and its ML-DSA-87 key is not '
                                                          'pinned yet: start it, then save its Plugins')
@@ -1321,8 +1324,8 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
         try:
             applied = apply(db, name, chosen, actor=actor, group_id=group_id)
         except AgentError as exc:
-            if aside:
-                raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now. {aside}: {_runs_nothing(before)}. '
+            if empty:
+                raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now. {nothing}. '
                                  f'Applying its plugins again failed: {exc}. Save its Plugins to put a manifest in place', exc.code, outcome) from None
             raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now, but its plugins were not '
                              f'applied again: {exc}. Save its Plugins to apply them', exc.code, outcome) from None
