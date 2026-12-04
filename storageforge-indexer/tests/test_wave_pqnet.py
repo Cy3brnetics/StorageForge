@@ -894,9 +894,8 @@ class LinkPsk(test_sfcontroller.Base):
 
 # ── a preshared key for a peer added in the Toolbox's WireGuard peer manager ──
 class DevicePsk(test_toolbox.Base):
-    """RouterOS and OpenWrt devices have no "Add a peer" action (the network language stages their WireGuard peers onto Linux hosts,
-    and refuses a preshared-key it does not know); the peer manager's "Add a peer" is where a phone or a router is given a peer on a
-    host, and is where the key is offered."""
+    """The peer manager's "Add a peer" is where a phone or a router is given a peer on a host, and is where the key is offered: made by
+    default, none only when someone says so (WinBox's New WireGuard Peer, for devices and hosts, is test_wave_fixnet.WinBoxPsk)."""
     PEER = 'B' * 43 + '='
 
     def setUp(self):
@@ -963,15 +962,23 @@ class DevicePsk(test_toolbox.Base):
         self.assertNotEqual(again['value'], value)
         self.assertIsNone(secretstore.meta(self.conn, name))
 
-    def test_without_asking_for_one_nothing_changes(self):
+    def test_a_key_is_made_by_default_and_none_is_a_choice_the_plan_warns_about(self):
+        # (fixnet, downgrade-8: the default was none, and a peer without a key was staged in silence)
         c = self.client('op')
-        r = self.add(c)
+        self.assertEqual(self.add(c).status_code, 403, 'left empty, the field is generate, which makes a vault secret: keys.manage')
+        self.assertEqual(self.add(c, psk='').status_code, 403)
+        r = self.add(self.client())
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(r.get_json()['tasks'][0]['params']['psk'], r.get_json()['psk']['name'])
+        made = secretstore.listing(self.conn)
+        r = self.add(c, psk='none')
         self.assertEqual(r.status_code, 201, r.get_json())
         self.assertEqual((r.get_json()['tasks'][0]['params']['psk'], 'psk' in r.get_json()), ('', False))
-        self.assertEqual(self.add(c, psk='none').status_code, 201)
+        check = changes.check(self.conn, changes.get_plan(self.conn, r.get_json()['plan_id']))
+        self.assertTrue(any("handshake is X25519 alone" in i['text'] and i['level'] == 'warn' for t in check['tasks'] for i in t['items']), check)
         self.assertEqual(self.add(c, psk='mine').status_code, 400)
-        self.assertEqual(self.add(c, psk_secret='someone-elses').get_json()['tasks'][0]['params']['psk'], '', 'a name only stage_action gives')
-        self.assertEqual(secretstore.listing(self.conn), [])
+        self.assertEqual(self.add(c, psk='none', psk_secret='someone-elses').get_json()['tasks'][0]['params']['psk'], '', 'a name only stage_action gives')
+        self.assertEqual(secretstore.listing(self.conn), made, 'none makes nothing')
 
     def test_a_locked_vault_saves_no_plan_and_makes_no_key(self):
         os.environ.pop('STORAGEFORGE_VAULT_SECRET')

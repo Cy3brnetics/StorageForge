@@ -320,7 +320,7 @@ The sections are: our channels (the agent tunnel, one row per agent still on the
 | The proxy, and hosts whose reports came with X25519 | upgrade OpenSSL (and curl) on those hosts to 3.5 or later; then set `STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf` and recreate the proxy ([TLS](#tls)) |
 | This session | use a browser with ML-KEM, and reach StorageForge through its proxy, which is the only thing that says which group a connection used |
 | An SFNet pair without its preshared key | run the SFNet plan with the vault unlocked, deploy it, then apply the controller |
-| A WireGuard peer without a preshared key | add the peer again with a preshared key (Toolbox → WireGuard → Add peer) and put it in the device's configuration |
+| A WireGuard peer without a preshared key (a host's, from its reading, or a device's, from the change that added it) | add the peer again with a preshared key (Toolbox → WireGuard → Add a peer, or WinBox → New WireGuard Peer for a device) and put it in the peer device's configuration |
 
 **No silent classical use.** A test reads the source of the app, its pages and plan steps, the Rust crates and the image scripts for the names of classical public-key primitives (Ed25519, X25519, ECDSA, ECDH, RSA, the NIST curves, Nebula, WebAuthn, OpenPGP, age, Diffie-Hellman, `ssh-keygen -t`) and fails on a file that names one no row accounts for. The list that maps each file to its row is data in `cryptoinventory.py`, so a new classical use cannot land without a row that says what it is and why.
 

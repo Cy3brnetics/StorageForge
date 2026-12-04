@@ -774,7 +774,7 @@ function wbRenderInterfaces(data) {
       ...wgs.map((w) => [wbFlags(String(w.state).toLowerCase() === 'up' ? 'R' : 'X'), 'Interface', el('span', { class: 'mono' }, w.name), el('span', { class: 'mono small' }, (w.addresses || []).map((a) => `${a.ip}/${a.prefix}`).join(', ')), el('span', { class: 'mono small' }, `mtu ${w.mtu || ''}`), '']),
     ];
     body = el('div', { class: 'wb-pane' },
-      el('div', { class: 'wb-toolbar' }, btn('+ Add WG Interface', () => wbModalWgIface(), 'pri sm'), btn('+ Add WG Peer', () => wbModalWgPeer(wgs), 'sm')),
+      el('div', { class: 'wb-toolbar' }, btn('+ Add WG Interface', () => wbModalWgIface(), 'pri sm'), btn('+ Add WG Peer', () => wbModalWgPeer(wgs, data.m), 'sm')),
       rows.length ? table(['Flags', 'Kind', 'Interface', 'Address / Key', 'Allowed / Detail', ''], rows) : el('p', { class: 'muted small' }, 'No WireGuard interfaces or peers on this machine.'));
   }
   return el('div', { class: 'mg-card wb-win' }, tabBar, body);
@@ -819,7 +819,9 @@ function wbModalWgIface() {
     { name: 'mtu', label: 'MTU', placeholder: '1420', value: '1420' },
   ], (v) => wbAppendStmt('interface wireguard', 'add', v), (v) => wbFormatStmt('interface wireguard', 'add', v));
 }
-function wbModalWgPeer(wgs) {
+// The preshared key is made in the vault when the peer is staged (POST /api/dsl/wg-psk) and the draft names it, preshared-key=vault:<name>:
+// the key is shown here once, for the peer device, and is put in only when the change is applied. none is a choice, never a silence.
+function wbModalWgPeer(wgs, m) {
   wbModalForm('New WireGuard Peer', [
     { name: 'interface', label: 'WireGuard Interface', required: true, placeholder: wgs[0]?.name || 'wg0', value: wgs[0]?.name || 'wg0' },
     { name: 'public-key', label: 'Peer Public Key', required: true, placeholder: 'base64 44-char key=' },
@@ -827,7 +829,40 @@ function wbModalWgPeer(wgs) {
     { name: 'endpoint-address', label: 'Endpoint (host:port)', placeholder: 'vpn.example:51820' },
     { name: 'persistent-keepalive', label: 'Keepalive (sec)', placeholder: '25' },
     { name: 'comment', label: 'Comment', placeholder: 'Peer name' },
-  ], (v) => wbAppendStmt('interface wireguard peers', 'add', v), (v) => wbFormatStmt('interface wireguard peers', 'add', v));
+    { name: 'psk', label: 'Preshared key', options: [['generate', 'generate (the default): made in the vault, shown once'], ['none', 'none: the handshake is X25519 alone']], value: 'generate' },
+  ], (v) => wbStageWgPeer(v, m), (v) => {
+    const { psk, ...attrs } = v;
+    const line = wbFormatStmt('interface wireguard peers', 'add', psk === 'none' ? attrs : { ...attrs, 'preshared-key': 'vault:<made when staged>' });
+    return psk === 'none' ? `${line}\n# no preshared key: a recording of this tunnel can be opened once X25519 is broken` : line;
+  });
+}
+async function wbStageWgPeer(v, m) {
+  const { psk, ...attrs } = v;
+  if (psk === 'none') {
+    wbAppendStmt('interface wireguard peers', 'add', attrs);
+    notify('This peer has no preshared key: its handshake is X25519 alone, and the plan says so.', 'warn');
+    return;
+  }
+  let got;
+  try {
+    got = await call('/api/dsl/wg-psk', 'POST', { machine: m?.name || '', iface: attrs.interface, pubkey: attrs['public-key'] });
+  } catch (err) {
+    await noticeDialog({ title: 'No preshared key was made', body: `${err.message}\n\nNothing was staged. Choose none to stage the peer without one, or try again once the vault is open.` });
+    return;
+  }
+  wbAppendStmt('interface wireguard peers', 'add', { ...attrs, 'preshared-key': got.ref });
+  const box = el('div', { class: 'stack' },
+    el('p', {}, 'Put this line in the [Peer] section of the peer device\'s configuration:'),
+    el('pre', { class: 'mono' }, got.line),
+    el('p', { class: 'muted small' }, `StorageForge keeps it in the vault as ${got.name}, puts it on ${m?.name || 'this machine'} only when the change is applied, and does not show it again.`));
+  got = null;
+  const id = `wb-psk-${Date.now()}`;
+  let dlg;
+  const form = el('form', { method: 'dialog', onsubmit: (ev) => { ev.preventDefault(); dlg.close(); } },
+    el('h2', { id }, 'The preshared key, once'), box,
+    el('div', { class: 'sf-actions' }, el('button', { type: 'submit', class: 'sf-btn pri' }, 'I have copied it')));
+  dlg = sfModal(form, id);
+  dlg.addEventListener('close', () => box.replaceChildren());
 }
 
 /* ── Section 3: IP → Addresses ─────────────────────────────────────── */

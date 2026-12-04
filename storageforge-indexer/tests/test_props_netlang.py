@@ -71,6 +71,7 @@ STRATEGIES = {
     r._range: st.lists(ipv4 | st.tuples(ipv4, ipv4).map('-'.join), min_size=1, max_size=3).map(','.join),
     r._endpoint: st.tuples(ipv4 | name.filter(lambda n: re.fullmatch(r'[A-Za-z0-9.:-]+', n)), port).map(lambda t: f'{t[0]}:{t[1]}'),
     r._wgkey: wgkey,
+    r._vaultref: st.from_regex(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,30}\Z').map(lambda n: f'vault:{n}'),     # a preshared key, by its vault name
     r._pos: st.integers(0, 50).map(str) | st.from_regex(r'\A(?:\*[0-9a-f]{1,4}|[A-Za-z0-9][A-Za-z0-9._:-]{0,15})\Z'),
 }
 

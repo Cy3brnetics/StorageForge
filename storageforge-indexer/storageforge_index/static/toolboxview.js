@@ -48,7 +48,7 @@ function tbLinks(links) {
 function tbPeers(st) {
   if (!st || !(st.peers || []).length) return null;
   return sfNode('table', { class: 'tbpeers' }, sfNode('caption', {}, 'Peers'),
-    sfNode('thead', {}, sfNode('tr', {}, ['Interface', 'Public key', 'Addresses', 'Endpoint', 'Last handshake', 'Peer config & QR'].map((h) => sfNode('th', { scope: 'col' }, h)))),
+    sfNode('thead', {}, sfNode('tr', {}, ['Interface', 'Public key', 'Addresses', 'Endpoint', 'Last handshake', 'Preshared key', 'Peer config & QR'].map((h) => sfNode('th', { scope: 'col' }, h)))),
     sfNode('tbody', {}, st.peers.map((p) => {
       let qrCell = sfNode('td', {}, '—');
       if (p.config) {
@@ -62,13 +62,20 @@ function tbPeers(st) {
       }
       return sfNode('tr', {}, sfNode('td', {}, p.iface), sfNode('td', {}, sfNode('code', {}, p.public_key)),
         sfNode('td', {}, (p.allowed_ips || []).join(', ') || 'none'), sfNode('td', {}, p.endpoint || 'it calls in'),
-        sfNode('td', {}, p.handshake ? timeEl(p.handshake) : 'never'), qrCell);
+        sfNode('td', {}, p.handshake ? timeEl(p.handshake) : 'never'), tbPsk(p.psk), qrCell);
     })));
+}
+
+// whether the reading saw a preshared key on the peer: none means its handshake is X25519 alone; a reading from before the line is "not read"
+function tbPsk(psk) {
+  if (psk === true) return sfNode('td', {}, 'set');
+  if (psk === false) return sfNode('td', { class: 'st-warn', title: 'Its handshake is X25519 alone: add the peer again with a preshared key' }, 'none');
+  return sfNode('td', { class: 'muted' }, 'not read');
 }
 
 async function tbAction(host, tool, a) {
   const fields = a.fields.map((f) => ({ name: f.name, label: f.label, required: !!f.required, placeholder: f.options ? f.options.join(', ') : '',
-    value: f.options && f.options.length === 1 ? f.options[0] : '', validate: (v) => (f.required && !v ? `${f.label} is required`
+    value: f.default ?? (f.options && f.options.length === 1 ? f.options[0] : ''), validate: (v) => (f.required && !v ? `${f.label} is required`
       : f.options && v && !f.options.includes(v) ? `${f.label} is one of ${f.options.join(', ')}` : '') }));
   let values = {};
   if (fields.length) {

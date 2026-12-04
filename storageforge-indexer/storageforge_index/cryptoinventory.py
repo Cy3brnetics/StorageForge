@@ -20,7 +20,9 @@ without a row here saying what it is and why.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -377,7 +379,43 @@ def _wireguard(conn) -> list[dict]:
             out.append(row(f'wg-peer:{p["host"]}:{p["iface"]}:{p["peer"]}', 'WireGuard', item, 'X25519 alone', 'needs-action', 'No preshared key on the peer.',
                            'Add the peer again with a preshared key (Toolbox → WireGuard → Add peer, preshared key: generate) and put it in the device\'s configuration.',
                            host=p['host'], peer=p['peer']))
+    for p in _device_peers(conn):
+        item = f'device {p["device"]}: {p["iface"]} peer {p["peer"][:12]}…'
+        rid = f'device-wg-peer:{p["device"]}:{p["iface"]}:{p["peer"]}'
+        if p['psk']:
+            out.append(row(rid, 'WireGuard', item, mech, 'hybrid', f'Applied with a preshared key from the vault (change {p["change"]}).', device=p['device'], peer=p['peer']))
+        else:
+            out.append(row(rid, 'WireGuard', item, 'X25519 alone', 'needs-action', f'Applied with no preshared key (change {p["change"]}): its handshake is X25519 alone.',
+                           'Add the peer again from WinBox → New WireGuard Peer with preshared key: generate, apply it, and put the key in the peer device\'s configuration.',
+                           device=p['device'], peer=p['peer']))
     return out
+
+
+_DEVICE_PEER = re.compile(r'^/interface wireguard peers add (.*)$')
+
+
+def _device_peers(conn) -> list[dict]:
+    """WireGuard peers StorageForge applied to network devices (WinBox), from the changes it applied: the devices' readings do not
+    list peers, so this is where they are recorded. The last change of each peer wins."""
+    try:
+        rows_ = conn.all("SELECT change_id, device, dsl FROM network_changes WHERE status IN ('confirmed', 'unconfirmed') ORDER BY change_id")
+    except Exception:
+        return []
+    found: dict = {}
+    for cid, device, dsl in rows_:
+        try:
+            stmts = json.loads(dsl) if isinstance(dsl, str) else (dsl or [])
+        except ValueError:
+            continue
+        for text in stmts if isinstance(stmts, list) else []:
+            m = _DEVICE_PEER.match(str(text))
+            if not m:
+                continue
+            attrs = dict(re.findall(r'([A-Za-z.][\w.-]*)=(?:"[^"]*"|(\S*))', m[1]))
+            if attrs.get('public-key') and attrs.get('interface'):
+                found[(device, attrs['interface'], attrs['public-key'])] = {'device': device, 'iface': attrs['interface'], 'peer': attrs['public-key'],
+                                                                             'psk': 'preshared-key' in attrs, 'change': cid}
+    return list(found.values())
 
 
 # ── 6. every other public-key primitive ─────────────────────────────
@@ -539,8 +577,10 @@ ACCOUNTED = {
     'storageforge_index/static/securityview.js': {'webauthn': 'webauthn'},
     'storageforge_index/static/sfnetview.js': {'x25519': 'wireguard-sfnet'},
     'storageforge_index/static/sshcaview.js': {'ed25519': 'ssh-ca', 'x25519': 'nebula', 'nebula': 'nebula'},
-    'storageforge_index/static/toolboxview.js': {'ed25519': 'toolbox-operator-signers'},
+    'storageforge_index/static/toolboxview.js': {'ed25519': 'toolbox-operator-signers', 'x25519': 'wireguard-peers'},   # a peer with no preshared key
     'storageforge_index/static/topology.js': {'x25519': 'third-party-tools'},
+    'storageforge_index/static/winbox.js': {'x25519': 'wireguard-peers'},                     # New WireGuard Peer's preshared key: none
+    'storageforge_index/steps_infra.py': {'x25519': 'wireguard-peers'},               # the wg-peer check's warning for a peer with no preshared key
     'storageforge_index/steps_osinstall.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/steps_overlay.py': {'nebula': 'nebula'},
     'storageforge_index/steps_pqssh.py': {'x25519': 'ssh-kex-policy'},

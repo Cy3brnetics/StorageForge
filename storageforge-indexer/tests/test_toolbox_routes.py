@@ -155,7 +155,8 @@ class Routes(Base):
         c = self.client('op')
         acts = c.get('/api/toolbox/box/wireguard/actions').get_json()['actions']
         self.assertEqual(acts[0]['id'], 'add-peer')
-        r = c.post('/api/toolbox/box/wireguard/actions/add-peer', json={'values': {'iface': 'wg0', 'pubkey': 'B' * 43 + '=', 'allowed': '10.8.0.2/32'}})
+        # psk none: an operator may not make the vault secret the default asks for (test_wave_pqnet.DevicePsk; fixnet, downgrade-8)
+        r = c.post('/api/toolbox/box/wireguard/actions/add-peer', json={'values': {'iface': 'wg0', 'pubkey': 'B' * 43 + '=', 'allowed': '10.8.0.2/32', 'psk': 'none'}})
         self.assertEqual(r.status_code, 201, r.get_json())
         self.assertEqual(r.get_json()['tasks'][0]['type'], 'wg-peer')
         self.assertEqual(c.post('/api/toolbox/box/wireguard/actions/nope', json={}).status_code, 400)

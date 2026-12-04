@@ -2,6 +2,7 @@
 lines an earlier release wrote repaired), the TLS group a session is credited with only from the stack's own nginx, the default
 proxy's group tuples, WireGuard peers outside SFNet and the controller's own TLS clients. Run against stand-ins, the real openssl and
 a temporary database."""
+import json
 import os
 import re
 import shlex
@@ -16,12 +17,14 @@ from unittest import mock
 import yaml
 
 try:
+    import test_routers
     import test_sfcontroller
     import test_sfnetwork
     import test_wave_pqnet as pqnet
 except ImportError:      # run as tests.test_x from the project folder
-    from tests import test_sfcontroller, test_sfnetwork, test_wave_pqnet as pqnet
-from storageforge_index import changes, steps_infra
+    from tests import test_routers, test_sfcontroller, test_sfnetwork, test_wave_pqnet as pqnet
+from storageforge_index import changes, cryptoinventory, netdevice, rostranspiler, secretstore, server, steps_infra, tbadapters, users, vault
+from storageforge_index.db import Database
 
 key = pqnet.key
 
@@ -383,3 +386,167 @@ class TlsHeadersTrusted(pqnet.VisibleBase):
         self.assertEqual(last['detail']['tls'], 'signed in over not known (through the tailnet)')
         self.assertEqual(self.me(client, '127.0.0.2', 'relayed'), {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (through the tailnet)'})
         self.assertEqual(self.me(client, '127.0.0.2', 'RELAYED')['kind'], 'unknown')
+
+
+class WinBoxPsk(unittest.TestCase):
+    """WinBox's New WireGuard Peer, for a RouterOS device or a Linux host: a preshared key made in the vault by default and named in the
+    draft by reference, put in only when the change is applied; none only as a choice, which the plan warns about; and peers without
+    a key shown in the Toolbox peer table and listed in the crypto inventory."""
+    PEER = 'B' * 43 + '='
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(f'sqlite:///{tmp.name}/t.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': pqnet.VSECRET})
+        env.start()
+        self.addCleanup(env.stop)
+        vault.Vault(self.db, self.conn, pqnet.VSECRET.encode()).init()
+        users.create(self.conn, 'admin', pqnet.PW, 'admin')
+        users.create(self.conn, 'op', pqnet.PW, 'operator')
+        self.conn.execute("INSERT INTO hosts (hostname) VALUES ('box')")
+        self.web = server.create_app(server.App(self.db), pqnet.SECRET)
+
+    def stored(self):
+        """A RouterOS device that has been read, as test_routers.Devices makes one."""
+        d = netdevice.add(self.conn, {'name': 'gw', 'platform': 'routeros', 'address': '10.77.0.30'}, 'a')
+        return d, netdevice.store(self.db, self.conn, d, test_routers.Devices.reading(self))
+
+    def client(self, who='admin', fresh=True):
+        c = self.web.test_client()
+        self.assertEqual(c.post('/api/login', json={'username': who, 'password': pqnet.PW}).status_code, 200)
+        if not fresh:
+            with c.session_transaction() as sess:
+                sess['auth_at'] = 0
+        return c
+
+    def make(self, c, machine='gw', **more):
+        return c.post('/api/dsl/wg-psk', json={'machine': machine, 'iface': 'wg0', 'pubkey': self.PEER, **more})
+
+    def peer_line(self, ref):
+        return f'/interface wireguard peers add interface=wg0 public-key={self.PEER} allowed-address=10.8.0.2/32 preshared-key={ref}'
+
+    def test_the_language_takes_a_preshared_key_only_by_its_vault_name(self):
+        raw = 'C' * 43 + '='
+        with self.assertRaisesRegex(rostranspiler.DslError, 'not written into a draft') as caught:
+            rostranspiler.parse(self.peer_line(raw))
+        self.assertNotIn(raw, str(caught.exception))
+        for bad in ('vault:', 'vault:-x', 'vault:a b', 'wg-psk-1', 'vault:../x'):
+            with self.assertRaises(rostranspiler.DslError, msg=bad):
+                rostranspiler.parse(self.peer_line(bad))
+        stmts = rostranspiler.parse(self.peer_line('vault:wg-psk-0123456789abcdef-1'))
+        self.assertEqual(rostranspiler.vault_refs(stmts), ['wg-psk-0123456789abcdef-1'])
+        self.assertIn('preshared-key=<hidden>', stmts[0].text())
+        put = rostranspiler.resolve(stmts, {'wg-psk-0123456789abcdef-1': raw}.__getitem__)
+        self.assertIn(f'preshared-key={raw}', put[0].text(redact=False))
+        self.assertIn('vault:', stmts[0].text(redact=False), 'resolve gives new statements and leaves the parsed ones as they were')
+        with self.assertRaisesRegex(rostranspiler.DslError, 'not a WireGuard key'):
+            rostranspiler.resolve(stmts, lambda name: 'not a key; reboot')
+        both = '/interface wireguard add name=wg0\n' + self.peer_line('vault:k1')
+        put = rostranspiler.resolve(rostranspiler.parse(both), lambda n: 'X' * 43 + '=')
+        self.assertIn(f'PresharedKey={"X" * 43}=', rostranspiler.emit(put, 'networkd')['files']['50-wg0.netdev'])
+        uci = rostranspiler.emit(rostranspiler.resolve(rostranspiler.parse(both), lambda n: 'X' * 43 + '='), 'openwrt')['text']
+        self.assertIn('preshared_key=', uci)
+        self.assertIn('X' * 43, uci)
+        self.assertTrue(any('names a vault secret' in n for n in rostranspiler.compile_text(both, 'routeros')['notes']))
+
+    def test_the_route_makes_the_key_for_that_machine_and_shows_it_once(self):
+        self.stored()
+        self.assertEqual(self.make(self.client('op')).status_code, 403, 'a vault secret takes keys.manage')
+        self.assertTrue(self.make(self.client(fresh=False)).get_json().get('reauth'), 'and a fresh password')
+        self.assertEqual(secretstore.listing(self.conn), [])
+        self.assertEqual(self.make(self.client(), machine='nowhere').status_code, 400)
+        self.assertEqual(self.make(self.client(), pubkey='nope').status_code, 400)
+        r = self.make(self.client())
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(r.headers['Cache-Control'], 'no-store')
+        got = r.get_json()
+        name = tbadapters.wg_psk_name('gw', 'wg0', self.PEER, 1)
+        self.assertEqual((got['name'], got['ref']), (name, f'vault:{name}'))
+        value = got['line'].removeprefix('PresharedKey = ')
+        meta = secretstore.meta(self.conn, name)
+        self.assertEqual((meta['kind'], meta['policy']['hosts'], meta['policy']['steps']), ('wireguard-psk', ['gw'], ['wg-peer']))
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(v.credential(name, host='gw', step='wg-peer')['password'], value)
+            with self.assertRaises(vault.NotReleased):
+                v.credential(name, host='box', step='wg-peer')
+        audit = '\n'.join(str(x) for x in self.conn.all('SELECT * FROM audit_log'))
+        self.assertIn(name, audit)
+        self.assertNotIn(value, audit)
+        self.assertTrue(secretstore.rotate_plan(self.conn, name)['blocked'], 'renewed by adding the peer again, never rotated')
+
+    def test_a_device_change_gets_the_key_only_when_it_is_applied(self):
+        self.stored()
+        got = self.make(self.client()).get_json()
+        value = got['line'].removeprefix('PresharedKey = ')
+        missing = netdevice.report(self.db, self.conn, 'gw', self.peer_line('vault:no-such-key'), 'a')
+        self.assertFalse(missing['can_apply'])
+        self.assertIn('no secret named no-such-key', json.dumps(missing['unsupported']))
+        rep = netdevice.report(self.db, self.conn, 'gw', self.peer_line(got['ref']), 'a')
+        self.assertTrue(rep['can_apply'], rep)
+        row = self.conn.all('SELECT dsl, source, report_json FROM network_changes WHERE change_id = :i', {'i': rep['id']})[0]
+        self.assertIsNone(row[1], 'the source names a vault secret: kept in memory only, as one with a private key')
+        self.assertNotIn(value, json.dumps([str(x) for x in row]) + json.dumps(rep))
+        self.assertIn('preshared-key=<hidden>', rep['native'])
+        calls = []
+
+        class Fake:
+            def __enter__(self):
+                return lambda c, timeout=None: calls.append(c) or ('1' if 'count-only' in c else 'ok')
+
+            def __exit__(self, *a):
+                return False
+        keep = netdevice.session
+        netdevice.session = lambda *a, **k: Fake()
+        try:
+            # a vault that will not open stops the apply before anything is planted on the device
+            with mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': 'w' * 48}):
+                with self.assertRaisesRegex(netdevice.DeviceError, 'could not be read from the vault'):
+                    netdevice.apply(self.db, self.conn, rep['id'], 'a', rollback=120, hold=True)
+            self.assertEqual((calls, netdevice.change(self.conn, rep['id'])['status']), ([], 'reported'))
+            done = netdevice.apply(self.db, self.conn, rep['id'], 'a', rollback=120, hold=True)
+        finally:
+            netdevice.session = keep
+        self.assertEqual(done['status'], 'unconfirmed')
+        sent = [c for c in calls if c.startswith('/interface wireguard peers add')]
+        self.assertEqual(len(sent), 1, calls)
+        self.assertIn(f'preshared-key={value}', sent[0], 'the device gets the key itself')
+        rows = self.conn.all('SELECT * FROM network_changes')
+        self.assertNotIn(value, json.dumps([str(x) for x in rows]))
+        self.assertEqual(self.conn.scalar("SELECT host FROM secret_deliveries WHERE name = :n", {'n': got['name']}), 'gw')
+
+    def test_a_linux_host_gets_it_as_its_wg_peer_steps_preshared_key(self):
+        got = self.make(self.client(), machine='box').get_json()
+        c = self.client()
+        r = c.post('/api/dsl/stage', json={'host': 'box', 'dsl': self.peer_line(got['ref'])})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        plan = changes.get_plan(self.conn, r.get_json()['plan_id'])
+        self.assertEqual(plan['tasks'][0]['params']['psk'], got['name'])
+        self.assertEqual(secretstore.plan_secrets(self.conn, plan), {'box': [(got['name'], 'wg-peer', 'file')]})
+        said = [i for t in r.get_json()['check']['tasks'] for i in t['items']]
+        self.assertFalse(any('X25519 alone' in i['text'] for i in said), said)
+        bare = f'/interface wireguard peers add interface=wg0 public-key={"D" * 43}= allowed-address=10.8.0.3/32'
+        r = c.post('/api/dsl/stage', json={'host': 'box', 'dsl': bare})
+        said = [i for t in r.get_json()['check']['tasks'] for i in t['items']]
+        self.assertTrue(any(i['level'] == 'warn' and "handshake is X25519 alone" in i['text'] for i in said), said)
+
+    def test_peers_without_a_key_are_in_the_peer_table_and_the_inventory(self):
+        reading = {'tools': ['wg'], 'access': {'wireguard': [{'name': 'wg0', 'public_key': 'A' * 43 + '=', 'listen_port': 51820, 'peers': [
+            {'public_key': self.PEER, 'psk': True}, {'public_key': 'C' * 43 + '=', 'psk': False}, {'public_key': 'D' * 43 + '='}]}]}}
+        rows = tbadapters.ADAPTERS['wireguard'].status(reading, {'host': 'box'}, None)['peers']
+        self.assertEqual([p['psk'] for p in rows], [True, False, None], 'a reading from before the line is not read, never none')
+        self.stored()
+        for n, dsl in enumerate((f'["{self.peer_line("vault:k1").replace("vault:k1", "<hidden>")}"]',
+                                 json.dumps([f'/interface wireguard peers add interface=wg0 public-key={"C" * 43}= allowed-address=10.8.0.3/32']))):
+            self.conn.execute("INSERT INTO network_changes (device, dsl, report_json, status, actor, created_at) VALUES ('gw', :d, '{}', 'confirmed', 'a', :t)",
+                              {'d': dsl, 't': n})
+        self.conn.execute("INSERT INTO network_changes (device, dsl, report_json, status, actor, created_at) VALUES ('gw', :d, '{}', 'reported', 'a', 9)",
+                          {'d': json.dumps([f'/interface wireguard peers add interface=wg0 public-key={"E" * 43}=']) })
+        got = {r['id']: r for r in cryptoinventory._wireguard(self.conn) if r['id'].startswith('device-wg-peer:')}
+        self.assertEqual({k: v['status'] for k, v in got.items()},
+                         {f'device-wg-peer:gw:wg0:{self.PEER}': 'hybrid', f'device-wg-peer:gw:wg0:{"C" * 43}=': 'needs-action'},
+                         'a change only reported, never applied, is not on the device')
+        self.assertIn('X25519 alone', got[f'device-wg-peer:gw:wg0:{"C" * 43}=']['detail'])

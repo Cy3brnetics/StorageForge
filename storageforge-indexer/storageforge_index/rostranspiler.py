@@ -187,6 +187,20 @@ def _wgkey(v):
         raise ValueError('not a WireGuard key')
 
 
+VAULT_REF = 'vault:'          # preshared-key=vault:<secret>: the key itself is never in a draft, a report or a change's source
+
+
+def _vaultref(v):
+    """A WireGuard preshared key, by the name of the vault secret that holds it. A key written out is refused: it would sit in the
+    draft (the browser keeps it), in the change's report and in the audit, where no key belongs. The name is put back by the key
+    only when the change is applied (resolve)."""
+    from . import names
+    if WGKEY.fullmatch(v):
+        raise ValueError('a preshared key is not written into a draft: name it from the vault, as vault:<secret> (WinBox: New WireGuard Peer, preshared key: generate)')
+    if not v.startswith(VAULT_REF) or not names.SECRET.fullmatch(v[len(VAULT_REF):]):
+        raise ValueError('vault:<the name of the vault secret that holds the key>')
+
+
 def _pos(v):
     if not re.fullmatch(r'(?:\d+|\*[0-9A-Fa-f]+|[A-Za-z0-9][A-Za-z0-9._:-]{0,63})', v):
         raise ValueError('rule index, *id, or comment tag')
@@ -218,9 +232,10 @@ SCHEMA = {
     ('ip', 'dhcp-server', 'lease'): ('add', {'address': _ip_ok, 'mac-address': _mac, 'server': _name, 'comment': _comment}, ('address', 'mac-address')),
     ('ip', 'dhcp-client'): ('add', {'interface': _name, 'add-default-route': _yesno, 'use-peer-dns': _yesno, 'disabled': _yesno}, ('interface',)),
     ('interface', 'wireguard'): ('add', {'name': _name, 'listen-port': _ports, 'private-key': _wgkey, 'mtu': _int}, ('name',)),
-    ('interface', 'wireguard', 'peers'): ('add', {'interface': _name, 'public-key': _wgkey, 'allowed-address': _cidrs, 'endpoint-address': _endpoint, 'endpoint-port': _ports, 'persistent-keepalive': _name, 'comment': _comment}, ('interface', 'public-key')),
+    ('interface', 'wireguard', 'peers'): ('add', {'interface': _name, 'public-key': _wgkey, 'allowed-address': _cidrs, 'endpoint-address': _endpoint, 'endpoint-port': _ports, 'persistent-keepalive': _name, 'comment': _comment, 'preshared-key': _vaultref}, ('interface', 'public-key')),
 }
-SECRET_ATTRS = {'private-key'}
+SECRET_ATTRS = {'private-key', 'preshared-key'}
+REF_ATTRS = {'preshared-key'}           # what names a vault secret, put back by the secret's value only by resolve()
 
 
 @dataclass
@@ -243,6 +258,34 @@ class Stmt:
                 v = '<hidden>'
             parts.append(f'{k}="{v}"' if k == 'comment' or k == 'log-prefix' or ' ' in v or v == '' else f'{k}={v}')
         return '/' + ' '.join(self.path) + f' {self.verb} ' + ' '.join(parts)
+
+
+def vault_refs(stmts: list) -> list[str]:
+    """The vault secrets the statements name (a WireGuard peer's preshared key), in statement order, each once."""
+    out = []
+    for s in stmts:
+        for k in REF_ATTRS:
+            v = s.get(k)
+            if v and v.startswith(VAULT_REF) and v[len(VAULT_REF):] not in out:
+                out.append(v[len(VAULT_REF):])
+    return out
+
+
+def resolve(stmts: list, value_of) -> list:
+    """The statements with each vault reference put back by its secret's value (value_of(name) -> str), for the moment of applying
+    them and nothing else. A value that is not a WireGuard key is refused: whatever it is, it does not go to a device."""
+    out = []
+    for s in stmts:
+        attrs = dict(s.attrs)
+        for k in REF_ATTRS:
+            v = attrs.get(k)
+            if v and v.startswith(VAULT_REF):
+                got = value_of(v[len(VAULT_REF):])
+                if not isinstance(got, str) or not WGKEY.fullmatch(got):
+                    raise DslError(f'line {s.line}: {k}: the vault secret {v[len(VAULT_REF):]} is not a WireGuard key')
+                attrs[k] = got
+        out.append(Stmt(s.path, s.verb, attrs, s.line))
+    return out
 
 
 def secrets_of(stmts: list) -> list:
@@ -775,7 +818,8 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         elif p == ('interface', 'wireguard', 'peers'):
             touched.add('network')
             logical = re.sub(r'[^A-Za-z0-9_]', '_', s['interface'])
-            section('network', f'wireguard_{logical}', {'public_key': s['public-key'], 'allowed_ips': (s.get('allowed-address') or '').split(',')})
+            section('network', f'wireguard_{logical}', {'public_key': s['public-key'], 'allowed_ips': (s.get('allowed-address') or '').split(','),
+                                                        'preshared_key': s.get('preshared-key')})
         else:
             o.no(s, 'no UCI form for this here')
     for pkg in sorted(touched):
@@ -999,7 +1043,8 @@ def to_networkd(stmts, **_) -> dict:
             if key is None:
                 o.no(s, 'its interface was not written before it')
                 continue
-            o.files[key] += f'\n[WireGuardPeer]\nPublicKey={s["public-key"]}\nAllowedIPs={s.get("allowed-address", "")}\n' + (f'Endpoint={s["endpoint-address"]}\n' if s.get('endpoint-address') else '')
+            o.files[key] += f'\n[WireGuardPeer]\nPublicKey={s["public-key"]}\nAllowedIPs={s.get("allowed-address", "")}\n' + (f'Endpoint={s["endpoint-address"]}\n' if s.get('endpoint-address') else '') \
+                + (f'PresharedKey={s["preshared-key"]}\n' if s.get('preshared-key') else '')
         elif p in (FILTER, NAT, ALIST):
             o.no(s, 'a firewall statement: compile it for nftables, iptables, firewalld or ufw')
         else:
@@ -1062,7 +1107,12 @@ def emit(stmts: list[Stmt], target: str, **options) -> dict:
 
 
 def compile_text(text: str, target: str, **options) -> dict:
-    return emit(parse(text), target, **options)
+    stmts = parse(text)
+    out = emit(stmts, target, **options)
+    if vault_refs(stmts):
+        out['notes'] = out['notes'] + ['preshared-key names a vault secret: StorageForge puts the key in only when it applies the change to a device or a host. '
+                                       'Pasted elsewhere as it is, the line has no key']
+    return out
 
 
 # ── back to the model, and back to the language ─────────────────────

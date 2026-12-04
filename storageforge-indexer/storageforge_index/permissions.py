@@ -163,6 +163,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/fleet', 'devices.view'),
     (('POST',), r'/api/dsl/compile', 'devices.view'),
     (('POST',), r'/api/dsl/whatif', 'security.view'),
+    (('POST',), r'/api/dsl/wg-psk', 'keys.manage'),                    # a WireGuard peer's preshared key, made in the vault as the Keys page makes a secret
     (('POST',), r'/api/dsl/stage', 'plans.edit'),
     (READ, r'/api/dsl/of', 'security.view'),
     (_WRITE, r'/api/devices(/.*)?', 'devices.manage'),

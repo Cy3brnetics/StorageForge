@@ -1213,6 +1213,10 @@ def _check_wg(conn, c, h, p, say):
                 say('crit', f'the vault holds no secret named {p["psk"]}: there is no preshared key to send')
             else:
                 say('note', 'the preshared key is sent from the vault when the plan runs from StorageForge; a downloaded script has none to set')
+    elif p.get('state') != 'absent':
+        # allowed, as the other end may have no way to take one, but never in silence: the crypto inventory lists such a peer too
+        say('warn', 'no preshared key: this peer\'s handshake is X25519 alone, which a recording can be opened with once X25519 is broken. '
+                    'Add it again with one (Toolbox → WireGuard → Add a peer, or WinBox → New WireGuard Peer: preshared key generate)')
     m = _infra(conn, h)
     if m and p['iface'] not in {w['name'] for w in (m.get('access') or {}).get('wireguard') or []} and (m.get('access') or {}).get('wireguard') is not None:
         say('warn', f'{p["iface"]} was not seen at the last reading')

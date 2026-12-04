@@ -371,9 +371,13 @@ def _openwrt_zones(facts: dict, stmts: list) -> dict:
     return zones
 
 
-def compile_for(conn: Conn, name: str, text: str, **options) -> dict:
+def compile_for(conn: Conn, name: str, text: str, value_of=None, **options) -> dict:
+    """value_of: how to read a vault secret the text names (a WireGuard peer's preshared-key=vault:<name>), given only when the change
+    is applied. Without it the reference stays as it is, which a report shows hidden."""
     d = get(conn, name)
     stmts = rostranspiler.parse(text)
+    if value_of is not None:
+        stmts = rostranspiler.resolve(stmts, value_of)
     extra = {}
     facts = facts_of(conn, d['name']) or {}
     if d['platform'] == 'openwrt':
@@ -413,6 +417,11 @@ def report(db, conn: Conn, name: str, text: str, actor: str) -> dict:
         fw = (inframeasure.reading(conn, d['name']) or {}).get('firewall')
         if fw and fw.get('readable'):
             compiled['notes'] = compiled['notes'] + rostranspiler.shadowed_notes(fw.get('rules') or [], stmts)
+    from . import secretstore
+    for ref in rostranspiler.vault_refs(stmts):
+        if not secretstore.meta(conn, ref):
+            compiled['unsupported'] = compiled['unsupported'] + [{'line': 0, 'statement': f'preshared-key=vault:{ref}',
+                                                                  'why': f'the vault holds no secret named {ref}: there is no preshared key to send'}]
     risk = cuts_off(conn, d, stmts)
     now = int(time.time())
     result = {'statements': compiled['statements'], 'native': _redacted(compiled, stmts), 'unsupported': compiled['unsupported'], 'notes': compiled['notes'], 'cuts_off': risk, 'platform': d['platform']}
@@ -425,6 +434,26 @@ def report(db, conn: Conn, name: str, text: str, actor: str) -> dict:
 
 
 _SOURCES: dict = {}
+
+
+def _vault_values(db, conn: Conn, d: dict, text: str):
+    """The preshared keys a change names, read from the vault for this device's wg-peer use and nothing else, before anything is
+    planted on it: one the vault will not give back stops the apply with nothing changed. None when it names none."""
+    from . import secretstore
+    from .vault import Vault, VaultError
+    refs = rostranspiler.vault_refs(rostranspiler.parse(text))
+    if not refs:
+        return None
+    got = {}
+    try:
+        with Vault(db, conn).unlock() as v:
+            for ref in refs:
+                got[ref] = v.credential(ref, host=d['name'], step='wg-peer')['password']
+                secretstore.delivered(conn, ref, d['name'], 'wg-peer', 'plan')
+    except VaultError as exc:
+        got.clear()
+        raise DeviceError(f'the preshared key could not be read from the vault, so nothing was changed: {exc}') from None
+    return got.__getitem__
 
 
 def _redacted(compiled: dict, stmts: list) -> str:
@@ -691,7 +720,17 @@ def apply(db, conn: Conn, cid: int, actor: str, rollback: int = DEFAULT_ROLLBACK
     if not isinstance(rollback, int) or not MIN_ROLLBACK <= rollback <= MAX_ROLLBACK:
         raise DeviceError(f'the rollback timer is {MIN_ROLLBACK} to {MAX_ROLLBACK} seconds')
     d = get(conn, c['device'])
-    compiled = compile_for(conn, d['name'], text)
+    value_of = _vault_values(db, conn, d, text)
+    compiled = compile_for(conn, d['name'], text, value_of=value_of)
+    # a key the change carries (a private key, a preshared key put back from the vault) is not written into the change's output,
+    # whatever a refusal quotes of what was sent
+    stmts = rostranspiler.parse(text)
+    held = rostranspiler.secrets_of(rostranspiler.resolve(stmts, value_of) if value_of else stmts)
+
+    def hide(said: str) -> str:
+        for v in held:
+            said = said.replace(v, '<hidden>')
+        return said
     applier = APPLIERS[d['platform']](cid)
     now = int(time.time())
     _set(conn, cid, status='applying', applied_at=now, rollback_at=now + rollback, actor=actor[:60])
@@ -704,18 +743,18 @@ def apply(db, conn: Conn, cid: int, actor: str, rollback: int = DEFAULT_ROLLBACK
                 applier.apply(run, compiled)
             except Exception as exc:
                 # a refusal part-way: the timer stays set, and takes it back to the start
-                _set(conn, cid, status='rolling-back', output=str(exc)[:2000])
+                _set(conn, cid, status='rolling-back', output=hide(str(exc))[:2000])
                 _SOURCES.pop(cid, None)
                 conn.execute('UPDATE network_changes SET source = NULL WHERE change_id = :i', {'i': cid})
                 # nobody else will say when the timer has done its work
                 threading.Thread(target=_settle, args=(db, cid, rollback, True), daemon=True).start()
-                return {'ok': False, 'id': cid, 'status': 'rolling-back', 'error': str(exc)[:500]}
+                return {'ok': False, 'id': cid, 'status': 'rolling-back', 'error': hide(str(exc))[:500]}
     except (RemoteError, DeviceError, OSError) as exc:
         if not planted:       # no way back on the device, so nothing was changed, and it can be tried again (SF-61)
-            _set(conn, cid, status='reported', applied_at=None, rollback_at=None, output=str(exc)[:2000])
-            return {'ok': False, 'id': cid, 'status': 'reported', 'error': f'the rollback could not be planted, so nothing was changed: {exc}'[:500]}
+            _set(conn, cid, status='reported', applied_at=None, rollback_at=None, output=hide(str(exc))[:2000])
+            return {'ok': False, 'id': cid, 'status': 'reported', 'error': hide(f'the rollback could not be planted, so nothing was changed: {exc}')[:500]}
         # the session may have died because the change cut it off, which is what the timer is for
-        _set(conn, cid, status='unconfirmed', output=str(exc)[:2000])
+        _set(conn, cid, status='unconfirmed', output=hide(str(exc))[:2000])
     else:
         _set(conn, cid, status='unconfirmed')
     _SOURCES.pop(cid, None)
