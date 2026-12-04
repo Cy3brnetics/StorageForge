@@ -834,6 +834,39 @@ class SshdStep(unittest.TestCase):
         code, out = self.step(state='absent')
         self.assertIn('ok: sshd has no key exchange setting from StorageForge', out)
 
+    def test_a_drop_in_without_its_before_line_is_worked_out_again(self):
+        # bash-5: a hand-made drop-in (or one an earlier version marked "before: none") does not say what sshd offered before it
+        self.start()
+        before = self.effective()
+        want = self.pq + [k for k in before.split(',') if k not in pqpolicy.PQ_KEX and k not in self.pq]
+        for header in ('', '# before: none\n'):
+            with self.subTest(header=header):
+                self.dropin.write_text(f'{header}KexAlgorithms {",".join(self.pq)}\n')
+                for _ in range(2):
+                    code, out = self.step(mode='pq-first')
+                    self.assertEqual((code, self.effective()), (0, ','.join(want)), out)
+                    self.assertIn(f'ok: sshd offers pq-first key exchange: {",".join(want)}', out)
+                    self.assertIn(f'# before: {before}\n', self.dropin.read_text())
+                    self.assertNotIn('none', self.dropin.read_text())
+        # pq-only from such a drop-in records the list too, so a later pq-first has it
+        self.dropin.write_text(f'KexAlgorithms {",".join(self.pq)}\n')
+        code, out = self.step()
+        self.assertEqual((code, self.effective()), (0, ','.join(self.pq)), out)
+        self.assertIn(f'# before: {before}\n', self.dropin.read_text())
+        # where sshd -T cannot answer without it, pq-first refuses and changes nothing
+        self.dropin.write_text(f'KexAlgorithms {",".join(self.pq)}\n')
+        wrapper = (self.bin / 'sshd').read_text()
+        (self.bin / 'sshd').write_text(wrapper.replace('exec ', 'if [[ " $* " == *" -T -f "* ]]; then exit 255; fi\nexec ', 1))
+        code, out = self.step(mode='pq-first')
+        self.assertEqual(code, 1, out)
+        self.assertIn('does not say what sshd offered before it, and sshd -T without it gives nothing', out)
+        self.assertEqual(self.dropin.read_text(), f'KexAlgorithms {",".join(self.pq)}\n')
+        # a before line naming something this OpenSSH does not know never reaches KexAlgorithms
+        (self.bin / 'sshd').write_text(wrapper)
+        self.dropin.write_text(f'# before: curve25519-sha256,bogus-kex@example.com\nKexAlgorithms {",".join(self.pq)}\n')
+        code, out = self.step(mode='pq-first')
+        self.assertEqual((code, self.effective()), (0, ','.join(self.pq + ['curve25519-sha256'])), out)
+
     def test_an_sshd_config_without_the_include_gets_one_at_the_top(self):
         self.start(include=False)
         rest = self.d.config.read_text()

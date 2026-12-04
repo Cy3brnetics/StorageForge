@@ -29,7 +29,25 @@ ARGS = ('mode', 'state', 'rollback')
 
 BASH = r"""
 # ── post-quantum key exchange for sshd (the ssh-pq-kex step) ─────────
-pq_sshd_kex() { { sshd -T 2>/dev/null || true; } | awk 'tolower($1) == "kexalgorithms" { print $2; exit }'; }
+pq_sshd_kex() { { sshd -T "$@" 2>/dev/null || true; } | awk 'tolower($1) == "kexalgorithms" { print $2; exit }'; }
+pq_kex_without() { # what sshd -T answers with the drop-in out of the way: a copy of sshd_config whose Include lines name the files they match but it
+  local main=$1 conf=$2 d=$3 t line w f out words
+  t=$(mktemp) || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][[:space:]]+(.*)$ ]]; then
+      out=""
+      read -ra words <<<"${BASH_REMATCH[1]}"
+      for w in "${words[@]}"; do
+        [[ $w == /* ]] || w=$d/$w
+        while IFS= read -r f; do [[ $f -ef $conf ]] || out+=" $f"; done < <(compgen -G "$w")
+      done
+      [[ -z $out ]] || printf "Include%s\n" "$out"
+    else
+      printf "%s\n" "$line"
+    fi
+  done <"$main" >"$t"
+  pq_sshd_kex -f "$t"; rm -f "$t"
+}
 pq_reload() { systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || service sshd reload >/dev/null 2>&1 || service ssh reload >/dev/null 2>&1; }
 pq_backup() { # a copy of sshd_config and the drop-in, and one script that puts them back: for a rejected change now, and for the rollback timer
   local bk=$1 main=$2 conf=$3
@@ -76,16 +94,26 @@ t_ssh_pq_kex() { local mode=${1:-pq-only} state=${2:-present} roll=${3:-}
     if ((APPLY)); then conflict "sshd -T gives nothing here, so its configuration cannot be read: nothing is changed"; else missing "sshd -T needs root to read the configuration: run the report with sudo"; fi
     return 0
   fi
-  # what sshd offered before this step: from the drop-in once it is there, since sshd -T then answers with the drop-in in place
-  if [[ -e $conf ]]; then before=$(awk '$1 == "#" && $2 == "before:" { print $3; exit }' "$conf"); else before=$cur; fi
-  list=$pq
-  if [[ $mode == pq-first ]]; then
-    for k in ${before//,/ }; do [[ ,@PQC@, == *",$k,"* || ,$list, == *",$k,"* ]] || list+=,$k; done
-  fi
   grep -qiE "^[[:space:]]*Include[[:space:]]+([^[:space:]]*/)?sshd_config\.d/\*\.conf" "$main" || inc=0
+  # what sshd offered before this step: from the drop-in once it is there, since sshd -T then answers with the drop-in in place. A
+  # drop-in without that line (made by hand, or by an earlier version that wrote "none") leaves it unknown: sshd -T is asked again
+  # with the drop-in out of the way
+  before=$cur
+  if [[ -e $conf ]]; then
+    before=$(awk '$1 == "#" && $2 == "before:" { print $3; exit }' "$conf")
+    [[ $before != none ]] || before=""
+    [[ -n $before ]] || before=$(pq_kex_without "$main" "$conf" "$d")
+  fi
+  if [[ -z $before && $mode == pq-first ]]; then
+    conflict "$conf does not say what sshd offered before it, and sshd -T without it gives nothing: remove it (state: absent) and run the step again. Nothing is changed"; return 0
+  fi
+  list=$pq
+  if [[ $mode == pq-first ]]; then       # only names this OpenSSH knows: a bad header never reaches KexAlgorithms
+    for k in ${before//,/ }; do [[ ,@PQC@, == *",$k,"* || ,$list, == *",$k,"* || $have != *" $k "* ]] || list+=,$k; done
+  fi
   w=$(mktemp) || { conflict "could not make a temporary file"; return 0; }
   { printf "# Written by StorageForge (the ssh-pq-kex step, %s). sshd keeps the first KexAlgorithms it reads: this file sorts first.\n" "$mode"
-    printf "# before: %s\n" "${before:-none}"
+    [[ -z $before ]] || printf "# before: %s\n" "$before"
     printf "KexAlgorithms %s\n" "$list"; } >"$w"
   if ((inc)) && cmp -s "$w" "$conf" && [[ $cur == "$list" ]]; then
     rm -f "$w"; ok "sshd offers $mode key exchange: $list"; return 0
