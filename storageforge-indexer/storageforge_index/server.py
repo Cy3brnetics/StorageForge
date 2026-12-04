@@ -1762,7 +1762,11 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return jsonify(error=str(exc)), 404
         name = moves.slug(plan['name']) + '.sh'
         core.audit(conn(), actor(), 'moves.script', 'ok', None, {'plan': plan_id})
-        return download(moves.script(conn(), plan), name)
+        from . import pqallow
+        allows = {}
+        text = moves.script(conn(), plan, allows=allows)
+        pqallow.handed_out(conn(), allows)       # run by hand, its timers may be installed: what they allow is added, never taken away
+        return download(text, name)
 
     @web.get('/api/capacity')
     @login_required
@@ -1874,10 +1878,13 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_shares_script():
         host = request.args.get('host', '')
+        from . import pqallow
+        allows = {}
         try:
-            text = shares.script(conn(), host)
+            text = shares.script(conn(), host, allows=allows)
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
+        pqallow.handed_out(conn(), allows)       # it may be run by hand: what its mounts allow is added, never taken away
         core.audit(conn(), actor(), 'shares.script', 'ok', host, {})
         return download(text, f'shares-{moves.host_slug(host)}.sh')
 
@@ -1970,7 +1977,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         body = json_body()
         name = 'task-' + moves.slug(str(body.get('name') or 'task')) + '.sh'
         core.audit(conn(), actor(), 'tasks.script', 'ok', None, {'task': body.get('id'), 'name': body.get('name')})
-        return download(tasks.script(conn(), body), name)
+        return download(tasks.script(conn(), body), name)       # the task comes from the body: nothing of it is recorded (pqallow)
 
     @web.get('/api/disks')
     @login_required
@@ -2309,7 +2316,10 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             plan = changes.get_plan(conn(), plan_id)
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
-        text = changes.script(conn(), plan) if kind == 'script' else changes.ansible(conn(), plan)
+        from . import pqallow
+        allows = {}
+        text = changes.script(conn(), plan, allows=allows) if kind == 'script' else changes.ansible(conn(), plan)
+        pqallow.handed_out(conn(), allows if kind == 'script' else changes.allows_of(conn(), plan))      # it may be run by hand
         name = f'changes-{moves.slug(plan["name"])}.' + ('sh' if kind == 'script' else 'yml')
         core.audit(conn(), actor(), f'changes.{kind}', 'ok', None, {'plan': plan_id})
         return download(text, name, 'text/x-shellscript' if kind == 'script' else 'application/yaml')

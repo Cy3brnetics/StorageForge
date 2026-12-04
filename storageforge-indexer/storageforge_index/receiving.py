@@ -357,6 +357,9 @@ def items(db, conn, sends: list[dict], owner: str, mode: str, actor: str, title:
             try:
                 deploy.mark_deployed(c, host, KIND, prefix, digest, {'name': title, 'sends': [s['id'] for s in sends if host in (s['sender'], s['receiver'])]}, actor)
                 jobs_.record_confs(c, host, [], others.get(host) or [])
+                if host in others:      # a receiver got the new storageforge-job, and every job conf there with it (pqallow.legacy)
+                    from . import pqallow
+                    pqallow.legacy_clear(c, host, 'jobs')
             finally:
                 c.close()
         return hook

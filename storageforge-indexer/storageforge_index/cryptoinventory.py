@@ -308,8 +308,9 @@ def _ssh(conn) -> list[dict]:
         if ex['expired']:
             continue
         who = ex['subject_type']
-        shared = (f' Its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that runs on a host and '
-                  'reaches that address stays post-quantum only.' if ex.get('shared_with') else '')
+        shared = (f' Its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that reaches it by that '
+                  'address alone (a restore test\'s repository, an rclone remote, a --host run, a git sync remote or a change plan\'s send) '
+                  'stays post-quantum only. A job, move plan, task or share names the host, and uses the exception.' if ex.get('shared_with') else '')
         out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
                        f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
                        'classical after post-quantum', 'classical-exception',
@@ -376,24 +377,52 @@ def _remote_tunnel(conn) -> list[dict]:
 
 
 def _installed(conn) -> list[dict]:
-    """What scripts installed on hosts still allow of classical key exchange with no allowance behind it now (pqallow), and the jobs
-    whose conf is from before the policy (jobs.stale_confs)."""
+    """What scripts installed on hosts still allow of classical key exchange with no allowance behind it now (pqallow), what an earlier
+    version installed before the policy (pqallow.legacy), and the jobs whose conf is from before the policy (jobs.stale_confs). Each row is
+    about one host (host=), and a stale or legacy one carries ack: what Acknowledge sends (POST /api/crypto/ssh/acknowledge)."""
     from . import jobs, pqallow
     out = []
+    ack = ('Or, once you have checked the host and what is there no longer allows it (removed, or replaced by hand), acknowledge it: '
+           'Acknowledge on this row, or storageforge-index crypto acknowledge {host} {how}.')
     for g in pqallow.by_destination(conn):
         title, text = pqallow.say(g)
         dest = 'every host' if g['destination'] == '*' else g['destination']
-        out.append(row(f'ssh-kex-installed:{g["host"]}:{g["destination"]}', 'SSH', f'host {g["host"]}: installed scripts to {dest}',
-                       'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
-                       'Deploy each of them again: the job\'s plan, the task, the move plan, the share or the send. Or grant the destination an '
-                       'exception again, if it should go on.', host=g['host']))
-    old = jobs.stale_confs(conn)
-    if old:
-        names = ', '.join(j['id'] for j in old[:8]) + (' …' if len(old) > 8 else '')
-        out.append(row('ssh-kex-old-confs', 'SSH', 'Job confs from before the key exchange policy', 'post-quantum only (strict)', 'needs-action',
-                       f'{len(old)} job(s) were deployed before the post-quantum policy, and their confs say nothing of key exchange: {names}. '
-                       'storageforge-job runs them post-quantum only (strict), whatever an exception or the prefer policy says, and its run log '
-                       'says so.', 'Deploy their plans again, so each conf carries the key exchange decided for its hosts.'))
+        r = row(f'ssh-kex-installed:{g["host"]}:{g["destination"]}', 'SSH', f'host {g["host"]}: installed scripts to {dest}',
+                'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
+                'Deploy each of them again: the job\'s plan, the task, the share, the schedule or the change plan; a move plan: run its new script '
+                'with --install there. Or grant the destination an exception again, if it should go on. '
+                + ack.format(host=g['host'], how=f'--destination {g["destination"]}'), host=g['host'])
+        r['ack'] = {'host': g['host'], 'destination': g['destination']}
+        out.append(r)
+    for g in pqallow.legacy_by_host(conn):
+        title, text = pqallow.say_legacy(g)
+        r = row(f'ssh-kex-legacy:{g["host"]}', 'SSH', f'host {g["host"]}: scripts installed by an earlier version',
+                "OpenSSH's default key exchange, classical included", 'needs-action', title[0].upper() + title[1:] + '. ' + text,
+                'Deploy each of them again: the job\'s plan, the send, the task, the share, the schedule or the change plan; a move plan: run '
+                'its new script with --install on this host, which replaces the units StorageForge wrote, then acknowledge it. '
+                + ack.format(host=g['host'], how='--legacy'), host=g['host'])
+        r['ack'] = {'host': g['host'], 'legacy': True}
+        out.append(r)
+    by_runner: dict[tuple, list] = {}
+    for j in jobs.stale_confs(conn):
+        by_runner.setdefault((j['runner'], j['old_script']), []).append(j)
+    for (runner, old_script), js in sorted(by_runner.items(), key=lambda kv: (kv[0][0] or '', kv[0][1])):
+        names = ', '.join(j['id'] for j in js[:8]) + (' …' if len(js) > 8 else '')
+        if old_script:
+            out.append(row(f'ssh-kex-old-script:{runner}', 'SSH', f'host {runner}: jobs run by an earlier storageforge-job',
+                           "OpenSSH's default key exchange, classical included", 'needs-action',
+                           f'{len(js)} job(s) on {runner} were deployed before the post-quantum policy: {names}. No plan has written the new '
+                           'storageforge-job there since, so the one an earlier version installed runs them, and its ssh takes OpenSSH\'s '
+                           'default key exchange, which falls back to classical with a server that offers nothing else.',
+                           'Deploy their plans again: the new storageforge-job then runs them with the key exchange decided for each host.',
+                           host=runner))
+        else:
+            out.append(row(f'ssh-kex-old-confs:{runner}', 'SSH', f'host {runner}: job confs from before the key exchange policy',
+                           'post-quantum only (strict)', 'needs-action',
+                           f'{len(js)} job(s) on {runner} were deployed before the post-quantum policy, and their confs say nothing of key '
+                           f'exchange: {names}. A later plan wrote the new storageforge-job there but could not write these confs again, so '
+                           'it runs them post-quantum only (strict), whatever an exception or the prefer policy says, and its run log says so.',
+                           'Deploy their plans again, so each conf carries the key exchange decided for its hosts.', host=runner))
     return out
 
 

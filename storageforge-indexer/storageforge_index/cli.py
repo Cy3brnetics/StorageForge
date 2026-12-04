@@ -281,8 +281,9 @@ def _pq_line(st: dict) -> str:
 
 
 def _pq_shared(ex: dict) -> str:
-    return (f'its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that runs on a host and '
-            'reaches that address stays post-quantum only')
+    return (f'its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that reaches it by that address '
+            'alone (a restore test\'s repository, an rclone remote, a --host run, a git sync remote, a change plan\'s send) stays post-quantum '
+            'only; a job, move plan, task or share names the host and uses the exception')
 
 
 def _inventory_text(inv: dict) -> str:
@@ -303,7 +304,8 @@ def _inventory_text(inv: dict) -> str:
 def cmd_crypto(args) -> int:
     """`crypto ssh-policy [strict|prefer]`, `crypto exceptions list|add|remove`, `crypto probe HOST...|--all`, `crypto status`: the
     post-quantum SSH key exchange policy (pqpolicy.py), as Settings and the host pages show and change it. Each change is audited
-    under the shell's user. `crypto inventory [--json]`: every use of public-key crypto and its status (cryptoinventory.py)."""
+    under the shell's user. `crypto inventory [--json]`: every use of public-key crypto and its status (cryptoinventory.py).
+    `crypto acknowledge HOST --destination NAME|--legacy`: what is stale on a host checked by hand is dropped (pqallow), audited."""
     from . import pqpolicy
     db, conn = open_db(args)
     with closing(conn):
@@ -355,6 +357,22 @@ def cmd_crypto(args) -> int:
                         print(f'{"":<8}{_pq_shared(ex)}')
                     if ex.get('orphan'):
                         print(f'{"":<8}no {ex["subject_type"]} of this name is known any more: remove it, or a new machine of that name is reached under it')
+                return 0
+            if c == 'acknowledge':
+                from . import pqallow
+                if bool(args.destination) == bool(args.legacy):
+                    print('give --destination NAME (a stale allowance) or --legacy (scripts from an earlier version)', file=sys.stderr)
+                    return 2
+                dropped = pqallow.acknowledge_legacy(conn, args.host) if args.legacy else pqallow.acknowledge(conn, args.host, args.destination)
+                if not dropped:
+                    print(f'nothing on {args.host} is stale' + (f' to {args.destination}' if args.destination else ' from an earlier version')
+                          + ': nothing to acknowledge', file=sys.stderr)
+                    return 1
+                _pq_audit(db, conn, 'crypto.ssh_kex.acknowledge', args.host,
+                          {'host': args.host, **({'legacy': dropped} if args.legacy else {'destination': args.destination, 'dropped': dropped})})
+                for d in dropped:
+                    print(f'{args.host}: {d["kind"]} {d.get("label") or d["item"]}: '
+                          + ('acknowledged (installed by an earlier version)' if args.legacy else f'no longer allows {", ".join(d["dropped"])}'))
                 return 0
             if c == 'probe':
                 t = 'device' if args.device else 'host'
@@ -447,7 +465,10 @@ def cmd_moves(args) -> int:
                 print(f'  {it["level"]:<5} {it["text"]}')
         print(f'{moves._fmt(c["bytes"])} in all · {c["crit"]} critical · {c["warn"]} warning(s)')
         return 1 if c['crit'] else 0
-    text = moves.script(conn, plan)
+    from . import pqallow
+    allows = {}
+    text = moves.script(conn, plan, allows=allows)
+    pqallow.handed_out(conn, allows)        # run by hand, its timers may be installed: what they allow is added, never taken away
     if args.output in (None, '-'):
         print(text, end='')
     else:
@@ -480,7 +501,10 @@ def cmd_tasks(args) -> int:
                 print(f'  {it["level"]:<5} {it["text"]}')
         print(f'{c["crit"]} critical · {c["warn"]} warning(s)')
         return 1 if c['crit'] else 0
-    text = tasks.script(conn, task)
+    from . import pqallow
+    allows = {}
+    text = tasks.script(conn, task, allows=allows)
+    pqallow.handed_out(conn, allows)        # it may be installed by hand: what it allows is added, never taken away
     if args.output in (None, '-'):
         print(text, end='')
     else:
@@ -601,7 +625,10 @@ def cmd_shares(args) -> int:
             e = c['exports'][it['export']]
             print(f'{it["level"]:<5} {e["proto"]} {e["name"] or e["path"]}: {it["text"]}')
         return 1 if c['crit'] else 0
-    text = shares.script(conn, args.host)
+    from . import pqallow
+    allows = {}
+    text = shares.script(conn, args.host, allows=allows)
+    pqallow.handed_out(conn, allows)        # it may be run by hand: what its mounts allow is added, never taken away
     if args.output in (None, '-'):
         print(text, end='')
     else:
@@ -636,7 +663,10 @@ def cmd_plan(args) -> int:
                 print(f'      {it["level"]:<5} {it["text"]}')
         print(f'{c["crit"]} critical · {c["warn"]} warning(s)')
         return 1 if c['crit'] else 0
-    text = changes.script(conn, plan) if args.changes_cmd == 'script' else changes.ansible(conn, plan)
+    from . import pqallow
+    allows = {}
+    text = changes.script(conn, plan, allows=allows) if args.changes_cmd == 'script' else changes.ansible(conn, plan)
+    pqallow.handed_out(conn, allows if args.changes_cmd == 'script' else changes.allows_of(conn, plan))     # it may be run by hand
     if args.output in (None, '-'):
         print(text, end='')
     else:
@@ -2325,7 +2355,7 @@ def cmd_schedule(args) -> int:
             sched = scheduler.get_schedule(conn, args.id)
             report_url = args.report_url or ''
             token = scheduler.token_for_schedule(conn, args.id, 'cli')
-            print(scheduler.generate_install_script(conn, sched, report_url, token))
+            print(scheduler.handed_out_install_script(conn, sched, report_url, token))
             return 0
 
         elif cmd == 'run':
@@ -2637,6 +2667,11 @@ def build_parser() -> argparse.ArgumentParser:
     c3.add_argument('subjects', nargs='*', metavar='HOST')
     c3.add_argument('--all', action='store_true', help='every host and network device')
     c3.add_argument('--device', action='store_true', help='the names are network devices')
+    c5 = crs.add_parser('acknowledge', help='you checked HOST, and what is installed there no longer allows classical key exchange: drop what '
+                                           'is stale on it now from its records (never what is still allowed); audited')
+    c5.add_argument('host', metavar='HOST')
+    c5.add_argument('--destination', metavar='NAME', help='the destination a stale allowance names (the crypto inventory row\'s "to NAME")')
+    c5.add_argument('--legacy', action='store_true', help='the scripts an earlier version installed there, before the key exchange policy')
     c4 = crs.add_parser('inventory', help='every use of public-key crypto, with its status: pq, hybrid, classical with an exception, classical '
                                          'where no post-quantum option exists, or needs action (docs/security.md, Crypto inventory)')
     c4.add_argument('--json', action='store_true', help='print the inventory as JSON, as GET /api/crypto/inventory gives it')

@@ -931,10 +931,14 @@ def hook_conn(db: Database):
 
 
 def mark_deployed(conn, host: str, kind: str, ref: str, deploy_hash: str, detail: dict, actor: str):
+    from . import pqallow
     forget_deployed(conn, host, kind, ref)
     conn.execute("""INSERT INTO deployed (host, kind, ref, deploy_hash, detail_json, deployed_at, deployed_by)
                     VALUES (:h, :k, :r, :d, :j, :t, :a)""",
                  {'h': host, 'k': kind, 'r': ref, 'd': deploy_hash, 'j': json.dumps(detail), 't': int(time.time()), 'a': actor})
+    # installed again, and seen to succeed: what an earlier version installed under this name is replaced (pqallow.legacy). A jobs
+    # plan writes storageforge-job, and with it every job conf on the host: every job marker there goes
+    pqallow.legacy_clear(conn, host, kind, None if kind == 'jobs' else ref)
 
 
 def finished_at(marks: list[dict], ref: str, digest: str) -> int | None:

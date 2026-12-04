@@ -19,10 +19,27 @@ function ciSummaryText(summary) {
   return CI_ORDER.map((s) => `${(summary || {})[s.replace(/-/g, '_')] || 0} ${ciLabel(s)}`).join(' · ');
 }
 
+/* Acknowledge on a row of what is installed on a host (r.ack: {host, destination} or {host, legacy: true}): the admin checked the host,
+   and the server drops only what is stale there now. It takes settings.manage, a fresh password (api() asks for it) and, for someone with a
+   hardware key, a touch on it (pqStepped, from pqsshview.js, which the Admin page loads too). */
+function ciAck(r) {
+  const msg = text('span', '', 'small');
+  const send = async () => {
+    const opts = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r.ack) };
+    try {
+      const got = typeof pqStepped === 'function' ? await pqStepped('/api/crypto/ssh/acknowledge', opts) : await (await api('/api/crypto/ssh/acknowledge', opts)).json();
+      msg.textContent = `Acknowledged: ${(got.acknowledged || []).length} record(s) dropped. Reload to see the inventory now.`;
+      msg.className = 'st-ok small';
+    } catch (err) { msg.textContent = err.message; msg.className = 'st-failed small'; }
+  };
+  return el('p', { class: 'row wrap small' }, el('button', { type: 'button', class: 'btn sm', 'data-ack': r.id, onclick: send }, 'Acknowledge'), msg);
+}
+
 function ciRow(r) {
   const what = el('td', { 'data-subject': r.host || r.device || r.peer || null }, text('span', r.item || ''));
   const detail = el('td', {}, text('span', r.detail || '', 'small'));
   if (r.action) detail.append(el('p', { class: 'small' }, text('b', 'To do: '), text('span', r.action)));
+  if (r.ack && can('settings.manage')) detail.append(ciAck(r));
   return el('tr', { 'data-row': r.id, 'data-status': r.status },
     el('td', {}, text('span', ciLabel(r.status), `${ciClass(r.status)} small`)),
     what, el('td', {}, text('code', r.mechanism || '')), detail);

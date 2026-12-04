@@ -304,20 +304,29 @@ def ssh_host(tool: str, repo: str) -> str | None:
 
 def _args_of(conn, t) -> list[str]:
     """The job, after the other words, only when the test names one: a test saved before the field gets the same call as before. For a
-    repository reached over SSH, then the key exchange of its host, decided now (pqpolicy), with when a prefer ends; what a scheduled
-    test allows of classical key exchange is recorded (pqallow)."""
+    repository reached over SSH, then the key exchange of its host, decided now (pqpolicy), with when a prefer ends. What a scheduled test
+    allows of classical key exchange is read from these words by _allows; writing them records nothing."""
     p = t['params']
     if p.get('job'):
         return [p['job']]
     host = ssh_host(p.get('tool') or '', p.get('repo') or '')
     if not host:
         return []
-    from . import pqallow
     d = pqpolicy.host_decision(conn, address=host)
-    if t.get('host') and p.get('name'):
-        keep = d['mode'] == 'prefer' and p.get('schedule') not in (None, '', 'none')
-        pqallow.record(conn, 'restore-test', p['name'], t['host'], [('address', host, d['until'])] if keep else [])
     return ['', pqpolicy.mode_word(d['mode'], d['until'])]
+
+
+def _allows(t, words: list[str]):
+    """(kind, item, destinations) of what this test's timer allows of classical key exchange, from the words _args_of gave the script: the
+    repository's host, by address, when its mode is prefer and the test runs again on a schedule (pqallow). None: it installs no timer
+    that reaches a repository over SSH."""
+    p = t['params']
+    host = ssh_host(p.get('tool') or '', p.get('repo') or '')
+    if p.get('job') or not host or not p.get('name') or len(words) < 2:
+        return None
+    mode, _, until = words[-1].partition('@')
+    keep = mode == 'prefer' and p.get('schedule') not in (None, '', 'none')
+    return 'restore-test', p['name'], ([('address', host, int(until) if until.isdigit() else None)] if keep else [])
 
 
 def _title(p) -> str:
@@ -371,6 +380,7 @@ changes.register('restore-test', {'group': 'Toolbox', 'label': 'Restore test of 
             'A file that differs, or a restore that fails, fails the test. The scratch folder is removed after each run. Name a backup job '
             'StorageForge deployed instead of a repository and its key, and the test runs on its host with the job\'s own files.'},
     ARGS, _title, _check, _ansible, _args_of)
+changes.EXTRA['restore-test']['allows'] = _allows
 changes.CHECKS['job'] = JOB
 changes.VALIDATE['restore-test'] = _validate
 changes.EXTRA_BASH.append(BASH)

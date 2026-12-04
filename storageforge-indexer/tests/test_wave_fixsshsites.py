@@ -471,28 +471,32 @@ class AllowanceLifetime(Jobs):
             {'type': 'rsync', 'params': {'src_host': 'root@old', 'src': '/srv/a', 'dst': '/mnt/b'}}]}
         tid = tasks.save_task(self.conn, task, 'test')
         task = {**task, 'id': tid}
-        tasks.script(self.conn, task)
+        self.run_items(tasks.deploy_items(self.db, self.conn, task, 'apply', 'test'))
         self.assertEqual(self.rows(), [('task', str(tid), 'nas')])
         # the same task in a schedule's copy (owner s7) is that schedule's: the task's own record stays as it is
-        tasks.script(self.conn, {**task, 'schedule': ''}, owner='s7')
-        self.assertEqual(self.rows(), [('task', str(tid), 'nas')])
-        items = tasks.deploy_items(self.db, self.conn, task, 'apply', 'test', remove=True)
-        for it in items:
-            if it.get('on_ok'):
-                it['on_ok']({'status': 'ok'})
+        allows = {}
+        tasks.script(self.conn, {**task, 'schedule': ''}, owner='s7', allows=allows)
+        self.assertEqual((allows, self.rows()), ({}, [('task', str(tid), 'nas')]))
+        self.run_items(tasks.deploy_items(self.db, self.conn, task, 'apply', 'test', remove=True))
         self.assertEqual(self.rows(), [], 'uninstalled')
-        tasks.script(self.conn, task)
+        self.run_items(tasks.deploy_items(self.db, self.conn, task, 'apply', 'test'))
         tasks.delete_task(self.conn, tid)
         self.assertEqual(self.rows(), [], 'deleted')
 
     def test_a_move_plans_host_it_no_longer_names_and_a_deleted_plan_lose_theirs(self):
         pid = moves.save_plan(self.conn, mirror_plan(0), 'test')
         plan = {**moves.get_plan(self.conn, pid), 'id': pid}
-        moves.script(self.conn, plan)
+
+        def hand_out():
+            allows = {}
+            moves.script(self.conn, plan, allows=allows)
+            pqallow.handed_out(self.conn, allows)
+        hand_out()
         self.assertEqual(self.rows(), [('moves', str(pid), 'nas')])
         plan['steps'][0]['dst']['host'] = 'pc'
-        moves.script(self.conn, plan)
-        self.assertEqual(self.rows(), [('moves', str(pid), 'pc')])
+        hand_out()
+        # a move plan's script is run by hand: nas may still hold its timer, so its record stays until acknowledged (pm-sshseam-1)
+        self.assertEqual(self.rows(), [('moves', str(pid), 'nas'), ('moves', str(pid), 'pc')])
         moves.delete_plan(self.conn, pid)
         self.assertEqual(self.rows(), [])
 
@@ -605,22 +609,27 @@ class MoveSteps(Sites):
 
     def test_the_timers_allowance_is_recorded(self):
         plan = mirror_plan(5)
-        moves.script(self.conn, plan)
+
+        def hand_out():
+            allows = {}
+            text = moves.script(self.conn, plan, allows=allows)
+            pqallow.handed_out(self.conn, allows)
+            return text, allows
+        self.assertEqual(hand_out()[1], {('moves', 5, 'nas'): []})
         self.assertEqual(pqallow.recorded(self.conn), [], 'strict: nothing to record')
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=30)
         until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
-        text = moves.script(self.conn, plan)
+        text, _ = hand_out()
         self.assertIn(f"S_SRC_KEX=(prefer@{until})", text)
         r, = pqallow.recorded(self.conn)
         self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('moves', '5', 'nas', [['host', 'old', until]]))
+        self.assertTrue(r['handed_out_at'], 'it says it came from a script handed out')
         pqpolicy.revoke(self.conn, 'host', 'old')
         self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('nas', 'old')])
-        moves.script(self.conn, plan)
-        self.assertEqual(pqallow.recorded(self.conn), [], 'written again under strict')
-        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
+        hand_out()
+        self.assertEqual(len(pqallow.recorded(self.conn)), 1, 'handed out again under strict: the timer installed by hand may still be there')
         plan['steps'][0]['method'] = 'copy'
-        moves.script(self.conn, plan)
-        self.assertEqual(pqallow.recorded(self.conn), [], 'a copy installs no timer: nothing stays on the host')
+        self.assertEqual(hand_out()[1], {('moves', 5, 'nas'): []}, 'a copy installs no timer: it allows nothing')
 
 
 # ── ssh-12: a task's logins, an archive's compression host and a send's receiver are decided when the script is written ──
@@ -656,15 +665,26 @@ class TaskLogins(Sites):
     def test_a_scheduled_tasks_allowance_is_recorded(self):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
         until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
-        task = {'id': 4, 'name': 'Nightly', 'host': 'nas', 'schedule': 'daily', 'blocks': [
+        task = {'name': 'Nightly', 'host': 'nas', 'schedule': 'daily', 'blocks': [
             {'type': 'rsync', 'params': {'src_host': 'root@old', 'src': '/srv/a', 'dst': '/mnt/b'}}]}
+        task['id'] = tasks.save_task(self.conn, task, 'test')
+        tid = str(task['id'])
+
+        def install():
+            for it in tasks.deploy_items(self.db, self.conn, task, 'apply', 'test'):
+                if it.get('on_ok'):
+                    it['on_ok']({'status': 'ok'})
         tasks.script(self.conn, task)
+        self.assertEqual(pqallow.recorded(self.conn), [], 'written, not installed: nothing recorded (pm-sshseam-1)')
+        install()
         r, = pqallow.recorded(self.conn)
-        self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('task', '4', 'nas', [['host', 'old', until]]))
+        self.assertEqual((r['kind'], r['item'], r['host'], r['destinations']), ('task', tid, 'nas', [['host', 'old', until]]))
         pqpolicy.revoke(self.conn, 'host', 'old')
         self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('nas', 'old')])
         tasks.script(self.conn, task)
-        self.assertEqual(pqallow.recorded(self.conn), [])
+        self.assertEqual(len(pqallow.recorded(self.conn)), 1, 'written again, not installed: the record stays')
+        install()
+        self.assertEqual(pqallow.recorded(self.conn), [], 'installed again under strict')
 
     def test_an_archives_compression_host_is_decided_for_that_host(self):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
@@ -740,7 +760,8 @@ class SftpMount(Sites):
         """client_sftp of the generated script, run with --apply's writes into a folder of the test; then the unit's ssh_command, run as
         sshfs runs it, with the stand-in ssh. Returns the key exchange ssh was given."""
         log = self.use()
-        text = shares.script(self.conn, 'old')
+        allows = {}
+        text = shares.script(self.conn, 'old', allows=allows)
         wrapper = self.tmp / 'sf-kex-ssh'
         units, sftp = self.tmp / 'units', self.tmp / 'sftp'
         units.mkdir(exist_ok=True)
@@ -756,6 +777,7 @@ class SftpMount(Sites):
         r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30, env={**os.environ, 'SF_SFTP_DIR': str(sftp)})
         self.assertNotIn('CONFLICT', r.stdout, r.stdout + r.stderr)
         self.assertEqual(len(list(units.iterdir())), 1, r.stdout + r.stderr)
+        pqallow.installed(self.conn, allows, 'pc')       # as the client's apply records it, once it has run (its on_ok)
         unit, = units.iterdir()
         exec_start = next(ln for ln in unit.read_text().splitlines() if ln.startswith('ExecStart='))
         words = shlex.split(exec_start[len('ExecStart='):])
@@ -784,7 +806,9 @@ class SftpMount(Sites):
         pqpolicy.revoke(self.conn, 'host', 'old')
         self.assertEqual([(g['host'], g['destination']) for g in pqallow.by_destination(self.conn)], [('pc', 'old')])
         shares.script(self.conn, 'old')
-        self.assertEqual(pqallow.recorded(self.conn), [])
+        self.assertEqual(len(pqallow.recorded(self.conn)), 1, 'written, not installed: the record stays (pm-sshseam-1)')
+        self.mount()
+        self.assertEqual(pqallow.recorded(self.conn), [], 'installed again under strict')
 
 
 # ── downgrade-6: rclone sftp shares and the user's own rclone sftp remotes follow the policy ──
@@ -806,8 +830,10 @@ class RcloneSftp(Sites):
         shares.save_export(self.db, self.conn, 'old', share, None, 'test')
 
     def client(self, rclone_bin: Path | None = None, addr: str = '127.0.0.1', secret_extra: str = ''):
-        """client_rclone of the generated script with --apply's writes into the test's folders, the mount unit left out."""
-        text = shares.script(self.conn, 'old')
+        """client_rclone of the generated script with --apply's writes into the test's folders, the mount unit left out; recorded as the
+        client's apply records it once it has run."""
+        allows = {}
+        text = shares.script(self.conn, 'old', allows=allows)
         decl = re.search(r'(?ms)^SERVER=.*?^SF_KEX_PREFER=[^\n]*$', text).group(0).replace("SERVER_ADDR=10.0.0.6", f"SERVER_ADDR={addr}")
         secrets, conf = self.tmp / 'secrets', self.tmp / 'rclone'
         secrets.mkdir(exist_ok=True)
@@ -819,6 +845,8 @@ class RcloneSftp(Sites):
         r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=90,
                            env={**os.environ, 'PATH': path, 'SF_RCLONE_DIR': str(conf), 'SF_SECRET_DIR': str(secrets)})
         files = list(conf.glob('*.conf'))
+        if r.returncode == 0 and 'CONFLICT' not in r.stdout:
+            pqallow.installed(self.conn, allows, 'pc')
         return r.stdout + r.stderr, (files[0].read_text() if files else '')
 
     @property
@@ -1012,8 +1040,11 @@ class RestoreTests(Sites):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
         r, got, extra = self.run_test('restic', 'sftp:backup@OLD:/restic', 'weekly')
         self.assertEqual({a for c in got for a in c if a.startswith('sftp.args=')}, {'sftp.args=-o' + PREFER})
-        rec, = pqallow.recorded(self.conn)
-        self.assertEqual((rec['kind'], rec['item'], rec['host']), ('restore-test', 'rt1', 'pc'))
+        self.assertEqual(pqallow.recorded(self.conn), [], 'writing the words records nothing (pm-sshseam-1)')
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        t = {'type': 'restore-test', 'host': 'pc', 'params': {'name': 'rt1', 'tool': 'restic', 'repo': 'sftp:backup@OLD:/restic', 'schedule': 'weekly'}}
+        self.assertEqual(steps_restoretest._allows(t, extra), ('restore-test', 'rt1', [('address', 'OLD', until)]))
+        self.assertEqual(steps_restoretest._allows({**t, 'params': {**t['params'], 'schedule': 'none'}}, extra)[2], [], 'no timer stays')
 
     def test_borg_over_ssh_gets_borg_rsh(self):
         pqpolicy.grant(self.conn, 'host', 'nas', 'appliance with OpenSSH 8.4', 'gabe')

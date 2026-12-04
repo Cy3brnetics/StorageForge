@@ -111,6 +111,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('PUT',), r'/api/crypto/ssh/policy', 'settings.manage'),
     (('POST',), r'/api/crypto/ssh/exceptions', 'settings.manage'),
     (('DELETE',), r'/api/crypto/ssh/exceptions/[^/]+/[^/]+', 'settings.manage'),     # the route refuses a kind other than host, device or address
+    (('POST',), r'/api/crypto/ssh/acknowledge', 'settings.manage'),     # an admin checked the host: what is stale on it now is dropped (pqallow)
     (('POST',), r'/api/crypto/ssh/probe', 'scans.run'),                # a known host's or device's SSH port only (not an address): reads its offer, never logs in
     (_WRITE, r'/api/planner/offsite', 'plans.edit'),
     (_ANY, r'/api/audit/verify', 'audit.verify'),

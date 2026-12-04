@@ -220,10 +220,12 @@ class SharedAddress(Db):
         self.assertNotIn('10.0.0.5', pqpolicy.prefer_names(self.conn))
         msg = pqpolicy.note_refusal(REFUSAL.format(addr='10.0.0.5'), '10.0.0.5', 22, self.conn)
         self.assertIn('10.0.0.5 port 22 is also where device dev is reached, with no exception', msg)
-        # the plan check says the exception cannot reach a host-run script
+        # the plan check names the host, as the conf the same plan writes does: the exception reaches it, and only a script that reaches
+        # that address alone stays post-quantum only (pm-sshseam-2)
         level, text = pqpolicy.plan_item(self.conn, 'nas', 'the source')
-        self.assertEqual(level, 'crit')
+        self.assertEqual(level, 'note')
         self.assertIn('shared with device dev', text)
+        self.assertIn('by that address alone', text)
 
     def test_the_named_callers_pass_the_machine(self):
         """runner and deploy name the host they reach: with a device at its address, the host's own exception still decides."""

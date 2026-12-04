@@ -112,6 +112,29 @@ def register(web, ctx):
                    {'type': t, 'subject': gone['subject'], 'reason': gone['reason'], 'granted_by': gone['granted_by']})
         return jsonify(removed=gone)
 
+    @web.post('/api/crypto/ssh/acknowledge')
+    @login_required
+    @password_confirmed
+    @step_up
+    def api_crypto_ssh_acknowledge():
+        """{host, destination}: what is installed on host no longer allows classical key exchange to destination; {host, legacy: true}:
+        nothing installed there by an earlier version still runs ssh with OpenSSH's default key exchange. The admin checked the host:
+        only what is stale now is dropped (pqallow.acknowledge, acknowledge_legacy), and the audit entry says what."""
+        from . import pqallow
+        body = json_body()
+        host = str(body.get('host') or '').strip()
+        dest = str(body.get('destination') or '').strip()
+        if not host or bool(dest) == bool(body.get('legacy')):
+            return jsonify(error='name the host, and either the destination (a stale allowance) or legacy: true (scripts from an '
+                                 'earlier version)'), 400
+        dropped = pqallow.acknowledge_legacy(conn(), host) if body.get('legacy') else pqallow.acknowledge(conn(), host, dest)
+        if not dropped:
+            return jsonify(error=f'nothing on {host[:80]} is stale' + (f' to {dest[:80]}' if dest else ' from an earlier version')
+                                 + ': nothing to acknowledge'), 404
+        core.audit(conn(), actor(), 'crypto.ssh_kex.acknowledge', 'ok', host,
+                   {'host': host, **({'legacy': dropped} if body.get('legacy') else {'destination': dest, 'dropped': dropped})})
+        return jsonify(acknowledged=dropped)
+
     @web.post('/api/crypto/ssh/probe')
     @login_required
     def api_crypto_ssh_probe():

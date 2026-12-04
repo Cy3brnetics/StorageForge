@@ -295,7 +295,7 @@ def revoke(conn, subject_type: str, subject: str) -> dict | None:
 
 def exceptions(conn, now: int | None = None, include_expired: bool = True) -> list[dict]:
     """Every exception, each with expired, shared_with (the machines at its address that have none, so its address cannot widen a
-    script that runs on a host and reaches that address) and orphan (its host or device is gone: remove it before a new machine of
+    script that reaches it by that address alone: SF_KEX_PREFER's lookups, a restore test, rclone) and orphan (its host or device is gone: remove it before a new machine of
     that name is reached under it)."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
@@ -963,7 +963,9 @@ def plan_item(conn, host: str, role: str) -> tuple[str, str] | None:
     """What a plan check says about a host a job will reach over SSH, from what the probe stored (moves.check): crit when the host
     offers classical key exchange only and the policy refuses it (strict, no exception), warn when the prefer policy lets it through,
     a note under an exception, and nothing when the host offers post-quantum key exchange or was never probed. A job script already
-    installed keeps running until a plan regenerates it, and then refuses at its first ssh: this says so before that."""
+    installed keeps running until a plan regenerates it, and then refuses at its first ssh: this says so before that. Its callers name the
+    host, as the conf the same plan writes does (host_decision for that host): an exception whose address another machine shares still
+    reaches it, and only a script that reaches that address alone stays post-quantum only."""
     try:
         st = subject_state(conn, 'host', known_subject(conn, 'host', host))
     except Exception:
@@ -971,16 +973,14 @@ def plan_item(conn, host: str, role: str) -> tuple[str, str] | None:
     offer = (st.get('offer') or {}).get('offered') or []
     if st['status'] == 'refused':
         return 'crit', f'{role} {explain_offer(host, offer)}'
-    if st['status'] == 'exception' and st.get('shared_with'):
-        return 'crit', (f'{role} {host} offers classical key exchange only, and its exception does not reach a script that runs on a host: '
-                        f'its address is shared with {", ".join(st["shared_with"])}, which has no exception, so an ssh to that address '
-                        'stays post-quantum only and is refused. Grant those an exception too, or give this host an address of its own')
     if st['status'] == 'classical':
         return 'warn', (f'{role} {host} offers classical key exchange only ({st["kex"]}): the policy is prefer, so the job uses it, and it '
                         'stays flagged. Upgrade OpenSSH on it, or run the ssh-pq-kex step there')
     if st['status'] == 'exception':
         ex = st['exception']
-        return 'note', f'{role} {host} offers classical key exchange only: used under the exception {ex["granted_by"]} granted: {ex["reason"]}'
+        shared = (f' (its address is shared with {", ".join(st["shared_with"])}, which has no exception: a script that reaches it by that '
+                  'address alone, such as a restore test\'s repository, stays post-quantum only)' if st.get('shared_with') else '')
+        return 'note', f'{role} {host} offers classical key exchange only: used under the exception {ex["granted_by"]} granted: {ex["reason"]}{shared}'
     return None
 
 

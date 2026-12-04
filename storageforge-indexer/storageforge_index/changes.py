@@ -1150,7 +1150,8 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
         if name not in scripted:
             scripted.add(name)
             runs.append(name)
-    text = script(conn, plan, owner=owner)
+    allows: dict = {}
+    text = script(conn, plan, owner=owner, allows=allows)
     args = (['--apply'] + (['--destructive'] if destructive else [])) if mode == 'apply' else []
     if mode == 'apply' and destructive:          # the risks accepted when the plan was made; any other still stops its step
         for rid in plan.get('accepted') or []:
@@ -1159,6 +1160,10 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
 
     def mark(host):
         def hook(res):
+            if any(k[2] == host for k in allows):        # what its steps installed there (a scheduled restore test) allows now
+                from . import pqallow
+                with deploy.hook_conn(db) as c0:
+                    pqallow.installed(c0, allows, host, res.get('status', 'ok'))
             if 'FW-ROLLBACK armed' in res['output']:     # the second signed run: getting through at all is the proof
                 from .steps_infra import CONFIRM_SCRIPT
                 done = deploy.run(db, host, CONFIRM_SCRIPT, [], kind='changes', ref=f'{plan["name"]}: confirm', mode='apply', actor=actor, timeout=60)
@@ -1203,9 +1208,31 @@ def deploy_items(db, conn: Conn, plan: dict, mode: str, actor: str, destructive:
     return [*before, *(item(r) for r in runs), *after]
 
 
+def _allowed(hs: dict, t: dict, words: list[str], allows: dict | None) -> None:
+    """What a step that installs something persistent (EXTRA[type]['allows'], a scheduled restore test) allows of classical key exchange,
+    from the words its args_of gave, into allows ({(kind, item, host): destinations}, pqallow)."""
+    fn = (EXTRA.get(t['type']) or {}).get('allows')
+    got = fn(t, words) if fn and allows is not None and t.get('host') else None
+    if got:
+        h = find_host(hs, t['host'])
+        allows[(got[0], got[1], h['name'] if h else t['host'])] = got[2]
+
+
+def allows_of(conn: Conn, plan: dict) -> dict:
+    """What the steps of a stored plan install allow of classical key exchange, for a script that is handed out another way than script()
+    (its playbook): {(kind, item, host): destinations}."""
+    plan, hs, out = normalize(plan), hosts(conn), {}
+    for t in plan['tasks']:
+        if t['type'] not in CONTROLLER and (EXTRA.get(t['type']) or {}).get('allows') and (EXTRA[t['type']] or {}).get('args_of'):
+            _allowed(hs, t, EXTRA[t['type']]['args_of'](conn, t), out)
+    return out
+
+
 @site.stamped
-def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
-    """owner: whose sends these are, when a schedule runs this plan and keeps its own keys."""
+def script(conn: Conn, plan: dict, owner: str | None = None, allows: dict | None = None) -> str:
+    """owner: whose sends these are, when a schedule runs this plan and keeps its own keys. allows: when given, what the steps it installs
+    allow of classical key exchange ({(kind, item, host): destinations}, pqallow), for the caller to record once a host has run it, or to
+    merge when a stored plan's script is handed out. Writing it records nothing."""
     owner = owner or f'c{plan.get("id") or 0}'
     plan = normalize(plan)
     hs, chk = hosts(conn), check(conn, plan)
@@ -1222,7 +1249,9 @@ def script(conn: Conn, plan: dict, owner: str | None = None) -> str:
             sid, address, port = receiving.script_args(step_send(conn, hs, t, owner))
             args += [sid, address, str(port)]
         if (EXTRA.get(t['type']) or {}).get('args_of'):
-            args += EXTRA[t['type']]['args_of'](conn, t)
+            more = EXTRA[t['type']]['args_of'](conn, t)
+            args += more
+            _allowed(hs, t, more, allows)
         calls.append(f'run {i} {q(host_slug(h["name"] if h else t["host"]))} {t["type"]} {q(title(t))} ' + ' '.join(q(a) for a in args))
         summary.append(f'#   {i:>2}. [{t["host"]}] {title(t)}' + ('   (destructive)' if TYPES[t['type']].get('destructive') else ''))
     problems = [f'#   task {x["task"]}: {it["level"].upper()}: {it["text"]}' for x in chk['tasks'] for it in x['items']

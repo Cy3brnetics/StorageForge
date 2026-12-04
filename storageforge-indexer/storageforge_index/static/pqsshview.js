@@ -33,9 +33,10 @@ async function pqStepped(path, opts) {
   }
 }
 
-/* An exception whose address other machines without one share does not reach a script that runs on a host: such a script cannot see the port. */
+/* An exception whose address other machines without one share does not reach a script that finds the machine by that address alone: such
+   a script cannot see the port. One that names the host (a job, move plan, task or share) is decided for that host, and uses it. */
 const pqSharedText = (shared) => (shared && shared.length
-  ? `Its address is shared with ${shared.join(', ')}, which has no exception: a script that runs on a host and reaches that address stays post-quantum only.` : '');
+  ? `Its address is shared with ${shared.join(', ')}, which has no exception: a script that reaches it by that address alone (a restore test's repository, an rclone remote, a --host run, a git sync remote, a change plan's send) stays post-quantum only; a job, move plan, task or share names the host and uses the exception.` : '');
 
 /* What a line says: "Key exchange: post-quantum (mlkem768x25519-sha256)", "classical only: exception granted by … on …: reason", … */
 function pqLineText(st) {

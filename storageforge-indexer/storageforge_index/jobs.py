@@ -1293,12 +1293,17 @@ def record_confs(conn: Conn, host: str, written: list[dict], others: list[dict])
 
 def stale_confs(conn: Conn) -> list[dict]:
     """The deployed jobs whose conf was written before the post-quantum policy (no kex_conf in the stored spec) and whose ssh reaches
-    another host: storageforge-job runs them strict and says so in the run log; the crypto inventory says to plan them again."""
+    another host, each with old_script: its runner still has the storageforge-job an earlier version installed (its job marker, pqallow.legacy),
+    which passes no key exchange list, so its ssh takes OpenSSH's default, classical included. Without it, the runner got the new
+    storageforge-job, which runs the conf strict and says so in the run log, but the conf could not be written again. The crypto inventory
+    says to plan them again either way."""
+    from . import pqallow
     out = []
     try:
         rows = conn.all('SELECT job_id, name, runner_host, spec_json FROM jobs WHERE removed_at IS NULL ORDER BY job_id')
     except Exception:
         return []
+    old = {e['host'].lower() for e in pqallow.legacy(conn) if e['kind'] == 'jobs'}
     for jid, name, runner, spec_json in rows:
         try:
             s = json.loads(spec_json or '{}')
@@ -1307,7 +1312,7 @@ def stale_confs(conn: Conn) -> list[dict]:
         if s.get('imported') or s.get('missing') or s.get('kex_conf'):
             continue
         if not s.get('local', True) or s.get('compressor') or s.get('repo_server'):
-            out.append({'id': jid, 'name': name, 'runner': runner})
+            out.append({'id': jid, 'name': name, 'runner': runner, 'old_script': (runner or '').lower() in old})
     return out
 
 
