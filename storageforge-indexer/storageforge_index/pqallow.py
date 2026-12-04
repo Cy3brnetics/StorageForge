@@ -20,7 +20,7 @@ import time
 
 from . import pqpolicy
 
-KINDS = {'job': 'job', 'task': 'task', 'moves': 'move plan', 'share': 'share', 'send': 'send'}
+KINDS = {'job': 'job', 'task': 'task', 'moves': 'move plan', 'share': 'share', 'send': 'send', 'restore-test': 'restore test'}
 
 
 def from_entries(entries) -> list[tuple[str, str, int | None]]:

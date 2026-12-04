@@ -535,6 +535,7 @@ ACCOUNTED = {
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
     'storageforge_index/share_rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/steps_restoretest.py': {'x25519': 'ssh-kex-rclone'},    # the plan check of an rclone: repository
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
     'storageforge_index/rotation.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nebula': 'nebula'},

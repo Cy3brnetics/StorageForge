@@ -462,6 +462,32 @@ sf_kex_mode_file() { # file mode -> writes the mode an installed unit reads thro
 """.replace('@PATH@', KEX_SSH_PATH).replace('@B64@', base64.b64encode(KEX_SSH.encode()).decode())
 assert "'" not in KEX_SSH_FN
 
+# For a tool that starts ssh from a command line it is given (Borg's BORG_RSH): that command line, with the key exchange the policy
+# allows for the mode StorageForge decided (sf_kex_opt). Needs SHELL_FN.
+KEX_RSH_FN = r"""sf_kex_rsh() { # strict|prefer|prefer@UNTIL -> the ssh command line with the policy word, or nothing and 1 when the policy leaves nothing here
+  local kex w
+  kex=$(sf_kex_opt "${1:-strict}") || return 1
+  w=(ssh "$kex")
+  printf "%s\n" "${w[*]}"
+}
+"""
+assert "'" not in KEX_RSH_FN
+
+# GIT_SSH_COMMAND for a git whose remotes are known only on the host (a git sync): ssh with the key exchange the policy allows for the
+# host each connection reaches, worked out from git's ssh arguments (sf_kex_for with SF_KEX_PREFER). A script writes it to a file with
+# the functions and SF_KEX_PREFER before it (gitrepos).
+GIT_SSH_BODY = r"""a=("$@") h=
+while (($#)); do
+  case $1 in
+    -[bcDEeFIiJLlmOopQRSWw]) shift 2 ;;
+    -*) shift ;;
+    *) h=$1; break ;;
+  esac
+done
+kex=$(sf_kex_opt "$(sf_kex_for "$h")") || exit 255
+exec ssh "$kex" "${a[@]}"
+"""
+
 REMOTE = r"""# ── remote: copy this script over, run it there with sudo, clean up (like storage-setup.sh --host) ──
 if [[ -n $HOST ]]; then
   [[ $HOST == -* ]] && { echo "--host: not a host name: $HOST" >&2; exit 2; }

@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
-from storageforge_index import alerts, cryptoinventory, jobs, jobscript, moves, netshares, pkglist, pqallow, pqpolicy, rclone, receiving, reinstall, scriptkit, share_rclone, share_sftp, shares, steps_archive, tasks
+from storageforge_index import alerts, cryptoinventory, gitrepos, jobs, jobscript, moves, netshares, pkglist, pqallow, pqpolicy, rclone, receiving, reinstall, scriptkit, share_rclone, share_sftp, shares, steps_archive, steps_restoretest, tasks
 from test_wave_pqssh import OPENSSH_10, PREFER, SHELLCHECK, STRICT, Db, calls, kex_of, stand_ins
 
 
@@ -698,6 +698,129 @@ class RcloneSftp(Sites):
         self.assertEqual(items('host=old,user=u'), ['warn'])
         self.assertEqual(items('host=old,key_exchange=curve25519-sha256'), [])
         self.assertEqual(items('host=nas,user=u'), ['crit'], 'nas has no exception')
+
+
+# ── ssh-7: git sync and restore tests against ssh repositories carry the policy ──
+class GitSync(Sites):
+    """A git sync's fetch starts ssh through a wrapper of its own, with the key exchange the policy allows for each remote's host,
+    whatever the repository's core.sshCommand or GIT_SSH say."""
+
+    def repo(self) -> Path:
+        r = self.tmp / 'repo'
+        subprocess.run(['git', 'init', '-q', str(r)], check=True)
+        subprocess.run(['git', '-C', str(r), 'remote', 'add', 'a', 'ssh://scan@OLD:2222/srv/x.git'], check=True)
+        subprocess.run(['git', '-C', str(r), 'remote', 'add', 'b', 'scan@nas:/srv/y.git'], check=True)
+        subprocess.run(['git', '-C', str(r), 'config', 'core.sshCommand', 'ssh -oKexAlgorithms=curve25519-sha256'], check=True)
+        return r
+
+    def fetch(self, r: Path) -> tuple[str, dict]:
+        log = self.use()
+        script = f'R={shlex.quote(str(r))}\nACT=fetch\n' + pqpolicy.shell_vars(self.conn) + gitrepos._SYNC_BASH
+        p = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, 'TMPDIR': str(self.tmp), 'GIT_SSH': '/bin/false', 'GIT_SSH_COMMAND': 'ssh -oKexAlgorithms=curve25519-sha256'})
+        got = {}
+        for c in calls(log):
+            if c[0] == 'ssh':
+                host = next(w for w in c[1:] if '@' in w and not w.startswith('-'))
+                got.setdefault(host, []).append(kex_of(c))
+        return p.stdout + p.stderr, got
+
+    def test_each_remote_takes_the_policy_for_its_host(self):
+        r = self.repo()
+        out, got = self.fetch(r)
+        self.assertEqual(got, {'scan@OLD': [[STRICT]], 'scan@nas': [[STRICT]]}, out)
+        self.assertIn('Notice: this repository sets core.sshCommand', out)
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        out, got = self.fetch(r)
+        self.assertEqual(got, {'scan@OLD': [[PREFER]], 'scan@nas': [[STRICT]]}, out)
+        self.assertEqual(list(r.parent.glob('tmp.*')), [], 'the wrapper went with the run')
+
+    def test_the_new_host_side_kits_pass_shellcheck(self):
+        texts = {'sync.sh': 'R=/x\nACT=fetch\n' + gitrepos._SYNC_BASH,
+                 'git-ssh.sh': 'set -u\n' + pqpolicy.SHELL_FN + 'SF_KEX_PREFER=x\n' + scriptkit.GIT_SSH_BODY,
+                 'sf-kex-ssh': scriptkit.KEX_SSH.split('\n', 1)[1],
+                 'fns.sh': pqpolicy.SHELL_FN + scriptkit.KEX_SSH_FN + scriptkit.KEX_RSH_FN + 'sf_kex_ssh_install; sf_kex_mode_file /x strict; sf_kex_rsh strict\n'}
+        for name, text in texts.items():
+            f = self.write(name, '#!/bin/bash\n' + text)
+            if SHELLCHECK:
+                r = subprocess.run([SHELLCHECK, '-S', 'warning', '-s', 'bash', str(f)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, name + '\n' + r.stdout)
+
+
+class RestoreTests(Sites):
+    """A restore test of an sftp: or ssh:// repository decides the key exchange of the repository's host when it is written, and passes
+    it to restic (sftp.args) and Borg (BORG_RSH), now and from its timer."""
+
+    def stand_in(self, tool: str):
+        f = self.bin / tool
+        f.write_text('#!/bin/bash\n{ printf "%s" "${0##*/}"; printf "\\037%s" "$@"; printf "\\037BORG_RSH=%s" "${BORG_RSH:-}"; printf "\\n"; } >>'
+                     + str(self.bin / 'calls') + '\nexit 1\n')
+        f.chmod(0o755)
+
+    def run_test(self, tool: str, repo: str, schedule: str = 'none'):
+        self.use()
+        self.stand_in(tool)
+        src = self.tmp / 'src'
+        src.mkdir(exist_ok=True)
+        key = self.tmp / 'key'
+        key.write_text('k')
+        t = {'type': 'restore-test', 'host': 'pc', 'params': {'name': 'rt1', 'tool': tool, 'repo': repo, 'secret': 's', 'source': str(src),
+                                                               'scratch': str(self.tmp / 'scratch'), 'sample': 5, 'schedule': schedule}}
+        extra = steps_restoretest._args_of(self.conn, t)
+        body = ('set -u\nAPPLY=1\n' + pqpolicy.SHELL_FN + 'ok() { :; }; info() { :; }; conflict() { echo "CONFLICT $*"; }\n'
+                + steps_restoretest.BASH.replace(steps_restoretest.RT_DIR, str(self.tmp / 'rt'))
+                + 'rt_restore_test rt1 ' + ' '.join(shlex.quote(w) for w in [tool, repo, str(key), str(src), str(self.tmp / 'scratch'), '5', *extra]) + '\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=60)
+        return r, [c for c in calls(self.bin / 'calls') if c[0] == tool], extra
+
+    def test_restic_sftp_takes_the_policy_of_the_repository_host(self):
+        r, got, _ = self.run_test('restic', 'sftp:backup@OLD:/restic')
+        self.assertTrue(got, r.stdout + r.stderr)
+        self.assertEqual({a for c in got for a in c if a.startswith('sftp.args=')}, {'sftp.args=-o' + STRICT})
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        r, got, extra = self.run_test('restic', 'sftp:backup@OLD:/restic', 'weekly')
+        self.assertEqual({a for c in got for a in c if a.startswith('sftp.args=')}, {'sftp.args=-o' + PREFER})
+        rec, = pqallow.recorded(self.conn)
+        self.assertEqual((rec['kind'], rec['item'], rec['host']), ('restore-test', 'rt1', 'pc'))
+
+    def test_borg_over_ssh_gets_borg_rsh(self):
+        pqpolicy.grant(self.conn, 'host', 'nas', 'appliance with OpenSSH 8.4', 'gabe')
+        for repo, want in (('ssh://backup@nas:2222/./borg', PREFER), ('backup@old:/borg', STRICT)):
+            r, got, _ = self.run_test('borg', repo)
+            self.assertTrue(got, r.stdout + r.stderr)
+            self.assertEqual({a for c in got for a in c if a.startswith('BORG_RSH=')}, {'BORG_RSH=ssh -o' + want}, repo)
+
+    def test_a_local_repository_gets_no_ssh_words(self):
+        r, got, extra = self.run_test('restic', str(self.tmp / 'repo'))
+        self.assertEqual(extra, [])
+        self.assertFalse([a for c in got for a in c if a.startswith('sftp.args=')])
+
+    def test_the_timer_works_the_key_exchange_out_at_each_run(self):
+        pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
+        until = pqpolicy.exception_of(self.conn, 'host', 'old')['expires_at']
+        self.use()
+        self.stand_in('restic')
+        src = self.tmp / 'src'
+        src.mkdir()
+        t = {'type': 'restore-test', 'host': 'pc', 'params': {'name': 'rt1', 'tool': 'restic', 'repo': 'sftp:backup@old:/r', 'secret': 's',
+                                                               'source': str(src), 'scratch': str(self.tmp / 's'), 'sample': 5, 'schedule': 'weekly'}}
+        extra = steps_restoretest._args_of(self.conn, t)
+        lib, key = self.tmp / 'lib', self.tmp / 'key'
+        key.write_text('k')
+        body = ('set -u\nAPPLY=0\n' + pqpolicy.SHELL_FN + 'ok() { :; }; info() { :; }; conflict() { echo "CONFLICT $*"; }; act() { return 0; }\n'
+                + steps_restoretest.BASH.replace(steps_restoretest.RT_LIB, str(lib)).replace(steps_restoretest.UNITS, str(self.tmp / 'units')).replace(steps_restoretest.RT_DIR, str(self.tmp / 'rt'))
+                + f'rt_schedule rt1 restic sftp:backup@old:/r {key} {src} {self.tmp / "s"} 5 weekly ' + ' '.join(shlex.quote(w) for w in extra) + '\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=60)
+        timer = lib / 'restore-test-rt1.sh'
+        self.assertTrue(timer.exists(), r.stdout + r.stderr)
+        for now, want in ((None, PREFER), (until + 1, STRICT)):
+            (self.bin / 'calls').unlink(missing_ok=True)
+            if now:
+                (self.bin / 'date').write_text(f'#!/bin/sh\n[ "$1" = +%s ] && {{ echo {now}; exit 0; }}\nexec /usr/bin/date "$@"\n')
+                (self.bin / 'date').chmod(0o755)
+            subprocess.run(['bash', str(timer)], capture_output=True, text=True, timeout=60)
+            got = [c for c in calls(self.bin / 'calls') if c[0] == 'restic']
+            self.assertEqual({a for c in got for a in c if a.startswith('sftp.args=')}, {'sftp.args=-o' + want}, now)
 
 
 if __name__ == '__main__':
