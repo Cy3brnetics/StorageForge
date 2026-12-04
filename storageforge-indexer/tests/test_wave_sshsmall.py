@@ -6,6 +6,7 @@ one address has one form, in what a host-run script compares and in what an exce
 in the policy routes and in the crypto inventory, only to an account that may see that host or device."""
 import contextlib
 import os
+import subprocess
 import unittest
 from unittest import mock
 
@@ -100,6 +101,113 @@ class DeployRefusal(Db):
         said = raw_says(REFUSAL.format(addr='10.0.0.5') + '\n')
         self.assertIn('SSH refused: nas.lan offers', said)
         self.assertEqual(len(pqpolicy.offers(self.conn, 'host', 'nas')), 1)
+
+
+class AddressForms(Db):
+    """pm-sshseam-6: one form per address. An address exception is refused for a spelling with a port in it or an IPv4 address written
+    as only inet_aton reads it; a destination spelled either way, or with a trailing dot, finds the machine that is there and gets its
+    decision. nas is at 10.0.0.5."""
+
+    def test_grant_refuses_a_port_and_the_inet_aton_forms(self):
+        for spelling in ('0x0a.0.0.5', '012.0.0.5', '10.5', '167772165', '0x0A.0.0.5.'):
+            with self.subTest(spelling), self.assertRaisesRegex(ValueError, 'inet_aton reads it: grant the exception to 10.0.0.5 instead'):
+                pqpolicy.grant(self.conn, 'address', spelling, 'old appliance', 'gabe')
+        for spelling in ('10.0.0.5:22', 'nas.lan:22', '[fd00::6]:22', '[nas.lan]'):
+            with self.subTest(spelling), self.assertRaisesRegex(ValueError, 'without a port'):
+                pqpolicy.grant(self.conn, 'address', spelling, 'old appliance', 'gabe')
+        for spelling in ('10.0.0.5.', ' 10.0.0.5 '):
+            with self.subTest(spelling), self.assertRaisesRegex(ValueError, 'is where host nas is reached'):
+                pqpolicy.grant(self.conn, 'address', spelling, 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+        self.assertEqual(pqpolicy.prefer_entries(self.conn), [])
+
+    def test_a_trailing_dot_on_a_dns_name_is_the_same_name(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = 'nas.lan' WHERE hostname = 'nas'")
+        for spelling in ('nas.lan.', 'NAS.lan.', 'nas.lan'):
+            with self.subTest(spelling), self.assertRaisesRegex(ValueError, 'is where host nas is reached'):
+                pqpolicy.grant(self.conn, 'address', spelling, 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.subjects_of(self.conn, 'nas.lan.', 22), [('host', 'nas')])
+
+    def test_a_destination_in_any_form_gets_the_decision_of_the_machine_there(self):
+        spellings = ('0x0a.0.0.5', '012.0.0.5', '10.5', '167772165', '10.0.0.5.', '[10.0.0.5]')
+        for spelling in spellings:
+            self.assertEqual(pqpolicy.subjects_of(self.conn, spelling, 22), [('host', 'nas')], spelling)
+            self.assertEqual(pqpolicy.mode_for(self.conn, spelling, port=22), 'strict', spelling)
+        pqpolicy.grant(self.conn, 'host', 'nas', 'old appliance', 'gabe')
+        for spelling in spellings:
+            d = pqpolicy.decision_for(self.conn, spelling, port=22)
+            self.assertEqual((d['mode'], d['why'], d['exception']['subject']), ('prefer', 'exception', 'nas'), spelling)
+        self.assertEqual(pqpolicy.mode_for(self.conn, '10.0.0.5:22', port=22), 'strict', 'a port inside it is no address there')
+
+    def test_a_host_stored_in_another_form_is_found_by_the_plain_one(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = '012.0.0.6' WHERE hostname = 'old'")
+        self.conn.execute("UPDATE hosts SET ssh_host = 'PC.lan.' WHERE hostname = 'pc'")
+        self.conn.execute("UPDATE hosts SET ssh_host = '[::FFFF:a00:5]' WHERE hostname = 'nas'")
+        self.assertEqual(pqpolicy.subjects_of(self.conn, '10.0.0.5', 22), [('host', 'nas')])
+        self.assertEqual(pqpolicy.subjects_of(self.conn, '10.0.0.6', 22), [('host', 'old')])
+        self.assertEqual(pqpolicy.subjects_of(self.conn, 'pc.lan', 22), [('host', 'pc')])
+        with self.assertRaisesRegex(ValueError, 'is where host old is reached'):
+            pqpolicy.grant(self.conn, 'address', '10.0.0.6', 'old appliance', 'gabe')
+
+    def test_an_address_exception_in_one_form_is_adopted_from_any_other(self):
+        pqpolicy.grant(self.conn, 'address', '10.0.0.20', 'old appliance', 'gabe')
+        moved = pqpolicy.adopt_address(self.conn, 'newbox', '0x0a.0.0.20')
+        self.assertEqual((moved['address'], moved['host']), ('10.0.0.20', 'newbox'))
+        self.assertEqual([(x['subject_type'], x['subject']) for x in pqpolicy.exceptions(self.conn)], [('host', 'newbox')])
+
+    def test_canonical_ipv6_forms_that_begin_with_two_colons_are_taken(self):
+        self.assertEqual(pqpolicy.grant(self.conn, 'address', '0:0::1', 'old appliance', 'gabe')['subject'], '::1')
+        self.assertEqual(pqpolicy.grant(self.conn, 'address', '[::A00:14]', 'old appliance', 'gabe')['subject'], '::a00:14')
+        self.assertEqual(dict(pqpolicy.prefer_entries(self.conn)), {'::1': None, '::a00:14': None})
+
+    def test_an_ipv4_address_mapped_into_ipv6_is_the_ipv4_address(self):
+        with self.assertRaisesRegex(ValueError, 'is where host nas is reached'):
+            pqpolicy.grant(self.conn, 'address', '[::FFFF:a00:5]', 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.subjects_of(self.conn, '::ffff:10.0.0.5', 22), [('host', 'nas')])
+        self.assertEqual(pqpolicy.grant(self.conn, 'address', '::ffff:10.0.0.20', 'old appliance', 'gabe')['subject'], '10.0.0.20')
+
+    def test_an_exception_granted_before_in_another_form_still_comes_off(self):
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', '0x0a.0.0.5', 'from before', 'gabe', 1)""")
+        self.assertEqual(pqpolicy.mode_for(self.conn, '0x0a.0.0.5', port=22), 'strict', 'it never widens host nas')
+        self.assertEqual(pqpolicy.prefer_entries(self.conn), [])
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', '0x0a.0.0.5')['subject'], '0x0a.0.0.5')
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+
+
+class PreferWords(Db):
+    """pm-sshseam-5: SF_KEX_PREFER carries each address in its canonical form, and as the host is stored when that is another word for
+    it, so sf_kex_for on the host answers as decision_for does for the same destination."""
+
+    def kex_for(self, prefer: str, *dests) -> list[str]:
+        body = ''.join(f'sf_kex_for {d}\n' for d in dests)
+        r = subprocess.run(['bash', '-c', 'set -u\n' + pqpolicy.SHELL_FN + body], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, 'SF_KEX_PREFER': prefer})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split()
+
+    def test_an_ipv6_host_stored_uncompressed_is_prefer_from_a_host_run_script_too(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = 'FD00:0::6' WHERE hostname = 'old'")
+        pqpolicy.grant(self.conn, 'host', 'old', 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.mode_for(self.conn, 'fd00::6'), 'prefer')
+        line = pqpolicy.shell_vars(self.conn)
+        self.assertEqual(line, "SF_KEX_PREFER='old fd00::6 fd00:0::6'\n")
+        prefer = line.split('=', 1)[1].strip().strip("'")
+        self.assertEqual(self.kex_for(prefer, 'fd00::6', '[fd00::6]', 'root@FD00:0::6', 'FD00::6', 'fd00:0:0::6', 'fd00::7'),
+                         ['prefer', 'prefer', 'prefer', 'prefer', 'strict', 'strict'])
+
+    def test_the_stored_spelling_stays_out_when_a_machine_without_an_exception_shares_the_address(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = 'FD00:0::6' WHERE hostname = 'old'")
+        self.conn.execute("UPDATE network_devices SET address = 'fd00::6'")
+        pqpolicy.grant(self.conn, 'host', 'old', 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.prefer_names(self.conn), ['old'])
+
+    def test_an_inet_aton_spelling_and_a_trailing_dot_go_in_beside_the_plain_form(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = '012.0.0.6' WHERE hostname = 'old'")
+        self.conn.execute("UPDATE hosts SET ssh_host = 'PC.lan.' WHERE hostname = 'pc'")
+        pqpolicy.grant(self.conn, 'host', 'old', 'old appliance', 'gabe')
+        pqpolicy.grant(self.conn, 'host', 'pc', 'old appliance', 'gabe')
+        self.assertEqual(pqpolicy.prefer_names(self.conn), ['old', '10.0.0.6', '012.0.0.6', 'pc', 'pc.lan', 'pc.lan.'])
 
 
 if __name__ == '__main__':
