@@ -15,6 +15,7 @@ import subprocess
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from storageforge_index import alerts, cryptoinventory, gitrepos, jobs, jobscript, moves, netshares, pkglist, pqallow, pqpolicy, rclone, receiving, reinstall, scriptkit, share_rclone, share_sftp, shares, steps_archive, steps_restoretest, tasks
 from test_wave_pqssh import OPENSSH_10, PREFER, SHELLCHECK, STRICT, Db, calls, kex_of, stand_ins
@@ -272,6 +273,17 @@ class OtherJobs(Jobs):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
         warns = [it for st in moves.check(self.conn, plan)['steps'] for it in st['items'] if it['level'] == 'warn' and old_job['id'] in it['text']]
         self.assertEqual(warns, [], 'with an exception its conf allows it')
+
+    def test_the_check_compares_the_index_once(self):
+        # what deploying it does to the other jobs is worked out from the check being made, not from a second one
+        self.deployed(mirror_plan(9))
+        plan = mirror_plan(3, src='pc', path='/srv/c')
+        real = moves.check
+        with mock.patch.object(moves, 'check', side_effect=real) as spy:
+            items = [it['text'] for st in moves.check(self.conn, plan)['steps'] for it in st['items']]
+        self.assertEqual(spy.call_count, 1)
+        self.assertTrue(any('the confs of its other jobs' in t for t in items), items)
+        self.assertEqual(jobs.specs(self.conn, plan, real(self.conn, plan, others=False)), jobs.specs(self.conn, plan))
 
     def test_a_job_whose_conf_cannot_be_written_again_is_listed_as_strict(self):
         spec = {k: v for k, v in jobs.specs(self.conn, mirror_plan(9))[0].items() if 'kex' not in k}

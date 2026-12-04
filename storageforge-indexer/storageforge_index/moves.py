@@ -699,7 +699,7 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = T
                 if st['step'] in sp['steps']:
                     st['items'].append({'level': 'warn', 'text': f'{sp["mount"]} on {sp["host"]} will be over 80% full'})
     from .jobs import other_job_items       # deploying the jobs rewrites the confs of the other jobs on their hosts
-    for sid, item in (other_job_items(conn, plan) if others else ()):
+    for sid, item in (other_job_items(conn, plan, {'steps': out}) if others else ()):
         st = next((x for x in out if x.get('id') == sid), None)
         if st is not None:
             st['items'].append(item)

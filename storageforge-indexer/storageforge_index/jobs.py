@@ -119,10 +119,12 @@ def period(schedule: str | None) -> int:
 
 
 # ── plan steps → job specs ──────────────────────────────────────────
-def specs(conn: Conn, plan: dict) -> list[dict]:
-    """Every step of a saved plan as a job, with the hosts and paths resolved from the index."""
+def specs(conn: Conn, plan: dict, chk: dict | None = None) -> list[dict]:
+    """Every step of a saved plan as a job, with the hosts and paths resolved from the index. chk: the plan's check, when the caller
+    has just made it (moves.check, for other_job_items), so the index is not compared twice; made here when its steps are not these."""
     norm = moves.normalize(plan)
-    chk = moves.check(conn, norm, others=False)
+    if chk is None or [c.get('id') for c in chk.get('steps') or []] != [s['id'] for s in norm['steps']]:
+        chk = moves.check(conn, norm, others=False)
     hs = moves.hosts(conn)
     paused = {r[0] for r in conn.all('SELECT job_id FROM jobs WHERE paused = 1')}
     out = []
@@ -1299,12 +1301,12 @@ def stale_confs(conn: Conn) -> list[dict]:
     return out
 
 
-def other_job_items(conn: Conn, plan: dict) -> list[tuple]:
+def other_job_items(conn: Conn, plan: dict, chk: dict | None = None) -> list[tuple]:
     """For moves.check: (step id, item) for what deploying this plan's jobs does to the other jobs on the hosts it writes storageforge-job
     to. Each host's other jobs are listed once; a job whose destination offers classical key exchange only, which the policy now
     refuses, and a job whose conf cannot be written again, are said as warnings."""
     try:
-        sp = specs(conn, plan) if plan.get('steps') else []
+        sp = specs(conn, plan, chk) if plan.get('steps') else []
     except Exception:
         return []
     seen, out = set(), []
