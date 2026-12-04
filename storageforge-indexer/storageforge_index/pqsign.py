@@ -821,17 +821,18 @@ def _glob(s: str, p: str) -> bool:
     """Whether s matches the pattern p (* any run of characters, ? any one), as OpenSSH's match_pattern decides, in time linear in
     len(s) * len(p): on a mismatch only the last * is moved on. A backtracking matcher (a regex, or match_pattern itself) retries
     every earlier * as well, which takes exponential time on a pattern of many * that never matches, and the patterns come from
-    whoever edited the file."""
+    whoever edited the file. A * or ? of the pattern is always a wildcard, as for match_pattern, even where s holds the same
+    character there."""
     if '*' not in p and '?' not in p:
         return s == p
     p = re.sub(r'\*+', '*', p)
     i = j = 0
     star = mark = -1
     while i < len(s):
-        if j < len(p) and p[j] in ('?', s[i]):
-            i, j = i + 1, j + 1
-        elif j < len(p) and p[j] == '*':
+        if j < len(p) and p[j] == '*':
             star, mark, j = j, i, j + 1
+        elif j < len(p) and p[j] in ('?', s[i]):
+            i, j = i + 1, j + 1
         elif star >= 0:
             mark += 1
             i, j = mark, star + 1
@@ -857,12 +858,44 @@ def _namespace_allowed(patterns: str, namespace: str) -> bool:
     return found
 
 
-# One allowed-signers option value as OpenSSH's opt_dequote reads it: a quoted run in which \" is a quote and ends nothing, taken
-# possessively, since opt_dequote never goes back to end the value at a quote it has already read past as \".
-_SSH_QUOTED = re.compile(r'"((?:\\"|[^"])*+)"')
-# The options word of an allowed-signers line, as sshkey_advance_past_options skips it: up to the first space or tab outside quotes,
-# \" ending no quote.
-_SSH_OPTIONS = re.compile(r'(?:\\"|"(?:\\"|[^"])*+"|[^ \t"])*+')
+def _ssh_quote_end(s: str, at: int) -> int:
+    """Where the quoted run that opens with the quote at s[at] ends: the index of the first quote after it with no backslash right
+    before it, or -1 when none does. OpenSSH's opt_dequote and sshkey_advance_past_options read a backslash then a quote as a quote
+    that ends nothing, and a backslash before anything else as itself, so a quote right after a backslash never ends the run, even
+    after two backslashes; and they never go back to end it at a quote they have read past. Each quote is looked at once, so this
+    takes time linear in the length of s whatever it holds. (Plain loops rather than a regex: a possessive quantifier, which a regex
+    would need to be linear here, is Python 3.11's, and pqsign runs on 3.10.)"""
+    end = s.find('"', at + 1)
+    while end > 0 and s[end - 1] == '\\':
+        end = s.find('"', end + 1)
+    return end
+
+
+# The characters that can end or change the options word of an allowed-signers line, outside quotes.
+_SSH_OPTIONS_STOP = re.compile(r'[ \t"]')
+
+
+def _ssh_options_end(s: str) -> int | None:
+    """Where the options word at the start of s ends, as OpenSSH's sshkey_advance_past_options skips it: at the first space or tab
+    outside quotes, or the end of s; a backslash then a quote neither opens nor ends a quoted run. None when a quote is left open,
+    which sshkey_advance_past_options refuses. Linear in the length of s, as _ssh_quote_end is."""
+    at = 0
+    while True:
+        m = _SSH_OPTIONS_STOP.search(s, at)
+        if m is None:
+            return len(s)
+        at = m.start()
+        if m[0] != '"':
+            return at
+        if at and s[at - 1] == '\\':
+            at += 1
+            continue
+        at = _ssh_quote_end(s, at)
+        if at < 0:
+            return None
+        at += 1
+
+
 # The fields of a valid-after or valid-before time (YYYYMMDD[HHMM[SS]]) with the ranges glibc's strptime takes for each.
 _SSH_TIME_FIELDS = ((0, 4, 0, 9999), (4, 2, 1, 12), (6, 2, 1, 31), (8, 2, 0, 23), (10, 2, 0, 59), (12, 2, 0, 61))
 
@@ -873,7 +906,6 @@ def _ssh_time(value: str) -> int | None:
     itself included, as sshsigopt_parse refuses a time of 0). A time before the epoch is kept as sshsigopt_parse keeps it, in an
     unsigned 64-bit field, where it wraps round to a time far in the future: a valid-before before 1970 never expires, and a
     valid-after before 1970 is never reached."""
-    import calendar
     import time
     s, utc = value, False
     if len(s) > 1 and s[-1:].lower() == 'z':
@@ -888,12 +920,26 @@ def _ssh_time(value: str) -> int | None:
         if m is None or not low <= int(m[1]) <= high:
             return None
         fields.append(int(m[1]))
-    tm = (*fields, *[0] * (6 - len(fields)), 0, 0, 0)                     # tm_isdst 0, as the struct tm is zeroed
-    try:
-        t = calendar.timegm(tm) if utc else int(time.mktime(tm))
-    except (OverflowError, ValueError):
-        return None
+    year, month, day, hour, minute, second = (*fields, *[0] * (6 - len(fields)))
+    if utc:
+        # timegm, worked out here rather than with calendar.timegm, whose datetime arithmetic refuses year 0, which glibc's takes.
+        t = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    else:
+        try:
+            t = int(time.mktime((year, month, day, hour, minute, second, 0, 0, 0)))    # tm_isdst 0, as the struct tm is zeroed
+        except (OverflowError, ValueError):
+            return None
     return t % 2 ** 64 if t else None
+
+
+def _days_from_civil(year: int, month: int, day: int) -> int:
+    """The days from 1970-01-01 to a date of the proleptic Gregorian calendar, for any year, as timegm counts them: a day past the end
+    of its month runs on into the next (31 February is 2 or 3 March), as glibc's strptime takes 1-31 for every month."""
+    year -= month <= 2                                     # a year counted from March, so the leap day comes last
+    era, year_of_era = divmod(year, 400)
+    day_of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
 
 
 def _ssh_options(options: str) -> tuple[str | None, int, int] | None:
@@ -909,12 +955,13 @@ def _ssh_options(options: str) -> tuple[str | None, int, int] | None:
             at += len('cert-authority')
         else:
             name = next((n for n in ('namespaces', 'valid-after', 'valid-before') if lower.startswith(n + '=', at)), None)
-            m = name and _SSH_QUOTED.match(options, at + len(name) + 1)
-            if name and not m:
-                return None
-            if m:
-                value = re.sub(r'\\"', '"', m[1])
-                at = m.end()
+            if name:
+                # The value, as opt_dequote reads it: quoted, where \" is a quote and ends nothing.
+                at += len(name) + 1
+                end = _ssh_quote_end(options, at) if options.startswith('"', at) else -1
+                if end < 0:
+                    return None
+                value, at = options[at + 1:end].replace('\\"', '"'), end + 1
                 if name == 'namespaces':
                     if namespaces is not None:
                         return None
@@ -959,8 +1006,8 @@ def _ssh_line(line: str) -> tuple[tuple[str, str] | None, str | None, tuple[str,
         return None
     rest = s[end + 1:].lstrip(' \t\r\n')
     # If the words there are no key, options first, then the key.
-    end = _SSH_OPTIONS.match(rest).end()
-    after = _ssh_key(rest[end:].lstrip(' \t')) if rest[end:end + 1] in (' ', '\t') else None
+    end = _ssh_options_end(rest)
+    after = _ssh_key(rest[end:].lstrip(' \t')) if end is not None and rest[end:end + 1] in (' ', '\t') else None
     return _ssh_key(rest), (rest[:end] if after else None), after
 
 

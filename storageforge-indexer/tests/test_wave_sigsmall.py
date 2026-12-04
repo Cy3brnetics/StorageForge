@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -392,41 +393,73 @@ class OldEnclaveImage(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
+def enclave_steps(name: str) -> tuple[dict, str]:
+    """The env and the script of the enclave job's step called name, the same in both CI workflows."""
+    import yaml
+    found = []
+    for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+        steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
+        step, = [st for st in steps if st.get('name') == name]
+        found.append((step.get('env'), step['run']))
+    assert found[0] == found[1], f'both forges run "{name}" the same way'
+    return found[0]
+
+
+def run_step(script: str, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    """A step's script as the runner runs it."""
+    return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', script], cwd=cwd, env=env, capture_output=True,
+                          text=True, timeout=300)
+
+
 class CiSigning(unittest.TestCase):
     """pm-inventory-9: the "Signed with the release key" step of both CI workflows signs the enclave image with the ML-DSA-87 half
     too when it is given STORAGEFORGE_RELEASE_MLDSA_KEY, and stops with a clear message when allowed_signers names an mldsa87 key and
-    it is not. The step's own script is run, as the runner runs it (bash -eo pipefail), in a copy of the tree with its /tmp paths
-    moved into a folder of this test, beside a python that takes pip install for done."""
+    it is not. The install step before it and the step's own script are run, as the runner runs them (bash -eo pipefail), in a copy
+    of the tree with its /tmp paths moved into a folder of this test and RUNNER_TEMP another, beside a python whose venv makes a
+    stand-in virtualenv whose pip takes install for done (CiSigningVirtualenv runs the install for real)."""
 
     def setUp(self):
-        import yaml
         self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        scripts = []
-        for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
-            steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
-            step, = [st for st in steps if st.get('name') == 'Signed with the release key']
-            scripts.append((step['env'], step['run']))
-        self.assertEqual(scripts[0], scripts[1], 'both forges sign the same way')
-        self.env_names, run = scripts[0]
+        self.env_names, run = enclave_steps('Signed with the release key')
+        self.install_env, self.install = enclave_steps("Python's cryptography, with ML-DSA")
         self.work = self.tmp / 'tmp'
         self.work.mkdir()
         self.script = run.replace('/tmp/', f'{self.work}/')
+        self.runner_temp = self.tmp / 'runner-temp'
+        self.runner_temp.mkdir()
         self.tree = self.tmp / 'tree'
         (self.tree / 'enclave' / 'image').mkdir(parents=True)
         shutil.copy(ROOT / 'enclave' / 'image' / 'sign.sh', self.tree / 'enclave' / 'image' / 'sign.sh')
         (self.tree / 'storageforge_index').symlink_to(ROOT / 'storageforge_index')
         shim = self.tmp / 'bin'
         shim.mkdir()
-        # Each program the step starts notes which of the two secrets its environment holds (${X+X} is X when X is set, even empty).
-        seen = f'echo "$(basename "$0") ${{RELEASE_KEY+RELEASE_KEY}} ${{RELEASE_MLDSA_KEY+RELEASE_MLDSA_KEY}}" >> {self.tmp}/child-env\n'
+        # Each program the steps start notes who it is and which of the two secrets its environment holds (${X+X} is X when X is
+        # set, even empty), every python what it was asked, and ssh-keygen and the virtualenv's python each file of RUNNER_TEMP
+        # they are handed, with its mode.
+        def seen(who):
+            return (f'echo "{who} ${{RELEASE_KEY+RELEASE_KEY}} ${{RELEASE_MLDSA_KEY+RELEASE_MLDSA_KEY}}" >> {self.tmp}/child-env\n'
+                    f'echo "{who} $*" >> {self.tmp}/python-calls\n')
+        files = f'for a in "$@"; do case $a in {self.runner_temp}/*) echo "$a $(stat -c %a "$a")" >> {self.tmp}/key-files;; esac; done\n'
+        venv_python = (f'#!/bin/sh\n{seen("venv-python")}{files}[ "$1 $2 $3" = "-m pip install" ] && exit 0\n'
+                       f'exec {sys.executable} "$@"\n')
+        # The runner's python: its venv makes the stand-in virtualenv (bin/python and bin/python3), as venv --clear makes it anew.
+        runner_python = (f'#!/bin/sh\n{seen("runner-python")}'
+                         f'if [ "$1 $2 $3" = "-m venv --clear" ]; then rm -rf "$4" && mkdir -p "$4/bin" && for n in python python3; do\n'
+                         f'  printf %s {shlex.quote(venv_python)} > "$4/bin/$n" && chmod 755 "$4/bin/$n"; done; exit 0; fi\n'
+                         f'exec {sys.executable} "$@"\n')
         for name in ('python', 'python3'):
-            (shim / name).write_text(f'#!/bin/sh\n{seen}[ "$1 $2 $3" = "-m pip install" ] && echo "$@" >> {self.tmp}/pip-calls && exit 0\n'
-                                     f'exec {sys.executable} "$@"\n')
+            (shim / name).write_text(runner_python)
             (shim / name).chmod(0o755)
-        (shim / 'ssh-keygen').write_text(f'#!/bin/sh\n{seen}exec {shutil.which("ssh-keygen")} "$@"\n')
+        (shim / 'ssh-keygen').write_text(f'#!/bin/sh\n{seen("ssh-keygen")}{files}exec {shutil.which("ssh-keygen")} "$@"\n')
         (shim / 'ssh-keygen').chmod(0o755)
         self.path = f'{shim}:{os.environ["PATH"]}'
+        # The job's install step first, as the runner runs it before the signing step.
+        p = run_step(self.install, self.tree, {'PATH': self.path, 'HOME': str(self.tmp), 'RUNNER_TEMP': str(self.runner_temp)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.installed = (self.tmp / 'python-calls').read_text().splitlines()
+        for log in ('child-env', 'python-calls'):
+            (self.tmp / log).unlink()
         for out in ('enclave-a', 'enclave-arm64'):
             d = self.work / out
             d.mkdir()
@@ -441,10 +474,11 @@ class CiSigning(unittest.TestCase):
     def step(self, signers: str | None = None, **secrets):
         if signers is not None:
             (self.tree / 'enclave' / 'image' / 'allowed_signers').write_text(signers)
-        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RELEASE_KEY': secrets.get('key', ''), 'RELEASE_MLDSA_KEY': secrets.get('mldsa', '')}
-        p = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', self.script], cwd=self.tree, env=env,
-                           capture_output=True, text=True, timeout=120)
+        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RUNNER_TEMP': str(self.runner_temp), 'RELEASE_KEY': secrets.get('key', ''),
+               'RELEASE_MLDSA_KEY': secrets.get('mldsa', '')}
+        p = run_step(self.script, self.tree, env)
         self.assertEqual(sorted(x.name for x in self.work.iterdir()), ['enclave-a', 'enclave-arm64'], 'no key is left behind')
+        self.assertEqual(sorted(x.name for x in self.runner_temp.iterdir()), ['sign-venv'], 'no key is left behind')
         self.assertNotIn(self.seed_text.split()[1], p.stdout + p.stderr, 'the seed is never printed')
         return p
 
@@ -460,22 +494,51 @@ class CiSigning(unittest.TestCase):
         for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
             steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
             at = [st.get('name') for st in steps].index('Signed with the release key')
-            yield path, steps, [st for st in steps[:at] if 'pip install' in str(st.get('run', ''))]
+            yield path, steps, [st for st in steps[:at] if 'pip' in str(st.get('run', ''))]
 
     def test_what_the_signing_step_imports_is_pinned_by_hash_as_wheels(self):
-        # The one install before the signing step takes the hash-pinned file and wheels only, in a step that holds no secret, and
-        # the signing step itself installs nothing.
-        import shlex
+        # The one install before the signing step makes a virtualenv anew in RUNNER_TEMP and installs into it with its own pip, from
+        # the hash-pinned file and wheels only, in a step that holds no secret; the runner's own python installs nothing.
+        rt = self.runner_temp
+        self.assertEqual(self.installed, [f'runner-python -m venv --clear {rt}/sign-venv',
+                                          'venv-python -m pip install --quiet --require-hashes --only-binary=:all: -r '
+                                          'enclave/image/sign-requirements.txt'])
         for path, steps, installs in self.install_steps():
             with self.subTest(path):
-                self.assertEqual(len(installs), 1)
-                self.assertEqual(shlex.split(installs[0]['run']), ['python', '-m', 'pip', 'install', '--quiet', '--require-hashes',
-                                                                   '--only-binary=:all:', '-r', 'enclave/image/sign-requirements.txt'])
+                self.assertEqual([st['run'] for st in installs], [self.install])
                 self.assertNotIn('secrets.', json.dumps(installs[0]))
                 self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and 'pip' in str(st.get('run', ''))])
+        # The signing step installs nothing, and its Python is the virtualenv's.
         p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse((self.tmp / 'pip-calls').exists(), 'the signing step ran pip install')
+        calls = (self.tmp / 'python-calls').read_text().splitlines()
+        self.assertEqual(sorted({line.split()[0] for line in calls if 'python' in line.split()[0]}), ['venv-python'], calls)
+        self.assertFalse([line for line in calls if line.split()[1:3] in (['-m', 'pip'], ['-m', 'venv'])], calls)
+
+    def test_without_runner_temp_both_steps_stop_before_anything_is_written(self):
+        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RELEASE_KEY': self.release_key, 'RELEASE_MLDSA_KEY': self.seed_text}
+        for name, script in (('install', self.install), ('sign', self.script)):
+            with self.subTest(name):
+                p = run_step(script, self.tree, env)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn('RUNNER_TEMP', p.stderr)
+        self.assertFalse((self.tmp / 'python-calls').exists(), 'no python, pip or sign.sh was run')
+        self.assertFalse((self.tmp / 'child-env').exists(), 'no python, pip or sign.sh was run')
+
+    def test_the_key_files_are_in_the_jobs_temp_folder_for_its_user_alone(self):
+        # The keys are written under RUNNER_TEMP, not the /tmp every job on the machine shares, 0600, and removed when the step ends.
+        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        handed = set((self.tmp / 'key-files').read_text().splitlines())
+        self.assertEqual(handed, {f'{self.runner_temp}/release-key 600', f'{self.runner_temp}/release-mldsa87 600'})
+
+    @unittest.skipUnless(shutil.which('shellcheck'), 'needs shellcheck')
+    def test_both_steps_pass_shellcheck(self):
+        for name, script in (('install', self.install), ('sign', enclave_steps('Signed with the release key')[1])):
+            with self.subTest(name):
+                p = subprocess.run(['shellcheck', '-s', 'bash', '-'], input=script, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout)
+                self.assertNotIn('${{', script)
 
     def test_the_signing_requirements_are_the_locks_entries(self):
         # cryptography, cffi and pycparser with the lock's versions, markers and hashes, and nothing else: the two cannot drift, and
@@ -511,7 +574,7 @@ class CiSigning(unittest.TestCase):
         p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         seen = (self.tmp / 'child-env').read_text().splitlines()
-        self.assertEqual(sorted({line.split()[0] for line in seen}), ['python3', 'ssh-keygen'], seen)
+        self.assertEqual(sorted({line.split()[0] for line in seen}), ['ssh-keygen', 'venv-python'], seen)
         self.assertEqual([line for line in seen if 'RELEASE' in line], [])
         self.assertIn(pqsign.BEGIN, self.sig())
 
@@ -589,6 +652,96 @@ class CiSigning(unittest.TestCase):
             self.assertIn(named, pin)
 
 
+def wheel(folder: Path, who: str) -> Path:
+    """A wheel of a package sfdemo 1.0 whose module says who made it, in folder: a package for pip to install by hash, offline."""
+    import hashlib
+    import zipfile
+    files = {'sfdemo/__init__.py': f'WHO = {who!r}\n',
+             'sfdemo-1.0.dist-info/METADATA': 'Metadata-Version: 2.1\nName: sfdemo\nVersion: 1.0\n',
+             'sfdemo-1.0.dist-info/WHEEL': 'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    digest = lambda text: base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).decode().rstrip('=')  # noqa: E731
+    files['sfdemo-1.0.dist-info/RECORD'] = ''.join(f'{name},sha256={digest(text)},{len(text.encode())}\n' for name, text in files.items()) \
+        + 'sfdemo-1.0.dist-info/RECORD,,\n'
+    folder.mkdir(parents=True)
+    path = folder / 'sfdemo-1.0-py3-none-any.whl'
+    with zipfile.ZipFile(path, 'w') as z:
+        for name, text in files.items():
+            z.writestr(zipfile.ZipInfo(name, (2020, 1, 1, 0, 0, 0)), text)
+    return path
+
+
+class CiSigningVirtualenv(unittest.TestCase):
+    """sigsmall#2: pip takes a package that is already installed as it is, whatever hash the file pins, and a runner that persists
+    (Forgejo's docker:host) keeps the interpreter's site-packages from run to run. So the install step before the signing step makes
+    a virtualenv anew in RUNNER_TEMP and installs into it with its own pip: every hash is checked, and nothing an earlier run left is
+    imported. The step's script is run for real, with the runner's python a virtualenv that already holds a package of the same
+    name and version as the one pinned but other bytes, and a .pth file an earlier run left; pip reads a folder of wheels made here
+    (PIP_NO_INDEX, PIP_FIND_LINKS) where the runner would read the index, and the file pins that package in place of the three."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-venv-'))
+        cls.pinned = wheel(cls.tmp / 'wheels-pinned', 'pinned')
+        cls.other = wheel(cls.tmp / 'wheels-other', 'an earlier run')
+        cls.runner = cls.tmp / 'runner-python'
+        subprocess.run([sys.executable, '-m', 'venv', str(cls.runner)], check=True)
+        subprocess.run([str(cls.runner / 'bin' / 'python'), '-m', 'pip', 'install', '--quiet', '--no-index', '--disable-pip-version-check',
+                        str(cls.other)], check=True)
+        site, = (cls.runner / 'lib').glob('python3*/site-packages')
+        # A .pth file runs when the interpreter whose site-packages holds it starts: this one notes which interpreter that is.
+        (site / 'left-by-an-earlier-run.pth').write_text("import os, sys; open(os.environ['SF_MARK'], 'a').write(sys.prefix + '\\n')\n")
+        cls.install = enclave_steps("Python's cryptography, with ML-DSA")[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def setUp(self):
+        self.case = Path(tempfile.mkdtemp(prefix='case-', dir=self.tmp))
+        self.tree = self.case / 'tree'
+        (self.tree / 'enclave' / 'image').mkdir(parents=True)
+        self.runner_temp = self.case / 'runner-temp'
+        self.runner_temp.mkdir()
+        self.mark = self.case / 'mark'
+        self.mark.touch()
+
+    def run_install(self, wheels: Path) -> subprocess.CompletedProcess:
+        import hashlib
+        pin = hashlib.sha256(self.pinned.read_bytes()).hexdigest()
+        (self.tree / 'enclave' / 'image' / 'sign-requirements.txt').write_text(f'sfdemo==1.0 --hash=sha256:{pin}\n')
+        env = {'PATH': f'{self.runner / "bin"}:{os.environ["PATH"]}', 'HOME': str(self.case), 'RUNNER_TEMP': str(self.runner_temp),
+               'PIP_NO_INDEX': '1', 'PIP_FIND_LINKS': str(wheels), 'PIP_DISABLE_PIP_VERSION_CHECK': '1', 'PIP_NO_CACHE_DIR': '1',
+               'SF_MARK': str(self.mark)}
+        return run_step(self.install, self.tree, env)
+
+    def test_the_package_installed_is_the_pinned_one_and_nothing_earlier_is_imported(self):
+        # A virtualenv an earlier run left in RUNNER_TEMP is made anew too.
+        stale = self.runner_temp / 'sign-venv'
+        (stale / 'bin').mkdir(parents=True)
+        (stale / 'left-by-an-earlier-run').touch()
+        p = self.run_install(self.pinned.parent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((stale / 'left-by-an-earlier-run').exists())
+        # Only the runner's python, which made the virtualenv, ran it: the virtualenv's pip did not.
+        self.assertEqual(set(self.mark.read_text().splitlines()), {str(self.runner)})
+        self.mark.write_text('')
+        # What the signing step's python3 imports: the pinned package, and none of what the runner's site-packages hold.
+        p = subprocess.run([str(stale / 'bin' / 'python3'), '-c', 'import sfdemo, sys; print(sfdemo.WHO); print(*sys.path, sep="\\n")'],
+                           capture_output=True, text=True, env={'SF_MARK': str(self.mark), 'PATH': os.environ['PATH']})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.splitlines()[0], 'pinned')
+        self.assertEqual(self.mark.read_text(), '', 'a .pth file in the runner\'s site-packages ran')
+        self.assertFalse([x for x in p.stdout.splitlines() if x.startswith(str(self.runner))], p.stdout)
+
+    def test_a_package_whose_hash_is_not_the_pinned_one_is_refused_even_where_the_runner_has_it(self):
+        # The runner's python already has sfdemo 1.0, from an earlier run: pip installing into it would say "Requirement already
+        # satisfied" and check nothing. The virtualenv is empty, so pip checks the wheel it finds, and refuses it.
+        p = self.run_install(self.other.parent)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('DO NOT MATCH THE HASHES', p.stdout + p.stderr)
+        self.assertNotIn('already satisfied', p.stdout + p.stderr)
+
+
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
 class SignerNoteReadsLines(unittest.TestCase):
     """sigsmall#3: the note verify-evidence prints beside the Ed25519 fingerprint counts the SSH keys the signers allow for
@@ -640,7 +793,15 @@ class SignerNoteReadsLines(unittest.TestCase):
                  # A time before the epoch wraps round in sshsigopt_parse's unsigned field: a valid-before then never expires,
                  # and a valid-after is never reached.
                  ',valid-before="19690101"', 'valid-before="00000101"', 'valid-after="19690101"', 'valid-after="00000101"',
-                 'valid-after="19690101",valid-before="20991231"', 'valid-after="20200101",valid-before="19690101"')
+                 'valid-after="19690101",valid-before="20991231"', 'valid-after="20200101",valid-before="19690101"',
+                 # Year 0 in UTC as well (timegm takes it, and it wraps round as the local time does); year 0 is a leap year.
+                 'valid-before="00000101Z"', 'valid-after="00000101UTC"', 'valid-before="00000229235959z"',
+                 'valid-after="00000101utc",valid-before="20991231"',
+                 # A quote right after a backslash ends nothing, even after two backslashes; a quote outside quotes after a
+                 # backslash opens nothing; a space inside quotes does not end the options.
+                 'namespaces="storageforge-evidence\\\\"', 'namespaces="storageforge-evidence\\\\",valid-before="20991231"',
+                 'namespaces="a\\\\\\"b",namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence"\\"',
+                 '\\"namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence, x"', 'namespaces="x y",z')
         for options in cases:
             line = f'p {options} {self.pub}'.replace('  ', ' ')
             with self.subTest(options[:80]):
@@ -683,10 +844,92 @@ class SignerNoteReadsLines(unittest.TestCase):
             with self.subTest(options):
                 self.assertEqual(len(pqsign._ssh_keys_for(f'p {options} {self.pub}', self.NS)), counted)
 
+    def test_a_wildcard_in_the_namespace_is_matched_as_ssh_keygen_matches_it(self):
+        # A * or ? of a pattern is a wildcard wherever it is, also where the namespace holds a * or ? itself (match_pattern). The
+        # namespace verify-evidence asks for is storageforge-evidence; this one shows the reader is right for any.
+        ns, message = '*?x', self.tmp / 'm-wild'
+        message.write_bytes(b'evidence')
+        subprocess.run(['ssh-keygen', '-q', '-Y', 'sign', '-f', str(self.tmp / 'k'), '-n', ns, str(message)], check=True, capture_output=True)
+        for pattern in ('*', '*?x', '?*x', '*x', 'x', '???', '*??', '????', '*?x*', '**', '?', '*?', '*?x,!*x'):
+            line = f'p namespaces="{pattern}" {self.pub}'
+            (self.tmp / 'signers-wild').write_text(line + '\n')
+            with open(message, 'rb') as m:
+                takes = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(self.tmp / 'signers-wild'), '-I', 'p', '-n', ns, '-s',
+                                        f'{message}.sig'], stdin=m, capture_output=True).returncode == 0
+            with self.subTest(pattern):
+                self.assertEqual(bool(pqsign._ssh_keys_for(line, ns)), takes)
+
     def test_a_long_list_is_read_in_linear_time(self):
         started = time.monotonic()
         self.assertEqual(pqsign._ssh_keys_for(f'p namespaces="{",".join(["*" * 30 + "X"] * 200000)}" {self.pub}', self.NS), set())
         self.assertLess(time.monotonic() - started, 10)
+
+
+class PqsignOnPython310(unittest.TestCase):
+    """pqsign is the standalone verifier an auditor runs from a checkout (python3 -m storageforge_index.pqsign verify-evidence),
+    and sign.sh --verify runs it too, so it must import on Python 3.10, which pyproject.toml and the install docs promise, while
+    this suite runs on a newer one. A possessive quantifier (*+, ++, ?+, {m,n}+) or an atomic group ((?>...)) is Python 3.11's:
+    re.compile raises re.error for one on 3.10, and a pattern built when the module is imported makes every pqsign command a
+    traceback. So each pattern pqsign hands the re module, in its own source and in the source it carries to other machines
+    (SHAPE_PY), is parsed with the re module's own parser, which reads escapes as the compiler does (\\*+ is a run of literal
+    stars), and none may hold either. The source must also parse as Python 3.10's grammar, as far as ast can tell."""
+
+    CALLS = {'compile', 'match', 'fullmatch', 'search', 'sub', 'subn', 'split', 'findall', 'finditer'}
+
+    @staticmethod
+    def newer(pattern: str, flags: int = 0) -> list[str]:
+        """The constructs of pattern that Python 3.10 cannot compile."""
+        from re import _constants, _parser
+        found = []
+
+        def walk(node):
+            if isinstance(node, _parser.SubPattern):
+                for op, av in node:
+                    if op in (_constants.POSSESSIVE_REPEAT, _constants.ATOMIC_GROUP):
+                        found.append(str(op))
+                    walk(av)
+            elif isinstance(node, (list, tuple)):
+                for x in node:
+                    walk(x)
+        walk(_parser.parse(pattern, flags))
+        return found
+
+    def patterns(self, source: str, where: str) -> list[tuple[str, str, int]]:
+        """Each pattern source hands the re module, with where it is and its flags; every one must be a string written there."""
+        import ast
+        import re
+        found = []
+        for node in ast.walk(ast.parse(source)):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == 're' and node.func.attr in self.CALLS):
+                arg = node.args[0] if node.args else None
+                self.assertTrue(isinstance(arg, ast.Constant) and isinstance(arg.value, str), f'{where}:{node.lineno}: a pattern given as a string')
+                flags = 0
+                for x in [*node.args[1:], *(k.value for k in node.keywords)]:
+                    for name in ast.walk(x):
+                        if isinstance(name, ast.Attribute) and isinstance(name.value, ast.Name) and name.value.id == 're' and name.attr.isupper():
+                            flags |= getattr(re, name.attr)
+                found.append((f'{where}:{node.lineno}', arg.value, flags))
+        return found
+
+    def test_the_checker_finds_what_python_3_10_refuses(self):
+        for pattern in (r'a*+', r'a++', r'a?+', r'a{1,3}+', r'(?>ab|a)b', r'"((?:\\"|[^"])*+)"', r'(x(?:a|b*+))'):
+            with self.subTest(pattern):
+                self.assertTrue(self.newer(pattern))
+        for pattern in (r'\*+', r'[*+]+', r'a*', r'(?=(a*))\1', r'\(?>'):
+            with self.subTest(pattern):
+                self.assertEqual(self.newer(pattern), [])
+
+    def test_no_pattern_of_pqsign_needs_python_3_11(self):
+        import ast
+        source = (ROOT / 'storageforge_index' / 'pqsign.py').read_text()
+        ast.parse(source, feature_version=(3, 10))
+        ast.parse(pqsign.SHAPE_PY, feature_version=(3, 10))
+        found = self.patterns(source, 'pqsign.py') + self.patterns(pqsign.SHAPE_PY, 'SHAPE_PY')
+        self.assertGreater(len(found), 10)
+        for where, pattern, flags in found:
+            with self.subTest(where):
+                self.assertEqual(self.newer(pattern, flags), [], pattern)
 
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')

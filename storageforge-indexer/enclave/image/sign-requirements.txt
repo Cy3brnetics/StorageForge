@@ -1,7 +1,11 @@
 # The packages the enclave job's signing step imports beside the release key files: cryptography (ML-DSA-87) and its dependencies,
 # at the versions and hashes of docker/requirements.lock. Besides the interpreter's standard library and storageforge_index.pqsign
-# from the checkout, these three are the only packages the step's Python imports. CI installs them with pip install --require-hashes
-# --only-binary=:all:, as wheels at the lock's hashes, so no floating dependency and no sdist's build code runs beside the key files.
+# from the checkout, these three are the only packages the step's Python imports. CI installs them into a virtualenv it makes new in
+# the job's own temp folder each run, with pip install --require-hashes --only-binary=:all:, as wheels at the lock's hashes: nothing is
+# installed there before, so pip checks the hash of every one (it takes a package already installed as it is), and nothing an earlier
+# run left in the interpreter's site-packages is imported. So no floating dependency and no sdist's build code runs beside the key
+# files. These pins do not cover the interpreter: it and its standard library come from the runner's tool cache, which on a runner
+# that persists (Forgejo's docker:host) carries over from run to run.
 # After the lock is made again (docs/operations.md, "Updating dependencies"), copy these three entries from it:
 # tests/test_wave_sigsmall.py checks they match.
 cffi==2.1.1 ; platform_python_implementation != 'PyPy' \
