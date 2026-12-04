@@ -57,7 +57,8 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'toolbox_installs', 'toolbox_overrides', # which tools were staged where, from which entry, and each host's overrides
              'toolbox_bundles', 'toolbox_profiles', 'toolbox_host_roles',  # user bundles, host role defaults and per-host exclusions
              'cloudinit_templates', 'cloudinit_template_versions',         # cloud-init templates and every version, which saved plans pin
-             'pq_verifiers')                         # which ML-DSA key each host's verifier pinned: lost, its deploys and agent requests would be refused
+             'pq_verifiers',                         # which ML-DSA key each host's verifier pinned: lost, its deploys and agent requests would be refused
+             'pq_allowances')                        # the classical key exchange each installed script allows: lost, a stale one would go unseen
 # Left out of essentials: a rescan or the next deploy rebuilds these, they are history, or they are sessions.
 # Every table is in exactly one of the two lists (tests/test_consistency.py).
 REBUILDABLE = ('host_kex', 'network_scans', 'network_scan_hosts', 'traffic_samples', 'mounts', 'scans', 'directories', 'file_records', 'file_fts', 'file_changes', 'scan_denied', 'scan_jobs',

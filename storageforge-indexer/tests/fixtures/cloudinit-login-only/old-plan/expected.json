@@ -24,7 +24,7 @@
   {
    "type": "archive",
    "plan_hash": "1a70c9069c1707d7",
-   "run": "run 1 nas archive 'Compress /srv/data \u2192 /srv/data (zstd-ultra, via pc)' /srv/data /srv/data zstd-ultra 1 1 pc scan@pc 22"
+   "run": "run 1 nas archive 'Compress /srv/data \u2192 /srv/data (zstd-ultra, via pc)' /srv/data /srv/data zstd-ultra 1 1 pc scan@pc 22 strict"
   },
   {
    "type": "archive-extract",
