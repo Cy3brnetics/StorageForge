@@ -447,6 +447,24 @@ class SidecarUpstream(unittest.TestCase):
             self.assertNotIn('tailscaled', log, 'nothing started')
             self.assertNotIn('tskey', r.stdout + r.stderr)
 
+    def test_a_port_written_another_way_is_still_the_port(self):
+        """Go reads 08443 as 8443, and a query or fragment after the port is not part of it."""
+        for upstream in ('https+insecure://proxy:08443', 'https+insecure://10.42.0.3:08443', 'https+insecure://10.42.0.3:8443?x=1',
+                         'https+insecure://10.42.0.3:8443#x', 'https+insecure://[fd00::5]:0008443?x'):
+            r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM=upstream)
+            self.assertEqual(r.returncode, 2, upstream + r.stdout)
+            self.assertIn('https+insecure://proxy:8444', r.stdout, upstream)
+            self.assertNotIn('tailscaled', log)
+        r, _ = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://10.42.0.3:09443', STORAGEFORGE_HTTPS_PORT='9443')
+        self.assertEqual(r.returncode, 2, r.stdout)
+        for bad in ('https+insecure://10.42.0.3:84x3', 'https+insecure://10.42.0.3:+8443', 'https+insecure://10.42.0.3: 8443'):
+            r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM=bad)
+            self.assertEqual(r.returncode, 2, bad + r.stdout)
+            self.assertIn('not an address to serve', r.stdout, bad)
+            self.assertNotIn('tailscaled', log)
+        r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://proxy:08444?x')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_the_port_the_proxy_is_published_on_is_refused_on_any_address_but_proxy(self):
         r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://10.42.0.3', STORAGEFORGE_HTTPS_PORT='443')
         self.assertEqual(r.returncode, 2, r.stdout)

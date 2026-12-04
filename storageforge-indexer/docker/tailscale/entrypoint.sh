@@ -40,17 +40,22 @@ case $UPSTREAM in https+insecure://?*|https://?*|http://?*) ;; *) say "not an ad
 # .env may still hold one. The app's own check (a request from this container's address reads relayed) cannot see the route through
 # a published port, which shows the Docker gateway instead, so this is the guard there. The one exception: with
 # STORAGEFORGE_PROXY_TLS_HEADERS off the app believes no group at all, and tailnet sessions read "not known" anyway.
+# The port as Go's URL parser and dialer read it: the authority ends at '/', '?' or '#', and 08443 is 8443.
 rest=${UPSTREAM#*://}
-hostport=${rest%%/*}
+hostport=${rest%%[/?#]*}
+hostport=${hostport##*@}
 case $hostport in
   *\]|*\]:) uhost=${hostport%:}; uport='' ;;
   *:*) uhost=${hostport%:*}; uport=${hostport##*:} ;;
   *) uhost=$hostport; uport='' ;;
 esac
+case $uport in *[!0-9]*) say "not an address to serve: $UPSTREAM (its port is not a number)"; exit 2 ;; esac
 if [ -z "$uport" ]; then
   case $UPSTREAM in http://*) uport=80 ;; *) uport=443 ;; esac
 fi
-published=${STORAGEFORGE_HTTPS_PORT:-8443}
+number() { n=$1; while [ "${#n}" -gt 1 ] && [ "${n#0}" != "$n" ]; do n=${n#0}; done; printf '%s' "$n"; }
+uport=$(number "$uport")
+published=$(number "${STORAGEFORGE_HTTPS_PORT:-8443}")
 if [ "$uport" = 8443 ] || { [ "$uhost" != proxy ] && [ "$uport" = "$published" ]; }; then
   case $(printf '%s' "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}" | tr '[:upper:]' '[:lower:]') in
     1|true|yes)
