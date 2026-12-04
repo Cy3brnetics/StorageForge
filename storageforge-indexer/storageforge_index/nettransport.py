@@ -540,7 +540,9 @@ class DirectTransport(Transport):
 
     def __post_init__(self):
         super().__post_init__()
-        self._command_file = None       # the ssh_config file that holds the command run() is sending, while it runs
+        # the ssh_config file that holds the command run() is sending, while it runs: one per thread, so two runs at once on this
+        # transport each send their own line, and neither removes the file the other's ssh has yet to read
+        self._running = threading.local()
         if self.legacy:
             self.extra_opts = [*self.extra_opts, *legacy_options()]
             self.kex_extra = LEGACY_KEX
@@ -573,11 +575,12 @@ class DirectTransport(Transport):
         if self.posix:
             return argv
         argv = argv[:-1]
-        if self._command_file:
+        command_file = getattr(self._running, 'command_file', None)
+        if command_file:
             if self.isolated:
-                argv[argv.index('-F') + 1] = self._command_file
+                argv[argv.index('-F') + 1] = command_file
             else:
-                argv[1:1] = ['-F', self._command_file]
+                argv[1:1] = ['-F', command_file]
         return argv
 
     def run(self, script: str, timeout: int = 120) -> str:
@@ -591,10 +594,10 @@ class DirectTransport(Transport):
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
                 # ssh keeps the first value it reads of each option, so a user's own files, read only when not isolated, come after
                 f.write(f'RemoteCommand {line}\n' + ('' if self.isolated else 'Include ~/.ssh/config\nInclude /etc/ssh/ssh_config\n'))
-            self._command_file = path
+            self._running.command_file = path
             return super().run(script, timeout=timeout)
         finally:
-            self._command_file = None
+            self._running.command_file = None
             shutil.rmtree(folder, ignore_errors=True)
 
     def stream(self, script: str, stdin: bool = False):

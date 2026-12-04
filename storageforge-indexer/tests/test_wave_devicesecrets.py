@@ -197,6 +197,46 @@ class DeviceApply(test_secretstore.Db):
         self.assert_off_every_command_line(sent)
 
 
+class OneTransportTwoThreads(unittest.TestCase):
+    """Two commands run at once on one DirectTransport each send their own line: the ssh_config file a run writes is that run's,
+    not something the transport holds between calls, so neither run sends the other's line, or finds its file gone."""
+
+    def test_each_run_sends_its_own_line(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / 'ssh').write_text(STUB.replace('@PY@', sys.executable))
+        (tmp / 'ssh').chmod(0o755)
+        with mock.patch.dict(os.environ, {'PATH': f'{tmp}{os.pathsep}{os.environ["PATH"]}'}):
+            t = nettransport.DirectTransport(host='10.77.0.30', user='admin', isolated=True, kex=['-o', 'KexAlgorithms=mlkem768x25519-sha256'])
+            self.addCleanup(t.close)
+            # both runs have written their files before either builds its command line: the order in which a race would mix them up
+            both = threading.Barrier(2, timeout=10)
+            real = nettransport.Transport.argv
+
+            def argv(self, script):
+                both.wait()
+                return real(self, script)
+            lines = [f'/interface wireguard peers set [find comment=p{i}] preshared-key={wg_key()}' for i in range(2)]
+            errors = []
+
+            def go(line):
+                try:
+                    t.run(line, timeout=20)
+                except Exception as exc:          # noqa: BLE001 - written down for the assertion below
+                    errors.append(exc)
+            with mock.patch.object(nettransport.Transport, 'argv', argv):
+                threads = [threading.Thread(target=go, args=(x,)) for x in lines]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(30)
+        self.assertEqual(errors, [])
+        sent = [json.loads(x) for x in (tmp / 'log').read_text().splitlines()]
+        got = sorted(r['config'].splitlines()[0].removeprefix('RemoteCommand ') for r in sent if 'config' in r)
+        self.assertEqual(got, sorted(lines), 'each line went once, in a file of its own')
+        self.assertEqual(len({r['config_path'] for r in sent}), 2)
+
+
 FORCE = r"""#!/bin/sh
 printf '%s\0' "$SSH_ORIGINAL_COMMAND" >> @LOG@
 case $SSH_ORIGINAL_COMMAND in
