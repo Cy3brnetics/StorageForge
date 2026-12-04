@@ -1118,7 +1118,7 @@ class ServerTests(DBCase):
             for bad in ({'host': '-oProxyCommand=sh'}, {'user': '-l'}, {'port': 70000}, {'key': 'missing'}):
                 self.assertEqual(self.client.post('/api/keys/install', json=body | bad).status_code, 400, bad)
             calls = []
-            def fake_install(public, host, user, password, port):
+            def fake_install(public, host, user, password, port, subject=None):      # subject: the host it is, when known (pqpolicy)
                 calls.append((public, host, user, password, port))
                 return {'host': host, 'user': user, 'port': port, 'keys_added': 1}
             works, probes = iter([False, True, True]), []

@@ -2,6 +2,9 @@
 # nothing else: no shells, no outbound forwarding, no passwords. What each key may listen on is in its authorized_keys
 # line (remotes.py), so GatewayPorts clientspecified lets a key bind its own 127.77.x.y and no other.
 Port 2222
+# Both ends are StorageForge's, so post-quantum key exchange only, in pqpolicy.PQ_KEX's order and with no exception: a node
+# whose OpenSSH offers none of these is refused, and the remote nodes page says to reinstall it.
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,mlkem768nistp256-sha256
 HostKey /var/lib/sf-tunnel/ssh_host_ed25519_key
 PidFile none
 AuthorizedKeysFile /run/sf-tunnel-keys/authorized_keys

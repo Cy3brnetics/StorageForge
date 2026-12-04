@@ -285,18 +285,28 @@ def _ssh(conn) -> list[dict]:
     mine = o['controller']['pq']
     if mine:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', ', '.join(mine), 'hybrid', 'The key exchange the ssh StorageForge starts here knows.'))
+    elif why := o['controller'].get('error'):
+        out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'could not run ssh -Q kex', 'needs-action',
+                       f'StorageForge could not run `ssh -Q kex` here ({why}), so it cannot tell which key exchange its OpenSSH offers: no SSH '
+                       'connection is made until it can, and it is asked again in a few seconds.',
+                       'Check that the OpenSSH client here runs (`ssh -Q kex`), as the user StorageForge runs as.'))
     else:
         out.append(row('ssh-kex-controller', 'SSH', 'This controller\'s ssh', 'no post-quantum key exchange', 'needs-action',
                        'The ssh here knows no post-quantum key exchange, so under the strict policy it reaches nothing.',
                        'Upgrade OpenSSH here: StorageForge ' + pqpolicy.CONTROLLER_REMEDY + '.'))
+    out.extend(_remote_tunnel(conn))
     for ex in o['exceptions']:
         if ex['expired']:
             continue
-        who = 'host' if ex['subject_type'] == 'host' else 'device'
-        out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH', f'{who} {ex["subject"]}: key exchange exception',
+        who = ex['subject_type']
+        shared = (f' Its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that runs on a host and '
+                  'reaches that address stays post-quantum only.' if ex.get('shared_with') else '')
+        out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
+                       f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
                        'classical after post-quantum', 'classical-exception',
-                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}',
-                       **{who: ex['subject']}))
+                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
+                       + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
+                       **({who: ex['subject']} if who in ('host', 'device') else {})))
     remedy = pqpolicy.REMEDY
     for st in o['subjects']:
         t, name = st['subject_type'], st['subject']
@@ -335,6 +345,23 @@ def _ssh(conn) -> list[dict]:
     ca = 'a CA key' if _scalar(conn, 'SELECT 1 FROM ssh_keys WHERE name = :n', {'n': CA_KEY}) else 'no CA key yet'
     out.append(row('ssh-ca', 'SSH', 'SSH certificate authority', 'Ed25519 (storageforge-ssh-ca)', 'classical-no-pq',
                    f'{ca}; valid certificates: {_plural({k + " certificate(s)": n for k, n in certs.items()})}. {no_pq}'))
+    return out
+
+
+def _remote_tunnel(conn) -> list[dict]:
+    """The remote nodes' tunnel: its sshd takes post-quantum key exchange only, and a node installed before that is listed."""
+    from . import pqpolicy, remotes
+    try:
+        nodes = conn.dicts('SELECT node_id AS id, name, expires_at, adopted_at, script_version FROM remote_nodes WHERE revoked_at IS NULL ORDER BY node_id')
+    except Exception:
+        nodes = []
+    old = [(n, why) for n in nodes if (why := remotes.reinstall(n))]
+    out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid',
+               f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
+               f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')]
+    for n, why in old:
+        out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
+                       'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
     return out
 
 

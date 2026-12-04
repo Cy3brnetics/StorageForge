@@ -369,36 +369,48 @@ class ControllerSites(Db):
 
 
 class SiteGuard(unittest.TestCase):
-    """Every place in storageforge_index that starts ssh, scp, sftp, sshfs or ssh-copy-id, in Python argv or in generated bash, is one of
-    these, each with how it takes the policy. A new site fails here until it takes the policy and is added."""
-    FOUND = re.compile(r"""\[\s*['"](ssh|scp|sftp|sshfs|ssh-copy-id)['"]\s*(,|\]\s*\+)"""
-                       r"""|(?<![\w./-])(ssh|scp|sshfs|ssh-copy-id)\s+(-[a-zA-Z]|"\$|\$\w|\$\{|\$\()"""
+    """Every place in storageforge_index (every module, subpackages too) that starts ssh, scp, sftp, sshfs, ssh-copy-id or ssh-keyscan,
+    in Python argv or in generated bash, is one of these, each with how it takes the policy. A new site fails here until it takes the
+    policy and is added. Each occurrence on a line is matched on its own: a covered ssh does not cover another one beside it."""
+    BIN = r'(ssh|scp|sftp|sshfs|ssh-copy-id|ssh-keyscan)'
+    FOUND = re.compile(rf"""(?<![\w\])])\[\s*['"]{BIN}['"]\s*[,\]]"""                    # a list that starts with it: ['ssh', ...], ['ssh'] + ...
+                       rf"""|(?:^\s*|[(,]\s*)['"]{BIN}['"]\s*,\s*f?['"]-"""            # a tuple, a later element, or a list's own line, then an option
+                       rf"""|which\(\s*['"]{BIN}['"]"""                                # shutil.which('ssh')
+                       rf"""|(?<![\w./-]){BIN}\s+(-[a-zA-Z]|"\$|\$\w|\$\{{|\$\(|[\w.-]+@)"""   # bash: ssh -o, ssh "$x", ssh $x, ssh user@host
+                       r"""|-e\s+["']?ssh\b|GIT_SSH_COMMAND=["']?ssh\b"""             # rsync -e ssh, git's ssh
                        r"""|command -v ssh\)|/usr/bin/sshfs\s""")
     COVERED = {
-        'access.py': [r"\['ssh', .*\*pqpolicy\.kex_args\(conn, host, port\)"],
+        'access.py': [r"\['ssh', .*\*kex, "],                                                  # kex = pqpolicy.kex_args(conn, host, port, ...)
+        'apidockhand.py': [r"'seen_by': \['ssh'\]"], 'apitruenas.py': [r"else \['ssh'\]"],      # a label: what the scan saw
+        'apiviews.py': [r"'seen_by': \['ssh'\]"], 'apixo.py': [r"'seen_by': \['ssh'\]"],
         'backuptools.py': [r"\['ssh'\] \+ \(\[word\(job\.get\('repo_kex'\)",                   # the Python mirror of BK_SSH
                            r"\['sftp', '--path=/'",                                             # Kopia: its ssh program (below) adds BK_KEX
                            r'rclone\.program=ssh -o "rclone\.args=\$\{BK_SSH\[\*\]:1\}',
                            r'exec ssh "\$\{w\[@\]\}"'],                                         # w starts with BK_KEX
-        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)"],                           # help text
+        'cli.py': [r"help='(extra ssh -o option|an ssh -o option)", r'pipe it to: ssh admin@host',     # help text
+                   r'could not run ssh -Q kex'],                                               # a message: ssh -Q kex failed
+        'cryptoinventory.py': [r'ssh -Q kex'],                                                  # its row says ssh -Q kex failed
         'console.py': [r"\['ssh', '-F', '/dev/null', '-tt', '-p', str\(port\), \*kex"],
         'deploy.py': [r'ssh -V'],                                                               # the version, no connection
         'hostkeys.py': [r"\['ssh', .*\*kex"],
         'jobs.py': [r'ssh -G'],                                                                 # reads ssh's config, connects nowhere
         'jobscript.py': [r'"\$\{SSHO\[@\]\}"', r'\$\{SSHO\[\*\]\}', r'"\$\{COMP_SSHO\[@\]\}"',  # both start with kex_for's word
-                         r'"\$\(command -v ssh\)" "\$\{SSHO\[\*\]\}"'],
-        'keyinstall.py': [r"\['ssh-copy-id', .*\*kex", r'# ssh-copy-id -f appends'],
+                         r'"\$\(command -v ssh\)" "\$\{SSHO\[\*\]\}"', r'-e "ssh \$\{SSHO\[\*\]\}"',
+                         r'GIT_SSH_COMMAND="ssh \$\{SSHO\[\*\]\}"'],
+        'keyinstall.py': [r"\['ssh-copy-id', .*\*kex", r'# ssh-copy-id -f appends', r"if not shutil\.which\('ssh-copy-id'\)"],   # is it there
         'moves.py': [r'ssh "\$kex"', r'"ssh \$kex ', r'ssh-copy-id \$\{S_SRC_LOGIN', r'sudo ssh-copy-id',      # advice to a person
                      r'"\$\(command -v ssh\)" "\$\{kex:\+\$kex \}"'],
         'nettransport.py': [r"\['ssh', '-Q', kind\]", r'"""ssh -o values', r'"""ssh -tt, for a device',
-                            r"argv = \['ssh', '-F', '/dev/null', '-tt'"],                       # argv\[1:1\] = kex, from pqpolicy.kex_args
+                            r"argv = \['ssh', '-F', '/dev/null', '-tt'",                        # argv\[1:1\] = kex, from pqpolicy.kex_args
+                            r'with no terminal: ssh admin@router'],                            # a docstring's example of a device command
         'overlaykeys.py': [r"\['ssh', \*pqpolicy\.kex_args"],
         'pqpolicy.py': [r'ssh -Q kex', r'ssh -V'],
         'preflight.py': [r'ssh -V', r"\['ssh', .*\*kex"],
         'receiving.py': [r'btrfs send \| ssh -i <key>'],                                        # the module's docstring
         'remote.py': [r"return \['ssh', '-p', str\(self\.port\)", r'ssh -V'],                    # argv() adds kex_opts(); close() is -O exit
-        'remotes.py': [r'exec \$\(command -v ssh\) .* \$KEX ', r'command -v ssh >/dev/null && ok'],
+        'remotes.py': [r'exec \$\(command -v ssh\) .* \$KEX ', r'ok "ssh client: \$\(command -v ssh\)"'],
         'runner.py': [r'ssh -o IdentityAgent=<sock>'],                                          # docstring
+        'sfagent.py': [r'──ssh storageforge-agentctl@host──►'],                               # the module docstring's picture
         'scriptkit.py': [r'ssh "\$kex"', r'ssh -o ControlPath="\$CTL/s" -O exit', r'ssh "\$\{SSHO\[@\]\}"', r'scp -q "\$KEX"'],
         'share_sftp.py': [r'# mount.s own \(sshfs -F\)', r'/usr/bin/sshfs -f -F \$dir/'],
         'steps_archive.py': [r'ssh "\$kex"'],
@@ -407,22 +419,44 @@ class SiteGuard(unittest.TestCase):
         'tbadapters.py': [r"f'ssh -L "], 'toolbox.py': [r'\(ssh -L '],                         # text shown to a person
     }
 
-    def test_every_ssh_site_takes_the_policy(self):
+    def scan(self, sources) -> tuple[list, dict]:
+        """(stray sites, the covered patterns seen per file) for (name, text) pairs."""
         seen = {f: set() for f in self.COVERED}
         stray = []
-        for path in sorted(PKG.glob('*.py')):
-            for n, line in enumerate(path.read_text().splitlines(), 1):
-                if not self.FOUND.search(line):
-                    continue
-                pats = self.COVERED.get(path.name, [])
-                hit = [p for p in pats if re.search(p, line)]
-                if hit:
-                    seen[path.name].update(hit)
-                else:
-                    stray.append(f'{path.name}:{n}: {line.strip()[:160]}')
+        for name, text in sources:
+            pats = self.COVERED.get(name, [])
+            for n, line in enumerate(text.splitlines(), 1):
+                for m in self.FOUND.finditer(line):
+                    # covered only by a pattern whose match takes in this occurrence
+                    hit = [p for p in pats if any(x.start() < m.end() and m.start() < x.end() for x in re.finditer(p, line))]
+                    if hit:
+                        seen[name].update(hit)
+                    else:
+                        stray.append(f'{name}:{n}: {m.group(0)!r} in {line.strip()[:160]}')
+        return stray, seen
+
+    def test_every_ssh_site_takes_the_policy(self):
+        stray, seen = self.scan((path.relative_to(PKG).as_posix(), path.read_text()) for path in sorted(PKG.rglob('*.py')))
         self.assertEqual(stray, [], 'an ssh site the policy (pqpolicy) does not cover: give it kex_args or sf_kex_opt, then list it here')
         unused = [f'{f}: {p}' for f, ps in self.COVERED.items() for p in ps if p not in seen[f]]
         self.assertEqual(unused, [], 'a covered site that is no longer there: take it off the list')
+
+    def test_the_ways_of_starting_ssh_it_finds(self):
+        # ssh-10: each of these starts ssh (or names it to start), and none takes the policy
+        for line in ("argv = ['ssh']", "argv = ('ssh', '-p', str(port), host)", "    'ssh', '-p', str(port), host]", "cmd = ['sudo', 'ssh', '-T', h]",
+                     "exe = shutil.which('ssh')", "found = shutil.which('ssh-keyscan')", 'rsync -a -e ssh src/ "$H:dst/"', "rsync -e 'ssh -i k' a b",
+                     'GIT_SSH_COMMAND=ssh git fetch', 'sftp -b - "$H"', 'ssh-keyscan -p 22 "$H"', 'ssh root@$HOST true', "['scp', '-q', a, b]"):
+            with self.subTest(line=line):
+                stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
+                self.assertEqual(len(stray), 2, stray)
+        # a covered ssh covers itself, not another one beside it on the line
+        stray, _ = self.scan([('moves.py', 'ssh "$kex" -p 22 a; ssh -o BatchMode=yes b')])
+        self.assertEqual(stray, ["moves.py:1: 'ssh -o' in ssh \"$kex\" -p 22 a; ssh -o BatchMode=yes b"])
+        self.assertEqual(self.scan([('moves.py', 'ssh "$kex" -p 22 a')])[0], [])
+        # and what only names it is not a site
+        for line in ("return saved['ssh']", "kind in ('ssh', 'serial')", "'ssh': ssh_status", 'echo "use ssh to log in"'):
+            with self.subTest(line=line):
+                self.assertEqual(self.scan([('new.py', line)])[0], [])
 
 
 # ── pqssh-sites: scripts that run on a host ──────────────────────────
@@ -620,7 +654,9 @@ class Refusals(Db):
         msg = pqpolicy.note_refusal(REFUSAL.format(addr='10.0.0.6'), '10.0.0.6', 22, self.conn)
         self.assertEqual(msg, '10.0.0.6 offers no post-quantum key exchange (offer: curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,'
                               'diffie-hellman-group14-sha256). Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, '
-                              '9.9+ mlkem768x25519; on RHEL 9 the ssh-pq-kex step can enable sntrup761), or grant an exception for it.')
+                              '9.9+ mlkem768x25519), or grant an exception for it (by its address, for a host not scanned yet). On RHEL 9 '
+                              'the ssh-pq-kex step can enable sntrup761: grant a temporary exception first so the step can reach it, and '
+                              'remove it once the step has run.')
         row, = pqpolicy.offers(self.conn, 'host', 'old')
         self.assertEqual((row['source'], row['classical'][:2], row['pq']), ('ssh', ['curve25519-sha256', 'curve25519-sha256@libssh.org'], []))
         self.assertEqual(pqpolicy.subject_state(self.conn, 'host', 'old')['status'], 'refused')
@@ -832,6 +868,39 @@ class SshdStep(unittest.TestCase):
         code, out = self.step(state='absent')
         self.assertIn('ok: sshd has no key exchange setting from StorageForge', out)
 
+    def test_a_drop_in_without_its_before_line_is_worked_out_again(self):
+        # bash-5: a hand-made drop-in (or one an earlier version marked "before: none") does not say what sshd offered before it
+        self.start()
+        before = self.effective()
+        want = self.pq + [k for k in before.split(',') if k not in pqpolicy.PQ_KEX and k not in self.pq]
+        for header in ('', '# before: none\n'):
+            with self.subTest(header=header):
+                self.dropin.write_text(f'{header}KexAlgorithms {",".join(self.pq)}\n')
+                for _ in range(2):
+                    code, out = self.step(mode='pq-first')
+                    self.assertEqual((code, self.effective()), (0, ','.join(want)), out)
+                    self.assertIn(f'ok: sshd offers pq-first key exchange: {",".join(want)}', out)
+                    self.assertIn(f'# before: {before}\n', self.dropin.read_text())
+                    self.assertNotIn('none', self.dropin.read_text())
+        # pq-only from such a drop-in records the list too, so a later pq-first has it
+        self.dropin.write_text(f'KexAlgorithms {",".join(self.pq)}\n')
+        code, out = self.step()
+        self.assertEqual((code, self.effective()), (0, ','.join(self.pq)), out)
+        self.assertIn(f'# before: {before}\n', self.dropin.read_text())
+        # where sshd -T cannot answer without it, pq-first refuses and changes nothing
+        self.dropin.write_text(f'KexAlgorithms {",".join(self.pq)}\n')
+        wrapper = (self.bin / 'sshd').read_text()
+        (self.bin / 'sshd').write_text(wrapper.replace('exec ', 'if [[ " $* " == *" -T -f "* ]]; then exit 255; fi\nexec ', 1))
+        code, out = self.step(mode='pq-first')
+        self.assertEqual(code, 1, out)
+        self.assertIn('does not say what sshd offered before it, and sshd -T without it gives nothing', out)
+        self.assertEqual(self.dropin.read_text(), f'KexAlgorithms {",".join(self.pq)}\n')
+        # a before line naming something this OpenSSH does not know never reaches KexAlgorithms
+        (self.bin / 'sshd').write_text(wrapper)
+        self.dropin.write_text(f'# before: curve25519-sha256,bogus-kex@example.com\nKexAlgorithms {",".join(self.pq)}\n')
+        code, out = self.step(mode='pq-first')
+        self.assertEqual((code, self.effective()), (0, ','.join(self.pq + ['curve25519-sha256'])), out)
+
     def test_an_sshd_config_without_the_include_gets_one_at_the_top(self):
         self.start(include=False)
         rest = self.d.config.read_text()
@@ -998,9 +1067,16 @@ class Routes(Base):
         self.assertIn({'subject': 'nas', 'status': 'pq'}, [{k: x[k] for k in ('subject', 'status')} for x in overview['subjects']])
         self.conn.execute("UPDATE hosts SET ssh_host = '127.0.0.1', ssh_port = :p WHERE hostname = 'nas'", {'p': free_port()})
         self.conn.execute("UPDATE network_devices SET address = '127.0.0.1', port = :p", {'p': free_port()})
-        r = self.client.post('/api/crypto/ssh/probe', json={'all': True})
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(sorted(x['subject'] for x in r.get_json()['results']), ['nas', 'sw'])
+        r = self.client.post('/api/crypto/ssh/probe', json={'all': True})      # in the background now (fixsshpolicy, web-3)
+        self.assertEqual(r.status_code, 202)
+        for _ in range(100):
+            p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+            if not p['running']:
+                break
+            time.sleep(0.1)
+        self.assertEqual((p['count'], p['done'], p['errors']), (2, 2, 2))
+        rows = {(x['subject'], x['port']) for x in pqpolicy.offers(self.conn)}
+        self.assertTrue({'nas', 'sw'} <= {n for n, _ in rows}, rows)
 
     def test_who_may_do_what(self):
         users.create(self.conn, 'viewer1', PW, 'viewer')

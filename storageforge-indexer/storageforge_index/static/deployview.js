@@ -346,6 +346,7 @@ function remoteNodesCard() {
       if (!r.tunnel) { list.replaceChildren(text('p', 'The tunnel is not running. Start the stack with docker-compose.remote.yml as well: see docs/remote-nodes.md.', 'muted small')); return; }
       list.replaceChildren(...r.nodes.map((n) => el('div', { class: 'row wrap' }, text('span', n.state, `pill ${n.state === 'ready' ? 'ok' : n.state === 'expired' ? 'failed' : 'unknown'}`), el('b', {}, n.name),
         text('span', [n.host, n.address, n.expires_at ? `key expires ${when(n.expires_at)}` : ''].filter(Boolean).join(' · '), 'muted small'),
+        n.reinstall ? text('span', n.reinstall, 'st-failed small') : '',
         n.online && n.state !== 'ready' || n.state === 'connected' ? button('Adopt', async () => {
           try { const out = await (await postJSON(`/api/remote/nodes/${n.id}/adopt`, {})).json(); toast(out.state === 'scanning' ? 'Scanning it: press Adopt again when the scan is done' : `${n.name}: ${out.state}`); refresh(); } catch (err) { notify(err.message, 'error'); }
         }, 'btn sm') : '',

@@ -1644,8 +1644,7 @@ def ssh_pq_kex(conn: Conn, host: str) -> tuple[str, str]:
     """The ssh_pq_kex check, from what the host's sshd offered when it was last probed (pqpolicy.probe, which never logs in): fail when
     it offers no post-quantum key exchange, or, under the strict policy, still offers classical too. The fix is the ssh-pq-kex step."""
     from . import pqpolicy
-    rows = pqpolicy.offers(conn, 'host', host)
-    r = rows[0] if rows else None
+    r = pqpolicy.current_offer(conn, 'host', host)
     if not r or not (r['pq'] or r['classical']):
         return 'unknown', (f'the last probe failed: {r["error"]}' if r and r.get('error') else 'not probed yet: Check now on the host page, or storageforge-index crypto probe')
     if not r['pq']:

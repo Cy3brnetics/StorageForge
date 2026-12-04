@@ -252,7 +252,8 @@ def session(db, conn, host: str):
             raise SessionError(f'no vault key is bound to {host} for deploy ({e}): bind one to root, or to an account that may run sudo '
                                'without a password, under Keys') from None
         with ephemeral_agent(v.decrypt_key(b.key_id, 'deploy')) as sock:
-            t = Transport(host=addr, user=b.user, port=b.port or 22, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True)
+            t = Transport(host=addr, user=b.user, port=b.port or 22, agent_sock=sock, known_hosts=str(known_hosts_path()), isolated=True, strict=True,
+                          subject_type='host', subject=host)
             command = 'bash -s' if b.user == 'root' else 'sudo -n bash -s'
 
             def send(text: str) -> tuple[int, str]:
@@ -263,7 +264,12 @@ def session(db, conn, host: str):
                     proc.kill()
                     got, _ = proc.communicate()
                     return 1, got.decode('utf-8', 'replace')[-MAX_OUTPUT:] + f'  conflict  no answer from {host} in {TIMEOUT} s\n'
-                return proc.returncode, got.decode('utf-8', 'replace')[-MAX_OUTPUT:]
+                said = got.decode('utf-8', 'replace')
+                if proc.returncode == 255:          # ssh itself failed: a key exchange refusal says what to do, and its offer is recorded
+                    from . import pqpolicy
+                    if why := pqpolicy.note_refusal(said, addr, b.port or 22, subject_type='host', subject=host):
+                        return 255, said[-MAX_OUTPUT:] + f'  conflict  {why}\n'
+                return proc.returncode, said[-MAX_OUTPUT:]
             try:
                 yield send, b
             finally:

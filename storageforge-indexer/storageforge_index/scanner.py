@@ -435,6 +435,15 @@ def scan_host(db: Database, t: Transport, opts: ScanOptions, log=log_err) -> dic
             return None
 
         host_id = db.upsert_host(conn, inv, t, t.host_keys())   # refuses a machine claiming another host's name
+        kex_moved = None
+        if not t.local:                                # an exception granted to its address before it was known becomes the host's
+            try:
+                from .pqpolicy import adopt_address
+                if kex_moved := adopt_address(conn, inv.hostname, t.host):
+                    log(f'  key exchange exception for {kex_moved["address"]} ' + ('dropped: the host has its own' if kex_moved['kept_own'] else
+                        f'is now {inv.hostname}\'s (granted by {kex_moved["granted_by"]}: {kex_moved["reason"]})'))
+            except Exception as exc:
+                log(f'  key exchange exception: {exc}')
         if not t.local:                                # what its SSH server offers for key exchange, without logging in (pqpolicy)
             try:
                 from .pqpolicy import probe_subject
@@ -612,6 +621,6 @@ def scan_host(db: Database, t: Transport, opts: ScanOptions, log=log_err) -> dic
             log(f'  payloads: {signed["state"]} ({signed["signed"]} signed, {signed["unsigned"]} not)'
                 + (f'; {"; ".join(signed["reasons"])}' if signed['reasons'] else ''))
         return {'scan_id': scan_id, 'host': inv.hostname, 'host_id': host_id, 'status': status, **tot, 'signed': signed,
-                'checksummed': bool(opts.checksum)}
+                'checksummed': bool(opts.checksum), 'kex_exception_moved': kex_moved}
     finally:
         conn.close()

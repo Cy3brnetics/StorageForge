@@ -1,32 +1,65 @@
 """Web routes: post-quantum SSH key exchange (pqpolicy.py). Reading the policy, the exceptions and what each host offers takes security.view;
-one host's or device's line takes hosts.view or devices.view, as its page does. Changing the policy and granting or removing an exception
+the hosts in it are shown only to those who also hold hosts.view, and the devices (and addresses probed before they were anything) only to
+those who hold devices.view, as one host's or device's line takes hosts.view or devices.view, as its page does. Changing the policy and granting or removing an exception
 take settings.manage, a fresh password and, for those who enrolled one, a touch on a hardware key, and each is in the audit log with its
-reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. The crypto inventory
+reason. Check now opens a TCP connection to the host's SSH port and reads its key exchange offer: it never logs in. Check all runs in the
+background, PROBE_ALL_POOL at a time and one at a time per server, and the page reads its progress and results from GET /api/crypto/ssh. The crypto inventory
 (cryptoinventory.py) takes security.view, as the policy does: it reads what is recorded and opens no connection to a host."""
 from __future__ import annotations
 
-from flask import jsonify, request
-from flask_login import login_required
+import threading
+import time
 
-from . import cryptoinventory, pqpolicy, pqtls
+from flask import jsonify, request
+from flask_login import current_user, login_required
+
+from . import cryptoinventory, errlog, pqpolicy, pqtls
 
 MAX_PROBE_ALL = 500
+PROBE_ALL_POOL = 8              # probes at once
+PROBE_ALL_RETRY = 30            # seconds a second Check all is told to wait
+
+
+def visible(o: dict, perms) -> dict:
+    """The overview as an account may see it: hosts with hosts.view, devices (and probed addresses) with devices.view."""
+    hide = {t for t, perm in (('host', 'hosts.view'), ('address', 'hosts.view'), ('device', 'devices.view')) if perm not in perms}
+    if not hide:
+        return o
+
+    def names(labels):
+        return [x for x in labels or [] if x.split(' ', 1)[0] not in hide]
+    o = dict(o)
+    o['subjects'] = [x | {'shared': names(x.get('shared')), 'shared_with': names(x.get('shared_with'))}
+                     for x in o['subjects'] if x['subject_type'] not in hide]
+    o['exceptions'] = [x | {'shared_with': names(x.get('shared_with'))} for x in o['exceptions'] if x['subject_type'] not in hide]
+    if 'device' in hide:
+        o['unmatched'] = []
+    return o
 
 
 def register(web, ctx):
     core, conn, actor, json_body, password_confirmed, need = ctx.core, ctx.conn, ctx.actor, ctx.json_body, ctx.password_confirmed, ctx.need
     step_up = ctx.step_up
+    probe_all = {'lock': threading.Lock(), 'state': None}          # this server's Check all: one at a time
 
     def subject_type(value) -> str:
         t = str(value or 'host')
         if t not in pqpolicy.SUBJECT_TYPES:
-            raise ValueError('type is host or device')
+            raise ValueError('type is host or device, or address for a host not scanned yet')
+        return t
+
+    def probe_type(value) -> str:
+        # Check now reaches a machine StorageForge knows, where it reaches it: an address a caller names is never connected to
+        t = str(value or 'host')
+        if t not in ('host', 'device'):
+            raise ValueError('Check now is for a known host or device')
         return t
 
     @web.get('/api/crypto/ssh')
     @login_required
     def api_crypto_ssh():
-        return jsonify(pqpolicy.overview(conn()))
+        o = visible(pqpolicy.overview(conn()), current_user.permissions)
+        return jsonify(o | {'probe_all': dict(probe_all['state']) if probe_all['state'] else None})
 
     @web.get('/api/crypto/inventory')
     @login_required
@@ -82,17 +115,49 @@ def register(web, ctx):
     @web.post('/api/crypto/ssh/probe')
     @login_required
     def api_crypto_ssh_probe():
-        """{type, subject}: one host or device. {all: true}: every host and device, one after the other (each within 10 s)."""
+        """{type, subject}: one host or device, within 5 s. {all: true}: every host and device (the first MAX_PROBE_ALL), in the background,
+        PROBE_ALL_POOL at a time and within pqpolicy.PROBE_ALL_DEADLINE: answers 202 at once, and GET /api/crypto/ssh shows its progress
+        (probe_all) and the results. A second one while it runs is answered 409 with Retry-After."""
         body = json_body()
         if body.get('all'):
             need('devices.view')
             c = conn()
             targets = [('host', r[0]) for r in c.all('SELECT hostname FROM hosts ORDER BY hostname')] + \
                       [('device', r[0]) for r in c.all('SELECT name FROM network_devices ORDER BY name')]
-            out = [pqpolicy.probe_subject(c, t, s) for t, s in targets[:MAX_PROBE_ALL]]
-            core.audit(c, actor(), 'crypto.ssh_kex.probe', 'ok', None, {'count': len(out)})
-            return jsonify(results=out)
-        t = subject_type(body.get('type'))
+            if not probe_all['lock'].acquire(blocking=False):
+                return (jsonify(error='a check of every host and device is already running: its results show as they come in', busy=True,
+                                probe_all=dict(probe_all['state'] or {})), 409, {'Retry-After': str(PROBE_ALL_RETRY)})
+            run, who = targets[:MAX_PROBE_ALL], actor()
+            state = probe_all['state'] = {'running': True, 'by': who, 'started_at': int(time.time()), 'finished_at': None, 'count': len(run),
+                                          'total': len(targets), 'truncated': max(0, len(targets) - len(run)), 'done': 0, 'errors': 0, 'skipped': 0}
+
+            def work():
+                failed = None
+                try:
+                    pqpolicy.probe_many(ctx.db.connect, run, PROBE_ALL_POOL, pqpolicy.PROBE_ALL_DEADLINE, state)
+                except Exception as exc:
+                    failed = str(exc)[:200]
+                    errlog.trace()
+                finally:
+                    state.update(running=False, finished_at=int(time.time()), **({'error': failed} if failed else {}))
+                    try:            # whatever happened, the audit says what was checked
+                        c2 = ctx.db.connect()
+                        try:
+                            core.audit(c2, who, 'crypto.ssh_kex.probe', 'failed' if failed else 'ok', None,
+                                       {k: state.get(k) for k in ('count', 'total', 'truncated', 'done', 'errors', 'skipped', 'error')})
+                        finally:
+                            c2.close()
+                    except Exception:
+                        errlog.trace()
+                    probe_all['lock'].release()
+            try:
+                threading.Thread(target=work, name='sf-kex-probe-all', daemon=True).start()
+            except Exception:
+                state['running'] = False
+                probe_all['lock'].release()
+                raise
+            return jsonify(started=True, probe_all=dict(state)), 202
+        t = probe_type(body.get('type'))
         if t == 'device':
             need('devices.view')
         got = pqpolicy.probe_subject(conn(), t, str(body.get('subject') or ''))

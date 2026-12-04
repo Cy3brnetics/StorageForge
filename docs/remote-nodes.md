@@ -9,7 +9,7 @@ A remote node is a host StorageForge can't reach, such as one behind NAT or CGNA
                                              ▲ scans and deploys connect here, over SSH as usual
 ```
 
-The node needs systemd, `bash`, the OpenSSH client and server, and outbound TCP to the tunnel port. It needs no inbound port, and the agent is only a one-line script around `ssh`. Each node gets its own `127.77.x.y` address, because StorageForge tells hosts apart by address.
+The node needs systemd, `bash`, the OpenSSH client (9.0 or later, for post-quantum key exchange) and server, and outbound TCP to the tunnel port. It needs no inbound port, and the agent is only a one-line script around `ssh`. Each node gets its own `127.77.x.y` address, because StorageForge tells hosts apart by address.
 
 ## Turn on the tunnel
 
@@ -53,6 +53,12 @@ The container runs `sshd` as its own unprivileged user, on a read-only filesyste
 | Take over its own address while the node is away | Possible, but scans and deploys check the node's pinned host key and refuse to continue |
 
 The node also pins the tunnel's host key from the script, so it won't connect to anything pretending to be your server.
+
+## Post-quantum key exchange
+
+Both ends of the tunnel are StorageForge's, so its `sshd` takes [post-quantum key exchange](security.md#post-quantum-key-exchange) only (`mlkem768x25519-sha256`, `sntrup761x25519-sha512` and the rest of the policy's list), and there is no exception for it. The install script checks the node's OpenSSH first and refuses one without post-quantum key exchange: OpenSSH 8.5 has `sntrup761x25519`, 9.9 `mlkem768x25519`, and 9.0 is the first to offer one by default. That leaves out RHEL 8, Ubuntu 20.04 and Debian 11 until OpenSSH is upgraded there.
+
+**A node installed before this** has a tunnel that asks for whatever its OpenSSH prefers. Where that is OpenSSH 9.0 or later it still connects, with post-quantum key exchange; where it is older, the tunnel refuses it (the tunnel container's log says *no matching key exchange method found*) and the node shows *offline*. Either way **Remote nodes** lists it with *reinstall the remote node: its OpenSSH needs post-quantum key exchange (9.0+)*, as do `storageforge-index remote list` and the [crypto inventory](security.md#crypto-inventory). To reinstall it: upgrade OpenSSH on it where it is older than 9.0, **Revoke** it, add it again with the same name and run the new script there with `--apply`, then **Adopt** it.
 
 ## Limits
 

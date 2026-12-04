@@ -454,7 +454,8 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
             raise ConsoleError(str(exc)) from None
         from . import pqpolicy
         try:      # decided for the host the console is for (or the libvirt host a serial console goes through), with its exception
-            kex = pqpolicy.kex_args(conn, host if kind == 'ssh' else via['host'], port)
+            named = pqpolicy.host_named(conn, host if kind == 'ssh' else via['host'])
+            kex = pqpolicy.kex_args(conn, host if kind == 'ssh' else via['host'], port, subject_type='host' if named else None, subject=named)
         except pqpolicy.NoPQKex as exc:
             s._audit = None
             s.close('no post-quantum key exchange')

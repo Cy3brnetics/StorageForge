@@ -111,6 +111,31 @@ class RemoteError(RuntimeError):
     pass
 
 
+# ssh starts the hop to a ProxyJump or ProxyCommand host as a command of its own, which gets none of this command line's options: that
+# hop would negotiate OpenSSH's default key exchange, classical included, outside the policy and with no exception. So no operator
+# option may add one, and a connection that may read ~/.ssh/config turns off any hop the user's config adds.
+HOP_KEYWORDS = ('proxyjump', 'proxycommand')
+NO_HOP = ['-o', 'ProxyJump=none', '-o', 'ProxyCommand=none']
+
+
+def hop_refused(opt) -> str | None:
+    """Why an -o option is refused, or None. ssh reads the keyword case-insensitively, before '=' or whitespace, with quotes
+    anywhere in it and a leading '=' or whitespace dropped (its WHITESPACE: space, tab, CR and LF), so this reads it the same way."""
+    word = re.match(r'[^\s=]*', str(opt).replace('"', '').lstrip(' \t\r\n=')).group(0).lower()
+    if word not in HOP_KEYWORDS:
+        return None
+    name = 'ProxyJump' if word == 'proxyjump' else 'ProxyCommand'
+    return (f'{name} is refused in an ssh option: ssh starts the hop to the jump host without this connection\'s key exchange '
+            'options, so that hop would use classical key exchange outside the post-quantum policy. Connect to the host directly')
+
+
+def refuse_hops(opts) -> None:
+    """RemoteError for the first ssh option that would add a hop."""
+    for opt in opts or []:
+        if why := hop_refused(opt):
+            raise RemoteError(why)
+
+
 def glob_escape(path: str) -> str:
     """Escape a literal path for find's -path, which treats it as a glob."""
     return re.sub(r'([\[\]*?\\])', r'\\\1', path)
@@ -139,6 +164,8 @@ class Transport:
     via: str | None = None             # the address the connection is made to instead (a private network carries it); host is still what is checked
     kex: list[str] | None = None       # ['-o', 'KexAlgorithms=...'] a caller decided; None: pqpolicy decides for host (the bound database)
     kex_extra: tuple = ()              # classical algorithms beyond pqpolicy.CLASSICAL_KEX this destination may use in prefer mode
+    subject_type: str | None = None    # host or device: the machine this is, when the caller knows it, so its own exception decides
+    subject: str | None = None         # (else pqpolicy matches host and port to the machines there)
 
     def __post_init__(self):
         ctl_base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else None
@@ -163,13 +190,14 @@ class Transport:
         an exception). Raises pqpolicy.NoPQKex, a RemoteError, rather than connect with less."""
         if self.kex is None:
             from . import pqpolicy
-            self.kex = pqpolicy.kex_args(None, self.host, self.port, extra=self.kex_extra)
+            self.kex = pqpolicy.kex_args(None, self.host, self.port, subject_type=self.subject_type, subject=self.subject, extra=self.kex_extra)
         return list(self.kex)
 
     def argv(self, script: str) -> list[str]:
         if self.local:
             return ['/bin/sh', '-c', script]
-        argv = self._base() + self.kex_opts() + [
+        refuse_hops(self.extra_opts)
+        argv = self._base() + self.kex_opts() + ([] if self.isolated else NO_HOP) + [
             '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={self.connect_timeout}',
             '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
             '-o', 'StrictHostKeyChecking=' + ('yes' if self.strict else 'accept-new'),
@@ -227,7 +255,8 @@ class Transport:
         if rc == 255 and not self.local:
             said = " ".join(err.tail).strip()
             from . import pqpolicy             # a refusal over key exchange says what to do, and the host's offer is recorded
-            raise RemoteError(pqpolicy.note_refusal(said, self.host, self.port) or f'ssh {self.target}: {said or "connection failed"}')
+            raise RemoteError(pqpolicy.note_refusal(said, self.host, self.port, subject_type=self.subject_type, subject=self.subject)
+                              or f'ssh {self.target}: {said or "connection failed"}')
         if sig:                                       # before any of it is used: a payload that fails this raises
             sig.check(nonce, hashlib.sha256(out).hexdigest(), err.tail, f'a scan command on {self.target}')
         return out.decode('utf-8', 'replace')

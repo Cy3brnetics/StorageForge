@@ -4,7 +4,7 @@ StorageForge runs as one container (the app) behind an nginx container (TLS). It
 
 ## Requirements
 
-**On the StorageForge machine:** Docker with Compose v2, or Python 3.10+ with the OpenSSH client (`ssh`, `ssh-agent`, `ssh-add`, `ssh-keygen`).
+**On the StorageForge machine:** Docker with Compose v2, or Python 3.10+ with the OpenSSH client (`ssh`, `ssh-agent`, `ssh-add`, `ssh-keygen`), version 9.0 or later: StorageForge uses post-quantum key exchange only by default, which needs 8.5 at the least (`sntrup761x25519`; 9.9 for `mlkem768x25519`). RHEL 8, Ubuntu 20.04 and Debian 11 ship older ones, and with those StorageForge connects to nothing until OpenSSH is upgraded.
 
 **On the hosts you scan:** an SSH server and the tools a Linux install already has: `find`, `findmnt`, `lsblk`, `df`. It also uses `zpool`, `sha256sum`, `git`, `docker` or `podman` when present. Nothing is installed for scanning. Deploys add a small runner, described in [Deployments](deployments.md).
 

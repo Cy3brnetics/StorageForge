@@ -73,7 +73,9 @@ def _run(v: Vault, conn, key_name: str, place: dict, command: str) -> str:
     key_id = conn.scalar('SELECT key_id FROM ssh_keys WHERE name = :n', {'n': key_name})
     if key_id is None:
         raise RotationError(f'no key named {key_name}')
-    with key_session(v, key_id, 'rotate', place['address'], place['user'], place['port'], ttl=120) as t:
+    from .pqpolicy import host_named           # the host's own exception decides its key exchange, not whatever shares its address
+    with key_session(v, key_id, 'rotate', place['address'], place['user'], place['port'], ttl=120,
+                     subject=host_named(conn, place.get('host'))) as t:
         try:
             return t.run(command, timeout=60) or ''
         except (RemoteError, subprocess.TimeoutExpired) as exc:

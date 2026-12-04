@@ -148,12 +148,12 @@ def findings(facts: dict, now: float | None = None) -> list[dict]:
     return out
 
 
-def auth_methods(host: str, port: int = 22) -> list[str] | None:
+def auth_methods(host: str, port: int = 22, subject: str | None = None) -> list[str] | None:
     """The logins this SSH server offers, from its answer to a login that tries nothing. None when it can't be told.
-    Nothing is sent but the key exchange and the name of a user that does not exist."""
+    Nothing is sent but the key exchange and the name of a user that does not exist. subject: the host's name, when it is known."""
     from . import pqpolicy
     try:
-        kex = pqpolicy.kex_args(None, host, port)
+        kex = pqpolicy.kex_args(None, host, port, subject_type='host' if subject else None, subject=subject)
     except pqpolicy.NoPQKex:
         return None
     argv = ['ssh', '-F', '/dev/null', '-T', '-p', str(port), *kex, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
@@ -219,7 +219,8 @@ def host_report(db, conn, host: str, actor: str | None = None) -> dict:
     report = {'host': name, 'source': source, 'facts': facts, 'items': items, 'checked_at': int(time.time())}
     if source == 'scan':
         port = conn.scalar('SELECT ssh_port FROM hosts WHERE hostname = :h', {'h': name}) or 22
-        methods = auth_methods(connect_address(conn, name), port)
+        from .pqpolicy import host_named
+        methods = auth_methods(connect_address(conn, name), port, host_named(conn, name))
         report['ssh_logins'] = methods
         try:            # where the controller first meets a host: what its SSH server offers for key exchange (pqpolicy), no login
             from . import pqpolicy

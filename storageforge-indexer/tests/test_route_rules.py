@@ -162,6 +162,9 @@ FRESH_PASSWORD = {
     ('POST', '/api/sfnet/controller'),
     ('POST', '/api/sfnet/controller/apply'),
     ('POST', '/api/sfnet/psk'),
+    ('PUT', '/api/crypto/ssh/policy'),           # strict or prefer for every SSH connection
+    ('POST', '/api/crypto/ssh/exceptions'),      # classical key exchange for one machine
+    ('DELETE', '/api/crypto/ssh/exceptions/<kind>/<name>'),
     ('POST', '/api/sfnet/directory'),
     ('POST', '/api/map/placeholders/<path:node_id>/promote'),
     ('POST', '/api/map/manual'),
@@ -321,6 +324,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/reauth'),
     ('POST', '/api/scan'),
     ('POST', '/api/scan/all'),
+    ('POST', '/api/crypto/ssh/probe'),            # reads a server's key exchange offer before any login: it never logs in
     ('POST', '/api/scheduler/report'),
     ('POST', '/api/scheduler/schedules/<int:schedule_id>/verify'),
     ('DELETE', '/api/shares'),

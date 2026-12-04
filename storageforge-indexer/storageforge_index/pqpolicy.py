@@ -16,6 +16,7 @@ length-checked, and only names that look like algorithm names are kept.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import shutil
 import socket
@@ -34,13 +35,14 @@ SETTING = 'crypto.ssh_kex'
 MODES = ('strict', 'prefer')
 DEFAULT_MODE = 'strict'
 KIND = 'ssh-kex'
-SUBJECT_TYPES = ('host', 'device')
+SUBJECT_TYPES = ('host', 'device', 'address')     # address: a host not scanned yet, until its first scan
 NAME_RE = re.compile(r'^[a-z0-9@._+-]{1,64}$')
 # what a KEXINIT lists that is no key exchange: the extension and strict-kex markers (RFC 8308, the Terrapin fix)
 PSEUDO_KEX = re.compile(r'^(ext-info-[cs]|kex-strict-[cs]-v00@openssh\.com)$')
 SUBJECT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$')      # a host or device name as it is stored: no glob, no space
-REMEDY = ('Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, 9.9+ mlkem768x25519; on RHEL 9 the ssh-pq-kex step can enable '
-          'sntrup761), or grant an exception for it.')
+REMEDY = ('Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, 9.9+ mlkem768x25519), or grant an exception for it (by its address, '
+          'for a host not scanned yet). On RHEL 9 the ssh-pq-kex step can enable sntrup761: grant a temporary exception first so the '
+          'step can reach it, and remove it once the step has run.')
 CONTROLLER_REMEDY = 'needs OpenSSH 9.0 or later (the StorageForge image has 10.6p1)'
 
 # the probe: RFC 4253 lets a server send lines before its identification, each at most 255 bytes with the CR LF
@@ -67,7 +69,9 @@ def _clean(names) -> list[str]:
 
 # ── what this machine's own ssh supports ────────────────────────────
 _local: dict[str, frozenset] = {}
+_local_failed: dict[str, tuple[float, str]] = {}      # ssh path -> (when, why) of the last `ssh -Q kex` that did not answer
 _local_lock = threading.Lock()
+LOCAL_RETRY = 5.0       # seconds a failed `ssh -Q kex` is remembered, so a burst of callers does not each start ssh
 
 
 # subprocess.run as it was when this module loaded. local_kex asks the real ssh what it knows; code that stands in for other commands
@@ -77,25 +81,73 @@ _RUN = subprocess.run
 
 def local_kex(ssh: str = 'ssh') -> frozenset:
     """The key exchange algorithms the local OpenSSH client knows (`ssh -Q kex`), read once per process for each ssh binary (found on
-    PATH), so a client upgraded in place is read again only by a new process. Empty when ssh cannot be run or says nothing usable."""
+    PATH), so a client upgraded in place is read again only by a new process. Only an answer is kept: exit 0 with at least one algorithm
+    StorageForge knows. A failure (ssh missing, a timeout, an error exit, nothing usable) is empty, remembered for LOCAL_RETRY seconds and
+    then asked again, so one bad moment at start-up does not refuse every connection until a restart; local_error() says why."""
     path = shutil.which(ssh) or ssh
     with _local_lock:
         if path in _local:
             return _local[path]
+        failed = _local_failed.get(path)
+        if failed and time.monotonic() - failed[0] < LOCAL_RETRY:
+            return frozenset()
+    why = None
     try:
-        out = _RUN([path, '-Q', 'kex'], capture_output=True, text=True, timeout=10, env=child_env(), stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        out = ''
-    got = frozenset(_clean(out.split()[:MAX_NAMES * 2]))
+        p = _RUN([path, '-Q', 'kex'], capture_output=True, text=True, timeout=10, env=child_env(), stdin=subprocess.DEVNULL)
+        got = frozenset(_clean((p.stdout or '').split()[:MAX_NAMES * 2]))
+        if p.returncode != 0:
+            why = f'it exited with {p.returncode}'
+        elif not got & frozenset(PQ_KEX + CLASSICAL_KEX):
+            why = 'it listed no key exchange algorithm'
+    except subprocess.TimeoutExpired:
+        why = 'it did not answer within 10 s'
+    except OSError as exc:
+        why = exc.strerror or type(exc).__name__
     with _local_lock:
+        if why:
+            _local_failed[path] = (time.monotonic(), why)
+            return frozenset()
+        _local_failed.pop(path, None)
         _local[path] = got
     return got
+
+
+def local_error(ssh: str = 'ssh') -> str | None:
+    """Why the last `ssh -Q kex` gave no answer, while that is remembered; None once ssh has answered."""
+    path = shutil.which(ssh) or ssh
+    with _local_lock:
+        if path in _local:
+            return None
+        failed = _local_failed.get(path)
+    return failed[1] if failed else None
 
 
 def forget_local() -> None:
     """Read `ssh -Q kex` again on next use (after the image's OpenSSH changed, and in tests)."""
     with _local_lock:
         _local.clear()
+        _local_failed.clear()
+
+
+def start_warning(conn) -> str | None:
+    """The one warning `serve` logs at start when the strict policy will refuse every SSH connection, because this controller's own
+    OpenSSH has nothing from PQ_KEX (or could not be asked). None under prefer, and when it has one."""
+    if policy_mode(conn) != 'strict' or local_kex() & frozenset(PQ_KEX):
+        return None
+    if why := local_error():
+        return (f'this controller could not run `ssh -Q kex` ({why}): under the strict SSH key exchange policy no SSH connection is made '
+                'until it can, and it is asked again in a few seconds')
+    return ("this controller's OpenSSH offers no post-quantum key exchange, so the strict SSH key exchange policy refuses every SSH "
+            f'connection, to every host: StorageForge {CONTROLLER_REMEDY}; 8.5 at the least, for sntrup761x25519. See docs/install.md')
+
+
+def _no_local(have) -> None:
+    """Raises NoPQKex when this controller could not ask its own ssh at all: a different fault from an OpenSSH without post-quantum
+    key exchange, and just as closed."""
+    why = None if have else local_error()
+    if why:
+        raise NoPQKex(f"this controller could not run `ssh -Q kex` ({why}), so it cannot tell which key exchange its OpenSSH offers: "
+                      'no connection is made. It is asked again in a few seconds')
 
 
 def kex_list(mode: str, local=None, extra: tuple = ()) -> list[str]:
@@ -105,6 +157,8 @@ def kex_list(mode: str, local=None, extra: tuple = ()) -> list[str]:
     if mode not in MODES:
         raise ValueError(f'unknown SSH key exchange mode {mode!r}')
     have = local_kex() if local is None else frozenset(local)
+    if local is None:
+        _no_local(have)
     pq = [k for k in PQ_KEX if k in have]
     if mode == 'strict':
         if not pq:
@@ -142,31 +196,66 @@ def set_policy_mode(conn, mode: str, actor: str) -> str:
 # ── exceptions ──────────────────────────────────────────────────────
 def _subject(subject_type: str, subject) -> tuple[str, str]:
     if subject_type not in SUBJECT_TYPES:
-        raise ValueError('an exception is for a host or a device')
+        raise ValueError('an exception is for a host, a device, or the address of a host not scanned yet')
     s = str(subject or '').strip()
+    if subject_type == 'address':
+        s = canon_address(s)
     if not SUBJECT_RE.fullmatch(s):
         raise ValueError('an exception names one host or device exactly: no wildcard, no space')
     return subject_type, s
 
 
+def canon_address(value) -> str:
+    """One spelling for one address, as ssh would reach it: an IP literal in its compressed form (fd00:0::1 is fd00::1), a DNS name
+    in lower case (NAS.lan is nas.lan). How an address is matched to the machines there and to an address exception."""
+    a = str(value or '').strip().strip('[]')
+    try:
+        return ipaddress.ip_address(a).compressed
+    except ValueError:
+        return a.lower()
+
+
+def _label(t: str, s: str) -> str:
+    return f'{t} {s}'
+
+
 def known_subject(conn, subject_type: str, subject: str) -> str:
     """The stored name of a host (by name or the address it is reached at) or device (by name), or ValueError: an exception is only for a
-    machine StorageForge knows, so a typo cannot quietly cover nothing."""
+    machine StorageForge knows, so a typo cannot quietly cover nothing. An address is itself: one IP or DNS name, checked as it is."""
     subject_type, s = _subject(subject_type, subject)
+    if subject_type == 'address':
+        return s
     if subject_type == 'host':
-        name = conn.scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h) OR ssh_host = :h ORDER BY host_id LIMIT 1', {'h': s})
+        name = conn.scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h) OR lower(ssh_host) = lower(:h) ORDER BY host_id LIMIT 1', {'h': s})
     else:
         name = conn.scalar('SELECT name FROM network_devices WHERE name = :n', {'n': s})
     if not name:
-        raise ValueError(f'{s[:80]!r} is not a known {subject_type}')
+        hint = (': a host StorageForge has not scanned yet takes an exception for its address (type address) until its first scan'
+                if subject_type == 'host' else '')
+        raise ValueError(f'{s[:80]!r} is not a known {subject_type}{hint}')
     return name
 
 
+def host_named(conn, value) -> str | None:
+    """The stored name of the host value names (by its name, not its address), or None: what a caller that holds a host's name passes
+    as the subject, so its own exception decides rather than whatever else shares its address."""
+    try:
+        return conn.scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h) ORDER BY host_id LIMIT 1', {'h': str(value or '')})
+    except Exception:
+        return None
+
+
 def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, now: int | None = None) -> dict:
-    """An ssh-kex exception for one host or device: a reason is required, an expiry is optional (days from now). Granting again
-    replaces the earlier one, so the record says who decided last and why."""
+    """An ssh-kex exception for one host or device, or for the address of a host not scanned yet (it becomes that host's at its first
+    scan, adopt_address): a reason is required, an expiry is optional (days from now). Granting again replaces the earlier one, so the
+    record says who decided last and why."""
     subject_type, s = _subject(subject_type, subject)
     name = known_subject(conn, subject_type, s)
+    if subject_type == 'address':
+        mine = [x for x in subjects_of(conn, name) if x[0] != 'address']
+        if mine:
+            raise ValueError(f'{name[:80]} is where {", ".join(_label(t, n) for t, n in mine)} is reached: grant the exception to '
+                             f'{"it" if len(mine) == 1 else "each of them"} by name instead')
     why = ' '.join(str(reason or '').split())
     if len(why) < 3:
         raise ValueError('an exception needs a reason')
@@ -183,11 +272,15 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
             raise ValueError('an exception lasts 1 to 3650 days, or until it is removed')
         expires = now + d * 86400
     with conn.tx():
-        conn.execute('DELETE FROM pq_exceptions WHERE kind = :k AND subject_type = :t AND subject = :s', {'k': KIND, 't': subject_type, 's': name})
+        conn.execute('DELETE FROM pq_exceptions WHERE kind = :k AND subject_type = :t AND lower(subject) = lower(:s)',
+                     {'k': KIND, 't': subject_type, 's': name})
         conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at, expires_at)
                         VALUES (:k, :t, :s, :r, :a, :n, :e)""",
                      {'k': KIND, 't': subject_type, 's': name, 'r': why, 'a': str(actor)[:80], 'n': now, 'e': expires})
-    return exception_of(conn, subject_type, name, now=now) or {}
+    ex = exception_of(conn, subject_type, name, now=now) or {}
+    if ex:
+        ex['shared_with'] = shared_with(conn, subject_type, name)
+    return ex
 
 
 def revoke(conn, subject_type: str, subject: str) -> dict | None:
@@ -201,16 +294,28 @@ def revoke(conn, subject_type: str, subject: str) -> dict | None:
 
 
 def exceptions(conn, now: int | None = None, include_expired: bool = True) -> list[dict]:
+    """Every exception, each with expired, shared_with (the machines at its address that have none, so its address cannot widen a
+    script that runs on a host and reaches that address) and orphan (its host or device is gone: remove it before a new machine of
+    that name is reached under it)."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k ORDER BY subject_type, subject""", {'k': KIND})
     for r in rows:
         r['expired'] = r['expires_at'] is not None and r['expires_at'] <= now
-    return [r for r in rows if include_expired or not r['expired']]
+    rows = [r for r in rows if include_expired or not r['expired']]
+    for r in rows:
+        r['shared_with'] = [] if r['expired'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
+        r['orphan'] = False
+        if r['subject_type'] in ('host', 'device') and not r['expired']:       # left behind, and not yet ended (migration 089 ends those)
+            try:
+                known_subject(conn, r['subject_type'], r['subject'])
+            except ValueError:
+                r['orphan'] = True
+    return rows
 
 
 def exception_of(conn, subject_type: str, subject: str, now: int | None = None) -> dict | None:
-    """The unexpired exception for one host or device, or None."""
+    """The unexpired exception for one host, device or address, or None."""
     now = int(now if now is not None else time.time())
     try:
         row = conn.one("""SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
@@ -221,48 +326,129 @@ def exception_of(conn, subject_type: str, subject: str, now: int | None = None) 
     return row
 
 
-def subjects_of(conn, address: str) -> list[tuple[str, str]]:
-    """The hosts and devices an SSH address belongs to: a host by its name or the address it is scanned at, a device by its name or
-    address. A connection is made to an address, and an exception is granted to a machine."""
-    a = str(address or '').strip().strip('[]')
+def subjects_of(conn, address: str, port: int | None = None) -> list[tuple[str, str]]:
+    """The machines an SSH destination may be: a host by its name, or by the address it is scanned at together with its SSH port (none
+    stored is 22), a device by its name, or by its address together with its port. port None matches every port at the address: the
+    shell side, which cannot see one. A destination that is none of them is ('address', it), which only an address exception covers.
+    A connection is made to an address, and an exception is granted to a machine."""
+    a = canon_address(address)
     if not a:
         return []
+    want = None if port in (None, '') else int(port)
+    # a DNS name in any case, an IP literal in any spelling: an IPv6 address may be stored spelled otherwise, so those are compared here
+    v6 = " OR {col} LIKE '%:%'" if ':' in a else ''
+    args = {'a': a, 'b': f'[{a}]'}
     out = []
     try:
-        for (name,) in conn.all('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:a) OR ssh_host = :a OR ssh_host = :b',
-                                {'a': a, 'b': f'[{a}]'}):
-            out.append(('host', name))
-        for (name,) in conn.all('SELECT name FROM network_devices WHERE name = :a OR address = :a', {'a': a}):
-            out.append(('device', name))
+        for name, at, p in conn.all('SELECT hostname, ssh_host, ssh_port FROM hosts WHERE lower(hostname) = :a OR lower(ssh_host) = :a '
+                                    'OR lower(ssh_host) = :b' + v6.format(col='ssh_host'), args):
+            if name.lower() == a or (canon_address(at) == a and (want is None or int(p or 22) == want)):
+                out.append(('host', name))
+        for name, at, p in conn.all('SELECT name, address, port FROM network_devices WHERE lower(name) = :a OR lower(address) = :a'
+                                    + v6.format(col='address'), args):
+            if name.lower() == a or (canon_address(at) == a and (want is None or int(p or 22) == want)):
+                out.append(('device', name))
     except Exception:
         pass
-    return list(dict.fromkeys(out))
+    return list(dict.fromkeys(out)) or [('address', a)]
 
 
 def decide(conn, subjects) -> dict:
-    """{'mode': strict|prefer, 'why': policy|exception, 'exception': row or None, 'until': epoch or None} for a connection to these
-    subjects. until is when the allowance ends: the exception's expiry, or None when it has none, is strict, or is the policy's own
-    prefer (which ends only when the policy changes)."""
+    """{'mode': strict|prefer, 'why': policy|exception|shared, 'exception': row or None, 'until': epoch or None} for a connection to
+    these subjects, the machines one destination may be. Under strict it is prefer only when every one of them has an unexpired
+    exception: one machine's exception never widens another that shares its address. until is when the allowance ends: the earliest
+    expiry among them, or None when none has one, it is strict, or it is the policy's own prefer (which ends only when the policy
+    changes). why shared: some of them have an exception and some do not; 'without' names those that do not."""
     mode = policy_mode(conn)
     if mode == 'prefer':
         return {'mode': 'prefer', 'why': 'policy', 'exception': None, 'until': None}
-    for t, s in subjects:
-        ex = exception_of(conn, t, s)
-        if ex:
-            return {'mode': 'prefer', 'why': 'exception', 'exception': ex, 'until': ex['expires_at']}
+    found = [(t, s, exception_of(conn, t, s)) for t, s in dict.fromkeys(tuple(x) for x in subjects or [])]
+    if found and all(ex for _, _, ex in found):
+        ends = [ex['expires_at'] for _, _, ex in found if ex['expires_at'] is not None]
+        return {'mode': 'prefer', 'why': 'exception', 'exception': found[0][2], 'until': min(ends) if ends else None,
+                'exceptions': [ex for _, _, ex in found]}
+    if any(ex for _, _, ex in found):
+        return {'mode': 'strict', 'why': 'shared', 'exception': None, 'until': None,
+                'without': [_label(t, s) for t, s, ex in found if not ex]}
     return {'mode': 'strict', 'why': 'policy', 'exception': None, 'until': None}
 
 
-def decision_for(conn, address: str = '', subject_type: str | None = None, subject: str | None = None) -> dict:
-    """decide() for one destination: by its address, or by naming the host or device. The one place a destination is matched to the
-    machines it may be, for the controller's own ssh (mode_for) and for the scripts it writes (script_mode, and until for them)."""
-    subjects = [(subject_type, subject)] if subject_type and subject else subjects_of(conn, address)
+def decision_for(conn, address: str = '', subject_type: str | None = None, subject: str | None = None, *, port: int | None = None) -> dict:
+    """decide() for one destination: by naming the host or device, or else by its address and port. The one place a destination is
+    matched to the machines it may be, for the controller's own ssh (mode_for) and for the scripts it writes (script_mode, and until
+    for them)."""
+    subjects = [(subject_type, subject)] if subject_type and subject else subjects_of(conn, address, port)
     return decide(conn, subjects)
 
 
-def mode_for(conn, address: str = '', subject_type: str | None = None, subject: str | None = None) -> str:
-    """strict or prefer for one destination: by its address, or by naming the host or device."""
-    return decision_for(conn, address, subject_type, subject)['mode']
+def mode_for(conn, address: str = '', subject_type: str | None = None, subject: str | None = None, *, port: int | None = None) -> str:
+    """strict or prefer for one destination: by naming the host or device, or else by its address and port."""
+    return decision_for(conn, address, subject_type, subject, port=port)['mode']
+
+
+def shared_with(conn, subject_type: str, subject: str, now: int | None = None) -> list[str]:
+    """The other machines at a subject's addresses (any port) that have no exception: while there are any, its exception does not
+    reach a script that runs on a host and names that address, since such a script cannot see the port."""
+    names = [subject]
+    try:
+        if subject_type == 'host':
+            names += [r[0] for r in conn.all('SELECT ssh_host FROM hosts WHERE lower(hostname) = lower(:h) AND ssh_host IS NOT NULL', {'h': subject})]
+        elif subject_type == 'device':
+            names += [r[0] for r in conn.all('SELECT address FROM network_devices WHERE name = :n AND address IS NOT NULL', {'n': subject})]
+    except Exception:
+        pass
+    me = (subject_type, subject.lower())
+    out = []
+    for n in names:
+        for t, s in subjects_of(conn, n):
+            if (t, s.lower()) != me and t != 'address' and not exception_of(conn, t, s, now=now):
+                out.append(_label(t, s))
+    return list(dict.fromkeys(out))
+
+
+def adopt_address(conn, hostname: str, address: str) -> dict | None:
+    """At a host's first scan: an exception granted to the address it was reached at, before StorageForge knew it, becomes the host's,
+    keeping who granted it, when, why and until. Returns what was moved (the row, with 'address' and 'host'), else None. When the host
+    already has an exception of its own, that one stays and the address's is dropped."""
+    a = canon_address(address)
+    if not a or not hostname:
+        return None
+    try:
+        row = conn.one("""SELECT exception_id AS id, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
+                          WHERE kind = :k AND subject_type = 'address' AND lower(subject) = lower(:a)""", {'k': KIND, 'a': a})
+    except Exception:
+        return None
+    if not row:
+        return None
+    with conn.tx():
+        conn.execute('DELETE FROM pq_exceptions WHERE exception_id = :i', {'i': row['id']})
+        kept = conn.scalar("SELECT count(*) FROM pq_exceptions WHERE kind = :k AND subject_type = 'host' AND lower(subject) = lower(:h)",
+                           {'k': KIND, 'h': hostname})
+        if not kept:
+            conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at, expires_at)
+                            VALUES (:k, 'host', :s, :r, :a, :n, :e)""",
+                         {'k': KIND, 's': hostname, 'r': row['reason'], 'a': row['granted_by'], 'n': row['granted_at'], 'e': row['expires_at']})
+        conn.execute("DELETE FROM host_kex WHERE subject_type = 'address' AND lower(subject) = lower(:a)", {'a': a})
+    return {**row, 'address': row['subject'], 'host': hostname, 'kept_own': bool(kept)}
+
+
+def forget_machine(conn, subject_type: str, name: str, addresses=()) -> dict | None:
+    """A host retired or a device removed takes its exception and its probe rows with it, so a later machine of the same name gets no
+    classical allowance it was never given. Runs in the caller's transaction (retire, netdevice.remove). Returns the exception that
+    went (who granted it, when, why, until), else None. addresses: where it was reached, whose rows from before it was known go too."""
+    ex = conn.one("""SELECT reason, granted_by, granted_at, expires_at FROM pq_exceptions
+                     WHERE subject_type = :t AND lower(subject) = lower(:s)""", {'t': subject_type, 's': name})
+    conn.execute('DELETE FROM pq_exceptions WHERE subject_type = :t AND lower(subject) = lower(:s)', {'t': subject_type, 's': name})
+    conn.execute('DELETE FROM host_kex WHERE subject_type = :t AND lower(subject) = lower(:s)', {'t': subject_type, 's': name})
+    for a in addresses:
+        if a:
+            conn.execute("DELETE FROM host_kex WHERE subject_type = 'address' AND lower(subject) = lower(:a)", {'a': canon_address(a)})
+    return dict(ex) if ex else None
+
+
+def moved_detail(moved: dict) -> dict:
+    """The audit detail of crypto.ssh_kex.exception_moved: which address's exception went to which host, and who granted it, when, why."""
+    return {k: moved.get(k) for k in ('address', 'host', 'reason', 'granted_by', 'granted_at', 'expires_at', 'kept_own')}
 
 
 # ── the database a process uses when a caller has no connection to hand (remote.Transport) ──
@@ -296,10 +482,11 @@ def _with_conn(fn, default):
 
 def kex_args(conn, host: str, port: int | None = None, *, subject_type: str | None = None, subject: str | None = None,
              extra: tuple = ()) -> list[str]:
-    """['-o', 'KexAlgorithms=...'] for an ssh from this controller to host (an address, or a name). conn None: the bound database.
-    Raises NoPQKex when the policy leaves this client nothing to offer: the caller must not connect."""
+    """['-o', 'KexAlgorithms=...'] for an ssh from this controller to host (an address, or a name) on port. A caller that knows which
+    machine it reaches names it (subject_type, subject); otherwise the address and port decide (decision_for). conn None: the bound
+    database. Raises NoPQKex when the policy leaves this client nothing to offer: the caller must not connect."""
     def pick(c):
-        return mode_for(c, host, subject_type, subject)
+        return mode_for(c, host, subject_type, subject, port=port)
     mode = pick(conn) if conn is not None else _with_conn(pick, DEFAULT_MODE)
     return ['-o', option(mode, extra=extra)]
 
@@ -356,24 +543,30 @@ def _later(a: int | None, b: int | None) -> int | None:
 def prefer_entries(conn) -> list[tuple[str, int | None]]:
     """(name, until) for each destination a host-run script may reach with classical key exchange too: [('*', None)] when the policy
     is prefer, else the names and addresses of every host and device with an unexpired exception, each with when its allowance ends
-    (the exception's expiry; None, until it is removed). Which names, and until, are decided here; how a script carries them is
-    shell_vars'."""
+    (the exception's expiry; None, until it is removed). A script cannot see the port it reaches, so each name is decided as
+    decision_for decides an address with no port: a name or address that a machine without an exception also answers to is left out,
+    and that destination stays strict. Which names, and until, are decided here; how a script carries them is shell_vars'."""
     if policy_mode(conn) == 'prefer':
         return [('*', None)]
-    out: dict[str, int | None] = {}
+    names = []
     for ex in exceptions(conn, include_expired=False):
-        names = [ex['subject']]
+        names.append(ex['subject'])
         try:
             if ex['subject_type'] == 'host':
-                names += [r[0] for r in conn.all('SELECT ssh_host FROM hosts WHERE hostname = :h AND ssh_host IS NOT NULL', {'h': ex['subject']})]
-            else:
+                names += [r[0] for r in conn.all('SELECT ssh_host FROM hosts WHERE lower(hostname) = lower(:h) AND ssh_host IS NOT NULL',
+                                                 {'h': ex['subject']})]
+            elif ex['subject_type'] == 'device':
                 names += [r[0] for r in conn.all('SELECT address FROM network_devices WHERE name = :n', {'n': ex['subject']})]
         except Exception:
             pass
-        for n in names:
-            n = (n or '').strip('[]')
-            if n and SUBJECT_RE.fullmatch(n):
-                out[n] = _later(out[n], ex['expires_at']) if n in out else ex['expires_at']
+    out: dict[str, int | None] = {}
+    for n in names:
+        n = (n or '').strip('[]')
+        if not n or n in out or not SUBJECT_RE.fullmatch(n):
+            continue
+        d = decision_for(conn, n)
+        if d['mode'] == 'prefer' and d['why'] == 'exception':
+            out[n] = d['until']
     return list(out.items())
 
 
@@ -476,9 +669,10 @@ def parse_kexinit(payload: bytes) -> list[str]:
 
 def probe(host: str, port: int = 22, timeout: float = PROBE_TIMEOUT) -> dict:
     """What an SSH server offers for key exchange, read from its KEXINIT without logging in: {'banner', 'offered', 'pq', 'error'}.
-    Nothing is raised: a failure is the error, with offered empty."""
+    Nothing is raised: a failure is the error, with offered empty. The whole of it, the connection included, keeps to one timeout."""
     out = {'banner': None, 'offered': [], 'pq': [], 'error': None}
-    deadline = time.monotonic() + max(0.1, float(timeout)) * 2       # connect, then the rest, each within timeout
+    timeout = max(0.1, float(timeout))
+    deadline = time.monotonic() + timeout           # connect and read share it: a server that dribbles costs timeout, no more
     try:
         with socket.create_connection((str(host).strip('[]'), int(port)), timeout=timeout) as sock:
             sock.sendall(PROBE_HELLO)
@@ -559,19 +753,81 @@ def target_of(conn, subject_type: str, subject: str) -> tuple[str, str, int]:
     return name, r.get('address') or name, int(r.get('port') or 22)
 
 
+def current_offer(conn, subject_type: str, subject: str, rows=None) -> dict | None:
+    """The one stored probe row that stands for a host or device now: the row on the port StorageForge reaches it at (target_of), else
+    the newest. A subject keeps rows for other ports (an old ssh_port, a refusal or preflight on another port), and none of those may
+    pass or fail it."""
+    rows = offers(conn, subject_type, subject) if rows is None else rows
+    if not rows:
+        return None
+    port = None
+    if subject_type in SUBJECT_TYPES:
+        try:
+            port = target_of(conn, subject_type, subject)[2]
+        except Exception:
+            port = None
+    for r in rows:
+        if port is not None and int(r.get('port') or 22) == port:
+            return r
+    return max(rows, key=lambda r: r.get('probed_at') or 0)
+
+
 def probe_subject(conn, subject_type: str, subject: str, timeout: float = PROBE_TIMEOUT) -> dict:
-    """Probes one known host or device where it is reached, and stores what it offered."""
+    """Probes one known host or device where it is reached, and stores what it offered. A probe that read an offer on the port in use
+    takes away the subject's rows for other ports, which can only be stale now. An address is never probed here: only a machine
+    StorageForge knows is, at the address and port it is stored with."""
+    if subject_type not in ('host', 'device'):
+        raise ValueError('a probe is for a known host or device')
     name, addr, port = target_of(conn, subject_type, subject)
     got = probe(addr, port, timeout)
     record(conn, subject_type, name, port, addr, got['offered'], got['banner'], got['error'])
+    if got['offered'] and not got['error']:
+        conn.execute('DELETE FROM host_kex WHERE subject_type = :t AND lower(subject) = lower(:s) AND port <> :p',
+                     {'t': subject_type, 's': name, 'p': port})
     return state(conn, subject_type, name) | {'probe': got}
+
+
+PROBE_POOL = 8                  # probes at once in a check of every host and device
+PROBE_ALL_DEADLINE = 600        # seconds such a check may take: what has not started by then is counted as skipped
+
+
+def probe_many(connect, targets, pool: int = PROBE_POOL, deadline: float = PROBE_ALL_DEADLINE, state: dict | None = None) -> dict:
+    """Probes each (subject_type, subject) in targets, pool at a time, each on a database connection of its own (connect()), and starts
+    none after the deadline. state is updated as it goes, so a page can read it: done, errors (a probe that read no offer), skipped."""
+    from concurrent.futures import ThreadPoolExecutor
+    state = state if state is not None else {}
+    state.update(done=0, errors=0, skipped=0)
+    end = time.monotonic() + float(deadline)
+    lock = threading.Lock()
+
+    def one(target):
+        left = end - time.monotonic()
+        if left <= 0:
+            with lock:
+                state['skipped'] += 1
+            return
+        bad = True
+        try:
+            c = connect()
+            try:
+                bad = bool(probe_subject(c, target[0], target[1], timeout=min(PROBE_TIMEOUT, left))['probe'].get('error'))
+            finally:
+                c.close()
+        except Exception:
+            bad = True
+        with lock:
+            state['done'] += 1
+            state['errors'] += bad
+    with ThreadPoolExecutor(max_workers=max(1, int(pool)), thread_name_prefix='sf-kex-probe') as ex:
+        list(ex.map(one, targets))
+    return state
 
 
 def probe_address(conn, address: str, port: int = 22, timeout: float = PROBE_TIMEOUT) -> dict:
     """Where the controller first meets a machine (preflight): probe it, and store the result under the hosts and devices it already
     is, or under its address when it is none of them yet."""
     got = probe(address, port, timeout)
-    subjects = subjects_of(conn, address) or [('address', str(address).strip('[]'))]
+    subjects = subjects_of(conn, address, port)
     for t, s in subjects:
         try:
             record(conn, t, s, port, address, got['offered'], got['banner'], got['error'])
@@ -587,7 +843,7 @@ def subject_state(conn, subject_type: str, subject: str, offers_rows=None, mode:
     rows = offers(conn, subject_type, subject) if offers_rows is None else offers_rows
     mode = mode or policy_mode(conn)
     ex = exception_of(conn, subject_type, subject)
-    r = rows[0] if rows else None
+    r = current_offer(conn, subject_type, subject, rows)
     out = {'subject_type': subject_type, 'subject': subject, 'policy': mode, 'exception': ex, 'offer': r}
     if not r or not (r['pq'] or r['classical']):
         out |= {'status': 'unknown', 'kex': None}
@@ -600,7 +856,22 @@ def subject_state(conn, subject_type: str, subject: str, offers_rows=None, mode:
     else:
         out |= {'status': 'refused', 'kex': None}
     out['still_classical'] = bool(r and r['classical'])
+    out['shared'], out['shared_with'] = _sharing(conn, subject_type, subject)
     return out
+
+
+def _sharing(conn, subject_type: str, subject: str) -> tuple[list[str], list[str]]:
+    """(the other machines reached at the same address and port, those among them and at the same address on any port that have no
+    exception): an address-only connection to a shared destination is widened only when all of them have one."""
+    if subject_type not in ('host', 'device'):
+        return [], []
+    try:
+        name, addr, port = target_of(conn, subject_type, subject)
+    except Exception:
+        return [], []
+    me = (subject_type, name.lower())
+    same = [_label(t, s) for t, s in subjects_of(conn, addr, port) if t != 'address' and (t, s.lower()) != me]
+    return same, shared_with(conn, subject_type, name)
 
 
 state = subject_state
@@ -618,6 +889,10 @@ def plan_item(conn, host: str, role: str) -> tuple[str, str] | None:
     offer = (st.get('offer') or {}).get('offered') or []
     if st['status'] == 'refused':
         return 'crit', f'{role} {explain_offer(host, offer)}'
+    if st['status'] == 'exception' and st.get('shared_with'):
+        return 'crit', (f'{role} {host} offers classical key exchange only, and its exception does not reach a script that runs on a host: '
+                        f'its address is shared with {", ".join(st["shared_with"])}, which has no exception, so an ssh to that address '
+                        'stays post-quantum only and is refused. Grant those an exception too, or give this host an address of its own')
     if st['status'] == 'classical':
         return 'warn', (f'{role} {host} offers classical key exchange only ({st["kex"]}): the policy is prefer, so the job uses it, and it '
                         'stays flagged. Upgrade OpenSSH on it, or run the ssh-pq-kex step there')
@@ -652,7 +927,8 @@ def overview(conn) -> dict:
     except Exception:
         local = []
     return {'policy': mode, 'modes': list(MODES), 'pq_kex': list(PQ_KEX), 'classical_kex': list(CLASSICAL_KEX),
-            'controller': {'kex': local, 'pq': [k for k in PQ_KEX if k in local]},
+            'controller': {'kex': local, 'pq': [k for k in PQ_KEX if k in local],
+                           'error': None if local else local_error()},     # could not run `ssh -Q kex`: not the same as an old OpenSSH
             'exceptions': exceptions(conn), 'subjects': subjects,
             'unmatched': [r for r in rows if r['subject_type'] == 'address']}
 
@@ -692,21 +968,32 @@ def explain_offer(host: str, offer) -> str:
     return f'{host} offers no post-quantum key exchange (offer: {",".join(shown) or "nothing usable"}). {REMEDY}'
 
 
-def note_refusal(text: str, address: str, port: int | None = None, conn=None) -> str | None:
-    """explain(), and the offer recorded on the probe row of the hosts and devices address belongs to. conn None: the bound database."""
+def note_refusal(text: str, address: str, port: int | None = None, conn=None, *, subject_type: str | None = None,
+                 subject: str | None = None) -> str | None:
+    """explain(), and the offer recorded on the probe row of the machine the caller names, else of the hosts and devices the address and
+    port belong to. When the address is shared with a machine that has no exception while another has one, the sentence says so.
+    conn None: the bound database."""
     msg = explain(text, address)
     if msg is None:
         return None
     offer = their_offer(text) or []
     m = _NEGOTIATE.search(text or '')
     port = int(port or (m.group(2) if m else 22))
+    said = {}
 
     def save(c):
-        for t, s in subjects_of(c, address) or [('address', str(address).strip('[]'))]:
+        subjects = [(subject_type, subject)] if subject_type and subject else subjects_of(c, address, port)
+        for t, s in subjects:
             record(c, t, s, port, address, offer, None, 'ssh refused: no matching key exchange', source='ssh')
+        d = decide(c, subjects)
+        if d['why'] == 'shared':
+            said['shared'] = d['without']
         return True
     try:
         save(conn) if conn is not None else _with_conn(save, False)
     except Exception:
         pass
+    if said.get('shared'):
+        msg += (f' {str(address).strip("[]")} port {port} is also where {", ".join(said["shared"])} is reached, with no exception: an '
+                'exception widens a shared address only when every machine at it has one')
     return msg
