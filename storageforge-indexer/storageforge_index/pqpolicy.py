@@ -16,6 +16,7 @@ length-checked, and only names that look like algorithm names are kept.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import shutil
 import socket
@@ -198,10 +199,20 @@ def _subject(subject_type: str, subject) -> tuple[str, str]:
         raise ValueError('an exception is for a host, a device, or the address of a host not scanned yet')
     s = str(subject or '').strip()
     if subject_type == 'address':
-        s = s.strip('[]')
+        s = canon_address(s)
     if not SUBJECT_RE.fullmatch(s):
         raise ValueError('an exception names one host or device exactly: no wildcard, no space')
     return subject_type, s
+
+
+def canon_address(value) -> str:
+    """One spelling for one address, as ssh would reach it: an IP literal in its compressed form (fd00:0::1 is fd00::1), a DNS name
+    in lower case (NAS.lan is nas.lan). How an address is matched to the machines there and to an address exception."""
+    a = str(value or '').strip().strip('[]')
+    try:
+        return ipaddress.ip_address(a).compressed
+    except ValueError:
+        return a.lower()
 
 
 def _label(t: str, s: str) -> str:
@@ -215,7 +226,7 @@ def known_subject(conn, subject_type: str, subject: str) -> str:
     if subject_type == 'address':
         return s
     if subject_type == 'host':
-        name = conn.scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h) OR ssh_host = :h ORDER BY host_id LIMIT 1', {'h': s})
+        name = conn.scalar('SELECT hostname FROM hosts WHERE lower(hostname) = lower(:h) OR lower(ssh_host) = lower(:h) ORDER BY host_id LIMIT 1', {'h': s})
     else:
         name = conn.scalar('SELECT name FROM network_devices WHERE name = :n', {'n': s})
     if not name:
@@ -320,18 +331,22 @@ def subjects_of(conn, address: str, port: int | None = None) -> list[tuple[str, 
     stored is 22), a device by its name, or by its address together with its port. port None matches every port at the address: the
     shell side, which cannot see one. A destination that is none of them is ('address', it), which only an address exception covers.
     A connection is made to an address, and an exception is granted to a machine."""
-    a = str(address or '').strip().strip('[]')
+    a = canon_address(address)
     if not a:
         return []
     want = None if port in (None, '') else int(port)
+    # a DNS name in any case, an IP literal in any spelling: an IPv6 address may be stored spelled otherwise, so those are compared here
+    v6 = " OR {col} LIKE '%:%'" if ':' in a else ''
+    args = {'a': a, 'b': f'[{a}]'}
     out = []
     try:
-        for name, at, p in conn.all('SELECT hostname, ssh_host, ssh_port FROM hosts WHERE lower(hostname) = lower(:a) OR ssh_host = :a OR ssh_host = :b',
-                                    {'a': a, 'b': f'[{a}]'}):
-            if name.lower() == a.lower() or want is None or int(p or 22) == want:
+        for name, at, p in conn.all('SELECT hostname, ssh_host, ssh_port FROM hosts WHERE lower(hostname) = :a OR lower(ssh_host) = :a '
+                                    'OR lower(ssh_host) = :b' + v6.format(col='ssh_host'), args):
+            if name.lower() == a or (canon_address(at) == a and (want is None or int(p or 22) == want)):
                 out.append(('host', name))
-        for name, at, p in conn.all('SELECT name, address, port FROM network_devices WHERE name = :a OR address = :a', {'a': a}):
-            if name == a or want is None or int(p or 22) == want:
+        for name, at, p in conn.all('SELECT name, address, port FROM network_devices WHERE lower(name) = :a OR lower(address) = :a'
+                                    + v6.format(col='address'), args):
+            if name.lower() == a or (canon_address(at) == a and (want is None or int(p or 22) == want)):
                 out.append(('device', name))
     except Exception:
         pass
@@ -395,7 +410,7 @@ def adopt_address(conn, hostname: str, address: str) -> dict | None:
     """At a host's first scan: an exception granted to the address it was reached at, before StorageForge knew it, becomes the host's,
     keeping who granted it, when, why and until. Returns what was moved (the row, with 'address' and 'host'), else None. When the host
     already has an exception of its own, that one stays and the address's is dropped."""
-    a = str(address or '').strip().strip('[]')
+    a = canon_address(address)
     if not a or not hostname:
         return None
     try:
@@ -427,7 +442,7 @@ def forget_machine(conn, subject_type: str, name: str, addresses=()) -> dict | N
     conn.execute('DELETE FROM host_kex WHERE subject_type = :t AND lower(subject) = lower(:s)', {'t': subject_type, 's': name})
     for a in addresses:
         if a:
-            conn.execute("DELETE FROM host_kex WHERE subject_type = 'address' AND lower(subject) = lower(:a)", {'a': str(a).strip('[]')})
+            conn.execute("DELETE FROM host_kex WHERE subject_type = 'address' AND lower(subject) = lower(:a)", {'a': canon_address(a)})
     return dict(ex) if ex else None
 
 

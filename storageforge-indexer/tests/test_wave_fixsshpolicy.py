@@ -244,6 +244,28 @@ class AddressException(Db):
         self.assertIn('becomes the host', r['detail'])
         self.assertEqual(pqpolicy.revoke(self.conn, 'address', '10.0.0.20')['reason'], 'Debian 11 NAS, upgrade booked')
 
+    def test_another_spelling_of_a_known_address_is_that_machine(self):
+        """A DNS name in another case, an IPv6 address spelled otherwise: still the machine there, never an address of its own."""
+        self.use()
+        self.conn.execute("UPDATE hosts SET ssh_host = 'nas.lan' WHERE hostname = 'nas'")
+        self.conn.execute("UPDATE hosts SET ssh_host = 'fd00:0::7' WHERE hostname = 'pc'")
+        self.conn.execute("UPDATE network_devices SET address = '[FD00::9]'")
+        for spelled, who in (('NAS.lan', 'host nas'), ('NAS.LAN', 'host nas'), ('fd00::7', 'host pc'), ('[FD00:0:0::7]', 'host pc'),
+                             ('fd00:0::9', 'device sw')):
+            with self.assertRaisesRegex(ValueError, f'{who} is reached: grant the exception to it by name'):
+                pqpolicy.grant(self.conn, 'address', spelled, 'another spelling', 'gabe')
+            self.assertEqual(pqpolicy.kex_args(None, spelled, 22), ['-o', STRICT], spelled)
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+        pqpolicy.grant(self.conn, 'host', 'NAS.Lan', 'RHEL 8 until it is replaced', 'gabe')
+        pqpolicy.grant(self.conn, 'host', 'pc', 'RHEL 8 too', 'gabe')
+        for spelled in ('NAS.lan', 'nas.lan', 'fd00::7', 'FD00:0000::7'):
+            self.assertEqual(pqpolicy.kex_args(None, spelled, 22), ['-o', PREFER], spelled)
+        self.assertEqual(pqpolicy.kex_args(None, 'fd00::7', 2222), ['-o', STRICT], 'another port is another machine')
+        ex = pqpolicy.grant(self.conn, 'address', 'FD00:0::20', 'not scanned yet', 'gabe')
+        self.assertEqual(ex['subject'], 'fd00::20', 'stored in one spelling')
+        self.assertEqual(pqpolicy.kex_args(None, '[fd00:0:0::20]', 22), ['-o', PREFER])
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'fd00:0000::20')['subject'], 'fd00::20')
+
     def test_the_first_scan_makes_it_the_hosts(self):
         self.use()
         with FakeServer(b'SSH-2.0-OpenSSH_8.4\r\n' + kexinit_packet(CLASSICAL)) as srv:
