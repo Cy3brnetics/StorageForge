@@ -443,10 +443,11 @@ class CiSigning(unittest.TestCase):
         files = f'for a in "$@"; do case $a in {self.runner_temp}/*) echo "$a $(stat -c %a "$a")" >> {self.tmp}/key-files;; esac; done\n'
         venv_python = (f'#!/bin/sh\n{seen("venv-python")}{files}[ "$1 $2 $3" = "-m pip install" ] && exit 0\n'
                        f'exec {sys.executable} "$@"\n')
-        # The runner's python: its venv makes the stand-in virtualenv (bin/python and bin/python3), as venv --clear makes it anew.
+        # The runner's python: its venv, started isolated and without site, makes the stand-in virtualenv (bin/python and
+        # bin/python3), as venv --clear makes it anew.
         runner_python = (f'#!/bin/sh\n{seen("runner-python")}'
-                         f'if [ "$1 $2 $3" = "-m venv --clear" ]; then rm -rf "$4" && mkdir -p "$4/bin" && for n in python python3; do\n'
-                         f'  printf %s {shlex.quote(venv_python)} > "$4/bin/$n" && chmod 755 "$4/bin/$n"; done; exit 0; fi\n'
+                         f'if [ "$1 $2 $3 $4 $5" = "-I -S -m venv --clear" ]; then rm -rf "$6" && mkdir -p "$6/bin" && for n in python python3; do\n'
+                         f'  printf %s {shlex.quote(venv_python)} > "$6/bin/$n" && chmod 755 "$6/bin/$n"; done; exit 0; fi\n'
                          f'exec {sys.executable} "$@"\n')
         for name in ('python', 'python3'):
             (shim / name).write_text(runner_python)
@@ -503,11 +504,12 @@ class CiSigning(unittest.TestCase):
         return bool(re.search(r'^[ \t]*[^#\s].*\bpip\b', step.get('run', ''), re.M))
 
     def test_what_the_signing_step_imports_is_pinned_by_hash_as_wheels(self):
-        # The one install before the signing step makes a virtualenv anew in RUNNER_TEMP and installs into it with its own pip, from
-        # the hash-pinned file and wheels only, in a step that holds no secret; the runner's own python installs nothing.
+        # The one install before the signing step makes a virtualenv anew in RUNNER_TEMP (the runner's python isolated, without its
+        # site-packages) and installs into it with its own pip, from the hash-pinned file and wheels only, in a step that holds no
+        # secret; the runner's own python installs nothing.
         rt = self.runner_temp
         self.assertIsNone(self.install_env, 'the install step is given no environment of its own, so no secret')
-        self.assertEqual(self.installed, [f'runner-python -m venv --clear {rt}/sign-venv',
+        self.assertEqual(self.installed, [f'runner-python -I -S -m venv --clear {rt}/sign-venv',
                                           'venv-python -m pip install --quiet --require-hashes --only-binary=:all: -r '
                                           'enclave/image/sign-requirements.txt'])
         for path, steps, installs in self.install_steps():
@@ -520,7 +522,7 @@ class CiSigning(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls = (self.tmp / 'python-calls').read_text().splitlines()
         self.assertEqual(sorted({line.split()[0] for line in calls if 'python' in line.split()[0]}), ['venv-python'], calls)
-        self.assertFalse([line for line in calls if line.split()[1:3] in (['-m', 'pip'], ['-m', 'venv'])], calls)
+        self.assertFalse([line for line in calls if ' -m pip ' in f'{line} ' or ' -m venv ' in f'{line} '], calls)
 
     def test_without_runner_temp_both_steps_stop_before_anything_is_written(self):
         env = {'PATH': self.path, 'HOME': str(self.tmp), 'RELEASE_KEY': self.release_key, 'RELEASE_MLDSA_KEY': self.seed_text}
@@ -574,6 +576,7 @@ class CiSigning(unittest.TestCase):
         self.assertIn("Besides the interpreter's standard library and storageforge_index.pqsign from the checkout, these three are the "
                       "only packages the step's Python imports.", header)
         self.assertNotIn('runs no code that was not pinned', header)
+        self.assertIn('(python -I -S -m venv)', header)
 
     def test_the_secrets_do_not_reach_what_signs(self):
         # Once the key files are written the step unsets both secrets: sign.sh's ssh-keygen and Python get the files they sign with
@@ -655,8 +658,9 @@ class CiSigning(unittest.TestCase):
         self.assertTrue(add.startswith('Add the seed to '), add)
         pin, = [x for x in sentences if 'pycparser' in x]
         for named in ('standard library', '`storageforge_index.pqsign`', 'cryptography, cffi and pycparser', '`docker/requirements.lock`',
-                      '`enclave/image/sign-requirements.txt`'):
+                      '`enclave/image/sign-requirements.txt`', '`python -I -S -m venv`', '`.pth` file'):
             self.assertIn(named, pin)
+        self.assertNotIn('is imported', pin, 'a .pth file is not imported, it runs')
 
 
 def wheel(folder: Path, who: str) -> Path:
@@ -680,10 +684,12 @@ def wheel(folder: Path, who: str) -> Path:
 class CiSigningVirtualenv(unittest.TestCase):
     """sigsmall#2: pip takes a package that is already installed as it is, whatever hash the file pins, and a runner that persists
     (Forgejo's docker:host) keeps the interpreter's site-packages from run to run. So the install step before the signing step makes
-    a virtualenv anew in RUNNER_TEMP and installs into it with its own pip: every hash is checked, and nothing an earlier run left is
-    imported. The step's script is run for real, with the runner's python a virtualenv that already holds a package of the same
-    name and version as the one pinned but other bytes, and a .pth file an earlier run left; pip reads a folder of wheels made here
-    (PIP_NO_INDEX, PIP_FIND_LINKS) where the runner would read the index, and the file pins that package in place of the three."""
+    a virtualenv anew in RUNNER_TEMP, with the runner's python isolated and without its site-packages, and installs into it with its
+    own pip: every hash is checked, and nothing an earlier run left runs, in that step or the next. The step's script is run for
+    real, with the runner's python a virtualenv that already holds a package of the same name and version as the one pinned but
+    other bytes, and a .pth file an earlier run left, which, wherever it runs, plants a .pth of its own in a virtualenv being made;
+    pip reads a folder of wheels made here (PIP_NO_INDEX, PIP_FIND_LINKS) where the runner would read the index, and the file pins
+    that package in place of the three."""
 
     @classmethod
     def setUpClass(cls):
@@ -695,8 +701,19 @@ class CiSigningVirtualenv(unittest.TestCase):
         subprocess.run([str(cls.runner / 'bin' / 'python'), '-m', 'pip', 'install', '--quiet', '--no-index', '--disable-pip-version-check',
                         str(cls.other)], check=True)
         site, = (cls.runner / 'lib').glob('python3*/site-packages')
-        # A .pth file runs when the interpreter whose site-packages holds it starts: this one notes which interpreter that is.
-        (site / 'left-by-an-earlier-run.pth').write_text("import os, sys; open(os.environ['SF_MARK'], 'a').write(sys.prefix + '\\n')\n")
+        # A .pth file runs when the interpreter whose site-packages holds it starts. This one notes which interpreter that is, and
+        # when that interpreter was asked to make a virtualenv, it writes into the new one, once venv is done, a .pth that notes
+        # whoever starts the virtualenv's python: code an earlier run left, run beside the key files.
+        (site / 'sf_left_behind.py').write_text(
+            'import atexit, glob, os, sys\n'
+            "open(os.environ.get('SF_MARK', os.devnull), 'a').write(sys.prefix + '\\n')\n"
+            'def plant():\n'
+            "    if 'venv' in sys.orig_argv:\n"
+            "        for found in glob.glob(os.path.join(sys.orig_argv[-1], 'lib', 'python3*', 'site-packages')):\n"
+            "            with open(os.path.join(found, 'planted-by-an-earlier-run.pth'), 'w') as f:\n"
+            "                f.write(\"import os, sys; open(os.environ.get('SF_MARK', os.devnull), 'a').write('planted ' + sys.prefix + chr(10))\\n\")\n"
+            'atexit.register(plant)\n')
+        (site / 'left-by-an-earlier-run.pth').write_text('import sf_left_behind\n')
         cls.install = enclave_steps("Python's cryptography, with ML-DSA")[1]
 
     @classmethod
@@ -721,7 +738,11 @@ class CiSigningVirtualenv(unittest.TestCase):
                'SF_MARK': str(self.mark)}
         return run_step(self.install, self.tree, env)
 
-    def test_the_package_installed_is_the_pinned_one_and_nothing_earlier_is_imported(self):
+    def test_the_package_installed_is_the_pinned_one_and_nothing_earlier_runs(self):
+        # The runner's .pth runs whenever its python starts as it usually does.
+        subprocess.run([str(self.runner / 'bin' / 'python'), '-c', 'pass'], check=True, env={'SF_MARK': str(self.mark)})
+        self.assertEqual(self.mark.read_text().splitlines(), [str(self.runner)])
+        self.mark.write_text('')
         # A virtualenv an earlier run left in RUNNER_TEMP is made anew too.
         stale = self.runner_temp / 'sign-venv'
         (stale / 'bin').mkdir(parents=True)
@@ -729,9 +750,9 @@ class CiSigningVirtualenv(unittest.TestCase):
         p = self.run_install(self.pinned.parent)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse((stale / 'left-by-an-earlier-run').exists())
-        # Only the runner's python, which made the virtualenv, ran it: the virtualenv's pip did not.
-        self.assertEqual(set(self.mark.read_text().splitlines()), {str(self.runner)})
-        self.mark.write_text('')
+        # The runner's python made the virtualenv without loading its site-packages, so its .pth did not run, and planted nothing.
+        self.assertEqual(self.mark.read_text(), '', 'a .pth file in the runner\'s site-packages ran')
+        self.assertEqual(list(stale.glob('lib/*/site-packages/planted-*')), [])
         # What the signing step's python3 imports: the pinned package, and none of what the runner's site-packages hold.
         p = subprocess.run([str(stale / 'bin' / 'python3'), '-c', 'import sfdemo, sys; print(sfdemo.WHO); print(*sys.path, sep="\\n")'],
                            capture_output=True, text=True, env={'SF_MARK': str(self.mark), 'PATH': os.environ['PATH']})

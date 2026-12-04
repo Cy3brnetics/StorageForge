@@ -148,16 +148,18 @@ jobs:
           python-version: "3.14"
       # cryptography and its dependencies at the versions and hashes of docker/requirements.lock, as wheels only, into a virtualenv
       # made new in this job's own temp folder: the signing step imports them beside the release key files. The virtualenv is empty
-      # each run, so pip checks the hash of every package (it takes one already installed as it is, hash or not), and nothing an
-      # earlier run left in the interpreter's site-packages is imported, which matters on a runner that persists, as Forgejo's
-      # docker:host does. So besides the standard library and pqsign from this checkout, the signing step imports only the packages
-      # pinned here (no floating dependency, no sdist's build code). The pin does not cover the interpreter: it, its standard library
-      # and the pip the virtualenv starts with come from the runner's tool cache, which on such a runner carries over from run to run.
-      # The install is a step of its own, whose environment holds no secret.
+      # each run, so pip checks the hash of every package (it takes one already installed as it is, hash or not). The interpreter
+      # makes it isolated and without importing site (-I -S), so its site-packages is not loaded even then, and the virtualenv does
+      # not see it: nothing an earlier run left there runs in this step or the next, not a package and not a .pth file (which runs
+      # whenever an interpreter loads the folder that holds it, and could write into the virtualenv being made). That matters on a
+      # runner that persists, as Forgejo's docker:host does. So besides the standard library and pqsign from this checkout, the
+      # signing step imports only the packages pinned here (no floating dependency, no sdist's build code). The pin does not cover
+      # the interpreter: it, its standard library and the pip the virtualenv starts with come from the runner's tool cache, which on
+      # such a runner carries over from run to run. The install is a step of its own, whose environment holds no secret.
       - name: Python's cryptography, with ML-DSA
         run: |
           : "${RUNNER_TEMP:?}"
-          python -m venv --clear "$RUNNER_TEMP/sign-venv"
+          python -I -S -m venv --clear "$RUNNER_TEMP/sign-venv"
           "$RUNNER_TEMP/sign-venv/bin/python" -m pip install --quiet --require-hashes --only-binary=:all: -r enclave/image/sign-requirements.txt
       - name: Signed with the release key
         env:
