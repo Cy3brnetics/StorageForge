@@ -1,0 +1,170 @@
+"""The smaller signature findings of the second post-quantum fix round (package sigsmall): one line grammar for signers files in
+Python and the agent, host-said text kept printable where it is stored and printed, the old-openssl reason of a scan, an old key
+enclave image named as one, CI signing the enclave image with both halves, and an evidence verify recipe that works as written.
+
+Real crypto throughout: Python's cryptography, the agent's verifier built with cargo (the sigcheck example), the real ssh-keygen and
+openssl (4.1.1 here), and enclave/image/sign.sh as the owner runs it."""
+import base64
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import test_wave_pqsign as wpq  # noqa: E402  (the vector builder, the fixed keys)
+import test_wave_pqsign_rs as wrs  # noqa: E402  (the agent's verifier, built once)
+from storageforge_index import pqsign  # noqa: E402
+
+ROOT = HERE.parent
+VECTORS = HERE / 'vectors' / 'pqsign'
+CARGO = shutil.which('cargo')
+
+
+def cli_verify(d: Path, namespace: str, principal: str | None = None) -> tuple[int, str]:
+    """`python -m storageforge_index.pqsign verify`, in this process, as sign.sh --verify runs it: the files as they are on disk."""
+    out, err = io.StringIO(), io.StringIO()
+    argv = ['verify', '--signers', str(d / 'signers'), '--namespace', namespace, '--signature', str(d / 'signature'), str(d / 'message')]
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = pqsign.main(argv + (['--principal', principal] if principal else []))
+    return rc, out.getvalue() + err.getvalue()
+
+
+class SignersLineGrammar(unittest.TestCase):
+    """pm-sigseam-2: a signers file whose lines are broken by anything but LF (or CRLF), or that holds any other control or non-ASCII
+    character, is refused as a whole by Python, the owner CLI, the server's check of the enclave image and the agent alike: never read
+    by one as an mldsa87 line more than by another, which let the agent take an Ed25519 signature alone."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def cases(self) -> list[dict]:
+        index = json.loads((VECTORS / 'index.json').read_text())['cases']
+        names = [n for n in index if n.startswith(('signers-break-', 'signers-cr', 'signers-non-ascii'))]
+        return [json.loads((VECTORS / f'{n}.json').read_text()) for n in names]
+
+    def write(self, d: Path, case: dict) -> None:
+        d.mkdir()
+        (d / 'signers').write_bytes(case['signers'].encode('utf-8'))
+        (d / 'message').write_bytes(base64.b64decode(case['message_b64']))
+        (d / 'signature').write_bytes(case['signature'].encode('utf-8'))
+
+    def test_the_vectors_cover_every_line_break_with_and_without_a_comment(self):
+        names = {c['name'] for c in self.cases()}
+        for name, _ in wpq.SIGNERS_SEPARATORS:
+            self.assertLessEqual({f'signers-break-{name}', f'signers-break-{name}-comment'}, names)
+        self.assertLessEqual({'signers-cr-only-line-ends', 'signers-cr-mid-line', 'signers-crlf'}, names)
+
+    def test_python_and_the_owner_cli_give_each_case_its_verdict(self):
+        for i, case in enumerate(self.cases()):
+            with self.subTest(case['name']):
+                d = self.tmp / f'c{i}'
+                self.write(d, case)
+                try:
+                    pqsign.verify(base64.b64decode(case['message_b64']), case['signature'], case['signers'], case['namespace'])
+                    py = 'accept'
+                except pqsign.PQSignError as exc:
+                    py = 'refuse'
+                    if case['name'] != 'signers-crlf-ed25519-only-signature':
+                        self.assertIn('control character or a character that is not ASCII', str(exc))
+                        self.assertIn('write it again as plain ASCII', str(exc))
+                rc, said = cli_verify(d, case['namespace'])
+                self.assertEqual({py, {0: 'accept', 1: 'refuse'}[rc]}, {case['verdict']}, said)
+
+    @unittest.skipUnless(CARGO, 'needs cargo for the agent')
+    def test_the_agent_gives_each_case_the_same_verdict(self):
+        sigcheck = wrs.sigcheck()
+        for i, case in enumerate(self.cases()):
+            with self.subTest(case['name']):
+                d = self.tmp / f'r{i}'
+                self.write(d, case)
+                p = subprocess.run([str(sigcheck), str(d / 'signers'), case['namespace'], str(d / 'message'), str(d / 'signature')],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertIn(p.returncode, (0, 1), p.stderr)
+                self.assertEqual({0: 'accept', 1: 'refuse'}[p.returncode], case['verdict'], p.stdout + p.stderr)
+
+    def test_a_str_holding_a_unicode_line_break_is_refused_before_it_is_split(self):
+        ed, _, pq, _ = wpq.fixed_keys()
+        ed_line = wpq.signers_text(ed).rstrip('\n')
+        pq_line = pqsign.signer_line('storageforge', wpq.NS, wpq.pq_raw(pq))
+        for sep in ('\r', '\x0b', '\x0c', '\x1c', '\x1f', '\x85', ' ', ' ', '\x00', '\x7f'):
+            with self.subTest(repr(sep)), self.assertRaisesRegex(pqsign.PQSignError, 'signers line 1 holds a control character'):
+                pqsign.parse_signers(ed_line + sep + pq_line + '\n')
+        got = pqsign.parse_signers('# a comment\r\n' + ed_line + '\t\r\n' + pq_line + '\r\n')
+        self.assertEqual((len(got.mldsa), got.ssh), (1, ed_line + '\n'))
+
+    @unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
+    def test_sign_sh_verify_and_the_server_read_the_file_as_its_bytes(self):
+        """sign.sh --verify (bash, through the owner CLI) and enclave_vm.image_signed once read the file in text mode, which turned
+        CR-only line ends into LF and took a file the agent refuses."""
+        from storageforge_index import enclave_vm
+        image = self.tmp / 'image'
+        image.mkdir()
+        (image / 'vmlinux').write_text('a kernel')
+        (image / 'SHA256SUMS').write_text(subprocess.run(['sha256sum', 'vmlinux'], cwd=image, capture_output=True, text=True).stdout)
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(self.tmp / 'release')], check=True)
+        shim = self.tmp / 'bin'
+        shim.mkdir()
+        (shim / 'python3').write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+        (shim / 'python3').chmod(0o755)
+        env = {**os.environ, 'PATH': f'{shim}:{os.environ["PATH"]}'}
+        seed = self.tmp / 'pq.key'
+        seed.write_text(pqsign.SEED_HEADER + ' ' + base64.b64encode(b'\x07' * 32).decode() + '\n')
+        sign = ROOT / 'enclave' / 'image' / 'sign.sh'
+        subprocess.run(['sh', str(sign), str(image), str(self.tmp / 'release'), str(seed)], check=True, capture_output=True, env=env)
+        ed = ' '.join((self.tmp / 'release.pub').read_text().split()[:2])
+        ed_line = f'storageforge namespaces="storageforge-enclave" {ed}'
+        pq_line = pqsign.signer_line('storageforge', 'storageforge-enclave', pqsign.load_seed(seed).public)
+        signers = self.tmp / 'signers'
+        for name, text, ok in (('LF', f'{ed_line}\n{pq_line}\n', True), ('CRLF', f'{ed_line}\r\n{pq_line}\r\n', True),
+                               ('CR-only', f'# release\r{ed_line}\r{pq_line}\r', False), ('U+2028', f'{ed_line} {pq_line}\n', False),
+                               ('NEL in a comment', f'# café\n{ed_line}\n{pq_line}\n', False)):
+            with self.subTest(name):
+                signers.write_bytes(text.encode('utf-8'))
+                p = subprocess.run(['sh', str(sign), '--verify', str(image), str(signers)], capture_output=True, text=True, env=env)
+                self.assertEqual(p.returncode, 0 if ok else 1, p.stdout + p.stderr)
+                if ok:
+                    enclave_vm.image_signed(image, signers)
+                else:
+                    self.assertIn('control character', p.stderr)
+                    with self.assertRaisesRegex(enclave_vm.EnclaveVMError, 'control character'):
+                        enclave_vm.image_signed(image, signers)
+
+    def test_the_inventory_and_the_toolbox_read_the_release_signers_as_the_agent_does(self):
+        import dbfactory
+        from storageforge_index import cryptoinventory, toolbox
+        line = pqsign.signer_line('storageforge', 'storageforge-enclave', pqsign.LocalSigner.from_seed(bytes(range(32))).public)
+        ed = 'storageforge namespaces="storageforge-enclave" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+        signers = self.tmp / 'allowed_signers'
+        db = dbfactory.make(self, self.tmp / 'idx.db')
+        conn = db.connect()
+        self.addCleanup(conn.close)
+        db.migrate(conn)
+        for name, text, status in (('CRLF', f'{ed}\r\n{line}\r\n', 'hybrid'), ('CR-only', f'{ed}\r{line}\r', 'needs-action'),
+                                   ('not UTF-8', b'# \xff\n' + f'{ed}\n{line}\n'.encode(), 'needs-action')):
+            with self.subTest(name):
+                signers.write_bytes(text if isinstance(text, bytes) else text.encode())
+                with mock.patch.dict(os.environ, {'STORAGEFORGE_ENCLAVE_SIGNERS': str(signers), 'STORAGEFORGE_ENCLAVE': ''}):
+                    row = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(conn))}['release-signers-enclave']
+                self.assertEqual(row['status'], status, row)
+                if status == 'needs-action':
+                    self.assertIn('control character', row['detail'])
+        catalog = self.tmp / 'release_signers'
+        catalog.write_bytes(f'# release\r{ed} {line}\n'.encode())
+        with mock.patch.object(toolbox, 'RELEASE_SIGNERS', catalog):
+            kept = toolbox.release_signers()
+        self.assertNotIn('\n' + line, kept, 'a line break that is not LF does not split the line')
+        with self.assertRaises(pqsign.PQSignError):
+            pqsign.parse_signers(kept)
+
+
+if __name__ == '__main__':
+    unittest.main()

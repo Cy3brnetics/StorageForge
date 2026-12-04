@@ -213,21 +213,21 @@ def _signatures(conn) -> list[dict]:
                    'Every export is signed with both keys, and hands out both signer lines and the command that checks both '
                    '(python -m storageforge_index.pqsign verify). The twin is made with the first export if no host needed it yet.'))
     try:
-        agent_text = AGENT_RELEASE_SIGNERS.read_text()
+        agent_text = pqsign.read_signers(AGENT_RELEASE_SIGNERS)      # as the agent reads it: no newline translation
     except OSError:
         agent_text = None
     out.append(_release('release-signers-agent', 'Agent plugins and image: release signers', agent_text, AGENT_RELEASE_NAMESPACES, 'agent/release_signers',
                         'Not known to the app: agent/release_signers is compiled into the agent and is not in this installation. '
                         '`storageforge-agent anchors` on a host prints its release-mldsa87 lines.'))
     try:
-        catalog_text = toolbox.RELEASE_SIGNERS.read_text()
+        catalog_text = pqsign.read_signers(toolbox.RELEASE_SIGNERS)
     except OSError:
         catalog_text = None
     out.append(_release('release-signers-catalog', 'Toolbox catalog: release signers', catalog_text, (toolbox.NAMESPACE,), 'catalog/release_signers',
                         'catalog/release_signers is not in this installation.'))
     signers = os.environ.get(enclave_vm.SIGNERS_ENV) or None
     try:
-        enclave_text = Path(signers).read_text() if signers else None
+        enclave_text = pqsign.read_signers(signers) if signers else None
     except OSError:
         enclave_text = None
     out.append(_release('release-signers-enclave', 'Key enclave image: release signers', enclave_text, (enclave_vm.SIGN_NAMESPACE,),

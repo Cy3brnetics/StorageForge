@@ -113,7 +113,7 @@ def make_cases() -> list[dict]:
         ('oversized', both, oversized, 'refuse', 'a text over 16 KiB'),
         ('ed25519-fails-mldsa-good', both, pqsign.hybrid(other_ed, pq, msg, NS), 'refuse', 'a good ML-DSA block does not stand in for the Ed25519 signature'),
         ('mldsa-over-other-message', both, ssh_part + pqsign.sign(pq, NS, msg + b'x'), 'refuse', 'the ML-DSA signature is of other bytes'),
-    ] + shape_cases(ssh_part, pq_part, both, ed_only) + signers_cases(ed, pq, ssh_part)
+    ] + shape_cases(ssh_part, pq_part, both, ed_only) + signers_cases(ed, pq, ssh_part) + signers_line_cases(ed, pq, ssh_part, good)
     return [{'name': n, 'namespace': NS, 'message_b64': base64.b64encode(msg).decode(), 'signers': s, 'signature': t, 'verdict': v, 'why': w,
              **({'signers_grammar': True} if n.startswith('signers-') else {})}
             for n, s, t, v, w in cases]
@@ -140,6 +140,33 @@ def signers_cases(ed, pq, ssh_part: str) -> list[tuple]:
     out = [(name, ed_only + line + '\n', ssh_part, 'refuse', 'an mldsa87 line written wrong refuses the whole file') for name, line in wrong]
     out.append(('signers-comment-names-mldsa', ed_only.rstrip('\n') + ' the release key, beside its mldsa87 twin\n', ssh_part, 'accept',
                 'a comment after the key is not read'))
+    return out
+
+
+# The line breaks str.splitlines() knows and LF does not: each once split a signers file where the agent saw one line (pm-sigseam-2).
+SIGNERS_SEPARATORS = (('cr', '\r'), ('vt', '\x0b'), ('ff', '\x0c'), ('fs', '\x1c'), ('gs', '\x1d'), ('rs', '\x1e'), ('nel', '\x85'),
+                      ('u2028', ' '), ('u2029', ' '))
+
+
+def signers_line_cases(ed, pq, ssh_part: str, hybrid: str) -> list[tuple]:
+    """The line grammar of a signers file (pqsign.parse_signers, sig.rs Signers::parse): LF ends a line, a CR right before it is
+    dropped, and any other control or non-ASCII character refuses the file. Each refuse case is a good file whose ssh-ed25519 and
+    mldsa87 lines are joined by another line break, with an Ed25519 signature alone: Python once read two lines and required the
+    ML-DSA block, and the agent one line whose comment held the mldsa87 line, and took the signature."""
+    ed_line, pq_line = signers_text(ed).rstrip('\n'), pqsign.signer_line('storageforge', NS, pq_raw(pq))
+    out = []
+    for name, sep in SIGNERS_SEPARATORS:
+        for suffix, comment in (('', ''), ('-comment', ' the release key')):
+            out.append((f'signers-break-{name}{suffix}', ed_line + comment + sep + pq_line + '\n', ssh_part, 'refuse',
+                        f'U+{ord(sep):04X} between the lines: only LF ends a line, and any other control or non-ASCII character refuses the file'))
+    out += [('signers-cr-only-line-ends', '# the release key\r' + ed_line + '\r' + pq_line + '\r', hybrid, 'refuse',
+             'CR-only line ends (an old Mac file): not LF, so the file is refused'),
+            ('signers-cr-mid-line', ed_line + ' the\rrelease key\n' + pq_line + '\n', hybrid, 'refuse', 'a CR inside a comment'),
+            ('signers-non-ascii-comment', '# café\n' + ed_line + '\n' + pq_line + '\n', hybrid, 'refuse', 'a comment that is not ASCII'),
+            ('signers-crlf', '# the release key\r\n' + ed_line + '\t the release key\r\n' + pq_line + '\r\n', hybrid, 'accept',
+             'CRLF line ends and a tab: one CR right before LF is dropped'),
+            ('signers-crlf-ed25519-only-signature', ed_line + '\r\n' + pq_line + '\r\n', ssh_part, 'refuse',
+             'CRLF line ends: the mldsa87 line is read, so an Ed25519 signature alone is not enough')]
     return out
 
 
@@ -200,7 +227,8 @@ def write_vectors(folder: Path = VECTORS) -> None:
                   'ssh-ed25519 signer and the ML-DSA rule holds; any principal may sign. The shape of the signature text is one grammar '
                   '(docs/security.md, pqsign.SHAPE_PY, agent/src/sig.rs): the shape-* cases are good signatures reformatted, each with one '
                   'verdict for every verifier, checked whatever the signers name. The signers-* cases (signers_grammar: true) hold an '
-                  'mldsa87 line written wrong, which refuses the whole file; hosts read no signers file, so only Python and the agent run them. '
+                  'mldsa87 line written wrong, or lines broken by anything but LF (or CRLF), which refuses the whole file; hosts read no '
+                  'signers file, so only Python (pqsign.verify and the owner CLI sign.sh --verify runs) and the agent run them. '
                   'Keys come from fixed seeds (tests/test_wave_pqsign.py '
                   'fixed_keys); the ML-DSA signatures are hedged, so writing the cases again gives other bytes and the same verdicts.',
         'cases': [c['name'] for c in cases]}, indent=1) + '\n')
@@ -264,7 +292,10 @@ class Format(unittest.TestCase):
                    'shape-two-ssh-blocks-ed25519-only': 'more than one SSH signature', 'shape-ssh-end-and-block-begin-on-one-line': 'is not base64',
                    'shape-marker-with-text': 'is not base64', 'shape-vertical-tab': 'not printable ASCII', 'shape-no-break-space': 'not printable ASCII',
                    'shape-line-separator': 'not printable ASCII', 'shape-non-canonical-base64': 'canonical', 'shape-padded-halves': 'canonical',
-                   'shape-padded-halves-ed25519-only': 'canonical', 'shape-empty-block': 'canonical'}
+                   'shape-padded-halves-ed25519-only': 'canonical', 'shape-empty-block': 'canonical',
+                   'signers-crlf-ed25519-only-signature': 'there is none'}
+        reasons.update({f'signers-break-{n}{c}': 'holds a control character' for n, _ in SIGNERS_SEPARATORS for c in ('', '-comment')})
+        reasons.update(dict.fromkeys(('signers-cr-only-line-ends', 'signers-cr-mid-line', 'signers-non-ascii-comment'), 'holds a control character'))
         for case in make_cases():
             with self.subTest(case['name']):
                 self.assertEqual(verdict(case), case['verdict'], case['why'])

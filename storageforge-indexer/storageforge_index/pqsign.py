@@ -11,6 +11,9 @@
     a signer of a signers file, next to the ssh-ed25519 lines:
         <principal> namespaces="<ns>[,<ns>...]" mldsa87 <base64 of the 2592-byte public key> [comment]
 
+    a signers file is printable ASCII, space and tab, its lines ending in LF (CRLF is taken): any other control character or
+    non-ASCII character anywhere refuses the whole file, here and in the agent alike (parse_signers)
+
 The shape of a signature text, the one grammar every verifier keeps (this module, agent/src/sig.rs, BASH_VERIFY's sf_sig_split, which
 storageforge-run and the sfnet-directory step use, and the roaming peer's pull script, which runs SHAPE_PY itself):
 
@@ -336,15 +339,44 @@ def _names_mldsa(words: list[str]) -> bool:
     return False
 
 
+# What a signers file may hold besides its LF line ends: printable ASCII, space and tab. One CR right before an LF is dropped.
+_SIGNERS_BAD = re.compile(r'[^\t\x20-\x7e]')
+
+
+def signers_line_bad(line: str) -> bool:
+    """Whether one line of a signers file, its LF and the one CR before it taken off, holds what the line grammar refuses."""
+    return bool(_SIGNERS_BAD.search(line))
+
+
+def read_signers(path) -> str:
+    """A signers file as its bytes, one character each: no newline translation (which would read CR-only line ends as LF ones) and
+    no decoding that could fail or fold anything. A byte that is not printable ASCII stays one parse_signers refuses."""
+    with open(path, 'rb') as f:
+        return f.read().decode('latin-1')
+
+
 def parse_signers(text: str) -> Signers:
-    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines. A line that names an ML-DSA key and is not exactly
-    `principal namespaces="..." mldsa87 KEY [comment]` is refused, never handed to ssh-keygen (which would skip it): an option before
-    the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So is any line whose key type is neither mldsa87 nor one
-    ssh-keygen reads (SSH_KEY_TYPES), or that has no key: mldsa87 glued to its key, left out, quoted, called dilithium5. So a typo can
-    never quietly turn a required ML-DSA signature into an optional one, and the agent's parser (agent/src/sig.rs), which reads only
-    ssh-ed25519 and mldsa87 lines, refuses every file Python refuses."""
+    """A signers file: ssh-keygen's allowed-signers lines and mldsa87 lines.
+
+    Its lines are one grammar, kept the same here and in the agent (agent/src/sig.rs Signers::parse): lines are separated by LF
+    alone, and one CR right before an LF is dropped; any other control character (a CR anywhere else, VT, FF, 0x1c to 0x1f, NUL,
+    DEL) or any character that is not ASCII (NEL, U+2028, U+2029, a no-break space), anywhere, comments included, refuses the whole
+    file. That is checked before anything is trimmed or split at whitespace, so nothing but LF can end a line: a file whose lines
+    another reader would split elsewhere (str.splitlines, a text-mode open) is refused by both, never read as one mldsa87 line more
+    by one of them and one less by the other.
+
+    A line that names an ML-DSA key and is not exactly `principal namespaces="..." mldsa87 KEY [comment]` is refused, never handed
+    to ssh-keygen (which would skip it): an option before the key type, a key type in capitals or spelled ML-DSA-87, a bad key. So
+    is any line whose key type is neither mldsa87 nor one ssh-keygen reads (SSH_KEY_TYPES), or that has no key: mldsa87 glued to its
+    key, left out, quoted, called dilithium5. So a typo can never quietly turn a required ML-DSA signature into an optional one, and
+    the agent's parser, which keeps the same line grammar and reads only ssh-ed25519 and mldsa87 lines, refuses every file Python
+    refuses."""
     ssh, pq = [], []
-    for no, line in enumerate(str(text or '').splitlines(), 1):
+    for no, line in enumerate(str(text or '').split('\n'), 1):
+        line = line[:-1] if line.endswith('\r') else line
+        if signers_line_bad(line):
+            raise PQSignError(f'signers line {no} holds a control character or a character that is not ASCII (a signers file is '
+                              'printable ASCII, space and tab, with LF or CRLF line ends): write it again as plain ASCII text')
         s = line.strip()
         if not s or s.startswith('#'):
             continue
@@ -744,8 +776,7 @@ def _sign(args) -> int:
 
 
 def _verify(args) -> int:
-    with open(args.signers) as f:
-        signers = f.read()
+    signers = read_signers(args.signers)          # as its bytes, as the agent reads one: CR-only line ends are refused, not translated
     # The signature as its bytes, one character each: text mode would turn CR-only line ends into LF and so take a text the agent,
     # the hosts and verify itself refuse. A byte that is not printable ASCII stays one the grammar refuses.
     with open(args.signature, 'rb') as f:
