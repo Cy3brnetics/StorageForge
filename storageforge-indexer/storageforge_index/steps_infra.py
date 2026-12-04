@@ -1526,9 +1526,11 @@ changes.register('wg-peer', {'group': 'Network', 'label': 'WireGuard peer', 'fie
 
 
 def _psk_heard(db, host, tasks, output):
-    """After an apply on host: the preshared keys its wg-peer steps said wg took (storageforge-psk-set NAME), kept as proof."""
+    """After an apply on host: the SFNet pair keys its wg-peer steps said wg took (storageforge-psk-set NAME), kept as proof. Only
+    those: nothing reads the proof of another peer's key (a Toolbox or WinBox wg-psk-*), so none is kept."""
     from . import sfnetwork
-    names = {str(t['params'].get('psk')) for t in tasks if (t.get('params') or {}).get('psk') and t['params'].get('state') != 'absent'}
+    names = {str(t['params'].get('psk')) for t in tasks if (t.get('params') or {}).get('psk') and t['params'].get('state') != 'absent'
+             and str(t['params']['psk']).startswith('sfnet-psk-')}
     if names:
         sfnetwork.record_installs(db, host, names, output)
 

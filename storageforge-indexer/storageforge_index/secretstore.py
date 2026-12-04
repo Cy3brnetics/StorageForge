@@ -239,12 +239,14 @@ def set_policy(v, conn, name: str, policy: dict | None) -> dict:
 
 
 def remove(conn, name: str) -> int:
-    """The secret and the record of where it went. Copies already on hosts stay until they reboot (/run is memory) or a step removes them."""
+    """The secret and the record of where it went, and of where it was proved installed (secret_installs): proof of a key that is gone
+    proves nothing. Copies already on hosts stay until they reboot (/run is memory) or a step removes them."""
     if not _row(conn, name):
         return 0
     removable_as(conn, name, 'secret')      # an API token whose user is called 'secret' looks like one by its row alone
     with conn.tx():
         conn.execute('DELETE FROM secret_deliveries WHERE name = :n', {'n': name})
+        conn.execute('DELETE FROM secret_installs WHERE name = :n', {'n': name})
         conn.execute('DELETE FROM settings WHERE key = :k', {'k': FILES_KEY + name})
         n = conn.execute('DELETE FROM device_credentials WHERE name = :n AND username = :u', {'n': name, 'u': USERNAME}).rowcount
     return n

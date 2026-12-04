@@ -294,7 +294,8 @@ class PskProof(pqnet.PskStepBase):
 
 
 class LinkProof(test_sfcontroller.Base):
-    """The controller's end of a pair holds the current key once controller/apply has asked its link for it, not before."""
+    """The controller's end of a pair holds the current key once its link reports that wg took it, by name, after the key was made:
+    asking for it (controller/apply writes the want file) proves nothing, since the link may refuse it or stop before it."""
 
     def setUp(self):
         super().setUp()
@@ -306,28 +307,94 @@ class LinkProof(test_sfcontroller.Base):
         self.said(f'i\tsf0\t{key(1)}\t51903')
         sfnetwork.observe(self.conn)
 
-    def test_a_new_key_waits_for_controller_apply(self):
+    def link_said(self, refs, error=None, version=test_sfcontroller.sfcontroller.LINK_VERSION):
+        """The link's report: each host's peer with a key set, and the name of the key it says wg took (None: it names none)."""
+        lines = [f'i\tsf0\t{key(1)}\t51903']
+        lines += [f'k\tsf0\t{key(i)}\t1' + (f'\t{refs[h]}\t{int(time.time())}' if refs.get(h) else '') for i, h in ((2, 'nas'), (3, 'pi'))]
+        self.said(*([f'x\t{error}'] if error else []), *lines, version=version)
+
+    def ends(self):
+        from storageforge_index import sfnetwork
+        return {frozenset(p['hosts']): p for p in sfnetwork.psk_pairs(self.conn)}
+
+    def seed(self):
         from storageforge_index import sfcontroller, sfnet, sfnetwork
-        NAME = sfcontroller.NAME
-        mine = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == NAME)
+        mine = next(m for m in sfnetwork.load(self.conn)['members'] if m['host'] == sfcontroller.NAME)
         self.assertEqual(mine['public_key'], key(1))
         for i, (host, _) in enumerate(self.HOSTS, 2):
             pqnet.store(self.conn, host, [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903,
                                            'peers': [{'public_key': key(1), 'allowed_ips': [mine['address'] + '/32'], 'psk': True}]}])
         sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
-        self.said(f'i\tsf0\t{key(1)}\t51903', *(f'p\tsf0\t{key(i)}\t\t' for i in (2, 3)), *(f'k\tsf0\t{key(i)}\t1' for i in (2, 3)))
+        names = {h: sfnetwork.psk_secret_name(sfnet.pair_key(sfcontroller.NAME, h), 1) for h in ('nas', 'pi')}
+        for h, n in names.items():          # each host's end proved, as its wg-peer step does
+            sfnetwork.record_installs(self.db, h, [n], f'storageforge-psk-set {n}\n')
+        return names
+
+    def test_a_new_key_waits_for_the_link_to_say_it_took_it(self):
+        from storageforge_index import sfcontroller, sfnet, sfnetwork
+        NAME = sfcontroller.NAME
+        names = self.seed()
         pair = frozenset((NAME, 'nas'))
-        ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
-        self.assertIs(ends[pair][NAME], True)
+        self.link_said({})
+        self.assertEqual(self.ends()[pair]['ends'][NAME], False, 'asked for, and the link has not said it took it')
+        self.assertTrue(self.ends()[pair]['pending'])
+        self.link_said(names)
+        self.assertIs(self.ends()[pair]['ends'][NAME], True)
         sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
         sfnetwork._ensure_psk(self.conn, sfnetwork.load(self.conn), 'gabe', self.open_vault)     # as the next plan does
-        ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
-        self.assertIs(ends[pair][NAME], False, 'the link still has the old key: pending until controller/apply')
+        self.assertIs(self.ends()[pair]['ends'][NAME], False, 'the link still has the old key: pending until controller/apply')
         self.assertTrue(sfnetwork.controller(self.conn)['pending'])
         sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
-        self.assertIn(sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2), sfnetwork._link_refs())
-        ends = {frozenset(p['hosts']): p['ends'] for p in sfnetwork.psk_pairs(self.conn)}
-        self.assertIs(ends[pair][NAME], True)
+        new = sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2)
+        self.assertIn(new, (self.want / 'sf0.want').read_text())
+        sfnetwork.record_installs(self.db, 'nas', [new], f'storageforge-psk-set {new}\n')
+        self.assertIs(self.ends()[pair]['ends'][NAME], False, 'the want file names the new key, and the link has not taken it yet')
+        self.link_said({**names, 'nas': new})
+        self.assertIs(self.ends()[pair]['ends'][NAME], True)
+        self.assertTrue(self.ends()[pair]['ok'])
+
+    def test_a_link_that_stops_with_the_old_key_on_the_peer_does_not_hold_the_new_one(self):
+        from storageforge_index import cryptoinventory as inv, sfcontroller, sfnet, sfnetwork
+        NAME = sfcontroller.NAME
+        names = self.seed()
+        self.link_said(names)
+        sfnetwork.renew_psk(self.conn, 'gabe', 'nas')
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        new = sfnetwork.psk_secret_name(sfnet.pair_key(NAME, 'nas'), 2)
+        sfnetwork.record_installs(self.db, 'nas', [new], f'storageforge-psk-set {new}\n')     # nas took its end
+        # the link could not read the new key: it stopped, the old key is still on the peer and it says so
+        error = 'a preshared key the controller named cannot be read here: the link needs the group of the controller'
+        self.link_said(names, error=error)
+        pair = self.ends()[frozenset((NAME, 'nas'))]
+        self.assertIsNot(pair['ends'][NAME], True)
+        self.assertIs(pair['ends']['nas'], True)
+        self.assertFalse(pair['ok'])
+        self.assertIn(frozenset((NAME, 'nas')), {frozenset(p['hosts']) for p in sfnetwork.pairs_without_psk(self.conn)})
+        row = next(r for r in inv.rows(inv.inventory(self.conn)) if r['id'] == f'sfnet-pair:{NAME}|nas')
+        self.assertEqual(row['status'], 'needs-action')
+        self.assertIn('sfnet-psk', sfnetwork.problems(self.conn))
+        kind, ref, title, detail, level = sfnetwork.problems(self.conn)['sfnet-link']
+        self.assertEqual((kind, ref, level), ('sfnet-link', NAME, 'warn'))
+        self.assertIn(error, detail)
+        self.assertTrue(self.ends()[frozenset((NAME, 'pi'))]['ok'], 'the pair it did not touch is still held')
+
+    def test_a_name_reported_from_before_the_key_was_made_proves_nothing(self):
+        from storageforge_index import sfcontroller, sfnetwork
+        names = self.seed()
+        made = sfnetwork._psk_state(self.conn)['pairs']
+        stamp = min(r['made_at'] for r in made.values()) - 3600
+        self.said(f'i\tsf0\t{key(1)}\t51903', *(f'k\tsf0\t{key(i)}\t1\t{names[h]}\t{stamp}' for i, h in ((2, 'nas'), (3, 'pi'))))
+        self.assertFalse(any((n, sfcontroller.NAME) in sfnetwork._psk_given(self.conn) for n in names.values()))
+        # and a name reported for another peer than its pair's proves nothing either
+        self.said(f'i\tsf0\t{key(1)}\t51903', f'k\tsf0\t{key(2)}\t1\t{names["pi"]}\t{int(time.time())}')
+        self.assertNotIn((names['pi'], sfcontroller.NAME), sfnetwork._psk_given(self.conn))
+
+    def test_a_link_from_before_the_names_leaves_the_end_pending(self):
+        from storageforge_index import sfcontroller
+        self.seed()
+        self.link_said({}, version=None)
+        pair = self.ends()[frozenset((sfcontroller.NAME, 'nas'))]
+        self.assertEqual((pair['ends'][sfcontroller.NAME], pair['pending']), (False, True))
 
 
 class PskNotRotated(pqnet.PskBase):

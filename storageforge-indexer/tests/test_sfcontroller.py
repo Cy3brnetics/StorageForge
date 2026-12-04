@@ -53,9 +53,9 @@ class Base(unittest.TestCase):
         vault.Vault(self.db, self.conn, VAULT_SECRET.encode()).init()
         self.open_vault = lambda: vault.Vault(self.db, self.conn).unlock()
 
-    def said(self, *lines, age=0):
-        """The link's report, written as the link writes it."""
-        (self.state / 'sf0.state').write_text('\n'.join((f't\t{int(time.time()) - age}', *lines)) + '\n')
+    def said(self, *lines, age=0, version=sfcontroller.LINK_VERSION):
+        """The link's report, written as the link writes it: version None, as a link from before it reported its version."""
+        (self.state / 'sf0.state').write_text('\n'.join((f't\t{int(time.time()) - age}', *([f'v\t{version}'] if version else []), *lines)) + '\n')
 
     def row(self, host):
         return next(m for m in sfnetwork.status(self.conn)['members'] if m['host'] == host)

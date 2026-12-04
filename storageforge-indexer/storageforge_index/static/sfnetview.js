@@ -31,9 +31,13 @@ function sfnFindings(d) {
   const bare = ((d.psk || {}).pairs || []).filter((p) => !p.ok);
   if (bare.length) add('warn', '', `${bare.length} pair${bare.length === 1 ? '' : 's'} of members ${bare.length === 1 ? 'has' : 'have'} no preshared key in place yet. The next plan gives ${bare.length === 1 ? 'it one' : 'them one each'}.`);
   const c = d.controller || {};
-  if (c.link && c.error) add('crit', SFN_LINK_NAME, `The controller's link reports: ${c.error}.`);
+  // a link from an earlier release refuses what this one asks: applying again cannot help until the new link is installed
+  if (c.link && c.old) add(c.error ? 'crit' : 'warn', SFN_LINK_NAME, `The controller's link is from an earlier release${c.error ? `, and reports: ${c.error}` : ''}. `
+    + 'Install the new one: run storageforge-index sfnet link, put the program it prints in place of the old one as root, then restart storageforge-sfnet-link. '
+    + 'In Docker, recreating the sfnet service with the stack brings it.');
+  else if (c.link && c.error) add('crit', SFN_LINK_NAME, `The controller's link reports: ${c.error}.`);
   if (c.link && c.configured && !c.running) add('warn', SFN_LINK_NAME, 'The controller\'s link is not running: nothing has been heard from it for a minute. With Docker, start the sfnet service.');
-  if (c.pending) add('warn', SFN_LINK_NAME, 'The controller\'s own interface is not what it should be yet. Apply it to the controller below.');
+  if (c.pending && !(c.old && c.error)) add('warn', SFN_LINK_NAME, 'The controller\'s own interface is not what it should be yet. Apply it to the controller below.');
   return out.sort((a, b) => (a.level === 'crit' ? 0 : 1) - (b.level === 'crit' ? 0 : 1));
 }
 
@@ -100,7 +104,10 @@ function sfnController(d, may) {
   }
   if (!may) return box;
   const row = sfNode('div', { class: 'row wrap' });
-  if (c.pending) row.append(sfnAct('Apply to the controller', 'Hand the link what the controller\'s interface should be: its address, port and peers', () => postJSON('/api/sfnet/controller/apply', {}), 'btn sm'));
+  if (c.pending) row.append(sfnAct('Apply to the controller', 'Hand the link what the controller\'s interface should be: its address, port and peers', async () => {
+    const r = await postJSON('/api/sfnet/controller/apply', {});
+    if (r && r.warning) notify(r.warning, 'warn');
+  }, 'btn sm'));
   if (!mine && c.configured) {
     row.append(sfnAct('Add the controller', 'The controller as a member, through its link', async () => {
       const f = await formDialog({ title: 'Add the controller to the network', confirm: 'Add',
