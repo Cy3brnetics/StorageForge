@@ -58,7 +58,7 @@ STORAGEFORGE_HTTPS_PORT=8443                           # the port the web UI is 
 STORAGEFORGE_SCAN_INTERVAL=6h                          # rescan bound hosts this often (90m, 6h, 1d)
 ```
 
-- **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
+- **The proxy offers a post-quantum key exchange first** and still takes plain X25519 from older browsers and hosts, and P-384 or P-256 from FIPS-mode hosts that have no X25519, each recorded as classical. `nginx-pq-only.conf` refuses those; [Post-quantum TLS](operations.md#post-quantum-tls) says which clients that leaves out and how to check yours first.
 - **The certificate is made on the first start.** It names the machine's hostname and main address, plus `STORAGEFORGE_TLS_NAMES`, so set that first. To use your own certificate instead, see [Certificates](operations.md#certificates).
 - **Every other setting** is in [Operations → Configuration](operations.md#configuration).
 

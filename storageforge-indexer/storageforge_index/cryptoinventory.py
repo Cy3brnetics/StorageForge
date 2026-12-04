@@ -308,12 +308,14 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
     session_classical = bool(request_tls and request_tls.get('kind') == 'classical')
     groups = 'X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768'
     if classical or session_classical:
-        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups}, then X25519', 'needs-action',
-                   'Connections came in with X25519 alone, so the proxy runs nginx.conf: post-quantum first, X25519 for a client without ML-KEM.',
+        out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups}, then X25519, secp384r1, secp256r1', 'needs-action',
+                   'Connections came in with a classical group alone, so the proxy runs nginx.conf: post-quantum first (a client that offers a '
+                   'hybrid gets it), then X25519 and the NIST curves for a client without ML-KEM.',
                    'Upgrade the hosts below whose reports are classical; then set STORAGEFORGE_PROXY_CONF=nginx-pq-only.conf and recreate the proxy.')]
     else:
         out = [row('tls-proxy', 'TLS', 'The proxy (https)', f'{groups} first', 'hybrid',
-                   'Which file the proxy runs is not known to the app: nginx.conf (the default) still takes X25519 alone from a client without ML-KEM, '
+                   'Which file the proxy runs is not known to the app: nginx.conf (the default) still takes X25519, secp384r1 or secp256r1 alone '
+                   'from a client without ML-KEM, '
                    'nginx-pq-only.conf (STORAGEFORGE_PROXY_CONF) refuses it. Every classical connection seen is listed here.')]
     if request_tls is not None:
         kind = request_tls.get('kind')
@@ -326,7 +328,8 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
                            'Use a browser with ML-KEM (Chrome and Edge 131+, Firefox 132+, Safari 26+).' if kind == 'classical' else ''))
     for h in hosts:
         status = _tls_status(h['group'], h['kind'])
-        why = {'classical': f'Its last {h["endpoint"]} report came with {h["group"]}: the host\'s OpenSSL is older than 3.5.',
+        why = {'classical': f'Its last {h["endpoint"]} report came with {h["group"]}: the host\'s OpenSSL is older than 3.5'
+                            + ('.' if h['group'] == 'X25519' else ', or in FIPS mode, which has no X25519.'),
                'unknown': f'Its last {h["endpoint"]} report came with {h["group"] or "an unnamed group"}, which StorageForge does not know.'}.get(
             h['kind'], f'Its last {h["endpoint"]} report came with {h["group"]}.')
         out.append(row(f'tls:{h["host"]}', 'TLS', f'host {h["host"]}: reports', h['group'] or 'not known', status, f'{why} Seen {_day(h["seen_at"])}.',

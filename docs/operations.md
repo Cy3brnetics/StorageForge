@@ -63,7 +63,7 @@ Everything is set with environment variables. In Docker, put them in `.env` next
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `STORAGEFORGE_HTTPS_BIND`, `STORAGEFORGE_HTTPS_PORT` | `0.0.0.0`, `8443` | Where the proxy is published |
-| `STORAGEFORGE_PROXY_CONF` | `nginx.conf` | The proxy's configuration: `nginx.conf` offers hybrid post-quantum key exchange first and plain X25519 last; `nginx-pq-only.conf` refuses clients without a hybrid. See [Post-quantum TLS](#post-quantum-tls) |
+| `STORAGEFORGE_PROXY_CONF` | `nginx.conf` | The proxy's configuration: `nginx.conf` offers hybrid post-quantum key exchange first and the classical X25519, P-384 and P-256 after it; `nginx-pq-only.conf` refuses clients without a hybrid. See [Post-quantum TLS](#post-quantum-tls) |
 | `STORAGEFORGE_SECRETS_GID` | `1000` | Group that can read `keys/`; `init-secrets.sh` writes it to `.env` when yours differs |
 | `STORAGEFORGE_SECRETS_DIR` | `./secrets` | Mounted read-only into the `init-secrets` service; it copies what the secret volumes are missing from here |
 | `STORAGEFORGE_KEY_IMPORT_DIR` | `./keys` | Mounted read-only; each file is imported as a key at start |
@@ -248,11 +248,11 @@ To use your own, put `tls_cert` and `tls_key` in `./secrets` before that second 
 
 ## Post-quantum TLS
 
-The proxy speaks TLS 1.3 only and offers a hybrid post-quantum key exchange first (`X25519MLKEM768`, then the two NIST-curve hybrids), with plain `X25519` last for clients that have none ([TLS](security.md#tls) says why). Two configurations come with the image:
+The proxy speaks TLS 1.3 only and offers a hybrid post-quantum key exchange first (`X25519MLKEM768`, then the two NIST-curve hybrids), with the classical `X25519`, `secp384r1` and `secp256r1` after them for clients that have none ([TLS](security.md#tls) says why). The hybrids come first as the server's choice, not only the client's: a client that offers a hybrid but sends its first key share for `X25519` is asked for the hybrid one (a HelloRetryRequest) and gets it. Two configurations come with the image:
 
 | `STORAGEFORGE_PROXY_CONF` | Offers | Refuses |
 | :--- | :--- | :--- |
-| `nginx.conf` (default) | the three hybrids, then `X25519` | TLS 1.2 and older |
+| `nginx.conf` (default) | the three hybrids, then `X25519`, `secp384r1` and `secp256r1`, each recorded as classical | TLS 1.2 and older, and TLS 1.3 clients with none of those groups |
 | `nginx-pq-only.conf` | the three hybrids only | also every client without one: Chrome and Edge before 131, Firefox before 132, Safari before 26, and `curl`, Python or anything else built on OpenSSL before 3.5 (or another TLS library without ML-KEM) |
 
 Both are checked with `nginx -t` when the image is built. To switch, set the variable in `.env` and run `docker compose up -d proxy`.
@@ -260,7 +260,7 @@ Both are checked with `nginx -t` when the image is built. To switch, set the var
 **Before you switch to pq-only, check who would be refused:**
 
 - **Your own session.** The sidebar shows the key exchange of the connection you are using: green for post-quantum, amber for classical, grey when it is not known. `GET /api/me` returns the same as `tls`, and each sign-in's audit entry names it.
-- **Your hosts.** Hosts post job, scheduler and security reports to the proxy with their own `curl`. The group each host's last report came with is kept per host (`host_tls`). A host whose reports still arrive over plain `X25519` has a `curl` with OpenSSL older than 3.5, and its reports stop when the proxy goes pq-only: update its OpenSSL first, or keep the default.
+- **Your hosts.** Hosts post job, scheduler and security reports to the proxy with their own `curl`. The group each host's last report came with is kept per host (`host_tls`). A host whose reports still arrive over plain `X25519` has a `curl` with OpenSSL older than 3.5; one whose reports arrive over `secp384r1` or `prime256v1` is most likely in FIPS mode (RHEL's FIPS policy has no `X25519`), and needs OpenSSL 3.5's FIPS provider for `SecP256r1MLKEM768` or `SecP384r1MLKEM1024`. Either one's reports stop when the proxy goes pq-only: update it first, or keep the default.
 - **Anything else that calls the API**, such as scripts and monitoring. From a machine, `openssl s_client -connect storageforge.lan:8443 -groups X25519MLKEM768 </dev/null` (OpenSSL 3.5 or later) prints `Negotiated TLS1.3 group: X25519MLKEM768` when the proxy and that machine agree on a hybrid.
 
 **When the group is known.** The app believes the two headers the proxy sets only when all of these hold, and otherwise shows "not known":

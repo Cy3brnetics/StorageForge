@@ -97,25 +97,41 @@ class ProxyTls(unittest.TestCase):
     @staticmethod
     def negotiated(out: str) -> str | None:
         """The group s_client says it agreed on: a hybrid one by that name, a classical one as the peer's temporary key."""
-        m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out) or re.search(r'Peer Temp Key: ([A-Za-z0-9]+),', out)
+        m = re.search(r'Negotiated TLS1\.3 group: (\S+)', out) or re.search(r'Peer Temp Key: (?:ECDH, )?([A-Za-z0-9]+),', out)
         return m[1] if m else None
 
     def connect(self, port: int, *args) -> tuple[int, str]:
         r = subprocess.run(['openssl', 's_client', '-connect', f'127.0.0.1:{port}', '-brief', *args], input='', capture_output=True, text=True, timeout=20)
         return r.returncode, r.stdout + r.stderr
 
-    def test_the_default_prefers_hybrid_groups_and_keeps_x25519_for_old_curl(self):
+    def test_the_default_prefers_hybrid_groups_and_keeps_classical_ones_for_old_and_fips_curl(self):
         conf = nginx_tls('nginx.conf')
-        self.assertEqual(conf['groups'].split(':'), ['X25519MLKEM768', 'SecP384r1MLKEM1024', 'SecP256r1MLKEM768', 'X25519'])
+        self.assertEqual([t.split(':') for t in conf['groups'].split('/')],
+                         [['X25519MLKEM768', 'SecP384r1MLKEM1024', 'SecP256r1MLKEM768'], ['X25519', 'secp384r1', 'secp256r1']])
         port = self.serve(conf)
-        for group in ('X25519MLKEM768', 'SecP384r1MLKEM1024', 'SecP256r1MLKEM768', 'X25519'):
+        for group, want in (('X25519MLKEM768', 'X25519MLKEM768'), ('SecP384r1MLKEM1024', 'SecP384r1MLKEM1024'),
+                            ('SecP256r1MLKEM768', 'SecP256r1MLKEM768'), ('X25519', 'X25519'), ('secp384r1', 'secp384r1'),
+                            ('secp256r1', 'prime256v1')):
             rc, out = self.connect(port, '-groups', group)
             self.assertEqual(rc, 0, out)
-            self.assertEqual(self.negotiated(out), group, out)
+            self.assertEqual(self.negotiated(out), want, out)
+            self.assertEqual(pqtls.describe(want, 'TLSv1.3')['kind'], 'post-quantum' if 'MLKEM' in group else 'classical', 'and recorded as such')
         # as browsers, Go and OpenSSL 3.5 clients offer them: the hybrid group first, X25519 after it
         rc, out = self.connect(port, '-groups', 'X25519MLKEM768:X25519')
         self.assertEqual(self.negotiated(out), 'X25519MLKEM768', 'a client offering both gets the hybrid one')
-        self.assertNotEqual(self.connect(port, '-groups', 'secp256r1')[0], 0, 'a classical NIST curve alone is not offered')
+        # a FIPS-mode client (RHEL's FIPS policy): NIST curves and finite-field groups, no X25519 and no hybrid
+        rc, out = self.connect(port, '-groups', 'secp256r1:secp384r1:secp521r1:ffdhe2048')
+        self.assertEqual((rc, self.negotiated(out)), (0, 'prime256v1'), out)
+
+    def test_a_client_that_can_do_a_hybrid_but_sent_an_x25519_share_is_asked_again_and_gets_the_hybrid(self):
+        port = self.serve(nginx_tls('nginx.conf'))
+        for groups in ('*X25519:X25519MLKEM768', 'X25519:X25519MLKEM768', '*X25519:*X25519MLKEM768'):
+            rc, out = self.connect(port, '-groups', groups, '-msg')
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.negotiated(out), 'X25519MLKEM768', f'{groups}: {out}')
+        rc, out = self.connect(port, '-groups', '*X25519:X25519MLKEM768', '-msg')
+        self.assertEqual(len(re.findall(r'<<< TLS 1\.3, Handshake \[length [0-9a-f]+\], ServerHello', out)), 2,
+                         'the first ServerHello is the HelloRetryRequest that asks for the hybrid share')
 
     def test_pq_only_refuses_a_client_without_a_hybrid_group(self):
         conf = nginx_tls('nginx-pq-only.conf')
@@ -124,9 +140,10 @@ class ProxyTls(unittest.TestCase):
         rc, out = self.connect(port, '-groups', 'X25519MLKEM768')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.negotiated(out), 'X25519MLKEM768', out)
-        rc, out = self.connect(port, '-groups', 'X25519')
-        self.assertNotEqual(rc, 0, out)
-        self.assertIn('handshake failure', out)
+        for classical in ('X25519', 'secp384r1', 'secp256r1', 'X25519:secp384r1:secp256r1'):
+            rc, out = self.connect(port, '-groups', classical)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('handshake failure', out)
 
     def test_both_refuse_tls_1_2_and_suites_of_128_bits(self):
         for name in ('nginx.conf', 'nginx-pq-only.conf'):
