@@ -220,6 +220,53 @@ class ConnectionWins(Served):
         tlspeers.flush(self.conn)
         self.assertEqual(self.inv()['tls-peer:api:7']['mechanism'], 'X25519')
 
+    def test_a_tls13_connection_that_names_no_group_after_a_tls12_one_reads_the_check(self):
+        """A hybrid check, then a TLS 1.2 connection (classical, its own answer), then a TLS 1.3 connection on a Python that does not
+        name the group: the answer is the check's again, never the TLS 1.2 connection's, and the row never reads classical under
+        the hybrid group the check met."""
+        port = self.serve('-groups', 'X25519MLKEM768')
+        tlspeers.check(self.conn, 'api-connection', 'api:8', 'pve8 (pve)', f'127.0.0.1:{port}')
+        self.assertEqual(self.inv()['tls-peer:api:8']['status'], 'hybrid')
+        tlspeers.observe('api-connection', 'api:8', 'pve8 (pve)', f'127.0.0.1:{port}', Sock('TLSv1.2', None))
+        tlspeers.flush(self.conn)
+        self.assertEqual((self.inv()['tls-peer:api:8']['status'], self.inv()['tls-peer:api:8']['mechanism']), ('classical-no-pq', 'TLSv1.2'))
+        tlspeers.observe('api-connection', 'api:8', 'pve8 (pve)', f'127.0.0.1:{port}', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        self.assertEqual(self.peers()['api:8']['hybrid'], 1, "the check's answer, the connection having said nothing")
+        row = self.inv()['tls-peer:api:8']
+        self.assertEqual((row['status'], row['mechanism']), ('hybrid', 'X25519MLKEM768'))
+        self.assertRegex(row['detail'], r'Last connection TLSv1\.3 \(')
+        self.assertNotIn('carries no hybrid group', row['detail'])
+        self.assertIn('1 take a hybrid group, 0 do not', self.inv()['tls-clients']['detail'])
+        # a classical check: the row is classical under the check's group, and the reason is the check's, not TLS 1.2's
+        classical = self.serve('-groups', 'X25519')
+        tlspeers.check(self.conn, 'api-connection', 'api:9', 'pve9 (pve)', f'127.0.0.1:{classical}')
+        for sock in (Sock('TLSv1.2', None), Sock('TLSv1.3', None)):
+            tlspeers.observe('api-connection', 'api:9', 'pve9 (pve)', f'127.0.0.1:{classical}', sock)
+            tlspeers.flush(self.conn)
+        row = self.inv()['tls-peer:api:9']
+        self.assertEqual((row['status'], row['mechanism']), ('classical-no-pq', 'X25519'))
+        self.assertNotIn('TLSv1.2 carries no hybrid group', row['detail'])
+
+    def test_with_no_check_a_tls13_connection_that_names_no_group_is_not_known(self):
+        """The same order without a check: once the TLS 1.3 connection supersedes the TLS 1.2 one, nothing says what it took."""
+        tlspeers.observe('api-connection', 'api:10', 'pve10 (pve)', '192.0.2.10:8006', Sock('TLSv1.2', None))
+        tlspeers.flush(self.conn)
+        self.assertEqual(self.inv()['tls-peer:api:10']['status'], 'classical-no-pq')
+        tlspeers.observe('api-connection', 'api:10', 'pve10 (pve)', '192.0.2.10:8006', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        self.assertIsNone(self.peers()['api:10']['hybrid'])
+        row = self.inv()['tls-peer:api:10']
+        self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not checked'))
+        self.assertIn('is not known yet', row['detail'])
+        summary = self.inv()['tls-clients']
+        self.assertEqual(summary['status'], 'hybrid', 'nothing classical is known')
+        self.assertIn('0 take a hybrid group, 0 do not, 1 not checked yet', summary['detail'])
+        # a check that finished classical with no group named (TLS 1.2, RSA key transport) is still the check's classical answer
+        self.assertEqual(tlspeers._check_answer(None, tlspeers._CHECKED + ': negotiates TLSv1.2 with no group named'), 0)
+        self.assertIsNone(tlspeers._check_answer(None, 'could not be reached'))
+        self.assertEqual(tlspeers._check_answer('SecP384r1MLKEM1024', 'could not be reached'), 1)
+
     def test_a_connection_that_names_its_group_after_a_check_wins(self):
         port = self.serve('-groups', 'X25519MLKEM768/X25519')
         tlspeers.check(self.conn, 'api-connection', 'api:1', 'api:1', f'127.0.0.1:{port}')
@@ -303,6 +350,37 @@ class WebhookTarget(Served):
         with mock.patch.object(alerts, '_resolve', return_value=['2001:db8::5', '192.0.2.7']):
             self.assertEqual(tlspeers._checked_target('hooks.example:8443'), (['[2001:db8::5]:8443', '192.0.2.7:8443'], None))
         self.assertEqual(tlspeers._checked_target('-x:1'), (None, 'not a host:port'))
+
+    def test_a_name_that_does_not_resolve_for_a_while_keeps_the_last_answer(self):
+        """A passing DNS failure forgets nothing: a webhook checked classical stays classical, named, and the summary does not turn
+        hybrid; the next check that reaches it answers again."""
+        port = self.serve('-groups', 'X25519')
+        peer, address = f'webhook:hooks.example:{port}', f'hooks.example:{port}'
+        self.seen(peer, 'webhook', address)
+        with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.1']):
+            self.assertIs(tlspeers.check(self.conn, 'webhook', peer, address, address)['hybrid'], False)
+        self.assertEqual(self.inv()['tls-clients']['status'], 'classical-no-pq')
+        for resolved in (mock.patch.object(alerts, '_resolve', side_effect=ValueError('cannot resolve hooks.example')),
+                         mock.patch.object(alerts, '_resolve', return_value=[])):
+            with resolved, mock.patch.object(tlspeers.subprocess, 'run', side_effect=AssertionError('openssl was run')):
+                got = tlspeers.check(self.conn, 'webhook', peer, address, address)
+            self.assertEqual((got['hybrid'], got['note']), (None, 'could not be reached (its name does not resolve)'))
+            stored = self.peers()[peer]
+            self.assertEqual((stored['hybrid'], stored['checked_group']), (0, 'X25519'), 'the last answer is kept')
+            row = self.inv()[f'tls-peer:{peer}']
+            self.assertEqual((row['status'], row['mechanism']), ('classical-no-pq', 'X25519'))
+            self.assertIn('The last check: could not be reached (its name does not resolve).', row['detail'])
+            summary = self.inv()['tls-clients']
+            self.assertEqual(summary['status'], 'classical-no-pq')
+            self.assertIn('0 take a hybrid group, 1 do not, 0 not checked yet', summary['detail'])
+
+    def test_an_empty_list_of_checked_addresses_is_nothing_checked(self):
+        """Only None means "no list": an empty one never sends openssl the bare name, which it would resolve unchecked."""
+        with mock.patch.object(alerts, '_resolve', return_value=[]):
+            self.assertEqual(tlspeers._checked_target('hooks.example:443'), (None, 'could not be reached (its name does not resolve)'))
+        with mock.patch.object(tlspeers.subprocess, 'run', side_effect=AssertionError('openssl was run')):
+            self.assertEqual(tlspeers.probe('hooks.example:443', connect=[]), (None, None, 'could not be reached (no address to connect to)'))
+            self.assertEqual(tlspeers.probe('-x:443', connect=[])[2], 'not a host:port')
 
     def test_each_checked_address_is_tried_in_turn_as_the_alerts_connect(self):
         """A dual-stack name whose first answer the controller cannot reach is checked at the next, as alerts._connect reaches it;
@@ -461,6 +539,13 @@ class SidecarUpstream(unittest.TestCase):
             r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM=bad)
             self.assertEqual(r.returncode, 2, bad + r.stdout)
             self.assertIn('not an address to serve', r.stdout, bad)
+            self.assertIn('set STORAGEFORGE_TS_UPSTREAM in .env to https+insecure://proxy:8444', r.stdout, 'the refusal names the remedy')
+            self.assertIn('docker compose up -d', r.stdout, bad)
+            self.assertNotIn('tailscaled', log)
+        for env in ({'STORAGEFORGE_TS_UPSTREAM': 'ftp://proxy:8444'}, {'STORAGEFORGE_TS_HOSTNAME': '-x'}):
+            r, log = self.run_it(key='tskey-auth-x', **env)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertRegex(r.stdout, r'set STORAGEFORGE_TS_(UPSTREAM|HOSTNAME) in \.env .*docker compose up -d', env)
             self.assertNotIn('tailscaled', log)
         r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_UPSTREAM='https+insecure://proxy:08444?x')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

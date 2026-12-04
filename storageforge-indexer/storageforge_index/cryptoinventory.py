@@ -587,7 +587,8 @@ def _tls_clients(conn) -> list[dict]:
         seen = f'Last connection {p["protocol"] or "TLS"}{", " + p["group"] if p["group"] else ""} ({_day(p["seen_at"])}).' if p['seen_at'] else ''
         note = p.get('note') or ''
         checked = (f'{note[:1].upper()}{note[1:]}.' if note.startswith('checked') else f'The last check: {note}.') if note else ''
-        # the connection's own report (its group, or TLS 1.2) set hybrid, or else the check did
+        # the latest connection's own report (its group, or TLS 1.2) set hybrid, or else the check did (tlspeers.flush): the
+        # mechanism and the reason come from the one that set it, never a classical row named by a hybrid group the check met
         own = tlspeers._hybrid_of(p['protocol'], p['group']) is not None
         if note.startswith('not an allowed destination'):
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
@@ -597,12 +598,12 @@ def _tls_clients(conn) -> list[dict]:
         elif p['hybrid'] == 1:
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or 'a hybrid group',
                            'pq' if (p['group'] or p.get('checked_group')) in PURE_PQ_TLS else 'hybrid',
-                           f'{p["address"]} takes a hybrid key exchange. {seen} {checked}'.strip()))
+                           ' '.join(filter(None, (f'{p["address"]} takes a hybrid key exchange.', seen, checked)))))
         elif p['hybrid'] == 0:
             why = f' {p["protocol"]} carries no hybrid group.' if own and p['protocol'] and p['protocol'] != 'TLSv1.3' else ''
-            mech = (p['group'] or p['protocol']) if own else (p.get('checked_group') or p['protocol'])
+            mech = (p['group'] or p['protocol']) if own else p.get('checked_group')
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, mech or 'classical', 'classical-no-pq',
-                           f'The controller\'s connections to {p["address"]} use a classical key exchange.{why} {seen} {checked}'.strip(),
+                           ' '.join(filter(None, (f'The controller\'s connections to {p["address"]} use a classical key exchange.{why}', seen, checked))),
                            'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM), and have it prefer the hybrid groups; '
                            'it is checked again daily.'))
         else:

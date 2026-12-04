@@ -90,6 +90,7 @@ MEDIUM = {
     'test_wave_fixnet.TlsHeadersTrusted',   # the app and its sign-in per test, as test_wave_pqnet.Visible
     'test_wave_tlstruth.FromHere',      # the app and four sign-ins, as test_wave_pqnet.Visible
     'test_wave_tlstruth.SidecarUpstream',   # the tailscale entrypoint against stand-ins, a dozen runs of a second or more
+    'test_wave_tlstruth.WebhookTarget',     # openssl handshakes, one of them waiting out a silent listener's share of a 4 s bound
     'test_wave_devicesecrets.RealSshd',     # an sshd on 127.0.0.1 per class: the command each exec request carried, with every process's command line watched
     'test_wave_pg.RealPg',           # pg_dump, pg_restore and psql against the STORAGEFORGE_TEST_PG server: a restore takes it seconds
     'test_wave_pg.RealPgSite',       # archive and reset of a site there, each with a restore of the archive's dump

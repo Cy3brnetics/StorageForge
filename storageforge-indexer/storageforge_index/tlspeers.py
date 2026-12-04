@@ -121,19 +121,32 @@ def _upsert(conn, peer: str, what: str, label: str, address: str, **cols) -> Non
 
 
 def flush(conn) -> int:
-    """What observe() held, into tls_peers. A connection that says what it took overrides an earlier probe; one that does not keeps it.
-    The check's own answer (checked_group, note) stays: it is a separate fact, shown as the check's."""
+    """What observe() held, into tls_peers. hybrid is the latest connection's own answer when it says what it took (its group, or a
+    protocol before TLS 1.3), and otherwise the check's (_check_answer): never an earlier connection's, which a later one that did
+    not name its group has superseded. The check's own answer (checked_group, note) stays: it is a separate fact, shown as the check's."""
     with _lock:
         held = list(_seen.values())
         _seen.clear()
     for s in held:
         hybrid = _hybrid_of(s['protocol'], s['group'])
-        extra = {'hybrid': hybrid} if hybrid is not None else {}
-        _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'], **extra)
+        if hybrid is None:
+            old = conn.one('SELECT checked_group, note FROM tls_peers WHERE peer = :p', {'p': s['peer']})
+            hybrid = _check_answer(old['checked_group'], old['note']) if old else None
+        _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'], hybrid=hybrid)
     return len(held)
 
 
 _CHECKED = "checked with the controller's offer (the openssl command, whose library may differ from the one Python links)"
+
+
+def _check_answer(checked_group: str | None, note: str | None) -> int | None:
+    """What the last check that finished said, from what it kept: 1 for a hybrid or post-quantum group, 0 for a classical one, or
+    for a finished handshake whose group openssl did not name (a hybrid answer always names it), None when no check has answered.
+    A check that later could not reach the endpoint keeps checked_group, and so its answer; one with no group named loses it with
+    its note, and reads not known."""
+    if checked_group:
+        return 1 if pqtls.kind_of(checked_group) == 'post-quantum' else 0
+    return 0 if (note or '').startswith(_CHECKED) else None
 
 
 def _handshake(target: str, name: list[str], groups: str, timeout: float, *only) -> tuple[int, str]:
@@ -201,9 +214,12 @@ def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | list[str]
     so the note says whether the server could have done better. connect: where openssl connects instead of address (a checked IP,
     or several, tried in turn as alerts._connect tries them), with address's name still sent for SNI. Bounded: every handshake
     together never takes longer than timeout, and an address that does not answer takes no more than its share of it."""
-    targets = [connect] if isinstance(connect, str) else list(connect or ()) or [address]
+    # only None means "no list": an empty one is nothing checked, never the bare name, which openssl would resolve unchecked
+    targets = [connect] if isinstance(connect, str) else [address] if connect is None else list(connect)
     if not _ADDRESS.fullmatch(address or '') or address.startswith('-') or not all(_ADDRESS.fullmatch(t or '') for t in targets):
         return None, None, 'not a host:port'
+    if not targets:
+        return None, None, 'could not be reached (no address to connect to)'
     if not shutil.which('openssl'):
         return None, None, 'openssl is not installed here, so the endpoint could not be checked'
     host = address.rsplit(':', 1)[0]
@@ -241,6 +257,8 @@ def _checked_target(address: str) -> tuple[list[str] | None, str | None]:
         if 'not an allowed' in str(exc):
             return None, f'not an allowed destination, so it was not checked: {exc}'[:300]
         return None, 'could not be reached (its name does not resolve)'
+    if not addrs:
+        return None, 'could not be reached (its name does not resolve)'
     return [address_of(a.split('%')[0], int(port)) for a in addrs], None
 
 
@@ -257,8 +275,9 @@ def check(conn, what: str, peer: str, label: str, address: str) -> dict:
         old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
         if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
             cols['hybrid'] = 1 if hybrid else 0
-    elif refused:
-        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked
+    elif refused and refused.startswith('not an allowed destination'):
+        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked. A
+        # name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure forgets nothing
         old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
         if old and _hybrid_of(old['protocol'], old['tls_group']) is None:
             cols.update(hybrid=None, checked_group=None)
