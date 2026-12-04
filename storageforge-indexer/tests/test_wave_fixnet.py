@@ -209,10 +209,6 @@ class WgInterfacePskLine(unittest.TestCase):
         self.assertFalse(self.program.exists())
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class PskProof(pqnet.PskStepBase):
     """A pair key counts as held only once the host proved wg took it: the wg-peer step's line, kept from the apply's output whatever
     the run's end. A release onto the runner's stdin (secret_deliveries) happens before any step runs, and is not proof."""
@@ -344,6 +340,26 @@ class PskNotRotated(pqnet.PskBase):
         self.assertTrue(any('add the peer again' in b for b in ss.rotate_plan(self.conn, 'wg-psk-0123456789abcdef-1')['blocked']))
         self.assertEqual(ss.rotate_plan(self.conn, 'my-wireguard-key')['blocked'], [], 'any other WireGuard key still rotates')
         self.assertEqual(ss.rotate_plan(self.conn, 'wg-psk-but-not-for-wg')['blocked'], [])
+
+    def test_adding_a_value_under_its_name_is_refused_too(self):
+        ss = pqnet.secretstore
+        users.create(self.conn, 'admin', pqnet.PW, 'admin')
+        c = server.create_app(server.App(self.db), pqnet.SECRET).test_client()
+        self.assertEqual(c.post('/api/login', json={'username': 'admin', 'password': pqnet.PW}).status_code, 200)
+        before, kind = self.value(self.name, 'nas'), ss.meta(self.conn, self.name)
+        r = c.post('/api/keys/secrets', json={'name': self.name, 'value': 'D' * 43 + '='})
+        self.assertEqual(r.status_code, 400, r.get_json())
+        self.assertIn('New preshared keys', r.get_json()['error'])
+        self.assertEqual(self.value(self.name, 'nas'), before, 'the vault keeps the key both ends hold')
+        self.assertEqual(ss.meta(self.conn, self.name), kind, 'and its mark, so the rotation stays refused')
+        self.assertTrue(ss.rotate_plan(self.conn, self.name)['blocked'])
+        with self.open_vault() as v:
+            ss.make(v, self.conn, 'wg-psk-0123456789abcdef-1', 'wireguard', policy={'hosts': ['nas'], 'steps': ['wg-peer']})
+            with self.assertRaisesRegex(ss.SecretError, 'add the peer again'):
+                ss.put_given(v, self.conn, 'wg-psk-0123456789abcdef-1', 'E' * 43 + '=')     # vault secret-add, the same refusal
+            ss.make(v, self.conn, 'my-wireguard-key', 'wireguard', policy={'hosts': ['nas'], 'steps': ['wg-peer']})
+            ss.put_given(v, self.conn, 'my-wireguard-key', 'F' * 43 + '=')
+        self.assertEqual(ss.meta(self.conn, 'my-wireguard-key')['origin'], 'given', 'any other secret is still replaced')
 
 
 def nginx_group_header(port: int) -> str:
@@ -684,3 +700,7 @@ class TlsClients(unittest.TestCase):
         refused = mock.Mock(spec=['set_groups'])
         refused.set_groups.side_effect = ssl.SSLError('unknown group')
         tlspeers.offer(refused)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -203,12 +203,16 @@ def put_given(v, conn, name: str, value: str, policy=KEEP) -> dict:
     """A value someone has (an auth key, a token) stored as the secret NAME. A secret of that name is replaced, under the policy
     named here or, with none named, the one it had; a credential of another kind is not. The new row says the value was given and,
     when it replaced one, when. The value is held to given_value's rule: one line, or up to 32 lines and 4096 bytes; vault
-    secret-add asks for one line unless --lines says otherwise."""
+    secret-add asks for one line unless --lines says otherwise. A WireGuard preshared key is not replaced (wg_psk_why): the value
+    would change in the vault and never in wg, and the row would lose the mark that keeps the rotation away from it."""
     if not NAME.fullmatch(name or ''):
         raise SecretError('a secret name is letters, digits, dot, dash and underscore, up to 64, starting with a letter or digit')
     value = given_value(value, lines='\n' in (value or '').strip())
     free_for(conn, name, 'secret')
     row = _row(conn, name)
+    psk = wg_psk_why(row) if row else None
+    if psk:
+        raise SecretError(psk)
     made = {'origin': 'given', 'created_at': row['created_at'], 'rotated_at': int(time.time())} if row else {'origin': 'given'}
     made['kind'] = LINES if '\n' in value else None
     v.store_credential(name, USERNAME, value, policy=(row or {}).get('policy') if policy is KEEP else policy, made=made)
