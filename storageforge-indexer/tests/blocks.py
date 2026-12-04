@@ -280,6 +280,7 @@ MEDIUM = {
     'test_wave_fixsshsites.RcloneSftp',     # the share's client in bash with the real rclone, against a real rclone serve sftp
     'test_wave_hostrun.Routes',             # the web app per test
     'test_wave_hostrun.MoveUnits',          # the move script's unit functions in bash, and shellcheck on them and the whole script
+    'test_wave_hostrun.Races',              # an install from a second connection, given half a second to come in between a read and its write
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

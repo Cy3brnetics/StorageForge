@@ -18,6 +18,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -279,6 +280,60 @@ class Routes(WebBase):
         self.assertEqual(pqallow.stale(self.conn), [])
         self.assertEqual(run_cli(self.db, 'crypto', 'acknowledge', 'nas', '--destination', 'old')[0], 1, 'nothing left')
         self.assertEqual(len(self.audits('crypto.ssh_kex.acknowledge')), 1)
+
+
+class Races(Jobs):
+    """An install's record() that commits while acknowledge() or merge() is between its read and its write: it is never written over."""
+
+    def install_meanwhile(self, dests):
+        """Starts an install's record of task 4 on nas from another connection, and gives it time to commit unless a lock holds it."""
+        def go():
+            c = self.db.connect()
+            try:
+                pqallow.record(c, 'task', 4, 'nas', dests)
+            finally:
+                c.close()
+        t = threading.Thread(target=go)
+        t.start()
+        self.addCleanup(t.join, 30)
+        t.join(0.5)
+        return t
+
+    def test_acknowledge(self):
+        for h in ('old', 'pc'):
+            pqpolicy.grant(self.conn, 'host', h, 'appliance with OpenSSH 8.4', 'gabe')
+        pqallow.record(self.conn, 'task', 4, 'nas', [('host', 'old', None)])
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        real, started = pqallow.stale, []
+
+        def stale(conn, now=None):
+            got = real(conn, now)
+            if not started:         # the records were just read
+                started.append(self.install_meanwhile([('host', 'old', None), ('host', 'pc', None)]))
+            return got
+        with mock.patch.object(pqallow, 'stale', stale):
+            pqallow.acknowledge(self.conn, 'nas', 'old')
+        started[0].join(30)
+        self.assertIn(['host', 'pc', None], [d for r in pqallow.recorded(self.conn) for d in r['destinations']],
+                      'the install that came in meanwhile is not written over')
+
+    def test_merge(self):
+        pqpolicy.grant(self.conn, 'host', 'pc', 'appliance with OpenSSH 8.4', 'gabe')
+        pqallow.record(self.conn, 'task', 4, 'nas', [('host', 'old', None)])
+        real, calls_ = pqallow._clean, []
+
+        def clean(dests):
+            calls_.append(1)
+            if len(calls_) == 2:        # the row was just read
+                self.install_meanwhile([('host', 'pc', None)])
+            return real(dests)
+        with mock.patch.object(pqallow, '_clean', clean):
+            pqallow.merge(self.conn, 'task', 4, 'nas', [('host', 'sw', None)])
+        for t in threading.enumerate():
+            if t is not threading.current_thread() and t.name.startswith('Thread'):
+                t.join(30)
+        names = sorted(d[1] for d in pqallow.recorded(self.conn)[0]['destinations'])
+        self.assertIn('pc', names, 'the install that came in meanwhile is not written over')
 
 
 class AckHint(Jobs):

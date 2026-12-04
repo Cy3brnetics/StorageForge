@@ -79,31 +79,45 @@ def merge(conn, kind: str, item, host: str, destinations, now: int | None = None
     new = _clean(destinations)
     if not new:
         return
-    t = int(now if now is not None else time.time())
-    try:
-        with conn.tx():
-            row = conn.one('SELECT destinations FROM pq_allowances WHERE kind = :k AND item = :i AND host = :h', {'k': kind, 'i': str(item), 'h': host})
-            have = _clean(json.loads(row['destinations'] or '[]')) if row else []
-            for d in new:
-                same = next((x for x in have if x[0] == d[0] and x[1].lower() == d[1].lower()), None)
-                if same is None:
-                    have.append(d)
-                    continue
-                same[2] = None if same[2] is None or d[2] is None else max(same[2], d[2])
-                if len(d) > 3 and len(same) == 3:
-                    same.append(False)
-            ends = [x[2] for x in have]
-            p = {'k': kind, 'i': str(item), 'h': host, 'd': json.dumps(have), 'u': None if None in ends else max(ends), 't': t}
-            if row:
-                conn.execute("""UPDATE pq_allowances SET destinations = :d, until_at = :u, recorded_at = :t, handed_out_at = :t
-                                WHERE kind = :k AND item = :i AND host = :h""", p)
-            else:
-                conn.execute("""INSERT INTO pq_allowances (kind, item, host, destinations, until_at, basis, recorded_at, handed_out_at)
-                                VALUES (:k, :i, :h, :d, :u, :b, :t, :t)""",
-                             {**p, 'b': 'policy' if pqpolicy.policy_mode(conn) == 'prefer' else 'exception'})
-    except Exception:
-        from . import errlog
-        errlog.trace()
+    for attempt in range(3):
+        try:
+            _merge(conn, kind, item, host, [list(d) for d in new], int(now if now is not None else time.time()))
+            return
+        except Exception:
+            if attempt == 2:        # an install's record of the same artifact came in between, three times: said, not raised
+                from . import errlog
+                errlog.trace()
+
+
+def _lock(conn) -> str:
+    """What a read that is written back takes on PostgreSQL, so a record() committed in between waits instead of being written over
+    (SQLite's transaction holds the write lock from its start)."""
+    return ' FOR UPDATE' if conn.dialect == 'postgres' else ''
+
+
+def _merge(conn, kind: str, item, host: str, new: list, t: int) -> None:
+    """merge's one try: a record inserted at the same time makes the insert fail, and the next try adds to it."""
+    with conn.tx():
+        row = conn.one('SELECT destinations FROM pq_allowances WHERE kind = :k AND item = :i AND host = :h' + _lock(conn),
+                       {'k': kind, 'i': str(item), 'h': host})
+        have = _clean(json.loads(row['destinations'] or '[]')) if row else []
+        for d in new:
+            same = next((x for x in have if x[0] == d[0] and x[1].lower() == d[1].lower()), None)
+            if same is None:
+                have.append(d)
+                continue
+            same[2] = None if same[2] is None or d[2] is None else max(same[2], d[2])
+            if len(d) > 3 and len(same) == 3:
+                same.append(False)
+        ends = [x[2] for x in have]
+        p = {'k': kind, 'i': str(item), 'h': host, 'd': json.dumps(have), 'u': None if None in ends else max(ends), 't': t}
+        if row:
+            conn.execute("""UPDATE pq_allowances SET destinations = :d, until_at = :u, recorded_at = :t, handed_out_at = :t
+                            WHERE kind = :k AND item = :i AND host = :h""", p)
+        else:
+            conn.execute("""INSERT INTO pq_allowances (kind, item, host, destinations, until_at, basis, recorded_at, handed_out_at)
+                            VALUES (:k, :i, :h, :d, :u, :b, :t, :t)""",
+                         {**p, 'b': 'policy' if pqpolicy.policy_mode(conn) == 'prefer' else 'exception'})
 
 
 def installed(conn, allows: dict, host: str, status: str = 'ok') -> None:
@@ -212,6 +226,9 @@ def acknowledge(conn, host: str, destination: str | None = None, now: int | None
     out = []
     want = (destination or '').lower()
     with conn.tx():
+        # the host's records are read again under a lock (PostgreSQL), so an install's record() that comes in meanwhile waits and then
+        # replaces what is written here, instead of this writing back a list read before it
+        conn.all('SELECT item FROM pq_allowances WHERE lower(host) = lower(:h)' + _lock(conn), {'h': host})
         for r in stale(conn, now):
             if r['host'].lower() != host.lower():
                 continue
