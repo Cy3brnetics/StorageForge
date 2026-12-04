@@ -252,5 +252,120 @@ class HostSaidText(unittest.TestCase):
                 self.assertIn('\\x1b]0;owned\\x07\\x1b[2Jold text\\u2028more', out)
 
 
+
+class OldEnclave:
+    """A key enclave as v0.6.11 answers the post-quantum handshake (enclave/src/main.rs at the tag, handshake): it reads the 4-byte
+    length of the first frame, takes any length but 32 for no client, counts a bad request (five lock it down) and hangs up."""
+
+    def __init__(self, path: Path):
+        import socket
+        import threading
+        self.bad, self.path = 0, path
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(path))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        import struct
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(5)
+                head = b''
+                while len(head) < 4:
+                    got = conn.recv(4 - len(head))
+                    if not got:
+                        break
+                    head += got
+                if len(head) == 4 and struct.unpack('>I', head)[0] != 32:
+                    self.bad += 1
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(5)
+        self.sock.close()
+
+
+class OldEnclaveImage(unittest.TestCase):
+    """pm-upgrade-4: a v0.6.11 key enclave still running after the upgrade (a separate container whose image was not replaced) hangs
+    up on the post-quantum handshake. That is an error of its own kind (enclave.OLD_IMAGE_CODE), so the crypto inventory flags the
+    channel with the remedy, and the start, the starter and the Keys page say to replace the image instead of 'does not answer'."""
+
+    def setUp(self):
+        from storageforge_index import enclave
+        self.enclave = enclave
+        self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.old = OldEnclave(self.tmp / 'enclave.sock')
+        self.addCleanup(self.old.close)
+        self.address = f'unix:{self.tmp / "enclave.sock"}'
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_ENCLAVE': self.address, 'STORAGEFORGE_ENCLAVE_RUN_DIR': str(self.tmp / 'run')})
+        env.start()
+        self.addCleanup(env.stop)
+        (self.tmp / 'run').mkdir()
+        for name in ('STORAGEFORGE_VAULT_SECRET', 'STORAGEFORGE_VAULT_SECRET_FILE', 'STORAGEFORGE_ENCLAVE_KEY', 'STORAGEFORGE_ENCLAVE_SIGNERS'):
+            os.environ.pop(name, None)
+
+    def test_the_hang_up_is_an_old_image_error(self):
+        with self.assertRaises(self.enclave.EnclaveError) as got, self.enclave.Enclave(self.address, timeout=5) as e:
+            e.status()
+        self.assertEqual(got.exception.code, self.enclave.OLD_IMAGE_CODE)
+        self.assertIn(self.enclave.OLD_IMAGE, str(got.exception))
+        self.assertEqual(self.old.bad, 1, 'each probe of an old image is one bad request to it')
+
+    def test_an_old_protocol_in_the_status_is_one_too(self):
+        with mock.patch.object(self.enclave.Enclave, 'request', return_value={'ok': True, 'protocol': 3, 'state': 'locked'}):
+            with self.assertRaises(self.enclave.EnclaveError) as got:
+                self.enclave.Enclave(self.address).status()
+        self.assertEqual(got.exception.code, self.enclave.OLD_IMAGE_CODE)
+
+    def test_the_inventory_flags_the_channel_with_the_remedy(self):
+        _, conn = migrated(self, self.tmp)
+        from storageforge_index import cryptoinventory
+        row = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(conn))}['enclave-channel']
+        self.assertEqual((row['status'], row['action']), ('needs-action', self.enclave.OLD_IMAGE), row)
+        self.assertIn('from before the post-quantum channel', row['detail'])
+        self.assertNotIn('did not answer', row['detail'])
+
+    def test_an_enclave_that_is_down_is_not_called_old(self):
+        _, conn = migrated(self, self.tmp)
+        from storageforge_index import cryptoinventory
+        with mock.patch.dict(os.environ, {'STORAGEFORGE_ENCLAVE': f'unix:{self.tmp / "nothing.sock"}'}):
+            row = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(conn))}['enclave-channel']
+        self.assertEqual((row['status'], row['action']), ('hybrid', ''), row)
+        self.assertIn('did not answer now', row['detail'])
+
+    def test_the_start_and_the_starter_name_the_old_image(self):
+        from storageforge_index import enclave_start, vault
+        self.assertEqual(enclave_start.state_of(self.address), 'old-image')
+        with self.assertRaises(vault.VaultLocked) as got:
+            enclave_start.hand_over(None, None, bytearray(b'x' * 40), self.address)
+        self.assertIn(self.enclave.OLD_IMAGE, str(got.exception))
+        self.assertNotIn('does not answer', str(got.exception))
+        with self.assertRaises(vault.VaultLocked) as got:              # the server's start, given no secret: it says why all the same
+            enclave_start.at_server_start(None)
+        self.assertIn(self.enclave.OLD_IMAGE, str(got.exception))
+        before, said = self.old.bad, []
+        self.assertEqual(enclave_start.starter(None, self.address, wait=30, say=said.append, pause=0.01), 1)
+        self.assertEqual(len(said), 1, said)
+        self.assertIn(self.enclave.OLD_IMAGE, said[0])
+        self.assertNotIn('no key enclave answered', said[0])
+        self.assertEqual(self.old.bad - before, 1, 'the starter stops at the first look instead of pushing the old image into lockdown')
+
+    def test_the_keys_page_names_it(self):
+        from storageforge_index import enclave_vm
+        with mock.patch.object(enclave_vm, 'missing', return_value=None):
+            got = self.enclave.describe()
+        self.assertEqual(got['label'], 'Key enclave: an image from before the post-quantum channel')
+        self.assertIn(self.enclave.OLD_IMAGE, got['detail'])
+
+
 if __name__ == '__main__':
     unittest.main()

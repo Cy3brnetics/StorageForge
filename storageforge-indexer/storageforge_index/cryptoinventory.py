@@ -100,9 +100,11 @@ def _channels(conn) -> list[dict]:
             live = (client.status().get('channel') or {}).get('noise')
         except enclave.EnclaveError as exc:
             live = None
-            detail += f' The enclave did not answer now ({exc}), so what it speaks is not known: the protocol above is what this app requires.'
-            if 'protocol' in str(exc):
+            if exc.code == enclave.OLD_IMAGE_CODE:          # it answered, as an image from before this channel: hung up on it, or an old protocol
+                detail += f' The running enclave is an image from before the post-quantum channel ({exc}): nothing that needs a key works until it is replaced.'
                 status, action = 'needs-action', enclave.OLD_IMAGE
+            else:
+                detail += f' The enclave did not answer now ({exc}), so what it speaks is not known: the protocol above is what this app requires.'
         finally:
             client.close()
         if live:

@@ -345,7 +345,7 @@ class OldEnclave(unittest.TestCase):
             enclave.Enclave(f'unix:{tmp}/old.sock', timeout=5).status()
         th.join(5)
         self.assertEqual(sizes, [32 + 1568])
-        self.assertEqual(cm.exception.code, 'down')
+        self.assertEqual(cm.exception.code, 'old-image')          # its own kind (pm-upgrade-4), which the inventory and the starter test for
         self.assertIn('this enclave image predates the post-quantum channel: rebuild the image (docs/operations.md, Key enclave)', str(cm.exception))
 
     def test_an_enclave_that_says_protocol_3_is_refused(self):
