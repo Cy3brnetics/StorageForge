@@ -436,6 +436,39 @@ class WhoSeesWhat(Base):
         self.assertEqual(st['shared_with'], ['device sw2'])
         self.assertIn('ssh-kex:device:core_sw', {x['id'] for x in cryptoinventory.rows(cryptoinventory.inventory(self.conn))})
 
+    def installed_and_remote(self):
+        """Scripts on nas allowed classical key exchange to device core_sw by name, to its address, and to old: all three exceptions
+        are gone now. Remote node cabin was installed with a script from before the tunnel took post-quantum key exchange only."""
+        from storageforge_index import pqallow
+        pqallow.record(self.conn, 'task', 't1', 'nas', [('device', 'core_sw', None)])
+        pqallow.record(self.conn, 'task', 't2', 'nas', [('address', '10.0.0.9', None)])
+        pqallow.record(self.conn, 'task', 't3', 'nas', [('host', 'old', None)])
+        pqpolicy.revoke(self.conn, 'device', 'core_sw')
+        pqpolicy.revoke(self.conn, 'host', 'old')
+        self.conn.execute("""INSERT INTO remote_nodes (name, public_key, created_at, created_by, expires_at, adopted_at, script_version)
+                             VALUES ('cabin', 'ssh-ed25519 AAAA', 1, 'test', 2, 1, 0)""")
+
+    def test_installed_scripts_to_a_device_and_remote_nodes_go_with_their_machine(self):
+        self.installed_and_remote()
+        self.as_role('hosts.view')
+        inv, rows = self.inventory()
+        self.assertIn('ssh-kex-installed:nas:old', rows)
+        self.assertIn('remote-tunnel:cabin', rows)
+        self.assertNotIn('core_sw', json.dumps(inv))
+        self.assertNotIn('10.0.0.9', json.dumps(inv), 'the address of a device is the device')
+        self.as_role('devices.view')
+        inv, rows = self.inventory()
+        self.assertNotIn('cabin', json.dumps(inv), 'a remote node is a host')
+        self.assertEqual([i for i in rows if i.startswith('ssh-kex-installed')], [], 'scripts on host nas need hosts.view too')
+        self.as_role()
+        self.assertNotIn('cabin', json.dumps(self.inventory()[0]))
+        self.as_role('hosts.view', 'devices.view')
+        inv, rows = self.inventory()
+        self.assertEqual(rows['ssh-kex-installed:nas:core_sw']['device'], 'core_sw')
+        self.assertEqual(rows['ssh-kex-installed:nas:10.0.0.9']['device'], 'core_sw')
+        self.assertNotIn('device', rows['ssh-kex-installed:nas:old'])
+        self.assertEqual(rows['remote-tunnel:cabin']['host'], 'cabin')
+
     def test_a_row_about_several_hosts_needs_hosts_view(self):
         inv = {'generated_at': 1, 'summary': {}, 'sections': [{'key': 'wireguard', 'title': 'WireGuard', 'rows': [
             cryptoinventory.row('sfnet-pair:a|b', 'WireGuard', 'SFNet a ↔ b', 'x', 'hybrid', peer='a ↔ b', hosts=['a', 'b']),

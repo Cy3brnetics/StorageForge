@@ -407,8 +407,20 @@ def _remote_tunnel(conn) -> list[dict]:
         out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid', said + seen)]
     for n, why in old:
         out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
-                       'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
+                       'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.', host=n['name']))
     return out
+
+
+def _device_at(conn, g: dict) -> str | None:
+    """The device a pqallow destination names, if any: recorded as one, or a word (a name or an address) that is a device's, so that
+    the row goes with devices.view too. A device removed since is still named as one by what was recorded."""
+    from . import pqpolicy
+    d = g['destination']
+    if d == '*':
+        return None
+    if any(t == 'device' and n == d for a in g['artifacts'] for t, n, *_ in a.get('destinations') or []):
+        return d
+    return next((n for t, n in pqpolicy.subjects_of(conn, d) if t == 'device'), None)
 
 
 def _installed(conn) -> list[dict]:
@@ -422,7 +434,7 @@ def _installed(conn) -> list[dict]:
         out.append(row(f'ssh-kex-installed:{g["host"]}:{g["destination"]}', 'SSH', f'host {g["host"]}: installed scripts to {dest}',
                        'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
                        'Deploy each of them again: the job\'s plan, the task, the move plan, the share or the send. Or grant the destination an '
-                       'exception again, if it should go on.', host=g['host']))
+                       'exception again, if it should go on.', host=g['host'], device=_device_at(conn, g)))
     old = jobs.stale_confs(conn)
     if old:
         names = ', '.join(j['id'] for j in old[:8]) + (' …' if len(old) > 8 else '')
