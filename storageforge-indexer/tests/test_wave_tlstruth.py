@@ -547,6 +547,20 @@ class WebhookTarget(Served):
         tlspeers.flush(self.conn)
         self.assertEqual(self.peers()['selfupdate']['checked_group'], 'X25519')
 
+    def test_the_release_check_moved_reads_what_the_new_connections_said(self):
+        """The old address's check is dropped, so the row reads what the connections to the new one said: classical, by its
+        protocol, for a TLS 1.2 connection, never the old check's hybrid nor "not checked"."""
+        old = (True, 'X25519MLKEM768', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519MLKEM768')
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.1']), mock.patch.object(tlspeers, 'probe', return_value=old):
+            tlspeers.check(self.conn, 'self-update', 'selfupdate', 'release check (old.example)', 'old.example:443')
+        tlspeers.observe('self-update', 'selfupdate', 'release check (new.example)', 'new.example:443', Sock('TLSv1.2', None))
+        tlspeers.flush(self.conn)
+        stored = self.peers()['selfupdate']
+        self.assertEqual((stored['hybrid'], stored['checked_group'], stored['checked_at']), (0, None, None))
+        row = self.inv()['tls-peer:selfupdate']
+        self.assertEqual((row['status'], row['mechanism']), ('classical-no-pq', 'TLSv1.2'))
+        self.assertNotIn('X25519MLKEM768', row['detail'])
+
     def test_an_empty_list_of_checked_addresses_is_nothing_checked(self):
         """Only None means "no list": an empty one never sends openssl the bare name, which it would resolve unchecked."""
         with mock.patch.object(alerts, '_resolve', return_value=[]):
