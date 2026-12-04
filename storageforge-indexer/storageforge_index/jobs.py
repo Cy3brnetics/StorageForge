@@ -492,9 +492,10 @@ want_file() { # path mode, content on stdin -> ok | would write | written
   fi
   rm -f "$tmp"
 }
-other_conf() { # path, content on stdin: another plan's job conf, written as want_file writes it but left out of this plan's job records.
-  # The records of the plan that owns it name it as it was: once it holds what this signed run brought, they take its new sum, as that
-  # is no change by hand (and it never lands in this plan's records, which would call it removed by hand when its own plan drops it)
+other_conf() { # path, content on stdin: the job conf of another plan, written as want_file writes it but left out of the job records
+  # of this plan. The records of the plan that owns it name it as it was: once it holds what this signed run brought, they take its new
+  # sum, as that is no change by hand (and it never lands in the records of this plan, which would call it removed by hand once its own
+  # plan drops it). No apostrophes here: the scripts are checked for values that could end a quoted word
   local p=$1 n=${#WANT[@]} tmp sum f; tmp=$(mktemp); cat >"$tmp"
   want_file "$p" 0644 <"$tmp"; WANT=("${WANT[@]:0:n}")
   if ((APPLY)) && cmp -s "$tmp" "$p"; then
