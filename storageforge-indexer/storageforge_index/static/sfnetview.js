@@ -61,7 +61,7 @@ function sfnMemberRow(d, m, may) {
     } else if (m.public_key && !m.key_changed) {
       acts.push(sfnAct('Rotate key', `Give ${m.host} a new key pair, through the next three plans`, async () => {
         const yes = await confirmDialog({ title: `Rotate the key of ${m.host}`, confirm: 'Rotate',
-          body: 'Three plans follow, each after a new reading: the host makes a second key, its peers learn it, and then the host switches and the old key is deleted. Nothing is interrupted until the switch.' });
+          body: 'Three plans follow, each after a new reading: the host makes a second key, its peers learn it, and then the host switches and the old key is deleted. The first plan also gives each of its pairs a new preshared key, one end at a time: a pair is down from when one end has it until the other does, seconds within the run between two hosts. For pairs with the controller, run controller apply straight after deploying that plan; until then they are down. An end that failed stays down until you plan again (or make new preshared keys for it, then plan).' });
         if (!yes) return false;
         await postJSON('/api/sfnet/members/rotate', { host: m.host });
       }));
