@@ -1498,7 +1498,7 @@ write_new() { # file content -> creates it; replaces one StorageForge wrote (own
   if [[ -e $1 ]]; then
     if [[ $(cat "$1") == "$body" ]]; then ok "$1"
     elif own_file "$1"; then doing "replace $1 (StorageForge wrote it)"; printf '%s\n' "$body" >"$1" && REPLACED+=("$1")
-    else conflict "$1 exists with different content, not as StorageForge wrote it; not touched"; fi
+    else conflict "$1 exists with different content, not as StorageForge wrote it; not touched: move it aside and run --install again to get StorageForge's (with the key exchange the policy allows), or keep yours and acknowledge this host in the crypto inventory once you have checked what its ssh uses"; fi
   else doing "write $1"; printf '%s\n' "$body" >"$1"; fi
 }
 restart_replaced() { # the timers write_new replaced: the reload read them, a restart arms what they say now

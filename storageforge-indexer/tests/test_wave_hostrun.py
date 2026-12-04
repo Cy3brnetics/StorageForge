@@ -629,6 +629,8 @@ class MoveUnits(unittest.TestCase):
         paths = [self.put(n, t) for n, t in foreign.items()]
         r = self.run_fns(''.join(f'write_new {p} new\n' for p in paths))
         self.assertEqual(r.stdout.count('CONFLICT'), len(paths), r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count('move it aside and run --install again'), len(paths), 'each says what to do')
+        self.assertIn('acknowledge this host in the crypto inventory', r.stdout)
         for p in paths:
             self.assertEqual(p.read_text(), foreign[p.name])
 
