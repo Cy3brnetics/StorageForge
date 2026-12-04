@@ -372,6 +372,7 @@ def _remote_tunnel(conn) -> list[dict]:
     for n, why in old:
         out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
                        'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
+    return out
 
 
 def _installed(conn) -> list[dict]:
