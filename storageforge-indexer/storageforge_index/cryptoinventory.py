@@ -48,7 +48,9 @@ SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; th
 
 
 def row(id: str, area: str, item: str, mechanism: str, status: str, detail: str = '', action: str = '', **where) -> dict:
-    """One line of the inventory. where: host, device or peer, when the row is about one."""
+    """One line of the inventory. where: host, device, address (a host not scanned yet) or peer, when the row is about one, and hosts
+    when it is about several. The web shows a row with host, address or hosts only to hosts.view, and with device only to devices.view
+    (routes_pq.visible_inventory): a row about a machine must say which."""
     assert status in STATUSES, status
     return {'id': id, 'area': area, 'item': item, 'mechanism': mechanism, 'status': status, 'detail': detail, 'action': action,
             **{k: v for k, v in where.items() if v is not None}}
@@ -288,10 +290,12 @@ def _scan_signing(conn) -> list[dict]:
 
 
 # ── 3. SSH ──────────────────────────────────────────────────────────
-def _ssh(conn) -> list[dict]:
+def _ssh(conn, seen=None) -> list[dict]:
+    """seen: what an account may see of pqpolicy.overview (routes_pq.visible), for a web request; None, all of it."""
     from . import pqpolicy, security
     out = []
     o = pqpolicy.overview(conn)
+    o = seen(o) if seen else o
     if o['policy'] == 'strict':
         out.append(row('ssh-kex-policy', 'SSH', 'SSH key exchange policy', 'strict: ' + ', '.join(pqpolicy.PQ_KEX), 'hybrid',
                        f'Post-quantum key exchange only, except to a host or device with an unexpired exception ({HYBRID_SSH_NOTE}).'))
@@ -328,12 +332,18 @@ def _ssh(conn) -> list[dict]:
         shared = (f' Its address is shared with {", ".join(ex["shared_with"])}, which has no exception: a script that reaches it by that '
                   'address alone (a restore test\'s repository, an rclone remote, a --host run, a git sync remote or a change plan\'s send) '
                   'stays post-quantum only. A job, move plan, task or share names the host, and uses the exception.' if ex.get('shared_with') else '')
+        granted = f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
+        if one := ex.get('regrant'):        # stored as typed before addresses had one form: it allows nothing, and must not look as if it did
+            out.append(row(f'ssh-kex-exception:{who}:{ex["subject"]}', 'SSH', f'{who} {ex["subject"]}: key exchange exception', 'none (no effect)',
+                           'needs-action', f'{granted} It is written in a form no destination is matched against any more, so it has no effect: the address '
+                           f'is {one}, which stays post-quantum only.',
+                           f'Grant the exception again to {one} (which replaces this one), or remove it.', **{who: ex['subject']}))
+            continue
         out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
                        f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
                        'classical after post-quantum', 'classical-exception',
-                       f'Granted by {ex["granted_by"]} on {_day(ex["granted_at"])}, until {_day(ex["expires_at"]) or "no expiry"}: {ex["reason"]}'
-                       + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
-                       **({who: ex['subject']} if who in ('host', 'device') else {})))
+                       granted + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
+                       **{who: ex['subject']}))       # host, device, or address: what the web's filter reads
     remedy = pqpolicy.REMEDY
     for st in o['subjects']:
         t, name = st['subject_type'], st['subject']
@@ -376,21 +386,65 @@ def _ssh(conn) -> list[dict]:
     return out
 
 
+TUNNEL_PORT = 2222            # docker/tunnel/sshd_config's Port: the tunnel shares the server's network, so it is on this loopback
+TUNNEL_PROBE_TIMEOUT = 2.0    # the inventory waits no longer than this for it
+TUNNEL_PROBE_TTL = 300        # seconds an answer is kept, so reading the inventory again costs nothing
+TUNNEL_REBUILD = ('Rebuild the tunnel image from this release and recreate it, with its overlay and every other one you use: '
+                  'docker compose -f docker-compose.yml -f docker-compose.remote.yml up -d --build')
+_tunnel_seen: dict = {'at': None, 'got': None}
+
+
+def _tunnel_offer() -> dict | None:
+    """What the running tunnel sshd offers (pqpolicy.probe of 127.0.0.1:TUNNEL_PORT), kept TUNNEL_PROBE_TTL seconds; None when the
+    tunnel is not in use here (no STORAGEFORGE_TUNNEL_KEYS: the stack runs without docker-compose.remote.yml)."""
+    from . import pqpolicy
+    if not os.environ.get('STORAGEFORGE_TUNNEL_KEYS'):
+        return None
+    now = time.monotonic()
+    if _tunnel_seen['at'] is None or now - _tunnel_seen['at'] > TUNNEL_PROBE_TTL:
+        _tunnel_seen.update(at=now, got=pqpolicy.probe('127.0.0.1', TUNNEL_PORT, TUNNEL_PROBE_TIMEOUT))
+    return _tunnel_seen['got']
+
+
 def _remote_tunnel(conn) -> list[dict]:
-    """The remote nodes' tunnel: its sshd takes post-quantum key exchange only, and a node installed before that is listed."""
+    """The remote nodes' tunnel: its sshd takes post-quantum key exchange only, and a node installed before that is listed. Where the
+    tunnel is in use, what the running sshd offers is read too: an image built before its KexAlgorithms line still takes classical
+    key exchange from every node."""
     from . import pqpolicy, remotes
     try:
         nodes = conn.dicts('SELECT node_id AS id, name, expires_at, adopted_at, script_version FROM remote_nodes WHERE revoked_at IS NULL ORDER BY node_id')
     except Exception:
         nodes = []
     old = [(n, why) for n in nodes if (why := remotes.reinstall(n))]
-    out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid',
-               f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
-               f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')]
+    said = (f'The tunnel sshd remote nodes dial takes post-quantum key exchange only, with no exception: both ends are StorageForge\'s. '
+            f'{len(nodes)} remote node(s), {len(old)} installed with a script from before that.')
+    got = _tunnel_offer()
+    classical = [k for k in (got or {}).get('offered') or [] if k not in pqpolicy.PQ_KEX and not pqpolicy.PSEUDO_KEX.match(k)]
+    if got and classical:
+        out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ('classical too: ' if got['pq'] else 'classical only: ') + ', '.join(classical[:4]),
+                   'needs-action', f'The running tunnel sshd offers {", ".join(got["offered"][:8])}: its image was built before the tunnel took '
+                   f'post-quantum key exchange only, so every remote node may still reach it with classical key exchange. {len(nodes)} remote '
+                   f'node(s), {len(old)} installed with a script from before that.', TUNNEL_REBUILD)]
+    else:
+        seen = ('' if got is None else f' The running tunnel offers {", ".join(got["pq"])}.' if got['pq'] and not got['error'] else
+                f' The running tunnel could not be read just now ({got["error"] or "it offered no key exchange"}): this is what its image is built to take.')
+        out = [row('remote-tunnel', 'SSH', 'Remote nodes\' tunnel', ', '.join(pqpolicy.PQ_KEX), 'hybrid', said + seen)]
     for n, why in old:
         out.append(row(f'remote-tunnel:{n["name"]}', 'SSH', f'remote node {n["name"]}: tunnel', 'install script from before post-quantum key exchange',
-                       'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.'))
+                       'needs-action', why, remotes.REINSTALL[0].upper() + remotes.REINSTALL[1:] + ': Deploy → Remote nodes.', host=n['name']))
     return out
+
+
+def _device_at(conn, g: dict) -> str | None:
+    """The device a pqallow destination names, if any: recorded as one, or a word (a name or an address) that is a device's, so that
+    the row goes with devices.view too. A device removed since is still named as one by what was recorded."""
+    from . import pqpolicy
+    d = g['destination']
+    if d == '*':
+        return None
+    if any(t == 'device' and n == d for a in g['artifacts'] for t, n, *_ in a.get('destinations') or []):
+        return d
+    return next((n for t, n in pqpolicy.subjects_of(conn, d) if t == 'device'), None)
 
 
 def _installed(conn) -> list[dict]:
@@ -408,7 +462,8 @@ def _installed(conn) -> list[dict]:
                 'classical after post-quantum', 'needs-action', title[0].upper() + title[1:] + '. ' + text,
                 'Deploy each of them again: the job\'s plan, the task, the share, the schedule or the change plan; a move plan: run its new script '
                 'with --install there. Or grant the destination an exception again, if it should go on. '
-                + ack.format(host=shlex.quote(g['host']), how=f'--destination {shlex.quote(g["destination"])}'), host=g['host'])
+                + ack.format(host=shlex.quote(g['host']), how=f'--destination {shlex.quote(g["destination"])}'), host=g['host'],
+                device=_device_at(conn, g))
         r['ack'] = {'host': g['host'], 'destination': g['destination']}
         out.append(r)
     for g in pqallow.legacy_by_host(conn):
@@ -580,7 +635,7 @@ def _wireguard(conn) -> list[dict]:
     for p in pairs:
         a, b = p['hosts']
         if p['ok']:
-            out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}'))
+            out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'hybrid', f'Both ends hold the pair\'s key ({p["secret"]}).', peer=f'{a} ↔ {b}', hosts=[a, b]))
         else:
             lacking = [h for h, on in p['ends'].items() if on is not True]
             # the controller's end is proved only by a link of this release, which names the key it gave: an older one never will
@@ -589,11 +644,11 @@ def _wireguard(conn) -> list[dict]:
                 out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', mech, 'needs-action',
                                f'A preshared key is on each end, not yet confirmed as the pair\'s current one ({p["secret"]}) on {", ".join(lacking)}: '
                                'no apply has said wg took it, so it may be an old key.' + (' The controller\'s link is from an earlier release, which never says.' if relink else ''),
-                               (RELINK if relink else 'Save the SFNet plan, deploy it to every member, then apply the controller.'), peer=f'{a} ↔ {b}'))
+                               (RELINK if relink else 'Save the SFNet plan, deploy it to every member, then apply the controller.'), peer=f'{a} ↔ {b}', hosts=[a, b]))
                 continue
             why = 'No key made for this pair yet.' if not p['secret'] else f'Not shown on {", ".join(lacking)} yet.'
             out.append(row(f'sfnet-pair:{a}|{b}', 'WireGuard', f'SFNet {a} ↔ {b}', 'X25519 alone', 'needs-action', why + ' Its handshake is X25519 alone.',
-                           (RELINK if relink else 'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.'), peer=f'{a} ↔ {b}'))
+                           (RELINK if relink else 'Run the SFNet plan with the vault unlocked, deploy it, then apply the controller.'), peer=f'{a} ↔ {b}', hosts=[a, b]))
     try:
         peers = tbadapters.wg_peers(conn)
     except Exception:
@@ -679,11 +734,12 @@ def _symmetric(conn) -> list[dict]:
     ]
 
 
-def inventory(conn, request_tls: dict | None = None) -> dict:
+def inventory(conn, request_tls: dict | None = None, overview=None) -> dict:
     """{generated_at, summary: {pq, hybrid, classical_exception, classical_no_pq, needs_action}, sections: [{key, title, rows}]}.
-    request_tls: pqtls.of_request for a web request, which adds the session's own row; None from the command line."""
+    request_tls: pqtls.of_request for a web request, which adds the session's own row; None from the command line. overview: what an
+    account may see of the SSH policy's overview (routes_pq.visible); None, all of it."""
     from . import errlog
-    builders = {'channels': _channels, 'signatures': _signatures, 'ssh': _ssh, 'tls': lambda c: _tls(c, request_tls), 'wireguard': _wireguard,
+    builders = {'channels': _channels, 'signatures': _signatures, 'ssh': lambda c: _ssh(c, overview), 'tls': lambda c: _tls(c, request_tls), 'wireguard': _wireguard,
                 'other': _other, 'symmetric': _symmetric}
     sections = []
     for key, title in SECTIONS:
@@ -694,11 +750,16 @@ def inventory(conn, request_tls: dict | None = None) -> dict:
             rows = [row(f'{key}-unreadable', title, f'{title}: could not be read', 'not known', 'needs-action', f'Not known: {type(exc).__name__}: {str(exc)[:200]}',
                         'See the server log for the error.')]
         sections.append({'key': key, 'title': title, 'rows': rows})
-    summary = {s.replace('-', '_'): 0 for s in STATUSES}
+    return {'generated_at': int(time.time()), 'summary': summary(sections), 'sections': sections}
+
+
+def summary(sections) -> dict:
+    """How many rows of each status the sections hold."""
+    out = {s.replace('-', '_'): 0 for s in STATUSES}
     for s in sections:
         for r in s['rows']:
-            summary[r['status'].replace('-', '_')] += 1
-    return {'generated_at': int(time.time()), 'summary': summary, 'sections': sections}
+            out[r['status'].replace('-', '_')] += 1
+    return out
 
 
 def rows(inv: dict) -> list[dict]:

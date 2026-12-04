@@ -39,7 +39,7 @@ SUBJECT_TYPES = ('host', 'device', 'address')     # address: a host not scanned 
 NAME_RE = re.compile(r'^[a-z0-9@._+-]{1,64}$')
 # what a KEXINIT lists that is no key exchange: the extension and strict-kex markers (RFC 8308, the Terrapin fix)
 PSEUDO_KEX = re.compile(r'^(ext-info-[cs]|kex-strict-[cs]-v00@openssh\.com)$')
-SUBJECT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$')      # a host or device name as it is stored: no glob, no space
+SUBJECT_RE = re.compile(r'^(?:[A-Za-z0-9]|::)[A-Za-z0-9._:-]{0,252}$')     # a host or device name as it is stored, or an address (::1 too): no glob, no space
 REMEDY = ('Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, 9.9+ mlkem768x25519), or grant an exception for it (by its address, '
           'for a host not scanned yet). On RHEL 9 the ssh-pq-kex step can enable sntrup761: grant a temporary exception first so the '
           'step can reach it, and remove it once the step has run.')
@@ -205,14 +205,53 @@ def _subject(subject_type: str, subject) -> tuple[str, str]:
     return subject_type, s
 
 
-def canon_address(value) -> str:
-    """One spelling for one address, as ssh would reach it: an IP literal in its compressed form (fd00:0::1 is fd00::1), a DNS name
-    in lower case (NAS.lan is nas.lan). How an address is matched to the machines there and to an address exception."""
-    a = str(value or '').strip().strip('[]')
+_ATON = re.compile(r'^(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+)){0,3}$', re.I)     # what inet_aton reads as an IPv4 address
+
+
+def _aton(a: str) -> str | None:
+    """The dotted quad of an IPv4 address written as inet_aton (and so getaddrinfo, and ssh) reads it, hex, octal, short or one number
+    (0x0a.0.0.5, 012.0.0.5, 10.5, 167772165 are 10.0.0.5), else None."""
+    if not _ATON.fullmatch(a):
+        return None
     try:
-        return ipaddress.ip_address(a).compressed
+        return socket.inet_ntoa(socket.inet_aton(a))
+    except (OSError, ValueError):
+        return None
+
+
+def canon_address(value) -> str:
+    """One spelling for one address, as ssh would reach it: an IP literal in its compressed form (fd00:0::1 is fd00::1), an IPv4 address
+    in any form inet_aton reads, or mapped into IPv6, as its dotted quad (0x0a.0.0.5 is 10.0.0.5), a DNS name in lower case without its one trailing dot
+    (NAS.lan. is nas.lan). How an address is matched to the machines there and to an address exception. A spelling it cannot reduce is
+    kept as it is, in lower case: it matches nothing else, so it is strict."""
+    a = str(value or '').strip().strip('[]')
+    if a.endswith('.'):
+        a = a[:-1]
+    try:
+        ip = ipaddress.ip_address(a)
+        return (getattr(ip, 'ipv4_mapped', None) or ip).compressed       # ::ffff:10.0.0.5 is 10.0.0.5, where ssh connects
     except ValueError:
-        return a.lower()
+        pass
+    return _aton(a) or a.lower()
+
+
+def plain_address(value) -> str:
+    """value as an address exception may be granted to: one IP literal or DNS name, written plainly, else ValueError. A port inside it
+    (host:port, [fd00::6]:22) or an IPv4 address in a form only inet_aton reads (0x0a.0.0.5, 10.5) is refused: each is another spelling
+    of an address that a machine StorageForge knows may be reached at, and the guard below must see the one form."""
+    a = str(value or '').strip()
+    bare = a[1:-1] if a.startswith('[') and a.endswith(']') else a
+    try:
+        ipaddress.ip_address(bare.removesuffix('.'))
+        return canon_address(a)
+    except ValueError:
+        pass
+    if ':' in a or '[' in a or ']' in a:
+        raise ValueError(f'{a[:80]!r} is not one address: an exception names an IP or a DNS name without a port (it covers the machine '
+                         'on every port it is reached at)')
+    if q := _aton(a.removesuffix('.')):
+        raise ValueError(f'{a[:80]!r} is an IPv4 address written as only inet_aton reads it: grant the exception to {q} instead')
+    return canon_address(a)
 
 
 def _label(t: str, s: str) -> str:
@@ -245,14 +284,21 @@ def host_named(conn, value) -> str | None:
         return None
 
 
-def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, now: int | None = None) -> dict:
+def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, now: int | None = None, hide=()) -> dict:
     """An ssh-kex exception for one host or device, or for the address of a host not scanned yet (it becomes that host's at its first
     scan, adopt_address): a reason is required, an expiry is optional (days from now). Granting again replaces the earlier one, so the
-    record says who decided last and why."""
+    record says who decided last and why. An address is granted only as plain_address takes it. hide: the kinds of machine the caller
+    may not see (routes_pq.hidden), which a refusal then does not name."""
+    if subject_type == 'address':
+        subject = plain_address(subject)
     subject_type, s = _subject(subject_type, subject)
     name = known_subject(conn, subject_type, s)
     if subject_type == 'address':
         mine = [x for x in subjects_of(conn, name) if x[0] != 'address']
+        if any(t in hide for t, _ in mine):
+            kinds = sorted({t for t, _ in mine})
+            raise ValueError(f'{name[:80]} is where {" and ".join("a " + t for t in kinds)} StorageForge knows is reached: an account '
+                             f'with {" and ".join(k + "s.view" for k in kinds)} can grant the exception to it by name')
         if mine:
             raise ValueError(f'{name[:80]} is where {", ".join(_label(t, n) for t, n in mine)} is reached: grant the exception to '
                              f'{"it" if len(mine) == 1 else "each of them"} by name instead')
@@ -264,16 +310,22 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
     now = int(now if now is not None else time.time())
     expires = None
     if days not in (None, ''):
-        try:
-            d = int(days)
-        except (TypeError, ValueError):
-            raise ValueError('days is a whole number') from None
+        # a JSON number is an int or a float: true, 1.9, NaN and 1e309 (infinity) are no whole number of days, and never reach int()
+        if isinstance(days, int) and not isinstance(days, bool):
+            d = days
+        elif isinstance(days, str) and days.strip().isascii() and days.strip().isdigit():
+            digits = days.strip().lstrip('0') or '0'
+            d = int(digits) if len(digits) <= 4 else 10 ** 4      # more is out of range, and past 4300 digits int() refuses on its own terms
+        else:
+            raise ValueError('days is a whole number')
         if not 1 <= d <= 3650:
             raise ValueError('an exception lasts 1 to 3650 days, or until it is removed')
         expires = now + d * 86400
     with conn.tx():
         conn.execute('DELETE FROM pq_exceptions WHERE kind = :k AND subject_type = :t AND lower(subject) = lower(:s)',
                      {'k': KIND, 't': subject_type, 's': name})
+        for old in _old_spellings(conn, name) if subject_type == 'address' else []:    # the same address, stored as typed before
+            conn.execute('DELETE FROM pq_exceptions WHERE exception_id = :i', {'i': old['id']})
         conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at, expires_at)
                         VALUES (:k, :t, :s, :r, :a, :n, :e)""",
                      {'k': KIND, 't': subject_type, 's': name, 'r': why, 'a': str(actor)[:80], 'n': now, 'e': expires})
@@ -284,19 +336,35 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
 
 
 def revoke(conn, subject_type: str, subject: str) -> dict | None:
-    """Removes the exception and returns what it was (None when there was none)."""
+    """Removes the exception and returns what it was (None when there was none). An address exception granted before addresses had one
+    form (0x0a.0.0.5, nas.lan.) is found by the spelling it was stored with too."""
     subject_type, s = _subject(subject_type, subject)
-    row = conn.one("""SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
-                      WHERE kind = :k AND subject_type = :t AND (subject = :s OR lower(subject) = lower(:s))""", {'k': KIND, 't': subject_type, 's': s})
+    raw = str(subject or '').strip()
+    pick = """SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
+              WHERE kind = :k AND subject_type = :t AND {} ORDER BY exception_id LIMIT 1"""
+    # the spelling it was stored with first, so removing an old spelling by its name leaves the one granted again beside it
+    row = (conn.one(pick.format('subject = :r'), {'k': KIND, 't': subject_type, 'r': raw})
+           or conn.one(pick.format('lower(subject) = lower(:s)'), {'k': KIND, 't': subject_type, 's': s}))
+    if not row and subject_type == 'address':
+        row = next((r for r in _old_spellings(conn, s)), None)
     if row:
         conn.execute('DELETE FROM pq_exceptions WHERE exception_id = :i', {'i': row['id']})
     return row
 
 
+def _old_spellings(conn, address: str) -> list[dict]:
+    """The address exceptions stored before addresses had one form (printer.lan., ::ffff:a00:14, fd00:0:0::7, 0x0a.0.0.5) whose one form
+    is address. None of them matches a destination: exception_of compares the one form."""
+    rows = conn.dicts("""SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
+                         WHERE kind = :k AND subject_type = 'address' ORDER BY exception_id""", {'k': KIND})
+    return [r for r in rows if r['subject'].lower() != address.lower() and canon_address(r['subject']) == address]
+
+
 def exceptions(conn, now: int | None = None, include_expired: bool = True) -> list[dict]:
     """Every exception, each with expired, shared_with (the machines at its address that have none, so its address cannot widen a
-    script that reaches it by that address alone: SF_KEX_PREFER's lookups, a restore test, rclone) and orphan (its host or device is gone: remove it before a new machine of
-    that name is reached under it)."""
+    script that reaches it by that address alone: SF_KEX_PREFER's lookups, a restore test, rclone), orphan (its host or device is gone:
+    remove it before a new machine of that name is reached under it) and regrant (an address exception stored in a spelling from before
+    addresses had one form: it matches nothing, and is the one form to grant it to again, which replaces it; else None)."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k ORDER BY subject_type, subject""", {'k': KIND})
@@ -306,6 +374,8 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     for r in rows:
         r['shared_with'] = [] if r['expired'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
         r['orphan'] = False
+        one = canon_address(r['subject']) if r['subject_type'] == 'address' else r['subject'].lower()
+        r['regrant'] = one if one != r['subject'].lower() and SUBJECT_RE.fullmatch(one) else None
         if r['subject_type'] in ('host', 'device') and not r['expired']:       # left behind, and not yet ended (migration 089 ends those)
             try:
                 known_subject(conn, r['subject_type'], r['subject'])
@@ -335,17 +405,19 @@ def subjects_of(conn, address: str, port: int | None = None) -> list[tuple[str, 
     if not a:
         return []
     want = None if port in (None, '') else int(port)
-    # a DNS name in any case, an IP literal in any spelling: an IPv6 address may be stored spelled otherwise, so those are compared here
-    v6 = " OR {col} LIKE '%:%'" if ':' in a else ''
-    args = {'a': a, 'b': f'[{a}]'}
+    # a DNS name in any case, with its trailing dot or without, an IP literal in any spelling: an address may be stored spelled otherwise
+    # (an IPv6 one compressed or not, an IPv4 one as inet_aton reads it), so those are fetched and compared here, in canon_address's form
+    v4 = " OR lower({col}) = upper({col}) OR lower({col}) LIKE '%0x%' OR lower({col}) LIKE '%ffff%'"    # no letters, hex, mapped
+    v6 = " OR {col} LIKE '%:%'" if ':' in a else v4 if _aton(a) else ''
+    args = {'a': a, 'b': f'[{a}]', 'c': f'{a}.'}
     out = []
     try:
         for name, at, p in conn.all('SELECT hostname, ssh_host, ssh_port FROM hosts WHERE lower(hostname) = :a OR lower(ssh_host) = :a '
-                                    'OR lower(ssh_host) = :b' + v6.format(col='ssh_host'), args):
+                                    'OR lower(ssh_host) = :b OR lower(ssh_host) = :c' + v6.format(col='ssh_host'), args):
             if name.lower() == a or (canon_address(at) == a and (want is None or int(p or 22) == want)):
                 out.append(('host', name))
-        for name, at, p in conn.all('SELECT name, address, port FROM network_devices WHERE lower(name) = :a OR lower(address) = :a'
-                                    + v6.format(col='address'), args):
+        for name, at, p in conn.all('SELECT name, address, port FROM network_devices WHERE lower(name) = :a OR lower(address) = :a '
+                                    'OR lower(address) = :c' + v6.format(col='address'), args):
             if name.lower() == a or (canon_address(at) == a and (want is None or int(p or 22) == want)):
                 out.append(('device', name))
     except Exception:
@@ -497,6 +569,10 @@ def _words(names) -> str:
 
 
 # No apostrophe in it: the change-plan script, which embeds it in a quoted heredoc, may hold none.
+# sf_kex_for compares a destination with the words of SF_KEX_PREFER in lower case, and otherwise as written: it cannot compress an IPv6
+# address or read an inet_aton form itself. So prefer_entries writes each address in canon_address's form, and as the host is stored when
+# that is another word for it (what the scripts that send to a host name); a destination spelled any third way is strict, never classical.
+# A writer that knows the destination passes the mode it decided (host_mode), or one of those forms.
 SHELL_FN = r"""sf_kex_opt() { # strict|prefer|prefer@UNTIL [extra classical...] -> -oKexAlgorithms=LIST for an ssh started here: the post-quantum key exchange the OpenSSH here knows (then, in prefer mode, the classical ones). StorageForge decided the mode for the destination when it wrote this script
   local mode have k list=
   mode=$(sf_kex_mode "${1:-strict}")
@@ -580,12 +656,17 @@ def prefer_entries(conn) -> list[tuple[str, int | None]]:
             pass
     out: dict[str, int | None] = {}
     for n in names:
-        n = (n or '').strip('[]')
-        if not n or n in out or not SUBJECT_RE.fullmatch(n):
+        c = canon_address(n)
+        if not c or c in out or not SUBJECT_RE.fullmatch(c):
             continue
-        d = decision_for(conn, n)
+        d = decision_for(conn, c)
         if d['mode'] == 'prefer' and d['why'] == 'exception':
-            out[n] = d['until']
+            out[c] = d['until']
+            # sf_kex_for compares in lower case and cannot compress an IPv6 address, so the spelling a host is stored with, which the
+            # scripts that send to it name, goes in too when it is another word for the same address
+            n = str(n or '').strip().strip('[]')
+            if n.lower() != c and SUBJECT_RE.fullmatch(n) and canon_address(n) == c:
+                out.setdefault(n.lower(), d['until'])
     return list(out.items())
 
 

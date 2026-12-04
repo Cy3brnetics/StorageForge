@@ -81,16 +81,22 @@ rt_restore_test() { # name tool repo keyfile source scratch sample [job] [kex]: 
     [[ -n $snap ]] || ((rc)) || { rt_done failed "no snapshot of backup job $job was restored"; return 0; }
   else
   case $RT_TOOL in
-    restic)
+    restic)   # sftp.args only with the policy word in it, as BORG_RSH below: never the plain ssh restic starts by default
+      if [[ ${#ro[@]} -eq 0 && $repo == sftp:* ]]; then
+        rt_done failed "$repo is reached over SSH, and this test was written without the key exchange for its host: plan it again"; return 0
+      fi
       snap=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic ${ro[@]+"${ro[@]}"} snapshots --json --latest 1 --path "$source" 2>/dev/null | grep -o "\"time\":\"[^\"]*\"" | tail -n 1 | cut -d\" -f4) || true
       [[ -n $snap ]] || { rt_done failed "no snapshot of $source in the repository, or the repository cannot be read"; return 0; }
       out=$(RESTIC_REPOSITORY=$repo RESTIC_PASSWORD_FILE=$key restic ${ro[@]+"${ro[@]}"} restore latest --path "$source" --target "$RT_WORK" 2>&1) || rc=$?
       ;;
-    borg)
-      line=$(BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" BORG_RSH=${rsh:-ssh} borg list --last 1 --format "{archive}{TAB}{time}{NL}" 2>/dev/null | tail -n 1) || true
+    borg)   # BORG_RSH only with the policy word in it: a repository over SSH never falls back to the plain ssh Borg starts by default
+      if [[ -z $rsh && ( $repo == ssh://* || ( $repo == *:* && ${repo%%:*} != */* ) ) ]]; then
+        rt_done failed "$repo is reached over SSH, and this test was written without the key exchange for its host: plan it again"; return 0
+      fi
+      line=$([[ -z $rsh ]] || export BORG_RSH=$rsh; BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" borg list --last 1 --format "{archive}{TAB}{time}{NL}" 2>/dev/null | tail -n 1) || true
       IFS=$'\t' read -r archive snap <<<"$line"
       [[ -n $archive && -n $snap ]] || { rt_done failed "no archive in the repository, or the repository cannot be read"; return 0; }
-      out=$(cd "$RT_WORK" && BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" BORG_RSH=${rsh:-ssh} borg extract "::$archive" "${source#/}" 2>&1) || rc=$?
+      out=$(cd "$RT_WORK" && { [[ -z $rsh ]] || export BORG_RSH=$rsh; } && BORG_REPO=$repo BORG_PASSCOMMAND="cat $key" borg extract "::$archive" "${source#/}" 2>&1) || rc=$?
       ;;
     kopia)   # a folder repository, connected with a config file of this run, inside the scratch folder; the key in its environment only
       kc=$RT_WORK/.sf-kopia

@@ -61,7 +61,11 @@ function pqGrantForm(type, name, done) {
     try {
       const r = reason.value.trim();
       if (r.length < 3) throw new Error('give a reason');
-      await pqStepped('/api/crypto/ssh/exceptions', pqJSON('POST', { type, subject: name, reason: r, days: days.value ? Number(days.value) : null }));
+      if (days.validity && days.validity.badInput) throw new Error('days is a whole number');
+      // anything but a few digits goes as typed, for the server to refuse: 1e309 as a number would be Infinity, which JSON sends as null
+      // (no expiry), and 22 digits or more would go as 1e+21, which the server reads as no whole number
+      const d = days.value.trim();
+      await pqStepped('/api/crypto/ssh/exceptions', pqJSON('POST', { type, subject: name, reason: r, days: d === '' ? null : /^[0-9]{1,9}$/.test(d) ? Number(d) : d }));
       done();
     } catch (err) { msg.textContent = err.message; msg.className = 'st-failed small'; }
   }, 'btn sm pri'), pqBtn('Cancel', () => box.remove(), 'btn sm ghost'), msg);
@@ -120,7 +124,8 @@ async function pqPolicyCard(reload) {
   const exRows = (o.exceptions || []).map((ex) => sfNode('tr', {},
     sfNode('td', {}, ex.subject_type), sfNode('td', {}, sfNode('code', {}, ex.subject)),
     sfNode('td', {}, ex.reason, ex.shared_with && ex.shared_with.length ? pqT('div', pqSharedText(ex.shared_with), 'st-warn small') : '',
-      ex.orphan ? pqT('div', `No ${ex.subject_type} of this name is known any more: remove it, or a new machine of that name is reached under it.`, 'st-failed small') : ''),
+      ex.orphan ? pqT('div', `No ${ex.subject_type} of this name is known any more: remove it, or a new machine of that name is reached under it.`, 'st-failed small') : '',
+      ex.regrant ? pqT('div', `No effect: written in a form no address is matched against any more. Grant it again as ${ex.regrant} (which replaces this one), or remove it.`, 'st-failed small') : ''),
     sfNode('td', {}, `${ex.granted_by}, ${pqDay(ex.granted_at)}`),
     sfNode('td', ex.expired ? { class: 'st-failed' } : {}, ex.expires_at ? `${ex.expired ? 'expired ' : ''}${pqDay(ex.expires_at)}` : 'no expiry'),
     sfNode('td', {}, manage ? pqBtn('Remove', async () => {

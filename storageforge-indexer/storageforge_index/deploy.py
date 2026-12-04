@@ -526,17 +526,28 @@ def audit_outcome(status: str) -> str:
     return {'ok': 'ok', 'refused': 'denied', 'incomplete': 'info', 'cancelled': 'info'}.get(status, 'failed')
 
 
-def _ssh_to(text: str, address: str) -> bool:
-    """Whether the 'Unable to negotiate with HOST port N' in text can be this ssh's to address. ssh names the IP it reached, so only an
-    address that is itself an IP can be told apart; a run's output may also hold the refusal of an ssh its script started elsewhere."""
+def _refusal_alone(text: str) -> bool:
+    """Whether the 'Unable to negotiate' line is all text says, blank lines aside (True when there is none). ssh's own key exchange
+    fails before the remote side can print anything, and the client stops as soon as it has said so: a refusal with any other output before
+    or after it is of an ssh the script started."""
+    m = re.search(r'Unable to negotiate with [^\n]*', text or '')
+    return not m or not (text[:m.start()].strip() or text[m.end():].strip())
+
+
+def _ssh_to(text: str, address: str, port: int | None = None) -> bool:
+    """Whether the 'Unable to negotiate with HOST port N' in text can be this ssh's to address and port. ssh names the IP it reached,
+    so an address that is itself an IP is compared with it; for a name, the refusal must be all that was said (_refusal_alone),
+    as a run's output may also hold the refusal of an ssh its script started elsewhere."""
     import ipaddress
-    m = re.search(r'Unable to negotiate with (\S+) port \d+', text or '')
+    m = re.search(r'Unable to negotiate with (\S+) port (\d+)', text or '')
     if not m:
         return True
+    if port and int(m.group(2)) != int(port):
+        return False
     try:
         mine = ipaddress.ip_address(str(address).strip('[]'))
     except ValueError:
-        return True
+        return _refusal_alone(text)
     try:
         return ipaddress.ip_address(m.group(1).strip('[]')) == mine
     except ValueError:
@@ -548,7 +559,7 @@ def ssh_failure(text: str, address: str | None = None, port: int | None = None, 
     quotes the host's whole offer, and pqpolicy.note_refusal turns it into what to do and records the offer for address, port (and the
     host subject names). The other reasons are read from its last lines, where ssh says them."""
     from . import pqpolicy
-    if address and not _ssh_to(text, address):
+    if address and not _ssh_to(text, address, port):
         address = None              # the refusal is of an ssh the script started on the host, to another machine: not this host's offer
     why = (pqpolicy.note_refusal(text, address, port, subject_type='host' if subject else None, subject=subject) if address
            else pqpolicy.explain(text))
@@ -671,6 +682,7 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                                   isolated=True, subject_type='host', subject=name)
                     p = subprocess.Popen(t.argv('storageforge-run'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, env=child_env())
+                    began = len(out)        # what ssh and the run said starts here; a wait for the host's turn came before
                     if live:
                         live.attach(run_id, p)
 
@@ -725,7 +737,8 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                 status = 'cancelled'
                 out.append(f'\nstopped: cancelled by {live.by}\n')
             elif rc == 255:
-                out.append(ssh_failure(''.join(out), addr, b.port, name))
+                said = ''.join(out[began:])     # a refusal with other output around it is an inner ssh's: said, not recorded on this host
+                out.append(ssh_failure(said, addr if _refusal_alone(said) else None, b.port, name))
             audit.append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                          {'mode': mode, 'ref': ref, 'run': run_id, 'exit': rc, 'args': list(args)})
     except (DeployError, VaultError, ValueError) as exc:
@@ -832,7 +845,8 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
                     drain.join(5)
                     record_run_pq(conn, name, nonce, b''.join(err).decode('utf-8', 'replace'))
                     if rc == 255:       # ssh itself failed: what to do goes with what it said, as deploy.run does
-                        err.append(ssh_failure(b''.join(err).decode('utf-8', 'replace'), addr, b.port, name).encode())
+                        said = b''.join(err).decode('utf-8', 'replace')
+                        err.append(ssh_failure(said, addr if _refusal_alone(said) else None, b.port, name).encode())
                 status = run_status(rc, 'report', '')
             AuditLog(db, conn, v.audit_key).append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                                                    {'ref': ref, 'run': run_id, 'exit': rc})
