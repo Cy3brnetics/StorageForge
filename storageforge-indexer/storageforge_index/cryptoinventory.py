@@ -236,7 +236,8 @@ def _ssh(conn) -> list[dict]:
                        'machine that cannot offer post-quantum key exchange yet.'))
     out.append(row('ssh-kex-rclone', 'SSH', 'rclone sftp', 'rclone serve sftp: mlkem768x25519-sha256 with classical beside it', 'classical-no-pq',
                    'rclone has its own SSH client, which the policy reaches through key_exchange: the client of an rclone share served as sftp '
-                   'takes the post-quantum names under strict (a client whose rclone has none is refused at deploy), and the plan check of an '
+                   'takes the post-quantum names under strict (a client whose rclone is before 1.61, which ignores key_exchange, or has no post-quantum '
+                   'name is refused at deploy), and the plan check of an '
                    'rclone mount to a remote of your own is critical under strict when its key_exchange is not post-quantum only. rclone serve '
                    'sftp itself has no option to limit what it offers: anything outside StorageForge can still connect to it with classical key '
                    'exchange, diffie-hellman-group14-sha1 included, so the share\'s clients field should name StorageForge\'s clients alone '

@@ -613,13 +613,13 @@ class RcloneSftp(Sites):
                  'mounts': [{'host': 'pc', 'path': '/mnt/cloud', 'settings': {'secret': 'pc-login'}}]}
         shares.save_export(self.db, self.conn, 'old', share, None, 'test')
 
-    def client(self, rclone_bin: Path | None = None, addr: str = '127.0.0.1'):
+    def client(self, rclone_bin: Path | None = None, addr: str = '127.0.0.1', secret_extra: str = ''):
         """client_rclone of the generated script with --apply's writes into the test's folders, the mount unit left out."""
         text = shares.script(self.conn, 'old')
         decl = re.search(r'(?ms)^SERVER=.*?^SF_KEX_PREFER=[^\n]*$', text).group(0).replace("SERVER_ADDR=10.0.0.6", f"SERVER_ADDR={addr}")
         secrets, conf = self.tmp / 'secrets', self.tmp / 'rclone'
         secrets.mkdir(exist_ok=True)
-        (secrets / 'pc-login').write_text(f'user = u\npass = {self.obscured}\n' if RCLONE else 'user = u\n')
+        (secrets / 'pc-login').write_text((f'user = u\npass = {self.obscured}\n' if RCLONE else 'user = u\n') + secret_extra)
         path = f'{rclone_bin}:{os.environ["PATH"]}' if rclone_bin else os.environ['PATH']
         body = ('set -u\nAPPLY=1\n' + pqpolicy.SHELL_FN + scriptkit.HELPERS + netshares.BASH
                 + 'section() { :; }; ok() { :; }; missing() { :; }; act() { return 0; }; conflict() { echo "CONFLICT $*"; }\n'
@@ -652,19 +652,58 @@ class RcloneSftp(Sites):
         self.assertNotIn('CONFLICT', out)
         self.assertIn('MOUNTED', out, 'the real rclone negotiated post-quantum key exchange with the real serve')
 
-    def test_a_client_rclone_without_post_quantum_is_refused_under_strict(self):
-        fake = self.tmp / 'old-rclone'
+    def fake_rclone(self, version: str, knows_kex: bool, lsf: str) -> Path:
+        """A stand-in rclone: its version, whether its sftp backend has key_exchange (rclone 1.61 added it), and what lsf does."""
+        fake = self.tmp / f'rclone-{version}'
         fake.mkdir()
         (fake / 'rclone').write_text('#!/bin/bash\n'
-                                     'if [[ $1 == version ]]; then echo "rclone v1.60.1-DEV"; exit 0; fi\n'
+                                     f'if [[ $1 == version ]]; then echo "rclone {version}"; exit 0; fi\n'
                                      'if [[ $1 == obscure ]]; then echo xx; exit 0; fi\n'
-                                     'echo \'CRITICAL: could not connect SSH: ssh: handshake failed: ssh: no common algorithm for key exchange; '
-                                     'we offered: ["ext-info-c" "kex-strict-c-v00@openssh.com"], peer offered: ["curve25519-sha256"]\' >&2\nexit 1\n')
+                                     'if [[ $1 == help ]]; then echo "--sftp-host string"; echo "--sftp-user string"; '
+                                     + ('echo "--sftp-key-exchange SpaceSepList"; ' if knows_kex else '') + 'exit 0; fi\n'
+                                     'if [[ $1 == lsf ]]; then echo LSF >>"${0%/*}/calls"; fi\n' + lsf)
         (fake / 'rclone').chmod(0o755)
+        return fake
+
+    def test_a_client_rclone_that_ignores_key_exchange_is_refused_under_strict(self):
+        # rclone before 1.61 (Debian 12's 1.60.1, Ubuntu 22.04's 1.53) has no key_exchange: it ignores the line and connects classical
+        fake = self.fake_rclone('v1.60.1-DEV', False, 'exit 0\n')
         self.save()
         out, cfg = self.client(fake)
-        self.assertIn('CONFLICT rclone v1.60.1-DEV has no post-quantum SSH key exchange', out)
+        self.assertIn('CONFLICT rclone v1.60.1-DEV has no sftp key_exchange option (rclone 1.61 added it)', out)
         self.assertNotIn('MOUNTED', out)
+        self.assertFalse((fake / 'calls').exists(), 'refused before it connects at all')
+
+    def test_a_client_rclone_without_post_quantum_is_refused_under_strict(self):
+        # an rclone that has key_exchange but whose SSH client has no ML-KEM drops the names it does not know and offers none
+        fake = self.fake_rclone('v1.62.2', True,
+                                'echo \'CRITICAL: could not connect SSH: ssh: handshake failed: ssh: no common algorithm for key exchange; '
+                                'we offered: ["ext-info-c" "kex-strict-c-v00@openssh.com"], peer offered: ["curve25519-sha256"]\' >&2\nexit 1\n')
+        self.save()
+        out, cfg = self.client(fake)
+        self.assertIn('CONFLICT rclone v1.62.2 has no post-quantum SSH key exchange', out)
+        self.assertNotIn('MOUNTED', out)
+
+    def test_the_vault_secret_cannot_undo_the_policys_key_exchange(self):
+        # rclone keeps the last value of a key, and the secret's lines come after the policy's: its key_exchange and ssh are left out
+        self.save()
+        out, cfg = self.client(self.fake_rclone('v1.76.0', True, 'exit 0\n'), secret_extra='key_exchange = curve25519-sha256\nssh = ssh -o KexAlgorithms=curve25519-sha256 u@h\n')
+        self.assertEqual([ln for ln in cfg.splitlines() if ln.startswith(('key_exchange', 'ssh '))],
+                         ['key_exchange = ' + ' '.join(share_rclone.RC_PQ_KEX)])
+        self.assertIn('user = u', cfg, "the secret's other lines are kept")
+
+    def test_a_users_own_remote_on_an_rclone_that_ignores_key_exchange_is_not_mounted(self):
+        fake = self.fake_rclone('v1.53.3-DEV', False, 'exit 0\n')
+        conf = self.tmp / 'rclone'
+        body = ('set -u\nAPPLY=1\n' + scriptkit.HELPERS + 'act() { return 0; }; conflict() { echo "CONFLICT $*"; }; ok() { :; }; doing() { :; }\n' + rclone.BASH
+                + 'rc_install() { return 0; }; rc_mount_unit() { echo "MOUNTED $2"; }\n'
+                + 't_rclone_mount box sftp data host=old,key_exchange=mlkem768x25519-sha256 "" "" "" "" /mnt/box\n'
+                + 't_rclone_mount web webdav data url=http://old "" "" "" "" /mnt/web\n')
+        r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, 'PATH': f'{fake}:{os.environ["PATH"]}', 'SF_RCLONE_DIR': str(conf)})
+        self.assertIn('CONFLICT rclone v1.53.3-DEV has no sftp key_exchange option', r.stdout)
+        self.assertEqual(r.stdout.count('MOUNTED'), 1, 'the webdav remote, which has no SSH, is mounted: ' + r.stdout + r.stderr)
+        self.assertIn('MOUNTED web:data', r.stdout)
 
     def test_an_exception_adds_classical_and_is_shown_once_it_is_gone(self):
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe', days=7)
@@ -694,6 +733,7 @@ class RcloneSftp(Sites):
         self.assertEqual(items('host=old,user=u'), ['crit'])
         self.assertEqual(items('host=old,key_exchange=curve25519-sha256'), ['crit'])
         self.assertEqual(items('host=old,key_exchange=mlkem768x25519-sha256'), [])
+        self.assertEqual(items('host=old,key_exchange=mlkem768x25519-sha256,ssh=ssh'), ['crit'], 'an external ssh ignores key_exchange')
         pqpolicy.grant(self.conn, 'host', 'old', 'appliance with OpenSSH 8.4', 'gabe')
         self.assertEqual(items('host=old,user=u'), ['warn'])
         self.assertEqual(items('host=old,key_exchange=curve25519-sha256'), [])

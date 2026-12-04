@@ -163,9 +163,13 @@ rcs_kex_ok() { # CONF REMOTE -> 1 when this rclone, or the server, has no post-q
   # server cannot be reached now: the mount then fails by itself, as its key_exchange holds post-quantum names only. rclone drops the
   # names its SSH client does not know, and with none left it offers nothing, which "we offered" shows
   local out ver
+  ver=$("$(rc_bin)" version 2>/dev/null | head -n 1)
+  if ! rc_kex_known; then
+    conflict "${ver:-this rclone} has no sftp key_exchange option (rclone 1.61 added it) and would ignore the post-quantum names in its config, connecting with classical key exchange, and the policy is strict for $SERVER: the mount is refused. Install a newer rclone here (rclone selfupdate, or the package from rclone.org), or give $SERVER an ssh-kex exception"
+    return 1
+  fi
   out=$(timeout 40 "$(rc_bin)" lsf --config "$1" "$2:" --max-depth 1 --low-level-retries 1 --retries 1 2>&1 >/dev/null) && return 0
   [[ $out == *"no common algorithm for key exchange"* ]] || return 0
-  ver=$(rclone version 2>/dev/null | head -n 1)
   if [[ $out != *"we offered: ["*"@RC_PQ_FIRST@"* ]]; then
     conflict "${ver:-this rclone} has no post-quantum SSH key exchange (@RC_PQ@), and the policy is strict for $SERVER: the mount is refused rather than use classical key exchange. Install a newer rclone here (rclone selfupdate, or the package from rclone.org), or give $SERVER an ssh-kex exception"
   else
