@@ -196,6 +196,34 @@ class DeviceApply(test_secretstore.Db):
         self.assertIn('<pfsense>', base64.b64decode(sent).decode())
         self.assert_off_every_command_line(sent)
 
+    def test_a_vault_secret_that_is_not_a_key_the_device_takes_is_named_and_nothing_is_sent(self):
+        # a secret given by hand (POST /api/keys/secrets with a value) and released to the device's wg-peer use: the language takes
+        # 43 characters and an '=' as a key, OpenWrt's uci batch only one of exactly 32 bytes, which this is not
+        for platform, value in (('openwrt', 'X' * 43 + '='), ('routeros', 'not a key at all')):
+            name = f'gw-{platform}'
+            netdevice.add(self.conn, {'name': name, 'platform': platform, 'address': '10.77.0.30'}, 'a')
+            secretstore.put_given(self.v, self.conn, f'given-{platform}', value, {'hosts': [vault.release_name(name)], 'steps': ['wg-peer'], 'platforms': [], 'sensitive': False})
+            text = (f'/interface wireguard peers add interface=wg0 public-key={PEER} allowed-address=10.8.0.3/32\n'
+                    f'/interface wireguard peers add interface=wg0 public-key={PEER} allowed-address=10.8.0.2/32 preshared-key=vault:given-{platform}')
+            rep = netdevice.report(self.db, self.conn, name, text, 'a')
+            self.assertTrue(rep['can_apply'], 'a report reads no secret from the vault')
+            with self.assertRaises(netdevice.DeviceError, msg=platform) as caught:
+                netdevice.apply(self.db, self.conn, rep['id'], 'a', rollback=120, hold=True)
+            said = str(caught.exception)
+            size = ' 32-byte' if platform == 'openwrt' else ''
+            self.assertIn(f'line 2: preshared-key: the vault secret given-{platform} is not a{size} WireGuard key, so nothing was sent', said)
+            self.assertIn('New WireGuard Peer, preshared key generate', said)
+            self.assertIn('report the change again', said)
+            for wrong in ('wg genpsk made', 'vault:<name>', value):
+                self.assertNotIn(wrong, said, 'neither a way the language refuses, nor the value itself')
+            self.assertEqual(netdevice.change(self.conn, rep['id'])['status'], 'reported')
+            self.assertEqual(self.conn.all('SELECT host FROM secret_deliveries WHERE name = :n', {'n': f'given-{platform}'}), [], 'nothing was sent, so nothing is recorded as sent')
+        self.assertEqual(self.started, [], 'no ssh was started')
+        # a key made for the device goes, and is recorded as sent
+        name, ref = self.device('openwrt')
+        self.assertEqual(self.apply(name, f'/interface wireguard peers add interface=wg0 public-key={PEER} allowed-address=10.8.0.2/32 preshared-key=vault:{ref}')['status'], 'unconfirmed')
+        self.assertEqual([tuple(r) for r in self.conn.all('SELECT host, step FROM secret_deliveries WHERE name = :n', {'n': ref})], [(name, 'wg-peer')])
+
 
 # A uci that keeps its sections in a JSON file and writes down each call: its command line, and its stdin for `uci batch`. It takes
 # what the change's script uses (add, set, add_list, batch of set lines, -q get, commit) and resolves @type[-1] as uci does.
@@ -245,6 +273,8 @@ elif args[0] == 'batch':
 elif args[0] == 'get':
     name, opt = where(args[1])
     value = st['sections'].get(name, {}).get(opt)
+    if value is not None:
+        print(value if isinstance(value, str) else ' '.join(value))
     code = 0 if value is not None else 1
 elif args[0] == 'commit':
     st.setdefault('committed', []).append(args[1])
@@ -346,9 +376,11 @@ class OpenWrtUciBatch(test_secretstore.Db):
             if bad.startswith('vault:'):
                 self.assertIn("preshared_key='vault:k1'", rostranspiler.emit(put, 'openwrt')['text'], 'a report shows the reference')
                 continue
-            with self.assertRaisesRegex(rostranspiler.DslError, 'line 1: preshared-key: neither a 32-byte WireGuard key .* nor vault:<name>: name a preshared key', msg=bad) as caught:
+            # only a Stmt built by hand reaches this: a change names its preshared key from the vault, which netdevice checks first
+            with self.assertRaisesRegex(rostranspiler.DslError, 'line 1: preshared-key: not a 32-byte WireGuard key .*: name a preshared key from the vault, as vault:<name>', msg=bad) as caught:
                 rostranspiler.emit(put, 'openwrt')
             self.assertNotIn(bad, str(caught.exception))
+            self.assertNotIn('wg genpsk made', str(caught.exception), 'a key written out is what the language refuses')
         self.assertEqual(self.calls(), [])
 
 

@@ -289,6 +289,20 @@ def resolve(stmts: list, value_of) -> list:
     return out
 
 
+def vault_key_why(stmts: list, name: str, value, target: str) -> str | None:
+    """Why the value of the vault secret NAME, which the statements name as a preshared key, does not go to a TARGET device, or None
+    when it does. OpenWrt takes only a key of exactly 32 bytes, as wg genpsk prints it, since uci batch reads it as a line; the
+    others are given any WireGuard key, and judge it themselves. Asked before the value is sent, and before it is recorded as sent,
+    while the secret's name is still known: what a person can change is which secret the change names."""
+    key = WGKEY32 if target == 'openwrt' else WGKEY
+    if isinstance(value, str) and key.fullmatch(value):
+        return None
+    line = next((s.line for s in stmts for k in REF_ATTRS if s.get(k) == VAULT_REF + name), 0)
+    size = ' 32-byte' if target == 'openwrt' else ''
+    return (f'line {line}: preshared-key: the vault secret {name} is not a{size} WireGuard key, so nothing was sent: name a preshared key '
+            'WinBox made (Interfaces, WireGuard, New WireGuard Peer, preshared key generate) instead, and report the change again')
+
+
 def secrets_of(stmts: list) -> list:
     """The secret values the statements carry (a WireGuard private key), in statement order."""
     return [s[k] for s in stmts for k in SECRET_ATTRS if s.get(k)]
@@ -746,9 +760,9 @@ def _not_wgkey32(line: int, option: str) -> str:
     attr = option.replace('_', '-')
     what = ("a 32-byte WireGuard key ({tool} prints one: 44 characters of base64, the last before the '=' one of "
             "A E I M Q U Y c g k o s w 0 4 8)")
-    if option == 'preshared_key':
-        return (f'line {line}: {attr}: neither {what.format(tool="wg genpsk")} nor vault:<name>: name a preshared key from the vault '
-                '(WinBox: New WireGuard Peer, preshared key: generate), or give the key wg genpsk made')
+    if option == 'preshared_key':       # a change names its preshared key from the vault, which netdevice checks first (vault_key_why)
+        return (f'line {line}: {attr}: not {what.format(tool="wg genpsk")}: name a preshared key from the vault, as vault:<name> '
+                '(WinBox: New WireGuard Peer, preshared key: generate)')
     return f'line {line}: {attr}: not {what.format(tool="wg genkey")}: give the private key wg genkey made'
 
 

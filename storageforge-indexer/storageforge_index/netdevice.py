@@ -444,10 +444,12 @@ _SOURCES: dict = {}
 
 def _vault_values(db, conn: Conn, d: dict, text: str):
     """The preshared keys a change names, read from the vault for this device's wg-peer use and nothing else, before anything is
-    planted on it: one the vault will not give back stops the apply with nothing changed. None when it names none."""
+    planted on it: one the vault will not give back, or whose value is not a key this device takes, stops the apply with nothing
+    changed, and none of them is recorded as sent. None when it names none."""
     from . import secretstore
     from .vault import Vault, VaultError
-    refs = rostranspiler.vault_refs(rostranspiler.parse(text))
+    stmts = rostranspiler.parse(text)
+    refs = rostranspiler.vault_refs(stmts)
     if not refs:
         return None
     got = {}
@@ -455,6 +457,12 @@ def _vault_values(db, conn: Conn, d: dict, text: str):
         with Vault(db, conn).unlock() as v:
             for ref in refs:
                 got[ref] = v.credential(ref, host=d['name'], step='wg-peer')['password']
+            for ref in refs:
+                why = rostranspiler.vault_key_why(stmts, ref, got[ref], PLATFORMS[d['platform']]['target'])
+                if why:
+                    got.clear()
+                    raise DeviceError(why)
+            for ref in refs:
                 secretstore.delivered(conn, ref, d['name'], 'wg-peer', 'plan')
     except VaultError as exc:
         got.clear()
