@@ -137,13 +137,16 @@ function agentMonitoringSetup(host, again = false, open = false) {
 // What learn_mldsa answers when it pinned nothing: an agentctl from before ML-DSA-87, no key made yet, or a key that is not one
 const AGENT_MLDSA_WARN = ['old-agentctl', 'none', 'refused'];
 
+// warning: the answer's, or the agent's line where a set-up-again job ended (it keeps what is to be done still, as 'set up again: ...')
 function agentSetUpAgainSaid(host, mldsaKey, warning) {
+  warning = String(warning || '').replace(/^set up again: /, '');
   if (warning || !mldsaKey) notify(`${host}: set up again. ${warning || 'The agent\'s ML-DSA-87 key is not pinned yet.'}`, 'error');
   else notify(`${host}: set up again: post-quantum signatures both ways (the agent's ML-DSA-87 key ${mldsaKey}).`);
 }
 
 /* Set up again through deploy access runs as a background job (sfagent.start_setup_again). Its line says `detail` (the answer's) until
-   it ends; the end leaves nothing there, or what went wrong. Polled from /api/agents, as an install is. */
+   it ends; the end leaves nothing there, or what went wrong, or what is to be done still (a stopped agent, a plugin left out). Polled
+   from /api/agents, as an install is. */
 async function agentSetUpAgain(a) {
   if (!(await confirmDialog({ title: `Set the agent on ${a.host} up again?`, confirm: 'Set up again',
     body: 'The setup runs again as a signed deploy through the host\'s deploy access: it installs this release\'s storageforge-agentctl and pins the '

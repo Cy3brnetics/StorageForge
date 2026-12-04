@@ -332,7 +332,7 @@ class Routes(trust.Base):
         self.conn.execute('UPDATE agents SET state = :s, wiped_at = :w WHERE host = :h', {'s': state, 'w': 1 if wiped else None, 'h': 'nas'})
         deploy.set_access(self.conn, 'nas', 'ready', '', 'test')
         for f in ('agent_image', 'image_signature', 'agentctl_program'):
-            p = mock.patch.object(sfagent, f, return_value=b'x' if f == 'agentctl_program' else 'x')
+            p = mock.patch.object(sfagent, f, return_value=b'\x7fELF STORAGEFORGE-MLDSA87-V1' if f == 'agentctl_program' else 'x')   # a program of this release
             p.start()
             self.addCleanup(p.stop)
 
@@ -409,7 +409,7 @@ class Commands(trust.Base):
     def releases(self):
         deploy.set_access(self.conn, 'nas', 'ready', '', 'test')
         for f in ('agent_image', 'image_signature', 'agentctl_program'):
-            p = mock.patch.object(sfagent, f, return_value=b'x' if f == 'agentctl_program' else 'x')
+            p = mock.patch.object(sfagent, f, return_value=b'\x7fELF STORAGEFORGE-MLDSA87-V1' if f == 'agentctl_program' else 'x')   # a program of this release
             p.start()
             self.addCleanup(p.stop)
 

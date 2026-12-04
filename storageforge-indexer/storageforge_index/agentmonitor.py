@@ -156,13 +156,17 @@ def setup(db: Database, name: str) -> dict:
         if host_os(conn, name) == 'windows':
             raise MonitoringError(NO_WINDOWS)
         arch = sfagent.host_arch(conn, name)
-        program = sfagent.agentctl_program(arch)
+        program = sfagent.pq_program(conn, name, sfagent.INSTALL_OLD)
+        row = sfagent.get(conn, name)
         from .vault import Vault
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = sfagent.ensure_keys(v)
             mldsa_pub = sfagent.ensure_pq_key(v)
+            # an enrolled host is set up again from this script: its manifest in force goes signed again beside the twin it pins
+            in_force = sfagent.resigned_in_force(v, conn, name) if row and row['fingerprint'] and row['state'] in ('running', 'stopped') else None
         sha = hashlib.sha256(program).hexdigest()
-        return {'host': name, 'platform': 'linux', 'script': sfagent.setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub), 'arch': arch,
+        return {'host': name, 'platform': 'linux', 'arch': arch,
+                'script': sfagent.setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub, in_force=in_force),
                 'program_sha256': sha, 'program_size': len(program),
                 'how': 'Copy storageforge-agentctl and this script to the host, then as root: bash storageforge-agent-setup.sh ./storageforge-agentctl. '
                        'It checks the program by size and sha256, makes the two accounts and the one sudoers line, and prints a line '
@@ -205,6 +209,11 @@ def adopt(db: Database, name: str, line: str, actor: str, install_podman: bool =
         m = ADOPT_RE.search(line or '')
         if not m:
             raise MonitoringError('that is not the line the setup printed: storageforge-agent-adopt, the machine id, then ssh-ed25519 and the host key')
+        if not sfagent._twin_named(conn, line):
+            # before the host key is pinned or anything enrolled: an agent enrolled behind Ed25519 alone would be refused every apply
+            raise MonitoringError(f'that line names no mldsa87= of {sfagent.PQ_KEY} of this vault: the setup that printed it pinned the controller\'s '
+                                  'Ed25519 key alone (one downloaded before this release, or run with an older storageforge-agentctl). Nothing was '
+                                  'pinned or enrolled: get the setup instructions again, run that setup on the host, and paste the line it prints')
         machine, key = m.group(1), m.group(2)
         address, port = conn.all('SELECT ssh_host, ssh_port FROM hosts WHERE hostname = :h', {'h': name})[0]
         fp = _pin(conn, address, int(port or 22), key, actor)

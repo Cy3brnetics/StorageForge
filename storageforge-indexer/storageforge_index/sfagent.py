@@ -158,7 +158,23 @@ own root:root "$R/etc/storageforge-agent" "$R/var/lib/storageforge-agent" "$R/va
   "$R/var/lib/storageforge-agent/ctl-home" "$R/var/lib/storageforge-agent/ctl-home/.ssh"
 own "$A:$A" "$R/var/lib/storageforge-agent/state" "$R/var/lib/storageforge-agent/home"
 printf "%%s\n" "$line" >"$signers.new"
-chmod 0644 "$signers.new"; own root:root "$signers.new"; mv "$signers.new" "$signers"
+chmod 0644 "$signers.new"; own root:root "$signers.new"
+# The manifest in force of an enrolled agent, signed again by this controller with the ML-DSA-87 twin beside Ed25519: the same bytes, so the
+# same counter and digest. With the twin pinned, storageforge-agentctl and the agent take no manifest without both signatures, and the
+# one in force, signed before, would be refused at the next start and by the check from outside. Only over the very bytes it was
+# signed for: a manifest there that is another one is left as it is.
+msha=%(manifest_sha)s msig=%(manifest_sig)s mdir=$R/var/lib/storageforge-agent/manifest
+resign=
+if [[ -n $msig && -f $mdir/manifest.json && $(sha256sum <"$mdir/manifest.json" | cut -c1-64) == "$msha" ]]; then
+  printf "%%s" "$msig" >"$mdir/manifest.json.sig.new"
+  chmod 0644 "$mdir/manifest.json.sig.new"; own root:root "$mdir/manifest.json.sig.new"
+  resign=yes
+fi
+mv "$signers.new" "$signers"
+if [[ -n $resign ]]; then
+  mv "$mdir/manifest.json.sig.new" "$mdir/manifest.json.sig"
+  echo "the manifest in force ($msha) is signed with ML-DSA-87 too now"
+fi
 install -m 0755 "$tmp" "$R$BIN.new"
 own root:root "$R$BIN.new"; mv "$R$BIN.new" "$R$BIN"
 # the key that logs in can start storageforge-agentctl and nothing else, whatever ssh asks for
@@ -221,16 +237,40 @@ def knows_mldsa(program: bytes) -> bool:
     return b'STORAGEFORGE-MLDSA87-V1' in program or b'BEGIN STORAGEFORGE MLDSA87 SIGNATURE' in program
 
 
-def setup_script(signing_pub: str, login_pub: str, program: bytes, accept_new_key: bool = False, *, mldsa_pub: str | None) -> str:
-    """mldsa_pub: the public line of the signing key's ML-DSA-87 twin (ensure_pq_key), pinned beside it where the program reads it."""
+def setup_script(signing_pub: str, login_pub: str, program: bytes, accept_new_key: bool = False, *, mldsa_pub: str | None,
+                 in_force: tuple[str, str] | None = None) -> str:
+    """mldsa_pub: the public line of the signing key's ML-DSA-87 twin (ensure_pq_key), pinned beside it where the program reads it.
+    in_force: for an agent enrolled already, the sha256 of its manifest in force and that manifest signed again with both keys
+    (resigned_in_force), put beside it as the twin is pinned, so that the host is never left with a manifest the new signers refuse."""
     q = shlex.quote
     pq = mldsa_pub if mldsa_pub and knows_mldsa(program) else None
+    manifest_sha, manifest_sig = in_force if pq and in_force else ('', '')
     return SETUP % {'refuse': REFUSE_APPLIANCE, 'manager': q(MANAGER), 'agent': q(AGENT_USER), 'agentctl': q(AGENTCTL),
                     'size': q(str(len(program))), 'sha': q(hashlib.sha256(program).hexdigest()), 'accept': q('yes' if accept_new_key else 'no'),
                     'root_groups': ' '.join(q(g) for g in ROOT_GROUPS), 'signers': q(signers_line(signing_pub)),
                     'pq_signer': q(signers_text(signing_pub, pq).partition('\n')[2]),
                     'login': q(' '.join(login_pub.split()[:2]) + ' storageforge:agentctl'),
-                    'pq_mark': f' mldsa87={pqsign.sha256_hex(pq)}' if pq else ''}
+                    'pq_mark': f' mldsa87={pqsign.sha256_hex(pq)}' if pq else '', 'manifest_sha': q(manifest_sha), 'manifest_sig': q(manifest_sig)}
+
+
+def resigned_in_force(vault: Vault, conn, name: str) -> tuple[str, str] | None:
+    """The manifest in force on an enrolled host (the one the controller applied last, kept in agent_deliveries), signed again with the
+    signing key and its ML-DSA-87 twin, for the setup to put beside it as it pins the twin (setup_script's in_force): (its sha256, the
+    signature). None when the host has no manifest yet. The controller signs the very bytes it signed before, so nothing new is said
+    by it; without it the manifest signed with Ed25519 alone stays in force behind signers that now take nothing without both."""
+    sha = conn.scalar('SELECT manifest_sha FROM agents WHERE host = :h', {'h': name})
+    if not sha:
+        return None
+    text = conn.scalar('SELECT manifest FROM agent_deliveries WHERE host = :h', {'h': name})
+    if not text or hashlib.sha256(text.encode()).hexdigest() != sha:
+        raise AgentError(f'this controller holds no copy of the manifest in force on {name} ({sha[:12]}), so it cannot sign it again for the '
+                         'ML-DSA-87 key the setup pins, and the host would refuse it from then on: nothing was run. Remove the agent and '
+                         'set it up anew (Install, or Adopt host on a monitoring-only host)')
+    line = pqsign.twin_public(conn, SIGNING_KEY)
+    try:
+        return sha, pqsign.hybrid(_signer(vault), pqsign.twin_signer(vault, SIGNING_KEY), text.encode(), NS_MANIFEST, pqsign.public_raw(line))
+    except pqsign.PQSignError as exc:
+        raise AgentError(str(exc)) from None
 
 
 def record_pq(conn, name: str, text: str, actor: str) -> dict | None:
@@ -513,6 +553,18 @@ def image_signature() -> str:
     return text
 
 
+def pq_program(conn, name: str, why: str) -> bytes:
+    """storageforge-agentctl for the host's kind of machine, refused when it predates ML-DSA-87 signatures (knows_mldsa), before the host
+    is touched: why says what it would come to. Installing one would enroll an agent that apply then refuses (old_agentctl), and set
+    up again with one would pin nothing."""
+    arch = host_arch(conn, name)
+    program = agentctl_program(arch)
+    if not knows_mldsa(program):
+        raise AgentError(f'the storageforge-agentctl in STORAGEFORGE_AGENT_DIR for {arch} predates ML-DSA-87 signatures, so {why}: put the '
+                         'one of this release there (agent/build.sh)')
+    return program
+
+
 def agentctl_program(arch: str) -> bytes:
     """storageforge-agentctl for a kind of machine, from STORAGEFORGE_AGENT_DIR (the image has it; agent/build.sh makes it)."""
     arch = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(arch, arch)
@@ -789,6 +841,10 @@ def _runtime(reply: dict) -> str | None:
 
 
 # ── the lifecycle ───────────────────────────────────────────────────
+INSTALL_OLD = ('an agent enrolled with it would check Ed25519 alone and be refused every apply until set up again: nothing was '
+               'enrolled')
+
+
 def install(db: Database, host: str, actor: str | None = None, install_podman: bool = False, accept_new_key: bool = False,
             group_id: str | None = None) -> dict:
     """Set the agent up on a host and enroll it: the setup through the host's deploy access, then storageforge-agentctl makes the
@@ -805,7 +861,7 @@ def install(db: Database, host: str, actor: str | None = None, install_podman: b
             raise AgentError(f'{name} has an agent enrolled already: remove it before enrolling another')
         if not deploy.ready(conn, name):
             raise AgentError(f'{name} has no deploy access yet, and the agent is set up through it: set up deploy access first')
-        image, image_sig, program = agent_image(), image_signature(), agentctl_program(host_arch(conn, name))
+        image, image_sig, program = agent_image(), image_signature(), pq_program(conn, name, INSTALL_OLD)
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = ensure_keys(v)
             mldsa_pub = ensure_pq_key(v)
@@ -995,7 +1051,7 @@ def install_precheck(conn, host: str, after_wipe_ok: bool) -> str:
         raise AgentError(f'{name} has no deploy access yet, and the agent is set up through it: set up deploy access first')
     agent_image()
     image_signature()
-    agentctl_program(host_arch(conn, name))
+    pq_program(conn, name, INSTALL_OLD)
     return name
 
 
@@ -1026,6 +1082,9 @@ def setup_again_precheck(conn, host: str) -> str:
     name = deploy.canonical(conn, host)
     row = get(conn, name)
     if not row or not row['enabled'] or not row['fingerprint'] or row['state'] not in ('running', 'stopped', 'wiped'):
+        if row and row.get('mode') == 'monitoring':
+            raise AgentError(f'{name} has no agent enrolled: run its setup by hand and adopt the host from the line it prints (Adopt host '
+                             'on its line under Keys → Agents)')
         raise AgentError(f'{name} has no agent enrolled: Install sets one up')
     if row['state'] == 'wiped':
         raise AgentError(f'the agent on {name} was wiped: an admin enrolls it again', 'wiped')
@@ -1033,10 +1092,17 @@ def setup_again_precheck(conn, host: str) -> str:
         raise AgentError(f'{name} has no deploy access any more, and the agent is set up again through it: set up deploy access first')
     agent_image()
     image_signature()
-    if not knows_mldsa(agentctl_program(host_arch(conn, name))):
-        raise AgentError(f'the storageforge-agentctl in STORAGEFORGE_AGENT_DIR for {host_arch(conn, name)} predates ML-DSA-87 signatures, so setting '
-                         'the agent up again with it would change nothing: put the one of this release there (agent/build.sh)')
+    pq_program(conn, name, 'setting the agent up again with it would change nothing')
     return name
+
+
+def _refusal_advice(output: str | None) -> str:
+    """What to do after the setup's own words, where those name an action Set up again does not take: it never accepts another
+    controller's key (setup exit 7), and Install refuses an agent that is enrolled."""
+    if 'another controller pinned for its agent' in (output or ''):
+        return ('. Set up again never takes another controller\'s key: remove the agent, then install it again with the new key '
+                'accepted (storageforge-index agent install HOST --accept-new-key)')
+    return ''
 
 
 def again_plugins(conn, name: str) -> tuple[list[tuple[bytes, str, str]], list[str]]:
@@ -1081,8 +1147,8 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
             raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now, but its plugins were not '
                              f'applied again: {exc}. Save its Plugins to apply them', exc.code) from None
     warnings = [w for w in (applied.get('warning'), f'the release has no plugin {", ".join(gone)} any more: it was left out' if gone else None) if w]
-    if (get(conn, name) or {}).get('detail') == SETTING_UP:
-        _save(conn, name, actor, detail='')
+    # what is to be done still stays on the agent's line, where the page reads how a set-up-again job ended (it has no other answer)
+    _save(conn, name, actor, detail=('set up again: ' + '; '.join(warnings)) if warnings else '')
     out = {'host': name, 'state': applied['state'], 'controller_mldsa': controller['mldsa_sha256'] if controller else None,
            'mldsa': applied.get('mldsa'), 'mldsa_key': _mldsa_fp((get(conn, name) or {}).get('mldsa_key')), 'plugins': plugins_of(conn, name),
            'warning': '; '.join(warnings) or None}
@@ -1110,10 +1176,11 @@ def setup_again(db: Database, host: str, actor: str | None = None, group_id: str
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = ensure_keys(v)
             mldsa_pub = ensure_pq_key(v)
-        r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub), kind='agent', ref='setup',
+            in_force = resigned_in_force(v, conn, name)
+        r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub, in_force=in_force), kind='agent', ref='setup',
                        mode='apply', actor=actor, group_id=group_id, data=program)
         if r['status'] != 'ok':
-            raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:])
+            raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:] + _refusal_advice(r['output']))
         return finish_setup_again(db, conn, name, row, actor, r['output'], 'deploy', group_id=group_id)
     except Exception as exc:
         # the agent stays enrolled and in its state: what went wrong is said on its line, where start_setup_again said it was running
