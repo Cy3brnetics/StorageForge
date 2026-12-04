@@ -55,7 +55,7 @@ from .db import Database
 from .remote import REFUSE_APPLIANCE, Transport, child_env
 from .runner import connect_address, ephemeral_agent, known_hosts_path
 from .sshwire import fingerprint_of_line
-from .vault import AuditLog, Vault, actor_name
+from .vault import AuditLog, Vault, VaultError, actor_name
 
 SIGNING_KEY = 'storageforge-agent-signing'
 PQ_KEY = pqsign.twin_name(SIGNING_KEY)           # its ML-DSA-87 twin: storageforge-agent-signing-mldsa87
@@ -82,11 +82,13 @@ PODMAN_NOTICE = ('This host has no container runtime. The agent needs one, so Po
 
 
 class AgentError(RuntimeError):
-    """Something the agent's setup could not do. code is storageforge-agentctl's own word for it where it gave one."""
+    """Something the agent's setup could not do. code is storageforge-agentctl's own word for it where it gave one. manifest: what
+    setting the agent up again did to the manifest on the host before it went wrong, for the audit log (finish_setup_again)."""
 
-    def __init__(self, text: str, code: str | None = None):
+    def __init__(self, text: str, code: str | None = None, manifest: dict | None = None):
         super().__init__(text)
         self.code = code
+        self.manifest = manifest
 
 
 # ── what goes on the host ───────────────────────────────────────────
@@ -141,6 +143,11 @@ if [[ -n $pq ]]; then line=$(printf "%%s\n%%s" "$first" "$pq"); fi
 if [[ -s $signers && $(cat "$signers") != "$line" && $(cat "$signers") != "$first" && $ACCEPT != yes ]]; then
   refuse 7 "this host has another controller pinned for its agent. A key that changes is taken only when a person accepts it: set the agent up again with the new key accepted, or remove the agent first"
 fi
+# the manifest on the host is decided about below, where the twin is pinned: something there that is not a plain file is not decided about
+mdir=$R/var/lib/storageforge-agent/manifest pdir=$R/var/lib/storageforge-agent/state/plugins
+if [[ -n $pq && ( -L $mdir/manifest.json || ( -e $mdir/manifest.json && ! -f $mdir/manifest.json ) ) ]]; then
+  refuse 8 "$mdir/manifest.json is not a plain file, and the agent takes that for tampering: nothing was changed. Look at the host, take it away, and run the setup again"
+fi
 nologin=/usr/sbin/nologin; [[ -x $nologin ]] || nologin=/sbin/nologin
 if ! id "$A" >/dev/null 2>&1; then
   useradd --system --user-group --home-dir /var/lib/storageforge-agent/home --shell "$nologin" --comment "StorageForge agent" "$A"
@@ -159,22 +166,42 @@ own root:root "$R/etc/storageforge-agent" "$R/var/lib/storageforge-agent" "$R/va
 own "$A:$A" "$R/var/lib/storageforge-agent/state" "$R/var/lib/storageforge-agent/home"
 printf "%%s\n" "$line" >"$signers.new"
 chmod 0644 "$signers.new"; own root:root "$signers.new"
-# The manifest in force of an enrolled agent, signed again by this controller with the ML-DSA-87 twin beside Ed25519: the same bytes, so the
-# same counter and digest. With the twin pinned, storageforge-agentctl and the agent take no manifest without both signatures, and the
-# one in force, signed before, would be refused at the next start and by the check from outside. Only over the very bytes it was
-# signed for: a manifest there that is another one is left as it is.
-msha=%(manifest_sha)s msig=%(manifest_sig)s mdir=$R/var/lib/storageforge-agent/manifest
-resign=
-if [[ -n $msig && -f $mdir/manifest.json && $(sha256sum <"$mdir/manifest.json" | cut -c1-64) == "$msha" ]]; then
-  printf "%%s" "$msig" >"$mdir/manifest.json.sig.new"
-  chmod 0644 "$mdir/manifest.json.sig.new"; own root:root "$mdir/manifest.json.sig.new"
-  resign=yes
+# With the twin pinned, storageforge-agentctl and the agent take no manifest without both signatures, and one signed before would be
+# refused at the next start and by the check from outside, which wipes an agent on any finding. So the manifest on the host is decided
+# by its digest, and the outcome said in one line the controller reads (and as manifest= in the adopt line):
+#   signed-again SHA       the very bytes this controller holds and checked (msha), signed again with both keys and put beside them:
+#                          the same manifest, so the same counter and digest, and nothing new is said
+#   set-aside SHA COUNTER  another manifest: moved aside under names nothing reads, kept for the record, with the files of the plugins
+#                          it names, so the agent is enrolled with no manifest, as Install leaves it before the first apply. Its counter
+#                          stays in the record the agent keeps of the last manifest taken, and the next apply, signed with a higher one, is taken
+#   none                   no manifest here
+msha=%(manifest_sha)s msig=%(manifest_sig)s mout=
+if [[ -n $pq && -f $mdir/manifest.json ]]; then
+  have=$(sha256sum <"$mdir/manifest.json" | cut -c1-64)
+  if [[ -n $msig && $have == "$msha" ]]; then
+    printf "%%s" "$msig" >"$mdir/manifest.json.sig.new"
+    chmod 0644 "$mdir/manifest.json.sig.new"; own root:root "$mdir/manifest.json.sig.new"
+    mout="signed-again $have"
+  else
+    count=$(head -c 65536 "$mdir/manifest.json" | grep -oE "\"counter\":[0-9]+" | head -n 1 | cut -d: -f2 || true)
+    [[ $count =~ ^[0-9]{1,18}$ ]] || count=-
+    # A plugin whose files are not there is one still to arrive, never tampering; a plugin file with no manifest to name it is. So the
+    # files of the plugins it names go first, descriptor first, then the manifest, then its signature (a manifest without one is tampering)
+    if [[ -d $pdir && ! -L $pdir ]]; then
+      head -c 65536 "$mdir/manifest.json" | grep -oE "\"name\":\"[a-z][a-z0-9-]{0,31}\"" | cut -d\" -f4 | while read -r p; do
+        rm -f "$pdir/$p.plugin.json" "$pdir/$p.plugin.json.new" "$pdir/$p.plugin.sig" "$pdir/$p.plugin.sig.new" "$pdir/$p.plugin" "$pdir/$p.plugin.new"
+      done || true
+    fi
+    mv -f "$mdir/manifest.json" "$mdir/manifest.json.before-setup-again"
+    if [[ -e $mdir/manifest.json.sig ]]; then mv -f "$mdir/manifest.json.sig" "$mdir/manifest.json.before-setup-again.sig"; fi
+    mout="set-aside $have $count"
+  fi
+elif [[ -n $pq ]]; then
+  mout=none
 fi
 mv "$signers.new" "$signers"
-if [[ -n $resign ]]; then
-  mv "$mdir/manifest.json.sig.new" "$mdir/manifest.json.sig"
-  echo "the manifest in force ($msha) is signed with ML-DSA-87 too now"
-fi
+if [[ $mout == signed-again* ]]; then mv "$mdir/manifest.json.sig.new" "$mdir/manifest.json.sig"; fi
+if [[ -n $mout ]]; then echo "storageforge-agent-manifest: $mout"; fi
 install -m 0755 "$tmp" "$R$BIN.new"
 own root:root "$R$BIN.new"; mv "$R$BIN.new" "$R$BIN"
 # the key that logs in can start storageforge-agentctl and nothing else, whatever ssh asks for
@@ -196,7 +223,7 @@ echo "the agent can be enrolled: $M may only run $BIN, and that takes only reque
 # what a host with no SSH access for the controller is adopted with: its machine id and its SSH host key, pasted by an admin
 mid=$(head -c 64 "$R/etc/machine-id" 2>/dev/null | tr -cd 0-9a-f || true)
 hk=$(head -n 1 "$R/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null | cut -d " " -f 1,2 || true)
-echo "storageforge-agent-adopt ${mid:-none} ${hk:-none}%(pq_mark)s"
+echo "storageforge-agent-adopt ${mid:-none} ${hk:-none}%(pq_mark)s${mout:+ manifest=${mout// /:}}"
 """
 
 REMOVE = r"""set -euo pipefail
@@ -240,8 +267,10 @@ def knows_mldsa(program: bytes) -> bool:
 def setup_script(signing_pub: str, login_pub: str, program: bytes, accept_new_key: bool = False, *, mldsa_pub: str | None,
                  in_force: tuple[str, str] | None = None) -> str:
     """mldsa_pub: the public line of the signing key's ML-DSA-87 twin (ensure_pq_key), pinned beside it where the program reads it.
-    in_force: for an agent enrolled already, the sha256 of its manifest in force and that manifest signed again with both keys
-    (resigned_in_force), put beside it as the twin is pinned, so that the host is never left with a manifest the new signers refuse."""
+    Where it is pinned, the setup decides about the manifest on the host by its digest and says the outcome (MANIFEST_LINE): in_force,
+    the sha256 of this controller's own copy of it and that copy signed again with both keys (resigned_in_force), is put beside the
+    very bytes it was made for, and any other manifest is set aside, so that the host is never left with a manifest the new signers
+    refuse."""
     q = shlex.quote
     pq = mldsa_pub if mldsa_pub and knows_mldsa(program) else None
     manifest_sha, manifest_sig = in_force if pq and in_force else ('', '')
@@ -253,24 +282,82 @@ def setup_script(signing_pub: str, login_pub: str, program: bytes, accept_new_ke
                     'pq_mark': f' mldsa87={pqsign.sha256_hex(pq)}' if pq else '', 'manifest_sha': q(manifest_sha), 'manifest_sig': q(manifest_sig)}
 
 
-def resigned_in_force(vault: Vault, conn, name: str) -> tuple[str, str] | None:
-    """The manifest in force on an enrolled host (the one the controller applied last, kept in agent_deliveries), signed again with the
-    signing key and its ML-DSA-87 twin, for the setup to put beside it as it pins the twin (setup_script's in_force): (its sha256, the
-    signature). None when the host has no manifest yet. The controller signs the very bytes it signed before, so nothing new is said
-    by it; without it the manifest signed with Ed25519 alone stays in force behind signers that now take nothing without both."""
-    sha = conn.scalar('SELECT manifest_sha FROM agents WHERE host = :h', {'h': name})
-    if not sha:
+def in_force_copy(vault: Vault, conn, name: str) -> dict | None:
+    """This controller's own copy of the manifest an enrolled host runs, the one kept in agent_deliveries, taken by its own digest (it
+    may be ahead of agents.manifest_sha: a controller stopped between the two writes of an apply). It is one only when its stored
+    signature verifies as this controller's own over those bytes, in the manifest namespace, with the agent signing key (Ed25519 alone,
+    as v0.6.11 signed it, or with the ML-DSA-87 twin beside it), and it names the agent pinned for the host and the host's machine id.
+    {'sha', 'counter', 'text'}, or None: anything else is no copy to sign again, which is no error (the setup sets aside whatever
+    manifest the host holds instead)."""
+    row = get(conn, name)
+    held = conn.all('SELECT manifest, signature FROM agent_deliveries WHERE host = :h', {'h': name})
+    machine = deploy._machine(conn, name)
+    if not row or not row['fingerprint'] or not held or not held[0][0] or not held[0][1] or not machine:
         return None
-    text = conn.scalar('SELECT manifest FROM agent_deliveries WHERE host = :h', {'h': name})
-    if not text or hashlib.sha256(text.encode()).hexdigest() != sha:
-        raise AgentError(f'this controller holds no copy of the manifest in force on {name} ({sha[:12]}), so it cannot sign it again for the '
-                         'ML-DSA-87 key the setup pins, and the host would refuse it from then on: nothing was run. Remove the agent and '
-                         'set it up anew (Install, or Adopt host on a monitoring-only host)')
+    text, signature = held[0]
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    counter = body.get('counter') if isinstance(body, dict) else None
+    if not isinstance(body, dict) or body.get('agent') != row['fingerprint'] or body.get('machine') != machine \
+            or not isinstance(counter, int) or isinstance(counter, bool) or counter < 1:
+        return None
+    try:
+        twin = pqsign.twin_public(conn, SIGNING_KEY) if pqsign.split(signature).pq else None
+        pqsign.verify(text.encode(), signature, signers_text(vault.public_key(SIGNING_KEY), twin), NS_MANIFEST, 'controller')
+    except (pqsign.PQSignError, VaultError, ValueError):
+        return None
+    return {'sha': hashlib.sha256(text.encode()).hexdigest(), 'counter': counter, 'text': text}
+
+
+def resigned_in_force(vault: Vault, conn, name: str) -> dict | None:
+    """This controller's own copy of the manifest an enrolled host runs (in_force_copy) signed again with the signing key and its
+    ML-DSA-87 twin, for the setup to put beside those very bytes as it pins the twin (setup_script's in_force): {'sha', 'counter',
+    'signature'}, or None when there is no such copy. The controller signs the bytes it signed before, so nothing new is said by it."""
+    copy = in_force_copy(vault, conn, name)
+    if copy is None:
+        return None
     line = pqsign.twin_public(conn, SIGNING_KEY)
     try:
-        return sha, pqsign.hybrid(_signer(vault), pqsign.twin_signer(vault, SIGNING_KEY), text.encode(), NS_MANIFEST, pqsign.public_raw(line))
+        signature = pqsign.hybrid(_signer(vault), pqsign.twin_signer(vault, SIGNING_KEY), copy['text'].encode(), NS_MANIFEST, pqsign.public_raw(line))
     except pqsign.PQSignError as exc:
-        raise AgentError(str(exc)) from None
+        raise AgentError(f'the manifest {name} runs could not be signed again with {PQ_KEY} ({exc}): nothing was run, and the agent is as it '
+                         'was. Set it up again once the key signs') from None
+    return {'sha': copy['sha'], 'counter': copy['counter'], 'signature': signature}
+
+
+# What the setup says became of the manifest on the host (SETUP): its line in the setup's output, and the same words joined with colons
+# as manifest= in the storageforge-agent-adopt line, which is all an admin pastes from a setup run by hand. Input from another machine.
+MANIFEST_LINE = 'storageforge-agent-manifest: '
+SET_ASIDE = 'manifest.json.before-setup-again'
+_SHA_RE = re.compile(r'[0-9a-f]{64}')
+
+
+def _outcome(words: str) -> dict | None:
+    """'signed-again SHA', 'set-aside SHA COUNTER' (COUNTER '-' when the manifest named none) or 'none', as {'outcome', 'sha256',
+    'counter'}; None for anything else."""
+    w = words.split(' ')
+    if w == ['none']:
+        return {'outcome': 'none', 'sha256': None, 'counter': None}
+    if len(w) == 2 and w[0] == 'signed-again' and _SHA_RE.fullmatch(w[1]):
+        return {'outcome': 'signed-again', 'sha256': w[1], 'counter': None}
+    if len(w) == 3 and w[0] == 'set-aside' and _SHA_RE.fullmatch(w[1]) and (w[2] == '-' or re.fullmatch(r'[0-9]{1,18}', w[2])):
+        return {'outcome': 'set-aside', 'sha256': w[1], 'counter': None if w[2] == '-' else int(w[2])}
+    return None
+
+
+def setup_outcome(output: str | None) -> dict | None:
+    """The outcome from the setup's output: exactly one line that begins MANIFEST_LINE, and nothing else on it."""
+    lines = [line for line in (output or '').splitlines() if line.startswith(MANIFEST_LINE)]
+    return _outcome(lines[0][len(MANIFEST_LINE):]) if len(lines) == 1 else None
+
+
+def adopt_outcome(text: str | None) -> dict | None:
+    """The outcome from the storageforge-agent-adopt line an admin pasted (its last such line): exactly one manifest= field on it."""
+    lines = [line for line in (text or '').splitlines() if line.strip().startswith('storageforge-agent-adopt ')]
+    fields = [w for w in lines[-1].split() if w.startswith('manifest=')] if lines else []
+    return _outcome(fields[0][len('manifest='):].replace(':', ' ')) if len(fields) == 1 else None
 
 
 def record_pq(conn, name: str, text: str, actor: str) -> dict | None:
@@ -994,6 +1081,9 @@ def lifecycle(db: Database, host: str, verb: str, actor: str | None = None) -> d
         state = 'stopped' if verb == 'stop' else 'running'
         _save(conn, name, actor, state=state, **({'runtime': _runtime(got)} if _runtime(got) else {}))
         _audit(db, conn, actor, f'agent.{verb}', 'ok', name, row['fingerprint'], {})
+        if verb != 'stop' and not row['manifest_sha']:
+            # enrolled with no manifest (its first apply failed, or setting it up again set aside one it held): it starts with nothing
+            return {'host': name, 'state': state, 'warning': no_manifest(conn, name)}
         return {'host': name, 'state': state}
     finally:
         conn.close()
@@ -1096,13 +1186,41 @@ def setup_again_precheck(conn, host: str) -> str:
     return name
 
 
-def _refusal_advice(output: str | None) -> str:
+ANOTHER_CONTROLLER_HOW = ('Remove on its line under Keys → Agents, then Install with the new controller key accepted; or storageforge-index agent '
+                          'remove {host}, then storageforge-index agent install {host} --accept-new-key')
+
+
+def _refusal_advice(output: str | None, name: str) -> str:
     """What to do after the setup's own words, where those name an action Set up again does not take: it never accepts another
     controller's key (setup exit 7), and Install refuses an agent that is enrolled."""
     if 'another controller pinned for its agent' in (output or ''):
         return ('. Set up again never takes another controller\'s key: remove the agent, then install it again with the new key '
-                'accepted (storageforge-index agent install HOST --accept-new-key)')
+                'accepted (' + ANOTHER_CONTROLLER_HOW.format(host=name) + ')')
     return ''
+
+
+def no_manifest(conn, name: str) -> str:
+    """What an enrolled agent with no manifest is told to do: it runs nothing until one is applied, which saving its Plugins does."""
+    then = ('set the agent up again first (' + SETUP_AGAIN_HOW.format(host=name) + '), then ') if old_agentctl(conn, name) else ''
+    return f'the agent on {name} has no manifest, so it runs nothing until its Plugins are saved: {then}save its Plugins'
+
+
+def _aside(name: str, manifest: dict, held_sha: str | None) -> str:
+    """What the setup found, in words, where it was not this controller's own copy: another manifest, set aside, or none. held_sha:
+    the digest of what agent_deliveries held, which, when it is the one set aside, was there but not a copy this controller could
+    vouch for (in_force_copy)."""
+    if manifest['outcome'] == 'none':
+        return f'{name} holds no manifest'
+    counter = manifest['counter'] if manifest['counter'] is not None else 'not named'
+    whose = ('whose copy here does not verify as this controller\'s own signature for this agent and machine' if manifest['sha256'] == held_sha
+             else 'this controller holds no copy of')
+    return (f'{name} ran a manifest {whose} (sha256 {manifest["sha256"]}, counter {counter}; an apply whose answer never came back under the '
+            f'earlier release leaves this), so the setup set it aside ({SET_ASIDE} on the host) rather than leave it behind signers that refuse it')
+
+
+def _runs_nothing(plugins: list[str]) -> str:
+    last = f' (the plugins this controller last applied there: {", ".join(plugins)})' if plugins else ''
+    return f'the agent is enrolled with no manifest and runs nothing until its Plugins are saved{last}'
 
 
 def again_plugins(conn, name: str) -> tuple[list[tuple[bytes, str, str]], list[str]]:
@@ -1124,48 +1242,103 @@ def _twin_named(conn, text: str) -> str | None:
     return found[-1] if found and twin and found[-1] == pqsign.sha256_hex(twin) else None
 
 
-def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, text: str, how: str, group_id: str | None = None) -> dict:
-    """After the setup ran on an enrolled host (through deploy access, or by hand on a monitoring-only host): the controller's twin
-    recorded from the adopt line in text, then the agent's plugins applied again, which pins the agent's ML-DSA-87 key and moves it
-    to the current image. A line that does not name this vault's twin is refused before anything is recorded, so a pin already on
-    record is never taken back to Ed25519 alone."""
+def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, text: str, how: str, outcome: dict | None,
+                       resigned: dict | None = None, group_id: str | None = None) -> dict:
+    """After the setup ran on an enrolled host (through deploy access, or by hand on a monitoring-only host). text: its output, or the
+    line an admin pasted; outcome: what it said became of the manifest there (setup_outcome, adopt_outcome); resigned: the copy it was
+    handed signed again (resigned_in_force), where the controller made the script just now.
+
+    A line that names no twin of this vault, or says no outcome the controller can stand behind, is refused before anything is
+    recorded, so a pin already on record is never taken back to Ed25519 alone. Then the controller's twin is recorded, the records
+    follow the outcome, and the agent's plugins are applied again, which pins its ML-DSA-87 key and moves it to the current image.
+    signed-again: the manifest in force is this controller's own copy, by its digest. set-aside or none: the host holds no manifest, so
+    the agent is enrolled and runs nothing; its records say so (no manifest_sha, no delivery), and the apply is what puts a manifest in
+    place. Where none follows (a stopped agent) or it fails, the agent's line says so, and to save its Plugins."""
     if not _twin_named(conn, text):
         raise AgentError(f'{name}: the setup did not say it pinned {PQ_KEY} of this vault (its storageforge-agent-adopt line names no '
                          'mldsa87= of it), so nothing was recorded: run the setup this controller hands out now, and give its last line')
+    again = 'run the setup this controller hands out now, and give its last line'
+    if outcome is None:
+        raise AgentError(f'{name}: the setup did not say what became of the manifest on the host (its {MANIFEST_LINE.strip()} line, or manifest= '
+                         f'on its storageforge-agent-adopt line), so nothing was recorded: {again}')
+    held = conn.scalar('SELECT manifest FROM agent_deliveries WHERE host = :h', {'h': name})
+    held_sha = hashlib.sha256(held.encode()).hexdigest() if held else None
+    if outcome['outcome'] == 'signed-again':
+        with Vault(db, conn).unlock() as v:
+            copy = in_force_copy(v, conn, name)
+        if not copy or copy['sha'] != outcome['sha256'] or (resigned and resigned['sha'] != outcome['sha256']):
+            raise AgentError(f'{name}: the setup said it signed again a manifest ({outcome["sha256"]}) that is not the copy this controller handed it, '
+                             f'so nothing was recorded: {again}', manifest=outcome)
+        outcome = outcome | {'counter': copy['counter']}
+    elif resigned and outcome['sha256'] == resigned['sha']:
+        raise AgentError(f'{name}: the setup said it set aside the very manifest it was handed signed again ({outcome["sha256"]}), so nothing was '
+                         f'recorded: {again}', manifest=outcome)
     controller = record_pq(conn, name, text, actor)
     chosen, gone = again_plugins(conn, name)
+    aside = None
+    if outcome['outcome'] == 'signed-again':
+        if resigned:          # what the receiver hands the agent carries the signature the host now has beside it
+            conn.execute('UPDATE agent_deliveries SET signature = :s WHERE host = :h', {'s': resigned['signature'], 'h': name})
+        _save(conn, name, actor, manifest_sha=outcome['sha256'])
+    else:
+        before = plugins_of(conn, name)
+        conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': name})
+        _save(conn, name, actor, manifest_sha=None)
+        if outcome['counter']:
+            # apply raises the counter for every manifest it signs, taken or not, so the one set aside is below it already; a counter
+            # brought back (the controller's database restored from before) is raised past it, or the host would refuse every apply
+            conn.execute('UPDATE agents SET counter = :c WHERE host = :h AND counter < :c', {'c': outcome['counter'], 'h': name})
+        aside = _aside(name, outcome, held_sha)
     if row['state'] == 'stopped':
         # an apply makes the container again and starts it: a stopped agent stays stopped, and is applied to once it is started
-        applied = {'state': 'stopped', 'mldsa': 'pinned' if row.get('mldsa_key') else 'none',
-                   'warning': None if row.get('mldsa_key') else 'the agent is stopped, so its plugins were not applied again and its ML-DSA-87 '
-                                                                'key is not pinned yet: start it, then save its Plugins'}
-        gone = []
+        mldsa = 'pinned' if row.get('mldsa_key') else 'none'
+        if aside:
+            warning = (f'{aside}: {_runs_nothing(before)}. It is stopped, so nothing was applied: start it (it starts with nothing to run), then '
+                       'save its Plugins')
+        else:
+            warning = None if row.get('mldsa_key') else ('the agent is stopped, so its plugins were not applied again and its ML-DSA-87 key is not '
+                                                         'pinned yet: start it, then save its Plugins')
+        applied, gone = {'state': 'stopped', 'mldsa': mldsa, 'warning': warning}, []
     else:
         try:
             applied = apply(db, name, chosen, actor=actor, group_id=group_id)
         except AgentError as exc:
+            if aside:
+                raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now. {aside}: {_runs_nothing(before)}. '
+                                 f'Applying its plugins again failed: {exc}. Save its Plugins to put a manifest in place', exc.code, outcome) from None
             raise AgentError(f'{name} was set up again, and the controller\'s ML-DSA-87 key is pinned there now, but its plugins were not '
-                             f'applied again: {exc}. Save its Plugins to apply them', exc.code) from None
+                             f'applied again: {exc}. Save its Plugins to apply them', exc.code, outcome) from None
+        if aside:
+            # the apply replaced it, with the plugins on record here, which need not be the ones the manifest set aside named
+            applied = applied | {'warning': '; '.join(w for w in (f'{aside}; applying its plugins again put manifest {applied["counter"]} in its place, '
+                                                                  f'with the plugins this controller held on record ({", ".join(before) or "none"}): '
+                                                                  'look at its Plugins', applied.get('warning')) if w)}
     warnings = [w for w in (applied.get('warning'), f'the release has no plugin {", ".join(gone)} any more: it was left out' if gone else None) if w]
     # what is to be done still stays on the agent's line, where the page reads how a set-up-again job ended (it has no other answer)
     _save(conn, name, actor, detail=('set up again: ' + '; '.join(warnings)) if warnings else '')
     out = {'host': name, 'state': applied['state'], 'controller_mldsa': controller['mldsa_sha256'] if controller else None,
            'mldsa': applied.get('mldsa'), 'mldsa_key': _mldsa_fp((get(conn, name) or {}).get('mldsa_key')), 'plugins': plugins_of(conn, name),
-           'warning': '; '.join(warnings) or None}
+           'manifest': outcome, 'warning': '; '.join(warnings) or None}
     _audit(db, conn, actor, 'agent.setup-again', 'ok', name, row['fingerprint'],
            {'how': how, 'controller_mldsa': out['controller_mldsa'], 'mldsa': out['mldsa'], 'mldsa_key': out['mldsa_key'], 'plugins': out['plugins'],
-            'left_out': gone})
+            'left_out': gone, 'manifest': outcome, 'resigned': _resigned(resigned)})
     return out
+
+
+def _resigned(resigned: dict | None) -> dict | None:
+    """Which manifest the controller signed again for a setup, as the audit log names it."""
+    return {'sha256': resigned['sha'], 'counter': resigned['counter']} if resigned else None
 
 
 def setup_again(db: Database, host: str, actor: str | None = None, group_id: str | None = None) -> dict:
     """Set an enrolled agent up again in place, through the host's deploy access: the setup (idempotent) installs this release's
-    storageforge-agentctl and pins the controller's ML-DSA-87 twin beside its Ed25519 key, then the agent's plugins are applied again.
-    The agent keeps its identity: nothing is enrolled, its pinned keys stay. accept_new_key is never given, so a host that pinned
-    another controller is refused with the setup's own words. A monitoring-only host is set up by hand (agentmonitor.adopt_again)."""
+    storageforge-agentctl, pins the controller's ML-DSA-87 twin beside its Ed25519 key and decides about the manifest on the host (signed
+    again where it is this controller's own copy, else set aside), then the agent's plugins are applied again. The agent keeps its
+    identity: nothing is enrolled, its pinned keys stay. accept_new_key is never given, so a host that pinned another controller is
+    refused with the setup's own words. A monitoring-only host is set up by hand (agentmonitor.adopt_again)."""
     actor = actor or actor_name()
     conn = db.connect()
-    name, row = deploy.canonical(conn, host), None
+    name, row, resigned = deploy.canonical(conn, host), None, None
     try:
         name = setup_again_precheck(conn, name)
         row = get(conn, name)
@@ -1176,17 +1349,19 @@ def setup_again(db: Database, host: str, actor: str | None = None, group_id: str
         with Vault(db, conn).unlock() as v:
             signing_pub, login_pub = ensure_keys(v)
             mldsa_pub = ensure_pq_key(v)
-            in_force = resigned_in_force(v, conn, name)
-        r = deploy.run(db, name, setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub, in_force=in_force), kind='agent', ref='setup',
-                       mode='apply', actor=actor, group_id=group_id, data=program)
+            resigned = resigned_in_force(v, conn, name)
+        script = setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub, in_force=(resigned['sha'], resigned['signature']) if resigned else None)
+        r = deploy.run(db, name, script, kind='agent', ref='setup', mode='apply', actor=actor, group_id=group_id, data=program)
         if r['status'] != 'ok':
-            raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:] + _refusal_advice(r['output']))
-        return finish_setup_again(db, conn, name, row, actor, r['output'], 'deploy', group_id=group_id)
+            raise AgentError(f'{name}: the setup did not finish: ' + (r['output'] or '').strip()[-600:] + _refusal_advice(r['output'], name),
+                             manifest=setup_outcome(r['output']))
+        return finish_setup_again(db, conn, name, row, actor, r['output'], 'deploy', setup_outcome(r['output']), resigned, group_id=group_id)
     except Exception as exc:
         # the agent stays enrolled and in its state: what went wrong is said on its line, where start_setup_again said it was running
         if row or (get(conn, name) or {}).get('detail') == SETTING_UP:
             _save(conn, name, actor, detail=f'set up again: {exc}')
-        _audit(db, conn, actor, 'agent.setup-again', 'failed', name, (row or {}).get('fingerprint'), {'how': 'deploy', 'error': str(exc)[:500]})
+        _audit(db, conn, actor, 'agent.setup-again', 'failed', name, (row or {}).get('fingerprint'),
+               {'how': 'deploy', 'error': str(exc)[:500], 'manifest': getattr(exc, 'manifest', None), 'resigned': _resigned(resigned)})
         raise
     finally:
         conn.close()

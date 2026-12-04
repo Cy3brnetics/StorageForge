@@ -151,7 +151,8 @@ async function agentSetUpAgain(a) {
   if (!(await confirmDialog({ title: `Set the agent on ${a.host} up again?`, confirm: 'Set up again',
     body: 'The setup runs again as a signed deploy through the host\'s deploy access: it installs this release\'s storageforge-agentctl and pins the '
       + 'controller\'s ML-DSA-87 key beside the key it pinned before. Then the agent\'s plugins are applied again, which pins its own ML-DSA-87 key and '
-      + 'moves it to the current image. The agent stays enrolled with its keys; a host that pinned another controller is refused.' }))) return;
+      + 'moves it to the current image. The agent stays enrolled with its keys; a host that pinned another controller is refused. A manifest on the host '
+      + 'that is not this controller\'s own copy is set aside, and the agent runs nothing until a manifest is applied.' }))) return;
   try {
     const r = await (await postJSON(`/api/agents/${encodeURIComponent(a.host)}/setup-again`, {})).json();
     notify(`${r.host}: setting the agent up again (job group ${r.group_id}).`);
@@ -254,6 +255,8 @@ function agentVerbResult(host, verb, r) {
     if (r.clean) return { text: `${host}: check: clean.`, bad: false, findings };
     return { text: `${host}: check: ${findings.length} finding(s)${r.wiped ? '; the agent was wiped' : ''}.`, bad: true, findings };
   }
+  // started with no manifest (sfagent.lifecycle): it runs nothing until its Plugins are saved, which is no plain success
+  if (r.warning) return { text: `${host}: ${verb}: ${r.state}. ${r.warning}`, bad: true, findings: [] };
   return { text: `${host}: ${verb}: ${r.state}`, bad: false, findings: [] };
 }
 

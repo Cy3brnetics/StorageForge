@@ -101,11 +101,12 @@ def register(web, ctx):
     @web.get('/api/agents/<host>/setup')
     @login_required
     def api_agent_setup(host):
-        """The setup script for a monitoring-only host, run there by hand, and the program it installs: public keys only."""
+        """The setup script for a monitoring-only host, run there by hand, and the program it installs: public keys, and for an enrolled
+        agent the manifest the host runs, this controller's own copy, signed again with both keys (audited as agent.manifest-resign)."""
         if 'keys.manage' not in current_user.permissions:
             return jsonify(error='this takes keys.manage'), 403
         try:
-            return jsonify(agentmonitor.setup(db, host))
+            return jsonify(agentmonitor.setup(db, host, actor()))
         except (agentmonitor.MonitoringError, sfagent.AgentError) as exc:
             return refused(exc)
 

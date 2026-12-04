@@ -42,8 +42,9 @@ class Adopt(test_agent.Base):
         p = self.host.run_setup(bundle['script'], self.program)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         line = next(l for l in p.stdout.decode().splitlines() if l.startswith('storageforge-agent-adopt '))
-        # the setup names the ML-DSA twin it pinned, where the program reads mldsa87 lines (sfagent.knows_mldsa)
-        mark = f' mldsa87={pqsign.sha256_hex(self.pq_key())}' if sfagent.knows_mldsa(self.program) else ''
+        # the setup names the ML-DSA twin it pinned, where the program reads mldsa87 lines (sfagent.knows_mldsa), and what became of a
+        # manifest on the host where it pinned it: there is none on a host never set up
+        mark = f' mldsa87={pqsign.sha256_hex(self.pq_key())} manifest=none' if sfagent.knows_mldsa(self.program) else ''
         self.assertEqual(line, f'storageforge-agent-adopt {test_agent.MACHINE} ssh-ed25519 {self.host_key}{mark}')
         got = agentmonitor.adopt(self.db, 'nas', line, 'test')
         self.assertEqual((got['state'], got['mode']), ('running', 'monitoring'))
