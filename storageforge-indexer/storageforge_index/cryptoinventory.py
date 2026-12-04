@@ -35,6 +35,8 @@ RELEASE_KEY_ACTION = ('Make an ML-DSA-87 release key (python -m storageforge_ind
                       'prints to {where} beside the ssh-ed25519 line, and sign again with both keys')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange StorageForge allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
+SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
+                       'read-only access, or storageforge-index access script): it makes the ML-DSA-87 key, and StorageForge pins it.')
 
 
 def row(id: str, area: str, item: str, mechanism: str, status: str, detail: str = '', action: str = '', **where) -> dict:
@@ -216,9 +218,7 @@ def _signatures(conn) -> list[dict]:
     out.append(_release('release-signers-enclave', 'Key enclave image: release signers', enclave_text, (enclave_vm.SIGN_NAMESPACE,),
                         f'the {enclave_vm.SIGNERS_ENV} file (enclave/image/allowed_signers)',
                         f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.'))
-    pinned = int(_scalar(conn, 'SELECT count(*) FROM scan_signers', default=0))
-    out.append(row('scan-signing', 'Signatures', 'Signed scan payloads', 'SSHSIG by the host: its scan-sign Ed25519 key or its own SSH host key',
-                   'classical-no-pq', f'Made on the host with ssh-keygen -Y sign, and OpenSSH has no post-quantum signature yet. {pinned} host signer(s) pinned.'))
+    out += _scan_signing(conn)
     ops = int(_scalar(conn, 'SELECT count(*) FROM toolbox_signers', default=0))
     out.append(row('toolbox-operator-signers', 'Signatures', 'Toolbox: operator-signed catalog entries', 'SSHSIG (an operator\'s SSH key)', 'classical-no-pq',
                    f'An operator signs a custom entry on their own machine with ssh-keygen -Y sign, which has no post-quantum signature yet. {ops} operator key(s).'))
@@ -226,6 +226,32 @@ def _signatures(conn) -> list[dict]:
                    'Falco\'s key), minisign Ed25519', 'classical-no-pq',
                    'The upstreams sign with these and publish no post-quantum signature yet. StorageForge checks what they publish, and pins '
                    'a SHA-256 beside it where it downloads a file itself.'))
+    return out
+
+
+def _scan_signing(conn) -> list[dict]:
+    """Signed scan payloads (scansign.py): hybrid where the host's openssl can sign ML-DSA-87, and one row per pinned host."""
+    from . import scansign
+    try:
+        pinned = scansign.pinned_list(conn)
+    except Exception:
+        pinned = []
+    pq = [p for p in pinned if p['mldsa_fingerprint']]
+    mech = 'SSHSIG (the host\'s scan-sign Ed25519 key, or its SSH host key) + ML-DSA-87 (scan-sign-mldsa87), SFSIG-MLDSA87 v1'
+    out = [row('scan-signing', 'Signatures', 'Signed scan payloads', mech, 'hybrid',
+               f'Each payload is signed on the host with ssh-keygen -Y sign and, where its openssl is 3.5 or later, with ML-DSA-87 too '
+               f'(openssl pkeyutl); once a host\'s ML-DSA-87 key is pinned both are required. {len(pinned)} host signer(s) pinned, '
+               f'{len(pq)} with ML-DSA-87.')]
+    for p in pinned:
+        where = p['address'].rsplit(':', 1)[0] if p['address'].count(':') == 1 else p['address']
+        what = f'host {p["address"]}: signed scan payloads'
+        if p['mldsa_fingerprint']:
+            out.append(row(f'scan-signing:{p["address"]}', 'Signatures', what, f'SSHSIG ({p["key_type"]}) + ML-DSA-87', 'hybrid',
+                           f'Pinned ML-DSA-87 key {p["mldsa_fingerprint"]}: a payload without its signature is refused.', host=where))
+        else:
+            out.append(row(f'scan-signing:{p["address"]}', 'Signatures', what, f'SSHSIG alone ({p["key_type"]})', 'needs-action',
+                           'It signs its scans with its SSH key alone: ' + (p['mldsa_note'] or 'it was set up before post-quantum scan signatures') + '.',
+                           SCAN_SIGNING_ACTION, host=where))
     return out
 
 
@@ -501,6 +527,7 @@ ACCOUNTED = {
     'storageforge_index/migrations/*/055_agent_tunnel.sql': {'x25519': 'agent-tunnel'},
     'storageforge_index/migrations/*/082_pq_verifiers.sql': {**_SSH_KEYS, 'ed25519': ('ssh-user-keys', 'deploy-signing', 'agent-signing')},
     'storageforge_index/migrations/*/083_host_tls.sql': {'x25519': 'tls-proxy'},
+    'storageforge_index/migrations/*/088_scan_mldsa.sql': {'ed25519': 'scan-signing'},
     'storageforge_index/moves.py': {'ed25519': 'ssh-user-keys', 'ssh-keygen-t': 'ssh-user-keys'},
     'storageforge_index/nebulaca.py': {'ed25519': 'nebula', 'x25519': 'nebula', 'curve25519': 'nebula', 'nist-curve': 'nebula', 'nebula': 'nebula'},
     'storageforge_index/nettransport.py': {'rsa': 'ssh-host-keys', 'dh': 'ssh-kex-policy'},     # a legacy device's algorithms, in prefer mode only

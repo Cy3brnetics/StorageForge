@@ -669,6 +669,33 @@ sf_mldsa_verify() { local sigs=$1 data=$2 pub=$3 ns=$4 d=$5 ossl=${6:-openssl} h
 }
 """
 
+# sf_mldsa_sign KEY DATA NS DIR [OPENSSL]: the armored ML-DSA-87 block of the file DATA for the namespace NS, made with the private key
+# in the file KEY (openssl genpkey -algorithm ML-DSA-87), on stdout: what a host appends after its SSHSIG block. DIR is a private
+# folder for its work files. 0: written. 1: it could not sign, and nothing was written. 2: this openssl cannot sign ML-DSA-87 (3.5 or
+# later can). POSIX sh, unlike BASH_VERIFY, because the scan wrapper (scansign.py) runs in dash and busybox too: no local, no [[ ]],
+# octal escapes and never \x. M' is built in a file, as BASH_VERIFY builds it, and pkeyutl signs it in pure mode with an empty context,
+# hedged (OpenSSL's default). The public key is the DER SubjectPublicKeyInfo minus its 22-byte header (SPKI_PREFIX). No apostrophe.
+BASH_SIGN = r"""
+sf_mldsa_sign() { sf_pk=$1 sf_pm=$2 sf_pn=$3 sf_pd=$4 sf_po=${5:-openssl}
+  "$sf_po" list -signature-algorithms 2>/dev/null | grep -q "ML-DSA-87" || return 2
+  case $sf_pn in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._@+-]*) return 1 ;; esac
+  [ "${#sf_pn}" -le 100 ] || return 1
+  "$sf_po" pkey -in "$sf_pk" -pubout -outform DER >"$sf_pd/pq.der" 2>/dev/null || return 1
+  [ "$(wc -c <"$sf_pd/pq.der")" -eq 2614 ] || return 1
+  tail -c 2592 "$sf_pd/pq.der" >"$sf_pd/pq.pub" || return 1
+  { printf "STORAGEFORGE-MLDSA87-V1\000%s\000" "$sf_pn"; "$sf_po" dgst -sha512 -binary <"$sf_pm"; } >"$sf_pd/pq.msg" || return 1
+  [ "$(wc -c <"$sf_pd/pq.msg")" -eq $((24 + ${#sf_pn} + 1 + 64)) ] || return 1
+  "$sf_po" pkeyutl -sign -rawin -inkey "$sf_pk" -in "$sf_pd/pq.msg" -out "$sf_pd/pq.sig" >/dev/null 2>&1 || return 1
+  [ "$(wc -c <"$sf_pd/pq.sig")" -eq 4627 ] || return 1
+  { printf "SFSIG1\000\000\000"; printf "%b" "\\0$(printf %o "${#sf_pn}")"; printf %s "$sf_pn"; printf "\000\000\012\040"; cat "$sf_pd/pq.pub"
+    printf "\000\000\022\023"; cat "$sf_pd/pq.sig"; } >"$sf_pd/pq.blk" || return 1
+  [ "$(wc -c <"$sf_pd/pq.blk")" -eq $((6 + 4 + ${#sf_pn} + 4 + 2592 + 4 + 4627)) ] || return 1
+  printf "%s\n" "-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----"
+  base64 <"$sf_pd/pq.blk" | tr -d "\n" | fold -w 70
+  printf "\n%s\n" "-----END STORAGEFORGE MLDSA87 SIGNATURE-----"
+}
+"""
+
 
 # ── owner tools ─────────────────────────────────────────────────────
 def _keygen(args) -> int:

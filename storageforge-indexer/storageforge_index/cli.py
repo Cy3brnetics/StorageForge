@@ -380,8 +380,9 @@ def cmd_access(args) -> int:
             host, _, port = args.forget.rpartition(':') if args.forget.count(':') == 1 else (args.forget, '', '22')
             print('forgotten' if scansign.forget(conn, host or args.forget, int(port or 22)) else 'nothing was pinned for it')
         print(f'signed scans are {"required" if scansign.required(conn) else "checked, and unsigned ones used"}')
-        for r in conn.all('SELECT address, fingerprint, how FROM scan_signers ORDER BY address'):
-            print(f'  pinned {r[0]}: {r[1]} ({r[2]})')
+        for r in scansign.pinned_list(conn):
+            pq = f' + ML-DSA-87 {r["mldsa_fingerprint"]}' if r['mldsa_fingerprint'] else f' · no ML-DSA-87 key: {r["mldsa_note"] or "pinned before post-quantum scan signatures"}'
+            print(f'  pinned {r["address"]}: {r["fingerprint"]}{pq} ({r["how"]})')
         for h in scansign.status(conn):
             print(f'  {h["host"]}: {h["state"]}, {h["signed"]} signed, {h["unsigned"]} not' + (f' ({h["reason"]})' if h['reason'] else ''))
         return 0

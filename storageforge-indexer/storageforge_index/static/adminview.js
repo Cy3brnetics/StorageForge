@@ -535,7 +535,7 @@ async function loadMaintenance() {
         } catch (err) { msg.textContent = err.message; msg.className = 'st-failed small'; }
       }, 'btn sm pri') : '';
       const pinnedRows = (sig.pinned || []).map((p) => el('li', { class: 'row wrap' },
-        text('code', p.address), text('span', `${p.fingerprint} · pinned ${fmtTime(p.pinned_at)} (${p.how})`, 'muted small'),
+        text('code', p.address), text('span', `${p.fingerprint}${p.mldsa_fingerprint ? ` + ML-DSA-87 ${p.mldsa_fingerprint}` : ` · no ML-DSA-87 key: ${p.mldsa_note || 'pinned before post-quantum scan signatures'}`} · pinned ${fmtTime(p.pinned_at)} (${p.how})`, 'muted small'),
         can('keys.manage') ? button('Forget', async () => {
           if (!(await confirmDialog({ title: `Forget scan signer for ${p.address}?`, body: 'The next scan will need to pin a signer again.', confirm: 'Forget', danger: true }))) return;
           try { await api(`/api/scans/signing/${encodeURIComponent(p.address)}`, { method: 'DELETE' }); loadMaintenance(); }

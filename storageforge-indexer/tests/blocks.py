@@ -71,6 +71,7 @@ HEAVY = {
     'test_platform_more.EveryRouteAnswers',
     'test_route_rules.RouteRules',
     'test_scansign.SignedScan',
+    'test_wave_fixscan.WholeScan',
     'test_security.Events',
     'test_security.Firewall',
     'test_security.NothingIsInvented',
@@ -96,6 +97,7 @@ MEDIUM = {
     'test_wave_secplus.DockerDaemonHardening',    # the docker-daemon step through its Ansible export, against stand-in docker
     'test_wave_pqsign_rs.AgentVerifiesPythonSignatures',   # the agent's verifier built with cargo, run on Python-made vectors
     'test_wave_pqsign_rs.EnclaveMlDsa',                    # the real enclave program making and using ML-DSA-87 keys, with openssl
+    'test_wave_fixscan.AgentVerifierAgrees',               # the agent's verifier built with cargo, on a signature the scan wrapper made
     'test_wave_secplus.ReconvergeCoverage',       # each staged plan's script through bash -n
     'test_wave_secplus.SecurityPageUi',           # the Security and Administration pages' scripts in node
     'test_toolbox_steps.Steps',      # bash running the Toolbox steps against stand-in podman, systemctl, apt and curl
