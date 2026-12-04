@@ -465,33 +465,38 @@ def _tls_clients(conn) -> list[dict]:
         pass
     peers = tlspeers.listing(conn)
     what = {'api-connection': 'API connection', 'webhook': 'alert webhook', 'self-update': 'release check'}
-    classical = [p for p in peers if p['hybrid'] == 0]
+    for p in peers:     # a name that now answers an address the alerts refuse was not checked, whatever was met before
+        p['state'] = None if (p.get('note') or '').startswith('not an allowed destination') else p['hybrid']
+    classical = [p for p in peers if p['state'] == 0]
     out = [row('tls-clients', 'TLS', 'The controller\'s own TLS clients (API connections, alert webhooks, the release check)',
                f'{", ".join(tlspeers.HYBRIDS)} offered first, then X25519, secp384r1, secp256r1', 'classical-no-pq' if classical else 'hybrid',
                'The other end is someone else\'s server: StorageForge offers the hybrid groups first and takes what the server has, '
-               f'and lists each endpoint below. {len(peers)} in use: {sum(1 for p in peers if p["hybrid"] == 1)} take a hybrid group, '
-               f'{len(classical)} do not, {sum(1 for p in peers if p["hybrid"] is None)} not checked yet.')]
+               f'and lists each endpoint below. {len(peers)} in use: {sum(1 for p in peers if p["state"] == 1)} take a hybrid group, '
+               f'{len(classical)} do not, {sum(1 for p in peers if p["state"] is None)} not checked yet.')]
     for p in peers:
         item = f'{what.get(p["what"], p["what"])} {p["label"]}'
         # what a real connection reported, and apart from it what the check (the openssl command, with the controller's offer) met
         seen = f'Last connection {p["protocol"] or "TLS"}{", " + p["group"] if p["group"] else ""} ({_day(p["seen_at"])}).' if p['seen_at'] else ''
         note = p.get('note') or ''
         checked = (f'{note[:1].upper()}{note[1:]}.' if note.startswith('checked') else f'The last check: {note}.') if note else ''
-        if p['hybrid'] == 1:
-            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or 'a hybrid group',
-                           'pq' if (p['group'] or p.get('checked_group')) in PURE_PQ_TLS else 'hybrid',
-                           f'{p["address"]} takes a hybrid key exchange. {seen} {checked}'.strip()))
-        elif p['hybrid'] == 0:
-            why = '' if checked else (f' {p["protocol"]} carries no hybrid group.' if p['protocol'] and p['protocol'] != 'TLSv1.3' else ' Its TLS has no ML-KEM.')
-            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or p['protocol'] or 'classical', 'classical-no-pq',
-                           f'The controller\'s connections to {p["address"]} use a classical key exchange.{why} {seen} {checked}'.strip(),
-                           'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM), and have it prefer the hybrid groups; '
-                           'it is checked again daily.'))
-        elif note.startswith('not an allowed destination'):
+        # the connection's own report (its group, or TLS 1.2) set hybrid, or else the check did
+        own = tlspeers._hybrid_of(p['protocol'], p['group']) is not None
+        if note.startswith('not an allowed destination'):
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
                            f'{p["address"]} was not checked: {note}. {seen}'.strip(),
                            'Its name now answers an address the alerts refuse (loopback, link-local, multicast or reserved): check that the '
                            'alert channel\'s URL (the Deploy panel\'s settings) or STORAGEFORGE_UPDATE_URL still names the server you meant, and change it if not.'))
+        elif p['hybrid'] == 1:
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, p['group'] or p.get('checked_group') or 'a hybrid group',
+                           'pq' if (p['group'] or p.get('checked_group')) in PURE_PQ_TLS else 'hybrid',
+                           f'{p["address"]} takes a hybrid key exchange. {seen} {checked}'.strip()))
+        elif p['hybrid'] == 0:
+            why = f' {p["protocol"]} carries no hybrid group.' if own and p['protocol'] and p['protocol'] != 'TLSv1.3' else ''
+            mech = (p['group'] or p['protocol']) if own else (p.get('checked_group') or p['protocol'])
+            out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, mech or 'classical', 'classical-no-pq',
+                           f'The controller\'s connections to {p["address"]} use a classical key exchange.{why} {seen} {checked}'.strip(),
+                           'Upgrade the other end\'s TLS (OpenSSL 3.5 or later, or a TLS library with ML-KEM), and have it prefer the hybrid groups; '
+                           'it is checked again daily.'))
         else:
             out.append(row(f'tls-peer:{p["peer"]}', 'TLS', item, 'not checked', 'needs-action',
                            f'Whether {p["address"]} takes a hybrid group is not known yet: {note or "not checked"}. {seen}'.strip(),

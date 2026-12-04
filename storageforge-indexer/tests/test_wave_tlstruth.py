@@ -205,6 +205,21 @@ class ConnectionWins(Served):
         tlspeers.check(self.conn, 'api-connection', 'api:3', 'api:3', f'127.0.0.1:{hybrid}')
         self.assertEqual(self.peers()['api:3']['hybrid'], 0, 'a TLS 1.2 connection carried no hybrid, whatever the check met')
 
+    def test_a_tls12_connection_after_a_hybrid_check_names_what_it_took(self):
+        """A connection that reported TLS 1.2 set the row classical: the row names that protocol and why, not the check's group."""
+        port = self.serve('-groups', 'X25519MLKEM768')
+        tlspeers.check(self.conn, 'api-connection', 'api:7', 'pve7 (pve)', f'127.0.0.1:{port}')
+        tlspeers.observe('api-connection', 'api:7', 'pve7 (pve)', f'127.0.0.1:{port}', Sock('TLSv1.2', None))
+        tlspeers.flush(self.conn)
+        row = self.inv()['tls-peer:api:7']
+        self.assertEqual((row['status'], row['mechanism']), ('classical-no-pq', 'TLSv1.2'))
+        self.assertIn('TLSv1.2 carries no hybrid group', row['detail'])
+        self.assertIn('negotiates TLSv1.3, X25519MLKEM768', row['detail'], 'the check is still shown, as the check')
+        # and a classical group a connection named is the mechanism, whatever the check met
+        tlspeers.observe('api-connection', 'api:7', 'pve7 (pve)', f'127.0.0.1:{port}', Sock('TLSv1.3', 'X25519'))
+        tlspeers.flush(self.conn)
+        self.assertEqual(self.inv()['tls-peer:api:7']['mechanism'], 'X25519')
+
     def test_a_connection_that_names_its_group_after_a_check_wins(self):
         port = self.serve('-groups', 'X25519MLKEM768/X25519')
         tlspeers.check(self.conn, 'api-connection', 'api:1', 'api:1', f'127.0.0.1:{port}')
@@ -239,6 +254,37 @@ class WebhookTarget(Served):
             row = self.inv()[f'tls-peer:{peer}']
             self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not checked'))
             self.assertIn('alerts refuse', row['action'])
+
+    def test_a_webhook_checked_before_whose_name_now_answers_loopback_needs_its_url_checked(self):
+        """The finding's own case: checked while its name answered a public address, refused once it answers loopback. The row
+        says so, and what to do, whatever the earlier check met."""
+        refuse = ValueError('hooks.example (127.0.0.1) is not an allowed alert destination (loopback, link-local or multicast)')
+        for groups, peer_port in (('X25519MLKEM768', 'hybrid'), ('X25519', 'classical')):
+            port = self.serve('-groups', groups)
+            peer = f'webhook:{peer_port}.example:{port}'
+            self.seen(peer, 'webhook', f'{peer_port}.example:{port}')
+            with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.1']):
+                self.assertIsNotNone(tlspeers.check(self.conn, 'webhook', peer, peer, f'{peer_port}.example:{port}')['hybrid'])
+            with mock.patch.object(alerts, '_resolve', side_effect=refuse), \
+                    mock.patch.object(tlspeers.subprocess, 'run', side_effect=AssertionError('openssl was run')):
+                tlspeers.check(self.conn, 'webhook', peer, peer, f'{peer_port}.example:{port}')
+            got = self.peers()[peer]
+            self.assertEqual((got['hybrid'], got['checked_group']), (None, None), 'the earlier check is not kept as the answer')
+            row = self.inv()[f'tls-peer:{peer}']
+            self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not checked'), peer_port)
+            self.assertIn('not an allowed destination', row['detail'])
+            self.assertIn("alert channel's URL", row['action'])
+        self.assertIn('0 take a hybrid group, 0 do not, 2 not checked yet', self.inv()['tls-clients']['detail'])
+        # a connection's own report is kept, and the row still says the name is refused now
+        peer = 'webhook:named.example:443'
+        tlspeers.observe('webhook', peer, peer, 'named.example:443', Sock('TLSv1.3', 'X25519MLKEM768'))
+        tlspeers.flush(self.conn)
+        with mock.patch.object(alerts, '_resolve', side_effect=refuse):
+            tlspeers.check(self.conn, 'webhook', peer, peer, 'named.example:443')
+        self.assertEqual(self.peers()[peer]['hybrid'], 1)
+        row = self.inv()[f'tls-peer:{peer}']
+        self.assertEqual(row['status'], 'needs-action')
+        self.assertRegex(row['detail'], r'Last connection TLSv1\.3, X25519MLKEM768 \(')
 
     def test_an_allowed_name_is_checked_at_the_address_it_resolved_to(self):
         port = self.serve('-groups', 'X25519MLKEM768/X25519')

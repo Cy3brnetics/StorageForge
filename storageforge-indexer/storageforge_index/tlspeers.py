@@ -257,6 +257,11 @@ def check(conn, what: str, peer: str, label: str, address: str) -> dict:
         old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
         if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
             cols['hybrid'] = 1 if hybrid else 0
+    elif refused:
+        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked
+        old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
+        if old and _hybrid_of(old['protocol'], old['tls_group']) is None:
+            cols.update(hybrid=None, checked_group=None)
     _upsert(conn, peer, what, str(label)[:200], address, **cols)
     return {'hybrid': hybrid, 'group': group, 'note': note}
 
