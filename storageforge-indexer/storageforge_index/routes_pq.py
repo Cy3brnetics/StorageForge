@@ -47,12 +47,22 @@ def visible(o: dict, perms) -> dict:
     o = dict(o)
     o['subjects'] = [x | {'shared': names(x.get('shared'), hide), 'shared_with': names(x.get('shared_with'), hide)}
                      for x in o['subjects'] if x['subject_type'] not in hide]
-    # an address exception in an old spelling whose one form is where a machine is reached (reached) goes with that machine too
-    o['exceptions'] = [x | {'shared_with': names(x.get('shared_with'), hide)} for x in o['exceptions']
+    # an address exception in an old spelling whose one form is where a machine is reached (reached) goes with that machine too; a
+    # plain one stays the address's, and names (beside) only the machines also reached there that the account may see
+    o['exceptions'] = [seen_exception(x, hide) for x in o['exceptions']
                        if x['subject_type'] not in hide and names(x.get('reached'), hide) == (x.get('reached') or [])]
     if 'device' in hide:
         o['unmatched'] = []
     return o
+
+
+def seen_exception(x: dict, hide) -> dict:
+    """One exceptions row with only the machines an account may see: beside_note is said again of those, and of the others unnamed."""
+    x = x | {'shared_with': names(x.get('shared_with'), hide)}
+    if x.get('beside'):
+        b = names(x['beside'], hide)
+        x |= {'beside': b, 'beside_note': pqpolicy.beside_note(x['subject'], b, unseen=len(b) < len(x['beside']))}
+    return x
 
 
 def visible_state(st: dict, perms) -> dict:
@@ -173,8 +183,8 @@ def register(web, ctx):
     def api_crypto_ssh_revoke(kind, name):
         t = subject_type(kind)
         need_view(t, 'Removing the exception of')
-        # an address exception whose one form is where a machine of a kind the account may not see is reached is listed with that
-        # machine, so it is removed only with that machine's view, and answered as nothing there, as acknowledge answers
+        # an address exception in an old spelling whose one form is where a machine of a kind the account may not see is reached is
+        # listed with that machine, so it is removed only with that machine's view, and answered as nothing there, as acknowledge answers
         gone = pqpolicy.revoke(conn(), t, name, hide=hidden(current_user.permissions))
         if not gone:
             return jsonify(error=f'{name[:80]} has no key exchange exception'), 404

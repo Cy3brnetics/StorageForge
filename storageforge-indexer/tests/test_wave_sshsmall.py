@@ -294,6 +294,17 @@ class AddressForms(Db):
                 self.assertEqual(pqpolicy.revoke(self.conn, 'address', old)['subject'], old)
         self.assertEqual(pqpolicy.exceptions(self.conn), [])
 
+    def test_a_name_no_spelling_holds_is_refused_before_it_is_looked_up(self):
+        # PostgreSQL refuses a NUL in a query (psycopg's DataError, which no route answers): the name is refused first, on both databases
+        for t in ('address', 'host', 'device'):
+            for bad in ('a\x00b', '\x00', 'nas\x00', 'a\nb', 'a\x7fb'):
+                with self.subTest(t=t, bad=bad), self.assertRaisesRegex(ValueError, 'no wildcard, no space'):
+                    pqpolicy.revoke(self.conn, t, bad)
+        self.old('10.0.0.31:22')
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', '10.0.0.31:22')['subject'], '10.0.0.31:22', 'a stored spelling still comes off')
+        with self.assertRaisesRegex(ValueError, 'no wildcard, no space'):
+            pqpolicy.revoke(self.conn, 'address', 'x' * 400 + ':22')       # longer than any stored spelling: _subject's check answers
+
     def test_removing_an_old_spelling_by_name_leaves_the_one_granted_again(self):
         self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
                              VALUES ('ssh-kex', 'address', 'fd00::7', 'granted again', 'gabe', 2)""")
@@ -729,26 +740,53 @@ class WhoSeesWhat(Base):
         r = self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.9')
         self.assertEqual((r.status_code, r.get_json()['removed']['subject']), (200, '0x0a.0.0.9'))
 
-    def test_an_address_exception_where_a_device_was_added_later_has_no_effect_and_goes_with_the_device(self):
-        # 10.0.0.50 was granted while nothing was there; device late_sw is added there after, and a device never takes it over
+    def add_device(self, name, addr, port):
         self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
-                             VALUES ('late_sw', 'routeros', '10.0.0.50', 22, 'default', 'admin', 0, 'test', 1)""")
-        self.assertEqual(pqpolicy.mode_for(self.conn, '10.0.0.50'), 'strict')
+                             VALUES (:n, 'routeros', :a, :p, 'default', 'admin', 0, 'test', 1)""", {'n': name, 'a': addr, 'p': port})
+
+    def test_an_address_exception_where_a_device_was_added_later_still_decides_every_other_port(self):
+        # 10.0.0.50 was granted for a host not scanned yet (port 22); device bmc is added at 10.0.0.50:2222 after. At bmc's port, and
+        # in a host-run script (no port), bmc is the destination and its own decision holds; the controller's own ssh to port 22, the
+        # new host's key install and first scan, still offers classical under the address's exception, and the row says so
+        self.add_device('bmc', '10.0.0.50', 2222)
+        self.assertIn('curve25519-sha256', pqpolicy.kex_args(self.conn, '10.0.0.50', 22)[1])
+        self.assertEqual((pqpolicy.mode_for(self.conn, '10.0.0.50', port=2222), pqpolicy.mode_for(self.conn, '10.0.0.50')), ('strict', 'strict'))
+        self.assertNotIn('10.0.0.50', pqpolicy.prefer_names(self.conn), 'a host-run script cannot see the port, so bmc decides there')
         ex, = [x for x in pqpolicy.exceptions(self.conn) if x['subject'] == '10.0.0.50']
-        self.assertEqual((ex['no_effect'], ex['regrant'], ex['reached']), (True, None, ['device late_sw']))
-        self.assertEqual(ex['advice'][1], 'Remove it, and grant device late_sw an exception by name if it should go on.')
-        self.assertIn('before a network device was reached there', ex['advice'][0])
-        self.assertNotIn('10.0.0.50', pqpolicy.prefer_names(self.conn))
+        self.assertEqual((ex['no_effect'], ex['reached'], ex['advice'], ex['beside'], ex['shared_with']), (False, [], None, ['device bmc'], []))
         self.as_role('hosts.view', 'settings.manage')
-        self.assertNotIn('ssh-kex-exception:address:10.0.0.50', self.inventory()[1])
-        self.assertNotIn('10.0.0.50', json.dumps(self.client.get('/api/crypto/ssh').get_json()))
-        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 404)
+        r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
+        self.assertEqual((r['status'], r['mechanism'], r['address'], r.get('device')), ('classical-exception', 'classical after post-quantum', '10.0.0.50', None))
+        self.assertIn("It becomes the host's at its first scan.", r['detail'])
+        self.assertIn('One or more machines your account may not see are reached at 10.0.0.50 too', r['detail'])
+        self.assertIn("This exception decides StorageForge's own ssh to every other port", r['detail'])
+        ex, = [x for x in self.client.get('/api/crypto/ssh').get_json()['exceptions'] if x['subject'] == '10.0.0.50']
+        self.assertEqual(ex['beside'], [])
+        self.assertNotIn('bmc', json.dumps(self.client.get('/api/crypto/ssh').get_json()) + json.dumps(self.inventory()[0]))
         self.as_role('hosts.view', 'devices.view', 'settings.manage')
         r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
-        self.assertEqual((r['status'], r['mechanism'], r['device'], r['address']), ('needs-action', 'none (no effect)', 'late_sw', '10.0.0.50'))
-        self.assertNotIn('first scan', r['detail'])
-        self.assertEqual(r['action'], 'Remove it, and grant device late_sw an exception by name if it should go on.')
-        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 200)
+        self.assertIn('Device bmc is reached at 10.0.0.50 too: at its port, and in scripts that run on hosts (which cannot see a port), '
+                      'its own exception decides', r['detail'])
+        self.as_role('hosts.view', 'settings.manage')
+        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 200, 'it is the address\'s')
+
+    def test_an_address_exception_where_a_host_and_a_device_are_reached_names_the_host_that_takes_it(self):
+        self.add_device('late_sw', '10.0.0.50', 22)
+        self.add_host('h50')
+        self.conn.execute("UPDATE hosts SET ssh_host = '10.0.0.50', ssh_port = 2200 WHERE hostname = 'h50'")
+        self.assertEqual(pqpolicy.mode_for(self.conn, '10.0.0.50', port=22), 'strict', 'late_sw, which has no exception')
+        self.as_role('hosts.view', 'devices.view')
+        r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
+        self.assertEqual((r['status'], r['address'], r.get('host'), r.get('device')), ('classical-exception', '10.0.0.50', None, None))
+        self.assertNotIn("It becomes the host's at its first scan", r['detail'])
+        self.assertIn('Host h50 and device late_sw are reached at 10.0.0.50 too', r['detail'])
+        self.assertIn("At the next scan of host h50 it becomes that host's exception", r['detail'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cli, 'open_db', return_value=(self.db, self.db.connect())):
+            self.assertEqual(cli.main(['crypto', 'exceptions']), 0)
+        self.assertIn('\n        Host h50 and device late_sw are reached at 10.0.0.50 too', out.getvalue())
+        moved = pqpolicy.adopt_address(self.conn, 'h50', '10.0.0.50')       # as the row says, h50's next scan takes it
+        self.assertEqual((moved['address'], moved['host']), ('10.0.0.50', 'h50'))
 
     def test_check_all_counts_only_to_an_account_that_sees_hosts_and_devices(self):
         def quick(connect, targets, pool, deadline, state):

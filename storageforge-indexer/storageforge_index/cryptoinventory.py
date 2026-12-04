@@ -342,10 +342,12 @@ def _ssh(conn, seen=None) -> list[dict]:
                            'needs-action', f'{granted} {why}', action, **{who: ex['subject']},
                            host=hosts[0] if len(hosts) == 1 else None, hosts=hosts if len(hosts) > 1 else None, device=devices[0] if devices else None))
             continue
+        # an address exception's row stays the address's, where machines are reached too (beside_note names only those the reader may see)
+        first = ' It becomes the host\'s at its first scan.' if who == 'address' and not any(x.startswith('host ') for x in ex.get('beside') or []) else ''
         out.append(row(f'ssh-kex-exception:{ex["subject_type"]}:{ex["subject"]}', 'SSH',
                        f'{who} {ex["subject"]}: key exchange exception' + (' (a host not scanned yet)' if who == 'address' else ''),
                        'classical after post-quantum', 'classical-exception',
-                       granted + (' It becomes the host\'s at its first scan.' if who == 'address' else '') + shared,
+                       granted + first + (f' {ex["beside_note"]}' if ex.get('beside_note') else '') + shared,
                        **{who: ex['subject']}))       # host, device, or address: what the web's filter reads
     remedy = pqpolicy.REMEDY
     for st in o['subjects']:

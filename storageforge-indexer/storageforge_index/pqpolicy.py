@@ -40,6 +40,8 @@ NAME_RE = re.compile(r'^[a-z0-9@._+-]{1,64}$')
 # what a KEXINIT lists that is no key exchange: the extension and strict-kex markers (RFC 8308, the Terrapin fix)
 PSEUDO_KEX = re.compile(r'^(ext-info-[cs]|kex-strict-[cs]-v00@openssh\.com)$')
 SUBJECT_RE = re.compile(r'^(?:[A-Za-z0-9]|::)[A-Za-z0-9._:-]{0,252}$')     # a host or device name as it is stored, or an address (::1 too): no glob, no space
+SUBJECT_REFUSED = 'an exception names one host or device exactly: no wildcard, no space'
+SPELLING_MAX = 300    # the longest spelling an earlier build could have stored: a name of 253 and a port, with brackets
 REMEDY = ('Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, 9.9+ mlkem768x25519), or grant an exception for it (by its address, '
           'for a host not scanned yet). On RHEL 9 the ssh-pq-kex step can enable sntrup761: grant a temporary exception first so the '
           'step can reach it, and remove it once the step has run.')
@@ -201,7 +203,7 @@ def _subject(subject_type: str, subject) -> tuple[str, str]:
     if subject_type == 'address':
         s = canon_address(s)
     if not SUBJECT_RE.fullmatch(s):
-        raise ValueError('an exception names one host or device exactly: no wildcard, no space')
+        raise ValueError(SUBJECT_REFUSED)
     return subject_type, s
 
 
@@ -372,21 +374,26 @@ def revoke(conn, subject_type: str, subject: str, hide=()) -> dict | None:
     """Removes the exception and returns what it was (None when there was none). An address exception granted before addresses had one
     form (0x0a.0.0.5, nas.lan., 10.0.0.5:22) is found by its one form, and by the spelling it was stored with, whatever that is, so
     every row exceptions() flags comes off by its own name. hide: the kinds of machine the caller may not see (routes_pq.hidden): an
-    address exception whose one form is where such a machine is reached goes with that machine, as exceptions() lists it, so it is
-    left in place and answered as none, which tells nothing of where those machines are."""
+    address exception in an old spelling whose one form is where such a machine is reached goes with that machine, as exceptions()
+    lists it, so it is left in place and answered as none, which tells nothing of where those machines are. A plain one is the
+    address's own, whatever else is reached there, and comes off with the address's view alone."""
     if subject_type not in SUBJECT_TYPES:
         raise ValueError('an exception is for a host, a device, or the address of a host not scanned yet')
     raw = str(subject or '').strip()
+    # no stored spelling holds a control character (PostgreSQL refuses a NUL in a query outright) or is longer than a name and a port
+    if not raw.isprintable():
+        raise ValueError(SUBJECT_REFUSED)
     pick = """SELECT exception_id AS id, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
               WHERE kind = :k AND subject_type = :t AND {} ORDER BY exception_id LIMIT 1"""
     # the spelling it was stored with first, so removing an old spelling by its name leaves the one granted again beside it
-    row = conn.one(pick.format('subject = :r'), {'k': KIND, 't': subject_type, 'r': raw}) if raw else None
+    row = conn.one(pick.format('subject = :r'), {'k': KIND, 't': subject_type, 'r': raw}) if raw and len(raw) <= SPELLING_MAX else None
     if not row:
         subject_type, s = _subject(subject_type, subject)
         row = conn.one(pick.format('lower(subject) = lower(:s)'), {'k': KIND, 't': subject_type, 's': s})
         if not row and subject_type == 'address':
             row = next((r for r in _old_spellings(conn, s)), None)
-    if row and subject_type == 'address' and any(t in hide for t, _ in _reached(conn, stored_form(row['subject']))):
+    if (row and subject_type == 'address' and (one := stored_form(row['subject'])) != row['subject'].lower()
+            and any(t in hide for t, _ in _reached(conn, one))):
         return None
     if row:
         conn.execute('DELETE FROM pq_exceptions WHERE exception_id = :i', {'i': row['id']})
@@ -412,9 +419,9 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     remove it before a new machine of that name is reached under it), and for an address exception stored in a spelling from before
     addresses had one form (a port in it, 0x0a.0.0.5, nas.lan.), which matches nothing: no_effect, regrant (the one form to grant it to
     again, which replaces it; None when there is none, or when a known machine is reached there, which grant refuses: that machine takes
-    one by name) and reached (the labels of those machines, which the web shows only to an account that may see them). A plain address
-    exception where a network device is reached has no effect either (plain): it was granted while nothing was there, and a device,
-    unlike a host at its first scan (adopt_address), never takes it over, so the device's own exception decides there."""
+    one by name) and reached (the labels of those machines, which the web shows only to an account that may see them). For a plain
+    address exception where known machines are reached too (a host or a device added after it was granted): beside, their labels, and
+    beside_note, what it is then worth (beside_note); shared_with is empty, as beside_note says it."""
     now = int(now if now is not None else time.time())
     rows = conn.dicts("""SELECT exception_id AS id, kind, subject_type, subject, reason, granted_by, granted_at, expires_at FROM pq_exceptions
                          WHERE kind = :k ORDER BY subject_type, subject""", {'k': KIND})
@@ -424,14 +431,16 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     for r in rows:
         r['orphan'] = False
         one = stored_form(r['subject']) if r['subject_type'] == 'address' else r['subject'].lower()
-        there = _reached(conn, one) if r['subject_type'] == 'address' else []
-        plain = one == r['subject'].lower() and any(t == 'device' for t, _ in there)
-        r['no_effect'] = one != r['subject'].lower() or plain
-        r['reached'] = [_label(t, s) for t, s in there] if r['no_effect'] else []
+        there = [_label(t, s) for t, s in _reached(conn, one)] if r['subject_type'] == 'address' else []
+        r['no_effect'] = one != r['subject'].lower()
+        r['reached'] = there if r['no_effect'] else []
+        r['beside'] = there if not r['no_effect'] else []
+        r['beside_note'] = beside_note(r['subject'], there) if r['beside'] else None
         own = bool(r['no_effect'] and one and not r['reached'] and exception_of(conn, 'address', one, now=now))
         r['regrant'] = one if r['no_effect'] and not r['reached'] and not own else None
-        r['advice'] = _no_effect_advice(one, r['reached'], own, plain) if r['no_effect'] else None
-        r['shared_with'] = [] if r['expired'] or r['no_effect'] else shared_with(conn, r['subject_type'], r['subject'], now=now)
+        r['advice'] = _no_effect_advice(one, r['reached'], own) if r['no_effect'] else None
+        r['shared_with'] = ([] if r['expired'] or r['no_effect'] or r['beside'] else
+                            shared_with(conn, r['subject_type'], r['subject'], now=now))
         if r['subject_type'] in ('host', 'device') and not r['expired']:       # left behind, and not yet ended (migration 089 ends those)
             try:
                 known_subject(conn, r['subject_type'], r['subject'])
@@ -440,12 +449,32 @@ def exceptions(conn, now: int | None = None, include_expired: bool = True) -> li
     return rows
 
 
-def _no_effect_advice(one: str | None, reached: list, own: bool, plain: bool = False) -> list[str]:
-    """[why, what to do] for an address exception stored in a form that matches nothing, or plain where a network device is reached:
-    what the crypto inventory, `crypto exceptions` and the policy card say of it. It never points at what grant refuses: an address a
-    known machine is reached at takes no exception, the machine takes one by name."""
-    why = ('It was granted to the address before a network device was reached there, and a device never takes over an address\'s '
-           'exception, so it has no effect' if plain else 'It is written in a form no destination is matched against any more, so it has no effect')
+def beside_note(address: str, labels, unseen: bool = False) -> str | None:
+    """What a plain address exception is worth where known machines are reached at its address too, as the crypto inventory, `crypto
+    exceptions` and the policy card say it. A destination at the address and the port one of them is reached at is that machine, so
+    its own exception decides there, and so it does in a script that runs on a host, which cannot see the port (subjects_of); the
+    address's decides StorageForge's own ssh on every other port, such as a host's key install and first scan, until a host's scan
+    makes it that host's (adopt_address). labels: the machines the reader may see; unseen: there are others, which are not named."""
+    who = list(labels or []) + (['one or more machines your account may not see'] if unseen else [])     # not how many
+    if not who:
+        return None
+    one = len(who) == 1 and not unseen
+    hosts = [x.split(' ', 1)[1] for x in labels or [] if x.startswith('host ')]
+    text = (f'{" and ".join(who)} {"is" if one else "are"} reached at {address} too: at {"its" if one else "their"} port, and in scripts '
+            f'that run on hosts (which cannot see a port), {"its own exception decides" if one else "their own exceptions decide"}, or the '
+            'policy where there is none. This exception decides StorageForge\'s own ssh to every other port, such as a new host\'s key '
+            'install and first scan.')
+    if hosts:
+        text += (f' At the next scan of {" or ".join("host " + h for h in hosts)} it becomes that host\'s exception (or is dropped, if '
+                 'that host has one of its own).')
+    return text[0].upper() + text[1:]
+
+
+def _no_effect_advice(one: str | None, reached: list, own: bool) -> list[str]:
+    """[why, what to do] for an address exception stored in a form that matches nothing: what the crypto inventory, `crypto exceptions`
+    and the policy card say of it. It never points at what grant refuses: an address a known machine is reached at takes no exception,
+    the machine takes one by name."""
+    why = 'It is written in a form no destination is matched against any more, so it has no effect'
     if not one:
         return [f'{why}, and it is no one address.', 'Remove it, and grant the exception to one plain address, or to the machine by name, '
                 'if it should go on.']
