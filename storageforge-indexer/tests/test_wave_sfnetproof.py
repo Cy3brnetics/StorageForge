@@ -212,6 +212,44 @@ class RealLinkProof(test_sfcontroller.Base):
         self.assertEqual(sfcontroller.report()['refs'], {})
 
 
+class ReportDigits(test_sfcontroller.Base):
+    """The link's state file is parsed as ASCII digits: a digit Python's isdigit() takes and int() refuses (a superscript) leaves the
+    line out, as any other line it cannot read, and never stops the network page, its alerts or the crypto inventory."""
+
+    def test_a_digit_int_refuses_is_a_line_left_out(self):
+        good = f'k\tsf0\t{key(2)}\t1\tsfnet-psk-0123456789abcdef-1\t{int(time.time())}'
+        self.said(f'i\tsf0\t{key(1)}\t51903', good, version='\u00b2')
+        said = sfcontroller.report()
+        self.assertEqual((said['version'], said['old'], said['running']), (None, True, True))
+        self.assertIn(key(2), said['refs'])
+        self.said(f'i\tsf0\t{key(1)}\t51903', f'k\tsf0\t{key(2)}\t1\tsfnet-psk-0123456789abcdef-1\t1\u00b2')
+        said = sfcontroller.report()
+        self.assertEqual((said['version'], said['refs']), (sfcontroller.LINK_VERSION, {}))
+        (self.state / 'sf0.state').write_text(f'v\t{sfcontroller.LINK_VERSION}\nt\t\u00b2\n')
+        self.assertEqual((sfcontroller.report()['running'], sfcontroller.report()['age']), (False, None))
+        (self.state / 'sf0.state').write_text(f't\t{int(time.time())}\nv\t\u0662\n')       # an Arabic-Indic two
+        self.assertIsNone(sfcontroller.report()['version'])
+        # and the lines the host reader shares: a port or a handshake time of such digits is no number
+        self.said(f'i\tsf0\t{key(1)}\t5190\u00b2', f'h\tsf0\t{key(2)}\t1\u00b2')
+        (iface,) = sfcontroller.report()['interfaces']
+        self.assertEqual((iface['listen_port'], iface['peers'][0]['handshake']), (None, None))
+
+    def test_the_page_and_the_inventory_still_answer(self):
+        sfnetwork.create(self.conn, 'gabe')
+        for i, (host, _) in enumerate(self.HOSTS, 2):
+            sfnetwork.join(self.conn, host, 'gabe')
+            pqnet.store(self.conn, host, [{'name': 'sf0', 'public_key': key(i), 'listen_port': 51903, 'peers': []}])
+        sfnetwork.join_controller(self.conn, 'gabe')
+        self.said(f'i\tsf0\t{key(1)}\t51903')
+        sfnetwork.observe(self.conn)
+        sfnetwork.apply_controller(self.conn, 'gabe', self.open_vault)
+        self.said(f'i\tsf0\t{key(1)}\t51903', f'k\tsf0\t{key(2)}\t1\tsfnet-psk-0123456789abcdef-1\t1\u00b2', version='\u00b2')
+        self.assertEqual(len(sfnetwork.psk_pairs(self.conn)), 3)
+        self.assertIn('sfnet-link', sfnetwork.problems(self.conn), 'a link that reports no version it can read is old')
+        rows = [r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'].startswith('sfnet-pair:')]
+        self.assertEqual(len(rows), 3)
+
+
 def old_link() -> str | None:
     """The link of v0.6.11, where git can show it (not in a shallow clone)."""
     try:

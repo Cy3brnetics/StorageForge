@@ -47,6 +47,7 @@ ALLOWED = re.compile(r'\d{1,3}(\.\d{1,3}){3}/\d{1,2}(,\d{1,3}(\.\d{1,3}){3}/\d{1
 ENDPOINT = re.compile(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?|\[[0-9A-Fa-f:]{2,39}\]):\d{1,5}')
 PSK_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')       # a vault secret's name (names.SECRET)
 PSK_VALUE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # 32 bytes in base64, as wg genkey prints
+STAMP, VERSION = re.compile(r'[0-9]{1,12}'), re.compile(r'[0-9]{1,5}')   # ASCII digits: str.isdigit() also takes '²', which int() refuses
 LINK_VERSION = 2                          # the LINK below, which reports it; one that reports none is from before preshared keys
 OLD_REFUSAL = 'the want file is of a version this link does not know'   # what that one says of a want file naming a preshared key
 OLD_LINK = ('the link is from an earlier release: install the new one, which `storageforge-index sfnet link` prints, in its place as root, '
@@ -82,19 +83,19 @@ def report() -> dict:
         lines = path.read_text(errors='replace').splitlines()
     except OSError:
         return out
-    stamp = next((line.split('\t')[1] for line in lines if line.startswith('t\t') and line.split('\t')[1].isdigit()), None)
+    stamp = next((line.split('\t')[1] for line in lines if line.startswith('t\t') and STAMP.fullmatch(line.split('\t')[1])), None)
     if stamp is None:
         return out
     out['age'] = max(0, int(time.time()) - int(stamp))
     out['running'] = out['age'] <= STALE
     out['error'] = next((line.split('\t', 1)[1][:200] for line in lines if line.startswith('x\t')), None)
-    out['version'] = next((int(line[2:]) for line in lines if line.startswith('v\t') and line[2:].isdigit() and len(line) < 8), None)
+    out['version'] = next((int(line[2:]) for line in lines if line.startswith('v\t') and VERSION.fullmatch(line[2:])), None)
     out['old'] = (out['version'] or 1) < LINK_VERSION or out['error'] == OLD_REFUSAL
     if out['running']:
         out['interfaces'] = inframeasure.parse_wireguard(lines)
         for f in (line.split('\t') for line in lines if line.startswith('k\t')):
             if len(f) == 6 and f[1] == sfnet.INTERFACE and sfnet.WGKEY.fullmatch(f[2]) and f[3] == '1' and PSK_REF.fullmatch(f[4]) \
-                    and f[5].isdigit() and len(f[5]) <= 12:
+                    and STAMP.fullmatch(f[5]):
                 out['refs'][f[2]] = (f[4], int(f[5]))
     return out
 
