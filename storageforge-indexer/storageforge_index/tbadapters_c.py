@@ -18,7 +18,7 @@ import json
 import re
 import time
 
-from . import tbadapters
+from . import digits, tbadapters
 from .tbadapters import Adapter, _container_found, _container_tiles, _containers, _tile
 
 SECTION = 'tb_c'
@@ -61,10 +61,10 @@ def read_c(lines: list[str]) -> dict:
             out['versions'][f[1]] = f[2].strip()
         elif f[0] == 'u' and len(f) == 4 and re.fullmatch(r'[a-z-]{2,40}', f[1]):
             out['units'][f[1]] = {'active': f[2] if UNIT_STATE.fullmatch(f[2]) else 'unknown', 'enabled': f[3] if UNIT_STATE.fullmatch(f[3]) else 'unknown'}
-        elif f[0] == 'r' and len(f) == 9 and f[1].isdigit() and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', f[2]):
+        elif f[0] == 'r' and len(f) == 9 and digits.TIME.fullmatch(f[1]) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', f[2]):
             out['restore_tests'].append({'at': int(f[1]), 'name': f[2], 'tool': f[3][:20], 'verdict': 'ok' if f[4] == 'ok' else 'failed',
-                                         'compared': int(f[5]) if f[5].isdigit() else 0, 'differ': int(f[6]) if f[6].isdigit() else 0,
-                                         'absent': int(f[7]) if f[7].isdigit() else 0, 'message': f[8][:300]})
+                                         'compared': digits.read(f[5], digits.COUNT, 0), 'differ': digits.read(f[6], digits.COUNT, 0),
+                                         'absent': digits.read(f[7], digits.COUNT, 0), 'message': f[8][:300]})
         elif f[0] == 's' and len(f) == 2:
             try:
                 got = json.loads(f[1])

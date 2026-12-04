@@ -10,6 +10,8 @@ import binascii
 import re
 import xml.etree.ElementTree as ET
 
+from .. import digits
+
 MAX_XML = 256 * 1024
 
 
@@ -36,7 +38,7 @@ def parse_domain(text: str | None) -> dict | None:
         return None
     mem = root.find('memory')
     mib = None
-    if mem is not None and (mem.text or '').strip().isdigit():
+    if mem is not None and digits.SIZE.fullmatch((mem.text or '').strip()):
         unit = (mem.get('unit') or 'KiB').lower()
         mib = int(mem.text) * {'b': 1 / 1048576, 'kib': 1 / 1024, 'k': 1 / 1024, 'mib': 1, 'm': 1, 'gib': 1024, 'g': 1024}.get(unit, 1 / 1024)
     disks = []
@@ -122,7 +124,7 @@ def parse_libvirt_snapshots(lines: list[str]) -> dict:
         created = root.findtext('creationTime') or ''
         out.setdefault(f[0], []).append({
             'name': root.findtext('name') or f[1], 'state': root.findtext('state'), 'parent': root.findtext('parent/name'),
-            'created': int(created) if created.isdigit() else None, 'current': f[2] == '1', 'description': (root.findtext('description') or '')[:200],
+            'created': digits.read(created, digits.TIME), 'current': f[2] == '1', 'description': (root.findtext('description') or '')[:200],
             'memory': None if mem is None else mem.get('snapshot'), 'location': 'external' if external else 'internal',
             'disk_only': (root.findtext('state') == 'disk-snapshot'), 'disks': disks})
     for snaps in out.values():
@@ -165,7 +167,7 @@ def parse_libvirt_pools(lines: list[str]) -> list[dict]:
 
         def num(k):
             v = (info.get(k) or '').split()[0] if info.get(k) else ''
-            return int(v) if v.isdigit() else None
+            return digits.read(v, digits.SIZE)
         src = root.find('source')
         out.append({'name': root.findtext('name'), 'type': root.get('type'), 'path': root.findtext('target/path'),
                     'source': None if src is None else (src.findtext('name') or (src.find('device').get('path') if src.find('device') is not None else None)),
@@ -196,7 +198,7 @@ def parse_incus(lines: list[str]) -> list[dict]:
             if name in by:
                 try:
                     devices = yaml.safe_load(_b64(data) or '')
-                except yaml.YAMLError:
+                except (yaml.YAMLError, RecursionError, ValueError):     # ValueError: a number past int()'s 4300 digits
                     devices = None
                 by[name]['devices'] = {str(k): {x: str(v[x]) for x in ('type', 'source', 'path', 'pool', 'network', 'parent', 'nictype', 'listen', 'connect') if x in v}
                                        for k, v in (devices or {}).items() if isinstance(v, dict)} if isinstance(devices, dict) else {}
@@ -237,7 +239,7 @@ def parse_proxmox(lines: list[str]) -> list[dict]:
                 parts = dict(p.split('=', 1) for p in val.split(',') if '=' in p)
                 mac = next((v for k, v in parts.items() if k.lower() in ('virtio', 'e1000', 'hwaddr', 'vmxnet3', 'rtl8139')), None)
                 cur['nics'].append({'target': key, 'source': parts.get('bridge'), 'mac': mac})
-            elif key in ('cores', 'memory') and val.isdigit():
+            elif key in ('cores', 'memory') and digits.COUNT.fullmatch(val):
                 cur['cores' if key == 'cores' else 'memory_mib'] = int(val)
             elif key in ('onboot', 'unprivileged'):
                 cur[key] = val == '1'

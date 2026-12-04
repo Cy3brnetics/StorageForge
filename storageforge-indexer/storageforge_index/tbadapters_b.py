@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 
+from . import digits
 from .tbadapters import Adapter, _containers, _tile
 from .toolbox import TOOLS_HOME
 
@@ -166,7 +167,7 @@ def read_crowdsec(lines: list[str]) -> dict | None:
             out['bouncers'] = None if got is None and rest.strip() else [
                 {'name': _word(b.get('name'), 60), 'last_pull': _word(b.get('last_pull'), 40), 'type': _word(b.get('type'), 60),
                  'version': _word(b.get('version'), 40), 'revoked': bool(b.get('revoked'))} for b in got or [] if isinstance(b, dict)]
-        elif tag == 'n' and rest.strip().isdigit():
+        elif tag == 'n' and digits.COUNT.fullmatch(rest.strip()):
             out['nft_addresses'] = int(rest.strip())
     return out or None
 
@@ -188,7 +189,7 @@ def read_fail2ban(lines: list[str]) -> dict | None:
                 continue
             if m[1] == 'Banned IP list':
                 jails[f[1]]['banned'] = [x for x in m[2].split() if IPNET.fullmatch(x)][:2000]
-            elif m[2].strip().isdigit():
+            elif digits.COUNT.fullmatch(m[2].strip()):
                 jails[f[1]]['banned_now' if m[1] == 'Currently banned' else 'banned_total'] = int(m[2].strip())
     return {'jails': jails} if seen else None
 
@@ -206,13 +207,13 @@ def read_chrony(lines: list[str]) -> dict | None:
     for line in lines:
         f = line.split(',')
         if f[0] == 't' and len(f) >= 15:
-            out['tracking'] = {'ref_id': _word(f[1], 20), 'ref': _word(f[2], 80), 'stratum': int(f[3]) if f[3].isdigit() else None,
+            out['tracking'] = {'ref_id': _word(f[1], 20), 'ref': _word(f[2], 80), 'stratum': digits.read(f[3], digits.SMALL),
                                'offset': _float(f[5]), 'leap': _word(f[14], 30)}
         elif f[0] == 's' and len(f) >= 11:
-            out['sources'].append({'mode': _word(f[1], 2), 'state': _word(f[2], 2), 'address': _word(f[3], 80), 'stratum': int(f[4]) if f[4].isdigit() else None,
+            out['sources'].append({'mode': _word(f[1], 2), 'state': _word(f[2], 2), 'address': _word(f[3], 80), 'stratum': digits.read(f[4], digits.SMALL),
                                    'reach': _word(f[6], 4), 'offset': _float(f[8])})
         elif f[0] == 'a' and len(f) >= 11:
-            out['auth'].append({'name': _word(f[1], 120), 'mode': _word(f[2], 10), 'key_id': _word(f[3], 20), 'cookies': int(f[9]) if f[9].isdigit() else 0})
+            out['auth'].append({'name': _word(f[1], 120), 'mode': _word(f[2], 10), 'key_id': _word(f[3], 20), 'cookies': digits.read(f[9], digits.COUNT, 0)})
     if 'tracking' not in out and not out['sources'] and not out['auth']:
         return None
     out['sources'], out['auth'] = out['sources'][:50], out['auth'][:50]
@@ -243,7 +244,7 @@ def read_suricata(lines: list[str]) -> dict | None:
     seen = False
     for line in lines:
         tag, _, rest = line.partition('\t')
-        if tag == 'c' and rest.strip().isdigit():
+        if tag == 'c' and digits.COUNT.fullmatch(rest.strip()):
             out['count'], seen = int(rest.strip()), True
         elif tag == 'a':
             a = {}
@@ -271,7 +272,7 @@ def read_scans(lines: list[str]) -> list[dict]:
             if not re.fullmatch(r'[a-z0-9][a-z0-9._/:@-]{0,300}', ref):
                 cur = None
                 continue
-            cur = {'image': ref, 'scanned_at': int(f[2]) if f[2].isdigit() else None, 'scanner': f[3] if f[3] in ('trivy', 'grype') else 'trivy',
+            cur = {'image': ref, 'scanned_at': digits.read(f[2], digits.TIME), 'scanner': f[3] if f[3] in ('trivy', 'grype') else 'trivy',
                    'counts': dict.fromkeys(SEVERITIES, 0), 'fixable': dict.fromkeys(SEVERITIES, 0), 'findings': []}
             images.append(cur)
         elif f[0] == 'v' and len(f) >= 6 and cur is not None:
@@ -317,7 +318,7 @@ def read_api(lines: list[str]) -> dict:
     for line in lines:
         tool, _, rest = line.partition('\t')
         if tool == 'prometheus':
-            counts = {m[2]: int(m[1]) for m in re.finditer(r'(\d+) "health":"([a-z]+)"', rest)}
+            counts = {m[2]: int(m[1]) for m in re.finditer(r'(?<![0-9])([0-9]{1,12}) "health":"([a-z]+)"', rest)}
             out['prometheus'] = {'up': counts.get('up', 0), 'down': counts.get('down', 0), 'unknown': counts.get('unknown', 0)}
     return out
 

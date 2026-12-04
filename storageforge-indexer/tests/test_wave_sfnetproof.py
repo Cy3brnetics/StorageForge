@@ -3,6 +3,7 @@ link from an earlier release says what to do (the sfnetproof round of the post-q
 
 RealLinkProof runs the link program itself, in bash, against the stand-in wg and ip of test_wave_pqnet.LinkPsk; OldLink and
 OldLinkPage read the state a link of v0.6.11 leaves, and run that link where git can show it."""
+import base64
 import json
 import os
 import re
@@ -491,6 +492,95 @@ class ScanDigits(unittest.TestCase):
         self.assertEqual([r['dports'] for r in fw['rules'] if r['chain'] == 'INPUT' and r['action'] == 'accept'][-1:], [[443]])
         stores = {s['name']: s['total_kib'] for s in m['proxmox_node']['storages']}
         self.assertEqual(stores, {'local': None, 'fast': None, 'big': 1000})
+
+    def measure(self, out: str) -> dict:
+        with mock.patch('storageforge_index.deploy.run', lambda *a, **k: {'status': 'ok', 'output': out, 'run_id': 1}):
+            r = self.client.post('/api/infra/measure', json={'host': 'nas'})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True)[:300])
+        return inframeasure.reading(self.conn, 'nas')
+
+    def test_every_digit_field_of_a_scan(self):
+        # each section that holds a number: one of 5000 digits, or with a superscript, reads as that field's unknown (None, or 0 where
+        # the field says 0 today), and the line beside it, with a number int() takes, reads as before
+        long, b64 = '9' * 5000, (lambda s: base64.b64encode(s.encode()).decode())
+        dom = "<domain><name>{0}</name><memory unit='KiB'>{1}</memory></domain>"
+        snap = '<domainsnapshot><name>{0}</name><creationTime>{1}</creationTime></domainsnapshot>'
+        pool = b64('<pool type="dir"><name>p</name><target><path>/x</path></target></pool>')
+        details = ('{"id":"abc123456789","name":"/web","image":"nginx","state":"running","ports":{"80/tcp":[{"HostIp":"","HostPort":"%s"}],'
+                   '"81/tcp":[{"HostPort":"8²"}],"8²/tcp":[{"HostPort":"82"}],"443/tcp":[{"HostPort":"8443"}]}}') % long
+        chrony = ','.join(['t', 'A', 'ntp.example', long, '0', '0.25'] + ['x'] * 8 + ['Normal'])
+        source = ','.join(['s', '^', '*', 'ntp.example', '2', '0', '377', '0', '0.5', '0', '0'])
+        sections = {
+            'tools': ['ss', 'virsh', 'qm', 'podman'],
+            'listeners': [f'tcp LISTEN 0 128 0.0.0.0:{long} 0.0.0.0:* users:(("a",pid=1,fd=3))',
+                          'tcp LISTEN 0 128 0.0.0.0:٢٢ 0.0.0.0:* users:(("b",pid=2,fd=3))',
+                          'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=3,fd=3))'],
+            'storage_clients': [f'0 0 10.0.0.1:445 10.0.0.9:{long}', '0 0 10.0.0.1:445 10.0.0.9:50000'],
+            'libvirt': [f'vm1\trunning\tenable\t{b64(dom.format("vm1", long))}', f'vm2\trunning\tenable\t{b64(dom.format("vm2", "1²"))}',
+                        f'vm3\trunning\tenable\t{b64(dom.format("vm3", "2097152"))}'],
+            'libvirt_snap': [f'vm3\ts1\t0\t{b64(snap.format("s1", long))}', f'vm3\ts2\t0\t{b64(snap.format("s2", "1²"))}',
+                             f'vm3\ts3\t1\t{b64(snap.format("s3", "1700000000"))}'],
+            'libvirt_pool': [f'p\t{pool}\t{b64(f"Name: p{chr(10)}State: running{chr(10)}Capacity: {long}{chr(10)}Allocation: 1²{chr(10)}Available: 1000{chr(10)}")}'],
+            'proxmox': ['g\tqemu\t100\tvm100\trunning', f'c\tcores: {long}', 'c\tmemory: 2²', 'g\tqemu\t101\tvm101\trunning', 'c\tcores: 4', 'c\tmemory: 2048'],
+            'podman': ['u\talice', details],
+            'openvpn_pki': ['i\tV\t300101000000Z\t\t01\tclient1', 'r\tJan 01 00:00:00 2026 GMT\tFeb 01 00:00:00 2026 GMT\t2²'],
+            'tb_health': [f'h\tcockpit\t{long}', 'h\tgrafana\t2²', 'h\tforgejo\t200'],
+            'tb_access': [f's\tike1: #{long}, ESTABLISHED', 's\tike2: #7, ESTABLISHED', f'hs\t{long}\t3', f'ca\tSHA256:{"A" * 43}\t2²'],
+            'tb_crowdsec': [f'n\t{long}', 'n\t12'],
+            'tb_fail2ban': ['j\tsshd', f's\tsshd\tCurrently banned:\t{long}', 's\tsshd\tTotal banned:\t7'],
+            'tb_chrony': [chrony, source, ','.join(['a', 'ntp.example', 'NTS', '1', 'x', 'x', 'x', 'x', 'x', '9²', 'x'])],
+            'tb_suricata': [f'c\t{long}', 'c\t5'],
+            'tb_scans': [f'i\tnginx:1\t{long}\ttrivy', 'i\tredis:7\t1700000000\tgrype'],
+            'tb_api': [f'prometheus\t{long} "health":"up" 3 "health":"down"'],
+            'tb_c': [f'r\t{long}\tweekly\trestic\tok\t1\t2\t3\tok', f'r\t1700000000\tnightly\trestic\tok\t{long}\t2²\t3\tok'],
+        }
+        m = self.measure(''.join(f'@@{k}\n' + '\n'.join(v) + '\n' for k, v in sections.items()) + '@@end\n')
+        self.assertEqual([x['port'] for x in m['listeners']], [22])
+        self.assertEqual(m['storage_clients'], [{'client': '10.0.0.9', 'port': 445, 'connections': 1}])
+        self.assertEqual({d['name']: d['memory_mib'] for d in m['libvirt']}, {'vm1': None, 'vm2': None, 'vm3': 2048})
+        self.assertEqual([(s['name'], s['created']) for s in next(d for d in m['libvirt'] if d['name'] == 'vm3')['snapshots']],
+                         [('s1', None), ('s2', None), ('s3', 1700000000)])
+        self.assertEqual([(p['capacity'], p['allocation'], p['available']) for p in m['libvirt_pools']], [(None, None, 1000)])
+        self.assertEqual([(g['vmid'], g['cores'], g['memory_mib']) for g in m['proxmox']], [('100', None, None), ('101', 4, 2048)])
+        ports = m['podman_rootless'][0]['containers'][0]['ports']
+        self.assertEqual([(p['host_port'], p['port']) for p in ports], [(8443, 443)])
+        pki = next(o for o in m['access']['overlays'] if o['network'] == 'openvpn')['pki']
+        self.assertEqual((pki['crl']['revoked'], [c['name'] for c in pki['certificates']]), (None, ['client1']))
+        tb = m['toolbox']
+        self.assertEqual(tb['health'], {'cockpit': 0, 'grafana': 0, 'forgejo': 200})
+        self.assertEqual([(s['name'], s['id']) for s in tb['access_a']['ike']], [('ike1', None), ('ike2', 7)])
+        self.assertNotIn('headscale', tb['access_a'])
+        self.assertNotIn('sshca', tb['access_a'])
+        self.assertEqual(tb['crowdsec'], {'nft_addresses': 12})
+        self.assertEqual(tb['fail2ban']['jails']['sshd'] | {'banned': []}, {'banned_now': None, 'banned_total': 7, 'banned': []})
+        self.assertEqual((tb['chrony']['tracking']['stratum'], tb['chrony']['tracking']['offset'], tb['chrony']['sources'][0]['stratum'],
+                          tb['chrony']['auth'][0]['cookies']), (None, 0.25, 2, 0))
+        self.assertEqual(tb['suricata']['count'], 5)
+        self.assertEqual([(s['image'], s['scanned_at']) for s in tb['scans']], [('nginx:1', None), ('redis:7', 1700000000)])
+        self.assertEqual(tb['api']['prometheus'], {'up': 0, 'down': 3, 'unknown': 0})
+        self.assertEqual([(t['name'], t['compared'], t['differ'], t['absent']) for t in tb['c']['restore_tests']], [('nightly', 0, 0, 3)])
+
+    def test_nft_ports_written_as_text(self):
+        # nft's JSON gives a range's ends as numbers; one given as text that is not a bounded port makes that rule's ports unknown
+        def rule(handle, right):
+            return {'rule': {'family': 'inet', 'table': 'filter', 'chain': 'input', 'handle': handle,
+                             'expr': [{'match': {'op': '==', 'left': {'payload': {'protocol': 'tcp', 'field': 'dport'}}, 'right': right}}, {'accept': None}]}}
+        doc = {'nftables': [{'table': {'family': 'inet', 'name': 'filter', 'handle': 1}},
+                            {'chain': {'family': 'inet', 'table': 'filter', 'name': 'input', 'handle': 1, 'type': 'filter', 'hook': 'input', 'prio': 0, 'policy': 'drop'}},
+                            rule(2, {'range': ['2²', 90]}), rule(3, {'set': [{'range': ['9' * 5000, 1]}, 22]}), rule(4, {'range': [True, 1]}),
+                            rule(5, {'set': [[8000, '8100']]}), rule(6, {'range': [1000, 1100]})]}
+        m = self.measure(f'@@tools\nnft\n@@nft\n{json.dumps(doc)}\n@@end\n')
+        self.assertEqual([r['dports'] for r in m['firewall']['rules'] if r['chain'] == 'input'], [[], [], [], [[8000, 8100]], [[1000, 1100]]])
+
+    def test_numbers_in_yaml_and_docker_sizes(self):
+        # an Incus device list whose YAML holds a number past int()'s limit is read as no devices; a Docker volume size past float()'s
+        # range is no size, and the volumes beside it keep theirs
+        from storageforge_index.runtimes import docker, guests
+        got = guests.parse_incus(['i\tc1,RUNNING,CONTAINER', 'd\tc1\t' + base64.b64encode(f'eth0:\n  type: nic\n  mtu: {"9" * 5000}\n'.encode()).decode()])
+        self.assertEqual(got[0]['devices'], {})
+        sizes = json.dumps([{'Name': 'a', 'Size': '9' * 400 + 'GB'}, {'Name': 'b', 'Size': '1.5GB'}, {'Name': 'c', 'Size': '1.2.3GB'}])
+        eng = docker.parse_engine('@@engine\tdocker\troot\n@@volumes\n{"name":"a"}\n{"name":"b"}\n{"name":"c"}\n@@sizes\n' + sizes + '\n')
+        self.assertEqual({v['name']: v['size'] for v in eng['volumes']}, {'a': None, 'b': 1500000000, 'c': None})
 
 
 def old_link() -> str | None:

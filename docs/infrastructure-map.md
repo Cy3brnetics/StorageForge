@@ -56,7 +56,7 @@ Read from configuration and tested with unit tests only. The lab has no check ag
 
 ## Private networks and access proxies: what each tool says
 
-The measurement asks each tool on a host for its own account of itself, and the map draws it. A tool that is not installed adds nothing. A tool that fails, or prints something that cannot be read, shows as **here, and its status could not be read**: it never fails the scan and never hides the others.
+The measurement asks each tool on a host for its own account of itself, and the map draws it. A tool that is not installed adds nothing. A tool that fails, or prints something that cannot be read, shows as **here, and its status could not be read**: it never fails the scan and never hides the others. A number in what a host prints (a port, a time, a size, a count, an HTTP status) is read only as plain ASCII digits, as many as the field can hold: five for a port, twelve for a time or a count, eighteen for a size. One that is longer, or written with other characters such as `²`, is read as unknown (none, or 0 where the field counts from 0), and a line that means nothing without it, such as a listener without its port, is left out. The lines beside it are read as usual, and the reading is recorded.
 
 | Tool | Read from | What is read |
 | :--- | :--- | :--- |

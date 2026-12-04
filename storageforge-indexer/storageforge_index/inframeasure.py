@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 
-from . import alerts, deploy, firewall, netfacts, readings, security
+from . import alerts, deploy, digits, firewall, netfacts, readings, security
 from .db import Conn
 from . import accessproxies, confread, overlays, tbadapters, tunnels, wlread
 from .runtimes import docker, guests
@@ -272,9 +272,9 @@ def _podman(lines: list[str]) -> list[dict]:
 
 
 WGKEY = re.compile(r'[A-Za-z0-9+/]{42,43}=')
-# ASCII digits, bounded: str.isdigit() also takes '²', which int() refuses, and int() refuses more than 4300 digits. A port or a
-# time beyond them is read as none, never raised (sfcontroller reads its link's report with the same two; a port is firewall's)
-STAMP, PORT = re.compile(r'[0-9]{1,12}'), firewall.PORT
+# ASCII digits, bounded (digits.py says why): a port or a time beyond them is read as none, never raised (sfcontroller reads its
+# link's report with the same two)
+STAMP, PORT = digits.TIME, digits.PORT
 
 
 def parse_wireguard(lines: list[str]) -> list[dict]:

@@ -22,7 +22,7 @@ import re
 import shlex
 import time
 
-from . import errlog
+from . import digits, errlog
 from .db import Conn
 
 SECTIONS = ('tb_cockpit', 'tb_health')
@@ -57,7 +57,7 @@ def read_health(lines: list[str]) -> dict:
     for line in lines:
         f = line.split('\t')
         if len(f) == 3 and f[0] == 'h' and re.fullmatch(r'[a-z0-9-]{1,41}', f[1]):
-            out[f[1]] = int(f[2]) if f[2].isdigit() else 0
+            out[f[1]] = digits.read(f[2], digits.SMALL, 0)
     return out
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 
+from . import digits
 from .tbadapters import Adapter, _container_found, _container_tiles, _containers, _tile
 
 SECTIONS = ('tb_access',)
@@ -77,14 +78,14 @@ def read_access(lines: list[str]) -> dict:
         elif f[0] == 's' and len(f) == 2:
             m = SA.fullmatch(f[1])
             if m:
-                (out['child'] if m[1] else out['ike']).append({'name': m[2], 'id': int(m[3]), 'state': m[4]})
-        elif f[0] == 'hs' and len(f) == 3 and f[1].strip().isdigit() and f[2].strip().isdigit():
+                (out['child'] if m[1] else out['ike']).append({'name': m[2], 'id': digits.read(m[3], digits.COUNT), 'state': m[4]})
+        elif f[0] == 'hs' and len(f) == 3 and digits.COUNT.fullmatch(f[1].strip()) and digits.COUNT.fullmatch(f[2].strip()):
             out['headscale'] = {'online': int(f[1]), 'nodes': int(f[2])}
         elif f[0] == 'zt' and len(f) == 2:
             m = re.fullmatch(r'200 info ([0-9a-f]{10}) (\d+\.\d+\.\d+) (ONLINE|OFFLINE|TUNNELED)', f[1].strip())
             if m:
                 out['zerotier'] = {'address': m[1], 'version': m[2], 'state': m[3]}
-        elif f[0] == 'ca' and len(f) == 3 and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', f[1]) and f[2].strip().isdigit():
+        elif f[0] == 'ca' and len(f) == 3 and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', f[1]) and digits.COUNT.fullmatch(f[2].strip()):
             out['sshca'] = {'fingerprint': f[1], 'users': int(f[2])}
     return out
 

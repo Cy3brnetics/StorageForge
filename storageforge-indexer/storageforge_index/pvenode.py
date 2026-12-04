@@ -2,11 +2,10 @@
 Workloads page and the plan steps read them from there."""
 from __future__ import annotations
 
-import re
+from . import digits
 
-# A size in KiB as the scan writes it: ASCII digits, at most 18 (under 2^63). str.isdigit() also takes '²', which int() refuses, and
-# int() refuses more than 4300 digits: a size beyond them is read as none, never raised
-SIZE = re.compile(r'[0-9]{1,18}')
+# A size in KiB as the scan writes it: ASCII digits, at most 18 (digits.py says why); a size beyond them is read as none, never raised
+SIZE = digits.SIZE
 
 
 def is_proxmox(reading: dict | None) -> bool:

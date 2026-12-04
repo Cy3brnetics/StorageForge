@@ -20,7 +20,7 @@ import re
 import threading
 import time
 
-from .. import panels
+from .. import digits, panels
 from ..db import Conn
 from ..paths import is_under
 
@@ -135,7 +135,7 @@ def _jsonl(text: str) -> list:
     return out
 
 
-SIZE_RE = re.compile(r'([\d.]+)\s*([kKMGTP]?i?B)')
+SIZE_RE = re.compile(r'(?<![0-9.])([0-9]{1,15}(?:\.[0-9]{1,6})?)\s*([kKMGTP]?i?B)')     # bounded: float() of a longer run is inf
 UNITS = {'B': 1, 'kB': 1e3, 'KB': 1e3, 'MB': 1e6, 'GB': 1e9, 'TB': 1e12, 'PB': 1e15,
          'KiB': 1024, 'MiB': 1024 ** 2, 'GiB': 1024 ** 3, 'TiB': 1024 ** 4}
 
@@ -151,7 +151,7 @@ def _ports(raw) -> list[dict]:
     for key, binds in (raw or {}).items():
         port, _, proto = str(key).partition('/')
         for b in binds or []:
-            if str(b.get('HostPort') or '').isdigit() and port.isdigit():
+            if digits.PORT.fullmatch(str(b.get('HostPort') or '')) and digits.PORT.fullmatch(port):
                 out.append({'host_ip': b.get('HostIp') or '0.0.0.0', 'host_port': int(b['HostPort']), 'port': int(port), 'proto': proto or 'tcp'})
     return out
 
