@@ -10,9 +10,10 @@ import subprocess
 import unittest
 from unittest import mock
 
-from storageforge_index import deploy, pqpolicy, vault
+from storageforge_index import deploy, pqpolicy, steps_restoretest, vault
 from test_security import Base
-from test_wave_pqssh import LINE, REFUSAL, Db, Page, run_page
+from test_wave_fixsshsites import RestoreTests, Sites
+from test_wave_pqssh import LINE, REFUSAL, STRICT, Db, Page, calls, run_page
 
 SECRET = b'correct horse battery staple, but longer than 32'
 vault.KDF_DEFAULTS = {'time_cost': 1, 'memory_kib': 8192, 'lanes': 1}   # fast Argon2id for tests
@@ -248,6 +249,37 @@ class Days(Base):
             return grant['body']['days']
         self.assertEqual([sent(t) for t in ('30', ' 7 ', '', '1e309', '1.5')], [30, 7, None, '1e309', '1.5'])
         self.assertEqual(self.post('"1e309"').status_code, 400)
+
+
+class BorgRsh(Sites):
+    """pm-sshseam-8: a restore test sets BORG_RSH only to sf_kex_rsh's ssh word: a Borg repository over SSH never falls back to the plain
+    ssh Borg starts by default, and one written without the key exchange for its host is refused before Borg runs."""
+    stand_in = RestoreTests.stand_in
+    run_test = RestoreTests.run_test
+
+    def test_a_local_repository_gets_no_borg_rsh(self):
+        r, got, extra = self.run_test('borg', str(self.tmp / 'repo'))
+        self.assertEqual(extra, [])
+        self.assertTrue(got, r.stdout + r.stderr)
+        self.assertEqual({a for c in got for a in c if a.startswith('BORG_RSH=')}, {'BORG_RSH='}, 'unset, not plain ssh')
+
+    def test_an_ssh_repository_takes_the_policy_word(self):
+        r, got, _ = self.run_test('borg', 'backup@old:/borg')
+        self.assertEqual({a for c in got for a in c if a.startswith('BORG_RSH=')}, {'BORG_RSH=ssh -o' + STRICT})
+
+    def test_an_ssh_repository_written_without_its_key_exchange_is_refused(self):
+        self.use()
+        self.stand_in('borg')
+        src, key = self.tmp / 'src', self.tmp / 'key'
+        src.mkdir()
+        key.write_text('k')
+        for repo in ('ssh://backup@old:2222/./borg', 'backup@old:/borg', '[fd00::6]:/borg'):
+            body = ('set -u\nAPPLY=1\n' + pqpolicy.SHELL_FN + 'ok() { :; }; info() { :; }; conflict() { echo "CONFLICT $*"; }\n'
+                    + steps_restoretest.BASH.replace(steps_restoretest.RT_DIR, str(self.tmp / 'rt'))
+                    + f'rt_restore_test rt1 borg {repo} {key} {src} {self.tmp / "scratch"} 5\n')
+            r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=60)
+            self.assertIn('is reached over SSH, and this test was written without the key exchange for its host: plan it again', r.stdout, repo)
+            self.assertEqual([c for c in calls(self.bin / 'calls') if c[0] == 'borg'], [], repo)
 
 
 if __name__ == '__main__':
