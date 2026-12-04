@@ -416,11 +416,28 @@ class TlsHeadersTrusted(pqnet.VisibleBase):
         self.assertIn('STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}', compose)
         self.assertIn('STORAGEFORGE_TS_UPSTREAM:-https+insecure://proxy:8444}', (pqnet.DOCKER / 'tailscale' / 'entrypoint.sh').read_text())
         self.assertNotIn(':8444"', compose, '8444 is not published: only the sidecar, in the stack\'s network, reaches it')
-        self.assertRegex(compose, r'STORAGEFORGE_PROXY_TLS_HEADERS: "1"')
+        self.assertIn('STORAGEFORGE_PROXY_TLS_HEADERS: "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}"', compose)
         client, r, last = self.login(self.app(), '127.0.0.2', group='relayed')
         self.assertEqual(last['detail']['tls'], 'signed in over not known (through the tailnet)')
         self.assertEqual(self.me(client, '127.0.0.2', 'relayed'), {'group': None, 'protocol': None, 'kind': 'unknown', 'text': 'not known (through the tailnet)'})
         self.assertEqual(self.me(client, '127.0.0.2', 'RELAYED')['kind'], 'unknown')
+
+
+    def test_every_upstream_the_sidecar_is_offered_reaches_the_relayed_listener(self):
+        # the default and any fallback the files suggest: an address other than proxy is reached through a port the same text
+        # publishes, host:port to a port of the proxy's, and nginx must mark what arrives there relayed
+        files = [pqnet.ROOT / '.env.example', pqnet.ROOT / 'docker-compose.yml', pqnet.DOCKER / 'tailscale' / 'entrypoint.sh',
+                 pqnet.ROOT.parent / 'docs' / 'operations.md']
+        offered = 0
+        for f in files:
+            text = f.read_text()
+            published = {(h, int(p)): int(c) for h, p, c in re.findall(r'"([\w.]+):(\d+):(\d+)"', text)}
+            for host, port in re.findall(r'https\+insecure://([\w.]+):(\d+)', text):
+                offered += 1
+                inside = int(port) if host == 'proxy' else published.get((host, int(port)))
+                self.assertIsNotNone(inside, f'{f.name}: {host}:{port} is published nowhere it says')
+                self.assertEqual(nginx_group_header(inside), 'relayed', f'{f.name} offers {host}:{port}')
+        self.assertGreaterEqual(offered, 4)
 
 
 class WinBoxPsk(unittest.TestCase):
