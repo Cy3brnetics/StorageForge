@@ -124,7 +124,10 @@ def register(web, ctx):
             c = conn()
             targets = [('host', r[0]) for r in c.all('SELECT hostname FROM hosts ORDER BY hostname')] + \
                       [('device', r[0]) for r in c.all('SELECT name FROM network_devices ORDER BY name')]
-            if not probe_all['lock'].acquire(blocking=False):
+            took = probe_all['lock'].acquire(blocking=False)
+            if not took and probe_all['state'] and not probe_all['state']['running']:
+                took = probe_all['lock'].acquire(timeout=5)     # the last one has ended and is letting go of the lock
+            if not took:
                 return (jsonify(error='a check of every host and device is already running: its results show as they come in', busy=True,
                                 probe_all=dict(probe_all['state'] or {})), 409, {'Retry-After': str(PROBE_ALL_RETRY)})
             run, who = targets[:MAX_PROBE_ALL], actor()
@@ -139,16 +142,18 @@ def register(web, ctx):
                     failed = str(exc)[:200]
                     errlog.trace()
                 finally:
-                    state.update(running=False, finished_at=int(time.time()), **({'error': failed} if failed else {}))
+                    # the audit first, then running False, then the lock: a client that sees it ended finds the audit entry, and its next
+                    # Check all is taken (the POST waits the moment it takes to let go of the lock)
                     try:            # whatever happened, the audit says what was checked
                         c2 = ctx.db.connect()
                         try:
                             core.audit(c2, who, 'crypto.ssh_kex.probe', 'failed' if failed else 'ok', None,
-                                       {k: state.get(k) for k in ('count', 'total', 'truncated', 'done', 'errors', 'skipped', 'error')})
+                                       {k: state.get(k) for k in ('count', 'total', 'truncated', 'done', 'errors', 'skipped')} | {'error': failed})
                         finally:
                             c2.close()
                     except Exception:
                         errlog.trace()
+                    state.update(running=False, finished_at=int(time.time()), **({'error': failed} if failed else {}))
                     probe_all['lock'].release()
             try:
                 threading.Thread(target=work, name='sf-kex-probe-all', daemon=True).start()

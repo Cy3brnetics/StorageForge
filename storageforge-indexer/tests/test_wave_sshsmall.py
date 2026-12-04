@@ -5,12 +5,14 @@ one address has one form, in what a host-run script compares and in what an exce
 400; Check all says it has ended only once its audit entry is written and the next one is accepted; and the web shows a host or a device,
 in the policy routes and in the crypto inventory, only to an account that may see that host or device."""
 import contextlib
+import json
 import os
 import subprocess
+import time
 import unittest
 from unittest import mock
 
-from storageforge_index import deploy, pqpolicy, steps_restoretest, vault
+from storageforge_index import deploy, pqpolicy, server, steps_restoretest, vault
 from test_security import Base
 from test_wave_fixsshsites import RestoreTests, Sites
 from test_wave_pqssh import LINE, REFUSAL, STRICT, Db, Page, calls, run_page
@@ -280,6 +282,59 @@ class BorgRsh(Sites):
             r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=60)
             self.assertIn('is reached over SSH, and this test was written without the key exchange for its host: plan it again', r.stdout, repo)
             self.assertEqual([c for c in calls(self.bin / 'calls') if c[0] == 'borg'], [], repo)
+
+
+class CheckAllEnds(Base):
+    """pm-sshseam-9: Check all writes its audit entry, then says it is no longer running, then lets go: a client that sees running False
+    finds the audit entry and may start the next one at once. The audit is made slow here, so the order shows every time."""
+
+    def setUp(self):
+        super().setUp()
+        pqpolicy.forget_local()
+        self.addCleanup(pqpolicy.forget_local)
+        self.addCleanup(pqpolicy.bind, None)
+        real = server.App.audit
+
+        def slow(app, conn, actor, action, *a, **k):
+            if action == 'crypto.ssh_kex.probe':
+                time.sleep(0.2)
+            return real(app, conn, actor, action, *a, **k)
+        p = mock.patch.object(server.App, 'audit', slow)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def audits(self):
+        return [(r[0], json.loads(r[1])) for r in
+                self.conn.all("SELECT outcome, detail_json FROM audit_log WHERE action = 'crypto.ssh_kex.probe' ORDER BY audit_id")]
+
+    def run_once(self, probe_many) -> dict:
+        with mock.patch.object(pqpolicy, 'probe_many', probe_many):
+            r = self.client.post('/api/crypto/ssh/probe', json={'all': True})
+            self.assertEqual(r.status_code, 202, r.get_json())
+            for _ in range(200):
+                p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+                if not p['running']:
+                    return p
+                time.sleep(0.02)
+        self.fail('Check all did not end')
+
+    def test_running_false_means_the_audit_is_written_and_the_next_one_is_taken(self):
+        def quick(connect, targets, pool, deadline, state):
+            state.update(done=len(targets), errors=0, skipped=0)
+            return state
+
+        def broken(*a, **k):
+            raise OSError('no threads left')
+        p = self.run_once(quick)
+        self.assertEqual(len(self.audits()), 1, 'the audit entry is there as soon as it says it ended')
+        self.assertEqual(self.audits()[-1][0], 'ok')
+        self.assertIsNotNone(p['finished_at'])
+        p = self.run_once(broken)              # taken at once: no 409
+        self.assertEqual(p['error'], 'no threads left')
+        outcome, detail = self.audits()[-1]
+        self.assertEqual((outcome, detail['error']), ('failed', 'no threads left'))
+        self.run_once(quick)
+        self.assertEqual(len(self.audits()), 3)
 
 
 if __name__ == '__main__':
