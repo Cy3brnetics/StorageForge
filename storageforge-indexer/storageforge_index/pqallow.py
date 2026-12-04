@@ -363,7 +363,8 @@ def _pin(conn, todo: list[dict]) -> None:
 
 
 def legacy(conn) -> list[dict]:
-    """Every artifact StorageForge installed before the policy and has not installed since: [{kind, item, host, label, installed_at}].
+    """Every artifact StorageForge installed before the policy and has not installed since: [{kind, item, host, label, installed_at}],
+    and tests on a pinned change plan's marker: its restore tests, or None when they are not known (say_legacy reads which).
     Where each applies was settled once (legacy_pin): a move plan's names each host its steps installed timers on, a change plan's the
     restore tests it installed, a share's each client that mounts it. A job marker an admin acknowledged is kept, out of this list, for
     acknowledged_jobs."""
