@@ -191,6 +191,12 @@ find "$STATE/seen" -type f -mmin +1440 -delete 2>/dev/null
 [[ $args =~ ^[A-Za-z0-9=_./:,@+\ -]*$ ]] || die "bad arguments"
 read -r -a argv <<<"$args"
 sed '1,/^$/d' "$work/payload" >"$work/script"
+# a preferred host says on each run whether it checked the ML-DSA-87 signature, under this run's nonce, which only the controller
+# shares, so nothing the script prints can say it for it: the controller's record follows this openssl (deploy.record_run_pq)
+if [[ $pq == verified && ${mode:-} == preferred ]]; then echo "storageforge-run-pq: $nonce verified" >&2
+elif [[ $pq == unchecked ]]; then
+  echo "storageforge-run-pq: $nonce unchecked: this host's openssl cannot verify ML-DSA-87 (3.5 or later can), so only the Ed25519 signature was checked (pq_signatures=preferred)" >&2
+fi
 log "run $nonce $(sha256sum <"$work/script" | cut -c1-16) args=[$args] pq=$pq"
 cd /
 umask 022     # the runner's own files stay private above; what a script makes (shared folders, config) must not
@@ -353,7 +359,8 @@ def _signer(vault: Vault) -> ed25519.Ed25519PrivateKey:
 PROBE = ('echo "signed runs work on $(uname -n): $(id -un), $(ssh -V 2>&1)"\n'
          'f=/etc/storageforge; if [ "$(id -u)" != 0 ]; then f=${STORAGEFORGE_RUN_ETC:-$f}; fi\n'      # as the runner: tests only
          'if [ -s $f/mldsa87.pub ]; then k=$(base64 -d <$f/mldsa87.pub | sha256sum | cut -c1-64); else k=none; fi\n'
-         'if openssl list -signature-algorithms 2>/dev/null | grep -q ML-DSA-87; then o=yes; else o=no; fi\n'
+         'o=openssl; if [ "$(id -u)" != 0 ]; then o=${STORAGEFORGE_RUN_OPENSSL:-$o}; fi\n'                            # the runner's openssl
+         'if "$o" list -signature-algorithms 2>/dev/null | grep -q ML-DSA-87; then o=yes; else o=no; fi\n'
          'echo "storageforge-pq: mode=$(head -c 16 $f/pq_signatures 2>/dev/null | tr -cd "[:lower:]") key=$k openssl-mldsa=$o"\n')
 PROBE_RE = re.compile(r'^storageforge-pq: mode=([a-z]*) key=([0-9a-f]{64}|none) openssl-mldsa=(yes|no)$', re.M)
 SETUP_PQ_RE = re.compile(r'^storageforge-pq-signatures: (required|preferred)$', re.M)
@@ -389,9 +396,25 @@ def _pq_for(v: Vault, conn, name: str, want: bool | None):
     return pqsign.twin_signer(v, SIGNING_KEY), pqsign.public_raw(line)
 
 
+RUN_PQ = 'storageforge-run-pq: {nonce} (verified|unchecked)'
+
+
+def record_run_pq(conn, name: str, nonce: str, text: str) -> None:
+    """What a 'preferred' runner said about this run (RUN_PQ, under the run's nonce): whether its openssl checked the ML-DSA-87
+    signature. The host's record follows it (pqsign.checked), so one upgraded to OpenSSL 3.5 stops being flagged, and one that cannot
+    check is flagged, without a new setup. Never fails a run."""
+    try:
+        said = re.findall('^' + RUN_PQ.format(nonce=re.escape(nonce)), text or '', re.M)
+        if said and pqsign.pinned(conn, 'deploy', name):
+            pqsign.checked(conn, 'deploy', name, said[0] == 'verified')
+    except Exception:
+        errlog.trace()
+
+
 def pq_flagged(conn) -> list[dict]:
-    """Deploy hosts that get Ed25519-signed requests alone, each with what to do: 'set up deploy access again to get post-quantum
-    signatures'. For the inventory, with pqsign.verifiers for the whole picture."""
+    """Deploy hosts whose runner checks Ed25519 alone, each with what to do: one set up before post-quantum signatures ('set up deploy
+    access again to get post-quantum signatures'), and one set up 'preferred' whose openssl cannot verify ML-DSA-87 (upgrade it, then
+    set up again). For the inventory, with pqsign.verifiers for the whole picture."""
     return [r for r in pqsign.verifiers(conn) if r['kind'] == 'deploy' and r['setup_again']]
 
 
@@ -664,6 +687,7 @@ def run(db: Database, host: str, script: str, args=(), *, kind: str, ref: str | 
                         out.append('\n… (output cut) …\n')
                         out.extend(tail)
                         tail.clear()
+                    record_run_pq(conn, name, nonce, ''.join(out))
             finally:
                 if live:
                     live.detach(run_id)
@@ -779,6 +803,7 @@ def raw(db: Database, host: str, script: str, *, kind: str, ref: str | None = No
                         p.stdout.close()
                     rc = p.wait(60)
                     drain.join(5)
+                    record_run_pq(conn, name, nonce, b''.join(err).decode('utf-8', 'replace'))
                 status = run_status(rc, 'report', '')
             AuditLog(db, conn, v.audit_key).append(actor, f'deploy.{kind}', audit_outcome(status), name, b.fingerprint,
                                                    {'ref': ref, 'run': run_id, 'exit': rc})

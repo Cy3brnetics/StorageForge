@@ -166,7 +166,12 @@ def _signatures(conn) -> list[dict]:
         verifiers = []
     for v in verifiers:
         what = f'host {v["host"]}: {v["verifier"]}'
-        if v['setup_again']:
+        if v.get('needs') == 'openssl':
+            out.append(row(f'verifier:{v["kind"]}:{v["host"]}', 'Signatures', what, 'Ed25519 alone (ML-DSA-87 pinned, not checked)', 'needs-action',
+                           f'Set up preferred: its openssl cannot verify ML-DSA-87 (OpenSSL 3.5 or later can), so every run is checked with the '
+                           f'Ed25519 signature alone. Pinned ML-DSA-87 key SHA-256 {v["mldsa_sha256"][:16]}…; its last run or probe said so.',
+                           v['setup_again'][0].upper() + v['setup_again'][1:] + '.', host=v['host']))
+        elif v['setup_again']:
             out.append(row(f'verifier:{v["kind"]}:{v["host"]}', 'Signatures', what, 'Ed25519 alone', 'needs-action',
                            'Set up before post-quantum signatures: it pinned the Ed25519 key only, so it is sent Ed25519 signatures alone.',
                            v['setup_again'][0].upper() + v['setup_again'][1:] + '.', host=v['host']))

@@ -268,6 +268,7 @@ MEDIUM = {
     'test_wave_pqsign.AgentSignatures',     # the agent setup in bash on a stand-in host, and ML-DSA signing per request
     'test_wave_pqsign.SfnetDirectory',      # bash running the sfnet-directory step and the pull script, with ssh-keygen and openssl
     'test_wave_fixsig.OneGrammar',          # every signature vector through Python, the agent (cargo), the hosts' bash and the pull script
+    'test_wave_fixsig.PreferredRunners',    # the real runner behind a stand-in ssh, with a stand-in openssl and the real one, per deploy
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

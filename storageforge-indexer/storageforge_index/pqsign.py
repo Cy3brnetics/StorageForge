@@ -498,6 +498,10 @@ def twin_signer(vault, name: str):
 VERIFIER_KINDS = {'deploy': 'storageforge-run (signed deploys)', 'agent': 'storageforge-agentctl (agent requests and manifests)'}
 SETUP_AGAIN = {'deploy': 'set up deploy access again to get post-quantum signatures',
                'agent': 'set the agent up again to get post-quantum signatures'}
+# A verifier set up 'preferred' (its openssl could not verify ML-DSA-87) whose openssl still cannot: it pinned the twin, and checks the
+# Ed25519 signature alone on every run. Hybrid on paper, classical in effect, so it is flagged as the old verifiers are.
+OPENSSL_OLD = {kind: "the host's openssl is older than 3.5, so it checks the Ed25519 signature alone: upgrade it, then "
+                     + ('set up deploy access again' if kind == 'deploy' else 'set the agent up again') for kind in VERIFIER_KINDS}
 
 
 def record(conn, kind: str, host: str, *, mode: str | None, public=None, capable: bool | None = None,
@@ -526,19 +530,32 @@ def pinned(conn, kind: str, host: str) -> dict | None:
     return row or None
 
 
+def checked(conn, kind: str, host: str, capable: bool) -> None:
+    """What a verifier's last run said: whether its openssl checked the ML-DSA-87 signature. A 'preferred' runner says it on every
+    run (deploy.record_run_pq), so the record follows an openssl upgraded, or swapped, since the setup."""
+    conn.execute('UPDATE pq_verifiers SET mldsa_capable = :c WHERE kind = :k AND host = :h',
+                 {'k': kind, 'h': host, 'c': int(bool(capable))})
+
+
 def verifiers(conn) -> list[dict]:
     """Every host's signature verifiers and what each pinned: the crypto inventory's view. A deploy host or an agent host with no row,
-    or a row without an ML-DSA key, was set up before this change and gets Ed25519 signatures alone ('setup_again' says what to do)."""
+    or a row without an ML-DSA key, was set up before this change and gets Ed25519 signatures alone; one set up 'preferred' whose
+    openssl cannot verify ML-DSA-87 pinned the key and still checks Ed25519 alone. Both are labelled 'ed25519', 'needs' says which
+    ('setup-again' or 'openssl') and 'setup_again' what to do."""
     rows = {(r['kind'], r['host']): r for r in conn.dicts('SELECT kind, host, runner_version, mode, mldsa_sha256, mldsa_capable, updated_at FROM pq_verifiers')}
     hosts = [('deploy', h) for (h,) in conn.all("SELECT host FROM deploy_access WHERE state = 'ready' ORDER BY host")]
     hosts += [('agent', h) for (h,) in conn.all("SELECT host FROM agents WHERE fingerprint IS NOT NULL AND state NOT IN ('removed', 'wiped') ORDER BY host")]
     out = []
     for kind, host in hosts:
         r = rows.get((kind, host)) or {}
-        pq = bool(r.get('mode') and r.get('mldsa_sha256'))
+        pinned = bool(r.get('mode') and r.get('mldsa_sha256'))
+        unchecked = pinned and r.get('mode') == 'preferred' and not r.get('mldsa_capable')
+        pq = pinned and not unchecked
+        needs = None if pq else 'openssl' if unchecked else 'setup-again'
         out.append({'kind': kind, 'verifier': VERIFIER_KINDS[kind], 'host': host, 'signatures': 'ed25519+mldsa87' if pq else 'ed25519',
                     'mode': r.get('mode'), 'mldsa_sha256': r.get('mldsa_sha256'), 'openssl_mldsa': None if r.get('mldsa_capable') is None else bool(r['mldsa_capable']),
-                    'runner_version': r.get('runner_version'), 'updated_at': r.get('updated_at'), 'setup_again': None if pq else SETUP_AGAIN[kind]})
+                    'runner_version': r.get('runner_version'), 'updated_at': r.get('updated_at'), 'needs': needs,
+                    'setup_again': {None: None, 'openssl': OPENSSL_OLD[kind], 'setup-again': SETUP_AGAIN[kind]}[needs]})
     return out
 
 

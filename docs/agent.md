@@ -354,7 +354,7 @@ Since 0.6.11 the controller signs requests and manifests with its agent signing 
 - **The setup pins both** in `/etc/storageforge-agent/controller_signers`, an `ssh-ed25519` line and an `mldsa87` line for `storageforge-agentctl` and `storageforge-agent-manifest`, when the `storageforge-agentctl` it installs reads `mldsa87` lines. An older program gets the Ed25519 line alone, as before.
 - **Adding the ML-DSA line** to a host that pinned the Ed25519 key alone is not a change of controller and needs no accepting. Taking it away again, or pinning another ML-DSA key, is: the setup stops with exit 7 until the install is asked to accept a new controller key.
 - **The setup's last line says what was pinned**: `storageforge-agent-adopt <machine-id> ssh-ed25519 … mldsa87=<sha256 of the key>`. The install records it, and so does adopting a monitoring-only host from that line. From then on that host gets both signatures, and `storageforge-agentctl` there refuses a request or manifest without a good ML-DSA block.
-- **A host set up before** keeps getting the Ed25519 signature alone and is listed as *set the agent up again to get post-quantum signatures* (`sfagent.pq_flagged`). Installing the agent again pins the twin.
+- **A host set up before** keeps getting the Ed25519 signature alone and is listed in the [crypto inventory](security.md#crypto-inventory) as needing action: *set the agent up again to get post-quantum signatures* (`sfagent.pq_flagged`). Installing the agent again pins the twin.
 - **Release signatures are carried whole.** A plugin's or the image's signature with the release key's ML-DSA block after its SSH signature reaches the host as it was made; one over 16 KiB is refused, never cut.
 
 ## The image

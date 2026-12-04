@@ -336,6 +336,74 @@ class Evidence(unittest.TestCase):
         self.assertEqual(rows['evidence-signatures']['status'], 'hybrid')
 
 
+class PreferredRunners(unittest.TestCase):
+    """sig-3, downgrade-4: a deploy host set up 'preferred' whose openssl cannot verify ML-DSA-87 is labelled Ed25519 and flagged, its
+    runner says on each run whether it checked the ML-DSA-87 signature, and the controller's record follows what it said. The host is
+    the real runner in a folder, as in test_wave_pqsign.DeployFlow, whose helpers these are."""
+    setUp = wpq.DeployFlow.setUp
+    keys, set_up_host, transport, run_on_host, adopt = (wpq.DeployFlow.keys, wpq.DeployFlow.set_up_host, wpq.DeployFlow.transport,
+                                                        wpq.DeployFlow.run_on_host, wpq.DeployFlow.adopt)
+
+    def preferred_host(self):
+        self.stand_in = wpq.no_mldsa_openssl(self.tmp / 'bin')
+        self.assertIn('preferred', self.set_up_host(openssl=self.stand_in))
+        self.openssl = str(self.stand_in)
+        got = self.adopt()
+        self.assertEqual(got['state'], 'ready', got['output'])
+
+    def deploy(self, script='echo ran'):
+        from storageforge_index import deploy
+        r = self.run_on_host(deploy.run, self.db, self.me, script, kind='shares', ref='x', mode='apply', actor='test')
+        self.assertEqual(r['status'], 'ok', r['output'])
+        return r
+
+    def view(self):
+        from storageforge_index import cryptoinventory, deploy
+        v = {(x['kind'], x['host']): x for x in pqsign.verifiers(self.conn)}[('deploy', self.me)]
+        row = {x['id']: x for x in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}[f'verifier:deploy:{self.me}']
+        return v, row, [f['host'] for f in deploy.pq_flagged(self.conn)]
+
+    def test_a_host_whose_openssl_cannot_is_ed25519_and_flagged(self):
+        self.preferred_host()
+        v, row, flagged = self.view()
+        self.assertEqual((v['mode'], v['signatures'], v['needs'], v['openssl_mldsa']), ('preferred', 'ed25519', 'openssl', False))
+        self.assertIn('older than 3.5', v['setup_again'])
+        self.assertEqual(flagged, [self.me])
+        self.assertEqual(row['status'], 'needs-action')
+        self.assertIn('not checked', row['mechanism'])
+        self.assertIn('upgrade it, then set up deploy access again', row['action'])
+        r = self.deploy()
+        self.assertRegex(r['output'], r'(?m)^storageforge-run-pq: [0-9a-f]{32} unchecked: ')
+        self.assertIn('ran', r['output'])
+
+    @unittest.skipUnless(wpq.MLDSA_OPENSSL, 'needs openssl 3.5 or later')
+    def test_the_record_follows_what_each_run_said(self):
+        self.preferred_host()
+        self.openssl = wpq.OPENSSL                       # the host's openssl upgraded to 3.5 or later, no new setup
+        r = self.deploy()
+        self.assertRegex(r['output'], r'(?m)^storageforge-run-pq: [0-9a-f]{32} verified$')
+        v, row, flagged = self.view()
+        self.assertEqual((v['signatures'], v['needs'], v['setup_again'], v['openssl_mldsa']), ('ed25519+mldsa87', None, None, True))
+        self.assertEqual((row['status'], flagged), ('hybrid', []))
+        self.openssl = str(self.stand_in)                # and back to one that cannot
+        self.deploy()
+        v, row, flagged = self.view()
+        self.assertEqual((v['signatures'], row['status'], flagged), ('ed25519', 'needs-action', [self.me]))
+
+    @unittest.skipUnless(wpq.MLDSA_OPENSSL, 'needs openssl 3.5 or later')
+    def test_what_the_script_prints_counts_for_nothing(self):
+        self.preferred_host()
+        fake = 'storageforge-run-pq: ' + 'f' * 32 + ' verified'
+        self.deploy(f'echo "{fake}"')                    # a line the script itself prints, under a nonce that is not this run's
+        self.assertEqual(self.view()[0]['openssl_mldsa'], False)
+        self.set_up_host()                               # a required host: its runner says nothing, and a script line is not read
+        self.openssl = wpq.OPENSSL
+        self.adopt()
+        self.conn.execute('UPDATE pq_verifiers SET mode = :m, mldsa_capable = 0 WHERE host = :h', {'m': 'preferred', 'h': self.me})
+        self.deploy(f'echo "{fake}"')
+        self.assertEqual(self.view()[0]['openssl_mldsa'], False, 'a required runner reports nothing, so the record is left alone')
+
+
 def secplus_recipe() -> list[str]:
     """The command of secplus.EVIDENCE_VERIFY, as words, without the note after it."""
     from storageforge_index import secplus
