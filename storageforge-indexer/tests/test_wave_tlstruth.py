@@ -361,6 +361,17 @@ class OneWriterAtATime(Db):
         self.assertEqual((row['hybrid'], row['checked_group'], row['protocol']), (1, 'X25519MLKEM768', 'TLSv1.3'))
 
 
+class Documented(unittest.TestCase):
+    """docs/security.md says what tlspeers does when a connection's record, a check and a move meet."""
+
+    def test_the_two_writers_and_the_move_read_as_they_happen(self):
+        doc = (Path(__file__).resolve().parent.parent.parent / 'docs' / 'security.md').read_text()
+        # one of the two is kept first, from the row as it was; only the later one is worked out from what the earlier wrote
+        self.assertIn('kept one after the other, the later one worked out from what the earlier one wrote', doc)
+        self.assertNotIn('each worked out from what the other wrote', doc)
+        self.assertIn("the old address's check is dropped (and a check of the old address still running then is not kept)", doc)
+
+
 class WebhookTarget(Served):
     """A webhook's and the release check's endpoint is checked under the alerts' target rule: resolved once, refused for loopback,
     link-local, multicast and reserved addresses, and openssl sent to the checked address with the name for SNI. An API
@@ -560,6 +571,43 @@ class WebhookTarget(Served):
         row = self.inv()['tls-peer:selfupdate']
         self.assertEqual((row['status'], row['mechanism']), ('classical-no-pq', 'TLSv1.2'))
         self.assertNotIn('X25519MLKEM768', row['detail'])
+
+    def test_a_check_in_flight_when_the_release_check_moves_is_not_kept(self):
+        """The security loop read the old address and is probing it when a web request's flush moves the row to the new one: what
+        the old host said is not written back over the move, and the next pass checks the new address."""
+        old = (True, 'X25519MLKEM768', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519MLKEM768')
+        new = (False, 'X25519', tlspeers._CHECKED + ': negotiates TLSv1.3, X25519; it takes no hybrid group (its TLS has no ML-KEM)')
+        tlspeers.observe('self-update', 'selfupdate', 'release check (old.example)', 'old.example:443', Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        seen = {}
+
+        def moved_while_probing(address, **kw):
+            # the probe takes up to 8 s and holds nothing: a web request's flush lands meanwhile
+            tlspeers.observe('self-update', 'selfupdate', 'release check (new.example)', 'new.example:443', Sock('TLSv1.3', None))
+            tlspeers.flush(self.conn)
+            seen['mid'] = {k: self.peers()['selfupdate'][k] for k in ('address', 'hybrid', 'checked_at')}
+            return old
+
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.1']), \
+                mock.patch.object(tlspeers, 'probe', side_effect=moved_while_probing) as probed:
+            self.assertEqual(tlspeers.tick(self.db), 0, 'a check of an address no longer in use changes no answer')
+        self.assertEqual(probed.call_args.args[0], 'old.example:443')
+        self.assertEqual(seen['mid'], {'address': 'new.example:443', 'hybrid': None, 'checked_at': None})
+        stored = self.peers()['selfupdate']
+        self.assertEqual((stored['address'], stored['label'], stored['hybrid'], stored['checked_group'], stored['checked_at']),
+                         ('new.example:443', 'release check (new.example)', None, None, None))
+        row = self.inv()['tls-peer:selfupdate']
+        self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not checked'))
+        self.assertNotIn('old.example', row['detail'])
+        self.assertNotIn('X25519MLKEM768', row['detail'])
+        self.assertIn('0 take a hybrid group, 0 do not, 1 not checked yet', self.inv()['tls-clients']['detail'])
+        # the next pass checks the new address, and what it meets is the row's
+        with mock.patch.object(alerts, '_resolve', return_value=['192.0.2.2']), mock.patch.object(tlspeers, 'probe', return_value=new) as probed:
+            tlspeers.tick(self.db)
+        self.assertEqual(probed.call_args.args[0], 'new.example:443')
+        stored = self.peers()['selfupdate']
+        self.assertEqual((stored['address'], stored['hybrid'], stored['checked_group']), ('new.example:443', 0, 'X25519'))
+        self.assertEqual(self.inv()['tls-peer:selfupdate']['status'], 'classical-no-pq')
 
     def test_an_empty_list_of_checked_addresses_is_nothing_checked(self):
         """Only None means "no list": an empty one never sends openssl the bare name, which it would resolve unchecked."""

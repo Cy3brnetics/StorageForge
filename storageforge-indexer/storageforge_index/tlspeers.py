@@ -307,7 +307,8 @@ def check(conn, what: str, peer: str, label: str, address: str) -> dict:
     """Probe the endpoint and keep the answer. Returns {'hybrid', 'group', 'note'}: the check's. Its group goes in checked_group,
     never in tls_group, which is a connection's own; and where a connection said what it took (its group, or TLS 1.2), the check
     does not change hybrid. A webhook's and the release check's endpoint is checked under the alerts' target rule; an API
-    connection's is an admin-configured platform host, often on the LAN or this machine, and is checked by its name."""
+    connection's is an admin-configured platform host, often on the LAN or this machine, and is checked by its name. When the
+    peer's row has moved to another address by the time the answer is kept, the answer is not kept (hybrid None)."""
     connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (None, None)
     hybrid, group, note = (None, None, refused) if refused else probe(address, connect=connect)
     keeps = hybrid is None and not (refused and refused.startswith('not an allowed destination'))
@@ -315,7 +316,12 @@ def check(conn, what: str, peer: str, label: str, address: str) -> dict:
     # the probe above holds no transaction and no lock; what it found is kept in one short transaction, worked out from the row as
     # it is once held, so a connection flush() wrote meanwhile is read, never written over (_locked)
     with conn.tx():
-        old = _locked(conn, peer, what, label, address, 'protocol, tls_group, checked_group, checked_at, note')
+        old = _locked(conn, peer, what, label, address, 'address, protocol, tls_group, checked_group, checked_at, note')
+        if old and old['address'] != address:
+            # the endpoint moved while it was checked (the release check, once flush() has seen its connections go to another
+            # address): this check was of somewhere no longer in use, so nothing is kept, and checked_at stays as flush() left it
+            # (NULL), so the next pass checks the new address
+            return {'hybrid': None, 'group': None, 'note': f'not kept: the endpoint moved to {old["address"]} while {address} was checked'}
         cols = {'checked_at': int(time.time()), 'note': note[:300]}
         if keeps:
             cols['note'] = _kept_note(note, old)
