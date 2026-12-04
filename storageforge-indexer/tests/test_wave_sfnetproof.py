@@ -175,7 +175,10 @@ class RealLinkProof(test_sfcontroller.Base):
         self.assertIsNot(self.end('nas'), True)
         self.assertIs(self.end('pi'), True, 'the pair it did not touch is still held')
         self.assertNotIn(key(2), sfcontroller.report()['refs'])
-        self.assertIn('could not be set', sfnetwork.problems(self.conn)['sfnet-link'][3])
+        detail = sfnetwork.problems(self.conn)['sfnet-link'][3]
+        self.assertIn('could not be set', detail)
+        for words in ('docker compose logs sfnet', 'journalctl -u storageforge-sfnet-link', 'network page', 'apply the controller again'):
+            self.assertIn(words, detail, 'the error says what went wrong, and this says where to look and what then')
         self.failing_set(False)
         self.assertEqual(self.link()[0], 0)
         self.assertEqual(sfcontroller.report()['refs'][key(2)][0], self.name('nas', 2))

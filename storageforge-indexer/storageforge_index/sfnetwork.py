@@ -513,7 +513,9 @@ def problems(conn: Conn) -> dict:
         out['sfnet-link'] = ('sfnet-link', sfcontroller.NAME, 'The controller\'s link on the StorageForge network is from an earlier release' if said['old']
                              else 'The controller\'s link on the StorageForge network reports a problem',
                              (f'It reports: {said["error"]}. ' if said['error'] else '') + (sfcontroller.OLD_LINK[0].upper() + sfcontroller.OLD_LINK[1:] if said['old'] else
-                             'Until it is put right the controller\'s own peers are not what the network plan says'), 'warn')
+                             'Until it is put right the controller\'s own peers are not what the network plan says. The link\'s log says more '
+                             '(docker compose logs sfnet in Docker, journalctl -u storageforge-sfnet-link on a host), and the controller\'s section '
+                             'of the network page shows what it has; once it is put right, apply the controller again'), 'warn')
     for m in members:
         if m.get('key_changed'):
             out[f'sfnet-key:{m["host"]}'] = ('sfnet-key', m['host'], f'{m["host"]} has a different key on the StorageForge network',
