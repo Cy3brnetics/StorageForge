@@ -276,11 +276,14 @@ def check(conn, what: str, peer: str, label: str, address: str) -> dict:
         if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
             cols['hybrid'] = 1 if hybrid else 0
     elif refused and refused.startswith('not an allowed destination'):
-        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked. A
-        # name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure forgets nothing
+        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked. Its
+        # group goes even while a connection's own answer stands, or the next connection that names no group would read it back
+        # (flush). A name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure forgets
+        # nothing
+        cols['checked_group'] = None
         old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
         if old and _hybrid_of(old['protocol'], old['tls_group']) is None:
-            cols.update(hybrid=None, checked_group=None)
+            cols['hybrid'] = None
     _upsert(conn, peer, what, str(label)[:200], address, **cols)
     return {'hybrid': hybrid, 'group': group, 'note': note}
 

@@ -333,6 +333,34 @@ class WebhookTarget(Served):
         self.assertEqual(row['status'], 'needs-action')
         self.assertRegex(row['detail'], r'Last connection TLSv1\.3, X25519MLKEM768 \(')
 
+    def test_the_refusal_drops_the_earlier_check_even_while_a_connection_has_said_what_it_took(self):
+        """A hybrid check, a TLS 1.2 connection (its own answer), the alerts' refusal, then a TLS 1.3 connection that names no group
+        and a check that cannot resolve the name: the refused check's group never comes back as the endpoint's answer."""
+        refuse = ValueError('hooks.example (127.0.0.1) is not an allowed alert destination (loopback, link-local or multicast)')
+        port = self.serve('-groups', 'X25519MLKEM768')
+        peer, address = f'webhook:hooks.example:{port}', f'hooks.example:{port}'
+        self.seen(peer, 'webhook', address)
+        with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.1']):
+            self.assertIs(tlspeers.check(self.conn, 'webhook', peer, address, address)['hybrid'], True)
+        tlspeers.observe('webhook', peer, address, address, Sock('TLSv1.2', None))
+        tlspeers.flush(self.conn)
+        with mock.patch.object(alerts, '_resolve', side_effect=refuse):
+            tlspeers.check(self.conn, 'webhook', peer, address, address)
+        stored = self.peers()[peer]
+        self.assertEqual((stored['hybrid'], stored['checked_group']), (0, None), "the connection's own answer stays, the check's goes")
+        tlspeers.observe('webhook', peer, address, address, Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        self.assertIsNone(self.peers()[peer]['hybrid'])
+        with mock.patch.object(alerts, '_resolve', side_effect=ValueError('cannot resolve hooks.example')), \
+                mock.patch.object(tlspeers.subprocess, 'run', side_effect=AssertionError('openssl was run')):
+            tlspeers.check(self.conn, 'webhook', peer, address, address)
+        self.assertIsNone(self.peers()[peer]['hybrid'])
+        row = self.inv()[f'tls-peer:{peer}']
+        self.assertEqual((row['status'], row['mechanism']), ('needs-action', 'not checked'))
+        self.assertIn('is not known yet', row['detail'])
+        self.assertNotIn('X25519MLKEM768', row['detail'])
+        self.assertIn('0 take a hybrid group, 0 do not, 1 not checked yet', self.inv()['tls-clients']['detail'])
+
     def test_an_allowed_name_is_checked_at_the_address_it_resolved_to(self):
         port = self.serve('-groups', 'X25519MLKEM768/X25519')
         with mock.patch.object(alerts, '_resolve', return_value=['127.0.0.1']) as resolve, \
