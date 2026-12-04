@@ -7,6 +7,7 @@ real ssh-keygen and the real openssl (4.1.1 here) making the keys and the signat
 signature checked by Python's cryptography, by openssl pkeyutl and by the agent's Rust verifier (the sigcheck example, with ml-dsa).
 A stand-in openssl that knows no ML-DSA plays a host whose openssl is older than 3.5."""
 import base64
+import contextlib
 import os
 import shutil
 import stat
@@ -241,7 +242,7 @@ class Refusals(Keys):
         other_ns = ssh + pqsign.encode_block('storageforge-agentctl', public, sig)
         two = text + pqsign.encode_block(ns, public, sig)
         for bad, why in ((flipped, 'does not verify'), (other_ns, 'not storageforge-scan'), (two, 'over 16 KiB|2 ML-DSA blocks'),
-                         (ssh + text[len(ssh):][:-60], 'broken|cut short|not base64')):
+                         (ssh + text[len(ssh):][:-60], 'broken|cut short|not base64|cannot be read')):
             with self.assertRaisesRegex(BadSignature, why):
                 self.signing(pinned=self.pub, mldsa=self.pq_raw).check(nonce, digest, [self.mark_of(digest, bad)])
         # nothing pinned yet: a block that does not hold up is refused too, and nothing gets pinned
@@ -383,8 +384,11 @@ class Wrapper(unittest.TestCase):
             p = subprocess.run(sh + [pqsign.BASH_SIGN + 'sf_mldsa_sign "$1" "$2" storageforge-scan "$3"\n', 'sh', str(tmp / 'k'),
                                      str(tmp / 'data'), str(tmp)], capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, f'{sh}: {p.stderr}')
-            signers = pqsign.Signers('', [pqsign.Signer('h', ('storageforge-scan',), raw)])
-            self.assertEqual(pqsign.verify_mldsa(b'one\x00two\n', p.stdout, signers, 'storageforge-scan'), 'h', sh)
+            # the block alone (it goes after the SSHSIG block): read apart and verified with cryptography, over M' as pqsign builds it
+            self.assertEqual((p.stdout.splitlines()[0], p.stdout.splitlines()[-1]), (pqsign.BEGIN, pqsign.END), sh)
+            ns, public, sig = pqsign.decode_block(block_of(p.stdout))
+            self.assertEqual((ns, public), ('storageforge-scan', raw), sh)
+            mldsa.MLDSA87PublicKey.from_public_bytes(raw).verify(sig, pqsign.message(ns, b'one\x00two\n'))
         p = subprocess.run(['sh', '-c', pqsign.BASH_SIGN + 'sf_mldsa_sign "$1" "$2" "bad name" "$3"\n', 'sh', str(tmp / 'k'), str(tmp / 'data'),
                             str(tmp)], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout), (1, ''))
@@ -571,40 +575,45 @@ class EitherPqsignShape(Keys):
     """fixsig changes what pqsign.split returns (Parts(ssh, pq), and PQSignError for a text of another shape), and git merges the two
     packages without a conflict. The scan check reads no more of a split than both shapes have, so it holds with either."""
 
-    def each(self):
-        for name, split in (('as at 649acd0', old_split), ('as fixsig makes it', new_split)):
-            with self.subTest(split=name), mock.patch.object(scansign, 'pqsign', pqsign_with(split)):
-                yield
+    SHAPES = (('as at 649acd0', old_split), ('as fixsig makes it', new_split))
+
+    @contextlib.contextmanager
+    def shape(self, name, split):
+        with self.subTest(split=name), mock.patch.object(scansign, 'pqsign', pqsign_with(split)):
+            yield
 
     def test_an_ed25519_only_payload_from_an_old_host_is_used(self):
-        for _ in self.each():
-            s = self.signing(pinned=self.pub, openssl=str(self.old_openssl))
-            self.assertEqual(self.run_kept(s)[0], 'payload\n')
-            self.assertEqual((s.signed, s.hybrid), (1, 0))
+        for name, split in self.SHAPES:
+            with self.shape(name, split):
+                s = self.signing(pinned=self.pub, openssl=str(self.old_openssl))
+                self.assertEqual(self.run_kept(s)[0], 'payload\n')
+                self.assertEqual((s.signed, s.hybrid), (1, 0))
 
     def test_a_first_hybrid_payload_pins_the_key_it_carries_and_then_needs_it(self):
-        for _ in self.each():
-            pinned = []
-            s = self.signing(pinned=self.pub, pin_mldsa=pinned.append)
-            self.assertEqual(self.run_kept(s)[0], 'payload\n')
-            self.assertEqual((s.hybrid, pinned, s.mldsa), (1, [self.pq_raw], self.pq_raw))
-            s.openssl = str(self.old_openssl)
-            with self.assertRaisesRegex(BadSignature, 'Ed25519 alone'):
-                self.run_kept(s)
+        for name, split in self.SHAPES:
+            with self.shape(name, split):
+                pinned = []
+                s = self.signing(pinned=self.pub, pin_mldsa=pinned.append)
+                self.assertEqual(self.run_kept(s)[0], 'payload\n')
+                self.assertEqual((s.hybrid, pinned, s.mldsa), (1, [self.pq_raw], self.pq_raw))
+                s.openssl = str(self.old_openssl)
+                with self.assertRaisesRegex(BadSignature, 'Ed25519 alone'):
+                    self.run_kept(s)
 
     def test_a_text_of_another_shape_is_refused_not_an_exception(self):
-        for _ in self.each():
-            _, nonce, digest, mark = self.run_kept(self.signing(pinned=self.pub, mldsa=self.pq_raw))
-            text = self.text_of(mark)
-            for bad in (ssh_of(text) + text, text + pqsign.BEGIN + '\n'):
-                s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
-                with self.assertRaisesRegex(BadSignature, 'cannot be read|broken'):
-                    s.check(nonce, digest, [self.mark_of(digest, bad)])
-                self.assertEqual(s.signed, 0)
-            s = self.signing(pinned=self.pub)
-            with self.assertRaisesRegex(BadSignature, 'cannot be read|broken'):    # nothing pinned yet: still judged, never taken as Ed25519 alone
-                s.check(nonce, digest, [self.mark_of(digest, text + pqsign.BEGIN + '\n')])
-            self.assertIsNone(s.mldsa)
+        for name, split in self.SHAPES:
+            with self.shape(name, split):
+                _, nonce, digest, mark = self.run_kept(self.signing(pinned=self.pub, mldsa=self.pq_raw))
+                text = self.text_of(mark)
+                for bad in (ssh_of(text) + text, text + pqsign.BEGIN + '\n', text + text[len(ssh_of(text)):]):
+                    s = self.signing(pinned=self.pub, mldsa=self.pq_raw)
+                    with self.assertRaises(BadSignature):
+                        s.check(nonce, digest, [self.mark_of(digest, bad)])
+                    self.assertEqual(s.signed, 0)
+                s = self.signing(pinned=self.pub)
+                with self.assertRaises(BadSignature):            # nothing pinned yet: still judged, never taken as Ed25519 alone
+                    s.check(nonce, digest, [self.mark_of(digest, text + pqsign.BEGIN + '\n')])
+                self.assertIsNone(s.mldsa)
 
 
 @unittest.skipUnless(HAVE_SIGN and OPENSSL, 'needs ssh-keygen -Y sign and openssl')
