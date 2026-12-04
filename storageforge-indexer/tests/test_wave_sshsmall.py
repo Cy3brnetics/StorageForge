@@ -813,6 +813,27 @@ class WhoSeesWhat(Base):
         p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
         self.assertEqual((p['count'], p['total'], p['done']), (4, 4, 4), 'hosts nas and old, devices core_sw and sw2')
 
+    def test_the_host_key_and_certificate_rows_count_machines_only_to_an_account_that_sees_them_all(self):
+        # each confirmed key is one SSH server's (a host's or a device's), and a host certificate is one host's
+        for a, fp in (('10.0.0.6', 'SHA256:a'), ('10.0.0.9', 'SHA256:b'), ('nas', 'SHA256:c')):
+            self.conn.execute("INSERT INTO host_key_confirmations (address, port, fingerprint, confirmed_by, confirmed_at) VALUES (:a, 22, :f, 'gabe', 1)",
+                              {'a': a, 'f': fp})
+        for serial, host in ((1, 'nas'), (2, 'old')):
+            self.conn.execute("""INSERT INTO ssh_certificates (serial, kind, purpose, host, key_id, principals, subject_fp, issued_at, expires_at, issued_by)
+                                 VALUES (:s, 'host', 'host', :h, :h, :h, 'SHA256:x', 1, :e, 'gabe')""", {'s': serial, 'h': host, 'e': int(time.time()) + 3600})
+        for perms in ((), ('hosts.view',), ('devices.view',)):
+            self.as_role(*perms)
+            rows = self.inventory()[1]
+            with self.subTest(perms=perms):
+                self.assertNotIn('confirmed', rows['ssh-host-keys']['detail'])
+                self.assertNotIn('certificate(s)', rows['ssh-ca']['detail'])
+                self.assertNotIn('detail_unseen', rows['ssh-host-keys'])
+                self.assertIn('OpenSSH has no post-quantum signature algorithm yet', rows['ssh-ca']['detail'])
+        self.as_role('hosts.view', 'devices.view')
+        rows = self.inventory()[1]
+        self.assertIn('3 host key(s) confirmed by a person', rows['ssh-host-keys']['detail'])
+        self.assertIn('2 host certificate(s)', rows['ssh-ca']['detail'])
+
     def test_the_tunnel_row_counts_no_node(self):
         self.installed_and_remote()
         self.as_role()

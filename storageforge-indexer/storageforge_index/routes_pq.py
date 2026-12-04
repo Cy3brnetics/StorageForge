@@ -82,15 +82,26 @@ def visible_progress(p: dict | None, perms) -> dict | None:
 def visible_inventory(inv: dict, perms) -> dict:
     """The crypto inventory as an account may see it: a row about a host or an address (host, address or hosts set) only with
     hosts.view, a row about a device (device set) only with devices.view, and the summary counted again from what is left, so it tells
-    nothing of what is hidden. The controller's own endpoints (the tls-peer rows) are no host or device, and stay."""
+    nothing of what is hidden. The controller's own endpoints (the tls-peer rows) are no host or device, and stay. A row that counts
+    machines of both kinds without being about one (detail_unseen: SSH host keys, host certificates) reads detail_unseen instead to
+    an account that may not see them all."""
     hide = hidden(perms)
     if not hide:
         return inv
 
     def shown(r: dict) -> bool:
         return not (('host' in hide and (r.get('host') or r.get('address') or r.get('hosts'))) or ('device' in hide and r.get('device')))
-    sections = [s | {'rows': [r for r in s['rows'] if shown(r)]} for s in inv['sections']]
-    return inv | {'sections': sections, 'summary': cryptoinventory.summary(sections)}
+
+    out = []
+    for s in inv['sections']:
+        rows = []
+        for r in s['rows']:
+            if not shown(r):
+                continue
+            unseen = r.get('detail_unseen')
+            rows.append({k: v for k, v in r.items() if k != 'detail_unseen'} | {'detail': unseen} if unseen is not None else r)
+        out.append(s | {'rows': rows})
+    return inv | {'sections': out, 'summary': cryptoinventory.summary(out)}
 
 
 def need_view(t: str, doing: str) -> None:

@@ -382,12 +382,13 @@ def _ssh(conn, seen=None) -> list[dict]:
     out.append(row('ssh-user-keys', 'SSH', 'SSH keys in the vault', 'Ed25519, RSA, ECDSA', 'classical-no-pq', f'{_plural(keys)}. {no_pq}'))
     confirmed = int(_scalar(conn, 'SELECT count(*) FROM host_key_confirmations', default=0))
     out.append(row('ssh-host-keys', 'SSH', 'SSH host keys', 'Ed25519, ECDSA, RSA (what each server has)', 'classical-no-pq',
-                   f'{confirmed} host key(s) confirmed by a person. {no_pq}'))
+                   f'{confirmed} host key(s) confirmed by a person. {no_pq}', detail_unseen=no_pq))     # a key is a server's: a count of them
     certs = _counts(conn, 'SELECT kind, count(*) FROM ssh_certificates WHERE revoked_at IS NULL AND expires_at > :n GROUP BY kind', {'n': int(time.time())})
     from .sshcerts import CA_KEY
     ca = 'a CA key' if _scalar(conn, 'SELECT 1 FROM ssh_keys WHERE name = :n', {'n': CA_KEY}) else 'no CA key yet'
     out.append(row('ssh-ca', 'SSH', 'SSH certificate authority', 'Ed25519 (storageforge-ssh-ca)', 'classical-no-pq',
-                   f'{ca}; valid certificates: {_plural({k + " certificate(s)": n for k, n in certs.items()})}. {no_pq}'))
+                   f'{ca}; valid certificates: {_plural({k + " certificate(s)": n for k, n in certs.items()})}. {no_pq}',
+                   detail_unseen=f'{ca[0].upper()}{ca[1:]}. {no_pq}'))      # a host certificate is a host's
     return out
 
 
