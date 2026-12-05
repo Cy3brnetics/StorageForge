@@ -655,6 +655,67 @@ class ScanDigits(unittest.TestCase):
         eng = docker.parse_engine('@@engine\tdocker\troot\n@@volumes\n{"name":"a"}\n{"name":"b"}\n{"name":"c"}\n@@sizes\n' + sizes + '\n')
         self.assertEqual({v['name']: v['size'] for v in eng['volumes']}, {'a': None, 'b': 1500000000, 'c': None})
 
+    def test_a_prometheus_count_or_a_docker_size_is_read_whole(self):
+        # a Prometheus count and a Docker volume size are read only where the whole number is ASCII digits: none is read out of '²3',
+        # 'x3', '1e3', another script's digits, '1_000' or '-5GB', and the counts and sizes beside them read as before
+        from storageforge_index import tbadapters_b
+        from storageforge_index.runtimes import docker
+        for bad in ('\u00b23', 'x3', '1e3', '\u06633', '1_000'):
+            got = tbadapters_b.read_api([f'prometheus\t {bad} "health":"up", 2 "health":"down",'])
+            self.assertEqual(got['prometheus'], {'up': 0, 'down': 2, 'unknown': 0}, bad)
+        got = tbadapters_b.read_api(['prometheus\t 3 "health":"up", 1 "health":"down", 4 "health":"unknown",'])      # as the scan prints it
+        self.assertEqual(got['prometheus'], {'up': 3, 'down': 1, 'unknown': 4})
+        sizes = {'a': '1e3GB', 'b': '\u06631.5GB', 'c': '\u00b21GB', 'd': '1_000GB', 'e': '-5GB', 'f': '1.5GB', 'g': '0B', 'h': '12.3kB',
+                 'i': 'N/A', 'j': '2GiB'}
+        eng = docker.parse_engine('@@engine\tdocker\troot\n@@volumes\n' + ''.join(f'{{"name":"{n}"}}\n' for n in sizes) + '@@sizes\n'
+                                  + json.dumps([{'Name': n, 'Size': s} for n, s in sizes.items()]) + '\n')
+        self.assertEqual({v['name']: v['size'] for v in eng['volumes']},
+                         {'a': None, 'b': None, 'c': None, 'd': None, 'e': None, 'f': 1500000000, 'g': 0, 'h': 12300, 'i': None, 'j': 2 * 1024 ** 3})
+
+    def chrony_measured(self) -> dict:
+        units = ['Id=chronyd.service', 'LoadState=loaded', 'ActiveState=active', 'UnitFileState=enabled', '']
+        tracking = ','.join(['t', 'C0A80001', 'ntp.example', '2', '1700000000.0', '0.25'] + ['0'] * 8 + ['Normal'])
+        return self.measure(''.join(f'@@{k}\n' + '\n'.join(v) + '\n' for k, v in {
+            'tb_units': units, 'tb_versions': ['v\tchronyd\tchronyd (chrony) version 4.5'], 'tb_chrony': [tracking]}.items()) + '@@end\n')
+
+    def chrony_status(self, why) -> list[dict]:
+        """chrony's status row as each Toolbox route that returns it gives it, each parsed as strict JSON."""
+        rows = []
+        for path in ('/api/toolbox/installed', '/api/toolbox/installed?host=nas', '/api/toolbox/installed/nas/chrony/status'):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 200, (why, path))
+            body = json.loads(r.get_data(as_text=True), parse_constant=lambda c: self.fail(f'{why}: {path}: not JSON: {c}'))
+            rows.append(body['status'] if path.endswith('/status') else next(s for s in body['status'] if s['tool'] == 'chrony'))
+        return rows
+
+    def test_an_offset_past_its_bound_in_an_agents_pushed_reading(self):
+        # an agent's pushed Toolbox reading is JSON from another machine: an offset of true, or of 1e306 (which times 1000 is an
+        # infinity), is shown as no offset, and the Toolbox routes stay JSON a browser parses
+        from storageforge_index import agentplugins
+        reading = self.chrony_measured()
+        for bad in (1e306, -1e306, 1e12, True):
+            reading['toolbox']['chrony']['tracking']['offset'] = bad
+            self.assertGreater(agentplugins.take_toolbox_status(self.conn, 'nas', {'readings': reading}, 1000), 0)
+            for row in self.chrony_status(bad):
+                self.assertEqual(row['metrics']['offset_ms'], 0, bad)
+                self.assertEqual(next(x['value'] for x in row['tiles'] if x['label'] == 'In use'), 'ntp.example, stratum 2', bad)
+        reading['toolbox']['chrony']['tracking']['offset'] = -0.000012345
+        agentplugins.take_toolbox_status(self.conn, 'nas', {'readings': reading}, 1000)
+        for row in self.chrony_status('a real offset'):
+            self.assertEqual(row['metrics']['offset_ms'], -0.012)
+
+    def test_a_status_row_an_earlier_release_wrote_with_nan(self):
+        # an earlier release stored chrony's offset as NaN when a host printed 'nan', and that row stays until the host is measured
+        # again: the Toolbox routes read it as none, so the page every host's Toolbox is on still loads
+        self.chrony_measured()
+        self.conn.execute("UPDATE toolbox_status SET metrics_json = :m, tiles_json = :t WHERE host = 'nas' AND tool_id = 'chrony'",
+                          {'m': '{"sources": 0, "nts": 0, "offset_ms": NaN}',
+                           't': '{"tiles": [{"label": "In use", "value": "ntp.example, stratum 2, +nan ms", "level": "ok", "n": -Infinity}], "read_at": Infinity}'})
+        for row in self.chrony_status('a row with NaN'):
+            self.assertIsNone(row['metrics']['offset_ms'])
+            self.assertIsNone(row['read_at'])
+            self.assertIsNone(row['tiles'][0]['n'])
+
 
 def old_link() -> str | None:
     """The link of v0.6.11, where git can show it (not in a shallow clone)."""

@@ -135,13 +135,13 @@ def _jsonl(text: str) -> list:
     return out
 
 
-SIZE_RE = re.compile(r'(?<![0-9.])([0-9]{1,15}(?:\.[0-9]{1,6})?)\s*([kKMGTP]?i?B)')     # bounded: float() of a longer run is inf
+SIZE_RE = re.compile(r'([0-9]{1,15}(?:\.[0-9]{1,6})?)\s*([kKMGTP]?i?B)')     # bounded: float() of a longer run is inf
 UNITS = {'B': 1, 'kB': 1e3, 'KB': 1e3, 'MB': 1e6, 'GB': 1e9, 'TB': 1e12, 'PB': 1e15,
          'KiB': 1024, 'MiB': 1024 ** 2, 'GiB': 1024 ** 3, 'TiB': 1024 ** 4}
 
 
 def _size(text) -> int | None:
-    m = SIZE_RE.search(str(text or ''))
+    m = SIZE_RE.fullmatch(str(text or '').strip())          # the whole size: none out of '1e3GB', '-5GB' or another script's digits
     return int(float(m.group(1)) * UNITS.get(m.group(2), 1)) if m else None
 
 

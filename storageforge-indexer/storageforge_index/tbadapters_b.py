@@ -315,7 +315,8 @@ def read_api(lines: list[str]) -> dict:
     for line in lines:
         tool, _, rest = line.partition('\t')
         if tool == 'prometheus':
-            counts = {m[2]: int(m[1]) for m in re.finditer(r'(?<![0-9])([0-9]{1,12}) "health":"([a-z]+)"', rest)}
+            # uniq -c | tr -s ' ' | tr '\n' ',' puts each count after the start, a space or a comma: a count read out of '²3' or '1e3' is none
+            counts = {m[2]: int(m[1]) for m in re.finditer(r'(?<![^ ,])([0-9]{1,12}) "health":"([a-z]+)"', rest)}
             out['prometheus'] = {'up': counts.get('up', 0), 'down': counts.get('down', 0), 'unknown': counts.get('unknown', 0)}
     return out
 
@@ -472,10 +473,11 @@ class Chrony(Tool):
 
 
 def _offset(tracking: dict) -> float | None:
-    # a reading recorded before offsets were read as bounded decimals may hold a NaN or an infinity: shown as none, never as JSON
-    # that a browser refuses
+    # a reading recorded before offsets were read as bounded decimals may hold a NaN or an infinity, and an agent's pushed reading is
+    # JSON from another machine (true, or 1e306, which times 1000 is an infinity): shown as none, never as JSON that a browser refuses.
+    # The bound is digits.DECIMAL's twelve digits before the point.
     off = tracking.get('offset')
-    return off if isinstance(off, (int, float)) and math.isfinite(off) else None
+    return off if isinstance(off, (int, float)) and not isinstance(off, bool) and math.isfinite(off) and abs(off) < 1e12 else None
 
 
 class CrowdSec(Tool):
