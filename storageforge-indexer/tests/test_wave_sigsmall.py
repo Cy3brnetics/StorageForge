@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -391,38 +392,75 @@ class OldEnclaveImage(unittest.TestCase):
 
 
 
+def enclave_steps(name: str) -> tuple[dict, str]:
+    """The env and the script of the enclave job's step called name, the same in both CI workflows."""
+    import yaml
+    found = []
+    for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+        steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
+        step, = [st for st in steps if st.get('name') == name]
+        found.append((step.get('env'), step['run']))
+    assert found[0] == found[1], f'both forges run "{name}" the same way'
+    return found[0]
+
+
+def run_step(script: str, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    """A step's script as the runner runs it."""
+    return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', script], cwd=cwd, env=env, capture_output=True,
+                          text=True, timeout=300)
+
+
 @unittest.skipUnless(shutil.which('ssh-keygen') and shutil.which('sha256sum'), 'needs ssh-keygen and sha256sum')
 class CiSigning(unittest.TestCase):
     """pm-inventory-9: the "Signed with the release key" step of both CI workflows signs the enclave image with the ML-DSA-87 half
     too when it is given STORAGEFORGE_RELEASE_MLDSA_KEY, and stops with a clear message when allowed_signers names an mldsa87 key and
-    it is not. The step's own script is run, as the runner runs it (bash -eo pipefail), in a copy of the tree with its /tmp paths
-    moved into a folder of this test, beside a python that takes pip install for done."""
+    it is not. The install step before it and the step's own script are run, as the runner runs them (bash -eo pipefail), in a copy
+    of the tree with its /tmp paths moved into a folder of this test and RUNNER_TEMP another, beside a python whose venv makes a
+    stand-in virtualenv whose pip takes install for done (CiSigningVirtualenv runs the install for real)."""
 
     def setUp(self):
-        import yaml
         self.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        scripts = []
-        for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
-            steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
-            step, = [st for st in steps if st.get('name') == 'Signed with the release key']
-            scripts.append((step['env'], step['run']))
-        self.assertEqual(scripts[0], scripts[1], 'both forges sign the same way')
-        self.env_names, run = scripts[0]
+        self.env_names, run = enclave_steps('Signed with the release key')
+        self.install_env, self.install = enclave_steps("Python's cryptography, with ML-DSA")
         self.work = self.tmp / 'tmp'
         self.work.mkdir()
         self.script = run.replace('/tmp/', f'{self.work}/')
+        self.runner_temp = self.tmp / 'runner-temp'
+        self.runner_temp.mkdir()
         self.tree = self.tmp / 'tree'
         (self.tree / 'enclave' / 'image').mkdir(parents=True)
         shutil.copy(ROOT / 'enclave' / 'image' / 'sign.sh', self.tree / 'enclave' / 'image' / 'sign.sh')
         (self.tree / 'storageforge_index').symlink_to(ROOT / 'storageforge_index')
         shim = self.tmp / 'bin'
         shim.mkdir()
+        # Each program the steps start notes who it is and which of the two secrets its environment holds (${X+X} is X when X is
+        # set, even empty), every python what it was asked, and ssh-keygen and the virtualenv's python each file of RUNNER_TEMP
+        # they are handed, with its mode.
+        def seen(who):
+            return (f'echo "{who} ${{RELEASE_KEY+RELEASE_KEY}} ${{RELEASE_MLDSA_KEY+RELEASE_MLDSA_KEY}}" >> {self.tmp}/child-env\n'
+                    f'echo "{who} $*" >> {self.tmp}/python-calls\n')
+        files = f'for a in "$@"; do case $a in {self.runner_temp}/*) echo "$a $(stat -c %a "$a")" >> {self.tmp}/key-files;; esac; done\n'
+        venv_python = (f'#!/bin/sh\n{seen("venv-python")}{files}[ "$1 $2 $3" = "-m pip install" ] && exit 0\n'
+                       f'exec {sys.executable} "$@"\n')
+        # The runner's python: its venv, started isolated and without site, makes the stand-in virtualenv (bin/python and
+        # bin/python3), as venv --clear makes it anew.
+        runner_python = (f'#!/bin/sh\n{seen("runner-python")}'
+                         f'if [ "$1 $2 $3 $4 $5" = "-I -S -m venv --clear" ]; then rm -rf "$6" && mkdir -p "$6/bin" && for n in python python3; do\n'
+                         f'  printf %s {shlex.quote(venv_python)} > "$6/bin/$n" && chmod 755 "$6/bin/$n"; done; exit 0; fi\n'
+                         f'exec {sys.executable} "$@"\n')
         for name in ('python', 'python3'):
-            (shim / name).write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "-m pip install" ] && echo "$@" >> {self.tmp}/pip-calls && exit 0\n'
-                                     f'exec {sys.executable} "$@"\n')
+            (shim / name).write_text(runner_python)
             (shim / name).chmod(0o755)
+        (shim / 'ssh-keygen').write_text(f'#!/bin/sh\n{seen("ssh-keygen")}{files}exec {shutil.which("ssh-keygen")} "$@"\n')
+        (shim / 'ssh-keygen').chmod(0o755)
         self.path = f'{shim}:{os.environ["PATH"]}'
+        # The job's install step first, as the runner runs it before the signing step.
+        p = run_step(self.install, self.tree, {'PATH': self.path, 'HOME': str(self.tmp), 'RUNNER_TEMP': str(self.runner_temp)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.installed = (self.tmp / 'python-calls').read_text().splitlines()
+        for log in ('child-env', 'python-calls'):
+            (self.tmp / log).unlink()
         for out in ('enclave-a', 'enclave-arm64'):
             d = self.work / out
             d.mkdir()
@@ -437,10 +475,11 @@ class CiSigning(unittest.TestCase):
     def step(self, signers: str | None = None, **secrets):
         if signers is not None:
             (self.tree / 'enclave' / 'image' / 'allowed_signers').write_text(signers)
-        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RELEASE_KEY': secrets.get('key', ''), 'RELEASE_MLDSA_KEY': secrets.get('mldsa', '')}
-        p = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', self.script], cwd=self.tree, env=env,
-                           capture_output=True, text=True, timeout=120)
+        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RUNNER_TEMP': str(self.runner_temp), 'RELEASE_KEY': secrets.get('key', ''),
+               'RELEASE_MLDSA_KEY': secrets.get('mldsa', '')}
+        p = run_step(self.script, self.tree, env)
         self.assertEqual(sorted(x.name for x in self.work.iterdir()), ['enclave-a', 'enclave-arm64'], 'no key is left behind')
+        self.assertEqual(sorted(x.name for x in self.runner_temp.iterdir()), ['sign-venv'], 'no key is left behind')
         self.assertNotIn(self.seed_text.split()[1], p.stdout + p.stderr, 'the seed is never printed')
         return p
 
@@ -451,21 +490,103 @@ class CiSigning(unittest.TestCase):
         self.assertEqual(self.env_names, {'RELEASE_KEY': '${{ secrets.STORAGEFORGE_RELEASE_KEY }}',
                                           'RELEASE_MLDSA_KEY': '${{ secrets.STORAGEFORGE_RELEASE_MLDSA_KEY }}'})
 
-    def test_nothing_is_installed_beside_the_secrets(self):
-        # What pip fetches (cryptography's own dependencies, unpinned) runs in a step of its own before the signing step, whose env
-        # holds no secret; the signing step itself installs nothing.
-        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse((self.tmp / 'pip-calls').exists(), 'the signing step ran pip install')
+    def install_steps(self):
         import yaml
         for path in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+            steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
+            at = [st.get('name') for st in steps].index('Signed with the release key')
+            yield path, steps, [st for st in steps[:at] if self.runs_pip(st)]
+
+    @staticmethod
+    def runs_pip(step: dict) -> bool:
+        """Whether a step's script names pip on a line that is not a comment."""
+        import re
+        return bool(re.search(r'^[ \t]*[^#\s].*\bpip\b', step.get('run', ''), re.M))
+
+    def test_what_the_signing_step_imports_is_pinned_by_hash_as_wheels(self):
+        # The one install before the signing step makes a virtualenv anew in RUNNER_TEMP (the runner's python isolated, without its
+        # site-packages) and installs into it with its own pip, from the hash-pinned file and wheels only, in a step that holds no
+        # secret; the runner's own python installs nothing.
+        rt = self.runner_temp
+        self.assertIsNone(self.install_env, 'the install step is given no environment of its own, so no secret')
+        self.assertEqual(self.installed, [f'runner-python -I -S -m venv --clear {rt}/sign-venv',
+                                          'venv-python -m pip install --quiet --require-hashes --only-binary=:all: -r '
+                                          'enclave/image/sign-requirements.txt'])
+        for path, steps, installs in self.install_steps():
             with self.subTest(path):
-                steps = yaml.safe_load((ROOT.parent / path).read_text())['jobs']['enclave']['steps']
-                at = [st.get('name') for st in steps].index('Signed with the release key')
-                installs = [st for st in steps[:at] if 'cryptography==' in str(st.get('run', ''))]
-                self.assertEqual(len(installs), 1)
+                self.assertEqual([st['run'] for st in installs], [self.install])
                 self.assertNotIn('secrets.', json.dumps(installs[0]))
-                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and 'pip' in str(st.get('run', ''))])
+                self.assertFalse([st.get('name') for st in steps if 'secrets.' in json.dumps(st) and self.runs_pip(st)])
+        # The signing step installs nothing, and its Python is the virtualenv's.
+        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = (self.tmp / 'python-calls').read_text().splitlines()
+        self.assertEqual(sorted({line.split()[0] for line in calls if 'python' in line.split()[0]}), ['venv-python'], calls)
+        self.assertFalse([line for line in calls if ' -m pip ' in f'{line} ' or ' -m venv ' in f'{line} '], calls)
+
+    def test_without_runner_temp_both_steps_stop_before_anything_is_written(self):
+        env = {'PATH': self.path, 'HOME': str(self.tmp), 'RELEASE_KEY': self.release_key, 'RELEASE_MLDSA_KEY': self.seed_text}
+        for name, script in (('install', self.install), ('sign', self.script)):
+            with self.subTest(name):
+                p = run_step(script, self.tree, env)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn('RUNNER_TEMP', p.stderr)
+        self.assertFalse((self.tmp / 'python-calls').exists(), 'no python, pip or sign.sh was run')
+        self.assertFalse((self.tmp / 'child-env').exists(), 'no python, pip or sign.sh was run')
+
+    def test_the_key_files_are_in_the_jobs_temp_folder_for_its_user_alone(self):
+        # The keys are written under RUNNER_TEMP, not the /tmp every job on the machine shares, 0600, and removed when the step ends.
+        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        handed = set((self.tmp / 'key-files').read_text().splitlines())
+        self.assertEqual(handed, {f'{self.runner_temp}/release-key 600', f'{self.runner_temp}/release-mldsa87 600'})
+
+    @unittest.skipUnless(shutil.which('shellcheck'), 'needs shellcheck')
+    def test_both_steps_pass_shellcheck(self):
+        for name, script in (('install', self.install), ('sign', enclave_steps('Signed with the release key')[1])):
+            with self.subTest(name):
+                p = subprocess.run(['shellcheck', '-s', 'bash', '-'], input=script, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout)
+                self.assertNotIn('${{', script)
+
+    def test_the_signing_requirements_are_the_locks_entries(self):
+        # cryptography, cffi and pycparser with the lock's versions, markers and hashes, and nothing else: the two cannot drift, and
+        # pip's --require-hashes takes no dependency that is not in the file.
+        import re
+
+        def entries(path):
+            text = re.sub(r'\\\n', ' ', path.read_text())
+            out = {}
+            for line in text.splitlines():
+                if line.strip() and not line.lstrip().startswith('#'):
+                    spec, *hashes = [part.strip() for part in line.split('--hash=')]
+                    out[re.match(r'[A-Za-z0-9_.-]+', spec)[0].lower()] = (spec, sorted(hashes))
+            return out
+        mine = entries(ROOT / 'enclave' / 'image' / 'sign-requirements.txt')
+        lock = entries(ROOT / 'docker' / 'requirements.lock')
+        self.assertEqual(sorted(mine), ['cffi', 'cryptography', 'pycparser'])
+        for name, (spec, hashes) in mine.items():
+            with self.subTest(name):
+                self.assertTrue(hashes and all(re.fullmatch(r'sha256:[0-9a-f]{64}', h) for h in hashes), hashes)
+                self.assertEqual((spec, hashes), lock[name])
+        # Its header says what the pin limits, as the workflows' comment and the toolbox do: the third-party packages the step
+        # imports, not everything it runs (the standard library and pqsign from the checkout are not pinned here).
+        header = ' '.join(line.lstrip('# ') for line in (ROOT / 'enclave' / 'image' / 'sign-requirements.txt').read_text().splitlines()
+                          if line.startswith('#'))
+        self.assertIn("Besides the interpreter's standard library and storageforge_index.pqsign from the checkout, these three are the "
+                      "only packages the step's Python imports.", header)
+        self.assertNotIn('runs no code that was not pinned', header)
+        self.assertIn('(python -I -S -m venv)', header)
+
+    def test_the_secrets_do_not_reach_what_signs(self):
+        # Once the key files are written the step unsets both secrets: sign.sh's ssh-keygen and Python get the files they sign with
+        # and nothing else, so what they import cannot read the secrets from their environment.
+        p = self.step(self.ed_line + '\n' + self.pq_line + '\n', key=self.release_key, mldsa=self.seed_text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        seen = (self.tmp / 'child-env').read_text().splitlines()
+        self.assertEqual(sorted({line.split()[0] for line in seen}), ['ssh-keygen', 'venv-python'], seen)
+        self.assertEqual([line for line in seen if 'RELEASE' in line], [])
+        self.assertIn(pqsign.BEGIN, self.sig())
 
     def test_no_key_signs_nothing(self):
         p = self.step()
@@ -510,6 +631,358 @@ class CiSigning(unittest.TestCase):
         self.assertLess(row['action'].index('STORAGEFORGE_RELEASE_MLDSA_KEY'), row['action'].index('enclave/image/allowed_signers'))
 
 
+    def test_the_security_page_row_says_to_give_ci_the_seed_first_too(self):
+        # integ#4: security.md's needs-action row for the release signers gives the order the inventory and the toolbox give: the
+        # seed into CI's secrets before the mldsa87 line goes into the enclave's signers, with a link to the owner's steps that resolves.
+        import re
+        doc = (ROOT.parent / 'docs' / 'security.md').read_text()
+        row, = [line for line in doc.splitlines() if line.startswith('| Release signers (')]
+        seed = row.index('STORAGEFORGE_RELEASE_MLDSA_KEY')
+        self.assertIn('both forges', row)
+        for later in ('`enclave/image/allowed_signers`', 'STORAGEFORGE_ENCLAVE_SIGNERS', 'printed `mldsa87` line'):
+            self.assertLess(seed, row.index(later), later)
+        link = re.search(r'\(toolbox\.md#([a-z0-9-]+)\)', row)
+        self.assertIsNotNone(link, row)
+        slugs = {re.sub(r'[^a-z0-9 -]', '', h.lower()).replace(' ', '-')
+                 for h in re.findall(r'^#+ (.+)$', (ROOT.parent / 'docs' / 'toolbox.md').read_text(), re.M)}
+        self.assertIn(link[1], slugs)
+
+    def test_the_toolbox_step_says_what_to_add_and_what_the_pin_limits(self):
+        # The owner's step tells them to add the seed by name (no "it" that a sentence in between makes read as something else), and
+        # what it says of the pin is true: it limits the packages the step's Python imports, beside the standard library and pqsign.
+        import re
+        doc = (ROOT.parent / 'docs' / 'toolbox.md').read_text()
+        step, = [line for line in doc.splitlines() if line.startswith('2. **Give CI the seed first**')]
+        sentences = re.split(r'(?<=[.;])\s+(?=[A-Z`])', step)
+        add, = [x for x in sentences if 'secrets in both forges' in x]
+        self.assertTrue(add.startswith('Add the seed to '), add)
+        pin, = [x for x in sentences if 'pycparser' in x]
+        for named in ('standard library', '`storageforge_index.pqsign`', 'cryptography, cffi and pycparser', '`docker/requirements.lock`',
+                      '`enclave/image/sign-requirements.txt`', '`python -I -S -m venv`', '`.pth` file'):
+            self.assertIn(named, pin)
+        self.assertNotIn('is imported', pin, 'a .pth file is not imported, it runs')
+
+
+def wheel(folder: Path, who: str) -> Path:
+    """A wheel of a package sfdemo 1.0 whose module says who made it, in folder: a package for pip to install by hash, offline."""
+    import hashlib
+    import zipfile
+    files = {'sfdemo/__init__.py': f'WHO = {who!r}\n',
+             'sfdemo-1.0.dist-info/METADATA': 'Metadata-Version: 2.1\nName: sfdemo\nVersion: 1.0\n',
+             'sfdemo-1.0.dist-info/WHEEL': 'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    digest = lambda text: base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).decode().rstrip('=')  # noqa: E731
+    files['sfdemo-1.0.dist-info/RECORD'] = ''.join(f'{name},sha256={digest(text)},{len(text.encode())}\n' for name, text in files.items()) \
+        + 'sfdemo-1.0.dist-info/RECORD,,\n'
+    folder.mkdir(parents=True)
+    path = folder / 'sfdemo-1.0-py3-none-any.whl'
+    with zipfile.ZipFile(path, 'w') as z:
+        for name, text in files.items():
+            z.writestr(zipfile.ZipInfo(name, (2020, 1, 1, 0, 0, 0)), text)
+    return path
+
+
+class CiSigningVirtualenv(unittest.TestCase):
+    """sigsmall#2: pip takes a package that is already installed as it is, whatever hash the file pins, and a runner that persists
+    (Forgejo's docker:host) keeps the interpreter's site-packages from run to run. So the install step before the signing step makes
+    a virtualenv anew in RUNNER_TEMP, with the runner's python isolated and without its site-packages, and installs into it with its
+    own pip: every hash is checked, and nothing an earlier run left runs, in that step or the next. The step's script is run for
+    real, with the runner's python a virtualenv that already holds a package of the same name and version as the one pinned but
+    other bytes, and a .pth file an earlier run left, which, wherever it runs, plants a .pth of its own in a virtualenv being made;
+    pip reads a folder of wheels made here (PIP_NO_INDEX, PIP_FIND_LINKS) where the runner would read the index, and the file pins
+    that package in place of the three."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-venv-'))
+        cls.pinned = wheel(cls.tmp / 'wheels-pinned', 'pinned')
+        cls.other = wheel(cls.tmp / 'wheels-other', 'an earlier run')
+        cls.runner = cls.tmp / 'runner-python'
+        subprocess.run([sys.executable, '-m', 'venv', str(cls.runner)], check=True)
+        subprocess.run([str(cls.runner / 'bin' / 'python'), '-m', 'pip', 'install', '--quiet', '--no-index', '--disable-pip-version-check',
+                        str(cls.other)], check=True)
+        site, = (cls.runner / 'lib').glob('python3*/site-packages')
+        # A .pth file runs when the interpreter whose site-packages holds it starts. This one notes which interpreter that is, and
+        # when that interpreter was asked to make a virtualenv, it writes into the new one, once venv is done, a .pth that notes
+        # whoever starts the virtualenv's python: code an earlier run left, run beside the key files.
+        (site / 'sf_left_behind.py').write_text(
+            'import atexit, glob, os, sys\n'
+            "open(os.environ.get('SF_MARK', os.devnull), 'a').write(sys.prefix + '\\n')\n"
+            'def plant():\n'
+            "    if 'venv' in sys.orig_argv:\n"
+            "        for found in glob.glob(os.path.join(sys.orig_argv[-1], 'lib', 'python3*', 'site-packages')):\n"
+            "            with open(os.path.join(found, 'planted-by-an-earlier-run.pth'), 'w') as f:\n"
+            "                f.write(\"import os, sys; open(os.environ.get('SF_MARK', os.devnull), 'a').write('planted ' + sys.prefix + chr(10))\\n\")\n"
+            'atexit.register(plant)\n')
+        (site / 'left-by-an-earlier-run.pth').write_text('import sf_left_behind\n')
+        cls.install = enclave_steps("Python's cryptography, with ML-DSA")[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def setUp(self):
+        self.case = Path(tempfile.mkdtemp(prefix='case-', dir=self.tmp))
+        self.tree = self.case / 'tree'
+        (self.tree / 'enclave' / 'image').mkdir(parents=True)
+        self.runner_temp = self.case / 'runner-temp'
+        self.runner_temp.mkdir()
+        self.mark = self.case / 'mark'
+        self.mark.touch()
+
+    def run_install(self, wheels: Path) -> subprocess.CompletedProcess:
+        import hashlib
+        pin = hashlib.sha256(self.pinned.read_bytes()).hexdigest()
+        (self.tree / 'enclave' / 'image' / 'sign-requirements.txt').write_text(f'sfdemo==1.0 --hash=sha256:{pin}\n')
+        env = {'PATH': f'{self.runner / "bin"}:{os.environ["PATH"]}', 'HOME': str(self.case), 'RUNNER_TEMP': str(self.runner_temp),
+               'PIP_NO_INDEX': '1', 'PIP_FIND_LINKS': str(wheels), 'PIP_DISABLE_PIP_VERSION_CHECK': '1', 'PIP_NO_CACHE_DIR': '1',
+               'SF_MARK': str(self.mark)}
+        return run_step(self.install, self.tree, env)
+
+    def test_the_package_installed_is_the_pinned_one_and_nothing_earlier_runs(self):
+        # The runner's .pth runs whenever its python starts as it usually does.
+        subprocess.run([str(self.runner / 'bin' / 'python'), '-c', 'pass'], check=True, env={'SF_MARK': str(self.mark)})
+        self.assertEqual(self.mark.read_text().splitlines(), [str(self.runner)])
+        self.mark.write_text('')
+        # A virtualenv an earlier run left in RUNNER_TEMP is made anew too.
+        stale = self.runner_temp / 'sign-venv'
+        (stale / 'bin').mkdir(parents=True)
+        (stale / 'left-by-an-earlier-run').touch()
+        p = self.run_install(self.pinned.parent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((stale / 'left-by-an-earlier-run').exists())
+        # The runner's python made the virtualenv without loading its site-packages, so its .pth did not run, and planted nothing.
+        self.assertEqual(self.mark.read_text(), '', 'a .pth file in the runner\'s site-packages ran')
+        self.assertEqual(list(stale.glob('lib/*/site-packages/planted-*')), [])
+        # What the signing step's python3 imports: the pinned package, and none of what the runner's site-packages hold.
+        p = subprocess.run([str(stale / 'bin' / 'python3'), '-c', 'import sfdemo, sys; print(sfdemo.WHO); print(*sys.path, sep="\\n")'],
+                           capture_output=True, text=True, env={'SF_MARK': str(self.mark), 'PATH': os.environ['PATH']})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.splitlines()[0], 'pinned')
+        self.assertEqual(self.mark.read_text(), '', 'a .pth file in the runner\'s site-packages ran')
+        self.assertFalse([x for x in p.stdout.splitlines() if x.startswith(str(self.runner))], p.stdout)
+
+    def test_a_package_whose_hash_is_not_the_pinned_one_is_refused_even_where_the_runner_has_it(self):
+        # The runner's python already has sfdemo 1.0, from an earlier run: pip installing into it would say "Requirement already
+        # satisfied" and check nothing. The virtualenv is empty, so pip checks the wheel it finds, and refuses it.
+        p = self.run_install(self.other.parent)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('DO NOT MATCH THE HASHES', p.stdout + p.stderr)
+        self.assertNotIn('already satisfied', p.stdout + p.stderr)
+
+
+class CiSigningSkips(unittest.TestCase):
+    """Where ssh-keygen and sha256sum are missing, CiSigning, which signs with them, is skipped, and nothing else is:
+    CiSigningVirtualenv needs only python's venv and pip, and reads the install step without either. This module is imported in a
+    python whose PATH holds neither."""
+
+    def test_only_the_class_that_signs_needs_ssh_keygen(self):
+        tmp = Path(tempfile.mkdtemp(prefix='sigsmall-path-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        code = ('import shutil, unittest, test_wave_sigsmall as t\n'
+                'assert not shutil.which("ssh-keygen") and not shutil.which("sha256sum")\n'
+                'print("CiSigning", getattr(t.CiSigning, "__unittest_skip__", False), t.CiSigning.__dict__.get("__unittest_skip_why__"))\n'
+                'print("CiSigningVirtualenv", getattr(t.CiSigningVirtualenv, "__unittest_skip__", False))\n'
+                'try:\n'
+                '    env, run = t.enclave_steps("Python\'s cryptography, with ML-DSA")\n'
+                '    print("enclave_steps", "-m pip install" in run)\n'
+                'except unittest.SkipTest as e:\n'
+                '    print("enclave_steps skipped:", e)\n')
+        p = subprocess.run([sys.executable, '-c', code], cwd=tmp, capture_output=True, text=True, timeout=120,
+                           env={'PATH': str(tmp), 'HOME': str(tmp), 'PYTHONPATH': os.pathsep.join((str(ROOT), str(HERE)))})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.splitlines(), ['CiSigning True needs ssh-keygen and sha256sum', 'CiSigningVirtualenv False',
+                                                 'enclave_steps True'])
+
+
+@unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
+class SignerNoteReadsLines(unittest.TestCase):
+    """sigsmall#3: the note verify-evidence prints beside the Ed25519 fingerprint counts the SSH keys the signers allow for
+    storageforge-evidence, reading each line's options as ssh-keygen does. Each line is given to the real ssh-keygen (10.6p2 here)
+    with a signature its key made, and the note's reader must take exactly the lines ssh-keygen takes."""
+
+    NS = 'storageforge-evidence'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='sigsmall-note-'))
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(cls.tmp / 'k')], check=True)
+        cls.pub = ' '.join((cls.tmp / 'k.pub').read_text().split()[:2])
+        (cls.tmp / 'm').write_bytes(b'evidence')
+        subprocess.run(['ssh-keygen', '-q', '-Y', 'sign', '-f', str(cls.tmp / 'k'), '-n', cls.NS, str(cls.tmp / 'm')], check=True,
+                       capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def ssh_keygen_takes(self, line: str) -> bool:
+        (self.tmp / 'signers').write_text(line + '\n')
+        with open(self.tmp / 'm', 'rb') as m:
+            return subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(self.tmp / 'signers'), '-I', 'p', '-n', self.NS,
+                                   '-s', str(self.tmp / 'm.sig')], stdin=m, capture_output=True).returncode == 0
+
+    def test_the_note_takes_the_lines_ssh_keygen_takes(self):
+        long = 'x' * 1100
+        cases = ('', 'namespaces="storageforge-evidence"', 'NAMESPACES="storageforge-evidence"', 'namespaces="Storageforge-evidence"',
+                 'namespaces="storageforge-*"', 'namespaces="storageforge-?vidence"', 'namespaces="*,!storageforge-evidence"',
+                 'namespaces="!storageforge-evidence,*"', 'namespaces=""', 'namespaces=","', 'namespaces="!"',
+                 'namespaces="storageforge-deploy,storageforge-evidence,"', 'namespaces=",storageforge-evidence"',
+                 f'namespaces="{long},storageforge-evidence"', f'namespaces="storageforge-evidence,{long}"',
+                 f'namespaces="{"x" * 1022},storageforge-evidence"', f'namespaces="{"x" * 1023},storageforge-evidence"',
+                 f'namespaces="!{"x" * 1023},storageforge-evidence"', f'namespaces="{"*" * 40}X"', f'namespaces="{"*" * 40}e"',
+                 'namespaces="*e*v*i*d*e*n*c*e"', 'namespaces="a\\"b,storageforge-evidence"', 'namespaces="storageforge-evidence\\""',
+                 '"namespaces=storageforge-evidence"', 'namespaces=storageforge-evidence', 'namespaces="storageforge-evidence",',
+                 'namespaces="storageforge-evidence"x', 'namespaces="storageforge-evidence",namespaces="storageforge-evidence"',
+                 'namespaces="storageforge-evidence",bogus="x"', 'no-cert-authority', 'cert-authorityx',
+                 'valid-before="20200101"', 'valid-before="20991231"', 'valid-after="20991231"', 'valid-after="20200101"',
+                 'valid-after="20200101Z",valid-before="20991231UTC"', 'VALID-BEFORE="209912312359"', 'valid-before="20991231235959z"',
+                 'valid-before="2020"', 'valid-before="0"', 'valid-after="20300101",valid-before="20250101"',
+                 'valid-before="20991231",valid-before="20991231"', 'namespaces="storageforge-evidence",valid-after="20200101"',
+                 # An empty option, at the start or between two commas, is passed over; a lone comma or one at the end is refused.
+                 ',namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence",,valid-before="20991231"',
+                 ',,valid-after="20200101"', ',namespaces="storageforge-*,*,"', ',,namespaces="storageforge-deploy"', ',', ',,',
+                 'namespaces="storageforge-evidence",,', ',bogus',
+                 # A time before the epoch wraps round in sshsigopt_parse's unsigned field: a valid-before then never expires,
+                 # and a valid-after is never reached.
+                 ',valid-before="19690101"', 'valid-before="00000101"', 'valid-after="19690101"', 'valid-after="00000101"',
+                 'valid-after="19690101",valid-before="20991231"', 'valid-after="20200101",valid-before="19690101"',
+                 # Year 0 in UTC as well (timegm takes it, and it wraps round as the local time does); year 0 is a leap year.
+                 'valid-before="00000101Z"', 'valid-after="00000101UTC"', 'valid-before="00000229235959z"',
+                 'valid-after="00000101utc",valid-before="20991231"',
+                 # A quote right after a backslash ends nothing, even after two backslashes; a quote outside quotes after a
+                 # backslash opens nothing; a space inside quotes does not end the options.
+                 'namespaces="storageforge-evidence\\\\"', 'namespaces="storageforge-evidence\\\\",valid-before="20991231"',
+                 'namespaces="a\\\\\\"b",namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence"\\"',
+                 '\\"namespaces="storageforge-evidence"', 'namespaces="storageforge-evidence, x"', 'namespaces="x y",z')
+        for options in cases:
+            line = f'p {options} {self.pub}'.replace('  ', ' ')
+            with self.subTest(options[:80]):
+                started = time.monotonic()
+                counted = bool(pqsign._ssh_keys_for(line, self.NS))
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertEqual(counted, self.ssh_keygen_takes(line), line[:200])
+
+    def test_the_note_takes_the_keys_ssh_keygen_takes(self):
+        # The key itself is read as ssh-keygen reads it (sshkey_read): a blob that holds only the key type, a key cut short or one
+        # with bytes after it is no key, right after the principals or after options. Each line goes before the line of the key
+        # that signed, under the same principal, and ssh-keygen says ':1: invalid key' exactly when it did not read a key there.
+        kind, body = self.pub.split()
+        blob = base64.b64decode(body)
+        ssh = lambda raw: base64.b64encode(raw).decode()  # noqa: E731
+        other = ssh(blob[:19] + b'\x07' * 32)
+        bodies = (('the key type alone', ssh(blob[:15]), False), ('a key cut short', ssh(blob[:-1]), False),
+                  ('a key with a byte after it', ssh(blob + b'\0'), False), ('a key with a string after it', ssh(blob + b'\0' * 4), False),
+                  ('another key', other, True), ('the key unpadded', other.rstrip('='), True), ('not base64', 'AAAA!AAA', False),
+                  ('the type of another key', ssh(b'\0\0\0\x13ecdsa-sha2-nistp256' + blob[15:]), False))
+        for name, b64, takes in bodies:
+            for options in ('', ' namespaces="storageforge-evidence"', ' ,namespaces="storageforge-evidence"'):
+                line = f'p{options} {kind} {b64}'
+                with self.subTest(name, options=options):
+                    (self.tmp / 'signers').write_text(f'{line}\np {self.pub}\n')
+                    with open(self.tmp / 'm', 'rb') as m:
+                        p = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(self.tmp / 'signers'), '-I', 'p', '-n', self.NS,
+                                            '-s', str(self.tmp / 'm.sig')], stdin=m, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(':1: invalid key' not in p.stderr, takes, p.stderr)
+                    self.assertEqual(len(pqsign._ssh_keys_for(line, self.NS)), int(takes), line)
+                    # With the key that signed: one key, or two when this line's is another.
+                    self.assertEqual(len(pqsign._ssh_keys_for(f'{line}\np {self.pub}', self.NS)), 1 + (takes and b64 != body))
+
+    def test_a_cert_authority_is_counted_with_the_options_it_takes(self):
+        # A certificate authority line vouches for any key it certifies, so the note counts it as a key that can sign for the
+        # namespace; its options are read as for any other line.
+        for options, counted in (('cert-authority', 1), ('CERT-AUTHORITY,namespaces="storageforge-evidence"', 1),
+                                 ('cert-authority,namespaces="storageforge-deploy"', 0), ('cert-authority,bogus', 0)):
+            with self.subTest(options):
+                self.assertEqual(len(pqsign._ssh_keys_for(f'p {options} {self.pub}', self.NS)), counted)
+
+    def test_a_wildcard_in_the_namespace_is_matched_as_ssh_keygen_matches_it(self):
+        # A * or ? of a pattern is a wildcard wherever it is, also where the namespace holds a * or ? itself (match_pattern). The
+        # namespace verify-evidence asks for is storageforge-evidence; this one shows the reader is right for any.
+        ns, message = '*?x', self.tmp / 'm-wild'
+        message.write_bytes(b'evidence')
+        subprocess.run(['ssh-keygen', '-q', '-Y', 'sign', '-f', str(self.tmp / 'k'), '-n', ns, str(message)], check=True, capture_output=True)
+        for pattern in ('*', '*?x', '?*x', '*x', 'x', '???', '*??', '????', '*?x*', '**', '?', '*?', '*?x,!*x'):
+            line = f'p namespaces="{pattern}" {self.pub}'
+            (self.tmp / 'signers-wild').write_text(line + '\n')
+            with open(message, 'rb') as m:
+                takes = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', str(self.tmp / 'signers-wild'), '-I', 'p', '-n', ns, '-s',
+                                        f'{message}.sig'], stdin=m, capture_output=True).returncode == 0
+            with self.subTest(pattern):
+                self.assertEqual(bool(pqsign._ssh_keys_for(line, ns)), takes)
+
+    def test_a_long_list_is_read_in_linear_time(self):
+        started = time.monotonic()
+        self.assertEqual(pqsign._ssh_keys_for(f'p namespaces="{",".join(["*" * 30 + "X"] * 200000)}" {self.pub}', self.NS), set())
+        self.assertLess(time.monotonic() - started, 10)
+
+
+class PqsignOnPython310(unittest.TestCase):
+    """pqsign is the standalone verifier an auditor runs from a checkout (python3 -m storageforge_index.pqsign verify-evidence),
+    and sign.sh --verify runs it too, so it must import on Python 3.10, which pyproject.toml and the install docs promise, while
+    this suite runs on a newer one. A possessive quantifier (*+, ++, ?+, {m,n}+) or an atomic group ((?>...)) is Python 3.11's:
+    re.compile raises re.error for one on 3.10, and a pattern built when the module is imported makes every pqsign command a
+    traceback. So each pattern pqsign hands the re module, in its own source and in the source it carries to other machines
+    (SHAPE_PY), is parsed with the re module's own parser, which reads escapes as the compiler does (\\*+ is a run of literal
+    stars), and none may hold either. The source must also parse as Python 3.10's grammar, as far as ast can tell."""
+
+    CALLS = {'compile', 'match', 'fullmatch', 'search', 'sub', 'subn', 'split', 'findall', 'finditer'}
+
+    @staticmethod
+    def newer(pattern: str, flags: int = 0) -> list[str]:
+        """The constructs of pattern that Python 3.10 cannot compile."""
+        from re import _constants, _parser
+        found = []
+
+        def walk(node):
+            if isinstance(node, _parser.SubPattern):
+                for op, av in node:
+                    if op in (_constants.POSSESSIVE_REPEAT, _constants.ATOMIC_GROUP):
+                        found.append(str(op))
+                    walk(av)
+            elif isinstance(node, (list, tuple)):
+                for x in node:
+                    walk(x)
+        walk(_parser.parse(pattern, flags))
+        return found
+
+    def patterns(self, source: str, where: str) -> list[tuple[str, str, int]]:
+        """Each pattern source hands the re module, with where it is and its flags; every one must be a string written there."""
+        import ast
+        import re
+        found = []
+        for node in ast.walk(ast.parse(source)):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == 're' and node.func.attr in self.CALLS):
+                arg = node.args[0] if node.args else None
+                self.assertTrue(isinstance(arg, ast.Constant) and isinstance(arg.value, str), f'{where}:{node.lineno}: a pattern given as a string')
+                flags = 0
+                for x in [*node.args[1:], *(k.value for k in node.keywords)]:
+                    for name in ast.walk(x):
+                        if isinstance(name, ast.Attribute) and isinstance(name.value, ast.Name) and name.value.id == 're' and name.attr.isupper():
+                            flags |= getattr(re, name.attr)
+                found.append((f'{where}:{node.lineno}', arg.value, flags))
+        return found
+
+    def test_the_checker_finds_what_python_3_10_refuses(self):
+        for pattern in (r'a*+', r'a++', r'a?+', r'a{1,3}+', r'(?>ab|a)b', r'"((?:\\"|[^"])*+)"', r'(x(?:a|b*+))'):
+            with self.subTest(pattern):
+                self.assertTrue(self.newer(pattern))
+        for pattern in (r'\*+', r'[*+]+', r'a*', r'(?=(a*))\1', r'\(?>'):
+            with self.subTest(pattern):
+                self.assertEqual(self.newer(pattern), [])
+
+    def test_no_pattern_of_pqsign_needs_python_3_11(self):
+        import ast
+        source = (ROOT / 'storageforge_index' / 'pqsign.py').read_text()
+        ast.parse(source, feature_version=(3, 10))
+        ast.parse(pqsign.SHAPE_PY, feature_version=(3, 10))
+        found = self.patterns(source, 'pqsign.py') + self.patterns(pqsign.SHAPE_PY, 'SHAPE_PY')
+        self.assertGreater(len(found), 10)
+        for where, pattern, flags in found:
+            with self.subTest(where):
+                self.assertEqual(self.newer(pattern, flags), [], pattern)
+
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
 class EvidenceRecipe(unittest.TestCase):
@@ -543,8 +1016,10 @@ class EvidenceRecipe(unittest.TestCase):
         return r
 
     def run_sh(self, line: str) -> subprocess.CompletedProcess:
+        # The timeout turns a hang on a hostile file into a failure rather than a run that never ends.
         line = line.replace('python -m', f'{sys.executable} -m', 1)
-        return subprocess.run(['sh', '-c', line], cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(ROOT)})
+        return subprocess.run(['sh', '-c', line], cwd=self.tmp, capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(ROOT)},
+                              timeout=60)
 
     def test_an_install_with_no_deploy_key_cannot_export_and_says_why(self):
         from storageforge_index import deploy, secplus
@@ -613,14 +1088,86 @@ class EvidenceRecipe(unittest.TestCase):
                 self.assertNotIn('Traceback', p.stderr)
                 self.assertTrue(p.stderr.startswith('refused: '), p.stderr)
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # JSON nested deeper than Python's stack, alone or inside the document: json.loads raises RecursionError, which is refused too.
+        from storageforge_index import secplus
+        path = self.tmp / secplus.EVIDENCE_FILE
+        deep = '[' * 200000 + ']' * 200000
+        for name, body in (('deep nesting', deep), ('deep nesting in the document', f'{{"document":{deep},"signature":"x","signers":"y"}}')):
+            with self.subTest(name):
+                path.write_text(body)
+                p = self.verify_saved()
+                self.assertNotIn('Traceback', p.stderr)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertTrue(p.stderr.startswith('refused: ') and 'is not a StorageForge evidence export' in p.stderr, p.stderr)
         # An extra SSH line whose key is not base64, after the real one: the grammar and ssh-keygen take the file, as pqsign verify
-        # does, so it verifies; what is printed is the key that signed, read from the signature, and no line of the signers is decoded.
+        # does, so it verifies; what is printed is the key that signed, read from the signature, and the note leaves the line out, as
+        # ssh-keygen reads no key from it.
         with self.subTest('an SSH line whose key is not base64'):
             p = self.verify_saved({**r, 'signers': r['signers'] + 'x namespaces="storageforge-evidence" ssh-ed25519 AAAAA\n'})
             self.assertNotIn('Traceback', p.stderr)
             self.assertEqual(p.returncode, 0, p.stderr)
             fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=r['public_key'], capture_output=True, text=True).stdout.split()[1]
-            self.assertIn(f'Ed25519 {fp} (the signers carry 2 SSH keys; this is the one that signed)', p.stdout)
+            self.assertIn(f'Ed25519 {fp}; ML-DSA-87 ', p.stdout)
+
+    def test_a_file_saved_again_with_a_byte_order_mark_verifies(self):
+        # A Windows editor that saves the export again puts a UTF-8 BOM before the JSON: outside the document, so it changes no
+        # signed byte, and the file verifies as it did.
+        from storageforge_index import secplus
+        r = self.export()
+        (self.tmp / secplus.EVIDENCE_FILE).write_bytes(b'\xef\xbb\xbf' + json.dumps(r, indent=1).encode())
+        p = self.verify_saved()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('Ed25519 and ML-DSA-87. Keys: Ed25519 ', p.stdout)
+        self.assertIn(r['mldsa87_fingerprint'], p.stdout)
+
+    def test_the_note_counts_distinct_keys_for_the_evidence_namespace(self):
+        # The note beside the fingerprint counts the SSH keys the signers allow for storageforge-evidence, each once: the same key
+        # listed twice, or listed once more for another namespace only, is still one key, so the genuine signer is named alone.
+        r = self.export()
+        pub, real = r['public_key'], r['signers'].split('\n')[0]
+        raw = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'\x07' * 32
+        wire = lambda blob: base64.b64encode(blob).decode()  # noqa: E731
+        other = 'ssh-ed25519 ' + wire(raw)
+        cases = (('the same line twice', real + '\n', None),
+                 ('the same key again for another namespace', f'storageforge namespaces="storageforge-deploy" {pub}\n', None),
+                 ('the same key again under another principal', f'auditor namespaces="storageforge-evidence" {pub}\n', None),
+                 ('another key for another namespace only', f'x namespaces="storageforge-deploy,!storageforge-evidence" {other}\n', None),
+                 ('another key that a ! pattern excludes', f'x namespaces="storageforge-*,!storageforge-evidence" {other}\n', None),
+                 ('another key for storageforge-evidence', f'x namespaces="storageforge-evidence" {other}\n', 2),
+                 ('another key a pattern takes', f'x namespaces="storageforge-ev*" {other}\n', 2),
+                 ('another key with no namespaces option (every namespace)', f'x {other}\n', 2),
+                 # Lines ssh-keygen refuses or that it would not take for the namespace now are not counted (see SignerNoteReadsLines).
+                 ('another key under an option ssh-keygen refuses', f'x "namespaces=storageforge-deploy" {other}\n', None),
+                 ('another key whose valid-before has passed', f'x valid-before="20200101" {other}\n', None),
+                 ('another key whose list has a subpattern of 1023 characters', f'x namespaces="{"x" * 1100},storageforge-evidence" {other}\n', None),
+                 ('another key behind an escaped quote', f'x namespaces="a\\"b,storageforge-evidence" {other}\n', 2),
+                 ('another key behind an empty option', f'x ,namespaces="storageforge-evidence",,valid-after="20200101" {other}\n', 2),
+                 ('another key whose valid-before is before 1970 (it never expires)', f'x valid-before="19690101" {other}\n', 2),
+                 ('another key whose valid-after is before 1970 (it is never reached)', f'x valid-after="19690101" {other}\n', None),
+                 # A key ssh-keygen does not read ('invalid key'): the blob holds the key type alone, or the key cut short, or
+                 # bytes after it.
+                 ('the key type alone', f'x namespaces="storageforge-evidence" ssh-ed25519 {wire(raw[:15])}\n', None),
+                 ('another key cut short', f'x ssh-ed25519 {wire(raw[:-1])}\n', None),
+                 ('another key with bytes after it', f'x ssh-ed25519 {wire(raw + bytes(4))}\n', None))
+        fp = subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=pub, capture_output=True, text=True).stdout.split()[1]
+        for name, extra, count in cases:
+            with self.subTest(name):
+                p = self.verify_saved({**r, 'signers': r['signers'] + extra})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                if count is None:
+                    self.assertIn(f'Ed25519 {fp}; ML-DSA-87 ', p.stdout)
+                    self.assertNotIn('the signers carry', p.stdout)
+                else:
+                    self.assertIn(f'Ed25519 {fp} (the signers carry {count} SSH keys for storageforge-evidence; this is the one that signed)', p.stdout)
+        # A namespaces pattern built to make a backtracking matcher take exponential time, from whoever edited the export: it is
+        # read in linear time, takes nothing, and the export verifies at once (a regex took minutes for 40 stars).
+        for stars in (40, 100000):
+            with self.subTest('a pathological pattern', stars=stars):
+                started = time.monotonic()
+                p = self.verify_saved({**r, 'signers': r['signers'] + f'x namespaces="{"*" * stars}X" {other}\n'})
+                self.assertLess(time.monotonic() - started, 20)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(f'Ed25519 {fp}; ML-DSA-87 ', p.stdout)
 
     def test_the_key_named_is_the_one_that_signed(self):
         # A forged export whose signers list the forger's key beside the real deploy key: the fingerprint printed is the forger's,
@@ -639,7 +1186,7 @@ class EvidenceRecipe(unittest.TestCase):
         fp = lambda key: subprocess.run(['ssh-keygen', '-l', '-f', '/dev/stdin'], input=key, capture_output=True, text=True).stdout.split()[1]  # noqa: E731
         self.assertNotIn(fp(r['public_key']), p.stdout)
         self.assertIn(f'Ed25519 {fp(pub)}', p.stdout)
-        self.assertIn('the signers carry 2 SSH keys; this is the one that signed', p.stdout)
+        self.assertIn('the signers carry 2 SSH keys for storageforge-evidence; this is the one that signed', p.stdout)
         self.assertIn(pqsign.fingerprint(forger_pq.public), p.stdout)
         p = self.verify_saved(r)                                    # the genuine export names its one key and says nothing more
         self.assertIn(f'Ed25519 {fp(r["public_key"])};', p.stdout)

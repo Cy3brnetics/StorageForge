@@ -356,6 +356,8 @@ uv pip compile pyproject.toml docker/build-requirements.in --universal --python-
 uv pip compile pyproject.toml docker/build-requirements.in --extra postgres --universal --python-version 3.14 --generate-hashes --no-header --exclude-newer "$(date -d '14 days ago' +%F)" -o docker/requirements-postgres.lock
 ```
 
+Then copy the `cffi`, `cryptography` and `pycparser` entries of `docker/requirements.lock`, hashes and all, into `enclave/image/sign-requirements.txt`, what CI's enclave signing step installs; a test fails while the two differ.
+
 The ssh client is built from source in the Dockerfile's `openssh` stage, so vulnerability scanners cannot see its version. Check the [OpenSSH release notes](https://www.openssh.com/releasenotes.html) when you update. To move to a new release, verify the tarball's signature against the OpenSSH release key, then change `OPENSSH_VERSION` and the `--checksum` hash together.
 
 nmap is built from source the same way, in the `nmap` stage, because Wolfi's free repository stops at 7.94. Check the [nmap changelog](https://nmap.org/changelog.html) when you update. To move to a new release, verify `nmap-<version>.tar.bz2.asc` from [nmap.org/dist/sigs](https://nmap.org/dist/sigs/) against the Nmap Project Signing Key (`436D 66AB 9A79 8425 FDA0 E3F8 01AF 9F03 6B93 55D0`), then change `NMAP_VERSION` and the `--checksum` hash together.

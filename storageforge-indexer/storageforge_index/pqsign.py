@@ -817,6 +817,246 @@ def _sshsig_key(text: str) -> tuple[str, str]:
     return kind.decode('ascii', 'replace'), 'SHA256:' + base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip('=')
 
 
+def _glob(s: str, p: str) -> bool:
+    """Whether s matches the pattern p (* any run of characters, ? any one), as OpenSSH's match_pattern decides, in time linear in
+    len(s) * len(p): on a mismatch only the last * is moved on. A backtracking matcher (a regex, or match_pattern itself) retries
+    every earlier * as well, which takes exponential time on a pattern of many * that never matches, and the patterns come from
+    whoever edited the file. A * or ? of the pattern is always a wildcard, as for match_pattern, even where s holds the same
+    character there."""
+    if '*' not in p and '?' not in p:
+        return s == p
+    p = re.sub(r'\*+', '*', p)
+    i = j = 0
+    star = mark = -1
+    while i < len(s):
+        if j < len(p) and p[j] == '*':
+            star, mark, j = j, i, j + 1
+        elif j < len(p) and p[j] in ('?', s[i]):
+            i, j = i + 1, j + 1
+        elif star >= 0:
+            mark += 1
+            i, j = mark, star + 1
+        else:
+            return False
+    return p[j:] in ('', '*')
+
+
+def _namespace_allowed(patterns: str, namespace: str) -> bool:
+    """Whether an allowed-signers namespaces="..." list takes namespace, as ssh-keygen reads it (match_pattern_list): comma-separated
+    patterns with * and ?, case-sensitive, read in order, where a pattern after ! that matches excludes it whatever else matches,
+    and a pattern of 1023 characters or more (its ! not counted) makes the whole list take nothing from there on."""
+    found = False
+    for pattern in patterns.split(','):
+        negated = pattern.startswith('!')
+        pattern = pattern[1:] if negated else pattern
+        if len(pattern) >= 1023:
+            return False
+        if _glob(namespace, pattern):
+            if negated:
+                return False
+            found = True
+    return found
+
+
+def _ssh_quote_end(s: str, at: int) -> int:
+    """Where the quoted run that opens with the quote at s[at] ends: the index of the first quote after it with no backslash right
+    before it, or -1 when none does. OpenSSH's opt_dequote and sshkey_advance_past_options read a backslash then a quote as a quote
+    that ends nothing, and a backslash before anything else as itself, so a quote right after a backslash never ends the run, even
+    after two backslashes; and they never go back to end it at a quote they have read past. Each quote is looked at once, so this
+    takes time linear in the length of s whatever it holds. (Plain loops rather than a regex: a possessive quantifier, which a regex
+    would need to be linear here, is Python 3.11's, and pqsign runs on 3.10.)"""
+    end = s.find('"', at + 1)
+    while end > 0 and s[end - 1] == '\\':
+        end = s.find('"', end + 1)
+    return end
+
+
+# The characters that can end or change the options word of an allowed-signers line, outside quotes.
+_SSH_OPTIONS_STOP = re.compile(r'[ \t"]')
+
+
+def _ssh_options_end(s: str) -> int | None:
+    """Where the options word at the start of s ends, as OpenSSH's sshkey_advance_past_options skips it: at the first space or tab
+    outside quotes, or the end of s; a backslash then a quote neither opens nor ends a quoted run. None when a quote is left open,
+    which sshkey_advance_past_options refuses. Linear in the length of s, as _ssh_quote_end is."""
+    at = 0
+    while True:
+        m = _SSH_OPTIONS_STOP.search(s, at)
+        if m is None:
+            return len(s)
+        at = m.start()
+        if m[0] != '"':
+            return at
+        if at and s[at - 1] == '\\':
+            at += 1
+            continue
+        at = _ssh_quote_end(s, at)
+        if at < 0:
+            return None
+        at += 1
+
+
+# The fields of a valid-after or valid-before time (YYYYMMDD[HHMM[SS]]) with the ranges glibc's strptime takes for each.
+_SSH_TIME_FIELDS = ((0, 4, 0, 9999), (4, 2, 1, 12), (6, 2, 1, 31), (8, 2, 0, 23), (10, 2, 0, 59), (12, 2, 0, 61))
+
+
+def _ssh_time(value: str) -> int | None:
+    """A valid-after or valid-before time as seconds since the epoch, read as OpenSSH's parse_absolute_time reads it: YYYYMMDD,
+    YYYYMMDDHHMM or YYYYMMDDHHMMSS in local time, or in UTC with a Z or UTC suffix (any case); None for what it refuses (the epoch
+    itself included, as sshsigopt_parse refuses a time of 0). A time before the epoch is kept as sshsigopt_parse keeps it, in an
+    unsigned 64-bit field, where it wraps round to a time far in the future: a valid-before before 1970 never expires, and a
+    valid-after before 1970 is never reached."""
+    import time
+    s, utc = value, False
+    if len(s) > 1 and s[-1:].lower() == 'z':
+        s, utc = s[:-1], True
+    elif len(s) > 3 and s[-3:].lower() == 'utc':
+        s, utc = s[:-3], True
+    if len(s) not in (8, 12, 14):
+        return None
+    fields = []
+    for at, n, low, high in _SSH_TIME_FIELDS[:{8: 3, 12: 5, 14: 6}[len(s)]]:
+        m = re.fullmatch(r'[ \t\n\v\f\r]*([0-9]+)', s[at:at + n])           # strptime skips white space before a number
+        if m is None or not low <= int(m[1]) <= high:
+            return None
+        fields.append(int(m[1]))
+    year, month, day, hour, minute, second = (*fields, *[0] * (6 - len(fields)))
+    if utc:
+        # timegm, worked out here rather than with calendar.timegm, whose datetime arithmetic refuses year 0, which glibc's takes.
+        t = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    else:
+        try:
+            t = int(time.mktime((year, month, day, hour, minute, second, 0, 0, 0)))    # tm_isdst 0, as the struct tm is zeroed
+        except (OverflowError, ValueError):
+            return None
+    return t % 2 ** 64 if t else None
+
+
+def _days_from_civil(year: int, month: int, day: int) -> int:
+    """The days from 1970-01-01 to a date of the proleptic Gregorian calendar, for any year, as timegm counts them: a day past the end
+    of its month runs on into the next (31 February is 2 or 3 March), as glibc's strptime takes 1-31 for every month."""
+    year -= month <= 2                                     # a year counted from March, so the leap day comes last
+    era, year_of_era = divmod(year, 400)
+    day_of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+
+
+def _ssh_options(options: str) -> tuple[str | None, int, int] | None:
+    """The namespaces list (None when there is none), valid-after and valid-before (0 when absent) of an allowed-signers options
+    word, read as OpenSSH's sshsigopt_parse reads it, or None for a word it refuses: an option other than cert-authority (a flag),
+    namespaces, valid-after and valid-before (names in any case, values quoted), one given twice, anything but a comma between two,
+    a comma at the end, a time it cannot read, or a valid-before not after the valid-after. An empty option (a comma at the start,
+    or two together) is passed over, as sshsigopt_parse passes over it."""
+    namespaces, times = None, {'valid-after': 0, 'valid-before': 0}
+    lower, at = options.lower(), 0
+    while at < len(options):
+        if lower.startswith('cert-authority', at):
+            at += len('cert-authority')
+        else:
+            name = next((n for n in ('namespaces', 'valid-after', 'valid-before') if lower.startswith(n + '=', at)), None)
+            if name:
+                # The value, as opt_dequote reads it: quoted, where \" is a quote and ends nothing.
+                at += len(name) + 1
+                end = _ssh_quote_end(options, at) if options.startswith('"', at) else -1
+                if end < 0:
+                    return None
+                value, at = options[at + 1:end].replace('\\"', '"'), end + 1
+                if name == 'namespaces':
+                    if namespaces is not None:
+                        return None
+                    namespaces = value
+                else:
+                    if times[name] or (t := _ssh_time(value)) is None:
+                        return None
+                    times[name] = t
+            # No option here: only a comma may follow (an empty option), as anything else is an unknown option.
+        if at == len(options):
+            break
+        if options[at] != ',' or at + 1 == len(options):
+            return None
+        at += 1
+    after, before = times['valid-after'], times['valid-before']
+    if after and before and before <= after:
+        return None
+    return namespaces, after, before
+
+
+def _ssh_key(text: str) -> tuple[str, str] | None:
+    """The two words at the start of text that sshkey_read would read as a key (its type, then its base64, each up to a space or
+    tab), or None when there are not two. Whether they are a key is for ssh-keygen to say (_ssh_fingerprints)."""
+    m = re.match(r'([^ \t]+)[ \t]+([^ \t]+)', text)
+    return None if m is None else (m[1], m[2])
+
+
+def _ssh_line(line: str) -> tuple[tuple[str, str] | None, str | None, tuple[str, str] | None] | None:
+    """One allowed-signers line split as ssh-keygen splits it (parse_principals_key_and_options), or None for a line it skips or
+    refuses whatever the words are: the words read as a key right after the principals; and, for when they are not a key, the
+    options word there and the words read as a key after it (None when there is no such options word, as with an unclosed quote,
+    or no key after it). The line ends at a NUL, as for ssh-keygen, which reads it as a C string."""
+    s = line.split('\0', 1)[0].lstrip(' \t\r\n')
+    if not s or s.startswith('#'):
+        return None
+    # The principals: up to a space or tab, or a run quoted from a quote before any (strdelimw).
+    m = re.search(r'[ \t\r\n"]', s)
+    if m is None:
+        return None
+    end = s.find('"', m.start() + 1) if m[0] == '"' else m.start()
+    if end < 0:
+        return None
+    rest = s[end + 1:].lstrip(' \t\r\n')
+    # If the words there are no key, options first, then the key.
+    end = _ssh_options_end(rest)
+    after = _ssh_key(rest[end:].lstrip(' \t')) if end is not None and rest[end:end + 1] in (' ', '\t') else None
+    return _ssh_key(rest), (rest[:end] if after else None), after
+
+
+def _ssh_fingerprints(keys) -> dict[tuple[str, str], str]:
+    """The SHA256 fingerprint (that of the plain key, for a certificate) of each of keys (pairs of words, as _ssh_key gives) that
+    ssh-keygen reads as a key, from one run of ssh-keygen -l. It reads each with sshkey_read, the function that reads the key of an
+    allowed-signers line, so it decides as -Y verify does: the whole structure of the key for its type with nothing left over, an
+    RSA key's size, an elliptic curve point, a certificate's signature. Each key goes on its own line with a comment naming it, the
+    comment being what ssh-keygen prints beside the fingerprint; a key it refuses prints nothing, and if ssh-keygen cannot be run,
+    no key has a fingerprint."""
+    keys = list(keys)
+    if not keys:
+        return {}
+    text = ''.join(f'{kind} {body} sfkey{i}\n' for i, (kind, body) in enumerate(keys))
+    try:
+        out = subprocess.run(['ssh-keygen', '-l', '-E', 'sha256', '-f', '-'], input=text.encode('utf-8', 'surrogatepass'),
+                             capture_output=True, timeout=120).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return {keys[int(m[2])]: m[1] for m in re.finditer(r'^[0-9]+ (SHA256:[A-Za-z0-9+/]+) sfkey([0-9]+) \(', out, re.M)
+            if int(m[2]) < len(keys)}
+
+
+def _ssh_keys_for(ssh: str, namespace: str, now: float | None = None) -> set[str]:
+    """The fingerprints of the distinct SSH keys the SSH lines of a signers file allow for namespace at now, line by line as
+    ssh-keygen reads them: a line whose key it refuses, or with an option it refuses (an unknown option, an unclosed quote, a bad
+    time), allows nothing; one with no namespaces option allows every namespace; and one outside its valid-after and valid-before
+    allows nothing. A cert-authority line counts as its key, which vouches for the keys it certifies. A key listed twice, or listed
+    again for another namespace only, is one key or none."""
+    import time
+    now = time.time() if now is None else now
+    lines = [parsed for parsed in map(_ssh_line, ssh.split('\n')) if parsed]
+    known = _ssh_fingerprints(dict.fromkeys(key for parsed in lines for key in (parsed[0], parsed[2]) if key))
+    keys = set()
+    for first, word, after in lines:
+        if first in known:
+            word, after = '', first           # a key right after the principals: no options
+        options = after in known and _ssh_options(word)
+        if not options:
+            continue
+        patterns, valid_after, valid_before = options
+        if patterns is not None and not _namespace_allowed(patterns, namespace):
+            continue
+        if (valid_after and now < valid_after) or (valid_before and now > valid_before):
+            continue
+        keys.add(known[after])
+    return keys
+
+
 SSH_KEY_NAMES = {'ssh-ed25519': 'Ed25519', 'sk-ssh-ed25519@openssh.com': 'Ed25519 (security key)'}
 
 
@@ -826,16 +1066,19 @@ def _verify_evidence(args) -> int:
     Both halves are required, as every export is signed with both. The fingerprints printed are those of the two keys that made the
     signatures, taken from the signatures themselves: what the auditor compares with keys they trust, since signers carried in the
     same file prove only that it is unchanged since whoever holds those keys signed it. The file comes from another machine, so
-    whatever it holds ends in 'refused', never a traceback; it is read whole, as an export has no size limit."""
+    whatever it holds ends in 'refused', never a traceback; it is read whole, as an export has no size limit. A UTF-8 byte order mark
+    at its start (a Windows editor adds one when it saves the file again) is read past: it is outside the JSON, so the document and
+    its signed bytes are the same with or without it."""
     import json
     with open(args.file, 'rb') as f:
         raw = f.read()
     try:
-        export = json.loads(raw.decode('utf-8'))
+        export = json.loads(raw.decode('utf-8-sig'))
         document, text, signers = (export[k] for k in ('document', 'signature', 'signers'))
         if not all(isinstance(x, str) for x in (document, text, signers)):
             raise TypeError
-    except (ValueError, KeyError, TypeError, AttributeError):
+    # RecursionError: JSON nested deeper than the interpreter's stack, which a hostile file can be.
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print(f'refused: {args.file} is not a StorageForge evidence export (a JSON file with "document", "signature" and "signers")', file=sys.stderr)
         return 1
     if args.signers:
@@ -851,12 +1094,12 @@ def _verify_evidence(args) -> int:
             raise PQSignError(f'the signers name no ML-DSA-87 key for {namespace}, and every export is signed with both')
         _, public, _ = decode_block(split(text).pq)
         kind, ed = _sshsig_key(text)
-        carried = sum(1 for line in parse_signers(signers).ssh.split('\n') if line.strip())
+        carried = len(_ssh_keys_for(parse_signers(signers).ssh, namespace))
     except (PQSignError, ValueError) as exc:
         print(f'refused: {exc}', file=sys.stderr)
         return 1
     name = SSH_KEY_NAMES.get(kind, kind)
-    more = f' (the signers carry {carried} SSH keys; this is the one that signed)' if carried > 1 else ''
+    more = f' (the signers carry {carried} SSH keys for {namespace}; this is the one that signed)' if carried > 1 else ''
     print(f'Good "{namespace}" signature for {who}: {name} and ML-DSA-87. Keys: {name} {ed}{more}; ML-DSA-87 {fingerprint(public)}')
     return 0
 
