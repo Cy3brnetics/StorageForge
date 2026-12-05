@@ -136,16 +136,23 @@ def flush(conn) -> int:
     """What observe() held, into tls_peers. hybrid is the latest connection's own answer when it says what it took (its group, or a
     protocol before TLS 1.3), and otherwise the check's (_check_answer): never an earlier connection's, which a later one that did
     not name its group has superseded, so a record older than the connection the row keeps is not written. The check's own answer
-    (checked_group, note) stays: it is a separate fact, shown as the check's."""
+    (checked_group, note) stays: it is a separate fact, shown as the check's. An API connection's record is written only while the
+    connection exists, so a removed one never comes back as an endpoint in use."""
     with _lock:
         held = list(_seen.values())
         _seen.clear()
     for s in held:
         with conn.tx():             # a check that finishes now waits, then works from what this writes (_locked)
+            if s['what'] == 'api-connection' and not connection_exists(conn, s['peer']):
+                # removed since this connection was made: a read still running when remove() forgot the peer, or a snapshot taken
+                # before it. Written now, the row would list a connection StorageForge no longer has as an endpoint in use
+                continue
             old = _locked(conn, s['peer'], s['what'], s['label'], s['address'], 'address, checked_group, note, seen_at')
-            if old and old['seen_at'] is not None and int(old['seen_at']) > s['at']:
+            if old and old['seen_at'] is not None and s['at'] < int(old['seen_at']) <= int(time.time()):
                 # a later connection is already kept: another request's flush, whose snapshot came after this one's, committed
-                # first. Two connections in the same second are told apart by nothing else, so the one flushed last stands
+                # first. Two connections in the same second are told apart by nothing else, so the one flushed last stands. A
+                # seen_at still in the future was recorded while the clock ran ahead (NTP has stepped it back since): it is later
+                # than nothing, or every connection until wall time passes it would be skipped
                 continue
             # the release check is one endpoint whatever host STORAGEFORGE_UPDATE_URL names: a connection to another address than
             # the one checked drops the check, which was of somewhere else, and the security loop checks the new address at once
@@ -156,6 +163,19 @@ def flush(conn) -> int:
             _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'],
                     hybrid=hybrid, **moved)
     return len(held)
+
+
+_API_PEER = re.compile(r'api:(\d{1,18})')
+
+
+def connection_exists(conn, peer: str) -> bool:
+    """Inside conn.tx(), before the peer's row is read: whether the API connection a peer id names (apiconn.tls_peer, api:<conn_id>,
+    never reused) still exists. On PostgreSQL its row is held FOR UPDATE, so a removal under way is waited for, then found;
+    apiconn.remove() deletes the connection, then forgets its peer, so every writer takes the two rows in the same order. On
+    SQLite the transaction (BEGIN IMMEDIATE) already waits for it."""
+    m = _API_PEER.fullmatch(peer or '')
+    return bool(m) and conn.one('SELECT 1 FROM platform_connections WHERE conn_id = :i' + (' FOR UPDATE' if conn.dialect == 'postgres' else ''),
+                                {'i': int(m[1])}) is not None
 
 
 _CHECKED = "checked with the controller's offer (the openssl command, whose library may differ from the one Python links)"

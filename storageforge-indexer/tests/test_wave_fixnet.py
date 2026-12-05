@@ -804,6 +804,9 @@ class TlsClients(unittest.TestCase):
         der = ssl.PEM_cert_to_DER_cert((self.dir / 'cert.pem').read_text())
         row = {'conn_id': 7, 'kind': 'pve', 'name': 'pve1', 'base_url': f'https://127.0.0.1:{classical}', 'token_id': 'root@pam!sf',
                'cert_sha256': apiconn.fingerprint(der)}
+        # a saved connection: flush() writes an API connection's record only while the connection exists
+        self.conn.execute("INSERT INTO platform_connections (conn_id, kind, name, base_url, token_id, secret_name, created_at) "
+                          "VALUES (7, 'pve', 'pve1', :u, 'root@pam!sf', 'platform-pve1', 1)", {'u': row['base_url']})
         client = apiconn.Client(row, 'secret-value')
         client._pinned().close()
         tlspeers.flush(self.conn)

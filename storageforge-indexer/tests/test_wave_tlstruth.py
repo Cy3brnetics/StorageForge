@@ -60,6 +60,13 @@ class Db(unittest.TestCase):
     def inv(self):
         return {r['id']: r for r in cryptoinventory._tls_clients(self.conn)}
 
+    def api(self, *ids):
+        """The API connections peers api:<id> name: flush() writes an API connection's record only while the connection exists."""
+        for i in ids:
+            self.conn.execute("INSERT INTO platform_connections (conn_id, kind, name, base_url, token_id, secret_name, created_at) "
+                              "VALUES (:i, 'pve', :n, :u, 'sf@pve!sf', :s, :t)",
+                              {'i': i, 'n': f'pve{i}', 'u': f'https://192.0.2.{i}:8006', 's': f'platform-pve{i}', 't': int(time.time())})
+
 
 @unittest.skipUnless(shutil.which('openssl'), 'needs openssl')
 class Served(Db):
@@ -93,6 +100,7 @@ class ControllerOffer(Served):
 
     def connect(self, port, peer):
         """A real connection from the platform client, as the controller makes one."""
+        self.api(int(peer.split(':')[1]))
         ctx = tlspeers.offer(ssl.create_default_context())
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
         with socket.create_connection(('127.0.0.1', port), timeout=5) as raw, ctx.wrap_socket(raw) as s:
@@ -195,6 +203,7 @@ class ConnectionWins(Served):
     def test_a_check_never_overrides_the_group_a_connection_named(self):
         hybrid = self.serve('-groups', 'X25519MLKEM768/X25519')
         classical = self.serve('-groups', 'X25519/X25519MLKEM768')
+        self.api(1, 2, 3)
         for peer, port, named, want in (('api:1', hybrid, 'X25519', 0), ('api:2', classical, 'X25519MLKEM768', 1)):
             tlspeers.observe('api-connection', peer, peer, f'127.0.0.1:{port}', Sock('TLSv1.3', named))
             tlspeers.flush(self.conn)
@@ -210,6 +219,7 @@ class ConnectionWins(Served):
     def test_a_tls12_connection_after_a_hybrid_check_names_what_it_took(self):
         """A connection that reported TLS 1.2 set the row classical: the row names that protocol and why, not the check's group."""
         port = self.serve('-groups', 'X25519MLKEM768')
+        self.api(7)
         tlspeers.check(self.conn, 'api-connection', 'api:7', 'pve7 (pve)', f'127.0.0.1:{port}')
         tlspeers.observe('api-connection', 'api:7', 'pve7 (pve)', f'127.0.0.1:{port}', Sock('TLSv1.2', None))
         tlspeers.flush(self.conn)
@@ -227,6 +237,7 @@ class ConnectionWins(Served):
         name the group: the answer is the check's again, never the TLS 1.2 connection's, and the row never reads classical under
         the hybrid group the check met."""
         port = self.serve('-groups', 'X25519MLKEM768')
+        self.api(8, 9)
         tlspeers.check(self.conn, 'api-connection', 'api:8', 'pve8 (pve)', f'127.0.0.1:{port}')
         self.assertEqual(self.inv()['tls-peer:api:8']['status'], 'hybrid')
         tlspeers.observe('api-connection', 'api:8', 'pve8 (pve)', f'127.0.0.1:{port}', Sock('TLSv1.2', None))
@@ -252,6 +263,7 @@ class ConnectionWins(Served):
 
     def test_with_no_check_a_tls13_connection_that_names_no_group_is_not_known(self):
         """The same order without a check: once the TLS 1.3 connection supersedes the TLS 1.2 one, nothing says what it took."""
+        self.api(10)
         tlspeers.observe('api-connection', 'api:10', 'pve10 (pve)', '192.0.2.10:8006', Sock('TLSv1.2', None))
         tlspeers.flush(self.conn)
         self.assertEqual(self.inv()['tls-peer:api:10']['status'], 'classical-no-pq')
@@ -271,6 +283,7 @@ class ConnectionWins(Served):
 
     def test_a_connection_that_names_its_group_after_a_check_wins(self):
         port = self.serve('-groups', 'X25519MLKEM768/X25519')
+        self.api(1)
         tlspeers.check(self.conn, 'api-connection', 'api:1', 'api:1', f'127.0.0.1:{port}')
         self.assertEqual(self.peers()['api:1']['hybrid'], 1)
         tlspeers.observe('api-connection', 'api:1', 'api:1', f'127.0.0.1:{port}', Sock('TLSv1.3', 'X25519'))
@@ -294,6 +307,7 @@ class OneWriterAtATime(Db):
 
     def test_a_check_that_finishes_between_flushs_read_and_its_write_is_never_written_over(self):
         peer, addr, label = 'api:21', '192.0.2.21:8006', 'pve21 (pve)'
+        self.api(21)
         with mock.patch.object(tlspeers, 'probe', return_value=self.HYBRID):
             tlspeers.check(self.conn, 'api-connection', peer, label, addr)
         self.assertEqual(self.peers()[peer]['hybrid'], 1)
@@ -328,6 +342,7 @@ class OneWriterAtATime(Db):
 
     def test_two_first_writes_of_a_new_peer_at_once_leave_one_row(self):
         peer, addr, label = 'api:22', '192.0.2.22:8006', 'pve22 (pve)'
+        self.api(22)
         conns, gate, errors = (self.other(), self.other()), threading.Barrier(2, timeout=1.5), []
         for c in conns:
             def first_insert_together(sql, params=None, real=c.execute, done=[]):   # noqa: B006 - one list per connection
@@ -385,6 +400,7 @@ class OneWriterAtATime(Db):
 
     def test_an_older_connection_flushed_after_a_later_one_is_never_written_over_it(self):
         peer, addr, label = 'api:31', '192.0.2.31:8006', 'pve31 (pve)'
+        self.api(31)
         with mock.patch.object(tlspeers, 'probe', return_value=self.HYBRID):
             tlspeers.check(self.conn, 'api-connection', peer, label, addr)
         tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.2', None))     # an hour ago: TLS 1.2, classical by its own word
@@ -432,6 +448,30 @@ class OneWriterAtATime(Db):
         inv = self.inv()['tls-peer:selfupdate']
         self.assertEqual(inv['status'], 'hybrid')
         self.assertNotIn('old.example', inv['detail'])
+
+    def test_a_record_made_while_the_clock_ran_ahead_does_not_hold_back_the_next_connection(self):
+        """The clock ran hours ahead (an RTC kept in local time read as UTC, a resumed VM) when a TLS 1.2 connection was recorded,
+        then NTP stepped it back: its seen_at is in the future, later than nothing, so the next connection, which names its hybrid
+        group, is written, and the row is that connection's own answer."""
+        peer, addr, label = 'api:61', '192.0.2.61:8006', 'pve61 (pve)'
+        self.api(61)
+        real = time.time
+        with mock.patch.object(tlspeers.time, 'time', lambda: real() + 10 * 3600):
+            tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.2', None))
+            tlspeers.flush(self.conn)
+        self.assertEqual(self.peers()[peer]['protocol'], 'TLSv1.2')
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', 'X25519MLKEM768'))
+        tlspeers.flush(self.conn)
+        row = self.peers()[peer]
+        self.assertEqual((row['protocol'], row['group'], row['hybrid']), ('TLSv1.3', 'X25519MLKEM768', 1), 'the later connection is written')
+        self.assertLessEqual(row['seen_at'], int(real()))
+        inv = self.inv()['tls-peer:' + peer]
+        self.assertEqual((inv['status'], inv['mechanism']), ('hybrid', 'X25519MLKEM768'))
+        # and from then on an older record landing late is skipped again, the kept seen_at being in the past
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.2', None))
+        tlspeers._seen[peer]['at'] = row['seen_at'] - 60
+        tlspeers.flush(self.conn)
+        self.assertEqual(self.peers()[peer]['protocol'], 'TLSv1.3')
 
 
 class NothingComesBack(Db):
@@ -511,6 +551,40 @@ class NothingComesBack(Db):
         self.assertIsNone(apiconn.get(self.conn, row['conn_id']))
         self.assert_gone(peer)
 
+    def test_a_connection_recorded_after_its_removal_is_not_written_back(self):
+        """A read of the connection is still running when it is removed: a handshake of its next HTTPS request is recorded after
+        remove() forgot the peer. The next flush (an inventory read, or the security loop's) writes nothing, so the security loop
+        does not check it either, and nothing lists the removed connection as an endpoint in use."""
+        row, peer, label, addr = self.connection(45)
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+        tlspeers.flush(self.conn)
+        apiconn.remove(self.other(), row['conn_id'])
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+        self.assert_gone(peer)                      # the inventory read flushes
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+        with mock.patch.object(tlspeers, 'probe', return_value=self.CLASSICAL) as probe:
+            self.assertEqual(tlspeers.tick(self.db), 0)
+        probe.assert_not_called()
+        self.assert_gone(peer)
+
+    def test_a_flush_whose_snapshot_was_taken_before_the_removal_writes_nothing(self):
+        """A flush took its snapshot, holding the connection's record, then stalled; the connection was removed meanwhile. Its
+        write, once it goes on, finds the connection gone (on PostgreSQL waiting for a removal under way, then finding it)."""
+        row, peer, label, addr = self.connection(46)
+        kept, kept_peer, kept_label, kept_addr = self.connection(47)
+        tlspeers.observe('api-connection', peer, label, addr, Sock('TLSv1.3', None))
+        tlspeers.observe('api-connection', kept_peer, kept_label, kept_addr, Sock('TLSv1.2', None))
+        go, t, errors = OneWriterAtATime.flush_stalled_after_its_snapshot(self)
+        apiconn.remove(self.other(), row['conn_id'])
+        go.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        self.assertNotIn(peer, self.peers())
+        self.assertNotIn('tls-peer:' + peer, self.inv())
+        self.assertEqual(self.peers()[kept_peer]['protocol'], 'TLSv1.2', 'a connection that still exists is written')
+        self.assertIn('1 in use', self.inv()['tls-clients']['detail'])
+
     def test_the_security_loops_check_of_a_row_dropped_meanwhile_keeps_nothing(self):
         """tick read the rows it checks from the table: a webhook's row dropped while it was probed, and an API connection removed
         then, are not put back by the answer."""
@@ -546,6 +620,8 @@ class Documented(unittest.TestCase):
         self.assertIn("the old address's check is dropped (and a check of the old address still running then is not kept)", doc)
         self.assertIn("A connection's record older than the one the row already keeps", doc)
         self.assertIn('so a removed connection never comes back as an endpoint in use', doc)
+        self.assertIn('neither does the record of a connection to a removed API connection (a read still running when it was removed', doc)
+        self.assertIn('a kept record dated in the future (made while the clock ran ahead, before NTP stepped it back) is later than none', doc)
 
 
 class WebhookTarget(Served):
@@ -691,6 +767,7 @@ class WebhookTarget(Served):
         for peer, first, mech, status in (('api:1', (True, 'X25519MLKEM768', C + ': negotiates TLSv1.3, X25519MLKEM768'), 'X25519MLKEM768', 'hybrid'),
                                           ('api:2', (False, None, C + ': negotiates TLSv1.2 with no group named; TLSv1.2 carries no hybrid group'),
                                            'classical', 'classical-no-pq')):
+            self.api(int(peer[4:]))
             with mock.patch.object(tlspeers, 'probe', return_value=first):
                 tlspeers.check(self.conn, 'api-connection', peer, peer, '192.0.2.1:8006')
             for _ in range(2):

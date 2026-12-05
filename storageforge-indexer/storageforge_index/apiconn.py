@@ -452,14 +452,10 @@ def check_tls(conn: Conn, row: dict) -> dict:
     in use."""
     host, port = _split(row['base_url'])
 
-    def exists(c: Conn) -> bool:
-        # read in the transaction that keeps the answer, before the peer's row: remove() deletes the connection, then forgets its
-        # peer, so both take the two rows in the same order. On PostgreSQL FOR UPDATE waits for a removal under way, then finds
-        # the row gone; on SQLite the transaction (BEGIN IMMEDIATE) already waits for it
-        return c.one('SELECT 1 FROM platform_connections WHERE conn_id = :i' + (' FOR UPDATE' if c.dialect == 'postgres' else ''),
-                     {'i': row['conn_id']}) is not None
-    return tlspeers.check(conn, 'api-connection', tls_peer(row), f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port),
-                          exists=exists)
+    peer = tls_peer(row)
+    # read in the transaction that keeps the answer, before the peer's row, in the order remove() takes them
+    return tlspeers.check(conn, 'api-connection', peer, f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port),
+                          exists=lambda c: tlspeers.connection_exists(c, peer))
 
 
 def _split(base_url: str) -> tuple[str, int]:
