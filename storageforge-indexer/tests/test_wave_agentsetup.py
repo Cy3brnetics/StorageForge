@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -61,6 +62,10 @@ NO_COPY_CAUSE = 'an apply whose answer never came back leaves this, and so does 
 NOT_ITS_OWN = 'whose copy here does not verify as this controller\'s own signature for this agent and machine'
 NOT_ITS_OWN_CAUSE = ('its stored signature is not this controller\'s, or it names another agent or machine than the ones on record, which a '
                      'changed database row or another agent\'s or machine\'s copy leaves')
+# and this controller's own manifest, where an apply beside a setup made through deploy access (nothing serialises the two) changed the
+# copy after the setup was made from it: the setup carried another copy's signature, or none
+BESIDE_CAUSE = ('an apply beside the setup, such as a Plugins save while it ran, changed this controller\'s copy after the setup was made from '
+                'it (it carried no signature for this one)')
 
 
 def raw(key) -> bytes:
@@ -811,6 +816,215 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertIn(f'put manifest {counter + 1} in its place', got['warning'])
         self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
 
+    def own_apply_fails(self, inner):
+        """sfagent.apply, but the apply of its plugins that Set up again runs (actor test) fails, as a release whose image signature is not
+        updated yet makes it fail; an apply beside it (actor other) goes through."""
+        def apply(db, host, plugins, actor=None, **kw):
+            if actor == 'test':
+                raise sfagent.AgentError('stand-in: the image signature is not updated yet', 'image')
+            return inner(db, host, plugins, actor=actor, **kw)
+        return apply
+
+    def beside(self, when: str, stop: bool = False, own_fails: bool = False) -> dict:
+        """Set up again through deploy access with a real apply beside it (a Plugins save while it runs), which nothing serialises with
+        it: 'before' lands on the host after the setup was made and before it looks there, 'after' once it has run. Returns the apply's
+        answer ('beside'), and Set up again's answer ('got') or the error it raised ('error'); what the host ran before is self.first."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.install()          # this release's programs and the twin on record, so the apply beside it is taken either side of the setup
+        self.first = self.manifest_files()[0]
+        if stop:
+            sfagent.lifecycle(self.db, 'nas', 'stop', 'test')
+        inner_run, inner_apply, box = deploy.run, sfagent.apply, {}
+
+        def run(db, host, script, *args, **kw):
+            if kw.get('ref') == 'setup' and when == 'before':
+                box['beside'] = inner_apply(self.db, 'nas', [], actor='other')
+            got = inner_run(db, host, script, *args, **kw)
+            if kw.get('ref') == 'setup' and when == 'after':
+                box['beside'] = inner_apply(self.db, 'nas', [], actor='other')
+            return got
+        with mock.patch.object(deploy, 'run', run), mock.patch.object(sfagent, 'apply', self.own_apply_fails(inner_apply) if own_fails else inner_apply):
+            try:
+                box['got'] = sfagent.setup_again(self.db, 'nas', 'test')
+            except sfagent.AgentError as exc:
+                box['error'] = exc
+        return box
+
+    def test_an_apply_that_lands_before_the_setup_looks_is_said_as_such_never_as_a_copy_that_does_not_verify(self):
+        """The setup was made from the copy before that apply, so it sets aside the apply's own manifest: the very bytes held here, a copy
+        this controller vouches for. The line says an apply beside the setup changed the copy, not that the copy does not verify (a
+        changed database row) nor that this controller holds none (a lost answer); its own apply then puts the next manifest in place."""
+        box = self.beside('before')
+        got, landed = box['got'], box['beside']
+        manifest = {'outcome': 'set-aside', 'sha256': landed['manifest'], 'counter': landed['counter']}
+        self.assertEqual(got['manifest'], manifest)
+        self.assertIn(f'nas ran this controller\'s own manifest (sha256 {landed["manifest"]}, counter {landed["counter"]}), but {BESIDE_CAUSE}, '
+                      f'so the setup set it aside ({sfagent.SET_ASIDE} on the host) rather than leave it behind signers that refuse it', got['warning'])
+        for cause in (NOT_ITS_OWN, NOT_ITS_OWN_CAUSE, NO_COPY, NO_COPY_CAUSE, 'written before'):
+            self.assertNotIn(cause, got['warning'])
+        self.assertIn(f'put manifest {landed["counter"] + 1} in its place', got['warning'])
+        text = self.manifest_files()[0]
+        self.assertEqual(json.loads(text)['counter'], landed['counter'] + 1)
+        self.assertEqual(sfagent.get(self.conn, 'nas')['manifest_sha'], hashlib.sha256(text).hexdigest(), 'the records follow the host')
+        self.assertEqual(self.audited('ok')['manifest'], manifest)
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_an_apply_beside_set_up_again_of_a_stopped_agent_started_it_so_its_plugins_are_applied_again(self):
+        """That apply starts a stopped agent: Set up again goes by its state once the setup has run, and applies its plugins, rather than
+        say it is stopped and runs nothing."""
+        box = self.beside('before', stop=True)
+        got, landed = box['got'], box['beside']
+        self.assertEqual(got['state'], 'running')
+        self.assertIn(f'but {BESIDE_CAUSE}', got['warning'])
+        self.assertNotIn('stopped', got['warning'])
+        self.assertIn(f'put manifest {landed["counter"] + 1} in its place', got['warning'])
+        self.assertEqual(json.loads(self.manifest_files()[0])['counter'], landed['counter'] + 1)
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_an_apply_that_lands_once_the_setup_signed_again_is_no_refusal_and_its_records_stand(self):
+        """The setup signed again the copy it was handed, and the apply then put its own manifest in place: the setup is judged by the copy
+        it was handed, so it is not refused as one that signed what it was not handed, and that apply's records stand (its own signature
+        beside its own bytes), even where the apply of its plugins then fails."""
+        box = self.beside('after', own_fails=True)
+        landed, error = box['beside'], str(box['error'])
+        self.assertIn('nas was set up again, and the controller\'s ML-DSA-87 key is pinned there now, but its plugins were not applied again: '
+                      'stand-in', error)
+        self.assertNotIn('not the copy', error)
+        first = hashlib.sha256(self.first).hexdigest()
+        detail = self.audited('failed')
+        self.assertEqual(detail['manifest'], {'outcome': 'signed-again', 'sha256': first, 'counter': json.loads(self.first)['counter']})
+        self.assertEqual(detail['resigned'], {'sha256': first, 'counter': json.loads(self.first)['counter']})
+        text, sig = self.manifest_files()
+        self.assertEqual((json.loads(text)['counter'], hashlib.sha256(text).hexdigest()), (landed['counter'], landed['manifest']))
+        self.assertEqual(sfagent.get(self.conn, 'nas')['manifest_sha'], landed['manifest'], 'the records follow the host')
+        self.assertEqual(self.conn.all("SELECT manifest, signature FROM agent_deliveries WHERE host = 'nas'"), [(text.decode(), sig)])
+        self.assertIsNotNone(pqsign.pinned(self.conn, 'agent', 'nas'), 'what the setup pinned is recorded')
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_a_setup_made_here_that_says_it_signed_again_another_copy_than_it_was_handed_is_refused_with_the_step_that_works(self):
+        """Judged by the copy it was handed, a setup made through deploy access that names another is refused before anything is recorded,
+        and told to be set up again, the step there, not to give a line, which only a setup run by hand prints."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.install()
+        before = sfagent.get(self.conn, 'nas')
+        inner = deploy.run
+
+        def run(db, host, script, *args, **kw):
+            got = inner(db, host, script, *args, **kw)
+            return got | {'output': re.sub(r'(storageforge-agent-manifest: signed-again )[0-9a-f]{64}', r'\g<1>' + 'f' * 64, got['output'])}
+        with mock.patch.object(deploy, 'run', run), self.assertRaises(sfagent.AgentError) as cm:
+            sfagent.setup_again(self.db, 'nas', 'test')
+        said = str(cm.exception)
+        self.assertIn(f'nas: the setup said it signed again a manifest ({"f" * 64}) that is not the copy this controller handed it, so nothing was '
+                      'recorded: set it up again (' + sfagent.SETUP_AGAIN_HOW.format(host='nas') + ')', said)
+        self.assertNotIn('give its last line', said)
+        self.assertEqual(sfagent.get(self.conn, 'nas')['manifest_sha'], before['manifest_sha'])
+        self.assertEqual(self.audited('failed')['manifest']['sha256'], 'f' * 64)
+
+    def test_an_apply_that_lands_once_the_setup_signed_again_is_followed_by_the_apply_of_its_plugins(self):
+        box = self.beside('after')
+        got, landed = box['got'], box['beside']
+        first = hashlib.sha256(self.first).hexdigest()
+        self.assertEqual(got['manifest'], {'outcome': 'signed-again', 'sha256': first, 'counter': json.loads(self.first)['counter']})
+        self.assertIsNone(got['warning'])
+        text, sig = self.manifest_files()
+        self.assertEqual(json.loads(text)['counter'], landed['counter'] + 1)
+        self.assertEqual(sfagent.get(self.conn, 'nas')['manifest_sha'], hashlib.sha256(text).hexdigest())
+        self.assertEqual(self.conn.scalar("SELECT signature FROM agent_deliveries WHERE host = 'nas'"), sig)
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def under_way(self, then: str, own_fails: bool = False) -> dict:
+        """An apply had saved its delivery, and not reached the host, when Set up again made the setup from it, so the setup was handed
+        that copy and set aside the manifest before it. Once the setup has run, the apply lands (then='lands') or the host refuses it
+        (then='refused'), which puts the delivery back. own_fails: the apply of its plugins that Set up again runs then fails. Returns
+        the apply's answer or error ('beside'), and Set up again's answer ('got') or error ('error')."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.install()
+        self.first = self.manifest_files()[0]
+        inner_call, inner_run, inner_apply = sfagent.call, deploy.run, sfagent.apply
+        saved, go, box = threading.Event(), threading.Event(), {}
+
+        def call(db, host, op, **kw):
+            if op == 'apply' and kw.get('actor') == 'other':
+                saved.set()
+                go.wait(60)
+                if then == 'refused':
+                    raise sfagent.AgentError('stand-in: the host refused it')
+            return inner_call(db, host, op, **kw)
+
+        def other():
+            try:
+                box['beside'] = inner_apply(self.db, 'nas', [], actor='other')
+            except sfagent.AgentError as exc:
+                box['beside'] = exc
+        beside = threading.Thread(target=other)
+
+        def run(db, host, script, *args, **kw):
+            got = inner_run(db, host, script, *args, **kw)
+            if kw.get('ref') == 'setup':
+                go.set()
+                beside.join(60)
+            return got
+        with mock.patch.object(sfagent, 'call', call), mock.patch.object(deploy, 'run', run), \
+                mock.patch.object(sfagent, 'apply', self.own_apply_fails(inner_apply) if own_fails else inner_apply):
+            beside.start()
+            self.assertTrue(saved.wait(60))
+            try:
+                box['got'] = sfagent.setup_again(self.db, 'nas', 'test')
+            except sfagent.AgentError as exc:
+                box['error'] = exc
+            go.set()
+            beside.join(60)
+        self.assertEqual((self.host.root / 'var/lib/storageforge-agent/manifest' / sfagent.SET_ASIDE).read_bytes(), self.first,
+                         'the setup set the manifest before the apply aside')
+        return box
+
+    def test_an_apply_under_way_that_lands_once_the_setup_looked_leaves_its_records(self):
+        """The host runs that apply's manifest, this controller's own: nothing is said of a manifest it holds no copy of, nothing is kept as
+        set aside, and the apply of its plugins replaces it."""
+        box = self.under_way('lands')
+        got = box['got']
+        self.assertEqual(got['manifest'], {'outcome': 'set-aside', 'sha256': hashlib.sha256(self.first).hexdigest(),
+                                           'counter': json.loads(self.first)['counter']})
+        self.assertIsNone(got['warning'], 'a manifest of this controller\'s own is in place, and nothing is to be done')
+        text = self.manifest_files()[0]
+        self.assertEqual(json.loads(text)['counter'], box['beside']['counter'] + 1)
+        self.assertEqual(sfagent.get(self.conn, 'nas')['manifest_sha'], hashlib.sha256(text).hexdigest())
+        self.assertIsNone(sfagent.get(self.conn, 'nas')['manifest_aside'])
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_an_apply_under_way_whose_own_apply_then_fails_leaves_the_records_of_what_the_host_runs(self):
+        """Where the apply of its plugins then fails, the host still runs that apply's manifest: the records say so (what the receiver
+        hands out included), and the error says to save its Plugins, never that the agent runs nothing."""
+        box = self.under_way('lands', own_fails=True)
+        error = str(box['error'])
+        self.assertIn('its plugins were not applied again: stand-in', error)
+        for words in ('runs nothing', NO_COPY, 'set it aside'):
+            self.assertNotIn(words, error)
+        text = self.manifest_files()[0]
+        self.assertEqual(json.loads(text)['counter'], box['beside']['counter'])
+        self.assertEqual(sfagent.get(self.conn, 'nas')['manifest_sha'], hashlib.sha256(text).hexdigest(), 'the records follow the host')
+        self.assertEqual(self.conn.scalar("SELECT manifest FROM agent_deliveries WHERE host = 'nas'").encode(), text)
+        self.assertIsNone(sfagent.get(self.conn, 'nas')['manifest_aside'])
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
+    def test_an_apply_under_way_that_the_host_refuses_once_the_setup_looked_is_said_as_an_apply_beside_it(self):
+        """That apply puts the delivery back, so this controller holds the very bytes the setup set aside, its own copy, which the setup
+        had no signature for: said as an apply beside the setup, never as a copy that does not verify; its own apply replaces it."""
+        box = self.under_way('refused')
+        got, first = box['got'], hashlib.sha256(self.first).hexdigest()
+        self.assertIsInstance(box['beside'], sfagent.AgentError)
+        counter = json.loads(self.first)['counter']
+        self.assertEqual(got['manifest'], {'outcome': 'set-aside', 'sha256': first, 'counter': counter})
+        self.assertIn(f'nas ran this controller\'s own manifest (sha256 {first}, counter {counter}), but {BESIDE_CAUSE}, so the setup set it aside',
+                      got['warning'])
+        for cause in (NOT_ITS_OWN, NO_COPY):
+            self.assertNotIn(cause, got['warning'])
+        text = self.manifest_files()[0]
+        self.assertEqual(json.loads(text)['counter'], counter + 2, 'above the counter the refused apply raised')
+        self.assertIn(f'put manifest {counter + 2} in its place', got['warning'])
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
     def test_a_line_that_names_no_ml_dsa_key_of_this_vault_takes_nothing_back(self):
         """A line from a setup of before (no mldsa87=) would record Ed25519 alone over a pin already there: refused first."""
         self.install()
@@ -1211,11 +1425,15 @@ class Texts(trust.Base):
         self.assertEqual(sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha),
                          f'nas ran a manifest {NOT_ITS_OWN} (sha256 {sha}, counter 4; {NOT_ITS_OWN_CAUSE}), {then}')
         # its own copy, from a setup written before the apply that put it there: that is the cause, and nothing else is said
-        stale = sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha, stale=True)
+        stale = sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha, stale='by-hand')
         self.assertEqual(stale, f'nas ran this controller\'s own manifest (sha256 {sha}, counter 4), but the setup run there by hand was written '
                                 f'before it was applied (it carried no signature for it), {then}')
-        for said in (stale, sfagent._aside('nas', {'outcome': 'none', 'sha256': None, 'counter': None}, held)):
+        # its own copy, which an apply beside a setup made through deploy access changed after the setup was made from it
+        beside = sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha, stale='beside')
+        self.assertEqual(beside, f'nas ran this controller\'s own manifest (sha256 {sha}, counter 4), but {BESIDE_CAUSE}, {then}')
+        for said in (stale, beside, sfagent._aside('nas', {'outcome': 'none', 'sha256': None, 'counter': None}, held)):
             self.assertNotIn('never came back', said)
+            self.assertNotIn('does not verify', said)
         self.assertNotIn('earlier release', sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, held))
 
     def test_the_line_the_notification_and_the_inventory_tell_the_two_cases_apart(self):

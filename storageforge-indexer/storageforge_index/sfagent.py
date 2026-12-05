@@ -1239,11 +1239,12 @@ def no_manifest(conn, name: str) -> str:
     return f'the agent on {name} has no manifest, so it runs nothing until its Plugins are saved: {then}save its Plugins'
 
 
-def _aside(name: str, manifest: dict, held_sha: str | None, stale: bool = False, earlier: dict | None = None) -> str:
+def _aside(name: str, manifest: dict, held_sha: str | None, stale: str | None = None, earlier: dict | None = None) -> str:
     """What the setup found, in words, where it was not this controller's own copy: another manifest, set aside, or none, with what
-    can really have left it there. held_sha: the digest of what agent_deliveries held, which, when it is the one set aside, was there
-    but not a copy this controller could vouch for (in_force_copy); stale: it is one it vouches for now, and the setup run by hand was
-    written before it was applied;
+    can really have left it there. held_sha: the digest of what agent_deliveries holds once the setup has run, which, when it is the one
+    set aside, is there but not a copy this controller can vouch for (in_force_copy); stale: it is one it vouches for, and the setup
+    carried no signature for it, because the setup run by hand was written before it was applied ('by-hand'), or because an apply
+    beside a setup made through deploy access changed the copy after the setup was made from it ('beside');
     earlier: what an earlier Set up again set aside (agents.manifest_aside), where no apply has put a manifest in place since."""
     if manifest['outcome'] == 'none' and earlier:
         # the host is as that Set up again left it: still no manifest, which is no state Install leaves, and is said until an apply lands
@@ -1257,12 +1258,15 @@ def _aside(name: str, manifest: dict, held_sha: str | None, stale: bool = False,
         return f'{name} holds no manifest'
     counter = manifest['counter'] if manifest['counter'] is not None else 'not named'
     if stale:
-        return (f'{name} ran this controller\'s own manifest (sha256 {manifest["sha256"]}, counter {counter}), but the setup run there by hand was '
-                f'written before it was applied (it carried no signature for it), so the setup set it aside ({SET_ASIDE} on the host) rather than '
-                'leave it behind signers that refuse it')
+        why = ('the setup run there by hand was written before it was applied (it carried no signature for it)' if stale == 'by-hand' else
+               'an apply beside the setup, such as a Plugins save while it ran, changed this controller\'s copy after the setup was made from it '
+               '(it carried no signature for this one)')
+        return (f'{name} ran this controller\'s own manifest (sha256 {manifest["sha256"]}, counter {counter}), but {why}, so the setup set it '
+                f'aside ({SET_ASIDE} on the host) rather than leave it behind signers that refuse it')
     if manifest['sha256'] == held_sha:
-        # the very bytes held here, which in_force_copy would not vouch for: a lost answer never leaves these, since it leaves the host
-        # running a manifest whose delivery was put back, so the cause is the copy itself
+        # the very bytes held here, which in_force_copy does not vouch for now either (stale is where it does): a lost answer never leaves
+        # these, since it leaves the host running a manifest whose delivery was put back, and an apply beside the setup leaves a copy it
+        # vouches for, so the cause is the copy itself
         whose = ('whose copy here does not verify as this controller\'s own signature for this agent and machine',
                  'its stored signature is not this controller\'s, or it names another agent or machine than the ones on record, which a '
                  'changed database row or another agent\'s or machine\'s copy leaves')
@@ -1302,9 +1306,10 @@ def _twin_named(conn, text: str) -> str | None:
 def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, text: str, how: str, outcome: dict | None,
                        resigned: dict | None = None, group_id: str | None = None) -> dict:
     """After the setup ran on an enrolled host (through deploy access, or by hand on a monitoring-only host). text: its output, or the
-    line an admin pasted; outcome: what it said became of the manifest there (setup_outcome, adopt_outcome); resigned: the copy it was
-    handed signed again (resigned_in_force), where the controller made the script just now. A setup run by hand that signed again
-    has its copy signed again here too, for the receiver to hand out with the signers it pinned.
+    line an admin pasted; outcome: what it said became of the manifest there (setup_outcome, adopt_outcome); row: the agent's row as
+    it was when the setup was made (deploy) or the line was taken (adopt-line); resigned: the copy it was handed signed again
+    (resigned_in_force), where the controller made the script just now. A setup run by hand that signed again has its copy signed
+    again here too, for the receiver to hand out with the signers it pinned.
 
     A line that names no twin of this vault, or says no outcome the controller can stand behind, is refused before anything is
     recorded, so a pin already on record is never taken back to Ed25519 alone. Then the controller's twin is recorded, the records
@@ -1313,18 +1318,31 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
     the agent is enrolled and runs nothing; its records say so (no manifest_sha, no delivery), and the apply is what puts a manifest in
     place. Where none follows (a stopped agent) or it fails, the agent's line says so, and to save its Plugins. What was set aside, and
     the plugins on record then, are kept (agents.manifest_aside) until an apply puts a manifest in place: the delivery that named them
-    is gone, and saving its Plugins unchanged, a later Set up again and the line all go on from them."""
+    is gone, and saving its Plugins unchanged, a later Set up again and the line all go on from them.
+
+    Nothing serialises a setup made through deploy access with an apply beside it (a Plugins save while it runs), so the setup is judged
+    by the copy it was handed, and what is said and recorded follows the records and the agent's state as they are once it has run: a
+    copy that apply changed is said as such, never as one that does not verify or that this controller holds none of, the records of
+    a manifest that apply put in place after the setup looked stand (the host runs it), and an agent that apply started is applied to."""
+    # what to do instead: a setup run by hand is run again from what this controller hands out now; one made here is made again
+    again = ('run the setup this controller hands out now, and give its last line' if how == 'adopt-line' else
+             'set it up again (' + SETUP_AGAIN_HOW.format(host=name) + ')')
     if not _twin_named(conn, text):
         raise AgentError(f'{name}: the setup did not say it pinned {PQ_KEY} of this vault (its storageforge-agent-adopt line names no '
-                         'mldsa87= of it), so nothing was recorded: run the setup this controller hands out now, and give its last line')
-    again = 'run the setup this controller hands out now, and give its last line'
+                         f'mldsa87= of it), so nothing was recorded: {again}')
     if outcome is None:
         raise AgentError(f'{name}: the setup did not say what became of the manifest on the host (its {MANIFEST_LINE.strip()} line, or manifest= '
                          f'on its storageforge-agent-adopt line), so nothing was recorded: {again}')
     held = conn.scalar('SELECT manifest FROM agent_deliveries WHERE host = :h', {'h': name})
     held_sha = hashlib.sha256(held.encode()).hexdigest() if held else None
     earlier = aside_of(conn.scalar('SELECT manifest_aside FROM agents WHERE host = :h', {'h': name}))
-    if outcome['outcome'] == 'signed-again':
+    if outcome['outcome'] == 'signed-again' and how == 'deploy':
+        # made here just now: the copy it was handed is known, whatever an apply beside it has put in agent_deliveries since
+        if not resigned or resigned['sha'] != outcome['sha256']:
+            raise AgentError(f'{name}: the setup said it signed again a manifest ({outcome["sha256"]}) that is not the copy this controller handed it, '
+                             f'so nothing was recorded: {again}', manifest=outcome, resigned=resigned)
+        outcome = outcome | {'counter': resigned['counter']}
+    elif outcome['outcome'] == 'signed-again':
         with Vault(db, conn).unlock() as v:
             copy = in_force_copy(v, conn, name)
             if copy and copy['sha'] == outcome['sha256'] and not resigned:
@@ -1338,18 +1356,29 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
     elif resigned and outcome['sha256'] == resigned['sha']:
         raise AgentError(f'{name}: the setup said it set aside the very manifest it was handed signed again ({outcome["sha256"]}), so nothing was '
                          f'recorded: {again}', manifest=outcome, resigned=resigned)
-    stale = False
-    if outcome['outcome'] == 'set-aside' and how == 'adopt-line' and outcome['sha256'] == held_sha:
-        # a setup run by hand carries the copy signed again as it was when it was downloaded: an apply since then makes it stale
+    stale = None
+    if outcome['outcome'] == 'set-aside' and outcome['sha256'] == held_sha:
+        # its own copy now, which the setup carried no signature for (it would have signed it again): a setup run by hand carries the copy
+        # as it was when it was downloaded, and an apply since makes it stale; one made here was handed the copy as it was then, and only
+        # an apply beside it changes that into one this controller vouches for
         with Vault(db, conn).unlock() as v:
-            stale = in_force_copy(v, conn, name) is not None
+            if in_force_copy(v, conn, name) is not None:
+                stale = 'by-hand' if how == 'adopt-line' else 'beside'
+    now = get(conn, name) or row
+    # an apply beside a setup made here recorded its manifest in force since the setup was made, and it is not the one the setup found:
+    # it reached the host after the setup looked there (before, the setup would have found that very manifest), so the host runs it
+    landed = how == 'deploy' and outcome['outcome'] != 'signed-again' and held_sha is not None and held_sha != outcome['sha256'] \
+        and now.get('manifest_sha') == held_sha and row.get('manifest_sha') != held_sha
     controller = record_pq(conn, name, text, actor)
     chosen, gone = again_plugins(conn, name)
-    aside, kept, before, empty = None, None, [], outcome['outcome'] != 'signed-again'      # empty: the host holds no manifest now
-    if outcome['outcome'] == 'signed-again':
-        if resigned:          # what the receiver hands the agent carries a signature the signers pinned now take, as the host's does
-            conn.execute('UPDATE agent_deliveries SET signature = :s WHERE host = :h', {'s': resigned['signature'], 'h': name})
-        _save(conn, name, actor, manifest_sha=outcome['sha256'], manifest_aside=None)
+    in_place = outcome['outcome'] == 'signed-again' or landed
+    aside, kept, before, empty = None, None, [], not in_place      # empty: the host holds no manifest now
+    if in_place:
+        if held_sha == outcome['sha256']:
+            # still those very bytes here, else an apply beside the setup has replaced them since, and what it recorded stands
+            if resigned:          # what the receiver hands the agent carries a signature the signers pinned now take, as the host's does
+                conn.execute('UPDATE agent_deliveries SET signature = :s WHERE host = :h', {'s': resigned['signature'], 'h': name})
+            _save(conn, name, actor, manifest_sha=outcome['sha256'], manifest_aside=None)
     else:
         before = plugins_of(conn, name)          # its delivery's, or what an earlier Set up again kept of them
         conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': name})
@@ -1367,14 +1396,14 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
                                                                 'plugins': before}))
             aside = _aside(name, outcome, held_sha, stale, earlier if kept is earlier else None)
     nothing = f'{aside}: {_runs_nothing(before)}' if aside else ('T' + _runs_nothing(before)[1:] if empty else None)
-    if row['state'] == 'stopped':
+    if now['state'] == 'stopped':          # as it is now: an apply beside the setup starts a stopped agent
         # an apply makes the container again and starts it: a stopped agent stays stopped, and is applied to once it is started
-        mldsa = 'pinned' if row.get('mldsa_key') else 'none'
+        mldsa = 'pinned' if now.get('mldsa_key') else 'none'
         if empty:
             # no "start it": with no manifest in place that is no step forward, and saving its Plugins starts it as it applies them
             warning = f'{nothing}. It is stopped, so nothing was applied: save its Plugins, which puts a manifest in place and starts it'
         else:
-            warning = None if row.get('mldsa_key') else ('the agent is stopped, so its plugins were not applied again and its ML-DSA-87 key is not '
+            warning = None if now.get('mldsa_key') else ('the agent is stopped, so its plugins were not applied again and its ML-DSA-87 key is not '
                                                          'pinned yet: start it, then save its Plugins')
         applied, gone = {'state': 'stopped', 'mldsa': mldsa, 'warning': warning}, []
     else:
@@ -1415,9 +1444,9 @@ def _resigned(resigned: dict | None) -> dict | None:
 def setup_again(db: Database, host: str, actor: str | None = None, group_id: str | None = None) -> dict:
     """Set an enrolled agent up again in place, through the host's deploy access: the setup (idempotent) installs this release's
     storageforge-agentctl, pins the controller's ML-DSA-87 twin beside its Ed25519 key and decides about the manifest on the host (signed
-    again where it is this controller's own copy, else set aside), then the agent's plugins are applied again. The agent keeps its
-    identity: nothing is enrolled, its pinned keys stay. accept_new_key is never given, so a host that pinned another controller is
-    refused with the setup's own words. A monitoring-only host is set up by hand (agentmonitor.adopt_again)."""
+    again where it is the copy of this controller's own it was handed, else set aside), then the agent's plugins are applied again. The
+    agent keeps its identity: nothing is enrolled, its pinned keys stay. accept_new_key is never given, so a host that pinned another
+    controller is refused with the setup's own words. A monitoring-only host is set up by hand (agentmonitor.adopt_again)."""
     actor = actor or actor_name()
     conn = db.connect()
     name, row, resigned = deploy.canonical(conn, host), None, None
