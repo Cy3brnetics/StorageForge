@@ -471,9 +471,12 @@ def _installed(conn) -> list[dict]:
         title, text = pqallow.say_legacy(g)
         r = row(f'ssh-kex-legacy:{g["host"]}', 'SSH', f'host {g["host"]}: scripts installed by an earlier version',
                 "OpenSSH's default key exchange, classical included", 'needs-action', title[0].upper() + title[1:] + '. ' + text,
-                'Deploy each of them again: the job\'s plan, the send, the task, the share, the schedule or the change plan. A move plan: if '
+                'Deploy each of them again: the job\'s plan, the send, the task, the share or the schedule. A move plan: if '
                 'its script was run here with --install, run its new script with --install on this host, which replaces the units StorageForge '
-                'wrote; one deployed as jobs installed no units of its own; then acknowledge it. '
+                'wrote; one deployed as jobs installed no units of its own; then acknowledge it. A change plan: apply a change plan on this '
+                'host that writes each restore test this row names again, or runs it with Run it again set to none; otherwise remove that '
+                'timer by hand (systemctl disable --now), then acknowledge; one whose restore tests are not known clears only by an '
+                'acknowledgment, once its timers are removed by hand. '
                 + ack.format(host=shlex.quote(g['host']), how='--legacy'), host=g['host'])
         r['ack'] = {'host': g['host'], 'legacy': True}
         out.append(r)

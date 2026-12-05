@@ -23,7 +23,9 @@ included. Migration 092 marks it (pq_legacy); legacy() lists it per host, as nee
 applies is settled once, from what the plans held then (legacy_pin), so an edit that installs nothing never moves one. A marker goes when
 StorageForge installs that artifact there again and sees it succeed (deploy.mark_deployed, legacy_clear; a change plan's restore tests by
 name, legacy_cover), takes it off (a receive setup removed, a host taken out of a job plan, a host retired), when the move plan is deleted, or when
-an admin acknowledges it (acknowledge_legacy). A move plan's script is run by hand, so its markers go only those two last ways.
+an admin acknowledges it (acknowledge_legacy). A move plan's script is run by hand, so its markers go only when the plan is deleted, its
+host is retired, or an admin acknowledges them. A change plan's marker names its restore tests and their timers (its label), as what
+clears it is a run that writes or takes off each of those names, whichever plan it is in.
 
 A destination is (type, name, until): type host or device for a destination the artifact names (decided with decision_for), address for one
 it reaches by an address no host or device has (decision_for by address), or name for a word of SF_KEX_PREFER (* when it was the prefer policy), compared with prefer_entries. until is when its allowance ends, None for no end.
@@ -33,6 +35,7 @@ passed included.
 from __future__ import annotations
 
 import json
+import shlex
 import time
 
 from . import pqpolicy
@@ -313,14 +316,28 @@ def legacy_pin(conn) -> None:
         rows = conn.dicts("SELECT kind, item, host, detail, installed_at FROM pq_legacy WHERE kind IN ('moves', 'changes', 'shares')")
     except Exception:
         return              # before migration 092
-    todo = [(r, _detail(r['detail'])) for r in rows]
-    todo = [(r, d) for r, d in todo if (r['host'] == '' if r['kind'] == 'moves' else not d.get('pinned'))]
+    _pin(conn, [r for r in rows if _unpinned(r)])
+
+
+def _unpinned(r: dict) -> bool:
+    return r['host'] == '' if r['kind'] == 'moves' else not _detail(r['detail']).get('pinned')
+
+
+def _pin(conn, todo: list[dict]) -> None:
+    """legacy_pin's writes, for the to-do rows it read. Each is read again in the transaction, under a lock on PostgreSQL (SQLite's
+    transaction holds the write lock from its start), and left alone when it is gone or pinned: another read pinned it meanwhile, maybe
+    before an edit, and pinning it again would read the edited plan. Every legacy() read pins, so concurrent first reads are expected."""
     if not todo:
         return
     try:
         with conn.tx():
-            for r, d in todo:
+            for r in sorted(todo, key=lambda r: (r['kind'], str(r['item']), r['host'])):      # one order, so two pins never deadlock
                 key = {'k': r['kind'], 'i': str(r['item']), 'h': r['host']}
+                r = conn.dicts('SELECT kind, item, host, detail, installed_at FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h'
+                               + _lock(conn), key)
+                if not r or not _unpinned(r[0]):
+                    continue
+                r, d = r[0], _detail(r[0]['detail'])
                 put: list[tuple[str, dict]] = []
                 if r['kind'] == 'moves':
                     from . import moves
@@ -336,8 +353,9 @@ def legacy_pin(conn) -> None:
                     put = [(c, {'name': f'{r["item"]} (its mounts here)', 'server': r['host'], 'pinned': True}) for c in clients]
                 conn.execute('DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', key)
                 for h, detail in put:
-                    conn.execute('DELETE FROM pq_legacy WHERE kind = :k AND item = :i AND host = :h', {**key, 'h': h})
-                    conn.execute('INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES (:k, :i, :h, :d, :t)',
+                    # a marker already there was pinned (or installed again) by another read: it is kept as it is
+                    conn.execute('INSERT INTO pq_legacy (kind, item, host, detail, installed_at) VALUES (:k, :i, :h, :d, :t) '
+                                 'ON CONFLICT (kind, item, host) DO NOTHING',
                                  {**key, 'h': h, 'd': json.dumps(detail), 't': r['installed_at']})
     except Exception:
         from . import errlog
@@ -345,7 +363,8 @@ def legacy_pin(conn) -> None:
 
 
 def legacy(conn) -> list[dict]:
-    """Every artifact StorageForge installed before the policy and has not installed since: [{kind, item, host, label, installed_at}].
+    """Every artifact StorageForge installed before the policy and has not installed since: [{kind, item, host, label, installed_at}],
+    and tests on a pinned change plan's marker: its restore tests, or None when they are not known (say_legacy reads which).
     Where each applies was settled once (legacy_pin): a move plan's names each host its steps installed timers on, a change plan's the
     restore tests it installed, a share's each client that mounts it. A job marker an admin acknowledged is kept, out of this list, for
     acknowledged_jobs."""
@@ -368,11 +387,27 @@ def legacy(conn) -> list[dict]:
                 there = moves.timer_hosts(conn, plan) if plan else []
         elif r['kind'] == 'changes':
             label = label or (_plan(conn, 'change_plans', r['item']) or {}).get('name')
+            if detail.get('pinned'):        # the restore tests whose timers are an earlier version's: what clears it (legacy_cover)
+                label = f'{label or r["item"]} ({_timers(detail.get("tests"))})'
         elif r['kind'] == 'jobs' and str(r['item']).startswith('p'):
             label = (_plan(conn, 'move_plans', str(r['item'])[1:]) or {}).get('name')
-        out.extend({'kind': r['kind'], 'item': r['item'], 'host': h, 'label': label or str(r['item']), 'installed_at': r['installed_at']}
-                   for h in there)
+        extra = {'tests': detail.get('tests')} if r['kind'] == 'changes' and detail.get('pinned') else {}
+        out.extend({'kind': r['kind'], 'item': r['item'], 'host': h, 'label': label or str(r['item']), 'installed_at': r['installed_at'],
+                    **extra} for h in there)
     return out
+
+
+def timer(test: str) -> str:
+    """The systemd timer a scheduled restore test runs from, as v0.6.11 named it too (steps_restoretest's rt_schedule)."""
+    return f'sf-restore-test-{test}.timer'
+
+
+def _timers(tests) -> str:
+    """A change plan's marker's restore tests and their timers, as its label names them."""
+    if tests is None:
+        return 'its restore tests are not known: the plan was deleted before they were noted'
+    s = 's' if len(tests) != 1 else ''
+    return f'restore test{s} {", ".join(tests)}: timer{s} {", ".join(timer(t) for t in tests)}'
 
 
 def acknowledged_jobs(conn) -> set[str]:
@@ -400,12 +435,23 @@ def say_legacy(g: dict) -> tuple[str, str]:
     title = (f'{n} script{"s" if n != 1 else ""} on {g["host"]} installed by an earlier version: {"their" if n != 1 else "its"} '
              f'ssh uses OpenSSH\'s default key exchange, classical included: plan {"them" if n != 1 else "it"} again')
     moved = any(e['kind'] == 'moves' for e in g['items'])
+    # a change plan's marker goes with its restore tests, by name (legacy_cover), not with an apply of its plan as it reads now
+    tests = [t for e in g['items'] if e['kind'] == 'changes' and e.get('tests') for t in e['tests']]
+    lost = any(e['kind'] == 'changes' and 'tests' in e and e['tests'] is None for e in g['items'])
+    distinct = list(dict.fromkeys(tests))         # a test two markers name is one timer
+    off, ts = ' '.join(shlex.quote(timer(t)) for t in distinct), 's' if len(distinct) != 1 else ''
     return title, (f'{what}. Installed before the SSH key exchange policy, they pass no key exchange list, so any ssh they run takes '
                    'OpenSSH\'s default, which falls back to classical key exchange with a server that offers nothing else, and no exception '
                    'stands behind that. Deploy each again, then acknowledge what is left once you have checked the host.'
                    + (' A move plan: if its script was run there with --install, run its new script with --install there, which replaces '
                       'the units StorageForge wrote; one deployed as jobs installed no units of its own (its job plan is listed apart), so '
-                      'acknowledge it.' if moved else ''))
+                      'acknowledge it.' if moved else '')
+                   + (' A change plan: its marker clears once a change plan applied on this host writes each restore test it names '
+                      'again, or runs it with Run it again set to none. '
+                      f'Otherwise remove the timer{ts} by hand (systemctl disable --now {off}), then acknowledge.' if tests else '')
+                   + (' A change plan whose restore tests are not known (it was deleted before they were noted): only an '
+                      'acknowledgment clears it, once you have removed its timers by hand (systemctl list-timers \'sf-restore-test-*\' '
+                      'lists them; systemctl disable --now each).' if lost else ''))
 
 
 def legacy_clear(conn, host: str, kind: str, item=None) -> None:
