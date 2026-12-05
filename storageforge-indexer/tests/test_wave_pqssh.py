@@ -418,8 +418,9 @@ class SiteGuard(unittest.TestCase):
                        rf"""|\bgit\b(?:(?!\bgit\b)[^;|&#])*?\sarchive\s.*?--remote(?:=|\s+)["']?(?:(?:git\+)?ssh://|{HOST}["']?:(?![\s:]|//|$))"""
                        # and git as argv: ['git', 'clone', 'nas:/srv/r.git'], its URL the first element after the options (an option's value
                        # starts with no space and is no quoted option, an f-string one too, so the spaces and the elements split one way; the
-                       # elements before the subcommand take no other 'git', as in bash)
-                       rf"""|['"]git['"]\s*,(?:(?!['"]git['"])[^\]\n])*?['"](?:clone|fetch|pull|push|ls-remote)['"]\s*,"""
+                       # elements before the subcommand take no other 'git' that could start its own match, one with a comma after it, so a
+                       # 'git' element tries only the subcommands up to the next, while os.path.join(d, 'git') or 'git' + d is still read past)
+                       rf"""|['"]git['"]\s*,(?:(?!['"]git['"]\s*,)[^\]\n])*?['"](?:clone|fetch|pull|push|ls-remote)['"]\s*,"""
                        rf"""(?:\s*['"]{GITVAL}['"]\s*,\s*(?!f?['"]-)[^,\]\s][^,\]]*,|\s*f?['"]-[^'"]*['"]\s*,)*\s*f?['"](?:(?:git\+)?ssh://|{HOST}:(?![\s:'"]|//))"""
                        # a quoted ssh as a command word ("ssh" -p 22 "$H"), at the start of a Python string or line of one (\n) too,
                        # or after a word that runs the command (timeout 5, env, nohup); and ssh found by which and run: $(which ssh) "$H"
@@ -586,7 +587,11 @@ class SiteGuard(unittest.TestCase):
                      # between it and the subcommand (the guard reads from the last one)
                      "['git', 'clone', f'--depth={depth}', f'{host}:/r', d]", "['git', 'fetch', '--depth', '1', f'--branch={b}', 'nas:/r']",
                      "['git', 'clone', '-c', f'-x', 'nas:/r']", 'git -C /srv/git clone nas:/r', "['git', '-C', 'git', 'clone', 'nas:/r']",
-                     'git -C git archive --remote=nas:/x HEAD'):
+                     'git -C git archive --remote=nas:/x HEAD',
+                     # and these, which that lost: a quoted git between git and the subcommand that starts no match of its own
+                     # (no comma after it), as a work tree in a directory named git
+                     "['git', '-C', os.path.join(base, 'git'), 'clone', 'nas:/r']", "['git', '-C', str(root / 'git'), 'clone', f'{host}:/r']",
+                     "['git', '-C', cfg.get('git'), 'clone', 'nas:/r']", "['git', '-C', 'git' + d, 'clone', 'nas:/r']"):
             with self.subTest(line=line):
                 stray, _ = self.scan([('new.py', line), ('sub/new.py', line)])
                 self.assertEqual({x.split(':')[0] for x in stray}, {'new.py', 'sub/new.py'}, stray)
@@ -635,7 +640,9 @@ class SiteGuard(unittest.TestCase):
                  # git, each git tried every later subcommand and from each read to the end of the line, in time that grew with the
                  # cube of the words (a line of 400 took more than 20 s)
                  'git ' + 'fetch --depth git --depth ' * 2 * n, "['git', " + "'fetch', '--depth', 'git', '--depth', " * 2 * n + ']',
-                 'git ' + 'clone -b git -b ' * 2 * n, 'git archive --remote x ' * 2 * n]
+                 'git ' + 'clone -b git -b ' * 2 * n, 'git archive --remote x ' * 2 * n,
+                 # and a quoted git that starts no match (no comma after it), which the words before the subcommand may take
+                 "['git', " + "'fetch', '--depth', f('git'), '--depth', " * 2 * n + ']']
         child = ('import json, re, sys\n'
                  'found, starts, lines = json.load(sys.stdin)\n'
                  'for line in lines:\n'
