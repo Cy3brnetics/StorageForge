@@ -514,7 +514,7 @@ def problems(conn: Conn) -> dict:
                              else 'The controller\'s link on the StorageForge network reports a problem',
                              (f'It reports: {said["error"]}. ' if said['error'] else '') + (sfcontroller.OLD_LINK[0].upper() + sfcontroller.OLD_LINK[1:] if said['old'] else
                              'Until it is put right the controller\'s own peers are not what the network plan says. The link\'s log says more '
-                             '(docker compose logs sfnet in Docker, journalctl -u storageforge-sfnet-link on a host), and the controller\'s section '
+                             '(docker compose -f docker-compose.yml -f docker-compose.sfnet.yml logs sfnet in Docker, journalctl -u storageforge-sfnet-link on a host), and the controller\'s section '
                              'of the network page shows what it has; once it is put right, apply the controller again'), 'warn')
     for m in members:
         if m.get('key_changed'):
@@ -599,13 +599,37 @@ def record_installs(db, host: str, names, output: str) -> list[str]:
     return said
 
 
-def _link_refs() -> tuple[dict, set]:
-    """({peer public key: (the name of a preshared key, when)}, every peer public key the link has): the keys the controller's link
-    says wg took from it, in its report, and the peers it reports at all. The want file proves nothing: it is what was asked, and the
-    link may have stopped before it took it. A link from before it reported these says none, so the controller's end of its pairs
-    stays unconfirmed until the new link is installed."""
+def _link_refs() -> tuple[dict, set, dict]:
+    """({peer public key: (the name of a preshared key, when)}, every peer public key the link has, {allowed IP: the peer keys wg
+    routes it to}): the keys the controller's link says wg took from it, in its report, the peers it reports at all, and which of
+    them carries each address. The want file proves nothing: it is what was asked, and the link may have stopped before it took it.
+    A link from before it reported these says none, so the controller's end of its pairs stays unconfirmed until the new link is
+    installed."""
     said = sfcontroller.report()
-    return said['refs'], said['listed']
+    carries: dict = {}
+    for iface in said['interfaces'] or []:
+        if iface['name'] == sfnet.INTERFACE:
+            for peer in iface['peers']:
+                for ip in peer['allowed_ips']:
+                    carries.setdefault(ip, set()).add(peer['public_key'])
+    return said['refs'], said['listed'], carries
+
+
+def _carriers(carries: dict, address) -> set:
+    """The peer keys whose allowed IPs on the link hold this address: its own /32, or a range that holds it. Nothing for an
+    address or an allowed IP that does not read as one."""
+    try:
+        ip = ipaddress.ip_address(str(address))
+    except ValueError:
+        return set()
+    out: set = set()
+    for net, keys in carries.items():
+        try:
+            if ip in ipaddress.ip_network(net, strict=False):
+                out |= keys
+        except ValueError:
+            continue
+    return out
 
 
 def _psk_given(conn: Conn, network: dict | None = None) -> set:
@@ -620,15 +644,25 @@ def _psk_given(conn: Conn, network: dict | None = None) -> set:
     name = sfcontroller.NAME
     network = network or load(conn)
     if network and network.get('controller') == name and any(name in p.split('\n') for p in pairs):
-        refs, listed = _link_refs()
-        # every entry the other member has on the link: in a rotation that is its key, which has its address and so the handshake, and
-        # the next key once the link has it. One set that failed leaves its entry with the old key, whichever entry it was.
-        keys = {m['host']: [m['public_key']] + ([m['next_public_key']] if m.get('next_public_key') in listed else [])
-                for m in network['members'] if m.get('public_key')}
+        refs, listed, carries = _link_refs()
+        # every entry the other member has on the link, as the link lists them: in a rotation that is its key and its next key while
+        # its peers prepare, and its next key alone once the plan switches it (after_switch), before a reading of the member says it
+        # switched. Whichever it is, the entry that carries the member's address has the handshake, so it must be one of them: the
+        # entry with its /32, or with the whole range when the member is a hub and the controller a spoke (sfnet.desired_peers). An
+        # entry of another member that the range reaches it through is not one of its own. One set that failed leaves its entry with
+        # the old key, whichever entry it was.
+        members = {m['host']: m for m in network['members'] if m.get('public_key')}
         for p, rec in pairs.items():
             a, _, b = p.partition('\n')
-            entries = keys.get(b if a == name else a)
-            if name in (a, b) and entries and all(refs.get(k, ('', 0))[0] == rec['secret'] and refs[k][1] >= made[rec['secret']] for k in entries):
+            m = members.get(b if a == name else a)
+            if name not in (a, b) or m is None:
+                continue
+            entries = {k for k in (m['public_key'], m.get('next_public_key')) if k and k in listed}
+            others = {k for o in members.values() if o is not m for k in (o['public_key'], o.get('next_public_key')) if k}
+            carrier = _carriers(carries, m.get('address'))
+            holder = carrier - others
+            if entries and carrier and holder <= entries \
+                    and all(refs.get(k, ('', 0))[0] == rec['secret'] and refs[k][1] >= made[rec['secret']] for k in entries):
                 given.add((rec['secret'], name))
     return given
 

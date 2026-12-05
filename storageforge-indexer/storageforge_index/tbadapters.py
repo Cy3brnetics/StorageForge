@@ -22,7 +22,7 @@ import re
 import shlex
 import time
 
-from . import errlog
+from . import digits, errlog
 from .db import Conn
 
 SECTIONS = ('tb_cockpit', 'tb_health')
@@ -57,7 +57,7 @@ def read_health(lines: list[str]) -> dict:
     for line in lines:
         f = line.split('\t')
         if len(f) == 3 and f[0] == 'h' and re.fullmatch(r'[a-z0-9-]{1,41}', f[1]):
-            out[f[1]] = int(f[2]) if f[2].isdigit() else 0
+            out[f[1]] = digits.read(f[2], digits.SMALL, 0)
     return out
 
 
@@ -424,10 +424,12 @@ def status_rows(conn: Conn, host: str | None = None) -> list[dict]:
                         {'WHERE host = :h' if host else ''} ORDER BY host, tool_id""", {'h': host})
     out = []
     for r in rows:
-        tj = json.loads(r[6] or '{}')
+        # a row an earlier release wrote from a host's reading can hold NaN or Infinity (chrony's offset): read as none, so every
+        # Toolbox route stays JSON a browser parses
+        tj = json.loads(r[6] or '{}', parse_constant=lambda _: None)
         tj = tj if isinstance(tj, dict) else {'tiles': tj}
         out.append({'host': r[0], 'tool': r[1], 'checked_at': r[2], 'detected': bool(r[3]), 'health': r[4], 'version': r[5], 'tiles': tj.get('tiles') or [],
-                    'metrics': json.loads(r[7] or '{}'), 'error': r[8], **{k: v for k, v in tj.items() if k != 'tiles'}})
+                    'metrics': json.loads(r[7] or '{}', parse_constant=lambda _: None), 'error': r[8], **{k: v for k, v in tj.items() if k != 'tiles'}})
     return out
 
 

@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 
-from . import alerts, deploy, firewall, netfacts, readings, security
+from . import alerts, deploy, digits, firewall, netfacts, readings, security
 from .db import Conn
 from . import accessproxies, confread, overlays, tbadapters, tunnels, wlread
 from .runtimes import docker, guests
@@ -259,7 +259,10 @@ def _podman(lines: list[str]) -> list[dict]:
         if user is None or not buf:
             return
         text = '@@engine\tpodman\trootless\n@@containers\n' + '\n'.join(buf) + '\n@@details\n' + '\n'.join(buf)
-        out.append({'user': user, 'containers': docker.parse_engine(text)['containers']})
+        try:
+            out.append({'user': user, 'containers': docker.parse_engine(text)['containers']})
+        except Exception:                                  # noqa: BLE001  JSON of a shape the reader does not expect: one user never costs the scan
+            out.append({'user': user, 'containers': [], 'error': 'could not be read'})
 
     for line in lines:
         if line.startswith('u\t'):
@@ -272,6 +275,9 @@ def _podman(lines: list[str]) -> list[dict]:
 
 
 WGKEY = re.compile(r'[A-Za-z0-9+/]{42,43}=')
+# ASCII digits, bounded (digits.py says why): a port or a time beyond them is read as none, never raised (sfcontroller reads its
+# link's report with the same two)
+STAMP, PORT = digits.TIME, digits.PORT
 
 
 def parse_wireguard(lines: list[str]) -> list[dict]:
@@ -280,7 +286,7 @@ def parse_wireguard(lines: list[str]) -> list[dict]:
     for line in lines:
         f = line.split('\t')
         if f[0] == 'i' and len(f) >= 4 and WGKEY.fullmatch(f[2]):
-            ifaces[f[1]] = {'name': f[1], 'public_key': f[2], 'listen_port': int(f[3]) if f[3].isascii() and f[3].isdigit() else None, 'peers': {}}
+            ifaces[f[1]] = {'name': f[1], 'public_key': f[2], 'listen_port': int(f[3]) if PORT.fullmatch(f[3]) else None, 'peers': {}}
         elif f[0] == 'n' and len(f) >= 3 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
             ifaces[f[1]]['next_public_key'] = f[2]          # the key a rotation will switch to
         elif f[0] in ('e', 'a', 'h', 'k') and len(f) >= 4 and f[1] in ifaces and WGKEY.fullmatch(f[2]):
@@ -293,7 +299,7 @@ def parse_wireguard(lines: list[str]) -> list[dict]:
             elif f[0] == 'a':
                 peer['allowed_ips'] = [x for x in f[3].replace(' ', ',').split(',') if x and x != '(none)']
             else:
-                peer['handshake'] = int(f[3]) if f[3].isascii() and f[3].isdigit() and f[3] != '0' else None
+                peer['handshake'] = int(f[3]) if STAMP.fullmatch(f[3]) and int(f[3]) else None
     return [{**i, 'peers': list(i['peers'].values())} for i in ifaces.values()]
 
 

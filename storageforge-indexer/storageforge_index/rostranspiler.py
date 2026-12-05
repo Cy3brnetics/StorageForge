@@ -19,6 +19,7 @@ NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$')
 COMMENT = re.compile(r'^[^\x00-\x1f\x7f"\'`$\\<>;&|\[\]{}]{0,120}$')     # [ ] is a command to RouterOS, and { } to its scripts
 MAC = re.compile(r'^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$')
 WGKEY = re.compile(r'^[A-Za-z0-9+/]{42,43}=$')
+WGKEY32 = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')    # exactly 32 bytes, as wg genkey prints: what goes into a uci batch line
 PROTOS = {'tcp', 'udp', 'icmp', 'icmpv6', 'gre', 'esp', 'ah', 'ospf', 'any'}
 ACTIONS = {'accept', 'drop', 'reject', 'jump', 'return', 'log', 'passthrough', 'fasttrack-connection'}
 NAT_ACTIONS = {'dst-nat', 'src-nat', 'masquerade', 'redirect'}
@@ -286,6 +287,20 @@ def resolve(stmts: list, value_of) -> list:
                 attrs[k] = got
         out.append(Stmt(s.path, s.verb, attrs, s.line))
     return out
+
+
+def vault_key_why(stmts: list, name: str, value, target: str) -> str | None:
+    """Why the value of the vault secret NAME, which the statements name as a preshared key, does not go to a TARGET device, or None
+    when it does. OpenWrt takes only a key of exactly 32 bytes, as wg genpsk prints it, since uci batch reads it as a line; the
+    others are given any WireGuard key, and judge it themselves. Asked before the value is sent, and before it is recorded as sent,
+    while the secret's name is still known: what a person can change is which secret the change names."""
+    key = WGKEY32 if target == 'openwrt' else WGKEY
+    if isinstance(value, str) and key.fullmatch(value):
+        return None
+    line = next((s.line for s in stmts for k in REF_ATTRS if s.get(k) == VAULT_REF + name), 0)
+    size = ' 32-byte' if target == 'openwrt' else ''
+    return (f'line {line}: preshared-key: the vault secret {name} is not a{size} WireGuard key, so nothing was sent: name a preshared key '
+            'WinBox made (Interfaces, WireGuard, New WireGuard Peer, preshared key generate) instead, and report the change again')
 
 
 def secrets_of(stmts: list) -> list:
@@ -738,8 +753,22 @@ def to_ufw(stmts, **_) -> dict:
 
 
 # ── OpenWrt ─────────────────────────────────────────────────────────
+def _not_wgkey32(line: int, option: str) -> str:
+    """Why a value for a secret UCI option is refused, in the words the change was written in (its attribute, not the option),
+    and what to give instead. The language takes any 42 or 43 characters of base64 and an '=' as a key; uci batch takes only a key
+    of exactly 32 bytes, as wg genkey and wg genpsk print them, whose last character before the '=' is one of sixteen."""
+    attr = option.replace('_', '-')
+    what = ("a 32-byte WireGuard key ({tool} prints one: 44 characters of base64, the last before the '=' one of "
+            "A E I M Q U Y c g k o s w 0 4 8)")
+    if option == 'preshared_key':       # a change names its preshared key from the vault, which netdevice checks first (vault_key_why)
+        return (f'line {line}: {attr}: not {what.format(tool="wg genpsk")}: name a preshared key from the vault, as vault:<name> '
+                '(WinBox: New WireGuard Peer, preshared key: generate)')
+    return f'line {line}: {attr}: not {what.format(tool="wg genkey")}: give the private key wg genkey made'
+
+
 def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
     """zones: {interface: fw4 zone}. A firewall rule speaks in zones; an interface with no zone given is taken as the zone's name."""
+    from . import names, openwrt
     o = Out('openwrt')
     zones = zones or {}
 
@@ -747,14 +776,36 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         return zones.get(i, i)
     add = o.lines.append
 
-    def section(pkg, kind, values):
+    def secrets(target, values, s):
+        """Each option that holds a secret goes in through `uci batch`, which reads it from a quoted heredoc: the shell expands nothing
+        in it, and the key is in no command line, here or on the router, where `uci set` would hold it in its argv while it ran.
+        target names the section without a shell variable (network.wg0, or network.@wireguard_wg0[-1] right after its uci add). A
+        value that is neither a WireGuard key nor the vault reference a report shows in a preshared key's place goes nowhere. uci batch
+        says nothing of a line it could not take, so each option is read back and compared with what was set before the script goes
+        on: an option that is only there could be the old key of a section that had one. The comparison is a case, which the shell
+        does itself, so the key is in no process's argv there either."""
+        lines = []
+        for k, v in values.items():
+            if not (WGKEY32.fullmatch(v) or (k == 'preshared_key' and v.startswith(VAULT_REF) and names.SECRET.fullmatch(v[len(VAULT_REF):]))):
+                raise DslError(_not_wgkey32(s.line, k))
+            lines.append(f"set {target}.{k}='{v}'")
+        add("uci batch <<'SFEOF'\n" + '\n'.join(lines) + '\nSFEOF')
+        for k, v in values.items():
+            add(f'case "$(uci -q get {_q(f"{target}.{k}")})" in \'{v}\') ;; *) echo {_q(f"uci did not take {target}.{k}")} >&2; exit 1 ;; esac')
+
+    def section(pkg, kind, values, s=None):
         add(f'r=$(uci add {pkg} {kind})')
+        hidden = {}
         for k, v in values.items():
             if isinstance(v, list):
                 for x in v:
                     add(f'uci add_list {pkg}.$r.{k}={_q(x)}')
+            elif v not in (None, '') and openwrt.secret_option(k):
+                hidden[k] = str(v)
             elif v not in (None, ''):
                 add(f'uci set {pkg}.$r.{k}={_q(str(v))}')
+        if hidden:
+            secrets(f'{pkg}.@{kind}[-1]', hidden, s)
     touched = set()
     for s in stmts:
         p = s.path
@@ -814,12 +865,14 @@ def to_openwrt(stmts, zones: dict | None = None, **_) -> dict:
         elif p == ('interface', 'wireguard'):
             touched.add('network')
             logical = re.sub(r'[^A-Za-z0-9_]', '_', s['name'])
-            add(f'uci set network.{logical}=interface; uci set network.{logical}.proto=wireguard' + (f'; uci set network.{logical}.private_key={_q(s["private-key"])}' if s.get('private-key') else '') + (f'; uci set network.{logical}.listen_port={_q(s["listen-port"])}' if s.get('listen-port') else ''))
+            add(f'uci set network.{logical}=interface; uci set network.{logical}.proto=wireguard' + (f'; uci set network.{logical}.listen_port={_q(s["listen-port"])}' if s.get('listen-port') else ''))
+            if s.get('private-key'):
+                secrets(f'network.{logical}', {'private_key': s['private-key']}, s)
         elif p == ('interface', 'wireguard', 'peers'):
             touched.add('network')
             logical = re.sub(r'[^A-Za-z0-9_]', '_', s['interface'])
             section('network', f'wireguard_{logical}', {'public_key': s['public-key'], 'allowed_ips': (s.get('allowed-address') or '').split(','),
-                                                        'preshared_key': s.get('preshared-key')})
+                                                        'preshared_key': s.get('preshared-key')}, s)
         else:
             o.no(s, 'no UCI form for this here')
     for pkg in sorted(touched):

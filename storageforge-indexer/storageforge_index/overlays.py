@@ -20,7 +20,7 @@ import re
 
 import yaml
 
-from . import confread
+from . import confread, digits
 
 CGNAT = ipaddress.ip_network('100.64.0.0/10')       # Tailscale, Headscale and NetBird all hand addresses out of it
 MAX_PEERS, MAX_TEXT, MAX_LIST, MAX_INPUT = 2000, 255, 64, 4 * 1024 * 1024
@@ -474,7 +474,7 @@ def openvpn_certificates(text: str) -> dict:
             certificates.append({'name': _text(f[5]), 'state': {'V': 'valid', 'R': 'revoked', 'E': 'expired'}[f[1]], 'expires': _when(f[2], _INDEX_DATE),
                                  'revoked': _when(f[3].split(',')[0], _INDEX_DATE), 'serial': _text(f[4], 64)})
         elif f[0] == 'r' and len(f) >= 4 and crl is None and (_when(f[1], _PRINTED_DATE) or _when(f[2], _PRINTED_DATE)):
-            crl = {'updated': _when(f[1], _PRINTED_DATE), 'next': _when(f[2], _PRINTED_DATE), 'revoked': int(f[3]) if f[3].isdigit() and len(f[3]) < 8 else None}
+            crl = {'updated': _when(f[1], _PRINTED_DATE), 'next': _when(f[2], _PRINTED_DATE), 'revoked': digits.read(f[3], digits.COUNT)}
         elif f[0] == 'c' and len(f) >= 4 and len(files) < MAX_LIST and _when(f[2], _PRINTED_DATE):
             files.append({'file': _text(f[1].rsplit('/', 1)[-1], 64), 'name': _text(f[3]), 'expires': _when(f[2], _PRINTED_DATE)})
     if not certificates and not files and crl is None:

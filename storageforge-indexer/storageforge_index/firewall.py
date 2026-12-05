@@ -14,12 +14,16 @@ import json
 import re
 import shlex
 
+from . import digits
+
 MAX_RULES = 5000
 HOOKS = ('input', 'forward', 'output', 'prerouting', 'postrouting')
 ACTIONS = {'accept': 'accept', 'drop': 'drop', 'reject': 'reject', 'return': 'return'}
 # Tables iptables-nft owns. nft shows their rules as opaque xt expressions, so iptables-save is the one to read them from.
 COMPAT_TABLES = ('filter', 'nat', 'mangle', 'raw', 'security')
 MAX_PORT = 65535
+# A port as a host's reading writes it: ASCII digits, at most five (digits.py says why); a port beyond them is read as none, never raised
+PORT = digits.PORT
 
 
 def _rule(backend: str, table: str, chain: str, order: int, **f) -> dict:
@@ -32,7 +36,7 @@ def _ports(text) -> list:
     out = []
     for part in str(text).split(','):
         low, _, high = part.replace('-', ':').partition(':')
-        if not low.isdigit() or (high and not high.isdigit()):
+        if not PORT.fullmatch(low) or (high and not PORT.fullmatch(high)):
             return None
         out.append([int(low), int(high)] if high else int(low))
     return out
@@ -62,7 +66,7 @@ def _nft_ports(v):
     if isinstance(v, str) and v.startswith('@'):
         return None
     if isinstance(v, dict) and 'range' in v:
-        return [[int(v['range'][0]), int(v['range'][1])]]
+        return _nft_range(v['range'])
     if isinstance(v, dict) and 'set' in v:
         out = []
         for x in v['set']:
@@ -72,8 +76,14 @@ def _nft_ports(v):
             out += got
         return out
     if isinstance(v, list) and len(v) == 2:          # a set element that is a range
-        return [[int(v[0]), int(v[1])]]
+        return _nft_range(v)
     return None
+
+
+def _nft_range(ends) -> list | None:
+    """A range's two ends as nft's JSON gives them: numbers, or ports as text. Anything else makes the ports unknown, never raised."""
+    got = [x if isinstance(x, int) and not isinstance(x, bool) else digits.read(x, PORT) for x in ends] if isinstance(ends, list) and len(ends) == 2 else [None]
+    return None if None in got else [got]
 
 
 def _nft_expr(rule: dict, expr: dict):
@@ -257,7 +267,7 @@ def parse_iptables(text: str, family: int = 4) -> dict | None:
                     rule['action'] = f'jump:{val}'
                 elif tok == '--to-destination':
                     addr, _, port = val.rpartition(':')
-                    rule['to_addr'], rule['to_port'] = addr, int(port) if port.isdigit() else None
+                    rule['to_addr'], rule['to_port'] = addr, int(port) if PORT.fullmatch(port) else None
                 elif tok in ('--reject-with', '--to-source', '--random', '--sport'):
                     pass
                 else:

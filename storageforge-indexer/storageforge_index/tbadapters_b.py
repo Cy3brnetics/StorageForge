@@ -20,8 +20,10 @@ The sections below join the infrastructure reading (inframeasure.py). What they 
 from __future__ import annotations
 
 import json
+import math
 import re
 
+from . import digits
 from .tbadapters import Adapter, _containers, _tile
 from .toolbox import TOOLS_HOME
 
@@ -166,7 +168,7 @@ def read_crowdsec(lines: list[str]) -> dict | None:
             out['bouncers'] = None if got is None and rest.strip() else [
                 {'name': _word(b.get('name'), 60), 'last_pull': _word(b.get('last_pull'), 40), 'type': _word(b.get('type'), 60),
                  'version': _word(b.get('version'), 40), 'revoked': bool(b.get('revoked'))} for b in got or [] if isinstance(b, dict)]
-        elif tag == 'n' and rest.strip().isdigit():
+        elif tag == 'n' and digits.COUNT.fullmatch(rest.strip()):
             out['nft_addresses'] = int(rest.strip())
     return out or None
 
@@ -188,16 +190,9 @@ def read_fail2ban(lines: list[str]) -> dict | None:
                 continue
             if m[1] == 'Banned IP list':
                 jails[f[1]]['banned'] = [x for x in m[2].split() if IPNET.fullmatch(x)][:2000]
-            elif m[2].strip().isdigit():
+            elif digits.COUNT.fullmatch(m[2].strip()):
                 jails[f[1]]['banned_now' if m[1] == 'Currently banned' else 'banned_total'] = int(m[2].strip())
     return {'jails': jails} if seen else None
-
-
-def _float(v) -> float | None:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def read_chrony(lines: list[str]) -> dict | None:
@@ -206,13 +201,13 @@ def read_chrony(lines: list[str]) -> dict | None:
     for line in lines:
         f = line.split(',')
         if f[0] == 't' and len(f) >= 15:
-            out['tracking'] = {'ref_id': _word(f[1], 20), 'ref': _word(f[2], 80), 'stratum': int(f[3]) if f[3].isdigit() else None,
-                               'offset': _float(f[5]), 'leap': _word(f[14], 30)}
+            out['tracking'] = {'ref_id': _word(f[1], 20), 'ref': _word(f[2], 80), 'stratum': digits.read(f[3], digits.SMALL),
+                               'offset': digits.decimal(f[5]), 'leap': _word(f[14], 30)}
         elif f[0] == 's' and len(f) >= 11:
-            out['sources'].append({'mode': _word(f[1], 2), 'state': _word(f[2], 2), 'address': _word(f[3], 80), 'stratum': int(f[4]) if f[4].isdigit() else None,
-                                   'reach': _word(f[6], 4), 'offset': _float(f[8])})
+            out['sources'].append({'mode': _word(f[1], 2), 'state': _word(f[2], 2), 'address': _word(f[3], 80), 'stratum': digits.read(f[4], digits.SMALL),
+                                   'reach': _word(f[6], 4), 'offset': digits.decimal(f[8])})
         elif f[0] == 'a' and len(f) >= 11:
-            out['auth'].append({'name': _word(f[1], 120), 'mode': _word(f[2], 10), 'key_id': _word(f[3], 20), 'cookies': int(f[9]) if f[9].isdigit() else 0})
+            out['auth'].append({'name': _word(f[1], 120), 'mode': _word(f[2], 10), 'key_id': _word(f[3], 20), 'cookies': digits.read(f[9], digits.COUNT, 0)})
     if 'tracking' not in out and not out['sources'] and not out['auth']:
         return None
     out['sources'], out['auth'] = out['sources'][:50], out['auth'][:50]
@@ -232,9 +227,10 @@ def read_unbound(lines: list[str]) -> dict | None:
             if m:
                 out[m[1]] = _word(m[2], 60)
         elif tag == 'n':
-            m = re.fullmatch(r'total\.num\.(queries|cachehits|cachemiss)=(\d{1,15})', rest.strip())
-            if m:
-                out[m[1]] = int(m[2])
+            # ASCII digits only: \d also takes other scripts' digits, which int() converts
+            m = re.fullmatch(r'total\.num\.(queries|cachehits|cachemiss)=(.*)', rest.strip())
+            if m and (n := digits.read(m[2], digits.COUNT)) is not None:
+                out[m[1]] = n
     return out or None
 
 
@@ -243,15 +239,17 @@ def read_suricata(lines: list[str]) -> dict | None:
     seen = False
     for line in lines:
         tag, _, rest = line.partition('\t')
-        if tag == 'c' and rest.strip().isdigit():
+        if tag == 'c' and digits.COUNT.fullmatch(rest.strip()):
             out['count'], seen = int(rest.strip()), True
         elif tag == 'a':
             a = {}
             for part in rest.split('\t'):
-                m = re.fullmatch(r'"(timestamp|src_ip|dest_ip|signature)":"([^"]{0,200})"|"(severity|signature_id)":(\d{1,10})', part)
+                m = re.fullmatch(r'"(timestamp|src_ip|dest_ip|signature)":"([^"]{0,200})"|"(severity|signature_id)":(.*)', part)
                 if not m:
                     continue
-                key, val = (m[1], m[2]) if m[1] else (m[3], int(m[4]))
+                key, val = (m[1], m[2]) if m[1] else (m[3], digits.read(m[4], digits.SMALL if m[3] == 'severity' else digits.COUNT))
+                if val is None:
+                    continue
                 a.setdefault(key, val if isinstance(val, int) else _word(val))
             if a.get('signature'):
                 out['alerts'].append(a)
@@ -271,7 +269,7 @@ def read_scans(lines: list[str]) -> list[dict]:
             if not re.fullmatch(r'[a-z0-9][a-z0-9._/:@-]{0,300}', ref):
                 cur = None
                 continue
-            cur = {'image': ref, 'scanned_at': int(f[2]) if f[2].isdigit() else None, 'scanner': f[3] if f[3] in ('trivy', 'grype') else 'trivy',
+            cur = {'image': ref, 'scanned_at': digits.read(f[2], digits.TIME), 'scanner': f[3] if f[3] in ('trivy', 'grype') else 'trivy',
                    'counts': dict.fromkeys(SEVERITIES, 0), 'fixable': dict.fromkeys(SEVERITIES, 0), 'findings': []}
             images.append(cur)
         elif f[0] == 'v' and len(f) >= 6 and cur is not None:
@@ -317,7 +315,8 @@ def read_api(lines: list[str]) -> dict:
     for line in lines:
         tool, _, rest = line.partition('\t')
         if tool == 'prometheus':
-            counts = {m[2]: int(m[1]) for m in re.finditer(r'(\d+) "health":"([a-z]+)"', rest)}
+            # uniq -c | tr -s ' ' | tr '\n' ',' puts each count after the start, a space or a comma: a count read out of '²3' or '1e3' is none
+            counts = {m[2]: int(m[1]) for m in re.finditer(r'(?<![^ ,])([0-9]{1,12}) "health":"([a-z]+)"', rest)}
             out['prometheus'] = {'up': counts.get('up', 0), 'down': counts.get('down', 0), 'unknown': counts.get('unknown', 0)}
     return out
 
@@ -450,7 +449,7 @@ class Chrony(Tool):
         good = [a for a in nts if a['cookies'] > 0]
         tiles = []
         if t:
-            off = t.get('offset')
+            off = _offset(t)
             tiles.append(_tile('In use', f'{t.get("ref") or t.get("ref_id")}, stratum {t.get("stratum")}' + (f', {off * 1000:+.3f} ms' if off is not None else ''),
                                'ok' if t.get('leap') == 'Normal' else 'warn'))
         tiles.append(_tile('Sources', f'{len(c["sources"])}, {sum(1 for s in c["sources"] if s["state"] in ("*", "+"))} usable'))
@@ -470,7 +469,15 @@ class Chrony(Tool):
     def metrics(self, reading, ctx):
         c = _tb(reading).get('chrony') or {}
         return {'sources': len(c.get('sources') or []), 'nts': sum(1 for a in c.get('auth') or [] if a['mode'] == 'NTS' and a['cookies'] > 0),
-                'offset_ms': round(((c.get('tracking') or {}).get('offset') or 0) * 1000, 3)}
+                'offset_ms': round((_offset(c.get('tracking') or {}) or 0) * 1000, 3)}
+
+
+def _offset(tracking: dict) -> float | None:
+    # a reading recorded before offsets were read as bounded decimals may hold a NaN or an infinity, and an agent's pushed reading is
+    # JSON from another machine (true, or 1e306, which times 1000 is an infinity): shown as none, never as JSON that a browser refuses.
+    # The bound is digits.DECIMAL's twelve digits before the point.
+    off = tracking.get('offset')
+    return off if isinstance(off, (int, float)) and not isinstance(off, bool) and math.isfinite(off) and abs(off) < 1e12 else None
 
 
 class CrowdSec(Tool):

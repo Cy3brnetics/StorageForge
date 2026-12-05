@@ -87,7 +87,7 @@ def prefix_of_mask(mask) -> int | None:
 
 def _split_addr(local: str) -> tuple[str, int] | None:
     """ss's local column: 0.0.0.0:22, [::]:22, *:22, 127.0.0.53%lo:53, [fe80::1]%eth0:546."""
-    m = re.fullmatch(r'\[?([^\]]*?)\]?(?:%[^:]+)?:(\d+)', local)
+    m = re.fullmatch(r'\[?([^\]]*?)\]?(?:%[^:]+)?:([0-9]{1,5})', local)      # a port of ASCII digits, bounded: int() refuses more than 4300
     return (m.group(1), int(m.group(2))) if m else None
 
 

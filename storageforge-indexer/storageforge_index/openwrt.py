@@ -50,12 +50,17 @@ _UCI_OPTION = re.compile(r"^(?P<name>[\w-]+\.@?[\w\[\]-]+\.(?P<option>[\w-]+))=.
 _SECRET_WORDS = {'key', 'psk', 'pass', 'passwd', 'password', 'passphrase', 'secret', 'token'}
 
 
+def secret_option(option: str) -> bool:
+    """The UCI option holds a secret, by the words in its name. A change sets such an option through `uci batch` (rostranspiler)."""
+    option = option.lower()
+    return option != 'public_key' and bool(_SECRET_WORDS & set(re.split(r'[_-]', option)))
+
+
 def strip_secrets(text: str | None) -> str | None:
     """`uci show` prints a WireGuard interface's private_key, each peer's preshared_key and a PPPoE or Wi-Fi password in the clear. What is kept for a person to read has those
     values replaced, as cisco.strip_secrets does for a running config. Doing it again changes nothing."""
     def one(m):
-        option = m['option'].lower()
-        if option != 'public_key' and _SECRET_WORDS & set(re.split(r'[_-]', option)):
+        if secret_option(m['option']):
             return f"{m['name']}='<removed>'"
         return m[0]
     return _UCI_OPTION.sub(one, text) if text else text
