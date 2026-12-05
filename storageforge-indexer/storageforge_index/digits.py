@@ -21,6 +21,15 @@ def read(text, pattern: re.Pattern, unknown=None):
     return int(text) if isinstance(text, str) and pattern.fullmatch(text) else unknown
 
 
+def number(v, pattern: re.Pattern, unknown=None):
+    """A whole-number field of a JSON or YAML document another machine printed: an int that is not a bool, or text, whose ASCII digits
+    pattern takes whole, else unknown. The bound is the one the field has as text, so a count of 41 digits, true, a float or a
+    negative number reads as unknown, never raised (hostdoc reads the document)."""
+    if isinstance(v, int) and not isinstance(v, bool):
+        v = str(v) if 0 <= v < 1 << 64 else None            # past 64 bits no pattern here takes it, and str() of 5000 digits raises
+    return read(v, pattern, unknown)
+
+
 def decimal(text, unknown=None):
     """text as a float when the whole of it is a bounded ASCII decimal, else unknown. float() alone takes 'nan', 'inf', '1_000' and
     other scripts' digits, and a NaN or an infinity a route then returns is JSON no browser parses."""

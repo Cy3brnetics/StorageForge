@@ -14,7 +14,7 @@ import json
 import re
 import shlex
 
-from . import digits
+from . import digits, hostdoc
 
 MAX_RULES = 5000
 HOOKS = ('input', 'forward', 'output', 'prerouting', 'postrouting')
@@ -48,26 +48,29 @@ def port_matches(dports: list, port: int) -> bool:
 
 # ── nftables ─────────────────────────────────────────────────────────
 def _nft_value(v):
-    """The right side of a match, as text: an address, prefix, range, named set or plain value."""
+    """The right side of a match, as text: an address, prefix, range, named set or plain value. A prefix is read only as a mapping, a
+    range only as two ends and a set only as a list: any other shape is none."""
     if isinstance(v, dict):
-        if 'prefix' in v:
-            return f"{v['prefix'].get('addr')}/{v['prefix'].get('len')}"
-        if 'range' in v:
-            return f'{v["range"][0]}-{v["range"][1]}'
-        if 'set' in v:
-            return ','.join(str(_nft_value(x)) for x in v['set'])
+        prefix, ends, items = v.get('prefix'), v.get('range'), v.get('set')
+        if isinstance(prefix, dict):
+            return f"{prefix.get('addr')}/{prefix.get('len')}"
+        if isinstance(ends, list) and len(ends) == 2:
+            return f'{ends[0]}-{ends[1]}'
+        if isinstance(items, list):
+            return ','.join(str(_nft_value(x)) for x in items)
         return None
     return v
 
 
 def _nft_ports(v):
-    if isinstance(v, int):
-        return [v]
+    if isinstance(v, int):                          # a port within PORT's digits, never true (digits.number)
+        port = digits.number(v, PORT)
+        return None if port is None else [port]
     if isinstance(v, str) and v.startswith('@'):
         return None
     if isinstance(v, dict) and 'range' in v:
         return _nft_range(v['range'])
-    if isinstance(v, dict) and 'set' in v:
+    if isinstance(v, dict) and isinstance(v.get('set'), list):
         out = []
         for x in v['set']:
             got = _nft_ports(x)
@@ -82,14 +85,15 @@ def _nft_ports(v):
 
 def _nft_range(ends) -> list | None:
     """A range's two ends as nft's JSON gives them: numbers, or ports as text. Anything else makes the ports unknown, never raised."""
-    got = [x if isinstance(x, int) and not isinstance(x, bool) else digits.read(x, PORT) for x in ends] if isinstance(ends, list) and len(ends) == 2 else [None]
+    got = [digits.number(x, PORT) for x in ends] if isinstance(ends, list) and len(ends) == 2 else [None]
     return None if None in got else [got]
 
 
 def _nft_expr(rule: dict, expr: dict):
-    # an anonymous counter carries what the rule has matched since it was loaded: the WinBox view's Hits column. A named one is an object of its own
+    # an anonymous counter carries what the rule has matched since it was loaded: the WinBox view's Hits column. A named one is an object
+    # of its own. Each count is an int within SIZE's digits (digits.number): NaN, true or 41 digits reads as none
     if isinstance(expr.get('counter'), dict):
-        rule['packets'], rule['bytes'] = expr['counter'].get('packets'), expr['counter'].get('bytes')
+        rule['packets'], rule['bytes'] = (digits.number(expr['counter'].get(k), digits.SIZE) for k in ('packets', 'bytes'))
         return
     if 'counter' in expr or 'log' in expr or 'limit' in expr:
         return
@@ -98,12 +102,17 @@ def _nft_expr(rule: dict, expr: dict):
             rule['action'] = ACTIONS[act]
             return
     if 'jump' in expr or 'goto' in expr:
-        rule['action'] = 'jump:' + str((expr.get('jump') or expr.get('goto')).get('target'))
+        to = expr.get('jump') or expr.get('goto')             # read only as a mapping: any other shape is a jump this cannot follow
+        if not isinstance(to, dict):
+            rule['unmodelled'].append('jump')
+            return
+        rule['action'] = 'jump:' + str(to.get('target'))
         return
     if 'dnat' in expr or 'redirect' in expr:
         rule['action'] = 'dnat'
-        d = expr.get('dnat') or expr.get('redirect') or {}
-        rule['to_addr'], rule['to_port'] = d.get('addr'), d.get('port')
+        d = expr.get('dnat') or expr.get('redirect')
+        d = d if isinstance(d, dict) else {}
+        rule['to_addr'], rule['to_port'] = d.get('addr') if isinstance(d.get('addr'), str) else None, digits.number(d.get('port'), PORT)
         return
     if 'snat' in expr or 'masquerade' in expr:
         rule['action'] = 'snat'
@@ -112,14 +121,16 @@ def _nft_expr(rule: dict, expr: dict):
         rule['unmodelled'].append(next(iter(expr), 'unknown'))
         return
     m = expr['match']
+    if not isinstance(m, dict):
+        rule['unmodelled'].append('match')
+        return
     left, right, op = m.get('left') or {}, m.get('right'), m.get('op', '==')
     negated = op == '!='
     if isinstance(left, dict) and isinstance(left.get('meta'), dict) and left['meta'].get('key') in ('iifname', 'oifname') and negated:
         rule['not_' + left['meta']['key'][:3]] = _nft_value(right)
         return
-    payload = left.get('payload') if isinstance(left, dict) else None
-    meta = left.get('meta') if isinstance(left, dict) else None
-    ct = left.get('ct') if isinstance(left, dict) else None
+    # each part of the left side only as a mapping: any other shape is a match this cannot read
+    payload, meta, ct = (left.get(k) if isinstance(left, dict) and isinstance(left.get(k), dict) else None for k in ('payload', 'meta', 'ct'))
     if payload and payload.get('protocol') in ('ip', 'ip6') and payload.get('field') in ('saddr', 'daddr'):
         rule['family'] = payload['protocol']       # in an inet table, `ip6 saddr` only ever matches IPv6, and nft leaves out the nfproto that says so
     if payload and payload.get('field') == 'saddr' and negated:    # a fence: everyone but these
@@ -160,11 +171,11 @@ def parse_nft(text: str, skip_compat: bool = False) -> dict | None:
     """skip_compat: iptables-save was read too, so ip and ip6 tables it owns come from there. A native table that happens to be
     called filter is only left out then."""
     docs = []
-    try:
-        docs = [json.loads(text)]
+    try:                           # bounded in depth (hostdoc.py): nesting past it is a ValueError, and unreadable
+        docs = [hostdoc.load_json(text)]
     except ValueError:
         try:                       # table by table, one a line. One cut short makes the whole reading unreadable, not smaller
-            docs = [json.loads(line) for line in text.splitlines() if line.strip()]
+            docs = [hostdoc.load_json(line) for line in text.splitlines() if line.strip()]
         except ValueError:
             return None
     if not docs or not all(isinstance(d, dict) and isinstance(d.get('nftables'), list) for d in docs):
@@ -174,27 +185,39 @@ def parse_nft(text: str, skip_compat: bool = False) -> dict | None:
     kinds = {}
     for it in items:
         ch = it.get('chain')
-        if ch:
-            kinds[(ch.get('family'), ch.get('table'), ch.get('name'))] = ch
+        if isinstance(ch, dict) and ch:                          # a chain, a rule or an expression of any other shape is skipped
+            kinds[_names(ch, 'family', 'table', 'name')] = ch
             compat = skip_compat and ch.get('table') in COMPAT_TABLES and ch.get('family') in ('ip', 'ip6')
             if ch.get('hook') in HOOKS and ch.get('type') == 'filter' and not compat:
                 chains.append({'backend': 'nftables', 'table': f"{ch.get('family')} {ch.get('table')}", 'name': ch.get('name'), 'hook': ch['hook'],
-                               'prio': ch.get('prio') or 0, 'policy': ch.get('policy') or 'accept', 'family': ch.get('family')})
+                               'prio': _prio(ch.get('prio')), 'policy': ch.get('policy') or 'accept', 'family': ch.get('family')})
             if ch.get('hook') in HOOKS and ch.get('type') == 'filter' and ch.get('policy') and not compat and ch.get('family') != 'bridge':
                 # any L3 base chain that drops by default makes the hook drop; bridge base chains apply only to bridged frames
                 old = policies.get(ch['hook'])
                 policies[ch['hook']] = 'drop' if 'drop' in (old, ch['policy']) else ch['policy']
     for it in items:
         r = it.get('rule')
-        if not r or skip_compat and r.get('table') in COMPAT_TABLES and r.get('family') in ('ip', 'ip6'):
+        if not isinstance(r, dict) or not r or skip_compat and r.get('table') in COMPAT_TABLES and r.get('family') in ('ip', 'ip6'):
             continue
         order += 1
         rule = _rule('nftables', f"{r.get('family')} {r.get('table')}", r.get('chain'), order, comment=r.get('comment'), family=r.get('family'))
-        rule['hook'] = (kinds.get((r.get('family'), r.get('table'), r.get('chain'))) or {}).get('hook')
-        for e in r.get('expr') or []:
-            _nft_expr(rule, e)
+        rule['hook'] = (kinds.get(_names(r, 'family', 'table', 'chain')) or {}).get('hook')
+        for e in r.get('expr') if isinstance(r.get('expr'), list) else []:
+            if isinstance(e, dict):
+                _nft_expr(rule, e)
         (nat if rule['action'] == 'dnat' else rules).append(rule)
     return {'policies': policies, 'chains': chains, 'rules': rules, 'nat': nat, 'notes': notes}
+
+
+def _names(d: dict, *keys) -> tuple:
+    """A chain's or rule's family, table and name, as a key: only text is taken, so a list where a name belongs never raises."""
+    return tuple(d.get(k) if isinstance(d.get(k), str) else None for k in keys)
+
+
+def _prio(v) -> int:
+    """A base chain's priority: a signed 32-bit int, as nft keeps it. Any other value (true, text, NaN, 41 digits) is 0, so the
+    chains still sort."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and -2 ** 31 <= v < 2 ** 31 else 0
 
 
 # ── iptables-save ────────────────────────────────────────────────────
@@ -418,10 +441,17 @@ def parse_firewalld(text: str) -> dict | None:
 # ── one model ────────────────────────────────────────────────────────
 def model(sections: dict) -> dict:
     """sections: {'tools': names present, 'nft': text, 'iptables': text, 'ip6tables': text, 'ufw': text, 'firewalld': text, 'firewalld_state': text}.
-    A tool that is present but gave nothing readable makes the model unreadable rather than quietly smaller."""
+    A tool that is present but gave nothing readable makes the model unreadable rather than quietly smaller. A backend whose text the
+    parser cannot read, of any shape, is one that gave nothing readable: it never costs the reading the rest."""
     tools = set(sections.get('tools') or [])
     out = {'readable': True, 'backends': [], 'policies': {}, 'chains': [], 'rules': [], 'nat': [], 'zones': [], 'notes': []}
     failed = []
+
+    def read(parse, *args):
+        try:
+            return parse(*args)
+        except Exception:                                   # noqa: BLE001  the parsers are written not to raise; this is for the day one does
+            return None
 
     def take(name, got):
         if got is None:
@@ -438,20 +468,20 @@ def model(sections: dict) -> dict:
         out['notes'] += got.get('notes') or []
 
     if 'firewall-cmd' in tools and (sections.get('firewalld_state') or '').strip() == 'running':
-        take('firewalld', parse_firewalld(sections.get('firewalld') or ''))
+        take('firewalld', read(parse_firewalld, sections.get('firewalld') or ''))
     if 'ufw' in tools:
-        u = parse_ufw(sections.get('ufw') or '')
+        u = read(parse_ufw, sections.get('ufw') or '')
         if u is None:
             failed.append('ufw')
         elif u['active']:
             take('ufw', u)
     if 'nft' in tools:
-        take('nftables', parse_nft(sections.get('nft') or '', skip_compat=bool((sections.get('iptables') or '').strip())))
+        take('nftables', read(parse_nft, sections.get('nft') or '', bool((sections.get('iptables') or '').strip())))
     if 'iptables' in tools or 'iptables-save' in tools:
         for name, fam in (('iptables', 4), ('ip6tables', 6)):
             text = sections.get(name) or ''
             if text.strip():
-                got = parse_iptables(text, fam)
+                got = read(parse_iptables, text, fam)
                 if got and (got['rules'] or got['nat'] or any(p != 'accept' for p in got['policies'].values())):
                     take('iptables' if fam == 4 else 'ip6tables', got)
     if not tools & {'nft', 'iptables', 'iptables-save', 'ufw', 'firewall-cmd'}:

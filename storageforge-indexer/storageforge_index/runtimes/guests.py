@@ -10,7 +10,7 @@ import binascii
 import re
 import xml.etree.ElementTree as ET
 
-from .. import digits
+from .. import digits, hostdoc
 
 MAX_XML = 256 * 1024
 
@@ -179,7 +179,8 @@ def parse_libvirt_pools(lines: list[str]) -> list[dict]:
 # ── Incus and plain LXC ──────────────────────────────────────────────
 def parse_incus(lines: list[str]) -> list[dict]:
     """Lines from the measure script. `i` is an instance by csv (name, state, type, profiles, IPv4, snapshots); `d` its device
-    YAML as base64; `s` a security key. Never `incus list --format json`: its config can hold cloud-init data and secrets."""
+    YAML as base64 (hostdoc reads it, bounded); `s` a security key. Never `incus list --format json`: its config can hold cloud-init
+    data and secrets. A device field is kept only as text of at most 255 characters, from a scalar."""
     import csv
     import io
     import yaml
@@ -197,10 +198,11 @@ def parse_incus(lines: list[str]) -> list[dict]:
             name, _, data = rest.partition('\t')
             if name in by:
                 try:
-                    devices = yaml.safe_load(_b64(data) or '')
-                except (yaml.YAMLError, RecursionError, ValueError):     # ValueError: a number past int()'s 4300 digits
+                    devices = hostdoc.load_yaml(_b64(data) or '')
+                except (yaml.YAMLError, ValueError):     # ValueError: past hostdoc's bounds, or a number past int()'s 4300 digits
                     devices = None
-                by[name]['devices'] = {str(k): {x: str(v[x]) for x in ('type', 'source', 'path', 'pool', 'network', 'parent', 'nictype', 'listen', 'connect') if x in v}
+                by[name]['devices'] = {str(k)[:255]: {x: str(v[x])[:255] for x in ('type', 'source', 'path', 'pool', 'network', 'parent', 'nictype', 'listen', 'connect')
+                                                      if isinstance(v.get(x), (str, int, float, bool))}
                                        for k, v in (devices or {}).items() if isinstance(v, dict)} if isinstance(devices, dict) else {}
         elif tag == 's':
             name, key, val = (rest.split('\t') + ['', ''])[:3]

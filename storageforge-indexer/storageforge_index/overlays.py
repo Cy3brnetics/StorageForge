@@ -15,12 +15,11 @@ from __future__ import annotations
 
 import datetime
 import ipaddress
-import json
 import re
 
 import yaml
 
-from . import confread, digits
+from . import confread, digits, hostdoc
 
 CGNAT = ipaddress.ip_network('100.64.0.0/10')       # Tailscale, Headscale and NetBird all hand addresses out of it
 MAX_PEERS, MAX_TEXT, MAX_LIST, MAX_INPUT = 2000, 255, 64, 4 * 1024 * 1024
@@ -126,7 +125,7 @@ def _loaded(network: str, text, want: type):
         if at < 0:
             break
         try:
-            doc = json.loads(text[at:])
+            doc = hostdoc.load_json(text[at:])          # bounded in depth (hostdoc.py)
         except (ValueError, RecursionError):
             doc = None
         if isinstance(doc, want):
@@ -304,7 +303,7 @@ def nebula(config: str, certificate: str = '') -> dict:
     if len(config) > MAX_INPUT:
         return {'network': 'nebula', 'error': 'more than it should ever print'}
     try:
-        doc = yaml.safe_load(confread.scrub(config))
+        doc = hostdoc.load_yaml(confread.scrub(config))      # bounded: an alias bomb or deep nesting is refused (hostdoc.py)
     except (yaml.YAMLError, RecursionError, ValueError):
         doc = None
     if not isinstance(doc, dict) or not any(isinstance(doc.get(k), dict) for k in ('pki', 'lighthouse', 'static_host_map', 'tun')):

@@ -178,6 +178,7 @@ import collections
 import functools
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -195,6 +196,7 @@ from typing import Callable, NamedTuple
 from urllib.parse import urlencode, urlsplit
 
 from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory, session
+from flask.json.provider import DefaultJSONProvider
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_login import LoginManager, current_user, login_required, login_user, logout_user
@@ -770,9 +772,37 @@ def session_cookie_name(secure: bool) -> str:
     return f'{"__Host-" if secure else ""}sf_session{"_" + suffix if suffix else ""}'
 
 
+class StrictJSON(DefaultJSONProvider):
+    """Every answer is JSON a browser parses. json.dumps writes NaN and Infinity without a word, and JSON.parse refuses them: an answer
+    that holds one (a reading an earlier release stored, a number from another machine a reader let through) has each written as null.
+    The walk that does it runs only for an answer the strict dump refused, and leaves a circular reference for json to name."""
+
+    def dumps(self, obj, **kwargs) -> str:
+        kwargs['allow_nan'] = False
+        try:
+            return super().dumps(obj, **kwargs)
+        except (ValueError, TypeError):
+            return super().dumps(_finite(obj, set()), **kwargs)
+
+
+def _finite(v, path: set):
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if not isinstance(v, (dict, list, tuple)) or id(v) in path:
+        return v
+    path.add(id(v))
+    try:
+        if isinstance(v, dict):
+            return {'null' if isinstance(k, float) and not math.isfinite(k) else k: _finite(x, path) for k, x in v.items()}
+        return [_finite(x, path) for x in v]
+    finally:
+        path.discard(id(v))
+
+
 def create_app(core: App, session_secret: str, secure_cookies: bool = False, proxy_hops: int = 0,
                proxy_host: str = '', proxy_tls_headers: bool = False) -> Flask:
     web = Flask(__name__, static_folder=None)
+    web.json = StrictJSON(web)                # never NaN or Infinity in an answer
     if proxy_hops:   # trust X-Forwarded-For from this many proxies, so limits and audit see the real client
         web.wsgi_app = _FromProxy(web.wsgi_app, proxy_hops, proxy_host, proxy_tls_headers)
     web.config.update(

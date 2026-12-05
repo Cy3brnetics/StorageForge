@@ -15,6 +15,8 @@ from __future__ import annotations
 import ipaddress
 import re
 
+from . import digits
+
 MAX_FILES = 64
 KINDS = {'ethernets': 'ethernet', 'bonds': 'bond', 'bridges': 'bridge', 'vlans': 'vlan', 'wifis': 'wifi', 'tunnels': 'tunnel', 'vrfs': 'vrf', 'dummy-devices': 'dummy'}
 
@@ -82,10 +84,9 @@ def _route(to, via, metric) -> dict | None:
     to, via = _text(to), _text(via)
     if not to and not via:
         return None
-    try:
-        metric = int(metric) if metric not in (None, '') else None
-    except (TypeError, ValueError):
-        metric = None
+    # netplan's YAML gives an int, the other files text: either is read by a bounded ASCII-digit fullmatch (digits.py), so true, .inf
+    # or a superscript reads as none
+    metric = digits.number(metric, digits.COUNT)
     return {'to': 'default' if to in ('0.0.0.0/0', '::/0') else to, 'via': via, 'metric': metric}
 
 
@@ -98,13 +99,13 @@ def _add(lst: list, v):
 def parse_netplan(text: str) -> dict:
     """{'interfaces': {name: {...}}, 'unreadable': [paths], 'renderer': str|None}. Files in name order, as netplan reads them: a
     later file adds addresses and routes and overrides what it says again."""
-    import yaml
+    from . import hostdoc
     files, unreadable = _files(text)
     out, renderer, bad = {}, None, []
     for path, body in sorted(files, key=lambda f: f[0].rsplit('/', 1)[-1]):
         try:
-            doc = yaml.safe_load(body)
-        except Exception:          # yaml raises its own errors, and recursion and type errors on odd input
+            doc = hostdoc.load_yaml(body)       # bounded: an alias bomb or deep nesting is refused, as unreadable (hostdoc.py)
+        except Exception:          # yaml raises its own errors, and hostdoc a ValueError past its bounds
             bad.append(path)
             continue
         net = doc.get('network') if isinstance(doc, dict) else None
@@ -137,7 +138,7 @@ def parse_netplan(text: str) -> dict:
                     i['mode'] = params['mode']
                 if kind == 'vlan':
                     i['parent'] = _text(conf.get('link')) or i['parent']
-                    i['vlan_id'] = conf.get('id') if isinstance(conf.get('id'), int) and not isinstance(conf.get('id'), bool) else i['vlan_id']
+                    i['vlan_id'] = digits.number(conf.get('id'), digits.PORT, i['vlan_id'])
     return {'interfaces': out, 'unreadable': unreadable + bad, 'renderer': renderer, 'files': [f for f, _ in files]}
 
 
@@ -212,7 +213,7 @@ def parse_networkd(text: str) -> dict:
         i['kind'] = next((v for s, k, v, _ in rows if s == 'NetDev' and k == 'Kind'), i['kind'])
         i['mode'] = next((v for s, k, v, _ in rows if s == 'Bond' and k == 'Mode'), i['mode'])
         vid = next((v for s, k, v, _ in rows if s == 'VLAN' and k == 'Id'), None)
-        i['vlan_id'] = int(vid) if vid and vid.isdigit() else i['vlan_id']
+        i['vlan_id'] = digits.read(vid, digits.PORT, i['vlan_id'])
     for name, i in out.items():            # a bond's or bridge's members are the interfaces that name it, a VLAN's parent the one that lists it
         if i.get('master') in out:
             _add(out[i['master']]['members'], name)
@@ -277,8 +278,7 @@ def parse_nm(text: str) -> dict:
         i['mode'] = opts.get('mode') or i['mode']
         if b.get('vlan.parent') and b['vlan.parent'] != '--':
             i['parent'] = b['vlan.parent']
-        if (b.get('vlan.id') or '').isdigit():
-            i['vlan_id'] = int(b['vlan.id'])
+        i['vlan_id'] = digits.read(b.get('vlan.id'), digits.PORT, i['vlan_id'])
     for name, i in out.items():
         if i.get('master') in out:
             _add(out[i['master']]['members'], name)
