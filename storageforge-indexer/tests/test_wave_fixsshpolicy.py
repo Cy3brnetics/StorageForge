@@ -818,7 +818,7 @@ class OldRemoteNodes(Db):
         inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
         self.assertEqual(inv['remote-tunnel']['status'], 'hybrid')
         self.assertIn('takes post-quantum key exchange only', inv['remote-tunnel']['detail'])
-        self.assertIn('3 remote node(s), 1 installed with a script from before that', inv['remote-tunnel']['detail'])
+        self.assertNotIn('remote node(s)', inv['remote-tunnel']['detail'], 'the nodes are counted by their own rows, which the web filters')
         self.assertEqual(inv['remote-tunnel:cabin']['status'], 'needs-action')
         self.assertIn('reinstall the remote node', inv['remote-tunnel:cabin']['action'].lower())
         self.assertNotIn('remote-tunnel:barn', inv)

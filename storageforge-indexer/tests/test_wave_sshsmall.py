@@ -5,6 +5,7 @@ one address has one form, in what a host-run script compares and in what an exce
 400; Check all says it has ended only once its audit entry is written and the next one is accepted; and the web shows a host or a device,
 in the policy routes and in the crypto inventory, only to an account that may see that host or device."""
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -12,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from storageforge_index import cryptoinventory, deploy, pqpolicy, routes_pq, server, steps_restoretest, users, vault
+from storageforge_index import cli, cryptoinventory, deploy, pqpolicy, routes_pq, server, steps_restoretest, users, vault
 from test_security import PW
 from test_security import Base
 from test_wave_fixsshsites import RestoreTests, Sites
@@ -192,9 +193,11 @@ class AddressForms(Db):
         self.assertEqual(pqpolicy.exceptions(self.conn), [])
 
     def test_an_exception_stored_in_an_old_spelling_says_it_has_no_effect_until_granted_again(self):
-        # v0.6.11 stored an address exception as it was typed: each of these now matches no destination (strict), and says so
+        # stored by a build from before addresses had one form, which took them as typed (a port in them too): each of these now matches
+        # no destination (strict), and says so
         for i, (old, canon) in enumerate((('printer.lan.', 'printer.lan'), ('::ffff:a00:14', '10.0.0.20'), ('fd00:0:0::7', 'fd00::7'),
-                                          ('0x0a.0.0.21', '10.0.0.21'))):
+                                          ('0x0a.0.0.21', '10.0.0.21'), ('10.0.0.25:22', '10.0.0.25'), ('nas.lan:22', 'nas.lan'),
+                                          ('[fd00::5]:22', 'fd00::5'))):
             self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
                                  VALUES ('ssh-kex', 'address', :s, 'from before', 'gabe', :i)""", {'s': old, 'i': i + 1})
             self.assertEqual(pqpolicy.mode_for(self.conn, canon), 'strict', old)
@@ -203,19 +206,104 @@ class AddressForms(Db):
         self.assertEqual(pqpolicy.mode_for(self.conn, 'scanner.lan'), 'prefer', 'another case is the same spelling, and still works')
         ex = {x['subject']: x for x in pqpolicy.exceptions(self.conn)}
         self.assertEqual({k: x['regrant'] for k, x in ex.items()}, {'printer.lan.': 'printer.lan', '::ffff:a00:14': '10.0.0.20',
-                                                                    'fd00:0:0::7': 'fd00::7', '0x0a.0.0.21': '10.0.0.21', 'Scanner.LAN': None})
+                                                                    'fd00:0:0::7': 'fd00::7', '0x0a.0.0.21': '10.0.0.21', '10.0.0.25:22': '10.0.0.25',
+                                                                    'nas.lan:22': 'nas.lan', '[fd00::5]:22': 'fd00::5', 'Scanner.LAN': None})
+        self.assertEqual({k for k, x in ex.items() if x['no_effect']}, set(ex) - {'Scanner.LAN'})
+        self.assertEqual(pqpolicy.prefer_names(self.conn), ['scanner.lan'], 'a stored word that matches nothing goes in no script either')
         inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
-        r = inv['ssh-kex-exception:address:printer.lan.']
-        self.assertEqual((r['status'], r['address']), ('needs-action', 'printer.lan.'))
-        self.assertIn('no effect', r['detail'])
-        self.assertIn('printer.lan', r['action'])
+        for old, one in (('printer.lan.', 'printer.lan'), ('10.0.0.25:22', '10.0.0.25'), ('nas.lan:22', 'nas.lan'), ('[fd00::5]:22', 'fd00::5')):
+            r = inv[f'ssh-kex-exception:address:{old}']
+            self.assertEqual((r['status'], r['mechanism'], r['address']), ('needs-action', 'none (no effect)', old))
+            self.assertIn('no effect', r['detail'])
+            self.assertNotIn('first scan', r['detail'], 'adopt_address takes only the one form')
+            self.assertEqual(r['action'], f'Grant the exception again to {one} (which replaces this one), or remove it.')
         self.assertEqual(inv['ssh-kex-exception:address:Scanner.LAN']['status'], 'classical-exception')
         # granting it again in its one form replaces the old spelling; removing by the plain form finds an old one too
         pqpolicy.grant(self.conn, 'address', 'printer.lan', 'from before', 'gabe')
         self.assertEqual(pqpolicy.mode_for(self.conn, 'printer.lan.'), 'prefer')
         self.assertNotIn('printer.lan.', {x['subject'] for x in pqpolicy.exceptions(self.conn)})
+        pqpolicy.grant(self.conn, 'address', '10.0.0.25', 'from before', 'gabe')
+        pqpolicy.grant(self.conn, 'address', '[fd00::5]', 'from before', 'gabe')
+        self.assertEqual(pqpolicy.mode_for(self.conn, '10.0.0.25', port=22), 'prefer')
+        left = {x['subject'] for x in pqpolicy.exceptions(self.conn)}
+        self.assertTrue({'10.0.0.25', 'fd00::5'} <= left and not {'10.0.0.25:22', '[fd00::5]:22'} & left, left)
         self.assertEqual(pqpolicy.revoke(self.conn, 'address', '10.0.0.20')['subject'], '::ffff:a00:14')
         self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'fd00::7')['subject'], 'fd00:0:0::7')
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', 'nas.lan')['subject'], 'nas.lan:22')
+
+    def test_a_refused_port_names_the_address_to_grant_instead(self):
+        for typed, one in (('10.0.0.25:22', '10.0.0.25'), ('nas.lan:2222', 'nas.lan'), ('[fd00::6]:22', 'fd00::6'), ('[nas.lan]', 'nas.lan')):
+            with self.subTest(typed), self.assertRaisesRegex(ValueError, f'without a port .*: grant it to {one}$'):
+                pqpolicy.plain_address(typed)
+        with self.assertRaisesRegex(ValueError, r'reached at\)$'):
+            pqpolicy.plain_address('a:b:c')
+
+    def old(self, subject: str, i: int = 1):
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', :s, 'from before', 'gabe', :i)""", {'s': subject, 'i': i})
+
+    def test_an_old_spelling_of_a_machines_address_says_to_grant_the_machine_not_the_address(self):
+        # grant refuses an address a known machine is reached at, so the row never tells anyone to grant it there
+        self.old('0x0a.0.0.9')
+        self.old('10.0.0.5:22', 2)
+        ex = {x['subject']: x for x in pqpolicy.exceptions(self.conn)}
+        for stored, one, who in (('0x0a.0.0.9', '10.0.0.9', 'device sw'), ('10.0.0.5:22', '10.0.0.5', 'host nas')):
+            x = ex[stored]
+            self.assertEqual((x['no_effect'], x['regrant'], x['reached'], x['shared_with']), (True, None, [who], []), stored)
+            self.assertEqual(x['advice'][1], f'Remove it, and grant {who} an exception by name if it should go on.')
+            with self.assertRaisesRegex(ValueError, f'is where {who} is reached'):
+                pqpolicy.grant(self.conn, 'address', one, 'x y z', 'gabe')
+        pqpolicy.grant(self.conn, 'device', 'sw', 'RouterOS 7', 'gabe')
+        inv = {r['id']: r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn))}
+        r = inv['ssh-kex-exception:address:0x0a.0.0.9']
+        self.assertEqual((r['status'], r['device'], r['address']), ('needs-action', 'sw', '0x0a.0.0.9'))
+        self.assertNotIn('post-quantum only', r['detail'], 'device sw has an exception of its own')
+        self.assertIn('10.0.0.9 is where device sw is reached', r['detail'])
+        self.assertEqual(r['action'], 'Remove it, and grant device sw an exception by name if it should go on.')
+        r = inv['ssh-kex-exception:address:10.0.0.5:22']
+        self.assertEqual((r['host'], r['address']), ('nas', '10.0.0.5:22'))
+        self.assertNotIn('device', r)
+        self.assertEqual(pqpolicy.prefer_names(self.conn), ['sw', '10.0.0.9'], 'the old spellings add nothing')
+
+    def test_an_old_spelling_beside_its_one_form_says_to_remove_it_and_one_that_is_no_address_too(self):
+        self.old('10.0.0.30:22')
+        self.old('10.0.0.30', 2)
+        self.old('a b:x', 3)
+        ex = {x['subject']: x for x in pqpolicy.exceptions(self.conn)}
+        self.assertEqual((ex['10.0.0.30:22']['regrant'], ex['10.0.0.30:22']['advice'][1]), (None, 'Remove it.'))
+        self.assertIn('10.0.0.30 has an exception of its own', ex['10.0.0.30:22']['advice'][0])
+        self.assertEqual((ex['a b:x']['no_effect'], ex['a b:x']['regrant'], ex['a b:x']['reached']), (True, None, []))
+        self.assertIn('no one address', ex['a b:x']['advice'][0])
+        self.assertFalse(ex['10.0.0.30']['no_effect'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cli, 'open_db', return_value=(self.db, self.conn)):
+            self.assertEqual(cli.main(['crypto', 'exceptions']), 0)
+        text = out.getvalue()
+        self.assertIn('\n        It is written in a form no destination is matched against any more, so it has no effect: 10.0.0.30 has '
+                      'an exception of its own, written in its one form, which decides. Remove it.\n', text)
+        self.assertEqual(text.count('so it has no effect'), 2, text)
+
+    def test_every_flagged_spelling_comes_off_by_its_own_name(self):
+        # what exceptions() flags, the policy card's Remove sends back as it is: each comes off by that spelling, even one _subject refuses
+        spellings = ('[fd00::5]:22', '10.0.0.25:22', 'nas.lan:22', '0x0a.0.0.72', 'printer.lan.', 'nas.lan:abc', '10.0.0.73:', 'a b:x')
+        for i, old in enumerate(spellings):
+            self.old(old, i + 1)
+        self.assertEqual({x['subject'] for x in pqpolicy.exceptions(self.conn) if x['no_effect']}, set(spellings))
+        for old in spellings:
+            with self.subTest(old):
+                self.assertEqual(pqpolicy.revoke(self.conn, 'address', old)['subject'], old)
+        self.assertEqual(pqpolicy.exceptions(self.conn), [])
+
+    def test_a_name_no_spelling_holds_is_refused_before_it_is_looked_up(self):
+        # PostgreSQL refuses a NUL in a query (psycopg's DataError, which no route answers): the name is refused first, on both databases
+        for t in ('address', 'host', 'device'):
+            for bad in ('a\x00b', '\x00', 'nas\x00', 'a\nb', 'a\x7fb'):
+                with self.subTest(t=t, bad=bad), self.assertRaisesRegex(ValueError, 'no wildcard, no space'):
+                    pqpolicy.revoke(self.conn, t, bad)
+        self.old('10.0.0.31:22')
+        self.assertEqual(pqpolicy.revoke(self.conn, 'address', '10.0.0.31:22')['subject'], '10.0.0.31:22', 'a stored spelling still comes off')
+        with self.assertRaisesRegex(ValueError, 'no wildcard, no space'):
+            pqpolicy.revoke(self.conn, 'address', 'x' * 400 + ':22')       # longer than any stored spelling: _subject's check answers
 
     def test_removing_an_old_spelling_by_name_leaves_the_one_granted_again(self):
         self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
@@ -306,6 +394,43 @@ class Days(Base):
         r = self.post('"%s"' % ('9' * 22))
         self.assertEqual((r.status_code, r.get_json()['error']), (400, 'an exception lasts 1 to 3650 days, or until it is removed'))
         self.assertEqual(self.post('"1e309"').status_code, 400)
+
+
+class GrantKinds(unittest.TestCase):
+    """sshsmall#6: the policy card offers to grant only the kinds of machine the account may see (the route refuses the others), and an
+    old spelling's row says what exceptions() advises."""
+    OVERVIEW = {'policy': 'strict', 'pq_kex': list(pqpolicy.PQ_KEX), 'controller': {'pq': ['mlkem768x25519-sha256']}, 'subjects': [],
+                'exceptions': [{'subject_type': 'address', 'subject': '10.0.0.5:22', 'reason': 'from before', 'granted_by': 'gabe', 'granted_at': 1,
+                                'expires_at': None, 'expired': False, 'no_effect': True, 'regrant': '10.0.0.5', 'reached': [],
+                                'advice': ['It is written in a form no destination is matched against any more, so it has no effect: the '
+                                           'address is 10.0.0.5, which the policy alone decides (post-quantum only under strict).',
+                                           'Grant the exception again to 10.0.0.5 (which replaces this one), or remove it.']}]}
+    SCENARIO = """
+      const card = await ctx.pqPolicyCard();
+      const sel = byLabel(card, 'Kind');
+      out.kinds = sel ? sel.children.map((o) => o.attrs.value) : null;
+      out.buttons = buttons(card); out.text = card.textContent;
+    """
+
+    def test_only_the_kinds_the_account_may_see(self):
+        def kinds(*held):
+            return run_page(['security.view', 'settings.manage', *held], {'/api/crypto/ssh': self.OVERVIEW}, self.SCENARIO)['kinds']
+        self.assertEqual(kinds('hosts.view', 'devices.view'), ['host', 'device', 'address'])
+        self.assertEqual(kinds('hosts.view'), ['host', 'address'])
+        self.assertEqual(kinds('devices.view'), ['device'])
+        got = run_page(['security.view', 'settings.manage'], {'/api/crypto/ssh': self.OVERVIEW}, self.SCENARIO)
+        self.assertIsNone(got['kinds'])
+        self.assertNotIn('Grant exception…', got['buttons'], 'nothing it could grant')
+
+    def test_an_old_spelling_shows_the_advice(self):
+        got = run_page(['security.view', 'hosts.view'], {'/api/crypto/ssh': self.OVERVIEW}, self.SCENARIO)
+        self.assertIn(' '.join(self.OVERVIEW['exceptions'][0]['advice']), got['text'])
+
+    def test_check_now_on_a_host_takes_hosts_view(self):
+        got = run_page(['scans.run'], {'/api/crypto/ssh/host/nas': Page.REFUSED}, LINE)
+        self.assertNotIn('Check now', got['buttons'])
+        got = run_page(['scans.run', 'hosts.view'], {'/api/crypto/ssh/host/nas': Page.REFUSED}, LINE)
+        self.assertIn('Check now', got['buttons'])
 
 
 class BorgRsh(Sites):
@@ -541,6 +666,182 @@ class WhoSeesWhat(Base):
         pqpolicy.revoke(self.conn, 'host', 'old')
         self.assertEqual(self.client.post('/api/crypto/ssh/exceptions', json={'type': 'device', 'subject': 'sw2', 'reason': 'x y z'}).get_json()['shared_with'],
                          ['host old'])
+
+    def check_now(self, t, subject):
+        offer = {'offered': ['curve25519-sha256'], 'banner': 'SSH-2.0-x', 'error': None, 'pq': [], 'classical': ['curve25519-sha256']}
+        with mock.patch.object(pqpolicy, 'probe', return_value=offer):
+            return self.client.post('/api/crypto/ssh/probe', json={'type': t, 'subject': subject})
+
+    def test_check_now_answers_as_the_machines_own_route_does(self):
+        # old shares 10.0.0.6 with device sw2, and sw2 with host old: Check now names the other only to an account that may see it
+        self.as_role('scans.run', 'hosts.view')
+        r = self.check_now('host', 'old')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual((r.get_json()['shared'], r.get_json()['shared_with']), ([], []))
+        self.assertNotIn('sw2', json.dumps(r.get_json()))
+        self.assertEqual(r.get_json()['exception']['reason'], 'QNAP firmware 5.1')
+        r = self.check_now('device', 'sw2')
+        self.assertEqual(r.status_code, 403)
+        self.assertIn('devices.view', r.get_json()['error'])
+        self.as_role('scans.run', 'devices.view')
+        r = self.check_now('device', 'sw2')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual((r.get_json()['shared'], r.get_json()['shared_with']), ([], []))
+        self.assertNotIn('old', json.dumps({k: v for k, v in r.get_json().items() if k != 'probe'}))
+        r = self.check_now('host', 'old')
+        self.assertEqual(r.status_code, 403, 'a host\'s state, and its exception\'s reason, take hosts.view')
+        self.assertIn('hosts.view', r.get_json()['error'])
+        self.assertNotIn('QNAP', json.dumps(r.get_json()))
+        self.as_role('scans.run')
+        self.assertEqual(self.check_now('host', 'old').status_code, 403)
+        self.as_role('scans.run', 'hosts.view', 'devices.view')
+        self.assertEqual(self.check_now('host', 'old').get_json()['shared'], ['device sw2'])
+
+    def test_a_refused_kind_says_which_view_it_takes(self):
+        self.as_role('hosts.view', 'settings.manage')
+        r = self.client.post('/api/crypto/ssh/exceptions', json={'type': 'device', 'subject': 'core_sw', 'reason': 'x y z'})
+        self.assertEqual(r.status_code, 403)
+        self.assertIn('takes devices.view', r.get_json()['error'])
+        self.assertIn('takes devices.view', self.client.delete('/api/crypto/ssh/exceptions/device/core_sw').get_json()['error'])
+        self.as_role('devices.view', 'settings.manage')
+        r = self.client.post('/api/crypto/ssh/exceptions', json={'type': 'address', 'subject': '10.0.0.51', 'reason': 'x y z'})
+        self.assertEqual(r.status_code, 403)
+        self.assertIn('takes hosts.view', r.get_json()['error'])
+
+    def test_an_old_spelling_of_a_devices_address_goes_with_the_device(self):
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', '0x0a.0.0.9', 'from before', 'gabe', 1)""")
+        self.as_role('hosts.view')
+        inv, rows = self.inventory()
+        self.assertNotIn('ssh-kex-exception:address:0x0a.0.0.9', rows)
+        self.assertNotIn('0x0a.0.0.9', json.dumps(self.client.get('/api/crypto/ssh').get_json()))
+        self.as_role('devices.view')
+        self.assertNotIn('ssh-kex-exception:address:0x0a.0.0.9', self.inventory()[1], 'it is about an address too')
+        self.as_role('hosts.view', 'devices.view')
+        r = self.inventory()[1]['ssh-kex-exception:address:0x0a.0.0.9']
+        self.assertEqual((r['device'], r['address'], r['action']), ('core_sw', '0x0a.0.0.9', 'Remove it, and grant device core_sw an exception by '
+                                                                                               'name if it should go on.'))
+        ex, = [x for x in self.client.get('/api/crypto/ssh').get_json()['exceptions'] if x['subject'] == '0x0a.0.0.9']
+        self.assertEqual((ex['regrant'], ex['reached']), (None, ['device core_sw']))
+
+    def test_an_old_spelling_of_a_devices_address_comes_off_only_with_devices_view(self):
+        # listed with device core_sw (10.0.0.9), so removing it, by its own spelling or by the plain address, takes devices.view too, and
+        # without it is answered as nothing there: neither its reason nor that a device is there comes back
+        self.conn.execute("""INSERT INTO pq_exceptions (kind, subject_type, subject, reason, granted_by, granted_at)
+                             VALUES ('ssh-kex', 'address', '0x0a.0.0.9', 'SECRET-REASON', 'gabe', 1)""")
+        self.as_role('hosts.view', 'settings.manage')
+        for name in ('0x0a.0.0.9', '10.0.0.9'):
+            r = self.client.delete(f'/api/crypto/ssh/exceptions/address/{name}')
+            self.assertEqual(r.status_code, 404, r.get_json())
+            self.assertNotIn('SECRET', json.dumps(r.get_json()))
+            self.assertNotIn('core_sw', json.dumps(r.get_json()))
+        self.assertIn('0x0a.0.0.9', {x['subject'] for x in pqpolicy.exceptions(self.conn)}, 'it is still there')
+        self.as_role('hosts.view', 'devices.view', 'settings.manage')
+        r = self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.9')
+        self.assertEqual((r.status_code, r.get_json()['removed']['subject']), (200, '0x0a.0.0.9'))
+
+    def add_device(self, name, addr, port):
+        self.conn.execute("""INSERT INTO network_devices (name, platform, address, port, transport, username, legacy, created_by, created_at)
+                             VALUES (:n, 'routeros', :a, :p, 'default', 'admin', 0, 'test', 1)""", {'n': name, 'a': addr, 'p': port})
+
+    def test_an_address_exception_where_a_device_was_added_later_still_decides_every_other_port(self):
+        # 10.0.0.50 was granted for a host not scanned yet (port 22); device bmc is added at 10.0.0.50:2222 after. At bmc's port, and
+        # in a host-run script (no port), bmc is the destination and its own decision holds; the controller's own ssh to port 22, the
+        # new host's key install and first scan, still offers classical under the address's exception, and the row says so
+        self.add_device('bmc', '10.0.0.50', 2222)
+        self.assertIn('curve25519-sha256', pqpolicy.kex_args(self.conn, '10.0.0.50', 22)[1])
+        self.assertEqual((pqpolicy.mode_for(self.conn, '10.0.0.50', port=2222), pqpolicy.mode_for(self.conn, '10.0.0.50')), ('strict', 'strict'))
+        self.assertNotIn('10.0.0.50', pqpolicy.prefer_names(self.conn), 'a host-run script cannot see the port, so bmc decides there')
+        ex, = [x for x in pqpolicy.exceptions(self.conn) if x['subject'] == '10.0.0.50']
+        self.assertEqual((ex['no_effect'], ex['reached'], ex['advice'], ex['beside'], ex['shared_with']), (False, [], None, ['device bmc'], []))
+        self.as_role('hosts.view', 'settings.manage')
+        r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
+        self.assertEqual((r['status'], r['mechanism'], r['address'], r.get('device')), ('classical-exception', 'classical after post-quantum', '10.0.0.50', None))
+        self.assertIn("It becomes the host's at its first scan.", r['detail'])
+        self.assertIn('One or more machines your account may not see are reached at 10.0.0.50 too', r['detail'])
+        self.assertIn("This exception decides StorageForge's own ssh to every other port", r['detail'])
+        ex, = [x for x in self.client.get('/api/crypto/ssh').get_json()['exceptions'] if x['subject'] == '10.0.0.50']
+        self.assertEqual(ex['beside'], [])
+        self.assertNotIn('bmc', json.dumps(self.client.get('/api/crypto/ssh').get_json()) + json.dumps(self.inventory()[0]))
+        self.as_role('hosts.view', 'devices.view', 'settings.manage')
+        r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
+        self.assertIn('Device bmc is reached at 10.0.0.50 too: at its port, and in scripts that run on hosts (which cannot see a port), '
+                      'its own exception decides', r['detail'])
+        self.as_role('hosts.view', 'settings.manage')
+        self.assertEqual(self.client.delete('/api/crypto/ssh/exceptions/address/10.0.0.50').status_code, 200, 'it is the address\'s')
+
+    def test_an_address_exception_where_a_host_and_a_device_are_reached_names_the_host_that_takes_it(self):
+        self.add_device('late_sw', '10.0.0.50', 22)
+        self.add_host('h50')
+        self.conn.execute("UPDATE hosts SET ssh_host = '10.0.0.50', ssh_port = 2200 WHERE hostname = 'h50'")
+        self.assertEqual(pqpolicy.mode_for(self.conn, '10.0.0.50', port=22), 'strict', 'late_sw, which has no exception')
+        self.as_role('hosts.view', 'devices.view')
+        r = self.inventory()[1]['ssh-kex-exception:address:10.0.0.50']
+        self.assertEqual((r['status'], r['address'], r.get('host'), r.get('device')), ('classical-exception', '10.0.0.50', None, None))
+        self.assertNotIn("It becomes the host's at its first scan", r['detail'])
+        self.assertIn('Host h50 and device late_sw are reached at 10.0.0.50 too', r['detail'])
+        self.assertIn("At the next scan of host h50 it becomes that host's exception", r['detail'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cli, 'open_db', return_value=(self.db, self.db.connect())):
+            self.assertEqual(cli.main(['crypto', 'exceptions']), 0)
+        self.assertIn('\n        Host h50 and device late_sw are reached at 10.0.0.50 too', out.getvalue())
+        moved = pqpolicy.adopt_address(self.conn, 'h50', '10.0.0.50')       # as the row says, h50's next scan takes it
+        self.assertEqual((moved['address'], moved['host']), ('10.0.0.50', 'h50'))
+
+    def test_check_all_counts_only_to_an_account_that_sees_hosts_and_devices(self):
+        def quick(connect, targets, pool, deadline, state):
+            state.update(done=len(targets), errors=0, skipped=0)
+            return state
+
+        def ended():
+            for _ in range(200):
+                p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+                if not p['running']:
+                    return p
+                time.sleep(0.02)
+            self.fail('Check all did not end')
+        self.as_role('scans.run', 'devices.view')
+        with mock.patch.object(pqpolicy, 'probe_many', quick):
+            r = self.client.post('/api/crypto/ssh/probe', json={'all': True})
+            self.assertEqual(r.status_code, 202, r.get_json())
+            self.assertEqual(set(r.get_json()['probe_all']), {'running', 'by', 'started_at', 'finished_at'})
+            self.assertEqual(set(ended()), {'running', 'by', 'started_at', 'finished_at'})
+        for perms in ((), ('hosts.view',)):
+            self.as_role(*perms)
+            self.assertNotIn('count', self.client.get('/api/crypto/ssh').get_json()['probe_all'], perms)
+        self.as_role('hosts.view', 'devices.view')
+        p = self.client.get('/api/crypto/ssh').get_json()['probe_all']
+        self.assertEqual((p['count'], p['total'], p['done']), (4, 4, 4), 'hosts nas and old, devices core_sw and sw2')
+
+    def test_the_host_key_and_certificate_rows_count_machines_only_to_an_account_that_sees_them_all(self):
+        # each confirmed key is one SSH server's (a host's or a device's), and a host certificate is one host's
+        for a, fp in (('10.0.0.6', 'SHA256:a'), ('10.0.0.9', 'SHA256:b'), ('nas', 'SHA256:c')):
+            self.conn.execute("INSERT INTO host_key_confirmations (address, port, fingerprint, confirmed_by, confirmed_at) VALUES (:a, 22, :f, 'gabe', 1)",
+                              {'a': a, 'f': fp})
+        for serial, host in ((1, 'nas'), (2, 'old')):
+            self.conn.execute("""INSERT INTO ssh_certificates (serial, kind, purpose, host, key_id, principals, subject_fp, issued_at, expires_at, issued_by)
+                                 VALUES (:s, 'host', 'host', :h, :h, :h, 'SHA256:x', 1, :e, 'gabe')""", {'s': serial, 'h': host, 'e': int(time.time()) + 3600})
+        for perms in ((), ('hosts.view',), ('devices.view',)):
+            self.as_role(*perms)
+            rows = self.inventory()[1]
+            with self.subTest(perms=perms):
+                self.assertNotIn('confirmed', rows['ssh-host-keys']['detail'])
+                self.assertNotIn('certificate(s)', rows['ssh-ca']['detail'])
+                self.assertNotIn('detail_unseen', rows['ssh-host-keys'])
+                self.assertIn('OpenSSH has no post-quantum signature algorithm yet', rows['ssh-ca']['detail'])
+        self.as_role('hosts.view', 'devices.view')
+        rows = self.inventory()[1]
+        self.assertIn('3 host key(s) confirmed by a person', rows['ssh-host-keys']['detail'])
+        self.assertIn('2 host certificate(s)', rows['ssh-ca']['detail'])
+
+    def test_the_tunnel_row_counts_no_node(self):
+        self.installed_and_remote()
+        self.as_role()
+        rows = self.inventory()[1]
+        self.assertNotIn('remote node(s)', rows['remote-tunnel']['detail'])
+        self.assertNotIn('remote-tunnel:cabin', rows)
+        self.as_role('hosts.view')
+        self.assertEqual(self.inventory()[1]['remote-tunnel']['detail'], rows['remote-tunnel']['detail'], 'the same text to every account')
 
     def test_a_row_about_several_hosts_needs_hosts_view(self):
         inv = {'generated_at': 1, 'summary': {}, 'sections': [{'key': 'wireguard', 'title': 'WireGuard', 'rows': [

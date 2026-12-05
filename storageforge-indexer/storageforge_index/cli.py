@@ -363,8 +363,10 @@ def cmd_crypto(args) -> int:
                         print(f'{"":<8}{_pq_shared(ex)}')
                     if ex.get('orphan'):
                         print(f'{"":<8}no {ex["subject_type"]} of this name is known any more: remove it, or a new machine of that name is reached under it')
-                    if ex.get('regrant'):
-                        print(f'{"":<8}no effect: written in a form no address is matched against any more; grant it again as {ex["regrant"]} (which replaces this one), or remove it')
+                    if ex.get('no_effect'):
+                        print(f'{"":<8}{" ".join(ex["advice"])}')
+                    if ex.get('beside_note'):
+                        print(f'{"":<8}{ex["beside_note"]}')
                 return 0
             if c == 'acknowledge':
                 from . import pqallow
