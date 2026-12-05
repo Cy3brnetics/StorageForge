@@ -2,13 +2,15 @@
 where storageforge-agentctl is the only way in and the agent is the only way the controller hears of it.
 
     register(conn, name, address, port, arch, actor)   the host, and its agent switched on, in mode 'monitoring'
-    setup(db, name)                     the setup script an admin runs by hand as root on the host, the same one a deploy sends,
-                                        and the program it installs (by size and sha256): nothing reaches the host from here
+    setup(db, name, actor)              the setup script an admin runs by hand as root on the host, the same one a deploy sends,
+                                        and the program it installs (by size and sha256): nothing reaches the host from here. For
+                                        an enrolled agent it carries the manifest the host runs signed again (agent.manifest-resign)
     adopt(db, name, line, actor)        the line the setup printed (the host's machine id and SSH host key), pasted by an admin: the
                                         host key is pinned (a person compared it, as Keys → Confirm does), the machine id recorded,
                                         and the agent enrolled through storageforge-agentctl as on any host
     adopt_again(db, name, line, actor)  an enrolled host set up again by hand (to get this release's storageforge-agentctl and post-
                                         quantum signatures): the line is taken only from the same machine with the same host key,
+                                        and says what became of the manifest there (manifest=: signed again, set aside or none);
                                         then the controller's ML-DSA twin is recorded and the agent's plugins applied again. Nothing is
                                         enrolled and no host key pinned: the agent keeps its identity
     monitoring_only(conn, host)         whether a host is one
@@ -147,7 +149,12 @@ def _windows_agentctl(arch: str) -> bytes:
     return data
 
 
-def setup(db: Database, name: str) -> dict:
+def setup(db: Database, name: str, actor: str | None = None) -> dict:
+    """The setup an admin runs by hand on a monitoring-only host. For an enrolled agent it carries the manifest the host runs, this
+    controller's own copy of it, signed again with both keys (sfagent.resigned_in_force): a signature made on every download, so each
+    is in the audit log (agent.manifest-resign), with which manifest it was."""
+    from .vault import actor_name
+    actor = actor or actor_name()
     conn = db.connect()
     try:
         name = deploy.canonical(conn, name)
@@ -163,10 +170,14 @@ def setup(db: Database, name: str) -> dict:
             signing_pub, login_pub = sfagent.ensure_keys(v)
             mldsa_pub = sfagent.ensure_pq_key(v)
             # an enrolled host is set up again from this script: its manifest in force goes signed again beside the twin it pins
-            in_force = sfagent.resigned_in_force(v, conn, name) if row and row['fingerprint'] and row['state'] in ('running', 'stopped') else None
+            resigned = sfagent.resigned_in_force(v, conn, name) if row and row['fingerprint'] and row['state'] in ('running', 'stopped') else None
+        if resigned:
+            sfagent._audit(db, conn, actor, 'agent.manifest-resign', 'ok', name, row['fingerprint'],
+                           {'how': 'setup-download', 'sha256': resigned['sha'], 'counter': resigned['counter']})
         sha = hashlib.sha256(program).hexdigest()
         return {'host': name, 'platform': 'linux', 'arch': arch,
-                'script': sfagent.setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub, in_force=in_force),
+                'script': sfagent.setup_script(signing_pub, login_pub, program, mldsa_pub=mldsa_pub,
+                                               in_force=(resigned['sha'], resigned['signature']) if resigned else None),
                 'program_sha256': sha, 'program_size': len(program),
                 'how': 'Copy storageforge-agentctl and this script to the host, then as root: bash storageforge-agent-setup.sh ./storageforge-agentctl. '
                        'It checks the program by size and sha256, makes the two accounts and the one sudoers line, and prints a line '
@@ -252,10 +263,15 @@ def adopt_again(db: Database, name: str, line: str, actor: str) -> dict:
             raise MonitoringError(f'that line is from another machine than the agent on {name} was adopted on (its machine id or its SSH host key '
                                   'is not the one on record): nothing was taken. If the host was reinstalled, remove the agent and adopt the host anew')
         try:
-            return sfagent.finish_setup_again(db, conn, name, row, actor, line, 'adopt-line') | {'mode': 'monitoring'}
+            # what became of the manifest on the host comes in the line too (manifest=), the only thing of the setup's output pasted here
+            return sfagent.finish_setup_again(db, conn, name, row, actor, line, 'adopt-line', sfagent.adopt_outcome(line)) | {'mode': 'monitoring'}
         except Exception as exc:
             sfagent._save(conn, name, actor, detail=f'set up again: {exc}')
-            sfagent._audit(db, conn, actor, 'agent.setup-again', 'failed', name, row['fingerprint'], {'how': 'adopt-line', 'error': str(exc)[:500]})
+            sfagent._audit(db, conn, actor, 'agent.setup-again', 'failed', name, row['fingerprint'],
+                           {'how': 'adopt-line', 'error': str(exc)[:500], 'manifest': getattr(exc, 'manifest', None),
+                            # taking the line signs the controller's copy again where the setup did (finish_setup_again), and stores it
+                            # for the receiver to hand out before the apply that may fail
+                            'resigned': sfagent._resigned(getattr(exc, 'resigned', None))})
             raise
     finally:
         conn.close()

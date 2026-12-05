@@ -617,6 +617,8 @@ def cmd_agent(args) -> int:
                                                       'enrolled there' if got['enrolled_there'] else 'the host says it is not enrolled']))
                 return 0 if got['running'] and got['key_matches'] and got['enrolled_there'] else 1
             print(f'{got["host"]}: {got["state"]}')
+            if got.get('warning'):
+                print(f'warning: {got["warning"]}', file=sys.stderr)        # started with no manifest: it runs nothing yet
             return 0
         except (LookupError, sfagent.AgentError, agentmonitor.MonitoringError) as exc:
             print(f'error: {exc}', file=sys.stderr)
@@ -625,8 +627,9 @@ def cmd_agent(args) -> int:
 
 def _agent_setup_again(db, conn, args, who: str) -> int:
     """`agent setup-again HOST [--line LINE]`: through deploy access, here and now; on a monitoring-only host, from the line its setup
-    printed when it was run there by hand (--line -: read from stdin). Exit 1 when it ended with a warning (the agent's ML-DSA-87
-    key not pinned yet, a plugin left out), 0 when the agent has post-quantum signatures both ways."""
+    printed when it was run there by hand (--line -: read from stdin). Says what became of the manifest on the host (signed again,
+    set aside, none). Exit 1 when it ended with a warning (the agent's ML-DSA-87 key not pinned yet, a manifest set aside, a plugin
+    left out), 0 when the agent has post-quantum signatures both ways."""
     from . import agentmonitor, sfagent
     name = sfagent.setup_again_precheck(conn, args.host)
     if (sfagent.get(conn, name) or {}).get('mode') == 'monitoring':
@@ -641,6 +644,10 @@ def _agent_setup_again(db, conn, args, who: str) -> int:
         got = sfagent.setup_again(db, name, who)
     print(f'{got["host"]}: set up again ({got["state"]}): requests and manifests signed with Ed25519 + ML-DSA-87; '
           + (f'the agent\'s ML-DSA-87 key {got["mldsa_key"]}' if got.get('mldsa_key') else 'the agent\'s ML-DSA-87 key is not pinned yet'))
+    m = got.get('manifest') or {}
+    if m.get('outcome'):
+        print(f'{got["host"]}: the manifest on the host: {m["outcome"]}' + (f' {m["sha256"]}' if m.get('sha256') else '')
+              + (f' (counter {m["counter"]})' if m.get('counter') is not None else ''))
     if got.get('warning'):
         print(f'warning: {got["warning"]}', file=sys.stderr)
     return 0 if got.get('mldsa_key') and not got.get('warning') else 1
@@ -2800,7 +2807,8 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument('--accept-new-key', action='store_true', help='let the host take a controller key other than the one it pinned')
     ai.add_argument('--after-wipe', action='store_true', help='enroll an agent again on a host whose agent was wiped, having looked at the host')
     sa = ags.add_parser('setup-again', help='set an enrolled agent up again in place, keeping its identity: the new storageforge-agentctl, the '
-                                             'controller\'s ML-DSA-87 key pinned there, its plugins applied again (post-quantum signatures)')
+                                             'controller\'s ML-DSA-87 key pinned there, its plugins applied again (post-quantum signatures); a '
+                                             'manifest on the host that is not this controller\'s own copy is set aside')
     sa.add_argument('host')
     sa.add_argument('--line', help='a monitoring-only host: the storageforge-agent-adopt line its setup printed when you ran it there by hand (- reads stdin)')
     ag.set_defaults(fn=cmd_agent)
