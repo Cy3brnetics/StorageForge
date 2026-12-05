@@ -31,8 +31,8 @@ if [ -z "$key" ] && [ ! -s "$STATE/tailscaled.state" ]; then
   say "no key (STORAGEFORGE_TS_AUTHKEY or STORAGEFORGE_TS_AUTHKEY_FILE): not joining a tailnet"
   idle
 fi
-case $NAME in ''|-*|*[!A-Za-z0-9-]*) say "not a host name: $NAME"; exit 2 ;; esac
-case $UPSTREAM in https+insecure://?*|https://?*|http://?*) ;; *) say "not an address to serve: $UPSTREAM"; exit 2 ;; esac
+case $NAME in ''|-*|*[!A-Za-z0-9-]*) say "not a host name: $NAME: set STORAGEFORGE_TS_HOSTNAME in .env to letters, digits and hyphens (storageforge if unset), then run: docker compose up -d"; exit 2 ;; esac
+case $UPSTREAM in https+insecure://?*|https://?*|http://?*) ;; *) say "not an address to serve: $UPSTREAM: set STORAGEFORGE_TS_UPSTREAM in .env to https+insecure://proxy:8444 (or https+insecure://<address>:8444), then run: docker compose up -d"; exit 2 ;; esac
 
 # Never the proxy's published listener (8443, or the port STORAGEFORGE_HTTPS_PORT publishes it on): there nginx tells the app the
 # group of this sidecar's own connection, so every tailnet session would show as post-quantum whatever the browser used. The
@@ -49,7 +49,7 @@ case $hostport in
   *:*) uhost=${hostport%:*}; uport=${hostport##*:} ;;
   *) uhost=$hostport; uport='' ;;
 esac
-case $uport in *[!0-9]*) say "not an address to serve: $UPSTREAM (its port is not a number)"; exit 2 ;; esac
+case $uport in *[!0-9]*) say "not an address to serve: $UPSTREAM (its port is not a number): set STORAGEFORGE_TS_UPSTREAM in .env to https+insecure://proxy:8444 (or https+insecure://<address>:8444), then run: docker compose up -d"; exit 2 ;; esac
 if [ -z "$uport" ]; then
   case $UPSTREAM in http://*) uport=80 ;; *) uport=443 ;; esac
 fi

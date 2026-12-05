@@ -447,9 +447,15 @@ def tls_peer(row: dict) -> str:
 
 
 def check_tls(conn: Conn, row: dict) -> dict:
-    """Whether the platform takes a hybrid group (tlspeers.probe), kept for the crypto inventory: when a connection is saved or read."""
+    """Whether the platform takes a hybrid group (tlspeers.probe), kept for the crypto inventory: when a connection is saved or read.
+    The answer is kept only while the connection still exists, so one removed during the probe does not come back as an endpoint
+    in use."""
     host, port = _split(row['base_url'])
-    return tlspeers.check(conn, 'api-connection', tls_peer(row), f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port))
+
+    peer = tls_peer(row)
+    # read in the transaction that keeps the answer, before the peer's row, in the order remove() takes them
+    return tlspeers.check(conn, 'api-connection', peer, f'{row["name"]} ({row["kind"]})', tlspeers.address_of(host, port),
+                          exists=lambda c: tlspeers.connection_exists(c, peer))
 
 
 def _split(base_url: str) -> tuple[str, int]:

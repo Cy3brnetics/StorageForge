@@ -24,8 +24,9 @@ and some appliances no TLS 1.3. What the controller does instead:
     observe(what, peer, label, address, sock)   one connection's protocol and group, held until flush()
     using(what, peer, label)        for the requests made inside it: what they are, when the client cannot say (the release check)
     flush(conn)                     what observe() held, into tls_peers
+    split_note(note)                (the last check's note, the day of an earlier answer it keeps, that answer)
     probe(address, connect=None)    (True | False | None, group, note): what the controller's offer negotiates there
-    check(conn, what, peer, label, address)   probe() and keep the answer
+    check(conn, what, peer, label, address, stored=, exists=)   probe() and keep the answer, unless the endpoint has gone meanwhile
     tick(db)                        flush, then re-check the endpoints due, a few per pass
     listing(conn), forget(conn, peer)
 """
@@ -112,28 +113,106 @@ def _hybrid_of(protocol: str | None, group: str | None) -> int | None:
 
 
 def _upsert(conn, peer: str, what: str, label: str, address: str, **cols) -> None:
-    old = conn.one('SELECT peer FROM tls_peers WHERE peer = :p', {'p': peer})
+    """One statement, so two writers that both find no row cannot both insert one: the second updates it."""
     fields = {'what': what, 'label': label, 'address': address, **cols}
-    if old:
-        conn.execute('UPDATE tls_peers SET ' + ', '.join(f'{k} = :{k}' for k in fields) + ' WHERE peer = :peer', {**fields, 'peer': peer})
-    else:
-        conn.execute(f'INSERT INTO tls_peers (peer, {", ".join(fields)}) VALUES (:peer, {", ".join(":" + k for k in fields)})', {**fields, 'peer': peer})
+    conn.execute(f'INSERT INTO tls_peers (peer, {", ".join(fields)}) VALUES (:peer, {", ".join(":" + k for k in fields)}) '
+                 f'ON CONFLICT (peer) DO UPDATE SET {", ".join(f"{k} = excluded.{k}" for k in fields)}', {**fields, 'peer': peer})
+
+
+def _locked(conn, peer: str, what: str, label: str, address: str, columns: str) -> dict | None:
+    """Inside conn.tx(): the peer's row as it is at this moment, held until the transaction ends, or None when it had none. flush()
+    (a web request's) and check() (the security loop's) each work hybrid out from the row they read, so each reads and writes in
+    one transaction, or one would put back an answer the other had just replaced. On SQLite the transaction (BEGIN IMMEDIATE)
+    already holds the write lock. On PostgreSQL the row is claimed first: a writer that finds none waits for another one inserting
+    it, then reads it FOR UPDATE, which waits for a writer holding it."""
+    claimed = conn.execute('INSERT INTO tls_peers (peer, what, label, address) VALUES (:p, :w, :l, :a) ON CONFLICT (peer) DO NOTHING',
+                           {'p': peer, 'w': what, 'l': label, 'a': address})
+    if claimed.rowcount == 1:
+        return None
+    return conn.one(f'SELECT {columns} FROM tls_peers WHERE peer = :p' + (' FOR UPDATE' if conn.dialect == 'postgres' else ''), {'p': peer})
 
 
 def flush(conn) -> int:
-    """What observe() held, into tls_peers. A connection that says what it took overrides an earlier probe; one that does not keeps it.
-    The check's own answer (checked_group, note) stays: it is a separate fact, shown as the check's."""
+    """What observe() held, into tls_peers. hybrid is the latest connection's own answer when it says what it took (its group, or a
+    protocol before TLS 1.3), and otherwise the check's (_check_answer): never an earlier connection's, which a later one that did
+    not name its group has superseded, so a record older than the connection the row keeps is not written. The check's own answer
+    (checked_group, note) stays: it is a separate fact, shown as the check's. An API connection's record is written only while the
+    connection exists, so a removed one never comes back as an endpoint in use."""
     with _lock:
         held = list(_seen.values())
         _seen.clear()
     for s in held:
-        hybrid = _hybrid_of(s['protocol'], s['group'])
-        extra = {'hybrid': hybrid} if hybrid is not None else {}
-        _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'], **extra)
+        with conn.tx():             # a check that finishes now waits, then works from what this writes (_locked)
+            if s['what'] == 'api-connection' and not connection_exists(conn, s['peer']):
+                # removed since this connection was made: a read still running when remove() forgot the peer, or a snapshot taken
+                # before it. Written now, the row would list a connection StorageForge no longer has as an endpoint in use
+                continue
+            old = _locked(conn, s['peer'], s['what'], s['label'], s['address'], 'address, checked_group, note, seen_at')
+            if old and old['seen_at'] is not None and s['at'] < int(old['seen_at']) <= int(time.time()):
+                # a later connection is already kept: another request's flush, whose snapshot came after this one's, committed
+                # first. Two connections in the same second are told apart by nothing else, so the one flushed last stands. A
+                # seen_at still in the future was recorded while the clock ran ahead (NTP has stepped it back since): it is later
+                # than nothing, or every connection until wall time passes it would be skipped
+                continue
+            # the release check is one endpoint whatever host STORAGEFORGE_UPDATE_URL names: a connection to another address than
+            # the one checked drops the check, which was of somewhere else, and the security loop checks the new address at once
+            moved = {'checked_group': None, 'note': None, 'checked_at': None} if old and old['address'] != s['address'] else {}
+            hybrid = _hybrid_of(s['protocol'], s['group'])
+            if hybrid is None and old and not moved:
+                hybrid = _check_answer(old['checked_group'], old['note'])
+            _upsert(conn, s['peer'], s['what'], s['label'], s['address'], protocol=s['protocol'], tls_group=s['group'], seen_at=s['at'],
+                    hybrid=hybrid, **moved)
     return len(held)
 
 
+_API_PEER = re.compile(r'api:(\d{1,18})')
+
+
+def connection_exists(conn, peer: str) -> bool:
+    """Inside conn.tx(), before the peer's row is read: whether the API connection a peer id names (apiconn.tls_peer, api:<conn_id>,
+    never reused) still exists. On PostgreSQL its row is held FOR UPDATE, so a removal under way is waited for, then found;
+    apiconn.remove() deletes the connection, then forgets its peer, so every writer takes the two rows in the same order. On
+    SQLite the transaction (BEGIN IMMEDIATE) already waits for it."""
+    m = _API_PEER.fullmatch(peer or '')
+    return bool(m) and conn.one('SELECT 1 FROM platform_connections WHERE conn_id = :i' + (' FOR UPDATE' if conn.dialect == 'postgres' else ''),
+                                {'i': int(m[1])}) is not None
+
+
 _CHECKED = "checked with the controller's offer (the openssl command, whose library may differ from the one Python links)"
+
+
+def _check_answer(checked_group: str | None, note: str | None) -> int | None:
+    """What the last check that finished said, from what it kept: 1 for a hybrid or post-quantum group, 0 for a classical one, or
+    for a finished handshake whose group openssl did not name (a hybrid answer always names it), None when no check has answered.
+    A check that later could not reach the endpoint keeps checked_group, and so its answer; one with no group named keeps it in
+    the note, after the later check's own (split_note)."""
+    if checked_group:
+        return 1 if pqtls.kind_of(checked_group) == 'post-quantum' else 0
+    last, _day, earlier = split_note(note)
+    return 0 if (earlier or last).startswith(_CHECKED) else None
+
+
+# a check that did not answer keeps the earlier check's answer, and its note keeps what that check met and when, after its own
+_KEPT = re.compile(r'\. Earlier \(([^)]*)\), (' + re.escape(_CHECKED) + r'.*)\Z', re.S)
+
+
+def split_note(note: str | None) -> tuple[str, str | None, str | None]:
+    """A stored note as (what the last check said, the day of the earlier check whose answer is kept, what that check met). The
+    last two are None when the last check answered itself, or nothing earlier is kept."""
+    note = note or ''
+    m = None if note.startswith(_CHECKED) else _KEPT.search(note)
+    return (note[:m.start()], m[1], m[2]) if m else (note, None, None)
+
+
+def _kept_note(note: str, old) -> str:
+    """The note of a check that did not answer while the earlier answer stays (checked_group, or a finished handshake with no
+    group named): its own, then the earlier check's, so the row still says where the answer it shows came from."""
+    last, day, earlier = split_note(old['note'] if old else None)
+    if earlier is None and old and (last.startswith(_CHECKED) or old['checked_group']):
+        day = time.strftime('%Y-%m-%d', time.gmtime(int(old['checked_at']))) if old['checked_at'] else 'an earlier day'
+        earlier = last if last.startswith(_CHECKED) else f'{_CHECKED}: negotiates {old["checked_group"]}'
+    note = note[:300]
+    return f'{note.rstrip(".")}. Earlier ({day}), {earlier[:300]}' if earlier else note
 
 
 def _handshake(target: str, name: list[str], groups: str, timeout: float, *only) -> tuple[int, str]:
@@ -201,9 +280,12 @@ def probe(address: str, timeout: float = PROBE_TIMEOUT, connect: str | list[str]
     so the note says whether the server could have done better. connect: where openssl connects instead of address (a checked IP,
     or several, tried in turn as alerts._connect tries them), with address's name still sent for SNI. Bounded: every handshake
     together never takes longer than timeout, and an address that does not answer takes no more than its share of it."""
-    targets = [connect] if isinstance(connect, str) else list(connect or ()) or [address]
+    # only None means "no list": an empty one is nothing checked, never the bare name, which openssl would resolve unchecked
+    targets = [connect] if isinstance(connect, str) else [address] if connect is None else list(connect)
     if not _ADDRESS.fullmatch(address or '') or address.startswith('-') or not all(_ADDRESS.fullmatch(t or '') for t in targets):
         return None, None, 'not a host:port'
+    if not targets:
+        return None, None, 'could not be reached (no address to connect to)'
     if not shutil.which('openssl'):
         return None, None, 'openssl is not installed here, so the endpoint could not be checked'
     host = address.rsplit(':', 1)[0]
@@ -241,28 +323,68 @@ def _checked_target(address: str) -> tuple[list[str] | None, str | None]:
         if 'not an allowed' in str(exc):
             return None, f'not an allowed destination, so it was not checked: {exc}'[:300]
         return None, 'could not be reached (its name does not resolve)'
+    if not addrs:
+        return None, 'could not be reached (its name does not resolve)'
     return [address_of(a.split('%')[0], int(port)) for a in addrs], None
 
 
-def check(conn, what: str, peer: str, label: str, address: str) -> dict:
+class _Gone(Exception):
+    """Inside check()'s transaction: the endpoint no longer exists, so nothing is kept (the transaction rolls back)."""
+
+
+def check(conn, what: str, peer: str, label: str, address: str, *, stored: bool = False, exists=None) -> dict:
     """Probe the endpoint and keep the answer. Returns {'hybrid', 'group', 'note'}: the check's. Its group goes in checked_group,
     never in tls_group, which is a connection's own; and where a connection said what it took (its group, or TLS 1.2), the check
     does not change hybrid. A webhook's and the release check's endpoint is checked under the alerts' target rule; an API
-    connection's is an admin-configured platform host, often on the LAN or this machine, and is checked by its name."""
+    connection's is an admin-configured platform host, often on the LAN or this machine, and is checked by its name. When the
+    peer's row has moved to another address by the time the answer is kept, the answer is not kept (hybrid None).
+
+    A check never brings back an endpoint that has gone while it was probed. stored: the caller read the peer's row from the
+    table (tick), so a row no longer there was dropped meanwhile, and the claim that would make it again is rolled back. exists:
+    called with conn first thing in the transaction, before the peer's row is read, it says whether the endpoint is still there
+    (an API connection's row, which remove() deletes before it forgets the peer, in that order); False keeps nothing."""
     connect, refused = _checked_target(address) if what in ('webhook', 'self-update') else (None, None)
     hybrid, group, note = (None, None, refused) if refused else probe(address, connect=connect)
+    keeps = hybrid is None and not (refused and refused.startswith('not an allowed destination'))
+    label = str(label)[:200]
+    # the probe above holds no transaction and no lock; what it found is kept in one short transaction, worked out from the row as
+    # it is once held, so a connection flush() wrote meanwhile is read, never written over (_locked)
+    try:
+        with conn.tx():
+            return _keep(conn, what, peer, label, address, stored, exists, (hybrid, group, note), keeps)
+    except _Gone as gone:
+        return {'hybrid': None, 'group': None, 'note': str(gone)}
+
+
+def _keep(conn, what, peer, label, address, stored, exists, got, keeps) -> dict:
+    """check()'s write, inside its transaction: raises _Gone, which rolls it back, for an endpoint that has gone."""
+    hybrid, group, note = got
+    if exists is not None and not exists(conn):
+        raise _Gone(f'not kept: {label} no longer exists')
+    old = _locked(conn, peer, what, label, address, 'address, protocol, tls_group, checked_group, checked_at, note')
+    if old is None and stored:
+        raise _Gone(f'not kept: {label} was dropped while it was checked')
+    if old and old['address'] != address:
+        # the endpoint moved while it was checked (the release check, once flush() has seen its connections go to another
+        # address): this check was of somewhere no longer in use, so nothing is kept, and checked_at stays as flush() left it
+        # (NULL), so the next pass checks the new address
+        return {'hybrid': None, 'group': None, 'note': f'not kept: the endpoint moved to {old["address"]} while {address} was checked'}
     cols = {'checked_at': int(time.time()), 'note': note[:300]}
-    if hybrid is not None:
+    if keeps:
+        cols['note'] = _kept_note(note, old)
+    elif hybrid is not None:
         cols['checked_group'] = group
-        old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
         if not old or _hybrid_of(old['protocol'], old['tls_group']) is None:
             cols['hybrid'] = 1 if hybrid else 0
-    elif refused:
-        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked
-        old = conn.one('SELECT protocol, tls_group FROM tls_peers WHERE peer = :p', {'p': peer})
+    else:
+        # an earlier check's answer is not kept as the endpoint's: its name now answers somewhere else, which was not checked.
+        # Its group goes even while a connection's own answer stands, or the next connection that names no group would read it
+        # back (flush). A name that does not resolve keeps it, as an endpoint that cannot be reached does: a passing DNS failure
+        # forgets nothing
+        cols['checked_group'] = None
         if old and _hybrid_of(old['protocol'], old['tls_group']) is None:
-            cols.update(hybrid=None, checked_group=None)
-    _upsert(conn, peer, what, str(label)[:200], address, **cols)
+            cols['hybrid'] = None
+    _upsert(conn, peer, what, label, address, **cols)
     return {'hybrid': hybrid, 'group': group, 'note': note}
 
 
@@ -279,7 +401,8 @@ def tick(db) -> int:
                          {'old': now - FORGET, 'due': now - RECHECK, 'n': PER_TICK})
         changed = 0
         for d in due:
-            got = check(conn, d['what'], d['peer'], d['label'], d['address'])
+            # its row was read here: one dropped while it is probed (an API connection removed) is not made again
+            got = check(conn, d['what'], d['peer'], d['label'], d['address'], stored=True)
             changed += got['hybrid'] is not None and (1 if got['hybrid'] else 0) != d['hybrid']
         return changed
     finally:
