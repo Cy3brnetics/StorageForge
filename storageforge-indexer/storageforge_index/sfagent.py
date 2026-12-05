@@ -1239,12 +1239,14 @@ def no_manifest(conn, name: str) -> str:
     return f'the agent on {name} has no manifest, so it runs nothing until its Plugins are saved: {then}save its Plugins'
 
 
-def _aside(name: str, manifest: dict, held_sha: str | None, stale: str | None = None, earlier: dict | None = None) -> str:
+def _aside(name: str, manifest: dict, held_sha: str | None, stale: str | None = None, earlier: dict | None = None,
+           behind: int | None = None) -> str:
     """What the setup found, in words, where it was not this controller's own copy: another manifest, set aside, or none, with what
     can really have left it there. held_sha: the digest of what agent_deliveries holds once the setup has run, which, when it is the one
     set aside, is there but not a copy this controller can vouch for (in_force_copy); stale: it is one it vouches for, and the setup
     carried no signature for it, because the setup run by hand was written before it was applied ('by-hand'), or because an apply
-    beside a setup made through deploy access changed the copy after the setup was made from it ('beside');
+    beside a setup made through deploy access changed the copy after the setup was made from it ('beside'); behind: the counter of the
+    copy held here, one it vouches for, where the manifest set aside is another with a lower counter;
     earlier: what an earlier Set up again set aside (agents.manifest_aside), where no apply has put a manifest in place since."""
     if manifest['outcome'] == 'none' and earlier:
         # the host is as that Set up again left it: still no manifest, which is no state Install leaves, and is said until an apply lands
@@ -1270,6 +1272,12 @@ def _aside(name: str, manifest: dict, held_sha: str | None, stale: str | None = 
         whose = ('whose copy here does not verify as this controller\'s own signature for this agent and machine',
                  'its stored signature is not this controller\'s, or it names another agent or machine than the ones on record, which a '
                  'changed database row or another agent\'s or machine\'s copy leaves')
+    elif behind is not None:
+        # the host is behind a copy of this controller's own, which no lost answer leaves (it leaves the host ahead of the delivery put
+        # back), nor a database restored from before (it holds an older copy): that copy's apply had not put it there when the setup looked
+        whose = ('older than the copy this controller holds', f'its copy has counter {behind}, and the host was not running it when the setup '
+                 'looked: an apply of it still under way beside the setup, or one the controller was stopped during, leaves this, and so does '
+                 'the host restored from before that apply')
     else:
         # apply puts the delivery back when its answer is lost, in this release as in v0.6.11, since it cannot tell that from a refusal
         whose = ('this controller holds no copy of', 'an apply whose answer never came back leaves this, and so does this controller\'s '
@@ -1356,14 +1364,17 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
     elif resigned and outcome['sha256'] == resigned['sha']:
         raise AgentError(f'{name}: the setup said it set aside the very manifest it was handed signed again ({outcome["sha256"]}), so nothing was '
                          f'recorded: {again}', manifest=outcome, resigned=resigned)
-    stale = None
-    if outcome['outcome'] == 'set-aside' and outcome['sha256'] == held_sha:
-        # its own copy now, which the setup carried no signature for (it would have signed it again): a setup run by hand carries the copy
-        # as it was when it was downloaded, and an apply since makes it stale; one made here was handed the copy as it was then, and only
-        # an apply beside it changes that into one this controller vouches for
+    stale, behind = None, None
+    if outcome['outcome'] == 'set-aside' and held_sha:
         with Vault(db, conn).unlock() as v:
-            if in_force_copy(v, conn, name) is not None:
-                stale = 'by-hand' if how == 'adopt-line' else 'beside'
+            copy = in_force_copy(v, conn, name)
+        if copy and outcome['sha256'] == held_sha:
+            # its own copy now, which the setup carried no signature for (it would have signed it again): a setup run by hand carries the
+            # copy as it was when it was downloaded, and an apply since makes it stale; one made here was handed the copy as it was then,
+            # and only an apply beside it changes that into one this controller vouches for
+            stale = 'by-hand' if how == 'adopt-line' else 'beside'
+        elif copy and outcome['counter'] is not None and outcome['counter'] < copy['counter']:
+            behind = copy['counter']          # the host runs an older manifest than its own copy here
     now = get(conn, name) or row
     # an apply beside a setup made here recorded its manifest in force since the setup was made, and it is not the one the setup found:
     # it reached the host after the setup looked there (before, the setup would have found that very manifest), so the host runs it
@@ -1394,7 +1405,7 @@ def finish_setup_again(db: Database, conn, name: str, row: dict, actor: str, tex
             kept = earlier if outcome['outcome'] == 'none' and earlier else outcome
             _save(conn, name, actor, manifest_aside=json.dumps({'outcome': kept['outcome'], 'sha256': kept['sha256'], 'counter': kept['counter'],
                                                                 'plugins': before}))
-            aside = _aside(name, outcome, held_sha, stale, earlier if kept is earlier else None)
+            aside = _aside(name, outcome, held_sha, stale, earlier if kept is earlier else None, behind)
     nothing = f'{aside}: {_runs_nothing(before)}' if aside else ('T' + _runs_nothing(before)[1:] if empty else None)
     if now['state'] == 'stopped':          # as it is now: an apply beside the setup starts a stopped agent
         # an apply makes the container again and starts it: a stopped agent stays stopped, and is applied to once it is started

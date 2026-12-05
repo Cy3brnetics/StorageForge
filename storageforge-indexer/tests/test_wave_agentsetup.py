@@ -54,7 +54,7 @@ def docker_that_inspects(case, agent: Path):
 # v0.6.11's storageforge-agentctl answer to apply, field for field (agentctl.rs:471 at the tag): no mldsa_public key at all
 V0611_APPLY = {'ok': True, 'counter': 2, 'manifest': 'a' * 64, 'runtime': 'docker', 'plugins': [], 'needs': {}, 'tunnel': None}
 
-# The two ways a manifest the setup found is set aside, each in the words the line uses, with the cause that can really leave it: a
+# The ways a manifest the setup found is set aside, each in the words the line uses, with the cause that can really leave it: a
 # manifest this controller holds no copy of (an apply of this release or v0.6.11 whose answer was lost puts the delivery back), and
 # the very bytes held here, whose copy is not this controller's own (a lost answer never leaves those on the host)
 NO_COPY = 'this controller holds no copy of'
@@ -66,6 +66,11 @@ NOT_ITS_OWN_CAUSE = ('its stored signature is not this controller\'s, or it name
 # copy after the setup was made from it: the setup carried another copy's signature, or none
 BESIDE_CAUSE = ('an apply beside the setup, such as a Plugins save while it ran, changed this controller\'s copy after the setup was made from '
                 'it (it carried no signature for this one)')
+# and a manifest older than the copy of this controller's own held here, which the host was not running: what an apply of that copy
+# leaves while it is still under way, or when the controller was stopped during it (a lost answer leaves the host ahead, never behind)
+BEHIND = 'older than the copy this controller holds'
+BEHIND_CAUSE = ('its copy has counter {counter}, and the host was not running it when the setup looked: an apply of it still under way beside '
+                'the setup, or one the controller was stopped during, leaves this, and so does the host restored from before that apply')
 
 
 def raw(key) -> bytes:
@@ -901,6 +906,31 @@ class UpgradeFrom0611(LostAnswer, test_agent.Base):
         self.assertIsNotNone(pqsign.pinned(self.conn, 'agent', 'nas'), 'what the setup pinned is recorded')
         self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
 
+    def test_a_host_behind_the_copy_held_here_is_said_as_such_never_as_a_lost_answer(self):
+        """An apply saved its delivery and never put it on the host, and nothing put the delivery back: the controller was stopped during
+        it, as a kill leaves it (an apply still under way beside the setup leaves the same until it lands). The setup is handed that copy
+        and sets aside the earlier manifest the host runs, which a lost answer never leaves, since it leaves the host ahead of the copy
+        held here; the apply of its plugins then puts the next manifest in place."""
+        docker_that_inspects(self, self.out / 'storageforge-agent')
+        self.install()
+        first = self.manifest_files()[0]
+
+        class Killed(BaseException):
+            pass
+        with mock.patch.object(sfagent, 'call', side_effect=Killed), self.assertRaises(Killed):
+            sfagent.apply(self.db, 'nas', [], actor='test')
+        self.assertNotEqual(self.conn.scalar("SELECT manifest FROM agent_deliveries WHERE host = 'nas'").encode(), first, 'its delivery stays')
+        got = sfagent.setup_again(self.db, 'nas', 'test')
+        sha, counter = hashlib.sha256(first).hexdigest(), json.loads(first)['counter']
+        self.assertEqual(got['manifest'], {'outcome': 'set-aside', 'sha256': sha, 'counter': counter})
+        self.assertIn(f'nas ran a manifest {BEHIND} (sha256 {sha}, counter {counter}; {BEHIND_CAUSE.format(counter=counter + 1)}), so the setup '
+                      'set it aside', got['warning'])
+        for cause in (NO_COPY, NO_COPY_CAUSE, NOT_ITS_OWN, 'never came back'):
+            self.assertNotIn(cause, got['warning'])
+        self.assertIn(f'put manifest {counter + 2} in its place', got['warning'])
+        self.assertEqual(json.loads(self.manifest_files()[0])['counter'], counter + 2)
+        self.assertTrue(agentguard.check(self.db, 'nas', 'test')['clean'])
+
     def test_a_setup_made_here_that_says_it_signed_again_another_copy_than_it_was_handed_is_refused_with_the_step_that_works(self):
         """Judged by the copy it was handed, a setup made through deploy access that names another is refused before anything is recorded,
         and told to be set up again, the step there, not to give a line, which only a setup run by hand prints."""
@@ -1431,7 +1461,10 @@ class Texts(trust.Base):
         # its own copy, which an apply beside a setup made through deploy access changed after the setup was made from it
         beside = sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, sha, stale='beside')
         self.assertEqual(beside, f'nas ran this controller\'s own manifest (sha256 {sha}, counter 4), but {BESIDE_CAUSE}, {then}')
-        for said in (stale, beside, sfagent._aside('nas', {'outcome': 'none', 'sha256': None, 'counter': None}, held)):
+        # an earlier manifest than the copy of its own held here: what an apply of that copy leaves before it lands, never a lost answer
+        behind = sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, held, behind=5)
+        self.assertEqual(behind, f'nas ran a manifest {BEHIND} (sha256 {sha}, counter 4; {BEHIND_CAUSE.format(counter=5)}), {then}')
+        for said in (stale, beside, behind, sfagent._aside('nas', {'outcome': 'none', 'sha256': None, 'counter': None}, held)):
             self.assertNotIn('never came back', said)
             self.assertNotIn('does not verify', said)
         self.assertNotIn('earlier release', sfagent._aside('nas', {'outcome': 'set-aside', 'sha256': sha, 'counter': 4}, held))
