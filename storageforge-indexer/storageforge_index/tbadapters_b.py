@@ -20,6 +20,7 @@ The sections below join the infrastructure reading (inframeasure.py). What they 
 from __future__ import annotations
 
 import json
+import math
 import re
 
 from . import digits
@@ -194,13 +195,6 @@ def read_fail2ban(lines: list[str]) -> dict | None:
     return {'jails': jails} if seen else None
 
 
-def _float(v) -> float | None:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
 def read_chrony(lines: list[str]) -> dict | None:
     """chronyc -c: tracking (reference, stratum, offset, leap), sources (mode, state, address, stratum), authdata (name, NTS or not, cookies)."""
     out: dict = {'sources': [], 'auth': []}
@@ -208,10 +202,10 @@ def read_chrony(lines: list[str]) -> dict | None:
         f = line.split(',')
         if f[0] == 't' and len(f) >= 15:
             out['tracking'] = {'ref_id': _word(f[1], 20), 'ref': _word(f[2], 80), 'stratum': digits.read(f[3], digits.SMALL),
-                               'offset': _float(f[5]), 'leap': _word(f[14], 30)}
+                               'offset': digits.decimal(f[5]), 'leap': _word(f[14], 30)}
         elif f[0] == 's' and len(f) >= 11:
             out['sources'].append({'mode': _word(f[1], 2), 'state': _word(f[2], 2), 'address': _word(f[3], 80), 'stratum': digits.read(f[4], digits.SMALL),
-                                   'reach': _word(f[6], 4), 'offset': _float(f[8])})
+                                   'reach': _word(f[6], 4), 'offset': digits.decimal(f[8])})
         elif f[0] == 'a' and len(f) >= 11:
             out['auth'].append({'name': _word(f[1], 120), 'mode': _word(f[2], 10), 'key_id': _word(f[3], 20), 'cookies': digits.read(f[9], digits.COUNT, 0)})
     if 'tracking' not in out and not out['sources'] and not out['auth']:
@@ -454,7 +448,7 @@ class Chrony(Tool):
         good = [a for a in nts if a['cookies'] > 0]
         tiles = []
         if t:
-            off = t.get('offset')
+            off = _offset(t)
             tiles.append(_tile('In use', f'{t.get("ref") or t.get("ref_id")}, stratum {t.get("stratum")}' + (f', {off * 1000:+.3f} ms' if off is not None else ''),
                                'ok' if t.get('leap') == 'Normal' else 'warn'))
         tiles.append(_tile('Sources', f'{len(c["sources"])}, {sum(1 for s in c["sources"] if s["state"] in ("*", "+"))} usable'))
@@ -474,7 +468,14 @@ class Chrony(Tool):
     def metrics(self, reading, ctx):
         c = _tb(reading).get('chrony') or {}
         return {'sources': len(c.get('sources') or []), 'nts': sum(1 for a in c.get('auth') or [] if a['mode'] == 'NTS' and a['cookies'] > 0),
-                'offset_ms': round(((c.get('tracking') or {}).get('offset') or 0) * 1000, 3)}
+                'offset_ms': round((_offset(c.get('tracking') or {}) or 0) * 1000, 3)}
+
+
+def _offset(tracking: dict) -> float | None:
+    # a reading recorded before offsets were read as bounded decimals may hold a NaN or an infinity: shown as none, never as JSON
+    # that a browser refuses
+    off = tracking.get('offset')
+    return off if isinstance(off, (int, float)) and math.isfinite(off) else None
 
 
 class CrowdSec(Tool):

@@ -13,8 +13,15 @@ PORT = re.compile(r'[0-9]{1,5}')        # a TCP or UDP port
 TIME = re.compile(r'[0-9]{1,12}')       # seconds since 1970: twelve digits reach far past any clock
 COUNT = re.compile(r'[0-9]{1,12}')      # how many of something: addresses, connections, files, cores
 SIZE = re.compile(r'[0-9]{1,18}')       # a size in bytes, KiB or MiB: eighteen digits stay under 2^63
+DECIMAL = re.compile(r'[-+]?[0-9]{1,12}(?:\.[0-9]{1,9})?')    # a signed decimal such as an offset in seconds: never nan, inf or 1_000
 
 
 def read(text, pattern: re.Pattern, unknown=None):
     """text as an int when the whole of it is what pattern allows, else unknown."""
     return int(text) if isinstance(text, str) and pattern.fullmatch(text) else unknown
+
+
+def decimal(text, unknown=None):
+    """text as a float when the whole of it is a bounded ASCII decimal, else unknown. float() alone takes 'nan', 'inf', '1_000' and
+    other scripts' digits, and a NaN or an infinity a route then returns is JSON no browser parses."""
+    return float(text) if isinstance(text, str) and DECIMAL.fullmatch(text) else unknown

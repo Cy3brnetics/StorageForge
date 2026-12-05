@@ -511,6 +511,7 @@ class ScanDigits(unittest.TestCase):
                    '"81/tcp":[{"HostPort":"8²"}],"8²/tcp":[{"HostPort":"82"}],"443/tcp":[{"HostPort":"8443"}]}}') % long
         chrony = ','.join(['t', 'A', 'ntp.example', long, '0', '0.25'] + ['x'] * 8 + ['Normal'])
         source = ','.join(['s', '^', '*', 'ntp.example', '2', '0', '377', '0', '0.5', '0', '0'])
+        odd = [','.join(['s', '^', '-', f'ntp{i}.example', '2', '0', '377', '0', v, '0', '0']) for i, v in enumerate(['\u0663.\u0665', 'nan', 'inf', '1_000'])]
         sections = {
             'tools': ['ss', 'virsh', 'qm', 'podman'],
             'listeners': [f'tcp LISTEN 0 128 0.0.0.0:{long} 0.0.0.0:* users:(("a",pid=1,fd=3))',
@@ -529,7 +530,7 @@ class ScanDigits(unittest.TestCase):
             'tb_access': [f's\tike1: #{long}, ESTABLISHED', 's\tike2: #7, ESTABLISHED', f'hs\t{long}\t3', f'ca\tSHA256:{"A" * 43}\t2²'],
             'tb_crowdsec': [f'n\t{long}', 'n\t12'],
             'tb_fail2ban': ['j\tsshd', f's\tsshd\tCurrently banned:\t{long}', 's\tsshd\tTotal banned:\t7'],
-            'tb_chrony': [chrony, source, ','.join(['a', 'ntp.example', 'NTS', '1', 'x', 'x', 'x', 'x', 'x', '9²', 'x'])],
+            'tb_chrony': [chrony, source, *odd, ','.join(['a', 'ntp.example', 'NTS', '1', 'x', 'x', 'x', 'x', 'x', '9²', 'x'])],
             'tb_unbound': [f'n\ttotal.num.queries={long}', 'n\ttotal.num.cachehits=\u0663\u0663', 'n\ttotal.num.cachemiss=4'],
             'tb_suricata': [f'c\t{long}', 'c\t5', 'a\t"signature":"one"\t"severity":\u0661\u0662\t"signature_id":\u0661',
                             f'a\t"signature":"two"\t"severity":2\t"signature_id":{long}', 'a\t"signature":"three"\t"severity":1\t"signature_id":2019'],
@@ -558,6 +559,7 @@ class ScanDigits(unittest.TestCase):
         self.assertEqual(tb['fail2ban']['jails']['sshd'] | {'banned': []}, {'banned_now': None, 'banned_total': 7, 'banned': []})
         self.assertEqual((tb['chrony']['tracking']['stratum'], tb['chrony']['tracking']['offset'], tb['chrony']['sources'][0]['stratum'],
                           tb['chrony']['auth'][0]['cookies']), (None, 0.25, 2, 0))
+        self.assertEqual([x['offset'] for x in tb['chrony']['sources']], [0.5, None, None, None, None])
         self.assertEqual(tb['unbound'], {'cachemiss': 4})
         self.assertEqual(tb['suricata']['count'], 5)
         self.assertEqual(tb['suricata']['alerts'], [{'signature': 'one'}, {'signature': 'two', 'severity': 2},
@@ -565,6 +567,42 @@ class ScanDigits(unittest.TestCase):
         self.assertEqual([(s['image'], s['scanned_at']) for s in tb['scans']], [('nginx:1', None), ('redis:7', 1700000000)])
         self.assertEqual(tb['api']['prometheus'], {'up': 0, 'down': 3, 'unknown': 0})
         self.assertEqual([(t['name'], t['compared'], t['differ'], t['absent']) for t in tb['c']['restore_tests']], [('nightly', 0, 0, 3)])
+
+    def test_a_chrony_offset_that_is_not_a_decimal(self):
+        # float() takes another script's digits, 'nan', 'inf' and '1_000': each reads as no offset, and the Toolbox routes that return
+        # chrony's status stay JSON a browser parses (a NaN there broke the whole Toolbox page, every host's)
+        from storageforge_index import tbadapters_b
+
+        def lines(offset):
+            return [','.join(['t', 'C0A80001', 'ntp.example', '2', '1700000000.0', offset] + ['0'] * 8 + ['Normal']),
+                    ','.join(['s', '^', '*', 'ntp.example', '2', '6', '377', '10', offset, 'x', 'x'])]
+
+        for bad in ('\u0663.\u0665', 'nan', 'inf', '-Infinity', '1_000', '1e3', ' 0.5', '1' * 13, '0.' + '1' * 10):
+            c = tbadapters_b.read_chrony(lines(bad))
+            self.assertEqual((c['tracking']['offset'], c['sources'][0]['offset']), (None, None), bad)
+        # a negative offset of nine decimals, as chronyc -c prints it, is read
+        c = tbadapters_b.read_chrony(lines('-0.000012345'))
+        self.assertEqual((c['tracking']['offset'], c['sources'][0]['offset']), (-0.000012345, -0.000012345))
+        units = ['Id=chronyd.service', 'LoadState=loaded', 'ActiveState=active', 'UnitFileState=enabled', '']
+        for bad in ('nan', 'inf'):
+            m = self.measure(''.join(f'@@{k}\n' + '\n'.join(v) + '\n' for k, v in {
+                'tb_units': units, 'tb_versions': ['v\tchronyd\tchronyd (chrony) version 4.5'], 'tb_chrony': lines(bad)}.items()) + '@@end\n')
+            self.assertIsNone(m['toolbox']['chrony']['tracking']['offset'])
+            for path in ('/api/toolbox/installed', '/api/toolbox/installed?host=nas', '/api/toolbox/installed/nas/chrony/status'):
+                r = self.client.get(path)
+                self.assertEqual(r.status_code, 200, path)
+                body = json.loads(r.get_data(as_text=True), parse_constant=lambda c: self.fail(f'{path}: not JSON: {c}'))
+                self.assertIn('ntp.example, stratum 2', json.dumps(body), path)
+
+    def test_a_chrony_offset_recorded_as_nan_before(self):
+        # a reading recorded before offsets were bounded may hold a NaN: the Toolbox shows no offset, and its JSON stays parseable
+        from storageforge_index import tbadapters_b
+        chrony = {'tracking': {'ref': 'ntp.example', 'stratum': 2, 'offset': float('nan'), 'leap': 'Normal'}, 'sources': [], 'auth': []}
+        reading = {'toolbox': {'chrony': chrony}}
+        tool = tbadapters_b.Chrony.__new__(tbadapters_b.Chrony)
+        self.assertEqual(tool.metrics(reading, None)['offset_ms'], 0)
+        tiles = tool.more(reading, None, None)
+        self.assertEqual(json.loads(json.dumps(tiles), parse_constant=lambda c: self.fail(c))[0]['value'], 'ntp.example, stratum 2')
 
     def test_a_count_with_a_character_strip_removes(self):
         # U+001F is taken off by str.strip() and refused by int(), and splitlines() keeps it in the line: the number read is the text
