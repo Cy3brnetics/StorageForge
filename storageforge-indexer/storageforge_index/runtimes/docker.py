@@ -20,7 +20,7 @@ import re
 import threading
 import time
 
-from .. import digits, panels
+from .. import digits, hostdoc, panels
 from ..db import Conn
 from ..paths import is_under
 
@@ -129,7 +129,7 @@ def _jsonl(text: str) -> list:
         line = line.strip()
         if line.startswith('{'):
             try:
-                out.append(json.loads(line))
+                out.append(hostdoc.load_json(line))      # bounded: a line nested past hostdoc's depth is left out
             except ValueError:
                 pass
     return out
@@ -194,7 +194,7 @@ def _settings(sec: dict, engine: str) -> dict:
     for line in (sec.get('settings') or '').splitlines():
         if line.strip().startswith('{'):
             try:
-                got = json.loads(line)
+                got = hostdoc.load_json(line)
             except ValueError:
                 pass
     mirrors = got.get('registry_mirrors')
@@ -206,7 +206,7 @@ def _settings(sec: dict, engine: str) -> dict:
     if engine == 'docker' and 'daemonjson' in sec:
         raw = sec['daemonjson'].strip()
         try:
-            doc = json.loads(raw) if raw else {}
+            doc = hostdoc.load_json(raw) if raw else {}
             if not isinstance(doc, dict):
                 raise ValueError('the top level is not an object')
             out['daemon_json'] = {k: _mask_known(k, v) for k, v in doc.items() if k in DAEMON_KEYS}
@@ -234,7 +234,7 @@ def parse_engine(text: str) -> dict:
     sizes = {}
     for line in (sec.get('sizes') or '').splitlines():
         try:
-            for v in json.loads(line) or []:
+            for v in hostdoc.load_json(line) or []:
                 sizes[v.get('Name')] = _size(v.get('Size'))
         except (ValueError, TypeError, AttributeError):
             continue
@@ -255,9 +255,11 @@ def parse_compose(path: str, text: str) -> dict:
     import yaml
     base = posixpath.dirname(path)
     try:
-        doc = yaml.safe_load(text) or {}
+        doc = hostdoc.load_yaml(text) or {}
     except yaml.YAMLError as exc:
         return {'path': path, 'dir': base, 'error': f'not valid YAML: {str(exc).splitlines()[0]}'}
+    except ValueError as exc:       # past hostdoc's bounds (an alias bomb, nesting past 100 levels): this file only is left out
+        return {'path': path, 'dir': base, 'error': f'not read: {exc}'}
     if not isinstance(doc, dict) or not isinstance(doc.get('services'), dict):
         return {'path': path, 'dir': base, 'error': 'no services'}
     services = []
@@ -292,6 +294,14 @@ def parse_compose(path: str, text: str) -> dict:
                              'options': {k: SECRET_OPT.sub(r'\1***', str(o)) for k, o in opts.items()}}
     project = doc.get('name') or re.sub(r'[^a-z0-9_-]', '', posixpath.basename(base).lower())
     return {'path': path, 'dir': base, 'project': str(project), 'services': services, 'volumes': named}
+
+
+def _compose_or_error(path: str, text: str) -> dict:
+    """parse_compose of a file a host holds: one of a shape it does not expect costs that file, never the survey."""
+    try:
+        return parse_compose(path, text)
+    except Exception:                                   # noqa: BLE001
+        return {'path': path, 'dir': posixpath.dirname(path), 'error': 'could not be read'}
 
 
 def compose_candidates(conn: Conn, host_id: int, extra: list[str]) -> list[str]:
@@ -370,7 +380,7 @@ def survey(db, conn: Conn, t, host_id: int, scan_id: int) -> dict:
     compose = []
     if paths:
         files, unreadable = parse_files(_stream(t, READ, paths))
-        compose = [parse_compose(p, text) for p, text in files.items()]
+        compose = [_compose_or_error(p, text) for p, text in files.items()]
         compose += [{'path': p, 'dir': posixpath.dirname(p), 'error': 'not readable by the scan user'} for p in unreadable]
     if not data['engine'] and not compose:
         conn.execute('DELETE FROM docker_hosts WHERE host_id = :h', {'h': host_id})

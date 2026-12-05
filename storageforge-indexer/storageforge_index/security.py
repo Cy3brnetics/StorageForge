@@ -272,14 +272,17 @@ def _parse_avc(line: str) -> dict | None:
 
 
 def _parse_chrony(lines: list[str]) -> dict | None:
+    """chronyc -c tracking. The stratum and the offset are another machine's text, read by a bounded ASCII fullmatch (digits.py): float()
+    alone takes 'nan', 'inf' and '1_000', and a NaN in the clock view is JSON no browser parses. Either one unreadable is no reading."""
+    from . import digits
     if not lines or not lines[0].strip():
         return None
     f = lines[0].split(',')
-    try:
-        return {'source': clean_text(f[1], 100), 'stratum': int(f[2]), 'offset_ms': round(abs(float(f[4])) * 1000, 3), 'leap': clean_text(f[-1], 40),
-                'synced': f[-1].strip() != 'Not synchronised'}
-    except (IndexError, ValueError):
+    stratum, offset = (digits.read(f[2], digits.SMALL), digits.decimal(f[4])) if len(f) > 4 else (None, None)
+    if stratum is None or offset is None:
         return None
+    return {'source': clean_text(f[1], 100), 'stratum': stratum, 'offset_ms': round(abs(offset) * 1000, 3), 'leap': clean_text(f[-1], 40),
+            'synced': f[-1].strip() != 'Not synchronised'}
 
 
 def _parse_aide(lines: list[str]) -> dict:

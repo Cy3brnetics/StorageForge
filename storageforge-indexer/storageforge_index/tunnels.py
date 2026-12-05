@@ -18,6 +18,8 @@ import tomllib
 
 import yaml
 
+from . import hostdoc
+
 MAX_INPUT, MAX_PUBLISHED, MAX_TEXT = 256 * 1024, 500, 255
 
 # A line of a configuration file that holds a credential, in any of the three tools' spellings. The host-side collector blanks the
@@ -56,7 +58,7 @@ def _input(tool: str, text):
 
 def _yaml(tool: str, text: str):
     try:
-        doc = yaml.safe_load(text)
+        doc = hostdoc.load_yaml(text)        # bounded: an alias bomb or deep nesting is refused (hostdoc.py)
     except (yaml.YAMLError, RecursionError, ValueError):
         doc = None
     return (doc, None) if isinstance(doc, dict) else (None, {'tool': tool, 'error': 'not this tool\'s configuration'})

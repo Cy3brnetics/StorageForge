@@ -78,10 +78,16 @@ READERS: dict = {}       # name -> reader of the sections other adapter modules 
 
 
 def sections_of(sections: dict) -> dict:
-    """What the reading keeps of the adapters' sections (inframeasure.parse)."""
-    return {'cockpit': read_cockpit(sections.get('tb_cockpit', [])), 'health': read_health(sections.get('tb_health', [])),
-            **tbadapters_a.sections_of(sections), **tbadapters_b.sections_of(sections),
-            **{k: fn(sections) for k, fn in READERS.items()}}
+    """What the reading keeps of the adapters' sections (inframeasure.parse). A reader that fails on what a host printed is left out
+    (None), as tbadapters_b.sections_of leaves out its own: it costs its own tool only, never the reading."""
+    def read(reader, arg, empty=None):
+        try:
+            return reader(arg)
+        except Exception:                                   # noqa: BLE001
+            return empty
+    return {'cockpit': read(read_cockpit, sections.get('tb_cockpit', [])), 'health': read(read_health, sections.get('tb_health', []), {}),
+            **read(tbadapters_a.sections_of, sections, {'access_a': None}), **tbadapters_b.sections_of(sections),
+            **{k: read(fn, sections) for k, fn in READERS.items()}}
 
 
 # ── the adapters ────────────────────────────────────────────────────

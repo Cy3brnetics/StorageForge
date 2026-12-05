@@ -18,7 +18,7 @@ import json
 import re
 import time
 
-from . import digits, tbadapters
+from . import digits, hostdoc, tbadapters
 from .tbadapters import Adapter, _container_found, _container_tiles, _containers, _tile
 
 SECTION = 'tb_c'
@@ -50,6 +50,7 @@ fi
 VERSION = re.compile(r'[A-Za-z0-9 ._:()+\[\]/,-]{0,80}')
 UNIT_STATE = re.compile(r'[a-z-]{1,20}')
 SEAL_KEYS = ('initialized', 'sealed', 't', 'n', 'progress', 'version', 'type', 'storage_type')
+SEAL_COUNTS = ('t', 'n', 'progress')
 
 
 def read_c(lines: list[str]) -> dict:
@@ -67,11 +68,13 @@ def read_c(lines: list[str]) -> dict:
                                          'absent': digits.read(f[7], digits.COUNT, 0), 'message': f[8][:300]})
         elif f[0] == 's' and len(f) == 2:
             try:
-                got = json.loads(f[1])
+                got = hostdoc.load_json(f[1])             # bounded in depth (hostdoc.py): past it, as for what is not JSON, no seal status
             except ValueError:
                 continue
             if isinstance(got, dict):
-                out['seal'] = {k: got[k] for k in SEAL_KEYS if k in got and isinstance(got[k], (bool, int, str)) and len(str(got[k])) < 40}
+                # the threshold, the shares and the progress are counts: an int within SMALL's three digits (digits.number), never true
+                out['seal'] = {k: got[k] for k in SEAL_KEYS if k not in SEAL_COUNTS and isinstance(got.get(k), (bool, str)) and len(str(got[k])) < 40}
+                out['seal'] |= {k: n for k in SEAL_COUNTS if (n := digits.number(got.get(k), digits.SMALL)) is not None}
     return out
 
 

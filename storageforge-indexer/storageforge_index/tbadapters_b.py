@@ -23,7 +23,7 @@ import json
 import math
 import re
 
-from . import digits
+from . import digits, hostdoc
 from .tbadapters import Adapter, _containers, _tile
 from .toolbox import TOOLS_HOME
 
@@ -137,8 +137,8 @@ def read_versions(lines: list[str]) -> dict:
 
 
 def _json(text: str):
-    try:
-        return json.loads(re.sub(r',\s*([}\]])', r'\1', text or ''))
+    try:                    # bounded in depth (hostdoc.py): past it, as for what is not JSON, the tool says it could not read cscli
+        return hostdoc.load_json(re.sub(r',\s*([}\]])', r'\1', text or ''))
     except ValueError:
         return None
 
@@ -155,11 +155,13 @@ def read_crowdsec(lines: list[str]) -> dict | None:
                 out['decisions_error'] = 'cscli printed something that is not JSON'
             decisions = []
             for alert in got if isinstance(got, list) else []:
-                for d in (alert or {}).get('decisions') or []:
-                    value = str(d.get('value') or '')
+                listed = alert.get('decisions') if isinstance(alert, dict) else None
+                for d in listed if isinstance(listed, list) else []:        # an alert or a decision of another shape is skipped
+                    value = str(d.get('value') or '') if isinstance(d, dict) else ''
                     if not IPNET.fullmatch(value) or d.get('simulated'):
                         continue
-                    decisions.append({'id': d.get('id') if isinstance(d.get('id'), int) else None, 'value': value, 'scope': _word(d.get('scope'), 20),
+                    # an id is an int within COUNT's twelve digits (digits.number): true or 41 digits is none
+                    decisions.append({'id': digits.number(d.get('id'), digits.COUNT), 'value': value, 'scope': _word(d.get('scope'), 20),
                                       'type': _word(d.get('type'), 20), 'origin': _word(d.get('origin'), 30), 'scenario': _word(d.get('scenario'), 120),
                                       'duration': _word(d.get('duration'), 40)})
             out['decisions'] = decisions[:2000]
@@ -167,7 +169,7 @@ def read_crowdsec(lines: list[str]) -> dict | None:
             got = _json(rest)
             out['bouncers'] = None if got is None and rest.strip() else [
                 {'name': _word(b.get('name'), 60), 'last_pull': _word(b.get('last_pull'), 40), 'type': _word(b.get('type'), 60),
-                 'version': _word(b.get('version'), 40), 'revoked': bool(b.get('revoked'))} for b in got or [] if isinstance(b, dict)]
+                 'version': _word(b.get('version'), 40), 'revoked': bool(b.get('revoked'))} for b in (got if isinstance(got, list) else []) if isinstance(b, dict)]
         elif tag == 'n' and digits.COUNT.fullmatch(rest.strip()):
             out['nft_addresses'] = int(rest.strip())
     return out or None

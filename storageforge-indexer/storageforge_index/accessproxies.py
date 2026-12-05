@@ -14,12 +14,11 @@ email address and no group is kept: a policy is told by the kinds of thing it as
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 
 import yaml
 
-from . import confread
+from . import confread, hostdoc
 
 MAX_INPUT, MAX_TARGETS, MAX_TEXT, MAX_LIST = 4 * 1024 * 1024, 2000, 255, 16
 LABELS = {'openziti': 'OpenZiti', 'teleport': 'Teleport', 'boundary': 'Boundary', 'pomerium': 'Pomerium'}
@@ -41,18 +40,18 @@ def _json(tool: str, text, want: type):
         return None, {'tool': tool, 'error': 'more than it should ever print'}
     at = text.find('{' if want is dict else '[')
     try:
-        doc = json.loads(text[at:]) if at >= 0 else None
+        doc = hostdoc.load_json(text[at:]) if at >= 0 else None      # bounded in depth (hostdoc.py)
     except (ValueError, RecursionError):
         doc = None
     return (doc, None) if isinstance(doc, want) else (None, {'tool': tool, 'error': 'not the JSON this tool prints'})
 
 
 def _yaml(text) -> dict | None:
-    """A configuration file, cut again by the rule the host cut it with. None when it is not a mapping."""
+    """A configuration file, cut again by the rule the host cut it with. None when it is not a mapping, or past hostdoc's bounds."""
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_INPUT:
         return None
     try:
-        doc = yaml.safe_load(confread.scrub(text))
+        doc = hostdoc.load_yaml(confread.scrub(text))
     except (yaml.YAMLError, RecursionError, ValueError):
         return None
     return doc if isinstance(doc, dict) else None

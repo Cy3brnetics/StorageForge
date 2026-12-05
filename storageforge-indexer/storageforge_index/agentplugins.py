@@ -68,10 +68,12 @@ def freeze_after_changes(db, conn, host: str, body: dict, at: int):
 
 
 def take_toolbox_status(conn, host: str, body: dict, at: int) -> int:
-    """Toolbox adapter status pushed by the agent's toolbox plugin (section 11.4), updating toolbox_status without SSH."""
-    from . import tbadapters
+    """Toolbox adapter status pushed by the agent's toolbox plugin (section 11.4), updating toolbox_status without SSH. The reading is
+    JSON from another machine: every number in it is bounded first (hostdoc.bounded), so NaN, 1e306 or 41 digits reads as none and no
+    tile or metric holds what a browser cannot parse, and one nested past hostdoc's depth is refused as an invalid reading."""
+    from . import hostdoc, tbadapters
     readings = body.get('readings') if isinstance(body.get('readings'), dict) else body
-    rows = tbadapters.refresh(conn, host, readings)
+    rows = tbadapters.refresh(conn, host, hostdoc.bounded(readings))
     return len(rows)
 
 

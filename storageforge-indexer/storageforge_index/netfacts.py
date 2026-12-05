@@ -13,7 +13,7 @@ import json
 import re
 import time
 
-from . import netconfig
+from . import hostdoc, netconfig
 from .db import Conn
 
 # Debian keeps ip and ss off an ordinary user's PATH. POSIX sh: Alpine has no bash.
@@ -66,7 +66,7 @@ def _json(text: str):
     if not text:
         return None
     try:
-        v = json.loads(text)
+        v = hostdoc.load_json(text)        # bounded in depth: a ValueError past it, as for what is not JSON
     except ValueError:
         return None
     return v if isinstance(v, list) and all(isinstance(x, dict) for x in v) else None
@@ -130,7 +130,7 @@ def _lldp(text: str | None) -> list[dict]:
     if not text:
         return []
     try:
-        doc = json.loads(text)
+        doc = hostdoc.load_json(text)
     except ValueError:
         return []
     if not isinstance(doc, dict):
