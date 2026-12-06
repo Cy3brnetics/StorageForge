@@ -104,7 +104,7 @@ function os2Body() {          // the form as the server takes it
   if (body.image === 'custom') Object.assign(body, { image_url: v('#os2-url'), image_sha: v('#os2-sha') });
   const desk = {};
   if ($('#os2-dux').checked) Object.assign(desk, { dux: true, compositor: v('#os2-compositor'), terminal: v('#os2-terminal'), version: v('#os2-duxver'), installer_sha: v('#os2-duxsha') });
-  if (v('#os2-profile')) Object.assign(desk, { profile: v('#os2-profile'), profile_compositor: v('#os2-profcomp') });
+  if (!$('#os2-profile')?.disabled && v('#os2-profile')) Object.assign(desk, { profile: v('#os2-profile'), profile_compositor: v('#os2-profcomp') });
   if (Object.keys(desk).length) body.desktop = desk;
   return body;
 }
@@ -181,11 +181,27 @@ function os2Render() {
     await withBusy(make, () => os2Stage(os2Body()));
   });
   box.replaceChildren(form);
-  $('#os2-compositor').addEventListener('change', (ev) => {
-    if (d.desktop.profile_compositors.includes(ev.target.value)) $('#os2-profcomp').value = ev.target.value;
-    else if ($('#os2-dux').checked) $('#os2-profile').value = '';
-  });
-  showImage(); os2ProfileOptions(); os2HostPart();
+  const syncDesktop = () => {
+    const on = $('#os2-dux').checked, comp = $('#os2-compositor').value;
+    const prof = $('#os2-profile'), profcomp = $('#os2-profcomp');
+    if (on) {
+      if (d.desktop.profile_compositors.includes(comp)) {
+        prof.disabled = false;
+        profcomp.value = comp;
+        profcomp.disabled = true;
+      } else {
+        prof.value = '';
+        prof.disabled = true;
+        profcomp.disabled = true;
+      }
+    } else {
+      prof.disabled = false;
+      profcomp.disabled = false;
+    }
+  };
+  dux.addEventListener('change', syncDesktop);
+  $('#os2-compositor').addEventListener('change', syncDesktop);
+  showImage(); os2ProfileOptions(); os2HostPart(); syncDesktop();
 }
 
 async function loadOsInstall() {

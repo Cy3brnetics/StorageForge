@@ -150,8 +150,15 @@ def _plans(body: dict) -> list[dict]:
         after.append({'type': 'dux-install', 'host': name, 'params': {'user': want.get('user') or body.get('user'), 'compositor': want.get('compositor'), 'terminal': want.get('terminal') or 'ghostty',
                                                                       'version': want.get('version') or '', 'installer_sha': want.get('installer_sha') or ''}})
     if want.get('profile'):
+        comp = want.get('compositor') or ''
+        prof_comp = want.get('profile_compositor') or comp
+        if want.get('dux'):
+            if comp and comp not in desktop.COMPOSITORS:
+                raise ValueError(f'no profile renderer for {comp}: choose niri or hyprland, or clear the desktop profile')
+            if prof_comp and comp and prof_comp != comp:
+                raise ValueError(f'desktop profile is written for {prof_comp}, but Dux is installing {comp}: use the same compositor')
         after.append({'type': 'desktop-profile', 'host': name, 'params': {'profile': want['profile'], 'user': want.get('user') or body.get('user'),
-                                                                          'compositor': want.get('profile_compositor') or want.get('compositor')}})
+                                                                          'compositor': prof_comp}})
     if after:
         note = f'For {name}, the second system on {host}: run it after the machine has been started into {name} and scanned. Its steps name {name} as their host, which is what the new system calls itself.'
         guard = {'type': 'os-running', 'host': name, 'params': {'name': name}, 'note': note[:300]}
