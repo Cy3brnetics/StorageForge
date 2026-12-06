@@ -14,6 +14,7 @@ are for the operator's own pipeline; StorageForge never runs them, and their fil
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -261,17 +262,59 @@ def puppet(doc: dict) -> str:
 
 
 # ── storing them ────────────────────────────────────────────────────
-def migration_preview(conn: Conn, host: str) -> dict:
+def _preview_connections(conn: Conn, host: str) -> list[dict]:
+    """Per-host platform API connections, without token_id, secret_name or token_previous."""
+    rows = conn.dicts("""SELECT conn_id, kind, name, base_url, host, cert_sha256, actions_json, read_at, read_ok
+                         FROM platform_connections WHERE lower(host) = lower(:h) ORDER BY name""", {'h': host})
+    return [{'conn_id': r['conn_id'], 'kind': r['kind'], 'name': r['name'], 'base_url': r['base_url'], 'host': r['host'],
+             'cert_pinned': bool(r['cert_sha256']), 'actions': loads(r['actions_json'], []), 'read_at': r['read_at'],
+             'read_ok': bool(r['read_ok'])} for r in rows]
+
+
+def _preview_toolbox(conn: Conn, host: str) -> list[dict]:
+    out = []
+    for r in conn.dicts('SELECT role, excluded_json FROM toolbox_host_roles WHERE lower(host) = lower(:h)', {'h': host}):
+        out.append({'kind': 'role', 'role': r['role'], 'excluded': loads(r['excluded_json'], [])})
+    for r in conn.dicts('SELECT tool_id, method, status, managed_by FROM toolbox_installs WHERE lower(host) = lower(:h) ORDER BY tool_id', {'h': host}):
+        out.append({'kind': 'install', 'tool_id': r['tool_id'], 'method': r['method'], 'status': r['status'], 'managed_by': r['managed_by']})
+    for r in conn.dicts('SELECT tool_id, override_yaml, sha256 FROM toolbox_overrides WHERE lower(host) = lower(:h) ORDER BY tool_id', {'h': host}):
+        out.append({'kind': 'override', 'tool_id': r['tool_id'], 'override_yaml': r['override_yaml'], 'sha256': r['sha256']})
+    return out
+
+
+def _preview_log_rules(conn: Conn, host: str) -> list[dict]:
+    out = []
+    h_low = host.lower()
+    for r in conn.dicts("""SELECT rule_id, name, builtin, host, unit, program, min_level, text, threshold, window_secs, level, enabled, note
+                           FROM log_rules ORDER BY name"""):
+        pat = (r['host'] or '*').strip()
+        if pat.lower() == h_low:
+            is_pattern = False
+        elif fnmatch.fnmatchcase(h_low, pat.lower()):
+            is_pattern = True
+        else:
+            continue
+        out.append({'rule_id': r['rule_id'], 'name': r['name'], 'builtin': r['builtin'], 'host': pat, 'pattern': is_pattern,
+                    'unit': r['unit'], 'program': r['program'], 'min_level': r['min_level'], 'text': r['text'],
+                    'threshold': r['threshold'], 'window_secs': r['window_secs'], 'level': r['level'],
+                    'enabled': bool(r['enabled']), 'note': r['note']})
+    return out
+
+
+def migration_preview(conn: Conn, host: str, *, perms: set[str] | frozenset[str] | None = None) -> dict:
     """Project the saved inputs for one host, preserving the provenance of each alternative."""
     rows = conn.all("""SELECT body_json, design_id, name, owner, updated_at, notes, member
                        FROM host_design_inputs WHERE hostname = :host ORDER BY position""", {'host': host})
     if not rows:
         raise LookupError(f'no saved design for {host}')
+    connections = _preview_connections(conn, host) if (perms is None or 'keys.view' in perms) else []
+    toolbox = _preview_toolbox(conn, host) if (perms is None or 'workloads.view' in perms) else []
+    log_rules = _preview_log_rules(conn, host) if (perms is None or 'hostlogs.view' in perms) else []
     versions = []
     for storage, design_id, name, owner, updated, notes, raw in rows:
         member = loads(raw, {})
         sections = {key: member.get(key, []) for key in ('networks', 'workloads', 'firewall')}
-        sections.update(storage=loads(storage), connections=[], toolbox=[], log_rules=[])
+        sections.update(storage=loads(storage), connections=connections, toolbox=toolbox, log_rules=log_rules)
         document = {'apiVersion': 'storageforge/v2', 'kind': 'HostDesign',
                     'metadata': {'host': host, 'planned': member.get('planned', False)}, 'sections': sections}
         source = None if design_id is None else {'design_id': design_id, 'name': name, 'owner': owner,

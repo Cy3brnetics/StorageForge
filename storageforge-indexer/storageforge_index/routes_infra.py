@@ -236,7 +236,7 @@ def register(web, ctx):
         host = request.args.get('host', '').strip()
         if not host:
             raise ValueError('give host')
-        return jsonify(mapdesign.migration_preview(conn(), host))
+        return jsonify(mapdesign.migration_preview(conn(), host, perms=current_user.permissions))
 
     @web.put('/api/planner/infrastructure')
     @login_required
