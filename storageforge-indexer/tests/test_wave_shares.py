@@ -292,5 +292,51 @@ class SftpAndS3Cleanup(Fleet):
         self.assertTrue((rc_dir / 'sf-serve-nas-12345.conf').exists())
 
 
+class RcloneTlsAndForcePathStyle(Fleet):
+    def test_rclone_tls_and_force_path_style_and_sftp_kex(self):
+        base = {
+            'protocol': 'RCLONE', 'name': 'gdrive', 'path': '/mnt/pool/gdrive-cache', 'clients': '10.0.0.0/24',
+            'settings': {
+                'backend': 'drive', 'remote_path': 'Backups/nas', 'secret': 'gd-rclone',
+                'serve_as': 's3', 'port': 8089, 'access_secret': 'gd-login',
+                'tls_cert': '/etc/storageforge/tls/cert.pem', 'tls_key': '/etc/storageforge/tls/key.pem',
+                'tls_ca': '/etc/storageforge/tls/ca.pem',
+            },
+            'mounts': [{'host': 'pc', 'path': '/mnt/gdrive', 'settings': {'secret': 'pc-gd-login'}}],
+        }
+        r = shares.validate(self.conn, 'nas', base)
+        self.assertEqual(r['crit'], 0, r['items'])
+        self.assertFalse(any('plain HTTP' in x['text'] for x in r['items']))
+        self.assertTrue(any('X25519MLKEM768' in x['text'] for x in r['items']))
+
+        # Half-configured TLS (cert without key) -> crit
+        half = {**base, 'settings': {**base['settings'], 'tls_key': ''}}
+        r_half = shares.validate(self.conn, 'nas', half)
+        self.assertTrue(any(x['level'] == 'crit' and 'certificate' in x['text'] for x in r_half['items']))
+
+        # no_check_certificate -> explicit warn
+        insecure = {**base, 'settings': {**base['settings'], 'no_check_certificate': True}}
+        r_ins = shares.validate(self.conn, 'nas', insecure)
+        self.assertTrue(any(x['level'] == 'warn' and 'no_check_certificate' in x['text'] for x in r_ins['items']))
+
+        shares.save_export(self.db, self.conn, 'nas', base, None, 'test')
+        text = shares.script(self.conn, 'nas')
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        self.assertIn('tls_cert=/etc/storageforge/tls/cert.pem', text)
+        self.assertIn('tls_key=/etc/storageforge/tls/key.pem', text)
+        self.assertIn('tls=1', text)
+        self.assertIn('tls_ca=/etc/storageforge/tls/ca.pem', text)
+        self.assertIn('--cert \\"$tls_cert\\" --key \\"$tls_key\\"', text)
+        self.assertIn('endpoint=$scheme://$SERVER_ADDR:$port,env_auth=false,force_path_style=true', text)
+
+        # sftp serve_as still gets key_exchange and is not marked tls=1
+        sftp_share = {**base, 'settings': {**base['settings'], 'serve_as': 'sftp'}}
+        shares.save_export(self.db, self.conn, 'nas', sftp_share, 0, 'test')
+        text_sftp = shares.script(self.conn, 'nas')
+        self.assertIn('kex=strict', text_sftp)
+        self.assertIn('tls=0', text_sftp)
+        self.assertIn('key_exchange =', text_sftp)
+
+
 if __name__ == '__main__':
     unittest.main()

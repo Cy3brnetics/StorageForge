@@ -101,9 +101,9 @@ rc_config() {
   if durable "$tmp" && mv -f -- "$tmp" "$conf" && (umask 077; printf "%s\n" "$sum" >"$conf.inputs"); then ok "wrote $conf"; return 0; fi
   rm -f -- "$tmp"; conflict "could not write $conf"; return 2
 }
-# UNIT REMOTE TARGET CONF OWNER CACHE DESCRIPTION [CHANGED] -> the mount unit, enabled and running; restarted when the config CHANGED
+# UNIT REMOTE TARGET CONF OWNER CACHE DESCRIPTION [CHANGED] [EXTRA] -> the mount unit, enabled and running; restarted when the config CHANGED
 rc_mount_unit() {
-  local unit=$1 remote=$2 target=$3 conf=$4 owner=${5:-root} cache=${6:-writes} what=$7 changed=${8:-0} f=${SF_UNIT_DIR:-/etc/systemd/system}/$1 body uid gid bin
+  local unit=$1 remote=$2 target=$3 conf=$4 owner=${5:-root} cache=${6:-writes} what=$7 changed=${8:-0} extra=${9:-} f=${SF_UNIT_DIR:-/etc/systemd/system}/$1 body uid gid bin
   bin=$(rc_bin); bin=${bin:-/usr/bin/rclone}
   uid=$(id -u "$owner" 2>/dev/null) || { conflict "there is no account $owner here"; return 0; }
   gid=$(id -g "$owner")
@@ -116,7 +116,7 @@ After=network-online.target
 [Service]
 Type=notify
 ExecStartPre=/usr/bin/mkdir -p \"$target\"
-ExecStart=$bin mount \"$remote\" \"$target\" --config \"$conf\" --cache-dir /var/cache/storageforge/rclone --vfs-cache-mode $cache --allow-other --uid $uid --gid $gid --umask 002 --dir-cache-time 5m --log-level NOTICE
+ExecStart=$bin mount \"$remote\" \"$target\" --config \"$conf\" --cache-dir /var/cache/storageforge/rclone --vfs-cache-mode $cache --allow-other --uid $uid --gid $gid --umask 002 --dir-cache-time 5m --log-level NOTICE${extra:+ $extra}
 ExecStop=/bin/sh -c \"fusermount3 -uz \\\"$target\\\" 2>/dev/null || fusermount -uz \\\"$target\\\"\"
 Restart=on-failure
 RestartSec=15

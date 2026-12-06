@@ -571,6 +571,13 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
     out += _tls_clients(conn)
     out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    out.append(row('tls-share-rclone', 'TLS', 'rclone serve / S3 / WebDAV share TLS',
+                   'Go crypto/tls (X25519MLKEM768 from Go 1.24+, draft X25519Kyber768Draft00 on Go 1.23, classical X25519 before Go 1.24)',
+                   'classical-no-pq',
+                   'Host-to-host TLS for rclone serve (webdav, s3, http), S3 and WebDAV shares. Both ends run the host\'s rclone binary: '
+                   'hybrid X25519MLKEM768 is negotiated by default only when both server and client rclone are built with Go 1.24 or later; '
+                   'older distribution packages negotiate classical X25519 (or draft X25519Kyber768Draft00 between two Go 1.23 builds). '
+                   'Check `rclone version` (`go/version`) on each host.'))
     return out
 
 
@@ -862,7 +869,7 @@ ACCOUNTED = {
                                      'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
-    'storageforge_index/share_rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/share_rclone.py': {'x25519': ('ssh-kex-rclone', 'tls-share-rclone')},
     'storageforge_index/steps_restoretest.py': {'x25519': 'ssh-kex-rclone'},    # the plan check of an rclone: repository
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
