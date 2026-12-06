@@ -93,26 +93,76 @@ def routes(conn, host: str) -> list[dict]:
 
 
 def serial_via(conn, host: str) -> dict | None:
-    """Where the serial console of a VM is reached: its libvirt host as scanned, or this machine when the VM is one of
-    its own libvirt domains. None when it is no VM either knows."""
+    """Where the serial console of a VM is reached: its scanned libvirt, Proxmox, Incus or Xen host, or this machine
+    when the VM is one of its own libvirt domains or Incus instances. None when no hypervisor knows it."""
+    from . import digits, inframeasure
     from .clone import _libvirt_home
+    from .moves import host_slug
     if not VM.fullmatch(host):
         return None
     kvm = _libvirt_home(conn, host)
     if kvm:
         return {'via': 'host', 'host': kvm}
+    want = (host.lower(), host_slug(host))
+    for (h,) in conn.all('SELECT hostname FROM hosts'):
+        r = inframeasure.reading(conn, h) or {}
+        for g in r.get('proxmox') or []:
+            if g.get('kind') not in (None, 'qemu'):
+                continue
+            if (g.get('name') or '').lower() in want:
+                vmid = digits.number(g.get('vmid'), digits.COUNT)
+                if vmid and vmid > 0:
+                    return {'via': 'proxmox', 'host': h, 'vmid': vmid}
+        for i in r.get('incus') or []:
+            name = i.get('name') or ''
+            if name.lower() in want and VM.fullmatch(name):
+                return {'via': 'incus', 'host': h, 'name': name}
+        for x in r.get('xen') or []:
+            name = x.get('name') or ''
+            if name.lower() in want and VM.fullmatch(name):
+                return {'via': 'xen', 'host': h, 'name': name}
     try:
         p = subprocess.run(['virsh', '-c', 'qemu:///system', 'domstate', '--domain', host], capture_output=True, text=True, timeout=10)
+        if p.returncode == 0:
+            return {'via': 'local', 'host': None, 'state': p.stdout.strip()}
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    return {'via': 'local', 'host': None, 'state': p.stdout.strip()} if p.returncode == 0 else None
+        pass
+    try:
+        p = subprocess.run(['incus', 'info', host], capture_output=True, text=True, timeout=10)
+        if p.returncode == 0:
+            return {'via': 'local-incus', 'host': None}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _serial_cmd(via: dict, host: str) -> list[str]:
+    """The hypervisor command that attaches to a guest's serial console, after name/vmid checks."""
+    kind = via['via']
+    if kind in ('host', 'local'):
+        if not VM.fullmatch(host):
+            raise ConsoleError('invalid VM name')
+        return ['virsh', '-c', 'qemu:///system', 'console', '--force', '--domain', host]
+    if kind == 'proxmox':
+        vmid = via.get('vmid')
+        if not isinstance(vmid, int) or isinstance(vmid, bool) or vmid <= 0:
+            raise ConsoleError('invalid Proxmox VMID')
+        return ['qm', 'terminal', str(vmid), '-iface', 'serial0']
+    name = via.get('name') or host
+    if not VM.fullmatch(name):
+        raise ConsoleError('invalid guest name')
+    if kind in ('incus', 'local-incus'):
+        return ['incus', 'console', name]
+    if kind == 'xen':
+        return ['xl', 'console', name]
+    raise ConsoleError(f'unsupported serial console route: {kind}')
 
 
 def viewer(conn, host: str) -> dict | None:
     """The command that opens a VM's graphical console in virt-viewer (or Remote Viewer), through SSH to its libvirt
     host: SPICE or VNC as the VM has it, at native speed, with the clipboard and resizing the browser cannot match."""
     s = serial_via(conn, host)
-    if not s:
+    if not s or s['via'] not in ('host', 'local'):
         return None
     if s['via'] == 'local':
         return {'uri': 'qemu:///system', 'vm': host, 'command': f'virt-viewer --connect qemu:///system {host}',
@@ -405,9 +455,10 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
     else:
         via = serial_via(conn, host)
         if not via:
-            raise ConsoleError(f'{host} is no VM a scanned libvirt host or this machine runs')
+            raise ConsoleError(f'{host} is no VM a scanned hypervisor or this machine runs')
         s = Session(owner, host, 'serial', via['via'], via['host'], cols, rows)
-        if via['via'] == 'local':
+        serial_cmd = _serial_cmd(via, host)
+        if via['via'] in ('local', 'local-incus'):
             target = None
         else:
             r = routes(conn, via['host'])
@@ -416,7 +467,7 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
             from .remote import known_hosts_name
             lan = next((x['address'] for x in r if x['route'] == 'lan'), r[0]['address'])
             target, alias, port, bind_for = r[0]['address'], known_hosts_name(lan, r[0]['port']), r[0]['port'], lan
-            remote_cmd = ['virsh', '-c', 'qemu:///system', 'console', '--force', '--domain', host]
+            remote_cmd = serial_cmd
 
     def audited(action, detail):
         audit(action, {'session': s.id, 'kind': s.kind, 'route': s.route, 'address': s.address, **detail})
@@ -424,7 +475,7 @@ def open_session(db, conn, *, owner: str, host: str, kind: str, route: str, cols
     s._start_recording(conn, f'{host} ({s.kind}, {s.route})')
 
     if kind == 'serial' and target is None:
-        s.spawn(['virsh', '-c', 'qemu:///system', 'console', '--force', '--domain', host], {**child_env(), **env})
+        s.spawn(serial_cmd, {**child_env(), **env})
     else:
         from . import agentmonitor
         monitoring = kind == 'ssh' and agentmonitor.monitoring_only(conn, host)

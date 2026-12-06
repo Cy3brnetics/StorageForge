@@ -54,6 +54,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST | `/api/reauth` | `{"password"}` | confirm the password for 5 minutes; returns `until` |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
 | GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
+| POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |
 | GET | `/api/me` | | user, session length, when it ends; `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
 | PUT 🔑 | `/api/me` | `{"session_minutes"}` | 30–480 |
 
@@ -64,7 +65,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | GET | `/api/hosts` | indexed hosts and hosts in the graph |
 | GET | `/api/graph[?host=]` | nodes and edges |
 | GET | `/api/canvas[?host=]` | Obsidian `.canvas` download |
-| GET | `/api/search?q=&host=&size_gt=&type=f\|d\|l&under=&limit=` | needs `q`, `size_gt` or `under`; `limit` ≤ 500 |
+| GET | `/api/search?q=&host=&size_gt=&size_lt=&type=f\|d\|l&exts=&under=&path_contains=&newer_than=&older_than=&sort=&desc=&limit=` | needs at least one of `q`, `size_gt`, `size_lt`, `exts`, `under`, `path_contains`, `newer_than` or `older_than`; `host` may repeat; `sort` is `path`, `name`, `size`, `mtime` or `host` with optional `desc=1`; `limit` ≤ 500; invalid size or age returns 400 |
 | GET | `/api/browse?host=&path=` | subfolders with indexed sizes (move pickers) |
 | GET | `/api/fs/browse?host=&path=` | folders and files with mounts, shares and planned mounts |
 | GET | `/api/folders/duplicates?host=&min_files=&min_size=` | duplicate folders. Each group has `scope`, `hosts`, `reclaimable` (second copies on one host) and `elsewhere` (bytes held on other hosts: possible backups); the answer has `reclaimable_same_host` and `elsewhere_across_hosts` |
@@ -125,6 +126,8 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | GET | `/api/keys` | | keys (public halves) and bindings |
 | POST | `/api/keys` | `{"name", "type": "ed25519"\|"rsa"}` | generate a key in the vault |
 | POST 🔑 | `/api/keys/install` | `{"key", "host", "port", "user", "password", "bind", "checksum"}` | `ssh-copy-id`, verify key login, optionally bind; 10/min |
+| GET | `/api/keys/rotation` | | read-only key rotation plan (keys, bound hosts, unbound `elsewhere`, managed keys, manual steps); `keys.manage`; host names omitted without `hosts.view` |
+| POST 🔑 | `/api/keys/rotation` | `{"only": ["name", ...], "run_id"?}` | rotate selected SSH keys on bound hosts, end active web sessions and revoke unused invites (`keys.manage`, `hosts.view`, fresh password, security-key step-up, and enclave step-up if enrolled); vault secret rotation stays CLI-only |
 | GET | `/api/keys/ssh-ca` | | the SSH CA: its public key and `known_hosts` line, each host with `console`, `scan` and its host certificate, the last 200 certificates (serials as text), the revocation list's version; `keys.view` |
 | POST 🔑 | `/api/keys/ssh-ca` | `{}` | make the CA in the vault (201), or return the one there (200); `keys.manage` |
 | PUT 🔑 | `/api/keys/ssh-ca/hosts/<host>` | `{"console": bool, "scan": bool}` | whether console sessions and scans log in to this host with a certificate; `keys.manage` |
@@ -471,7 +474,7 @@ See [Infrastructure map](infrastructure-map.md). Reads need `map.view`; exposure
 | Method | Path | Body | |
 | :--- | :--- | :--- | :--- |
 | GET | `/api/hostconfigs?host=` | | the newest version of each host, or every version of one |
-| GET | `/api/hostconfigs/<id>` | | one version, and what changed since the one before |
+| GET | `/api/hostconfigs/<id>[?against=<id>]` | | one version, and what changed since the previous version (or `against`, which must belong to the same host) |
 | GET | `/api/hostconfigs/script?host=&id=` | | the reinstall script |
 | GET | `/api/hostconfigs/bundle?host=&id=` | | a `.tar.gz` of scripts, records and config files; every host without `host=` |
 | POST | `/api/clone/preview` | `{source, target, files, map, mode, skip, packages, accounts, shares, snapshots, services}` | the plans that would copy one host onto another, each change step with its `title`, the data at risk, and what isn't copied. `map` puts a source mount or disk on a target disk (`{"/srv": "/dev/vdb"}`); `skip` is package names, one text or a list. Saves nothing |

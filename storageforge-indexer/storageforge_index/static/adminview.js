@@ -510,6 +510,20 @@ async function loadMaintenance() {
   const cards = [];
   const v = await getJSON('/api/version').catch(() => null);
   if (v) {
+    const vMsg = text('span', '', 'muted small');
+    const checkBtn = can('settings.manage') ? button('Check now', async () => {
+      checkBtn.disabled = true;
+      vMsg.textContent = 'Checking…';
+      vMsg.className = 'muted small';
+      try {
+        await postJSON('/api/version/check', {});
+        loadMaintenance();
+      } catch (err) {
+        checkBtn.disabled = false;
+        vMsg.textContent = (err.body && err.body.error) || err.message;
+        vMsg.className = 'st-failed small';
+      }
+    }, 'btn sm') : '';
     cards.push(el('div', { class: 'card stack' },
       text('h3', 'Controller release & health'),
       el('div', { class: 'row wrap' },
@@ -517,7 +531,9 @@ async function loadMaintenance() {
         v.update_available ? text('span', `Release ${v.latest} is available`, 'st-warn') : text('span', v.checking ? 'Up to date' : 'Release check not configured (STORAGEFORGE_UPDATE_URL)', 'muted small')),
       v.source ? text('p', `Source: ${v.source}${v.checked_at ? ` · checked ${fmtTime(v.checked_at)}` : ''}${v.error ? ` · ${v.error}` : ''}`, 'muted small') : '',
       el('div', { class: 'row wrap' },
-        can('backups.view') ? button('Open Backups & Audit', () => adOpen('audit'), 'btn sm') : '')));
+        checkBtn,
+        can('backups.view') ? button('Open Backups & Audit', () => adOpen('audit'), 'btn sm') : '',
+        vMsg)));
   }
   if (can('keys.view')) {
     const sig = await getJSON('/api/scans/signing').catch(() => null);
@@ -555,6 +571,85 @@ async function loadMaintenance() {
   if (typeof cryptoInventoryCard === 'function') {        // every use of public-key crypto and its status (cryptoinventoryview.js)
     const inv = await cryptoInventoryCard();
     if (inv) cards.push(inv);
+  }
+  if (can('keys.manage')) {
+    const rotBox = el('div', { class: 'stack' });
+    const rotMsg = el('p', { class: 'muted small' });
+    let rotRunId = '';
+    const loadRotation = async () => {
+      rotBox.replaceChildren(text('p', 'Loading rotation plan…', 'muted small'));
+      rotMsg.textContent = '';
+      try {
+        const plan = await getJSON('/api/keys/rotation');
+        const keys = plan.keys || [];
+        const checks = new Map();
+        const keyRows = keys.map((k) => {
+          const rotatable = !plan.hosts_hidden && !k.managed && (k.hosts || []).length > 0;
+          const cb = el('input', { type: 'checkbox' });
+          cb.checked = rotatable;
+          cb.disabled = !rotatable;
+          if (rotatable) checks.set(k.key, cb);
+          const where = plan.hosts_hidden
+            ? `${k.hosts_count || 0} host(s) (requires hosts.view)`
+            : (k.hosts || []).map((h) => `${h.user}@${h.host}`).join(', ') || 'no bound host';
+          const extra = plan.hosts_hidden
+            ? (k.elsewhere_count ? ` · also in ${k.elsewhere_count} unbound authorized_keys` : '')
+            : ((k.elsewhere || []).length ? ` · also in ${(k.elsewhere || []).join(', ')}` : '');
+          return el('li', { class: 'row wrap' },
+            el('label', { class: 'check' }, cb, text('b', k.key)),
+            text('code', k.fingerprint || ''),
+            k.managed ? text('span', `managed (${k.managed})`, 'muted small') : '',
+            text('span', `${where}${extra}`, 'muted small'));
+        });
+        const applyBtn = !plan.hosts_hidden && checks.size ? button('Rotate selected keys', async () => {
+          const chosen = [...checks.entries()].filter(([, cb]) => cb.checked).map(([name]) => name);
+          if (!chosen.length) { rotMsg.textContent = 'Select at least one key to rotate.'; rotMsg.className = 'st-warn small'; return; }
+          if (!(await confirmDialog({
+            title: `Rotate ${chosen.length} SSH key${chosen.length === 1 ? '' : 's'}?`,
+            body: 'This replaces the selected keys on every bound host, ends every active web session (everyone must sign in again), and revokes unused invites.',
+            confirm: 'Rotate', danger: true,
+          }))) return;
+          if (!rotRunId) rotRunId = `rot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          applyBtn.disabled = true;
+          rotMsg.textContent = 'Rotating keys…';
+          rotMsg.className = 'muted small';
+          try {
+            const resp = await adTouched(() => postJSON('/api/keys/rotation', { only: chosen, run_id: rotRunId }));
+            const res = typeof resp.json === 'function' ? await resp.json() : resp;
+            if (res.partial) {
+              applyBtn.disabled = false;
+              rotMsg.textContent = `${res.message || 'Step-up expired partway through.'} Rotated: ${(res.rotated || []).join(', ') || 'none'}. Left: ${(res.remaining || []).join(', ') || 'none'}.`;
+              rotMsg.className = 'st-warn small';
+            } else {
+              rotRunId = '';
+              rotMsg.textContent = `Rotated ${(res.rotated || []).length} key(s); ended ${res.sessions_ended || 0} session(s) and revoked ${res.invites_revoked || 0} invite(s).`;
+              rotMsg.className = 'st-ok small';
+            }
+          } catch (err) {
+            applyBtn.disabled = false;
+            rotMsg.textContent = (err.body && err.body.error) || err.message;
+            rotMsg.className = 'st-failed small';
+          }
+        }, 'btn danger sm') : '';
+        const manualList = el('details', {},
+          el('summary', {}, `What cannot be rotated here (${(plan.manual || []).length} manual steps)`),
+          el('ul', { class: 'list' }, ...(plan.manual || []).map((m) => el('li', {}, el('b', {}, `${m.what}: `), text('span', m.how, 'muted small')))));
+        rotBox.replaceChildren(
+          text('p', `Active sessions: ${plan.sessions || 0} · unused invites: ${plan.invites || 0} · device credentials: ${plan.device_credentials || 0}`, 'muted small'),
+          keyRows.length ? el('ul', { class: 'list' }, ...keyRows) : text('p', 'No SSH keys in the vault.', 'muted small'),
+          el('div', { class: 'row wrap' }, applyBtn, button('Refresh plan', loadRotation, 'btn ghost sm')),
+          rotMsg,
+          manualList);
+      } catch (err) {
+        rotBox.replaceChildren(text('p', (err.body && err.body.error) || err.message, 'st-failed small'),
+          button('Retry', loadRotation, 'btn ghost sm'));
+      }
+    };
+    cards.push(el('div', { class: 'card stack' },
+      text('h3', 'SSH key rotation'),
+      text('p', 'Inspect what key rotation will change on bound hosts and rotate selected SSH keys. Rotating keys ends all web sessions and revokes unused invites. Rotating the vault secret itself stays CLI-only.', 'muted small'),
+      rotBox));
+    loadRotation();
   }
   if (can('logs.view') || can('audit.view')) {
     const qIn = el('input', { type: 'text', placeholder: 'Filter host or text…', 'aria-label': 'Filter operational log' });

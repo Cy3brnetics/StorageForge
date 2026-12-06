@@ -9,16 +9,28 @@ call('/api/search/hosts').then(({ hosts }) => $id('shost').append(...hosts.map((
 
 $id('sform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const q = new URLSearchParams({ limit: '200' });
+  const rawLimit = parseInt(($id('slimit')?.value || '').trim(), 10);
+  const limit = Number.isFinite(rawLimit) && rawLimit >= 1 && rawLimit <= 500 ? rawLimit : 200;
+  const q = new URLSearchParams({ limit: String(limit) });
   const set = (k, id) => { const v = ($id(id)?.value || '').trim(); if (v) q.set(k, v); };
-  set('q', 'sq'); set('host', 'shost'); set('type', 'stype'); set('exts', 'sexts');
-  set('under', 'sunder'); set('size_gt', 'sgt'); set('size_lt', 'slt'); set('sort', 'ssort');
+  set('q', 'sq'); set('type', 'stype'); set('exts', 'sexts');
+  set('under', 'sunder'); set('path_contains', 'spath');
+  set('size_gt', 'sgt'); set('size_lt', 'slt');
+  set('newer_than', 'snewer'); set('older_than', 'solder');
+  set('sort', 'ssort');
+  const hostSel = $id('shost');
+  if (hostSel) {
+    for (const opt of Array.from(hostSel.selectedOptions || [])) {
+      const v = (opt.value || '').trim();
+      if (v) q.append('host', v);
+    }
+  }
   if ($id('sdesc')?.checked) q.set('desc', '1');
   const msg = $id('smsg');
   msg.textContent = 'Searching…';
   try {
     const { results } = await call(`/api/search?${q}`);
-    msg.textContent = results.length ? `${results.length} found${results.length === 200 ? ' (showing the first 200)' : ''}` : 'Nothing found.';
+    msg.textContent = results.length ? `${results.length} found${results.length === limit ? ` (showing the first ${limit})` : ''}` : 'Nothing found.';
     $id('sresults').replaceChildren(...results.map((r) => {
       const li = document.createElement('li');
       const path = document.createElement('code'); path.textContent = r.path;

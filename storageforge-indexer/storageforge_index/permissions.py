@@ -103,6 +103,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/console/recordings(/.*)?', 'console.recordings'),
     (_ANY, r'/api/console(/.*)?', 'console.open'),
     (_WRITE, r'/api/planner/example', 'settings.manage'),
+    (('POST',), r'/api/version/check', 'settings.manage'),
     # post-quantum SSH key exchange (routes_pq.py): the policy and its exceptions are an admin's, each with a fresh password and step-up
     (READ, r'/api/crypto/ssh', 'security.view'),
     (READ, r'/api/crypto/inventory', 'security.view'),               # the crypto inventory (cryptoinventory.py): what is recorded, no connection to a host
@@ -269,6 +270,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('PUT',), r'/api/keys/secrets/[^/]+/policy', 'keys.manage'),      # what a secret may be released for: it is released once and sealed again
     (('POST',), r'/api/keys/secrets/[^/]+/send', 'keys.manage'),       # a secret written to one host; the route also takes deploy.apply, as rotating does
     (READ, r'/api/keys/platforms(/.*)?', 'keys.view'),                 # platform API connections: names, token IDs, certificates, the guide; never a token
+    (READ, r'/api/keys/rotation', 'keys.manage'),                      # key rotation plan (host names filtered by hosts.view in the route)
     (_WRITE, r'/api/(keys|bindings)(/.*)?', 'keys.manage'),
     (_WRITE, r'/api/(hostkey|access/grant)(/.*)?', 'access.manage'),
     (('DELETE',), r'/api/hosts/[^/]+', 'hosts.retire'),

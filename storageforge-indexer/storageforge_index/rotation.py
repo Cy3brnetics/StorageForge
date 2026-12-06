@@ -258,17 +258,21 @@ def plan(db, conn) -> dict:
             'manual': [{'what': w, 'how': h} for w, h in MANUAL]}
 
 
-def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set | None = None) -> dict:
+def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set | None = None, *,
+          skip: set | None = None, check_fresh=None, on_rotated=None, keep_session: str | None = None) -> dict:
     """Do it. `only` limits the keys rotated to these names. A key no host uses is left alone and said so: deleting it is a person's choice."""
-    from .vault import AuditLog
+    from .vault import AuditLog, StepUpNeeded
     if new_vault_secret and len(new_vault_secret) < 32:       # before anything is rotated or ended, not after
         raise VaultError('the new vault secret needs 32 characters or more')
     out = plan(db, conn)
+    skip_set = set(skip or ())
+    selected = [k for k in out['keys'] if not only or k['key'] in only]
+    rotated_names: list[str] = []
     with Vault(db, conn).unlock() as v:
         audit = AuditLog(db, conn, v.audit_key)
         results = []
-        for k in out['keys']:
-            if only and k['key'] not in only:
+        for idx, k in enumerate(selected):
+            if k['key'] in skip_set:
                 continue
             left = [f'it is also in authorized_keys of {", ".join(k["elsewhere"])}, where no binding uses it, so it is still there. '
                     f'Take it out by hand (its fingerprint is {k["fingerprint"]}), or bind it to those accounts and run this again'] if k['elsewhere'] else []
@@ -281,11 +285,34 @@ def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set
                 results.append({'key': k['key'], 'hosts': [], 'ok': None,
                                 'steps': ['no binding uses it on a scanned host: left alone (delete it if it is not needed)'] + left})
                 continue
-            r = rotate_key(v, conn, k['key'], k['hosts'])
+            if check_fresh is not None and not check_fresh():
+                remaining = [x['key'] for x in selected[idx:] if x['key'] not in skip_set and x['hosts']]
+                ended = _end_other_sessions(conn, keep_session) if rotated_names else 0
+                out.update({'results': results, 'partial': True, 'rotated': sorted(skip_set | set(rotated_names)),
+                            'remaining': remaining, 'sessions_ended': ended, 'invites_revoked': 0, 'vault_rewrapped': None,
+                            'message': 'Step-up expired partway through. Confirm again and press Rotate to finish.'})
+                return out
+            try:
+                r = rotate_key(v, conn, k['key'], k['hosts'])
+            except StepUpNeeded:
+                if not rotated_names and not skip_set:
+                    raise
+                v.remove_key(NEXT.format(name=k['key']))
+                remaining = [x['key'] for x in selected[idx:] if x['key'] not in skip_set and x['hosts']]
+                ended = _end_other_sessions(conn, keep_session) if rotated_names else 0
+                out.update({'results': results, 'partial': True, 'stepup': True,
+                            'rotated': sorted(skip_set | set(rotated_names)), 'remaining': remaining,
+                            'sessions_ended': ended, 'invites_revoked': 0, 'vault_rewrapped': None,
+                            'message': 'Enclave step-up expired partway through. Confirm again and press Rotate to finish.'})
+                return out
             r['steps'] += left
             audit.append(actor, 'rotate.key', 'ok' if r['ok'] else 'failed', None, r.get('fingerprint'),
                          {'key': k['key'], 'hosts': [p['host'] for p in k['hosts']], 'steps': r['steps'][-3:]})
             results.append(r)
+            if r.get('ok'):
+                rotated_names.append(k['key'])
+                if on_rotated is not None:
+                    on_rotated(k['key'], r)
         ended = conn.execute('DELETE FROM web_sessions').rowcount
         revoked = conn.execute('UPDATE invites SET revoked_at = :t WHERE used_at IS NULL AND revoked_at IS NULL', {'t': int(time.time())}).rowcount
         audit.append(actor, 'rotate.sessions', 'ok', None, None, {'ended': ended, 'invites_revoked': revoked})
@@ -293,5 +320,13 @@ def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set
         if new_vault_secret:
             rewrapped = v.rotate_secret(new_vault_secret)
             audit.append(actor, 'vault.rotate-secret', 'ok', None, None, {'rewrapped': rewrapped})
-    out.update({'results': results, 'sessions_ended': ended, 'invites_revoked': revoked, 'vault_rewrapped': rewrapped})
+    out.update({'results': results, 'partial': False, 'rotated': sorted(skip_set | set(rotated_names)), 'remaining': [],
+                'sessions_ended': ended, 'invites_revoked': revoked, 'vault_rewrapped': rewrapped})
     return out
+
+
+def _end_other_sessions(conn, keep_session: str | None) -> int:
+    if keep_session:
+        from .users import _sid_hash
+        return conn.execute('DELETE FROM web_sessions WHERE sid_hash != :h', {'h': _sid_hash(keep_session)}).rowcount
+    return conn.execute('DELETE FROM web_sessions').rowcount

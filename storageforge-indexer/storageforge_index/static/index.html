@@ -93,7 +93,26 @@ storageforge-index graph import --blueprint atlas.json</pre>
     <div id="pgrip" class="pgrip" role="separator" aria-orientation="vertical" aria-label="Resize panel" title="Drag to resize, double-click to reset" tabindex="0"></div>
     <header class="phead"><div><small id="pgroup">Inspect</small><h2 id="ptitle">Details</h2></div><span class="pbtns"><button id="pwide" type="button" class="iconbtn" aria-pressed="false" title="Use the whole page for this panel" aria-label="Use the whole page for this panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button><button id="pclose" type="button" class="iconbtn" title="Hide panel ( \ )" aria-label="Hide panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button></span></header>
     <div id="tab-details" class="tab" role="tabpanel" aria-labelledby="tabbtn-details"><p id="detailshint" class="muted"></p><div id="summary"></div></div>
-    <div id="tab-search" class="tab" role="tabpanel" aria-labelledby="tabbtn-search" hidden><p class="muted">Type a pattern above. Select a result to focus its mount point.</p><ol id="results" class="results"></ol></div>
+    <div id="tab-search" class="tab" role="tabpanel" aria-labelledby="tabbtn-search" hidden>
+      <p class="muted">Type a pattern above or set filters below. Select a result to focus its mount point.</p>
+      <details id="search-filters" class="search-filters">
+        <summary>Filters &amp; sort</summary>
+        <form id="sfilterform" class="row wrap">
+          <label class="field"><span>Type</span><select id="sf-type"><option value="">Any</option><option value="f">Files</option><option value="d">Directories</option><option value="l">Symlinks</option></select></label>
+          <label class="field"><span>Extensions</span><input id="sf-exts" type="text" placeholder="mkv,iso" aria-label="Extensions"></label>
+          <label class="field"><span>Path contains</span><input id="sf-path" type="text" placeholder="invoices" aria-label="Path contains"></label>
+          <label class="field"><span>Min size</span><input id="sf-gt" type="text" placeholder="100M" size="7" aria-label="Min size"></label>
+          <label class="field"><span>Max size</span><input id="sf-lt" type="text" placeholder="10G" size="7" aria-label="Max size"></label>
+          <label class="field"><span>Newer than</span><input id="sf-newer" type="text" placeholder="7d, 12h" size="7" aria-label="Newer than"></label>
+          <label class="field"><span>Older than</span><input id="sf-older" type="text" placeholder="30d" size="7" aria-label="Older than"></label>
+          <label class="field"><span>Sort</span><select id="sf-sort"><option value="path">Path</option><option value="name">Name</option><option value="size">Size</option><option value="mtime">Modified</option><option value="host">Host</option></select></label>
+          <label class="check"><input id="sf-desc" type="checkbox"><span>Desc</span></label>
+          <button class="btn pri sm" type="submit">Apply</button>
+          <button id="sf-clear" class="btn ghost sm" type="button">Clear</button>
+        </form>
+      </details>
+      <ol id="results" class="results"></ol>
+    </div>
     <div id="tab-jobs" class="tab" role="tabpanel" aria-labelledby="tabbtn-jobs" hidden>
       <div id="scans-subnav" class="seg sm" role="group" aria-label="Scan panels">
         <button type="button" data-sub="jobs" aria-pressed="true">Scan jobs</button>

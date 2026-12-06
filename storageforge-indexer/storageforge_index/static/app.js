@@ -369,7 +369,7 @@ canvas._menu = (ev) => {
     n.kind === 'Host' && !n.props.external ? { label: 'Scan now', run: () => queueScan(n.label) } : null,
     n.kind === 'Host' && !n.props.external ? { label: 'Open in planner', run: () => { location.href = `/planner#overview@${encodeURIComponent(n.label)}`; } } : null,
     n.kind === 'MountPoint' && own ? { label: 'Browse folders', run: () => browseFolders(n.host, n.label, n.label) } : null,
-    n.kind === 'MountPoint' && own ? { label: 'Largest files', run: () => runSearch({ under: n.label, host: n.host, size_gt: '1MiB' }) } : null,
+    n.kind === 'MountPoint' && own ? { label: 'Largest files', run: () => runSearch({ under: n.label, host: n.host, size_gt: '1MiB', sort: 'size', desc: '1' }) } : null,
     n.kind === 'MountPoint' && own ? { label: 'Move from here…', run: () => moveFrom(n.host, n.label) } : null,
     '-', { label: 'Copy name', run: () => copyText(n.label) }];
 };
@@ -423,7 +423,7 @@ function renderDetails(n) {
   if (n.kind === 'Host' && !n.props.external) actions.append(button('Scan now', () => queueScan(n.label), 'btn pri'));
   if (n.kind === 'Host' && !n.props.external && can('hostlogs.view') && typeof hlLinkEl === 'function') actions.append(hlLinkEl(n.label));
   if (n.kind === 'Host' && !n.props.external) actions.append(button('Open in planner', () => { location.href = `/planner#overview@${encodeURIComponent(n.label)}`; }, 'btn'));
-  if (n.kind === 'MountPoint' && n.host) actions.append(button('Largest files', () => runSearch({ under: n.label, host: n.host, size_gt: '1MiB' }), 'btn'));
+  if (n.kind === 'MountPoint' && n.host) actions.append(button('Largest files', () => runSearch({ under: n.label, host: n.host, size_gt: '1MiB', sort: 'size', desc: '1' }), 'btn'));
   if (['MountPoint', 'Filesystem', 'StoragePool'].includes(n.kind) && n.host && typeof hlDeviceLinkEl === 'function') {     // the host's lines that name it: a mount by the device it is mounted from
     const from = n.kind === 'MountPoint' ? ((S.adj.get(n.id) || []).find(({ other }) => other.kind === 'Filesystem')?.other.props.source || '') : '';
     actions.append(hlDeviceLinkEl(n.host, n.kind === 'MountPoint' ? 'mount' : 'device', n.kind === 'Filesystem' ? n.props.source : n.kind === 'StoragePool' ? n.label.split('/')[0] : from.startsWith('/dev/') ? from : n.label) || '');
@@ -840,9 +840,39 @@ showTab('details');
 if (prefs('sf.panel') === 'closed') setPanelOpen(false);
 sfShortcut({ id: 'panel-toggle', key: '\\', label: 'Show or hide the panel', run: (ev) => { ev.preventDefault(); setPanelOpen(panel.classList.contains('collapsed')); } });
 
+function searchFilterParams() {
+  const f = {};
+  const add = (k, sel) => { const v = ($(sel)?.value || '').trim(); if (v) f[k] = v; };
+  add('type', '#sf-type');
+  add('exts', '#sf-exts');
+  add('path_contains', '#sf-path');
+  add('size_gt', '#sf-gt');
+  add('size_lt', '#sf-lt');
+  add('newer_than', '#sf-newer');
+  add('older_than', '#sf-older');
+  const sort = $('#sf-sort')?.value || '';
+  if (sort && sort !== 'path') f.sort = sort;
+  if ($('#sf-desc')?.checked) f.desc = '1';
+  return f;
+}
+function searchBarParams() {
+  const p = searchFilterParams();
+  const q = ($('#q')?.value || '').trim();
+  if (q) p.q = q;
+  if (S.host) p.host = S.host;
+  return p;
+}
+function hasSearchTerm(p) {
+  return Boolean(p.q || p.size_gt || p.size_lt || p.under || p.exts || p.path_contains || p.newer_than || p.older_than);
+}
+
 async function runSearch(params) {
   const fresh = latest('search');
-  const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v));
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (Array.isArray(v)) { for (const x of v) if (x) qs.append(k, x); }
+    else if (v) qs.set(k, v);
+  }
   showTab('search');
   const ol = $('#results');
   ol.replaceChildren(text('li', 'Searching…', 'muted'));
@@ -870,7 +900,7 @@ function resultMenu(r) {
   const isArc = r.type === 'file' && /\.(tar\.(zst|xz|gz|bz2)|t[gx]z|tbz2|tzst|7z)$/i.test(r.path);
   return [{ heading: r.path },
     { label: 'Show its folder', run: () => browseFolders(r.host, dir, r.mount) },
-    { label: 'Largest files in its folder', run: () => runSearch({ under: dir, host: r.host, size_gt: '1MiB' }) },
+    { label: 'Largest files in its folder', run: () => runSearch({ under: dir, host: r.host, size_gt: '1MiB', sort: 'size', desc: '1' }) },
     { label: 'Copy path', run: () => copyText(r.path) },
     '-', { heading: 'Plan a change' },
     { label: 'Compress to archive…', run: stage('archive', { path: r.path, dest: `${r.path}.tar.zst`, codec: 'zstd-ultra', verify: true }) },
@@ -885,11 +915,33 @@ function resultMenu(r) {
 let debounce = 0;
 $('#q').addEventListener('input', () => {
   clearTimeout(debounce);
-  const q = $('#q').value.trim();
-  if (q.length < 2) return;
-  debounce = setTimeout(() => runSearch({ q, host: S.host }), 300);
+  const p = searchBarParams();
+  if ((p.q || '').length < 2 && !hasSearchTerm({ ...p, q: '' })) return;
+  debounce = setTimeout(() => runSearch(searchBarParams()), 300);
 });
-$('#searchform').addEventListener('submit', (ev) => { ev.preventDefault(); const q = $('#q').value.trim(); if (q) runSearch({ q, host: S.host }); });
+$('#searchform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const p = searchBarParams();
+  if (hasSearchTerm(p)) runSearch(p);
+});
+if ($('#sfilterform')) {
+  $('#sfilterform').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const p = searchBarParams();
+    if (hasSearchTerm(p)) runSearch(p);
+  });
+  for (const sel of ['#sf-type', '#sf-sort', '#sf-desc']) {
+    if ($(sel)) $(sel).addEventListener('change', () => {
+      const p = searchBarParams();
+      if (hasSearchTerm(p)) runSearch(p);
+    });
+  }
+  if ($('#sf-clear')) $('#sf-clear').addEventListener('click', () => {
+    $('#sfilterform').reset();
+    const p = searchBarParams();
+    if (hasSearchTerm(p)) runSearch(p);
+  });
+}
 
 // How far a running scan is, as a fraction and a sentence. The files are most of a scan, and how many there are is not known until
 // they are read, so the last scan's count stands in for it; a first scan goes by filesystems finished instead.
@@ -955,8 +1007,9 @@ async function afterScanRefresh(fromJobs = false) {
   } else if (tab === 'deploy') {
     if (DEPLOY_SUB === 'schedule' && typeof loadScheduler === 'function') loadScheduler();
     else if (typeof loadDeploy === 'function' && (typeof DP === 'undefined' || !DP.group || DP.group.done)) loadDeploy();
-  } else if (tab === 'search' && $('#q').value.trim().length >= 2) {
-    runSearch({ q: $('#q').value.trim(), host: S.host });
+  } else if (tab === 'search') {
+    const p = searchBarParams();
+    if ((p.q || '').length >= 2 || hasSearchTerm({ ...p, q: '' })) runSearch(p);
   }
 }
 

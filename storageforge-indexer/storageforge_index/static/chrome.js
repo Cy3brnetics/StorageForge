@@ -138,8 +138,9 @@ function sfPageIcon(key) {
 }
 
 // the steps of a plan live in the main page's rail: one way in from here, under one name each
-const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', 'deploy.view']];
+const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', ['plans.view', 'deploy.view']]];
 const SF_SEARCH_PAGE = ['search', '/search', 'File search', 'search.files'];
+const sfHasNeed = (perms, need) => (Array.isArray(need) ? need.every((p) => perms.has(p)) : perms.has(need));
 
 /* Links to Host Logs (/logs), shared across Topology, Details, Notifications and /manage. */
 function hlUrlTime(secs) {
@@ -239,7 +240,7 @@ async function sfMountSidebar(sidebar) {
   let me;
   try { me = await sfMe(); } catch { return; }
   const perms = new Set(me.permissions || []);
-  const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter(([, , , need]) => perms.has(need));
+  const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter(([, , , need]) => sfHasNeed(perms, need));
   if (!perms.has('hosts.view') && perms.has('search.files')) links.push(SF_SEARCH_PAGE);
   renderLinks(links);
   lock.textContent = me.username ? `Sign out ${me.username}` : 'Sign out';
@@ -298,7 +299,7 @@ sfPaletteSource(() => {
   if (!sfPerms) return [];
   const mainHasPanels = !!document.querySelector('.tabs button[data-tab]');            // there the panels are offered by the page itself
   const items = [...SF_PAGES, SF_SEARCH_PAGE, ...(mainHasPanels ? [] : SF_PLAN)]
-    .filter(([, href, , need]) => sfPerms.has(need) && href !== location.pathname)
+    .filter(([, href, , need]) => sfHasNeed(sfPerms, need) && href !== location.pathname)
     .map(([, href, label]) => ({ label: `Go to ${label}`, hint: 'Page', run: () => { location.href = href; } }));
   if (sfPerms.has('devices.view')) {
     items.push({ label: 'Go to Network Map', hint: 'Map', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('map'); else location.href = '/manage#/map'; } });

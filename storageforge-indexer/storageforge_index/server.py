@@ -1043,10 +1043,33 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return abort(403)
         return page('admin.html')
 
+    PAGE_NEED = {
+        'index.html': 'hosts.view',
+        'planner.html': 'hosts.view',
+        'manage.html': 'devices.view',
+        'security.html': 'security.view',
+        'workloads.html': 'workloads.view',
+        'logs.html': 'hostlogs.view',
+        'admin.html': 'hosts.view',
+    }
+    PAGE_ORDER = (
+        ('hosts.view', '/'),
+        ('devices.view', '/manage'),
+        ('security.view', '/security'),
+        ('workloads.view', '/workloads'),
+        ('hostlogs.view', '/logs'),
+    )
+
     def app_page(name):
         if not current_user.is_authenticated:
             return to_login()
-        return page(name) if 'hosts.view' in current_user.permissions else redirect('/search')
+        need = PAGE_NEED.get(name, 'hosts.view')
+        if need in current_user.permissions:
+            return page(name)
+        for perm, href in PAGE_ORDER:
+            if perm in current_user.permissions:
+                return redirect(href)
+        return redirect('/search')
 
     @web.get('/search')
     def search_page():
@@ -1287,6 +1310,17 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def api_version():
         return jsonify(selfupdate.status())
 
+    @web.post('/api/version/check')
+    @login_required
+    @limiter.limit('6 per minute', key_func=lambda: f'version-check:{current_user.get_id()}')
+    def api_version_check():
+        before = selfupdate.status()
+        after = selfupdate.check()
+        if (before['latest'], bool(before['error'])) != (after['latest'], bool(after['error'])):
+            core.alerts_wake.set()
+        core.audit(conn(), actor(), 'version.check', 'ok', None, {'latest': after.get('latest'), 'error': bool(after.get('error'))})
+        return jsonify(after)
+
     @web.put('/api/me')
     @login_required
     @password_confirmed
@@ -1405,6 +1439,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/search')
     @login_required
     def api_search():
+        import argparse
         from .cli import parse_age
         q = request.args
         hosts_arg = [h.strip() for h in q.getlist('host') if h.strip()]
@@ -1412,6 +1447,14 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         exts = [e.strip().lstrip('.').lower() for e in exts_raw.split(',') if e.strip()]
         sort = q.get('sort') if q.get('sort') in ('path', 'name', 'size', 'mtime', 'host') else 'path'
         desc = str(q.get('desc') or '').lower() in ('1', 'true', 'yes', 'on')
+        def _age(key):
+            raw = q.get(key)
+            if not raw:
+                return None
+            try:
+                return parse_age(raw)
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from None
         sq = SearchQuery(pattern=q.get('q') or None, hosts=hosts_arg,
                          size_gt=parse_size(q['size_gt']) if q.get('size_gt') else None,
                          size_lt=parse_size(q['size_lt']) if q.get('size_lt') else None,
@@ -1419,8 +1462,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                          exts=exts,
                          under=q.get('under') or None,
                          path_contains=q.get('path_contains') or None,
-                         newer_than=parse_age(q['newer_than']) if q.get('newer_than') else None,
-                         older_than=parse_age(q['older_than']) if q.get('older_than') else None,
+                         newer_than=_age('newer_than'),
+                         older_than=_age('older_than'),
                          limit=arg_num('limit', 100, 1, 500), sort=sort, desc=desc)
         if not (sq.pattern or sq.size_gt or sq.size_lt or sq.under or sq.exts or sq.path_contains or sq.newer_than or sq.older_than):
             raise ValueError('give q, size_gt, size_lt, exts, under, path_contains, newer_than or older_than')
@@ -1919,6 +1962,91 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
+
+    # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
+    rotation_runs: dict[tuple, dict] = {}
+    rotation_lock = threading.Lock()
+
+    def _prune_rotation_runs(now: float):
+        stale = [k for k, v in rotation_runs.items() if now - v['at'] > 1800]
+        for k in stale:
+            rotation_runs.pop(k, None)
+
+    @web.get('/api/keys/rotation')
+    @login_required
+    def api_keys_rotation_plan():
+        from . import rotation
+        p = rotation.plan(db, conn())
+        hide = routes_pq.hidden(current_user.permissions)
+        if 'host' in hide:
+            redacted = []
+            for k in p['keys']:
+                redacted.append({
+                    'key': k['key'],
+                    'fingerprint': k['fingerprint'],
+                    'hosts': [],
+                    'hosts_count': len(k['hosts']),
+                    'elsewhere': [],
+                    'elsewhere_count': len(k['elsewhere']),
+                    'hosts_hidden': True,
+                    'managed': k['managed'],
+                })
+            p = {**p, 'keys': redacted, 'hosts_hidden': True}
+        else:
+            p = {**p, 'hosts_hidden': False,
+                 'keys': [{**k, 'hosts_count': len(k['hosts']), 'elsewhere_count': len(k['elsewhere']), 'hosts_hidden': False} for k in p['keys']]}
+        return jsonify(p)
+
+    @web.post('/api/keys/rotation')
+    @login_required
+    @password_confirmed
+    @ctx.step_up
+    def api_keys_rotation_apply():
+        from . import rotation, webauthn
+        if 'hosts.view' not in current_user.permissions:
+            return jsonify(error='hosts.view is required to rotate keys'), 403
+        body = json_body()
+        only_raw = body.get('only')
+        only: set[str] | None = None
+        if only_raw is not None:
+            if not isinstance(only_raw, list) or not all(isinstance(x, str) and x.strip() for x in only_raw):
+                raise ValueError('only must be a list of key names')
+            only = {x.strip() for x in only_raw}
+            if not only:
+                raise ValueError('select at least one key to rotate')
+        run_id = str(body.get('run_id') or '').strip()
+        run_key = (current_user.user_id, run_id or tuple(sorted(only or ())))
+        now = time.time()
+        with rotation_lock:
+            _prune_rotation_runs(now)
+            state = rotation_runs.setdefault(run_key, {'rotated': set(), 'at': now})
+            state['at'] = now
+            already = set(state['rotated'])
+
+        def _fresh() -> bool:
+            if time.time() - session.get('auth_at', 0) > REAUTH_WINDOW:
+                return False
+            if webauthn.required(conn(), current_user.username) and (time.time() - session.get('webauthn_at', 0) > webauthn.FRESH):
+                return False
+            return True
+
+        def _on_rotated(name: str, _res: dict):
+            with rotation_lock:
+                if run_key in rotation_runs:
+                    rotation_runs[run_key]['rotated'].add(name)
+                    rotation_runs[run_key]['at'] = time.time()
+
+        res = rotation.apply(db, conn(), actor(), None, only=only, skip=already, check_fresh=_fresh,
+                             on_rotated=_on_rotated, keep_session=session.get('sid'))
+        if not res.get('partial'):
+            with rotation_lock:
+                rotation_runs.pop(run_key, None)
+        core.audit(conn(), actor(), 'keys.rotate', 'info' if res.get('partial') else 'ok', None,
+                   {'partial': bool(res.get('partial')), 'rotated': res.get('rotated') or [], 'remaining': res.get('remaining') or [],
+                    'sessions_ended': res.get('sessions_ended', 0), 'invites_revoked': res.get('invites_revoked', 0)})
+        if run_id:
+            res['run_id'] = run_id
+        return jsonify(res)
 
     @web.get('/api/shares/protocols')
     @login_required
@@ -3059,8 +3187,15 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not v:
             return jsonify(error='no such version'), 404
         body = v['body']
-        prev = conn().scalar('SELECT max(config_id) FROM host_configs WHERE hostname = :h AND config_id < :i', {'h': v['host'], 'i': config_id})
-        old = hostconfig.get(conn(), prev) if prev else None
+        against = arg_num('against', 0, 0, 2**53)
+        if against:
+            old = hostconfig.get(conn(), against)
+            if not old or old['host'] != v['host']:
+                return jsonify(error='no such version for this host'), 404
+            prev = against
+        else:
+            prev = conn().scalar('SELECT max(config_id) FROM host_configs WHERE hostname = :h AND config_id < :i', {'h': v['host'], 'i': config_id})
+            old = hostconfig.get(conn(), prev) if prev else None
         return jsonify(config_id=config_id, host=v['host'], captured_at=v['captured_at'], summary=hostconfig.summary(body),
                        mounts=body.get('mounts') or [], datasets=body.get('datasets') or [], crypt=body.get('crypt') or [],
                        files=sorted(body.get('files') or {}), unreadable=body.get('unreadable') or [],

@@ -3,7 +3,7 @@
    the index and says how old it is. Capture definitions and drift come from the same readings. DOM APIs only. Loaded after
    dockerview.js; uses the shared helpers. */
 
-const INF = { view: 'workloads', wlRuntime: '', wlState: '', wlFind: '', vmTab: 'all', fwFind: '' };
+const INF = { view: 'workloads', wlRuntime: '', wlState: '', wlFind: '', vmTab: 'all', fwFind: '', off: new Set() };
 const INF_VIEWS = [['workloads', 'Workloads'], ['containers', 'Containers'], ['exposure', 'Exposure'], ['network', 'Network'], ['firewall', 'Firewall'], ['sfnet', 'StorageForge network'], ['toolbox', 'Toolbox']];
 const INF_LEVEL = { any: 'Any address', lan: 'Private networks', vpn: 'VPN only', blocked: 'Blocked', loopback: 'This machine only', unknown: 'Unknown' };
 const INF_CLASS = { any: 'st-failed', lan: 'st-warn', vpn: 'muted', blocked: 'muted', loopback: 'muted', unknown: 'st-warn' };
@@ -39,6 +39,10 @@ async function loadInfra() {
   content.append(text('p', 'Loading…', 'muted small'));
   box.replaceChildren(nav, content);
   try {
+    if (can('security.manage')) {
+      const st = await getJSON('/api/infra/settings').catch(() => null);
+      if (st && Array.isArray(st.off)) INF.off = new Set(st.off);
+    }
     await ({
       workloads: infWorkloads,
       containers: infContainers,
@@ -73,13 +77,27 @@ async function infToolbox(content) {
 
 function infMeasure(host, out) {
   if (!can('security.manage') || !host) return document.createTextNode('');
-  return button('Measure now', async () => {
+  const cb = el('input', { type: 'checkbox' });
+  cb.checked = !INF.off.has(host);
+  cb.addEventListener('change', async () => {
+    const off = !cb.checked;
+    try {
+      await postJSON('/api/infra/settings', { host, off });
+      if (off) INF.off.add(host); else INF.off.delete(host);
+    } catch (err) {
+      cb.checked = !cb.checked;
+      out.replaceChildren(text('p', (err.body && err.body.error) || err.message, 'st-failed'));
+    }
+  });
+  const sw = el('label', { class: 'check small' }, cb, text('span', "Read this host's infrastructure every 6 hours"));
+  const btn = button('Measure now', async () => {
     out.replaceChildren(text('p', 'Reading the host…', 'muted small'));
     try {
       await postJSON('/api/infra/measure', { host });
       loadInfra();
     } catch (err) { out.replaceChildren(text('p', (err.body && err.body.error) || err.message, 'st-failed')); }
   }, 'btn');
+  return el('span', { class: 'row wrap' }, btn, sw);
 }
 
 function infNeedHost(content) {

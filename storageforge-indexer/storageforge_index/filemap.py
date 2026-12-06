@@ -182,8 +182,34 @@ def relations(conn: Conn, host: str | None, ignore: dict, system: bool = False) 
     nodes = {n['id']: n for n in g['nodes']}
     mount_of_fs = {e['src']: nodes[e['dst']]['label'] for e in g['edges'] if e['rel'] == 'MOUNTED_AT' and e['src'] in nodes and e['dst'] in nodes
                    and nodes[e['src']]['kind'] == 'Filesystem'}
+    fs_mount_by_host: dict[tuple[str, str], str] = {}
+    for fid, mnt in mount_of_fs.items():
+        fn = nodes[fid]
+        fh = fn.get('host')
+        if not fh:
+            continue
+        for key in (fn.get('label'), (fn.get('props') or {}).get('source')):
+            if key:
+                fs_mount_by_host.setdefault((fh, key), mnt)
     names = {moves.host_slug(r[0]): r[0] for r in conn.all('SELECT hostname FROM hosts')}
+    scanned_hosts = set(names.values())
     out = []
+
+    def _backup_dst_path(dhost: str | None, props: dict) -> str | None:
+        if not dhost:
+            return None
+        dest = (props.get('target_dataset') or props.get('dataset') or '').strip()
+        if not dest:
+            detail = str(props.get('detail') or '').strip()
+            if '://' not in detail and ':' in detail:
+                dest = detail.split(':', 1)[1].strip()
+            elif detail.startswith('/'):
+                dest = detail
+        if not dest:
+            return None
+        if (dhost, dest) in fs_mount_by_host:
+            return fs_mount_by_host[(dhost, dest)]
+        return dest if dest.startswith('/') else None
 
     def add(kind, shost, spath, dhost, dpath, **extra):
         out.append({'kind': kind, 'src': {'host': shost, 'path': spath}, 'dst': {'host': dhost, 'path': dpath}, **extra})
@@ -200,8 +226,8 @@ def relations(conn: Conn, host: str | None, ignore: dict, system: bool = False) 
         elif e['rel'] == 'MOUNTED_AT' and p.get('remote') and p.get('server'):
             add('share', p['server'], p.get('path') or s['label'], t['host'], t['label'], label=p.get('share'))
         elif e['rel'] == 'REPLICATES_TO' and not str(p.get('detail') or '').startswith('job ') and e['src'] in mount_of_fs:
-            scanned = t['label'] in names.values()
-            add('backup', s['host'], mount_of_fs[e['src']], t['label'] if scanned else None, '/' if scanned else None,
+            dhost = t['label'] if t['label'] in scanned_hosts else None
+            add('backup', s['host'], mount_of_fs[e['src']], dhost, _backup_dst_path(dhost, p),
                 label=p.get('detail') or t['label'], broken=p.get('health') == 'broken')
     try:
         from .jobs import overview

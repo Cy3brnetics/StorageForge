@@ -844,7 +844,7 @@ function fmMenu(n) {
     { label: 'Owner and permissions…', run: () => openTask('perms', n.host, { path: n.path }) },
     '-',
     { label: 'Browse folder', run: () => browseFolders(n.host, n.path, mountFor(n.host, n.path)) },
-    { label: 'Largest files here', run: () => runSearch({ under: n.path, host: n.host, size_gt: '1MiB' }) },
+    { label: 'Largest files here', run: () => runSearch({ under: n.path, host: n.host, size_gt: '1MiB', sort: 'size', desc: '1' }) },
     { label: 'Copy path', run: () => copyText(n.path) },
     '-', { label: 'Copy to another disk (Moves)…', run: () => moveFrom(n.host, n.path) },
     { label: n.links ? `Ignore this folder (${n.links} broken links)` : 'Ignore this folder', run: () => fmIgnore(n.host, n.path) }];
@@ -857,7 +857,7 @@ function fmFolderMenu(f) {
     { label: 'Show duplicates', run: () => fmSelect({ type: 'folder', key: f.key }) },
     ...Object.entries(FM_OPS).map(([k, o]) => ({ label: o.label, run: () => fmStart(k, { id: fmId('f', f.host, f.path), host: f.host, path: f.path, bytes: f.bytes, root: 'f' }) })),
     { label: 'Browse folder', run: () => browseFolders(f.host, f.path, f.mount) },
-    { label: 'Largest files here', run: () => runSearch({ under: f.path, host: f.host, size_gt: '1MiB' }) },
+    { label: 'Largest files here', run: () => runSearch({ under: f.path, host: f.host, size_gt: '1MiB', sort: 'size', desc: '1' }) },
     { label: 'Copy path', run: () => copyText(f.path) },
     '-', { heading: 'Plan a change' },
     f.whole && fmCopyOnItsHost(f) ? { label: 'Move this folder to trash', run: () => fmTrash([{ host: f.host, path: f.path }]) } : null,
