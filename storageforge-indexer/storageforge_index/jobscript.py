@@ -765,7 +765,7 @@ report() { # rc message
   ((DEDUP_SAVED)) && msg+=" · dedup kept $DEDUP_SAVED bytes off the network (ratio $(dedup_ratio "${BYTES:-0}"))"
   emit "$( ((rc == 0)) && echo finished || echo failed)" "$( ((rc == 0)) && echo 100 || echo null)" '' "${BYTES:-0}" "${msg:0:240}"
   line=$(printf '{"run":"%s","job":"%s","kind":"%s","level":"%s","start":%s,"end":%s,"rc":%s,"bytes":%s,"files":%s,"dedup_bytes":%s,"host":"%s","message":"%s"}' \
-    "$RUN_UUID" "$ID" "$RUN_KIND" "$RUN_LEVEL" "$RUN_START" "$end" "$rc" "${BYTES:-0}" "${FILES:-0}" "$DEDUP_SAVED" "$(jesc "$(uname -n)")" "$(jesc "${msg:0:2000}")")
+    "$RUN_UUID" "$ID" "$RUN_KIND" "$RUN_LEVEL" "$RUN_START" "$end" "$rc" "${BYTES:-null}" "${FILES:-0}" "$DEDUP_SAVED" "$(jesc "$(uname -n)")" "$(jesc "${msg:0:2000}")")
   mkdir -p "$VAR/jobs/$ID" && chmod 0755 "$VAR/jobs/$ID"
   printf '%s\n' "$line" >>"$VAR/jobs/$ID/runs.jsonl"; chmod 0644 "$VAR/jobs/$ID/runs.jsonl"
   if (($(wc -l <"$VAR/jobs/$ID/runs.jsonl") > 600)); then tail -n 500 "$VAR/jobs/$ID/runs.jsonl" >"$VAR/jobs/$ID/runs.tmp" && mv "$VAR/jobs/$ID/runs.tmp" "$VAR/jobs/$ID/runs.jsonl"; fi
@@ -1003,7 +1003,7 @@ dryrun_job() { # what the next run would transfer, from this host, changing noth
   if [[ -n $WINDOW ]]; then in_window "$WINDOW" && echo "inside the run window $WINDOW" || echo "outside the run window $WINDOW: a scheduled run now would skip"; fi
   resolve_route || { echo "no route to the source answers: ${ROUTES[*]}" >&2; exit 1; }
   [[ -z $ROUTE_VIA ]] || echo "route now: $ROUTE_VIA ($SRC_HOST${ROUTE_IFACE:+ on $ROUTE_IFACE})"
-  local bw; bw=$(bwlimit); echo "bandwidth limit now: ${bw:-none}${bw:+ KB/s}"
+  if [[ $METHOD != backup || $TOOL != kopia ]]; then local bw; bw=$(bwlimit); echo "bandwidth limit now: ${bw:-none}${bw:+ KB/s}"; fi
   if ((PREFLIGHT)); then local why; why=$(headroom "$DST_MOUNT" 0) && echo "room to receive: ok" || echo "room to receive: $why"; fi
   [[ $METHOD == backup ]] && backup_dryrun
   if [[ $TRANSPORT != rsync ]]; then
@@ -1191,7 +1191,7 @@ backup_run() { # one run's backup and retention -> rc msg BYTES FILES (run_job d
   stop_watch
   bk_summary "$out"
   case $TOOL:$rc in
-    *:0) msg="snapshot ${BK_SNAP:-} saved: $FILES files read, $BYTES bytes added" ;;
+    *:0) msg="snapshot ${BK_SNAP:-} saved: $FILES files read${BYTES:+, $BYTES bytes added}" ;;
     restic:3) rc=0; msg="snapshot ${BK_SNAP:-} saved, without some files it could not read: $(tail -n 3 "$err" | tr '\n' ' ')" ;;
     borg:1) rc=0; msg="snapshot ${BK_SNAP:-} saved with warnings: $(tail -n 3 "$err" | tr '\n' ' ')" ;;
     *:124) msg="stopped at the end of the run window: no snapshot was saved, the next run starts again" ;;

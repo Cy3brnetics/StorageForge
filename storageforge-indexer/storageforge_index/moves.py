@@ -775,7 +775,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
         return {**info, 'items': items}
     info.update(runner=sh['name'], same_host=kind != 'host', repository=backup_place(s))
     if tool == 'kopia' and (o.get('bwlimit') or o.get('bwlimit_night')):
-        say('warn', 'Kopia has no upload bandwidth-limit flag: the bandwidth limit on this step is ignored')
+        say('crit', 'Kopia has no upload bandwidth-limit flag: clear the bandwidth limit on this step')
     if tool == 'borg' and 0 < int(o.get('check_data') or 0) < 100:
         say('warn', 'Borg checks either metadata only (0%) or 100% of repository data (--verify-data): check_data > 0 reads 100%')
     runner_line = _say_tool(conn, sh, tool, o, say)

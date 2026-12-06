@@ -27,7 +27,7 @@ import re
 import shlex
 from pathlib import Path
 
-from . import names
+from . import digits, hostdoc, names
 
 TOOLS = ('restic', 'borg', 'kopia')
 KINDS = ('local', 'host', 'backend')
@@ -544,7 +544,7 @@ def words(job: dict, verb: str, *, snapshot: str | None = None, rel: str = '', t
         if verb == 'check':
             return c('check', wait, *check_words(tool, job['check_data']))
         if verb == 'snapshots':
-            return c('list', '--json', glob)
+            return c('list', '--json', glob) + c('info', '--json', glob, '--last', '50')
         if verb == 'ls':
             return c('list', '--format={type}{TAB}{size}{TAB}{isomtime}{TAB}{path}{NUL}', f'::{snapshot}', *([f'pp:{base}'] if base else []))
         if verb == 'restore':
@@ -634,13 +634,41 @@ def _epoch(text) -> int | None:
 
 def _json(text):
     try:
-        return json.loads(text)
-    except (ValueError, TypeError, RecursionError):
+        return hostdoc.load_json(text)
+    except (hostdoc.Refused, ValueError, TypeError, RecursionError):
         return None
 
 
+def _json_docs(text: str) -> list:
+    """One or more JSON documents concatenated in text, each loaded through hostdoc.load_json."""
+    if not isinstance(text, str):
+        return []
+    s = text.strip()
+    if not s:
+        return []
+    one = _json(s)
+    if one is not None:
+        return [one]
+    dec = json.JSONDecoder()
+    docs, i, n = [], 0, len(s)
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        try:
+            _, end = dec.raw_decode(s, i)
+        except (ValueError, RecursionError):
+            break
+        doc = _json(s[i:end])
+        if doc is not None:
+            docs.append(doc)
+        i = end
+    return docs
+
+
 def _int(v) -> int | None:
-    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    return digits.number(v, digits.SIZE)
 
 
 def _json_lines(text: str):
@@ -652,12 +680,36 @@ def _json_lines(text: str):
                 yield d
 
 
-def parse_snapshots(tool: str, text: str) -> list[dict]:
-    """A job's snapshots from what 'restic snapshots --json', 'borg list --json' or 'kopia snapshot list --json' printed: each
-    {'id', 'time', 'size', 'paths'}, newest first. What cannot be read is left out. Kopia's id is the root object (k...), which
-    browse and restore take."""
-    data = _json(text.strip()) if isinstance(text, str) else None
+def parse_snapshots(tool: str, text: str, src: str | None = None) -> list[dict]:
+    """A job's snapshots from what 'restic snapshots --json', 'borg list --json' / 'borg info --json' or 'kopia snapshot list --json'
+    printed: each {'id', 'time', 'size', 'paths'}, newest first. What cannot be read is left out. Kopia's id is the root object (k...),
+    which browse and restore take."""
     out = []
+    if tool == 'borg':
+        paths = [src] if isinstance(src, str) and src else []
+        by_id: dict[str, dict] = {}
+        for d in _json_docs(text):
+            if not isinstance(d, dict) or not isinstance(d.get('archives'), list):
+                continue
+            for a in d['archives']:
+                if not isinstance(a, dict):
+                    continue
+                name = a.get('archive') or a.get('name')
+                if not isinstance(name, str) or not SNAPSHOT_ID['borg'].fullmatch(name):
+                    continue
+                stats = a.get('stats') if isinstance(a.get('stats'), dict) else {}
+                size = digits.number(stats.get('original_size'), digits.SIZE)
+                t = _epoch(a.get('time') or a.get('start'))
+                if name in by_id:
+                    if size is not None:
+                        by_id[name]['size'] = size
+                    if by_id[name]['time'] is None and t is not None:
+                        by_id[name]['time'] = t
+                else:
+                    by_id[name] = {'id': name, 'time': t, 'size': size, 'paths': list(paths)}
+        out = list(by_id.values())
+        return sorted(out, key=lambda s: -(s['time'] or 0))
+    data = _json(text.strip()) if isinstance(text, str) else None
     if tool == 'restic' and isinstance(data, list):
         for s in data:
             if not isinstance(s, dict) or not isinstance(s.get('id'), str) or not SNAPSHOT_ID['restic'].fullmatch(s['id']):
@@ -665,12 +717,6 @@ def parse_snapshots(tool: str, text: str) -> list[dict]:
             summ = s.get('summary') if isinstance(s.get('summary'), dict) else {}
             out.append({'id': s['id'], 'time': _epoch(s.get('time')), 'size': _int(summ.get('total_bytes_processed')),
                         'paths': [x for x in s.get('paths') or [] if isinstance(x, str)] if isinstance(s.get('paths'), list) else []})
-    elif tool == 'borg' and isinstance(data, dict) and isinstance(data.get('archives'), list):
-        for a in data['archives']:
-            name = a.get('archive') or a.get('name') if isinstance(a, dict) else None
-            if not isinstance(name, str) or not SNAPSHOT_ID['borg'].fullmatch(name):
-                continue
-            out.append({'id': name, 'time': _epoch(a.get('time') or a.get('start')), 'size': None, 'paths': []})
     elif tool == 'kopia' and isinstance(data, list):
         for s in data:
             if not isinstance(s, dict):
@@ -1111,7 +1157,7 @@ bk_borg_forget() { # [--dry-run]: only this job's archives, sf-<id>.<time>
 }
 bk_borg_prune() { bk_borg compact --lock-wait=600; }
 bk_borg_check() { bk_check_words; bk_borg check --lock-wait=600 ${BK_WORDS[@]+"${BK_WORDS[@]}"}; }
-bk_borg_snapshots() { bk_borg list --json "--glob-archives=sf-$BK_OF.*"; }
+bk_borg_snapshots() { bk_borg list --json "--glob-archives=sf-$BK_OF.*" && bk_borg info --json "--glob-archives=sf-$BK_OF.*" --last 50; }
 bk_borg_ls() { # snapshot rel -> type, size, time and name of each child of that folder, at most @@LIST_MAX@@. Borg lists the whole
   # subtree, so only the direct children are kept here
   bk_snap_ok "$1"; bk_rel_ok "${2:-}"
@@ -1185,7 +1231,7 @@ bk_summary() { # what a backup printed -> BK_SNAP BYTES FILES: the snapshot it s
   esac
   [[ $BK_SNAP =~ ^[A-Za-z0-9:.T_-]{1,80}$ ]] || BK_SNAP=      # into the run line only in the shape a snapshot id has
   [[ $TOOL == restic ]] && BK_SNAP=${BK_SNAP:0:8}
-  [[ $BYTES =~ ^[0-9]{1,18}$ ]] || BYTES=0
+  if [[ $TOOL == kopia ]]; then BYTES=; else [[ $BYTES =~ ^[0-9]{1,18}$ ]] || BYTES=0; fi
   [[ $FILES =~ ^[0-9]{1,18}$ ]] || FILES=0
   return 0
 }

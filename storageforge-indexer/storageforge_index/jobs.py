@@ -1536,8 +1536,9 @@ def _backup_snapshots(db, j: dict, actor: str) -> dict:
                      actor=actor, timeout=600, data=data)
     if res['status'] == 'ok':
         tool = j['spec']['backup']['tool']
+        src = j['spec']['backup'].get('src')
         res['snapshots'] = [{**s, 'name': s['id'], 'label': s['id'][:8] if tool == 'restic' else s['id']}
-                            for s in backuptools.parse_snapshots(tool, res['output'])]
+                            for s in backuptools.parse_snapshots(tool, res['output'], src=src)]
     return res
 
 
