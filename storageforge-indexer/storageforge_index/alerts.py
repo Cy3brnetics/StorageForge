@@ -555,11 +555,11 @@ def nebula_cert_problems(conn: Conn) -> dict:
         if ca_end:
             rem = ca_end - now
             if rem <= 0:
-                out[f'nebula-ca-expired:{ca_name}'] = ('nebula-ca-expired', ca_name, f'Nebula CA {ca_name} has expired', 'Host certificates under this CA will be refused until a new CA is rolled out', 'crit')
+                out[f'nebula-ca-expired:{ca_name}'] = ('nebula-ca-expired', ca_name, f'Nebula CA {ca_name} has expired', f'Rotate under Keys → SSH certificates → Nebula CAs (or storageforge-index vault nebula-ca-rotate {ca_name})', 'crit')
             elif rem <= crit_s:
-                out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', 'Roll a new Nebula CA before it expires', 'crit')
+                out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', f'Stage a rotation under Keys → SSH certificates → Nebula CAs (or storageforge-index vault nebula-ca-rotate {ca_name})', 'crit')
             elif rem <= warn_s:
-                out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', 'Plan a Nebula CA rotation before expiry', 'warn')
+                out[f'nebula-ca-ending:{ca_name}'] = ('nebula-ca-ending', ca_name, f'Nebula CA {ca_name} expires in {max(1, int(rem // 86400))} day(s)', f'Plan a Nebula CA rotation (Keys → SSH certificates → Rotate CA, or vault nebula-ca-rotate {ca_name})', 'warn')
         # each name is judged by the certificate it runs on now: the newest issued. One that a reissue replaced (superseded) is left to
         # run out unwatched, and a revoked newest one means the name has none to warn about
         for cert in overlaykeys.current(rec.get('issued') or []).values():

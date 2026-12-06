@@ -1960,7 +1960,7 @@ def cmd_vault(args) -> int:
             return _device_credential(db, conn, v, args)
         if a in ('secret-generate', 'secret-list', 'secret-rotate', 'secret-remove'):
             return _secret_store(db, conn, v, args)
-        if a in ('nebula-ca', 'nebula-issue', 'nebula-revoke', 'nebula-list', 'headscale-key'):
+        if a in ('nebula-ca', 'nebula-ca-rotate', 'nebula-ca-delete', 'nebula-issue', 'nebula-revoke', 'nebula-list', 'headscale-key'):
             from . import overlaykeys
             return overlaykeys.command(db, conn, v, args, lambda action, outcome, host, **detail: _audit(db, conn, v, action, outcome, host=host, **detail))
         if a in ('add', 'generate'):
@@ -3173,6 +3173,18 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('name')
     x.add_argument('--days', type=int, default=730, help='how long the CA lasts (default 730). Every host certificate ends with it')
     x.add_argument('--networks', help='the only ranges its host certificates may take an address from, separated by commas, such as 10.9.0.0/24')
+    x.add_argument('--groups', help='the only groups its host certificates may carry, separated by commas, such as servers,storage')
+    x.add_argument('--unsafe', help='the only networks behind a host (unsafe_networks) its host certificates may carry, separated by commas')
+    x = vs.add_parser('nebula-ca-rotate', help='rotate a Nebula CA with an overlap: stage a new CA alongside the old one, --promote after re-issuing host certs, or --cancel')
+    x.add_argument('name')
+    x.add_argument('--days', type=int, default=730, help='how long the staged CA lasts (default 730)')
+    g = x.add_mutually_exclusive_group()
+    g.add_argument('--promote', action='store_true', help='promote the staged CA to active and retire the old CA key')
+    g.add_argument('--cancel', action='store_true', help='cancel the staged rotation and remove the staged CA key')
+    x.add_argument('--force', action='store_true', help='promote or cancel even while active host certificates still reference the other CA')
+    x = vs.add_parser('nebula-ca-delete', help='delete a Nebula CA and remove its vault key(s); refuses while change plans or active host certs use it unless --force')
+    x.add_argument('name')
+    x.add_argument('--force', action='store_true', help='delete even if change plans or active host certificates still reference this CA')
     x = vs.add_parser('nebula-issue', help='a Nebula host certificate: the host makes its own key in /etc/nebula, the CA signs in the vault, and the certificate is written back over SSH')
     x.add_argument('ca')
     x.add_argument('--host', required=True)
