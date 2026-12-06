@@ -12,8 +12,11 @@ is not pushed.
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import re
+import socket
 import time
+from pathlib import Path
 
 from .db import Conn
 from .when import moment
@@ -157,33 +160,310 @@ def center(conn: Conn, host: str | None = None, kind: str | None = None, level: 
 
 # ── prepared fixes ──────────────────────────────────────────────────
 # A fix is a change plan made ready, never applied from here: it is opened in Changes, where its report is read and its deploy takes the
-# password, as any plan's does. One is offered only where there is a way back, which is a second plan made the same way. So far one kind
-# has both: a service that keeps failing is restarted, and the way back stops it again, which is how it was found. A stale job run now,
+# password, as any plan's does. One is offered only where there is a way back, which is a second plan made the same way. A stale job run now,
 # a scan run again or a full disk have no fix here: the first two cannot be taken back, and nothing here deletes data.
-# The sample a fix is read from came from a line the unit-failed rule took, and that rule takes only lines written by systemd itself
-# (unit init.scope, logrules.who_wrote), never by a name a process chose for itself such as `comm`, so a process on the host cannot
-# put a unit of its choosing in front of this.
+# Each sample comes from a built-in log rule whose source is bounded (logrules.who_wrote), and each builder validates every token before
+# putting it in a step. Post-quantum alert kinds (pq-allowance, pq-legacy) have no prepared fix here: their path is the audited acknowledge
+# route and replanning.
 _UNIT_IN_LINE = re.compile(r'(?<![A-Za-z0-9:_.@-])([A-Za-z0-9:_@-][A-Za-z0-9:_.@-]{0,190}\.service)\b')
+_NFS_SERVER = re.compile(r'\bnfs:\s+server\s+([^\s,]+)\s+not\s+responding\b', re.I)
+_CIFS_UNC = re.compile(r'\bCIFS:.*?\\\\([^\\\s/]+)\\([^\s/]+)', re.I)
+_CIFS_SERVER = re.compile(r'\bCIFS\b.*?\bserver\s+([^\s,]+)\s+(?:has\s+not\s+responded|not\s+responding)\b', re.I)
+_SHARE_DOWN_FS = frozenset({'nfs', 'nfs4', 'cifs', 'smb', 'smb3', 'smbfs'})
+_MOUNT_SEG = re.compile(r'[A-Za-z0-9_.@]+')
+_SSH_FROM_PORT = re.compile(r'\bfrom\s+([0-9A-Fa-f:.]+)\s+port\s+\d+\b')
+_SSH_RHOST = re.compile(r'\brhost=([0-9A-Fa-f:.]+)(?:\s|$)')
+_ZED_POOL = re.compile(r'\bpool=([A-Za-z0-9_][A-Za-z0-9_.:+-]{0,127})\b')
+_ZED_VDEV = re.compile(r'\bvdev_path=(/dev/[A-Za-z0-9/_.:+-]+)\b')
+
+
+def _parse_ip(raw: str | None):
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.startswith('['):
+        s = s[1:].split(']', 1)[0]
+    elif s.count(':') == 1:
+        host_part, port_part = s.rsplit(':', 1)
+        if port_part.isdigit():
+            s = host_part
+    s = s.split('/', 1)[0].split('%', 1)[0].strip()
+    try:
+        return ipaddress.ip_address(s)
+    except ValueError:
+        return None
+
+
+def _controller_interface_ips() -> set:
+    """Addresses currently configured on the controller's own interfaces, read when the fix runs."""
+    out = set()
+    try:
+        lines = Path('/proc/net/fib_trie').read_text(errors='replace').splitlines()
+        in_local = False
+        prev = None
+        for line in lines:
+            if line.startswith('Local:'):
+                in_local = True
+                prev = None
+                continue
+            if line.startswith('Main:'):
+                in_local = False
+                prev = None
+                continue
+            if not in_local:
+                continue
+            m = re.search(r'(?:|--|\+--)\s+(\d{1,3}(?:\.\d{1,3}){3})\s*$', line)
+            if m:
+                prev = m.group(1)
+            elif '/32 host LOCAL' in line and prev:
+                ip = _parse_ip(prev)
+                if ip is not None:
+                    out.add(ip)
+    except OSError:
+        pass
+    try:
+        for line in Path('/proc/net/if_inet6').read_text(errors='replace').splitlines():
+            parts = line.split()
+            if parts and len(parts[0]) == 32:
+                try:
+                    out.add(ipaddress.IPv6Address(int(parts[0], 16)))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            ip = _parse_ip(info[4][0])
+            if ip is not None:
+                out.add(ip)
+    except OSError:
+        pass
+    return out
+
+
+def _ssh_failed_refusal(conn: Conn, host: str, ip) -> str | None:
+    """Return a refusal message naming `ip` and what to do instead if blocking `ip` would risk cutting off the controller or its tunnels."""
+    from . import security, sfcontroller, sfnetwork
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        return f'refusing to block {ip}: it is a local or reserved address; inspect SSH logs and keys on {host} instead'
+    if ip in _controller_interface_ips():
+        return f'refusing to block {ip}: it is on the controller\'s own interfaces; inspect SSH keys and logs on {host} instead'
+    for raw in security.controller_ips(conn, host):
+        if _parse_ip(raw) == ip:
+            return f'refusing to block {ip}: it is how StorageForge reaches {host}; inspect SSH keys and logs on {host} instead'
+    for raw_vip in security.vip_list(conn):
+        try:
+            net = ipaddress.ip_network(raw_vip, strict=False)
+            if net.version == ip.version and ip in net:
+                return f'refusing to block {ip}: it is on the exempt management list ({net}); inspect SSH keys and logs on {host} instead'
+        except ValueError:
+            pass
+    network = sfnetwork.load(conn)
+    if isinstance(network, dict):
+        ctrl_name = network.get('controller')
+        for m in network.get('members') or ():
+            if not isinstance(m, dict):
+                continue
+            if m.get('host') in (ctrl_name, sfcontroller.NAME):
+                for field in ('address', 'endpoint'):
+                    if _parse_ip(m.get(field)) == ip:
+                        return f'refusing to block {ip}: it is a StorageForge controller SFNet address; inspect SSH keys and logs on {host} instead'
+    rep = sfcontroller.report()
+    for iface in rep.get('interfaces') or ():
+        if not isinstance(iface, dict):
+            continue
+        for addr in iface.get('addresses') or ():
+            if _parse_ip(addr) == ip:
+                return f'refusing to block {ip}: it is on the controller\'s WireGuard tunnel interface; inspect SSH keys and logs on {host} instead'
+        for peer in iface.get('peers') or ():
+            if isinstance(peer, dict) and _parse_ip(peer.get('endpoint')) == ip:
+                return f'refusing to block {ip}: a remote-node tunnel arrives from it; inspect SSH keys and logs on {host} instead'
+    wanted = sfcontroller.wanted() or ''
+    for line in wanted.splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 3 and parts[0] == 'i' and _parse_ip(parts[2]) == ip:
+            return f'refusing to block {ip}: it is the controller\'s SFNet tunnel address; inspect SSH keys and logs on {host} instead'
+        if len(parts) >= 4 and parts[0] == 'p' and parts[3] != '-' and _parse_ip(parts[3]) == ip:
+            return f'refusing to block {ip}: a remote-node tunnel endpoint uses it; inspect SSH keys and logs on {host} instead'
+    return None
+
+
+def _fix_unit_failed(conn: Conn, host: str, sample: str) -> tuple[dict | None, str | None]:
+    from . import steps_services
+    m = _UNIT_IN_LINE.search(sample)
+    if not m or re.fullmatch(steps_services.OWN_WAY_IN, m[1]):
+        return None, None
+    unit = m[1]
+    return ({'label': f'Restart {unit} on {host}', 'undo': f'Stop {unit} again, as it was found',
+             'tasks': [{'type': 'unit-state', 'host': host, 'params': {'unit': unit, 'state': 'restarted'}}]}, None)
+
+
+def _undo_unit_state(host: str, tasks: list, note: str, plan_id: int, suffix_re: str) -> tuple[str, list] | None:
+    step = tasks[0] if len(tasks) == 1 else {}
+    params = step.get('params') or {}
+    unit = params.get('unit')
+    if (step.get('type') != 'unit-state' or step.get('host') != host or params.get('state') != 'restarted'
+            or not unit or not re.search(suffix_re, unit) or note != f'plan {plan_id}: Restart {unit} on {host}'):
+        return None
+    return f'stop {unit} on {host}', [{'type': 'unit-state', 'host': host, 'params': {'unit': unit, 'state': 'stopped'}}]
+
+
+def _undo_unit_failed(host: str, tasks: list, note: str, plan_id: int) -> tuple[str, list] | None:
+    return _undo_unit_state(host, tasks, note, plan_id, r'\.service$')
+
+
+def _mount_unit_for(conn: Conn, host: str, mount_point: str) -> str | None:
+    from . import steps_services
+    parts = [seg for seg in (mount_point or '').strip('/').split('/') if seg]
+    if not parts or not all(_MOUNT_SEG.fullmatch(seg) for seg in parts):
+        return None
+    stem = '-'.join(parts)
+    sv = steps_services.for_host(conn, host)
+    if sv and sv.get('init') == 'systemd':
+        enabled = {e.get('unit') for e in sv.get('enabled') or () if isinstance(e, dict)}
+        for cand in (f'{stem}.automount', f'{stem}.mount'):
+            if cand in enabled and steps_services.UNIT.fullmatch(cand):
+                return cand
+    unit = f'{stem}.mount'
+    return unit if steps_services.UNIT.fullmatch(unit) else None
+
+
+def _mount_matches_share(source: str, fstype: str, server: str, share: str | None) -> bool:
+    src = (source or '').strip()
+    fs = (fstype or '').lower()
+    srv = server.strip().strip('[]').lower()
+    if fs in ('nfs', 'nfs4'):
+        if src.startswith('['):
+            host_part = src[1:].split(']', 1)[0].lower()
+        elif ':' in src:
+            host_part = src.split(':', 1)[0].lower()
+        else:
+            return False
+        return host_part == srv
+    if fs in ('cifs', 'smb', 'smb3', 'smbfs') and src.startswith('//'):
+        segs = src[2:].split('/')
+        if len(segs) < 2 or segs[0].lower() != srv:
+            return False
+        return share is None or segs[1].lower() == share.lower()
+    return False
+
+
+def _fix_share_down(conn: Conn, host: str, sample: str) -> tuple[dict | None, str | None]:
+    server, share = None, None
+    m = _NFS_SERVER.search(sample)
+    if m:
+        server = m.group(1)
+    else:
+        m = _CIFS_UNC.search(sample)
+        if m:
+            server, share = m.group(1), m.group(2)
+        else:
+            m = _CIFS_SERVER.search(sample)
+            if m:
+                server = m.group(1)
+    if not server:
+        return None, None
+    rows = conn.dicts("""SELECT m.mount_point, m.source, m.filesystem_type FROM mounts m
+                         JOIN hosts h ON h.host_id = m.host_id
+                         WHERE lower(h.hostname) = lower(:h) AND m.scan_state != 'gone'
+                         ORDER BY m.mount_point""", {'h': host})
+    for row in rows:
+        fs = (row['filesystem_type'] or '').lower()
+        if fs not in _SHARE_DOWN_FS:
+            continue                # never restart fuse.sshfs, rclone, or any non-NFS/CIFS mount
+        if _mount_matches_share(row['source'], fs, server, share):
+            unit = _mount_unit_for(conn, host, row['mount_point'])
+            if unit:
+                return ({'label': f'Restart {unit} on {host}', 'undo': f'Stop {unit} again',
+                         'tasks': [{'type': 'unit-state', 'host': host, 'params': {'unit': unit, 'state': 'restarted'}}]}, None)
+    return None, None
+
+
+def _undo_share_down(host: str, tasks: list, note: str, plan_id: int) -> tuple[str, list] | None:
+    return _undo_unit_state(host, tasks, note, plan_id, r'\.(mount|automount)$')
+
+
+def _extract_ssh_ip(sample: str):
+    hits = _SSH_FROM_PORT.findall(sample or '')
+    if not hits:
+        hits = _SSH_RHOST.findall(sample or '')
+    if not hits:
+        return None
+    return _parse_ip(hits[-1])
+
+
+def _fix_ssh_failed(conn: Conn, host: str, sample: str) -> tuple[dict | None, str | None]:
+    ip = _extract_ssh_ip(sample)
+    if ip is None:
+        return None, None
+    refusal = _ssh_failed_refusal(conn, host, ip)
+    if refusal:
+        return None, refusal
+    cidr = f'{ip}/{32 if ip.version == 4 else 128}'
+    return ({'label': f'Block SSH from {cidr} on {host}', 'undo': f'Remove the SSH block for {cidr} on {host}',
+             'tasks': [{'type': 'fw-rule', 'host': host, 'params': {
+                 'action': 'deny', 'proto': 'tcp', 'port': '22', 'source': cidr, 'hook': 'input', 'state': 'present', 'rollback': '10'}}]}, None)
+
+
+def _undo_ssh_failed(host: str, tasks: list, note: str, plan_id: int) -> tuple[str, list] | None:
+    step = tasks[0] if len(tasks) == 1 else {}
+    p = step.get('params') or {}
+    cidr = p.get('source')
+    if (step.get('type') != 'fw-rule' or step.get('host') != host or p.get('action') != 'deny' or p.get('proto') != 'tcp'
+            or str(p.get('port')) != '22' or p.get('state') != 'present' or not cidr
+            or note != f'plan {plan_id}: Block SSH from {cidr} on {host}'):
+        return None
+    return (f'unblock SSH from {cidr} on {host}',
+            [{'type': 'fw-rule', 'host': host, 'params': {
+                'action': 'deny', 'proto': 'tcp', 'port': '22', 'source': cidr, 'hook': 'input', 'state': 'absent', 'rollback': '10'}}])
+
+
+def _fix_pool_degraded(conn: Conn, host: str, sample: str) -> tuple[dict | None, str | None]:
+    if 'vdev_state=OFFLINE' not in (sample or ''):
+        return None, None
+    pm, dm = _ZED_POOL.search(sample), _ZED_VDEV.search(sample)
+    if not pm or not dm:
+        return None, None
+    pool, dev = pm.group(1), dm.group(1)
+    return ({'label': f'Bring {dev} online in {pool} on {host}', 'undo': f'Take {dev} offline again in {pool} on {host}',
+             'tasks': [{'type': 'zpool-online', 'host': host, 'params': {'pool': pool, 'device': dev, 'state': 'online'}}]}, None)
+
+
+def _undo_pool_degraded(host: str, tasks: list, note: str, plan_id: int) -> tuple[str, list] | None:
+    step = tasks[0] if len(tasks) == 1 else {}
+    p = step.get('params') or {}
+    pool, dev = p.get('pool'), p.get('device')
+    if (step.get('type') != 'zpool-online' or step.get('host') != host or p.get('state') != 'online'
+            or not pool or not dev or note != f'plan {plan_id}: Bring {dev} online in {pool} on {host}'):
+        return None
+    return (f'take {dev} offline in {pool} on {host}',
+            [{'type': 'zpool-online', 'host': host, 'params': {'pool': pool, 'device': dev, 'state': 'offline'}}])
+
+
+FIXES = {
+    'unit-failed': (_fix_unit_failed, _undo_unit_failed),
+    'share-down': (_fix_share_down, _undo_share_down),
+    'ssh-failed': (_fix_ssh_failed, _undo_ssh_failed),
+    'pool-degraded': (_fix_pool_degraded, _undo_pool_degraded),
+}
+
+
+def _fix_lookup(conn: Conn, x: dict) -> tuple[dict | None, str | None]:
+    if x['kind'] != 'log-rule' or not x.get('host'):
+        return None, None
+    parts = x['key'].split(':', 2)
+    if len(parts) != 3 or not parts[1].isdigit():
+        return None, None
+    rule = conn.all('SELECT builtin FROM log_rules WHERE rule_id = :r', {'r': int(parts[1])})
+    if not rule or rule[0][0] not in FIXES:
+        return None, None
+    sample = conn.scalar('SELECT sample FROM log_rule_hits WHERE rule_id = :r AND host = :h ORDER BY bucket DESC LIMIT 1', {'r': int(parts[1]), 'h': x['host']}) or ''
+    return FIXES[rule[0][0]][0](conn, x['host'], sample)
 
 
 def fix_for(conn: Conn, x: dict) -> dict | None:
     """The fix this notification carries: {label, undo, tasks}, or None. Worked out from the index and the alert, never from a client."""
-    from . import steps_services
-    if x['kind'] != 'log-rule' or not x.get('host'):
-        return None
-    parts = x['key'].split(':', 2)
-    if len(parts) != 3 or not parts[1].isdigit():
-        return None
-    rule = conn.all('SELECT builtin FROM log_rules WHERE rule_id = :r', {'r': int(parts[1])})
-    if not rule or rule[0][0] != 'unit-failed':
-        return None
-    sample = conn.scalar('SELECT sample FROM log_rule_hits WHERE rule_id = :r AND host = :h ORDER BY bucket DESC LIMIT 1', {'r': int(parts[1]), 'h': x['host']}) or ''
-    m = _UNIT_IN_LINE.search(sample)
-    if not m or re.fullmatch(steps_services.OWN_WAY_IN, m[1]):
-        return None                 # no unit named, or one that is done by hand on the host: nothing is offered
-    unit = m[1]
-    return {'label': f'Restart {unit} on {x["host"]}', 'undo': f'Stop {unit} again, as it was found',
-            'tasks': [{'type': 'unit-state', 'host': x['host'], 'params': {'unit': unit, 'state': 'restarted'}}]}
+    return _fix_lookup(conn, x)[0]
 
 
 def _last_plan(conn: Conn, key: str, since: int) -> int | None:
@@ -196,9 +476,9 @@ def prepare_fix(conn: Conn, key: str, actor: str) -> dict:
     """Saves the fix as a change plan and says which. Nothing runs: the plan is reported and deployed in Changes, behind the password."""
     from . import changes
     x = _open(conn, key)
-    fix = fix_for(conn, x)
+    fix, refusal = _fix_lookup(conn, x)
     if not fix:
-        raise ValueError('this notification has no prepared fix: one is offered only where it can be taken back')
+        raise ValueError(refusal or 'this notification has no prepared fix: one is offered only where it can be taken back')
     with conn.tx():
         plan = changes.save_plan(conn, {'name': f'Fix: {fix["label"]}'[:120], 'tasks': fix['tasks']}, actor)
         record(conn, key, x['kind'], x['host'], x['level'], x['title'], 'fix-prepared', actor, f'plan {plan}: {fix["label"]}')
@@ -216,19 +496,19 @@ def prepare_undo(conn: Conn, plan_id: int, actor: str) -> dict:
     key, kind, host, level, title, note = row[0]
     if kind != 'log-rule':
         raise ValueError('this notification fix has no supported undo')
+    parts = key.split(':', 2)
+    rule = conn.all('SELECT builtin FROM log_rules WHERE rule_id = :r', {'r': int(parts[1])}) if len(parts) == 3 and parts[1].isdigit() else []
+    builtin = rule[0][0] if rule else None
+    if builtin not in FIXES:
+        raise ValueError('this notification fix has no supported undo')
     try:
         plan = changes.get_plan(conn, plan_id)
     except (KeyError, LookupError, ValueError):
         raise LookupError('that plan is gone: there is nothing to work the way back out from') from None
-    steps = plan['tasks']
-    step = steps[0] if len(steps) == 1 else {}
-    params = step.get('params') or {}
-    unit = params.get('unit')
-    if (step.get('type') != 'unit-state' or step.get('host') != host or params.get('state') != 'restarted'
-            or not unit or note != f'plan {plan_id}: Restart {unit} on {host}'):
-        raise ValueError('that plan differs from the prepared restart and has no way back here')
-    tasks = [{'type': 'unit-state', 'host': host, 'params': {'unit': unit, 'state': 'stopped'}}]
-    label = f'stop {unit} on {host}'
+    built = FIXES[builtin][1](host, plan['tasks'], note, plan_id)
+    if not built:
+        raise ValueError('that plan differs from the prepared fix and has no way back here')
+    label, tasks = built
     with conn.tx():
         undo = changes.save_plan(conn, {'name': f'Undo: {label}'[:120], 'tasks': tasks}, actor)
         record(conn, key, kind, host, level, title, 'undo-prepared', actor, f'plan {undo}: the way back of plan {plan_id}')
