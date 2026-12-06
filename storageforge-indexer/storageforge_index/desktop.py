@@ -48,7 +48,10 @@ POSITION = re.compile(r'(-?\d{1,5}),(-?\d{1,5})')
 SCALE = re.compile(r'[1-9](?:\.\d{1,3})?|0\.[2-9]\d{0,2}')
 HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}')
 KEY_SETTING = 'desktop.profiles'
+KEY_HISTORY = 'desktop.profile_versions'
 MAX_PROFILES = 200
+MAX_VERSIONS = 100
+REF = re.compile(r'^([A-Za-z0-9][A-Za-z0-9_.-]{0,62})(?:@([1-9]\d{0,5}))?$')
 
 
 def _text(value, what: str, pattern: re.Pattern, empty: bool = False) -> str:
@@ -326,28 +329,82 @@ def render(profile, compositor: str, host: str | None = None) -> str:
 
 
 # ── kept on the server ───────────────────────────────────────────────
+def parse_ref(ref: str) -> tuple[str, int | None]:
+    """'fleet' -> ('fleet', None), 'fleet@2' -> ('fleet', 2)."""
+    m = REF.fullmatch(str(ref or '').strip())
+    if not m:
+        raise LookupError(f'no desktop profile named {str(ref)[:60]}')
+    return m.group(1), int(m.group(2)) if m.group(2) else None
+
+
 def profiles(conn) -> dict:
     from . import alerts
     return alerts.get_setting(conn, KEY_SETTING) or {}
 
 
-def get(conn, name: str) -> dict:
-    found = next((p for n, p in profiles(conn).items() if n.lower() == str(name).lower()), None)
+def _history(conn) -> dict:
+    from . import alerts
+    return alerts.get_setting(conn, KEY_HISTORY) or {}
+
+
+def versions(conn, name: str) -> list[dict]:
+    """Saved versions of a profile, newest first: [{'version', 'author', 'saved_at'}]."""
+    hist = _history(conn).get(str(name).lower()) or {}
+    out = [{'version': int(v), 'author': e.get('author') or '', 'saved_at': e.get('saved_at') or 0}
+           for v, e in hist.items() if str(v).isdigit() and isinstance(e, dict)]
+    return sorted(out, key=lambda x: x['version'], reverse=True)
+
+
+def get(conn, name: str, version: int | None = None) -> dict:
+    base, ref_ver = parse_ref(name)
+    want = version if version is not None else ref_ver
+    if want is not None:
+        hist = _history(conn).get(base.lower()) or {}
+        entry = hist.get(str(want))
+        if isinstance(entry, dict) and isinstance(entry.get('profile'), dict):
+            return entry['profile']
+        # Fall back to the current profile if it matches the requested version (e.g. legacy unversioned row treated as v1)
+        cur = next((p for n, p in profiles(conn).items() if n.lower() == base.lower()), None)
+        if cur is not None and int(cur.get('version') or 1) == want:
+            return cur
+        raise LookupError(f'no desktop profile named {base[:60]}@{want}')
+    found = next((p for n, p in profiles(conn).items() if n.lower() == base.lower()), None)
     if found is None:
         raise LookupError(f'no desktop profile named {str(name)[:60]}')
     return found
 
 
 def save(conn, profile, actor: str) -> dict:
+    import time
     from . import alerts
     p = normalize(profile)
     with conn.tx():
-        kept = {n: v for n, v in profiles(conn).items() if n.lower() != p['name'].lower()}
+        raw = profiles(conn)
+        prev = next((v for n, v in raw.items() if n.lower() == p['name'].lower()), None)
+        kept = {n: v for n, v in raw.items() if n.lower() != p['name'].lower()}
         if len(kept) >= MAX_PROFILES:
             raise ValueError(f'there are {MAX_PROFILES} profiles already')
-        kept[p['name']] = p
+        hist = _history(conn)
+        key = p['name'].lower()
+        p_hist = dict(hist.get(key) or {})
+        last_v = max([int(k) for k in p_hist if str(k).isdigit()] + [int(prev.get('version') or 0) if isinstance(prev, dict) else 0], default=0)
+        ver = last_v + 1
+        stored = p | {'version': ver}
+        kept[p['name']] = stored
+        p_hist[str(ver)] = {'version': ver, 'author': actor[:60], 'saved_at': int(time.time()), 'profile': stored}
+        if len(p_hist) > MAX_VERSIONS:
+            for old in sorted(p_hist, key=lambda k: int(k) if str(k).isdigit() else 0)[:-MAX_VERSIONS]:
+                del p_hist[old]
+        hist[key] = p_hist
         alerts.set_setting(conn, KEY_SETTING, kept, actor[:60])
-    return p
+        alerts.set_setting(conn, KEY_HISTORY, hist, actor[:60])
+    return stored
+
+
+def rollback(conn, name: str, version: int, actor: str) -> dict:
+    """Restore an earlier version by saving it as the newest version."""
+    earlier = get(conn, name, version=version)
+    return save(conn, earlier, actor)
 
 
 def delete(conn, name: str, actor: str) -> None:
