@@ -20,7 +20,8 @@ Two programs can run the VM, from the same kernel and initramfs:
 
     firecracker   the one in the shipped image: a device model of a few thousand lines under its own seccomp filter. It needs
                   /dev/kvm and nothing else, and gives the guest's vsock to the host as a socket file (`fc:PATH:7000`)
-    qemu          QEMU's `microvm` machine, for a developer's machine and the lab: it needs /dev/vhost-vsock too (`vsock:CID:7000`)
+    qemu          QEMU's `microvm` machine on x86_64 and `virt` on arm64, for a developer's machine and the lab: it needs
+                  /dev/vhost-vsock too (`vsock:CID:7000`)
 
 Firecracker is used where it is installed; STORAGEFORGE_ENCLAVE_VMM names one to insist on. Its jailer is not used: the jailer
 needs root to make a chroot and cgroups, and the server's container has neither root nor a capability. What stands in for it
@@ -207,7 +208,7 @@ class Supervisor:
         sock.unlink(missing_ok=True)                        # Firecracker makes it, and stops if it is there
         arm = self.arch == 'arm64'
         kernel = 'Image' if arm else 'vmlinux'
-        boot_args = 'console=ttyAMA0 panic=-1 quiet reboot=k' if arm else 'console=ttyS0 panic=-1 quiet reboot=k'
+        boot_args = 'console=ttyS0 panic=-1 quiet' if arm else 'console=ttyS0 panic=-1 quiet reboot=k'
         mcfg = {'vcpu_count': 1, 'mem_size_mib': self.memory} if arm else {'vcpu_count': 1, 'mem_size_mib': self.memory, 'smt': False}
         conf.write_text(json.dumps({
             'boot-source': {'kernel_image_path': str(self.image / kernel), 'initrd_path': str(self.image / 'initramfs.cpio.gz'), 'boot_args': boot_args},
@@ -224,7 +225,7 @@ class Supervisor:
         if self.arch == 'arm64':
             return [qemu_program('arm64'), '-M', 'virt,gic-version=host,acpi=off', '-enable-kvm', '-cpu', 'host', '-m', str(self.memory), '-smp', '1', '-nodefaults', '-no-user-config',
                     '-display', 'none', '-monitor', 'none', '-no-reboot', '-kernel', str(self.image / 'Image'), '-initrd', str(self.image / 'initramfs.cpio.gz'),
-                    '-append', 'console=ttyAMA0 panic=-1 quiet', '-serial', serial, '-device', f'vhost-vsock-pci,guest-cid={cid}',
+                    '-append', 'console=ttyAMA0 panic=-1 quiet', '-serial', serial, '-device', f'vhost-vsock-device,guest-cid={cid}',
                     '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny']
         return [QEMU, '-M', 'microvm,rtc=off,pit=off,pic=off,acpi=off', '-enable-kvm', '-cpu', 'host', '-m', str(self.memory), '-smp', '1', '-nodefaults', '-no-user-config',
                 '-display', 'none', '-monitor', 'none', '-no-reboot', '-kernel', str(self.image / 'bzImage'), '-initrd', str(self.image / 'initramfs.cpio.gz'),

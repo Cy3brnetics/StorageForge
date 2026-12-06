@@ -602,7 +602,7 @@ impl Ctl {
                                 findings.extend(outside::compare_inspect(kind, &spec, &v, id.as_deref()));
                                 checked.push("image, mounts, capabilities and devices");
                                 // the process itself, from the host's side: what it runs as and what it holds
-                                let pid = v.get(0).unwrap_or(&v)["State"]["Pid"].as_u64().filter(|p| *p > 1 && kind != Kind::PodmanRootless);
+                                let pid = v.get(0).unwrap_or(&v)["State"]["Pid"].as_u64().filter(|p| *p > 1);
                                 if let Some(status) = pid.and_then(|p| read_small(&self.host.at(&format!("/proc/{p}/status")), 64 << 10).ok()) {
                                     findings.extend(outside::compare_process(&spec, &String::from_utf8_lossy(&status)));
                                     checked.push("the agent's process: its user and capabilities");

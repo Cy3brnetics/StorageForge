@@ -256,14 +256,20 @@ class Phase3And4Fixes(FreshDB):
         self.assertEqual(q_argv[0], 'qemu-system-aarch64')
         self.assertIn('virt,gic-version=host,acpi=off', q_argv)
         self.assertIn(str(img / 'Image'), q_argv)
-        self.assertIn('vhost-vsock-pci,guest-cid=42', q_argv)
+        self.assertIn('vhost-vsock-device,guest-cid=42', q_argv)
         self.assertIn('console=ttyAMA0 panic=-1 quiet', q_argv)
+        # arm64 kernel has only VIRTIO_MMIO, no virtio_pci driver: never ask QEMU for a *-pci device
+        ks = Path(__file__).resolve().parent.parent / 'enclave' / 'image' / 'kernel-sources.arm64.txt'
+        if ks.exists() and 'virtio_pci' not in ks.read_text():
+            self.assertFalse(any('-pci' in arg for arg in q_argv), f'arm64 kernel has no virtio_pci: {q_argv}')
         sup_fc = enclave_vm.Supervisor(img, vmm_name='firecracker', runtime_dir=self.tmp, arch_name='arm64')
         fc_argv = sup_fc._argv(3)
         self.assertEqual(fc_argv[0], 'firecracker')
         conf = json.loads((self.tmp / 'enclave-vm.json').read_text())
         self.assertEqual(conf['boot-source']['kernel_image_path'], str(img / 'Image'))
-        self.assertIn('ttyAMA0', conf['boot-source']['boot_args'])
+        self.assertEqual(conf['boot-source']['boot_args'], 'console=ttyS0 panic=-1 quiet')
+        self.assertNotIn('reboot=k', conf['boot-source']['boot_args'])
+        self.assertNotIn('ttyAMA0', conf['boot-source']['boot_args'])
         self.assertNotIn('smt', conf['machine-config'])
 
     def test_hf38_nebula_cert_expiry_alerts_and_routes(self):
