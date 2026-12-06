@@ -322,7 +322,7 @@ def _has_deploy_binding(conn, host: str) -> bool:
     import fnmatch
     import ipaddress
     row = conn.one('SELECT hostname, ssh_host, ip_address FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host})
-    names = {v.lower() for v in (row or (host,)) if v}
+    names = {str(v).lower() for v in (row.values() if row else (host,)) if v}
     ips = set()
     for v in names:
         try:
@@ -355,8 +355,7 @@ def makers(conn) -> list[dict]:
     from . import apiconn, apiread
     conns = [r for r in apiconn.listing(conn) if r['kind'] == 'truenas' and r.get('read_at')]
     out = []
-    for h in changes.hosts(conn):
-        name = h['name']
+    for name in sorted(changes.hosts(conn), key=str.lower):
         if not _platform(conn, name).startswith('truenas'):
             continue
         bound = _has_deploy_binding(conn, name)

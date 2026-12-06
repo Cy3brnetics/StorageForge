@@ -210,8 +210,8 @@ sf_os_boots() { local sb=$1 file=$2 loader=$3 kernel=${4:-} cert=${5:-} trust=''
     unchecked\ *) unchecked+=("${ksig#unchecked }") ;;
   esac
   local c_txt='' u_txt=''
-  if ((${#checked[@]})); then c_txt=" Checked: $(IFS='; '; echo "${checked[*]}")."; fi
-  if ((${#unchecked[@]})); then u_txt=" Not checked: $(IFS='; '; echo "${unchecked[*]}")."; fi
+  if ((${#checked[@]})); then c_txt=" Checked: $(printf '%s; ' "${checked[@]}" | sed 's/; $//')."; fi
+  if ((${#unchecked[@]})); then u_txt=" Not checked: $(printf '%s; ' "${unchecked[@]}" | sed 's/; $//')."; fi
   case $trust in
     yes\ *) echo "yes Secure Boot is on: $loader is signed with ${trust#yes }, and this firmware lists that key.${c_txt}${u_txt} $after" ;;
     *) echo "yes Secure Boot is on: $loader carries a signature, and whether this firmware trusts it could not be read (its key is not one of the two Microsoft signs shims with, or the list of the firmware cannot be read).${c_txt}${u_txt} $after" ;;
