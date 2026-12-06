@@ -1043,10 +1043,33 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             return abort(403)
         return page('admin.html')
 
+    PAGE_NEED = {
+        'index.html': 'hosts.view',
+        'planner.html': 'hosts.view',
+        'manage.html': 'devices.view',
+        'security.html': 'security.view',
+        'workloads.html': 'workloads.view',
+        'logs.html': 'hostlogs.view',
+        'admin.html': 'hosts.view',
+    }
+    PAGE_ORDER = (
+        ('hosts.view', '/'),
+        ('devices.view', '/manage'),
+        ('security.view', '/security'),
+        ('workloads.view', '/workloads'),
+        ('hostlogs.view', '/logs'),
+    )
+
     def app_page(name):
         if not current_user.is_authenticated:
             return to_login()
-        return page(name) if 'hosts.view' in current_user.permissions else redirect('/search')
+        need = PAGE_NEED.get(name, 'hosts.view')
+        if need in current_user.permissions:
+            return page(name)
+        for perm, href in PAGE_ORDER:
+            if perm in current_user.permissions:
+                return redirect(href)
+        return redirect('/search')
 
     @web.get('/search')
     def search_page():
@@ -1405,6 +1428,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/search')
     @login_required
     def api_search():
+        import argparse
         from .cli import parse_age
         q = request.args
         hosts_arg = [h.strip() for h in q.getlist('host') if h.strip()]
@@ -1412,6 +1436,14 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         exts = [e.strip().lstrip('.').lower() for e in exts_raw.split(',') if e.strip()]
         sort = q.get('sort') if q.get('sort') in ('path', 'name', 'size', 'mtime', 'host') else 'path'
         desc = str(q.get('desc') or '').lower() in ('1', 'true', 'yes', 'on')
+        def _age(key):
+            raw = q.get(key)
+            if not raw:
+                return None
+            try:
+                return parse_age(raw)
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from None
         sq = SearchQuery(pattern=q.get('q') or None, hosts=hosts_arg,
                          size_gt=parse_size(q['size_gt']) if q.get('size_gt') else None,
                          size_lt=parse_size(q['size_lt']) if q.get('size_lt') else None,
@@ -1419,8 +1451,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                          exts=exts,
                          under=q.get('under') or None,
                          path_contains=q.get('path_contains') or None,
-                         newer_than=parse_age(q['newer_than']) if q.get('newer_than') else None,
-                         older_than=parse_age(q['older_than']) if q.get('older_than') else None,
+                         newer_than=_age('newer_than'),
+                         older_than=_age('older_than'),
                          limit=arg_num('limit', 100, 1, 500), sort=sort, desc=desc)
         if not (sq.pattern or sq.size_gt or sq.size_lt or sq.under or sq.exts or sq.path_contains or sq.newer_than or sq.older_than):
             raise ValueError('give q, size_gt, size_lt, exts, under, path_contains, newer_than or older_than')
@@ -3056,8 +3088,15 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not v:
             return jsonify(error='no such version'), 404
         body = v['body']
-        prev = conn().scalar('SELECT max(config_id) FROM host_configs WHERE hostname = :h AND config_id < :i', {'h': v['host'], 'i': config_id})
-        old = hostconfig.get(conn(), prev) if prev else None
+        against = arg_num('against', 0, 0, 2**53)
+        if against:
+            old = hostconfig.get(conn(), against)
+            if not old or old['host'] != v['host']:
+                return jsonify(error='no such version for this host'), 404
+            prev = against
+        else:
+            prev = conn().scalar('SELECT max(config_id) FROM host_configs WHERE hostname = :h AND config_id < :i', {'h': v['host'], 'i': config_id})
+            old = hostconfig.get(conn(), prev) if prev else None
         return jsonify(config_id=config_id, host=v['host'], captured_at=v['captured_at'], summary=hostconfig.summary(body),
                        mounts=body.get('mounts') or [], datasets=body.get('datasets') or [], crypt=body.get('crypt') or [],
                        files=sorted(body.get('files') or {}), unreadable=body.get('unreadable') or [],

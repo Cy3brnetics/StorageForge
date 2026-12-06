@@ -292,7 +292,7 @@ async function browseFolders(host, path, mountTarget) {
   };
   const rowMenu = (d, full) => () => [{ heading: full },
     d.mount || d.planned ? null : { label: 'Open', run: () => browseFolders(host, full, mountTarget) },
-    { label: 'Largest files in it', run: () => runSearch({ under: full, host, size_gt: '1MiB' }) },
+    { label: 'Largest files in it', run: () => runSearch({ under: full, host, size_gt: '1MiB', sort: 'size', desc: '1' }) },
     ...(d.planned || d.mount ? [] : ['-', { heading: 'Plan a change' }, ...folderActions(host, full, btrfs)]),
     ...staged.filter((t) => [t.params.path, t.params.dest, t.params.target].includes(full)).flatMap((t) =>
       [{ label: `Edit: ${taskTitle(t)}`, run: () => openTask(t.type, host, {}, t) }, { label: `Unstage: ${taskTitle(t)}`, danger: true, run: () => { unstage(t); browseFolders(host, r.path, mountTarget); } }]),

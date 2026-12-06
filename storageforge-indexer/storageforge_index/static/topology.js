@@ -956,7 +956,7 @@ function renderEditor() {
   const gid = n.kind === 'mount' ? `mnt:${doc.host}:${n.target}` : n.kind === 'pool' ? `pool:${doc.host}:${n.ref.name}` : null;
   const gnode = gid && S.byId.get(gid);
   const tail = gnode ? [el('div', { class: 'row' }, button('Show in graph', () => { setMode('graph'); select(gid, true); }, 'btn ghost sm'),
-    ...(n.kind === 'mount' ? [button('Largest files', () => runSearch({ under: n.target, host: doc.host, size_gt: '1MiB' }), 'btn ghost sm')] : []))] : [];
+    ...(n.kind === 'mount' ? [button('Largest files', () => runSearch({ under: n.target, host: doc.host, size_gt: '1MiB', sort: 'size', desc: '1' }), 'btn ghost sm')] : []))] : [];
   const logs = typeof hlDeviceLinkEl === 'function' && ['disk', 'part', 'pool', 'mount'].includes(n.kind) && !n.planned       // the host's lines that name it (hostlogsview.js)
     ? hlDeviceLinkEl(doc.host, n.kind === 'mount' ? 'mount' : 'device', n.kind === 'pool' ? n.ref.name : n.kind === 'mount' ? n.target : n.title) : null;
   if (logs) tail.push(el('div', { class: 'row' }, logs));
@@ -1001,7 +1001,7 @@ function boxMenu(doc, n) {
     if (!protRow(doc, n.target, false)) {
       items.push({ label: 'Track 3-2-1 protection', run: () => { protRow(doc, n.target, true); T.sel = { host: h, key: n.key }; touched(doc, n.key); showTab('details'); } });
     }
-    items.push(...mountActions(doc, n), { label: 'Largest files', run: () => runSearch({ under: n.target, host: h, size_gt: '1MiB' }) });
+    items.push(...mountActions(doc, n), { label: 'Largest files', run: () => runSearch({ under: n.target, host: h, size_gt: '1MiB', sort: 'size', desc: '1' }) });
   } else if (n.kind === 'link' && !r.fromScan) {
     items.push('-', n.bad ? { label: 'Ignore this link', run: () => fmIgnore(h, r.path) } : null, { label: 'Remove link', danger: true, run: drop('links', 'link:') });
   } else if (n.kind === 'link' && n.bad) {
