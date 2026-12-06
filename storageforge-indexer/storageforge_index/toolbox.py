@@ -800,11 +800,12 @@ def save_custom(conn: Conn, text: str, signature: str | None, actor: str) -> dic
         raise CatalogError('; '.join(problems[:6]))
     if e['id'] in official(conn)['entries']:
         raise CatalogError(f'{e["id"]} is an official entry: a custom entry takes a name of its own (an override changes ports, volumes and exposure)')
-    state, why, principal = _custom_trust(conn, text, (signature or '').strip() or None)
+    sig = signature if signature else None
+    state, why, principal = _custom_trust(conn, text, sig)
     if state == 'refused':
         raise CatalogError(why)
     t = int(time.time())
-    params = {'i': e['id'], 'r': e['revision'], 'c': e['category'], 'y': text, 's': sha256(text), 'sig': (signature or '').strip() or None,
+    params = {'i': e['id'], 'r': e['revision'], 'c': e['category'], 'y': text, 's': sha256(text), 'sig': sig,
               'b': principal, 't': t, 'a': actor[:60]}
     with conn.tx():
         conn.execute("DELETE FROM toolbox_catalog WHERE source = 'custom' AND id = :i", params)
@@ -818,11 +819,12 @@ def sign_custom(conn: Conn, tool_id: str, signature: str) -> dict:
     row = next((r for r in custom_rows(conn) if r['id'] == tool_id), None)
     if not row:
         raise LookupError(f'no custom entry {tool_id}')
-    state, why, principal = _custom_trust(conn, row['text'], (signature or '').strip() or None)
+    sig = signature if signature else None
+    state, why, principal = _custom_trust(conn, row['text'], sig)
     if state != 'operator-signed':
         raise CatalogError(why if state == 'refused' else 'paste the signature ssh-keygen wrote (the .sig file)')
     conn.execute("UPDATE toolbox_catalog SET signature = :s, signed_by = :b WHERE source = 'custom' AND id = :i",
-                 {'s': signature.strip(), 'b': principal, 'i': tool_id})
+                 {'s': sig, 'b': principal, 'i': tool_id})
     return {'id': tool_id, 'state': state, 'why': why}
 
 
@@ -842,7 +844,7 @@ def validate(conn: Conn, text: str, signature: str | None = None) -> dict:
             out['ok'] = False
             out['problems'] = [f'{e["id"]} is an official entry: give a custom entry a name of its own']
         out['sign'] = sign_command(e['id'])
-    st, why, _ = _custom_trust(conn, text, (signature or '').strip() or None)
+    st, why, _ = _custom_trust(conn, text, signature if signature else None)
     out['signature'] = {'state': st, 'why': why}
     return out
 

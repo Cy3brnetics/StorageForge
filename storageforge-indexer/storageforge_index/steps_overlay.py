@@ -188,12 +188,12 @@ t_nebula() { local ca=$1 lh=$2 state=${6:-present} cab64=${7:-} confb64=${8:-} d
   nebula_ours "$conf" || { conflict "$conf was not written by StorageForge: a Nebula somebody set up by hand is left alone"; return 0; }
   if systemctl is-active --quiet nebula.service; then conflict "nebula.service runs a Nebula here that StorageForge did not start: it is left alone, and two would fight over the interface"; return 0; fi
   if [[ ! -s $d/host.key || ! -s $d/host.crt ]]; then
-    if ((APPLY)); then conflict "no host certificate in $d: storageforge-index vault nebula-issue $ca --host $(uname -n) --address ADDRESS/PREFIX, then run this again"
-    else missing "it needs a host certificate in $d: storageforge-index vault nebula-issue $ca --host $(uname -n) --address ADDRESS/PREFIX"; fi
+    if ((APPLY)); then conflict "no host certificate in $d: issue one under Keys -> SSH certificates -> Nebula CAs (Issue to host), or run storageforge-index vault nebula-issue $ca --host $(uname -n) --address ADDRESS/PREFIX, then run this again"
+    else missing "it needs a host certificate in $d: issue one under Keys -> SSH certificates -> Nebula CAs (Issue to host), or run storageforge-index vault nebula-issue $ca --host $(uname -n) --address ADDRESS/PREFIX"; fi
     return 0
   fi
   if ! out=$(nebula-cert verify -ca <(printf %s "$cab64" | base64 -d) -crt "$d/host.crt" 2>&1); then
-    conflict "the certificate in $d/host.crt is not a running one of CA $ca ($(tail -n 1 <<<"$out")): storageforge-index vault nebula-issue $ca --host $(uname -n) --address ADDRESS/PREFIX issues another"; return 0
+    conflict "the certificate in $d/host.crt is not a running one of CA $ca ($(tail -n 1 <<<"$out")): issue another under Keys -> SSH certificates -> Nebula CAs, or run storageforge-index vault nebula-issue $ca --host $(uname -n) --address ADDRESS/PREFIX"; return 0
   fi
   if nebula_same "$cab64" "$d/ca.crt" && nebula_same "$confb64" "$conf" && systemctl is-active --quiet "$unit"; then
     ok "Nebula runs as $unit from $conf${lh:+, as a lighthouse}, with a certificate CA $ca issued"; return 0
@@ -355,7 +355,7 @@ def _nebula_args(conn, t) -> list[str]:
         text = _nebula_config(conn, t['host'], p)
     except (nebulaca.CertificateError, ValueError):
         return ['', '']
-    return [base64.b64encode(record['certificate'].encode()).decode(), base64.b64encode(text.encode()).decode()]
+    return [base64.b64encode(overlaykeys.ca_bundle(record).encode()).decode(), base64.b64encode(text.encode()).decode()]
 
 
 def _check_nebula(conn, c, h, p, say):
@@ -383,8 +383,10 @@ def _check_nebula(conn, c, h, p, say):
     if issued:
         say('note', f'{h["name"]} has a certificate from CA {p["ca"]} as {issued["name"]} at {issued["address"]}, until {time.strftime("%Y-%m-%d", time.gmtime(issued["not_after"]))}')
     else:
-        say('warn', f'no running certificate from CA {p["ca"]} is on record for {h["name"]}: storageforge-index vault nebula-issue {p["ca"]} --host {h["name"]} --address ADDRESS/PREFIX. '
+        say('warn', f'no running certificate from CA {p["ca"]} is on record for {h["name"]}: issue one under Keys → SSH certificates → Nebula CAs (Issue to host), or run storageforge-index vault nebula-issue {p["ca"]} --host {h["name"]} --address ADDRESS/PREFIX. '
                     'The host makes its own key for it, which never leaves the host. Without a certificate the step stops and says so')
+    if record.get('next'):
+        say('note', f'CA {p["ca"]} has a staged rotation ({record["next"]["fingerprint"][:16]}): ca.crt will carry both the current and incoming CA certificates during the overlap')
     blocked = overlaykeys.blocklist(conn, p['ca'], now)
     say('note', 'no secret travels: the CA certificate and the configuration are public, and are written into the script when it is made'
                 + (f', with the {len(blocked)} revoked certificate(s) this host must refuse' if blocked else '') + '. nebula -test reads the result before Nebula is restarted')

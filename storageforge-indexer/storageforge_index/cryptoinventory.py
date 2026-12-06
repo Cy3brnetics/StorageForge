@@ -221,7 +221,8 @@ def _signatures(conn) -> list[dict]:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid', 'Not signed yet: signing it makes both signatures.'))
     elif rec.get('signer_mldsa87') and pqsign.BEGIN in str(rec.get('signature') or ''):
         seq = (rec.get('directory') or {}).get('seq')
-        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid', f'The directory last signed (sequence {seq}) carries both signatures.'))
+        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid',
+                       f'The directory last signed (sequence {seq}) carries both signatures. A member without OpenSSL 3.5+ checks Ed25519 alone until it verifies an ML-DSA-87 signature (sticky pq_required) or is pinned required.'))
     else:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', 'Ed25519 alone', 'needs-action',
                        'The directory on record was signed before post-quantum signatures, with Ed25519 alone.',
@@ -735,12 +736,18 @@ def _device_peers(conn) -> list[dict]:
 def _other(conn) -> list[dict]:
     from . import overlaykeys
     tokens = int(_scalar(conn, 'SELECT count(*) FROM security_webauthn', default=0))
-    cas = int(_scalar(conn, 'SELECT count(*) FROM ssh_keys WHERE name LIKE :p', {'p': overlaykeys.key_name('%')}, default=0))
+    known_cas = overlaykeys.cas(conn) or {}
+    cas = len(known_cas)
+    rotating = sum(1 for r in known_cas.values() if isinstance(r, dict) and r.get('next'))
+    if not cas:
+        cas = int(_scalar(conn, 'SELECT count(*) FROM ssh_keys WHERE name LIKE :p AND name NOT LIKE :n',
+                          {'p': overlaykeys.key_name('%'), 'n': '%.next'}, default=0))
+    rot_note = f', {rotating} rotating' if rotating else ''
     return [
         row('webauthn', 'Accounts', 'Hardware keys (WebAuthn, FIDO2)', 'ES256: ECDSA on P-256', 'classical-no-pq',
             f'Authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator yet. {tokens} key(s) enrolled.'),
         row('nebula', 'Overlays', 'Nebula certificates', 'Ed25519 (the CA) and X25519 (each host)', 'classical-no-pq',
-            f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s) in the vault.'),
+            f'Nebula\'s certificates and handshake have no post-quantum option yet. {cas} Nebula CA(s){rot_note} in the vault.'),
         row('third-party-tools', 'Tools', 'Tools StorageForge installs, reads or plans', 'their own: age X25519, OpenVPN\'s easy-rsa RSA, SOPS and OpenBao OpenPGP, '
             'Kanidm WebAuthn, Beszel Ed25519', 'classical-no-pq',
             'Each tool decides its own algorithms, as its upstream ships it: the catalog installs it, the scans read its state, and a design can name '

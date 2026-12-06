@@ -19,6 +19,12 @@ from .vault import Vault
 def register(web, ctx):
     core, conn, actor, json_body, password_confirmed, password_stale = ctx.core, ctx.conn, ctx.actor, ctx.json_body, ctx.password_confirmed, ctx.password_stale
 
+    @web.before_request
+    def _toolbox_body_limit():
+        # A dual-signed catalog update carries the manifest, ~10 KiB dual signature, and entry YAMLs (> 4 KiB MAX_BODY).
+        if request.method == 'POST' and request.path == '/api/toolbox/catalog/update':
+            request.max_content_length = 512 << 10
+
     def bad(exc, code=400):
         return jsonify(error=str(exc)), code
 
@@ -42,7 +48,8 @@ def register(web, ctx):
     def api_toolbox_catalog():
         off = toolbox.official(conn())
         return jsonify(entries=[toolbox.public(r) for r in toolbox.catalog(conn())], categories=list(toolbox.CATEGORIES), levels=list(toolbox.GUI_LEVELS),
-                       official={k: off.get(k) for k in ('state', 'why', 'serial', 'origin')}, signers=len(toolbox.signers(conn())),
+                       official={k: off.get(k) for k in ('state', 'why', 'serial', 'origin')} | {'has_release_key': bool(toolbox.release_signers())},
+                       signers=len(toolbox.signers(conn())),
                        may_write=('hosts.command' in current_user.permissions))
 
     @web.get('/api/toolbox/catalog/<tool>')

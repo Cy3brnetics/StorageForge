@@ -1717,4 +1717,136 @@ changes.register('sfnet-directory', {'group': 'Network', 'label': 'SFNet signed 
     'help': 'Copies the signed directory of StorageForge\'s own network to the host, where a roaming peer falls back on it and a member can serve it as a mirror.'},
     ('state',), lambda p: _when(p['state'], 'SFNet signed directory'), _check_sfnet_directory, _ansible_sfnet_directory, args_of=_sfnet_directory_args)
 
-changes.EXTRA_BASH[:] = [BASH, SFNET_DIR_BASH]
+# ── sfnet-roam: pull script and systemd timer for roaming members (reachable=False, no endpoint) ──
+# Installs /usr/local/sbin/storageforge-sfnet-pull and storageforge-sfnet-pull.{service,timer}, preserving the sticky
+# /var/lib/storageforge-sfnet/pq_required marker. Contains no apostrophes, as no change-plan text may.
+SFNET_ROAM_BASH = r"""
+t_sfnet_roam() { local state=${1:-present} interval=${2:-5min} scriptb64=${3:-} bin=${SFNET_PULL_BIN:-/usr/local/sbin/storageforge-sfnet-pull} udir=${SF_UNIT_DIR:-/etc/systemd/system} svc=storageforge-sfnet-pull.service tmr=storageforge-sfnet-pull.timer w
+  if [[ $state == absent ]]; then
+    if [[ ! -e $bin && ! -e $udir/$svc && ! -e $udir/$tmr ]]; then ok "no SFNet roaming pull timer is installed here"; return 0; fi
+    act "stop $tmr and remove $bin and its systemd units (sticky pq_required marker stays)" || return 0
+    if command -v systemctl >/dev/null; then
+      systemctl disable --now "$tmr" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$bin" "$udir/$svc" "$udir/$tmr"
+    if command -v systemctl >/dev/null; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    ok "removed SFNet roaming pull script and timer"
+    return 0
+  fi
+  if [[ -z $scriptb64 ]]; then conflict "there is no signed SFNet directory or mirror URL: sign the directory and set report_url or pass url"; return 0; fi
+  if [[ ! $interval =~ ^[1-9][0-9]{0,3}(s|min|h)$ ]]; then conflict "interval must be like 60s, 5min or 1h"; return 0; fi
+  command -v systemctl >/dev/null || { conflict "systemctl is not installed here: this step installs a systemd timer"; return 0; }
+  act "install $bin and enable $tmr (every $interval)" || return 0
+  w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 0; }
+  if ! printf "%s" "$scriptb64" | base64 -d >"$w/pull.sh"; then
+    rm -rf -- "$w"; conflict "the pull script did not decode"; return 0
+  fi
+  if ! bash -n "$w/pull.sh" >/dev/null 2>&1; then
+    rm -rf -- "$w"; conflict "the pull script failed bash syntax check"; return 0
+  fi
+  mkdir -p -- "$(dirname "$bin")" "$udir" || { rm -rf -- "$w"; conflict "could not create target directories"; return 0; }
+  if ! { cp -- "$w/pull.sh" "$bin.part" && chmod 0755 -- "$bin.part" && mv -f -- "$bin.part" "$bin"; }; then
+    rm -rf -- "$w" "$bin.part"; conflict "could not write $bin"; return 0
+  fi
+  rm -rf -- "$w"
+  cat >"$udir/$svc.part" <<EOF
+[Unit]
+Description=Pull signed StorageForge SFNet directory
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$bin
+EOF
+  cat >"$udir/$tmr.part" <<EOF
+[Unit]
+Description=Periodically pull signed StorageForge SFNet directory
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=$interval
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  mv -f -- "$udir/$svc.part" "$udir/$svc" && mv -f -- "$udir/$tmr.part" "$udir/$tmr" || { conflict "could not write systemd units in $udir"; return 0; }
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if ! systemctl enable --now "$tmr" >/dev/null 2>&1; then
+    conflict "could not enable $tmr"; return 0
+  fi
+  ok "installed $bin and enabled $tmr (every $interval)"
+}
+"""
+
+_ROAM_INTERVAL = re.compile(r'[1-9][0-9]{0,3}(s|min|h)')
+
+
+def _sfnet_roam_args(conn, t) -> list[str]:
+    """The pull script (base64) pinned with both signing halves and require_pq when the host's deploy runner verified ML-DSA-87."""
+    import base64
+    from . import alerts, sfnet, sfnetwork
+    p = t['params']
+    if p.get('state') == 'absent' or conn is None:
+        return ['']
+    rec = sfnetwork.cached_directory(conn)
+    if not rec or not rec.get('signer_public'):
+        return ['']
+    from .deploy import canonical
+    row = pqsign.pinned(conn, 'deploy', canonical(conn, str(t.get('host') or ''))) if rec.get('signer_mldsa87') and t.get('host') else None
+    require_pq = bool(row and row.get('mldsa_capable'))
+    try:
+        script = sfnet.directory_pull_script(
+            rec,
+            url=(p.get('url') or '').strip() or None,
+            base_url=alerts.settings(conn).get('report_url'),
+            require_pq=require_pq,
+        )
+    except (sfnet.NetworkError, ValueError):
+        return ['']
+    return [base64.b64encode(script.encode()).decode()]
+
+
+def _check_sfnet_roam(conn, c, h, p, say):
+    from . import alerts, sfnet, sfnetwork
+    if p.get('state') == 'absent':
+        say('note', 'stops storageforge-sfnet-pull.timer and removes /usr/local/sbin/storageforge-sfnet-pull and its systemd units (the sticky pq_required marker stays)')
+        return
+    interval = (p.get('interval') or '5min').strip()
+    if not _ROAM_INTERVAL.fullmatch(interval):
+        say('crit', 'interval must be like 60s, 5min or 1h')
+    url = (p.get('url') or '').strip()
+    if url and not sfnet.MIRROR_URL.fullmatch(url):
+        say('crit', 'a mirror is an http:// or https:// URL')
+    if not url and not (alerts.settings(conn).get('report_url') or '').strip():
+        say('crit', 'give a directory URL or set report_url in Settings')
+    rec = sfnetwork.cached_directory(conn)
+    if not rec:
+        say('crit', 'there is no signed SFNet directory yet: sign it on the StorageForge network page or with sfnet directory sign')
+        return
+    net = sfnetwork.load(conn)
+    if net:
+        mem = next((m for m in net.get('members') or [] if m.get('host') == h['name']), None)
+        if mem and mem.get('endpoint'):
+            say('warn', f'{h["name"]} has a fixed endpoint ({mem["endpoint"]}): sfnet-roam is meant for roaming members with no endpoint (reachable=False)')
+    say('note', f'installs /usr/local/sbin/storageforge-sfnet-pull and enables storageforge-sfnet-pull.timer (every {interval}), pinning the controller signing key and its ML-DSA-87 twin')
+
+
+def _ansible_sfnet_roam(t, conn=None):
+    head = ('APPLY=1; ok() { echo "ok: $*"; }; conflict() { echo "conflict: $*" >&2; exit 1; }; info() { echo "info: $*"; }; act() { echo "changed: $*"; }; '
+            'try() { "$@" || { conflict "failed: $*"; return 1; }; }\n')
+    words = changes.words_of(t['params'], ('state', 'interval')) + _sfnet_roam_args(conn, t)
+    return changes.shell_task(t, head + SFNET_ROAM_BASH + '\nt_sfnet_roam ' + ' '.join(shlex.quote(w) for w in words) + '\n')
+
+
+changes.register('sfnet-roam', {'group': 'Network', 'label': 'SFNet roaming pull timer', 'fields': [
+    F('state', 'choice', 'Install or remove', options=['present', 'absent'], default='present'),
+    F('interval', 'text', 'Pull interval', default='5min', placeholder='5min'),
+    F('url', 'text', 'Directory URL (optional, defaults to report_url/sfnet/directory.json)', placeholder='https://controller.example/sfnet/directory.json')],
+    'help': 'Installs /usr/local/sbin/storageforge-sfnet-pull and a systemd timer on roaming SFNet members (members with no endpoint / reachable=False).'},
+    ('state', 'interval'), lambda p: _when(p['state'], 'SFNet roaming pull timer'), _check_sfnet_roam, _ansible_sfnet_roam, args_of=_sfnet_roam_args)
+
+changes.EXTRA_BASH[:] = [BASH, SFNET_DIR_BASH, SFNET_ROAM_BASH]

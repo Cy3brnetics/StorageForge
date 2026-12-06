@@ -196,8 +196,9 @@ MANUAL = [
     ('deploy signing key', 'Every host set up for deploys pins the signing key (storageforge-signing) and its ML-DSA-87 twin '
                            '(storageforge-signing-mldsa87) as the only signers storageforge-run takes. To replace them, remove both keys under '
                            'Keys and Set up deploy access on each host again (Admin → Connections, or Deploy), which makes new ones and pins them.'),
-    ('Nebula CA keys', 'A Nebula CA key (nebula-ca-NAME) signs that network\'s certificates and cannot be changed under it: make a new CA (Keys → SSH '
-                       'certificates → Create Nebula CA, or vault nebula-ca), issue every host a certificate under it, and apply the nebula steps.'),
+    ('Nebula CA keys', 'A Nebula CA key (nebula-ca-NAME, and nebula-ca-NAME.next while rotating) signs that network\'s certificates. '
+                       'Rotate with overlap under Keys → SSH certificates → Nebula CAs → Rotate CA (or storageforge-index vault nebula-ca-rotate NAME): '
+                       'stage the new CA, apply the nebula plan step so hosts trust both CAs, re-issue host certificates, then promote to retire the old CA.'),
     ('enclave step-up records', 'After rotating the vault secret, re-enroll enclave step-up accounts (Keys → Key enclave or storageforge-index vault stepup-enroll).'),
 ]
 
@@ -213,7 +214,16 @@ def managed(conn, name: str) -> str | None:
         return 'SSH CA key'
     if name in (deploy.SIGNING_KEY, deploy.PQ_KEY):
         return 'deploy signing key'
-    if name in {overlaykeys.key_name(ca) for ca in (overlaykeys.cas(conn) or {})}:
+    nebula_keys = set()
+    for ca, rec in (overlaykeys.cas(conn) or {}).items():
+        nebula_keys.add(overlaykeys.key_name(ca))
+        nebula_keys.add(overlaykeys.next_key_name(ca))
+        if isinstance(rec, dict):
+            if rec.get('key'):
+                nebula_keys.add(rec['key'])
+            if isinstance(rec.get('next'), dict) and rec['next'].get('key'):
+                nebula_keys.add(rec['next']['key'])
+    if name in nebula_keys:
         return 'Nebula CA keys'
     return None
 

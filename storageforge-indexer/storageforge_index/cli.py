@@ -911,12 +911,202 @@ def cmd_config(args) -> int:
         conn.close()
 
 
+def _read_sig_file(path: str) -> str:
+    """Read a .sig file as raw bytes (latin-1), capped at pqsign.MAX_TEXT, with no stripping or line-end translation."""
+    from . import pqsign
+    p = Path(path).expanduser()
+    with open(p, 'rb') as f:
+        raw = f.read(pqsign.MAX_TEXT + 1)
+    if len(raw) > pqsign.MAX_TEXT:
+        raise ValueError(f'{p}: signature is larger than {pqsign.MAX_TEXT} bytes')
+    return raw.decode('latin-1')
+
+
+def cmd_toolbox(args) -> int:
+    """Toolbox catalog, custom entries, updates, host overrides, and staging."""
+    from . import toolbox
+    from .vault import actor_name
+    db, conn = open_db(args)
+    actor = actor_name()
+    try:
+        sub = args.toolbox_cmd
+        if sub == 'catalog':
+            rows = [toolbox.public(r) for r in toolbox.catalog(conn)]
+            if getattr(args, 'json', False):
+                print(json.dumps(rows, indent=2))
+            else:
+                for r in rows:
+                    print('\t'.join((r['id'], r.get('category') or '-', r.get('trust') or '-', str(r.get('revision') or 0), r.get('summary') or '')))
+            return 0
+        if sub == 'show':
+            row = toolbox.find(conn, args.tool)
+            if not row:
+                print(f'no such catalog entry: {args.tool}', file=sys.stderr)
+                return 1
+            out = toolbox.public(row, full=True)
+            if row['source'] == 'custom':
+                out['sign'] = toolbox.sign_command(args.tool)
+            if getattr(args, 'json', False):
+                print(json.dumps(out, indent=2))
+            else:
+                print(f'{out["id"]}  ({out["source"]}, {out["trust"]})  rev {out["revision"]}')
+                print(out.get('summary') or '')
+                if out.get('trust_why'):
+                    print(f'trust: {out["trust_why"]}')
+                if out.get('sign'):
+                    print(f'sign:  {out["sign"]}')
+            return 0
+        if sub == 'custom-add':
+            text = Path(args.file).expanduser().read_text(encoding='utf-8')
+            sig = _read_sig_file(args.signature) if args.signature else None
+            got = toolbox.save_custom(conn, text, sig, actor)
+            print(f'{got["id"]}: {got["state"]} ({got["sha256"][:16]}) — {got["why"]}')
+            return 0
+        if sub == 'sign':
+            sig = _read_sig_file(args.sigfile)
+            got = toolbox.sign_custom(conn, args.tool, sig)
+            print(f'{got["id"]}: {got["state"]} — {got["why"]}')
+            return 0
+        if sub == 'catalog-update':
+            d = Path(args.dir).expanduser()
+            if not d.is_dir():
+                print(f'not a directory: {d}', file=sys.stderr)
+                return 1
+            man_path = d / 'catalog.json' if (d / 'catalog.json').is_file() else d / 'manifest.json'
+            sig_path = Path(str(man_path) + '.sig')
+            if not man_path.is_file() or not sig_path.is_file():
+                print(f'{d}: expected catalog.json (or manifest.json) and its .sig file', file=sys.stderr)
+                return 1
+            manifest = man_path.read_text(encoding='utf-8')
+            sig = _read_sig_file(str(sig_path))
+            texts: dict[str, str] = {}
+            entries_dir = d / 'entries' if (d / 'entries').is_dir() else d
+            for p in sorted(entries_dir.iterdir()):
+                if p.is_file() and p.suffix in ('.yaml', '.yml'):
+                    texts[p.stem] = p.read_text(encoding='utf-8')
+            got = toolbox.take_update(conn, manifest, sig, texts, actor)
+            print(f'installed catalog update serial {got["serial"]} ({len(got["entries"])} entries)')
+            return 0
+        if sub == 'override':
+            ov_cmd = args.override_cmd
+            host = toolbox.host_name(conn, args.host)
+            if ov_cmd == 'get':
+                row = toolbox.override_row(conn, host, args.tool)
+                if not row:
+                    print(f'no override for {args.tool} on {host}')
+                else:
+                    sys.stdout.write(row['text'])
+                return 0
+            if ov_cmd == 'set':
+                if not toolbox.find(conn, args.tool):
+                    print(f'no such catalog entry: {args.tool}', file=sys.stderr)
+                    return 1
+                if not args.clear and not args.file:
+                    raise ValueError('give an override YAML file or --clear')
+                text = '' if args.clear else Path(args.file).expanduser().read_text(encoding='utf-8')
+                got = toolbox.set_override(conn, host, args.tool, text, actor)
+                print(f'cleared override for {args.tool} on {host}' if got is None else f'saved override for {args.tool} on {host} ({got["sha256"][:16]})')
+                return 0
+            return 2
+        if sub == 'updates':
+            rows = toolbox.updates(conn)
+            if getattr(args, 'json', False):
+                print(json.dumps(rows, indent=2))
+            else:
+                for u in rows:
+                    print('\t'.join((u['host'], u['tool'], u['state'], u.get('why') or '')))
+            return 0
+        if sub == 'stage':
+            if args.action == 'remove':
+                got = toolbox.stage_remove(conn, args.host, args.tool, actor, with_data=bool(args.with_data))
+                print(f'staged removal of {args.tool} on {got["host"]} as change plan #{got["plan_id"]}')
+                return 0
+            inputs = {}
+            for item in args.input or []:
+                if '=' not in item:
+                    raise ValueError(f'--input expects KEY=VALUE, got {item!r}')
+                k, v = item.split('=', 1)
+                inputs[k.strip()] = v
+            got = toolbox.stage(conn, args.host, args.tool, actor, method=args.method, inputs=inputs,
+                                exposure=args.exposure, bind=args.bind, allow_from=args.allow_from,
+                                accept_unsigned=bool(args.accept_unsigned))
+            print(f'staged {args.tool} ({got["method"]}) on {got["host"]} as change plan #{got["plan_id"]}')
+            return 0
+        return 2
+    except (LookupError, toolbox.CatalogError, ValueError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
 def cmd_sfnet(args) -> int:
-    """StorageForge's own network: what the readings confirm, and the link program for a controller that is to be a member."""
-    from . import sfcontroller, sfnetwork
+    """StorageForge's own network: what the readings confirm, the signed directory, and the link program for a controller that is to be a member."""
+    from . import alerts, deploy, pqsign, sfcontroller, sfnet, sfnetwork
+    from .vault import actor_name
     if args.sfnet_cmd == 'link':
         sys.stdout.write(sfcontroller.LINK)          # no secret in it: the key is made where it runs
         return 0
+    if args.sfnet_cmd == 'directory':
+        dcmd = getattr(args, 'dir_cmd', 'show') or 'show'
+        if dcmd == 'sign':
+            ttl = max(sfnetwork.TTL[0], min(sfnetwork.TTL[1], int((args.hours or 24) * 3600)))
+            db, conn, v = _vault(args)
+            try:
+                with v:
+                    signer = deploy._signer(v)
+                    pub = v.public_key(deploy.SIGNING_KEY)
+                    pq_pub = deploy.ensure_pq_key(v)
+                    rec = sfnetwork.sign_directory(
+                        conn, signer, pub,
+                        pq=pqsign.twin_signer(v, deploy.SIGNING_KEY), pq_public=pq_pub,
+                        ttl=ttl, actor=actor_name(), public=bool(args.public),
+                    )
+                    _audit(db, conn, v, 'sfnet.directory.sign', 'ok', host=str(rec['directory']['seq']),
+                           expires=rec['directory']['expires'], public=rec['public'])
+                print(f'signed SFNet directory seq {rec["directory"]["seq"]} (expires {time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(rec["directory"]["expires"]))}, public={rec["public"]})')
+                return 0
+            except (deploy.DeployError, sfnet.NetworkError, ValueError) as exc:
+                print(f'error: {exc}', file=sys.stderr)
+                return 1
+            finally:
+                conn.close()
+        db, conn = open_db(args)
+        try:
+            cached = sfnetwork.cached_directory(conn)
+            if dcmd == 'show':
+                if getattr(args, 'json', False):
+                    if cached:
+                        print(json.dumps(cached, indent=2))
+                    else:
+                        net = sfnetwork.load(conn)
+                        print(json.dumps({'directory': sfnet.directory_payload(net) if net else None, 'signed': False}, indent=2))
+                    return 0
+                if not cached:
+                    print('no signed SFNet directory yet')
+                    return 0
+                d = cached['directory']
+                dual = 'Ed25519+ML-DSA-87' if cached.get('signer_mldsa87') and pqsign.BEGIN in str(cached.get('signature') or '') else 'Ed25519'
+                print(f'seq {d["seq"]}  {d["range"]}  UDP {d["port"]}  {d["topology"]}  {dual}  public={cached.get("public")}  expires {time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(d["expires"]))}')
+                for p in d.get('peers') or []:
+                    print('\t'.join((p['host'], p['address'], p.get('endpoint') or 'roaming', (p.get('public_key') or '-')[:12])))
+                return 0
+            if dcmd == 'script':
+                script = sfnet.directory_pull_script(
+                    cached,
+                    url=args.url,
+                    mirrors=args.mirror,
+                    base_url=alerts.settings(conn).get('report_url'),
+                    require_pq=bool(args.require_pq),
+                )
+                sys.stdout.write(script)
+                return 0
+            return 2
+        except (sfnet.NetworkError, ValueError) as exc:
+            print(f'error: {exc}', file=sys.stderr)
+            return 1
+        finally:
+            conn.close()
     db, conn = open_db(args)
     try:
         st = sfnetwork.status(conn)
@@ -1972,7 +2162,7 @@ def cmd_vault(args) -> int:
             return _device_credential(db, conn, v, args)
         if a in ('secret-generate', 'secret-list', 'secret-rotate', 'secret-remove'):
             return _secret_store(db, conn, v, args)
-        if a in ('nebula-ca', 'nebula-issue', 'nebula-revoke', 'nebula-list', 'headscale-key'):
+        if a in ('nebula-ca', 'nebula-ca-rotate', 'nebula-ca-delete', 'nebula-issue', 'nebula-revoke', 'nebula-list', 'headscale-key'):
             from . import overlaykeys
             return overlaykeys.command(db, conn, v, args, lambda action, outcome, host, **detail: _audit(db, conn, v, action, outcome, host=host, **detail))
         if a in ('add', 'generate'):
@@ -2922,10 +3112,62 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument('--yes', action='store_true', help='really replace it')
     rs.set_defaults(fn=cmd_restore)
 
-    sn = sub.add_parser('sfnet', help="StorageForge's own encrypted network: its members, and the link program of the controller")
+    tb = sub.add_parser('toolbox', help='Toolbox catalog, custom entries, release updates, host overrides and staging')
+    tbs = tb.add_subparsers(dest='toolbox_cmd')
+    x = tbs.add_parser('catalog', help='list catalog entries (official and custom)')
+    x.add_argument('--json', action='store_true')
+    x = tbs.add_parser('show', help='show one catalog entry')
+    x.add_argument('tool')
+    x.add_argument('--json', action='store_true')
+    x = tbs.add_parser('custom-add', help='save a custom catalog entry YAML (with optional operator .sig file)')
+    x.add_argument('file', help='path to the entry YAML file')
+    x.add_argument('--signature', help='path to the operator .sig file (read as exact bytes)')
+    x = tbs.add_parser('sign', help='attach an operator signature (.sig) to an existing custom entry')
+    x.add_argument('tool')
+    x.add_argument('sigfile', help='path to the operator .sig file (read as exact bytes)')
+    x = tbs.add_parser('catalog-update', help='verify and install a signed official catalog update from a directory')
+    x.add_argument('dir', help='directory holding catalog.json, catalog.json.sig and entry .yaml files')
+    ov = tbs.add_parser('override', help='read or set a per-host tool override')
+    ovs = ov.add_subparsers(dest='override_cmd', required=True)
+    x = ovs.add_parser('get', help='print the override YAML for a host and tool')
+    x.add_argument('host')
+    x.add_argument('tool')
+    x = ovs.add_parser('set', help='set (or --clear) the override YAML for a host and tool')
+    x.add_argument('host')
+    x.add_argument('tool')
+    x.add_argument('file', nargs='?', help='path to the override YAML file')
+    x.add_argument('--clear', action='store_true', help='remove the override')
+    x = tbs.add_parser('updates', help='list staged tools with available catalog updates')
+    x.add_argument('--json', action='store_true')
+    x = tbs.add_parser('stage', help='save a change plan to install or remove a tool on a host')
+    x.add_argument('host')
+    x.add_argument('tool')
+    x.add_argument('action', nargs='?', choices=('install', 'remove'), default='install')
+    x.add_argument('--method', help='preferred install method')
+    x.add_argument('--exposure', choices=('loopback', 'management', 'any'))
+    x.add_argument('--bind', help='address to bind to when exposure is management')
+    x.add_argument('--allow-from', help='CIDRs/addresses allowed to reach it')
+    x.add_argument('--input', action='append', default=[], metavar='KEY=VALUE', help='tool input value, repeat for more')
+    x.add_argument('--accept-unsigned', action='store_true', help='accept an unsigned custom entry for this host')
+    x.add_argument('--with-data', action='store_true', help='for remove: also remove data directories')
+    tb.set_defaults(fn=cmd_toolbox, toolbox_cmd='catalog')
+
+    sn = sub.add_parser('sfnet', help="StorageForge's own encrypted network: its members, signed directory, and the link program of the controller")
     sns = sn.add_subparsers(dest='sfnet_cmd')
     sns.add_parser('status', help='the members and what the readings confirm (the default); exit 1 if a member shows a key that is not on record')
     sns.add_parser('link', help='print the link program, which makes the interface of a controller that is not in Docker (docs/infrastructure-map.md)')
+    snd = sns.add_parser('directory', help='sign, inspect, or print the roaming pull script for the SFNet directory')
+    snds = snd.add_subparsers(dest='dir_cmd')
+    x = snds.add_parser('sign', help='sign the SFNet directory with the deploy signing key and its ML-DSA-87 twin')
+    x.add_argument('--hours', type=float, default=24.0, help='validity in hours (1 to 720, default 24)')
+    x.add_argument('--public', action='store_true', help='publish the signed directory at /sfnet/directory.json')
+    x = snds.add_parser('show', help='show the cached signed SFNet directory (the default)')
+    x.add_argument('--json', action='store_true')
+    x = snds.add_parser('script', help='print the dual-pinned roaming-peer pull script')
+    x.add_argument('--url', help='primary directory mirror URL (defaults to report_url/sfnet/directory.json)')
+    x.add_argument('--mirror', action='append', default=[], help='additional mirror URL, repeat for more')
+    x.add_argument('--require-pq', action='store_true', help='require ML-DSA-87 verification from the first run')
+    snd.set_defaults(dir_cmd='show')
     sn.set_defaults(fn=cmd_sfnet, sfnet_cmd='status')
 
     st = sub.add_parser('site', help='which client this database belongs to')
@@ -3192,6 +3434,18 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('name')
     x.add_argument('--days', type=int, default=730, help='how long the CA lasts (default 730). Every host certificate ends with it')
     x.add_argument('--networks', help='the only ranges its host certificates may take an address from, separated by commas, such as 10.9.0.0/24')
+    x.add_argument('--groups', help='the only groups its host certificates may carry, separated by commas, such as servers,storage')
+    x.add_argument('--unsafe', help='the only networks behind a host (unsafe_networks) its host certificates may carry, separated by commas')
+    x = vs.add_parser('nebula-ca-rotate', help='rotate a Nebula CA with an overlap: stage a new CA alongside the old one, --promote after re-issuing host certs, or --cancel')
+    x.add_argument('name')
+    x.add_argument('--days', type=int, default=730, help='how long the staged CA lasts (default 730)')
+    g = x.add_mutually_exclusive_group()
+    g.add_argument('--promote', action='store_true', help='promote the staged CA to active and retire the old CA key')
+    g.add_argument('--cancel', action='store_true', help='cancel the staged rotation and remove the staged CA key')
+    x.add_argument('--force', action='store_true', help='promote or cancel even while active host certificates still reference the other CA')
+    x = vs.add_parser('nebula-ca-delete', help='delete a Nebula CA and remove its vault key(s); refuses while change plans or active host certs use it unless --force')
+    x.add_argument('name')
+    x.add_argument('--force', action='store_true', help='delete even if change plans or active host certificates still reference this CA')
     x = vs.add_parser('nebula-issue', help='a Nebula host certificate: the host makes its own key in /etc/nebula, the CA signs in the vault, and the certificate is written back over SSH')
     x.add_argument('ca')
     x.add_argument('--host', required=True)

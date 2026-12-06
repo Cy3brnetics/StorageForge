@@ -265,9 +265,10 @@ def ed25519_public(line: str) -> bytes:
     return blob[19:]
 
 
-def ca_certificate(name: str, public: bytes, sign, *, seconds: int, networks: list[str] | None = None, groups: list[str] | None = None, now: float | None = None) -> str:
-    """The CA's own certificate, signed by itself through sign(data). public is the CA key's 32 bytes. networks, when given, are
-    the only ranges a host certificate of this CA may take its address from."""
+def ca_certificate(name: str, public: bytes, sign, *, seconds: int, networks: list[str] | None = None, groups: list[str] | None = None,
+                   unsafe_networks: list[str] | None = None, now: float | None = None) -> str:
+    """The CA's own certificate, signed by itself through sign(data). public is the CA key's 32 bytes. networks, groups and
+    unsafe_networks, when given, are the only ranges and groups a host certificate of this CA may carry."""
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise CertificateError('a CA needs a name of letters, digits, . _ and -')
     if not isinstance(public, (bytes, bytearray)) or len(public) != 32:
@@ -275,7 +276,8 @@ def ca_certificate(name: str, public: bytes, sign, *, seconds: int, networks: li
     if not isinstance(seconds, int) or isinstance(seconds, bool) or not 3600 <= seconds <= MAX_CA_SECONDS:
         raise CertificateError('a CA lasts between an hour and ten years')
     start = int(now if now is not None else time.time())
-    return _signed(_details(name, _networks(networks, 'the CA networks'), [], _groups(groups), start - BACKDATE, start + seconds, bytes(public), True, b''), sign)
+    return _signed(_details(name, _networks(networks, 'the CA networks'), _networks(unsafe_networks, 'the CA unsafe networks'),
+                            _groups(groups), start - BACKDATE, start + seconds, bytes(public), True, b''), sign)
 
 
 def public_key(pem: str) -> bytes:

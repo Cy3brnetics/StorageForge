@@ -133,24 +133,33 @@ async function loadSshCa({ issued = null } = {}) {
 async function nebulaCaSection(manage) {
   const wrap = document.createElement('section');
   wrap.className = 'stack';
-  wrap.append(text('h4', 'Nebula Certificate Authorities'));
+  wrap.append(
+    text('h4', 'Nebula Certificate Authorities'),
+    text('p', 'Nebula uses Ed25519/X25519 certificates and has no post-quantum handshake yet; it is listed as a classical exception in the crypto inventory.', 'muted small'),
+  );
   let data;
   try { data = await getJSON('/api/keys/nebula'); } catch (err) { wrap.append(text('p', err.message, 'muted small')); return wrap; }
   const cas = data.cas || [];
+  const canIssueHost = manage && can('deploy.apply') && can('hosts.view');
   if (manage) {
     wrap.append(button('Create Nebula CA…', () => caDo(async () => {
       const f = await formDialog({
         title: 'Create Nebula CA',
-        body: 'Generates an Ed25519 CA key in the vault and signs a self-signed Nebula v1 CA certificate.',
+        body: 'Generates an Ed25519 CA key in the vault and signs a self-signed Nebula v1 CA certificate. Nebula has no post-quantum handshake and is listed as a classical exception in the crypto inventory.',
         fields: [
           { name: 'name', label: 'CA name', required: true, placeholder: 'home' },
           { name: 'networks', label: 'Allowed CIDR(s) (comma-separated, optional)', placeholder: '10.9.0.0/24' },
+          { name: 'groups', label: 'Allowed groups (comma-separated, optional)', placeholder: 'servers,storage' },
+          { name: 'unsafe_networks', label: 'Allowed unsafe networks / behind CIDRs (comma-separated, optional)', placeholder: '192.168.10.0/24' },
           { name: 'days', label: 'Validity in days (1–3660)', value: '730', inputmode: 'numeric' },
         ],
         confirm: 'Create CA',
       });
       if (!f) return;
-      const r = await (await postJSON('/api/keys/nebula', { name: f.name.trim(), networks: f.networks.trim(), days: Number(f.days) || 730 })).json();
+      const r = await (await postJSON('/api/keys/nebula', {
+        name: f.name.trim(), networks: f.networks.trim(), groups: f.groups.trim(),
+        unsafe_networks: f.unsafe_networks.trim(), days: Number(f.days) || 730,
+      })).json();
       caMsg(`Created Nebula CA ${r.name} (${r.fingerprint.slice(0, 12)}…).`, true);
       await Promise.all([loadKeys(), loadSshCa()]);
     }), 'btn sm'));
@@ -165,10 +174,12 @@ async function nebulaCaSection(manage) {
     const li = document.createElement('li');
     li.className = 'stack';
     const nets = (ca.networks || []).length ? ` · nets ${(ca.networks || []).join(', ')}` : '';
+    const grps = (ca.groups || []).length ? ` · groups ${(ca.groups || []).join(', ')}` : '';
+    const unsafe = (ca.unsafe_networks || []).length ? ` · unsafe ${(ca.unsafe_networks || []).join(', ')}` : '';
     const exp = ca.not_after ? ` · expires ${fmtTime(ca.not_after)}` : '';
     const hdr = document.createElement('div');
     hdr.className = 'row wrap';
-    hdr.append(text('b', ca.name), text('span', `${(ca.fingerprint || '').slice(0, 16)}…${nets}${exp} · ${(ca.blocklist || []).length} revoked`, 'm'));
+    hdr.append(text('b', ca.name), text('span', `${(ca.fingerprint || '').slice(0, 16)}…${nets}${grps}${unsafe}${exp} · ${(ca.blocklist || []).length} revoked`, 'm'));
     if (manage) {
       hdr.append(button('Sign host key…', () => caDo(async () => {
         const f = await formDialog({
@@ -178,6 +189,7 @@ async function nebulaCaSection(manage) {
             { name: 'name', label: 'Host cert name', required: true, placeholder: 'nas' },
             { name: 'address', label: 'Overlay IP/CIDR', required: true, placeholder: '10.9.0.5/24' },
             { name: 'groups', label: 'Groups (comma-separated, optional)', placeholder: 'servers,storage' },
+            { name: 'behind', label: 'Networks behind this host (comma-separated CIDRs, optional)', placeholder: '192.168.10.0/24' },
             { name: 'days', label: 'Validity in days (optional)' },
             { name: 'public_key', label: 'NEBULA X25519 PUBLIC KEY PEM', required: true, multiline: true },
           ],
@@ -185,15 +197,96 @@ async function nebulaCaSection(manage) {
         });
         if (!f) return;
         const r = await (await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/issue`, {
-          name: f.name.trim(), address: f.address.trim(), groups: f.groups.trim(),
+          name: f.name.trim(), address: f.address.trim(), groups: f.groups.trim(), behind: f.behind.trim(),
           ...(f.days ? { days: Number(f.days) } : {}), public_key: f.public_key.trim(),
         })).json();
         caMsg(`Issued Nebula host certificate for ${r.name} (${r.address}).`, true);
         await noticeDialog({ title: `Nebula certificate for ${r.name}`, body: r.certificate });
         await loadSshCa();
       }), 'btn ghost sm'));
+      if (canIssueHost) {
+        hdr.append(button('Issue to host…', () => caDo(async () => {
+          const f = await formDialog({
+            title: `Issue to a host over SSH (${ca.name})`,
+            body: 'Generates the host X25519 key pair on a deploy-ready host via a signed run, signs the certificate in the vault, and writes ca.crt and host.crt back. The private key never leaves the host.',
+            fields: [
+              { name: 'host', label: 'Host name', required: true, placeholder: 'nas' },
+              { name: 'address', label: 'Overlay IP/CIDR', required: true, placeholder: '10.9.0.5/24' },
+              { name: 'name', label: 'Cert name (optional, defaults to host short name)', placeholder: 'nas' },
+              { name: 'groups', label: 'Groups (comma-separated, optional)', placeholder: 'servers,storage' },
+              { name: 'behind', label: 'Networks behind this host (comma-separated CIDRs, optional)', placeholder: '192.168.10.0/24' },
+              { name: 'days', label: 'Validity in days (optional)' },
+            ],
+            confirm: 'Issue to host',
+          });
+          if (!f) return;
+          const r = await (await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/issue-to-host`, {
+            host: f.host.trim(), address: f.address.trim(), name: f.name.trim(),
+            groups: f.groups.trim(), behind: f.behind.trim(),
+            ...(f.days ? { days: Number(f.days) } : {}),
+          })).json();
+          caMsg(`Issued Nebula certificate for ${r.name} (${r.address}) on ${r.host}.`, true);
+          await loadSshCa();
+        }), 'btn ghost sm'));
+      }
+      if (!ca.next) {
+        hdr.append(button('Rotate CA…', () => caDo(async () => {
+          const f = await formDialog({
+            title: `Stage rotation for Nebula CA ${ca.name}`,
+            body: 'Overlap rotation: (1) stage a new CA alongside the current one so ca.crt trusts both, (2) apply the nebula plan step and re-issue host certificates, (3) promote the new CA to retire the old one. A rotated Nebula CA still uses Ed25519/X25519: Nebula has no post-quantum handshake and is listed as a classical exception in the crypto inventory.',
+            fields: [
+              { name: 'days', label: 'Validity in days (1–3660)', value: '730', inputmode: 'numeric' },
+            ],
+            confirm: 'Stage new CA',
+          });
+          if (!f) return;
+          const r = await (await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/rotate`, {
+            action: 'stage', days: Number(f.days) || 730,
+          })).json();
+          caMsg(`Staged new CA for ${ca.name} (${r.fingerprint.slice(0, 12)}…). Apply the nebula plan step, re-issue host certificates, then promote.`, true);
+          await Promise.all([loadKeys(), loadSshCa()]);
+        }), 'btn ghost sm'));
+      } else {
+        hdr.append(
+          button('Promote new CA', () => caDo(async () => {
+            if (!(await confirmDialog({
+              title: `Promote staged Nebula CA for ${ca.name}?`,
+              body: 'Makes the staged CA active and removes the old CA key from the vault. Refuses if active host certificates are still signed by the old CA. Nebula still uses Ed25519/X25519 (classical exception in the crypto inventory).',
+              confirm: 'Promote',
+            }))) return;
+            const r = await (await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/rotate`, { action: 'promote' })).json();
+            caMsg(`Promoted ${r.fingerprint.slice(0, 12)}… for ${ca.name} and retired ${r.retired_key}. Apply the nebula plan step again to drop the old CA.`, true);
+            await Promise.all([loadKeys(), loadSshCa()]);
+          }), 'btn sm'),
+          button('Cancel rotation', () => caDo(async () => {
+            if (!(await confirmDialog({
+              title: `Cancel staged rotation for ${ca.name}?`,
+              body: 'Removes the staged CA key from the vault and returns to the current CA. Refuses if active host certificates were already signed by the staged CA.',
+              confirm: 'Cancel rotation',
+              danger: true,
+            }))) return;
+            await postJSON(`/api/keys/nebula/${encodeURIComponent(ca.name)}/rotate`, { action: 'cancel' });
+            caMsg(`Cancelled staged rotation for ${ca.name}.`, true);
+            await Promise.all([loadKeys(), loadSshCa()]);
+          }), 'btn ghost sm danger'),
+        );
+      }
+      hdr.append(button('Delete CA', () => caDo(async () => {
+        if (!(await confirmDialog({
+          title: `Delete Nebula CA ${ca.name}?`,
+          body: 'Deletes the CA record and removes its key(s) from the vault. Refuses while saved change plans or active host certificates still use this CA.',
+          confirm: 'Delete CA',
+          danger: true,
+        }))) return;
+        await api(`/api/keys/nebula/${encodeURIComponent(ca.name)}`, jsonOpts('DELETE', {}));
+        caMsg(`Deleted Nebula CA ${ca.name}.`, true);
+        await Promise.all([loadKeys(), loadSshCa()]);
+      }), 'btn ghost sm danger'));
     }
     li.append(hdr);
+    if (ca.next) {
+      li.append(text('p', `Rotation staged: incoming CA ${(ca.next.fingerprint || '').slice(0, 16)}… · ends ${fmtTime(ca.next.not_after)} — apply the nebula plan step so hosts trust both CAs, re-issue host certs, then Promote.`, 'muted small'));
+    }
     const issued = ca.issued || [];
     if (issued.length) {
       const ul = document.createElement('ul');
@@ -201,8 +294,9 @@ async function nebulaCaSection(manage) {
       for (const c of issued) {
         const cli = document.createElement('li');
         const st = c.revoked ? 'revoked' : c.superseded ? 'replaced by a newer one' : c.not_after && c.not_after * 1000 < Date.now() ? 'expired' : 'active';
+        const bhd = c.behind && c.behind.length ? ` · behind ${c.behind.join(', ')}` : '';
         cli.append(text('span', `${c.name} (${c.address})`),
-          text('span', ` · ${st}${c.groups && c.groups.length ? ` · ${c.groups.join(', ')}` : ''}${c.not_after ? ` · ends ${fmtTime(c.not_after)}` : ''}`, 'm'));
+          text('span', ` · ${st}${c.groups && c.groups.length ? ` · ${c.groups.join(', ')}` : ''}${bhd}${c.not_after ? ` · ends ${fmtTime(c.not_after)}` : ''}`, 'm'));
         if (manage && !c.revoked) {
           cli.append(button('Revoke', () => caDo(async () => {
             if (!(await confirmDialog({ title: `Revoke Nebula certificate ${c.name}?`, body: 'Adds its fingerprint to the CA blocklist.', confirm: 'Revoke', danger: true }))) return;

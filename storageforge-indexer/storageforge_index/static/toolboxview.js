@@ -5,7 +5,7 @@
    save a change plan and run nothing: the plan is deployed from Changes, report first. A custom entry is signed on the operator's machine
    with the command shown; this page only sends the signature to be checked. A cancelled dialog changes nothing and redraws nothing. */
 
-const TB = { tool: null, cat: null, inst: null, may: false };
+const TB = { tool: null, cat: null, inst: null, may: false, tiles: {} };
 const TB_HEALTH = { ok: '✓ running', down: '✕ down', warn: '! needs a look', missing: '✕ not found', staged: '… staged, not deployed yet', unavailable: '! status unavailable', unknown: '? unknown' };
 const TB_TRUST = { 'release-signed': '✓ signed by the release key', packaged: 'packaged with this version, not release-signed yet', 'operator-signed': '✓ signed by an operator key',
   unsigned: '! not signed', refused: '✕ refused' };
@@ -111,6 +111,110 @@ function tbOpen(tool, host) {
 
 function tbField(label, input, hint) { return sfNode('label', { class: 'sf-field' }, sfNode('span', {}, label), input, hint ? sfNode('small', {}, hint) : null); }
 
+function tbModal(title, bodyNodes, confirmLabel, onConfirm) {
+  return new Promise((resolve) => {
+    const dlg = sfNode('dialog', { class: 'sf-dialog' });
+    const err = sfNode('p', { class: 'st-failed', hidden: true });
+    const cancel = button('Cancel', () => { dlg.close(); resolve(null); }, 'btn ghost');
+    const ok = button(confirmLabel, async () => {
+      err.hidden = true;
+      ok.disabled = true;
+      try {
+        const res = await onConfirm();
+        if (res === false) { ok.disabled = false; return; }
+        dlg.close();
+        resolve(res);
+      } catch (e) {
+        err.textContent = e.message || String(e);
+        err.hidden = false;
+        ok.disabled = false;
+      }
+    }, 'btn pri');
+    dlg.append(sfNode('h3', {}, title), ...bodyNodes, err, sfNode('div', { class: 'row end' }, cancel, ok));
+    dlg.addEventListener('cancel', () => resolve(null));
+    dlg.addEventListener('close', () => dlg.remove());
+    document.body.append(dlg);
+    dlg.showModal();
+  });
+}
+
+async function tbSignCustomDialog(id, signCmd) {
+  let cmd = signCmd;
+  if (!cmd) {
+    const entry = await getJSON(`/api/toolbox/catalog/${encodeURIComponent(id)}`);
+    cmd = entry.sign || '';
+  }
+  // Never trim the signature textarea: the controller verifies the exact bytes ssh-keygen wrote.
+  const area = sfNode('textarea', { id: 'tbsignsig', rows: 8, spellcheck: false, placeholder: '-----BEGIN SSH SIGNATURE-----' });
+  const got = await tbModal(`Add signature for ${id}`, [
+    sfNode('p', { class: 'muted' }, 'Sign the saved YAML on your own machine with your operator SSH key and paste the .sig text unchanged below:'),
+    cmd ? sfNode('p', {}, sfNode('code', {}, cmd)) : null,
+    tbField('Signature (.sig)', area),
+  ].filter(Boolean), 'Verify and save signature', async () => {
+    const res = await (await postJSON('/api/toolbox/catalog/sign', { id, signature: area.value })).json();
+    return res;
+  });
+  if (!got) return;
+  tbMsg(`Signed ${got.id}: ${got.why}.`, true);
+  loadToolbox();
+}
+
+async function tbCatalogUpdateDialog() {
+  const manIn = sfNode('input', { id: 'tbupdman', type: 'file', accept: '.json,application/json' });
+  const sigIn = sfNode('input', { id: 'tbupdsig', type: 'file', accept: '.sig,text/plain' });
+  const entIn = sfNode('input', { id: 'tbupdent', type: 'file', multiple: true, accept: '.yaml,.yml,.json' });
+  const got = await tbModal('Install catalog update', [
+    sfNode('p', { class: 'muted' }, 'Select the catalog manifest (catalog.json), its dual signature (catalog.json.sig, unchanged), and the entry YAML files (or a single entries JSON map).'),
+    sfNode('p', { class: 'muted small' }, 'Release signing commands (in order): ',
+      sfNode('code', {}, 'ssh-keygen -Y sign -f release -n storageforge-catalog catalog.json'), ' then ',
+      sfNode('code', {}, 'python -m storageforge_index.pqsign sign --key release.mldsa87 --namespace storageforge-catalog catalog.json >> catalog.json.sig')),
+    tbField('Manifest (catalog.json)', manIn),
+    tbField('Signature (catalog.json.sig)', sigIn),
+    tbField('Entries (.yaml files or entries .json)', entIn),
+  ], 'Verify and install update', async () => {
+    if (!manIn.files || !manIn.files[0]) throw new Error('Choose a manifest file (catalog.json).');
+    if (!sigIn.files || !sigIn.files[0]) throw new Error('Choose a signature file (catalog.json.sig).');
+    if (!entIn.files || !entIn.files.length) throw new Error('Choose the entry YAML files (or an entries JSON file).');
+    const manifest = await manIn.files[0].text();
+    const signature = await sigIn.files[0].text();
+    let entries = {};
+    if (entIn.files.length === 1 && entIn.files[0].name.endsWith('.json')) {
+      const parsed = JSON.parse(await entIn.files[0].text());
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Entries JSON must be an object mapping tool id to YAML text.');
+      entries = parsed;
+    } else {
+      for (const f of entIn.files) {
+        const tid = f.name.replace(/\.(yaml|yml)$/i, '');
+        entries[tid] = await f.text();
+      }
+    }
+    return await (await postJSON('/api/toolbox/catalog/update', { manifest, signature, entries })).json();
+  });
+  if (!got) return;
+  tbMsg(`Installed catalog update serial ${got.serial} (${(got.entries || []).length} entries).`, true);
+  loadToolbox();
+}
+
+async function tbAddDashTile(toolId, toolName) {
+  const kind = `tool:${toolId}`;
+  const { dashboards } = await getJSON('/api/security/dash');
+  let target = (dashboards || [])[0] || { name: 'My dashboard', layout: [] };
+  if ((dashboards || []).length > 1) {
+    const names = dashboards.map((d) => d.name);
+    const f = await formDialog({
+      title: `Add ${toolName} tile to Security dashboard`,
+      body: `Available dashboards: ${names.join(', ')}.`,
+      fields: [{ name: 'name', label: 'Dashboard name', value: target.name, required: true }],
+      confirm: 'Add tile',
+    });
+    if (!f) return;
+    target = dashboards.find((d) => d.name === f.name) || { name: f.name, layout: [] };
+  }
+  const layout = [...(target.layout || []), { kind, w: 1, h: 1 }];
+  await postJSON('/api/security/dash', { name: target.name, layout });
+  tbMsg(`Added ${toolName} tile (${kind}) to security dashboard "${target.name}".`, true);
+}
+
 function tbInstallForm(e, host) {
   const method = sfNode('select', { id: 'tbmethod' }, sfNode('option', { value: '' }, 'the safest this host can take'),
     e.methods.map((m) => sfNode('option', { value: m }, (e.method_labels || {})[m] || m)));
@@ -152,7 +256,14 @@ async function tbToolView(id) {
   const box = sfNode('section', { id: 'tbtool', class: 'card stack', 'aria-labelledby': 'tbtooltitle' });
   let e;
   try { e = await getJSON(`/api/toolbox/catalog/${encodeURIComponent(id)}`); } catch (err) { box.append(sfNode('p', { class: 'st-failed' }, err.message)); return box; }
-  box.append(sfNode('div', { class: 'row' }, sfNode('h3', { id: 'tbtooltitle' }, e.name), button('Back to the catalog', () => { TB.tool = null; routeSync(); loadToolbox(); }, 'btn ghost sm')),
+  const headBtns = [button('Back to the catalog', () => { TB.tool = null; routeSync(); loadToolbox(); }, 'btn ghost sm')];
+  if (TB.may && e.source === 'custom' && e.trust === 'unsigned') {
+    headBtns.push(button('Add signature…', () => tbDo(() => tbSignCustomDialog(e.id, e.sign)), 'btn sm'));
+  }
+  if ((typeof can !== 'function' || can('security.manage')) && TB.tiles && TB.tiles[`tool:${e.id}`]) {
+    headBtns.push(button('Add to security dashboard', () => tbDo(() => tbAddDashTile(e.id, e.name)), 'btn ghost sm'));
+  }
+  box.append(sfNode('div', { class: 'row wrap' }, sfNode('h3', { id: 'tbtooltitle' }, e.name), ...headBtns),
     sfNode('p', {}, e.summary),
     sfNode('p', { class: 'muted' }, `${e.category} · entry revision ${e.revision}${e.app_version ? ` · ${e.app_version}` : ''} · `, sfNode('span', { class: tbLevel(e.trust === 'refused' ? 'crit' : e.trust === 'unsigned' ? 'warn' : 'ok') }, TB_TRUST[e.trust] || e.trust),
       ` · ${e.lab} · shown as ${e.gui_level}`),
@@ -203,8 +314,15 @@ async function tbToolView(id) {
 function tbCatalogList() {
   const cats = {};
   for (const e of TB.cat.entries) (cats[e.category || 'unreadable'] ||= []).push(e);
+  const hasRel = !!(TB.cat.official && TB.cat.official.has_release_key);
+  const updCtrl = TB.may ? sfNode('div', { class: 'row wrap' },
+    hasRel
+      ? button('Install catalog update…', () => tbDo(() => tbCatalogUpdateDialog()), 'btn ghost sm')
+      : sfNode('button', { type: 'button', class: 'btn ghost sm', disabled: true, title: TB.cat.official.why || 'No release key is configured' }, 'Install catalog update…'),
+    !hasRel ? sfNode('span', { class: 'muted small' }, `Updates disabled: ${TB.cat.official.why || 'no release key in this build'}.`) : null) : null;
   return sfNode('section', { id: 'tbcatalog', 'aria-labelledby': 'tbcattitle' }, sfNode('h3', { id: 'tbcattitle' }, 'Catalog'),
     sfNode('p', { class: 'muted' }, `The official catalog: ${TB.cat.official.why}.`),
+    updCtrl,
     Object.entries(cats).map(([c, es]) => sfNode('div', {}, sfNode('h4', {}, c),
       sfNode('ul', { class: 'list' }, es.map((e) => sfNode('li', { 'data-tool': e.id },
         sfNode('b', {}, e.name), sfNode('span', { class: 'm' }, ` · ${e.summary}`),
@@ -244,6 +362,7 @@ function tbEditor() {
     sfNode('div', { class: 'row end' }, validate, dry, TB.may ? save : null), out,
     (TB.cat.entries.filter((e) => e.source === 'custom')).length ? sfNode('ul', { class: 'list' }, TB.cat.entries.filter((e) => e.source === 'custom').map((e) => sfNode('li', {},
       sfNode('b', {}, e.id), sfNode('span', { class: 'm' }, ` · ${TB_TRUST[e.trust] || e.trust}`),
+      TB.may && e.trust === 'unsigned' ? button('Add signature…', () => tbDo(() => tbSignCustomDialog(e.id)), 'btn ghost sm') : null,
       TB.may ? button('Remove', () => tbDo(async () => {
         if (!(await confirmDialog({ title: `Remove the custom entry ${e.id}?`, danger: true, confirm: 'Remove', body: 'Tools installed from it stay on their hosts; plans that name it are refused until it is back.' }))) return;
         await api(`/api/toolbox/catalog/custom/${encodeURIComponent(e.id)}`, { method: 'DELETE' });
@@ -415,7 +534,7 @@ async function loadToolbox() {
   try {
     const dashUrl = `/api/toolbox/dash/tile/toolbox${S.host ? `?host=${encodeURIComponent(S.host)}` : ''}`;
     const mayExp = typeof can !== 'function' || can('security.view');
-    const [cat, inst, bund, prof, summary, upd, exp] = await Promise.all([
+    const [cat, inst, bund, prof, summary, upd, exp, dashTiles] = await Promise.all([
       getJSON('/api/toolbox/catalog'),
       getJSON('/api/toolbox/installed'),
       getJSON('/api/toolbox/bundles'),
@@ -423,9 +542,10 @@ async function loadToolbox() {
       getJSON(dashUrl),
       getJSON('/api/toolbox/updates').catch(() => null),
       mayExp ? getJSON('/api/toolbox/exposure').catch(() => null) : Promise.resolve(null),
+      getJSON('/api/toolbox/dash/tiles').catch(() => null),
     ]);
     if (!fresh()) return;
-    TB.cat = cat; TB.inst = inst; TB.may = cat.may_write;
+    TB.cat = cat; TB.inst = inst; TB.may = cat.may_write; TB.tiles = (dashTiles && dashTiles.tiles) || {};
     const hosts = {};
     for (const i of inst.installs) (hosts[i.host] ||= new Map()).set(i.tool, { tool: i.tool });
     for (const s of inst.status) (hosts[s.host] ||= new Map()).set(s.tool, { tool: s.tool });

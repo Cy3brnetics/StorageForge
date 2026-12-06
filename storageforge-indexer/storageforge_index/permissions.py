@@ -263,6 +263,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_WRITE, r'/api/agents(/.*)?', 'keys.manage'),                     # switching it on, enrolling it (which pins a key) and removing it
     (READ, r'/api/keys/ssh-ca', 'keys.view'),                          # the SSH CA: its public key, who is given certificates, what was issued
     (READ, r'/api/keys/nebula(/.*)?', 'keys.view'),                    # Nebula CAs: public certs, issued hosts and revocation blocklist
+    (('POST',), r'/api/keys/nebula/[^/]+/issue-to-host', 'keys.manage'),  # issues a Nebula cert to one host; the route also takes deploy.apply and hosts.view
     (('POST',), r'/api/keys/ssh-ca/plan', 'plans.edit'),               # saves a change plan and runs nothing. The rest of the CA is keys.manage, below
     (READ, r'/api/keys/secrets(/[^/]+/rotate)?', 'keys.view'),        # the secret store: names, kinds and where each went, never a value
     (('PUT',), r'/api/keys/secrets/[^/]+/policy', 'keys.manage'),      # what a secret may be released for: it is released once and sealed again
