@@ -149,6 +149,9 @@ class Gate(unittest.TestCase):
         self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port) VALUES ('win-client', '10.0.0.55', 22)")
         self.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, updated_at, updated_by)
                              VALUES ('win-client', 1, 'running', 'ssh-ed25519 AAAA', 'SHA256:win', 1, 0, 'test')""")
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES ('win-client', 'SHA256:win', 1, :m, 'sig', '[]', 0)""",
+                          {'m': json.dumps({'plugins': [{'name': 'tripwire'}]})})
         # All 5 documented shadow-copy commands + vanished shadows match
         for cmd in ('vssadmin.exe delete shadows /all /quiet', 'wmic shadowcopy delete',
                     'powershell Get-WmiObject Win32_ShadowCopy | ForEach-Object { $_.Delete() }',

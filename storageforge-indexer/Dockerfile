@@ -118,25 +118,36 @@ RUN apk add --no-cache build-base openssl-dev pcre2-dev \
 # ── enclave: the key enclave's micro VM image, a kernel and an initramfs holding one static program (docs/security.md, "Key
 # enclave"). The steps are enclave/image/inside.sh, the ones enclave/image/build.sh runs: the versions and the time below are
 # that script's, and SHA256SUMS from either is the same, which is how a build of one's own is compared with a release's.
-FROM ${ENCLAVE_BUILD_IMAGE} AS enclave
+FROM --platform=$BUILDPLATFORM ${ENCLAVE_BUILD_IMAGE} AS enclave
+ARG TARGETARCH=amd64
 ARG ENCLAVE_EPOCH=1794960000
 ARG ENCLAVE_KERNEL=6.18.65
 ARG ENCLAVE_KERNEL_SHA256=c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d
 ENV SRC=/ws/enclave WORKSPACE=/ws OUT=/out EPOCH=${ENCLAVE_EPOCH} KERNEL=${ENCLAVE_KERNEL} KERNEL_SHA256=${ENCLAVE_KERNEL_SHA256}
-# the kernel first, from its two files alone: a change to the program does not build it again
-COPY enclave/image/inside.sh enclave/image/kernel.config /ws/enclave/image/
-RUN mkdir /out && JOBS="$(nproc)" sh /ws/enclave/image/inside.sh kernel
+# the kernel first, from its config files alone: a change to the program does not build it again
+COPY enclave/image/inside.sh enclave/image/kernel.config enclave/image/kernel.config.arm64 /ws/enclave/image/
+RUN mkdir -p /out/image \
+ && IMAGE_ARCH="$( [ "$TARGETARCH" = arm64 ] && echo arm64 || echo x86_64 )" JOBS="$(nproc)" sh /ws/enclave/image/inside.sh kernel
 # the program is one member of the Cargo workspace (Cargo.toml): cargo wants every member there, and builds only this one
 COPY Cargo.toml Cargo.lock /ws/
 COPY wire /ws/wire
 COPY agent /ws/agent
 COPY enclave /ws/enclave
-RUN sh /ws/enclave/image/inside.sh program && sh /ws/enclave/image/inside.sh initramfs && sh /ws/enclave/image/inside.sh sums
+RUN IMAGE_ARCH="$( [ "$TARGETARCH" = arm64 ] && echo arm64 || echo x86_64 )" sh -c ' \
+      export IMAGE_ARCH; \
+      sh /ws/enclave/image/inside.sh program \
+   && sh /ws/enclave/image/inside.sh initramfs \
+   && sh /ws/enclave/image/inside.sh sums \
+   && if [ "$IMAGE_ARCH" = arm64 ]; then \
+        cp /out/Image /out/initramfs.cpio.gz /out/SHA256SUMS /out/image/; \
+      else \
+        cp /out/vmlinux /out/bzImage /out/initramfs.cpio.gz /out/SHA256SUMS /out/image/; \
+      fi'
 
 # ── agent-build: storageforge-agent and storageforge-agentctl, static, for x86_64 and arm64 (docs/agent.md). The steps are
 # agent/inside.sh, the ones agent/build.sh runs, in the enclave's build container: SHA256SUMS from either is the same.
 # AGENT_RELEASE_SIGNERS names the signers file compiled into both: the keys whose signature makes a plugin an official one.
-FROM ${ENCLAVE_BUILD_IMAGE} AS agent-build
+FROM --platform=$BUILDPLATFORM ${ENCLAVE_BUILD_IMAGE} AS agent-build
 ARG AGENT_EPOCH=1794960000
 ARG AGENT_RELEASE_SIGNERS=agent/release_signers
 ENV WORKSPACE=/ws OUT=/out EPOCH=${AGENT_EPOCH} STORAGEFORGE_RELEASE_SIGNERS=/release_signers
@@ -175,12 +186,23 @@ CMD ["run"]
 
 # ── firecracker: what runs that VM in the container. A static program, pinned by the checksum its release publishes; the
 # project does not sign releases. When bumping, read its release notes and security advisories. README "Updating dependencies".
-FROM ${BASE_IMAGE} AS firecracker
+FROM ${BASE_IMAGE} AS firecracker-amd64
 ARG FIRECRACKER_VERSION=v1.18.0
 ADD --checksum=sha256:1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
     https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz /src/firecracker.tgz
 RUN tar -xzf /src/firecracker.tgz -C /src --strip-components=1 \
  && install -D -m 0755 /src/firecracker-${FIRECRACKER_VERSION}-x86_64 /out/usr/bin/firecracker
+
+FROM ${BASE_IMAGE} AS firecracker-arm64
+ARG FIRECRACKER_VERSION=v1.18.0
+ARG FIRECRACKER_AARCH64_SHA256=""
+ADD https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-aarch64.tgz /src/firecracker.tgz
+RUN : "${FIRECRACKER_AARCH64_SHA256:?set FIRECRACKER_AARCH64_SHA256 to the pinned sha256 from Firecracker's release page}" \
+ && printf '%s  /src/firecracker.tgz\n' "$FIRECRACKER_AARCH64_SHA256" | sha256sum -c - \
+ && tar -xzf /src/firecracker.tgz -C /src --strip-components=1 \
+ && install -D -m 0755 /src/firecracker-${FIRECRACKER_VERSION}-aarch64 /out/usr/bin/firecracker
+
+FROM firecracker-${TARGETARCH} AS firecracker
 
 # ── tailscale: the stack's own place on a tailnet (docker-compose.yml, service tailscale). Static programs, pinned by the
 # checksum pkgs.tailscale.com publishes beside each tarball. When bumping, read tailscale.com/changelog and its security
@@ -311,14 +333,21 @@ COPY --from=build /opt/venv /opt/venv
 COPY --from=openssh /out/ /usr/bin/
 COPY --from=nmap /out/ /
 COPY --from=firecracker /out/ /
-COPY --from=enclave /out/vmlinux /out/bzImage /out/initramfs.cpio.gz /out/SHA256SUMS /usr/share/storageforge/enclave/
+ARG TARGETARCH=amd64
+COPY --from=enclave /out/image/ /usr/share/storageforge/enclave/
 # storageforge-agentctl for both kinds of machine: the server sends it to a host when the agent is set up there (docs/agent.md)
 COPY --from=agent-build /out/x86_64/storageforge-agentctl /usr/share/storageforge/agent/x86_64/storageforge-agentctl
 COPY --from=agent-build /out/aarch64/storageforge-agentctl /usr/share/storageforge/agent/aarch64/storageforge-agentctl
 COPY --from=agent-build /out/SHA256SUMS /usr/share/storageforge/agent/SHA256SUMS
-# the official plugins, unsigned until the release key's holder signs them (agent/plugins.sh sign): a plugin without its signature
-# is not offered, and no host would run it
+# the official plugins, unsigned until the release key's holder signs them (release/sign.sh): a plugin without its signature
+# is not offered, and no host would run it. Any committed signatures are verified with pqsign verify (both halves) before copy.
 COPY --from=agent-build /out/plugins/ /usr/share/storageforge/agent/plugins/
+COPY agent/signatures/ /tmp/agent-sigs/
+COPY agent/release_signers /tmp/agent-release-signers
+COPY enclave/image/ /tmp/enclave-image-meta/
+RUN PYTHON=/opt/venv/bin/python sh /tmp/agent-sigs/install.sh plugins /tmp/agent-sigs /usr/share/storageforge/agent/plugins /tmp/agent-release-signers \
+ && PYTHON=/opt/venv/bin/python sh /tmp/agent-sigs/install.sh enclave /tmp/enclave-image-meta /usr/share/storageforge/enclave /tmp/enclave-image-meta/allowed_signers "${TARGETARCH}" \
+ && rm -rf /tmp/agent-sigs /tmp/agent-release-signers /tmp/enclave-image-meta
 RUN ["/usr/bin/firecracker", "--version"]
 RUN ["/usr/bin/ssh", "-V"]
 RUN ["/usr/bin/nmap", "--version"]

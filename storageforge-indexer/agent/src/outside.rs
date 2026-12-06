@@ -30,7 +30,7 @@ use crate::sig;
 use crate::wipe::WIPED_FILE;
 
 /// What the agent may keep in its state folder. Each may also be there as NAME.new for a moment, while it is written whole.
-pub const STATE_FILES: [&str; 6] = [KEY_FILE, PUBLIC_FILE, SEEN_FILE, COUNTER_FILE, "resume.json", WIPED_FILE];
+pub const STATE_FILES: [&str; 5] = [KEY_FILE, PUBLIC_FILE, SEEN_FILE, COUNTER_FILE, WIPED_FILE];
 pub const PLUGINS_DIR: &str = "plugins";
 /// The most entries a folder walk reads before it says so.
 const MOST_ENTRIES: usize = 20_000;
@@ -510,6 +510,14 @@ mod tests {
         assert!(compare_process(&s, &nnp)[0].contains("gain privileges"));
         // with no capability declared, holding any is a finding
         assert!(compare_process(&spec(), good).iter().any(|f| f.contains("CapPrm")));
+        // rootless Podman runs as sfagent with no capabilities declared: Uid/Gid match sfagent, CapEff/CapPrm/CapBnd are 0
+        let rootless = spec();
+        let clean_rootless = "Name:\tstorageforge-age\nUid:\t990\t990\t990\t990\nGid:\t990\t990\t990\t990\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n";
+        assert_eq!(compare_process(&rootless, clean_rootless), Vec::<String>::new());
+        let bad_uid = clean_rootless.replace("Uid:\t990\t990\t990\t990", "Uid:\t1000\t1000\t1000\t1000");
+        assert!(compare_process(&rootless, &bad_uid)[0].contains("not as sfagent"));
+        let bad_cap = clean_rootless.replace("CapEff:\t0000000000000000", "CapEff:\t0000000000000001");
+        assert!(compare_process(&rootless, &bad_cap)[0].contains("CapEff"));
     }
 
     #[test]
@@ -524,6 +532,10 @@ mod tests {
         std::fs::write(dir.join("payload.sh"), "#!/bin/sh\n").unwrap();
         assert_eq!(compare_state(&dir, &pinned), ["payload.sh is in the agent's state folder and the agent keeps no such file"]);
         std::fs::remove_file(dir.join("payload.sh")).unwrap();
+        // resume points come over the tunnel, so a stray resume.json in state is a finding
+        std::fs::write(dir.join("resume.json"), "{}\n").unwrap();
+        assert_eq!(compare_state(&dir, &pinned), ["resume.json is in the agent's state folder and the agent keeps no such file"]);
+        std::fs::remove_file(dir.join("resume.json")).unwrap();
         assert_eq!(compare_state(&dir, &[7; 32]), ["the agent's state folder holds another key than the one enrolled"]);
         std::fs::remove_file(dir.join(KEY_FILE)).unwrap();
         assert_eq!(compare_state(&dir, &pinned), ["the agent's key is gone from its state folder"]);

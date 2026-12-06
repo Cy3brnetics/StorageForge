@@ -19,6 +19,7 @@ services:
     environment: &enclave
       STORAGEFORGE_ENCLAVE: vm
       STORAGEFORGE_ENCLAVE_IMAGE: ${STORAGEFORGE_ENCLAVE_IMAGE:-}
+      STORAGEFORGE_ENCLAVE_SIGNERS: ${STORAGEFORGE_ENCLAVE_SIGNERS:-}
       STORAGEFORGE_ENCLAVE_RUN_DIR: /run/sf-enclave     # its socket, its address and its pinned key: the starter shares this folder
       STORAGEFORGE_VAULT_SECRET_FILE: ""                # not here: see above
       STORAGEFORGE_VAULT_SECRET_APART: "1"
@@ -76,6 +77,7 @@ services:
     environment:
       STORAGEFORGE_ENCLAVE: vm
       STORAGEFORGE_ENCLAVE_IMAGE: ${STORAGEFORGE_ENCLAVE_IMAGE:-}
+      STORAGEFORGE_ENCLAVE_SIGNERS: ${STORAGEFORGE_ENCLAVE_SIGNERS:-}
       STORAGEFORGE_VAULT_SECRET_FILE: /run/sf-vault/vault_secret
       STORAGEFORGE_HOST_SHARE_FILE: /run/sf-host/host_share
     devices: ["/dev/kvm"]

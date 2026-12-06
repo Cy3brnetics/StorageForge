@@ -145,6 +145,7 @@ routes:
         with patch('storageforge_index.tbadapters.refresh', return_value=[{'tool': 'ntfy', 'state': 'active'}]) as ref:
             self.assertEqual(agentplugins.take_toolbox_status(conn, 'nas-01', {'readings': {'units': ['ntfy.service']}}, 1000), 1)
             ref.assert_called_once()
+            self.assertIs(ref.call_args.kwargs.get('from_agent'), True)
         conn.all.return_value = [(30, 'python3', 'alice', 55, 1800)]
         with patch.object(agentfiles, 'settings', return_value=agentfiles.DEFAULTS):
             signs = agentfiles.ransomware_signs(conn, 'nas-01', now=1810)

@@ -571,8 +571,10 @@ class VaultThroughEnclave(Harness):
             v.add_key('imported', pem)
             v.store_credential('switch', 'admin', 'pw-123456', 'enable-9')
             self.assertEqual(v.credential('switch'), {'username': 'admin', 'password': 'pw-123456', 'enable': 'enable-9'})
-            made = v.generate_key('rsa', kind='rsa')
-            self.assertTrue(made['public_key'].startswith('ssh-rsa '))
+            with self.assertRaisesRegex(vault.VaultError, 'does not generate RSA'):
+                v.generate_key('rsa', kind='rsa')
+            rsa_pem = rsa.generate_private_key(65537, 3072).private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption())
+            v.add_key('rsa', rsa_pem)
             self.assertIsNone(v._kek, 'none of it opened the KEK here')
             with self.assertRaises(vault.VaultError):
                 v._need_kek()

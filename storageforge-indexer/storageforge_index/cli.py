@@ -3349,7 +3349,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument('--comment')
     x = vs.add_parser('generate', help='create a new key inside the vault and print its public key')
     x.add_argument('--name', required=True)
-    x.add_argument('--type', choices=['ed25519', 'rsa'], default='ed25519')
+    x.add_argument('--type', choices=['ed25519'], default='ed25519')
     x.add_argument('--comment')
     vs.add_parser('list', help='list keys (fingerprints only)')
     x = vs.add_parser('pubkey', help='print a public key for authorized_keys')

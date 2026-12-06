@@ -124,7 +124,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | Method | Path | Body | |
 | :--- | :--- | :--- | :--- |
 | GET | `/api/keys` | | keys (public halves) and bindings |
-| POST | `/api/keys` | `{"name", "type": "ed25519"\|"rsa"}` | generate a key in the vault |
+| POST | `/api/keys` | `{"name", "type": "ed25519"}` | generate an ed25519 key in the vault |
 | POST 🔑 | `/api/keys/install` | `{"key", "host", "port", "user", "password", "bind", "checksum"}` | `ssh-copy-id`, verify key login, optionally bind; 10/min |
 | GET | `/api/keys/rotation` | | read-only key rotation plan (keys, bound hosts, unbound `elsewhere`, managed keys, manual steps); `keys.manage`; host names omitted without `hosts.view` |
 | POST 🔑 | `/api/keys/rotation` | `{"only": ["name", ...], "run_id"?}` | rotate selected SSH keys on bound hosts, end active web sessions and revoke unused invites (`keys.manage`, `hosts.view`, fresh password, security-key step-up, and enclave step-up if enrolled); vault secret rotation stays CLI-only |

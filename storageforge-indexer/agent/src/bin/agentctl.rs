@@ -274,7 +274,8 @@ impl Ctl {
         self.act(&runtime::pull(kind, spec))?;
         if let Some(to) = spec.tunnel {
             // the firewall rule first, and the network after it: the container never has a way out the rule does not hold
-            self.act(&runtime::egress(spec, to))?;
+            let (init, fw) = self.tunnel_backends(to)?;
+            self.act(&runtime::egress_with(spec, to, init, fw))?;
             self.act(&runtime::network(kind))?;
         }
         self.act(&runtime::create(kind, spec))?;
@@ -295,6 +296,38 @@ impl Ctl {
         tunnel::load_config(&self.host.etc()).map_err(|why| Stop { exit: REFUSED, code: "tunnel", why })
     }
 
+    fn init_system(&self) -> Option<runtime::InitSystem> {
+        if self.host.at("/etc/systemd/system").is_dir() {
+            Some(runtime::InitSystem::Systemd)
+        } else if self.host.at("/etc/init.d").is_dir()
+            && (self.host.at("/sbin/openrc").exists() || self.host.find("openrc").is_some() || self.host.find("rc-update").is_some())
+        {
+            Some(runtime::InitSystem::OpenRC)
+        } else {
+            None
+        }
+    }
+
+    fn firewall(&self, to: SocketAddr) -> Option<runtime::Firewall> {
+        if self.host.find("nft").is_some() {
+            Some(runtime::Firewall::Nft)
+        } else if self.host.find("iptables").is_some() && (!to.is_ipv6() || self.host.find("ip6tables").is_some()) {
+            Some(runtime::Firewall::Iptables)
+        } else {
+            None
+        }
+    }
+
+    fn tunnel_backends(&self, to: SocketAddr) -> Result<(runtime::InitSystem, runtime::Firewall), Stop> {
+        let Some(init) = self.init_system() else {
+            return refuse("no-firewall", "this host has neither systemd nor OpenRC, so the firewall rule that keeps the agent's container from reaching anything but the controller could not be loaded again at boot, before the container starts: the tunnel is not set up here yet");
+        };
+        let Some(fw) = self.firewall(to) else {
+            return refuse("no-firewall", "this host has neither nft nor iptables, and the agent's tunnel is set up only with the firewall rule that keeps its container from reaching anything but the controller: install nftables or iptables");
+        };
+        Ok((init, fw))
+    }
+
     /// The tunnel a request carries, checked against the one pinned here: a receiver key that changes is taken only when a person
     /// accepted it, since anyone holding the new key could read what the agent says and hand it plugins to check. Returns the file
     /// to write and the address, or nothing when the request carries none.
@@ -307,12 +340,7 @@ impl Ctl {
                 return refuse("tunnel-key", "this host has another receiver key pinned for its agent's tunnel. A key that changes is taken only when a person accepts it");
             }
         }
-        if !self.host.at("/etc/systemd/system").is_dir() {
-            return refuse("no-firewall", "this host has no systemd, so the firewall rule that keeps the agent's container from reaching anything but the controller could not be loaded again at boot, before the container starts: the tunnel is not set up here yet");
-        }
-        if self.host.find("nft").is_none() {
-            return refuse("no-firewall", "this host has no nft, and the agent's tunnel is set up only with the firewall rule that keeps its container from reaching anything but the controller: install nftables");
-        }
+        self.tunnel_backends(address)?;
         Ok(Some((text, address)))
     }
 
@@ -602,7 +630,7 @@ impl Ctl {
                                 findings.extend(outside::compare_inspect(kind, &spec, &v, id.as_deref()));
                                 checked.push("image, mounts, capabilities and devices");
                                 // the process itself, from the host's side: what it runs as and what it holds
-                                let pid = v.get(0).unwrap_or(&v)["State"]["Pid"].as_u64().filter(|p| *p > 1 && kind != Kind::PodmanRootless);
+                                let pid = v.get(0).unwrap_or(&v)["State"]["Pid"].as_u64().filter(|p| *p > 1);
                                 if let Some(status) = pid.and_then(|p| read_small(&self.host.at(&format!("/proc/{p}/status")), 64 << 10).ok()) {
                                     findings.extend(outside::compare_process(&spec, &String::from_utf8_lossy(&status)));
                                     checked.push("the agent's process: its user and capabilities");

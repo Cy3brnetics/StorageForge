@@ -70,7 +70,7 @@ impl ServiceConfig {
 
     /// Whether an operation requested over OpenSSH for Windows is permitted on a monitoring-only Windows host.
     pub fn allows_operation(&self, op: &str) -> bool {
-        request::OPS.contains(&op)
+        request::OPS.contains(&op) && !matches!(op, "console-open" | "console-close")
     }
 }
 
@@ -259,6 +259,8 @@ mod tests {
         assert!(cfg.allows_operation("wipe"));
         assert!(!cfg.allows_operation("deploy"));
         assert!(!cfg.allows_operation("quarantine"));
+        assert!(!cfg.allows_operation("console-open"));
+        assert!(!cfg.allows_operation("console-close"));
 
         cfg.container_runtime = Some("docker".into());
         assert!(cfg.validate().is_err());

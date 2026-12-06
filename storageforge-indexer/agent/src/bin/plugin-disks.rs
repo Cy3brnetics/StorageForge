@@ -269,3 +269,26 @@ fn main() {
         since_smart += LOOK;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvme_disk_reports_kind_and_error_when_ioctl_or_open_fails() {
+        let dir = std::env::temp_dir().join(format!("sfdisks-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sys/block/nvme0n1/device")).unwrap();
+        std::fs::create_dir_all(dir.join("sys/block/nvme0n1/queue")).unwrap();
+        std::fs::create_dir_all(dir.join("dev")).unwrap();
+        std::fs::write(dir.join("sys/block/nvme0n1/device/model"), "Test NVMe\n").unwrap();
+        std::fs::write(dir.join("sys/block/nvme0n1/queue/rotational"), "0\n").unwrap();
+        std::fs::write(dir.join("dev/nvme0n1"), b"").unwrap();
+        let out = one_disk(&dir, &dir.join("dev"), "nvme0n1");
+        assert_eq!(out["dev"], "nvme0n1");
+        assert_eq!(out["kind"], "nvme");
+        assert_eq!(out["model"], "Test NVMe");
+        assert!(out["error"].as_str().is_some_and(|s| !s.is_empty()), "plain file cannot answer NVMe admin ioctl: {out}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
