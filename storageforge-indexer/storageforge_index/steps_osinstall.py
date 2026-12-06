@@ -193,7 +193,7 @@ sf_os_boots() { local sb=$1 file=$2 loader=$3 kernel=${4:-} cert=${5:-} trust=''
   esac
   dbx=$(sf_os_dbx "$file")
   case $dbx in
-    revoked\ *) echo "no Secure Boot is on and the loader of this image ($loader) is revoked by the firmware's dbx (Authenticode SHA-256 ${dbx#revoked }): this firmware would refuse it. Not installed. Use a newer image with a non-revoked shim"; return 0 ;;
+    revoked\ *) echo "no Secure Boot is on and the loader of this image ($loader) is revoked by the firmware dbx (Authenticode SHA-256 ${dbx#revoked }): this firmware would refuse it. Not installed. Use a newer image with a non-revoked shim"; return 0 ;;
     ok\ *) checked+=("dbx (Authenticode SHA-256 not revoked)") ;;
     unchecked\ *) unchecked+=("${dbx#unchecked }") ;;
   esac
@@ -538,7 +538,8 @@ t_os_remove() { local name=$1 e='' parts='' p='' disk='' n='' root=''
 
 def bash() -> str:
     """os-install's functions, with the cloud-init kit t_os_install calls (steps_vm.bash() carries it too: one body, defined twice)."""
-    return BASH.replace('@LABEL@', LABEL).replace('@NAMEMAX@', str(NAME_MAX)).replace('@SCRATCH@', str(SCRATCH_GIB)) + cloudinit.BASH
+    body = '\n'.join(l for l in BASH.splitlines() if not l.lstrip().startswith('#')) + '\n'
+    return body.replace('@LABEL@', LABEL).replace('@NAMEMAX@', str(NAME_MAX)).replace('@SCRATCH@', str(SCRATCH_GIB)) + cloudinit.BASH
 
 
 def _check_install(conn, c, h, p, say):

@@ -304,7 +304,7 @@ class SecureBootChecks(DbMixin, unittest.TestCase):
         (self.fw / 'efivars' / DBX).write_bytes(struct.pack('<I', 6) + bytes(16) + bytes.fromhex(digest))
         out = self.boots()
         self.assertTrue(out.startswith('no '), out)
-        self.assertIn('revoked by the firmware\'s dbx', out)
+        self.assertIn('revoked by the firmware dbx', out)
         self.assertIn(digest, out)
 
     def test_sbat_revocation_refused(self):
