@@ -162,9 +162,22 @@ pub struct Spec {
 /// The bridge, and the network the runtime knows it by, of an agent's container that has a tunnel.
 pub const BRIDGE: &str = "sfagent0";
 pub const NETWORK: &str = "sfagent";
-/// The nftables table the egress rule is in, and the unit that loads it again at boot, before the runtimes start.
+/// The nftables table the egress rule is in, and the unit / OpenRC service that loads it again at boot, before the runtimes start.
 pub const EGRESS_TABLE: &str = "storageforge_agent";
 pub const EGRESS_UNIT: &str = "storageforge-agent-egress.service";
+pub const EGRESS_OPENRC: &str = "storageforge-agent-firewall";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitSystem {
+    Systemd,
+    OpenRC,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firewall {
+    Nft,
+    Iptables,
+}
 
 fn host_net(n: &Needs) -> bool {
     n.namespaces.iter().any(|x| x == "net")
@@ -188,31 +201,107 @@ pub fn egress_rules(uid: u32, to: std::net::SocketAddr) -> String {
     out
 }
 
+/// The same egress rule rendered as an iptables/ip6tables shell script for hosts without `nft`.
+pub fn egress_iptables(uid: u32, to: std::net::SocketAddr) -> String {
+    let (ip, port) = (to.ip(), to.port());
+    let mut out = String::from("#!/bin/sh\n# Written by storageforge-agentctl. The agent reaches its controller and nothing else.\nset -eu\n");
+    let emit = |out: &mut String, tool: &str, allow: bool| {
+        for (chain, hook) in [("SF_AGENT_OUT", "OUTPUT"), ("SF_AGENT_FWD", "FORWARD"), ("SF_AGENT_IN", "INPUT")] {
+            *out += &format!("{tool} -N {chain} 2>/dev/null || true\n");
+            *out += &format!("{tool} -F {chain}\n");
+            *out += &format!("{tool} -C {hook} -j {chain} 2>/dev/null || {tool} -I {hook} 1 -j {chain}\n");
+        }
+        if allow {
+            *out += &format!("{tool} -A SF_AGENT_OUT -m owner --uid-owner {uid} -p tcp -d {ip} --dport {port} -j ACCEPT\n");
+        }
+        *out += &format!("{tool} -A SF_AGENT_OUT -m owner --uid-owner {uid} -j DROP\n");
+        for chain in ["SF_AGENT_FWD", "SF_AGENT_IN"] {
+            if allow {
+                *out += &format!("{tool} -A {chain} -i {BRIDGE} -p tcp -d {ip} --dport {port} -j ACCEPT\n");
+            }
+            *out += &format!("{tool} -A {chain} -i {BRIDGE} -j DROP\n");
+        }
+    };
+    emit(&mut out, "iptables", to.is_ipv4());
+    if to.is_ipv6() {
+        emit(&mut out, "ip6tables", true);
+    } else {
+        out += "if command -v ip6tables >/dev/null 2>&1; then\n";
+        emit(&mut out, "  ip6tables", false);
+        out += "fi\n";
+    }
+    out
+}
+
+/// OpenRC service script that loads the egress firewall at boot, depending on net and before container runtimes.
+pub fn openrc_service(exec_cmd: &str) -> String {
+    format!(
+        "#!/sbin/openrc-run\ndescription=\"StorageForge agent: its container reaches the controller and nothing else\"\n\ndepend() {{\n\tneed net\n\tbefore docker podman lxc\n}}\n\nstart() {{\n\tebegin \"Loading StorageForge agent egress firewall\"\n\t{exec_cmd}\n\teend $?\n}}\n"
+    )
+}
+
 /// The steps that put the egress rule in place and keep it there across a reboot. A failure to load it stops everything: the
 /// container is never made with a network the rule does not hold.
 pub fn egress(spec: &Spec, to: std::net::SocketAddr) -> Vec<Step> {
-    let file = format!("{}/egress.nft", spec.ctl);
-    let mut unit = String::from("[Unit]\nDescription=StorageForge agent: its container reaches the controller and nothing else\nDefaultDependencies=no\n");
-    unit += "Before=network-pre.target docker.service podman.service podman-restart.service lxc.service\nWants=network-pre.target\n\n";
-    unit += &format!("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/sbin/nft -f {file}\n\n[Install]\nWantedBy=multi-user.target\n");
-    vec![
-        Step::Write { path: file.clone(), content: egress_rules(spec.uid, to) },
-        run(&["nft", "-f", &file]),
-        Step::Write { path: format!("{}/etc/systemd/system/{EGRESS_UNIT}", spec.root), content: unit },
-        Step::Run { argv: words(&["systemctl", "enable", EGRESS_UNIT]), as_agent: false, note: Some("the egress rule could not be set to load at boot: until it is, a reboot leaves the agent's container without it") },
-    ]
+    egress_with(spec, to, InitSystem::Systemd, Firewall::Nft)
+}
+
+pub fn egress_with(spec: &Spec, to: std::net::SocketAddr, init: InitSystem, fw: Firewall) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let (exec_start, openrc_cmd) = match fw {
+        Firewall::Nft => {
+            let file = format!("{}/egress.nft", spec.ctl);
+            steps.push(Step::Write { path: file.clone(), content: egress_rules(spec.uid, to) });
+            steps.push(run(&["nft", "-f", &file]));
+            (format!("/usr/sbin/nft -f {file}"), format!("nft -f {file}"))
+        }
+        Firewall::Iptables => {
+            let file = format!("{}/egress.sh", spec.ctl);
+            steps.push(Step::Write { path: file.clone(), content: egress_iptables(spec.uid, to) });
+            steps.push(run(&["sh", &file]));
+            (format!("/bin/sh {file}"), format!("/bin/sh {file}"))
+        }
+    };
+    match init {
+        InitSystem::Systemd => {
+            let mut unit = String::from("[Unit]\nDescription=StorageForge agent: its container reaches the controller and nothing else\nDefaultDependencies=no\n");
+            unit += "Before=network-pre.target docker.service podman.service podman-restart.service lxc.service\nWants=network-pre.target\n\n";
+            unit += &format!("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={exec_start}\n\n[Install]\nWantedBy=multi-user.target\n");
+            steps.push(Step::Write { path: format!("{}/etc/systemd/system/{EGRESS_UNIT}", spec.root), content: unit });
+            steps.push(Step::Run { argv: words(&["systemctl", "enable", EGRESS_UNIT]), as_agent: false, note: Some("the egress rule could not be set to load at boot: until it is, a reboot leaves the agent's container without it") });
+        }
+        InitSystem::OpenRC => {
+            let path = format!("{}/etc/init.d/{EGRESS_OPENRC}", spec.root);
+            steps.push(Step::Write { path: path.clone(), content: openrc_service(&openrc_cmd) });
+            steps.push(run(&["chmod", "0755", &path]));
+            steps.push(Step::Run { argv: words(&["rc-update", "add", EGRESS_OPENRC, "default"]), as_agent: false, note: Some("the egress rule could not be set to load at boot: until it is, a reboot leaves the agent's container without it") });
+        }
+    }
+    steps
 }
 
 /// The steps that take the egress rule and the agent's bridge away, when the agent is removed.
 pub fn egress_remove(kind: Option<Kind>, root: &str) -> Vec<Step> {
     let quiet = |argv: &[&str]| Step::Run { argv: words(argv), as_agent: false, note: Some("") };
-    let mut steps = vec![quiet(&["systemctl", "disable", EGRESS_UNIT]), quiet(&["rm", "-f", &format!("{root}/etc/systemd/system/{EGRESS_UNIT}")])];
+    let mut steps = vec![
+        quiet(&["systemctl", "disable", EGRESS_UNIT]),
+        quiet(&["rm", "-f", &format!("{root}/etc/systemd/system/{EGRESS_UNIT}")]),
+        quiet(&["rc-update", "del", EGRESS_OPENRC, "default"]),
+        quiet(&["rm", "-f", &format!("{root}/etc/init.d/{EGRESS_OPENRC}")]),
+    ];
     match kind {
         Some(Kind::Docker) => steps.push(quiet(&["docker", "network", "rm", NETWORK])),
         Some(Kind::Podman) => steps.push(quiet(&["podman", "network", "rm", NETWORK])),
         _ => {}
     }
     steps.push(quiet(&["nft", "delete", "table", "inet", EGRESS_TABLE]));
+    for tool in ["iptables", "ip6tables"] {
+        for (chain, hook) in [("SF_AGENT_OUT", "OUTPUT"), ("SF_AGENT_FWD", "FORWARD"), ("SF_AGENT_IN", "INPUT")] {
+            steps.push(quiet(&[tool, "-D", hook, "-j", chain]));
+            steps.push(quiet(&[tool, "-F", chain]));
+            steps.push(quiet(&[tool, "-X", chain]));
+        }
+    }
     steps
 }
 
@@ -673,6 +762,34 @@ mod tests {
             assert_eq!(unserved(kind, &s).map(|u| u.code), Some("runtime-cannot"), "{kind:?}");
         }
         assert_eq!(unserved(Kind::Docker, &s), None);
+    }
+
+    #[test]
+    fn openrc_and_iptables_backends_render_egress_and_boot_service() {
+        let to: std::net::SocketAddr = "192.0.2.10:7843".parse().unwrap();
+        let s = spec("{}");
+        let ipt = egress_iptables(987, to);
+        for line in [
+            "iptables -A SF_AGENT_OUT -m owner --uid-owner 987 -p tcp -d 192.0.2.10 --dport 7843 -j ACCEPT",
+            "iptables -A SF_AGENT_OUT -m owner --uid-owner 987 -j DROP",
+            "iptables -A SF_AGENT_FWD -i sfagent0 -p tcp -d 192.0.2.10 --dport 7843 -j ACCEPT",
+            "iptables -A SF_AGENT_FWD -i sfagent0 -j DROP",
+            "iptables -A SF_AGENT_IN -i sfagent0 -j DROP",
+            "ip6tables -A SF_AGENT_OUT -m owner --uid-owner 987 -j DROP",
+        ] {
+            assert!(ipt.contains(line), "{line}\n{ipt}");
+        }
+        let ipt6 = egress_iptables(987, "[2001:db8::1]:7843".parse().unwrap());
+        assert!(ipt6.contains("ip6tables -A SF_AGENT_OUT -m owner --uid-owner 987 -p tcp -d 2001:db8::1 --dport 7843 -j ACCEPT"));
+        assert!(ipt6.contains("iptables -A SF_AGENT_OUT -m owner --uid-owner 987 -j DROP"));
+
+        let steps = egress_with(&s, to, InitSystem::OpenRC, Firewall::Iptables);
+        assert!(matches!(&steps[1], Step::Run { argv, note: None, .. } if argv[0] == "sh"), "{steps:?}");
+        let joined = all_argv(&steps);
+        assert!(joined.contains("/etc/init.d/storageforge-agent-firewall"), "{joined}");
+        assert!(joined.contains("need net"), "{joined}");
+        assert!(joined.contains("before docker podman lxc"), "{joined}");
+        assert!(joined.contains("rc-update add storageforge-agent-firewall default"), "{joined}");
     }
 
     #[test]
