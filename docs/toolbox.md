@@ -70,7 +70,9 @@ Every read checks again, so an entry changed in the database or in the package i
 
 **The release key** signs the official catalog: `python -m storageforge_index.toolbox manifest SERIAL` writes `catalog.json` for the YAML files, and its holder signs it with `ssh-keygen -Y sign -f <release key> -n storageforge-catalog catalog.json`, which writes `catalog.json.sig`. The controller verifies it with `ssh-keygen -Y verify` against `catalog/release_signers`, which ships in the package and cannot be changed through the web app. Until the owner adds the release key's public half there, the packaged catalog is labelled *packaged*.
 
-**A catalog update** (`POST /api/toolbox/catalog/update`, with the manifest, its signature and the entries) is taken only when the release key signed the manifest and its serial is higher than the one in use, so an older catalog cannot be put back. With no release key in the package, no update can be taken. The controller fetches nothing: the update is a file someone brings to it.
+**A catalog update** (`POST /api/toolbox/catalog/update`, **Install catalog update…** in the Toolbox catalog panel, or `storageforge-index toolbox catalog-update DIR`) is taken only when the release key signed the manifest and its serial is higher than the one in use, so an older catalog cannot be put back. With no release key in the package, no update can be taken and the UI button stays disabled with the reason. The controller fetches nothing: the update is a file someone brings to it.
+
+**CLI** (`storageforge-index toolbox`): `catalog`, `show TOOL`, `custom-add FILE [--signature SIGFILE]`, `sign TOOL SIGFILE`, `catalog-update DIR`, `override get|set HOST TOOL`, `updates`, and `stage HOST TOOL [install|remove]`. Signature files are read as exact bytes (capped at 16 KiB, never stripped or re-wrapped). Unsigned custom entries can also be signed in place from the Toolbox UI (**Add signature…**), and each tool view offers **Add to security dashboard** (`security.manage`).
 
 ### The release key's post-quantum half
 

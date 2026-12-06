@@ -153,9 +153,11 @@ Both report commands also take `--title`, `--as-of YYYY-MM-DD`, `--kwh-price`, `
 | `vault credential-remove NAME` | remove a device credential. A secret for plan steps or an API token of that name is refused: remove those with `vault secret-remove` or under Keys |
 | `vault send-secret NAME --host HOST [--user U] [--key FILE] [--ssh-option OPT]...` | write it to `/run/storageforge/secrets/NAME` on the host over SSH (mode 600, in memory, gone at reboot). [Secrets for plan steps](security.md#secrets-for-plan-steps) |
 | `vault headscale-key NAME --host SERVER (--hs-user ID \| --tags tag:x) [--expiration 1h] [--reusable] [--ephemeral] [--container C]` | make a pre-auth key on a Headscale server over SSH and store it as the secret `NAME` for the `tailscale` step. It is never printed. A secret of that name is replaced and keeps its policy, and a name that a device credential or an API connection's token holds is refused before a key is made. `--container` when Headscale runs in Docker. Takes `--user`, `--key` and `--ssh-option` as `send-secret` does |
-| `vault nebula-ca NAME [--days 730] [--networks 10.9.0.0/24,...]` | make a Nebula certificate authority. Its key is made in the vault and stays there; its certificate is printed |
+| `vault nebula-ca NAME [--days 730] [--networks 10.9.0.0/24,...] [--groups a,b] [--unsafe NET,...]` | make a Nebula certificate authority with optional CIDR, group and `unsafe_networks` constraints. Its key is made in the vault and stays there; its certificate is printed |
+| `vault nebula-ca-rotate NAME [--days 730] [--promote \| --cancel] [--force]` | rotate a Nebula CA with an overlap: stage a second CA (`nebula-ca-NAME.next`) so `ca.crt` carries both, `--promote` once host certs are re-issued to retire the old CA key, or `--cancel` to drop the staged CA |
+| `vault nebula-ca-delete NAME [--force]` | delete a Nebula CA and remove its vault key(s); refuses while saved change plans or active host certificates still reference it unless `--force` |
 | `vault nebula-issue CA --host HOST --address 10.9.0.5/24 [--name N] [--groups a,b] [--behind NET,...] [--days N]` | a Nebula host certificate: the host makes its own key in `/etc/nebula`, the CA signs in the vault, and the certificate is written back over SSH. Takes `--user`, `--key` and `--ssh-option` |
-| `vault nebula-revoke CA NAME`, `vault nebula-list` | revoke every running certificate of a name; list the CAs and what each issued. [Joining a private network](infrastructure-map.md#joining-a-private-network) |
+| `vault nebula-revoke CA NAME`, `vault nebula-list` | revoke every running certificate of a name; list the CAs (including constraints and staged rotation state) and what each issued. [Joining a private network](infrastructure-map.md#joining-a-private-network) |
 | `vault list`, `vault pubkey --name N`, `vault remove --name N` | |
 | `vault bind --key K --host H --user U [--port P] [--actions scan,checksum,console] [--priority N]` | allow a key to reach a host, glob or CIDR. Also in the web UI: **Keys → Bindings** |
 | `vault unbind --id ID`, `vault bindings` | |
@@ -240,6 +242,30 @@ See [Remote nodes](remote-nodes.md).
 | `schedule runs [--id ID] [--host H] [--limit N] [--json]` | view execution history and server verification reports |
 | `schedule cron ID` | print `/etc/cron.d/` entry for native cron execution |
 | `schedule install-script ID [--report-url URL]` | generate full client installation script |
+
+## Toolbox
+
+| Command | Does |
+| :--- | :--- |
+| `toolbox catalog [--json]` | list official and custom catalog entries |
+| `toolbox show TOOL [--json]` | show one catalog entry (and its `ssh-keygen -Y sign` command for custom entries) |
+| `toolbox custom-add FILE [--signature SIGFILE]` | save a custom entry YAML, verifying the optional operator `.sig` file as exact bytes (no stripping, capped at 16 KiB) |
+| `toolbox sign TOOL SIGFILE` | attach an operator `.sig` file to an existing custom entry |
+| `toolbox catalog-update DIR` | verify and install a release-signed official catalog update (`catalog.json`, `catalog.json.sig` and entry `.yaml` files) |
+| `toolbox override get HOST TOOL` | print the per-host override YAML for a tool |
+| `toolbox override set HOST TOOL [FILE] [--clear]` | save or clear the per-host override YAML |
+| `toolbox updates [--json]` | list staged tools with newer catalog revisions or trust changes |
+| `toolbox stage HOST TOOL [install\|remove] [--method M] [--exposure E] [--bind A] [--allow-from C] [--input K=V]... [--accept-unsigned] [--with-data]` | save a change plan to install or remove a tool on a host |
+
+## StorageForge network (SFNet)
+
+| Command | Does |
+| :--- | :--- |
+| `sfnet [status]` | members and what readings confirm; exit 1 if a member shows an unexpected key |
+| `sfnet link` | print the controller link program |
+| `sfnet directory sign [--hours 24] [--public]` | sign the SFNet directory with the deploy signing key and its ML-DSA-87 twin (unlocks vault); `--public` publishes at `/sfnet/directory.json` |
+| `sfnet directory [show] [--json]` | show the cached signed SFNet directory |
+| `sfnet directory script [--url URL] [--mirror URL]... [--require-pq]` | print the dual-pinned roaming-peer pull script |
 
 ## Server and maintenance
 
