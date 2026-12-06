@@ -686,8 +686,10 @@ class Vault:
     def generate_key(self, name: str, kind: str = 'ed25519', comment: str | None = None) -> dict:
         if kind == 'mldsa87':
             return self._generate_mldsa(name, comment)
+        if self.enclave and kind == 'rsa':
+            raise VaultError("the key enclave does not generate RSA keys; use ed25519 or import an RSA key with 'vault add'")
         if self.enclave and kind == 'ed25519':
-            # made inside: the private half is never in this process, not even once. (An RSA key is made here and imported.)
+            # made inside: the private half is never in this process, not even once.
             self._not_rotating()
             uuid, comment = secrets.token_hex(16), comment or f'storageforge:{name}'
             with _enclave.Enclave(self.enclave) as e:

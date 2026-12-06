@@ -139,7 +139,7 @@ Both report commands also take `--title`, `--as-of YYYY-MM-DD`, `--kwh-price`, `
 | :--- | :--- |
 | `vault init` | create the vault, or check the secret unlocks it |
 | `vault status` | check the secret |
-| `vault generate --name N [--type ed25519\|rsa] [--comment C]` | create a key and print its public half |
+| `vault generate --name N [--type ed25519] [--comment C]` | create an ed25519 key and print its public half |
 | `vault add --name N --key-file F\|- [--passphrase-env VAR]` | import a private key |
 | `vault import-dir DIR` | import every key file in a folder (name = file stem) |
 | `vault bind ... --actions console` | a key for the web console, as that login ([Console](console.md)) |

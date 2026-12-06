@@ -1644,8 +1644,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         name, kind = str(body.get('name', '')).strip(), str(body.get('type') or 'ed25519')
         if not KEY_NAME.fullmatch(name):
             raise ValueError('key name: letters, digits, . _ - only (max 64)')
-        if kind not in ('ed25519', 'rsa'):
-            raise ValueError('type must be ed25519 or rsa')
+        if kind != 'ed25519':
+            raise ValueError('type must be ed25519')
         if conn().scalar('SELECT 1 FROM ssh_keys WHERE name = :n', {'n': name}):
             raise ValueError(f'a key named {name!r} already exists')
         with Vault(db, conn()).unlock() as v:
