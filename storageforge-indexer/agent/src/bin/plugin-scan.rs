@@ -25,6 +25,7 @@ const PART: usize = 40 << 10;
 const MOST_FILE: u64 = 256 << 10;
 const MOST_OUTPUT: usize = 2 << 20;
 pub const INVENTORY: &str = include_str!("../../scan/inventory.scan");
+pub const TOOLBOX: &str = include_str!("../../scan/toolbox.scan");
 
 /// A file's text, if it is a plain file: opened without waiting (a host could put a pipe where a file was), and read up to `most`.
 fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
@@ -155,6 +156,46 @@ fn services(host: &Path) -> String {
     out
 }
 
+fn listening(host: &Path) -> String {
+    let mut out = String::new();
+    for (proto, rel) in [("tcp", "/proc/1/net/tcp"), ("tcp6", "/proc/1/net/tcp6")] {
+        let text = read(&host_path(host, rel), 4 << 20).unwrap_or_default();
+        for line in text.lines().skip(1).take(4096) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 || fields[3] != "0A" {
+                continue;
+            }
+            let Some((addr, port_hex)) = fields[1].split_once(':') else { continue };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else { continue };
+            out += &format!("{proto}\t{addr}\t{port}\n");
+        }
+    }
+    out
+}
+
+fn containers(host: &Path) -> String {
+    let mut out = String::new();
+    for path in glob(host, "/etc/containers/systemd/*.container").into_iter().take(128) {
+        let Some(text) = read(&path, 64 << 10) else { continue };
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let mut name = stem.clone();
+        let mut image = String::new();
+        for line in text.lines().map(str::trim) {
+            if let Some(v) = line.strip_prefix("ContainerName=") {
+                if !v.trim().is_empty() {
+                    name = v.trim().to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("Image=") {
+                image = v.trim().to_string();
+            }
+        }
+        if !name.is_empty() {
+            out += &format!("{name}\t{image}\tquadlet\n");
+        }
+    }
+    out
+}
+
 fn btrfs(host: &Path) -> String {
     let base = host_path(host, "/sys/fs/btrfs");
     let mut out = String::new();
@@ -236,6 +277,8 @@ pub fn run_script(script: &str, host: &Path) -> (String, Vec<String>) {
                 put(&t);
             }
             "services" => put(&services(host)),
+            "listening" => put(&listening(host)),
+            "containers" => put(&containers(host)),
             "configs" => {
                 let mut t = String::new();
                 for p in args.iter().flat_map(|g| glob(host, g)) {
@@ -258,6 +301,31 @@ pub fn run_script(script: &str, host: &Path) -> (String, Vec<String>) {
     (out, unknown)
 }
 
+fn send_script(agent: &Agent, host: &Path, name: &str, script: &str) -> bool {
+    let started = now();
+    let (text, unknown) = run_script(script, host);
+    if !unknown.is_empty() {
+        agent.log(format!("the {name} script has words this program does not know: {}", unknown.join(", ")));
+    }
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(PART);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        chunks.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    let of = chunks.len();
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        if !agent.data(name, json!({"script": name, "run": started, "part": i, "of": of, "text": chunk, "took_ms": (now() - started) * 1000})) {
+            return false;
+        }
+    }
+    true
+}
+
 fn main() {
     let agent = match Agent::start() {
         Ok(a) => a,
@@ -268,26 +336,11 @@ fn main() {
     };
     let host = agent.host.clone();
     loop {
-        let started = now();
-        let (text, unknown) = run_script(INVENTORY, &host);
-        if !unknown.is_empty() {
-            agent.log(format!("the inventory script has words this program does not know: {}", unknown.join(", ")));
+        if !send_script(&agent, &host, "inventory", INVENTORY) {
+            return;
         }
-        let mut chunks: Vec<&str> = Vec::new();
-        let mut rest = text.as_str();
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(PART);
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            chunks.push(&rest[..cut]);
-            rest = &rest[cut..];
-        }
-        let of = chunks.len();
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            if !agent.data("inventory", json!({"script": "inventory", "run": started, "part": i, "of": of, "text": chunk, "took_ms": (now() - started) * 1000})) {
-                return;
-            }
+        if !send_script(&agent, &host, "toolbox", TOOLBOX) {
+            return;
         }
         if !agent.sleep(EVERY as f64) {
             return;
@@ -303,10 +356,24 @@ mod tests {
     fn the_carried_script_uses_only_words_that_read() {
         let dir = std::env::temp_dir().join(format!("sfscan-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        std::fs::create_dir_all(dir.join("etc/systemd/system/multi-user.target.wants")).unwrap();
+        std::fs::write(dir.join("etc/systemd/system/multi-user.target.wants/caddy.service"), "").unwrap();
+        std::fs::create_dir_all(dir.join("proc/1/net")).unwrap();
+        std::fs::write(
+            dir.join("proc/1/net/tcp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("etc/containers/systemd")).unwrap();
+        std::fs::write(dir.join("etc/containers/systemd/ntfy.container"), "[Container]\nContainerName=sf-ntfy\nImage=binwiederhier/ntfy:v2.11\n").unwrap();
         let (out, unknown) = run_script(INVENTORY, &dir);
         assert!(unknown.is_empty(), "{unknown:?}");
         assert!(out.starts_with("@@hostname") && out.trim_end().ends_with("@@end"), "{out}");
+        let (tb_out, tb_unknown) = run_script(TOOLBOX, &dir);
+        assert!(tb_unknown.is_empty(), "{tb_unknown:?}");
+        assert!(tb_out.contains("@@services") && tb_out.contains("caddy.service"), "{tb_out}");
+        assert!(tb_out.contains("@@listening") && tb_out.contains("tcp\t00000000\t443"), "{tb_out}");
+        assert!(tb_out.contains("@@containers") && tb_out.contains("sf-ntfy\tbinwiederhier/ntfy:v2.11\tquadlet"), "{tb_out}");
         let (_, unknown) = run_script("run /bin/sh\nexec rm\ncat /etc/x", &dir);
         assert_eq!(unknown, ["run", "exec"], "a word that is not one of the reading words is not run");
         std::fs::remove_dir_all(dir).unwrap();

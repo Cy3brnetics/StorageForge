@@ -404,6 +404,9 @@ class Numbers(unittest.TestCase):
         reading['toolbox']['fail2ban']['jails']['sshd'].update(banned_now='@NaN@', banned_total='@BIG@')
         reading['toolbox']['crowdsec']['nft_addresses'] = '@BIG@'
         body = json.dumps({'readings': reading}).replace('"@NaN@"', 'NaN').replace('"@BIG@"', '1e306')
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES ('nas', 'SHA256:nas', 1, :m, 'sig', '[]', 0)""",
+                          {'m': json.dumps({'plugins': [{'name': 'toolbox'}]})})
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
                              VALUES ('nas', 'SHA256:nas', 1, 1, 'toolbox', 'status', :r, :b)""", {'r': int(time.time()), 'b': body})
         self.assertEqual(agentplugins.take(self.db), {'toolbox': 1})

@@ -1,0 +1,10 @@
+# The toolbox status scan the scan plugin carries (roadmap section 11.4; 2.2-ghost-toolbox-plugin).
+# Compiled into storageforge-plugin-scan, signed by the release key; every word reads files under /host
+# without running a program or writing anything.
+section services
+services
+section listening
+listening
+section containers
+containers
+section end

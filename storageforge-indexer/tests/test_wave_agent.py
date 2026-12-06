@@ -483,6 +483,9 @@ class HealthReadings(trust.Base):
     """The health plugin's readings, taken into the newest reading per host, and the notifications made of it."""
 
     def record(self, plugin, kind, body, at=None):
+        self.conn.execute("DELETE FROM agent_deliveries WHERE host = 'nas'")
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES ('nas', 'SHA256:nas', 1, :m, 'sig', '[]', 0)""", {'m': json.dumps({'plugins': [{'name': plugin}]})})
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
                              VALUES ('nas', 'SHA256:nas', 1, 1, :p, :k, :t, :b)""", {'p': plugin, 'k': kind, 't': int(at or time.time()), 'b': json.dumps(body)})
 
@@ -537,6 +540,9 @@ class NetworkReadings(trust.Base):
     """The network plugin's traffic into traffic_samples, and its share clients into the host's own reading."""
 
     def record(self, kind, body, at):
+        self.conn.execute("DELETE FROM agent_deliveries WHERE host = 'nas'")
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES ('nas', 'SHA256:nas', 1, :m, 'sig', '[]', 0)""", {'m': json.dumps({'plugins': [{'name': 'network'}]})})
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
                              VALUES ('nas', 'SHA256:nas', 1, 1, 'network', :k, :t, :b)""", {'k': kind, 't': at, 'b': json.dumps(body)})
 
@@ -592,6 +598,9 @@ class WiderActions(trust.Base):
         self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port) VALUES ('win-client', '10.0.0.55', 22)")
         self.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, updated_at, updated_by)
                              VALUES ('win-client', 1, 'running', 'ssh-ed25519 AAAA', 'SHA256:win', 1, 0, 'test')""")
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES ('win-client', 'SHA256:win', 1, :m, 'sig', '[]', 0)""",
+                          {'m': json.dumps({'plugins': [{'name': 'tripwire'}, {'name': 'files'}]})})
 
     def tripwire(self, at):
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
@@ -640,6 +649,9 @@ class WiderActions(trust.Base):
         minute = at // 60 * 60
         self.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, updated_at, updated_by)
                              VALUES (:h, 1, 'running', 'ssh-ed25519 AAAA', :f, 1, 0, 'test')""", {'h': host, 'f': 'SHA256:' + host})
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES (:h, :f, 1, :m, 'sig', '[]', 0)""",
+                          {'h': host, 'f': 'SHA256:' + host, 'm': json.dumps({'plugins': [{'name': 'files'}]})})
         body = {'changes': [{'at': minute + i % 50, 'path': f'{under}/doc{i}.docx.locked', 'action': 'write', 'pid': 7, 'process': 'evil', 'uid': 1000, 'user': 'ann'}
                            for i in range(n)]}
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)

@@ -15,8 +15,10 @@ the same parser (remote.inventory_of). Everything is the agent's claim, under th
 from __future__ import annotations
 
 import json
+import re
 import time
 
+from . import digits, hostdoc
 from .agentwatch import LABEL, plugins_by_host
 from .db import Conn, loads
 
@@ -60,6 +62,56 @@ def take_inventory(conn: Conn, host: str, body: dict, at: int) -> int:
         apply_monitoring(conn, host, sections, when)
     else:
         _save(conn, host, compared_json=json.dumps(compare(conn, host, sections) | {'at': at}))
+    return 1
+
+
+_UNIT_RE = re.compile(r'[A-Za-z0-9_.@-]{1,120}\.service')
+
+
+def _toolbox_reading(sections: dict) -> dict:
+    """Turn the scan plugin's toolbox script sections into the reading shape tbadapters.refresh expects."""
+    units = {}
+    for line in (sections.get('services') or '').splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 3 and parts[0] == 'e' and _UNIT_RE.fullmatch(parts[1]):
+            units[parts[1]] = {'active': 'active', 'enabled': 'enabled'}
+    listening = []
+    for line in (sections.get('listening') or '').splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 3 and parts[0] in ('tcp', 'tcp6'):
+            port = digits.read(parts[2], digits.PORT)
+            if port is not None:
+                listening.append({'proto': parts[0], 'addr': parts[1][:45], 'port': port})
+    containers = []
+    for line in (sections.get('containers') or '').splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 2 and parts[0]:
+            containers.append({'name': parts[0][:120], 'image': parts[1][:200], 'state': 'running', 'labels': {}, 'how': 'podman'})
+    return {'toolbox': {'units': units, 'versions': {}, 'health': {}}, 'listening': listening, 'containers': containers}
+
+
+def take_toolbox(conn: Conn, host: str, body: dict, at: int) -> int:
+    """Toolbox status sections pushed by the scan plugin's carried toolbox.scan script, forwarded to tbadapters.refresh."""
+    run, part, of, text = body.get('run'), body.get('part'), body.get('of'), body.get('text')
+    ok = all(isinstance(x, int) and not isinstance(x, bool) for x in (run, part, of)) and isinstance(text, str)
+    if not ok or not (0 <= part < of <= MOST_PARTS) or len(text) > MOST_PART or body.get('script') != 'toolbox':
+        return 0
+    row = _row(conn, host) or {'data': {}}
+    data = dict(row['data'] or {})
+    tb = data.get('toolbox') if isinstance(data.get('toolbox'), dict) and data['toolbox'].get('run') == run else {}
+    parts = dict(tb.get('parts') or {})
+    parts[str(part)] = text
+    if len(parts) < of:
+        data['toolbox'] = {'run': run, 'of': of, 'parts': parts}
+        _save(conn, host, sections_json=json.dumps(data), received_at=at)
+        return 1
+    from . import tbadapters
+    from .remote import parse_sections
+    whole = ''.join(parts.get(str(i), '') for i in range(of))
+    sections = parse_sections(whole)
+    data['toolbox'] = {'run': run, 'at': min(run, at)}
+    _save(conn, host, sections_json=json.dumps(data), received_at=at)
+    tbadapters.refresh(conn, host, hostdoc.bounded(_toolbox_reading(sections)), from_agent=True)
     return 1
 
 

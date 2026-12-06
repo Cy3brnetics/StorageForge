@@ -105,6 +105,8 @@ class AgentArch(Fresh):
 
 class AgentIngest(Fresh):
     def test_a_reading_too_big_for_the_database_is_dropped_not_retried(self):
+        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                             VALUES ('nas', 'f', 1, :m, 'sig', '[]', 0)""", {'m': json.dumps({'plugins': [{'name': 'disks'}]})})
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
                              VALUES ('nas', 'f', 1, 1, 'disks', 'errors', 1, :b)""", {'b': json.dumps({'ioerr': {'sda': 2 ** 70}})})
         with mock.patch.object(agentplugins.errlog, 'trace'):

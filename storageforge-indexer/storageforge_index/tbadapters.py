@@ -367,9 +367,10 @@ def backup_jobs(conn: Conn, host: str) -> list[dict]:
             for j in jobs.overview(conn) if j['method'] == 'backup' and j['tool'] and host_slug(j['runner'] or '') == host_slug(host)]
 
 
-def refresh(conn: Conn, host: str, reading: dict | None) -> dict:
+def refresh(conn: Conn, host: str, reading: dict | None, *, from_agent: bool = False) -> dict:
     """After a reading of host: each tool's status, from its adapter, into toolbox_status; staged installs found running become installed.
-    One adapter that fails costs only its own tile."""
+    One adapter that fails costs only its own tile. When from_agent is True, rows and tiles are labelled with agentwatch.LABEL and
+    toolbox_installs is never mutated."""
     from . import toolbox
     if not reading:
         return {}
@@ -407,20 +408,26 @@ def refresh(conn: Conn, host: str, reading: dict | None) -> dict:
         else:
             health, tiles = st['health'], st['tiles']
         extra = {k: v for k, v in (st or {}).items() if k in ('peers', 'connection', 'guide', 'read_at', 'jobs')}
+        if from_agent:
+            from .agentwatch import LABEL
+            extra['source'] = 'agent'
+            extra['label'] = LABEL
+            tiles = [dict(t, source=LABEL) if isinstance(t, dict) else t for t in tiles]
         row_p = {'h': host, 't': tid, 'c': now, 'd': 1 if found else 0, 'hl': health, 'v': (st or {}).get('version'), 'tj': json.dumps({'tiles': tiles, **extra}),
                  'mj': json.dumps((st or {}).get('metrics') or {}), 'e': error}
         with conn.tx():
             conn.execute('DELETE FROM toolbox_status WHERE host = :h AND tool_id = :t', row_p)
             conn.execute("""INSERT INTO toolbox_status (host, tool_id, checked_at, detected, health, version_running, tiles_json, metrics_json, error)
                             VALUES (:h, :t, :c, :d, :hl, :v, :tj, :mj, :e)""", row_p)
-        if inst and found and found.get('running') and inst['status'] == 'staged':
-            conn.execute("UPDATE toolbox_installs SET status = 'installed', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
-        elif inst and not found and inst['status'] == 'remove-staged':
-            conn.execute("UPDATE toolbox_installs SET status = 'removed', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
-        elif inst and not found and inst['status'] == 'installed':
-            conn.execute("UPDATE toolbox_installs SET status = 'missing', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
-        elif inst and found and inst['status'] == 'missing':
-            conn.execute("UPDATE toolbox_installs SET status = 'installed', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
+        if not from_agent:
+            if inst and found and found.get('running') and inst['status'] == 'staged':
+                conn.execute("UPDATE toolbox_installs SET status = 'installed', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
+            elif inst and not found and inst['status'] == 'remove-staged':
+                conn.execute("UPDATE toolbox_installs SET status = 'removed', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
+            elif inst and not found and inst['status'] == 'installed':
+                conn.execute("UPDATE toolbox_installs SET status = 'missing', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
+            elif inst and found and inst['status'] == 'missing':
+                conn.execute("UPDATE toolbox_installs SET status = 'installed', updated_at = :n WHERE id = :i", {'n': now, 'i': inst['id']})
         out[tid] = health
     return out
 

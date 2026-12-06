@@ -73,7 +73,7 @@ def take_toolbox_status(conn, host: str, body: dict, at: int) -> int:
     tile or metric holds what a browser cannot parse, and one nested past hostdoc's depth is refused as an invalid reading."""
     from . import hostdoc, tbadapters
     readings = body.get('readings') if isinstance(body.get('readings'), dict) else body
-    rows = tbadapters.refresh(conn, host, hostdoc.bounded(readings))
+    rows = tbadapters.refresh(conn, host, hostdoc.bounded(readings), from_agent=True)
     return len(rows)
 
 
@@ -107,7 +107,7 @@ def _invalid_reading(conn, exc: Exception) -> bool:
 def _takers() -> dict:
     return {('disks', 'smart'): agentdisks.take_smart, ('disks', 'errors'): agentdisks.take_errors,
             ('files', 'changes'): agentfiles.take_changes, ('files', 'reads'): agentfiles.take_reads, ('files', 'watching'): agentfiles.take_watching,
-            ('scan', 'inventory'): agentscan.take_inventory, ('sentinel', 'events'): _sentinel_events,
+            ('scan', 'inventory'): agentscan.take_inventory, ('scan', 'toolbox'): agentscan.take_toolbox, ('sentinel', 'events'): _sentinel_events,
             ('tripwire', 'shadow_copy'): take_tripwire, ('toolbox', 'status'): take_toolbox_status,
             ('health', 'health'): agentwatch.take_health, ('health', 'ssh'): agentwatch.take_ssh,
             ('network', 'traffic'): agentnetwork.take_traffic, ('network', 'shares'): agentnetwork.take_shares}
@@ -126,10 +126,14 @@ def take(db: Database, now: float | None = None) -> dict:
     out: dict[str, int] = {}
     try:
         marks = ', '.join(f':p{i}' for i in range(len(plugins)))
+        delivered = agentwatch.plugins_by_host(conn)
         rows = conn.all(f"""SELECT record_id, host, plugin, kind, received_at, body_json FROM agent_records WHERE plugin IN ({marks})
                             ORDER BY record_id LIMIT :n""", {'n': RECORDS_PER_TICK, **{f'p{i}': p for i, p in enumerate(plugins)}})
         deferred = set()
         for record_id, host, plugin, kind, received_at, body_json in rows:
+            if plugin not in delivered.get(host, ()):
+                forget(conn, [record_id])
+                continue
             stream = (host, plugin)
             if stream in deferred:
                 continue

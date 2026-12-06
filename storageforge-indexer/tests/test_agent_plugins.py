@@ -82,6 +82,14 @@ class Base(unittest.TestCase):
         self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_port, machine_id) VALUES ('nas', '10.0.0.3', 22, :m)", {'m': '0' * 32})
         self.conn.execute("""INSERT INTO agents (host, enabled, state, public_key, fingerprint, counter, endpoint, updated_at, updated_by)
                              VALUES ('nas', 1, 'running', 'ssh-ed25519 AAAA', 'SHA256:nas', 1, '10.0.0.1:7843', 0, 'test')""")
+        self.deliver(('heartbeat', 'logs', 'health', 'network', 'disks', 'files', 'scan', 'sentinel'))
+
+    def deliver(self, plugins, host='nas'):
+        self.conn.execute('DELETE FROM agent_deliveries WHERE host = :h', {'h': host})
+        if plugins is not None:
+            manifest = json.dumps({'plugins': [{'name': n} for n in plugins]})
+            self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
+                                 VALUES (:h, 'SHA256:nas', 1, :m, 'sig', '[]', 0)""", {'h': host, 'm': manifest})
 
     def record(self, plugin, kind, body, received=None, host='nas'):
         self.conn.execute("""INSERT INTO agent_records (host, fingerprint, counter, seq, plugin, kind, received_at, body_json)
