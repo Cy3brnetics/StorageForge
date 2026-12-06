@@ -11,7 +11,7 @@
 # a plugin exactly what its signed descriptor declares and nothing more.
 set -eu
 VERSION=0.5.7
-PLUGINS="heartbeat logs health network disks files scan sentinel"
+PLUGINS="heartbeat logs health network disks disks-nvme files scan sentinel"
 needs() {
   case $1 in
     heartbeat) printf '{}' ;;
@@ -19,6 +19,8 @@ needs() {
     health) printf '{"mounts":["/proc","/sys"],"namespaces":["pid"]}' ;;
     network) printf '{"namespaces":["net"]}' ;;
     disks) printf '{"mounts":["/etc/machine-id","/run/log/journal","/sys","/var/log/journal"],"capabilities":["SYS_RAWIO"],"devices":["disks"],"groups":["systemd-journal"]}' ;;
+    # opt-in NVMe SMART health: the kernel requires SYS_ADMIN for NVME_IOCTL_ADMIN_CMD, so this descriptor is root on the host in effect
+    disks-nvme) printf '{"mounts":["/etc/machine-id","/run/log/journal","/sys","/var/log/journal"],"capabilities":["SYS_RAWIO","SYS_ADMIN"],"devices":["disks"],"groups":["systemd-journal"]}' ;;
     # root on the host in effect (SYS_ADMIN): the UI and docs/agent.md say so where it is switched on, and only an admin can
     files) printf '{"mounts":["/proc"],"capabilities":["DAC_READ_SEARCH","SYS_ADMIN","SYS_PTRACE"],"namespaces":["pid"]}' ;;
     # the read-only scans carried in the plugin: the host root read-only with the secrets masked, and no capability
@@ -32,7 +34,10 @@ lay)
   built=$2 arch=$3 out=$4
   mkdir -p "$out/$arch"
   for name in $PLUGINS; do
-    program=$built/storageforge-plugin-$name
+    case $name in
+      disks-nvme) program=$built/storageforge-plugin-disks ;;
+      *) program=$built/storageforge-plugin-$name ;;
+    esac
     cp "$program" "$out/$arch/$name.plugin"
     sha=$(sha256sum <"$program" | cut -c1-64)
     size=$(wc -c <"$program" | tr -d " ")

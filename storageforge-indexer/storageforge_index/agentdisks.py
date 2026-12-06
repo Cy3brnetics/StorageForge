@@ -107,8 +107,8 @@ def disks(conn: Conn, host: str) -> list[dict]:
 def problems(conn: Conn, now: float | None = None) -> dict:
     now = int(now or time.time())
     out = {}
-    hosts = [h for (h,) in conn.all("SELECT host FROM agents WHERE enabled = 1 AND state = 'running'")]
-    for host in hosts:
+    hosts = conn.all("SELECT host, mode FROM agents WHERE enabled = 1 AND state = 'running'")
+    for host, mode in hosts:
         ssh = _ssh_health(conn, host)
         for (dev,) in conn.all('SELECT dev FROM agent_disks WHERE host = :h', {'h': host}):
             r = _row(conn, host, dev)
@@ -119,6 +119,10 @@ def problems(conn: Conn, now: float | None = None) -> dict:
             if state in ('fail', 'warn') and theirs is None:
                 out[f'agent-smart:{host}:{dev}'] = ('agent-smart', host, f'/dev/{dev} on {host} ' + ('fails its SMART check' if state == 'fail' else 'reports bad sectors'),
                                                     f'{LABEL}: {bad or "replace it"}. No scan over SSH reads this disk to confirm it', 'crit' if state == 'fail' else 'warn')
+            if mode == 'monitoring' and theirs is None and not state and (h.get('kind') == 'nvme' or dev.startswith('nvme')) and 'SYS_ADMIN' in (r['error'] or ''):
+                out[f'agent-nvme-unavailable:{host}:{dev}'] = (
+                    'agent-nvme-unavailable', host, f'/dev/{dev} on {host}: NVMe SMART health unavailable without SYS_ADMIN',
+                    f'{LABEL}: {r["error"]}. Enable the opt-in disks-nvme plugin (requires SYS_ADMIN) or add SSH collection to read NVMe health.', 'warn')
             if state and theirs and state != theirs:
                 out[f'agent-disk-disagree:{host}:{dev}'] = ('agent-disk-disagree', host, f'The agent and the scan disagree about /dev/{dev} on {host}',
                                                             f'{LABEL}: {state}; measured by the SSH collector: {theirs}. One of them is stale, or one is lying', 'warn')

@@ -106,6 +106,7 @@ def _invalid_reading(conn, exc: Exception) -> bool:
 
 def _takers() -> dict:
     return {('disks', 'smart'): agentdisks.take_smart, ('disks', 'errors'): agentdisks.take_errors,
+            ('disks-nvme', 'smart'): agentdisks.take_smart, ('disks-nvme', 'errors'): agentdisks.take_errors,
             ('files', 'changes'): agentfiles.take_changes, ('files', 'reads'): agentfiles.take_reads, ('files', 'watching'): agentfiles.take_watching,
             ('scan', 'inventory'): agentscan.take_inventory, ('scan', 'toolbox'): agentscan.take_toolbox, ('sentinel', 'events'): _sentinel_events,
             ('tripwire', 'shadow_copy'): take_tripwire, ('toolbox', 'status'): take_toolbox_status,

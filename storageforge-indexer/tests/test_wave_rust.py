@@ -7,7 +7,7 @@ import time
 import unittest
 
 import test_agent_plugins
-from storageforge_index import agentplugins, agentwatch, tbadapters
+from storageforge_index import agentdisks, agentplugins, agentwatch, sfagent, tbadapters
 
 
 class GhostToolboxAndManifestGate(test_agent_plugins.Base):
@@ -52,6 +52,31 @@ class GhostToolboxAndManifestGate(test_agent_plugins.Base):
         # Agent readings must never move toolbox_installs between staged, installed, missing, or removed.
         statuses = dict(self.conn.all("SELECT tool_id, status FROM toolbox_installs WHERE host = 'nas'"))
         self.assertEqual(statuses, {'caddy': 'staged', 'fail2ban': 'installed'})
+
+
+class NvmeSysAdmin(test_agent_plugins.Base):
+    """2.2-nvme-needs-sys-admin: visible unavailable notification on monitoring-only hosts and opt-in disks-nvme descriptor."""
+
+    def test_nvme_sys_admin_error_on_monitoring_host_is_visible_notification(self):
+        self.conn.execute("UPDATE agents SET mode = 'monitoring' WHERE host = 'nas'")
+        err = "the kernel lets only SYS_ADMIN read an NVMe disk's health log, which the disks plugin does not declare: the SSH collector reads it"
+        self.record('disks', 'smart', {'disks': [{'dev': 'nvme0n1', 'kind': 'nvme', 'model': 'Samsung', 'error': err}]})
+        self.assertEqual(agentplugins.take(self.db), {'disks': 1})
+        probs = agentdisks.problems(self.conn)
+        self.assertIn('agent-nvme-unavailable:nas:nvme0n1', probs)
+        self.assertIn('unavailable without SYS_ADMIN', probs['agent-nvme-unavailable:nas:nvme0n1'][2])
+        self.assertIn('disks-nvme', probs['agent-nvme-unavailable:nas:nvme0n1'][3])
+
+        # On a non-monitoring host with SSH, the gap notice is not emitted.
+        self.conn.execute("UPDATE agents SET mode = 'full' WHERE host = 'nas'")
+        self.assertNotIn('agent-nvme-unavailable:nas:nvme0n1', agentdisks.problems(self.conn))
+
+    def test_disks_nvme_is_root_in_effect_and_accepted_by_taker(self):
+        self.assertIn('disks-nvme', sfagent.ROOT_IN_EFFECT)
+        self.assertIn('disks-nvme', sfagent.PLUGIN_NOTES)
+        self.deliver(('disks-nvme',))
+        self.record('disks-nvme', 'errors', {'ioerr': {'nvme0n1': 0}})
+        self.assertEqual(agentplugins.take(self.db), {'disks-nvme': 1})
 
 
 if __name__ == '__main__':

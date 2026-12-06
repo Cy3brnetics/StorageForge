@@ -588,6 +588,9 @@ PLUGIN_NOTES = {
     'network': 'Traffic, and who is on the shares. On the host\'s network.',
     'disks': 'SMART health of each disk and its errors as they happen. Reads the whole disks and holds SYS_RAWIO, which lets it send '
              'a disk any command, not only reads.',
+    'disks-nvme': 'ROOT ON THIS HOST IN EFFECT. Same as disks, plus SYS_ADMIN so the kernel allows NVMe SMART health log ioctls '
+                  'on monitoring-only hosts without SSH collection. Because SYS_ADMIN can undo the masks over SSH\'s keys, whoever '
+                  'takes over the agent while it runs has what root has. Switch it on only where that is worth it.',
     'files': 'ROOT ON THIS HOST IN EFFECT. Every change to every file as it happens, which process and account made it, hand edits '
              'and reads out of hours. It holds SYS_ADMIN, SYS_PTRACE and DAC_READ_SEARCH and sees every process: it can read any file '
              'on the host and undo the masks over SSH\'s keys, and whoever takes over the agent while it runs has what root has. '
@@ -596,7 +599,7 @@ PLUGIN_NOTES = {
             'SSH\'s and StorageForge\'s secrets masked.',
     'sentinel': 'The sentinel\'s events through the agent. Reads the journal as the systemd-journal group.',
 }
-ROOT_IN_EFFECT = ('files',)
+ROOT_IN_EFFECT = ('files', 'disks-nvme')
 
 
 def release_plugins() -> list[dict]:
