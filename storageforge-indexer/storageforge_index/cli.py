@@ -1054,7 +1054,7 @@ def cmd_sfnet(args) -> int:
                            expires=rec['directory']['expires'], public=rec['public'])
                 print(f'signed SFNet directory seq {rec["directory"]["seq"]} (expires {time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(rec["directory"]["expires"]))}, public={rec["public"]})')
                 return 0
-            except (sfnet.NetworkError, ValueError) as exc:
+            except (deploy.DeployError, sfnet.NetworkError, ValueError) as exc:
                 print(f'error: {exc}', file=sys.stderr)
                 return 1
             finally:

@@ -446,7 +446,7 @@ def command(db, conn, v, args, audit) -> int:
         elif a == 'nebula-ca-rotate':
             action = 'promote' if getattr(args, 'promote', False) else 'cancel' if getattr(args, 'cancel', False) else 'stage'
             res = ca_rotate(conn, v, args.name, actor, days=getattr(args, 'days', 730) or 730, action=action, force=bool(getattr(args, 'force', False)))
-            audit('vault.nebula_ca_rotate', 'ok', None, name=args.name, action=action, fingerprint=res.get('fingerprint') or res.get('cancelled_fingerprint'))
+            audit('vault.nebula_ca_rotate', 'ok', None, name=args.name, step=action, fingerprint=res.get('fingerprint') or res.get('cancelled_fingerprint'))
             if action == 'stage':
                 print(f'Nebula CA {args.name}: staged new CA ({res["fingerprint"][:16]}, ends {time.strftime("%Y-%m-%d", time.gmtime(res["not_after"]))}). '
                       f'Apply the nebula plan step so hosts trust both CAs, re-issue host certificates, then run  storageforge-index vault nebula-ca-rotate {args.name} --promote', file=sys.stderr)
