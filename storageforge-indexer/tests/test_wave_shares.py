@@ -145,5 +145,152 @@ class SmbNonInteractiveAndCleanup(Fleet):
         self.assertFalse(cred.exists(), 'credentials file should be deleted once last mount is gone')
 
 
+class SftpAndS3Cleanup(Fleet):
+    def setUp(self):
+        super().setUp()
+        self.conn.execute(
+            "UPDATE hosts SET host_keys = :k WHERE hostname = 'nas'",
+            {'k': '["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBASE64"]'},
+        )
+
+    def _harness(self, text: str) -> str:
+        return (
+            text.replace('if ((APPLY)) && [[ $EUID -ne 0 ]]; then echo "--apply needs root: sudo $0 ${ARGS[*]}" >&2; exit 1; fi', 'true')
+                .replace('record_managed\n', 'true\n')
+        )
+
+    def test_sftp_server_and_client_cleanup(self):
+        key1 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl backup@pc'
+        share = {
+            'protocol': 'SFTP', 'name': 'photos', 'path': '/mnt/pool/photos', 'clients': 'backup',
+            'mounts': [
+                {'host': 'pc', 'path': '/mnt/p1', 'settings': {'user': 'backup', 'key_secret': 'k1', 'public_key': key1}},
+                {'host': 'pc', 'path': '/mnt/p2', 'settings': {'user': 'backup', 'key_secret': 'k1', 'public_key': key1}},
+            ],
+        }
+        shares.save_export(self.db, self.conn, 'nas', share, None, 'test')
+        text = self._harness(shares.script(self.conn, 'nas'))
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+
+        tmp = Path(tempfile.mkdtemp(dir=self.tmp))
+        home_backup = tmp / 'home-backup'
+        home_backup.mkdir()
+        (home_backup / '.ssh').mkdir()
+        ak = home_backup / '.ssh' / 'authorized_keys'
+        ak.write_text('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUSEROWNKEY user@laptop\n')
+        bindir = tmp / 'bin'
+        bindir.mkdir()
+        for name, body in (
+            ('getent', f'#!/bin/sh\nif [ "$1" = passwd ] && [ "$2" = backup ]; then echo "backup:x:1001:1001::"{home_backup}":/usr/sbin/nologin"; fi\n'),
+            ('id', '#!/bin/sh\nif [ "$1" = -g ]; then echo 1001; else echo 1001; fi\n'),
+            ('chown', '#!/bin/sh\nexit 0\n'),
+            ('systemctl', '#!/bin/sh\nexit 0\n'),
+            ('sshd', '#!/bin/sh\nexit 0\n'),
+        ):
+            p = bindir / name
+            p.write_text(body)
+            p.chmod(0o755)
+
+        sftp_root = tmp / 'sftp-root'
+        sftp_conf = tmp / '50-sf.conf'
+        sftp_dir = tmp / 'sftp-client'
+        sftp_dir.mkdir()
+        # Run sftp_sync_keys directly by sourcing functions from script
+        env = {
+            **os.environ,
+            'PATH': f'{bindir}:{os.environ["PATH"]}',
+            'SF_SFTP_ROOT': str(sftp_root),
+            'SF_SFTP_CONF': str(sftp_conf),
+            'SF_SFTP_DIR': str(sftp_dir),
+        }
+        # Test server-side sftp_sync_keys: add tagged key, then remove share -> tagged key gone, user's own key preserved
+        body_until_run = text.split('echo "${H}shares for $SERVER', 1)[0]
+        r1 = subprocess.run(['bash', '-s'], input=body_until_run + '\nAPPLY=1; ME=nas; sftp_sync_keys\n', env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        ak_text = ak.read_text()
+        self.assertIn('sf-sftp:nas:photos', ak_text)
+        self.assertIn('user@laptop', ak_text)
+
+        # Now test client cleanup with 2 mounts sharing (nas, backup), then 1 mount, then 0 mounts
+        for ext in ('key', 'kex', 'ssh_config'):
+            (sftp_dir / f'nas-backup.{ext}').write_text('x')
+            (sftp_dir / f'nas-olduser.{ext}').write_text('x')
+        (sftp_dir / 'nas.known_hosts').write_text('kh')
+        fake_wrapper = tmp / 'sf-kex-ssh'
+        fake_wrapper.write_text('#!/bin/sh\n')
+
+        # With backup still mounted, olduser files go, backup + known_hosts + wrapper stay
+        r2 = subprocess.run(['bash', '-s'], input=body_until_run + '\nAPPLY=1; ME=pc; cleanup_sftp\n', env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        for ext in ('key', 'kex', 'ssh_config'):
+            self.assertTrue((sftp_dir / f'nas-backup.{ext}').exists())
+            self.assertFalse((sftp_dir / f'nas-olduser.{ext}').exists())
+        self.assertTrue((sftp_dir / 'nas.known_hosts').exists())
+
+        # Remove the share completely -> server prunes tagged key (keeps user's own), client removes backup files & known_hosts
+        shares.remove_export(self.db, self.conn, 'nas', 0)
+        text2 = self._harness(shares.script(self.conn, 'nas', prev_clients=['pc']))
+        body2 = text2.split('echo "${H}shares for $SERVER', 1)[0]
+        r3 = subprocess.run(['bash', '-s'], input=body2 + '\nAPPLY=1; ME=nas; sftp_sync_keys\n', env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertNotIn('sf-sftp:nas:photos', ak.read_text())
+        self.assertIn('user@laptop', ak.read_text())
+
+        r4 = subprocess.run(['bash', '-s'], input=body2 + '\nAPPLY=1; ME=pc; cleanup_sftp\n', env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+        for ext in ('key', 'kex', 'ssh_config'):
+            self.assertFalse((sftp_dir / f'nas-backup.{ext}').exists())
+        self.assertFalse((sftp_dir / 'nas.known_hosts').exists())
+        self.assertTrue(fake_wrapper.exists())
+
+    def test_s3_client_cleanup_prunes_removed_and_keeps_user_and_serve_configs(self):
+        share = {
+            'protocol': 'S3', 'name': 'photos', 'path': '/mnt/pool/photos', 'clients': '10.0.0.0/24',
+            'settings': {'secret': 'nas-s3'},
+            'mounts': [
+                {'host': 'pc', 'path': '/mnt/s3a', 'settings': {'secret': 'pc-s3'}},
+                {'host': 'pc', 'path': '/mnt/s3b', 'settings': {'secret': 'pc-s3'}},
+            ],
+        }
+        shares.save_export(self.db, self.conn, 'nas', share, None, 'test')
+        text = self._harness(shares.script(self.conn, 'nas'))
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+
+        tmp = Path(tempfile.mkdtemp(dir=self.tmp))
+        rc_dir = tmp / 'rclone'
+        rc_dir.mkdir()
+        body_until_run = text.split('echo "${H}shares for $SERVER', 1)[0]
+        env = {**os.environ, 'SF_RCLONE_DIR': str(rc_dir)}
+
+        # Ask bash for the two config names
+        names_out = subprocess.run(['bash', '-s'], input=body_until_run + '\necho "$(s3_cfg 0)"\necho "$(s3_cfg 1)"\n', env=env, capture_output=True, text=True, timeout=30)
+        cfg_a, cfg_b = names_out.stdout.strip().splitlines()
+        self.assertTrue(cfg_a.startswith('sfs3-nas-'))
+        self.assertTrue(cfg_b.startswith('sfs3-nas-'))
+        for n in (cfg_a, cfg_b):
+            (rc_dir / f'{n}.conf').write_text('[x]\ntype = s3\n')
+            (rc_dir / f'{n}.conf.inputs').write_text('abc\n')
+        # Legacy S3 config (matches shape & content -> swept)
+        (rc_dir / 'sf-nas-mnt-old-12345.conf').write_text('[sf-nas-mnt-old-12345]\ntype = s3\nprovider = Other\nforce_path_style = true\n')
+        (rc_dir / 'sf-nas-mnt-old-12345.conf.inputs').write_text('old\n')
+        # User's own remote & rclone serve config -> MUST survive
+        (rc_dir / 'sf-nas-x.conf').write_text('[sf-nas-x]\ntype = s3\nprovider = AWS\n')
+        (rc_dir / 'sf-serve-nas-12345.conf').write_text('[sf-serve-nas-12345]\ntype = webdav\n')
+
+        # Remove /mnt/s3b from design and run cleanup_s3
+        share['mounts'] = [share['mounts'][0]]
+        shares.save_export(self.db, self.conn, 'nas', share, 0, 'test')
+        text2 = self._harness(shares.script(self.conn, 'nas'))
+        body2 = text2.split('echo "${H}shares for $SERVER', 1)[0]
+        r = subprocess.run(['bash', '-s'], input=body2 + '\nAPPLY=1; ME=pc; cleanup_s3\n', env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((rc_dir / f'{cfg_a}.conf').exists())
+        self.assertFalse((rc_dir / f'{cfg_b}.conf').exists())
+        self.assertFalse((rc_dir / f'{cfg_b}.conf.inputs').exists())
+        self.assertFalse((rc_dir / 'sf-nas-mnt-old-12345.conf').exists())
+        self.assertTrue((rc_dir / 'sf-nas-x.conf').exists())
+        self.assertTrue((rc_dir / 'sf-serve-nas-12345.conf').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

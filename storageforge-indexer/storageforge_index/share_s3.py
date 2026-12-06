@@ -109,12 +109,13 @@ WantedBy=multi-user.target"
   MANAGED_FILES+=("${keepf[@]}")
   return 0
 }
+s3_cfg() { local t=${C_TARGET[$1]}; echo "sfs3-$SERVER-$(s3_slug "$t")-$(printf "%s" "$t" | cksum | cut -d" " -f1)"; }
 client_s3() {
   local i=$1 t=${C_TARGET[$1]} name rc=0 unit remote conf secret csecret crypt opts
   secret=$(par secret "${C_PARAM[$i]}"); csecret=$(par crypt_secret "${C_PARAM[$i]}"); crypt=$(par crypt "${C_PARAM[$i]}")
   [[ $crypt == 1 ]] || { crypt=; csecret=; }
   unit=$(share_unit "$t").service
-  name=sf-$SERVER-$(s3_slug "$t")-$(printf "%s" "$t" | cksum | cut -d" " -f1)
+  name=$(s3_cfg "$i")
   conf=${SF_RCLONE_DIR:-/etc/storageforge/rclone}/$name.conf
   opts="provider=Other,endpoint=$(par endpoint "${C_PARAM[$i]}"),force_path_style=true"
   section "mount ${C_SOURCE[$i]} at $t (rclone, S3)"
@@ -125,7 +126,27 @@ client_s3() {
   if [[ -n $crypt ]]; then remote="$name-crypt:"; else remote="$name:${C_NAME[$i]}"; fi
   rc_mount_unit "$unit" "$remote" "$t" "$conf" root writes "S3 share ${C_NAME[$i]} of $SERVER at $t$([[ -n $crypt ]] && echo ", encrypted")" "$([[ $rc == 0 ]] && echo 1 || echo 0)"
 }
-cleanup_s3() { return 0; }    # its client units go with driver_units_cleanup; the rclone configs are small and hold the keys the next mount reuses
+cleanup_s3() {
+  local i f n dir=${SF_RCLONE_DIR:-/etc/storageforge/rclone} keep=" "
+  [[ -d $dir ]] || return 0
+  for i in "${!C_HOST[@]}"; do
+    [[ ${C_HOST[$i]} == "$ME" && ${C_PROTO[$i]} == S3 ]] && keep+="$(s3_cfg "$i") "
+  done
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    n=$(basename "$f" .conf)
+    [[ $keep == *" $n "* ]] && continue
+    if ((APPLY)); then rm -f -- "$f" "$f.inputs"; doing "removed $f"; else missing "would remove $f"; fi
+  done < <(find "$dir" -maxdepth 1 -name "sfs3-$SERVER-*.conf" 2>/dev/null | sort)
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    n=$(basename "$f" .conf)
+    [[ $n =~ ^sf-$SERVER-[A-Za-z0-9-]+-[0-9]+$ ]] || continue
+    grep -qxF "type = s3" "$f" 2>/dev/null && grep -qxF "provider = Other" "$f" 2>/dev/null && grep -qxF "force_path_style = true" "$f" 2>/dev/null || continue
+    if ((APPLY)); then rm -f -- "$f" "$f.inputs"; doing "removed legacy S3 config $f"; else missing "would remove legacy S3 config $f"; fi
+  done < <(find "$dir" -maxdepth 1 -name "sf-$SERVER-*.conf" 2>/dev/null | sort)
+  return 0
+}
 """
 
 

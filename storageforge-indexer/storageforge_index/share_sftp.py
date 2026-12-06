@@ -26,13 +26,15 @@ BASH = r"""
 KEX_SSH=@KEX_SSH@
 SFTP_ROOT=${SF_SFTP_ROOT:-/srv/storageforge-sftp}
 SFTP_CONF=${SF_SFTP_CONF:-/etc/ssh/sshd_config.d/50-storageforge-sftp.conf}
+SFTP_STATE=${SF_SFTP_STATE:-$SFTP_ROOT/.sf-accounts}
 sftp_bind_unit() { echo "storageforge-sftp-bind-$(systemd-escape -p "$1").service"; }   # the chroot path -> its bind unit
 server_sftp() {
   local i idx=() body="# StorageForge SFTP shares for $(uname -n). Written by shares-$SERVER.sh; edit the design, not this file." keep=() chroot inner unit u users ro um changed=0
   mapfile -t idx < <(indices_of SFTP)
   if ((!${#idx[@]})); then
-    if [[ -e $SFTP_CONF ]] || compgen -G "/etc/systemd/system/storageforge-sftp-bind-*" >/dev/null; then
+    if [[ -e $SFTP_CONF || -e $SFTP_STATE ]] || compgen -G "/etc/systemd/system/storageforge-sftp-bind-*" >/dev/null; then
       section "SFTP server"; drop_units storageforge-sftp-bind-
+      sftp_sync_keys
       if [[ -e $SFTP_CONF ]] && ((APPLY)); then backup "$SFTP_CONF"; rm -f -- "$SFTP_CONF"; doing "removed $SFTP_CONF"; sshd_reload; elif [[ -e $SFTP_CONF ]]; then missing "would remove $SFTP_CONF"; fi
     fi
     return 0
@@ -73,8 +75,8 @@ WantedBy=multi-user.target" && changed=1
     for u in $users; do
       id -u "$u" >/dev/null 2>&1 && ok "account $u" || missing "account $u: make it first (useradd -M -s /usr/sbin/nologin $u), StorageForge does not make accounts"
     done
-    sftp_keys "$i"
   done
+  sftp_sync_keys
   MANAGED_FILES+=("$SFTP_CONF")
   if own_file "$SFTP_CONF" "$body"; then
     if sshd -t 2>/tmp/sf-sshd-t.$$; then sshd_reload; rm -f /tmp/sf-sshd-t.$$
@@ -84,16 +86,68 @@ WantedBy=multi-user.target" && changed=1
   drop_units storageforge-sftp-bind- "${keep[@]}"
 }
 sshd_reload() { systemctl reload "$(unit_of sshd ssh)" 2>/dev/null && doing "reloaded sshd" || conflict "could not reload sshd"; }
-sftp_keys() { # share index -> each client mount public key in its account authorized_keys, restricted
-  local i=$1 j k u f home line
-  for j in "${!C_PROTO[@]}"; do [[ ${C_PROTO[$j]} == SFTP && ${C_NAME[$j]} == "${E_NAME[$i]}" ]] || continue
+sftp_sync_keys() { # syncs tagged authorized_keys entries for all SFTP accounts (adding new ones, pruning removed ones)
+  local j k u f home line cur_accts=() all_accts=() want=() bare=() out=() existing dup tmp new_body old_body untagged=0
+  for j in "${!C_PROTO[@]}"; do [[ ${C_PROTO[$j]} == SFTP ]] || continue
     u=$(par user "${C_PARAM[$j]}"); k=$(par public_key "${C_PARAM[$j]}"); [[ -n $u && -n $k ]] || continue
-    home=$(getent passwd "$u" | cut -d: -f6); [[ -n $home ]] || continue
-    f=$home/.ssh/authorized_keys; line="restrict $k"
-    if grep -qxF -- "$line" "$f" 2>/dev/null; then ok "$u has the key of ${C_HOST[$j]}"
-    elif ((APPLY)); then install -d -m 700 -o "$u" -g "$(id -g "$u")" "$home/.ssh" && printf "%s\n" "$line" >>"$f" && chown "$u:$(id -g "$u")" "$f" && chmod 600 "$f" && doing "added the key of ${C_HOST[$j]} for $u"
-    else missing "the key of ${C_HOST[$j]} in $f"; fi
+    [[ " ${cur_accts[*]} " == *" $u "* ]] || cur_accts+=("$u")
+    [[ " ${all_accts[*]} " == *" $u "* ]] || all_accts+=("$u")
   done
+  if [[ -r $SFTP_STATE ]]; then
+    while IFS= read -r u; do
+      [[ -n $u && " ${all_accts[*]} " != *" $u "* ]] && all_accts+=("$u")
+    done <"$SFTP_STATE"
+  fi
+  for u in ${all_accts[@]+"${all_accts[@]}"}; do
+    home=$(getent passwd "$u" | cut -d: -f6); [[ -n $home ]] || continue
+    f=$home/.ssh/authorized_keys
+    want=(); bare=()
+    for j in "${!C_PROTO[@]}"; do [[ ${C_PROTO[$j]} == SFTP ]] || continue
+      [[ $(par user "${C_PARAM[$j]}") == "$u" ]] || continue
+      k=$(par public_key "${C_PARAM[$j]}"); [[ -n $k ]] || continue
+      line="restrict $k sf-sftp:$SERVER:${C_NAME[$j]}"
+      dup=0
+      for existing in ${want[@]+"${want[@]}"}; do [[ $existing == "$line" ]] && { dup=1; break; }; done
+      ((dup)) || { want+=("$line"); bare+=("restrict $k"); }
+    done
+    out=(); untagged=0
+    if [[ -r $f ]]; then
+      while IFS= read -r existing || [[ -n $existing ]]; do
+        if [[ $existing == *" sf-sftp:$SERVER:"* ]]; then continue; fi
+        dup=0
+        for line in ${bare[@]+"${bare[@]}"}; do [[ $existing == "$line" ]] && { dup=1; break; }; done
+        ((dup)) && continue
+        if ((!${#want[@]})) && [[ $existing == "restrict "* ]]; then untagged=1; fi
+        out+=("$existing")
+      done <"$f"
+    fi
+    for line in ${want[@]+"${want[@]}"}; do out+=("$line"); done
+    new_body=; ((${#out[@]})) && new_body=$(printf "%s\n" "${out[@]}")
+    old_body=; [[ -r $f ]] && old_body=$(cat "$f")
+    if ((untagged)); then info "$f for $u has untagged restrict lines from before tagging: review them by hand"; fi
+    if [[ ! -e $f && -z $new_body ]]; then continue; fi
+    if [[ -r $f && $old_body == "$new_body" ]]; then ok "$u authorized_keys"
+    elif ((APPLY)); then
+      if install -d -m 700 -o "$u" -g "$(id -g "$u")" "$home/.ssh" 2>/dev/null || mkdir -p "$home/.ssh"; then
+        tmp=$(umask 077; mktemp "$home/.ssh/.sf-ak.XXXXXX")
+        if [[ -n $new_body ]]; then printf "%s\n" "$new_body" >"$tmp"; else : >"$tmp"; fi
+        chmod 600 "$tmp"
+        chown "$u:$(id -g "$u")" "$tmp" 2>/dev/null || true
+        mv -f -- "$tmp" "$f" && doing "updated $f for $u" || { rm -f -- "$tmp"; conflict "could not write $f"; }
+      else
+        conflict "could not create $home/.ssh for $u"
+      fi
+    else
+      missing "would update $f for $u"
+    fi
+  done
+  if ((APPLY)); then
+    if ((${#cur_accts[@]})); then
+      mkdir -p "$(dirname "$SFTP_STATE")" && printf "%s\n" "${cur_accts[@]}" >"$SFTP_STATE"
+    else
+      rm -f -- "$SFTP_STATE"
+    fi
+  fi
 }
 client_sftp() {
   local i=$1 t=${C_TARGET[$1]} u key kh unit dir=${SF_SFTP_DIR:-/etc/storageforge/sftp} opts body kex mode floor
@@ -142,7 +196,29 @@ WantedBy=multi-user.target"
   fi
   if timeout -k 2 10 mountpoint -q "$t"; then ok "mounted"; elif ((APPLY)); then sleep 2; timeout -k 2 10 mountpoint -q "$t" && ok "mounted" || conflict "$t is not mounted: journalctl -u $unit"; else missing "not mounted"; fi
 }
-cleanup_sftp() { return 0; }    # its client units go with driver_units_cleanup; the key and known_hosts files are the next mount's
+cleanup_sftp() {
+  local i u f n dir=${SF_SFTP_DIR:-/etc/storageforge/sftp} keep_u=" " any=0
+  [[ -d $dir ]] || return 0
+  for i in "${!C_HOST[@]}"; do
+    [[ ${C_HOST[$i]} == "$ME" && ${C_PROTO[$i]} == SFTP ]] || continue
+    u=$(par user "${C_PARAM[$i]}")
+    [[ -n $u ]] && keep_u+="$SERVER-$u "
+    any=1
+  done
+  while IFS= read -r f; do
+    [[ -n $f && -e $f ]] || continue
+    n=$(basename "$f")
+    n=${n%.ssh_config}; n=${n%.kex}; n=${n%.key}
+    [[ $keep_u == *" $n "* ]] && continue
+    if ((APPLY)); then rm -f -- "$f" && doing "removed $f" || conflict "could not remove $f"
+    else missing "would remove $f"; fi
+  done < <(find "$dir" -maxdepth 1 \( -name "$SERVER-*.key" -o -name "$SERVER-*.kex" -o -name "$SERVER-*.ssh_config" \) 2>/dev/null | sort)
+  if ((!any)) && [[ -e "$dir/$SERVER.known_hosts" ]]; then
+    if ((APPLY)); then rm -f -- "$dir/$SERVER.known_hosts" && doing "removed $dir/$SERVER.known_hosts" || conflict "could not remove $dir/$SERVER.known_hosts"
+    else missing "would remove $dir/$SERVER.known_hosts"; fi
+  fi
+  return 0
+}
 """.replace('@KEX_SSH@', KEX_SSH_PATH)
 
 # Mount options that would take the mount's ssh away from the policy or from its pinned host keys, compared without regard to case:
