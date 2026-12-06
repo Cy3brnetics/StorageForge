@@ -225,6 +225,14 @@ class Export(unittest.TestCase):
         self.assertEqual(kvm[('exec', 'vm pve')]['unless'], 'virsh -c qemu:///system dominfo pve')
         self.assertIn('--network bridge=br0,model=virtio', kvm[('exec', 'vm pve')]['command'])
         self.assertIn('listen=127.0.0.1', kvm[('exec', 'vm web-01')]['command'])
+        # 3.4-vm-create-puppet-seed: checksum-verified fetch, qemu-img overlay, seed files + cloud-localds, --import
+        from storageforge_index import steps_vm
+        self.assertIn(steps_vm.IMAGES['debian13'][2], kvm[('exec', 'vm-fetch web-01')]['command'])
+        self.assertIn('sf_vm_fetch', kvm[('exec', 'vm-fetch web-01')]['command'])
+        self.assertIn('qemu-img create -f qcow2', kvm[('exec', 'vm-disk web-01')]['command'])
+        self.assertIn('/var/lib/libvirt/images/web-01-seed/user-data', [title for t, title in kvm if t == 'file'])
+        self.assertIn('cloud-localds', kvm[('exec', 'vm-seed web-01')]['command'])
+        self.assertIn('--import', kvm[('exec', 'vm web-01')]['command'])
 
     @unittest.skipUnless(shutil.which('tofu') or shutil.which('terraform'), 'needs tofu or terraform')
     def test_tofu_or_terraform_reads_it(self):
@@ -319,6 +327,119 @@ class Export(unittest.TestCase):
                 self.assertNotEqual(self.seed_of({}, self.conn, {**plan, **change})['users'][0]['hashed_passwd'], first)
         self.conn.execute("UPDATE settings SET value_json = :v WHERE key = 'cloudinit.export_key'", {'v': json.dumps('0' * 64)})
         self.assertNotEqual(self.seed_of({}, self.conn, plan)['users'][0]['hashed_passwd'], first)
+
+    def test_wlexport_coverage_docker_daemon_runtime_install_and_remove(self):
+        from storageforge_index import steps_runtime
+        plan = {'name': 'ops', 'tasks': [
+            {'type': 'docker-daemon', 'host': 'nas', 'params': {'live_restore': 'on', 'icc': 'off'}},
+            {'type': 'runtime-install', 'host': 'nas', 'params': {'runtime': 'docker', 'source': 'vendor'}},
+            {'type': 'workload-remove', 'host': 'nas', 'params': {'runtime': 'docker', 'name': 'oldbox', 'confirm': 'oldbox'}},
+            {'type': 'managed-workload-remove', 'host': 'nas', 'params': {'runtime': 'docker', 'name': 'oldstack', 'confirm': 'oldstack'}},
+            {'type': 'ssh-pq-kex', 'host': 'nas', 'params': {}},
+        ]}
+        tf = wlexport.terraform(plan, 'terraform', self.conn)
+        self.assertIn('docker-daemon on nas', tf)
+        self.assertIn('runtime-install (docker) on nas', tf)
+        self.assertIn('workload-remove', tf)
+        self.assertIn('step ssh-pq-kex on nas', tf)
+        self.assertNotIn('confirm', tf)
+        pp = wlexport.puppet(plan, self.conn)
+        nodes = puppet_read(pp)
+        nas = {(t, title): a for t, title, a in nodes['nas']}
+        self.assertIn(('exec', 'docker-daemon-merge'), nas)
+        self.assertIn('doc.update(want)', nas[('exec', 'docker-daemon-merge')]['command'])
+        self.assertIn('unless', nas[('exec', 'docker-daemon-merge')])
+        self.assertIn(steps_runtime.DOCKER_APT_FPR, nas[('exec', 'docker-vendor-key')]['command'])
+        self.assertEqual(nas[('package', 'docker-ce')]['ensure'], 'installed')
+        self.assertEqual(nas[('docker::run', 'oldbox')]['ensure'], 'absent')
+        self.assertEqual(nas[('docker_compose', 'oldstack')]['ensure'], 'absent')
+        self.assertNotIn('confirm', pp)
+        self.assertIn('step ssh-pq-kex', pp)
+
+    def test_hf39_new_kinds_defects_fixed(self):
+        plan = {'name': 'infra', 'tasks': [
+            {'type': 'libvirt-network', 'host': 'kvm', 'params': {'name': 'iso', 'mode': 'isolated', 'address': '10.50.0.1/24', 'dhcp': '10.50.0.10-10.50.0.50', 'autostart': True}},
+            {'type': 'libvirt-pool', 'host': 'kvm', 'params': {'name': 'vgpool', 'type': 'logical', 'source': 'vg0', 'autostart': True}},
+            {'type': 'xo-vm', 'host': 'api:xo1', 'params': {'name': 'xo1', 'pool': 'pool1', 'template': 'tmpl1', 'user': 'admin', 'boot': False}},
+        ]}
+        tf = wlexport.terraform(plan, 'terraform', self.conn)
+        blocks = hcl_read(tf)
+        res = {(lab[0], lab[1]): b for kind, lab, b in blocks if kind == 'resource'}
+        self.assertEqual(res[('libvirt_network', 'kvm_iso')]['attrs']['mode'], 'none')
+        self.assertIn('DHCP range 10.50.0.10-10.50.0.50', tf)
+        self.assertNotIn(('libvirt_pool', 'kvm_vgpool'), res)
+        self.assertIn('source vg0', tf)
+        xo = res[('xenorchestra_vm', 'api_xo1_xo1')]
+        self.assertNotIn('memory_max', xo['attrs'])
+        self.assertNotIn('cpus', xo['attrs'])
+        self.assertEqual(xo['attrs']['power_state'], 'Halted')
+        self.assertTrue(any(k == 'network' for k, _, _ in xo['blocks']))
+        self.assertTrue(any(k == 'disk' for k, _, _ in xo['blocks']))
+        pp = wlexport.puppet(plan, self.conn)
+        nodes = puppet_read(pp)
+        kvm = {(t, title): a for t, title, a in nodes['kvm']}
+        self.assertIn('--source-name vg0 --target /dev/vg0', kvm[('exec', 'libvirt-pool vgpool')]['command'])
+        self.assertIn(('file', '/etc/libvirt/qemu/networks/sf-iso.xml'), kvm)
+        self.assertIn(('exec', 'libvirt-net-define iso'), kvm)
+        self.assertIn('step xo-vm on api:xo1', pp)
+
+    def test_podman_workloads_and_docker_ssh_pq_policy(self):
+        from storageforge_index import pqpolicy
+        pod_plan = {'name': 'pod', 'tasks': [
+            {'type': 'container', 'host': 'nas', 'params': {'runtime': 'podman', 'name': 'caddy', 'image': 'caddy:2', 'publish': '8080:80'}},
+            {'type': 'stack', 'host': 'nas', 'params': {'runtime': 'podman', 'name': 'wiki', 'compose': COMPOSE}},
+        ]}
+        tf = wlexport.terraform(pod_plan, 'terraform', self.conn)
+        self.assertNotIn('kreuzwerker/docker', tf)
+        self.assertIn('podman container caddy on nas', tf)
+        self.assertIn('podman stack wiki on nas', tf)
+        pp = wlexport.puppet(pod_plan, self.conn)
+        self.assertNotIn('docker::run', pp)
+        self.assertNotIn('docker_compose', pp)
+        nas = {(t, title): a for t, title, a in puppet_read(pp)['nas']}
+        self.assertIn(('file', '/etc/containers/systemd/caddy.container'), nas)
+        self.assertEqual(nas[('service', 'caddy')]['ensure'], 'running')
+        self.assertIn('podman compose', nas[('exec', 'podman-stack wiki')]['command'])
+
+        # Docker provider ssh_opts: PQ-only for strict host, comment (no list) for host with exception
+        dock_plan = {'name': 'dock', 'tasks': [
+            {'type': 'container', 'host': 'nas', 'params': {'runtime': 'docker', 'name': 'web', 'image': 'nginx'}},
+        ]}
+        tf_strict = wlexport.terraform(dock_plan, 'terraform', self.conn)
+        prov = next(b for k, lab, b in hcl_read(tf_strict) if k == 'provider' and lab == ['docker'])
+        ssh_opts = prov['attrs']['ssh_opts']
+        self.assertTrue(any('KexAlgorithms=' in o for o in ssh_opts))
+        for classical in pqpolicy.CLASSICAL_KEX:
+            self.assertNotIn(classical, tf_strict)
+        self.conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('nas', 'nas', 'scan', '{}')")
+        pqpolicy.grant(self.conn, 'host', 'nas', 'old openssh', 'root', days=30)
+        tf_exc = wlexport.terraform(dock_plan, 'terraform', self.conn)
+        prov_exc = next(b for k, lab, b in hcl_read(tf_exc) if k == 'provider' and lab == ['docker'])
+        self.assertNotIn('ssh_opts', prov_exc['attrs'])
+        self.assertIn('SSH key-exchange exception', tf_exc)
+        for classical in pqpolicy.CLASSICAL_KEX:
+            self.assertNotIn(classical, tf_exc)
+
+    def test_pve_ct_and_pve_vm_in_puppet_never_export_secret(self):
+        plan = {'name': 'pve', 'tasks': [
+            {'type': 'pve-ct', 'host': 'pve1', 'params': {'vmid': '102', 'hostname': 'ct1', 'template': 'local:vztmpl/deb.tar.zst',
+                                                          'storage': 'local-lvm', 'password_secret': 'ct_root_pw', 'ssh_key': KEY}},
+            {'type': 'pve-vm', 'host': 'pve1', 'params': {'vmid': '100', 'name': 'vm1', 'storage': 'local-lvm', 'image': 'debian13'}},
+            {'type': 'xo-vm', 'host': 'api:xo1', 'params': {'name': 'xo1', 'pool': 'p1', 'template': 't1'}},
+        ]}
+        pp = wlexport.puppet(plan, self.conn)
+        self.assertIn('step xo-vm on api:xo1', pp)
+        nodes = puppet_read(pp)
+        self.assertEqual(set(nodes), {'pve1'})
+        pve = {(t, title): a for t, title, a in nodes['pve1']}
+        ct = pve[('exec', 'pve-ct ct1')]
+        self.assertEqual(ct['unless'], 'pct status 102')
+        self.assertNotIn('--password', ct['command'])
+        self.assertNotIn('ct_root_pw', ct['command'])
+        self.assertIn('ct_root_pw', pp)       # named only in the comment
+        self.assertIn('--ssh-public-keys', ct['command'])
+        vm = pve[('exec', 'pve-vm vm1')]
+        self.assertEqual(vm['unless'], 'qm status 100')
 
 
 if __name__ == '__main__':
