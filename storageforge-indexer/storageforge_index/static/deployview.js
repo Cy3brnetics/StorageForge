@@ -536,9 +536,9 @@ function jobMenu(j) {
       : (j.paused ? a('Resume timers', 'resume') : a('Pause timers', 'pause')), '-',
     a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Journal log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null,
-    j.method === 'backup' && !run && can('plans.edit') ? { label: 'Add a restore test…', run: () => addRestoreTest(j) } : null,
+    j.method === 'backup' && j.snapshots && !run && can('plans.edit') ? { label: 'Add a restore test…', run: () => addRestoreTest(j) } : null,
     j.extent_dedup ? a('Run duperemove now', 'dedupe') : null,
-    j.method === 'move' && (!j.src_host || !j.dst_host || j.src_host === j.dst_host) ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
+    j.method === 'move' && j.local ? a('Cut over (rename the source)', 'cutover', { danger: true }) : null,
     j.took_over && !j.took_over.given_back ? { label: `Give back ${j.took_over.name}…`, run: () => giveBack(j, j.took_over.name) } : null,
     '-', { label: 'Open the plan in Moves', run: () => { showTab('moves'); loadMoves(j.plan_id); } },
     { label: 'Copy job id', run: () => copyText(j.id) }];
@@ -608,12 +608,13 @@ function jobRow(j) {
   const active = jobActiveLive(j);
   const shownState = active && !j.paused && j.state !== 'missing' ? 'running' : j.state;
   const taken = j.imported && j.taken_over && !j.taken_over.given_back;
-  const canOpen = !j.imported || j.method !== 'backup' || !!j.snapshots;
+  const canOpen = !j.imported || j.method !== 'backup' || (!!j.snapshots && !taken);
+  const canRun = !taken && j.runnable !== false;
   const li = el('li', { class: 'dpjob', dataset: { jid: j.id } },
     el('div', { class: 'dp-job-head' }, text('span', shownState, `pill ${JOB_STATE[shownState] || 'unknown'}`), el('b', { class: 'dp-job-name' }, j.name),
       j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while StorageForge is up') : '',
       el('span', { class: 'row tools' },
-        !taken ? button('Run now', () => jobAction(j, 'run'), 'btn ghost sm') : '',
+        canRun ? button('Run now', () => jobAction(j, 'run'), 'btn ghost sm') : '',
         canOpen ? button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm') : '',
         canOpen ? button('Edit…', () => editJob(j), 'btn ghost sm') : '',
         button('⋯', (ev) => { const r = ev.currentTarget.getBoundingClientRect(); openMenu(jobMenu(j), r.right, r.bottom + 4, ev.currentTarget); }, 'btn ghost sm'))),
@@ -701,29 +702,83 @@ function snapJobMenu(j, a) {
 // a restic, Borg or Kopia backup StorageForge did not deploy: its host's own setup runs it, and only its retention changes in place
 function backupImportMenu(j, a) {
   const taken = j.taken_over && !j.taken_over.given_back;
-  return [{ heading: j.name }, j.snapshots ? { label: 'Retention…', run: () => editRetention(j) } : null,
+  const canRun = !taken && j.runnable !== false;
+  return [{ heading: j.name }, !taken && j.snapshots ? { label: 'Retention…', run: () => editRetention(j) } : null,
     taken ? { label: 'Give back…', run: () => giveBack(j, j.name) } : { label: 'Take over…', run: () => takeOverBackup(j) },
     taken ? { label: `Open Moves plan #${j.taken_over.plan}`, run: () => { showTab('moves'); loadMoves(j.taken_over.plan); } } : null, '-',
-    !taken ? a('Run now', 'run') : null, j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
+    canRun ? a('Run now', 'run') : null, !taken && j.snapshots ? a('Dry run (what it would read and delete)', 'dryrun') : null,
     !taken ? (j.paused ? a('Resume its schedule', 'resume') : a('Pause its schedule', 'pause')) : null, '-', a('Live status', 'status'), { label: 'History', run: () => jobHistory(j) }, a('Log', 'log'),
     j.snapshots ? a('Snapshots…', 'snapshots') : null, '-',
     { label: 'Forget (leaves the host as it is)', run: () => forgetJob(j), danger: true }, { label: 'Copy job id', run: () => copyText(j.id) }];
 }
+function dpFormDialog({ title, body = '', fields = [], confirm = 'Save', cancel = 'Cancel' }) {
+  return new Promise((resolve) => {
+    const id = `dp-dlg-${++DP.pollTick}`;
+    let answer = null;
+    const inputs = fields.map((f) => {
+      if (f.type === 'select') {
+        const sel = sfNode('select', { name: f.name, required: !!f.required },
+          ...(f.options || []).map((opt) => {
+            const val = typeof opt === 'string' ? opt : opt.value;
+            const lbl = typeof opt === 'string' ? opt : opt.label;
+            return sfNode('option', { value: val, selected: val === f.value }, lbl);
+          }));
+        if (f.value != null) sel.value = f.value;
+        return sel;
+      }
+      return sfNode('input', {
+        type: f.type || 'text', name: f.name, value: f.value ?? '', placeholder: f.placeholder,
+        required: !!f.required, min: f.min, max: f.max, autocomplete: 'off', spellcheck: false,
+      });
+    });
+    const err = sfNode('p', { class: 'sf-err', role: 'alert', hidden: true });
+    const no = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, cancel);
+    const form = sfNode('form', { method: 'dialog' },
+      sfNode('h2', { id }, title),
+      ...String(body).split('\n\n').filter(Boolean).map((t) => sfNode('p', { class: 'muted' }, t)),
+      ...fields.map((f, i) => sfNode('label', { class: 'sf-field' }, sfNode('span', {}, f.label), inputs[i], f.hint ? sfNode('small', {}, f.hint) : null)),
+      err,
+      sfNode('div', { class: 'sf-actions' }, no, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, confirm)));
+    const dlg = sfModal(form, id);
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const values = {};
+      for (const [i, f] of fields.entries()) {
+        const v = inputs[i].value.trim();
+        const bad = f.validate ? f.validate(v) : '';
+        if (bad) { err.textContent = bad; err.hidden = false; inputs[i].focus(); return; }
+        values[f.name] = v;
+      }
+      answer = values;
+      dlg.close();
+    });
+    no.addEventListener('click', () => dlg.close());
+    dlg.addEventListener('close', () => resolve(answer));
+    if (inputs[0]) { inputs[0].focus(); if (typeof inputs[0].select === 'function') inputs[0].select(); }
+  });
+}
 async function addRestoreTest(j) {
-  const form = await formDialog({
+  const form = await dpFormDialog({
     title: `Add a restore test for ${j.name}`,
     body: `Stages a change plan with a restore-test step for job ${j.id} on ${j.runner}. Deploy the plan to run or schedule the restore test.`,
     confirm: 'Stage restore test',
     fields: [
-      { name: 'schedule', label: 'Schedule (optional systemd OnCalendar)', placeholder: 'monthly (empty: run once)' },
-      { name: 'expect', label: 'Expected file path inside backup (optional)', placeholder: '/etc/hostname' },
+      { name: 'scratch', label: 'Scratch folder', required: true, placeholder: '/srv/restore-test',
+        hint: 'A dataset of its own, outside the backed-up folder.',
+        validate: (v) => (v && v.startsWith('/') ? '' : 'Give the scratch folder, an absolute path such as /srv/restore-test.') },
+      { name: 'schedule', label: 'Schedule', type: 'select', value: 'none',
+        options: [{ value: 'none', label: 'none (run once)' }, { value: 'daily', label: 'daily' }, { value: 'weekly', label: 'weekly' }] },
+      { name: 'sample', label: 'Sample size (files)', type: 'number', value: '200', min: '1', max: '10000', placeholder: '200' },
+      { name: 'name', label: 'Restore test name', value: j.id, placeholder: j.id },
     ],
   });
   if (form === null) return;
   try {
     const r = await (await postJSON(`/api/deploy/jobs/${j.id}/restore-test`, {
-      ...(form.schedule ? { schedule: form.schedule } : {}),
-      ...(form.expect ? { expect: form.expect } : {}),
+      scratch: form.scratch,
+      schedule: form.schedule || 'none',
+      sample: form.sample || '200',
+      ...(form.name ? { name: form.name } : {}),
     })).json();
     toast(`Change plan #${r.plan_id} staged: deploy it from Changes`);
     showTab('changes');
@@ -887,10 +942,10 @@ async function takeOverBackup(j) {
       validate: (v) => (v && v.split(',').every((p) => p.trim().startsWith('/')) ? '' : 'Name at least one folder, each an absolute path.') },
   ];
   if ((j.repositories || []).length > 1) {
-    fields.push({ name: 'repository', label: 'Repository (when config has several)', value: j.repositories[0] || '', placeholder: j.repositories.join(', ') });
+    fields.push({ name: 'repository', label: 'Repository (when config has several)', type: 'select', value: j.repositories[0] || '', options: j.repositories });
   }
   fields.push({ name: 'credentials', label: 'Cloud backend credentials (optional, NAME=vault-secret)', placeholder: 'AWS_ACCESS_KEY_ID=s3-key, AWS_SECRET_ACCESS_KEY=s3-sec', hint: 'Comma-separated NAME=secret pairs for cloud backends.' });
-  const form = await formDialog({
+  const form = await dpFormDialog({
     title: `Take over ${j.name}?`,
     body: `This makes a Moves plan with a backup step for each folder, filled from what was found on ${j.runner}. Nothing changes on the host until you deploy it: then its config is copied to <config>.sf-takeover-<time>, its cron lines are commented out (#sf-taken-over) or its timer disabled, and nothing is deleted. Give back puts them back.\n\nThe repository key: a vault secret (add it under Keys > Secrets first), or the host's own root-only password file, named by its path, which StorageForge never reads.`,
     confirm: 'Make the plan',

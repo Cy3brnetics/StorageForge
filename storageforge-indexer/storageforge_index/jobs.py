@@ -2248,7 +2248,16 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
         lv = live.get(jid)
         if lv and (lv['state'] in ('finished', 'failed') or (last and ((last.get('end') or last.get('start') or 0) >= lv['at']))):
             lv = None
+        bk_import = {}
+        if imported and method == 'backup':
+            has_unit = any(isinstance(e, dict) and e.get('unit') for e in (s.get('schedule') or []))
+            via = s.get('via')
+            bk_import = {
+                'repositories': s.get('repositories') or [],
+                'runnable': has_unit or (via in backadopt.OPENS and bool(s.get('config')) and (via != 'kopia' or bool(s.get('opens')))),
+            }
         out.append({'id': jid, 'plan_id': plan_id, 'name': name, 'method': method, 'runner': runner, 'source': source,
+                    'local': bool(s['local']) if 'local' in s else (source == runner),
                     'schedule': schedule, 'paused': bool(paused), 'deployed_at': deployed_at, 'state': state,
                     'last': last, 'last_ok': ok, 'verify': verify, 'period': per, 'src': s.get('src'), 'dst': s.get('dst'),
                     'snapshots': method in ('rsnapshot', 'snapper') or (method == 'backup' and (s.get('opens') if imported else not s.get('retain_of'))),
@@ -2262,6 +2271,7 @@ def overview(conn: Conn, now: float | None = None) -> list[dict]:
                     'fstype': s.get('fstype'), 'mount': s.get('mount'), 'fit': s.get('fit') or [], 'count': s.get('count'),
                     'key_mode': (s.get('backup') or {}).get('key_mode'),
                     **({'repository': backup_repository(runner, s)} if method == 'backup' else {}),
+                    **bk_import,
                     **({'took_over': {k: s['took_over'].get(k) for k in ('from', 'name', 'given_back')}} if s.get('took_over') else {}),
                     **({'taken_over': {k: s['taken_over'].get(k) for k in ('plan', 'at', 'by', 'given_back')}} if s.get('taken_over') else {}),
                     **({'password_file': s['password_file']} if imported and s.get('password_file') else {})})
