@@ -15,8 +15,8 @@ from pathlib import Path
 from storageforge_index import mapdesign
 
 DOC = {'hosts': [
-    {'name': 'nas', 'networks': [{'kind': 'bridge', 'name': 'br9', 'address': '10.0.5.1/24'}, {'kind': 'vlan', 'parent': 'eth0', 'vlan_id': 20}],
-     'workloads': [{'kind': 'container', 'runtime': 'docker', 'name': 'web', 'image': 'nginx:1.27', 'publish': '127.0.0.1:8080:80,443:443/tcp', 'binds': '/srv/web:/usr/share/nginx/html:ro,/srv/logs:/var/log/nginx'},
+    {'name': 'nas', 'networks': [{'kind': 'bridge', 'name': 'br9', 'ports': 'eth1', 'address': '10.0.5.1/24'}, {'kind': 'vlan', 'parent': 'eth0', 'vlan_id': 20, 'address': '10.0.20.1/24'}],
+     'workloads': [{'kind': 'container', 'runtime': 'docker', 'name': 'web', 'image': 'nginx:1.27', 'publish': '127.0.0.1:8080:80,443:443/tcp', 'binds': '/srv/web:/usr/share/nginx/html:ro,/srv/logs:/var/log/nginx', 'restart': 'unless-stopped', 'network': 'front'},
                   {'kind': 'container', 'runtime': 'docker', 'name': 'plain', 'image': 'busybox'},
                   {'kind': 'container', 'runtime': 'podman', 'name': 'pod', 'image': 'app:1'},
                   {'kind': 'vm', 'name': 'db', 'disk': '/tank/db.qcow2', 'bridge': 'br9'},
@@ -63,6 +63,16 @@ class Puppet(unittest.TestCase):
         doc['hosts'][0]['workloads'][0]['image'] = "x'; exec { 'bad': }"
         text = mapdesign.puppet(doc)
         self.assertIn("x\\'; exec", text)
+        self.assertIn("'eth1'", text)
+        self.assertIn("'10.0.5.1/24'", text)
+        self.assertIn("'10.0.20.1/24'", text)
+        self.assertIn("'up'", text)
+        self.assertIn("restart => 'unless-stopped'", text)
+        self.assertIn("net     => 'front'", text)
+        self.assertNotIn("docker::run { 'pod':", text)
+        self.assertIn('# Not here:', text)
+        self.assertIn('podman container pod', text)
+        self.assertIn('reboot', text)
         code = re.sub(r"'(?:[^'\\]|\\.)*'", "''", '\n'.join(x for x in text.splitlines() if not x.lstrip().startswith('#')))
         self.assertEqual(code.count('{'), code.count('}'))
         self.assertEqual(code.count('['), code.count(']'))

@@ -18,7 +18,7 @@ import shlex
 from . import changes
 from .changes import F
 
-UNIT = re.compile(r'[A-Za-z0-9:_.@-]{1,200}\.(service|socket|timer|path)')
+UNIT = re.compile(r'[A-Za-z0-9:_.@-]{1,200}\.(service|socket|timer|path|mount|automount)')
 SERVICE = re.compile(r'[A-Za-z0-9_.@-]{1,100}')
 RUNLEVEL = re.compile(r'[a-z0-9_-]{1,32}')
 NEVER = [  # (pattern, why): the machine's own, not what it does

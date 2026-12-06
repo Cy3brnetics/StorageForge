@@ -14,9 +14,11 @@ are for the operator's own pipeline; StorageForge never runs them, and their fil
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
+import shlex
 import time
 
 from . import changes, inframeasure, netfacts, steps_workloads, workloads
@@ -175,6 +177,44 @@ def missing_tasks(conn: Conn, doc: dict) -> list[dict]:
     return out
 
 
+def different_tasks(conn: Conn, doc: dict, *, confirm: dict[str, str] | None = None) -> list[dict]:
+    """Converging steps for items that exist but differ from the design (address, container image, or stopped state)."""
+    diff = compare(conn, doc)['different']
+    if not diff:
+        return []
+    nets, wls = {}, {}
+    for h in doc['hosts']:
+        for n in h['networks']:
+            label = n['name'] if n['kind'] == 'bridge' else f'{n["parent"]}.{n["vlan_id"]}'
+            nets[(h['name'], n['kind'], label)] = n
+        for w in h['workloads']:
+            wls[(h['name'], w['kind'], w['name'])] = w
+    typed = confirm if isinstance(confirm, dict) else {}
+    out = []
+    for g in diff:
+        host, kind, what = g['host'], g['kind'], g['what']
+        if kind in ('bridge', 'vlan'):
+            n = nets.get((host, kind, what))
+            if n and n.get('address'):
+                out.append({'type': 'net-address', 'host': host,
+                            'params': {'iface': what, 'address': n['address'], 'state': 'present', 'rollback': '10'}})
+        elif kind == 'container':
+            w = wls.get((host, 'container', what))
+            if not w:
+                continue
+            if g.get('want') == 'running':
+                out.append({'type': 'workload-action', 'host': host,
+                            'params': {'runtime': w['runtime'], 'name': w['name'], 'action': 'start'}})
+            else:
+                params = {k: v for k, v in w.items() if k != 'kind'}
+                params['confirm'] = str(typed.get(f'{host}:{what}') or typed.get(what) or '')
+                out.append({'type': 'container-replace', 'host': host, 'params': params})
+        elif kind == 'vm':
+            out.append({'type': 'workload-action', 'host': host,
+                        'params': {'runtime': 'libvirt', 'name': what, 'action': 'start'}})
+    return out
+
+
 # ── exports ─────────────────────────────────────────────────────────
 def _hcl(value: str) -> str:
     """A string in HCL. ${ and %{ would be interpolated, so they are escaped too."""
@@ -237,41 +277,110 @@ def _pp(value: str) -> str:
 def puppet(doc: dict) -> str:
     """Manifests using puppetlabs-docker, puppetlabs-firewall and exec for the rest. One node block for each host."""
     lines = ['# Written by StorageForge from a design. It goes one way: nothing reads this file back.', '# Needs the puppetlabs-docker and puppetlabs-firewall modules.', '']
+    left_out, has_nets = [], False
     for h in doc['hosts']:
         lines.append(f'node {_pp(h["name"])} {{')
         for n in h['networks']:
+            has_nets = True
             if n['kind'] == 'bridge':
-                lines += [f'  exec {{ {_pp("sf-bridge-" + n["name"])}:', f"    command => ['/usr/sbin/ip', 'link', 'add', {_pp(n['name'])}, 'type', 'bridge'],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(n['name'])}],", '  }']
+                iface = n['name']
+                res = f'sf-bridge-{iface}'
+                lines += [f'  exec {{ {_pp(res)}:', f"    command => ['/usr/sbin/ip', 'link', 'add', {_pp(iface)}, 'type', 'bridge'],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(iface)}],", '  }']
+                for port in [x.strip() for x in re.split(r'[\s,]+', n.get('ports') or '') if x.strip()]:
+                    chk = f'/usr/sbin/ip -o link show dev {shlex.quote(port)} | grep -Fq {shlex.quote("master " + iface + " ")}'
+                    lines += [f'  exec {{ {_pp(f"{res}-port-{port}")}:', f"    command => ['/usr/sbin/ip', 'link', 'set', {_pp(port)}, 'master', {_pp(iface)}],",
+                              f"    unless  => ['/bin/sh', '-c', {_pp(chk)}],", f'    require => Exec[{_pp(res)}],', '  }']
             else:
-                label = f'{n["parent"]}.{n["vlan_id"]}'
-                lines += [f'  exec {{ {_pp("sf-vlan-" + label)}:', f"    command => ['/usr/sbin/ip', 'link', 'add', 'link', {_pp(n['parent'])}, 'name', {_pp(label)}, 'type', 'vlan', 'id', {_pp(n['vlan_id'])}],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(label)}],", '  }']
+                iface = f'{n["parent"]}.{n["vlan_id"]}'
+                res = f'sf-vlan-{iface}'
+                lines += [f'  exec {{ {_pp(res)}:', f"    command => ['/usr/sbin/ip', 'link', 'add', 'link', {_pp(n['parent'])}, 'name', {_pp(iface)}, 'type', 'vlan', 'id', {_pp(n['vlan_id'])}],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(iface)}],", '  }']
+            if n.get('address'):
+                chk = f'/usr/sbin/ip -o addr show dev {shlex.quote(iface)} | grep -Fq {shlex.quote(" " + n["address"])}'
+                lines += [f'  exec {{ {_pp(f"{res}-addr")}:', f"    command => ['/usr/sbin/ip', 'addr', 'add', {_pp(n['address'])}, 'dev', {_pp(iface)}],",
+                          f"    unless  => ['/bin/sh', '-c', {_pp(chk)}],", f'    require => Exec[{_pp(res)}],', '  }']
+            chk_up = f'/usr/sbin/ip -o link show dev {shlex.quote(iface)} | grep -Fq {shlex.quote("state UP")}'
+            lines += [f'  exec {{ {_pp(f"{res}-up")}:', f"    command => ['/usr/sbin/ip', 'link', 'set', {_pp(iface)}, 'up'],",
+                      f"    unless  => ['/bin/sh', '-c', {_pp(chk_up)}],", f'    require => Exec[{_pp(res)}],', '  }']
         for i, r in enumerate(h['firewall']):
             lines += [f'  firewall {{ {_pp(f"{100 + i} storageforge {_rule_text(r)}")}:', f'    dport  => {_pp(r["port"].replace(":", "-"))},', f'    proto  => {_pp(r["proto"])},', f'    action => {_pp("accept" if r["action"] == "allow" else "drop")},',
                       *([f'    source => {_pp(r["source"])},'] if r['source'] else []), '  }']
         for w in h['workloads']:
             if w['kind'] == 'container':
+                if w['runtime'] != 'docker':
+                    left_out.append(f'{h["name"]}: {w["runtime"]} container {w["name"]}')
+                    continue
                 ports = [f'{ip}:{ext}:{port}/{proto}' for ip, ext, port, proto in _ports_tf(w['publish'])]
-                lines += [f'  docker::run {{ {_pp(w["name"])}:', f'    image   => {_pp(w["image"])},', *([f'    ports   => [{", ".join(_pp(x) for x in ports)}],'] if ports else []),
+                lines += [f'  docker::run {{ {_pp(w["name"])}:', f'    image   => {_pp(w["image"])},',
+                          *([f'    restart => {_pp(w["restart"])},'] if w.get('restart') else []),
+                          *([f'    net     => {_pp(w["network"])},'] if w.get('network') else []),
+                          *([f'    ports   => [{", ".join(_pp(x) for x in ports)}],'] if ports else []),
                           *([f'    volumes => [{", ".join(_pp(x) for x in w["binds"].split(",") if x)}],'] if w['binds'] else []), '  }']
             else:
                 net = f'bridge={w["bridge"]}' if w['bridge'] else f'network={w["network"] or "default"}'
                 lines += [f'  exec {{ {_pp("sf-vm-" + w["name"])}:', "    command => ['/usr/bin/virt-install', '--import', '--name', " + _pp(w['name']) + ", '--disk', " + _pp(w['disk']) + ", '--vcpus', " + _pp(w['vcpus'] or '2') + ", '--memory', " + _pp(w['ram_mb'] or '2048') + ", '--network', " + _pp(net) + ", '--osinfo', " + _pp(w['os_variant'] or 'generic') + ", '--graphics', 'spice,listen=127.0.0.1', '--noautoconsole'],", f'    creates => {_pp("/etc/libvirt/qemu/" + w["name"] + ".xml")},', '  }']
         lines += ['}', '']
+    notes = list(left_out)
+    if has_nets:
+        notes.append('ip link and ip addr changes do not survive a reboot; use the Bash or Ansible export for persistent network config')
+    if notes:
+        lines += ['# Not here:'] + [f'#   {_comment(x)}' for x in notes] + ['']
     return '\n'.join(lines)
 
 
 # ── storing them ────────────────────────────────────────────────────
-def migration_preview(conn: Conn, host: str) -> dict:
+def _preview_connections(conn: Conn, host: str) -> list[dict]:
+    """Per-host platform API connections, without token_id, secret_name or token_previous."""
+    rows = conn.dicts("""SELECT conn_id, kind, name, base_url, host, cert_sha256, actions_json, read_at, read_ok
+                         FROM platform_connections WHERE lower(host) = lower(:h) ORDER BY name""", {'h': host})
+    return [{'conn_id': r['conn_id'], 'kind': r['kind'], 'name': r['name'], 'base_url': r['base_url'], 'host': r['host'],
+             'cert_pinned': bool(r['cert_sha256']), 'actions': loads(r['actions_json'], []), 'read_at': r['read_at'],
+             'read_ok': bool(r['read_ok'])} for r in rows]
+
+
+def _preview_toolbox(conn: Conn, host: str) -> list[dict]:
+    out = []
+    for r in conn.dicts('SELECT role, excluded_json FROM toolbox_host_roles WHERE lower(host) = lower(:h)', {'h': host}):
+        out.append({'kind': 'role', 'role': r['role'], 'excluded': loads(r['excluded_json'], [])})
+    for r in conn.dicts('SELECT tool_id, method, status, managed_by FROM toolbox_installs WHERE lower(host) = lower(:h) ORDER BY tool_id', {'h': host}):
+        out.append({'kind': 'install', 'tool_id': r['tool_id'], 'method': r['method'], 'status': r['status'], 'managed_by': r['managed_by']})
+    for r in conn.dicts('SELECT tool_id, override_yaml, sha256 FROM toolbox_overrides WHERE lower(host) = lower(:h) ORDER BY tool_id', {'h': host}):
+        out.append({'kind': 'override', 'tool_id': r['tool_id'], 'override_yaml': r['override_yaml'], 'sha256': r['sha256']})
+    return out
+
+
+def _preview_log_rules(conn: Conn, host: str) -> list[dict]:
+    out = []
+    h_low = host.lower()
+    for r in conn.dicts("""SELECT rule_id, name, builtin, host, unit, program, min_level, text, threshold, window_secs, level, enabled, note
+                           FROM log_rules ORDER BY name"""):
+        pat = (r['host'] or '*').strip()
+        if pat.lower() == h_low:
+            is_pattern = False
+        elif fnmatch.fnmatchcase(h_low, pat.lower()):
+            is_pattern = True
+        else:
+            continue
+        out.append({'rule_id': r['rule_id'], 'name': r['name'], 'builtin': r['builtin'], 'host': pat, 'pattern': is_pattern,
+                    'unit': r['unit'], 'program': r['program'], 'min_level': r['min_level'], 'text': r['text'],
+                    'threshold': r['threshold'], 'window_secs': r['window_secs'], 'level': r['level'],
+                    'enabled': bool(r['enabled']), 'note': r['note']})
+    return out
+
+
+def migration_preview(conn: Conn, host: str, *, perms: set[str] | frozenset[str] | None = None) -> dict:
     """Project the saved inputs for one host, preserving the provenance of each alternative."""
     rows = conn.all("""SELECT body_json, design_id, name, owner, updated_at, notes, member
                        FROM host_design_inputs WHERE hostname = :host ORDER BY position""", {'host': host})
     if not rows:
         raise LookupError(f'no saved design for {host}')
+    connections = _preview_connections(conn, host) if (perms is None or 'keys.view' in perms) else []
+    toolbox = _preview_toolbox(conn, host) if (perms is None or 'workloads.view' in perms) else []
+    log_rules = _preview_log_rules(conn, host) if (perms is None or 'hostlogs.view' in perms) else []
     versions = []
     for storage, design_id, name, owner, updated, notes, raw in rows:
         member = loads(raw, {})
         sections = {key: member.get(key, []) for key in ('networks', 'workloads', 'firewall')}
-        sections.update(storage=loads(storage), connections=[], toolbox=[], log_rules=[])
+        sections.update(storage=loads(storage), connections=connections, toolbox=toolbox, log_rules=log_rules)
         document = {'apiVersion': 'storageforge/v2', 'kind': 'HostDesign',
                     'metadata': {'host': host, 'planned': member.get('planned', False)}, 'sections': sections}
         source = None if design_id is None else {'design_id': design_id, 'name': name, 'owner': owner,

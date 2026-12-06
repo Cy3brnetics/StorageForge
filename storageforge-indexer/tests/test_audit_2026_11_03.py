@@ -429,11 +429,25 @@ class MapViews(Accounts):
         for name in ('before', 'after'):
             mapdesign.save_design(self.conn, {'name': name, 'doc': {'hosts': [{'name': 'nas'}]}}, 'opal')
         self.conn.execute('UPDATE map_designs SET updated_at = 1')
+        self.conn.execute("""INSERT INTO platform_connections (kind, name, base_url, host, token_id, secret_name, created_by, created_at)
+                             VALUES ('pve', 'pve-nas', 'https://nas.lan:8006', 'nas', 'root@pam!sf', 'pve-nas-sec', 'admin1', 1)""")
+        self.conn.execute("""INSERT INTO toolbox_overrides (host, tool_id, override_yaml, sha256, updated_at, updated_by)
+                             VALUES ('nas', 'restic', 'image: restic:0.17', 'abc', 1, 'opal')""")
+        self.conn.execute("""INSERT INTO log_rules (name, host, text, updated_by, updated_at)
+                             VALUES ('nas-only', 'nas', '*disk*', 'opal', 1)""")
         url = '/api/map/designs/migration-preview?host=nas'
         result = self.client.get(url).get_json()
         self.assertEqual(result['current']['source']['name'], 'after')
         self.assertEqual([d['source']['name'] for d in result['versions']], ['before'])
-        self.assertIsNone(result['current']['document']['sections']['storage'])
+        sections = result['current']['document']['sections']
+        self.assertIsNone(sections['storage'])
+        self.assertEqual([c['name'] for c in sections['connections']], ['pve-nas'])
+        for secret_field in ('token_id', 'secret_name', 'token_previous'):
+            self.assertNotIn(secret_field, sections['connections'][0])
+        self.assertTrue(any(t['kind'] == 'override' and t['tool_id'] == 'restic' for t in sections['toolbox']))
+        self.assertTrue(any(r['name'] == 'nas-only' and r['pattern'] is False for r in sections['log_rules']))
+        restricted = mapdesign.migration_preview(self.conn, 'nas', perms=frozenset({'plans.edit'}))['current']['document']['sections']
+        self.assertEqual((restricted['connections'], restricted['toolbox'], restricted['log_rules']), ([], [], []))
         self.as_role('vera', 'viewer')
         self.assertEqual(self.client.get(url).status_code, 403)
 

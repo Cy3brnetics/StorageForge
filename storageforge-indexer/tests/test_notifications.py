@@ -196,6 +196,14 @@ class History(Center):
         page = notifications.history(self.conn, limit=1)
         self.assertEqual((len(page['events']), page['more']), (1, True))
 
+    def test_history_kinds_include_resolved_only_kinds(self):
+        self.wrong(a=problem('scan-failed', 'pc', title='Scan failed on pc'), b=problem('disk-warn', 'nas:/srv', title='/srv filling'))
+        self.wrong(b=problem('disk-warn', 'nas:/srv', title='/srv filling'))
+        self.assertEqual(notifications.center(self.conn)['kinds'], ['disk-warn'])
+        hist = notifications.history(self.conn)
+        self.assertEqual(hist['kinds'], ['disk-warn', 'scan-failed'])
+        self.assertEqual(notifications.history(self.conn, kind='disk-warn')['kinds'], ['disk-warn', 'scan-failed'])
+
 
 class Fixes(Center):
     """A fix is a change plan made ready, offered only where there is a way back, and never applied from the center."""
@@ -271,6 +279,78 @@ class Fixes(Center):
         self.assertIsNone(notifications.get(self.conn, key2) and next(x for g in notifications.center(self.conn, host='pc')['groups'] for x in g['items'])['fix'])
         self.assertTrue(key)
 
+    def test_share_down_restarts_nfs_mount_unit_and_refuses_sshfs_and_rclone(self):
+        hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'nas'")
+        self.conn.execute("""INSERT INTO mounts (host_id, mount_point, source, filesystem_type, scan_state)
+                             VALUES (:h, '/mnt/media', '10.0.0.5:/export/media', 'nfs4', 'indexed')""", {'h': hid})
+        key = self.failing('nfs: server 10.0.0.5 not responding, still trying', builtin='share-down')
+        got = notifications.prepare_fix(self.conn, key, 'gabe')
+        plan = changes.get_plan(self.conn, got['plan'])
+        self.assertEqual([(t['type'], t['host'], t['params']) for t in plan['tasks']],
+                         [('unit-state', 'nas', {'unit': 'mnt-media.mount', 'state': 'restarted'})])
+        undo = notifications.prepare_undo(self.conn, got['plan'], 'gabe')
+        uplan = changes.get_plan(self.conn, undo['plan'])
+        self.assertEqual([(t['type'], t['host'], t['params']) for t in uplan['tasks']],
+                         [('unit-state', 'nas', {'unit': 'mnt-media.mount', 'state': 'stopped'})])
+        # fuse.sshfs and rclone mounts must never be restarted through share-down
+        self.conn.execute('DELETE FROM mounts')
+        self.conn.execute('DELETE FROM log_rule_hits')
+        for fs, src in (('fuse.sshfs', 'user@10.0.0.6:/srv'), ('fuse.rclone', 'remote:bucket')):
+            self.conn.execute("""INSERT INTO mounts (host_id, mount_point, source, filesystem_type, scan_state)
+                                 VALUES (:h, :mp, :s, :f, 'indexed')""", {'h': hid, 'mp': f'/mnt/{fs.replace(".", "_")}', 's': src, 'f': fs})
+        key2 = self.failing('nfs: server 10.0.0.6 not responding, still trying', builtin='share-down')
+        self.assertIsNone(notifications.fix_for(self.conn, notifications.get(self.conn, key2)))
+
+    def test_ssh_failed_yields_fw_rule_present_and_absent_and_ignores_username_from_token(self):
+        line = 'Failed password for invalid user bob from 10.0.0.1 from 203.0.113.42 port 54321 ssh2'
+        key = self.failing(line, builtin='ssh-failed')
+        got = notifications.prepare_fix(self.conn, key, 'gabe')
+        plan = changes.get_plan(self.conn, got['plan'])
+        self.assertEqual(len(plan['tasks']), 1)
+        t = plan['tasks'][0]
+        self.assertEqual((t['type'], t['host'], t['params']['action'], t['params']['proto'], t['params']['port'],
+                          t['params']['source'], t['params']['state']),
+                         ('fw-rule', 'nas', 'deny', 'tcp', '22', '203.0.113.42/32', 'present'))
+        self.assertTrue(t['params']['rollback'])
+        undo = notifications.prepare_undo(self.conn, got['plan'], 'gabe')
+        ut = changes.get_plan(self.conn, undo['plan'])['tasks'][0]
+        self.assertEqual((ut['type'], ut['params']['source'], ut['params']['state']), ('fw-rule', '203.0.113.42/32', 'absent'))
+
+    def test_ssh_failed_refuses_controller_sfnet_and_tunnel_addresses(self):
+        from storageforge_index import sfcontroller, sfnetwork
+        # 1. Controller interface address
+        with mock.patch.object(notifications, '_controller_interface_ips', lambda: {notifications._parse_ip('198.51.100.10')}):
+            key = self.failing('Failed password for root from 198.51.100.10 port 2222 ssh2', builtin='ssh-failed')
+            self.assertIsNone(notifications.fix_for(self.conn, notifications.get(self.conn, key)))
+            with self.assertRaisesRegex(ValueError, r'198\.51\.100\.10.*instead'):
+                notifications.prepare_fix(self.conn, key, 'gabe')
+        # 2. Controller SFNet member address
+        self.conn.execute('DELETE FROM log_rule_hits')
+        net = {'controller': sfcontroller.NAME, 'members': [{'host': sfcontroller.NAME, 'address': '10.99.0.1', 'endpoint': '198.51.100.20'}]}
+        with mock.patch.object(sfnetwork, 'load', lambda conn: net):
+            key = self.failing('Failed password for root from 10.99.0.1 port 2222 ssh2', builtin='ssh-failed')
+            with self.assertRaisesRegex(ValueError, r'10\.99\.0\.1.*instead'):
+                notifications.prepare_fix(self.conn, key, 'gabe')
+        # 3. Remote-node tunnel endpoint from sfcontroller
+        self.conn.execute('DELETE FROM log_rule_hits')
+        rep = {'interfaces': [{'name': 'sf0', 'addresses': ['10.99.0.1/24'], 'peers': [{'endpoint': '198.51.100.30:51820'}]}]}
+        with mock.patch.object(sfcontroller, 'report', lambda: rep):
+            key = self.failing('Failed password for root from 198.51.100.30 port 2222 ssh2', builtin='ssh-failed')
+            with self.assertRaisesRegex(ValueError, r'198\.51\.100\.30.*instead'):
+                notifications.prepare_fix(self.conn, key, 'gabe')
+
+    def test_pool_degraded_offline_vdev_and_no_fix_for_pq_alerts(self):
+        key = self.failing('zed: eid=7 class=statechange pool=tank vdev_path=/dev/sdb1 vdev_state=OFFLINE', builtin='pool-degraded')
+        got = notifications.prepare_fix(self.conn, key, 'gabe')
+        plan = changes.get_plan(self.conn, got['plan'])
+        self.assertEqual([(t['type'], t['host'], t['params']) for t in plan['tasks']],
+                         [('zpool-online', 'nas', {'pool': 'tank', 'device': '/dev/sdb1', 'state': 'online'})])
+        undo = notifications.prepare_undo(self.conn, got['plan'], 'gabe')
+        uplan = changes.get_plan(self.conn, undo['plan'])
+        self.assertEqual(uplan['tasks'][0]['params']['state'], 'offline')
+        got_pq = self.wrong(a=problem('pq-allowance', 'nas', 'warn'), b=problem('pq-legacy', 'nas', 'warn'))
+        self.assertEqual([x['fix'] for g in got_pq['groups'] for x in g['items']], [None, None])
+
 
 class OverTheWeb(Center):
     def make(self, tmp):          # the web app opens the database by its path, and the CLI tests do the same
@@ -335,6 +415,21 @@ class OverTheWeb(Center):
         self.assertEqual(c.post('/api/notifications/undo/99999').status_code, 404)
         self.assertEqual([r for r in self.audited() if r[0] in ('notification.fix', 'notification.undo')],
                          [('notification.fix', 'ok'), ('notification.fix', 'denied'), ('notification.undo', 'ok'), ('notification.undo', 'denied')])
+
+    def test_ssh_failed_fix_and_undo_over_the_web(self):
+        rid = next(r['id'] for r in logrules.rules(self.conn) if r['builtin'] == 'ssh-failed')
+        self.conn.execute('INSERT INTO log_rule_hits (rule_id, host, bucket, hits, sample) VALUES (:r, :h, :b, 25, :s)',
+                          {'r': rid, 'h': 'nas', 'b': int(time.time() // 300),
+                           's': 'Failed password for invalid user bob from 10.0.0.1 from 203.0.113.55 port 40001 ssh2'})
+        key = f'log-rule:{rid}:nas'
+        self.wrong(**{key: problem('log-rule', f'nas:{rid}')})
+        c = self.client('operator')
+        got = c.post(f'/api/notifications/fix/{key}')
+        self.assertEqual((got.status_code, got.get_json()['label']), (200, 'Block SSH from 203.0.113.55/32 on nas'))
+        undo = c.post(f'/api/notifications/undo/{got.get_json()["plan"]}')
+        self.assertEqual(undo.status_code, 200)
+        uplan = c.get(f'/api/changes/{undo.get_json()["plan"]}').get_json()
+        self.assertEqual((uplan['tasks'][0]['type'], uplan['tasks'][0]['params']['state']), ('fw-rule', 'absent'))
 
     def test_nobody_reads_it_without_signing_in(self):
         c = server.create_app(server.App(self.db), 's' * 48).test_client()

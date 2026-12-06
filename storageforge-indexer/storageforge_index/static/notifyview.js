@@ -3,7 +3,7 @@
    Each can be acknowledged; what can be ignored can be snoozed or muted, and what cannot says so in place of the buttons. Text from hosts
    reaches the page through textContent only. Loaded after kernel.js and chrome.js. */
 
-const NT = { host: '', kind: '', level: '', event: '', offset: 0, q: '', data: null };
+const NT = { host: '', kind: '', level: '', hkind: '', event: '', offset: 0, q: '', data: null };
 const NT_LEVEL = { crit: 'Critical', warn: 'Warning', info: 'Information' };
 const NT_EVENT = { opened: 'opened', escalated: 'became critical', resolved: 'resolved', acknowledged: 'acknowledged', unacknowledged: 'no longer acknowledged', snoozed: 'snoozed', unsnoozed: 'snooze ended', 'fix-prepared': 'fix prepared', 'undo-prepared': 'undo prepared' };
 const NT_WHY = 'Cannot be snoozed or muted: it leaves when it is resolved.';
@@ -115,11 +115,17 @@ async function ntHistory(more) {
   const q = new URLSearchParams({ limit: '50', offset: String(NT.offset) });
   if (NT.q) q.set('q', NT.q);
   if (NT.host) q.set('host', NT.host);
-  if (NT.kind) q.set('kind', NT.kind);
+  if (NT.hkind) q.set('kind', NT.hkind);
   if (NT.event) q.set('event', NT.event);
   const list = document.getElementById('nt-history');
   try {
     const d = await getJSON(`/api/notifications/history?${q}`);
+    const hkindSel = document.getElementById('nt-hkind');
+    if (hkindSel && Array.isArray(d.kinds)) {
+      const keep = NT.hkind;
+      hkindSel.replaceChildren(sfNode('option', { value: '' }, 'Every kind'), ...d.kinds.map((v) => sfNode('option', { value: v }, v)));
+      hkindSel.value = d.kinds.includes(keep) ? keep : '';
+    }
     const rows = d.events.map((e) => sfNode('li', {}, sfNode('span', {}, e.title),
       sfNode('span', { class: 'm' }, timeEl(e.at), ` · ${NT_EVENT[e.event] || e.event}${e.actor ? ` by ${e.actor}` : ''}${e.note ? `: ${e.note}` : ''} · ${NT_LEVEL[e.level] || e.level}${e.host ? ` · ${e.host}` : ''}`)));
     if (more) list.append(...rows); else list.replaceChildren(...(rows.length ? rows : [sfNode('li', { class: 'muted' }, 'Nothing in the history matches.')]));
@@ -128,6 +134,7 @@ async function ntHistory(more) {
 }
 
 for (const k of ['host', 'kind', 'level']) document.getElementById(`nt-${k}`).addEventListener('change', (ev) => { NT[k] = ev.target.value; loadNotifications(); });
+document.getElementById('nt-hkind')?.addEventListener('change', (ev) => { NT.hkind = ev.target.value; ntHistory(false); });
 document.getElementById('nt-hevent')?.addEventListener('change', (ev) => { NT.event = ev.target.value; ntHistory(false); });
 document.getElementById('nt-history-box').addEventListener('toggle', (ev) => { if (ev.target.open) ntHistory(false); });
 document.getElementById('nt-older').addEventListener('click', () => ntHistory(true));

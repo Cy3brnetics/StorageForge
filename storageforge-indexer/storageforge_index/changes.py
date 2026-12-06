@@ -149,6 +149,10 @@ TYPES = {
         F('recursive', 'bool', 'With child datasets'), F('raw', 'bool', 'Raw (an encrypted dataset stays encrypted, without its key)')],
         'help': 'zfs send piped to zfs receive -u. It never overwrites: without an earlier snapshot the dataset there must not exist yet. Another host must be enrolled for deploys: each side is a signed run, and no root key is needed between them.'},
     'zfs-scrub': {'group': 'ZFS', 'label': 'Scrub a pool', 'fields': [F('pool', 'name', 'Pool name', required=True)]},
+    'zpool-online': {'group': 'ZFS', 'label': 'Bring a ZFS vdev online or offline', 'fields': [
+        F('pool', 'name', 'Pool name', required=True),
+        F('device', 'device', 'Device', required=True, placeholder='/dev/disk/by-id/…'),
+        F('state', 'choice', 'State', options=['online', 'offline'], default='online')]},
     'lvm-vg': {'group': 'LVM', 'label': 'Create a volume group', 'destructive': True, 'fields': [
         F('vg', 'name', 'Volume group', required=True), DEVICES, F('wipe', 'bool', 'They have a filesystem: overwrite it'), CONFIRM_ALL]},
     'lvm-vg-extend': {'group': 'LVM', 'label': 'Add a device to a volume group', 'destructive': True, 'fields': [
@@ -210,7 +214,7 @@ CHECKS = {
     'text': re.compile(r'[^\0\n]{0,200}'), 'host': HOST_RE,
     'devices': re.compile(r'/dev/[A-Za-z0-9/_.:+-]+( +/dev/[A-Za-z0-9/_.:+-]+){0,63}'),
     'vmid': re.compile(r'[1-9]\d{2,8}'),    # a Proxmox VMID: 100 to 999999999
-    'name': re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:+-]{0,127}'), 'unit': re.compile(r'[A-Za-z0-9:_.@-]{1,200}\.service'), 'dataset': re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,199}'),
+    'name': re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:+-]{0,127}'), 'unit': re.compile(r'[A-Za-z0-9:_.@-]{1,200}\.(service|mount|automount)'), 'dataset': re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,199}'),
     'secret': _SECRET_NAME,     # a vault secret's name
     'zfs-snapshot': re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,199}@[A-Za-z0-9_][A-Za-z0-9_.:+-]{0,127}'),
     'btrfs-device': re.compile(r'/dev/[A-Za-z0-9/_.:+-]+|\d{1,5}|missing'), 'size': re.compile(r'\d{1,12}(\.\d{1,3})?[KMGTP]'), 'number': re.compile(r'\d{1,7}'),
@@ -294,7 +298,9 @@ def title(t: dict) -> str:
         'zfs-pool': lambda: f'Create ZFS pool {p["pool"]} ({p["level"]}) on {p["devices"]}',
         'zfs-dataset': lambda: f'Create ZFS dataset {p["dataset"]}', 'zfs-snapshot': lambda: f'Snapshot {p["dataset"]}@{p["name"]}',
         'zfs-send': lambda: f'Send {p["dataset"]}@{p["name"]} to {p["dest_host"] or "this host"}:{p["dest"]}',
-        'zfs-scrub': lambda: f'Scrub ZFS pool {p["pool"]}', 'lvm-vg': lambda: f'Create volume group {p["vg"]} on {p["devices"]}',
+        'zfs-scrub': lambda: f'Scrub ZFS pool {p["pool"]}',
+        'zpool-online': lambda: f'{"Take offline" if p["state"] == "offline" else "Bring online"} {p["device"]} in ZFS pool {p["pool"]}',
+        'lvm-vg': lambda: f'Create volume group {p["vg"]} on {p["devices"]}',
         'lvm-vg-extend': lambda: f'Add {p["device"]} to volume group {p["vg"]}', 'lvm-lv': lambda: f'Create volume {p["vg"]}/{p["lv"]} ({p["size"]})',
         'lvm-extend': lambda: f'Grow {p["vg"]}/{p["lv"]} to {p["size"]}', 'lvm-snapshot': lambda: f'Snapshot {p["vg"]}/{p["lv"]} as {p["name"]}',
     }[k]()
@@ -943,12 +949,14 @@ def _check_task(conn, c: Host, h: dict, k: str, p: dict, say):
         for o in filter(None, p['options'].split(',')):
             if '=' not in o:
                 say('crit', f'{o} is not property=value')
-    elif k in ('zfs-snapshot', 'zfs-scrub'):
+    elif k in ('zfs-snapshot', 'zfs-scrub', 'zpool-online'):
         pool = (p.get('dataset') or p['pool']).split('/')[0]
         if c.zpools() and pool not in c.zpools():
             say('crit', f'there is no pool {pool} on {h["name"]}')
         elif k == 'zfs-scrub':
             say('note', 'reads every block and checks it; runs in the background')
+        elif k == 'zpool-online':
+            say('note', f'marks {p["device"]} {p["state"]} in {pool}')
     elif k == 'zfs-send':
         pool = p['dataset'].split('/')[0]
         if c.zpools() and pool not in c.zpools():
@@ -1108,7 +1116,7 @@ ARGS = {'dir': ('path', 'owner', 'group', 'mode'), 'rename': ('path', 'dest'), '
         'label': ('target', 'label'), 'btrfs-send': ('source', 'parent', 'dest'),
         'zfs-pool': ('pool', 'level', 'devices', 'mountpoint', 'wipe', 'ashift', 'pool_props', 'fs_props'), 'zfs-dataset': ('dataset', 'mountpoint', 'options'),
         'zfs-snapshot': ('dataset', 'name', 'recursive'), 'zfs-send': ('dataset', 'name', 'base', 'dest', 'recursive', 'raw'),
-        'zfs-scrub': ('pool',), 'lvm-vg': ('vg', 'devices', 'wipe'), 'lvm-vg-extend': ('vg', 'device', 'wipe'),
+        'zfs-scrub': ('pool',), 'zpool-online': ('pool', 'device', 'state'), 'lvm-vg': ('vg', 'devices', 'wipe'), 'lvm-vg-extend': ('vg', 'device', 'wipe'),
         'lvm-lv': ('vg', 'lv', 'size', 'fstype', 'label'), 'lvm-extend': ('vg', 'lv', 'size'), 'lvm-snapshot': ('vg', 'lv', 'name', 'size')}
 
 
@@ -1919,6 +1927,15 @@ t_zfs_scrub() { local pool=$1
   act "zpool scrub $pool" && try zpool scrub -- "$pool" &&
     { mkdir -p "$STATE"; date '+%F %T' >"$STATE/zfs-scrub-$pool"; ok "started: zpool status $pool"; }
 }
+t_zpool_online() { local pool=$1 dev=$2 state=$3
+  need zpool zfsutils-linux || return 0
+  zpool list -H -o name -- "$pool" >/dev/null 2>&1 || { later "pool $pool must exist"; return 0; }
+  if [[ $state == offline ]]; then
+    act "zpool offline $pool $dev" && try zpool offline -- "$pool" "$dev" && ok "offlined $dev in $pool"
+  else
+    act "zpool online $pool $dev" && try zpool online -- "$pool" "$dev" && ok "onlined $dev in $pool"
+  fi
+}
 vg_exists() { vgs --noheadings -o vg_name -- "$1" >/dev/null 2>&1; }
 lv_exists() { lvs --noheadings -o lv_name -- "$1/$2" >/dev/null 2>&1; }
 t_lvm_vg() { local vg=$1 devs=$2 wipe=$3 d arr
@@ -2182,6 +2199,9 @@ def _ansible_storage(t: dict, gate: dict, c: Host | None = None) -> dict:
         return guarded(f'zfs list -H -t snapshot -- {snap} >/dev/null 2>&1', f'zfs snapshot {"-r " if p["recursive"] else ""}-- {snap}')
     if k == 'zfs-scrub':
         return guarded(f'zpool status -- {q(p["pool"])} | grep "scrub in progress" >/dev/null', f'zpool scrub -- {q(p["pool"])}')
+    if k == 'zpool-online':
+        verb = 'offline' if p['state'] == 'offline' else 'online'
+        return shell_task(t, f'zpool {verb} -- {q(p["pool"])} {q(p["device"])}')
     if k == 'lvm-vg':
         return guarded(f'vgs -- {q(p["vg"])} >/dev/null 2>&1', f'vgcreate -y -- {q(p["vg"])} ' + ' '.join(q(d) for d in p['devices'].split()), **gate)
     if k == 'lvm-vg-extend':

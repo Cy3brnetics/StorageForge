@@ -887,8 +887,29 @@ async function mapDesignsPanel() {
           const more = rest.length ? [button(`+${rest.length} more`, (ev) => { const rows = rest.map((x) => row(x, f)); rows[0].tabIndex = -1; ev.currentTarget.replaceWith(...rows); rows[0].focus(); }, 'btn small')] : [];
           return [text('p', `${head}: ${items.length}`, 'small'), ...items.slice(0, MP_SHOWN.compare).map((x) => row(x, f)), ...more];
         };
+        const stageDiffBtn = can('plans.edit') && c.different.length ? button('Stage what differs', async () => {
+          const replaces = c.different.filter((x) => x.kind === 'container' && x.want !== 'running');
+          const confirm = {};
+          if (replaces.length) {
+            const f = await formDialog({
+              title: 'Confirm container replacement',
+              body: 'Replacing a container stops and removes it before starting the designed image. Type each container name to confirm.',
+              fields: replaces.map((x) => ({ name: `${x.host}:${x.what}`, label: `${x.host}: ${x.what} (${x.have} → ${x.want})`, required: true })),
+              confirm: 'Stage plan',
+            });
+            if (!f) return;
+            Object.assign(confirm, f);
+          }
+          try {
+            const r = await (await postJSON(`/api/map/designs/${d.id}/stage?what=different`, { confirm })).json();
+            out.append(text('p', r.plan_id ? `In plan #${r.plan_id}: ${r.tasks} step(s).` : (r.message || 'Nothing to stage.'), 'st-ok small'));
+          } catch (err) {
+            out.append(text('p', err.body?.error || err.message, 'st-failed small'));
+          }
+        }, 'btn small') : '';
         out.replaceChildren(text('h4', `${d.name} against what was read`), ...line('Missing', c.missing), ...line('Different', c.different, (x) => `: wanted ${x.want}, is ${x.have}`), ...line('Not in the design', c.extra), ...line('Not read, so not known', c.unknown, (x) => `: ${x.why}`), text('p', `In place: ${c.there.length}`, 'st-ok small'),
-          can('plans.edit') && c.missing.length ? button('Stage what is missing', async () => { const r = await (await postJSON(`/api/map/designs/${d.id}/stage`, {})).json(); out.append(text('p', `In plan #${r.plan_id}: ${r.tasks} step(s).`, 'st-ok small')); }, 'btn small pri') : '');
+          can('plans.edit') && c.missing.length ? button('Stage what is missing', async () => { const r = await (await postJSON(`/api/map/designs/${d.id}/stage`, {})).json(); out.append(text('p', `In plan #${r.plan_id}: ${r.tasks} step(s).`, 'st-ok small')); }, 'btn small pri') : '',
+          stageDiffBtn);
       }, 'btn small'),
       ...['bash', 'ansible', 'terraform', 'puppet'].map((t) => el('a', { class: 'btn small', href: `/api/map/designs/${d.id}/export?target=${t}` }, t)),
       can('plans.edit') ? button('Remove', async () => { await api(`/api/map/designs/${d.id}`, { method: 'DELETE' }); mapDesignsPanel(); }, 'btn small') : '')));
