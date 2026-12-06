@@ -121,9 +121,12 @@ def _hidden(found: dict) -> list[str]:
 def _fit(found: dict) -> list[dict]:
     out = []
     if found.get('via') not in OPENS:
-        what = 'unit' if found.get('via') == 'systemd' else 'cron line'
-        out.append({'level': 'note', 'text': f'started by a {what} that holds its repository password where StorageForge only sees it hidden: '
-                                             'it can be run, paused and resumed, but its snapshots are not listed here. Take it over to have them'})
+        if found.get('via') == 'systemd' or any(e.get('unit') for e in found.get('schedule') or []):
+            out.append({'level': 'note', 'text': 'started by a unit that holds its repository password where StorageForge only sees it hidden: '
+                                                 'it can be run, paused and resumed, but its snapshots are not listed here. Take it over to have them'})
+        else:
+            out.append({'level': 'note', 'text': 'started by a cron line that holds its repository password where StorageForge only sees it hidden: '
+                                                 'it can be paused and resumed; run it on the host or take it over. Its snapshots are not listed here'})
     elif not _opens(found):
         if found.get('via') == 'kopia':
             out.append({'level': 'note', 'text': 'Kopia keeps no password beside this connection file, so StorageForge cannot open the repository: '
@@ -153,27 +156,55 @@ def _spec(found: dict) -> dict:
         repos = [where]
     sources = [p for p in found.get('sources') or [] if isinstance(p, str) and p.startswith('/')]
     keep = {k: v for k, v in (found.get('keep') or {}).items() if isinstance(v, int) and not isinstance(v, bool)}
+    keep_from = {k: v for k, v in (found.get('keep_from') or {}).items() if isinstance(k, str) and isinstance(v, str)}
     return {'imported': True, 'find_key': ['backup', found['key']], 'key': found['key'], 'tool': found['tool'], 'via': found['via'],
             'program': found.get('program') or found['via'], 'config': found.get('config'), 'profile': found.get('profile'),
             'repositories': repos, 'repository': repos[0] if repos else None, 'src': sources[0] if sources else None, 'sources': sources,
-            'levels': keep, 'keep': ' '.join(f'{k}={v}' for k, v in keep.items()), 'schedule': found.get('schedule') or [],
+            'levels': keep, 'keep': ' '.join(f'{k}={v}' for k, v in keep.items()),
+            **({'keep_from': keep_from} if keep_from else {}),
+            'schedule': found.get('schedule') or [],
+            **({'own_schedule': found['own_schedule']} if found.get('own_schedule') else {}),
             'secrets': sorted(set(found.get('secrets') or [])), 'readable': bool(found.get('readable', True)), 'opens': _opens(found),
             'password_saved': bool(found.get('password_saved')), 'fit': _fit(found),
             # what taking it over fills a backup step with (BK-13): places and patterns, never a value
             'storage': found.get('storage') or {}, 'excludes': [x for x in found.get('excludes') or [] if isinstance(x, str)],
+            **({'exclude_files': [x for x in found.get('exclude_files') or [] if isinstance(x, str)]} if found.get('exclude_files') else {}),
+            **({'compression': found['compression']} if isinstance(found.get('compression'), str) else {}),
+            **({'one_fs': True} if found.get('one_fs') else {}),
+            **({'check': found['check']} if isinstance(found.get('check'), str) else {}),
+            **({'check_data': found['check_data']} if isinstance(found.get('check_data'), int) and not isinstance(found.get('check_data'), bool) else {}),
+            **({'check_unmapped': [x for x in found.get('check_unmapped') or [] if isinstance(x, str)]} if found.get('check_unmapped') else {}),
+            **({'ssh_options_present': True} if found.get('ssh_options_present') else {}),
             'password_file': found.get('password_file') if isinstance(found.get('password_file'), str) else None}
 
 
 def _name(found: dict) -> str:
     if found.get('via') in OPENS and found.get('config'):
         return f'{found["via"]} {found["name"]}'
+    if found.get('via') == 'autorestic' and found.get('config'):
+        return f'autorestic {found["name"]}'
     units = [e.get('unit') for e in found.get('schedule') or [] if e.get('unit')]
     where = found.get('repository') or found.get('config') or (units[0] if units else found['key'])
     return f'{found.get("program") or found["tool"]} {where} ({found["via"]})'
 
 
+def _cron_to_calendar(expr: str) -> str | None:
+    words = expr.strip().split()
+    if not words:
+        return None
+    if words[0].startswith('@'):
+        return backfind.NICKNAMES.get(words[0])
+    if len(words) >= 5:
+        return backfind.cron_calendar(words[:5])
+    return expr.strip()
+
+
 def _schedule(found: dict) -> str | None:
     """How often it runs, as jobs.period() reads it. None: nothing found that says, so it is never late."""
+    if found.get('via') == 'autorestic':
+        own = (found.get('own_schedule') or {}).get('backup') or []
+        if own and isinstance(own[0], str):
+            return _cron_to_calendar(own[0]) or own[0]
     live = found.get('schedule') or []
     chosen = next((e for e in live if e.get('enabled') and e.get('calendar')), None) or next((e for e in live if e.get('calendar')), None)
     if chosen:
@@ -675,7 +706,12 @@ def retention(db, conn: Conn, jid: str, keep: dict, actor: str) -> dict:
         raise ValueError('say how many to keep for which level')
     kopia = spec['via'] == 'kopia'
     allowed = backuptools.KEEP if kopia else tuple(spec.get('levels') or {})
+    keep_from = spec.get('keep_from') or {}
     for level, n in keep.items():
+        if not kopia and level in keep_from:
+            key = KEY_NAMES.get(spec['via'], '{}').format(level)
+            raise ValueError(f'{key} is inherited from profile {keep_from[level]}, which other profiles use: '
+                             'change it there by hand, or take the backup over')
         if level not in allowed:
             raise ValueError(f'Kopia keeps no {level} level' if kopia else f'its config sets no {level} count: only the counts it already sets can change')
         if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= backuptools.KEEP_MAX:

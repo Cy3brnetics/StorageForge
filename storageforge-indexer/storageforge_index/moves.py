@@ -791,6 +791,13 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
             say('warn', f'{src} is not in the index: it may not exist, or the last scan could not read it')
         else:
             say('ok', f'{size["files"]:,} files, {_fmt(size["bytes"])} to back up')
+    if sm:
+        nested = [m['target'] for m in sh['mounts'] if m['target'] != sm['target'] and _under(m['target'], src)
+                  and m['state'] != 'gone']
+        if nested:
+            say('note', 'other filesystems mounted inside the source are left out (one filesystem only): '
+                        + ', '.join(nested[:5]) + (' …' if len(nested) > 5 else '') if o['one_fs']
+                else 'mounts inside the source are included: ' + ', '.join(nested[:5]))
     if kind == 'backend':
         say('note', 'an object lock or bucket versioning on the backend protects the repository from a host that was taken over; '
                     'StorageForge does not set it')

@@ -142,10 +142,7 @@ def _plan_name(conn: Conn, base: str, host: str) -> str:
     return next(n for n in (base if i == 1 else f'{base} ({i})' for i in range(1, 10000)) if n.lower() not in names)
 
 
-def take_over(conn: Conn, jid: str, actor: str, *, key_secret: str | None = None, key_file: str | None = None,
-              credentials: list | None = None, sources: list | None = None, repository: str | None = None) -> dict:
-    """Make the backup steps that take over the imported backup jid, as a new Moves plan. Changes nothing on the host: the plan's apply
-    does. Returns {plan, steps, notes}: the notes say what was not carried over."""
+def _load_import(conn: Conn, jid: str) -> dict:
     from .jobs import get
     try:
         j = get(conn, jid)
@@ -153,63 +150,123 @@ def take_over(conn: Conn, jid: str, actor: str, *, key_secret: str | None = None
         raise ValueError(f'{jid} is not an imported backup: only a restic, Borg or Kopia backup StorageForge did not deploy is taken over') from None
     if not backadopt.is_import(j):
         raise ValueError(f'{jid} is not an imported backup: only a restic, Borg or Kopia backup StorageForge did not deploy is taken over')
-    spec, host = j['spec'], j['runner']
-    t = spec.get('taken_over')
+    t = j['spec'].get('taken_over')
     if t and not t.get('given_back'):
         raise ValueError(f'{j["name"]} is already taken over into Moves plan #{t["plan"]}: give it back first, or remove that plan')
+    return j
+
+
+def take_over(conn: Conn, jid: str, actor: str, *, key_secret: str | None = None, key_file: str | None = None,
+              credentials: list | None = None, sources: list | None = None, repository: str | None = None,
+              also: list[str] | None = None) -> dict:
+    """Make the backup steps that take over the imported backup jid, as a new Moves plan. Changes nothing on the host: the plan's apply
+    does. Returns {plan, steps, notes}: the notes say what was not carried over."""
+    j = _load_import(conn, jid)
+    host = j['runner']
+    group = [j]
+    seen_ids = {jid}
+    for extra_id in also or ():
+        if extra_id in seen_ids:
+            continue
+        extra = _load_import(conn, extra_id)
+        if moves.host_slug(extra['runner']) != moves.host_slug(host):
+            raise ValueError(f'{extra["name"]} is on {extra["runner"]}, not on {host}')
+        seen_ids.add(extra_id)
+        group.append(extra)
+    group_keys = {x['spec'].get('key') for x in group}
+    for x in group:
+        for e in x['spec'].get('schedule') or []:
+            unmatched = [k for k in (e.get('shared_with') or []) if k not in group_keys]
+            if unmatched:
+                locs = [k.split('#', 1)[1] if '#' in k else k for k in unmatched]
+                raise ValueError(f'its cron line also runs locations {", ".join(locs)}: take them over together, or change the line by hand')
     if not key_secret and not key_file:
         raise ValueError('name the repository key: a vault secret, or the host\'s own password file by its path')
     if key_file and not key_secret:
         backuptools._path(key_file, 'the host\'s own password file')
-    notes = []
+    notes: list[str] = []
     hs = moves.hosts(conn)
-    named = [r for r in spec.get('repositories') or ([spec['repository']] if spec.get('repository') else []) if isinstance(r, str)]
-    if spec['tool'] == 'kopia' and spec.get('storage'):
-        if repository:
-            raise ValueError('a Kopia connection names one repository: leave the repository out')
-        target = _kopia_target(spec['storage'], hs, host)
-    else:
-        if repository and repository not in named:
-            raise ValueError(f'{repository} is not a repository this backup names: {", ".join(named) or "it names none"}')
-        target, why = None, []
-        for r in [repository] if repository else named:
-            try:
-                target = _target(spec, r, hs, host)
-                break
-            except ValueError as exc:
-                why.append(str(exc))
-        if target is None:
-            raise ValueError('; '.join(why) or f'{j["name"]} names no repository StorageForge could read: make the step by hand')
-        notes += [f'not taken: {w}' for w in why]
-    folders = [str(p) for p in (sources if sources else spec.get('sources') or []) if str(p).strip()]
-    if not folders:
-        raise ValueError(f'say which folder to back up: {j["name"]} names none StorageForge could read')
-    if len(folders) > MAX_STEPS:
+    steps: list[dict] = []
+    steps_by_jid: dict[str, list[str]] = {}
+    for x in group:
+        spec = x['spec']
+        named = [r for r in spec.get('repositories') or ([spec['repository']] if spec.get('repository') else []) if isinstance(r, str)]
+        repo_arg = repository if x['id'] == jid else None
+        if spec['tool'] == 'kopia' and spec.get('storage'):
+            if repo_arg:
+                raise ValueError('a Kopia connection names one repository: leave the repository out')
+            target = _kopia_target(spec['storage'], hs, host)
+        else:
+            if repo_arg and repo_arg not in named:
+                raise ValueError(f'{repo_arg} is not a repository this backup names: {", ".join(named) or "it names none"}')
+            target, why = None, []
+            for r in [repo_arg] if repo_arg else named:
+                try:
+                    target = _target(spec, r, hs, host)
+                    break
+                except ValueError as exc:
+                    why.append(str(exc))
+            if target is None:
+                raise ValueError('; '.join(why) or f'{x["name"]} names no repository StorageForge could read: make the step by hand')
+            notes += [f'not taken: {w}' for w in why]
+        src_arg = sources if x['id'] == jid else None
+        folders = [str(p) for p in (src_arg if src_arg else spec.get('sources') or []) if str(p).strip()]
+        if not folders:
+            raise ValueError(f'say which folder to back up: {x["name"]} names none StorageForge could read')
+        levels = spec.get('levels') or {}
+        keep = {k: v for k, v in levels.items() if k in backuptools.KEEP}
+        if set(levels) - set(keep):
+            notes.append(f'its {", ".join(sorted(set(levels) - set(keep)))} retention is not one a backup step keeps: it was left out')
+        schedule = x.get('schedule') or 'daily'
+        if spec.get('via') == 'autorestic':
+            own = (spec.get('own_schedule') or {}).get('backup') or []
+            if own and isinstance(own[0], str):
+                schedule = backadopt._cron_to_calendar(own[0]) or own[0]
+        if schedule not in moves.SCHEDULES and not moves.CALENDAR_RE.fullmatch(schedule):
+            notes.append(f'its schedule "{schedule}" is not a systemd calendar time: the step runs daily')
+            schedule = 'daily'
+        excludes = [ex for ex in spec.get('excludes') or [] if isinstance(ex, str) and moves.EXCLUDE_RE.fullmatch(ex)] if spec['tool'] in ('borg', 'restic') else []
+        if spec.get('exclude_files'):
+            notes.append(f'its exclude file(s) ({", ".join(spec["exclude_files"])}) were not read and are not carried over')
+        if spec.get('ssh_options_present'):
+            notes.append("its SSH options are not carried: the job's SSH follows the key exchange policy")
+        opts = {'tool': spec['tool'], 'repo_kind': target['repo_kind'], 'keep': keep, 'schedule': schedule,
+                'one_fs': bool(spec.get('one_fs')), 'takeover': x['id'],
+                **({'key_secret': key_secret} if key_secret else {}), **({'key_file': key_file} if key_file else {})}
+        comp = spec.get('compression')
+        if comp:
+            if comp in backuptools.COMPRESSION.get(spec['tool'], ()):
+                opts['compression'] = comp
+            else:
+                notes.append(f'its compression "{comp}" is not one a {spec["tool"]} backup step offers: the default is used')
+        if spec.get('check') in backuptools.CHECKS:
+            opts['check'] = spec['check']
+        if isinstance(spec.get('check_data'), int) and not isinstance(spec.get('check_data'), bool) and 0 <= spec['check_data'] <= 100:
+            opts['check_data'] = spec['check_data']
+        for item in spec.get('check_unmapped') or []:
+            notes.append(f'its check setting ({item}) cannot be mapped directly to a backup step')
+        if target['repo_kind'] == 'backend':
+            opts.update(backend=target['backend'], backend_where=target['backend_where'], credentials=list(credentials or []))
+        my_ids = []
+        for f in folders:
+            sid = f's{len(steps) + 1}'
+            steps.append({'id': sid, 'method': 'backup', 'note': f'taken over from {host}: {x["name"]}', 'src': {'host': host, 'path': f},
+                          'dst': dict(target.get('dst') or {'host': host}), 'excludes': excludes, 'options': dict(opts)})
+            my_ids.append(sid)
+        steps_by_jid[x['id']] = my_ids
+    if len(steps) > MAX_STEPS:
         raise ValueError(f'at most {MAX_STEPS} folders')
-    levels = spec.get('levels') or {}
-    keep = {k: v for k, v in levels.items() if k in backuptools.KEEP}
-    if set(levels) - set(keep):
-        notes.append(f'its {", ".join(sorted(set(levels) - set(keep)))} retention is not one a backup step keeps: it was left out')
-    schedule = j.get('schedule') or 'daily'
-    if schedule not in moves.SCHEDULES and not moves.CALENDAR_RE.fullmatch(schedule):
-        notes.append(f'its schedule "{schedule}" is not a systemd calendar time: the step runs daily')
-        schedule = 'daily'
-    excludes = [x for x in spec.get('excludes') or [] if isinstance(x, str) and moves.EXCLUDE_RE.fullmatch(x)] if spec['tool'] in ('borg', 'restic') else []
     notes.append('the new jobs\' retention looks only at their own snapshots: what the old backup saved stays in the repository as it is')
-    opts = {'tool': spec['tool'], 'repo_kind': target['repo_kind'], 'keep': keep, 'schedule': schedule, 'takeover': jid,
-            **({'key_secret': key_secret} if key_secret else {}), **({'key_file': key_file} if key_file else {})}
-    if spec.get('compression') and spec['compression'] in backuptools.COMPRESS.get(spec['tool'], ()):
-        opts['compress'] = spec['compression']
-    if target['repo_kind'] == 'backend':
-        opts.update(backend=target['backend'], backend_where=target['backend_where'], credentials=list(credentials or []))
-    steps = [{'id': f's{i}', 'method': 'backup', 'note': f'taken over from {host}: {j["name"]}', 'src': {'host': host, 'path': f},
-              'dst': dict(target.get('dst') or {'host': host}), 'excludes': excludes, 'options': dict(opts)} for i, f in enumerate(folders, 1)]
+    names_str = ', '.join(x['name'] for x in group)
+    ids_str = ', '.join(x['id'] for x in group)
     body = {'name': _plan_name(conn, j['name'], host), 'steps': steps,
-            'notes': f'Takes over {j["name"]} on {host} ({jid}). The apply backs up its config, comments out its cron lines or disables its '
+            'notes': f'Takes over {names_str} on {host} ({ids_str}). The apply backs up its config, comments out its cron lines or disables its '
                      'timer, and deletes nothing. Removing these steps does not bring it back: Give back on the Jobs page does.'}
     pid = moves.save_plan(conn, body, actor)
-    taken = {'plan': pid, 'steps': [s['id'] for s in steps], 'at': int(time.time()), 'by': actor, 'record': _record(jid, j)}
-    conn.execute('UPDATE jobs SET spec_json = :s WHERE job_id = :j', {'s': json.dumps({**spec, 'taken_over': taken}), 'j': jid})
+    now = int(time.time())
+    for x in group:
+        taken = {'plan': pid, 'steps': steps_by_jid[x['id']], 'at': now, 'by': actor, 'record': _record(x['id'], x)}
+        conn.execute('UPDATE jobs SET spec_json = :s WHERE job_id = :j', {'s': json.dumps({**x['spec'], 'taken_over': taken}), 'j': x['id']})
     return {'plan': pid, 'steps': len(steps), 'notes': notes}
 
 
