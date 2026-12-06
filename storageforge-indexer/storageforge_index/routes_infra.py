@@ -285,12 +285,23 @@ def register(web, ctx):
     @login_required
     def api_map_design_stage(design_id):
         d = mapdesign.get_design(conn(), design_id)
-        tasks = mapdesign.missing_tasks(conn(), d['doc'])
+        what = (request.args.get('what') or 'missing').strip().lower()
+        if what not in ('missing', 'different'):
+            raise ValueError('what must be missing or different')
+        if what == 'different':
+            body = json_body() if request.data else {}
+            confirm = body.get('confirm') if isinstance(body, dict) and isinstance(body.get('confirm'), dict) else {}
+            tasks = mapdesign.different_tasks(conn(), d['doc'], confirm=confirm)
+            empty_msg = 'nothing in this design differs'
+            name = f'Design diff: {d["name"]}'[:80]
+        else:
+            tasks = mapdesign.missing_tasks(conn(), d['doc'])
+            empty_msg = 'nothing in this design is missing'
+            name = f'Design: {d["name"]}'[:80]
         if not tasks:
-            return jsonify(ok=True, plan_id=None, tasks=0, message='nothing in this design is missing')
-        name = f'Design: {d["name"]}'[:80]
+            return jsonify(ok=True, plan_id=None, tasks=0, message=empty_msg)
         plan_id = changes.stage(conn(), name, tasks, actor())
-        core.audit(conn(), actor(), 'map.design.stage', 'ok', None, {'plan': plan_id, 'steps': len(tasks)})
+        core.audit(conn(), actor(), 'map.design.stage', 'ok', None, {'plan': plan_id, 'steps': len(tasks), 'what': what})
         return jsonify(ok=True, plan_id=plan_id, tasks=len(tasks))
 
     @web.get('/api/map/designs/<int:design_id>/export')

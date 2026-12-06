@@ -176,6 +176,44 @@ def missing_tasks(conn: Conn, doc: dict) -> list[dict]:
     return out
 
 
+def different_tasks(conn: Conn, doc: dict, *, confirm: dict[str, str] | None = None) -> list[dict]:
+    """Converging steps for items that exist but differ from the design (address, container image, or stopped state)."""
+    diff = compare(conn, doc)['different']
+    if not diff:
+        return []
+    nets, wls = {}, {}
+    for h in doc['hosts']:
+        for n in h['networks']:
+            label = n['name'] if n['kind'] == 'bridge' else f'{n["parent"]}.{n["vlan_id"]}'
+            nets[(h['name'], n['kind'], label)] = n
+        for w in h['workloads']:
+            wls[(h['name'], w['kind'], w['name'])] = w
+    typed = confirm if isinstance(confirm, dict) else {}
+    out = []
+    for g in diff:
+        host, kind, what = g['host'], g['kind'], g['what']
+        if kind in ('bridge', 'vlan'):
+            n = nets.get((host, kind, what))
+            if n and n.get('address'):
+                out.append({'type': 'net-address', 'host': host,
+                            'params': {'iface': what, 'address': n['address'], 'state': 'present', 'rollback': '10'}})
+        elif kind == 'container':
+            w = wls.get((host, 'container', what))
+            if not w:
+                continue
+            if g.get('want') == 'running':
+                out.append({'type': 'workload-action', 'host': host,
+                            'params': {'runtime': w['runtime'], 'name': w['name'], 'action': 'start'}})
+            else:
+                params = {k: v for k, v in w.items() if k != 'kind'}
+                params['confirm'] = str(typed.get(f'{host}:{what}') or typed.get(what) or '')
+                out.append({'type': 'container-replace', 'host': host, 'params': params})
+        elif kind == 'vm':
+            out.append({'type': 'workload-action', 'host': host,
+                        'params': {'runtime': 'libvirt', 'name': what, 'action': 'start'}})
+    return out
+
+
 # ── exports ─────────────────────────────────────────────────────────
 def _hcl(value: str) -> str:
     """A string in HCL. ${ and %{ would be interpolated, so they are escaped too."""

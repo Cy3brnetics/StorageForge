@@ -370,9 +370,28 @@ class Designs(Base):
 
     def test_what_is_staged_is_what_is_missing(self):
         self.facts()
-        tasks = mapdesign.missing_tasks(self.conn, mapdesign.normalize(self.DOC))
+        doc = mapdesign.normalize(self.DOC)
+        tasks = mapdesign.missing_tasks(self.conn, doc)
         self.assertEqual(sorted(t['type'] for t in tasks), ['container', 'container', 'vm'])
         changes.normalize({'name': 'x', 'tasks': tasks})
+        # Scan br9 with another address and container web with another image
+        hid = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'nas'")
+        net = {**NET, 'interfaces': NET['interfaces'] + [{'name': 'br9', 'kind': 'bridge', 'state': 'up', 'addresses': [{'ip': '10.0.5.99', 'prefix': 24}]}]}
+        self.conn.execute('UPDATE host_network SET data_json = :d WHERE host_id = :h', {'h': hid, 'd': json.dumps(net)})
+        self.conn.execute("""INSERT INTO docker_hosts (host_id, engine, access, containers_json, volumes_json, compose_json, updated_at)
+                             VALUES (:h, 'docker', 'ok', :c, '[]', '[]', 1)""",
+                          {'h': hid, 'c': json.dumps([{'name': 'web', 'image': 'nginx:1.25', 'state': 'running', 'mounts': [], 'labels': {}}])})
+        unconfirmed = mapdesign.different_tasks(self.conn, doc)
+        self.assertEqual(sorted(t['type'] for t in unconfirmed), ['container-replace', 'net-address'])
+        with self.assertRaisesRegex(ValueError, 'confirm'):
+            changes.normalize({'name': 'x', 'tasks': unconfirmed})
+        confirmed = mapdesign.different_tasks(self.conn, doc, confirm={'nas:web': 'web'})
+        changes.normalize({'name': 'x', 'tasks': confirmed})
+        # Route requires typed confirmation for container-replace
+        did = mapdesign.save_design(self.conn, {'name': 'd-diff', 'doc': self.DOC}, 'admin1')['id']
+        self.assertEqual(self.client.post(f'/api/map/designs/{did}/stage?what=different', json={}).status_code, 400)
+        ok = self.client.post(f'/api/map/designs/{did}/stage?what=different', json={'confirm': {'nas:web': 'web'}})
+        self.assertEqual((ok.status_code, ok.get_json()['tasks']), (200, 2))
 
     def test_a_bad_value_in_a_design_is_refused(self):
         with self.assertRaises(ValueError):

@@ -947,6 +947,23 @@ t_container() { local runtime=$1 name=$2 image=$3 publish=$4 binds=$5 restart=${
   try "$runtime" "${args[@]}" "$image" >/dev/null && ok "$name is started"
 }
 
+t_container_replace() { local runtime=$1 name=$2 image=$3 publish=$4 binds=$5 restart=${6:-unless-stopped} network=$7 have args p
+  command -v "$runtime" >/dev/null || { later "$runtime is not installed"; return 0; }
+  if have=$("$runtime" inspect -f '{{.Config.Image}}' "$name" 2>/dev/null); then
+    if [[ $have == "$image" ]]; then ok "$name exists, from $image"; return 0; fi
+    act "stop and remove $name ($have) to replace with $image" || return 0
+    try "$runtime" stop "$name" >/dev/null 2>&1 || true
+    try "$runtime" rm -f "$name" >/dev/null || return 0
+  fi
+  args=(run -d --name "$name" --restart "$restart" --label storageforge.managed=true)
+  for p in ${publish//,/ }; do args+=(-p "$p"); done
+  for p in ${binds//,/ }; do args+=(-v "$p"); done
+  [[ -n $network ]] && args+=(--network "$network")
+  info "$runtime ${args[*]} $image"
+  act "start $name from $image" || return 0
+  try "$runtime" "${args[@]}" "$image" >/dev/null && ok "$name is replaced with $image"
+}
+
 t_vm() { local name=$1 disk=$2 vcpus=${3:-2} ram=${4:-2048} network=${5:-default} variant=${6:-generic} bridge=$7
   not_on_pve || return 0
   command -v virt-install >/dev/null || { later "virt-install is not installed"; return 0; }
@@ -1573,6 +1590,14 @@ changes.register('container', {'group': 'Workloads', 'label': 'Run a container',
     F('publish', 'publish', 'Ports to publish', placeholder='127.0.0.1:8080:80/tcp'), F('binds', 'binds', 'Folders to mount', placeholder='/tank/app:/data:Z'), F('restart', 'choice', 'Restart', options=['', 'no', 'always', 'unless-stopped', 'on-failure'], default=''),
     F('network', 'name', 'Network')]},
     ('runtime', 'name', 'image', 'publish', 'binds', 'restart', 'network'), lambda p: f'Run {p["image"]} as {p["name"]} on {p["runtime"]}', _check_container, _ansible_container)
+
+changes.register('container-replace', {'group': 'Workloads', 'label': 'Replace a container', 'destructive': True, 'confirm_of': 'name', 'fields': [
+    F('runtime', 'choice', 'Runtime', options=['docker', 'podman'], required=True), F('name', 'name', 'Name', required=True), F('image', 'image', 'Image', required=True, placeholder='docker.io/library/nginx:1.27'),
+    F('publish', 'publish', 'Ports to publish', placeholder='127.0.0.1:8080:80/tcp'), F('binds', 'binds', 'Folders to mount', placeholder='/tank/app:/data:Z'), F('restart', 'choice', 'Restart', options=['', 'no', 'always', 'unless-stopped', 'on-failure'], default=''),
+    F('network', 'name', 'Network'), F('confirm', 'confirm', 'Type its name again to confirm')],
+    'help': 'Stops and removes an existing container whose image differs, then starts the designed image in its place. Volumes and bind mounts stay.'},
+    ('runtime', 'name', 'image', 'publish', 'binds', 'restart', 'network'), lambda p: f'Replace {p["name"]} with {p["image"]} on {p["runtime"]}', _check_container,
+    _ansible_bash('t_container_replace', ('runtime', 'name', 'image', 'publish', 'binds', 'restart', 'network')))
 
 changes.register('vm', {'group': 'Workloads', 'label': 'Define a VM from a disk', 'fields': [
     F('name', 'name', 'Name', required=True), F('disk', 'path', 'Disk image', required=True), F('vcpus', 'number', 'vCPUs', placeholder='2'), F('ram_mb', 'number', 'Memory, MiB', placeholder='2048'),
