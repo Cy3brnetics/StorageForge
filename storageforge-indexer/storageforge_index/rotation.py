@@ -251,8 +251,7 @@ def plan(db, conn) -> dict:
 def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set | None = None, *,
           skip: set | None = None, check_fresh=None, on_rotated=None, keep_session: str | None = None) -> dict:
     """Do it. `only` limits the keys rotated to these names. A key no host uses is left alone and said so: deleting it is a person's choice."""
-    from .enclave_client import StepUpNeeded
-    from .vault import AuditLog
+    from .vault import AuditLog, StepUpNeeded
     if new_vault_secret and len(new_vault_secret) < 32:       # before anything is rotated or ended, not after
         raise VaultError('the new vault secret needs 32 characters or more')
     out = plan(db, conn)
@@ -318,5 +317,6 @@ def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set
 
 def _end_other_sessions(conn, keep_session: str | None) -> int:
     if keep_session:
-        return conn.execute('DELETE FROM web_sessions WHERE session_id != :s', {'s': keep_session}).rowcount
+        from .users import _sid_hash
+        return conn.execute('DELETE FROM web_sessions WHERE sid_hash != :h', {'h': _sid_hash(keep_session)}).rowcount
     return conn.execute('DELETE FROM web_sessions').rowcount

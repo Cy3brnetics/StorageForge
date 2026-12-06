@@ -2041,8 +2041,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if not res.get('partial'):
             with rotation_lock:
                 rotation_runs.pop(run_key, None)
-        core.audit(conn(), actor(), 'keys.rotate', 'partial' if res.get('partial') else 'ok', None,
-                   {'rotated': res.get('rotated') or [], 'remaining': res.get('remaining') or [],
+        core.audit(conn(), actor(), 'keys.rotate', 'info' if res.get('partial') else 'ok', None,
+                   {'partial': bool(res.get('partial')), 'rotated': res.get('rotated') or [], 'remaining': res.get('remaining') or [],
                     'sessions_ended': res.get('sessions_ended', 0), 'invites_revoked': res.get('invites_revoked', 0)})
         if run_id:
             res['run_id'] = run_id
