@@ -327,6 +327,7 @@ class Phase3And4Fixes(FreshDB):
 
     def test_hf39b_wlexport_covers_pve_ct_xo_vm_and_libvirt_infra(self):
         from storageforge_index import wlexport
+        from tests.test_workload_export import hcl_read, puppet_read
         plan = {
             'name': 'expanded',
             'tasks': [
@@ -337,13 +338,19 @@ class Phase3And4Fixes(FreshDB):
             ],
         }
         tf = wlexport.terraform(plan, 'terraform', self.conn)
-        self.assertIn('resource "proxmox_lxc"', tf)
-        self.assertIn('resource "xenorchestra_vm"', tf)
-        self.assertIn('resource "libvirt_network"', tf)
-        self.assertIn('resource "libvirt_pool"', tf)
-        pp = wlexport.puppet(plan)
-        self.assertIn('libvirt-pool images', pp)
-        self.assertIn('libvirt-net-start labnet', pp)
+        res = {(lab[0], lab[1]): b for kind, lab, b in hcl_read(tf) if kind == 'resource'}
+        self.assertEqual(res[('proxmox_lxc', 'pve1_ct1')]['attrs']['hostname'], 'ct1')
+        self.assertEqual(res[('xenorchestra_vm', 'api_xo1_xo1')]['attrs']['name_label'], 'xo1')
+        self.assertEqual(res[('libvirt_network', 'kvm_labnet')]['attrs']['mode'], 'nat')
+        self.assertEqual(res[('libvirt_pool', 'kvm_images')]['attrs']['type'], 'dir')
+        pp = wlexport.puppet(plan, self.conn)
+        nodes = puppet_read(pp)
+        kvm = {(t, title): a for t, title, a in nodes['kvm']}
+        self.assertIn(('exec', 'libvirt-pool images'), kvm)
+        self.assertIn(('exec', 'libvirt-net-define labnet'), kvm)
+        self.assertIn(('exec', 'libvirt-net-start labnet'), kvm)
+        pve = {(t, title): a for t, title, a in nodes['pve1']}
+        self.assertIn(('exec', 'pve-ct ct1'), pve)
 
     def test_hf39_retire_follows_the_owners_ruling(self):
         """The owner ruled on 2026-12-02: a host's counters and caches go with it, and its history, audit trail and what an

@@ -138,6 +138,104 @@ class Stored(unittest.TestCase):
     def test_the_migration_added_the_column(self):
         self.assertIsNone(self.conn.scalar('SELECT settings_json FROM docker_hosts'))
 
+    def test_two_engines_on_one_host_both_stored_and_listed(self):
+        c_dock = json.dumps({'id': 'aaaa111122223333', 'name': '/web', 'image': 'nginx', 'state': 'running', 'mounts': [], 'labels': {}})
+        c_pod = json.dumps({'id': 'bbbb111122223333', 'name': '/worker', 'image': 'alpine', 'state': 'running', 'mounts': [], 'labels': {}})
+        d_dock = (f'@@engine\tdocker\tdirect\n@@root\n/var/lib/docker\n@@settings\n{SETTINGS}\n'
+                  f'@@containers\n{c_dock}\n@@networks\n'
+                  f'{json.dumps({"name": "priv", "driver": "bridge", "internal": True, "subnets": [{"Subnet": "172.20.0.0/16"}]})}\n'
+                  f'@@end\n')
+        d_pod = (f'@@engine\tpodman\tsudo\n@@root\n/var/lib/containers/storage\n@@settings\n'
+                 f'{json.dumps({"storage_driver": "overlay", "log_driver": "journald", "cgroup_driver": "systemd"})}\n'
+                 f'@@containers\n{c_pod}\n@@networks\n'
+                 f'{json.dumps({"name": "podnet", "driver": "bridge", "internal": False, "subnets": [{"subnet": "10.88.0.0/16"}]})}\n'
+                 f'@@end\n')
+        self.scan(d_dock + d_pod)
+        rows = self.conn.all('SELECT engine, networks_json FROM docker_hosts WHERE host_id = :h ORDER BY engine', {'h': self.hid})
+        self.assertEqual([r[0] for r in rows], ['docker', 'podman'])
+        views = docker.listing(self.conn, 'nas')
+        self.assertEqual([v['engine'] for v in views], ['docker', 'podman'])
+        self.assertEqual(views[0]['networks'], [{'name': 'priv', 'driver': 'bridge', 'internal': True, 'subnets': ['172.20.0.0/16']}])
+        self.assertEqual(views[1]['networks'], [{'name': 'podnet', 'driver': 'bridge', 'internal': False, 'subnets': ['10.88.0.0/16']}])
+        wl = workloads.listing(self.conn, 'nas')
+        self.assertEqual({(w['runtime'], w['name']) for w in wl['workloads']}, {('docker', 'web'), ('podman', 'worker')})
+        h = wl['hosts'][0]
+        self.assertEqual(h['engine'], 'docker')
+        self.assertEqual([e['engine'] for e in h['engines']], ['docker', 'podman'])
+        self.assertIn('docker', h['runtimes'])
+        self.assertIn('podman', h['runtimes'])
+        # docker-daemon check on a two-engine host must not refuse as Podman
+        from storageforge_index import steps_dockerd
+        msgs = []
+        steps_dockerd._check(self.conn, None, {'name': 'nas'}, {'live_restore': 'true'}, lambda lvl, txt: msgs.append((lvl, txt)))
+        self.assertFalse(any(lvl == 'crit' and 'Podman' in txt for lvl, txt in msgs), msgs)
+
+    def test_networks_internal_flag_marks_container_internal_only(self):
+        c1 = json.dumps({'id': 'aaaa111122223333', 'name': '/db', 'image': 'postgres', 'state': 'running', 'mounts': [], 'labels': {}})
+        d1 = json.dumps({'id': 'aaaa111122223333', 'network_mode': 'priv', 'ports': {}, 'networks': {'priv': {'IPAddress': '172.20.0.2'}}})
+        net = json.dumps({'name': 'priv', 'driver': 'bridge', 'internal': True, 'subnets': [{'Subnet': '172.20.0.0/16'}]})
+        text = (f'@@engine\tdocker\tdirect\n@@root\n/var/lib/docker\n@@settings\n{SETTINGS}\n'
+                f'@@containers\n{c1}\n@@details\n{d1}\n@@networks\n{net}\n@@end\n')
+        self.scan(text)
+        w = workloads.listing(self.conn, 'nas')['workloads'][0]
+        self.assertTrue(w['internal_only'])
+        self.assertTrue(w['networks'][0]['internal'])
+
+    def test_upgrade_from_pre_084_preserves_null_engine_as_empty_string(self):
+        import sqlite3
+        from storageforge_index.db import MIGRATIONS, Database
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(f'sqlite:///{td}/up.db')
+            conn = db.connect()
+            for f in sorted((MIGRATIONS / 'sqlite').glob('*.sql')):
+                if int(f.name.split('_')[0]) < 84:
+                    conn.raw.executescript(f.read_text())
+            conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('h1', 'h1', 'scan', '{}')")
+            conn.execute("INSERT INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('h2', 'h2', 'scan', '{}')")
+            h1 = conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'h1'")
+            h2 = conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'h2'")
+            conn.execute("INSERT INTO docker_hosts (host_id, engine, compose_json) VALUES (:h, NULL, '[{\"path\":\"/srv/compose.yml\",\"dir\":\"/srv\",\"project\":\"app\",\"services\":[]}]')", {'h': h1})
+            conn.execute("INSERT INTO docker_hosts (host_id, engine) VALUES (:h, 'docker')", {'h': h2})
+            ran = db.migrate(conn)
+            self.assertIn('084_docker_engines.sql', ran)
+            self.assertEqual(conn.scalar('SELECT engine FROM docker_hosts WHERE host_id = :h', {'h': h1}), '')
+            self.assertEqual(conn.scalar('SELECT networks_json FROM docker_hosts WHERE host_id = :h', {'h': h2}), '[]')
+            # Second engine on h2 now succeeds without PK collision
+            conn.execute("INSERT INTO docker_hosts (host_id, engine) VALUES (:h, 'podman')", {'h': h2})
+            self.assertEqual(conn.scalar('SELECT count(*) FROM docker_hosts WHERE host_id = :h', {'h': h2}), 2)
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO docker_hosts (host_id, engine) VALUES (:h, '')", {'h': h1})
+            conn.close()
+
+
+class Engine(unittest.TestCase):
+    def test_both_docker_and_podman_emit_separate_engine_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            for name, cid in (('docker', 'dock12345678'), ('podman', 'podm12345678')):
+                script = bin_dir / name
+                script.write_text(
+                    '#!/bin/sh\n'
+                    'case "$1" in\n'
+                    f'  ps) echo {cid} ;;\n'
+                    f'  info) echo "/var/lib/{name}" ;;\n'
+                    '  container) echo \'{"id":"' + cid + '","name":"/c-' + name + '","image":"alpine","state":"running","mounts":[],"labels":{}}\' ;;\n'
+                    '  network) [ "$2" = ls ] && echo net1 || echo \'{"name":"net1","driver":"bridge","internal":false,"subnets":[]}\' ;;\n'
+                    '  volume|images|image|system) ;;\n'
+                    'esac\n'
+                )
+                script.chmod(0o755)
+            sudo = bin_dir / 'sudo'
+            sudo.write_text('#!/bin/sh\nexit 1\n')
+            sudo.chmod(0o755)
+            env = {'PATH': f'{bin_dir}:/usr/bin:/bin'}
+            res = subprocess.run(['sh', '-c', docker.ENGINE], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            engines = docker.parse_engines(res.stdout)
+            self.assertEqual([e['engine'] for e in engines], ['docker', 'podman'])
+            self.assertEqual(engines[0]['containers'][0]['name'], 'c-docker')
+            self.assertEqual(engines[1]['containers'][0]['name'], 'c-podman')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -705,6 +705,18 @@ def cmd_plan(args) -> int:
                 print(f'      {it["level"]:<5} {it["text"]}')
         print(f'{c["crit"]} critical · {c["warn"]} warning(s)')
         return 1 if c['crit'] else 0
+    if args.changes_cmd in ('terraform', 'opentofu', 'puppet'):
+        from . import wlexport
+        fname, text = wlexport.render(plan, args.changes_cmd, conn)
+        if args.output in (None, '-'):
+            print(text, end='')
+        else:
+            out_path = Path(args.output)
+            if out_path.is_dir():
+                out_path = out_path / fname
+            out_path.write_text(text)
+            print(f'wrote {out_path}', file=sys.stderr)
+        return 0
     from . import pqallow
     allows = {}
     text = changes.script(conn, plan, allows=allows) if args.changes_cmd == 'script' else changes.ansible(conn, plan)
@@ -2824,8 +2836,15 @@ def build_parser() -> argparse.ArgumentParser:
     chs = ch.add_subparsers(dest='changes_cmd', required=True)
     chs.add_parser('list'); chs.add_parser('types', help='task types and their fields')
     c1 = chs.add_parser('check'); c1.add_argument('id', type=int)
-    for kind in ('script', 'ansible'):
-        c2 = chs.add_parser(kind, help=f'write the plan as {"a Bash script" if kind == "script" else "an Ansible playbook"}')
+    plan_help = {
+        'script': 'write the plan as a Bash script',
+        'ansible': 'write the plan as an Ansible playbook',
+        'terraform': 'export the plan\'s workloads as Terraform HCL',
+        'opentofu': 'export the plan\'s workloads as OpenTofu HCL',
+        'puppet': 'export the plan\'s workloads as a Puppet manifest',
+    }
+    for kind, help_text in plan_help.items():
+        c2 = chs.add_parser(kind, help=help_text)
         c2.add_argument('id', type=int); c2.add_argument('-o', '--output')
     c3 = chs.add_parser('import', help='save a plan from a JSON file ({"name", "tasks": [...]})')
     c3.add_argument('file'); c3.add_argument('--id', type=int, help='replace this plan')

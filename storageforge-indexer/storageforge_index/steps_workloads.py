@@ -648,11 +648,11 @@ def _published_check(conn, h, ports: list[dict], allow: str, say, how: str):
 def _engine_note(conn, h, runtime, say):
     from .runtimes import docker
     views = docker.listing(conn, h['name'])
-    engine = views[0]['engine'] if views else None
+    engines = [v['engine'] for v in views if v.get('engine')]
     if not views:
         say('note', f'the last scan of {h["name"]} saw no container engine: a runtime-install step before this one installs {runtime}')
-    elif engine and engine != runtime:
-        say('warn', f'the last scan of {h["name"]} saw {engine}, not {runtime}')
+    elif engines and runtime not in engines:
+        say('warn', f'the last scan of {h["name"]} saw {", ".join(engines)}, not {runtime}')
     return views
 
 

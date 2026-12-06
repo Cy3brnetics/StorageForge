@@ -200,6 +200,20 @@ class Steps(Base):
             self.assertIn('timeout -k 1 5 stat', cmd, kind)
             self.assertEqual(subprocess.run(['bash', '-n'], input=cmd, capture_output=True, text=True).stderr, '', kind)
 
+    def test_tool_data_remove_ansible_uses_real_t_trash(self):
+        t = {'host': 'box', 'type': 'tool-data-remove', 'params': {'tool': 'cockpit', 'confirm': 'cockpit'}}
+        cmd = changes.EXTRA['tool-data-remove']['ansible'](t)['ansible.builtin.shell']['cmd']
+        self.assertIn('trash_home()', cmd)
+        self.assertIn('fs_top()', cmd)
+        self.assertIn('t_trash()', cmd)
+        self.assertIn('TODAY=', cmd)
+        self.assertIn('need()', cmd)
+        self.assertNotIn('/.storageforge-trash/$STAMP', cmd)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=cmd, capture_output=True, text=True).stderr, '')
+        if shutil.which('shellcheck'):
+            sc = subprocess.run(['shellcheck', '-s', 'bash', '-S', 'error', '-'], input=cmd, capture_output=True, text=True)
+            self.assertEqual(sc.returncode, 0, sc.stdout + sc.stderr)
+
     def binary_entry(self, sha, extra=""):
         text = (f'format: 1\nid: tinybin\nrevision: 1\nname: Tiny\ncategory: monitoring\nsummary: A program.\ninstall:\n  methods:\n'
                 f'    - kind: binary\n      name: tinybin\n      files:\n        x86_64: {{url: "https://example.org/tinybin", sha256: {sha}{extra}}}\n'

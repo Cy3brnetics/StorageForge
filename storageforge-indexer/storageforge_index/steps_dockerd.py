@@ -408,7 +408,8 @@ def _validate(p: dict, where: str):
 
 def _check(conn, c, h, p, say):
     from .runtimes import docker
-    view = next(iter(docker.listing(conn, h['name'])), None)
+    views = docker.listing(conn, h['name'])
+    view = next((v for v in views if v.get('engine') == 'docker'), next(iter(views), None))
     engine = (view or {}).get('engine')
     if engine == 'podman':
         say('crit', f'{h["name"]} runs Podman: its storage is not in daemon.json, and this version only reads it. Change it by hand in storage.conf')

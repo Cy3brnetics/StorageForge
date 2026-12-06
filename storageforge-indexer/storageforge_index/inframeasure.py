@@ -82,7 +82,17 @@ if has incus; then
     for k in security.privileged security.nesting; do printf 's\t%s\t%s\t%s\n' "$n" "$k" "$(try incus config get "$n" "$k")"; done
   done
 fi
-sec lxc; has lxc-ls && try lxc-ls -f -F NAME,STATE,IPV4 | head -n 200
+sec lxc
+if has lxc-ls; then
+  try lxc-ls -f -F NAME,STATE,IPV4 | head -n 200 | while IFS= read -r l; do
+    printf '%s\n' "$l"
+    set -- $l
+    n=$1
+    case "$n" in ''|NAME|.*|*[!A-Za-z0-9._-]*) continue ;; esac
+    [ -r "/var/lib/lxc/$n/config" ] || continue
+    try awk -v name="$n" '/^[ \t]*lxc\.(mount\.entry|net\.[0-9]+\.(type|link|hwaddr)|idmap|apparmor\.profile|rootfs\.path)[ \t]*=/ { printf "c\t%s\t%s\n", name, $0 }' "/var/lib/lxc/$n/config" | head -n 100
+  done
+fi
 sec proxmox
 if has qm; then
   try qm list | awk 'NR>1 {print $1, $2, $3}' | head -n 200 | while read -r id name st; do
@@ -103,6 +113,8 @@ if has pvesm; then
     case ",$c," in *,vztmpl,*) try pvesm list "$n" --content vztmpl </dev/null | awk 'NR>1 {printf "v\t%s\t%s\n", $1, $4}' | head -n 200 ;; esac
     printf 't\t%s\t%s\n' "$n" "$c"
   done
+  # only the storage location fields (never CIFS/PBS usernames, passwords or fingerprints)
+  try awk '/^[a-z]+: / {n=$2} /^[ \t]+(path|pool|vgname|thinpool|datastore) / {printf "p\t%s\t%s\t%s\n", n, $1, $2}' /etc/pve/storage.cfg | head -n 200
 fi
 sec podman
 if has podman && [ -d /var/lib/systemd/linger ]; then

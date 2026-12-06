@@ -920,6 +920,7 @@ ACCOUNTED = {
     'storageforge_index/users.py': {'webauthn': 'webauthn'},
     'storageforge_index/vault.py': {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'webauthn': 'webauthn'},
     'storageforge_index/webauthn.py': {'ecdsa': 'webauthn', 'nist-curve': 'webauthn', 'webauthn': 'webauthn'},
+    'storageforge_index/wlexport.py': {'pgp': 'upstream-signatures'},
     'agent/examples/sigcheck.rs': {'ed25519': 'agent-signing'},
     'agent/src/batchsig.rs': {'ed25519': 'agent-batch-signatures'},
     'agent/src/bin/agent.rs': {'ed25519': ('agent-signing', 'release-signers-agent')},

@@ -49,38 +49,35 @@ FMT_D_DOCKER = FMT_D.replace('HEALTH', '{{with index .State "Health"}}{{json (in
 # Podman 5 leaves Health nil with no healthcheck, and one bad field fails the whole inspect
 FMT_D_PODMAN = FMT_D.replace('HEALTH', '{{with .State.Health}}{{json .Status}}{{else}}null{{end}}')
 FMT_I = '{"id":"{{.Id}}","digests":{{json .RepoDigests}}}'
-FMT_N = '{"name":{{json .Name}},"driver":{{json .Driver}},"internal":{{json .Internal}}}'
+# Docker exposes subnets under .IPAM.Config ([{"Subnet": ...}]); Podman's network inspect struct has .Subnets ([{"subnet": ...}])
+# and fails the whole inspect if a missing field such as .IPAM is named, so each engine gets its own format.
+FMT_N_DOCKER = '{"name":{{json .Name}},"driver":{{json .Driver}},"internal":{{json .Internal}},"subnets":{{with .IPAM}}{{json .Config}}{{else}}null{{end}}}'
+FMT_N_PODMAN = '{"name":{{json .Name}},"driver":{{json .Driver}},"internal":{{json .Internal}},"subnets":{{with .Subnets}}{{json .}}{{else}}null{{end}}}'
+FMT_N = FMT_N_DOCKER
 
 ENGINE = r"""
-D=; how=; D_EMPTY=; how_empty=
+found=0; noacc=
 for e in docker podman; do
   command -v $e >/dev/null 2>&1 || continue
-  cand=; cand_how=
+  D=; how=
   if $e ps -q >/dev/null 2>&1; then
-    cand=$e; cand_how=direct
+    D=$e; how=direct
     # rootless podman answers for this user alone, with an empty list: root's containers are behind sudo
-    if [ -z "$($e ps -aq 2>/dev/null)" ] && [ -n "$(sudo -n $e ps -aq 2>/dev/null)" ]; then cand="sudo -n $e"; cand_how=sudo; fi
+    if [ -z "$($e ps -aq 2>/dev/null)" ] && [ -n "$(sudo -n $e ps -aq 2>/dev/null)" ]; then D="sudo -n $e"; how=sudo; fi
   elif sudo -n $e ps -q >/dev/null 2>&1; then
-    cand="sudo -n $e"; cand_how=sudo
+    D="sudo -n $e"; how=sudo
   else
-    [ -z "$how" ] && how="no access to $e"
+    [ -z "$noacc" ] && noacc="no access to $e"
     continue
   fi
-  if [ -n "$($cand ps -aq 2>/dev/null)" ]; then
-    D=$cand; how=$cand_how; break
-  elif [ -z "$D_EMPTY" ]; then
-    D_EMPTY=$cand; how_empty=$cand_how
-  fi
-done
-if [ -z "$D" ] && [ -n "$D_EMPTY" ]; then D=$D_EMPTY; how=$how_empty; fi
-printf '@@engine\t%s\t%s\n' "${D##* }" "$how"
-[ -n "$D" ] || exit 0
-echo '@@root'; $D info --format '{{.DockerRootDir}}' 2>/dev/null || $D info --format '{{.Store.GraphRoot}}' 2>/dev/null
-# one line of the few fields wanted, each through json so an empty one is null; Podman has its own names for them
-echo '@@settings'
-if [ "${D##* }" = podman ]; then $D info --format '{"storage_driver":{{json .Store.GraphDriverName}},"log_driver":{{json .Host.LogDriver}},"cgroup_driver":{{json .Host.CgroupManager}}}' 2>/dev/null || true
-else $D info --format '{"storage_driver":{{json .Driver}},"log_driver":{{json .LoggingDriver}},"cgroup_driver":{{json .CgroupDriver}},"live_restore":{{json .LiveRestoreEnabled}},"registry_mirrors":{{json .RegistryConfig.Mirrors}}}' 2>/dev/null || true; fi
-if [ "${D##* }" = docker ]; then
+  found=1
+  printf '@@engine\t%s\t%s\n' "$e" "$how"
+  echo '@@root'; $D info --format '{{.DockerRootDir}}' 2>/dev/null || $D info --format '{{.Store.GraphRoot}}' 2>/dev/null
+  # one line of the few fields wanted, each through json so an empty one is null; Podman has its own names for them
+  echo '@@settings'
+  if [ "$e" = podman ]; then $D info --format '{"storage_driver":{{json .Store.GraphDriverName}},"log_driver":{{json .Host.LogDriver}},"cgroup_driver":{{json .Host.CgroupManager}}}' 2>/dev/null || true
+  else $D info --format '{"storage_driver":{{json .Driver}},"log_driver":{{json .LoggingDriver}},"cgroup_driver":{{json .CgroupDriver}},"live_restore":{{json .LiveRestoreEnabled}},"registry_mirrors":{{json .RegistryConfig.Mirrors}}}' 2>/dev/null || true; fi
+  if [ "$e" = docker ]; then
   # daemon.json is read the way the engine was reached: root may own the folder; a file over 64 KiB (bytes, not characters) is not the one we want in the index
   S=; [ "$how" = sudo ] && S='sudo -n'; f=/etc/docker/daemon.json
   if $S test -e $f 2>/dev/null; then
@@ -89,16 +86,18 @@ if [ "${D##* }" = docker ]; then
     if [ -n "$n" ] && [ "$n" -le 65536 ] && dj=$($S cat -- $f 2>/dev/null); then printf '@@daemonjson\n%s\n' "$dj"; else echo '@@daemonjson-unreadable'; fi
   elif $S test -x /etc/docker 2>/dev/null; then echo '@@daemonjson'
   else echo '@@daemonjson-unreadable'; fi
-fi
-echo '@@containers'; ids=$($D ps -aq); [ -n "$ids" ] && $D container inspect --format 'FMT_C' $ids
-if [ "${D##* }" = podman ]; then F='FMT_P'; else F='FMT_D'; fi
-echo '@@details'; [ -n "$ids" ] && $D container inspect --format "$F" $ids 2>/dev/null
-echo '@@images'; im=$($D images -q --no-trunc 2>/dev/null | sort -u); [ -n "$im" ] && $D image inspect --format 'FMT_I' $im 2>/dev/null
-echo '@@networks'; ns=$($D network ls -q 2>/dev/null); [ -n "$ns" ] && $D network inspect --format 'FMT_N' $ns 2>/dev/null
-echo '@@volumes'; vs=$($D volume ls -q); [ -n "$vs" ] && $D volume inspect --format 'FMT_V' $vs
-echo '@@sizes'; [ "${D##* }" = docker ] && timeout 90 $D system df -v --format '{{json .Volumes}}' 2>/dev/null
-echo; echo '@@end'                               # df prints no trailing newline
-""".replace('FMT_C', FMT_C).replace('FMT_V', FMT_V).replace('FMT_D', FMT_D_DOCKER).replace('FMT_P', FMT_D_PODMAN).replace('FMT_I', FMT_I).replace('FMT_N', FMT_N)
+  fi
+  echo '@@containers'; ids=$($D ps -aq); [ -n "$ids" ] && $D container inspect --format 'FMT_C' $ids
+  if [ "$e" = podman ]; then F='FMT_P'; FN='FMT_NP'; else F='FMT_D'; FN='FMT_ND'; fi
+  echo '@@details'; [ -n "$ids" ] && $D container inspect --format "$F" $ids 2>/dev/null
+  echo '@@images'; im=$($D images -q --no-trunc 2>/dev/null | sort -u); [ -n "$im" ] && $D image inspect --format 'FMT_I' $im 2>/dev/null
+  echo '@@networks'; ns=$($D network ls -q 2>/dev/null); [ -n "$ns" ] && $D network inspect --format "$FN" $ns 2>/dev/null
+  echo '@@volumes'; vs=$($D volume ls -q); [ -n "$vs" ] && $D volume inspect --format 'FMT_V' $vs
+  echo '@@sizes'; [ "$e" = docker ] && timeout 90 $D system df -v --format '{{json .Volumes}}' 2>/dev/null
+  echo; echo '@@end'                               # df prints no trailing newline
+done
+if [ "$found" = 0 ]; then printf '@@engine\t\t%s\n@@end\n' "$noacc"; fi
+""".replace('FMT_C', FMT_C).replace('FMT_V', FMT_V).replace('FMT_D', FMT_D_DOCKER).replace('FMT_P', FMT_D_PODMAN).replace('FMT_I', FMT_I).replace('FMT_ND', FMT_N_DOCKER).replace('FMT_NP', FMT_N_PODMAN)
 
 READ = r"""
 while IFS= read -r -d '' f; do
@@ -216,7 +215,49 @@ def _settings(sec: dict, engine: str) -> dict:
     return out
 
 
-def parse_engine(text: str) -> dict:
+def _networks(text: str) -> list[dict]:
+    """Keep only typed network fields (name, driver, internal, subnets) so host JSON cannot leak NaN/Infinity or stray shapes."""
+    out = []
+    for n in _jsonl(text):
+        if not isinstance(n, dict):
+            continue
+        name = n.get('name')
+        if not isinstance(name, str) or not name:
+            continue
+        driver = n.get('driver')
+        subnets: list[str] = []
+        raw_subs = n.get('subnets')
+        if isinstance(raw_subs, list):
+            for s in raw_subs:
+                if isinstance(s, str) and s:
+                    subnets.append(s)
+                elif isinstance(s, dict):
+                    sub = s.get('Subnet') or s.get('subnet')
+                    if isinstance(sub, str) and sub:
+                        subnets.append(sub)
+        out.append({'name': name, 'driver': driver if isinstance(driver, str) else None,
+                    'internal': bool(n['internal']) if isinstance(n.get('internal'), bool) else False,
+                    'subnets': subnets})
+    return out
+
+
+def _split_engines(text: str) -> list[str]:
+    """Split a multi-engine probe output into one block per @@engine header."""
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in (text or '').splitlines():
+        if line == '@@engine' or line.startswith('@@engine\t'):
+            if cur:
+                blocks.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+    return ['\n'.join(b) for b in blocks] or ['']
+
+
+def _parse_one_engine(text: str) -> dict:
     sec = _sections(text)
     details = {(d.get('id') or '')[:12]: d for d in _jsonl(sec.get('details', ''))}
     digests = {i.get('id'): i.get('digests') or [] for i in _jsonl(sec.get('images', ''))}
@@ -243,7 +284,18 @@ def parse_engine(text: str) -> dict:
                 'project': (v.get('labels') or {}).get('com.docker.compose.project'),
                 'size': sizes.get(v.get('name'))} for v in _jsonl(sec.get('volumes', ''))]
     return {'engine': engine or None, 'access': how or None, 'root_dir': (sec.get('root') or '').strip() or None,
-            'settings': _settings(sec, engine), 'containers': containers, 'volumes': volumes, 'networks': _jsonl(sec.get('networks', ''))}
+            'settings': _settings(sec, engine), 'containers': containers, 'volumes': volumes,
+            'networks': _networks(sec.get('networks', ''))}
+
+
+def parse_engines(text: str) -> list[dict]:
+    """Parse every @@engine block emitted by ENGINE."""
+    return [_parse_one_engine(block) for block in _split_engines(text)]
+
+
+def parse_engine(text: str) -> dict:
+    """Parse one @@engine block (the first block when several engines answered)."""
+    return _parse_one_engine(_split_engines(text)[0])
 
 
 def _interp(text: str) -> bool:
@@ -373,28 +425,54 @@ def parse_files(text: str) -> tuple[dict, list]:
 
 
 def survey(db, conn: Conn, t, host_id: int, scan_id: int) -> dict:
-    data = parse_engine(_stream(t, ENGINE))
-    labels = [p for c in data['containers'] for p in (c['labels'].get('com.docker.compose.project.config_files') or '').split(',')]
-    extra = [to_host_path(p.strip(), data['containers']) for p in labels if p.strip()]
+    parsed = parse_engines(_stream(t, ENGINE))
+    # Deduplicate by engine name (keeping first) while preserving probe order
+    engines: list[dict] = []
+    seen_eng: set[str] = set()
+    for item in parsed:
+        eng = item.get('engine')
+        if eng and eng not in seen_eng:
+            seen_eng.add(eng)
+            engines.append(item)
+    all_containers = [c for e in engines for c in e['containers']]
+    labels = [p for c in all_containers for p in (c['labels'].get('com.docker.compose.project.config_files') or '').split(',')]
+    extra = [to_host_path(p.strip(), all_containers) for p in labels if p.strip()]
     paths = compose_candidates(conn, host_id, extra)
     compose = []
     if paths:
         files, unreadable = parse_files(_stream(t, READ, paths))
         compose = [_compose_or_error(p, text) for p, text in files.items()]
         compose += [{'path': p, 'dir': posixpath.dirname(p), 'error': 'not readable by the scan user'} for p in unreadable]
-    if not data['engine'] and not compose:
+    if not engines and not compose:
         conn.execute('DELETE FROM docker_hosts WHERE host_id = :h', {'h': host_id})
         return {'engine': None}
+    now = int(time.time())
     with conn.tx():
         conn.execute('DELETE FROM docker_hosts WHERE host_id = :h', {'h': host_id})
-        conn.execute("""INSERT INTO docker_hosts (host_id, engine, access, root_dir, containers_json, volumes_json,
-                            compose_json, settings_json, scan_id, updated_at) VALUES (:h, :e, :a, :r, :c, :v, :cf, :st, :s, :t)""",
-                     {'h': host_id, 'e': data['engine'], 'a': data['access'], 'r': data['root_dir'],
-                      'c': json.dumps(data['containers']), 'v': json.dumps(data['volumes']), 'cf': json.dumps(compose), 'st': json.dumps(data['settings']),
-                      's': scan_id, 't': int(time.time())})
-    return {'engine': data['engine'], 'access': data['access'], 'containers': len(data['containers']),
-            'running': sum(1 for c in data['containers'] if c['state'] == 'running'),
-            'volumes': len(data['volumes']), 'compose': len(compose)}
+        if engines:
+            # Keep compose_json on one row (Docker's when both engines are present, otherwise the first engine)
+            # so un-deployed stacks on disk are not shown twice.
+            compose_owner = 'docker' if 'docker' in seen_eng else engines[0]['engine']
+            for e in engines:
+                conn.execute("""INSERT INTO docker_hosts (host_id, engine, access, root_dir, containers_json, volumes_json,
+                                    compose_json, networks_json, settings_json, scan_id, updated_at)
+                                VALUES (:h, :e, :a, :r, :c, :v, :cf, :nw, :st, :s, :t)""",
+                             {'h': host_id, 'e': e['engine'], 'a': e['access'], 'r': e['root_dir'],
+                              'c': json.dumps(e['containers']), 'v': json.dumps(e['volumes']),
+                              'cf': json.dumps(compose if e['engine'] == compose_owner else []),
+                              'nw': json.dumps(e['networks']), 'st': json.dumps(e['settings']),
+                              's': scan_id, 't': now})
+        else:
+            no_acc = parsed[0].get('access') if parsed else None
+            conn.execute("""INSERT INTO docker_hosts (host_id, engine, access, root_dir, containers_json, volumes_json,
+                                compose_json, networks_json, settings_json, scan_id, updated_at)
+                            VALUES (:h, '', :a, NULL, '[]', '[]', :cf, '[]', NULL, :s, :t)""",
+                         {'h': host_id, 'a': no_acc, 'cf': json.dumps(compose), 's': scan_id, 't': now})
+    first = next((e for e in engines if e['engine'] == 'docker'), engines[0]) if engines else {'engine': None, 'access': parsed[0].get('access') if parsed else None}
+    return {'engine': first['engine'], 'engines': [e['engine'] for e in engines], 'access': first['access'],
+            'containers': len(all_containers),
+            'running': sum(1 for c in all_containers if c['state'] == 'running'),
+            'volumes': sum(len(e['volumes']) for e in engines), 'compose': len(compose)}
 
 
 # ── what the UI and the other modules ask ───────────────────────────────
@@ -402,8 +480,14 @@ _manager = panels.of_folder
 
 
 def host_view(row) -> dict:
-    hostname, engine, access, root, cj, vj, fj, updated, sj = row
+    if len(row) == 10:
+        hostname, engine, access, root, cj, vj, fj, updated, sj, nj = row
+    else:
+        hostname, engine, access, root, cj, vj, fj, updated, sj = row
+        nj = '[]'
+    engine = engine or None
     containers, volumes, compose = json.loads(cj), json.loads(vj), json.loads(fj)
+    networks = json.loads(nj) if nj else []
     stacks: dict[str, dict] = {}
     for f in compose:
         if f.get('error') and not f.get('project'):     # unreadable or broken: still a stack folder, keyed by it
@@ -452,14 +536,16 @@ def host_view(row) -> dict:
     unused = [v for v in volumes if v['name'] not in used_vols]
     return {'host': hostname, 'engine': engine, 'access': access, 'root_dir': root, 'updated_at': updated,
             'engine_settings': {**(json.loads(sj) if sj else {}), 'root_dir': root} if engine else None,
-            'stacks': out, 'volumes': volumes, 'unused_volumes': unused, 'containers': len(containers),
+            'stacks': out, 'volumes': volumes, 'unused_volumes': unused, 'networks': networks,
+            'containers': len(containers),
             'running': sum(1 for c in containers if c['state'] == 'running')}
 
 
 def listing(conn: Conn, host: str | None = None) -> list[dict]:
     rows = conn.all(f"""SELECT h.hostname, d.engine, d.access, d.root_dir, d.containers_json, d.volumes_json, d.compose_json,
-                               d.updated_at, d.settings_json FROM docker_hosts d JOIN hosts h ON h.host_id = d.host_id
-                        {'WHERE h.hostname = :h OR h.ip_address = :h' if host else ''} ORDER BY h.hostname""", {'h': host})
+                               d.updated_at, d.settings_json, d.networks_json FROM docker_hosts d JOIN hosts h ON h.host_id = d.host_id
+                        {'WHERE h.hostname = :h OR h.ip_address = :h' if host else ''}
+                        ORDER BY h.hostname, CASE d.engine WHEN 'docker' THEN 0 WHEN 'podman' THEN 1 ELSE 2 END, d.engine""", {'h': host})
     return [host_view(r) for r in rows]
 
 

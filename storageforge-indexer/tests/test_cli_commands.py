@@ -228,6 +228,40 @@ class Commands(unittest.TestCase):
         self.assertEqual(subprocess.run(['bash', '-n'], input=script.encode(), capture_output=True).returncode, 0)
         self.assertIn('hosts:', self.ok('plan', 'ansible', str(pid)))
 
+    def test_plan_terraform_opentofu_puppet_and_no_pq_allowances(self):
+        from storageforge_index import pqpolicy
+        conn = self.db.connect()
+        self.addCleanup(conn.close)
+        with conn.tx():
+            conn.execute("INSERT OR IGNORE INTO hosts (hostname, ssh_host, ssh_user, inventory_json) VALUES ('worker', '10.9.9.2', 'scan', '{}')")
+        # Add a container step and a scheduled restore-test with an sftp repo on worker (writes a pq_allowance on `plan script`)
+        pid = self.imported('plan', {'name': 'wl cli', 'tasks': [
+            {'type': 'container', 'host': self.host, 'params': {'runtime': 'docker', 'name': 'proxy', 'image': 'caddy:2', 'publish': '8080:80'}},
+            {'type': 'restore-test', 'host': self.host, 'params': {'name': 'rt1', 'tool': 'restic', 'repo': 'sftp:backup@worker:/restic',
+                                                                   'secret': 'rt-key', 'source': '/srv/data', 'scratch': '/srv/scratch', 'schedule': 'daily'}},
+        ]})
+        pqpolicy.grant(conn, 'host', 'worker', 'legacy ssh', 'root', days=7)
+        self.addCleanup(pqpolicy.revoke, conn, 'host', 'worker')
+        before = conn.scalar('SELECT count(*) FROM pq_allowances')
+        tf = self.ok('plan', 'terraform', str(pid))
+        self.assertIn('resource "docker_container"', tf)
+        tofu = self.ok('plan', 'opentofu', str(pid))
+        self.assertIn('tofu init', tofu)
+        pp = self.ok('plan', 'puppet', str(pid))
+        self.assertIn("docker::run { 'proxy':", pp)
+        # Writing into a directory uses the generated file name and does not chmod +x
+        out_dir = self.tmp / 'iac_out'
+        out_dir.mkdir()
+        self.ok('plan', 'terraform', str(pid), '-o', str(out_dir))
+        written = out_dir / 'workloads-wl-cli.tf'
+        self.assertTrue(written.exists())
+        self.assertEqual(written.stat().st_mode & 0o111, 0)
+        # IaC exports must never write a pq_allowances row
+        self.assertEqual(conn.scalar('SELECT count(*) FROM pq_allowances'), before)
+        # Meanwhile `plan script` of the same plan still merges an allowance
+        self.ok('plan', 'script', str(pid))
+        self.assertGreater(conn.scalar('SELECT count(*) FROM pq_allowances'), before)
+
     def test_shares_check_and_script_on_a_host_with_no_design(self):
         code, out, err = self.run_cli('shares', 'check', self.host)
         self.assertIn(code, (0, 1), err)
