@@ -41,12 +41,16 @@ def _int(v: str) -> int | None:
     return digits.read(v.strip(), SIZE)          # the text matched: strip() takes U+001F off, which int() refuses
 
 
+STORAGE_LOC_KEYS = ('path', 'pool', 'vgname', 'thinpool', 'datastore')
+
+
 def parse_node(lines: list[str]) -> dict:
-    """The proxmox_node section: s NAME TYPE STATUS TOTAL USED (KiB), t NAME CONTENT, i VOLID SIZE (an ISO), v VOLID SIZE (a template)."""
+    """The proxmox_node section: s NAME TYPE STATUS TOTAL USED (KiB), t NAME CONTENT, p NAME KEY VAL (location), i VOLID SIZE (an ISO), v VOLID SIZE (a template)."""
     storages: dict[str, dict] = {}
     isos: list[dict] = []
     templates: list[dict] = []
     content: dict[str, list[str]] = {}
+    locs: dict[str, dict[str, str]] = {}
     for line in lines:
         f = line.split('\t')
         kind = f[0] if f else ''
@@ -56,6 +60,8 @@ def parse_node(lines: list[str]) -> dict:
                                   'total_kib': _int(f[4]), 'used_kib': _int(f[5])}
             elif kind == 't' and len(f) >= 3 and f[1]:
                 content[f[1]] = [c for c in f[2].strip().split(',') if c]
+            elif kind == 'p' and len(f) >= 4 and f[1] and f[2] in STORAGE_LOC_KEYS and f[3].strip():
+                locs.setdefault(f[1], {})[f[2]] = f[3].strip()
             elif kind in ('i', 'v') and len(f) >= 3 and ':' in f[1]:
                 item = {'storage': f[1].split(':', 1)[0], 'volid': f[1], 'size': _int(f[2])}
                 (isos if kind == 'i' else templates).append(item)
@@ -64,4 +70,7 @@ def parse_node(lines: list[str]) -> dict:
     for name, c in content.items():
         if name in storages:
             storages[name]['content'] = c
+    for name, loc in locs.items():
+        if name in storages:
+            storages[name].update(loc)
     return {'storages': list(storages.values()), 'isos': isos, 'templates': templates}

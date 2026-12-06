@@ -86,6 +86,33 @@ def _vm_findings(d: dict) -> list[str]:
     return out
 
 
+def _pve_disk_on(mounts: list, storages: dict[str, dict], src: str | None) -> dict | None:
+    if not src:
+        return None
+    if src.startswith('/'):
+        return sits_on(mounts, src)
+    if ':' not in src:
+        return None
+    sid = src.split(':', 1)[0]
+    st = storages.get(sid)
+    if not st:
+        return None
+    if st.get('path'):
+        return sits_on(mounts, st['path']) or {'mount': st['path'], 'filesystem': st.get('type')}
+    if st.get('pool'):
+        pool = st['pool']
+        hit = sits_on(mounts, '/' + pool.lstrip('/'))
+        if hit and (hit['mount'] == '/' + pool.lstrip('/') or hit['filesystem'] == 'zfs'):
+            return hit
+        return {'mount': pool, 'filesystem': 'zfs'}
+    if st.get('vgname'):
+        loc = f"{st['vgname']}/{st['thinpool']}" if st.get('thinpool') else st['vgname']
+        return {'mount': loc, 'filesystem': st.get('type') or 'lvm'}
+    if st.get('datastore'):
+        return {'mount': st['datastore'], 'filesystem': st.get('type') or 'pbs'}
+    return None
+
+
 def from_infra(host: str, m: dict, mounts: list) -> list[dict]:
     out = []
     for d in m.get('libvirt') or []:
@@ -103,10 +130,26 @@ def from_infra(host: str, m: dict, mounts: list) -> list[dict]:
                     'networks': [{'source': v.get('network') or v.get('parent'), 'type': v.get('nictype')} for v in devs.values() if v.get('type') == 'nic'], 'ports': [], 'detail': True, 'security': i.get('security') or {}, 'profiles': i.get('profiles') or [], 'devices': devs,
                     'findings': ['privileged instance'] if priv else []})
     for i in m.get('lxc') or []:
-        out.append({'host': host, 'runtime': 'lxc', 'kind': 'instance', 'name': i.get('name'), 'state': i.get('state'), 'mounts': [], 'networks': [], 'ports': [], 'detail': False, 'security': None, 'findings': []})
+        has_cfg = bool(i.get('has_config'))
+        lxc_mounts = [{'kind': 'bind', 'source': x.get('source'), 'dest': x.get('dest'), 'on': sits_on(mounts, x.get('source'))}
+                      for x in i.get('mounts') or []]
+        lxc_nets = [{'address': a} for a in i.get('ipv4') or []]
+        for nic in i.get('nics') or []:
+            lxc_nets.append({'type': nic.get('type'), 'source': nic.get('link'), 'mac': nic.get('hwaddr')})
+        lxc_findings = []
+        if has_cfg and not (i.get('idmap') or []):
+            lxc_findings.append('privileged container')
+        if has_cfg and i.get('apparmor') == 'unconfined':
+            lxc_findings.append('turns off confinement: apparmor=unconfined')
+        out.append({'host': host, 'runtime': 'lxc', 'kind': 'instance', 'name': i.get('name'), 'state': i.get('state'),
+                    'mounts': lxc_mounts, 'networks': lxc_nets, 'ports': [], 'detail': has_cfg,
+                    'security': {'idmap': bool(i.get('idmap')), 'apparmor': i.get('apparmor')} if has_cfg else None,
+                    'findings': lxc_findings})
+    pve_storages = {s['name']: s for s in ((m.get('proxmox_node') or {}).get('storages') or []) if isinstance(s, dict) and s.get('name')}
     for g in m.get('proxmox') or []:
         out.append({'host': host, 'runtime': 'proxmox', 'kind': 'vm' if g.get('kind') == 'qemu' else 'instance', 'name': g.get('name'), 'vmid': g.get('vmid'), 'state': g.get('state'), 'memory_mib': g.get('memory_mib'), 'vcpus': g.get('cores'),
-                    'mounts': [{'kind': 'disk', 'source': x.get('source'), 'dest': x.get('target'), 'on': None} for x in g.get('disks') or []], 'networks': g.get('nics') or [], 'ports': [], 'detail': True, 'managed_by': 'proxmox',
+                    'mounts': [{'kind': 'disk', 'source': x.get('source'), 'dest': x.get('target'), 'on': _pve_disk_on(mounts, pve_storages, x.get('source'))} for x in g.get('disks') or []],
+                    'networks': g.get('nics') or [], 'ports': [], 'detail': True, 'managed_by': 'proxmox',
                     'security': {'unprivileged': g.get('unprivileged')}, 'findings': ['privileged container'] if g.get('kind') == 'lxc' and g.get('unprivileged') is False else []})
     for u in m.get('podman_rootless') or []:
         for c in u.get('containers') or []:

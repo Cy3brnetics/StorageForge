@@ -211,12 +211,52 @@ def parse_incus(lines: list[str]) -> list[dict]:
     return out
 
 
+LXC_NET = re.compile(r'lxc\.net\.(\d+)\.(type|link|hwaddr)$')
+
+
 def parse_lxc(lines: list[str]) -> list[dict]:
-    out = []
+    out: list[dict] = []
+    by: dict[str, dict] = {}
+    nics_by: dict[str, dict[str, dict]] = {}
     for line in lines:
+        if line.startswith('c\t'):
+            parts = line.split('\t', 2)
+            if len(parts) < 3 or parts[1] not in by:
+                continue
+            name, cfg = parts[1], parts[2].strip()
+            k, sep, v = cfg.partition('=')
+            if not sep:
+                continue
+            k, v = k.strip(), v.strip()
+            entry = by[name]
+            entry['has_config'] = True
+            if k == 'lxc.mount.entry':
+                fields = v.split()
+                if len(fields) >= 2:
+                    entry['mounts'].append({'source': fields[0], 'dest': '/' + fields[1].lstrip('/'),
+                                            'fstype': fields[2] if len(fields) > 2 else None,
+                                            'options': fields[3] if len(fields) > 3 else None})
+            elif k == 'lxc.rootfs.path' and v:
+                entry['rootfs'] = v
+            elif k == 'lxc.idmap' and v:
+                entry['idmap'].append(v)
+            elif k == 'lxc.apparmor.profile' and v:
+                entry['apparmor'] = v
+            else:
+                m = LXC_NET.fullmatch(k)
+                if m and v:
+                    nic = nics_by.setdefault(name, {}).setdefault(m.group(1), {})
+                    nic[m.group(2)] = v
+            continue
         f = line.split()
         if len(f) >= 2 and f[0] != 'NAME':
-            out.append({'name': f[0], 'state': f[1].lower(), 'ipv4': [] if len(f) < 3 or f[2] == '-' else [f[2].rstrip(',')]})
+            ips = [a.rstrip(',') for a in f[2:] if a and a != '-']
+            entry = {'name': f[0], 'state': f[1].lower(), 'ipv4': ips,
+                     'mounts': [], 'nics': [], 'idmap': [], 'apparmor': None, 'rootfs': None, 'has_config': False}
+            out.append(entry)
+            by[f[0]] = entry
+    for name, nics in nics_by.items():
+        by[name]['nics'] = [nics[idx] for idx in sorted(nics, key=lambda x: (len(x), x))]
     return out
 
 

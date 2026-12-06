@@ -324,16 +324,53 @@ class Parsers(unittest.TestCase):
         self.assertIn('bridged', joined)
 
     def test_proxmox_and_incus(self):
-        pve = guests.parse_proxmox(['g\tqemu\t100\tweb\trunning', 'c\tmemory: 4096', 'c\tcores: 2', 'c\tscsi0: local-lvm:vm-100-disk-0,size=32G', 'c\tnet0: virtio=AA:BB:CC:00:11:22,bridge=vmbr0,firewall=1',
-                                    'g\tlxc\t101\tdb\tstopped', 'c\tunprivileged: 0'])
+        from storageforge_index import pvenode
+        pve = guests.parse_proxmox(['g\tqemu\t100\tweb\trunning', 'c\tmemory: 4096', 'c\tcores: 2',
+                                    'c\tscsi0: local-zfs:vm-100-disk-0,size=32G',
+                                    'c\tnet0: virtio=AA:BB:CC:00:11:22,bridge=vmbr0,firewall=1',
+                                    'g\tlxc\t101\tdb\tstopped', 'c\tunprivileged: 0',
+                                    'c\tmp0: /tank/data,mp=/data'])
         self.assertEqual((pve[0]['memory_mib'], pve[0]['nics'][0]['source'], pve[0]['nics'][0]['mac']), (4096, 'vmbr0', 'AA:BB:CC:00:11:22'))
-        w = workloads.from_infra('pve', {'proxmox': pve}, [])
+        node = pvenode.parse_node([
+            's\tlocal-zfs\tzfspool\tactive\t100000\t10000',
+            's\tbackup-cifs\tcifs\tactive\t50000\t1000',
+            'p\tlocal-zfs\tpool\ttank/vm',
+            'p\tbackup-cifs\tusername\tsecretuser',
+            'p\tbackup-cifs\tpath\t/mnt/pve/backup',
+        ])
+        self.assertEqual(node['storages'][0]['pool'], 'tank/vm')
+        self.assertNotIn('username', node['storages'][1])
+        self.assertNotIn('secretuser', json.dumps(node))
+        w = workloads.from_infra('pve', {'proxmox': pve, 'proxmox_node': node}, [('/', 'ext4'), ('/tank', 'zfs')])
         self.assertEqual(w[0]['managed_by'], 'proxmox')
+        self.assertEqual(w[0]['mounts'][0]['on'], {'mount': '/tank', 'filesystem': 'zfs'})
         self.assertEqual(w[1]['findings'], ['privileged container'])
+        self.assertEqual(w[1]['mounts'][0]['on'], {'mount': '/tank', 'filesystem': 'zfs'})
         dev = base64.b64encode(b'root:\n  path: /\n  pool: default\n  type: disk\n  secret: nope\n').decode()
         inc = guests.parse_incus(['i\tc1,RUNNING,CONTAINER,default,10.0.0.5 (eth0),0', f'd\tc1\t{dev}', 's\tc1\tsecurity.privileged\ttrue', 's\tc1\tother.key\tsecret'])
         self.assertEqual(inc[0]['devices']['root'], {'type': 'disk', 'path': '/', 'pool': 'default'})
         self.assertEqual(inc[0]['security'], {'security.privileged': 'true'})
+
+    def test_lxc_records_include_addresses_mounts_nics_and_privilege_finding(self):
+        lxc = guests.parse_lxc([
+            'NAME STATE IPV4',
+            'app RUNNING 10.0.3.5',
+            'c\tapp\tlxc.mount.entry = /tank/app data none bind,create=dir 0 0',
+            'c\tapp\tlxc.net.0.type = veth',
+            'c\tapp\tlxc.net.0.link = lxcbr0',
+            'c\tapp\tlxc.net.0.hwaddr = 00:16:3e:aa:bb:cc',
+            'plain STOPPED -',
+        ])
+        w = workloads.from_infra('h', {'lxc': lxc}, [('/', 'ext4'), ('/tank', 'zfs')])
+        app, plain = w[0], w[1]
+        self.assertTrue(app['detail'])
+        self.assertEqual(app['mounts'][0]['on'], {'mount': '/tank', 'filesystem': 'zfs'})
+        self.assertEqual(app['mounts'][0]['dest'], '/data')
+        self.assertIn({'address': '10.0.3.5'}, app['networks'])
+        self.assertIn({'type': 'veth', 'source': 'lxcbr0', 'mac': '00:16:3e:aa:bb:cc'}, app['networks'])
+        self.assertIn('privileged container', app['findings'])
+        self.assertFalse(plain['detail'])
+        self.assertEqual(plain['networks'], [])
 
     def test_the_measure_script_cannot_print_secrets(self):
         script = inframeasure.script()
