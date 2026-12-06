@@ -544,7 +544,7 @@ def words(job: dict, verb: str, *, snapshot: str | None = None, rel: str = '', t
         if verb == 'check':
             return c('check', wait, *check_words(tool, job['check_data']))
         if verb == 'snapshots':
-            return c('list', '--json', glob) + c('info', '--json', glob, '--last', '50')
+            return c('info', '--json', glob, '--last', '50')
         if verb == 'ls':
             return c('list', '--format={type}{TAB}{size}{TAB}{isomtime}{TAB}{path}{NUL}', f'::{snapshot}', *([f'pp:{base}'] if base else []))
         if verb == 'restore':
@@ -1157,7 +1157,7 @@ bk_borg_forget() { # [--dry-run]: only this job's archives, sf-<id>.<time>
 }
 bk_borg_prune() { bk_borg compact --lock-wait=600; }
 bk_borg_check() { bk_check_words; bk_borg check --lock-wait=600 ${BK_WORDS[@]+"${BK_WORDS[@]}"}; }
-bk_borg_snapshots() { bk_borg list --json "--glob-archives=sf-$BK_OF.*" && bk_borg info --json "--glob-archives=sf-$BK_OF.*" --last 50; }
+bk_borg_snapshots() { bk_borg info --json "--glob-archives=sf-$BK_OF.*" --last 50; }
 bk_borg_ls() { # snapshot rel -> type, size, time and name of each child of that folder, at most @@LIST_MAX@@. Borg lists the whole
   # subtree, so only the direct children are kept here
   bk_snap_ok "$1"; bk_rel_ok "${2:-}"
