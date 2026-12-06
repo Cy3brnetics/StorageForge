@@ -412,8 +412,7 @@ The programs are built in the container the key enclave is built in, pinned by d
 **The image is run only when its digest is signed.** The controller names the image, so without this a controller that was taken over could name its own. `storageforge-agentctl` checks, before anything is fetched, an SSH signature of the digest made by a release key or by a key in the host's `operator_signers`:
 
 ```sh
-echo sha256:… > digest && ssh-keygen -Y sign -n storageforge-agent-image -f KEY digest     # digest.sig is what STORAGEFORGE_AGENT_IMAGE_SIG names
-python -m storageforge_index.pqsign sign --key KEY.mldsa87 --namespace storageforge-agent-image digest >> digest.sig   # once the release signers name an mldsa87 key
+sh release/sign.sh KEY KEY.mldsa87 --image-digest sha256:… --image-sig-out agent/signatures/image.sig
 ```
 
 **There is no release key in the repository yet.** `agent/release_signers` is empty until the owner adds the public half of the release key. Programs built from it as it is trust no release key: they run no official plugin, and no image but one signed by an operator's own key. `STORAGEFORGE_RELEASE_SIGNERS=FILE` at build time (`AGENT_RELEASE_SIGNERS` as a Docker build argument) compiles in another file, which is how the unit tests and the lab build with a key of their own.

@@ -808,7 +808,7 @@ PRIMITIVES = {
 # Where the guard looks, below storageforge-indexer/: the app with its pages and plan-step templates, the Rust crates, and the scripts
 # and proxy configuration of the images. Test folders and this file (which names every primitive) are left out.
 SCAN = (('storageforge_index', ('.py', '.js', '.html', '.css', '.sh', '.yaml', '.sql')), ('agent', ('.rs', '.sh')), ('enclave', ('.rs', '.sh')),
-        ('wire', ('.rs',)), ('docker', ('.sh', '.conf')))
+        ('wire', ('.rs',)), ('docker', ('.sh', '.conf')), ('release', ('.sh', '.py')))
 SCAN_SKIP = ('storageforge_index/cryptoinventory.py',)
 _SSH_KEYS = {'ed25519': 'ssh-user-keys', 'ecdsa': 'ssh-user-keys', 'rsa': 'ssh-user-keys', 'nist-curve': 'ssh-user-keys'}
 # A file (an fnmatch pattern, from storageforge-indexer/) → {primitive: the id of the row that covers it, or a tuple of ids}.
@@ -932,6 +932,7 @@ ACCOUNTED = {
     'agent/src/tunnel.rs': {'ed25519': 'noise-static-keys', 'x25519': 'agent-tunnel'},
     'agent/src/windows.rs': {'ed25519': 'agent-signing'},
     'enclave/image/sign.sh': {'ed25519': 'release-signers-enclave'},
+    'release/sign.sh': {'ed25519': ('release-signers-agent', 'release-signers-catalog', 'release-signers-enclave')},
     'enclave/src/main.rs': {'ed25519': 'ssh-user-keys', 'x25519': 'enclave-channel', 'curve25519': 'enclave-channel', 'ecdsa': ('ssh-user-keys', 'webauthn'),
                             'rsa': 'ssh-user-keys', 'nist-curve': ('ssh-user-keys', 'webauthn'), 'webauthn': 'webauthn'},
     'wire/src/noise.rs': {'x25519': 'agent-tunnel', 'curve25519': 'agent-tunnel'},

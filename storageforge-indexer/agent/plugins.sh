@@ -46,11 +46,18 @@ lay)
   done
   ;;
 sign)
-  out=$2 key=$3
+  out=$2 key=$3 mldsa=${4:-}
+  py=${PYTHON:-python3}
+  repo_root=$(cd "$(dirname "$0")/.." && pwd)
   for descriptor in "$out"/*/*.plugin.json; do
+    [ -f "$descriptor" ] || continue
     ssh-keygen -Y sign -q -f "$key" -n storageforge-plugin "$descriptor"
     mv "$descriptor.sig" "${descriptor%.json}.sig"
+    if [ -n "$mldsa" ]; then
+      PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" "$py" -m storageforge_index.pqsign sign \
+        --key "$mldsa" --namespace storageforge-plugin "$descriptor" >>"${descriptor%.json}.sig"
+    fi
   done
   ;;
-*) echo "usage: plugins.sh lay BUILT ARCH OUT | sign OUT KEY" >&2; exit 2 ;;
+*) echo "usage: plugins.sh lay BUILT ARCH OUT | sign OUT KEY [MLDSA_KEY]" >&2; exit 2 ;;
 esac
