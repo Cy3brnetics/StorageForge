@@ -196,6 +196,14 @@ class History(Center):
         page = notifications.history(self.conn, limit=1)
         self.assertEqual((len(page['events']), page['more']), (1, True))
 
+    def test_history_kinds_include_resolved_only_kinds(self):
+        self.wrong(a=problem('scan-failed', 'pc', title='Scan failed on pc'), b=problem('disk-warn', 'nas:/srv', title='/srv filling'))
+        self.wrong(b=problem('disk-warn', 'nas:/srv', title='/srv filling'))
+        self.assertEqual(notifications.center(self.conn)['kinds'], ['disk-warn'])
+        hist = notifications.history(self.conn)
+        self.assertEqual(hist['kinds'], ['disk-warn', 'scan-failed'])
+        self.assertEqual(notifications.history(self.conn, kind='disk-warn')['kinds'], ['disk-warn', 'scan-failed'])
+
 
 class Fixes(Center):
     """A fix is a change plan made ready, offered only where there is a way back, and never applied from the center."""

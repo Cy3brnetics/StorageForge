@@ -310,4 +310,5 @@ def history(conn: Conn, q: str | None = None, host: str | None = None, kind: str
         p['e'] = event
     out = conn.dicts(f"""SELECT event_id AS id, alert_key AS key, kind, host, level, title, event, actor, note, at FROM notification_events
                         {'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY at DESC, event_id DESC LIMIT :n OFFSET :o""", p)
-    return {'events': out[:p['n'] - 1], 'more': len(out) >= p['n'], 'limit': p['n'] - 1, 'offset': p['o']}
+    kinds = sorted(r[0] for r in conn.all('SELECT DISTINCT kind FROM notification_events WHERE kind IS NOT NULL') if r[0])
+    return {'events': out[:p['n'] - 1], 'more': len(out) >= p['n'], 'limit': p['n'] - 1, 'offset': p['o'], 'kinds': kinds}
