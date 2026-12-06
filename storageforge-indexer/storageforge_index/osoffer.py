@@ -112,7 +112,7 @@ def offer(conn: Conn, keys: bool = True) -> dict:
     fields = {f['name']: f for f in steps_osinstall.INSTALL_FIELDS}
     return {'hosts': hosts,
             'images': [{'key': k, 'label': v[0], 'url': v[1], 'checksums': v[2]} for k, v in steps_osinstall.IMAGES.items()],
-            'keys': [{'name': n, 'public_key': p} for n, p in conn.all('SELECT name, public_key FROM ssh_keys WHERE disabled_at IS NULL ORDER BY lower(name)')] if keys else [],
+            'keys': [{'name': n, 'public_key': p} for n, p in conn.all("SELECT name, public_key FROM ssh_keys WHERE disabled_at IS NULL AND key_type <> 'mldsa87' ORDER BY lower(name)")] if keys else [],
             'choices': {n: fields[n]['options'] for n in ('sudo', 'host_keys', 'network', 'carry')},
             'desktop': {'compositors': list(steps_desktop.DUX_COMPOSITORS), 'terminals': list(steps_desktop.TERMINALS), 'profile_compositors': list(desktop.COMPOSITORS),
                         'profiles': sorted(desktop.profiles(conn), key=str.lower), 'releases': steps_desktop.RELEASES},
