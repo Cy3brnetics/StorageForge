@@ -56,7 +56,7 @@ A backup step is a Moves step with the method `backup` ([Data moves](plans-and-s
 | `compression` | restic `auto`, `max`, `off`; Borg `lz4`, `zstd,3`, `zstd,10`, `none`; Kopia `none`, `zstd`, `s2-default` |
 | `append_only` | restic and Borg, a repository on another host only (see [Append-only](#append-only)) |
 | `offsite` | For a storage service: whether it counts as off site in the 3-2-1 matrix (on by default; untick it for a store on this network, such as a MinIO here) |
-| `one_fs`, `excludes`, `schedule`, `window`, `bwlimit`, `bwlimit_night`, `night`, `pre`, `post`, `snapshot` | As the other methods have them |
+| `one_fs`, `excludes`, `schedule`, `window`, `bwlimit`, `bwlimit_night`, `night`, `pre`, `post`, `snapshot` | As the other methods have them (`bwlimit` / `bwlimit_night` apply to restic and Borg only; Kopia has no upload bandwidth-limit flag) |
 
 The downloadable script of a Moves plan lists a backup step and runs nothing for it: "backup steps need their repository key from the vault: deploy the plan from StorageForge".
 
@@ -214,7 +214,7 @@ What it can do depends on how the host runs it:
 
 ### Taking one over
 
-**Take over…** on an imported backup turns it into a new Moves plan, "… taken over from HOST", with a backup step for each folder it backs up, filled from what was found: the tool, the repository (a folder of the host, a folder of another scanned host over SSH, or a storage service restic or Kopia reaches), the retention counts a backup step keeps, its schedule and, for borgmatic, its exclude patterns. The response says what was left out, such as a repository under a login's home folder. Give the folders when the scan saw none (a Kopia connection names none, a cron line's are not read), and the backend's credentials as vault secrets.
+**Take over…** on an imported backup turns it into a new Moves plan, "… taken over from HOST", with a backup step for each folder it backs up, filled from what was found: the tool, the repository (a folder of the host, a folder of another scanned host over SSH, or a storage service restic or Kopia reaches), the retention counts a backup step keeps, its schedule, compression, `one_fs`, check settings and (for restic and Borg) exclude patterns. Any old SSH options are not carried over: taken-over jobs follow StorageForge's key exchange policy. The response says what was left out, such as a repository under a login's home folder. Give the folders when the scan saw none (a Kopia connection names none, a cron line's are not read), and the backend's credentials as vault secrets.
 
 The repository key is either a vault secret you add first with `vault secret-add`, or the host's own password file, named by its path (`key_file`): that file stays where it is, StorageForge never reads or copies it, and the deploy only checks with `stat` that it is a file of root's that nobody else can read or write. A key in the host's own file is for a backup taken over only, is never released at each run and cannot go with append-only. StorageForge never reads a secret off a host.
 

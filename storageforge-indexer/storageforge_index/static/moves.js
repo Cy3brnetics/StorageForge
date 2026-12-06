@@ -245,7 +245,7 @@ function bkEditor(s) {
     if (bkKindWhy(v, o.repo_kind)) o.repo_kind = 'local';
     if (o.backend && !(F.backends[v] || []).includes(o.backend)) o.backend = null;
     if (o.compression && !(F.compression[v] || []).includes(o.compression)) o.compression = null;
-    if (v === 'kopia') o.append_only = false;
+    if (v === 'kopia') { o.append_only = false; o.bwlimit = null; o.bwlimit_night = null; }
     redo();
   });
   const kinds = [['local', 'This host', 'A folder on the host backed up. It dies with that host: keep another copy elsewhere.'],
@@ -365,11 +365,14 @@ function jobOptions(s) {
     } catch (err) { alertMv(err.message); }
   }, 'btn ghost sm');
   if (s.method === 'backup') {       // a backup runs on the host it backs up: no transfer engine, dedup or verify of its own (the check above is its verify)
+    const isKopia = o.tool === 'kopia';
     return el('details', { class: 'jobopts' }, el('summary', {}, 'When deployed as a job'),
       el('div', { class: 'row wrap' }, line('window', 'Only run between', '01:00-06:00', { size: 12 }),
-        line('bwlimit', 'Upload limit by day (KB/s)', 'unlimited', { size: 9, inputmode: 'numeric' }),
-        line('bwlimit_night', 'by night (KB/s)', 'unlimited', { size: 9, inputmode: 'numeric' }),
-        line('night', 'Night is', '22:00-07:00', { size: 12 })),
+        ...(isKopia ? [] : [
+          line('bwlimit', 'Upload limit by day (KB/s)', 'unlimited', { size: 9, inputmode: 'numeric' }),
+          line('bwlimit_night', 'by night (KB/s)', 'unlimited', { size: 9, inputmode: 'numeric' }),
+          line('night', 'Night is', '22:00-07:00', { size: 12 }),
+        ])),
       cmds('pre', 'Before each run (one command per line, as root)', 'docker compose -p immich stop'),
       cmds('post', 'After it (also when the run fails)', 'docker compose -p immich start'),
       el('div', { class: 'row wrap' }, suggest, el('label', { class: 'check' }, snap, 'Back up a btrfs snapshot of the folder (stops the stack only for the snapshot)')),

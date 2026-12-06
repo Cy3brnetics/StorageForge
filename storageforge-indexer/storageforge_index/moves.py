@@ -775,7 +775,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
         return {**info, 'items': items}
     info.update(runner=sh['name'], same_host=kind != 'host', repository=backup_place(s))
     if tool == 'kopia' and (o.get('bwlimit') or o.get('bwlimit_night')):
-        say('warn', 'Kopia has no upload bandwidth-limit flag: the bandwidth limit on this step is ignored')
+        say('crit', 'Kopia has no upload bandwidth-limit flag: clear the bandwidth limit on this step')
     if tool == 'borg' and 0 < int(o.get('check_data') or 0) < 100:
         say('warn', 'Borg checks either metadata only (0%) or 100% of repository data (--verify-data): check_data > 0 reads 100%')
     runner_line = _say_tool(conn, sh, tool, o, say)
@@ -791,6 +791,13 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
             say('warn', f'{src} is not in the index: it may not exist, or the last scan could not read it')
         else:
             say('ok', f'{size["files"]:,} files, {_fmt(size["bytes"])} to back up')
+    if sm:
+        nested = [m['target'] for m in sh['mounts'] if m['target'] != sm['target'] and _under(m['target'], src)
+                  and m['state'] != 'gone']
+        if nested:
+            say('note', 'other filesystems mounted inside the source are left out (one filesystem only): '
+                        + ', '.join(nested[:5]) + (' …' if len(nested) > 5 else '') if o['one_fs']
+                else 'mounts inside the source are included: ' + ', '.join(nested[:5]))
     if kind == 'backend':
         say('note', 'an object lock or bucket versioning on the backend protects the repository from a host that was taken over; '
                     'StorageForge does not set it')
