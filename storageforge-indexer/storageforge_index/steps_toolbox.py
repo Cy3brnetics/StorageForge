@@ -470,7 +470,13 @@ def check_data_remove(conn, c, h, p, say):
     say('warn', f'moves {words[2] or "nothing"} into the host trash: the tool loses what it kept. Back it up first if you may want it again')
 
 
-ANSIBLE_HEAD = steps_workloads.ANSIBLE_HEAD + RELOAD_SYSTEMD + 'DESTRUCTIVE=1; CUR_DESTRUCTIVE=1\nt_trash() { local d=/.storageforge-trash/$STAMP; mkdir -p "$d${1%/*}" && mv -- "$1" "$d$1" && echo "changed: $1 moved to $d$1"; }\n'
+ANSIBLE_HEAD = (
+    steps_workloads.ANSIBLE_HEAD
+    + RELOAD_SYSTEMD
+    + 'TODAY=$(date +%F); DESTRUCTIVE=1; CUR_DESTRUCTIVE=1\n'
+    + 'need() { command -v "$1" >/dev/null || conflict "$1 is not installed (package ${2:-$1})"; }\n'
+    + changes.bash_fn(changes.CHANGE_BODY_3, 'fs_top', 'trash_home', 't_trash')
+)
 
 
 def _ansible(fn: str, args: tuple, extra):
