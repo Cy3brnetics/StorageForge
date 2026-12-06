@@ -127,6 +127,44 @@ class ReleaseSignTool(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('mldsa87', res.stderr)
 
+    def test_install_sh_verifies_hybrid_signatures_and_refuses_ed25519_only_when_mldsa_pinned(self):
+        install_sh = ROOT / 'agent' / 'signatures' / 'install.sh'
+        plugins_dir = self.tmp / 'plugins'
+        (plugins_dir / 'x86_64').mkdir(parents=True)
+        desc = plugins_dir / 'x86_64' / 'heartbeat.plugin.json'
+        desc.write_text('{"name":"heartbeat"}')
+
+        # Sign hybrid
+        self._run_sign(str(self.ed_key), str(self.mldsa_key), '--agent-out', str(plugins_dir))
+        sig_dir = self.tmp / 'sigs'
+        (sig_dir / 'x86_64').mkdir(parents=True)
+        shutil.move(str(plugins_dir / 'x86_64' / 'heartbeat.plugin.sig'), str(sig_dir / 'x86_64' / 'heartbeat.plugin.sig'))
+        (sig_dir / 'image.sig').write_text('-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n')
+
+        ed_pub = (self.tmp / 'release.pub').read_text().strip().rsplit(' ', 1)[0]
+        ml_b64 = (self.tmp / 'release.mldsa87.pub').read_text().strip().split()[-1]
+        signers = self.tmp / 'release_signers'
+        signers.write_text(f'storageforge namespaces="storageforge-plugin" {ed_pub}\nstorageforge namespaces="storageforge-plugin" mldsa87 {ml_b64}\n')
+
+        env = dict(os.environ, PYTHON=sys.executable, PYTHONPATH=str(ROOT))
+
+        # Empty signers file skips safely
+        empty = self.tmp / 'empty_signers'
+        empty.write_text('# no keys yet\n')
+        subprocess.run(['sh', str(install_sh), 'plugins', str(sig_dir), str(plugins_dir), str(empty)], env=env, check=True)
+        self.assertFalse((plugins_dir / 'x86_64' / 'heartbeat.plugin.sig').exists())
+
+        # Valid hybrid signature is verified and copied
+        subprocess.run(['sh', str(install_sh), 'plugins', str(sig_dir), str(plugins_dir), str(signers)], env=env, check=True)
+        self.assertTrue((plugins_dir / 'x86_64' / 'heartbeat.plugin.sig').is_file())
+        self.assertTrue((self.tmp / 'image.sig').is_file())
+
+        # Ed25519-only signature is refused once signers name mldsa87
+        ed_only = (sig_dir / 'x86_64' / 'heartbeat.plugin.sig').read_text().split('-----BEGIN STORAGEFORGE MLDSA87 SIGNATURE-----')[0]
+        (sig_dir / 'x86_64' / 'heartbeat.plugin.sig').write_text(ed_only)
+        res = subprocess.run(['sh', str(install_sh), 'plugins', str(sig_dir), str(plugins_dir), str(signers)], env=env, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

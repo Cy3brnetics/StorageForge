@@ -203,6 +203,16 @@ jobs:
             sh enclave/image/sign.sh --verify /tmp/enclave-a enclave/image/allowed_signers
             sh enclave/image/sign.sh --verify /tmp/enclave-arm64 enclave/image/allowed_signers
           fi
+      - name: Upload enclave signatures
+        uses: actions/upload-artifact@v4
+        with:
+          name: enclave-signatures
+          path: |
+            /tmp/enclave-a/SHA256SUMS
+            /tmp/enclave-a/SHA256SUMS.sig
+            /tmp/enclave-arm64/SHA256SUMS
+            /tmp/enclave-arm64/SHA256SUMS.sig
+          if-no-files-found: ignore
 
   agent:
     # The optional agent's two programs (docs/agent.md): the Rust unit tests, in the container the programs are built in, then both

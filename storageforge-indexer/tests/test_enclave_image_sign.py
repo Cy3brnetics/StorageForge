@@ -125,6 +125,32 @@ class RecordedHashes(unittest.TestCase):
         self.assertIn('-e IMAGE_ARCH="$ARCH"', build)
         self.assertNotIn('-e ARCH=', build)
 
+    def test_dockerfile_and_compose_support_arm64_and_signature_shipping(self):
+        """Static lint of Dockerfile and docker-compose.enclave.yml (permitted by integrator decision for
+        5.1-no-signature-shipping-path and 2.4-dockerfile-enclave-x86-only)."""
+        root = SIGN.parents[2]
+        df = (root / 'Dockerfile').read_text()
+        for must in (
+            'FROM --platform=$BUILDPLATFORM ${ENCLAVE_BUILD_IMAGE} AS enclave',
+            'enclave/image/kernel.config.arm64',
+            'FROM firecracker-${TARGETARCH} AS firecracker',
+            'COPY --from=enclave /out/image/ /usr/share/storageforge/enclave/',
+            'COPY agent/signatures/ /tmp/agent-sigs/',
+            'install.sh plugins /tmp/agent-sigs /usr/share/storageforge/agent/plugins',
+            'install.sh enclave /tmp/enclave-image-meta /usr/share/storageforge/enclave',
+        ):
+            self.assertIn(must, df, f'Dockerfile missing: {must}')
+        install_sh = (root / 'agent' / 'signatures' / 'install.sh').read_text()
+        self.assertIn('storageforge_index.pqsign verify', install_sh)
+
+        compose = (root / 'docker-compose.enclave.yml').read_text()
+        self.assertGreaterEqual(compose.count('STORAGEFORGE_ENCLAVE_SIGNERS: ${STORAGEFORGE_ENCLAVE_SIGNERS:-}'), 2)
+
+        for wf in ('.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'):
+            text = (root.parent / wf).read_text()
+            self.assertIn('Upload enclave signatures', text, wf)
+            self.assertIn('enclave-signatures', text, wf)
+
 
 if __name__ == '__main__':
     unittest.main()
