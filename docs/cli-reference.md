@@ -92,7 +92,7 @@ storageforge-index search [PATTERN] [options]
 | `clone SOURCE --to TARGET [--files none\|structure\|all\|FOLDERS] [--map /dev/SRC=/dev/DEV]... [--migrate] [--skip PKGS] [--no-packages] [--no-accounts] [--no-shares] [--no-snapshots] [--no-services] [--dry-run] [--cutover]` | save the plans that copy a scanned host onto another: packages, accounts, share files, the services it enables, the layout of its data disks (partitions, btrfs, ZFS, LVM, mdadm) and user files, with snapshots before and after. `--map` takes a source disk, or a mount on one disk (`/srv/data=/dev/vdb`). Prints the data at risk; exit 1 if a check is critical. `--cutover` saves the [cutover](host-migration.md) plans instead and prints them in the order to run them |
 | `plan types` | change task types and their fields |
 | `plan check ID` | check a change plan against the index |
-| `plan script ID [-o FILE]`, `plan ansible ID [-o FILE]` | the Bash script or Ansible playbook |
+| `plan script ID [-o FILE]`, `plan ansible ID [-o FILE]`, `plan terraform\|opentofu\|puppet ID [-o FILE]` | the Bash script, Ansible playbook, or Terraform/OpenTofu/Puppet workload export (pass a directory to `-o` to use the generated filename) |
 | `plan import FILE [--id ID]` | save a plan from JSON (`{"name", "tasks": [...]}`) |
 | `moves list`, `moves check ID` | move plans |
 | `moves script ID [-o FILE]` | the Bash script (made executable) |
