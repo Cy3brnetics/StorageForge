@@ -54,6 +54,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST | `/api/reauth` | `{"password"}` | confirm the password for 5 minutes; returns `until` |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
 | GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
+| POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |
 | GET | `/api/me` | | user, session length, when it ends; `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
 | PUT 🔑 | `/api/me` | `{"session_minutes"}` | 30–480 |
 

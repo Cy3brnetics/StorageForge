@@ -510,6 +510,20 @@ async function loadMaintenance() {
   const cards = [];
   const v = await getJSON('/api/version').catch(() => null);
   if (v) {
+    const vMsg = text('span', '', 'muted small');
+    const checkBtn = can('settings.manage') ? button('Check now', async () => {
+      checkBtn.disabled = true;
+      vMsg.textContent = 'Checking…';
+      vMsg.className = 'muted small';
+      try {
+        await postJSON('/api/version/check', {});
+        loadMaintenance();
+      } catch (err) {
+        checkBtn.disabled = false;
+        vMsg.textContent = (err.body && err.body.error) || err.message;
+        vMsg.className = 'st-failed small';
+      }
+    }, 'btn sm') : '';
     cards.push(el('div', { class: 'card stack' },
       text('h3', 'Controller release & health'),
       el('div', { class: 'row wrap' },
@@ -517,7 +531,9 @@ async function loadMaintenance() {
         v.update_available ? text('span', `Release ${v.latest} is available`, 'st-warn') : text('span', v.checking ? 'Up to date' : 'Release check not configured (STORAGEFORGE_UPDATE_URL)', 'muted small')),
       v.source ? text('p', `Source: ${v.source}${v.checked_at ? ` · checked ${fmtTime(v.checked_at)}` : ''}${v.error ? ` · ${v.error}` : ''}`, 'muted small') : '',
       el('div', { class: 'row wrap' },
-        can('backups.view') ? button('Open Backups & Audit', () => adOpen('audit'), 'btn sm') : '')));
+        checkBtn,
+        can('backups.view') ? button('Open Backups & Audit', () => adOpen('audit'), 'btn sm') : '',
+        vMsg)));
   }
   if (can('keys.view')) {
     const sig = await getJSON('/api/scans/signing').catch(() => null);

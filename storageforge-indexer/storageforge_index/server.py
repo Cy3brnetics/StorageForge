@@ -1310,6 +1310,17 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     def api_version():
         return jsonify(selfupdate.status())
 
+    @web.post('/api/version/check')
+    @login_required
+    @limiter.limit('6 per minute', key_func=lambda: f'version-check:{current_user.get_id()}')
+    def api_version_check():
+        before = selfupdate.status()
+        after = selfupdate.check()
+        if (before['latest'], bool(before['error'])) != (after['latest'], bool(after['error'])):
+            core.alerts_wake.set()
+        core.audit(conn(), actor(), 'version.check', 'ok', None, {'latest': after.get('latest'), 'error': bool(after.get('error'))})
+        return jsonify(after)
+
     @web.put('/api/me')
     @login_required
     @password_confirmed

@@ -103,6 +103,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/console/recordings(/.*)?', 'console.recordings'),
     (_ANY, r'/api/console(/.*)?', 'console.open'),
     (_WRITE, r'/api/planner/example', 'settings.manage'),
+    (('POST',), r'/api/version/check', 'settings.manage'),
     # post-quantum SSH key exchange (routes_pq.py): the policy and its exceptions are an admin's, each with a fresh password and step-up
     (READ, r'/api/crypto/ssh', 'security.view'),
     (READ, r'/api/crypto/inventory', 'security.view'),               # the crypto inventory (cryptoinventory.py): what is recorded, no connection to a host
