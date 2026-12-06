@@ -126,6 +126,8 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | GET | `/api/keys` | | keys (public halves) and bindings |
 | POST | `/api/keys` | `{"name", "type": "ed25519"\|"rsa"}` | generate a key in the vault |
 | POST 🔑 | `/api/keys/install` | `{"key", "host", "port", "user", "password", "bind", "checksum"}` | `ssh-copy-id`, verify key login, optionally bind; 10/min |
+| GET | `/api/keys/rotation` | | read-only key rotation plan (keys, bound hosts, unbound `elsewhere`, managed keys, manual steps); `keys.manage`; host names omitted without `hosts.view` |
+| POST 🔑 | `/api/keys/rotation` | `{"only": ["name", ...], "run_id"?}` | rotate selected SSH keys on bound hosts, end active web sessions and revoke unused invites (`keys.manage`, `hosts.view`, fresh password, security-key step-up, and enclave step-up if enrolled); vault secret rotation stays CLI-only |
 | GET | `/api/keys/ssh-ca` | | the SSH CA: its public key and `known_hosts` line, each host with `console`, `scan` and its host certificate, the last 200 certificates (serials as text), the revocation list's version; `keys.view` |
 | POST 🔑 | `/api/keys/ssh-ca` | `{}` | make the CA in the vault (201), or return the one there (200); `keys.manage` |
 | PUT 🔑 | `/api/keys/ssh-ca/hosts/<host>` | `{"console": bool, "scan": bool}` | whether console sessions and scans log in to this host with a certificate; `keys.manage` |

@@ -269,6 +269,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('PUT',), r'/api/keys/secrets/[^/]+/policy', 'keys.manage'),      # what a secret may be released for: it is released once and sealed again
     (('POST',), r'/api/keys/secrets/[^/]+/send', 'keys.manage'),       # a secret written to one host; the route also takes deploy.apply, as rotating does
     (READ, r'/api/keys/platforms(/.*)?', 'keys.view'),                 # platform API connections: names, token IDs, certificates, the guide; never a token
+    (READ, r'/api/keys/rotation', 'keys.manage'),                      # key rotation plan (host names filtered by hosts.view in the route)
     (_WRITE, r'/api/(keys|bindings)(/.*)?', 'keys.manage'),
     (_WRITE, r'/api/(hostkey|access/grant)(/.*)?', 'access.manage'),
     (('DELETE',), r'/api/hosts/[^/]+', 'hosts.retire'),

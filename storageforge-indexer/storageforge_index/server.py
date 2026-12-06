@@ -1963,6 +1963,91 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
 
+    # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
+    rotation_runs: dict[tuple, dict] = {}
+    rotation_lock = threading.Lock()
+
+    def _prune_rotation_runs(now: float):
+        stale = [k for k, v in rotation_runs.items() if now - v['at'] > 1800]
+        for k in stale:
+            rotation_runs.pop(k, None)
+
+    @web.get('/api/keys/rotation')
+    @login_required
+    def api_keys_rotation_plan():
+        from . import rotation
+        p = rotation.plan(db, conn())
+        hide = routes_pq.hidden(current_user.permissions)
+        if 'host' in hide:
+            redacted = []
+            for k in p['keys']:
+                redacted.append({
+                    'key': k['key'],
+                    'fingerprint': k['fingerprint'],
+                    'hosts': [],
+                    'hosts_count': len(k['hosts']),
+                    'elsewhere': [],
+                    'elsewhere_count': len(k['elsewhere']),
+                    'hosts_hidden': True,
+                    'managed': k['managed'],
+                })
+            p = {**p, 'keys': redacted, 'hosts_hidden': True}
+        else:
+            p = {**p, 'hosts_hidden': False,
+                 'keys': [{**k, 'hosts_count': len(k['hosts']), 'elsewhere_count': len(k['elsewhere']), 'hosts_hidden': False} for k in p['keys']]}
+        return jsonify(p)
+
+    @web.post('/api/keys/rotation')
+    @login_required
+    @password_confirmed
+    @ctx.step_up
+    def api_keys_rotation_apply():
+        from . import rotation, webauthn
+        if 'hosts.view' not in current_user.permissions:
+            return jsonify(error='hosts.view is required to rotate keys'), 403
+        body = json_body()
+        only_raw = body.get('only')
+        only: set[str] | None = None
+        if only_raw is not None:
+            if not isinstance(only_raw, list) or not all(isinstance(x, str) and x.strip() for x in only_raw):
+                raise ValueError('only must be a list of key names')
+            only = {x.strip() for x in only_raw}
+            if not only:
+                raise ValueError('select at least one key to rotate')
+        run_id = str(body.get('run_id') or '').strip()
+        run_key = (current_user.user_id, run_id or tuple(sorted(only or ())))
+        now = time.time()
+        with rotation_lock:
+            _prune_rotation_runs(now)
+            state = rotation_runs.setdefault(run_key, {'rotated': set(), 'at': now})
+            state['at'] = now
+            already = set(state['rotated'])
+
+        def _fresh() -> bool:
+            if time.time() - session.get('auth_at', 0) > REAUTH_WINDOW:
+                return False
+            if webauthn.required(conn(), current_user.username) and (time.time() - session.get('webauthn_at', 0) > webauthn.FRESH):
+                return False
+            return True
+
+        def _on_rotated(name: str, _res: dict):
+            with rotation_lock:
+                if run_key in rotation_runs:
+                    rotation_runs[run_key]['rotated'].add(name)
+                    rotation_runs[run_key]['at'] = time.time()
+
+        res = rotation.apply(db, conn(), actor(), None, only=only, skip=already, check_fresh=_fresh,
+                             on_rotated=_on_rotated, keep_session=session.get('sid'))
+        if not res.get('partial'):
+            with rotation_lock:
+                rotation_runs.pop(run_key, None)
+        core.audit(conn(), actor(), 'keys.rotate', 'partial' if res.get('partial') else 'ok', None,
+                   {'rotated': res.get('rotated') or [], 'remaining': res.get('remaining') or [],
+                    'sessions_ended': res.get('sessions_ended', 0), 'invites_revoked': res.get('invites_revoked', 0)})
+        if run_id:
+            res['run_id'] = run_id
+        return jsonify(res)
+
     @web.get('/api/shares/protocols')
     @login_required
     def api_shares_protocols():
