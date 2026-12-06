@@ -18,6 +18,7 @@ import fnmatch
 import hashlib
 import json
 import re
+import shlex
 import time
 
 from . import changes, inframeasure, netfacts, steps_workloads, workloads
@@ -276,26 +277,53 @@ def _pp(value: str) -> str:
 def puppet(doc: dict) -> str:
     """Manifests using puppetlabs-docker, puppetlabs-firewall and exec for the rest. One node block for each host."""
     lines = ['# Written by StorageForge from a design. It goes one way: nothing reads this file back.', '# Needs the puppetlabs-docker and puppetlabs-firewall modules.', '']
+    left_out, has_nets = [], False
     for h in doc['hosts']:
         lines.append(f'node {_pp(h["name"])} {{')
         for n in h['networks']:
+            has_nets = True
             if n['kind'] == 'bridge':
-                lines += [f'  exec {{ {_pp("sf-bridge-" + n["name"])}:', f"    command => ['/usr/sbin/ip', 'link', 'add', {_pp(n['name'])}, 'type', 'bridge'],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(n['name'])}],", '  }']
+                iface = n['name']
+                res = f'sf-bridge-{iface}'
+                lines += [f'  exec {{ {_pp(res)}:', f"    command => ['/usr/sbin/ip', 'link', 'add', {_pp(iface)}, 'type', 'bridge'],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(iface)}],", '  }']
+                for port in [x.strip() for x in re.split(r'[\s,]+', n.get('ports') or '') if x.strip()]:
+                    chk = f'/usr/sbin/ip -o link show dev {shlex.quote(port)} | grep -Fq {shlex.quote("master " + iface + " ")}'
+                    lines += [f'  exec {{ {_pp(f"{res}-port-{port}")}:', f"    command => ['/usr/sbin/ip', 'link', 'set', {_pp(port)}, 'master', {_pp(iface)}],",
+                              f"    unless  => ['/bin/sh', '-c', {_pp(chk)}],", f'    require => Exec[{_pp(res)}],', '  }']
             else:
-                label = f'{n["parent"]}.{n["vlan_id"]}'
-                lines += [f'  exec {{ {_pp("sf-vlan-" + label)}:', f"    command => ['/usr/sbin/ip', 'link', 'add', 'link', {_pp(n['parent'])}, 'name', {_pp(label)}, 'type', 'vlan', 'id', {_pp(n['vlan_id'])}],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(label)}],", '  }']
+                iface = f'{n["parent"]}.{n["vlan_id"]}'
+                res = f'sf-vlan-{iface}'
+                lines += [f'  exec {{ {_pp(res)}:', f"    command => ['/usr/sbin/ip', 'link', 'add', 'link', {_pp(n['parent'])}, 'name', {_pp(iface)}, 'type', 'vlan', 'id', {_pp(n['vlan_id'])}],", f"    unless  => ['/usr/sbin/ip', 'link', 'show', {_pp(iface)}],", '  }']
+            if n.get('address'):
+                chk = f'/usr/sbin/ip -o addr show dev {shlex.quote(iface)} | grep -Fq {shlex.quote(" " + n["address"])}'
+                lines += [f'  exec {{ {_pp(f"{res}-addr")}:', f"    command => ['/usr/sbin/ip', 'addr', 'add', {_pp(n['address'])}, 'dev', {_pp(iface)}],",
+                          f"    unless  => ['/bin/sh', '-c', {_pp(chk)}],", f'    require => Exec[{_pp(res)}],', '  }']
+            chk_up = f'/usr/sbin/ip -o link show dev {shlex.quote(iface)} | grep -Fq {shlex.quote("state UP")}'
+            lines += [f'  exec {{ {_pp(f"{res}-up")}:', f"    command => ['/usr/sbin/ip', 'link', 'set', {_pp(iface)}, 'up'],",
+                      f"    unless  => ['/bin/sh', '-c', {_pp(chk_up)}],", f'    require => Exec[{_pp(res)}],', '  }']
         for i, r in enumerate(h['firewall']):
             lines += [f'  firewall {{ {_pp(f"{100 + i} storageforge {_rule_text(r)}")}:', f'    dport  => {_pp(r["port"].replace(":", "-"))},', f'    proto  => {_pp(r["proto"])},', f'    action => {_pp("accept" if r["action"] == "allow" else "drop")},',
                       *([f'    source => {_pp(r["source"])},'] if r['source'] else []), '  }']
         for w in h['workloads']:
             if w['kind'] == 'container':
+                if w['runtime'] != 'docker':
+                    left_out.append(f'{h["name"]}: {w["runtime"]} container {w["name"]}')
+                    continue
                 ports = [f'{ip}:{ext}:{port}/{proto}' for ip, ext, port, proto in _ports_tf(w['publish'])]
-                lines += [f'  docker::run {{ {_pp(w["name"])}:', f'    image   => {_pp(w["image"])},', *([f'    ports   => [{", ".join(_pp(x) for x in ports)}],'] if ports else []),
+                lines += [f'  docker::run {{ {_pp(w["name"])}:', f'    image   => {_pp(w["image"])},',
+                          *([f'    restart => {_pp(w["restart"])},'] if w.get('restart') else []),
+                          *([f'    net     => {_pp(w["network"])},'] if w.get('network') else []),
+                          *([f'    ports   => [{", ".join(_pp(x) for x in ports)}],'] if ports else []),
                           *([f'    volumes => [{", ".join(_pp(x) for x in w["binds"].split(",") if x)}],'] if w['binds'] else []), '  }']
             else:
                 net = f'bridge={w["bridge"]}' if w['bridge'] else f'network={w["network"] or "default"}'
                 lines += [f'  exec {{ {_pp("sf-vm-" + w["name"])}:', "    command => ['/usr/bin/virt-install', '--import', '--name', " + _pp(w['name']) + ", '--disk', " + _pp(w['disk']) + ", '--vcpus', " + _pp(w['vcpus'] or '2') + ", '--memory', " + _pp(w['ram_mb'] or '2048') + ", '--network', " + _pp(net) + ", '--osinfo', " + _pp(w['os_variant'] or 'generic') + ", '--graphics', 'spice,listen=127.0.0.1', '--noautoconsole'],", f'    creates => {_pp("/etc/libvirt/qemu/" + w["name"] + ".xml")},', '  }']
         lines += ['}', '']
+    notes = list(left_out)
+    if has_nets:
+        notes.append('ip link and ip addr changes do not survive a reboot; use the Bash or Ansible export for persistent network config')
+    if notes:
+        lines += ['# Not here:'] + [f'#   {_comment(x)}' for x in notes] + ['']
     return '\n'.join(lines)
 
 
