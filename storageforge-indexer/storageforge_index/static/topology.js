@@ -1102,11 +1102,17 @@ function rulesEditor(doc, e, key) {   // NFS: one rule per client or subnet, eac
 function mountOnEditor(doc, e, key) {
   e.mounts = e.mounts || [];
   const others = [...T.docs.keys()].filter((h) => h !== doc.host);
+  const isSmb = /^(SMB|CIFS)/i.test(e.protocol || e.proto || '');
   const rows = e.mounts.map((m, j) => {
     const host = el('select', { onchange: () => { m.host = host.value; touched(doc, key); } }, new Option('client host…', ''), ...others.map((h) => new Option(h, h)));
     host.value = m.host || '';
     const path = entry(m.path, (v) => { m.path = v; touched(doc, key); }, { placeholder: '/mnt/' + (e.name || 'share').replace(/^.*\//, ''), class: 'mono' });
-    return el('div', { class: 'row' }, host, path, button('×', () => { e.mounts.splice(j, 1); touched(doc, key); }, 'btn ghost sm'));
+    const row = el('div', { class: 'row' }, host, path, button('×', () => { e.mounts.splice(j, 1); touched(doc, key); }, 'btn ghost sm'));
+    if (!isSmb) return row;
+    m.settings = m.settings || {};
+    const sec = entry(m.settings.secret || '', (v) => { m.settings.secret = v.trim(); touched(doc, key); }, { placeholder: 'vault secret (optional)', class: 'mono' });
+    const usr = entry(m.settings.user || '', (v) => { m.settings.user = v.trim(); touched(doc, key); }, { placeholder: 'Samba user (optional)', class: 'mono' });
+    return el('div', { class: 'stack' }, row, el('div', { class: 'row' }, field('Vault secret', sec), field('Samba user', usr)));
   });
   return el('div', { class: 'mounton' }, el('span', { class: 'muted' }, 'Mount on (clients get an automount fstab line)'), ...rows,
     el('div', { class: 'row' }, button('+ Client', () => { e.mounts.push({ host: '', path: '' }); touched(doc, key); }, 'btn ghost sm')));
