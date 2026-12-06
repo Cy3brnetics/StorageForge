@@ -143,7 +143,7 @@ class Read(Base):
         self.assertEqual(rb['verdict'], 'exact')
         self.fake.methods['auth.me'] = me(['POOL_READ', 'DATASET_READ'])
         got = apiread.read(self.db, self.conn, apiconn.get(self.conn, self.row['conn_id']))
-        self.assertEqual(sorted(s['feature'] for s in got['readback']['short']), ['apps', 'replication', 'shares', 'snapshot-tasks', 'snapshots'])
+        self.assertEqual(sorted(s['feature'] for s in got['readback']['short']), ['apps', 'replication', 'shares', 'snapshot-tasks', 'snapshots', 'vms'])
         self.assertNotIn('app', got['counts'])
         self.assertNotIn('snapshot', got['counts'])
         self.assertIn('apps: the key lacks APPS_READ', got['skipped'])

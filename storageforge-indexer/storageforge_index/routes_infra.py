@@ -401,9 +401,10 @@ def register(web, ctx):
     def api_workloads():
         host = request.args.get('host') or None
         out = apiviews.annotate_workloads(conn(), workloads.listing(conn(), host), host)   # the API beside the scan, compared
-        if not host:          # the Xen Orchestra connections a VM can be made through (CT-09), and why not where it cannot
-            from . import steps_xo
+        if not host:          # the Xen Orchestra connections and TrueNAS appliances a VM can be made or seeded through (CT-09)
+            from . import steps_truenas, steps_xo
             out['makers'] = steps_xo.makers(conn())
+            out['truenas_makers'] = steps_truenas.makers(conn())
         return jsonify(out)
 
     @web.get('/api/workloads/libvirt')
