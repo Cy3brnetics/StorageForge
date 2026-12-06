@@ -387,5 +387,64 @@ class NvmeGrowAndAuthTls(Fleet):
         self.assertNotIn('--keydata', text)
 
 
+class ShareWizardOptionsAndFieldKinds(Fleet):
+    def test_smb_lines_all_19_keys_and_protocols_api(self):
+        import test_security as T
+
+        # All 19 smb_lines keys
+        smb = {
+            'comment': 'Family media', 'browseable': False, 'guest': True,
+            'write_list': 'alice', 'read_list': 'bob', 'create_mask': '0664', 'dir_mask': '0775',
+            'force_user': 'media', 'force_group': 'media', 'inherit_perms': True, 'inherit_acls': True,
+            'hosts_deny': '192.168.1.50', 'encrypt': 'required', 'max_connections': 16,
+            'veto': '._* .DS_Store', 'shadow_copy': 'zfs', 'shadow_prefix': 'hourly',
+            'recycle': True, 'mac': True,
+        }
+        lines = shares.smb_lines({'smb': smb})
+        joined = '\n'.join(lines)
+        for want in (
+            'comment = Family media', 'browseable = no', 'guest ok = yes',
+            'write list = alice', 'read list = bob', 'create mask = 0664', 'directory mask = 0775',
+            'force user = media', 'force group = media', 'inherit permissions = yes', 'inherit acls = yes',
+            'hosts deny = 192.168.1.50', 'smb encrypt = required', 'max connections = 16',
+            'veto files = /._*/.DS_Store/', 'shadow:snapdir = .zfs/snapshot', 'shadow:format = hourly-%Y-%m-%d_%H%M%S',
+            'recycle:repository = .recycle/%U', 'catia fruit streams_xattr',
+        ):
+            self.assertIn(want, joined)
+
+        # /api/shares/protocols exposes SMB fields & mount_fields
+        base = T.Base('run')
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        r = base.client.get('/api/shares/protocols')
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertIn('smb', data)
+        smb_names = {f['name'] for f in data['smb']['fields']}
+        self.assertEqual(len(smb_names), 19)
+        self.assertIn('browseable', smb_names)
+        self.assertEqual([f['name'] for f in data['smb']['mount_fields']], ['secret', 'user'])
+
+    def test_client_options_and_sftp_refusal(self):
+        from storageforge_index import netshares
+        shares.protocols()
+        sftp = netshares.driver('SFTP')
+        self.assertEqual(shares.client_options({'options': 'ro,soft', 'idle_min': 15, 'automount': False}),
+                         ('ro,soft,x-systemd.idle-timeout=15min', False))
+        for bad in ('KexAlgorithms=curve25519-sha256', 'ssh_command=/bin/sh', '-F=/tmp/x'):
+            with self.assertRaises(ValueError, msg=bad):
+                shares.client_options({'options': bad}, sftp)
+
+    def test_unknown_driver_secret_warns_in_check(self):
+        export = {
+            'protocol': 'S3', 'name': 'photos', 'path': '/mnt/pool/photos', 'clients': '10.0.0.0/24',
+            'settings': {'secret': 'missing-s3-secret'},
+            'mounts': [{'host': 'pc', 'path': '/mnt/photos', 'settings': {'secret': 'missing-pc-secret'}}],
+        }
+        r = shares.validate(self.conn, 'nas', export)
+        self.assertTrue(any(x['level'] == 'warn' and 'missing-s3-secret' in x['text'] for x in r['items']), r['items'])
+        self.assertTrue(any(x['level'] == 'warn' and 'missing-pc-secret' in x['text'] for x in r['items']), r['items'])
+
+
 if __name__ == '__main__':
     unittest.main()

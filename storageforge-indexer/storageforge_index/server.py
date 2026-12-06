@@ -1923,9 +1923,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/shares/protocols')
     @login_required
     def api_shares_protocols():
-        """The protocols a share can be deployed with beyond NFS and SMB, with the fields the wizard shows for each (netshares.py)."""
+        """The protocols a share can be deployed with beyond NFS and SMB, with the fields the wizard shows for each (netshares.py), plus SMB option fields."""
         shares.protocols()
-        return jsonify(protocols=[netshares.DRIVERS[k].public() for k in netshares.keys()])
+        return jsonify(
+            protocols=[netshares.DRIVERS[k].public() for k in netshares.keys()],
+            smb={'key': 'SMB', 'fields': [f.public() for f in shares.SMB_FIELDS], 'mount_fields': [f.public() for f in shares.SMB_MOUNT_FIELDS]},
+        )
 
     @web.get('/api/shares/check')
     @login_required

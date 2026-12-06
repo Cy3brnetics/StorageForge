@@ -13,8 +13,18 @@ async function openShareWizard({ host = '', path = '', index = null, share = nul
   let hostsList = [];
   try { hostsList = (await getJSON('/api/hosts')).indexed; } catch (err) { notify(err.message, 'error'); return false; }
   if (host && !hostsList.some((h) => h.hostname === host)) return false;      // a planned host: nothing to browse
-  if (!SW.protocols) {             // the protocols beyond NFS and SMB, each with the fields it asks for (netshares.py)
-    try { SW.protocols = (await getJSON('/api/shares/protocols')).protocols; } catch { SW.protocols = []; }
+  if (!SW.protocols) {             // the protocols beyond NFS and SMB, each with the fields it asks for (netshares.py), plus SMB option fields
+    try {
+      const pd = await getJSON('/api/shares/protocols');
+      SW.protocols = pd.protocols || [];
+      SW.smb = pd.smb || { fields: [], mount_fields: [] };
+    } catch { SW.protocols = []; SW.smb = { fields: [], mount_fields: [] }; }
+  }
+  if (SW.secrets === undefined) {  // vault secret names only (never display per-host delivery info); null on 403 -> text box fallback
+    try {
+      const sd = await getJSON('/api/keys/secrets');
+      SW.secrets = (sd.secrets || []).map((x) => x.name).filter(Boolean);
+    } catch { SW.secrets = null; }
   }
   const e = share || {};
   const isSmb = /^(SMB|CIFS)/i.test(e.protocol || e.proto || '');
@@ -27,7 +37,7 @@ async function openShareWizard({ host = '', path = '', index = null, share = nul
          rules: (e.rules && e.rules.length ? e.rules : e.clients && !isSmb ? [{ clients: e.clients, options: e.options || NFS_PRESETS['read-write'] }] : [])
            .map((r) => ({ ...r })),
          users: isSmb || drv ? e.clients || '' : '', readonly: isSmb && /\bro\b/.test(e.options || ''),
-         smb: isSmb ? e.smb : null, mounts: (e.mounts || []).map((m) => ({ ...m, settings: { ...(m.settings || {}) } })) },
+         smb: isSmb && e.smb ? { ...e.smb } : null, mounts: (e.mounts || []).map((m) => ({ ...m, settings: { ...(m.settings || {}) } })) },
   });
   if (SW.dlg) SW.dlg.remove();
   SW.dlg = el('dialog', { class: 'swdlg', 'aria-label': 'Share wizard' });
@@ -54,16 +64,64 @@ function swLeave() {
 function closeShareWizard() { if (SW.dlg) { SW.dlg.close(); SW.dlg.remove(); SW.dlg = null; } if (SM.dlg) smRender(); }
 
 function swDriver(p) { return (SW.protocols || []).find((d) => d.key === String(p || '').toUpperCase()) || null; }
-/* One setting of a driver, drawn from its field description: the wizard knows no protocol beyond NFS and SMB by name. */
-function swField(f, obj, onChange) {
-  const v = obj[f.name] ?? f.default ?? '';
+/* One setting of a driver or SMB share, drawn from its field description: handles bool, choice, secret, path, hosts, int, text. */
+function swField(f, obj, onChange, hostCtx = '') {
+  const raw = obj[f.name] ?? f.default ?? '';
+  const v = Array.isArray(raw) ? raw.join(' ') : raw;
   const set = (x) => { obj[f.name] = x; onChange(); };
   let input;
-  if (f.kind === 'bool') return check(f.label, !!v, set);
-  if (f.kind === 'choice') input = choice(f.options, v || f.options[0], set);
-  else input = entry(String(v), (x) => set(f.kind === 'int' ? (x === '' ? '' : Number(x)) : x), { placeholder: f.placeholder || '', class: f.kind === 'text' ? '' : 'mono' });
+  if (f.kind === 'bool') {
+    const chk = check(f.label, !!v, set);
+    return f.help ? el('div', { class: 'stack' }, chk, text('span', f.help, 'muted small')) : chk;
+  }
+  if (f.kind === 'choice') {
+    input = choice(f.options, v !== '' ? v : f.options[0], set);
+  } else if (f.kind === 'secret' && Array.isArray(SW.secrets)) {
+    const sel = el('select', { class: 'mono', onchange: () => set(sel.value) },
+      new Option(f.required ? 'choose a vault secret…' : 'none', ''),
+      ...SW.secrets.map((nm) => new Option(nm, nm)),
+      ...(v && !SW.secrets.includes(String(v)) ? [new Option(`${v} (not in vault)`, String(v))] : []));
+    sel.value = String(v);
+    input = sel;
+  } else if (f.kind === 'path') {
+    const inp = entry(String(v), set, { placeholder: f.placeholder || '', class: 'mono' });
+    const br = button('Browse…', async () => {
+      const h = hostCtx || SW.s.host;
+      const p = await pickPath(h, inp.value ? dirOf(inp.value) : '/', { pick: 'folder', title: `${f.label} on ${h}` });
+      if (p) { inp.value = p; set(p); }
+    }, 'btn ghost sm');
+    input = el('div', { class: 'row' }, inp, br);
+  } else if (f.kind === 'hosts') {
+    const inp = entry(String(v), set, { placeholder: f.placeholder || '', class: 'mono' });
+    const chipsBox = el('div', { class: 'row wrap' });
+    const drawChips = () => {
+      const cur = new Set(String(inp.value || '').split(/\s+/).filter(Boolean));
+      const avail = (SW.hosts || []).filter((h) => h.hostname !== SW.s.host);
+      chipsBox.replaceChildren(...avail.map((h) => button(h.hostname, () => {
+        if (cur.has(h.hostname)) cur.delete(h.hostname); else cur.add(h.hostname);
+        inp.value = [...cur].join(' ');
+        set(inp.value);
+        drawChips();
+      }, cur.has(h.hostname) ? 'chip pri' : 'chip')));
+    };
+    drawChips();
+    input = el('div', { class: 'stack' }, inp, chipsBox);
+  } else {
+    input = entry(String(v), (x) => set(f.kind === 'int' ? (x === '' ? '' : Number(x)) : x), { placeholder: f.placeholder || '', class: f.kind === 'text' ? '' : 'mono' });
+  }
   const box = field(f.label + (f.required ? '' : ' (optional)'), input);
   return f.help ? el('div', { class: 'stack' }, box, text('span', f.help, 'muted small')) : box;
+}
+function swMountOut(m, withSettings) {
+  const out = { host: m.host, path: m.path };
+  if (m.options && String(m.options).trim()) out.options = String(m.options).trim();
+  if (m.idle_min !== '' && m.idle_min != null && Number(m.idle_min) > 0) out.idle_min = Number(m.idle_min);
+  if (m.automount === false) out.automount = false;
+  if (withSettings && m.settings) {
+    const st = Object.fromEntries(Object.entries(m.settings).filter(([, val]) => val !== '' && val != null));
+    if (Object.keys(st).length) out.settings = st;
+  }
+  return out;
 }
 function swExport() {
   const s = SW.s;
@@ -71,11 +129,12 @@ function swExport() {
   const drv = swDriver(s.proto);
   if (drv) {
     return { protocol: drv.key, name, path: s.path, clients: s.users, settings: s.settings,
-             mounts: s.mounts.filter((m) => m.host).map((m) => ({ host: m.host, path: m.path, ...(m.options ? { options: m.options } : {}), settings: m.settings || {} })) };
+             mounts: s.mounts.filter((m) => m.host).map((m) => swMountOut(m, true)) };
   }
   return s.proto === 'NFS'
-    ? { protocol: s.version, name, path: s.path, rules: s.rules.filter((r) => r.clients.trim()), mounts: s.mounts.filter((m) => m.host) }
-    : { protocol: 'SMB3', name, path: s.path, clients: s.users, options: s.readonly ? 'ro' : '', mounts: s.mounts.filter((m) => m.host), ...(s.smb ? { smb: s.smb } : {}) };
+    ? { protocol: s.version, name, path: s.path, rules: s.rules.filter((r) => r.clients.trim()), mounts: s.mounts.filter((m) => m.host).map((m) => swMountOut(m, false)) }
+    : { protocol: 'SMB3', name, path: s.path, clients: s.users, options: s.readonly ? 'ro' : '',
+        mounts: s.mounts.filter((m) => m.host).map((m) => swMountOut(m, true)), ...(s.smb ? { smb: s.smb } : {}) };
 }
 function swChanged(ms = 350) { SW.touched = true; SW.saved = null; SW.checking = true; clearTimeout(SW.timer); SW.timer = setTimeout(swValidate, ms); swRenderChecks(); }
 async function swValidate() {
@@ -167,6 +226,17 @@ function swRenderStep(full) {
       kids.push(field('Who may connect (Samba users or @groups; empty = any Samba account)',
         entry(s.users, (v) => { s.users = v; swChanged(); }, { placeholder: 'gabe @family', class: 'mono' })),
       check('Read-only', s.readonly, (v) => { s.readonly = v; swChanged(); }));
+      const smbFields = (SW.smb && SW.smb.fields) || [];
+      if (smbFields.length) {
+        const smbProxy = new Proxy({}, {
+          get: (_t, prop) => (s.smb ? s.smb[prop] : undefined),
+          set: (_t, prop, val) => { if (!s.smb) s.smb = {}; s.smb[prop] = val; return true; },
+        });
+        const adv = el('details', { class: 'swadv', ...(s.smb && Object.keys(s.smb).length ? { open: true } : {}) },
+          el('summary', {}, 'SMB options'),
+          el('div', { class: 'stack' }, ...smbFields.map((f) => swField(f, smbProxy, () => swChanged(), s.host))));
+        kids.push(adv);
+      }
     }
     main.replaceChildren(...kids);
     return;
@@ -188,7 +258,16 @@ function swRenderStep(full) {
     `${s.host} shares ${ex.path} over ${(swDriver(ex.protocol) || {}).label || ex.protocol}${ex.protocol.startsWith('SMB') ? ` as //${s.host}/${ex.name}` : ''}`,
     swDriver(ex.protocol) ? (s.users ? `for ${s.users}` : 'for nobody yet') : ex.protocol.startsWith('NFS') ? (ex.rules.length ? `to ${ex.rules.map((r) => `${r.clients} (${r.options || 'rw'})`).join(', ')}` : 'to nobody yet: add a client rule')
       : (s.users ? `for ${s.users}${s.readonly ? ', read-only' : ''}` : `for any Samba account${s.readonly ? ', read-only' : ''}`),
-    ...ex.mounts.map((m) => `${m.host} mounts it at ${m.path}${swDriver(ex.protocol) ? '' : ' (fstab: automount, nofail)'}`)];
+    ...ex.mounts.map((m) => {
+      const bits = [];
+      if (!swDriver(ex.protocol)) {
+        bits.push(m.automount === false ? 'no automount' : 'automount', 'nofail');
+      }
+      if (m.idle_min) bits.push(`idle ${m.idle_min}m`);
+      if (m.options) bits.push(m.options);
+      if (ex.protocol === 'SFTP') bits.push('key exchange follows policy');
+      return `${m.host} mounts it at ${m.path}${bits.length ? ` (${swDriver(ex.protocol) ? '' : 'fstab: '}${bits.join(', ')})` : ''}`;
+    })];
   main.replaceChildren(
     el('ul', { class: 'swsummary' }, ...what.map((t) => text('li', t))),
     SW.saved ? el('div', { class: 'card' }, text('b', `Saved in ${SW.saved.host}'s design.`, 'st-ok'),
@@ -255,10 +334,20 @@ function swClientsEditor() {
         if (p) { m.path = p; path.value = p; swChanged(); }
       }, 'btn ghost sm');
       const drv = swDriver(s.proto);
-      if (drv && !m.settings) m.settings = {};
+      const mFields = drv ? drv.mount_fields : s.proto === 'SMB' ? ((SW.smb && SW.smb.mount_fields) || []) : [];
+      if (mFields.length && !m.settings) m.settings = {};
+      const hasAdv = !!(m.options || m.idle_min || m.automount === false);
+      const adv = el('details', { class: 'swadv', ...(hasAdv ? { open: true } : {}) },
+        el('summary', {}, 'Advanced'),
+        el('div', { class: 'stack' },
+          field('Mount options (optional)', entry(m.options || '', (v) => { m.options = v; swChanged(); }, { placeholder: s.proto === 'SFTP' ? 'reconnect,cache=yes' : 'ro,soft', class: 'mono' })),
+          field('Idle unmount minutes (optional)', entry(m.idle_min != null ? String(m.idle_min) : '', (v) => { m.idle_min = v === '' ? '' : Number(v); swChanged(); }, { placeholder: '10', class: 'mono' })),
+          check('Automount (x-systemd.automount)', m.automount !== false, (v) => { m.automount = v ? undefined : false; swChanged(); }),
+          s.proto === 'SFTP' ? text('span', 'SSH key exchange and host-key options follow the policy and cannot be overridden here.', 'muted small') : null));
       return el('div', { class: 'card swclient', dataset: { host: m.host || '', path: m.path || '' } },
         el('div', { class: 'row' }, host, path, browse, button('×', () => { s.mounts.splice(j, 1); swChanged(); draw(); }, 'btn ghost sm')),
-        ...(drv ? drv.mount_fields.map((f) => swField(f, m.settings, () => swChanged())) : []),
+        ...mFields.map((f) => swField(f, m.settings, () => swChanged(), m.host)),
+        adv,
         el('ul', { class: 'mvcheck' }));
     });
     const unused = SW.hosts.filter((h) => h.hostname !== s.host && !s.mounts.some((m) => m.host === h.hostname));
@@ -281,8 +370,12 @@ function swClientResults() {
     const ul = card.querySelector('.mvcheck');
     if (!m || !SW.check || !m.host) { ul.replaceChildren(); continue; }
     const key = `${m.host}:${(m.path || '').replace(/\/$/, '')}`;
-    ul.replaceChildren(...SW.check.items.filter((x) => x.text.includes(key) || x.text.includes(`client ${m.host} `) || x.text.includes(`on ${m.host}`))
-      .map((x) => text('li', x.text, `lv-${x.level}`)));
+    const errs = SW.check.items.filter((x) => x.text.includes(key) || x.text.includes(`client ${m.host} `) || x.text.includes(`on ${m.host}`))
+      .map((x) => text('li', x.text, `lv-${x.level}`));
+    if (SW.check.error && /mount|SFTP|option|idle|automount/i.test(SW.check.error)) {
+      errs.push(text('li', SW.check.error, 'lv-crit'));
+    }
+    ul.replaceChildren(...errs);
   }
 }
 
@@ -400,7 +493,13 @@ function smAccess(e) {
 }
 function smShow(host, key) { closeSharesManager(); showTab('details'); selectBox(host, key); reveal(host, key); }
 async function smEdit(doc, i, e, takeover = false) {
-  if (!SW.protocols) { try { SW.protocols = (await getJSON('/api/shares/protocols')).protocols; } catch { SW.protocols = []; } }
+  if (!SW.protocols) {
+    try {
+      const pd = await getJSON('/api/shares/protocols');
+      SW.protocols = pd.protocols || [];
+      SW.smb = pd.smb || { fields: [], mount_fields: [] };
+    } catch { SW.protocols = []; SW.smb = { fields: [], mount_fields: [] }; }
+  }
   const managed = /^(NFS|SMB|CIFS)/i.test(e.protocol || e.proto || '') || !!swDriver(e.protocol || e.proto);
   if (managed && await openShareWizard({ host: doc.host, index: i, share: e, takeover })) return;
   smShow(doc.host, `exp:${i}`);                   // a planned host, or SFTP/S3: the topology's own form

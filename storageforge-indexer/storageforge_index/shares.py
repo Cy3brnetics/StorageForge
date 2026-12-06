@@ -60,6 +60,27 @@ SMB_MOUNT_FIELDS = [
     netshares.Field('user', 'text', 'Samba user', placeholder='alice',
                     help='needed when the vault secret holds only the password'),
 ]
+SMB_FIELDS = [
+    netshares.Field('comment', 'text', 'Comment', 'Shown to clients browsing the server.', placeholder='Family photos'),
+    netshares.Field('browseable', 'bool', 'Browseable', 'List this share when clients browse the server.', default=True),
+    netshares.Field('guest', 'bool', 'Allow guest access', 'Anyone who can reach this host can connect without a password.', default=False),
+    netshares.Field('write_list', 'text', 'Write list', 'Users or @groups allowed to write even on a read-only share.', placeholder='alice @admins'),
+    netshares.Field('read_list', 'text', 'Read list', 'Users or @groups restricted to read-only access.', placeholder='bob @viewers'),
+    netshares.Field('create_mask', 'text', 'File mode (create mask)', 'Octal permissions for new files.', placeholder='0664'),
+    netshares.Field('dir_mask', 'text', 'Folder mode (directory mask)', 'Octal permissions for new folders.', placeholder='0775'),
+    netshares.Field('force_user', 'text', 'Force user', 'Unix user that owns all operations on this share.', placeholder='media'),
+    netshares.Field('force_group', 'text', 'Force group', 'Unix group that owns all operations on this share.', placeholder='media'),
+    netshares.Field('inherit_perms', 'bool', 'Inherit permissions', 'New files inherit permissions from their parent folder.', default=False),
+    netshares.Field('inherit_acls', 'bool', 'Inherit ACLs', 'New files inherit POSIX ACLs from their parent folder.', default=False),
+    netshares.Field('hosts_deny', 'text', 'Hosts deny', 'Hosts or subnets denied access (space separated).', placeholder='192.168.1.50'),
+    netshares.Field('encrypt', 'choice', 'SMB encryption', 'Require or prefer SMB3 transport encryption.', options=SMB_ENCRYPT, default=''),
+    netshares.Field('max_connections', 'int', 'Max connections', 'Maximum simultaneous connections (1–65535).', options=(1, 65535), placeholder='0'),
+    netshares.Field('veto', 'text', 'Hidden file patterns (veto files)', 'Space-separated patterns hidden from clients.', placeholder='._* .DS_Store Thumbs.db'),
+    netshares.Field('shadow_copy', 'choice', 'Previous versions (snapshots)', 'Expose ZFS or Btrfs snapshots as Windows Previous Versions.', options=('', 'zfs', 'btrfs'), default=''),
+    netshares.Field('shadow_prefix', 'text', 'Snapshot prefix', 'Prefix used by snapshot tasks (default: daily).', placeholder='daily'),
+    netshares.Field('recycle', 'bool', 'Recycle bin (.recycle)', 'Move deleted files into .recycle instead of deleting them.', default=False),
+    netshares.Field('mac', 'bool', 'macOS support (VFS fruit)', 'Enable catia, fruit and streams_xattr VFS modules for macOS clients.', default=False),
+]
 
 
 def normalize_smb_mount(s: dict) -> dict:
@@ -120,7 +141,10 @@ def smb_lines(e: dict) -> list[str]:
         out.append(f'smb encrypt = {enc}')
     if s.get('max_connections'):
         out.append(f'max connections = {_whole(s["max_connections"], "max connections", 1, 65535)}')
-    veto = [x for x in (str(v).strip() for v in s.get('veto') or []) if x]
+    raw_veto = s.get('veto') or []
+    if isinstance(raw_veto, str):
+        raw_veto = raw_veto.split()
+    veto = [x for x in (str(v).strip() for v in raw_veto) if x]
     for x in veto:
         if not SMB_VETO.fullmatch(x):
             raise ValueError(f'hidden file pattern {x!r} cannot hold / or %')
@@ -380,6 +404,10 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 drv.check(conn, hs, srv, e, lambda level, text, i=i: say(i, level, text))
             except ValueError as exc:
                 say(i, 'crit', str(exc))
+            st = e.get('settings') or {}
+            for f in drv.fields:
+                if f.kind == 'secret' and st.get(f.name) and secretstore.held_as(conn, str(st[f.name])) != 'secret':
+                    say(i, 'warn', f'vault secret {st[f.name]!r} ({f.label}) is not in the vault yet')
         elif e['proto'] == 'NFS':
             if not e['clients']:
                 say(i, 'crit', 'NFS needs clients: a subnet like 10.42.0.0/24, or host names. "*" would export to everyone')
@@ -461,6 +489,10 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                     drv.check_mount(conn, srv, e, mt, ch, lambda level, text, i=i: say(i, level, text))
                 except ValueError as exc:
                     say(i, 'crit', f'{ch["name"]}:{target}: {exc}')
+                mst = mt.get('settings') or {}
+                for f in drv.mount_fields:
+                    if f.kind == 'secret' and mst.get(f.name) and secretstore.held_as(conn, str(mst[f.name])) != 'secret':
+                        say(i, 'warn', f'{where}: vault secret {mst[f.name]!r} ({f.label}) is not in the vault yet')
             elif e['proto'] == 'SMB':
                 sec = (mt.get('settings') or {}).get('secret')
                 if sec:
