@@ -553,3 +553,32 @@ def mirror_pull_script(mirrors: list[str], signers: list[str], iface: str = INTE
         'echo "no mirror gave a signed directory newer than the last one taken" >&2\n'
         'exit 1\n'
     )
+
+
+MIRROR_URL = re.compile(r'https?://[^\s\'"`$\\]{1,500}')
+
+
+def directory_pull_script(cached: dict | None, *, url: str | None = None, mirrors: list[str] | None = None,
+                          base_url: str | None = None, require_pq: bool = False) -> str:
+    """Shared mirror URL check and dual-pinned pull script builder used by routes_infra, cli, and steps_infra."""
+    if not cached or not cached.get('signer_public'):
+        raise NetworkError('sign the directory first before downloading a roaming-peer pull script')
+    raw = [url or ''] + list(mirrors or [])
+    cleaned = [str(u).strip() for u in raw if str(u).strip()]
+    if any(not MIRROR_URL.fullmatch(u) for u in cleaned):
+        raise ValueError('a mirror is an http:// or https:// URL')
+    if url and str(url).strip():
+        chosen = cleaned
+    else:
+        if not base_url or not str(base_url).strip():
+            if not cleaned:
+                raise ValueError('give --url or set report_url in Settings')
+            chosen = cleaned
+        else:
+            base = str(base_url).strip().rstrip('/') + '/sfnet/directory.json'
+            if not MIRROR_URL.fullmatch(base):
+                raise ValueError('a mirror is an http:// or https:// URL')
+            chosen = [base] + cleaned
+    return mirror_pull_script(chosen, [cached['signer_public']], iface=INTERFACE,
+                              mldsa_signers=[cached['signer_mldsa87']] if cached.get('signer_mldsa87') else [],
+                              require_pq=bool(require_pq))

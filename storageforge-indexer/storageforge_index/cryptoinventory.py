@@ -221,7 +221,8 @@ def _signatures(conn) -> list[dict]:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid', 'Not signed yet: signing it makes both signatures.'))
     elif rec.get('signer_mldsa87') and pqsign.BEGIN in str(rec.get('signature') or ''):
         seq = (rec.get('directory') or {}).get('seq')
-        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid', f'The directory last signed (sequence {seq}) carries both signatures.'))
+        out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', mech, 'hybrid',
+                       f'The directory last signed (sequence {seq}) carries both signatures. A member without OpenSSL 3.5+ checks Ed25519 alone until it verifies an ML-DSA-87 signature (sticky pq_required) or is pinned required.'))
     else:
         out.append(row('sfnet-directory', 'Signatures', 'SFNet signed directory', 'Ed25519 alone', 'needs-action',
                        'The directory on record was signed before post-quantum signatures, with Ed25519 alone.',
