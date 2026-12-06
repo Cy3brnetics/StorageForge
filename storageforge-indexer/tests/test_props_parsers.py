@@ -241,7 +241,7 @@ class TheTablesAreComplete(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'storageforge_index'
         # what an operator typed, refused with an error by design; the network language has test_props_netlang; parse_access takes a dict, not text
         validators = {'capacity.parse_size', 'remotes.parse_endpoint', 'scheduler.parse_cron', 'cli.parse_age', 'scansign.parse_switch', 'rostranspiler.parse',
-                      'inframeasure.parse_access'}
+                      'inframeasure.parse_access', 'desktop.parse_ref'}
         known = set(READS) | set(SECTIONED_READS) | set(REFUSES) | set(SECTIONED_REFUSES) | validators
         found = {f'{p.stem}.{m}' for p in root.glob('*.py') for m in re.findall(r'^def (parse\w*)\(', p.read_text(), re.M)}
         self.assertEqual(sorted(found - known), [], 'give each a contract in test_props_parsers.py (READS, REFUSES, ...) or list it as a validator')

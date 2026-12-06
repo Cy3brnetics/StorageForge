@@ -117,7 +117,7 @@ class WaveWlbackend(unittest.TestCase):
 
     def test_docker_daemon_puppet_merge_preserves_unrelated_keys(self):
         # Run the actual python3 merge snippet emitted by wlexport.puppet on a temp daemon.json
-        from tests.test_workload_export import puppet_read
+        from test_workload_export import puppet_read
         plan = {'name': 'dd', 'tasks': [
             {'type': 'docker-daemon', 'host': 'box', 'params': {'live_restore': 'on', 'icc': 'off'}},
         ]}

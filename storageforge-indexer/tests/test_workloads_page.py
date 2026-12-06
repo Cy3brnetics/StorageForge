@@ -49,7 +49,7 @@ class Page(unittest.TestCase):
         admin = self.client('root')
         self.assertEqual(admin.post('/api/roles', json={'name': 'hostsonly', 'permissions': ['hosts.view']}).status_code, 200)
         c = self.client('hank', 'hostsonly')
-        self.assertEqual(c.get('/workloads').status_code, 200)
+        self.assertEqual(c.get('/workloads').status_code, 302)
         self.assertEqual(c.get('/api/workloads').status_code, 403)
 
     def test_the_top_bar_names_the_page(self):

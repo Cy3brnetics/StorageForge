@@ -17,7 +17,7 @@ IMPORT_DIR=${STORAGEFORGE_IMPORT_DIR:-/run/secrets/ssh-import}
 # every storageforge-index subcommand (tests/test_consistency.py fails when one is missing)
 case "${1:-serve}" in
   remote|scan|search|changes|dupes|clamav|folders|access|crypto|moves|copies|archive|tasks|git|shares|agent|plan|deploy|jobs|schedule|docker|backup|restore|reset|site|prune|rotate|hosts|config|vm|cloudinit|clone|\
-  export-markdown|report|vault|audit|log|hostlogs|graph|canvas|blueprint|migrate|serve|healthcheck|user|platforms|sfnet|-*) ;;
+  export-markdown|report|vault|audit|log|hostlogs|graph|canvas|blueprint|migrate|serve|healthcheck|user|platforms|sfnet|toolbox|-*) ;;
   *) exec "$@" ;;
 esac
 # the subcommand, past the global options (--db takes a value); none for --version or --help

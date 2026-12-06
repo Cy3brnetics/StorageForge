@@ -169,6 +169,10 @@ FRESH_PASSWORD = {
     ('DELETE', '/api/crypto/ssh/exceptions/<kind>/<name>'),
     ('POST', '/api/crypto/ssh/acknowledge'),     # drops what is stale of what a host's scripts allow (pqallow)
     ('POST', '/api/sfnet/directory'),
+    ('POST', '/api/keys/rotation'),
+    ('POST', '/api/keys/nebula/<ca>/rotate'),
+    ('POST', '/api/keys/nebula/<ca>/issue-to-host'),
+    ('DELETE', '/api/keys/nebula/<ca>'),
     ('POST', '/api/map/placeholders/<path:node_id>/promote'),
     ('POST', '/api/map/manual'),
     ('DELETE', '/api/map/manual/<int:manual_id>'),
@@ -249,6 +253,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/map/designs/<int:design_id>/stage'),
     ('POST', '/api/clamav/hosts/<host>/collect'),
     ('POST', '/api/backups'),
+    ('POST', '/api/version/check'),                # checks for a newer StorageForge release through tlspeers; changes nothing on a host
     ('POST', '/api/changes'),
     ('DELETE', '/api/changes/<int:plan_id>'),
     ('PUT', '/api/changes/<int:plan_id>'),

@@ -836,7 +836,7 @@ class RotationManual(PageCase):
         self.assertTrue(named)
         self.assertEqual([c for c in named if c not in commands], [])
         pages = {'agent keys': ('agentview.js', ('Remove', 'Install', 'Enroll again')), 'SSH CA key': ('sshcaview.js', ('Make the SSH CA', 'Stage trust')),
-                 'Nebula CA keys': ('sshcaview.js', ('Create Nebula CA',)), 'deploy signing key': ('deployaccess.js', ('Set up',))}
+                 'Nebula CA keys': ('sshcaview.js', ('Rotate CA',)), 'deploy signing key': ('deployaccess.js', ('Set up',))}
         for what, how in rotation.MANUAL:
             self.assertNotIn('rotated from Admin', how)
             if what in pages:

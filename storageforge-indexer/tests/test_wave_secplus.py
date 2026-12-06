@@ -607,9 +607,10 @@ class OffHoursReads(T.Base):
 
     def test_without_identity_hours_the_agents_working_hours_decide(self):
         from storageforge_index import agentfiles
-        self.seed([(self.at(3) // 60, 'alice', 4), (self.at(12) // 60, 'alice', 500)])
+        workday = next(d for d in range(1, 5) if time.localtime(time.time() - d * 86400).tm_wday < 5)
+        self.seed([(self.at(3, days_ago=workday) // 60, 'alice', 4), (self.at(12, days_ago=workday) // 60, 'alice', 500)])
         work = agentfiles.settings(self.conn)
-        want = sum(n for when, n in ((self.at(3), 4), (self.at(12), 500)) if agentfiles.offhours(when, work))
+        want = sum(n for when, n in ((self.at(3, days_ago=workday), 4), (self.at(12, days_ago=workday), 500)) if agentfiles.offhours(when, work))
         got = secplus._offhours_reads(self.conn, 'nas')
         self.assertEqual(sum(r['reads'] for r in got), want)
         self.assertTrue(want < 504, 'a working hour of a working day, or a weekend, but never all of them')

@@ -438,7 +438,7 @@ class Export(Base):
     def test_puppet_still_leaves_it_out(self):
         from storageforge_index import wlexport
         pp = wlexport.puppet(self.saved(templ()))
-        self.assertNotIn('node', pp.split('\n', 3)[-1], 'no node block for a host with nothing Puppet makes')
+        self.assertIn('cloud-init snippets are handled by the Bash or Terraform export', pp)
         self.assertNotIn('nginx', pp)
 
 

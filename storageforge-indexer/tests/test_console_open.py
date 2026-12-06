@@ -135,7 +135,7 @@ class Open(Base):
 
     def test_a_vm_on_a_scanned_host_gets_virsh_over_ssh_to_that_host(self):
         self.vault()
-        with mock.patch.object(console, 'serial_via', return_value={'via': 'web-01', 'host': 'web-01'}):
+        with mock.patch.object(console, 'serial_via', return_value={'via': 'host', 'host': 'web-01'}):
             s = self.open(host='vm9', kind='serial')
         self.addCleanup(s.close, 'test over')
         argv = self.argv('ssh')

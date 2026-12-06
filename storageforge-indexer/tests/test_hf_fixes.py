@@ -333,7 +333,7 @@ class Phase3And4Fixes(FreshDB):
 
     def test_hf39b_wlexport_covers_pve_ct_xo_vm_and_libvirt_infra(self):
         from storageforge_index import wlexport
-        from tests.test_workload_export import hcl_read, puppet_read
+        from test_workload_export import hcl_read, puppet_read
         plan = {
             'name': 'expanded',
             'tasks': [

@@ -186,8 +186,7 @@ class Ingest(Base):
 
 class Watch(Base):
     def test_a_heartbeat_that_stops_is_silence_within_seconds(self):
-        self.conn.execute("""INSERT INTO agent_deliveries (host, fingerprint, counter, manifest, signature, plugins_json, updated_at)
-                             VALUES ('nas', 'SHA256:nas', 1, :m, 's', '[]', 0)""", {'m': json.dumps({'plugins': [{'name': 'heartbeat'}]})})
+        self.deliver(('heartbeat',))
         self.conn.execute("INSERT INTO agent_peers (fingerprint, host, last_seen) VALUES ('SHA256:nas', 'nas', :t)", {'t': int(time.time())})
         self.assertEqual(agentwatch.silent_beats(self.conn), [])
         beats = agentingest.Beats()
