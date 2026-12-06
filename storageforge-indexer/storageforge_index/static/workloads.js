@@ -253,36 +253,11 @@ function wlNew(n) { WL.onNew({ host: n.kind === 'host' ? n.data.host.name : n.da
 /* ── the panel ────────────────────────────────────────────────────── */
 const wlAny = (x) => (x && typeof x === 'object' ? Object.values(x).filter((v) => v != null && v !== '' && typeof v !== 'object').join(' ') : String(x));
 const wlHostOf = (name) => (WL.listing.hosts || []).find((h) => h.name === name);
-const wlStep = (type, host, params) => ({ type, host, params });
-
-/* the actions of one workload as {label, step, danger}, by runtime. Steps carry only the fields that identify the target: the wizard fills the rest */
-function wlActions(w) {
-  if (w.runtime === 'podman' && w.user) return [];      // a rootless container is the user's: the steps run as root and cannot see it
-  if (w.state === 'defined') return [];                 // a defined Quadlet unit file has no running container object for podman start/stop/remove
-  if (w.kind === 'pod' || w.kind === 'kube') return [];  // a Quadlet pod or kube is its systemd unit: podman start/stop take containers, and the unit would start them again
-  const { host, runtime: rt, name } = w, act = (label, action) => ({ label, step: wlStep('workload-action', host, { runtime: rt, name, action }) });
-  const rm = (type, runtime = rt) => ({ label: 'Remove…', danger: true, step: wlStep(type, host, { runtime, name }) });
-  if (rt === 'docker' || rt === 'podman') {
-    return [act('Start', 'start'), act('Stop', 'stop'), act('Restart', 'restart'),
-      ...(w.stack ? [{ label: 'Update images', step: wlStep('image-update', host, { runtime: rt, stack: w.stack }) }] : []), rm('workload-remove')];
-  }
-  if (rt === 'libvirt') {
-    return [act('Start', 'start'), act('Stop', 'stop'), act('Force off', 'force-off'), act('Snapshot', 'snapshot'),
-      { label: 'Edit…', step: wlStep('vm-edit', host, { name }) }, { label: 'Snapshots…', step: wlStep('vm-snapshot', host, { name }) }, rm('workload-remove')];
-  }
-  if (rt === 'incus') return [act('Start', 'start'), act('Stop', 'stop'), act('Restart', 'restart'), act('Force off', 'force-off'), rm('workload-remove')];
-  if (rt === 'lxc') return [act('Start', 'start'), act('Stop', 'stop'), act('Restart', 'restart'), act('Force off', 'force-off'), act('Snapshot', 'snapshot'), rm('managed-workload-remove')];
-  if (rt === 'proxmox') {
-    const kind = w.kind === 'vm' ? 'qemu' : 'lxc', pve = (label, action) => ({ label, step: wlStep('pve-action', host, { kind, vmid: String(w.vmid), name, action }) });
-    return [pve('Start', 'start'), pve('Shut down', 'shutdown'), pve('Stop', 'stop'), pve('Reboot', 'reboot'), pve('Snapshot', 'snapshot'),
-      { label: 'Remove…', danger: true, step: wlStep('pve-remove', host, { kind, vmid: String(w.vmid), name }) }];
-  }
-  return [];
-}
+const wlMakeStep = (type, host, params) => (typeof wlStep === 'function' ? wlStep(type, host, params) : { type, host, params });
 
 function wlButtons(list) {
   if (!can('plans.edit')) return text('p', 'Your account may look at workloads but not change them.', 'muted small');
-  return el('div', { class: 'wl-actions' }, ...list.map((a) => button(a.label, () => WL.onAction(a.step), `btn sm${a.danger ? ' danger' : ''}`)));
+  return el('div', { class: 'wl-actions' }, ...list.map((a) => button(a.label, () => (a.onClick ? a.onClick() : WL.onAction(a.step)), `btn sm${a.danger ? ' danger' : ''}`)));
 }
 function wlDl(rows) {
   return el('dl', {}, ...rows.filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length)).flatMap(([k, v]) => [text('dt', k), el('dd', {}, ...(Array.isArray(v) ? [el('ul', {}, ...v.map((x) => text('li', wlAny(x))))] : [String(v)]))]));
@@ -310,6 +285,82 @@ function wlEngineRows(runtime, s) {
 const wlNewRuntimes = (h) => (h.runtimes || []).filter((r) => !h.proxmox || ['proxmox', 'docker', 'podman'].includes(r));
 const wlLink = (href, label) => el('a', { class: 'btn sm', href }, label);
 
+function wlHostCaptures(host) {
+  if (typeof wlCaptureTable !== 'function') return null;
+  const body = el('div', { class: 'stack' });
+  const sec = el('details', {}, el('summary', {}, 'Saved captures and drift'), body);
+  sec.addEventListener('toggle', async () => {
+    if (!sec.open) return;
+    const fresh = typeof latest === 'function' ? latest('wl-captures-' + host) : () => true;
+    body.replaceChildren(text('p', 'Loading…', 'muted small'));
+    try {
+      const { captures } = await getJSON(`/api/workloads/captures?host=${encodeURIComponent(host)}`);
+      if (fresh() && body.isConnected) body.replaceChildren(wlCaptureTable(captures, { onForgot: wlRefresh, showHost: false }));
+    } catch (err) {
+      if (fresh() && body.isConnected) body.replaceChildren(text('p', err.message, 'st-failed'));
+    }
+  });
+  return sec;
+}
+
+function wlRuntimeLibvirt(host) {
+  if (typeof wlLibvirtView !== 'function') return null;
+  const box = el('div', { class: 'stack' }, text('p', 'Loading networks and pools…', 'muted small'));
+  const fresh = typeof latest === 'function' ? latest('wl-libvirt-' + host) : () => true;
+  getJSON(`/api/workloads/libvirt?host=${encodeURIComponent(host)}`).then(({ hosts }) => {
+    if (!fresh() || !box.isConnected) return;
+    const lv = (hosts || []).find((x) => x.host === host) || { networks: [], pools: [] };
+    box.replaceChildren(wlLibvirtView(host, lv, (type, h, params) => WL.onAction(wlMakeStep(type, h, params))));
+  }).catch((err) => {
+    if (fresh() && box.isConnected) box.replaceChildren(text('p', err.message || 'Could not read libvirt networks and pools.', 'st-failed'));
+  });
+  return box;
+}
+
+function wlVmCopyDialog(host, w) {
+  if (typeof vmCopyRender !== 'function' || !can('plans.edit')) return;
+  const box = el('div', { class: 'stack wlwiz-body' });
+  const dlg = el('dialog', { class: 'sf-dialog wlwiz', 'aria-label': `Copy VM ${w.name}` }, box);
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  vmCopyRender(box, host, w, {
+    onOpenPlan: (id) => { location.href = typeof wwPlanHref === 'function' ? wwPlanHref(id) : `/${sfFormatHash(['topo', 'changes'], { plan: id })}`; },
+    onClose: () => dlg.close(),
+  }).catch((err) => box.replaceChildren(text('p', err.message, 'st-failed'), button('Close', () => dlg.close(), 'btn sm')));
+}
+
+function wlVmSnapshots(w) {
+  const snaps = w.snapshots || [];
+  const table = document.createElement('table');
+  const head = document.createElement('thead');
+  const htr = document.createElement('tr');
+  for (const h of ['Snapshot', 'Taken', 'Kind', 'State', '']) htr.append(text('th', h));
+  head.append(htr);
+  const body = document.createElement('tbody');
+  const edit = can('plans.edit');
+  for (const x of snaps.slice().reverse()) {
+    const tr = document.createElement('tr');
+    const cols = [
+      el('span', { class: 'mono' }, x.name + (x.current ? ' (current)' : '')),
+      x.created ? fmtTime(x.created) : '',
+      x.location === 'external' ? 'disk-only' : 'internal, with memory',
+      x.state === 'disk-snapshot' ? 'its disks only' : x.state || '',
+      edit ? el('div', { class: 'row' },
+        button('Revert…', () => WL.onAction(wlMakeStep('vm-revert', w.host, { name: w.name, snapshot: x.name })), 'btn ghost sm'),
+        button('Delete…', () => WL.onAction(wlMakeStep('vm-snapshot', w.host, { name: w.name, snapshot: x.name, action: 'delete', disk_only: x.location === 'external' })), 'btn ghost sm')) : '',
+    ];
+    for (const c of cols) {
+      const td = document.createElement('td');
+      td.append(c instanceof Node ? c : document.createTextNode(c == null ? '' : String(c)));
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  table.append(head, body);
+  return el('div', { class: 'stack' }, text('h3', `Snapshots (${snaps.length})`), snaps.length ? el('div', { class: 'inf-table' }, table) : text('p', 'None.', 'muted small'));
+}
+
 function wlPanel() {
   const n = WL.sel && WL.index.get(WL.sel) ? WL.index.get(WL.sel).node : null, p = $('#wl-panel'), d = n && n.data;
   if (!n) { p.replaceChildren(text('h2', 'Nothing selected'), text('p', 'Pick a host, a runtime or a workload to see what the last scan read and what can be done with it. Arrow keys move, Enter opens.', 'muted')); return; }
@@ -320,22 +371,33 @@ function wlPanel() {
     out.push(wlDl([['Runtimes', (h.runtimes || []).join(', ') || 'none found'], ['Engine', h.engine], ...wlReading(h), ...wlQuadletInfra(h.quadlet_infra)]));
     if (h.measure_stale) out.push(text('p', 'The measurement of this host is old: scan it again for a current picture.', 'wl-warn'));
     if (can('plans.edit')) out.push(el('div', { class: 'wl-actions' }, button('+ New', () => WL.onNew({ host: h.name, runtime: '' }), 'btn sm pri'), ...wlNewRuntimes(h).map((r) => button(`+ New ${r}`, () => WL.onNew({ host: h.name, runtime: r }), 'btn sm'))));
+    const capSec = wlHostCaptures(h.name);
+    if (capSec) out.push(capSec);
     out.push(wlLink(wlScanHref(h.name), 'Open host'));
   } else if (n.kind === 'runtime') {
     out.push(wlDl([['Host', d.host], ['Workloads', d.count], ...wlReading(wlHostOf(d.host)),
       ...(d.runtime === 'docker' || d.runtime === 'podman' ? wlEngineRows(d.runtime, (wlHostOf(d.host) || {}).engine_settings) : [])]));
     // Podman keeps its storage in storage.conf, which this version only reads: no edit button for it
     if (can('plans.edit')) out.push(el('div', { class: 'wl-actions' }, button(`+ New ${d.runtime}`, () => WL.onNew({ host: d.host, runtime: d.runtime }), 'btn sm pri'),
-      ...(d.runtime === 'docker' ? [button('Edit engine settings…', () => WL.onAction(wlStep('docker-daemon', d.host, {})), 'btn sm')] : [])));
+      ...(d.runtime === 'docker' ? [button('Edit engine settings…', () => WL.onAction(wlMakeStep('docker-daemon', d.host, {})), 'btn sm')] : [])));
+    if (d.runtime === 'libvirt') {
+      const lvSec = wlRuntimeLibvirt(d.host);
+      if (lvSec) out.push(lvSec);
+    }
   } else if (n.kind === 'stack') {
     out.push(wlDl([['Compose project', n.label], ['Host', d.host], ['Containers', d.items.map((w) => `${w.name}: ${w.state || '?'}`)]]));
     const warn = d.runtime !== 'proxmox' && wlManagedWarn(d.items);
     if (warn) out.push(warn);
+    const sfManaged = d.items.length > 0 && d.items.every((w) => w.managed && w.managed.by === 'StorageForge');
+    const isComposeRt = d.runtime === 'docker' || d.runtime === 'podman';
     if (d.items.some((w) => w.runtime === 'podman' && w.user)) out.push(text('p', `Rootless containers are managed by their user (${d.items.find((w) => w.user).user}): this page offers no actions on them.`, 'muted small'));
-    else out.push(wlButtons([
-      { label: 'Update images', step: wlStep('image-update', d.host, { runtime: d.runtime, stack: n.label }) },
-      ...(d.runtime === 'docker' || d.runtime === 'podman' ? [{ label: 'Remove stack…', danger: true, step: wlStep('managed-workload-remove', d.host, { runtime: d.runtime, name: n.label }) }] : []),
-    ]));
+    else {
+      out.push(wlButtons([
+        { label: 'Update images', step: wlMakeStep('image-update', d.host, { runtime: d.runtime, stack: n.label }) },
+        ...(isComposeRt && sfManaged ? [{ label: 'Remove stack…', danger: true, step: wlMakeStep('managed-workload-remove', d.host, { runtime: d.runtime, name: n.label }) }] : []),
+      ]));
+      if (isComposeRt && !sfManaged) out.push(text('p', 'Not made by StorageForge: remove it where it was made.', 'muted small'));
+    }
   } else if (n.kind === 'note') {
     out.push(text('p', 'Nothing has read this host yet, so there is nothing to draw.', 'muted'), wlLink(wlScanHref(d.host), 'Scan it'));
   } else if (n.kind === 'connections') {
@@ -386,7 +448,28 @@ function wlWorkloadPanel(n, out) {
   }
   if (w.runtime === 'podman' && w.user) { out.push(text('p', `A rootless container is managed by its user (${w.user}), not by root: this page offers no actions on it. Use podman as ${w.user}.`, 'muted small')); return; }
   if (w.state === 'defined') { out.push(text('p', 'Defined Quadlet unit file only (not yet started as a container): manage its systemd unit on the host.', 'muted small')); return; }
-  out.push(wlButtons(wlActions(w)));
+  const cap = typeof wlCaptureControls === 'function' ? wlCaptureControls(w, wlRefresh) : null;
+  if (cap) out.push(cap);
+  const acts = typeof wlActions === 'function' ? wlActions(w) : [];
+  if (w.runtime === 'libvirt' && typeof vmCopyRender === 'function') {
+    acts.splice(Math.max(0, acts.length - 1), 0, { label: 'Copy to another host…', onClick: () => wlVmCopyDialog(w.host, w) });
+  }
+  out.push(wlButtons(acts));
+  if (w.runtime === 'libvirt') out.push(wlVmSnapshots(w));
+}
+
+async function wlRefresh() {
+  try {
+    const sel = WL.sel;
+    const listing = await getJSON('/api/workloads');
+    wlLoad(listing);
+    if (sel && WL.index.has(sel)) {
+      WL.sel = sel;
+      wlPanel();
+    }
+  } catch (err) {
+    notify(err.message || 'Could not refresh workloads.', 'error');
+  }
 }
 
 /* ── boot ─────────────────────────────────────────────────────────── */

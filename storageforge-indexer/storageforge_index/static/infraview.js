@@ -174,17 +174,7 @@ async function infWorkloads(content) {
   drawList();
   const sections = [infWorkloadSection('Saved captures and drift', async () => {
     const { captures } = await getJSON('/api/workloads/captures' + qs);
-    if (!captures.length) return text('p', 'No saved captures.', 'muted small');
-    return infTable(['Host', 'Workload', 'Capture', 'Drift', 'Definition'], captures.map((c) => [
-      c.host, `${c.runtime} · ${c.name}`, infWhen(c.captured_at), infCaptureDrift(c),
-      el('div', { class: 'row wrap' },
-        button('Download ' + c.format, () => download(`/api/workloads/captures/${c.id}?raw=1`, c.name + INF_CAPTURE_SUFFIX[c.format]), 'btn sm'),
-        can('plans.edit') ? button('Forget', async () => {
-          if (!(await confirmDialog({ title: `Forget saved capture of ${c.name}?`, body: 'Removes the saved definition and stops tracking drift for it. Nothing on the host changes.', confirm: 'Forget', danger: true }))) return;
-          try { await api(`/api/workloads/captures/${c.id}`, { method: 'DELETE' }); notify(`Forgot capture of ${c.name}.`); loadInfra(); }
-          catch (err) { notify(err.message, 'error'); }
-        }, 'btn ghost sm danger') : null),
-    ]));
+    return wlCaptureTable(captures, { onForgot: () => loadInfra(), showHost: true });
   })];
   if (can('plans.view') && can('plans.scripts')) sections.push(infWorkloadSection('Export a change plan', async () => {
     const { plans } = await getJSON('/api/changes');
@@ -212,46 +202,14 @@ function infWorkloadSection(label, read) {
   return section;
 }
 
-const INF_CAPTURE_SUFFIX = { compose: '.compose.yaml', quadlet: '.container', libvirt: '.xml', incus: '.yaml' };
-
 /* A host's Quadlets that run nothing themselves (volumes, networks, images, builds): read-only, since their units only make the thing */
 function infQuadletInfra(list) {
   return el('details', {}, el('summary', {}, `Quadlet volumes, networks and images (${list.length})`),
     infTable(['Kind', 'Makes', 'Unit', 'User', 'File'], list.map((q) => [q.kind, el('span', { class: 'mono' }, q.name), el('span', { class: 'mono' }, q.unit), q.user, el('span', { class: 'mono' }, q.path)])));
 }
 
-function infCaptureDrift(c) {
-  if (c.state === 'gone') return text('span', 'Gone from the index', 'st-warn');
-  if (!c.drift.length) return text('span', 'Matches the index', 'st-ok');
-  const value = (v) => (Array.isArray(v) ? v.join(', ') : String(v ?? '')) || '—';
-  return el('details', {}, el('summary', {}, `${c.drift.length} changed field${c.drift.length === 1 ? '' : 's'}`),
-    infTable(['Field', 'Captured', 'Latest reading'], c.drift.map((d) => [d.field, value(d.captured), value(d.now)])));
-}
-
 function infCaptureControls(w) {
-  if (w.source === 'api' || w.state === 'defined' || w.kind === 'pod' || w.kind === 'kube' || !['docker', 'podman', 'incus', 'libvirt'].includes(w.runtime)) return null;
-  const formats = ['docker', 'podman'].includes(w.runtime) ? ['compose', 'quadlet'] : [w.runtime];
-  const preview = el('div', { class: 'stack' });
-  const format = el('select', { 'aria-label': 'Capture format', onchange: () => preview.replaceChildren() },
-    ...formats.map((f) => new Option(f, f)));
-  format.value = w.capture?.format || formats[0];
-  const capture = button('Preview capture', async () => {
-    const params = { host: w.host, name: w.name, runtime: w.runtime, format: format.value };
-    try {
-      const { definition } = await getJSON('/api/workloads/capture?' + new URLSearchParams(params));
-      if (params.format !== format.value) return;
-      preview.replaceChildren(text('pre', definition));
-      if (can('plans.edit')) preview.append(button(w.capture ? 'Replace saved capture' : 'Adopt workload', async () => {
-        try {
-          await postJSON('/api/workloads/captures', params);
-          notify(`Saved the ${params.format} capture of ${w.name}.`);
-          if (preview.isConnected) await loadInfra();
-        } catch (err) { notify(err.message, 'error'); }
-      }, 'btn sm'));
-    } catch (err) { notify(err.message, 'error'); }
-  }, 'btn sm');
-  return el('div', { class: 'stack' }, el('div', { class: 'row wrap' }, format, capture,
-    w.capture ? infCaptureDrift(w.capture) : null), preview);
+  return wlCaptureControls(w, () => loadInfra());
 }
 
 function infWorkloadApi(w) {
@@ -312,8 +270,8 @@ function infGuest(panel, host, w) {
   const rootless = w.runtime === 'podman' && !!w.user;
   const definedOnly = w.state === 'defined';
   const quadletGroup = w.kind === 'pod' || w.kind === 'kube';        // its systemd unit runs it: the container steps would not reach it
-  const edit = typeof openTask === 'function' && can('plans.edit') && host && w.source !== 'api' && !rootless && !definedOnly && !quadletGroup && ['docker', 'podman', 'incus'].includes(w.runtime);
-  const stage = (label, action, cls = 'btn sm') => button(label, () => openTask('workload-action', host, { runtime: w.runtime, name: w.name, action }), cls);
+  const edit = typeof openTask === 'function' && can('plans.edit') && host && w.source !== 'api';
+  const actions = edit ? wlActions({ ...w, host }) : [];
   const head = el('div', { class: 'row wrap' }, el('b', { class: 'mono' }, w.name), text('span', w.state || '?', INF_VM_STATE[w.state] || ''),
     text('span', `${w.runtime} · ${w.kind}${w.user ? ` (${w.user})` : ''}`, 'muted small'),
     button('Close', () => panel.replaceChildren(), 'btn ghost sm'));
@@ -327,11 +285,11 @@ function infGuest(panel, host, w) {
   }
   const quad = [['Pod', w.pod], ['Kube', w.kube], ['Quadlet', w.quadlet], ['Unit', w.unit], ['Kube YAML', w.yaml], ['Containers', (w.members || []).join(', ')]].filter(([, v]) => v);
   if (quad.length) kids.push(infTable(['Quadlet', ''], quad.map(([k, v]) => [k, el('span', { class: 'mono' }, v)])));
-  if (edit) {
-    const acts = el('div', { class: 'row wrap', role: 'group', 'aria-label': `Plan a change to ${w.name}` });
-    if (w.state !== 'running') acts.append(stage('Start', 'start'));
-    else acts.append(stage('Stop', 'stop'), stage('Restart', 'restart'));
-    acts.append(button('Remove…', () => openTask('workload-remove', host, { runtime: w.runtime, name: w.name }), 'btn ghost sm danger'));
+  if (actions.length) {
+    const hasApiStages = infApiStages(w).length > 0;
+    if (hasApiStages) kids.push(text('h4', `Host SSH actions (on ${host})`));
+    const acts = el('div', { class: 'row wrap', role: 'group', 'aria-label': hasApiStages ? `Plan a host SSH change to ${w.name}` : `Plan a change to ${w.name}` },
+      ...actions.map((a) => button(a.label, () => openTask(a.type, a.host, a.params), a.danger ? 'btn ghost sm danger' : 'btn sm')));
     if (typeof hlLinkEl === 'function' && can('hostlogs.view')) acts.append(hlLinkEl(host, 'Logs', { q: w.name, small: true }));
     kids.push(acts);
   }
@@ -408,62 +366,15 @@ function infVm(panel, host, w) {
 
 /* Networks and storage pools of a libvirt host, each with the steps that change or remove it, and a new one. */
 function infLibvirt(host, lv) {
-  const box = el('div', { class: 'stack' });
-  const edit = typeof openTask === 'function' && can('plans.edit');
-  const stage = (label, type, params, cls = 'btn ghost sm') => button(label, () => openTask(type, host, params), cls);
-  const yes = (v) => (v == null ? '?' : v ? 'yes' : 'no');
-  box.append(el('div', { class: 'row' }, text('h4', 'libvirt networks'), edit ? stage('New network…', 'libvirt-network', { mode: 'nat', autostart: true }, 'btn sm') : ''),
-    infTable(['Network', 'Kind', 'Address', 'DHCP', 'Bridge', 'Up', 'At boot', ''], lv.networks.map((n) => [
-      el('span', { class: 'mono' }, n.name), n.mode, n.address ? `${n.address}/${/^\d+$/.test(n.netmask || '') ? n.netmask : infBits(n.netmask)}` : '', n.dhcp || '', n.bridge || '', yes(n.active), yes(n.autostart),
-      edit ? el('div', { class: 'row' }, stage('Change…', 'libvirt-network', { name: n.name, mode: n.mode, bridge: n.mode === 'bridge' ? n.bridge : '',
-        address: n.address ? `${n.address}/${/^\d+$/.test(n.netmask || '') ? n.netmask : infBits(n.netmask)}` : '', dhcp: n.dhcp || '', autostart: !!n.autostart }),
-      stage('Remove…', 'libvirt-network', { name: n.name, state: 'absent' })) : ''])));
-  box.append(el('div', { class: 'row' }, text('h4', 'Storage pools'), edit ? stage('New pool…', 'libvirt-pool', { type: 'dir', autostart: true }, 'btn sm') : ''),
-    infTable(['Pool', 'Kind', 'Folder or source', 'Free', 'Up', 'At boot', ''], lv.pools.map((p) => [
-      el('span', { class: 'mono' }, p.name), p.type || '', el('span', { class: 'mono' }, p.path || p.source || ''),
-      p.available != null ? `${fmtBytes(p.available)} of ${fmtBytes(p.capacity)}` : '', yes(p.active), yes(p.autostart),
-      edit ? el('div', { class: 'row' }, stage('Change…', 'libvirt-pool', { name: p.name, type: p.type, path: p.type === 'dir' ? p.path : '', source: p.type !== 'dir' ? p.source || '' : '', autostart: !!p.autostart }),
-        stage('Remove…', 'libvirt-pool', { name: p.name, state: 'absent' })) : ''])));
-  return box;
+  return wlLibvirtView(host, lv, typeof openTask === 'function' ? openTask : null);
 }
-function infBits(mask) { return String(mask || '').split('.').reduce((n, o) => n + ((Number(o) >>> 0).toString(2).match(/1/g) || []).length, 0) || ''; }
 
 /* Copy a VM as it is to another libvirt host: two steps, a send of its disks here and the VM defined there from this reading. */
 async function infVmCopy(host, w) {
   showTab('details');
-  const { hosts } = await getJSON('/api/workloads/libvirt');
-  const target = el('select', {}, ...hosts.map((h) => new Option(h.host === host ? `${h.host} (beside it, as a new VM)` : h.host, h.host)));
-  const pool = el('select', {});
-  const fillPools = () => { const h = hosts.find((x) => x.host === target.value); pool.replaceChildren(...((h && h.pools) || []).filter((p) => p.type === 'dir').map((p) => new Option(`${p.name} (${p.path})`, p.name))); };
-  target.addEventListener('change', () => { fillPools(); if (target.value === host && asName.value === '') asName.value = `${w.name}-copy`; });
-  const asName = el('input', { type: 'text', class: 'mono', placeholder: w.name, autocomplete: 'off', spellcheck: 'false' });
-  const tick = (label, on) => { const i = el('input', { type: 'checkbox' }); i.checked = on; return [i, el('label', { class: 'check' }, i, label)]; };
-  const [live, liveL] = tick('While it runs: from a disk-only snapshot, merged back after', w.state === 'running');
-  const [start, startL] = tick('Start the copy', false), [macs, macsL] = tick('Keep its MAC addresses (run only one of the two)', false);
-  const out = el('div', { class: 'stack' });
-  const body = () => ({ source: host, name: w.name, target: target.value, as: asName.value.trim(), pool: pool.value, live: live.checked, start: start.checked, keep_macs: macs.checked });
-  const show = (r) => {
-    const items = r.check.tasks.flatMap((t, i) => t.items.map((x) => el('li', {}, text('b', `${i ? 'There' : 'Here'}, ${x.level}: `, x.level === 'crit' ? 'st-failed' : x.level === 'warn' ? 'st-warn' : 'muted'), x.text)));
-    return [el('ol', {}, ...r.plan.tasks.map((t) => el('li', {}, taskTitle(t), text('span', ` (on ${t.host})`, 'muted')))), el('ul', { class: 'small' }, ...items)];
-  };
-  const preview = button('Preview', async () => {
-    try { out.replaceChildren(...show(await (await postJSON('/api/vm/copy/preview', body())).json())); } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
-  }, 'btn sm');
-  const save = button('Save the plan', async () => {
-    try {
-      const r = await (await postJSON('/api/vm/copy', body())).json();
-      out.replaceChildren(text('p', `Saved change plan #${r.id}. Deploy it from Changes: each disk goes by a send of its own, which a script run by hand cannot make.`, 'st-ok'), ...show(r),
-        typeof loadChanges === 'function' ? button('Open it in Changes', () => { showTab('changes'); loadChanges(r.id); }, 'btn sm') : '');
-    } catch (err) { out.replaceChildren(text('p', err.message, 'st-failed')); }
-  }, 'btn pri sm');
-  fillPools();
-  $('#summary').replaceChildren(el('div', { class: 'stack card stageform' },
-    el('div', { class: 'row' }, el('b', {}, `Copy VM ${w.name} from ${host}`)),
-    text('p', 'A plan of two steps: here each disk is sent and checked on both ends, there the VM is defined from what this reading says of it, with the same vCPUs, memory, firmware, disks and networks. Nothing runs until the plan is deployed.', 'muted small'),
-    el('label', { class: 'field col' }, el('span', {}, 'To host'), target), el('label', { class: 'field col' }, el('span', {}, 'Into the pool'), pool),
-    el('label', { class: 'field col' }, el('span', {}, 'Name of the copy (optional)'), asName),
-    el('div', { class: 'row wrap' }, liveL, startL, macsL), el('div', { class: 'row end' }, preview, save), out));
-  target.focus();
+  await vmCopyRender($('#summary'), host, w, {
+    onOpenPlan: typeof loadChanges === 'function' ? (id) => { showTab('changes'); loadChanges(id); } : null,
+  });
 }
 
 async function infExposure(content) {
