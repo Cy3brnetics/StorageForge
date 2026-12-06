@@ -324,6 +324,7 @@ The sections are: our channels (the agent tunnel, one row per agent still on the
 | Hardware keys (WebAuthn, FIDO2) | authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator |
 | Nebula certificates | Nebula's certificates and handshake have no post-quantum option yet |
 | Tools StorageForge installs, reads or plans | age, OpenVPN's easy-rsa, SOPS, OpenBao, Kanidm and Beszel choose their own algorithms; StorageForge makes none of their keys |
+| UEFI Secure Boot (shim, dbx, SBAT, kernel) | UEFI verifies loaders and kernels against the firmware's classical RSA-2048/SHA-256 chain (`db`, `dbx`, SBAT and `sbverify`); UEFI has no post-quantum alternative, and StorageForge only reads the firmware's chain and makes no Secure Boot keys |
 
 **What to do about each row that needs action:**
 

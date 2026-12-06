@@ -131,14 +131,23 @@ async function openTask(type, host, preset = {}, edit = null) {
   const spec = types[type];
   // a VM step's spec is picked from the saved ones: its empty fields are filled from it when the plan is saved
   const vmSpecs = type === 'vm-create' ? ((await getJSON('/api/vm/specs').catch(() => ({ specs: [] }))).specs || []) : null;
-  // a cloud-init template is picked from the saved ones, as on the Workloads page; a pinned NAME@VERSION:SHA stays as it is, typed
+  // a cloud-init template gets ciStepPanel (template picker, version, per-parameter encoded inputs, and preview) when cloudinitwiz.js is loaded
   const choices = {};
-  if (spec.fields.some((f) => f.name === 'cloudinit')) {
+  const hasCi = spec.fields.some((f) => f.name === 'cloudinit');
+  const useCiPanel = hasCi && typeof ciStepPanel === 'function';
+  if (hasCi && !useCiPanel) {
     const mine = ((await getJSON('/api/cloudinit/templates').catch(() => ({ templates: [] }))).templates || []).filter((t) => !t.builtin);
     choices.cloudinit = Object.assign(mine.map((t) => ({ value: t.name, label: `${t.name}: ${t.summary}` })), { empty: 'Login only', free: 'A name, or a pinned version…' });
   }
   showTab('details');
-  const { nodes: fields, read } = stepFields(spec, edit ? edit.params : preset, { type, host, preset, pickPath, vmSpecs, choices });
+  const sf = stepFields(spec, edit ? edit.params : preset, { type, host, preset, pickPath, vmSpecs, choices });
+  const { read } = sf;
+  const fields = [...sf.nodes];
+  if (useCiPanel) {
+    const at = (name) => spec.fields.findIndex((f) => f.name === name);
+    fields[at('cloudinit')] = ciStepPanel(sf, { type, host }).node;
+    if (at('cloudinit_values') >= 0) fields[at('cloudinit_values')] = el('span', { hidden: true });
+  }
   const msg = el('p', { class: 'st-failed', hidden: true });
   const form = el('form', { class: 'stack card stageform' },
     el('div', { class: 'row' }, el('b', {}, spec.label), text('span', `${spec.group} · ${host}`, 'muted')),

@@ -317,6 +317,69 @@ def run(db, conn, plan: dict, t: dict, mode: str, actor: str, out: list) -> int:
     return rc
 
 
+def _has_deploy_binding(conn, host: str) -> bool:
+    """Whether a non-disabled vault key is bound for deploy to this host, read from SQL metadata without unlocking the vault."""
+    import fnmatch
+    import ipaddress
+    row = conn.one('SELECT hostname, ssh_host, ip_address FROM hosts WHERE lower(hostname) = lower(:h)', {'h': host})
+    names = {str(v).lower() for v in (row.values() if row else (host,)) if v}
+    ips = set()
+    for v in names:
+        try:
+            ips.add(ipaddress.ip_address(v))
+        except ValueError:
+            pass
+    bindings = conn.all("""SELECT b.host_pattern, b.pattern_kind, b.allowed_actions
+                           FROM key_bindings b JOIN ssh_keys k ON k.key_id = b.key_id
+                           WHERE k.disabled_at IS NULL""")
+    for pat, kind, actions in bindings:
+        if 'deploy' not in str(actions or '').split(','):
+            continue
+        if kind == 'host' and str(pat or '').lower() in names:
+            return True
+        if kind == 'glob' and any(fnmatch.fnmatch(n, str(pat or '').lower()) for n in names):
+            return True
+        if kind == 'cidr':
+            try:
+                net = ipaddress.ip_network(str(pat or ''), strict=False)
+                if any(ip in net for ip in ips):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def makers(conn) -> list[dict]:
+    """Scanned TrueNAS appliances for the Workloads wizard, with stopped unseeded VMs and unshared datasets read from stored TrueNAS API
+    connections (apiread.objects). Opens no connection and never unlocks the vault."""
+    from . import apiconn, apiread
+    conns = [r for r in apiconn.listing(conn) if r['kind'] == 'truenas' and r.get('read_at')]
+    out = []
+    for name in sorted(changes.hosts(conn), key=str.lower):
+        if not _platform(conn, name).startswith('truenas'):
+            continue
+        bound = _has_deploy_binding(conn, name)
+        vms, datasets, seen_vm, seen_ds = [], [], set(), set()
+        for r in conns:
+            if (r.get('host') or '').lower() != name.lower():
+                continue
+            objs = apiread.objects(conn, r['conn_id'])
+            for o in objs:
+                if o['kind'] == 'vm' and (o.get('state') or '').upper() == 'STOPPED' and not o.get('seeded'):
+                    ref = str(o['ref'])
+                    if changes.CHECKS['truenasvm'].fullmatch(ref) and ref.lower() not in seen_vm:
+                        seen_vm.add(ref.lower())
+                        vms.append({'name': ref, 'id': o.get('id'), 'state': 'stopped'})
+                elif o['kind'] == 'dataset' and o.get('type') != 'VOLUME':
+                    ref = str(o['ref'])
+                    if ref not in seen_ds and not _shares(conn, name, ref)[0]:
+                        seen_ds.add(ref)
+                        datasets.append(ref)
+        why = '' if bound else f'Bind a vault key to {name} for deploy (root, or an account with passwordless sudo) under Keys to run this step'
+        out.append({'host': name, 'deploy_bound': bound, 'why': why, 'vms': sorted(vms, key=lambda v: v['name'].lower()), 'datasets': sorted(datasets)})
+    return out
+
+
 def ansible_of(t):
     raise ValueError('a TrueNAS seed is written by StorageForge itself, over SSH: not in a playbook')
 

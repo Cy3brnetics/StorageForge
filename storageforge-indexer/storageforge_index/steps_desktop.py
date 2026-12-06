@@ -18,10 +18,13 @@ out again. Nothing else in the user's configuration is changed.
 from __future__ import annotations
 
 import base64
+import re
 import shlex
 
 from . import changes, desktop
 from .changes import F
+
+changes.CHECKS['desktop-profile'] = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}(?:@[1-9]\d{0,5})?')
 
 RELEASES = 'https://github.com/duxlabs-dev/dux-shell/releases'
 VERSION = r'v[0-9]{1,4}(\.[0-9]{1,4}){1,3}'
@@ -126,15 +129,45 @@ def _profile_args(conn, t) -> list[str]:
 
 def _check_profile(conn, c, h, p, say):
     try:
+        name, ver = desktop.parse_ref(p['profile'])
         profile = desktop.get(conn, p['profile'])
     except LookupError:
         say('crit', f'there is no desktop profile named {p["profile"]}')
         return
-    own = any(name.lower() == h['name'].lower() for name in profile.get('hosts') or {})
+    own = any(n.lower() == h['name'].lower() for n in profile.get('hosts') or {})
     say('note', f'{len(profile["binds"])} keys, {len(profile["rules"])} window rules, and ' + ('this host\'s own display layout' if own else f'the profile\'s display layout ({len(profile["displays"])} outputs)'))
-    say('note', 'one file of its own and one line in the main configuration, which is backed up first; the script is the profile as it is now')
+    if ver is not None:
+        try:
+            cur = desktop.get(conn, name)
+        except LookupError:
+            say('warn', f'profile {name} was deleted since the plan was saved; the script still renders v{ver}')
+        else:
+            cur_v = int(cur.get('version') or 1)
+            if cur_v != ver:
+                say('warn', f'profile changed since the plan was saved (plan pins {name} v{ver}, current is v{cur_v}); save the plan again to use the newest version')
+            else:
+                say('note', f'one file of its own and one line in the main configuration, which is backed up first; pinned to {name} v{ver}')
+    else:
+        say('note', 'one file of its own and one line in the main configuration, which is backed up first; the script is the profile as it is now')
     if p['user'] in ('root', '0'):
         say('warn', 'a desktop for root')
+
+
+def pin_steps(conn, body: dict) -> dict:
+    """changes.PREPARE hook: pin bare desktop-profile names to name@version when a plan is checked or saved."""
+    for t in body.get('tasks') or []:
+        if not isinstance(t, dict) or t.get('type') != 'desktop-profile' or not isinstance(t.get('params'), dict):
+            continue
+        ref = str(t['params'].get('profile') or '').strip()
+        if not ref or '@' in ref:
+            continue
+        try:
+            prof = desktop.get(conn, ref)
+        except LookupError:
+            continue
+        ver = int(prof.get('version') or 1)
+        t['params']['profile'] = f'{prof["name"]}@{ver}'
+    return body
 
 
 def _check_dux(conn, c, h, p, say):
@@ -167,9 +200,10 @@ changes.register('dux-install', {'group': 'Desktop', 'label': 'Install Dux', 'fi
     _ansible('t_dux_install', ('user', 'compositor', 'terminal', 'version', 'installer_sha')))
 
 changes.register('desktop-profile', {'group': 'Desktop', 'label': 'Write a desktop profile', 'fields': [
-    F('profile', 'name', 'Profile', required=True), F('user', 'user', 'For this user', required=True), F('compositor', 'choice', 'Compositor', options=list(desktop.COMPOSITORS), required=True)],
+    F('profile', 'desktop-profile', 'Profile', required=True), F('user', 'user', 'For this user', required=True), F('compositor', 'choice', 'Compositor', options=list(desktop.COMPOSITORS), required=True)],
     'help': 'Keys, window rules and displays from a profile kept on the server, as a file of its own that the user\'s configuration includes.'},
     ('profile', 'user', 'compositor'), lambda p: f'Desktop profile {p["profile"]} for {p["user"]} ({p["compositor"]})', _check_profile,
     _ansible('t_desktop_profile', ('profile', 'user', 'compositor'), with_conn=True), args_of=_profile_args)
 
+changes.PREPARE.append(pin_steps)
 changes.EXTRA_BASH.append(bash())

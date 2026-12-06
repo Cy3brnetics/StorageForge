@@ -49,6 +49,7 @@ READ = {
     'replication': {'roles': ['REPLICATION_TASK_READ'], 'what': 'replication tasks and their last run'},
     'shares': {'roles': ['SHARING_SMB_READ', 'SHARING_NFS_READ'], 'what': 'SMB and NFS shares'},
     'apps': {'roles': ['APPS_READ'], 'what': 'apps and their containers'},
+    'vms': {'roles': ['VM_READ'], 'what': 'virtual machines'},
 }
 # roles that give control of the appliance itself, its accounts, keys, privileges or system: never needed
 ADMIN = re.compile(r'FULL_ADMIN|ACCOUNT_WRITE|API_KEY_WRITE|PRIVILEGE_WRITE|AUTH_SESSIONS_WRITE|SSH_WRITE|SYSTEM_[A-Z_]+_WRITE|DIRECTORY_SERVICE_WRITE|KMIP_WRITE|SUPPORT_WRITE')
@@ -242,6 +243,41 @@ def parse_apps(text: str) -> dict:
     return {'apps': out, 'unreadable': bad}
 
 
+def parse_vms(text: str) -> dict:
+    """VMs from vm.query: id, name, state, vcpus, memory_mib, autostart, and whether a StorageForge seed device is attached."""
+    from . import digits, hostdoc
+    try:
+        doc = hostdoc.load_json(text)
+    except (hostdoc.Refused, ValueError, TypeError):
+        return {'vms': [], 'unreadable': True}
+    if not isinstance(doc, list):
+        return {'vms': [], 'unreadable': True}
+    out = []
+    for x in doc:
+        if not isinstance(x, dict):
+            continue
+        vm_id = digits.number(x.get('id'), digits.COUNT)
+        name = _s(x.get('name'), 128)
+        if vm_id is None or not name:
+            continue
+        status = x.get('status') if isinstance(x.get('status'), dict) else {}
+        state = _s(status.get('state'), 20)
+        vcpus = digits.number(x.get('vcpus'), digits.COUNT)
+        cores = digits.number(x.get('cores'), digits.COUNT)
+        threads = digits.number(x.get('threads'), digits.COUNT)
+        total_vcpus = vcpus * (cores or 1) * (threads or 1) if vcpus is not None else None
+        memory_mib = digits.number(x.get('memory'), digits.SIZE)
+        devices = x.get('devices') if isinstance(x.get('devices'), list) else []
+        seeded = any(
+            isinstance(d, dict) and isinstance(d.get('attributes'), dict)
+            and str(d['attributes'].get('path') or '').endswith((f'/sf-{name}-seed.iso', f'/sf-{name}-seed.img'))
+            for d in devices[:64]
+        )
+        out.append({'id': vm_id, 'name': name, 'state': state, 'vcpus': total_vcpus, 'memory_mib': memory_mib,
+                    'autostart': _b(x.get('autostart')), 'seeded': seeded})
+    return {'vms': out, 'unreadable': False}
+
+
 def parse_alerts(text: str) -> dict:
     items, bad = _list(text)
     out = []
@@ -303,7 +339,8 @@ CALLS = (('pools', 'pool.query', parse_pools, 'pool', 'pools', 'name'),
          ('snapshots', 'pool.snapshot.query', parse_snapshots, 'snapshot', 'snapshots', 'name'),
          ('snapshot-tasks', 'pool.snapshottask.query', parse_snapshot_tasks, 'snapshot-task', 'tasks', 'id'),
          ('replication', 'replication.query', parse_replications, 'replication', 'replications', 'id'),
-         ('apps', 'app.query', parse_apps, 'app', 'apps', 'name'))
+         ('apps', 'app.query', parse_apps, 'app', 'apps', 'name'),
+         ('vms', 'vm.query', parse_vms, 'vm', 'vms', 'name'))
 
 
 def read(client, row: dict, rb: dict) -> tuple[list, list]:
@@ -369,8 +406,13 @@ def compare(conn, row: dict, objects: list[dict]) -> dict:
 
 
 def workloads(conn, row: dict, objects: list[dict]) -> list[dict]:
-    return [{'host': row.get('host'), 'runtime': 'truenas-app', 'kind': 'app', 'name': o['ref'], 'state': (o.get('state') or '').lower() or None,
-             'stack': f'ix-{o["ref"]}', 'api': {'version': o.get('version'), 'upgrade_available': o.get('upgrade_available')}} for o in objects if o['kind'] == 'app']
+    out = [{'host': row.get('host'), 'runtime': 'truenas-app', 'kind': 'app', 'name': o['ref'], 'state': (o.get('state') or '').lower() or None,
+            'stack': f'ix-{o["ref"]}', 'api': {'version': o.get('version'), 'upgrade_available': o.get('upgrade_available')}} for o in objects if o['kind'] == 'app']
+    for o in objects:
+        if o['kind'] == 'vm':
+            out.append({'host': row.get('host'), 'runtime': 'truenas-vm', 'kind': 'vm', 'name': o['ref'], 'state': (o.get('state') or '').lower() or None,
+                        'vcpus': o.get('vcpus'), 'memory_mib': o.get('memory_mib'), 'api': {'id': o.get('id'), 'seeded': o.get('seeded')}})
+    return out
 
 
 def map_nodes(conn, row: dict, objects: list[dict], hosts: dict, layers) -> list[dict]:

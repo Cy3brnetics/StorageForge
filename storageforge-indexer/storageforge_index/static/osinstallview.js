@@ -104,7 +104,7 @@ function os2Body() {          // the form as the server takes it
   if (body.image === 'custom') Object.assign(body, { image_url: v('#os2-url'), image_sha: v('#os2-sha') });
   const desk = {};
   if ($('#os2-dux').checked) Object.assign(desk, { dux: true, compositor: v('#os2-compositor'), terminal: v('#os2-terminal'), version: v('#os2-duxver'), installer_sha: v('#os2-duxsha') });
-  if (v('#os2-profile')) Object.assign(desk, { profile: v('#os2-profile'), profile_compositor: v('#os2-profcomp') });
+  if (!$('#os2-profile')?.disabled && v('#os2-profile')) Object.assign(desk, { profile: v('#os2-profile'), profile_compositor: v('#os2-profcomp') });
   if (Object.keys(desk).length) body.desktop = desk;
   return body;
 }
@@ -147,6 +147,14 @@ function os2Render() {
   const picked = $('#host')?.value;
   if (picked && d.hosts.some((h) => h.host === picked)) host.value = picked;
   host.addEventListener('change', () => os2HostPart());
+  const ciFieldIn = sfNode('input', { id: 'os2-cloudinit', type: 'hidden' });
+  const ciValsIn = sfNode('input', { id: 'os2-civals', type: 'hidden' });
+  const ciNode = typeof ciStepPanel === 'function'
+    ? sfNode('div', { id: 'os2-cipanel', class: 'stack' }, ciFieldIn, ciValsIn,
+      ciStepPanel({ controls: { cloudinit: ciFieldIn, cloudinit_values: ciValsIn }, read: () => os2Body() }, { type: 'os-install', host: host.value }).node)
+    : sfNode('div', { id: 'os2-cipanel', class: 'stack' },
+      os2Field('Cloud-init template (optional)', os2Select('os2-cloudinit', [['', 'Login account only'], ...((OS2.templates || []).filter((t) => !t.builtin).map((t) => [t.name, t.name]))]), 'Applied on first boot via NoCloud seed.'),
+      os2Field('Cloud-init template parameters (optional)', os2Input('os2-civals', { placeholder: 'name=value&…' })));
   const form = sfNode('form', { id: 'os2-form', class: 'stack', autocomplete: 'off' },
     os2Field('Host', host),
     sfNode('div', { id: 'os2-facts', class: 'stack' }),
@@ -164,8 +172,7 @@ function os2Render() {
     os2Field('SSH host keys', choice('os2-hostkeys', 'host_keys')),
     os2Field('Network', choice('os2-network', 'network')),
     os2Field('Data filesystems of this system', choice('os2-carry', 'carry')),
-    os2Field('Cloud-init template (optional)', os2Select('os2-cloudinit', [['', 'Login account only'], ...((OS2.templates || []).map((t) => [t.name, t.name]))]), 'Applied on first boot via NoCloud seed.'),
-    os2Field('Cloud-init template parameters (optional)', os2Input('os2-civals', { placeholder: 'key=value, ...' })),
+    ciNode,
     os2Field('Scratch folder for image download (optional)', os2Input('os2-scratch', { placeholder: '/var/tmp (empty: automatic)' })),
     os2Field('After it is installed', os2Select('os2-start', [['no', 'Leave it installed: start it from here later'], ['once', 'Start it once, at the next restart'], ['restart', 'Start it once, and restart the machine a minute after']])),
     sfNode('h4', {}, 'A desktop on it'),
@@ -181,11 +188,27 @@ function os2Render() {
     await withBusy(make, () => os2Stage(os2Body()));
   });
   box.replaceChildren(form);
-  $('#os2-compositor').addEventListener('change', (ev) => {
-    if (d.desktop.profile_compositors.includes(ev.target.value)) $('#os2-profcomp').value = ev.target.value;
-    else if ($('#os2-dux').checked) $('#os2-profile').value = '';
-  });
-  showImage(); os2ProfileOptions(); os2HostPart();
+  const syncDesktop = () => {
+    const on = $('#os2-dux').checked, comp = $('#os2-compositor').value;
+    const prof = $('#os2-profile'), profcomp = $('#os2-profcomp');
+    if (on) {
+      if (d.desktop.profile_compositors.includes(comp)) {
+        prof.disabled = false;
+        profcomp.value = comp;
+        profcomp.disabled = true;
+      } else {
+        prof.value = '';
+        prof.disabled = true;
+        profcomp.disabled = true;
+      }
+    } else {
+      prof.disabled = false;
+      profcomp.disabled = false;
+    }
+  };
+  dux.addEventListener('change', syncDesktop);
+  $('#os2-compositor').addEventListener('change', syncDesktop);
+  showImage(); os2ProfileOptions(); os2HostPart(); syncDesktop();
 }
 
 async function loadOsInstall() {

@@ -5,9 +5,9 @@
    spec (GET /api/changes/types) through stepFields, the same code the Changes forms use. Loaded after workloads.js, stepfields.js. */
 
 // the kinds that create something, by the runtime that holds what they make
-const WW_KINDS = { docker: ['container', 'stack'], podman: ['container', 'stack'], libvirt: ['vm-create', 'vm-iso', 'vm'], incus: ['incus'], lxc: ['lxc'], proxmox: ['pve-vm', 'pve-ct'], xen: ['xo-vm'] };
+const WW_KINDS = { docker: ['container', 'stack'], podman: ['container', 'stack'], libvirt: ['vm-create', 'vm-iso', 'vm'], incus: ['incus'], lxc: ['lxc'], proxmox: ['pve-vm', 'pve-ct'], xen: ['xo-vm'], truenas: ['truenas-seed'] };
 const WW_WHERE = ['storage', 'pool', 'template', 'iso'];
-const WW_WHERE_OF = { 'pve-vm': ['source', 'iso', 'image'] };      // what a VM is made from belongs with where its disk goes
+const WW_WHERE_OF = { 'pve-vm': ['source', 'iso', 'image'], 'truenas-seed': ['dataset'] };      // what a VM is made from belongs with where its disk goes
 const WW_GROUPS = [
   ['Resources', ['cores', 'vcpus', 'memory_mb', 'ram_mb', 'disk_gb', 'disk']],
   ['Network', ['bridge', 'network', 'ip', 'gateway', 'publish']],
@@ -25,18 +25,30 @@ function wwName(title, n = 1) {
 }
 const wwPlanHref = (id) => `/${sfFormatHash(['topo', 'changes'], { plan: id })}`;
 
+const wwTruenasMaker = (where) => ((WL.listing && WL.listing.truenas_makers) || []).find((m) => m.host === where);
+
 /* The create steps a host can take. A Proxmox VE node gets the Proxmox ones, and containers and stacks when it runs Docker or Podman, but not the generic
    VM, LXC and Incus steps (they refuse a node); no other host gets the Proxmox ones. A runtime is offered when the scan found it, and Docker and Podman
    always elsewhere (the step installs nothing: runtime-install does that). */
 function wwKinds(types, host, runtime) {
   if (runtime === 'xen') return (WW_KINDS.xen || []).filter((k) => types[k]).map((kind) => ({ kind, runtime, spec: types[kind], note: '' }));      // a Xen Orchestra connection (api:NAME), not a host
+  if (runtime === 'truenas') {
+    const m = host && wwTruenasMaker(host.name);
+    return (WW_KINDS.truenas || []).filter((k) => types[k]).map((kind) => ({ kind, runtime, spec: types[kind], note: (m && m.why) || '' }));
+  }
   const have = (host && host.runtimes) || [];
-  let rts = host && host.proxmox ? ['proxmox', ...['docker', 'podman'].filter((r) => have.includes(r))] : ['docker', 'podman', ...((host && host.runtimes) || []).filter((r) => !['docker', 'podman', 'proxmox'].includes(r))];
+  const tn = host && wwTruenasMaker(host.name);
+  let rts = host && host.proxmox ? ['proxmox', ...['docker', 'podman'].filter((r) => have.includes(r))]
+    : ['docker', 'podman', ...((host && host.runtimes) || []).filter((r) => !['docker', 'podman', 'proxmox'].includes(r)), ...(tn ? ['truenas'] : [])];
   if (runtime) rts = rts.filter((r) => r === runtime);
   const out = [];
   for (const r of rts) {
     for (const kind of WW_KINDS[r] || []) {
       if (!types[kind]) continue;
+      if (r === 'truenas') {
+        out.push({ kind, runtime: r, spec: types[kind], note: (tn && tn.why) || '' });
+        continue;
+      }
       const found = r === 'docker' || r === 'podman' ? ((host && host.runtimes) || []).includes(r) : true;
       out.push({ kind, runtime: r, spec: types[kind], note: found ? '' : `${r} was not found on this host by its last scan; this step installs nothing` });
     }
@@ -50,6 +62,16 @@ function wwChoices(entry, host, where = '') {
     const maker = ((WL.listing && WL.listing.makers) || []).find((m) => m.host === where);
     const pools = ((maker && maker.pools) || []).map((p) => ({ value: p.id, label: p.name }));
     return pools.length ? { pool: pools } : {};
+  }
+  if (entry.runtime === 'truenas') {
+    const maker = wwTruenasMaker(where);
+    if (!maker) return {};
+    const out = {};
+    const vms = (maker.vms || []).map((v) => ({ value: v.name, label: `${v.name} (stopped)` }));
+    if (vms.length) { vms.free = 'Another VM name…'; out.name = vms; }
+    const ds = (maker.datasets || []).map((d) => ({ value: d, label: d }));
+    if (ds.length) { ds.free = 'Another dataset…'; out.dataset = ds; }
+    return out;
   }
   const node = entry.runtime === 'proxmox' && host && host.proxmox_node;
   if (!node) return {};
