@@ -115,7 +115,13 @@ function renderDocker() {
           text('p', `No container uses these. Remove one with ${eng} volume rm <name> on the host once you are sure (or ${eng} volume prune).`, 'muted small'),
           el('ul', { class: 'dklist' }, ...h.unused_volumes.sort((a, b) => (b.size || 0) - (a.size || 0)).map((v) =>
             el('li', {}, el('span', { class: 'mono small' }, `${v.name}${v.size ? ` · ${fmtBytes(v.size)}` : ''}${v.project ? ` · from ${v.project}` : ''}`))))) : '';
-        return el('section', { class: 'stack dkhost' }, head, ...stacks, unused);
+        const nets = (h.networks && h.networks.length) ? el('details', { class: 'card' },
+          el('summary', {}, `${h.networks.length} network${h.networks.length === 1 ? '' : 's'}`),
+          el('ul', { class: 'dklist' }, ...h.networks.map((n) =>
+            el('li', {}, el('span', {}, el('b', { class: 'mono' }, n.name),
+              text('span', `${n.driver ? ` · ${n.driver}` : ''}${n.subnets && n.subnets.length ? ` · ${n.subnets.join(', ')}` : ''}`, 'muted'),
+              n.internal ? text('span', ' internal', 'chip') : ''))))) : '';
+        return el('section', { class: 'stack dkhost' }, head, ...stacks, nets, unused);
       }));
     }
     listBox.replaceChildren(...kids);
@@ -125,7 +131,8 @@ function renderDocker() {
   box.replaceChildren(kpis, bar, who, listBox);
 }
 function whoUses() {
-  const host = el('select', { 'aria-label': 'Host' }, ...DK.hosts.map((h) => new Option(h.host, h.host)));
+  const hostNames = [...new Set(DK.hosts.map((h) => h.host))];
+  const host = el('select', { 'aria-label': 'Host' }, ...hostNames.map((n) => new Option(n, n)));
   if (S.host) host.value = S.host;
   const path = el('input', { type: 'text', class: 'mono', placeholder: '/mnt/data01/media', 'aria-label': 'Folder' });
   const out = el('ul', { class: 'dklist' });

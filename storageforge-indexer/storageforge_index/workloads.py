@@ -46,7 +46,7 @@ def container_findings(c: dict) -> list[str]:
     return out
 
 
-def _container(host, runtime, c, mounts, volumes, stack=None, user=None) -> dict:
+def _container(host, runtime, c, mounts, volumes, stack=None, user=None, host_networks=None) -> dict:
     vols = {v['name']: v for v in volumes}
     ms = []
     for m in c.get('mounts') or []:
@@ -54,8 +54,20 @@ def _container(host, runtime, c, mounts, volumes, stack=None, user=None) -> dict
         ms.append({'kind': m.get('type'), 'source': src, 'dest': m.get('dest'), 'rw': m.get('rw'), 'volume': m.get('name'), 'on': sits_on(mounts, src)})
     image = c.get('image') or ''
     panel = next((name for name, rx in PANELS if re.search(rx, image, re.I)), None)
+    net_info = {n['name']: n for n in (host_networks or []) if isinstance(n, dict) and n.get('name')}
+    raw_nets = c.get('networks') or []
+    nets = []
+    for n in raw_nets:
+        if isinstance(n, dict) and n.get('name') in net_info:
+            info = net_info[n['name']]
+            nets.append({**n, 'driver': info.get('driver'), 'internal': bool(info.get('internal'))})
+        else:
+            nets.append(n)
+    ports = c.get('ports') or []
+    internal_only = (bool(nets) and c.get('network_mode') != 'host' and not ports
+                     and all(isinstance(n, dict) and n.get('internal') is True for n in nets))
     return {'host': host, 'runtime': runtime, 'kind': 'container', 'name': c.get('name'), 'state': c.get('state'), 'image': image, 'digests': c.get('digests') or [], 'stack': stack, 'user': user,
-            'mounts': ms, 'ports': c.get('ports') or [], 'networks': c.get('networks') or [], 'health': c.get('health'), 'panel': panel, 'detail': bool(c.get('detail')),
+            'mounts': ms, 'ports': ports, 'networks': nets, 'internal_only': internal_only, 'health': c.get('health'), 'panel': panel, 'detail': bool(c.get('detail')),
             'security': {k: c.get(k) for k in ('privileged', 'cap_add', 'cap_drop', 'security_opt', 'readonly_root', 'apparmor', 'selinux', 'network_mode')} if c.get('detail') else None,
             'labels': c.get('labels') or {}, 'restart': c.get('restart'), 'findings': container_findings(c)}
 
@@ -105,12 +117,14 @@ def from_infra(host: str, m: dict, mounts: list) -> list[dict]:
 RUNTIME_TOOLS = (('docker', 'docker'), ('podman', 'podman'), ('virsh', 'libvirt'), ('incus', 'incus'), ('lxc-ls', 'lxc'), ('qm', 'proxmox'), ('pct', 'proxmox'))
 
 
-def runtimes_of(reading: dict | None, view: dict | None) -> list[str]:
-    """What a host can run, from the tools its infra reading found and the container engine the last container read used."""
+def runtimes_of(reading: dict | None, view: dict | list[dict] | None) -> list[str]:
+    """What a host can run, from the tools its infra reading found and the container engines the last container read used."""
     tools = set((reading or {}).get('tools') or [])
     out = [rt for tool, rt in RUNTIME_TOOLS if tool in tools]
-    if (view or {}).get('engine'):
-        out.append(view['engine'])
+    views = view if isinstance(view, list) else ([view] if view else [])
+    for v in views:
+        if (v or {}).get('engine'):
+            out.append(v['engine'])
     return list(dict.fromkeys(out))
 
 
@@ -121,24 +135,32 @@ def listing(conn: Conn, host: str | None = None) -> dict:
     names = [r[0] for r in conn.all('SELECT hostname FROM hosts ORDER BY hostname')]
     if host:
         names = [n for n in names if n.lower() == host.lower() or n.split('.')[0].lower() == host.lower()]
-    views = {h['host']: h for h in docker.listing(conn)}
+    views_by_host: dict[str, list[dict]] = {}
+    for h in docker.listing(conn):
+        views_by_host.setdefault(h['host'], []).append(h)
     managers = apiviews.managed_by_host(conn, names[0] if len(names) == 1 else None) if names else {}
     out, hosts = [], []
     for name in names:
         mounts = _mounts_of(conn, name)
-        view = views.get(name)
-        if view:
-            for s in view['stacks']:
+        host_views = views_by_host.get(name) or []
+        view = host_views[0] if host_views else None
+        for v in host_views:
+            for s in v['stacks']:
                 for c in s['containers']:
-                    out.append(_container(name, view['engine'] or 'docker', c, mounts, view['volumes'], stack=s.get('project')))
+                    out.append(_container(name, v['engine'] or 'docker', c, mounts, v['volumes'], stack=s.get('project'), host_networks=v.get('networks')))
         m = inframeasure.reading(conn, name)
         if m:
             out += from_infra(name, m, mounts)
         quadlet_infra = wlread.with_quadlets(out, name, (m or {}).get('quadlets') or [])      # .volume, .network, .image and .build: on the host, read-only
         wlmanaged.annotate(out, name, m, managers.get(name.lower()))
         proxmox = pvenode.is_proxmox_host(conn, name, m or {})
-        hosts.append({'host': name, 'engine': (view or {}).get('engine'), 'engine_settings': (view or {}).get('engine_settings'), 'containers_read_at': (view or {}).get('updated_at'), 'measured_at': (m or {}).get('measured_at'), 'measure_stale': (m or {}).get('stale'),
-                      'proxmox': proxmox, 'runtimes': runtimes_of(m, view), 'quadlet_infra': quadlet_infra,
+        engines = [{'engine': v['engine'], 'access': v['access'], 'root_dir': v['root_dir'], 'engine_settings': v['engine_settings'],
+                    'networks': v.get('networks') or [], 'containers': v['containers'], 'running': v['running'], 'updated_at': v['updated_at']}
+                   for v in host_views if v.get('engine')]
+        hosts.append({'host': name, 'engine': (view or {}).get('engine'), 'engine_settings': (view or {}).get('engine_settings'),
+                      'engines': engines, 'networks': (view or {}).get('networks') or [],
+                      'containers_read_at': (view or {}).get('updated_at'), 'measured_at': (m or {}).get('measured_at'), 'measure_stale': (m or {}).get('stale'),
+                      'proxmox': proxmox, 'runtimes': runtimes_of(m, host_views), 'quadlet_infra': quadlet_infra,
                       'proxmox_node': (m or {}).get('proxmox_node') if proxmox else None})
     from . import wlcapture
     wlcapture.annotate(conn, out)          # adopted workloads, with their drift against the capture
