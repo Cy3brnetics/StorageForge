@@ -446,5 +446,37 @@ class ShareWizardOptionsAndFieldKinds(Fleet):
         self.assertTrue(any(x['level'] == 'warn' and 'missing-pc-secret' in x['text'] for x in r['items']), r['items'])
 
 
+class TopologyProtosAndCliHelp(Fleet):
+    def test_topology_export_protos_are_all_deployable_and_aliases_work(self):
+        import re as _re
+        topo = (Path(shares.__file__).resolve().parent / 'static' / 'topology.js').read_text()
+        m = _re.search(r"const EXPORT_PROTOS = \[(.*?)\];", topo)
+        self.assertIsNotNone(m)
+        protos = _re.findall(r"'([^']+)'", m.group(1))
+        self.assertGreaterEqual(len(protos), 10)
+        for p in protos:
+            self.assertTrue(shares.deployable({'protocol': p}), f'{p} in EXPORT_PROTOS is not deployable')
+        # Legacy aliases still resolve
+        self.assertEqual(shares.proto({'protocol': 'GlusterFS'}), 'GLUSTER')
+        self.assertEqual(shares.proto({'protocol': 'NVMe-oF'}), 'NVME')
+        # Unknown protocol in saved design is reported as not deployable rather than silently skipped
+        from storageforge_index import blueprint, graph
+        bp = blueprint.from_index(self.conn, 'nas')
+        bp['exports'] = [{'protocol': 'BOGUSPROTO', 'name': 'x', 'path': '/mnt/pool/photos', 'designed': True}]
+        graph.store_blueprint(self.conn, bp)
+        c = shares.check(self.conn, 'nas')
+        self.assertTrue(any('not deployable' in x['text'] for x in c['items']), c['items'])
+
+    def test_cli_help_and_framing_no_longer_nfs_smb_only(self):
+        from storageforge_index import cli
+        p = cli.build_parser()
+        # Capture top-level help text containing the shares subcommand summary
+        help_text = p.format_help()
+        shares_line = next((ln for ln in help_text.splitlines() if ln.strip().startswith('shares ')), '')
+        self.assertTrue(shares_line, help_text)
+        self.assertNotIn('NFS/SMB', shares_line)
+        self.assertNotIn('NFS or SMB', shares.designed_hosts.__doc__ or '')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -197,9 +197,16 @@ def client_options(m: dict, drv=None) -> tuple[str, bool]:
     return opts, m.get('automount') is not False
 
 
+_PROTO_ALIASES = {'GLUSTERFS': 'GLUSTER', 'NVME-OF': 'NVME'}
+
+
 def proto(e: dict) -> str:
     p = str(e.get('protocol') or e.get('proto') or '').upper()
-    return 'SMB' if p.startswith(('SMB', 'CIFS')) else 'NFS' if p.startswith('NFS') else p
+    if p.startswith(('SMB', 'CIFS')):
+        return 'SMB'
+    if p.startswith('NFS'):
+        return 'NFS'
+    return _PROTO_ALIASES.get(p, p)
 
 
 def protocols() -> tuple[str, ...]:
@@ -327,12 +334,18 @@ def id_check(conn: Conn, srv: dict, e: dict, clients: list[dict]) -> list[tuple[
 
 
 def check(conn: Conn, host: str) -> dict:
+    from .graph import stored_blueprint
     hs = hosts(conn)
     srv = find_host(hs, host)
     if not srv:
         raise LookupError(f'{host} has not been scanned')
     exports = design_exports(conn, srv['name'])
     items = check_exports(conn, hs, srv, exports)
+    bp = stored_blueprint(conn, srv['name']) or {}
+    for raw in bp.get('exports') or []:
+        if is_designed(raw) and not deployable(raw):
+            items.append({'export': -1, 'level': 'warn',
+                          'text': f'{raw.get("protocol") or raw.get("proto") or "unknown"} {raw.get("name") or raw.get("path") or ""}: protocol is not deployable'})
     return {'host': srv['name'], 'address': srv['ssh_host'], 'exports': exports, 'items': items,
             'crit': sum(1 for x in items if x['level'] == 'crit'), 'warn': sum(1 for x in items if x['level'] == 'warn')}
 
@@ -910,7 +923,7 @@ def design_hash(conn: Conn, host: str) -> str | None:
 
 
 def designed_hosts(conn: Conn) -> list[str]:
-    """The scanned hosts with NFS or SMB shares in their saved design: what can be deployed, whichever view is open."""
+    """The scanned hosts with shares (NFS, SMB and the driver protocols) in their saved design: what can be deployed, whichever view is open."""
     scanned = hosts(conn)
     out = []
     for host, body in conn.all('SELECT hostname, body_json FROM host_storage_designs'):

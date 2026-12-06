@@ -81,7 +81,7 @@ GET  /api/folders/cold?host=&years=&min_size=   folders whose newest file is old
 GET  /api/git?host=                  git repositories found by scans, with their copies and archive state
 GET|PUT /api/git/ignore              path fragments hidden from the Git tab, for every host ("*") or one; "!x" shows x
 GET  /api/shares/protocols            the share protocols beyond NFS and SMB (SFTP, S3, ...) and the wizard's fields for each
-GET  /api/shares/check?host=         the NFS/SMB shares in a host's design, checked against the index
+GET  /api/shares/check?host=         the shares (NFS, SMB and the driver protocols) in a host's design, checked against the index
 GET  /api/shares/script?host=        the script that deploys them on the server and mounts them on clients
 POST /api/shares/validate  {"host", "export", "index"|"was", "takeover"}   check one share before saving it (folder, access, mount points)
 POST /api/shares  {"host", "export", "index"|"was"}   add the share to the host's design, or replace share #index or the share "was" {protocol, name, path}
