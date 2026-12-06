@@ -42,7 +42,8 @@ def register(web, ctx):
     def api_toolbox_catalog():
         off = toolbox.official(conn())
         return jsonify(entries=[toolbox.public(r) for r in toolbox.catalog(conn())], categories=list(toolbox.CATEGORIES), levels=list(toolbox.GUI_LEVELS),
-                       official={k: off.get(k) for k in ('state', 'why', 'serial', 'origin')}, signers=len(toolbox.signers(conn())),
+                       official={k: off.get(k) for k in ('state', 'why', 'serial', 'origin')} | {'has_release_key': bool(toolbox.release_signers())},
+                       signers=len(toolbox.signers(conn())),
                        may_write=('hosts.command' in current_user.permissions))
 
     @web.get('/api/toolbox/catalog/<tool>')
