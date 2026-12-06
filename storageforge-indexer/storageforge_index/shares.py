@@ -46,6 +46,7 @@ SMB_USER = re.compile(r'[@+&]{0,2}[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,63}')
 SMB_HOST = re.compile(r'[A-Za-z0-9.:/_-]{1,255}')
 SMB_MASK = re.compile(r'0?[0-7]{3,4}')
 SMB_ACCOUNT = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,31}')
+SMB_CRED_USER = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,63}')
 SMB_COMMENT = re.compile(r'[^\x00-\x1f\x7f%]{0,200}')
 SMB_VETO = re.compile(r'[^\x00-\x1f\x7f/%]{1,100}')
 SNAP_PREFIX = re.compile(r'[A-Za-z0-9_.-]{1,40}')
@@ -53,6 +54,41 @@ MOUNT_OPTS = re.compile(r'[A-Za-z0-9_=,.:/@+-]{0,400}')
 MANAGED_OPTS = ('credentials=', 'username=', 'password=', 'x-systemd.automount', 'x-systemd.idle-timeout=', '_netdev')
 SMB_ENCRYPT = ('', 'desired', 'required')
 SMB_SHADOW = {'zfs': '.zfs/snapshot', 'btrfs': '.snapshots'}
+SMB_MOUNT_FIELDS = [
+    netshares.Field('secret', 'secret', 'Vault secret',
+                    help='vault secret holding username=/password= lines, or just the password when Samba user is set'),
+    netshares.Field('user', 'text', 'Samba user', placeholder='alice',
+                    help='needed when the vault secret holds only the password'),
+]
+SMB_FIELDS = [
+    netshares.Field('comment', 'text', 'Comment', 'Shown to clients browsing the server.', placeholder='Family photos'),
+    netshares.Field('browseable', 'bool', 'Browseable', 'List this share when clients browse the server.', default=True),
+    netshares.Field('guest', 'bool', 'Allow guest access', 'Anyone who can reach this host can connect without a password.', default=False),
+    netshares.Field('write_list', 'text', 'Write list', 'Users or @groups allowed to write even on a read-only share.', placeholder='alice @admins'),
+    netshares.Field('read_list', 'text', 'Read list', 'Users or @groups restricted to read-only access.', placeholder='bob @viewers'),
+    netshares.Field('create_mask', 'text', 'File mode (create mask)', 'Octal permissions for new files.', placeholder='0664'),
+    netshares.Field('dir_mask', 'text', 'Folder mode (directory mask)', 'Octal permissions for new folders.', placeholder='0775'),
+    netshares.Field('force_user', 'text', 'Force user', 'Unix user that owns all operations on this share.', placeholder='media'),
+    netshares.Field('force_group', 'text', 'Force group', 'Unix group that owns all operations on this share.', placeholder='media'),
+    netshares.Field('inherit_perms', 'bool', 'Inherit permissions', 'New files inherit permissions from their parent folder.', default=False),
+    netshares.Field('inherit_acls', 'bool', 'Inherit ACLs', 'New files inherit POSIX ACLs from their parent folder.', default=False),
+    netshares.Field('hosts_deny', 'text', 'Hosts deny', 'Hosts or subnets denied access (space separated).', placeholder='192.168.1.50'),
+    netshares.Field('encrypt', 'choice', 'SMB encryption', 'Require or prefer SMB3 transport encryption.', options=SMB_ENCRYPT, default=''),
+    netshares.Field('max_connections', 'int', 'Max connections', 'Maximum simultaneous connections (1–65535).', options=(1, 65535), placeholder='0'),
+    netshares.Field('veto', 'text', 'Hidden file patterns (veto files)', 'Space-separated patterns hidden from clients.', placeholder='._* .DS_Store Thumbs.db'),
+    netshares.Field('shadow_copy', 'choice', 'Previous versions (snapshots)', 'Expose ZFS or Btrfs snapshots as Windows Previous Versions.', options=('', 'zfs', 'btrfs'), default=''),
+    netshares.Field('shadow_prefix', 'text', 'Snapshot prefix', 'Prefix used by snapshot tasks (default: daily).', placeholder='daily'),
+    netshares.Field('recycle', 'bool', 'Recycle bin (.recycle)', 'Move deleted files into .recycle instead of deleting them.', default=False),
+    netshares.Field('mac', 'bool', 'macOS support (VFS fruit)', 'Enable catia, fruit and streams_xattr VFS modules for macOS clients.', default=False),
+]
+
+
+def normalize_smb_mount(s: dict) -> dict:
+    """Validate and clean per-mount SMB credentials settings ({secret, user})."""
+    ms = netshares.clean(SMB_MOUNT_FIELDS, s or {})
+    if ms.get('user') and not SMB_CRED_USER.fullmatch(ms['user']):
+        raise ValueError(f'Samba user {ms["user"]!r} is not a valid username')
+    return ms
 
 
 def smb_lines(e: dict) -> list[str]:
@@ -105,7 +141,10 @@ def smb_lines(e: dict) -> list[str]:
         out.append(f'smb encrypt = {enc}')
     if s.get('max_connections'):
         out.append(f'max connections = {_whole(s["max_connections"], "max connections", 1, 65535)}')
-    veto = [x for x in (str(v).strip() for v in s.get('veto') or []) if x]
+    raw_veto = s.get('veto') or []
+    if isinstance(raw_veto, str):
+        raw_veto = raw_veto.split()
+    veto = [x for x in (str(v).strip() for v in raw_veto) if x]
     for x in veto:
         if not SMB_VETO.fullmatch(x):
             raise ValueError(f'hidden file pattern {x!r} cannot hold / or %')
@@ -158,9 +197,16 @@ def client_options(m: dict, drv=None) -> tuple[str, bool]:
     return opts, m.get('automount') is not False
 
 
+_PROTO_ALIASES = {'GLUSTERFS': 'GLUSTER', 'NVME-OF': 'NVME'}
+
+
 def proto(e: dict) -> str:
     p = str(e.get('protocol') or e.get('proto') or '').upper()
-    return 'SMB' if p.startswith(('SMB', 'CIFS')) else 'NFS' if p.startswith('NFS') else p
+    if p.startswith(('SMB', 'CIFS')):
+        return 'SMB'
+    if p.startswith('NFS'):
+        return 'NFS'
+    return _PROTO_ALIASES.get(p, p)
 
 
 def protocols() -> tuple[str, ...]:
@@ -288,12 +334,18 @@ def id_check(conn: Conn, srv: dict, e: dict, clients: list[dict]) -> list[tuple[
 
 
 def check(conn: Conn, host: str) -> dict:
+    from .graph import stored_blueprint
     hs = hosts(conn)
     srv = find_host(hs, host)
     if not srv:
         raise LookupError(f'{host} has not been scanned')
     exports = design_exports(conn, srv['name'])
     items = check_exports(conn, hs, srv, exports)
+    bp = stored_blueprint(conn, srv['name']) or {}
+    for raw in bp.get('exports') or []:
+        if is_designed(raw) and not deployable(raw):
+            items.append({'export': -1, 'level': 'warn',
+                          'text': f'{raw.get("protocol") or raw.get("proto") or "unknown"} {raw.get("name") or raw.get("path") or ""}: protocol is not deployable'})
     return {'host': srv['name'], 'address': srv['ssh_host'], 'exports': exports, 'items': items,
             'crit': sum(1 for x in items if x['level'] == 'crit'), 'warn': sum(1 for x in items if x['level'] == 'warn')}
 
@@ -365,6 +417,10 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 drv.check(conn, hs, srv, e, lambda level, text, i=i: say(i, level, text))
             except ValueError as exc:
                 say(i, 'crit', str(exc))
+            st = e.get('settings') or {}
+            for f in drv.fields:
+                if f.kind == 'secret' and st.get(f.name) and secretstore.held_as(conn, str(st[f.name])) != 'secret':
+                    say(i, 'warn', f'vault secret {st[f.name]!r} ({f.label}) is not in the vault yet')
         elif e['proto'] == 'NFS':
             if not e['clients']:
                 say(i, 'crit', 'NFS needs clients: a subnet like 10.42.0.0/24, or host names. "*" would export to everyone')
@@ -446,6 +502,17 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                     drv.check_mount(conn, srv, e, mt, ch, lambda level, text, i=i: say(i, level, text))
                 except ValueError as exc:
                     say(i, 'crit', f'{ch["name"]}:{target}: {exc}')
+                mst = mt.get('settings') or {}
+                for f in drv.mount_fields:
+                    if f.kind == 'secret' and mst.get(f.name) and secretstore.held_as(conn, str(mst[f.name])) != 'secret':
+                        say(i, 'warn', f'{where}: vault secret {mst[f.name]!r} ({f.label}) is not in the vault yet')
+            elif e['proto'] == 'SMB':
+                sec = (mt.get('settings') or {}).get('secret')
+                if sec:
+                    if secretstore.held_as(conn, sec) == 'secret':
+                        say(i, 'ok', f'{where} uses vault secret {sec}')
+                    else:
+                        say(i, 'crit', f'{where}: vault secret {sec!r} is not in the vault')
             if target in SYSTEM_DIRS:
                 say(i, 'crit', f'{where} is a system folder: mounting over it hides what the OS keeps there')
                 continue
@@ -510,6 +577,10 @@ def normalize_export(body: dict) -> dict:
         client_options(mt, drv)
         if drv:
             ms = drv.normalize_mount(m.get('settings') or {})
+            if ms:
+                mt['settings'] = ms
+        elif p == 'SMB':
+            ms = normalize_smb_mount(m.get('settings') or {})
             if ms:
                 mt['settings'] = ms
         mounts.append(mt)
@@ -700,11 +771,13 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
             v3 = e.get('nfs_version') == 3
             if v3 and 'vers=' not in extra:
                 extra = ','.join(x for x in ('vers=3', extra) if x)
+            smb_p = {k: (mt.get('settings') or {})[k] for k in ('secret', 'user') if (mt.get('settings') or {}).get(k)} if e['proto'] == 'SMB' else {}
             for k, v in (('C_HOST', host_slug(ch['name'] if ch else mt['host'])), ('C_TARGET', mt['path']),
                          ('C_PROTO', e['proto']), ('C_SOURCE', src), ('C_NAME', e['name'] or 'share'),
                          ('C_FS', drv.key.lower() if drv else 'nfs' if v3 else 'nfs4'), ('C_OPTS', extra), ('C_AUTO', '1' if auto else '0'),
                          ('C_SET', '1' if extra or not auto else '0'),
-                         ('C_PARAM', netshares.params_blob({**drv.client_params(e, mt, srv, hs), **kex_param(e, mt)}) if drv else '')):
+                         ('C_PARAM', netshares.params_blob({**drv.client_params(e, mt, srv, hs), **kex_param(e, mt)}) if drv
+                                     else netshares.params_blob(smb_p) if smb_p else '')):
                 c_arrays[k].append(v)
             lines.append(f'#       mounted on {mt["host"]}:{mt["path"]}')
     problems = [f'#   {x["level"].upper()}: {x["text"]}' for x in c['items'] if x['level'] in ('crit', 'warn')]
@@ -827,7 +900,7 @@ def share_secrets(conn: Conn, c: dict, hs: dict | None = None) -> dict[str, list
             if e['proto'] == 'SMB':
                 for mt in e['mounts']:
                     ch = find_host(hs, mt['host'])
-                    sec = (mt.get('params') or {}).get('secret') or (e.get('params') or {}).get('secret')
+                    sec = (mt.get('settings') or {}).get('secret') or (mt.get('params') or {}).get('secret') or (e.get('params') or {}).get('secret')
                     if ch and sec:
                         want(ch['name'], [sec], 'share-smb')
             continue
@@ -850,7 +923,7 @@ def design_hash(conn: Conn, host: str) -> str | None:
 
 
 def designed_hosts(conn: Conn) -> list[str]:
-    """The scanned hosts with NFS or SMB shares in their saved design: what can be deployed, whichever view is open."""
+    """The scanned hosts with shares (NFS, SMB and the driver protocols) in their saved design: what can be deployed, whichever view is open."""
     scanned = hosts(conn)
     out = []
     for host, body in conn.all('SELECT hostname, body_json FROM host_storage_designs'):
@@ -1149,26 +1222,27 @@ mount_share() { # a mount left from before its server was rebuilt answers "stale
 # before this script adds anything. So only errors the edit brought are its fault: the ones there before are reported, the
 # file is put back on new ones, and either way the reason findmnt gave is printed.
 @@FSTAB_ERRORS@@
-fstab_before() { FSTAB_PREV=$(mktemp); cp -a /etc/fstab "$FSTAB_PREV"; FSTAB_ERRS=$(fstab_errors); }
+fstab_before() { local fstab=${SF_FSTAB:-/etc/fstab}; FSTAB_PREV=$(mktemp); cp -a "$fstab" "$FSTAB_PREV"; FSTAB_ERRS=$([[ $fstab == /etc/fstab ]] && fstab_errors || true); }
 fstab_after() { # what was added, for the message
-  local now new old
+  local fstab=${SF_FSTAB:-/etc/fstab} now new old
+  if [[ $fstab != /etc/fstab ]]; then rm -f "$FSTAB_PREV"; return 0; fi
   now=$(fstab_errors)
   new=$(comm -13 <(printf '%s\n' "$FSTAB_ERRS") <(printf '%s\n' "$now") | sed '/^$/d')
   if [[ -n $new ]]; then
-    cat "$FSTAB_PREV" >/etc/fstab; durable /etc/fstab; rm -f "$FSTAB_PREV"
-    conflict "findmnt --verify rejects $1, so /etc/fstab was put back as it was:"
+    cat "$FSTAB_PREV" >"$fstab"; durable "$fstab"; rm -f "$FSTAB_PREV"
+    conflict "findmnt --verify rejects $1, so $fstab was put back as it was:"
     while IFS= read -r old; do info "$old"; done <<<"$new"
     return 1
   fi
   rm -f "$FSTAB_PREV"
   if [[ -n $FSTAB_ERRS ]]; then
-    info "findmnt --verify already complained about other lines of /etc/fstab (left alone):"
+    info "findmnt --verify already complained about other lines of $fstab (left alone):"
     while IFS= read -r old; do info "  $old"; done <<<"$FSTAB_ERRS"
   fi
   return 0
 }
 client_mount() { # index into C_*
-  local i=$1 t=${C_TARGET[$1]} line auto= extra=${C_OPTS[$1]:+,${C_OPTS[$1]}}
+  local i=$1 t=${C_TARGET[$1]} line auto= extra=${C_OPTS[$1]:+,${C_OPTS[$1]}} fstab=${SF_FSTAB:-/etc/fstab} cred_dir=${SF_SMB_CRED_DIR:-/etc/samba/credentials}
   [[ ${C_AUTO[$i]} == 1 ]] && auto=,x-systemd.automount
   section "mount ${C_SOURCE[$i]} at $t"
   if [[ ${C_PROTO[$i]} == NFS ]]; then
@@ -1179,43 +1253,59 @@ client_mount() { # index into C_*
   else
     need_cmd mount.cifs "SMB client" cifs-utils cifs-utils cifs-utils cifs-utils || return 0
     cifs_kernel || return 0
-    local cred=/etc/samba/credentials/$SERVER-${C_NAME[$i]} who=${SUDO_USER:-root} ssec=$(par secret "${C_PARAM[$i]}") suser=$(par user "${C_PARAM[$i]}")
-    if [[ -s $cred ]]; then ok "credentials $cred"
-    elif ((APPLY)) && [[ -n $ssec && -r /run/storageforge/secrets/$ssec ]]; then
-      mkdir -p /etc/samba/credentials; chmod 700 /etc/samba/credentials
-      if grep -q '^username=' "/run/storageforge/secrets/$ssec" && grep -q '^password=' "/run/storageforge/secrets/$ssec"; then
-        ( umask 077; cat "/run/storageforge/secrets/$ssec" >"$cred" ); doing "wrote $cred (0600) from vault secret $ssec"
-      elif [[ -n $suser ]]; then
-        ( umask 077; printf 'username=%s\npassword=%s\n' "$suser" "$(cat "/run/storageforge/secrets/$ssec")" >"$cred" ); doing "wrote $cred (0600) from vault secret $ssec"
-      else
-        conflict "vault secret $ssec needs username=/password= lines (or a share user param) for $cred"; return 0
-      fi
+    local cred=$cred_dir/$SERVER-${C_NAME[$i]} who=${SUDO_USER:-root} ssec=$(par secret "${C_PARAM[$i]}") suser=$(par user "${C_PARAM[$i]}")
+    if [[ -n $ssec ]]; then
+      # secret() reads /run/storageforge/secrets (or SF_SECRET_DIR for non-root tests)
+      local sfile; sfile=$(secret "$ssec")
+      if ((APPLY)) && [[ -n $sfile ]]; then
+        mkdir -p "$cred_dir"; chmod 700 "$cred_dir"
+        local tmp; tmp=$(umask 077; mktemp "$cred_dir/.sf-cred.XXXXXX")
+        if grep -q '^username=' "$sfile" && grep -q '^password=' "$sfile"; then
+          cat "$sfile" >"$tmp"
+        elif [[ -n $suser ]]; then
+          printf 'username=%s\npassword=%s\n' "$suser" "$(cat "$sfile")" >"$tmp"
+        else
+          rm -f "$tmp"
+          conflict "vault secret $ssec needs username=/password= lines (or a share user param) for $cred"; return 0
+        fi
+        if [[ -s $cred ]] && cmp -s "$tmp" "$cred"; then
+          rm -f "$tmp"; ok "credentials $cred"
+        else
+          mv -f "$tmp" "$cred"; chmod 600 "$cred"
+          doing "wrote $cred (0600) from vault secret $ssec"
+        fi
+      elif ((APPLY)); then
+        if [[ -s $cred ]]; then ok "credentials $cred"
+        else conflict "vault secret $ssec was not delivered for $cred"; return 0; fi
+      elif [[ -s $cred ]]; then ok "credentials $cred"
+      else missing "credentials $cred (will be written from vault secret $ssec on --apply)"; return 0; fi
+    elif [[ -s $cred ]]; then ok "credentials $cred"
     elif ((APPLY)) && [[ -t 0 ]]; then
       local u p; read -r -p "  Samba user for ${C_SOURCE[$i]}: " u; read -r -s -p "  password: " p; echo
-      mkdir -p /etc/samba/credentials; chmod 700 /etc/samba/credentials
+      mkdir -p "$cred_dir"; chmod 700 "$cred_dir"
       ( umask 077; printf 'username=%s\npassword=%s\n' "$u" "$p" >"$cred" ); unset p; doing "wrote $cred (0600)"
     else missing "credentials $cred (--apply asks for them, or attach a vault secret / write username=/password= lines, chmod 600)"; return 0; fi
     line="${C_SOURCE[$i]// /\\040} ${t// /\\040} cifs credentials=$cred,uid=$(id -u "$who"),gid=$(id -g "$who"),iocharset=utf8,_netdev,nofail$auto$extra 0 0"
   fi
   # rec: the line /etc/fstab holds for this share after the run, which later scans look for (drift)
-  local have rec=$line; have=$(awk -v t="${t// /\\040}" '!/^[[:space:]]*#/ && $2 == t' /etc/fstab)
+  local have rec=$line; have=$(awk -v t="${t// /\\040}" '!/^[[:space:]]*#/ && $2 == t' "$fstab")
   if [[ $have == "$line" ]]; then ok "fstab line"
   elif [[ -n $have && $(awk '{print $1, $3}' <<<"$have") == "$(awk '{print $1, $3}' <<<"$line")" ]]; then
     # a line this script wrote, for a share whose design sets options: the design decides. Otherwise it is left alone.
-    if [[ ${C_SET[$i]} == 1 ]] && grep -qxF "# storageforge share $SERVER:$t" /etc/fstab; then
+    if [[ ${C_SET[$i]} == 1 ]] && grep -qxF "# storageforge share $SERVER:$t" "$fstab"; then
       if ((APPLY)); then
-        backup /etc/fstab; fstab_before
-        MARK="# storageforge share $SERVER:$t" LINE=$line awk 'next_one { print ENVIRON["LINE"]; next_one = 0; next } $0 == ENVIRON["MARK"] { next_one = 1 } { print }' /etc/fstab >/etc/fstab.storageforge-new \
-          && cat /etc/fstab.storageforge-new >/etc/fstab && rm -f /etc/fstab.storageforge-new && durable /etc/fstab
+        backup "$fstab"; fstab_before
+        MARK="# storageforge share $SERVER:$t" LINE=$line awk 'next_one { print ENVIRON["LINE"]; next_one = 0; next } $0 == ENVIRON["MARK"] { next_one = 1 } { print }' "$fstab" >"$fstab.storageforge-new" \
+          && cat "$fstab.storageforge-new" >"$fstab" && rm -f "$fstab.storageforge-new" && durable "$fstab"
         fstab_after "the new options for $t" || return 1
-        reload_systemd; doing "new options in /etc/fstab: they apply the next time $t is mounted"
+        reload_systemd; doing "new options in $fstab: they apply the next time $t is mounted"
       else missing "fstab options differ: $line"; fi
     else ok "fstab line (its own options kept)"; rec=$have; fi
   elif [[ -n $have ]]; then conflict "fstab already has a different line for $t: $have"; rec=
   elif ((APPLY)); then
-    backup /etc/fstab; fstab_before; mkdir -p "$t"; printf '# storageforge share %s:%s\n%s\n' "$SERVER" "$t" "$line" >>/etc/fstab; durable /etc/fstab
+    backup "$fstab"; fstab_before; mkdir -p "$t"; printf '# storageforge share %s:%s\n%s\n' "$SERVER" "$t" "$line" >>"$fstab"; durable "$fstab"
     fstab_after "the line for $t" || return 1
-    doing "appended to /etc/fstab"
+    doing "appended to $fstab"
     reload_systemd
   else missing "fstab: $line"; fi
   if timeout -k 2 10 mountpoint -q "$t"; then ok "mounted"; elif ((APPLY)); then doing "mount $t"; mount_share "$t" && ok "mounted" || conflict "mount $t failed"
@@ -1224,6 +1314,7 @@ client_mount() { # index into C_*
   return 0
 }
 client_cleanup() { # StorageForge's fstab lines for this server that the design no longer has
+  local fstab=${SF_FSTAB:-/etc/fstab} cred_dir=${SF_SMB_CRED_DIR:-/etc/samba/credentials}
   local keep=" " i t line marker removed=0
   for i in "${!C_HOST[@]}"; do [[ ${C_HOST[$i]} == "$ME" ]] && keep+="${C_TARGET[$i]} "; done
   section "shares from $SERVER no longer in the design"
@@ -1231,21 +1322,45 @@ client_cleanup() { # StorageForge's fstab lines for this server that the design 
     t=${marker#"# storageforge share $SERVER:"}
     [[ $keep == *" $t "* ]] && continue
     removed=1
-    line=$(awk -v m="$marker" 'found { print; exit } $0 == m { found = 1 }' /etc/fstab)
+    line=$(awk -v m="$marker" 'found { print; exit } $0 == m { found = 1 }' "$fstab")
     if ((!APPLY)); then missing "would unmount $t and remove its fstab line: $line"; continue; fi
     if mountpoint -q "$t"; then
       systemctl stop "$(systemd-escape -p --suffix=automount "$t")" 2>/dev/null || true
       umount "$t" 2>/dev/null || { conflict "$t is in use: not removed (close what uses it, then deploy again)"; continue; }
     fi
     systemctl stop "$(systemd-escape -p --suffix=automount "$t")" 2>/dev/null || true
-    backup /etc/fstab
-    awk -v m="$marker" 'skip { skip = 0; next } $0 == m { skip = 1; next } { print }' /etc/fstab >/etc/fstab.storageforge-new \
-      && cat /etc/fstab.storageforge-new >/etc/fstab && rm -f /etc/fstab.storageforge-new && durable /etc/fstab
+    backup "$fstab"
+    awk -v m="$marker" 'skip { skip = 0; next } $0 == m { skip = 1; next } { print }' "$fstab" >"$fstab.storageforge-new" \
+      && cat "$fstab.storageforge-new" >"$fstab" && rm -f "$fstab.storageforge-new" && durable "$fstab"
     reload_systemd
-    if [[ $line =~ credentials=(/etc/samba/credentials/[^,[:space:]]+) ]]; then rm -f -- "${BASH_REMATCH[1]}"; fi
+    if [[ $line =~ credentials=([^,[:space:]]+) ]]; then
+      local cf=${BASH_REMATCH[1]} still=0 j
+      if [[ $cf == "$cred_dir/"* ]]; then
+        awk -v pat="credentials=$cf" '
+          /^[[:space:]]*#/ { next }
+          {
+            s = $0
+            while ((p = index(s, pat)) > 0) {
+              c = substr(s, p + length(pat), 1)
+              if (c == "" || c == "," || c == " " || c == "\t") { exit 0 }
+              s = substr(s, p + 1)
+            }
+          }
+          END { exit 1 }
+        ' "$fstab" && still=1
+        if ((!still)); then
+          for j in "${!C_HOST[@]}"; do
+            if [[ ${C_HOST[$j]} == "$ME" && ${C_PROTO[$j]} == SMB && "$cred_dir/$SERVER-${C_NAME[$j]}" == "$cf" ]]; then
+              still=1; break
+            fi
+          done
+        fi
+        ((still)) || rm -f -- "$cf"
+      fi
+    fi
     rmdir -- "$t" 2>/dev/null || true
-    doing "unmounted $t and removed its fstab line (backup: /etc/fstab.storageforge-$STAMP)"
-  done < <(grep -F "# storageforge share $SERVER:" /etc/fstab 2>/dev/null || true)
+    doing "unmounted $t and removed its fstab line (backup: $fstab.storageforge-$STAMP)"
+  done < <(grep -F "# storageforge share $SERVER:" "$fstab" 2>/dev/null || true)
   ((removed)) || ok "nothing to remove"
 }
 record_managed() { # what this run wrote, for drift checks in later scans

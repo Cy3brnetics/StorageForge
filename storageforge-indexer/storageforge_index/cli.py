@@ -2825,7 +2825,7 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument('--line', help='a monitoring-only host: the storageforge-agent-adopt line its setup printed when you ran it there by hand (- reads stdin)')
     ag.set_defaults(fn=cmd_agent)
 
-    sh = sub.add_parser('shares', help="deploy the NFS/SMB shares in a host's design")
+    sh = sub.add_parser('shares', help="deploy the shares (NFS, SMB and the driver protocols) in a host's design")
     shs = sh.add_subparsers(dest='shares_cmd', required=True)
     s1 = shs.add_parser('check'); s1.add_argument('host')
     s2 = shs.add_parser('script', help='write the deploy script (server + client mounts)')

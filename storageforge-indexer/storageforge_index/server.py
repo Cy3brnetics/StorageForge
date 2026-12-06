@@ -81,7 +81,7 @@ GET  /api/folders/cold?host=&years=&min_size=   folders whose newest file is old
 GET  /api/git?host=                  git repositories found by scans, with their copies and archive state
 GET|PUT /api/git/ignore              path fragments hidden from the Git tab, for every host ("*") or one; "!x" shows x
 GET  /api/shares/protocols            the share protocols beyond NFS and SMB (SFTP, S3, ...) and the wizard's fields for each
-GET  /api/shares/check?host=         the NFS/SMB shares in a host's design, checked against the index
+GET  /api/shares/check?host=         the shares (NFS, SMB and the driver protocols) in a host's design, checked against the index
 GET  /api/shares/script?host=        the script that deploys them on the server and mounts them on clients
 POST /api/shares/validate  {"host", "export", "index"|"was", "takeover"}   check one share before saving it (folder, access, mount points)
 POST /api/shares  {"host", "export", "index"|"was"}   add the share to the host's design, or replace share #index or the share "was" {protocol, name, path}
@@ -1923,9 +1923,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @web.get('/api/shares/protocols')
     @login_required
     def api_shares_protocols():
-        """The protocols a share can be deployed with beyond NFS and SMB, with the fields the wizard shows for each (netshares.py)."""
+        """The protocols a share can be deployed with beyond NFS and SMB, with the fields the wizard shows for each (netshares.py), plus SMB option fields."""
         shares.protocols()
-        return jsonify(protocols=[netshares.DRIVERS[k].public() for k in netshares.keys()])
+        return jsonify(
+            protocols=[netshares.DRIVERS[k].public() for k in netshares.keys()],
+            smb={'key': 'SMB', 'fields': [f.public() for f in shares.SMB_FIELDS], 'mount_fields': [f.public() for f in shares.SMB_MOUNT_FIELDS]},
+        )
 
     @web.get('/api/shares/check')
     @login_required

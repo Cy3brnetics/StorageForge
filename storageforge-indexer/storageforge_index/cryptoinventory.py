@@ -571,6 +571,13 @@ def _tls(conn, request_tls: dict | None) -> list[dict]:
     out += _tls_clients(conn)
     out.append(row('tls-certificates', 'TLS', 'Browser-facing certificates', 'ECDSA P-256 (self-signed at install) or your own certificate', 'classical-no-pq',
                    'No browser accepts a post-quantum certificate yet. The key exchange above is what protects recorded traffic.'))
+    out.append(row('tls-share-rclone', 'TLS', 'rclone serve / S3 / WebDAV share TLS',
+                   'Go crypto/tls (X25519MLKEM768 from Go 1.24+, draft X25519Kyber768Draft00 on Go 1.23, classical X25519 before Go 1.24)',
+                   'classical-no-pq',
+                   'Host-to-host TLS for rclone serve (webdav, s3, http), S3 and WebDAV shares. Both ends run the host\'s rclone binary: '
+                   'hybrid X25519MLKEM768 is negotiated by default only when both server and client rclone are built with Go 1.24 or later; '
+                   'older distribution packages negotiate classical X25519 (or draft X25519Kyber768Draft00 between two Go 1.23 builds). '
+                   'Check `rclone version` (`go/version`) on each host.'))
     return out
 
 
@@ -741,6 +748,12 @@ def _other(conn) -> list[dict]:
         row('uefi-secure-boot', 'OS install', 'UEFI Secure Boot (shim, dbx, SBAT, kernel)', 'Authenticode SHA-256 with X.509 RSA-2048 keys (firmware chain)', 'classical-no-pq',
             'UEFI Secure Boot verifies loaders and kernels against the firmware\'s classical RSA-2048/SHA-256 chain (db, dbx, SBAT and sbverify). '
             'UEFI has no post-quantum alternative; StorageForge only reads the firmware\'s chain and makes no Secure Boot keys.'),
+        row('nvme-auth-tls', 'Shares', 'NVMe over TCP authentication and TLS',
+            'DH-HMAC-CHAP (dhgroup null default: symmetric HMAC-SHA512; optional classical ffdhe2048–8192) and TLS 1.3 PSK via tlshd',
+            'classical-no-pq',
+            'DH-HMAC-CHAP defaults to dhgroup null (pure symmetric HMAC-SHA512 over the vault secret, delivered via 0600 file and nvme-cli --config, never argv). '
+            'Optional ffdhe groups are classical finite-field DH with no post-quantum option. NVMe/TCP TLS 1.3 uses a configured PSK imported from a 0600 file '
+            'via nvme tls-key --import --keyfile; a PSK-only handshake (psk_ke) with SHA-384 is symmetric, while psk_dhe_ke depends on tlshd\'s TLS library.'),
     ]
 
 
@@ -865,7 +878,7 @@ ACCOUNTED = {
                                      'rsa': 'toolbox-operator-signers', 'nist-curve': 'toolbox-operator-signers'},
     'storageforge_index/pqtls.py': {'x25519': 'tls-proxy', 'nist-curve': 'tls-proxy', 'dh': 'tls-proxy'},
     'storageforge_index/rclone.py': {'x25519': 'ssh-kex-rclone'},
-    'storageforge_index/share_rclone.py': {'x25519': 'ssh-kex-rclone'},
+    'storageforge_index/share_rclone.py': {'x25519': ('ssh-kex-rclone', 'tls-share-rclone')},
     'storageforge_index/steps_restoretest.py': {'x25519': 'ssh-kex-rclone'},    # the plan check of an rclone: repository
     'storageforge_index/remote.py': {'ecdsa': 'ssh-user-keys'},
     'storageforge_index/remotes.py': {'ed25519': ('ssh-user-keys', 'ssh-host-keys')},          # a remote node's tunnel login key, and the tunnel's host key
@@ -882,6 +895,7 @@ ACCOUNTED = {
     'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
     'storageforge_index/sfnetwork.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
     'storageforge_index/share_sftp.py': _SSH_KEYS,
+    'storageforge_index/share_nvme.py': {'dh': 'nvme-auth-tls'},
     'storageforge_index/sshca.py': {'ed25519': 'ssh-ca', 'ecdsa': 'ssh-ca', 'rsa': 'ssh-ca', 'nist-curve': 'ssh-ca'},
     'storageforge_index/sshcerts.py': {'ed25519': 'ssh-ca'},
     'storageforge_index/static/admin.html': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys'},

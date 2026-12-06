@@ -13,8 +13,8 @@ const TIERS = ['fast', 'mass', 'remote'];
 const SYNC_STATES = ['None', 'Active Sync', 'Rsync Scheduled', 'Lagging', 'Disconnected'];
 const SNAP_TOOLS = ['none', 'sanoid', 'zfs-auto-snapshot', 'snapper', 'btrbk', 'timeshift', 'lvm'];
 const BACKUP_ENC = ['none', 'restic AES-256', 'borg repokey', 'age X25519', 'ZFS native aes-256-gcm', 'PBS AES-256-GCM'];
-const EXPORT_PROTOS = ['NFSv4.2', 'NFSv3', 'SMB3', 'SFTP', 'S3', 'WebDAV', 'Rclone', 'virtiofs', 'GlusterFS', 'iSCSI', 'NVMe-oF', 'NBD'];
-const SHARE_PROTO_RE = /^(NFS|SMB|CIFS|SFTP|S3|WEBDAV|RCLONE|VIRTIOFS|GLUSTER|ISCSI|NVME|NBD)/i;
+const EXPORT_PROTOS = ['NFSv4.2', 'NFSv3', 'SMB3', 'SFTP', 'S3', 'WebDAV', 'Rclone', 'virtiofs', 'GLUSTER', 'iSCSI', 'NVME', 'NBD'];
+const SHARE_PROTO_RE = /^(NFS(v[0-9.]+)?|SMB[0-9.]*|CIFS|SFTP|S3|WEBDAV|RCLONE|VIRTIOFS|GLUSTER|ISCSI|NVME|NBD)$/i;
 const LINK_KINDS = ['symlink', 'bind', 'hardlink'];
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -715,7 +715,7 @@ function initCanvas() {
       tool('Auto-layout', autoLayout, 'Forget the saved positions and lay the tables out again'),
       tool('Collapse all', toggleAll, 'Collapse or expand every table', 'tcollapse'),
       tblBtn, tierSel,
-      tool('Shares', () => openSharesManager(), 'See, edit and remove the NFS and SMB shares on these hosts'),
+      tool('Shares', () => openSharesManager(), 'See, edit and remove the shares (NFS, SMB and the driver protocols) on these hosts'),
       tool('Partitions', () => { if (typeof openPartitionManager === 'function') openPartitionManager(S.host || null); }, 'Create, edit, format, wipe and delete partitions, drives and files'),
       el('span', { class: 'tsep' }), T.find, T.findN),
     el('details', { class: 'tlegend' }, el('summary', {}, 'Legend'),
@@ -1102,11 +1102,17 @@ function rulesEditor(doc, e, key) {   // NFS: one rule per client or subnet, eac
 function mountOnEditor(doc, e, key) {
   e.mounts = e.mounts || [];
   const others = [...T.docs.keys()].filter((h) => h !== doc.host);
+  const isSmb = /^(SMB|CIFS)/i.test(e.protocol || e.proto || '');
   const rows = e.mounts.map((m, j) => {
     const host = el('select', { onchange: () => { m.host = host.value; touched(doc, key); } }, new Option('client host…', ''), ...others.map((h) => new Option(h, h)));
     host.value = m.host || '';
     const path = entry(m.path, (v) => { m.path = v; touched(doc, key); }, { placeholder: '/mnt/' + (e.name || 'share').replace(/^.*\//, ''), class: 'mono' });
-    return el('div', { class: 'row' }, host, path, button('×', () => { e.mounts.splice(j, 1); touched(doc, key); }, 'btn ghost sm'));
+    const row = el('div', { class: 'row' }, host, path, button('×', () => { e.mounts.splice(j, 1); touched(doc, key); }, 'btn ghost sm'));
+    if (!isSmb) return row;
+    m.settings = m.settings || {};
+    const sec = entry(m.settings.secret || '', (v) => { m.settings.secret = v.trim(); touched(doc, key); }, { placeholder: 'vault secret (optional)', class: 'mono' });
+    const usr = entry(m.settings.user || '', (v) => { m.settings.user = v.trim(); touched(doc, key); }, { placeholder: 'Samba user (optional)', class: 'mono' });
+    return el('div', { class: 'stack' }, row, el('div', { class: 'row' }, field('Vault secret', sec), field('Samba user', usr)));
   });
   return el('div', { class: 'mounton' }, el('span', { class: 'muted' }, 'Mount on (clients get an automount fstab line)'), ...rows,
     el('div', { class: 'row' }, button('+ Client', () => { e.mounts.push({ host: '', path: '' }); touched(doc, key); }, 'btn ghost sm')));

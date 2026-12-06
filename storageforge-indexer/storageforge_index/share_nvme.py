@@ -23,6 +23,7 @@ from .netshares import Driver, Field
 NAME = re.compile(r'[a-z0-9][a-z0-9._-]{0,40}')
 DEVICE = re.compile(r'/dev/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}')
 PREFIX = 'nqn.2026-11.org.storageforge'
+CHAP_DHGROUPS = ('null', 'ffdhe2048', 'ffdhe3072', 'ffdhe4096', 'ffdhe6144', 'ffdhe8192')
 
 
 def nqn(server: str, name: str) -> str:
@@ -32,15 +33,19 @@ def nqn(server: str, name: str) -> str:
 BASH = BLOCK_BASH + r"""
 nvme_nqn() { echo "nqn.2026-11.org.storageforge:$SERVER.$1"; }   # SHARE NAME -> its subsystem NQN
 # The two functions below are copied into the boot script of each share (declare -f), so they use no helper of this script and no glob
-# (set -f is in force here). NVMET, NQN, DEV, FILE, PORT, ADDR, FAM and HOSTS are variables of the caller.
+# (set -f is in force here). NVMET, NQN, DEV, FILE, PORT, ADDR, FAM, HOSTS, CHAP_FILE, CHAP_DHGROUP, TLS and TLS_PSK_FILE are variables of the caller.
 nvmet_up() {
-  local dev=$DEV s p ns h l want
+  local dev=$DEV s p ns h l want k
   modprobe nvmet; modprobe nvmet-tcp
   mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
   if [[ -n $FILE ]]; then
     [[ -f $FILE ]] || { echo "$FILE is missing" >&2; return 1; }
     dev=$(losetup -j "$FILE" -O NAME -n | head -n 1)
-    [[ -n $dev ]] || dev=$(losetup -f --show "$FILE")
+    if [[ -n $dev ]]; then
+      losetup -c "$dev" 2>/dev/null || true
+    else
+      dev=$(losetup -f --show "$FILE")
+    fi
   fi
   [[ -b $dev ]] || { echo "$dev is not a block device" >&2; return 1; }
   s=$NVMET/subsystems/$NQN; ns=$s/namespaces/1; p=$NVMET/ports/$PORT
@@ -51,18 +56,44 @@ nvmet_up() {
     echo 0 >"$ns/enable" 2>/dev/null || true
     echo "$dev" >"$ns/device_path"
     echo 1 >"$ns/enable"
+  elif [[ ${REVALIDATE:-0} == 1 ]]; then
+    if [[ -w $ns/revalidate_size ]]; then
+      echo 1 >"$ns/revalidate_size"
+    else
+      echo 0 >"$ns/enable" 2>/dev/null || true
+      echo 1 >"$ns/enable"
+    fi
   fi
   for h in ${HOSTS[@]+"${HOSTS[@]}"}; do
     [[ -d $NVMET/hosts/$h ]] || mkdir "$NVMET/hosts/$h"
+    if [[ -n ${CHAP_FILE:-} ]]; then
+      [[ -r $CHAP_FILE ]] || { echo "CHAP key file $CHAP_FILE is missing" >&2; return 1; }
+      [[ -w $NVMET/hosts/$h/dhchap_key ]] || { echo "kernel lacks nvmet dhchap_key (Linux 6.0+ with NVME_TARGET_AUTH required)" >&2; return 1; }
+      IFS= read -r k <"$CHAP_FILE"
+      printf "%s" "$k" >"$NVMET/hosts/$h/dhchap_key"; k=
+      [[ -w $NVMET/hosts/$h/dhchap_hash ]] && printf "%s" "hmac(sha512)" >"$NVMET/hosts/$h/dhchap_hash"
+      [[ -w $NVMET/hosts/$h/dhchap_dhgroup ]] && printf "%s" "${CHAP_DHGROUP:-null}" >"$NVMET/hosts/$h/dhchap_dhgroup"
+    fi
     [[ -L $s/allowed_hosts/$h ]] || ln -s "$NVMET/hosts/$h" "$s/allowed_hosts/$h"
   done
   want=" ${HOSTS[*]-} "
   while IFS= read -r l; do
     [[ $want == *" $l "* ]] || rm -f -- "$s/allowed_hosts/$l"
   done < <(find "$s/allowed_hosts" -mindepth 1 -maxdepth 1 -printf "%f\n")
+  if [[ ${TLS:-0} == 1 ]]; then
+    [[ -r ${TLS_PSK_FILE:-} ]] || { echo "TLS PSK file ${TLS_PSK_FILE:-} is missing" >&2; return 1; }
+    command -v tlshd >/dev/null || { echo "tlshd (ktls-utils) is required for NVMe/TCP TLS" >&2; return 1; }
+    nvme tls-key --help 2>&1 | grep -q -- "--keyfile" || { echo "nvme-cli 2.10+ with tls-key --import --keyfile is required (never passing PSK on argv)" >&2; return 1; }
+    nvme tls-key --import --keyfile "$TLS_PSK_FILE" >/dev/null || { echo "failed to import NVMe TLS PSK from $TLS_PSK_FILE" >&2; return 1; }
+  fi
   if [[ ! -d $p ]]; then
     mkdir "$p"
     echo "$ADDR" >"$p/addr_traddr"; echo tcp >"$p/addr_trtype"; echo "$PORT" >"$p/addr_trsvcid"; echo "$FAM" >"$p/addr_adrfam"
+  fi
+  if [[ ${TLS:-0} == 1 ]]; then
+    [[ -w $p/param_tsas && -w $p/param_sectype ]] || { echo "kernel lacks nvmet TLS configfs attributes (Linux 6.7+ with NVME_TARGET_TCP_TLS required)" >&2; return 1; }
+    echo tls1.3 >"$p/param_tsas"
+    echo tls >"$p/param_sectype"
   fi
   [[ -L $p/subsystems/$NQN ]] || ln -s "$s" "$p/subsystems/$NQN"
 }
@@ -99,7 +130,7 @@ nvmet_ours() { # the StorageForge subsystems of this server that are in configfs
 server_nvme() {
   local NVMET=${SF_NVMET_ROOT:-/sys/kernel/config/nvmet} dir=${SF_NVMET_DIR:-/etc/storageforge/nvmet}
   local modconf=${SF_NVMET_MODLOAD:-/etc/modules-load.d/storageforge-nvmet.conf}
-  local i j idx=() keep=() scripts=" " want=" " name n file dev size port param unit script body ubody hosts hl h changed addr fam clients f rc
+  local i j idx=() keep=() scripts=" " want=" " name n file dev size port param unit script body ubody hosts hl h changed grew addr fam clients f rc chap_sec chap_dh chap_file tls tls_sec tls_file src
   mapfile -t idx < <(indices_of NVME)
   for i in ${idx[@]+"${idx[@]}"}; do
     n=$(nvme_nqn "${E_NAME[$i]}"); want+="$n "; keep+=("storageforge-nvmet-${E_NAME[$i]}.service"); scripts+="${E_NAME[$i]}.sh "
@@ -123,8 +154,10 @@ server_nvme() {
     elif [[ ! $addr =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then info "$addr is a name, not an address: the port listens on 0.0.0.0, and the firewall rule limits who may reach it"; addr=0.0.0.0; fi
   fi
   for i in ${idx[@]+"${idx[@]}"}; do
-    name=${E_NAME[$i]}; n=$(nvme_nqn "$name"); param=${E_PARAM[$i]}; file=; unit=storageforge-nvmet-$name.service; script=$dir/$name.sh
+    name=${E_NAME[$i]}; n=$(nvme_nqn "$name"); param=${E_PARAM[$i]}; file=; unit=storageforge-nvmet-$name.service; script=$dir/$name.sh; grew=0
     dev=$(par device "$param"); size=$(par size_gb "$param"); port=$(par port "$param"); port=${port:-4420}
+    chap_sec=$(par chap_secret "$param"); chap_dh=$(par chap_dhgroup "$param"); chap_dh=${chap_dh:-null}; chap_file=
+    tls=$(par tls "$param"); tls_sec=$(par tls_psk_secret "$param"); tls_file=
     if [[ -n $dev ]]; then
       if [[ ! -b $dev ]]; then conflict "$dev is not a block device on $(uname -n)"; continue; fi
       if command -v lsblk >/dev/null && [[ -n $(lsblk -nro MOUNTPOINT "$dev" 2>/dev/null | tr -d "[:space:]") ]]; then
@@ -134,15 +167,36 @@ server_nvme() {
     else
       file=${E_PATH[$i]}/$name.img
       share_dir "${E_PATH[$i]}"
-      rc=0; blk_image "$file" "$size" GB 0 || rc=$?
+      rc=0; blk_image "$file" "$size" GB 1 || rc=$?
       if ((rc == 1)); then continue; fi
+      if ((rc == 3)); then grew=1; fi
+    fi
+    if [[ -n $chap_sec ]]; then
+      chap_file=$dir/$name.dhchap; scripts+="$name.dhchap "
+      if ((APPLY)); then
+        src=$(secret "$chap_sec")
+        [[ -n $src ]] || { conflict "vault secret $chap_sec for NVMe DH-HMAC-CHAP is not on this host: deploy from StorageForge"; continue; }
+        (umask 077; mkdir -p "$dir" && install -m 600 -- "$src" "$chap_file") || { conflict "could not write $chap_file"; continue; }
+      elif [[ -s $chap_file ]]; then ok "$chap_file (refreshed from vault secret $chap_sec on --apply)"
+      else missing "$chap_file (from vault secret $chap_sec)"; fi
+    fi
+    if [[ $tls == 1 ]]; then
+      tls_file=$dir/$name.tlspsk; scripts+="$name.tlspsk "
+      if ((APPLY)); then
+        command -v tlshd >/dev/null || { conflict "tlshd (ktls-utils) is required on $(uname -n) for NVMe/TCP TLS"; continue; }
+        nvme tls-key --help 2>&1 | grep -q -- "--keyfile" || { conflict "nvme-cli 2.10+ (nvme tls-key --import --keyfile) is required for NVMe/TCP TLS so the PSK never appears on argv"; continue; }
+        src=$(secret "$tls_sec")
+        [[ -n $src ]] || { conflict "vault secret $tls_sec for NVMe TLS PSK is not on this host: deploy from StorageForge"; continue; }
+        (umask 077; mkdir -p "$dir" && install -m 600 -- "$src" "$tls_file") || { conflict "could not write $tls_file"; continue; }
+      elif [[ -s $tls_file ]]; then ok "$tls_file (refreshed from vault secret $tls_sec on --apply)"
+      else missing "$tls_file (from vault secret $tls_sec)"; fi
     fi
     hosts=(); hl=
     for j in "${!C_PROTO[@]}"; do
       [[ ${C_PROTO[$j]} == NVME && ${C_NAME[$j]} == "$name" ]] || continue
       h="nqn.2026-11.org.storageforge:host:${C_HOST[$j]}"; hosts+=("$h"); hl+=$(printf "%q " "$h")
     done
-    body=$(printf "NVMET=%q\nNQN=%q\nDEV=%q\nFILE=%q\nPORT=%q\nADDR=%q\nFAM=%q\nHOSTS=(%s)\n" "$NVMET" "$n" "$dev" "$file" "$port" "$addr" "$fam" "$hl")
+    body=$(printf "NVMET=%q\nNQN=%q\nDEV=%q\nFILE=%q\nPORT=%q\nADDR=%q\nFAM=%q\nHOSTS=(%s)\nCHAP_FILE=%q\nCHAP_DHGROUP=%q\nTLS=%q\nTLS_PSK_FILE=%q\n" "$NVMET" "$n" "$dev" "$file" "$port" "$addr" "$fam" "$hl" "$chap_file" "$chap_dh" "${tls:-0}" "$tls_file")
     body="#!/bin/bash"$'\n'"# Written by StorageForge: puts the NVMe over TCP subsystem $n back in configfs, which a reboot empties. Run by $unit."$'\n'"set -eu"$'\n'"$body"$'\n'"$(declare -f nvmet_up nvmet_teardown)"$'\n'"$(nvmet_main)"
     ubody="# Written by StorageForge: the NVMe over TCP share $name of $SERVER.
 [Unit]
@@ -165,7 +219,8 @@ WantedBy=multi-user.target"
     unit_file "$unit" "$ubody" && changed=1
     if ((APPLY)); then
       if systemctl is-active -q "$unit"; then
-        ((changed)) && { systemctl restart "$unit" || conflict "could not restart $unit: journalctl -u $unit"; }
+        if ((changed)); then systemctl restart "$unit" || conflict "could not restart $unit: journalctl -u $unit"
+        elif ((grew)); then REVALIDATE=1 /bin/bash "$script" up && doing "revalidated resized NVMe namespace for $n" || conflict "could not revalidate resized NVMe namespace for $n"; fi
       else systemctl enable --now "$unit" >/dev/null 2>&1 || conflict "$unit did not start: journalctl -u $unit"; fi
     fi
     if [[ -d $NVMET/subsystems/$n/allowed_hosts && -L $NVMET/ports/$port/subsystems/$n ]]; then ok "$n is exported on port $port"
@@ -185,7 +240,7 @@ WantedBy=multi-user.target"
   while IFS= read -r f; do
     [[ -n $f && $scripts != *" $f "* ]] || continue
     if ((APPLY)); then rm -f -- "$dir/$f"; doing "removed $dir/$f"; else missing "would remove $dir/$f"; fi
-  done < <(find "$dir" -maxdepth 1 -name "*.sh" -printf "%f\n" 2>/dev/null | sort)
+  done < <(find "$dir" -maxdepth 1 \( -name "*.sh" -o -name "*.dhchap" -o -name "*.tlspsk" \) -printf "%f\n" 2>/dev/null | sort)
   if ((!${#idx[@]})) && [[ -e $modconf ]]; then
     if ((APPLY)); then backup "$modconf"; rm -f -- "$modconf"; doing "removed $modconf"; else missing "would remove $modconf"; fi
   fi
@@ -202,9 +257,21 @@ nvme_client_sh() { # the part of a client script that does not depend on the mou
   return 1
 }
 start() {
-  local dev= uuid n
+  local dev= uuid n tls_flag=
   modprobe nvme-tcp 2>/dev/null
-  if ! dev_of >/dev/null; then nvme connect -t tcp -a "$ADDR" -s "$PORT" -n "$NQN" || return 1; fi
+  if [[ ${TLS:-0} == 1 ]]; then
+    [[ -r ${TLS_PSK_FILE:-} ]] || { echo "TLS PSK file ${TLS_PSK_FILE:-} is missing" >&2; return 1; }
+    nvme tls-key --import --keyfile "$TLS_PSK_FILE" >/dev/null || return 1
+    tls_flag=--tls
+  fi
+  if ! dev_of >/dev/null; then
+    if [[ -n ${CHAP_CFG:-} ]]; then
+      [[ -r $CHAP_CFG ]] || { echo "NVMe CHAP config $CHAP_CFG is missing" >&2; return 1; }
+      nvme connect-all --config "$CHAP_CFG" || return 1
+    else
+      nvme connect -t tcp -a "$ADDR" -s "$PORT" -n "$NQN" ${tls_flag:+$tls_flag} || return 1
+    fi
+  fi
   for n in $(seq 1 30); do dev=$(dev_of) && break; sleep 1; done
   [[ -b $dev ]] || { echo "no namespace for $NQN after connecting" >&2; return 1; }
   udevadm settle 2>/dev/null || true
@@ -228,8 +295,10 @@ EOF
 }
 nvme_script() { echo "${SF_NVME_DIR:-/etc/storageforge/nvme}/$SERVER/$(share_unit "$1" | tr -c "A-Za-z0-9_.\n-" _).sh"; }   # TARGET -> its client script
 client_nvme() {
-  local i=$1 t=${C_TARGET[$1]} n port fmt unit script hostnqn cur body ubody changed=0 etc=${SF_NVME_ETC:-/etc/nvme}
+  local i=$1 t=${C_TARGET[$1]} n port fmt unit script hostnqn cur body ubody changed=0 etc=${SF_NVME_ETC:-/etc/nvme} cdir=${SF_NVME_DIR:-/etc/storageforge/nvme}/$SERVER
+  local chap_sec chap_cfg= tls tls_sec tls_file= src k tls_json=false
   n=$(nvme_nqn "${C_NAME[$i]}"); port=$(par port "${C_PARAM[$i]}"); fmt=$(par format "${C_PARAM[$i]}")
+  chap_sec=$(par chap_secret "${C_PARAM[$i]}"); tls=$(par tls "${C_PARAM[$i]}"); tls_sec=$(par tls_psk_secret "${C_PARAM[$i]}")
   unit=$(share_unit "$t").service; script=$(nvme_script "$t"); hostnqn=nqn.2026-11.org.storageforge:host:$ME
   section "mount ${C_SOURCE[$i]} at $t (NVMe over TCP)"
   need_cmd nvme "NVMe tools" nvme-cli nvme-cli nvme-cli nvme-cli || return 0
@@ -248,7 +317,30 @@ client_nvme() {
     if ((APPLY)); then conflict "mkfs.$fmt is not installed: install $([[ $fmt == xfs ]] && echo xfsprogs || echo e2fsprogs)"; return 0
     else missing "mkfs.$fmt (install $([[ $fmt == xfs ]] && echo xfsprogs || echo e2fsprogs))"; fi
   fi
-  body=$(printf "NQN=%q\nADDR=%q\nPORT=%q\nFORMAT=%q\nTARGET=%q\nOPTS=%q\n" "$n" "$SERVER_ADDR" "${port:-4420}" "${fmt:-none}" "$t" "${C_OPTS[$i]}")
+  if [[ $tls == 1 ]]; then
+    tls_file=${script%.sh}.tlspsk; tls_json=true
+    if ((APPLY)); then
+      command -v tlshd >/dev/null || { conflict "tlshd (ktls-utils) is required on $(uname -n) for NVMe/TCP TLS"; return 0; }
+      nvme tls-key --help 2>&1 | grep -q -- "--keyfile" || { conflict "nvme-cli 2.10+ (nvme tls-key --import --keyfile) is required for NVMe/TCP TLS so the PSK never appears on argv"; return 0; }
+      src=$(secret "$tls_sec")
+      [[ -n $src ]] || { conflict "vault secret $tls_sec for NVMe TLS PSK is not on this host: deploy from StorageForge"; return 0; }
+      (umask 077; mkdir -p "$cdir" && install -m 600 -- "$src" "$tls_file") || { conflict "could not write $tls_file"; return 0; }
+    elif [[ -s $tls_file ]]; then ok "$tls_file (refreshed from vault secret $tls_sec on --apply)"
+    else missing "$tls_file (from vault secret $tls_sec)"; fi
+  fi
+  if [[ -n $chap_sec ]]; then
+    chap_cfg=${script%.sh}.json
+    if ((APPLY)); then
+      nvme connect-all --help 2>&1 | grep -q -- "--config" || { conflict "this nvme-cli has no --config option to pass a DH-HMAC-CHAP key without putting it on argv: install nvme-cli 2.0 or later"; return 0; }
+      src=$(secret "$chap_sec")
+      [[ -n $src ]] || { conflict "vault secret $chap_sec for NVMe DH-HMAC-CHAP is not on this host: deploy from StorageForge"; return 0; }
+      IFS= read -r k <"$src"
+      (umask 077; mkdir -p "$cdir" && printf '[{"hostnqn":"%s","subsystems":[{"nqn":"%s","ports":[{"transport":"tcp","traddr":"%s","trsvcid":"%s","dhchap_key":"%s","tls":%s}]}]}]\n' "$hostnqn" "$n" "$SERVER_ADDR" "${port:-4420}" "$k" "$tls_json" >"$chap_cfg" && chmod 600 "$chap_cfg") || { k=; conflict "could not write $chap_cfg"; return 0; }
+      k=; doing "wrote $chap_cfg (0600) from vault secret $chap_sec"
+    elif [[ -s $chap_cfg ]]; then ok "$chap_cfg (refreshed from vault secret $chap_sec on --apply)"
+    else missing "$chap_cfg (from vault secret $chap_sec)"; fi
+  fi
+  body=$(printf "NQN=%q\nADDR=%q\nPORT=%q\nFORMAT=%q\nTARGET=%q\nOPTS=%q\nCHAP_CFG=%q\nTLS=%q\nTLS_PSK_FILE=%q\n" "$n" "$SERVER_ADDR" "${port:-4420}" "${fmt:-none}" "$t" "${C_OPTS[$i]}" "$chap_cfg" "${tls:-0}" "$tls_file")
   body="#!/bin/bash"$'\n'"# Written by StorageForge: connects $n from $SERVER_ADDR and mounts it at $t. Run by $unit."$'\n'"set -u"$'\n'"$body"$'\n'"$(nvme_client_sh)"
   ubody="# Written by StorageForge: the NVMe over TCP share ${C_NAME[$i]} of $SERVER at $t.
 [Unit]
@@ -279,10 +371,11 @@ WantedBy=multi-user.target"
   else missing "not mounted"; fi
 }
 cleanup_nvme() { # subsystems of this server that no mount here uses are disconnected, and the scripts of dropped mounts removed
-  local i want=" " keep=" " s n f sys=${SF_NVME_SYS:-/sys/class/nvme-subsystem} dir=${SF_NVME_DIR:-/etc/storageforge/nvme}/$SERVER
+  local i want=" " keep=" " s n f b sys=${SF_NVME_SYS:-/sys/class/nvme-subsystem} dir=${SF_NVME_DIR:-/etc/storageforge/nvme}/$SERVER
   for i in "${!C_HOST[@]}"; do
     [[ ${C_HOST[$i]} == "$ME" && ${C_PROTO[$i]} == NVME ]] || continue
-    want+="$(nvme_nqn "${C_NAME[$i]}") "; keep+="$(basename "$(nvme_script "${C_TARGET[$i]}")") "
+    b=$(basename "$(nvme_script "${C_TARGET[$i]}")" .sh)
+    want+="$(nvme_nqn "${C_NAME[$i]}") "; keep+="$b.sh $b.json $b.tlspsk "
   done
   [[ -d $sys || -d $dir ]] || return 0
   section "NVMe over TCP subsystems of $SERVER no mount uses"
@@ -299,7 +392,7 @@ cleanup_nvme() { # subsystems of this server that no mount here uses are disconn
     [[ -n $f && $keep != *" $f "* ]] || continue
     found=1
     if ((APPLY)); then rm -f -- "$dir/$f"; doing "removed $dir/$f"; else missing "would remove $dir/$f"; fi
-  done < <(find "$dir" -maxdepth 1 -name "*.sh" -printf "%f\n" 2>/dev/null | sort)
+  done < <(find "$dir" -maxdepth 1 \( -name "*.sh" -o -name "*.json" -o -name "*.tlspsk" \) -printf "%f\n" 2>/dev/null | sort)
   ((found)) || ok "nothing to remove"
   return 0
 }
@@ -333,8 +426,25 @@ class Nvme(Driver):
             say('note', f'the disk is a sparse {st["size_gb"]} GB file, {e["path"]}/{e["name"]}.img, which takes space as the client writes')
         say('note', 'the kernel target (nvmet-tcp) needs Linux 5.0 or later on the server, and nvme-tcp on the client; '
                     'the deploy loads the modules and keeps them loaded at boot')
-        say('warn', 'NVMe over TCP has no password or encryption here: the only check is the client host NQN, which anyone who knows it can claim. '
-                    'Keep it on a trusted network or VLAN')
+        chap = st.get('chap_secret') or ''
+        dhg = st.get('chap_dhgroup') or 'null'
+        tls = bool(st.get('tls'))
+        if chap:
+            say('note', f'DH-HMAC-CHAP authentication uses vault secret {chap} (kernel 6.0+ on both ends, delivered via 0600 file and nvme-cli --config, never on argv)')
+            if dhg != 'null':
+                say('warn', f'DH-HMAC-CHAP dhgroup {dhg} uses classical finite-field DH (no post-quantum option); leave at null for pure symmetric HMAC')
+            else:
+                say('note', 'DH-HMAC-CHAP uses dhgroup null (pure HMAC-SHA512 over the symmetric secret, quantum-safe)')
+        if tls:
+            if not st.get('tls_psk_secret'):
+                say('crit', 'NVMe/TCP TLS needs a vault secret with the configured TLS PSK (NVMeTLSkey-1:...)')
+            else:
+                say('note', f'NVMe/TCP TLS 1.3 with PSK secret {st["tls_psk_secret"]} (kernel 6.7+, tlshd from ktls-utils, nvme-cli 2.10+ for --import --keyfile)')
+        if not chap and not tls:
+            say('warn', 'NVMe over TCP has no password or encryption here: the only check is the client host NQN, which anyone who knows it can claim. '
+                        'Keep it on a trusted network or VLAN')
+        elif chap and not tls:
+            say('note', 'DH-HMAC-CHAP authenticates the client but traffic is unencrypted unless TLS is also enabled')
         if not (e.get('clients') or '').strip():
             say('note', 'no client addresses: the firewall port is opened to any source')
 
@@ -345,10 +455,22 @@ class Nvme(Driver):
 
     def server_params(self, e, srv, hs):
         st = e.get('settings') or {}
-        return {'size_gb': st.get('size_gb') or '', 'device': st.get('device') or '', 'port': st.get('port') or 4420}
+        return {'size_gb': st.get('size_gb') or '', 'device': st.get('device') or '', 'port': st.get('port') or 4420,
+                'chap_secret': st.get('chap_secret') or '', 'chap_dhgroup': st.get('chap_dhgroup') or 'null',
+                'tls': bool(st.get('tls')), 'tls_psk_secret': st.get('tls_psk_secret') or ''}
 
     def client_params(self, e, mt, srv, hs):
-        return {'port': (e.get('settings') or {}).get('port') or 4420, 'format': (mt.get('settings') or {}).get('format') or 'none'}
+        st = e.get('settings') or {}
+        return {'port': st.get('port') or 4420, 'format': (mt.get('settings') or {}).get('format') or 'none',
+                'chap_secret': st.get('chap_secret') or '',
+                'tls': bool(st.get('tls')), 'tls_psk_secret': st.get('tls_psk_secret') or ''}
+
+    def server_secrets(self, e):
+        st = e.get('settings') or {}
+        return list(dict.fromkeys(k for k in (st.get('chap_secret'), st.get('tls_psk_secret') if st.get('tls') else None) if k))
+
+    def client_secrets(self, e, mt):
+        return self.server_secrets(e)
 
     def client_source(self, e, address):
         return f'nvme-tcp://{address}/{e["name"]}'
@@ -356,12 +478,17 @@ class Nvme(Driver):
 
 netshares.register(Nvme(
     key='NVME', label='NVMe over TCP',
-    help='The kernel NVMe target exports a disk (a file in the share folder, or a block device) to one client, which mounts it as a local disk. One client only; no password.',
+    help='The kernel NVMe target exports a disk (a file in the share folder, or a block device) to one client, which mounts it as a local disk. One client only; optional DH-HMAC-CHAP and TLS PSK.',
     clients_label='Client addresses', clients_help='Addresses or subnets the firewall port is opened to. The one client that connects is the mount below.',
     fields=[Field('size_gb', 'int', 'Disk size (GB)', 'The disk is a sparse file NAME.img in the share folder. Leave empty to export a block device instead.',
                   options=(1, 1048576), placeholder='100'),
             Field('device', 'path', 'Block device instead', 'A disk or logical volume on the server that nothing mounts, such as /dev/vg0/nvme.', placeholder='/dev/vg0/nvme'),
-            Field('port', 'int', 'TCP port', 'NVMe over TCP is 4420.', default=4420, options=(1, 65535))],
+            Field('port', 'int', 'TCP port', 'NVMe over TCP is 4420.', default=4420, options=(1, 65535)),
+            Field('chap_secret', 'secret', 'DH-HMAC-CHAP vault secret', 'Optional vault secret holding a DHHC-1:... key (kernel 6.0+ on both ends).', placeholder='nvme-chap-key'),
+            Field('chap_dhgroup', 'choice', 'DH-HMAC-CHAP DH group', 'null is pure HMAC over the symmetric secret (quantum-safe, recommended). ffdhe groups are classical finite-field DH.',
+                  options=CHAP_DHGROUPS, default='null'),
+            Field('tls', 'bool', 'Require TLS (PSK)', 'NVMe/TCP over TLS 1.3 with a configured PSK (kernel 6.7+ and tlshd from ktls-utils).', default=False),
+            Field('tls_psk_secret', 'secret', 'TLS PSK vault secret', 'Vault secret holding an NVMeTLSkey-1:... PSK (imported from a file via nvme tls-key --import --keyfile).', placeholder='nvme-tls-psk')],
     mount_fields=[Field('format', 'choice', 'Make a filesystem', 'Only when the disk is blank. none expects a filesystem already on it.',
                         options=('none', 'ext4', 'xfs'), default='none')],
     needs_client='NVMe tools', bash=BASH))

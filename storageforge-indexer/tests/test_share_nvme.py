@@ -32,7 +32,7 @@ class NvmeShare(Fleet):
         self.assertIn('NVME', shares.protocols())
         pub = netshares.DRIVERS['NVME'].public()
         self.assertEqual(pub['label'], 'NVMe over TCP')
-        self.assertEqual([f['name'] for f in pub['fields']], ['size_gb', 'device', 'port'])
+        self.assertEqual([f['name'] for f in pub['fields']], ['size_gb', 'device', 'port', 'chap_secret', 'chap_dhgroup', 'tls', 'tls_psk_secret'])
         self.assertEqual([f['name'] for f in pub['mount_fields']], ['format'])
 
     def test_a_good_share_checks_clean_and_saves_with_its_settings(self):
