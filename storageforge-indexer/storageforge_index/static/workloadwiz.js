@@ -5,7 +5,7 @@
    spec (GET /api/changes/types) through stepFields, the same code the Changes forms use. Loaded after workloads.js, stepfields.js. */
 
 // the kinds that create something, by the runtime that holds what they make
-const WW_KINDS = { docker: ['container', 'stack'], podman: ['container', 'stack'], libvirt: ['vm-create', 'vm-iso', 'vm'], incus: ['incus'], lxc: ['lxc'], proxmox: ['pve-vm', 'pve-ct'], xen: ['xo-vm'], truenas: ['truenas-seed'] };
+const WW_KINDS = { docker: ['container', 'stack'], podman: ['container', 'stack'], libvirt: ['vm-create', 'vm-iso', 'vm', 'libvirt-network', 'libvirt-pool'], incus: ['incus'], lxc: ['lxc'], proxmox: ['pve-vm', 'pve-ct'], xen: ['xo-vm'], truenas: ['truenas-seed'] };
 const WW_WHERE = ['storage', 'pool', 'template', 'iso'];
 const WW_WHERE_OF = { 'pve-vm': ['source', 'iso', 'image'], 'truenas-seed': ['dataset'] };      // what a VM is made from belongs with where its disk goes
 const WW_GROUPS = [
@@ -249,7 +249,7 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
   try { types = await wwTypes(); } catch (err) { notify(err.message, 'error'); return null; }
   const hosts = (WL.listing && WL.listing.hosts) || [];
   const hostObj = (n) => hosts.find((h) => h.name === n);
-  const W = { host, runtime, entry: null, page: 0, sf: null, pages: [], built: '', msg: '' };
+  const W = { host, runtime, entry: null, page: 0, sf: null, pages: [], built: '', msg: '', adviceBox: null, placeSeq: 0 };
   const { box, close } = wwDialog('Create a workload');
   WW.last = null;
   const finish = (id) => { WW.last = id; close(); };
@@ -262,6 +262,8 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
       { type: W.entry.kind, host: W.host, choices: wwChoices(W.entry, hostObj(W.host), W.host) });
     W.pages = wwPages(W.entry.spec, wwFirstBoot(W.entry.spec, W.sf, W.host, W.entry.kind), W.entry.kind);
     if (W.entry.kind === 'pve-vm') wwVmSource(W.entry.spec, W.sf);
+    W.adviceBox = el('div', { class: 'stack' });
+    W.placeSeq = 0;
     W.built = key;
   }
   const missing = (xs) => { const v = W.sf.read(); return xs.filter((x) => x.f.required && typeof v[x.f.name] !== 'boolean' && !String(v[x.f.name] || '').trim()).map((x) => x.f.label); };
@@ -308,24 +310,51 @@ async function wizOpen({ host = '', runtime = '' } = {}) {
       return;
     }
     const pg = pages()[W.page - 1];
-    const adviceBox = el('div', { class: 'stack' });
-    const pathField = W.page === 1 && pg.items.find((x) => x.f.kind === 'path' || ['disk', 'dir', 'data', 'path'].includes(x.f.name));
-    if (pathField && W.host && !W.host.startsWith('api:')) {
-      const ctrl = W.sf.controls[pathField.f.name];
-      const use = ['vm-create', 'vm-iso', 'vm', 'pve-vm', 'xo-vm'].includes(W.entry.kind) ? 'vm' : 'data';
+    const adviceBox = W.adviceBox || (W.adviceBox = el('div', { class: 'stack' }));
+    const pathField = pg.items.find((x) => x.f.kind === 'path' || ['disk', 'dir', 'data', 'path'].includes(x.f.name));
+    const bindsField = !pathField && W.entry.kind === 'container' && pg.items.find((x) => ['binds', 'volumes'].includes(x.f.name));
+    const placeField = pathField || bindsField;
+    adviceBox.replaceChildren();
+    if (placeField && W.host && !W.host.startsWith('api:')) {
+      const ctrl = W.sf.controls[placeField.f.name];
+      const imgCtrl = W.sf.controls.image;
+      const useOf = () => {
+        if (['vm-create', 'vm-iso', 'vm', 'pve-vm', 'xo-vm'].includes(W.entry.kind)) return 'vm';
+        const img = (imgCtrl && imgCtrl.value || '').trim();
+        if (img && /(?:^|\/|\b)(postgres|postgresql|mariadb|mysql|mongo|mongodb|redis|valkey)(?:[:@/\b]|$)/i.test(img)) return 'database';
+        return 'data';
+      };
+      const pathsOf = () => {
+        const raw = (ctrl && ctrl.value || '').trim();
+        if (!raw) return [];
+        if (pathField) return raw.startsWith('/') ? [raw] : [];
+        return [...new Set(raw.split(/[\n,]+/).map((s) => s.trim().split(':')[0].trim()).filter((p) => p.startsWith('/')))];
+      };
       const checkPlace = async () => {
-        const p = (ctrl && ctrl.value || '').trim();
-        if (!p || !p.startsWith('/')) { adviceBox.replaceChildren(); return; }
+        const seq = ++W.placeSeq;
+        const paths = pathsOf();
+        if (!paths.length) { adviceBox.replaceChildren(); return; }
+        const use = useOf();
         try {
-          const r = await getJSON(`/api/workloads/placement?host=${encodeURIComponent(W.host)}&path=${encodeURIComponent(p)}&use=${use}`);
-          if (!adviceBox.isConnected) return;
-          adviceBox.replaceChildren(...(r.advice || []).map((a) => text('p', a.text, a.level === 'crit' ? 'st-failed small' : a.level === 'warn' ? 'st-warn small' : 'muted small')));
+          const all = [];
+          for (const p of paths) {
+            const r = await getJSON(`/api/workloads/placement?host=${encodeURIComponent(W.host)}&path=${encodeURIComponent(p)}&use=${use}`);
+            if (seq !== W.placeSeq || !adviceBox.isConnected) return;
+            for (const a of (r.advice || [])) all.push(text('p', paths.length > 1 ? `${p}: ${a.text}` : a.text, a.level === 'crit' ? 'st-failed small' : a.level === 'warn' ? 'st-warn small' : 'muted small'));
+          }
+          if (seq === W.placeSeq && adviceBox.isConnected) adviceBox.replaceChildren(...all);
         } catch (_) { /* optional placement hint */ }
       };
-      if (ctrl && !ctrl.dataset.placeWired) {
-        ctrl.dataset.placeWired = '1';
-        ctrl.addEventListener('change', checkPlace);
-      }
+      const wire = (c) => {
+        if (!c) return;
+        c._placeCheck = checkPlace;
+        if (!c.dataset.placeWired) {
+          c.dataset.placeWired = '1';
+          c.addEventListener('change', () => { if (c._placeCheck) c._placeCheck(); });
+        }
+      };
+      wire(ctrl);
+      if (bindsField && imgCtrl) wire(imgCtrl);
       checkPlace();
     }
     box.replaceChildren(el('h2', {}, pg.title), head, W.page === 1 ? text('p', `${W.entry.spec.label} on ${W.host}`, 'muted small') : null, el('div', { class: 'stack' }, ...wwSection(pg.items, W.entry.kind)), adviceBox,

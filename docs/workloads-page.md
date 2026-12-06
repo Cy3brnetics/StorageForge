@@ -35,9 +35,9 @@ From a panel:
 
 | Runtime | Actions |
 | :-- | :-- |
-| Docker, Podman | Start, Stop, Restart, Update images (for a stack), Remove |
-| libvirt | Start, Stop, Force off, Snapshot, Edit, Snapshots, Remove |
-| Incus | Start, Stop, Restart, Force off, Remove |
+| Docker, Podman | Start, Stop, Restart, Update images (for a stack), Remove, Remove stack (for StorageForge-managed stacks), Capture / Adopt / Drift |
+| libvirt | Start, Stop, Force off, Snapshot, Edit, Snapshots (list, Revert, Delete), Copy to another host, Remove, Capture / Adopt / Drift; runtime node lists networks and storage pools (New, Change, Remove) |
+| Incus | Start, Stop, Restart, Force off, Remove, Capture / Adopt / Drift |
 | LXC | Start, Stop, Restart, Force off, Snapshot, Remove (destroys the container and its root filesystem) |
 | Proxmox VE | Start, Shut down, Stop, Reboot, Snapshot, Remove |
 

@@ -900,8 +900,19 @@ def check_managed_remove(conn, c, h, p, say):
     if p['runtime'] == 'lxc':
         say('warn', 'destroying an LXC container deletes its root filesystem')
     else:
-        if not PROJECT.fullmatch(p['name']):
+        name = p['name']
+        if not PROJECT.fullmatch(name):
             say('crit', 'give the lower-case compose project name')
+        else:
+            from .runtimes import docker
+            views = [v for v in docker.listing(conn, h['name']) if not v.get('engine') or v['engine'] == p['runtime']]
+            if views:
+                members = [ct for v in views for s in v['stacks'] if s.get('project') == name for ct in s['containers']]
+                unmanaged = [ct for ct in members
+                             if (ct.get('labels') or {}).get('storageforge.managed') != 'true'
+                             or (ct.get('labels') or {}).get('storageforge.stack') != name]
+                if not members or unmanaged:
+                    say('crit', f'stack {name} on {h["name"]} is not managed by StorageForge (missing storageforge.managed=true and storageforge.stack={name} labels)')
         say('warn', 'removing the stack deletes its container writable layers and keeps its volumes, networks and compose files')
 
 
