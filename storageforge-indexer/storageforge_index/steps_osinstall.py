@@ -28,11 +28,14 @@ again, with nothing to repair. UEFI only: a BIOS machine has one boot sector per
 and os-boot say so on a BIOS machine and change nothing.
 
 Secure Boot. The boot entry points at the image's own loader, which for the distributions in the catalog is their shim, signed
-by Microsoft. The script reads whether Secure Boot is on (the firmware's variable, then mokutil). If it is, it reads the
-loader's signature table and the firmware's list of trusted keys (db): a loader with no signature, or one signed only with a
-Microsoft key the firmware does not list, is taken off again and refused. What it does not read: the revocation lists (dbx,
-SBAT) and the kernel behind the shim. And what a firmware does with a loader it refuses is the firmware's business: most go
-on to the boot order, some wait for a key at the machine. None of this has been run on a machine with Secure Boot on.
+by Microsoft (UEFI's classical Authenticode RSA-2048/SHA-256 chain, which StorageForge reads and does not choose). The script
+reads whether Secure Boot is on (the firmware's variable, then mokutil). If it is, it reads the loader's signature table and the
+firmware's list of trusted keys (db): a loader with no signature, or one signed only with a Microsoft key the firmware does not
+list, is taken off again and refused. It also checks the firmware's revocation list (dbx, via pesign Authenticode SHA-256), the
+shim's .sbat section against SbatLevel (via objcopy), and the kernel signature against a shim vendor certificate (via sbverify);
+any revocation or failed signature is refused, and any missing tool or unreadable variable is reported as not checked, never
+silently passed. What a firmware does with a loader it refuses is the firmware's business: most go on to the boot order, some
+wait for a key at the machine. None of this has been lab-tested on a machine with Secure Boot on.
 
 Network `same`: an address DHCP gave is asked for again; addresses set by hand are written as they are (every IPv4 address of
 the interface, the IPv6 ones set by hand, the gateway, name servers and search domains).
@@ -122,19 +125,96 @@ sf_os_trusted() { # LOADER -> yes NAME, no NAMES, or unknown: is a key that sign
   echo "no $(paste -sd, - <<<"$signed" | sed 's/,/ or /g')"
 }
 
+sf_os_dbx() { # LOADER -> ok HASH, revoked HASH, or unchecked WHY
+  local dbx="${SF_FIRMWARE:-/sys/firmware/efi}/efivars/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f" h=''
+  [[ -r $dbx ]] || { echo "unchecked the revocation list of the firmware (dbx) cannot be read"; return 0; }
+  if ! command -v pesign >/dev/null; then
+    echo "unchecked the revocation list of the firmware (dbx): pesign is not installed"; return 0
+  fi
+  h=$(pesign -h -P -i "$1" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^[0-9a-fA-F]{64}$/) {print tolower($i); exit}}' || :)
+  [[ $h =~ ^[0-9a-f]{64}$ ]] || { echo "unchecked the revocation list of the firmware (dbx): could not hash loader"; return 0; }
+  if od -An -tx1 -v -j4 "$dbx" 2>/dev/null | tr -d ' \n' | grep -qiF "$h"; then
+    echo "revoked $h"; return 0
+  fi
+  echo "ok $h"
+}
+sf_os_sbat() { # LOADER -> ok, revoked DETAIL, or unchecked WHY
+  local dir="${SF_FIRMWARE:-/sys/firmware/efi}/efivars" var='' sec='' bad=''
+  for var in "$dir/SbatLevel-605dab50-e046-4300-abb6-3dd810dd8b23" "$dir/SbatLevelRT-605dab50-e046-4300-abb6-3dd810dd8b23"; do
+    [[ -r $var ]] && break; var=''
+  done
+  [[ -n $var ]] || { echo "unchecked the revocation list of the shim (SBAT): SbatLevel cannot be read"; return 0; }
+  command -v objcopy >/dev/null || { echo "unchecked the revocation list of the shim (SBAT): objcopy is not installed"; return 0; }
+  sec=$(mktemp)
+  if ! objcopy -O binary --only-section=.sbat "$1" "$sec" 2>/dev/null || [[ ! -s $sec ]]; then
+    rm -f "$sec"; echo "unchecked the revocation list of the shim (SBAT): loader has no readable .sbat section"; return 0
+  fi
+  bad=$(awk -F, '
+    FNR == NR {
+      gsub(/\r$/, "")
+      if ($1 != "" && $1 != "sbat" && $2 ~ /^[0-9]+$/) min[$1] = $2 + 0
+      next
+    }
+    {
+      gsub(/\r$/, "")
+      if ($1 in min && $2 ~ /^[0-9]+$/ && ($2 + 0) < min[$1]) {
+        printf "%s generation %d < required %d\n", $1, $2 + 0, min[$1]
+        exit
+      }
+    }
+  ' <(tail -c +5 "$var" | tr -d '\0') "$sec" 2>/dev/null || :)
+  rm -f "$sec"
+  if [[ -n $bad ]]; then echo "revoked $bad"; return 0; fi
+  echo "ok"
+}
+sf_os_kernel_sig() { # KERNEL [CERT] -> ok, failed WHY, or unchecked WHY
+  local kern=${1:-} cert=${2:-}
+  [[ -n $kern && -r $kern ]] || { echo "unchecked the kernel behind the shim"; return 0; }
+  command -v sbverify >/dev/null || { echo "unchecked the kernel behind the shim: sbverify is not installed"; return 0; }
+  if [[ -n $cert && -r $cert ]]; then
+    if sbverify --cert "$cert" "$kern" >/dev/null 2>&1; then echo "ok"; return 0; fi
+    echo "failed sbverify refused the kernel ($kern) against the shim vendor certificate"; return 0
+  fi
+  echo "unchecked the kernel behind the shim: no shim vendor certificate available"
+}
+
 # Secure Boot, for a loader that is here: one line, "no WHY" where it is known not to start, and then it is not installed, or
 # "yes WHAT IS KNOWN". A firmware that refuses a loader may go on to the boot order, or may stop at a message until a key is
 # pressed at the machine, which nobody on SSH can do: so what is known not to start is refused here, before it is tried
-sf_os_boots() { local sb=$1 file=$2 loader=$3 trust='' after='If it is refused, the next restart is this system again on most firmware; some stop at a message until a key is pressed at the machine'
+sf_os_boots() { local sb=$1 file=$2 loader=$3 kernel=${4:-} cert=${5:-} trust='' dbx='' sbat='' ksig='' checked=() unchecked=()
+  local after='If it is refused, the next restart is this system again on most firmware; some stop at a message until a key is pressed at the machine. Not lab-tested on a Secure Boot machine'
   [[ $sb == on ]] || return 0
   if ! sf_os_signed "$file"; then
     echo "no Secure Boot is on and the loader of this image ($loader) carries no signature: this firmware would refuse it. Not installed. Use an image of a distribution that ships a signed shim, or turn Secure Boot off in the firmware setup"; return 0
   fi
   trust=$(sf_os_trusted "$file")
   case $trust in
-    no\ *) echo "no Secure Boot is on, the loader of this image ($loader) is signed with ${trust#no }, and the list of keys this firmware trusts (db) names none of them: it would be refused. Not installed. The firmware setup can turn that key on (often called the third-party CA), or Secure Boot off" ;;
-    yes\ *) echo "yes Secure Boot is on: $loader is signed with ${trust#yes }, and this firmware lists that key. Not checked: the revocation list of the firmware (dbx) and of the shim (SBAT), which can still refuse an old shim, and the kernel the shim then starts. $after" ;;
-    *) echo "yes Secure Boot is on: $loader carries a signature, and whether this firmware trusts it could not be read (its key is not one of the two Microsoft signs shims with, or the list of the firmware cannot be read). $after" ;;
+    no\ *) echo "no Secure Boot is on, the loader of this image ($loader) is signed with ${trust#no }, and the list of keys this firmware trusts (db) names none of them: it would be refused. Not installed. The firmware setup can turn that key on (often called the third-party CA), or Secure Boot off"; return 0 ;;
+  esac
+  dbx=$(sf_os_dbx "$file")
+  case $dbx in
+    revoked\ *) echo "no Secure Boot is on and the loader of this image ($loader) is revoked by the firmware's dbx (Authenticode SHA-256 ${dbx#revoked }): this firmware would refuse it. Not installed. Use a newer image with a non-revoked shim"; return 0 ;;
+    ok\ *) checked+=("dbx (Authenticode SHA-256 not revoked)") ;;
+    unchecked\ *) unchecked+=("${dbx#unchecked }") ;;
+  esac
+  sbat=$(sf_os_sbat "$file")
+  case $sbat in
+    revoked\ *) echo "no Secure Boot is on and the loader of this image ($loader) is revoked by SBAT (${sbat#revoked }): this shim would be refused. Not installed. Use a newer image with an updated shim"; return 0 ;;
+    ok) checked+=("SBAT (generations meet SbatLevel)") ;;
+    unchecked\ *) unchecked+=("${sbat#unchecked }") ;;
+  esac
+  ksig=$(sf_os_kernel_sig "$kernel" "$cert")
+  case $ksig in
+    failed\ *) echo "no Secure Boot is on and the kernel behind $loader failed signature verification (${ksig#failed }): the shim would refuse it. Not installed"; return 0 ;;
+    ok) checked+=("kernel signature (sbverify)") ;;
+    unchecked\ *) unchecked+=("${ksig#unchecked }") ;;
+  esac
+  local c_txt='' u_txt=''
+  if ((${#checked[@]})); then c_txt=" Checked: $(IFS='; '; echo "${checked[*]}")."; fi
+  if ((${#unchecked[@]})); then u_txt=" Not checked: $(IFS='; '; echo "${unchecked[*]}")."; fi
+  case $trust in
+    yes\ *) echo "yes Secure Boot is on: $loader is signed with ${trust#yes }, and this firmware lists that key.${c_txt}${u_txt} $after" ;;
+    *) echo "yes Secure Boot is on: $loader carries a signature, and whether this firmware trusts it could not be read (its key is not one of the two Microsoft signs shims with, or the list of the firmware cannot be read).${c_txt}${u_txt} $after" ;;
   esac
 }
 

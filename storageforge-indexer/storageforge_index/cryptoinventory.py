@@ -738,6 +738,9 @@ def _other(conn) -> list[dict]:
             'Kanidm WebAuthn, Beszel Ed25519', 'classical-no-pq',
             'Each tool decides its own algorithms, as its upstream ships it: the catalog installs it, the scans read its state, and a design can name '
             'it. StorageForge makes none of their keys.'),
+        row('uefi-secure-boot', 'OS install', 'UEFI Secure Boot (shim, dbx, SBAT, kernel)', 'Authenticode SHA-256 with X.509 RSA-2048 keys (firmware chain)', 'classical-no-pq',
+            'UEFI Secure Boot verifies loaders and kernels against the firmware\'s classical RSA-2048/SHA-256 chain (db, dbx, SBAT and sbverify). '
+            'UEFI has no post-quantum alternative; StorageForge only reads the firmware\'s chain and makes no Secure Boot keys.'),
     ]
 
 
@@ -899,7 +902,7 @@ ACCOUNTED = {
     'storageforge_index/static/topology.js': {'x25519': 'third-party-tools'},
     'storageforge_index/static/winbox.js': {'x25519': 'wireguard-peers'},                     # New WireGuard Peer's preshared key: none
     'storageforge_index/steps_infra.py': {'x25519': 'wireguard-peers'},               # the wg-peer check's warning for a peer with no preshared key
-    'storageforge_index/steps_osinstall.py': {'ed25519': 'ssh-user-keys'},
+    'storageforge_index/steps_osinstall.py': {'ed25519': 'ssh-user-keys', 'rsa': 'uefi-secure-boot'},
     'storageforge_index/steps_overlay.py': {'nebula': 'nebula'},
     'storageforge_index/steps_pqssh.py': {'x25519': 'ssh-kex-policy'},
     'storageforge_index/steps_runtime.py': {'pgp': 'upstream-signatures'},
