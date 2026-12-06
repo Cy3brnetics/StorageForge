@@ -163,6 +163,13 @@ function specFor(p){ if(S.idMode==='LABEL'&&p.label) return 'LABEL='+p.label; if
 const remoteFs=r=>r.proto.startsWith('NFS')?'nfs4':r.proto.startsWith('SMB')?'cifs':'rclone';
 
 const POOL_KIND={zfs:'OpenZFS',btrfs:'Btrfs',lvm:'LVM RAID',mdadm:'mdadm'};
+const POOL_LEVELS={
+  zfs:['mirror','raidz1','raidz2','raidz3','stripe'],
+  btrfs:['single','dup','raid1','raid1c3','raid1c4','raid10','raid5','raid6'],
+  mdadm:['raid1','raid0','raid5','raid6','raid10','raid4','linear'],
+  lvm:['linear','raid0','raid1','raid5','raid6','raid10'],
+};
+const POOL_DEFAULT_LEVEL={zfs:'mirror',btrfs:'raid1',mdadm:'raid1',lvm:'linear'};
 const lvPath=p=>p.vg&&p.lv?`/dev/${p.vg}/${p.lv}`:'/dev/'+p.name;
 function poolMembers(pool){
   const whole=S.disks.filter(d=>d.member===pool.name).map(d=>({id:d.dev,size:d.size,disk:d,whole:true}));
@@ -172,7 +179,7 @@ function poolMembers(pool){
 function poolCalc(pool){
   const m=poolMembers(pool);
   const width=pool.level==='mirror'?2:m.data.length;
-  const layout=(pool.type==='lvm'&&!pool.lv)||pool.level==='linear'?'lvm-linear':pool.type==='zfs'?'zfs-'+pool.level:pool.type==='btrfs'?'btrfs-'+(['single','raid1','raid1c3','raid10'].includes(pool.level)?pool.level:'single'):'md-'+(['raid0','raid1','raid5','raid6','raid10'].includes(pool.level)?pool.level:'raid0');
+  const layout=(pool.type==='lvm'&&!pool.lv)||pool.level==='linear'?'lvm-linear':pool.type==='zfs'?'zfs-'+pool.level:pool.type==='btrfs'?'btrfs-'+(POOL_LEVELS.btrfs.includes(pool.level)?pool.level:'single'):'md-'+(['raid0','raid1','raid5','raid6','raid10'].includes(pool.level)?pool.level:'raid0');
   return {layout,sizes:m.data.map(x=>x.size),width,recordsize:128*1024,ashift:pool.ashift||12,fill:0.7,speed:180,ure:1e-15,fs:pool.fs||'ext4',reserve:true,virt:0};
 }
 function isRedundantPool(pool){ return pool && !['stripe','raid0','linear'].includes(pool.level) }
@@ -318,13 +325,28 @@ function calcEngine(c){
     if(lvl==='raid5') r.notes.push(['warn','mdadm RAID5 has a write hole on power loss unless a journal device or PPL is configured (--consistency-policy=ppl).']);
     if(c.fs==='ext4'&&c.reserve) r.notes.push(['info','ext4 reserves 5% for root by default. On a data-only array, mkfs.ext4 -m 0 or -m 1 recovers most of it.']);
   } else if(fam==='btrfs'){
-    const copies={single:1,raid1:2,raid1c3:3,raid10:2}[lvl];const need={single:1,raid1:2,raid1c3:3,raid10:4}[lvl];
+    const need={single:1,dup:1,raid1:2,raid1c3:3,raid1c4:4,raid10:4,raid5:2,raid6:3}[lvl]||1;
     if(n<need){r.notes.push(['crit',`btrfs ${lvl} needs at least ${need} devices.`]);return r}
-    r.data=lvl==='single'?raw:btrfsAlloc(sizes,copies,lvl==='raid10');
-    r.parity=r.data*(copies-1);r.waste=Math.max(0,raw-r.data*copies);
-    r.tol=copies-1;r.tolNote=r.tol?`${r.tol} device${r.tol>1?'s':''} (chunk-level copies)`:'Any device loss loses data';
+    if(lvl==='dup'){
+      r.data=raw/2;r.parity=raw/2;r.waste=0;r.tol=0;
+      r.tolNote='Duplicate chunks on the same device (protects against bad sectors, not drive loss)';
+      r.waSeq=2;r.waSmall=2;r.waNote='2 copies per chunk on the same device, plus CoW metadata updates';
+    } else if(lvl==='raid5'||lvl==='raid6'){
+      const p=lvl==='raid5'?1:2;
+      const srt=[...sizes].sort((a,b)=>b-a);
+      r.parity=sum(srt.slice(0,p));r.data=Math.max(0,raw-r.parity);r.waste=0;
+      r.tol=p;r.tolNote=`${p} device${p>1?'s':''} (parity stripes)`;
+      r.waSeq=n/(n-p);r.waSmall=p===1?4:6;r.waNote=`parity-striped (${lvl}), plus CoW metadata updates`;
+      r.notes.push(['warn',`Btrfs ${lvl} has a known write-hole risk; use raid1 or raid1c3 for metadata.`]);
+    } else {
+      const copies={single:1,raid1:2,raid1c3:3,raid1c4:4,raid10:2}[lvl]||1;
+      r.data=lvl==='single'?raw:btrfsAlloc(sizes,copies,lvl==='raid10');
+      r.parity=r.data*(copies-1);r.waste=Math.max(0,raw-r.data*copies);
+      r.tol=copies-1;r.tolNote=r.tol?`${r.tol} device${r.tol>1?'s':''} (chunk-level copies)`:'Any device loss loses data';
+      r.waSeq=copies;r.waSmall=copies;r.waNote=`${copies} copies per chunk, plus CoW metadata updates`;
+    }
     const o=r.data*0.01+512*MiB;r.overhead+=o;r.data-=o;
-    fill=c.fill;readers=1;r.waSeq=copies;r.waSmall=copies;r.waNote=`${copies} copies per chunk, plus CoW metadata updates`;
+    fill=c.fill;readers=lvl==='raid5'||lvl==='raid6'?n-1:1;
     if(r.waste>0.01*raw) r.notes.push(['info',`Mixed sizes: ${fmtDec(r.waste)} cannot be paired with another device and stays unallocatable.`]);
   } else if(fam==='lvm'){
     r.data=raw;r.tol=0;r.tolNote='Linear concatenation, any PV loss damages the LV';r.waSeq=1;r.waSmall=1;r.waNote='no redundancy writes';
@@ -508,7 +530,7 @@ function blueprint(){
     devices:S.disks.map(d=>({dev:'/dev/'+d.dev,model:d.model,serial:d.serial,bus:d.bus,media:d.media,tier:d.tier,sizeBytes:d.size,sector:{logical:d.lbs,physical:d.pbs},table:d.table,member:d.member,
       ...(d.tune?{tune:d.tune}:{}),
       partitions:d.parts.map(p=>({id:p.id,num:p.num,uuid:p.uuid,startBytes:p.start,startMiB:+(p.start/MiB).toFixed(3),sizeBytes:p.size,fs:p.fs,label:p.label,mount:p.mount,options:p.opts,member:p.member,role:p.role,subvolumes:p.subvols,
-        ...(p.flag?{flag:p.flag}:{}),...(p.mkfs?{mkfs:p.mkfs}:{}),...(p.pass!==undefined?{pass:p.pass}:{}),...(p.encrypted?{encrypted:p.encrypted}:{})}))})),
+        ...(p.flag?{flag:p.flag}:{}),...(p.mkfs?{mkfs:p.mkfs}:{}),...(p.pass!==undefined?{pass:p.pass}:{}),...(p.encrypted?{encrypted:p.encrypted}:{}),...(p.btrfsProfile?{btrfsProfile:p.btrfsProfile}:{})}))})),
     pools:S.pools.map(p=>({name:p.name,type:p.type,level:p.level,tier:p.tier,ashift:p.ashift,fs:p.fs,mount:p.mount,encryption:p.encryption,members:poolMembers(p).data.map(x=>x.id),log:poolMembers(p).log.map(x=>x.id),cache:poolMembers(p).cache.map(x=>x.id),datasets:p.datasets,label:p.label,options:p.opts,vg:p.vg,lv:p.lv,levelSource:p.levelSource,
       ...(p.metaLevel?{metaLevel:p.metaLevel}:{}),...(p.fsProperties?{fsProperties:p.fsProperties}:{}),...(p.properties?{properties:p.properties}:{}),...(p.btrfsProfile?{btrfsProfile:p.btrfsProfile}:{}),...(p.lvs?{lvs:p.lvs}:{}),
       usableBytes:Math.round(calcEngine(poolCalc(p)).usable)})),
@@ -761,12 +783,16 @@ function inspector(){
   }
   if(s.type==='pool'){
     const p=poolBy(s.id);if(!p) return '';const r=calcEngine(poolCalc(p));
+    const levels=p.type==='lvm'&&!p.lv?['linear']:(POOL_LEVELS[p.type]||POOL_LEVELS.mdadm);
     return `<div class="ph"><h2>${esc(p.name)}</h2><span class="sub">${p.type==='zfs'?'OpenZFS pool':p.type==='lvm'&&!p.lv?'LVM volume group':(POOL_KIND[p.type]||'mdadm')+' array'}${p.levelSource?' · level '+esc(p.levelSource):''}</span></div><div class="pb">
       <div class="fields">
-        <label class="f">Level<select id="i-level" data-f="level">${(p.type==='lvm'&&!p.lv?['linear']:p.type==='zfs'?['stripe','mirror','raidz1','raidz2','raidz3']:['raid0','raid1','raid5','raid6','raid10']).map(l=>`<option ${l===p.level?'selected':''}>${l}</option>`).join('')}</select></label>
+        <label class="f">Level<select id="i-level" data-f="level">${levels.map(l=>`<option ${l===p.level?'selected':''}>${l}</option>`).join('')}</select></label>
         ${p.type==='zfs'?`<label class="f">ashift<select id="i-ashift" data-f="ashift">${[9,12,13].map(a=>`<option value="${a}" ${a==p.ashift?'selected':''}>${a} (${2**a} B)</option>`).join('')}</select></label>
           <label class="f">Encryption<select id="i-enc" data-f="encryption">${['aes-256-gcm','aes-128-gcm','off'].map(a=>`<option ${a===p.encryption?'selected':''}>${a}</option>`).join('')}</select></label>
           <label class="f">Root mountpoint<input type="text" class="mono" id="i-pmount" value="${esc(p.mount||'')}" data-f="pmount"></label>`
+        :p.type==='btrfs'?`<label class="f">Filesystem<select id="i-pfs" data-f="pfs" disabled><option value="btrfs" selected>btrfs</option></select></label>
+          <label class="f">Metadata profile<select id="i-metalevel" data-f="metaLevel"><option value="" ${!p.metaLevel?'selected':''}>default</option>${POOL_LEVELS.btrfs.map(l=>`<option value="${l}" ${l===p.metaLevel?'selected':''}>${l}</option>`).join('')}</select></label>
+          <label class="f full">Mount point<input type="text" class="mono" id="i-pmount" value="${esc(p.mount||'')}" data-f="pmount"></label>`
         :`<label class="f">Filesystem<select id="i-pfs" data-f="pfs">${['ext4','xfs','btrfs'].map(a=>`<option ${a===p.fs?'selected':''}>${a}</option>`).join('')}</select></label><label class="f full">Mount point<input type="text" class="mono" id="i-pmount" value="${esc(p.mount||'')}" data-f="pmount"></label>`}
       </div>
       <dl class="kv"><dt>Usable</dt><dd>${both(r.usable)}</dd><dt>Parity</dt><dd>${fmtBin(r.parity)}</dd><dt>Tolerance</dt><dd>${esc(r.tolNote)}</dd><dt>Resilver</dt><dd>~${r.rebuildH.toFixed(1)} h at 180 MB/s, 70% full</dd></dl>
@@ -801,12 +827,15 @@ function vDevices(){
     <input type="search" id="pve-dfind" value="${esc(UI.devFind)}" placeholder="Filter disks, pools, shares…" aria-label="Filter devices and pools" data-live="dfind">
     <button type="button" class="btn sm pri" data-act="togglepool">${UI.poolAddOpen?'Close Pool Builder':'+ New Pool / VDEV'}</button>
   </div>`;
+  const npType=UI.poolAddType||'zfs';
+  const npLevels=POOL_LEVELS[npType]||POOL_LEVELS.zfs;
+  const npDef=POOL_DEFAULT_LEVEL[npType]||npLevels[0];
   const poolForm=UI.poolAddOpen?`<form class="panel pb stack" id="addpool">
     <div class="sec-h"><h2>Create Pool / VDEV</h2><span class="muted small">Adds pool and assigns selected bare disks in blueprint</span></div>
     <div class="fields">
       <label class="f">Pool name<input type="text" class="mono" id="np-name" placeholder="tank2" required></label>
-      <label class="f">Engine / type<select id="np-type"><option value="zfs">OpenZFS</option><option value="mdadm">mdadm</option><option value="btrfs">Btrfs</option><option value="lvm">LVM</option></select></label>
-      <label class="f">RAID level<select id="np-level"><option value="mirror">mirror</option><option value="raidz1">raidz1</option><option value="raidz2">raidz2</option><option value="raidz3">raidz3</option><option value="stripe">stripe</option><option value="single">single (Btrfs)</option><option value="dup">dup (Btrfs)</option><option value="raid0">raid0</option><option value="raid1">raid1</option><option value="raid1c3">raid1c3 (Btrfs)</option><option value="raid1c4">raid1c4 (Btrfs)</option><option value="raid5">raid5</option><option value="raid6">raid6</option><option value="raid10">raid10</option><option value="linear">linear</option></select></label>
+      <label class="f">Engine / type<select id="np-type" data-act-change="nptype">${[['zfs','OpenZFS'],['mdadm','mdadm'],['btrfs','Btrfs'],['lvm','LVM']].map(([v,l])=>`<option value="${v}" ${v===npType?'selected':''}>${l}</option>`).join('')}</select></label>
+      <label class="f">RAID level<select id="np-level">${npLevels.map(l=>`<option value="${l}" ${l===npDef?'selected':''}>${l}</option>`).join('')}</select></label>
       <label class="f">Tier<select id="np-tier"><option value="mass">mass</option><option value="fast">fast</option></select></label>
       <label class="f">Encryption (ZFS)<select id="np-enc"><option value="aes-256-gcm">aes-256-gcm</option><option value="aes-128-gcm">aes-128-gcm</option><option value="off">off</option></select></label>
       <label class="f">Mountpoint<input type="text" class="mono" id="np-mount" value="/mnt/tank2" required></label>
@@ -1088,7 +1117,7 @@ function fromBlueprint(bp){
       size:d.sizeBytes||0,lbs:(d.sector||{}).logical||512,pbs:(d.sector||{}).physical||4096,table:d.table||'gpt',tier:d.tier||'mass',member:d.member||undefined,tune:d.tune||undefined,
       parts:(d.partitions||[]).map((p,i)=>({id:p.id,num:p.num||i+1,uuid:p.uuid||undefined,start:p.startBytes!=null?p.startBytes:Math.round((p.startMiB||0)*MiB),size:p.sizeBytes||0,
         fs:p.fs||'none',label:p.label||'',mount:p.mount||undefined,opts:p.options||[],member:p.member||undefined,role:p.role||undefined,
-        flag:p.flag||undefined,mkfs:p.mkfs||undefined,pass:p.pass,encrypted:p.encrypted||undefined,
+        flag:p.flag||undefined,mkfs:p.mkfs||undefined,pass:p.pass,encrypted:p.encrypted||undefined,btrfsProfile:p.btrfsProfile||undefined,
         subvols:p.subvolumes&&p.subvolumes.length?p.subvolumes.map(v=>({name:v.name,mount:v.mount||undefined})):undefined}))})),
     pools:(bp.pools||[]).map(p=>({name:p.name,type:p.type||'mdadm',level:p.level||'stripe',ashift:p.ashift||12,tier:p.tier||'mass',encryption:p.encryption||undefined,
       mount:p.mount||undefined,fs:p.fs||undefined,label:p.label||undefined,opts:p.options||undefined,vg:p.vg||undefined,lv:p.lv||undefined,levelSource:p.levelSource||undefined,
@@ -1187,7 +1216,7 @@ async function adoptScanObject(){
     const inventory=fromBlueprint(result.blueprint);
     const items=[];
     const select=sfNode('select',{'aria-label':'Scanned object'});
-    const groups=[['disks','Disk',d=>d.dev],['links','Link',l=>l.path],
+    const groups=[['disks','Disk',d=>d.dev],['pools','Pool',p=>p.name],['links','Link',l=>l.path],
       ['remotes','Remote mount',r=>r.mount],['exports','Share',e=>e.proto+' '+e.name]];
     for(const [section,label,key] of groups){
       for(const obj of inventory[section]){
@@ -1217,6 +1246,25 @@ async function adoptScanObject(){
           // crypto.randomUUID is missing on a plain-http page that is not localhost
           if(obj.id) obj.id=section+'-'+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2,10));
           S[section].push(obj);
+        }
+        if(section==='pools'){
+          const pname=obj.name;
+          S.disks.forEach(d=>{if(d.member===pname) delete d.member;(d.parts||[]).forEach(p=>{if(p.member===pname) delete p.member})});
+          for(const sd of inventory.disks||[]){
+            const wholeMatch=sd.member===pname;
+            const partMatches=(sd.parts||[]).filter(sp=>sp.member===pname);
+            if(!wholeMatch&&!partMatches.length) continue;
+            let dd=S.disks.find(x=>x.dev===sd.dev);
+            if(!dd){ dd=JSON.parse(JSON.stringify(sd)); S.disks.push(dd); }
+            if(wholeMatch) dd.member=pname;
+            for(const sp of partMatches){
+              dd.parts=dd.parts||[];
+              let dp=dd.parts.find(x=>x.id===sp.id);
+              if(!dp){ dp=JSON.parse(JSON.stringify(sp)); dd.parts.push(dp); }
+              dp.member=pname;
+              if(sp.role) dp.role=sp.role;
+            }
+          }
         }
         commit();
       }catch(e){docState(e.message,'err')}
@@ -1448,6 +1496,17 @@ view.addEventListener('input',e=>{
 view.addEventListener('change',e=>{
   const t=e.target;
   if(t.dataset.actChange==='dtier'){ UI.devTier=t.value;render();return }
+  if(t.dataset.actChange==='nptype'){
+    UI.poolAddType=t.value;
+    const lvl=$('#np-level');
+    if(lvl){
+      const opts=POOL_LEVELS[t.value]||POOL_LEVELS.zfs;
+      const def=POOL_DEFAULT_LEVEL[t.value]||opts[0];
+      lvl.replaceChildren(...opts.map(l=>new Option(l,l,l===def,l===def)));
+      lvl.value=def;
+    }
+    return;
+  }
   if(t.dataset.c!==undefined){ const c=UI.calc;const k=t.dataset.c;
     if(k==='layout'){c.layout=t.value;if(c.layout.endsWith('mirror'))c.width=2;else c.width=c.sizes.length}
     else if(k==='drive') c.sizes[+t.dataset.i]=Math.max(0.1,+t.value)*1e12;
@@ -1471,6 +1530,7 @@ view.addEventListener('change',e=>{
     case 'table':o.table=v;break;
     case 'tier':o.tier=v;break;
     case 'level':o.level=v;break;
+    case 'metaLevel':o.metaLevel=v||undefined;break;
     case 'ashift':o.ashift=+v;break;
     case 'encryption':o.encryption=v;break;
     case 'pmount':o.mount=path(v);break;
