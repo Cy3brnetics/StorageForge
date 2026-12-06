@@ -745,6 +745,12 @@ def _other(conn) -> list[dict]:
             'Kanidm WebAuthn, Beszel Ed25519', 'classical-no-pq',
             'Each tool decides its own algorithms, as its upstream ships it: the catalog installs it, the scans read its state, and a design can name '
             'it. StorageForge makes none of their keys.'),
+        row('nvme-auth-tls', 'Shares', 'NVMe over TCP authentication and TLS',
+            'DH-HMAC-CHAP (dhgroup null default: symmetric HMAC-SHA512; optional classical ffdhe2048–8192) and TLS 1.3 PSK via tlshd',
+            'classical-no-pq',
+            'DH-HMAC-CHAP defaults to dhgroup null (pure symmetric HMAC-SHA512 over the vault secret, delivered via 0600 file and nvme-cli --config, never argv). '
+            'Optional ffdhe groups are classical finite-field DH with no post-quantum option. NVMe/TCP TLS 1.3 uses a configured PSK imported from a 0600 file '
+            'via nvme tls-key --import --keyfile; a PSK-only handshake (psk_ke) with SHA-384 is symmetric, while psk_dhe_ke depends on tlshd\'s TLS library.'),
     ]
 
 
@@ -886,6 +892,7 @@ ACCOUNTED = {
     'storageforge_index/sfnet.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
     'storageforge_index/sfnetwork.py': {'ed25519': 'sfnet-directory', 'x25519': 'wireguard-sfnet'},
     'storageforge_index/share_sftp.py': _SSH_KEYS,
+    'storageforge_index/share_nvme.py': {'dh': 'nvme-auth-tls'},
     'storageforge_index/sshca.py': {'ed25519': 'ssh-ca', 'ecdsa': 'ssh-ca', 'rsa': 'ssh-ca', 'nist-curve': 'ssh-ca'},
     'storageforge_index/sshcerts.py': {'ed25519': 'ssh-ca'},
     'storageforge_index/static/admin.html': {'ed25519': 'ssh-user-keys', 'rsa': 'ssh-user-keys'},

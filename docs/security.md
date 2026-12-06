@@ -325,6 +325,7 @@ The sections are: our channels (the agent tunnel, one row per agent still on the
 | Hardware keys (WebAuthn, FIDO2) | authenticators sign with ES256 or EdDSA, and there is no post-quantum authenticator |
 | Nebula certificates | Nebula's certificates and handshake have no post-quantum option yet |
 | Tools StorageForge installs, reads or plans | age, OpenVPN's easy-rsa, SOPS, OpenBao, Kanidm and Beszel choose their own algorithms; StorageForge makes none of their keys |
+| NVMe over TCP authentication and TLS | DH-HMAC-CHAP defaults to `dhgroup null` (symmetric HMAC-SHA512, quantum-safe); optional `ffdhe2048`–`ffdhe8192` groups are classical finite-field DH with no post-quantum option; TLS 1.3 uses a configured PSK imported from a 0600 file via `nvme tls-key --import --keyfile` (never on argv) |
 
 **What to do about each row that needs action:**
 

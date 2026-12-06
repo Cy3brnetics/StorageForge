@@ -338,5 +338,54 @@ class RcloneTlsAndForcePathStyle(Fleet):
         self.assertIn('key_exchange =', text_sftp)
 
 
+class NvmeGrowAndAuthTls(Fleet):
+    def test_nvme_grow_and_chap_and_tls_no_secret_on_argv(self):
+        share = {
+            'protocol': 'NVME', 'name': 'vault', 'path': '/mnt/pool/vault', 'clients': '10.0.0.0/24',
+            'settings': {'size_gb': 50, 'chap_secret': 'nvme-chap', 'tls': True, 'tls_psk_secret': 'nvme-psk'},
+            'mounts': [{'host': 'pc', 'path': '/mnt/vault', 'settings': {'format': 'ext4'}}],
+        }
+        r = shares.validate(self.conn, 'nas', share)
+        self.assertEqual(r['crit'], 0, r['items'])
+        self.assertFalse(any('no password or encryption' in x['text'] for x in r['items']))
+        self.assertTrue(any('dhgroup null' in x['text'] for x in r['items']))
+        self.assertTrue(any('TLS 1.3' in x['text'] for x in r['items']))
+
+        # TLS without PSK secret -> crit
+        no_psk = {**share, 'settings': {**share['settings'], 'tls_psk_secret': ''}}
+        r_nopsk = shares.validate(self.conn, 'nas', no_psk)
+        self.assertTrue(any(x['level'] == 'crit' and 'PSK' in x['text'] for x in r_nopsk['items']))
+
+        # Explicit ffdhe group -> classical DH warning
+        dh = {**share, 'settings': {**share['settings'], 'chap_dhgroup': 'ffdhe2048'}}
+        r_dh = shares.validate(self.conn, 'nas', dh)
+        self.assertTrue(any(x['level'] == 'warn' and 'ffdhe2048' in x['text'] for x in r_dh['items']))
+
+        shares.save_export(self.db, self.conn, 'nas', share, None, 'test')
+        c = shares.check(self.conn, 'nas')
+        self.assertEqual(
+            shares.share_secrets(self.conn, c),
+            {
+                'nas': [('nvme-chap', 'share-nvme'), ('nvme-psk', 'share-nvme')],
+                'pc': [('nvme-chap', 'share-nvme'), ('nvme-psk', 'share-nvme')],
+            },
+        )
+        text = shares.script(self.conn, 'nas')
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        # Grow path: grow=1, losetup -c, revalidate_size
+        self.assertIn('blk_image "$file" "$size" GB 1', text)
+        self.assertIn('losetup -c "$dev"', text)
+        self.assertIn('revalidate_size', text)
+        # Auth & TLS: configfs dhchap_key from file, nvme connect-all --config, nvme tls-key --import --keyfile, never --dhchap-secret or --keydata
+        self.assertIn('chap_secret=nvme-chap', text)
+        self.assertIn('chap_dhgroup=null', text)
+        self.assertIn('tls=1', text)
+        self.assertIn('tls_psk_secret=nvme-psk', text)
+        self.assertIn('nvme connect-all --config "$CHAP_CFG"', text)
+        self.assertIn('nvme tls-key --import --keyfile "$TLS_PSK_FILE"', text)
+        self.assertNotIn('--dhchap-secret', text)
+        self.assertNotIn('--keydata', text)
+
+
 if __name__ == '__main__':
     unittest.main()
