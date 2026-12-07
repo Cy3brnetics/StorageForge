@@ -303,7 +303,7 @@ sfPaletteSource(() => {
     .map(([, href, label]) => ({ label: `Go to ${label}`, hint: 'Page', run: () => { location.href = href; } }));
   if (sfPerms.has('devices.view')) {
     items.push({ label: 'Go to Network Map', hint: 'Map', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('map'); else location.href = '/manage#/map'; } });
-    items.push({ label: 'Go to WinBox Firewall', hint: 'WinBox', run: () => { if (location.pathname === '/manage' && typeof openWinBox === 'function') openWinBox('firewall'); else location.href = '/manage#/winbox/firewall'; } });
+    items.push({ label: 'Go to Firewall', hint: 'Firewall', run: () => { if (location.pathname === '/manage' && typeof openWinBox === 'function') openWinBox('firewall'); else location.href = '/manage#/winbox/firewall'; } });
   }
   if (sfPerms.has('netscan.view')) {
     items.push({ label: 'Go to Network Scan', hint: 'Scan', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('scan'); else location.href = '/manage#/scan'; } });

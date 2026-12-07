@@ -559,18 +559,18 @@ function mapDetail() {
     };
     const wbBtns = [];
     if (n.kind === 'Host') {
-      wbBtns.push(button('WinBox: Firewall', () => wbJump('firewall'), 'btn small pri'));
-      wbBtns.push(button('WinBox: Interfaces', () => wbJump('interfaces'), 'btn small'));
-      wbBtns.push(button('WinBox: Routes', () => wbJump('routes'), 'btn small'));
+      wbBtns.push(button('Firewall', () => wbJump('firewall'), 'btn small pri'));
+      wbBtns.push(button('Firewall: Interfaces', () => wbJump('interfaces'), 'btn small'));
+      wbBtns.push(button('Firewall: Routes', () => wbJump('routes'), 'btn small'));
     } else if (['NIC', 'Bridge', 'VLAN', 'Bond', 'VPNInterface'].includes(n.kind)) {
-      wbBtns.push(button(`WinBox: ${n.label}`, () => wbJump('interfaces', n.props.name || n.label), 'btn small pri'));
-      wbBtns.push(button('WinBox: Addresses', () => wbJump('addresses'), 'btn small'));
+      wbBtns.push(button(`Firewall: ${n.label}`, () => wbJump('interfaces', n.props.name || n.label), 'btn small pri'));
+      wbBtns.push(button('Firewall: Addresses', () => wbJump('addresses'), 'btn small'));
     } else if (n.kind === 'Listener') {
-      wbBtns.push(button(`WinBox: Firewall (${n.props.port || n.label})`, () => wbJump('firewall', String(n.props.port || '')), 'btn small pri'));
+      wbBtns.push(button(`Firewall (${n.props.port || n.label})`, () => wbJump('firewall', String(n.props.port || '')), 'btn small pri'));
     } else if (n.kind === 'FirewallPolicy') {
-      wbBtns.push(button('WinBox: Firewall', () => wbJump('firewall'), 'btn small pri'));
+      wbBtns.push(button('Firewall', () => wbJump('firewall'), 'btn small pri'));
     }
-    if (wbBtns.length) rows.push(text('h4', 'Open in WinBox'), el('div', { class: 'row wrap small' }, ...wbBtns));
+    if (wbBtns.length) rows.push(text('h4', 'Open in Firewall'), el('div', { class: 'row wrap small' }, ...wbBtns));
   }
   box.replaceChildren(...rows);
 }

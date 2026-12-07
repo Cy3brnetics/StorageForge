@@ -18,7 +18,7 @@ def register(web, ctx):
     @login_required
     def api_clamav():
         host = request.args.get('host') or None
-        return jsonify(hosts=clamav.hosts(conn(), host), detections=clamav.detections(conn(), host, request.args.get('closed') == '1'))
+        return jsonify(hosts=clamav.hosts(conn(), host), detections=clamav.detections(conn(), host, request.args.get('closed') == '1'), runs=clamav.recent_runs(conn(), host))
 
     @web.get('/api/clamav/hosts/<host>/setup-script')
     @login_required

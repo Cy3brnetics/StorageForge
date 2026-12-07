@@ -20,7 +20,7 @@ const WB = {
 };
 
 const WB_NAV = [
-  { group: 'WinBox Stack', items: [
+  { group: 'Firewall Stack', items: [
     ['interfaces', 'Interfaces', 'L2 · NICs, Bridges, VLANs, Bonds, WG', 'devices.view'],
     ['addresses', 'IP → Addresses', 'IPv4 & IPv6 interface addresses', 'devices.view'],
     ['routes', 'IP → Routes', 'Routing table & gateways', 'devices.view'],
@@ -209,7 +209,7 @@ function wbHasCounts(rules) {
 
 /* ── Flags & badges ────────────────────────────────────────────────── */
 function wbFlags(...codes) {
-  const map = { R: ['ok', 'Running'], A: ['ok', 'Active'], D: ['info', 'Dynamic'], S: ['pri', 'Slave'], STG: ['stg', 'Staged in WinBox draft'], U: ['warn', 'Partially modelled'], X: ['bad', 'Down / Disabled'], C: ['muted', 'Connected'] };
+  const map = { R: ['ok', 'Running'], A: ['ok', 'Active'], D: ['info', 'Dynamic'], S: ['pri', 'Slave'], STG: ['stg', 'Staged in Firewall draft'], U: ['warn', 'Partially modelled'], X: ['bad', 'Down / Disabled'], C: ['muted', 'Connected'] };
   return el('span', { class: 'wb-flags' }, ...codes.filter(Boolean).map((c) => {
     const [cls, tip] = map[c] || ['muted', c];
     return el('span', { class: `wb-flag wb-f-${cls}`, title: tip }, c);
@@ -307,7 +307,7 @@ function wbTopBar(fleet, data) {
     ? btn('Read Device', async () => { await call(`/api/devices/${encodeURIComponent(m.name)}/read`, 'POST', {}); delete WB.cache[m.name]; openWinBox(WB.section, false); }, 'sm')
     : btn('Refresh', () => { if (m) delete WB.cache[m.name]; openWinBox(WB.section, false); }, 'sm');
   const discardBtn = staged.length ? btn('Discard', async () => {
-    if (!(await confirmDialog({ title: 'Discard staged WinBox changes?', confirm: 'Discard', danger: true, body: `Clears all ${staged.length} staged RouterOS statements from the current draft.` }))) return;
+    if (!(await confirmDialog({ title: 'Discard staged Firewall changes?', confirm: 'Discard', danger: true, body: `Clears all ${staged.length} staged RouterOS statements from the current draft.` }))) return;
     wbSetDraft('');
     WB.drawer = '';
     WB.applyResult = null;
@@ -344,7 +344,7 @@ function wbActionDrawer(data) {
     const tgt = WB.previewTarget || m?.target || 'nftables';
     const sel = el('select', { 'aria-label': 'Compile target', onchange: () => { WB.previewTarget = sel.value; openWinBox(WB.section, false); } },
       ...TARGETS.map((t) => el('option', { value: t, selected: t === tgt }, t)));
-    const pre = el('pre', {}, staged.length ? 'Compiling…' : '# No staged changes yet. Click "+ Add …" in any WinBox table to stage rules or interfaces.');
+    const pre = el('pre', {}, staged.length ? 'Compiling…' : '# No staged changes yet. Click "+ Add …" in any Firewall table to stage rules or interfaces.');
     const notes = el('div', {});
     if (staged.length) {
       call('/api/dsl/compile', 'POST', { dsl: wbDraftText(), targets: [tgt] }).then((res) => {
@@ -488,7 +488,7 @@ function wbModalForm(title, fields, onSave, previewFn) {
     preview,
     el('div', { class: 'sf-actions' },
       el('button', { type: 'button', class: 'sf-btn ghost', onclick: () => dlg.close() }, 'Cancel'),
-      el('button', { type: 'submit', class: 'sf-btn pri' }, 'Stage in WinBox')));
+      el('button', { type: 'submit', class: 'sf-btn pri' }, 'Stage in Firewall')));
   dlg = sfModal(form, id);
 }
 

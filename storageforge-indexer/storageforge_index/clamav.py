@@ -577,6 +577,12 @@ def last_run(conn: Conn, host: str) -> dict | None:
                        WHERE lower(host) = lower(:h) ORDER BY finished_at DESC LIMIT 1""", {'h': host})
 
 
+def recent_runs(conn: Conn, host: str | None = None, limit: int = 50) -> list[dict]:
+    where = 'WHERE lower(host) = lower(:h)' if host else ''
+    return conn.dicts(f"""SELECT run_uuid, host, started_at, finished_at, exit_code, scanned, found, version, signatures_at, via, received_at
+                          FROM clamav_runs {where} ORDER BY finished_at DESC LIMIT :lim""", {'h': host, 'lim': max(1, min(int(limit), 200))})
+
+
 def hosts(conn: Conn, host: str | None = None) -> list[dict]:
     from . import deploy
     marks = {d['host']: d for d in deploy.deployed(conn, kind='clamav')}
@@ -584,7 +590,7 @@ def hosts(conn: Conn, host: str | None = None) -> list[dict]:
     for (name,) in conn.all('SELECT hostname FROM hosts ORDER BY hostname'):
         if host and name.lower() != host.lower():
             continue
-        out.append({'host': name, 'installed': name in marks, 'deploy_ready': deploy.ready(conn, name), 'config': get_config(conn, name), 'last_run': last_run(conn, name)})
+        out.append({'host': name, 'installed': name in marks, 'deploy_ready': deploy.ready(conn, name), 'config': get_config(conn, name), 'default_paths': default_paths(conn, name), 'last_run': last_run(conn, name)})
     return out
 
 

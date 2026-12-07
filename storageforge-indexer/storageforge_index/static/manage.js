@@ -150,7 +150,7 @@ async function viewFleet(box) {
     tableHost.replaceChildren(table(['Name', 'Kind', 'System', 'Address', 'Firewall', 'Rules', 'Forwards', 'Exposed', 'Read', ''], list.map((m) => [
       m.name, m.label, m.os || '', m.address || '', m.firewall_read ? (m.backends.join(', ') || 'none') : el('span', { class: 'warn' }, 'not read'), String(m.rules), String(m.nat), String(m.exposed ?? '-'), m.error ? el('span', { class: 'bad', title: m.error }, 'failed') : when(m.read_at),
       el('span', { class: 'mg-row' },
-        btn('WinBox', (ev) => { ev.stopPropagation(); MG.target = m.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }, 'pri sm'),
+        btn('Firewall', (ev) => { ev.stopPropagation(); MG.target = m.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }, 'pri sm'),
         m.kind === 'device' ? btn('Open', (ev) => { ev.stopPropagation(); MG.device = m.name; setView('devices'); }) : el('a', { class: 'mg-btn', href: `/#host=${encodeURIComponent(m.name)}&tab=rebuild` }, 'Config'),
         btn('Compose', (ev) => { ev.stopPropagation(); MG.target = m.name; setView('compose'); })),
     ])));
@@ -253,7 +253,7 @@ async function deviceCard(name) {
   const head = el('div', { class: 'mg-row' },
     el('b', {}, d.name), el('span', { class: 'chip' }, d.label), facts.version ? el('span', { class: 'chip' }, facts.version) : null, !d.encrypted ? el('span', { class: 'chip bad' }, 'Telnet: unencrypted') : null,
     can('devices.manage') ? btn('Read now', async () => { out.textContent = 'Reading…'; try { await call(`/api/devices/${encodeURIComponent(d.name)}/read`, 'POST', {}); setView('devices'); } catch (err) { out.textContent = err.message; out.className = 'small bad'; } }, 'pri') : null,
-    btn('WinBox', () => { MG.target = d.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }),
+    btn('Firewall', () => { MG.target = d.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }),
     btn('Compose', () => { MG.target = d.name; setView('compose'); }),
     el('a', { class: 'mg-btn', href: `#/map?filter=${encodeURIComponent(d.name)}` }, 'On the map'),
     can('devices.manage') ? btn('Remove', async () => { await call(`/api/devices/${encodeURIComponent(d.name)}`, 'DELETE'); MG.device = null; setView('devices'); }, 'danger') : null);
