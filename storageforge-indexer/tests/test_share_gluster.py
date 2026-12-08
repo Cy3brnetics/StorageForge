@@ -130,6 +130,30 @@ class GlusterShare(Fleet):
         self.assertEqual(r['crit'], 0, items)
         self.assertTrue(any(lv == 'ok' and 'already mounts this server' in t for lv, t in items), items)
 
+    def test_remote_node_without_shared_overlay_is_refused(self):
+        self.conn.execute("UPDATE hosts SET ssh_host = '127.77.0.1' WHERE hostname = 'pc'")
+        r, items = self.items(SOLO)
+        self.assertGreater(r['crit'], 0, items)
+        self.assertTrue(any(lv == 'crit' and 'remote node' in t and 'shares no private network' in t for lv, t in items), items)
+
+    def test_remote_node_with_shared_overlay_uses_server_overlay_ip(self):
+        import json
+        self.conn.execute("UPDATE hosts SET ssh_host = '127.77.0.1' WHERE hostname = 'pc'")
+        nas_id = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'nas'")
+        pc_id = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'pc'")
+        for hid, ip in ((nas_id, '100.64.0.10'), (pc_id, '100.64.0.20')):
+            self.conn.execute(
+                "INSERT INTO host_network (host_id, data_json, updated_at) VALUES (:h, :d, 1)",
+                {'h': hid, 'd': json.dumps({'interfaces': [{'name': 'tailscale0', 'kind': 'tun', 'addresses': [{'ip': ip}]}]})})
+        r, items = self.items(SOLO)
+        self.assertEqual(r['crit'], 0, items)
+        self.assertTrue(any(lv == 'note' and 'Tailscale' in t and '100.64.0.10' in t for lv, t in items), items)
+        shares.save_export(self.db, self.conn, 'nas', SOLO, None, 'test')
+        text = shares.script(self.conn, 'nas')
+        self.assertIn('C_ADDR=(100.64.0.10)', text)
+        self.assertIn('100.64.0.10:/vol1', text)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

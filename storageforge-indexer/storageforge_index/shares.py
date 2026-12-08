@@ -17,6 +17,7 @@ it did not write are not edited: a different fstab line for the same mount point
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import shlex
@@ -350,6 +351,55 @@ def check(conn: Conn, host: str) -> dict:
             'crit': sum(1 for x in items if x['level'] == 'crit'), 'warn': sum(1 for x in items if x['level'] == 'warn')}
 
 
+OVERLAY_PREF = ('storageforge', 'tailscale', 'netbird', 'wireguard', 'nebula', 'zerotier', 'openvpn', 'ipsec', 'overlay')
+
+
+def _host_overlays(conn: Conn, h: dict) -> dict[str, str]:
+    """Overlay networks a scanned host is on: {network_key: ipv4_address}."""
+    from . import overlays, readings, sfnet, sfnetwork
+    out: dict[str, str] = {}
+    net = loads(conn.scalar('SELECT data_json FROM host_network WHERE host_id = :h', {'h': h['id']}) or '{}') or {}
+    infra = readings.data(conn, h['name'], 'infra') or {}
+    access = infra.get('access') if isinstance(infra, dict) else None
+    known = overlays.interfaces_of(access.get('overlays') if isinstance(access, dict) else None)
+    for iface in net.get('interfaces') or []:
+        for a in iface.get('addresses') or []:
+            try:
+                ip = ipaddress.ip_address(a.get('ip') or '')
+            except ValueError:
+                continue
+            network = overlays.network_of(iface.get('name'), str(ip), known)
+            if ip.version == 4 and network and network not in out:
+                out[network] = str(ip)
+    out.pop('storageforge', None)
+    try:
+        sf = sfnetwork.load(conn)
+        m = sfnet.member(sf, h['name']) if sf else None
+        if m and m.get('state') == 'active' and m.get('address'):
+            out['storageforge'] = str(m['address'])
+    except Exception:
+        pass
+    return out
+
+
+def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str | None, str | None]:
+    """The IP/host `ch` should use to reach `srv`, plus (overlay_key, client_overlay_ip) when routed over a shared overlay.
+    When either host is a remote node (127.77.x.y tunnel), LAN ssh_host is unreachable across the tunnel: pick a shared
+    overlay network (StorageForge network, Tailscale, WireGuard, etc.) if both hosts are on one; otherwise return ('', None, None)."""
+    from . import remotes
+    srv_tunnel = remotes.is_tunnel(srv.get('ssh_host'))
+    ch_tunnel = bool(ch and remotes.is_tunnel(ch.get('ssh_host')))
+    if not (srv_tunnel or ch_tunnel):
+        return srv['ssh_host'], None, None
+    if not ch:
+        return ('' if srv_tunnel else srv['ssh_host']), None, None
+    so, co = _host_overlays(conn, srv), _host_overlays(conn, ch)
+    for net in OVERLAY_PREF:
+        if net in so and net in co:
+            return so[net], net, co[net]
+    return '', None, None
+
+
 def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: int | None = None) -> list[dict]:
     """Check a server's exports against the index: the folder, the protocol settings, and each client mount point.
     only: check just that export (the others are still compared against it)."""
@@ -494,6 +544,18 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 continue
             seen.add((ch['id'], target))
             where = f'{ch["name"]}:{target}'
+            addr, ov_net, _ = server_address_for(conn, srv, ch)
+            if ov_net:
+                from . import overlays
+                say(i, 'note', f'{ch["name"]} reaches {srv["name"]} over {overlays.label(ov_net)} ({addr})')
+            elif not addr:
+                from . import remotes
+                if remotes.is_tunnel(srv.get('ssh_host')):
+                    say(i, 'crit', f'{srv["name"]} is a remote node ({srv["ssh_host"]}) and shares no private network with {ch["name"]}: '
+                                   f'remote-node tunnels only reach the controller. Join both hosts to the StorageForge network or an overlay (Tailscale, WireGuard, etc.)')
+                else:
+                    say(i, 'crit', f'{ch["name"]} is a remote node ({ch["ssh_host"]}) and shares no private network with {srv["name"]}: '
+                                   f'it cannot reach {srv["ssh_host"]} over the remote-node tunnel. Join both hosts to the StorageForge network or an overlay (Tailscale, WireGuard, etc.)')
             need = 'NFS client' if e['proto'] == 'NFS' else 'SMB client' if e['proto'] == 'SMB' else drv.needs_client if drv else ''
             if need:
                 say(i, *package_check(conn, ch, need))
@@ -526,7 +588,8 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
             if used:
                 r = remote_of(used)
                 ukind = mount_kind(used)
-                same_srv = bool(r and (same_host(r['server'], srv['name']) or r['server'] in (srv['ssh_host'],)))
+                srv_addrs = {a for a in (srv['ssh_host'], addr) if a}
+                same_srv = bool(r and (same_host(r['server'], srv['name']) or r['server'] in srv_addrs))
                 if not same_srv and ukind == 'virtfs' and e['proto'] == 'VIRTIOFS' and used.get('source') == f'sf-{e["name"]}':
                     same_srv = True
                 if same_srv:
@@ -736,7 +799,7 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
     hs = hosts(conn)
     q = shlex.quote
     e_arrays = {k: [] for k in ('E_PROTO', 'E_NAME', 'E_PATH', 'E_CLIENTS', 'E_OPTS', 'E_RULES', 'E_SMB', 'E_TAKE', 'E_PARAM')}
-    c_arrays = {k: [] for k in ('C_HOST', 'C_TARGET', 'C_PROTO', 'C_SOURCE', 'C_NAME', 'C_FS', 'C_OPTS', 'C_AUTO', 'C_SET', 'C_PARAM')}
+    c_arrays = {k: [] for k in ('C_HOST', 'C_TARGET', 'C_PROTO', 'C_ADDR', 'C_SOURCE', 'C_NAME', 'C_FS', 'C_OPTS', 'C_AUTO', 'C_SET', 'C_PARAM')}
     lines, peers = [], []
     srv = with_keys(conn, find_host(hs, c['host']))
     allowed: dict[str, list] = {}
@@ -769,15 +832,16 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
                      + (f'  taken over from the host\'s {"smb.conf" if e["takeover"]["proto"] == "SMB" else "exports"}' if e.get('takeover') else ''))
         for mt in e['mounts']:
             ch = find_host(hs, mt['host'])
-            src = (drv.client_source(e, c['address']) if drv else f'{c["address"]}:{e["path"]}' if e['proto'] == 'NFS'
-                   else f'//{c["address"]}/{e["name"]}')
+            addr = (server_address_for(conn, srv, ch)[0] if srv else '') or c['address']
+            src = (drv.client_source(e, addr) if drv else f'{addr}:{e["path"]}' if e['proto'] == 'NFS'
+                   else f'//{addr}/{e["name"]}')
             extra, auto = client_options(mt, drv)
             v3 = e.get('nfs_version') == 3
             if v3 and 'vers=' not in extra:
                 extra = ','.join(x for x in ('vers=3', extra) if x)
             smb_p = {k: (mt.get('settings') or {})[k] for k in ('secret', 'user') if (mt.get('settings') or {}).get(k)} if e['proto'] == 'SMB' else {}
             for k, v in (('C_HOST', host_slug(ch['name'] if ch else mt['host'])), ('C_TARGET', mt['path']),
-                         ('C_PROTO', e['proto']), ('C_SOURCE', src), ('C_NAME', e['name'] or 'share'),
+                         ('C_PROTO', e['proto']), ('C_ADDR', addr), ('C_SOURCE', src), ('C_NAME', e['name'] or 'share'),
                          ('C_FS', drv.key.lower() if drv else 'nfs' if v3 else 'nfs4'), ('C_OPTS', extra), ('C_AUTO', '1' if auto else '0'),
                          ('C_SET', '1' if extra or not auto else '0'),
                          ('C_PARAM', netshares.params_blob({**drv.client_params(e, mt, srv, hs), **kex_param(e, mt)}) if drv
@@ -1394,11 +1458,14 @@ if [[ $ONLY != clients ]]; then
   else section "server"; skip "the shares are served by $SERVER: ./$(basename "$0") --host <user>@$SERVER_ADDR ${ARGS[*]}"; fi
 fi
 if [[ $ONLY != server ]]; then
+  _ORIG_SERVER_ADDR=$SERVER_ADDR
   for i in "${!C_HOST[@]}"; do
+    SERVER_ADDR=${C_ADDR[$i]:-$_ORIG_SERVER_ADDR}
     if [[ ${C_HOST[$i]} != "$ME" ]]; then section "mount ${C_SOURCE[$i]} at ${C_TARGET[$i]}"; skip "client ${C_HOST[$i]}: run this script there (or --host)"
     elif [[ ${C_PROTO[$i]} == NFS || ${C_PROTO[$i]} == SMB ]]; then client_mount "$i" || true
     else "client_${C_PROTO[$i],,}" "$i" || true; fi
   done
+  SERVER_ADDR=$_ORIG_SERVER_ADDR
   if [[ " ${C_HOST[*]} ${PREV_CLIENTS[*]} " == *" $ME "* ]]; then
     client_cleanup || true
     driver_units_cleanup || true
