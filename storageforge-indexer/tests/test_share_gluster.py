@@ -130,11 +130,31 @@ class GlusterShare(Fleet):
         self.assertEqual(r['crit'], 0, items)
         self.assertTrue(any(lv == 'ok' and 'already mounts this server' in t for lv, t in items), items)
 
-    def test_remote_node_without_shared_overlay_is_refused(self):
+    def test_remote_node_without_shared_overlay_auto_sets_up_sfnet(self):
+        from storageforge_index import sfnet, sfnetwork
         self.conn.execute("UPDATE hosts SET ssh_host = '127.77.0.1' WHERE hostname = 'pc'")
         r, items = self.items(SOLO)
-        self.assertGreater(r['crit'], 0, items)
-        self.assertTrue(any(lv == 'crit' and 'remote node' in t and 'shares no private network' in t for lv, t in items), items)
+        self.assertEqual(r['crit'], 0, items)
+        self.assertTrue(any(lv == 'note' and 'StorageForge network (sf0)' in t for lv, t in items), items)
+        shares.save_export(self.db, self.conn, 'nas', SOLO, None, 'test')
+        # Report mode queues the phase -2 sfnet preview without mutating sfnet
+        rep_items = shares.deploy_items(self.db, self.conn, 'nas', 'report', 'test')
+        self.assertEqual(rep_items[0]['phase'], -2)
+        self.assertEqual(rep_items[0]['host'], 'sfnet:nas')
+        self.assertIn('work', rep_items[0])
+        self.assertIsNone(sfnetwork.load(self.conn))
+        # Apply mode creates sfnet, joins both hosts, queues phase -2 bootstrap, and uses nas's sf0 IP in the script
+        app_items = shares.deploy_items(self.db, self.conn, 'nas', 'apply', 'test')
+        self.assertEqual(app_items[0]['phase'], -2)
+        self.assertEqual(app_items[0]['host'], 'sfnet:nas')
+        net = sfnetwork.load(self.conn)
+        self.assertIsNotNone(net)
+        m_nas, m_pc = sfnet.member(net, 'nas'), sfnet.member(net, 'pc')
+        self.assertIsNotNone(m_nas)
+        self.assertIsNotNone(m_pc)
+        self.assertIsNone(m_pc['endpoint'])           # remote node joined as reachable=False
+        self.assertIn(f'C_ADDR=({m_nas["address"]})', app_items[1]['script'])
+        self.assertIn(f'{m_nas["address"]}:/vol1', app_items[1]['script'])
 
     def test_remote_node_with_shared_overlay_uses_server_overlay_ip(self):
         import json

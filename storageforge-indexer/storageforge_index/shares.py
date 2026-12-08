@@ -400,6 +400,15 @@ def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str
     for net in OVERLAY_PREF:
         if net in so and net in co:
             return so[net], net, co[net]
+    try:
+        from . import sfnet, sfnetwork
+        sf = sfnetwork.load(conn)
+        if sf:
+            ms, mc = sfnet.member(sf, srv['name']), sfnet.member(sf, ch['name'])
+            if ms and mc and ms.get('state') != 'revoked' and mc.get('state') != 'revoked' and ms.get('address'):
+                return str(ms['address']), 'storageforge', str(mc.get('address') or '')
+    except Exception:
+        pass
     if not (srv_tunnel or ch_tunnel):
         return srv['ssh_host'], None, None
     return '', None, None
@@ -554,13 +563,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 from . import overlays
                 say(i, 'note', f'{ch["name"]} reaches {srv["name"]} over {overlays.label(ov_net)} ({addr})')
             elif not addr:
-                from . import remotes
-                if remotes.is_tunnel(srv.get('ssh_host')):
-                    say(i, 'crit', f'{srv["name"]} is a remote node ({srv["ssh_host"]}) and shares no private network with {ch["name"]}: '
-                                   f'remote-node tunnels only reach the controller. Join both hosts to the StorageForge network or an overlay (Tailscale, WireGuard, etc.)')
-                else:
-                    say(i, 'crit', f'{ch["name"]} is a remote node ({ch["ssh_host"]}) and shares no private network with {srv["name"]}: '
-                                   f'it cannot reach {srv["ssh_host"]} over the remote-node tunnel. Join both hosts to the StorageForge network or an overlay (Tailscale, WireGuard, etc.)')
+                say(i, 'note', f'{ch["name"]} has no direct path to {srv["name"]}: deploying this share will automatically set up a StorageForge network (sf0) connection between them')
             need = 'NFS client' if e['proto'] == 'NFS' else 'SMB client' if e['proto'] == 'SMB' else drv.needs_client if drv else ''
             if need:
                 say(i, *package_check(conn, ch, need))
@@ -903,12 +906,19 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
         bare = [e['path'] for e in c['exports'] if e['proto'] == 'NFS' and not e['clients']]
         if bare:
             raise ValueError(f'the NFS share(s) {", ".join(bare)} name no clients: add the hosts or subnets that mount them, or "*" for every host')
-        srv_h = find_host(hs, srv)
-        unreach = [mt['host'] for e in c['exports'] for mt in e['mounts']
-                   if srv_h and find_host(hs, mt['host']) and not server_address_for(conn, srv_h, find_host(hs, mt['host']))[0]]
-        if unreach:
-            raise ValueError(f'remote node(s) {", ".join(sorted(set(unreach)))} share no private network with {srv}: '
-                             f'join both hosts to the StorageForge network or another overlay (Tailscale, WireGuard, etc.) and rescan before applying')
+    from . import sfnetwork
+    srv_h = find_host(hs, srv)
+    need_sfnet: list[str] = []
+    if srv_h:
+        for ch_name in clients:
+            ch = find_host(hs, ch_name)
+            if not ch:
+                continue
+            addr, ov_net, _ = server_address_for(conn, srv_h, ch)
+            if not addr or (ov_net == 'storageforge' and not sfnetwork.pair_ready(conn, srv, ch['name'])):
+                need_sfnet.append(ch['name'])
+    if need_sfnet and mode == 'apply':
+        sfnetwork.ensure_members(conn, [srv, *need_sfnet], actor)
     allows: dict = {}
     text = script(conn, srv, prev, allows=allows)
     digest = design_hash(conn, srv)
@@ -949,8 +959,19 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
     s0 = carried(srv)
     peer_names = sorted({ph['name'] for e in c['exports'] if netshares.driver(e['proto'])
                          for ph in (find_host(hs, p) for p in netshares.driver(e['proto']).peer_hosts(e)) if ph and ph['name'] != srv})
-    items = [{'host': p, 'script': text, 'args': args + ['--only', 'server'] + carried(p)['args'], 'kind': 'shares', 'ref': srv, 'mode': mode,
-              'phase': -1, **({'data': carried(p)['data']} if carried(p)['data'] else {})} for p in peer_names]
+    items: list[dict] = []
+    if need_sfnet:
+        sf_hosts = [srv, *need_sfnet]
+        if mode == 'apply':
+            sf_work = lambda c_work, out_work, _h=sf_hosts: sfnetwork.bootstrap_hosts(db, c_work, _h, actor, out_work)
+        else:
+            def sf_work(c_work, out_work, _h=sf_hosts):
+                out_work.append(f'== StorageForge network (sf0) setup for {", ".join(_h)} ==\n')
+                out_work.append(f'  missing   no direct path between {srv} and {", ".join(need_sfnet)}: apply will automatically create/join sfnet and configure sf0 peers\n')
+                return 0
+        items.append({'host': f'sfnet:{srv}', 'work': sf_work, 'kind': 'shares', 'ref': srv, 'mode': mode, 'phase': -2})
+    items += [{'host': p, 'script': text, 'args': args + ['--only', 'server'] + carried(p)['args'], 'kind': 'shares', 'ref': srv, 'mode': mode,
+               'phase': -1, **({'data': carried(p)['data']} if carried(p)['data'] else {})} for p in peer_names]
     items += [{'host': srv, 'script': text, 'args': args + ['--only', 'server'] + s0['args'], 'kind': 'shares', 'ref': srv, 'mode': mode, 'phase': 0,
               **({'data': s0['data']} if s0['data'] else {}), **({'on_ok': done_for(None)} if mode == 'apply' else {})}]
     for h in peers:

@@ -859,3 +859,82 @@ def directory_plan(conn: Conn, actor: str) -> dict:
     name = f'SFNet signed directory {now_text(seconds=True)}'
     tasks = [{'type': 'sfnet-directory', 'host': h, 'params': {'state': 'present'}} for h in hosts]
     return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': tasks}, actor), 'tasks': len(tasks), 'name': name, 'hosts': hosts}
+
+
+def ensure_members(conn: Conn, host_names: list[str], actor: str) -> dict[str, str]:
+    """Ensure the StorageForge network exists and every named host is a member (creating the network and joining missing hosts).
+    Remote nodes (127.77.x.y tunnels) join with reachable=False so they dial out and keep the tunnel alive.
+    Returns {canonical_host: sf0_ip}."""
+    from . import remotes
+    if load(conn) is None:
+        create(conn, actor)
+    out: dict[str, str] = {}
+    for raw in host_names:
+        name = security.known_host(conn, raw)
+        net = _network(conn)
+        m = sfnet.member(net, name)
+        if m is None or m.get('state') == 'revoked':
+            ssh_host = _called_at(conn, name)
+            m = join(conn, name, actor, reachable=not remotes.is_tunnel(ssh_host))
+        out[name] = str(m['address'])
+    return out
+
+
+def pair_ready(conn: Conn, host_a: str, host_b: str) -> bool:
+    """True when both hosts are active StorageForge network members and each already holds the other as a peer."""
+    network = load(conn)
+    if not network:
+        return False
+    ma, mb = sfnet.member(network, host_a), sfnet.member(network, host_b)
+    if not (ma and mb and ma.get('state') == 'active' and mb.get('state') == 'active'):
+        return False
+    readings = seen(conn, network)
+    return _holds(network, ma, mb, readings) and _holds(network, mb, ma, readings)
+
+
+def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list[str]) -> int:
+    """Bring up sf0 and WireGuard peering for host_names in two passes (interface -> measure keys -> peers + PSKs).
+    Used when a share deploy needs a StorageForge network path to a remote node with no other shared overlay."""
+    from . import deploy, inframeasure
+    from .vault import Vault
+    names = sorted({security.known_host(conn, h) for h in host_names})
+    out.append(f'== StorageForge network (sf0) setup for {", ".join(names)} ==\n')
+    addrs = ensure_members(conn, names, actor)
+    for h, ip in sorted(addrs.items()):
+        out.append(f'  ok        {h} assigned {ip} on {sfnet.INTERFACE}\n')
+    want = set(names)
+
+    def run_pass(label: str) -> int:
+        observe(conn, actor)
+        _ensure_psk(conn, _network(conn), actor, lambda: Vault(db, conn).unlock())
+        todo = [t for t in tasks(conn) if t.get('host') in want]
+        if not todo:
+            return 0
+        out.append(f'  ->        {label} ({len(todo)} step(s))\n')
+        pid = changes.save_plan(conn, {'name': f'Auto sfnet ({label}) {now_text(seconds=True)}', 'tasks': todo}, actor)
+        items = changes.deploy_items(db, conn, changes.get_plan(conn, pid), 'apply', actor)
+        for it in items:
+            args = {k: v for k, v in it.items() if k not in ('on_ok', 'on_fail', 'phase')}
+            res = deploy.run(db, actor=actor, **args)
+            hook = it.get('on_ok' if res['status'] in deploy.FINISHED else 'on_fail')
+            if hook:
+                hook(res)
+            if res['status'] not in deploy.FINISHED:
+                out.append(f'  conflict  {it["host"]} failed during {label}:\n{(res.get("output") or "").strip()}\n')
+                return 1
+            out.append(f'  ok        {it["host"]} {label}\n')
+        return 0
+
+    if run_pass('sf0 interface') != 0:
+        return 1
+    out.append(f'  ->        measuring WireGuard keys on {", ".join(names)}\n')
+    for h in names:
+        try:
+            inframeasure.measure(db, conn, h, actor)
+        except Exception as exc:
+            out.append(f'  conflict  could not read WireGuard key from {h}: {exc}\n')
+            return 1
+    if run_pass('sf0 peers') != 0:
+        return 1
+    out.append(f'  ok        StorageForge network ({sfnet.INTERFACE}) ready\n')
+    return 0
