@@ -172,6 +172,7 @@ class GlusterShare(Fleet):
         text = shares.script(self.conn, 'nas')
         self.assertIn('C_ADDR=(100.64.0.10)', text)
         self.assertIn('100.64.0.10:/vol1', text)
+        self.assertIn('100.64.0.20', text)          # client's overlay IP automatically allowed on the server
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
 
 

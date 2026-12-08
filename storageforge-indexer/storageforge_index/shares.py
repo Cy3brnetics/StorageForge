@@ -826,12 +826,22 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
         return {'kex': pqpolicy.mode_word(d['mode'], d['until'])}
     for e in c['exports']:
         drv = netshares.driver(e['proto'])
+        eff_clients = e['clients']
+        if srv and eff_clients and '*' not in eff_clients.split():
+            toks = eff_clients.split()
+            for mt in e['mounts']:
+                ch = find_host(hs, mt['host'])
+                _, _, co_ip = server_address_for(conn, srv, ch)
+                if co_ip and co_ip not in toks:
+                    toks.append(co_ip)
+            eff_clients = ' '.join(toks)
+        e_eff = {**e, 'clients': eff_clients}
         for k, v in (('E_PROTO', e['proto']), ('E_NAME', e['name'] or e['path']), ('E_PATH', e['path']),
-                     ('E_CLIENTS', e['clients']), ('E_OPTS', e['options'] or (NFS_DEFAULT if e['proto'] == 'NFS' else 'rw')),
-                     ('E_RULES', nfs_rules(e) if e['proto'] == 'NFS' and e['clients'] else ''),
-                     ('E_SMB', '\n'.join('   ' + x for x in smb_lines(e)) if e['proto'] == 'SMB' else ''),
+                     ('E_CLIENTS', eff_clients), ('E_OPTS', e['options'] or (NFS_DEFAULT if e['proto'] == 'NFS' else 'rw')),
+                     ('E_RULES', nfs_rules(e_eff) if e['proto'] == 'NFS' and eff_clients else ''),
+                     ('E_SMB', '\n'.join('   ' + x for x in smb_lines(e_eff)) if e['proto'] == 'SMB' else ''),
                      ('E_TAKE', _take_ref(e.get('takeover'))),
-                     ('E_PARAM', netshares.params_blob(drv.server_params(e, srv, hs)) if drv else '')):
+                     ('E_PARAM', netshares.params_blob(drv.server_params(e_eff, srv, hs)) if drv else '')):
             e_arrays[k].append(v)
         for p in (drv.peer_hosts(e) if drv else []):
             ph = find_host(hs, p)
@@ -1401,6 +1411,14 @@ client_mount() { # index into C_*
         reload_systemd; doing "new options in $fstab: they apply the next time $t is mounted"
       else missing "fstab options differ: $line"; fi
     else ok "fstab line (its own options kept)"; rec=$have; fi
+  elif [[ -n $have ]] && grep -qxF "# storageforge share $SERVER:$t" "$fstab"; then
+    if ((APPLY)); then
+      backup "$fstab"; fstab_before
+      MARK="# storageforge share $SERVER:$t" LINE=$line awk 'next_one { print ENVIRON["LINE"]; next_one = 0; next } $0 == ENVIRON["MARK"] { next_one = 1 } { print }' "$fstab" >"$fstab.storageforge-new" \
+        && cat "$fstab.storageforge-new" >"$fstab" && rm -f "$fstab.storageforge-new" && durable "$fstab"
+      fstab_after "the updated line for $t" || return 1
+      reload_systemd; doing "updated $fstab for $t"
+    else missing "fstab source differs: $line"; fi
   elif [[ -n $have ]]; then conflict "fstab already has a different line for $t: $have"; rec=
   elif ((APPLY)); then
     backup "$fstab"; fstab_before; mkdir -p "$t"; printf '# storageforge share %s:%s\n%s\n' "$SERVER" "$t" "$line" >>"$fstab"; durable "$fstab"
