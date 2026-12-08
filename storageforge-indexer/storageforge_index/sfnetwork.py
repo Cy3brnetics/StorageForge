@@ -861,6 +861,24 @@ def directory_plan(conn: Conn, actor: str) -> dict:
     return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': tasks}, actor), 'tasks': len(tasks), 'name': name, 'hosts': hosts}
 
 
+def _public_ipv4(conn: Conn, host: str) -> str | None:
+    """First globally routable IPv4 address seen on host's interfaces, if any."""
+    from .db import loads
+    row = conn.all('SELECT data_json FROM host_network n JOIN hosts h USING (host_id) WHERE lower(h.hostname) = lower(:h)', {'h': host})
+    if not row:
+        return None
+    data = loads(row[0][0] or '{}') or {}
+    for iface in data.get('interfaces') or []:
+        for a in iface.get('addresses') or []:
+            try:
+                ip = ipaddress.ip_address(a.get('ip') or '')
+            except ValueError:
+                continue
+            if ip.version == 4 and ip.is_global:
+                return str(ip)
+    return None
+
+
 def ensure_members(conn: Conn, host_names: list[str], actor: str) -> dict[str, str]:
     """Ensure the StorageForge network exists and every named host is a member (creating the network and joining missing hosts).
     Remote nodes (127.77.x.y tunnels) join with reachable=False so they dial out and keep the tunnel alive.
@@ -875,7 +893,9 @@ def ensure_members(conn: Conn, host_names: list[str], actor: str) -> dict[str, s
         m = sfnet.member(net, name)
         if m is None or m.get('state') == 'revoked':
             ssh_host = _called_at(conn, name)
-            m = join(conn, name, actor, reachable=not remotes.is_tunnel(ssh_host))
+            reachable = not remotes.is_tunnel(ssh_host)
+            ep = _public_ipv4(conn, name) if reachable else None
+            m = join(conn, name, actor, endpoint=ep, reachable=reachable)
         out[name] = str(m['address'])
     return out
 

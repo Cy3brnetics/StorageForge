@@ -156,31 +156,38 @@ class GlusterShare(Fleet):
         self.assertIn(f'C_ADDR=({m_nas["address"]})', app_items[1]['script'])
         self.assertIn(f'{m_nas["address"]}:/vol1', app_items[1]['script'])
 
-    def test_remote_node_with_shared_overlay_uses_server_overlay_ip(self):
+    def test_remote_node_prefers_dedicated_sfnet_over_tailscale(self):
         import json
+        from storageforge_index import sfnet, sfnetwork
         self.conn.execute("UPDATE hosts SET ssh_host = '127.77.0.1' WHERE hostname = 'pc'")
         nas_id = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'nas'")
         pc_id = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'pc'")
         for hid, ip in ((nas_id, '100.64.0.10'), (pc_id, '100.64.0.20')):
             self.conn.execute(
                 "INSERT INTO host_network (host_id, data_json, updated_at) VALUES (:h, :d, 1)",
-                {'h': hid, 'd': json.dumps({'interfaces': [{'name': 'tailscale0', 'kind': 'tun', 'addresses': [{'ip': ip}]}]})})
+                {'h': hid, 'd': json.dumps({'interfaces': [{'name': 'tailscale0', 'kind': 'tun', 'addresses': [{'ip': ip, 'prefix': 32}]}]})})
+        # Even with Tailscale present on both hosts, share traffic uses a dedicated sfnet (sf0) tunnel instead of Tailscale
         r, items = self.items(SOLO)
         self.assertEqual(r['crit'], 0, items)
-        self.assertTrue(any(lv == 'note' and 'Tailscale' in t and '100.64.0.10' in t for lv, t in items), items)
+        self.assertTrue(any(lv == 'note' and 'StorageForge network (sf0)' in t for lv, t in items), items)
         shares.save_export(self.db, self.conn, 'nas', SOLO, None, 'test')
-        text = shares.script(self.conn, 'nas')
-        self.assertIn('C_ADDR=(100.64.0.10)', text)
-        self.assertIn('100.64.0.10:/vol1', text)
-        self.assertIn('100.64.0.20', text)          # client's overlay IP automatically allowed on the server
+        app_items = shares.deploy_items(self.db, self.conn, 'nas', 'apply', 'test')
+        self.assertEqual(app_items[0]['phase'], -2)
+        net = sfnetwork.load(self.conn)
+        m_nas, m_pc = sfnet.member(net, 'nas'), sfnet.member(net, 'pc')
+        text = app_items[1]['script']
+        self.assertIn(f'C_ADDR=({m_nas["address"]})', text)
+        self.assertIn(f'{m_nas["address"]}:/vol1', text)
+        self.assertNotIn('100.64.0.10', text)       # did not route file traffic over Tailscale
+        self.assertIn(m_pc['address'], text)        # client's sf0 IP automatically allowed on the server
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
-        # Same for NFS: client's overlay IP must be included in E_RULES (not just E_CLIENTS)
+        # Same for NFS: client's sf0 IP must be included in E_RULES (not just E_CLIENTS)
         nfs_share = {'protocol': 'NFSv4.2', 'name': 'share1', 'path': '/mnt/pool/share1', 'clients': '10.0.0.0/24',
                      'mounts': [{'host': 'pc', 'path': '/mnt/share1', 'settings': {}}]}
         shares.save_export(self.db, self.conn, 'nas', nfs_share, None, 'test')
         nfs_text = shares.script(self.conn, 'nas')
-        self.assertIn('100.64.0.20(', nfs_text)     # in E_RULES for /etc/exports
-        self.assertIn('100.64.0.10:/mnt/pool/share1', nfs_text)
+        self.assertIn(f'{m_pc["address"]}(', nfs_text)     # in E_RULES for /etc/exports
+        self.assertIn(f'{m_nas["address"]}:/mnt/pool/share1', nfs_text)
 
 
 if __name__ == '__main__':

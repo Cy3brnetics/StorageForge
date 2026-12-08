@@ -383,11 +383,11 @@ def _host_overlays(conn: Conn, h: dict) -> dict[str, str]:
 
 
 def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str | None, str | None]:
-    """The IP/host `ch` should use to reach `srv`, plus (overlay_key, client_overlay_ip) when routed over a shared overlay.
-    When either host is a remote node (127.77.x.y tunnel), LAN ssh_host is unreachable across the tunnel: pick a shared
-    overlay network (StorageForge network, Tailscale, WireGuard, etc.) if both hosts are on one; otherwise return ('', None, None).
-    Also prefers a shared overlay when the client itself is reached at an overlay IP (e.g. 100.64.0.0/10) while the server is on a LAN IP."""
-    from . import overlays, remotes
+    """The IP/host `ch` should use to reach `srv`, plus ('storageforge', client_sf0_ip) when routed over sfnet.
+    When either host is a remote node (127.77.x.y tunnel) or the client is reached via an overlay (e.g. Tailscale 100.64.0.0/10)
+    while the server is on a LAN IP, bulk share traffic always uses a dedicated StorageForge network (sf0) tunnel rather than
+    Tailscale/other third-party overlays. Returns ('', None, None) if both hosts are not yet on sfnet so deploy_items() sets it up."""
+    from . import overlays, remotes, sfnet, sfnetwork
     srv_tunnel = remotes.is_tunnel(srv.get('ssh_host'))
     ch_tunnel = bool(ch and remotes.is_tunnel(ch.get('ssh_host')))
     ch_overlay = bool(ch and overlays.network_of(None, ch.get('ssh_host')))
@@ -396,12 +396,7 @@ def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str
         return srv['ssh_host'], None, None
     if not ch:
         return ('' if srv_tunnel else srv['ssh_host']), None, None
-    so, co = _host_overlays(conn, srv), _host_overlays(conn, ch)
-    for net in OVERLAY_PREF:
-        if net in so and net in co:
-            return so[net], net, co[net]
     try:
-        from . import sfnet, sfnetwork
         sf = sfnetwork.load(conn)
         if sf:
             ms, mc = sfnet.member(sf, srv['name']), sfnet.member(sf, ch['name'])
@@ -409,8 +404,6 @@ def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str
                 return str(ms['address']), 'storageforge', str(mc.get('address') or '')
     except Exception:
         pass
-    if not (srv_tunnel or ch_tunnel):
-        return srv['ssh_host'], None, None
     return '', None, None
 
 
@@ -565,7 +558,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 if e['proto'] == 'GLUSTER' and addr != srv['ssh_host']:
                     say(i, 'warn', f'GlusterFS volfiles advertise brick address {srv["ssh_host"]}: {ch["name"]} also needs a route to {srv["ssh_host"]} (e.g. a {overlays.label(ov_net)} subnet route) to reach the bricks')
             elif not addr:
-                say(i, 'note', f'{ch["name"]} has no direct path to {srv["name"]}: deploying this share will automatically set up a StorageForge network (sf0) connection between them')
+                say(i, 'note', f'{ch["name"]} will use a dedicated StorageForge network (sf0) tunnel to {srv["name"]}: deploying this share will automatically set up sf0 between them')
             need = 'NFS client' if e['proto'] == 'NFS' else 'SMB client' if e['proto'] == 'SMB' else drv.needs_client if drv else ''
             if need:
                 say(i, *package_check(conn, ch, need))
