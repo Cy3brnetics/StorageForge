@@ -2590,6 +2590,8 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
                 plan = {**plan, 'steps': []}
             return jobs.deploy_items(db, c, plan, mode, alerts.get_setting(c, 'report_url'), actor(), bool(options.get('paused')))
         if kind == 'shares':
+            if options.get('fix_perms'):
+                return shares.fix_perms_items(db, c, str(ref or ''), mode, actor())
             return shares.deploy_items(db, c, str(ref or ''), mode, actor())
         if kind == 'changes':
             return changes.deploy_items(db, c, changes.get_plan(c, int(ref)), mode, actor(), bool(options.get('destructive')))
@@ -2693,7 +2695,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         if mode not in ('report', 'apply'):
             raise ValueError('mode is report or apply')
         c = conn()
-        options = {k: bool(body[k]) for k in ('remove', 'paused', 'destructive', 'run', 'rearm') if body.get(k)}
+        options = {k: bool(body[k]) for k in ('remove', 'paused', 'destructive', 'run', 'rearm', 'fix_perms') if body.get(k)}
         need_for_deploy(c, kind, ref, mode, options)
         # building a jobs apply stores new job tokens and retires dropped jobs. The checks below only need the hosts, so for that
         # case they look at a report build (same hosts, nothing stored) and the apply is built once they have all passed

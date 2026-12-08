@@ -1173,7 +1173,9 @@ async function deployShares(doc) {
         el('ul', { class: 'mvcheck' }, ...c.items.filter((x) => x.export === i).map((x) => el('li', { class: `lv-${x.level}` }, x.text))))),
       el('p', { class: c.crit ? 'st-failed' : 'muted' }, c.crit ? `${c.crit} problem(s) to fix in the design first` :
         `Deploying runs a read-only report on ${doc.host} and its clients first. Or run the script yourself: read-only with no flags, then sudo … --apply.`),
-      el('div', { class: 'row end' }, dl, button('Deploy (report first)…', () => startDeploy('shares', doc.host, 'report', `shares of ${doc.host}`), 'btn pri sm')));
+      el('div', { class: 'row end' }, dl,
+        button('Fix perms…', () => startDeploy('shares', doc.host, 'report', `fix share permissions for ${doc.host}`, { fix_perms: true }), 'btn ghost sm'),
+        button('Deploy (report first)…', () => startDeploy('shares', doc.host, 'report', `shares of ${doc.host}`), 'btn pri sm')));
   } catch (err) { box.replaceChildren(text('p', err.message, 'st-failed')); }
 }
 function addLink(doc, into = '') {

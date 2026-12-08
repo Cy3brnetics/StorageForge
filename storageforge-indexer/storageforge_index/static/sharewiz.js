@@ -558,6 +558,7 @@ function smRender() {
         el('span', { class: 'grow' }),
         blocked(button('+ Share here', () => openShareWizard({ host }).then((ok) => { if (!ok) { closeSharesManager(); addExport(doc); } }), 'btn ghost sm')),
         designed ? blocked(button('Checks & script', () => { closeSharesManager(); deployShares(doc); }, 'btn ghost sm')) : null,
+        designed && doc.source === 'scan' ? blocked(button('Fix perms…', () => { closeSharesManager(); startDeploy('shares', host, 'report', `fix share permissions for ${host}`, { fix_perms: true }); }, 'btn ghost sm')) : null,
         designed && doc.source === 'scan' ? blocked(button('Deploy (report first)…', () => { closeSharesManager(); startDeploy('shares', host, 'report', `shares of ${host}`); }, 'btn sm')) : null),
       el('ul', { class: 'smshares' }, ...rows.map(([i, e]) => smRow(doc, i, e, chk)))));
   }

@@ -208,6 +208,16 @@ class GlusterShare(Fleet):
         self.assertEqual(p_pc['endpoint'], '1.2.3.4:61234')
         self.assertEqual(p_pc['keepalive'], sfnet.KEEPALIVE)
 
+    def test_fix_perms_items_targets_server_and_clients_with_valid_bash(self):
+        shares.save_export(self.db, self.conn, 'nas', SOLO, None, 'test')
+        items = shares.fix_perms_items(self.db, self.conn, 'nas', 'apply', 'test')
+        self.assertEqual([(it['host'], it['phase']) for it in items], [('nas', 0), ('pc', 1)])
+        text = items[0]['script']
+        self.assertIn('SHARE_USER=sfshare', text)
+        self.assertIn('SHARE_ID=2900', text)
+        self.assertIn('/mnt/pool/vol1', text)
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

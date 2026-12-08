@@ -1013,6 +1013,136 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
     return items
 
 
+SHARE_USER = 'sfshare'
+SHARE_ID = 2900
+
+FIX_PERMS_BODY = r'''
+APPLY=0
+for a in "$@"; do [[ $a == --apply ]] && APPLY=1; done
+MODE=$( ((APPLY)) && echo apply || echo report )
+ME=$(uname -n | cut -d. -f1 | tr '[:upper:]' '[:lower:]')
+PROBLEMS=0
+ok() { printf '  ok        %s\n' "$*"; }
+missing() { printf '  missing   %s\n' "$*"; }
+doing() { printf '  ->        %s\n' "$*"; }
+info() { printf '  info      %s\n' "$*"; }
+conflict() { printf '  conflict  %s\n' "$*"; PROBLEMS=$((PROBLEMS + 1)); }
+section() { printf '\n== %s ==\n' "$*"; }
+
+echo "fix share permissions for $SERVER · $MODE on $(uname -n)"
+section "Shared account $SHARE_USER (UID/GID $SHARE_ID)"
+if getent group "$SHARE_USER" >/dev/null 2>&1; then
+  cur_gid=$(getent group "$SHARE_USER" | cut -d: -f3)
+  ok "group $SHARE_USER exists (GID $cur_gid)"
+  [[ $cur_gid == "$SHARE_ID" ]] || info "group $SHARE_USER has GID $cur_gid (expected $SHARE_ID): ensure all hosts use the same GID"
+elif ((APPLY)); then
+  if getent group "$SHARE_ID" >/dev/null 2>&1; then
+    doing "groupadd -r $SHARE_USER (GID $SHARE_ID already in use)"
+    groupadd -r "$SHARE_USER" || conflict "could not create group $SHARE_USER"
+  else
+    doing "groupadd -g $SHARE_ID $SHARE_USER"
+    groupadd -g "$SHARE_ID" "$SHARE_USER" || conflict "could not create group $SHARE_USER"
+  fi
+  getent group "$SHARE_USER" >/dev/null 2>&1 && ok "group $SHARE_USER created"
+else
+  missing "group $SHARE_USER (GID $SHARE_ID)"
+fi
+
+nologin=/usr/sbin/nologin; [[ -x $nologin ]] || nologin=/sbin/nologin; [[ -x $nologin ]] || nologin=/bin/false
+if id "$SHARE_USER" >/dev/null 2>&1; then
+  ok "user $SHARE_USER exists (UID $(id -u "$SHARE_USER"))"
+elif ((APPLY)); then
+  if getent passwd "$SHARE_ID" >/dev/null 2>&1; then
+    doing "useradd -r -M -g $SHARE_USER -s $nologin $SHARE_USER"
+    useradd -r -M -g "$SHARE_USER" -s "$nologin" "$SHARE_USER" || conflict "could not create user $SHARE_USER"
+  else
+    doing "useradd -u $SHARE_ID -g $SHARE_USER -M -s $nologin $SHARE_USER"
+    useradd -u "$SHARE_ID" -g "$SHARE_USER" -M -s "$nologin" "$SHARE_USER" || conflict "could not create user $SHARE_USER"
+  fi
+  id "$SHARE_USER" >/dev/null 2>&1 && ok "user $SHARE_USER created"
+else
+  missing "user $SHARE_USER (UID $SHARE_ID)"
+fi
+
+added_any=0
+while IFS=: read -r u _ uid _ _ _ sh; do
+  [[ $uid =~ ^[0-9]+$ ]] && ((uid >= 1000 && uid < 60000)) || continue
+  [[ $u == "$SHARE_USER" || $u == nobody || $u == nfsnobody || $sh == *nologin || $sh == */false ]] && continue
+  if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$SHARE_USER"; then
+    ok "user $u is in group $SHARE_USER"
+  elif ((APPLY)); then
+    doing "usermod -aG $SHARE_USER $u"
+    usermod -aG "$SHARE_USER" "$u" && added_any=1 || conflict "could not add $u to $SHARE_USER"
+  else
+    missing "user $u is not in group $SHARE_USER"
+  fi
+done < /etc/passwd
+((added_any)) && info "existing login shells need a new login (or 'newgrp $SHARE_USER') to pick up the new group"
+
+if [[ $ME == "$SERVER" ]]; then
+  for p in "${SHARE_PATHS[@]}"; do
+    section "Server folder permissions: $p"
+    if [[ ! -d $p ]]; then missing "$p does not exist yet (deploy the share first)"; continue; fi
+    if ((APPLY)); then
+      owner=$(stat -c '%U:%G' "$p" 2>/dev/null || echo "")
+      if [[ $owner == "root:root" ]]; then
+        doing "chown -R $SHARE_USER:$SHARE_USER $p"
+        chown -R "$SHARE_USER:$SHARE_USER" "$p" || conflict "chown failed on $p"
+      else
+        doing "chgrp -R $SHARE_USER $p"
+        chgrp -R "$SHARE_USER" "$p" || conflict "chgrp failed on $p"
+      fi
+      doing "chmod -R g+rwX and setgid directories on $p"
+      chmod -R g+rwX "$p" || conflict "chmod failed on $p"
+      find "$p" -type d -exec chmod g+s {} + 2>/dev/null || true
+      if command -v setfacl >/dev/null 2>&1; then
+        doing "setfacl default group:$SHARE_USER:rwX on $p"
+        setfacl -R -m "g:$SHARE_USER:rwX" -m "d:g:$SHARE_USER:rwX" "$p" 2>/dev/null || true
+      fi
+      ok "permissions set on $p (group $SHARE_USER, setgid)"
+    else
+      cur=$(stat -c '%U:%G %a' "$p" 2>/dev/null || echo "unknown")
+      info "$p is currently $cur (apply sets group $SHARE_USER, g+rwX, setgid dirs, default ACL)"
+    fi
+  done
+fi
+echo
+if ((PROBLEMS)); then echo "$PROBLEMS problem(s)"; exit 1; fi
+'''
+
+
+def fix_perms_script(conn: Conn, host: str) -> str:
+    """Bash script that creates the shared sfshare (UID/GID 2900) account on server + clients, adds login users to it,
+    and applies group-writable + setgid + default ACL permissions on the server's exported share folders."""
+    c = check(conn, host)
+    q = shlex.quote
+    paths = sorted({e['path'] for e in c['exports'] if e.get('path')})
+    header = (
+        '#!/usr/bin/env bash\n'
+        '# Written by StorageForge: unified share user/group (sfshare, UID/GID 2900) and folder permissions.\n'
+        'set -u\n'
+        f'SERVER={q(host_slug(c["host"]))}\n'
+        f'SHARE_USER={q(SHARE_USER)}\n'
+        f'SHARE_ID={SHARE_ID}\n'
+        f'SHARE_PATHS=({" ".join(q(p) for p in paths)})\n'
+    )
+    return header + FIX_PERMS_BODY
+
+
+def fix_perms_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]:
+    """deploy.start_group items to create sfshare (2900:2900) on the server and all its share clients and fix folder perms."""
+    c = check(conn, host)
+    srv, hs = c['host'], hosts(conn)
+    clients = sorted({ch['name'] for ch in (find_host(hs, mt['host']) for e in c['exports'] for mt in e['mounts'])
+                      if ch and ch['name'] != srv})
+    text = fix_perms_script(conn, srv)
+    args = ['--apply'] if mode == 'apply' else []
+    items = [{'host': srv, 'script': text, 'args': args, 'kind': 'shares', 'ref': srv, 'mode': mode, 'phase': 0}]
+    for h in clients:
+        items.append({'host': h, 'script': text, 'args': args, 'kind': 'shares', 'ref': srv, 'mode': mode, 'phase': 1})
+    return items
+
+
 def share_secrets(conn: Conn, c: dict, hs: dict | None = None) -> dict[str, list[tuple[str, str]]]:
     """host -> [(vault secret, step)] the deploy brings it: the server's for each share a driver serves, a client's for each mount.
     The step names the protocol (share-sftp, ...), which a secret's policy can name to be released for it alone."""
