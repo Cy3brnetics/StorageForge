@@ -1102,7 +1102,20 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
 
     rc, err_text = run_pass(f'{ifname} interface')
     if rc != 0 and ('is not a WireGuard interface' in err_text or 'StorageForge did not make it' in err_text):
-        # Another StorageForge instance or bridge owns this interface name: switch to a fresh UUID-based sf-<hex> interface + port.
+        # Another StorageForge instance or bridge owns this interface name: tear down any host that just brought up the old
+        # interface (otherwise its duplicate subnet route shadows the new one), switch to a fresh UUID-based sf-<hex> + port, and retry.
+        old_iface, old_net = ifname, _network(conn)
+        old_prefix = old_net['range'].split('/')[1]
+        cleanup = [{'type': 'wg-interface', 'host': h,
+                    'params': {'iface': old_iface, 'address': f'{addrs[h]}/{old_prefix}', 'port': str(old_net['port']), 'state': 'absent'}}
+                   for h in names]
+        try:
+            pid = changes.save_plan(conn, {'name': f'Auto sfnet (cleanup {old_iface}) {now_text(seconds=True)}', 'tasks': cleanup}, actor)
+            for it in changes.deploy_items(db, conn, changes.get_plan(conn, pid), 'apply', actor):
+                args = {k: v for k, v in it.items() if k not in ('on_ok', 'on_fail', 'phase')}
+                deploy.run(db, actor=actor, **args)
+        except Exception:
+            pass
         with conn.tx():
             net = _network(conn)
             net['iface'] = sfnet.new_iface()
@@ -1112,7 +1125,7 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
                     m['state'], m['public_key'], m['next_public_key'] = 'pending', None, None
             _save(conn, net, actor)
         ifname = sfnet.iface_of(_network(conn))
-        out.append(f'  ->        interface name in use on a host: switched to dedicated {ifname} (port {_network(conn)["port"]})\n')
+        out.append(f'  ->        interface name in use on a host: cleaned up {old_iface} and switched to dedicated {ifname} (port {_network(conn)["port"]})\n')
         rc, _ = run_pass(f'{ifname} interface')
     if rc != 0:
         return 1
