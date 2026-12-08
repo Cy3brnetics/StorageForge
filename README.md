@@ -163,7 +163,6 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 | :--- | :--- |
 | [docs/](docs/README.md) | All documentation, starting with [install and set up](docs/install.md), [getting started](docs/getting-started.md), [concepts](docs/concepts.md) and [what StorageForge can do](docs/capabilities.md) |
 | [storageforge-indexer/](storageforge-indexer/README.md) | The code |
-| [StorageForge-Website/](StorageForge-Website/index.html) | The one-page project website, as static files |
 | [CHANGELOG.md](CHANGELOG.md) | What changed |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Working on it |
 | `notebook/` | Audit findings and the roadmap, as an Obsidian vault |

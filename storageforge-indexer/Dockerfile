@@ -6,7 +6,7 @@
 # are not: a rebuild picks up the latest security updates. README "Updating dependencies" has the commands that refresh the pins.
 # Wolfi, not Debian: it ships fixes as upstream releases them and publishes a security feed Trivy and Grype both read, so
 # the scanners report what is actually unfixed. Debian slim carried 130-odd findings with no fix available.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:833c48f1faf32c90e6f9501a2410a9aa28ceb2c594102edd4470053c30efa089
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd
 # rust 1.100.0 on Alpine 3.24, the image enclave/image/build.sh builds in: the two must make the same bytes
 ARG ENCLAVE_BUILD_IMAGE=rust@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33
 
@@ -51,7 +51,9 @@ FROM ${BASE_IMAGE} AS openssh
 ARG OPENSSH_VERSION=10.6p1
 ADD --checksum=sha256:a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39 \
     https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VERSION}.tar.gz /src/openssh.tar.gz
-RUN apk add --no-cache build-base openssl-dev zlib-dev \
+RUN sed -i 's/=.*//' /etc/apk/world \
+ && apk upgrade --no-cache \
+ && apk add --no-cache build-base openssl-dev zlib-dev \
  && tar -xzf /src/openssh.tar.gz -C /src --strip-components=1 \
  && cd /src \
  && ./configure --prefix=/usr --sysconfdir=/etc/ssh --without-pam --without-selinux --without-kerberos5 --without-libedit \
@@ -92,7 +94,9 @@ FROM ${BASE_IMAGE} AS nginx
 ARG NGINX_VERSION=1.31.9
 ADD --checksum=sha256:a11c5eeee2e257f4478f0e649f84b0040787d277d2d3e5233952aa6b6dcb80ad \
     https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz /src/nginx.tar.gz
-RUN apk add --no-cache build-base openssl-dev pcre2-dev \
+RUN sed -i 's/=.*//' /etc/apk/world \
+ && apk upgrade --no-cache \
+ && apk add --no-cache build-base openssl-dev pcre2-dev \
  && tar -xzf /src/nginx.tar.gz -C /src --strip-components=1 \
  && cd /src \
  && ./configure --prefix=/var/lib/nginx --sbin-path=/usr/bin/nginx --conf-path=/etc/nginx/nginx.conf \
