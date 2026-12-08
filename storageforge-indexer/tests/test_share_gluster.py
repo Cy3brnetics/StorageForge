@@ -174,6 +174,13 @@ class GlusterShare(Fleet):
         self.assertIn('100.64.0.10:/vol1', text)
         self.assertIn('100.64.0.20', text)          # client's overlay IP automatically allowed on the server
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
+        # Same for NFS: client's overlay IP must be included in E_RULES (not just E_CLIENTS)
+        nfs_share = {'protocol': 'NFSv4.2', 'name': 'share1', 'path': '/mnt/pool/share1', 'clients': '10.0.0.0/24',
+                     'mounts': [{'host': 'pc', 'path': '/mnt/share1', 'settings': {}}]}
+        shares.save_export(self.db, self.conn, 'nas', nfs_share, None, 'test')
+        nfs_text = shares.script(self.conn, 'nas')
+        self.assertIn('100.64.0.20(', nfs_text)     # in E_RULES for /etc/exports
+        self.assertIn('100.64.0.10:/mnt/pool/share1', nfs_text)
 
 
 if __name__ == '__main__':

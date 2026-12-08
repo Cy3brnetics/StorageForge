@@ -562,6 +562,8 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
             if ov_net:
                 from . import overlays
                 say(i, 'note', f'{ch["name"]} reaches {srv["name"]} over {overlays.label(ov_net)} ({addr})')
+                if e['proto'] == 'GLUSTER' and addr != srv['ssh_host']:
+                    say(i, 'warn', f'GlusterFS volfiles advertise brick address {srv["ssh_host"]}: {ch["name"]} also needs a route to {srv["ssh_host"]} (e.g. a {overlays.label(ov_net)} subnet route) to reach the bricks')
             elif not addr:
                 say(i, 'note', f'{ch["name"]} has no direct path to {srv["name"]}: deploying this share will automatically set up a StorageForge network (sf0) connection between them')
             need = 'NFS client' if e['proto'] == 'NFS' else 'SMB client' if e['proto'] == 'SMB' else drv.needs_client if drv else ''
@@ -826,7 +828,7 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
         return {'kex': pqpolicy.mode_word(d['mode'], d['until'])}
     for e in c['exports']:
         drv = netshares.driver(e['proto'])
-        eff_clients = e['clients']
+        eff_clients, extra_ips = e['clients'], []
         if srv and eff_clients and '*' not in eff_clients.split():
             toks = eff_clients.split()
             for mt in e['mounts']:
@@ -834,8 +836,12 @@ def script(conn: Conn, host: str, prev_clients: list[str] | None = None, allows:
                 _, _, co_ip = server_address_for(conn, srv, ch)
                 if co_ip and co_ip not in toks:
                     toks.append(co_ip)
+                    extra_ips.append(co_ip)
             eff_clients = ' '.join(toks)
-        e_eff = {**e, 'clients': eff_clients}
+        eff_rules = list(e.get('rules') or [])
+        if extra_ips:
+            eff_rules.append({'clients': ' '.join(extra_ips), 'options': e.get('options') or ''})
+        e_eff = {**e, 'clients': eff_clients, 'rules': eff_rules}
         for k, v in (('E_PROTO', e['proto']), ('E_NAME', e['name'] or e['path']), ('E_PATH', e['path']),
                      ('E_CLIENTS', eff_clients), ('E_OPTS', e['options'] or (NFS_DEFAULT if e['proto'] == 'NFS' else 'rw')),
                      ('E_RULES', nfs_rules(e_eff) if e['proto'] == 'NFS' and eff_clients else ''),
