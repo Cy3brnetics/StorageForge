@@ -273,9 +273,9 @@ def desired_peers(network: dict, host: str) -> list[dict]:
         allowed = [network['range']] if whole else [f'{m["address"]}/32']
         if network.get('range6') and m.get('address6'):
             allowed.append(network['range6'] if whole else f'{m["address6"]}/128')
-        endpoint = format_endpoint(m['endpoint'], network['port'])
-        # without an address to call, the other side has to call here and keep the path open
-        keepalive = KEEPALIVE if (endpoint and not me['endpoint']) else None
+        endpoint = format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port'])
+        # without an address to call, or when traversing NAT via STUN hole-punching, keep the pinhole open
+        keepalive = KEEPALIVE if (endpoint and (not me['endpoint'] or me.get('nat') or m.get('nat'))) else None
         out.append({'host': m['host'], 'public_key': m['public_key'], 'allowed': allowed, 'endpoint': endpoint, 'keepalive': keepalive})
         if m.get('next_public_key'):
             # WireGuard gives an address to one key at a time: the new key is known but carries nothing until the host switches
@@ -373,7 +373,7 @@ def directory_payload(network: dict, *, seq: int = 1, issued: int | None = None,
             'address': m['address'],
             'public_key': m['public_key'],
             'hub': bool(m.get('hub')),
-            'endpoint': format_endpoint(m.get('endpoint'), port),
+            'endpoint': format_endpoint(m.get('endpoint'), m.get('endpoint_port') or port),
         })
     ctrl = network.get('controller')
     head = next((p for p in peers if p['host'] == ctrl and p.get('endpoint')), None)

@@ -189,6 +189,24 @@ class GlusterShare(Fleet):
         self.assertIn(f'{m_pc["address"]}(', nfs_text)     # in E_RULES for /etc/exports
         self.assertIn(f'{m_nas["address"]}:/mnt/pool/share1', nfs_text)
 
+    def test_sfnet_nat_probe_parser_and_punch_keepalive(self):
+        from storageforge_index import sfnet, sfnetwork
+        self.assertEqual(subprocess.run(['bash', '-n'], input=sfnetwork.NAT_PROBE_SH, text=True, capture_output=True).returncode, 0)
+        parsed = sfnetwork.parse_nat_probe('SFNET_NAT ip=1.2.3.4 port=61234 symmetric=0 upnp=1\n')
+        self.assertEqual(parsed, {'ip': '1.2.3.4', 'port': 61234, 'symmetric': False, 'upnp': True})
+        self.assertIsNone(sfnetwork.parse_nat_probe('SFNET_NAT ip=10.20.0.13 port=51820 symmetric=0 upnp=0\n'))
+        net = sfnet.new([], '10.177.0.0/24', 'mesh')
+        a = sfnet.join(net, 'nas', '1.2.3.4')
+        b = sfnet.join(net, 'pc', '5.6.7.8')
+        a.update({'state': 'active', 'public_key': 'A' * 43 + '=', 'endpoint_port': 61234, 'nat': True})
+        b.update({'state': 'active', 'public_key': 'B' * 43 + '=', 'endpoint_port': 54321, 'nat': True})
+        p_nas = sfnet.desired_peers(net, 'nas')[0]
+        p_pc = sfnet.desired_peers(net, 'pc')[0]
+        self.assertEqual(p_nas['endpoint'], '5.6.7.8:54321')
+        self.assertEqual(p_nas['keepalive'], sfnet.KEEPALIVE)
+        self.assertEqual(p_pc['endpoint'], '1.2.3.4:61234')
+        self.assertEqual(p_pc['keepalive'], sfnet.KEEPALIVE)
+
 
 if __name__ == '__main__':
     unittest.main()

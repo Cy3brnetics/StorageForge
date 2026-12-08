@@ -912,9 +912,150 @@ def pair_ready(conn: Conn, host_a: str, host_b: str) -> bool:
     return _holds(network, ma, mb, readings) and _holds(network, mb, ma, readings)
 
 
+NAT_PROBE_SH = r'''#!/usr/bin/env bash
+# Written by StorageForge: discovers this host's external UDP endpoint for sf0 via UPnP/NAT-PMP and STUN (RFC 5389).
+set -u
+IFACE=${1:-sf0}
+PORT=${2:-51820}
+UPNP=0
+if command -v upnpc >/dev/null 2>&1; then
+  upnpc -e "StorageForge-$IFACE" -r "$PORT" UDP >/dev/null 2>&1 && UPNP=1
+elif command -v natpmpc >/dev/null 2>&1; then
+  natpmpc -a "$PORT" "$PORT" udp 3600 >/dev/null 2>&1 && UPNP=1
+fi
+HELD=0
+if command -v wg >/dev/null 2>&1 && wg show "$IFACE" >/dev/null 2>&1; then
+  wg set "$IFACE" listen-port 0 >/dev/null 2>&1 && HELD=1
+fi
+restore_wg() { ((HELD)) && wg set "$IFACE" listen-port "$PORT" >/dev/null 2>&1 || true; }
+trap restore_wg EXIT
+python3 - "$PORT" "$UPNP" <<'PY'
+import os, socket, struct, sys
+
+port, upnp = int(sys.argv[1]), int(sys.argv[2])
+servers = [('stun.cloudflare.com', 3478), ('stun.l.google.com', 19302)]
+COOKIE = 0x2112A442
+hits = []
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2.5)
+try:
+    try:
+        s.bind(('0.0.0.0', port))
+    except OSError:
+        s.bind(('0.0.0.0', 0))
+    for host, sport in servers:
+        try:
+            addr = socket.gethostbyname(host)
+            tx = os.urandom(12)
+            req = struct.pack('!HHI12s', 0x0001, 0, COOKIE, tx)
+            s.sendto(req, (addr, sport))
+            data, _ = s.recvfrom(1024)
+            if len(data) < 20 or data[8:20] != tx:
+                continue
+            pos = 20
+            while pos + 4 <= len(data):
+                atype, alen = struct.unpack('!HH', data[pos:pos + 4])
+                val = data[pos + 4:pos + 4 + alen]
+                pos += 4 + ((alen + 3) & ~3)
+                if atype == 0x0020 and len(val) >= 8 and val[1] == 1:
+                    mp = struct.unpack('!H', val[2:4])[0] ^ (COOKIE >> 16)
+                    mip = socket.inet_ntoa(struct.pack('!I', struct.unpack('!I', val[4:8])[0] ^ COOKIE))
+                    hits.append((mip, mp))
+                    break
+                if atype == 0x0001 and len(val) >= 8 and val[1] == 1:
+                    mp = struct.unpack('!H', val[2:4])[0]
+                    mip = socket.inet_ntoa(val[4:8])
+                    hits.append((mip, mp))
+                    break
+        except OSError:
+            continue
+finally:
+    s.close()
+
+if hits:
+    ip, mp = hits[0]
+    sym = 1 if len(hits) >= 2 and len({p for _, p in hits}) > 1 else 0
+    print(f'SFNET_NAT ip={ip} port={mp} symmetric={sym} upnp={upnp}')
+else:
+    print(f'SFNET_NAT ip= port=0 symmetric=0 upnp={upnp}')
+PY
+'''
+
+
+def parse_nat_probe(output: str) -> dict | None:
+    """Parse SFNET_NAT ip=... port=... symmetric=... upnp=... from NAT_PROBE_SH output."""
+    m = re.search(r'SFNET_NAT\s+ip=([0-9.]+)\s+port=([0-9]+)\s+symmetric=([01])\s+upnp=([01])', output or '')
+    if not m:
+        return None
+    try:
+        ip = ipaddress.ip_address(m.group(1))
+        port = int(m.group(2))
+    except ValueError:
+        return None
+    if ip.version != 4 or not ip.is_global or not (1 <= port <= 65535):
+        return None
+    return {'ip': str(ip), 'port': port, 'symmetric': m.group(3) == '1', 'upnp': m.group(4) == '1'}
+
+
+def _needs_nat_endpoint(m: dict) -> bool:
+    """True when a member has no endpoint, a NAT-discovered endpoint, or a private RFC1918/CGNAT endpoint."""
+    ep = m.get('endpoint')
+    if not ep or m.get('nat'):
+        return True
+    try:
+        return not ipaddress.ip_address(str(ep).strip('[]')).is_global
+    except ValueError:
+        return False
+
+
+def probe_nat(db, conn: Conn, host_names: list[str], actor: str, out: list[str]) -> dict[str, dict]:
+    """Discover external UDP endpoints for host_names via UPnP/NAT-PMP + STUN and update sfnet endpoints for NAT traversal."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import deploy
+    network = _network(conn)
+    port = int(network['port'])
+    targets = [h for h in host_names if (m := sfnet.member(network, h)) and _needs_nat_endpoint(m)]
+    if not targets:
+        return {}
+    out.append(f'  ->        probing NAT traversal (UPnP/STUN) on {", ".join(targets)}\n')
+    found: dict[str, dict] = {}
+
+    def one(h: str):
+        res = deploy.run(db, host=h, script=NAT_PROBE_SH, args=[sfnet.INTERFACE, str(port)],
+                         kind='sfnet', ref=h, mode='apply', actor=actor)
+        return h, res
+
+    with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+        results = list(pool.map(one, targets))
+
+    changed = False
+    with conn.tx():
+        network = _network(conn)
+        for h, res in results:
+            info = parse_nat_probe(res.get('output') or '')
+            if not info:
+                out.append(f'  info      {h}: STUN probe did not return a public UDP endpoint (leaving endpoint as-is)\n')
+                continue
+            found[h] = info
+            m = sfnet.member(network, h)
+            if m and _needs_nat_endpoint(m):
+                m['endpoint'] = info['ip']
+                m['endpoint_port'] = info['port']
+                m['nat'] = True
+                changed = True
+                via = 'UPnP+STUN' if info['upnp'] else 'STUN'
+                out.append(f'  ok        {h} external UDP endpoint {info["ip"]}:{info["port"]} ({via})\n')
+                if info['symmetric']:
+                    out.append(f'  warning   {h} is behind symmetric NAT (port varies per destination): direct hole-punching may fail; use an SFNet hub if it does\n')
+        if changed:
+            _save(conn, network, actor)
+    return found
+
+
 def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list[str]) -> int:
-    """Bring up sf0 and WireGuard peering for host_names in two passes (interface -> measure keys -> peers + PSKs).
-    Used when a share deploy needs a StorageForge network path to a remote node with no other shared overlay."""
+    """Bring up sf0 and WireGuard peering for host_names with NAT traversal (interface -> keys -> UPnP/STUN probe -> parallel peers + PSKs).
+    Used when a share deploy needs a StorageForge network path to a remote node without routing bulk files over Tailscale."""
+    from concurrent.futures import ThreadPoolExecutor
     from . import deploy, inframeasure
     from .vault import Vault
     names = sorted({security.known_host(conn, h) for h in host_names})
@@ -924,7 +1065,7 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
         out.append(f'  ok        {h} assigned {ip} on {sfnet.INTERFACE}\n')
     want = set(names)
 
-    def run_pass(label: str) -> int:
+    def run_pass(label: str, parallel: bool = False) -> int:
         observe(conn, actor)
         _ensure_psk(conn, _network(conn), actor, lambda: Vault(db, conn).unlock())
         todo = [t for t in tasks(conn) if t.get('host') in want]
@@ -933,16 +1074,26 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
         out.append(f'  ->        {label} ({len(todo)} step(s))\n')
         pid = changes.save_plan(conn, {'name': f'Auto sfnet ({label}) {now_text(seconds=True)}', 'tasks': todo}, actor)
         items = changes.deploy_items(db, conn, changes.get_plan(conn, pid), 'apply', actor)
-        for it in items:
+
+        def exec_one(it):
             args = {k: v for k, v in it.items() if k not in ('on_ok', 'on_fail', 'phase')}
             res = deploy.run(db, actor=actor, **args)
             hook = it.get('on_ok' if res['status'] in deploy.FINISHED else 'on_fail')
             if hook:
                 hook(res)
+            return it['host'], res
+
+        if parallel and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=len(items)) as pool:
+                results = list(pool.map(exec_one, items))
+        else:
+            results = [exec_one(it) for it in items]
+
+        for h, res in results:
             if res['status'] not in deploy.FINISHED:
-                out.append(f'  conflict  {it["host"]} failed during {label}:\n{(res.get("output") or "").strip()}\n')
+                out.append(f'  conflict  {h} failed during {label}:\n{(res.get("output") or "").strip()}\n')
                 return 1
-            out.append(f'  ok        {it["host"]} {label}\n')
+            out.append(f'  ok        {h} {label}\n')
         return 0
 
     if run_pass('sf0 interface') != 0:
@@ -954,7 +1105,8 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
         except Exception as exc:
             out.append(f'  conflict  could not read WireGuard key from {h}: {exc}\n')
             return 1
-    if run_pass('sf0 peers') != 0:
+    probe_nat(db, conn, names, actor, out)
+    if run_pass('sf0 peers (NAT punch)', parallel=True) != 0:
         return 1
     out.append(f'  ok        StorageForge network ({sfnet.INTERFACE}) ready\n')
     return 0
