@@ -754,6 +754,14 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
     if ((!up)) && [[ ! -e $mark ]]; then ok "there is no $iface"; return 0; fi
     act "take $iface down and remove its key" || return 0
     systemctl disable --now "wg-quick@$iface" >/dev/null 2>&1 || wg-quick down "$iface" >/dev/null 2>&1 || :
+    if [[ -z ${SF_WG_DIR:-} ]]; then
+      if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd -q --permanent --zone=trusted --remove-interface="$iface" 2>/dev/null || true
+        firewall-cmd -q --reload 2>/dev/null || true
+      elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw delete allow in on "$iface" >/dev/null 2>&1 || true
+      fi
+    fi
     rm -f "$conf" "$key" "$mark"; rm -rf -- "$dir/$iface.psk"
     if wg show "$iface" public-key >/dev/null 2>&1; then conflict "$iface is still up"; else ok "$iface is gone, and its key with it"; fi
     return 0
@@ -762,6 +770,17 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
   if ((up)); then
     local now_addr now_port; now_addr=$(ip -o -4 addr show dev "$iface" | awk '{print $4; exit}'); now_port=$(wg show "$iface" listen-port)
     if [[ $now_addr == "$address" && $now_port == "$port" ]]; then
+      if ((${APPLY:-0})) && [[ -z ${SF_WG_DIR:-} ]]; then
+        if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+          local _fwc=0
+          firewall-cmd -q --query-port="$port/udp" 2>/dev/null || { firewall-cmd -q --permanent --add-port="$port/udp" 2>/dev/null && _fwc=1; }
+          firewall-cmd -q --zone=trusted --query-interface="$iface" 2>/dev/null || { firewall-cmd -q --permanent --zone=trusted --add-interface="$iface" 2>/dev/null && _fwc=1; }
+          ((_fwc)) && firewall-cmd -q --reload 2>/dev/null || true
+        elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+          ufw allow "$port/udp" >/dev/null 2>&1 || true
+          ufw allow in on "$iface" >/dev/null 2>&1 || true
+        fi
+      fi
       ok "$iface is up at $address on port $port, public key $(wg show "$iface" public-key)"
       if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
       return 0
@@ -780,6 +799,16 @@ t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${S
   if [[ -d $dir/$iface.psk ]]; then wg_psk_hook "$iface" "$dir"; fi
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; then try systemctl enable --now "wg-quick@$iface" >/dev/null || return 0
   else try wg-quick up "$iface" >/dev/null || return 0; info "no systemd here: start $iface at boot with wg-quick up $iface"; fi
+  if [[ -z ${SF_WG_DIR:-} ]]; then
+    if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+      firewall-cmd -q --permanent --add-port="$port/udp" 2>/dev/null || true
+      firewall-cmd -q --permanent --zone=trusted --add-interface="$iface" 2>/dev/null || true
+      firewall-cmd -q --reload 2>/dev/null || true
+    elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+      ufw allow "$port/udp" >/dev/null 2>&1 || true
+      ufw allow in on "$iface" >/dev/null 2>&1 || true
+    fi
+  fi
   if wg show "$iface" public-key >/dev/null 2>&1; then ok "$iface is up at $address on port $port, public key $(wg show "$iface" public-key)"; else conflict "$iface did not come up"; fi
 }
 
