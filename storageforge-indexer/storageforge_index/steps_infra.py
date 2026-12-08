@@ -729,11 +729,24 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
   ok "done: $iface"
 }
 
+wg_need_tools() { # install wireguard-tools automatically on apply when wg or wg-quick is missing
+  command -v wg >/dev/null && command -v wg-quick >/dev/null && return 0
+  if ((!${APPLY:-0})); then missing "wireguard-tools is not installed: --apply installs it"; return 1; fi
+  doing "install wireguard-tools"
+  local m; for m in apt-get dnf yum zypper pacman; do command -v "$m" >/dev/null && break; done
+  pkg_add "$m" wireguard-tools >/dev/null 2>&1 || true
+  command -v wg >/dev/null && command -v wg-quick >/dev/null || { conflict "this host has no wg command (package wireguard-tools)"; return 1; }
+  ok "wireguard-tools installed"
+}
 # The interface and its key pair. The key is made here, by this host, and is never printed, copied or sent: the next reading
 # takes the public half. An interface StorageForge did not make is never changed or removed, whatever it is called.
 t_wg_interface() { local iface=$1 address=$2 port=$3 state=${4:-present} dir=${SF_WG_DIR:-/etc/wireguard}
   local conf=$dir/$iface.conf key=$dir/$iface.key mark=$dir/$iface.storageforge up=0
-  command -v wg >/dev/null || { conflict "this host has no wg command (package wireguard-tools)"; return 0; }
+  if [[ $state == absent ]]; then
+    command -v wg >/dev/null || { conflict "this host has no wg command (package wireguard-tools)"; return 0; }
+  else
+    wg_need_tools || return 0
+  fi
   wg show "$iface" public-key >/dev/null 2>&1 && up=1
   if [[ ! -e $mark ]] && { ((up)) || [[ -e $conf ]]; }; then conflict "$iface is on this host and StorageForge did not make it: it is left as it is"; return 0; fi
   # the bridge of the StorageForge containers has this name on the machine that runs them, unless STORAGEFORGE_BRIDGE gives it another
