@@ -353,7 +353,7 @@ def check(conn: Conn, host: str) -> dict:
 def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: int | None = None) -> list[dict]:
     """Check a server's exports against the index: the folder, the protocol settings, and each client mount point.
     only: check just that export (the others are still compared against it)."""
-    from .fsmap import SYSTEM_DIRS, designed_mounts, mount_kind, path_info, remote_of, same_host
+    from .fsmap import NETWORK_KINDS, SYSTEM_DIRS, designed_mounts, mount_kind, path_info, remote_of, same_host
     items = []
     say = lambda i, level, text: items.append({'export': i, 'level': level, 'text': text})   # noqa: E731
     others = [d for d in designed_mounts(conn) if not same_host(d['server'], srv['name'])]
@@ -525,15 +525,19 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 say(i, 'crit', f'{where} is already the mount point of {d["proto"]} {d["name"] or d["path"]} from {d["server"]}')
             if used:
                 r = remote_of(used)
-                if r and same_host(r['server'], srv['name']) or r and r['server'] in (srv['ssh_host'],):
+                ukind = mount_kind(used)
+                same_srv = bool(r and (same_host(r['server'], srv['name']) or r['server'] in (srv['ssh_host'],)))
+                if not same_srv and ukind == 'virtfs' and e['proto'] == 'VIRTIOFS' and used.get('source') == f'sf-{e["name"]}':
+                    same_srv = True
+                if same_srv:
                     say(i, 'ok', f'{where} already mounts this server ({used["source"]})')
-                elif mount_kind(used) in ('nfs', 'smb'):
+                elif ukind in NETWORK_KINDS:
                     say(i, 'crit', f'{where} already mounts {used["source"]} ({used["fstype"]}): pick another folder')
                 else:
                     say(i, 'crit', f'{where} is where {used["source"] or used["fstype"]} ({used["fstype"]}) is mounted: '
                                    f'mounting the share there would hide that disk')
                 continue
-            if parent and parent['kind'] in ('nfs', 'smb', 'sshfs', 'rclone'):
+            if parent and parent['kind'] in NETWORK_KINDS:
                 say(i, 'crit', f'{where} is inside the network mount {parent["target"]} ({parent["source"]}): '
                                f'mount shares on a local folder')
                 continue

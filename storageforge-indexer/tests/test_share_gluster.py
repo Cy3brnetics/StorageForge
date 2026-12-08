@@ -119,6 +119,17 @@ class GlusterShare(Fleet):
         self.assertIn('(GlusterFS)', out)
         self.clean(out)
 
+    def test_already_mounted_gluster_share_is_ok_when_editing_clients(self):
+        pc_id = self.conn.scalar("SELECT host_id FROM hosts WHERE hostname = 'pc'")
+        nas_ip = self.conn.scalar("SELECT ssh_host FROM hosts WHERE hostname = 'nas'")
+        self.conn.execute(
+            "INSERT INTO mounts (host_id, mount_point, source, filesystem_type, total_bytes, used_bytes, scan_state, mount_options) "
+            "VALUES (:h, '/mnt/vol1', :s, 'fuse.glusterfs', 1000, 1, 'indexed', 'rw')",
+            {'h': pc_id, 's': f'{nas_ip}:/vol1'})
+        r, items = self.items(SHARE)
+        self.assertEqual(r['crit'], 0, items)
+        self.assertTrue(any(lv == 'ok' and 'already mounts this server' in t for lv, t in items), items)
+
 
 if __name__ == '__main__':
     unittest.main()

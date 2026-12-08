@@ -12,7 +12,10 @@ from .db import Conn
 from .moves import _path, _under, find_host, first_level, hosts, mount_of, subtree
 
 NETWORK = {'nfs': 'nfs', 'nfs4': 'nfs', 'cifs': 'smb', 'smb3': 'smb', 'smbfs': 'smb', 'fuse.sshfs': 'sshfs',
-           'fuse.rclone': 'rclone', '9p': 'virtfs', 'virtiofs': 'virtfs'}
+           'fuse.rclone': 'rclone', 'glusterfs': 'gluster', 'fuse.glusterfs': 'gluster',
+           'ceph': 'ceph', 'fuse.ceph': 'ceph', 'davfs': 'webdav', 'fuse.s3fs': 's3',
+           '9p': 'virtfs', 'virtiofs': 'virtfs'}
+NETWORK_KINDS = frozenset(NETWORK.values())
 VIRTUAL = {'proc', 'sysfs', 'devtmpfs', 'devpts', 'tmpfs', 'ramfs', 'cgroup', 'cgroup2', 'overlay', 'squashfs', 'securityfs',
            'pstore', 'bpf', 'tracefs', 'debugfs', 'mqueue', 'hugetlbfs', 'fusectl', 'configfs', 'efivarfs', 'autofs',
            'binfmt_misc', 'nsfs', 'rpc_pipefs', 'nfsd', 'fuse.portal', 'fuse.gvfsd-fuse', 'selinuxfs', 'zram'}
@@ -37,7 +40,7 @@ def mount_kind(m: dict) -> str:
 
 
 def remote_of(m: dict) -> dict | None:
-    """The server side of a network mount: {'server', 'path'} for NFS, {'server', 'share'} for SMB."""
+    """The server side of a network mount: {'server', 'path'} or {'server', 'share'}."""
     src, kind = m.get('source') or '', mount_kind(m)
     if kind == 'nfs' and ':' in src:
         server, _, path = src.partition(':')
@@ -45,6 +48,25 @@ def remote_of(m: dict) -> dict | None:
     if kind == 'smb' and src.startswith('//'):
         server, _, share = src[2:].partition('/')
         return {'server': server, 'share': share.split('/')[0]}
+    if kind == 'gluster' and ':' in src:
+        server, _, vol = src.partition(':')
+        vol = vol.lstrip('/').split('/')[0]
+        return {'server': server.strip('[]'), 'share': vol, 'path': '/' + vol}
+    if kind == 'sshfs' and ':' in src:
+        left, _, path = src.partition(':')
+        server = left.rsplit('@', 1)[-1].strip('[]')
+        share = path.lstrip('/').split('/')[0]
+        return {'server': server, 'share': share, 'path': path or '/'}
+    if kind == 'webdav' and '://' in src:
+        rest = src.split('://', 1)[1]
+        hostport, _, path = rest.partition('/')
+        server = hostport.rsplit('@', 1)[-1].split(':', 1)[0].strip('[]')
+        return {'server': server, 'path': '/' + path}
+    if kind == 'ceph' and ':/' in src:
+        left, _, path = src.partition(':/')
+        first = left.split(',')[0].rsplit('@', 1)[-1]
+        server = first.rsplit(':', 1)[0].strip('[]') if ':' in first and not first.endswith(']') else first.strip('[]')
+        return {'server': server, 'path': '/' + path}
     return None
 
 
