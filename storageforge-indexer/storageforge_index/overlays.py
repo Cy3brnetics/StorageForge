@@ -29,7 +29,7 @@ LABELS = {'storageforge': 'the StorageForge network', 'tailscale': 'Tailscale', 
           'netmaker': 'Netmaker', 'wireguard': 'WireGuard', 'openvpn': 'OpenVPN', 'ipsec': 'IPsec', 'openziti': 'OpenZiti', 'overlay': 'a private network'}
 
 # an interface's name says whose it is. In order: the first that matches. `sf0` is StorageForge's own (section 2.1)
-INTERFACES = (('storageforge', re.compile(r'sf\d+')), ('tailscale', re.compile(r'tailscale\d*|ts\d+')), ('netbird', re.compile(r'wt\d+|netbird\d*')),
+INTERFACES = (('storageforge', re.compile(r'sf(?:\d+|-[0-9a-f]{6,12})')), ('tailscale', re.compile(r'tailscale\d*|ts\d+')), ('netbird', re.compile(r'wt\d+|netbird\d*')),
               ('zerotier', re.compile(r'zt[0-9a-z]{6,13}')), ('nebula', re.compile(r'nebula\d*')), ('netmaker', re.compile(r'nm-[\w-]+|netmaker\d*')),
               ('openziti', re.compile(r'ziti\d*')), ('wireguard', re.compile(r'wg[\w-]*')), ('openvpn', re.compile(r'(tun|tap)\d+|ovpn[\w-]*')),
               ('ipsec', re.compile(r'(ipsec|vti|xfrm)\d*')))

@@ -313,7 +313,7 @@ def wg_peers(conn: Conn) -> list[dict]:
     out = []
     for (host,) in conn.all("SELECT DISTINCT host FROM security_measurements WHERE kind = 'infra' ORDER BY host"):
         for iface in ((readings.data(conn, host, 'infra') or {}).get('access') or {}).get('wireguard') or []:
-            if not isinstance(iface, dict) or iface.get('name') == sfnet.INTERFACE:
+            if not isinstance(iface, dict) or sfnet.IFACE_RE.fullmatch(str(iface.get('name') or '')):
                 continue
             for p in iface.get('peers') or []:
                 if isinstance(p, dict) and p.get('public_key'):

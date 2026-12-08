@@ -32,8 +32,25 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import uuid
 
 INTERFACE = 'sf0'
+IFACE_RE = re.compile(r'sf(?:\d+|-[0-9a-f]{6,12})')
+
+
+def new_iface() -> str:
+    """A unique WireGuard interface name (sf-<8 hex>, 11 chars <= Linux IFNAMSIZ 15) so multiple StorageForge instances coexist."""
+    return f'sf-{uuid.uuid4().hex[:8]}'
+
+
+def new_port() -> int:
+    """A unique WireGuard UDP port in 52000-59999 so multiple StorageForge instances on one host do not collide on 51903."""
+    return 52000 + (uuid.uuid4().int % 8000)
+
+
+def iface_of(network: dict | None) -> str:
+    name = (network or {}).get('iface')
+    return str(name) if name and IFACE_RE.fullmatch(str(name)) else INTERFACE
 PORT = 51903
 KEEPALIVE = 25                       # seconds, towards a peer that has to be reached through its own NAT
 DIRECTORY_NS = 'storageforge-sfnet-directory'
@@ -83,9 +100,12 @@ def pick_v6_range(in_use=()) -> str:
     raise NetworkError('every IPv6 ULA range StorageForge would pick is in use at this site: give it one')
 
 
-def new(in_use=(), range_: str | None = None, topology: str = 'mesh', range6: str | bool | None = None) -> dict:
+def new(in_use=(), range_: str | None = None, topology: str = 'mesh', range6: str | bool | None = None,
+        iface: str | None = None, port: int | None = None) -> dict:
     if topology not in ('mesh', 'hub'):
         raise NetworkError('topology is mesh or hub')
+    if iface is not None and not IFACE_RE.fullmatch(str(iface)):
+        raise NetworkError(f'interface {iface!r} must match sf<digits> or sf-<hex>')
     if range_ is not None:
         try:
             net = ipaddress.ip_network(range_)
@@ -93,7 +113,9 @@ def new(in_use=(), range_: str | None = None, topology: str = 'mesh', range6: st
             raise NetworkError(f'{range_!r} is not a network') from None
         if net.version != 4 or not net.is_private or net.overlaps(SHARED) or not 16 <= net.prefixlen <= 28:
             raise NetworkError('the range is a private IPv4 network between /16 and /28, outside 100.64.0.0/10')
-    out = {'range': range_ or pick_range(in_use), 'port': PORT, 'topology': topology, 'controller': None, 'members': []}
+    out = {'range': range_ or pick_range(in_use), 'port': int(port or PORT), 'topology': topology, 'controller': None, 'members': []}
+    if iface:
+        out['iface'] = str(iface)
     if range6 is True:
         out['range6'] = pick_v6_range(in_use)
     elif isinstance(range6, str) and range6:
@@ -215,7 +237,7 @@ def waiting_for(network: dict, host: str, seen: dict) -> list[str]:
     for other in network['members']:
         if other is m or other['state'] != 'active' or not any(p['public_key'] == key for p in desired_peers(network, other['host'])):
             continue
-        iface = _seen(seen.get(other['host']))
+        iface = _seen(seen.get(other['host']), iface_of(network))
         if iface is None or not any(isinstance(p, dict) and p.get('public_key') == key for p in iface.get('peers', [])):
             out.append(other['host'])
     return out
@@ -298,32 +320,33 @@ def pairs(network: dict) -> set[str]:
     return out
 
 
-def _seen(interfaces) -> dict | None:
-    """The sf0 record of a scan's WireGuard read (inframeasure.parse_wireguard), or None where the host has none."""
-    return next((i for i in interfaces or [] if isinstance(i, dict) and i.get('name') == INTERFACE), None)
+def _seen(interfaces, iface: str = INTERFACE) -> dict | None:
+    """The StorageForge WireGuard interface record of a scan's WireGuard read (inframeasure.parse_wireguard), or None."""
+    return next((i for i in interfaces or [] if isinstance(i, dict) and i.get('name') == iface), None)
 
 
 def steps(network: dict, host: str, interfaces, psk: dict | None = None, restage=()) -> list[dict]:
-    """Plan steps that take this host's sf0 from what the scan saw to what it should be: peers to add or change, then peers to
-    revoke. Anything on sf0 that is not wanted is revoked, whoever put it there: the interface is StorageForge's.
+    """Plan steps that take this host's sfnet interface from what the scan saw to what it should be: peers to add or change, then peers to
+    revoke. Anything on it that is not wanted is revoked, whoever put it there: the interface is StorageForge's.
 
     psk: {peer host: the vault secret holding the pair's preshared key}. A peer with one is set again when the reading shows no
     preshared key on it (or a reading too old to say), and when it is in restage: a key this host has not been given yet, as
     after a new pair key is made. The reading cannot tell an old key from a new one, so restage is how a rotation reaches it."""
+    ifname = iface_of(network)
     want = {p['public_key']: p for p in desired_peers(network, host)}
-    iface = _seen(interfaces)
+    iface = _seen(interfaces, ifname)
     have = {p['public_key']: p for p in (iface or {}).get('peers', []) if isinstance(p, dict) and p.get('public_key')}
     psk, out = psk or {}, []
     for key, p in want.items():
         seen, secret = have.get(key), psk.get(p['host']) or ''
         if seen is None or sorted(seen.get('allowed_ips') or []) != sorted(p['allowed']) or (secret and (seen.get('psk') is not True or p['host'] in restage)):
-            out.append({'kind': 'wg-peer', 'params': {'iface': INTERFACE, 'pubkey': key, 'allowed': ','.join(p['allowed']), 'endpoint': p['endpoint'] or '',
+            out.append({'kind': 'wg-peer', 'params': {'iface': ifname, 'pubkey': key, 'allowed': ','.join(p['allowed']), 'endpoint': p['endpoint'] or '',
                                                       'keepalive': str(p['keepalive'] or ''), 'state': 'present', 'psk': secret},
                         'why': f'{p["host"]} is on the StorageForge network'})
     names = {k: m['host'] for m in network['members'] for k in (m['public_key'], m.get('next_public_key')) if k}
     for key in have:
         if key not in want:
-            out.append({'kind': 'wg-peer', 'params': {'iface': INTERFACE, 'pubkey': key, 'allowed': '', 'endpoint': '', 'keepalive': '', 'state': 'absent'},
+            out.append({'kind': 'wg-peer', 'params': {'iface': ifname, 'pubkey': key, 'allowed': '', 'endpoint': '', 'keepalive': '', 'state': 'absent'},
                         'why': f'{names[key]} is no longer on the network' if key in names else 'a peer nobody asked for'})
     return out
 
@@ -333,12 +356,13 @@ def confirm(network: dict, seen: dict) -> dict:
     when its key is on the interface with the address it should carry. A member's own key that differs from the one on record is
     `key_changed`: either a rotation nobody planned or a different machine. `psk` is, per peer that is on the interface, whether
     the reading shows a preshared key on it: True, False, or None for a reading made before scans said."""
+    ifname = iface_of(network)
     out = {}
     for m in network['members']:
         if m['state'] == 'revoked':
             continue
         host = m['host']
-        iface = _seen(seen.get(host))
+        iface = _seen(seen.get(host), ifname)
         if iface is None:
             out[host] = {'state': 'no interface' if host in seen else 'not scanned', 'confirmed': [], 'missing': [p['host'] for p in desired_peers(network, host)], 'unknown': [], 'key_changed': False, 'psk': {}}
             continue
@@ -383,7 +407,7 @@ def directory_payload(network: dict, *, seq: int = 1, issued: int | None = None,
         head = next((p for p in peers if p['host'] == ctrl or p['hub']), None)
     return {
         'format': 1,
-        'network': INTERFACE,
+        'network': iface_of(network),
         'range': network['range'],
         'port': port,
         'topology': network['topology'],
@@ -415,7 +439,7 @@ def verify_directory(text: str, signature: str, signers: list[str], *, min_seq: 
         doc = json.loads(text)
     except ValueError:
         raise NetworkError('directory payload is not valid JSON') from None
-    if not isinstance(doc, dict) or doc.get('format') != 1 or doc.get('network') != INTERFACE:
+    if not isinstance(doc, dict) or doc.get('format') != 1 or not IFACE_RE.fullmatch(str(doc.get('network') or '')):
         raise NetworkError('not a StorageForge management directory')
     if not isinstance(doc.get('seq'), int) or doc['seq'] < min_seq:
         raise NetworkError('stale directory sequence number')

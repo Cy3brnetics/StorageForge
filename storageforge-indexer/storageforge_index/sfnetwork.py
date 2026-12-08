@@ -71,11 +71,12 @@ def in_use(conn: Conn) -> list[str]:
     return out
 
 
-def create(conn: Conn, actor: str, range_: str | None = None, topology: str = 'mesh') -> dict:
+def create(conn: Conn, actor: str, range_: str | None = None, topology: str = 'mesh',
+           iface: str | None = None, port: int | None = None) -> dict:
     with conn.tx():
         if load(conn) is not None:
             raise sfnet.NetworkError('the StorageForge network already exists')
-        network = sfnet.new(in_use(conn), range_ or None, topology)
+        network = sfnet.new(in_use(conn), range_ or None, topology, iface=iface, port=port)
         _save(conn, network, actor)
     return network
 
@@ -168,7 +169,7 @@ def _take(network: dict, readings: dict) -> list[str]:
     """Apply what the readings may change to this network, and return the hosts something was taken for."""
     took = []
     for m in network['members']:
-        iface = sfnet._seen(readings.get(m['host'])) if m['state'] != 'revoked' else None
+        iface = sfnet._seen(readings.get(m['host']), sfnet.iface_of(network)) if m['state'] != 'revoked' else None
         if not iface or not iface.get('public_key'):
             continue
         try:
@@ -191,7 +192,7 @@ def _stage(network: dict, m: dict, readings: dict) -> dict | None:
     if m['state'] != 'active' or not (m.get('rotation') or m.get('next_public_key')):
         return None
     if not m.get('next_public_key'):
-        iface = sfnet._seen(readings.get(m['host']))
+        iface = sfnet._seen(readings.get(m['host']), sfnet.iface_of(network))
         refused = bool(iface and iface.get('next_public_key'))             # observe() would have taken it
         return {'step': 'key refused' if refused else 'make the key', 'waiting': []}
     waiting = sfnet.waiting_for(network, m['host'], readings)
@@ -206,7 +207,7 @@ def _controller_want(network: dict, readings: dict, psk: dict | None = None) -> 
     if me is None:
         return None
     then, ready = sfnet.after_switch(network, readings)
-    iface = sfnet._seen(readings.get(name))
+    iface = sfnet._seen(readings.get(name), sfnet.iface_of(network))
     rotation = None
     if me['state'] == 'active':
         if me.get('next_public_key'):
@@ -324,7 +325,7 @@ def status(conn: Conn) -> dict:
     confirmed = sfnet.confirm(network, readings)
     members = []
     for m in network['members']:
-        iface = sfnet._seen(readings.get(m['host']))
+        iface = sfnet._seen(readings.get(m['host']), sfnet.iface_of(network))
         row = {**m, **(confirmed.get(m['host']) or {'state': m['state'], 'confirmed': [], 'missing': [], 'unknown': [], 'key_changed': False})}
         row['rotation'], row['is_controller'], row['link'] = _stage(network, m, readings), m['host'] == network.get('controller'), m['host'] == sfcontroller.NAME
         if m['state'] == 'pending' and iface and iface.get('public_key'):
@@ -334,7 +335,7 @@ def status(conn: Conn) -> dict:
         # a next key waiting on a host nobody asked to rotate: not taken, and said
         row['key_unasked'] = bool(m['state'] == 'active' and not m.get('rotation') and not m.get('next_public_key') and iface and iface.get('next_public_key'))
         members.append(row)
-    return {'network': {k: network[k] for k in ('range', 'port', 'topology')}, 'interface': sfnet.INTERFACE, 'members': members, 'controller': controller(conn),
+    return {'network': {k: network[k] for k in ('range', 'port', 'topology')}, 'interface': sfnet.iface_of(network), 'members': members, 'controller': controller(conn),
             'label': overlays.label('storageforge'), 'psk': {'pairs': psk_pairs(conn, network, readings), 'renew': sorted(_psk_state(conn)['renew'])}}
 
 
@@ -354,13 +355,14 @@ def tasks(conn: Conn) -> list[dict]:
     then, ready = sfnet.after_switch(network, readings)
     prefix = network['range'].split('/')[1]
     psk, restage = _psk_of(conn), _psk_restage(conn)
+    ifname = sfnet.iface_of(network)
     first, out = [], []
     for m in network['members']:
         host = m['host']
         if '(revoked' in host or host == sfcontroller.NAME:
             continue
-        iface = sfnet._seen(readings.get(host))
-        interface = {'iface': sfnet.INTERFACE, 'address': f'{m["address"]}/{prefix}', 'port': str(network['port'])}
+        iface = sfnet._seen(readings.get(host), ifname)
+        interface = {'iface': ifname, 'address': f'{m["address"]}/{prefix}', 'port': str(network['port'])}
         if m['state'] == 'revoked':
             if iface is not None:
                 out.append({'type': 'wg-interface', 'host': host, 'params': {**interface, 'state': 'absent'}})
@@ -375,17 +377,17 @@ def tasks(conn: Conn) -> list[dict]:
         elif m['state'] == 'active':
             waits = iface.get('next_public_key')
             if host in ready and iface.get('public_key') != m['next_public_key']:
-                first.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': sfnet.INTERFACE, 'phase': 'switch', 'pubkey': m['next_public_key']}})
+                first.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': ifname, 'phase': 'switch', 'pubkey': m['next_public_key']}})
             elif m.get('rotation') == 'asked' and not m.get('next_public_key') and not waits:
-                out.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': sfnet.INTERFACE, 'phase': 'prepare'}})
+                out.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': ifname, 'phase': 'prepare'}})
             elif waits and not m.get('rotation') and not m.get('next_public_key'):
-                out.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': sfnet.INTERFACE, 'phase': 'cancel'}})
+                out.append({'type': 'wg-rotate', 'host': host, 'params': {'iface': ifname, 'phase': 'cancel'}})
         # a member with no key yet has no peers and is nobody's peer: its peers are written by the plan after the reading that takes its key
         out += [{'type': s['kind'], 'host': host, 'params': {k: v for k, v in s['params'].items() if v != ''}}
                 for s in sfnet.steps(then, host, readings.get(host), psk.get(host), restage.get(host, ()))]
         # only where the reading says forwarding is off or unknown: the step also writes a drop-in, so a host that already forwards has nothing to plan
         if m['state'] == 'active' and network.get('topology') == 'hub' and m.get('hub') and _forwarding(conn, host) != 1:
-            out.append({'type': 'wg-forward', 'host': host, 'params': {'iface': sfnet.INTERFACE, 'range': network['range'], 'state': 'present'}})
+            out.append({'type': 'wg-forward', 'host': host, 'params': {'iface': ifname, 'range': network['range'], 'state': 'present'}})
     return first + out
 
 
@@ -404,7 +406,7 @@ def plan(conn: Conn, actor: str, open_vault=None) -> dict:
 
 def _holds(network: dict, holder: dict, other: dict, readings: dict) -> bool:
     """Whether holder's interface, as last read, uses the key on record and has other as a peer by its key with its address."""
-    iface = sfnet._seen(readings.get(holder['host']))
+    iface = sfnet._seen(readings.get(holder['host']), sfnet.iface_of(network))
     if iface is None or iface.get('public_key') != holder['public_key']:
         return False
     want = next((p for p in sfnet.desired_peers(network, holder['host']) if p['host'] == other['host'] and p['public_key'] == other['public_key']), None)
@@ -524,7 +526,7 @@ def problems(conn: Conn) -> dict:
             out[f'sfnet-key:{m["host"]}'] = ('sfnet-key', m['host'], f'{m["host"]} has a second key waiting on the StorageForge network that nobody asked for',
                                            'A rotation was started on the host and not from here. The key is not taken, and the next plan removes it', 'warn')
         elif m.get('unknown'):
-            out[f'sfnet-peer:{m["host"]}'] = ('sfnet-peer', m['host'], f'{m["host"]} has a peer on {sfnet.INTERFACE} that nobody asked for',
+            out[f'sfnet-peer:{m["host"]}'] = ('sfnet-peer', m['host'], f'{m["host"]} has a peer on {sfnet.iface_of(network)} that nobody asked for',
                                             f'{len(m["unknown"])} key(s) not on record. The next plan revokes them', 'warn')
     try:
         bare = pairs_without_psk(conn)
@@ -885,7 +887,7 @@ def ensure_members(conn: Conn, host_names: list[str], actor: str) -> dict[str, s
     Returns {canonical_host: sf0_ip}."""
     from . import remotes
     if load(conn) is None:
-        create(conn, actor)
+        create(conn, actor, iface=sfnet.new_iface(), port=sfnet.new_port())
     out: dict[str, str] = {}
     for raw in host_names:
         name = security.known_host(conn, raw)
@@ -1013,15 +1015,15 @@ def probe_nat(db, conn: Conn, host_names: list[str], actor: str, out: list[str])
     from concurrent.futures import ThreadPoolExecutor
     from . import deploy
     network = _network(conn)
-    port = int(network['port'])
+    ifname, port = sfnet.iface_of(network), int(network['port'])
     targets = [h for h in host_names if (m := sfnet.member(network, h)) and _needs_nat_endpoint(m)]
     if not targets:
         return {}
-    out.append(f'  ->        probing NAT traversal (UPnP/STUN) on {", ".join(targets)}\n')
+    out.append(f'  ->        probing NAT traversal (UPnP/STUN) on {", ".join(targets)} ({ifname}:{port})\n')
     found: dict[str, dict] = {}
 
     def one(h: str):
-        res = deploy.run(db, host=h, script=NAT_PROBE_SH, args=[sfnet.INTERFACE, str(port)],
+        res = deploy.run(db, host=h, script=NAT_PROBE_SH, args=[ifname, str(port)],
                          kind='sfnet', ref=h, mode='apply', actor=actor)
         return h, res
 
@@ -1059,18 +1061,19 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
     from . import deploy, inframeasure
     from .vault import Vault
     names = sorted({security.known_host(conn, h) for h in host_names})
-    out.append(f'== StorageForge network (sf0) setup for {", ".join(names)} ==\n')
     addrs = ensure_members(conn, names, actor)
+    ifname = sfnet.iface_of(_network(conn))
+    out.append(f'== StorageForge network ({ifname}) setup for {", ".join(names)} ==\n')
     for h, ip in sorted(addrs.items()):
-        out.append(f'  ok        {h} assigned {ip} on {sfnet.INTERFACE}\n')
+        out.append(f'  ok        {h} assigned {ip} on {ifname}\n')
     want = set(names)
 
-    def run_pass(label: str, parallel: bool = False) -> int:
+    def run_pass(label: str, parallel: bool = False) -> tuple[int, str]:
         observe(conn, actor)
         _ensure_psk(conn, _network(conn), actor, lambda: Vault(db, conn).unlock())
         todo = [t for t in tasks(conn) if t.get('host') in want]
         if not todo:
-            return 0
+            return 0, ''
         out.append(f'  ->        {label} ({len(todo)} step(s))\n')
         pid = changes.save_plan(conn, {'name': f'Auto sfnet ({label}) {now_text(seconds=True)}', 'tasks': todo}, actor)
         items = changes.deploy_items(db, conn, changes.get_plan(conn, pid), 'apply', actor)
@@ -1091,12 +1094,27 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
 
         for h, res in results:
             if res['status'] not in deploy.FINISHED:
-                out.append(f'  conflict  {h} failed during {label}:\n{(res.get("output") or "").strip()}\n')
-                return 1
+                err_text = (res.get('output') or '').strip()
+                out.append(f'  conflict  {h} failed during {label}:\n{err_text}\n')
+                return 1, err_text
             out.append(f'  ok        {h} {label}\n')
-        return 0
+        return 0, ''
 
-    if run_pass('sf0 interface') != 0:
+    rc, err_text = run_pass(f'{ifname} interface')
+    if rc != 0 and ('is not a WireGuard interface' in err_text or 'StorageForge did not make it' in err_text):
+        # Another StorageForge instance or bridge owns this interface name: switch to a fresh UUID-based sf-<hex> interface + port.
+        with conn.tx():
+            net = _network(conn)
+            net['iface'] = sfnet.new_iface()
+            net['port'] = sfnet.new_port()
+            for m in net['members']:
+                if m.get('state') != 'revoked':
+                    m['state'], m['public_key'], m['next_public_key'] = 'pending', None, None
+            _save(conn, net, actor)
+        ifname = sfnet.iface_of(_network(conn))
+        out.append(f'  ->        interface name in use on a host: switched to dedicated {ifname} (port {_network(conn)["port"]})\n')
+        rc, _ = run_pass(f'{ifname} interface')
+    if rc != 0:
         return 1
     out.append(f'  ->        measuring WireGuard keys on {", ".join(names)}\n')
     for h in names:
@@ -1106,7 +1124,8 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
             out.append(f'  conflict  could not read WireGuard key from {h}: {exc}\n')
             return 1
     probe_nat(db, conn, names, actor, out)
-    if run_pass('sf0 peers (NAT punch)', parallel=True) != 0:
+    rc, _ = run_pass(f'{ifname} peers (NAT punch)', parallel=True)
+    if rc != 0:
         return 1
-    out.append(f'  ok        StorageForge network ({sfnet.INTERFACE}) ready\n')
+    out.append(f'  ok        StorageForge network ({ifname}) ready\n')
     return 0
