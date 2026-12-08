@@ -15,6 +15,28 @@ const SNAP_TOOLS = ['none', 'sanoid', 'zfs-auto-snapshot', 'snapper', 'btrbk', '
 const BACKUP_ENC = ['none', 'restic AES-256', 'borg repokey', 'age X25519', 'ZFS native aes-256-gcm', 'PBS AES-256-GCM'];
 const EXPORT_PROTOS = ['NFSv4.2', 'NFSv3', 'SMB3', 'SFTP', 'S3', 'WebDAV', 'Rclone', 'virtiofs', 'GLUSTER', 'iSCSI', 'NVME', 'NBD'];
 const SHARE_PROTO_RE = /^(NFS(v[0-9.]+)?|SMB[0-9.]*|CIFS|SFTP|S3|WEBDAV|RCLONE|VIRTIOFS|GLUSTER|ISCSI|NVME|NBD)$/i;
+const PROTO_LEGEND = [
+  ['nfs', 'NFS'], ['smb', 'SMB'], ['gluster', 'GlusterFS'], ['sftp', 'SFTP'],
+  ['s3', 'S3'], ['webdav', 'WebDAV'], ['rclone', 'Rclone'], ['iscsi', 'iSCSI'],
+  ['nvme', 'NVMe'], ['nbd', 'NBD'], ['virtiofs', 'virtiofs'], ['ceph', 'Ceph'],
+];
+function protoKey(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/^fuse\./, '');
+  if (!s) return '';
+  if (/^nfs/.test(s)) return 'nfs';
+  if (/^(smb|cifs)/.test(s)) return 'smb';
+  if (/^gluster/.test(s)) return 'gluster';
+  if (/^(sftp|sshfs)/.test(s)) return 'sftp';
+  if (/^(s3|gcs)/.test(s)) return 's3';
+  if (/^(webdav|davfs)/.test(s)) return 'webdav';
+  if (/^rclone/.test(s)) return 'rclone';
+  if (/^iscsi/.test(s)) return 'iscsi';
+  if (/^nvme/.test(s)) return 'nvme';
+  if (/^nbd/.test(s)) return 'nbd';
+  if (/^(virtiofs|9p)/.test(s)) return 'virtiofs';
+  if (/^ceph/.test(s)) return 'ceph';
+  return '';
+}
 const LINK_KINDS = ['symlink', 'bind', 'hardlink'];
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -182,7 +204,7 @@ function model(doc) {
       const from = shareSource(doc, r);
       const rk = put('rem:' + (r.name || r.endpoint), 0, 'remote', r.name || r.endpoint,
                      `${r.protocol || ''} via ${r.via || 'network'}${from ? ` · from ${from.host}` : ''}`,
-                     'remote', { ref: r, group: 'remote', bad: r.status && r.status !== 'connected' });
+                     'remote', { ref: r, group: 'remote', proto: protoKey(r.protocol), bad: r.status && r.status !== 'connected' });
       mountAt(r.mount, rk, r.protocol, r.options, 'remote');
     }
     for (const p of pools.filter((x) => (x.tier || 'mass') === tier)) {
@@ -210,7 +232,7 @@ function model(doc) {
     if (at) link('mnt:' + at, k);
   });
   (bp.exports || []).forEach((e, i) => {
-    const k = put('exp:' + i, 4, 'export', `${e.protocol || e.proto} · ${e.name}`, `${e.path} · ${e.clients || 'no clients'}`, '', { ref: e, i, group: 'exports' });
+    const k = put('exp:' + i, 4, 'export', `${e.protocol || e.proto} · ${e.name}`, `${e.path} · ${e.clients || 'no clients'}`, '', { ref: e, i, group: 'exports', proto: protoKey(e.protocol || e.proto) });
     const at = containing(String(e.path || ''), mounts);
     if (at) link('mnt:' + at, k);
   });
@@ -394,9 +416,11 @@ function tableEl(doc, t, tb) {
     nm.style.backgroundPosition = `${r.depth * 14 - 10}px 50%`;
     nm.style.backgroundPosition = `${r.depth * 14 - 10}px 50%`;
     if (r.depth) nm.classList.add('nest');
-    return rowEl(doc, n, tb, `k-${n.kind}`, [el('span', { class: 'tk' }, glyph(n)), nm, ...badges(doc, n), el('span', { class: 'tn-t' }, n.sub || '')]);
+    const pcls = n.kind === 'export' && n.proto ? ` proto proto-${n.proto}` : '';
+    return rowEl(doc, n, tb, `k-${n.kind}${pcls}`, [el('span', { class: 'tk' }, glyph(n)), nm, ...badges(doc, n), el('span', { class: 'tn-t' }, n.sub || '')]);
   };
-  return el('div', { class: `tt ${h ? h.tier || '' : t.id === 'shares' ? 'exp' : ''}${shut ? ' shut' : ''}`, dataset: { fid } },
+  const tproto = h && h.proto ? ` proto-${h.proto}` : '';
+  return el('div', { class: `tt ${h ? h.tier || '' : t.id === 'shares' ? 'exp' : ''}${tproto}${shut ? ' shut' : ''}`, dataset: { fid } },
     head, ...(t.exports || []).map(renderRow), el('div', { class: 'tbody', hidden: shut }, ...t.rows.map(renderRow)));
 }
 function hostHead(doc) {
@@ -457,9 +481,9 @@ function renderTopo() {
       if (f.doc.tt.owner.get(a) === f.doc.tt.owner.get(b)) continue;
       for (const ra of f.doc.tt.fk.get(`${a}>${b}`) || [a]) T.lines.push({ ha: f.host, a, ra, hb: f.host, b, rb: b, cls });
     }
-    for (const r of f.doc.bp.remotes || []) {    // NFS/SMB mounts back to the export that serves them
-      const from = shareSource(f.doc, r), key = 'rem:' + (r.name || r.endpoint);
-      if (from && from.key) T.lines.push({ ha: from.host, a: from.key, ra: from.key, hb: f.host, b: key, rb: key, cls: 'share' });
+    for (const r of f.doc.bp.remotes || []) {    // network mounts back to the export that serves them
+      const from = shareSource(f.doc, r), key = 'rem:' + (r.name || r.endpoint), pk = protoKey(r.protocol);
+      if (from && from.key) T.lines.push({ ha: from.host, a: from.key, ra: from.key, hb: f.host, b: key, rb: key, cls: `share${pk ? ' proto-' + pk : ''}` });
     }
   }
   for (const f of T.frames.values()) {
@@ -724,7 +748,8 @@ function initCanvas() {
         el('span', {}, el('i', { class: 'sw remote' }), 'remote / mesh'), el('span', {}, el('i', { class: 'sw exp' }), 'links & exports'),
         el('span', {}, el('i', { class: 'dot protected' }), el('i', { class: 'dot local-only' }), el('i', { class: 'dot broken' }), 'mount health'),
         el('span', {}, el('i', { class: 'lnk' }), 'member · inside'), el('span', {}, el('i', { class: 'lnk cache' }), 'SLOG / L2ARC'),
-        el('span', {}, el('i', { class: 'lnk share' }), 'NFS / SMB mount'), el('span', {}, el('i', { class: 'lnk planned' }), 'staged change'),
+        el('span', {}, el('i', { class: 'lnk share' }), 'share mount'), el('span', {}, el('i', { class: 'lnk planned' }), 'staged change'),
+        ...PROTO_LEGEND.map(([k, lbl]) => el('span', {}, el('i', { class: `sw proto-${k}` }), lbl)),
         el('span', {}, el('b', { class: 'bdg ok' }, 'S'), el('b', { class: 'bdg ok' }, 'R'), el('b', { class: 'bdg ok' }, 'B'), 'snapshots · sync · backup (↗ offsite)'),
         el('span', {}, el('b', { class: 'bdg info' }, 'C2'), 'containers'), el('span', {}, el('b', { class: 'bdg plan' }, '±'), 'staged'),
         el('span', {}, el('b', { class: 'tk' }, 'FK'), 'partition in a pool: select to jump')),
@@ -838,8 +863,15 @@ function shareSource(doc, r) {          // → { host, key: box in the server's 
     path = [exps[i].path, ...rest].join('/').replace(/\/+$/, '') || '/';
   } else {
     path = ep.slice(ep.indexOf(':') + 1) || '/';
+    const rpk = protoKey(r.protocol);
+    const vol = path.replace(/^\/+/, '').split('/')[0].toLowerCase();
     let best = -1;
-    exps.forEach((e, j) => { if (!(e.protocol || '').startsWith('SMB') && under(path, e.path) && (best < 0 || e.path.length > exps[best].path.length)) best = j; });
+    if (rpk && rpk !== 'nfs' && vol) {
+      best = exps.findIndex((e) => protoKey(e.protocol || e.proto) === rpk && String(e.name || '').toLowerCase() === vol);
+    }
+    if (best < 0) {
+      exps.forEach((e, j) => { if (!(e.protocol || '').startsWith('SMB') && under(path, e.path) && (best < 0 || e.path.length > exps[best].path.length)) best = j; });
+    }
     i = best;
   }
   if (i >= 0) return { host, key: 'exp:' + i, path };

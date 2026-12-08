@@ -62,7 +62,8 @@ SURFACES = ['sf-bg', 'sf-panel', 'sf-panel-2']
 # each text token, and the surfaces it is drawn on
 TEXT = [('sf-text', SURFACES + ['sf-raise']), ('sf-muted', SURFACES + ['sf-raise']), ('sf-faint', SURFACES),
         ('sf-accent', ['sf-bg', 'sf-panel']), ('sf-info', ['sf-bg', 'sf-panel']), ('sf-accent-ink', ['sf-accent']),
-        ('sf-ok', SURFACES), ('sf-warn', SURFACES), ('sf-bad', SURFACES), ('sf-bad-ink', ['sf-bad'])]
+        ('sf-ok', SURFACES), ('sf-warn', SURFACES), ('sf-bad', SURFACES), ('sf-bad-ink', ['sf-bad']),
+        *((f'sf-proto-{p}', SURFACES) for p in ('nfs', 'smb', 'gluster', 'sftp', 's3', 'webdav', 'rclone', 'iscsi', 'nvme', 'nbd', 'virtiofs', 'ceph'))]
 
 # the names each page's stylesheet uses for the shared colours: they have to be aliases of tokens.css, not colours of their own
 ALIASES = {

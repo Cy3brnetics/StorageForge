@@ -8,6 +8,9 @@
   --sf-accent: #6ea8ff; --sf-accent-ink: #0a1428;
   --sf-ok: #3fd28a; --sf-warn: #f2ba3e; --sf-bad: #ff6b72; --sf-bad-ink: #2a0a0d; --sf-info: #6ea8ff; --sf-unknown: #6b768b;
   --sf-fast: #a58bff; --sf-mass: #3ecad0; --sf-remote: #e6b86a;
+  --sf-proto-nfs: #e6b86a; --sf-proto-smb: #5cb8ff; --sf-proto-gluster: #4ee09b; --sf-proto-sftp: #c58bff;
+  --sf-proto-s3: #ff9654; --sf-proto-webdav: #ff7eb3; --sf-proto-rclone: #3fd9e8; --sf-proto-iscsi: #ff7a7a;
+  --sf-proto-nvme: #e382ff; --sf-proto-nbd: #d9a066; --sf-proto-virtiofs: #a6e259; --sf-proto-ceph: #f77c63;
   --sf-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
   --sf-sans: Inter, system-ui, -apple-system, "Segoe UI", "IBM Plex Sans", Roboto, sans-serif;
   --sf-radius: 7px;
@@ -22,6 +25,9 @@
     --sf-accent: #1d68d8; --sf-accent-ink: #ffffff;
     --sf-ok: #0f7a3c; --sf-warn: #8f5a00; --sf-bad: #c42727; --sf-bad-ink: #ffffff; --sf-info: #1d68d8; --sf-unknown: #8a95a6;
     --sf-fast: #7346d6; --sf-mass: #0b8c93; --sf-remote: #a06a12;
+    --sf-proto-nfs: #8f5900; --sf-proto-smb: #0e62b5; --sf-proto-gluster: #0c7847; --sf-proto-sftp: #7034bd;
+    --sf-proto-s3: #ad430b; --sf-proto-webdav: #b02360; --sf-proto-rclone: #087080; --sf-proto-iscsi: #b52626;
+    --sf-proto-nvme: #8824b0; --sf-proto-nbd: #854e16; --sf-proto-virtiofs: #46700c; --sf-proto-ceph: #ad311f;
     color-scheme: light;
   }
 }
@@ -31,6 +37,9 @@
   --sf-accent: #1d68d8; --sf-accent-ink: #ffffff;
   --sf-ok: #0f7a3c; --sf-warn: #8f5a00; --sf-bad: #c42727; --sf-bad-ink: #ffffff; --sf-info: #1d68d8; --sf-unknown: #8a95a6;
   --sf-fast: #7346d6; --sf-mass: #0b8c93; --sf-remote: #a06a12;
+  --sf-proto-nfs: #8f5900; --sf-proto-smb: #0e62b5; --sf-proto-gluster: #0c7847; --sf-proto-sftp: #7034bd;
+  --sf-proto-s3: #ad430b; --sf-proto-webdav: #b02360; --sf-proto-rclone: #087080; --sf-proto-iscsi: #b52626;
+  --sf-proto-nvme: #8824b0; --sf-proto-nbd: #854e16; --sf-proto-virtiofs: #46700c; --sf-proto-ceph: #ad311f;
   color-scheme: light;
 }
 /* Preferences > Density > Compact (kernel.js sets data-density on <html>): the spacing and the type one step tighter, for every rule that uses them. */
