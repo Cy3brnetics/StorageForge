@@ -175,6 +175,7 @@ class GlusterShare(Fleet):
         self.assertEqual(app_items[0]['phase'], -2)
         net = sfnetwork.load(self.conn)
         m_nas, m_pc = sfnet.member(net, 'nas'), sfnet.member(net, 'pc')
+        self.assertIn('10.0.0.5/32', m_nas.get('extra_allowed') or [])  # GlusterFS brick IP routed over sfnet
         text = app_items[1]['script']
         self.assertIn(f'C_ADDR=({m_nas["address"]})', text)
         self.assertIn(f'{m_nas["address"]}:/vol1', text)

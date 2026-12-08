@@ -881,14 +881,16 @@ def _public_ipv4(conn: Conn, host: str) -> str | None:
     return None
 
 
-def ensure_members(conn: Conn, host_names: list[str], actor: str) -> dict[str, str]:
+def ensure_members(conn: Conn, host_names: list[str], actor: str, extra_allowed: dict[str, list[str]] | None = None) -> dict[str, str]:
     """Ensure the StorageForge network exists and every named host is a member (creating the network and joining missing hosts).
     Remote nodes (127.77.x.y tunnels) join with reachable=False so they dial out and keep the tunnel alive.
+    extra_allowed: optional {host: ['10.20.0.13/32', ...]} host-owned IPs routed through the tunnel (e.g. GlusterFS brick IP).
     Returns {canonical_host: sf0_ip}."""
     from . import remotes
     if load(conn) is None:
         create(conn, actor, iface=sfnet.new_iface(), port=sfnet.new_port())
     out: dict[str, str] = {}
+    extra_map = extra_allowed or {}
     for raw in host_names:
         name = security.known_host(conn, raw)
         net = _network(conn)
@@ -898,6 +900,17 @@ def ensure_members(conn: Conn, host_names: list[str], actor: str) -> dict[str, s
             reachable = not remotes.is_tunnel(ssh_host)
             ep = _public_ipv4(conn, name) if reachable else None
             m = join(conn, name, actor, endpoint=ep, reachable=reachable)
+        want_extra = extra_map.get(name) or extra_map.get(raw) or []
+        if want_extra:
+            with conn.tx():
+                net = _network(conn)
+                m2 = sfnet.member(net, name)
+                if m2:
+                    cur = list(m2.get('extra_allowed') or [])
+                    added = [x for x in want_extra if x not in cur]
+                    if added:
+                        m2['extra_allowed'] = cur + added
+                        _save(conn, net, actor)
         out[name] = str(m['address'])
     return out
 

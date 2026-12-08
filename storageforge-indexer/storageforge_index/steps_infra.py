@@ -706,6 +706,10 @@ t_wg_peer() { local iface=$1 key=$2 allowed=$3 state=${4:-present} endpoint=${5:
       (umask 077; printf '%s\n' "$want_psk" >"$tmpd/psk") && more+=(preshared-key "$tmpd/psk")
     fi
     try wg set "$iface" peer "$key" "${more[@]}" || rc=1
+    if ((rc == 0)) && [[ -n $allowed ]] && command -v ip >/dev/null; then
+      local _c _cs=(); IFS=, read -ra _cs <<<"$allowed"
+      for _c in "${_cs[@]}"; do [[ $_c == */32 ]] && ip route replace "$_c" dev "$iface" 2>/dev/null || true; done
+    fi
     [[ -n $tmpd ]] && rm -rf -- "$tmpd"
     # the proof the controller takes that this end holds the pair's key: a release alone is not, as this step can fail after it
     if ((rc == 0)) && [[ -n $psk ]]; then echo "storageforge-psk-set $psk"; fi

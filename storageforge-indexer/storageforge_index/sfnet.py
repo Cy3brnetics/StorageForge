@@ -293,6 +293,9 @@ def desired_peers(network: dict, host: str) -> list[dict]:
             continue                                      # two spokes are not peers: they meet at a hub
         whole = network['topology'] == 'hub' and m['hub'] and not me['hub']
         allowed = [network['range']] if whole else [f'{m["address"]}/32']
+        for extra in m.get('extra_allowed') or []:
+            if extra not in allowed:
+                allowed.append(extra)
         if network.get('range6') and m.get('address6'):
             allowed.append(network['range6'] if whole else f'{m["address6"]}/128')
         endpoint = format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port'])

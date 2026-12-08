@@ -915,19 +915,42 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
         bare = [e['path'] for e in c['exports'] if e['proto'] == 'NFS' and not e['clients']]
         if bare:
             raise ValueError(f'the NFS share(s) {", ".join(bare)} name no clients: add the hosts or subnets that mount them, or "*" for every host')
-    from . import sfnetwork
+    from . import sfnet, sfnetwork
     srv_h = find_host(hs, srv)
     need_sfnet: list[str] = []
+    gluster_extra: dict[str, list[str]] = {}
+    has_gluster_remote = False
     if srv_h:
+        try:
+            srv_ip = ipaddress.ip_address(srv_h.get('ssh_host') or '')
+            srv_cidr = f'{srv_ip}/32' if srv_ip.version == 4 and not srv_ip.is_loopback else None
+        except ValueError:
+            srv_cidr = None
+        for e in c['exports']:
+            if e['proto'] != 'GLUSTER':
+                continue
+            for mt in e['mounts']:
+                ch = find_host(hs, mt['host'])
+                if not ch:
+                    continue
+                addr, ov_net, _ = server_address_for(conn, srv_h, ch)
+                if (not addr or ov_net == 'storageforge') and srv_cidr:
+                    has_gluster_remote = True
+                    gluster_extra.setdefault(srv, [])
+                    if srv_cidr not in gluster_extra[srv]:
+                        gluster_extra[srv].append(srv_cidr)
+        sf_now = sfnetwork.load(conn)
+        m_srv_now = sfnet.member(sf_now, srv) if sf_now else None
+        missing_extra = bool(has_gluster_remote and srv_cidr and srv_cidr not in ((m_srv_now or {}).get('extra_allowed') or []))
         for ch_name in clients:
             ch = find_host(hs, ch_name)
             if not ch:
                 continue
             addr, ov_net, _ = server_address_for(conn, srv_h, ch)
-            if not addr or (ov_net == 'storageforge' and not sfnetwork.pair_ready(conn, srv, ch['name'])):
+            if not addr or (ov_net == 'storageforge' and (missing_extra or not sfnetwork.pair_ready(conn, srv, ch['name']))):
                 need_sfnet.append(ch['name'])
     if need_sfnet and mode == 'apply':
-        sfnetwork.ensure_members(conn, [srv, *need_sfnet], actor)
+        sfnetwork.ensure_members(conn, [srv, *need_sfnet], actor, extra_allowed=gluster_extra)
     allows: dict = {}
     text = script(conn, srv, prev, allows=allows)
     digest = design_hash(conn, srv)
