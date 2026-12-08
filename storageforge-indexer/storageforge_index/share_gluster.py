@@ -42,12 +42,12 @@ gluster_conf() { # I -> G_VOL G_REP G_PEERS (addresses) G_ALLOW (what auth.allow
   return 0
 }
 gluster_ports() { # I -> the ports Gluster needs open: management, and the brick ports clients and the other bricks connect to
-  local i=$1 toks=() c who="$SERVER_ADDR $(par peer_addrs "${E_PARAM[$i]}")" any=0 range=49152-49251
+  local i=$1 toks=() c who="$SERVER_ADDR $(par peer_addrs "${E_PARAM[$i]}")" any=0 range=49152-60999
   read -ra toks <<<"${E_CLIENTS[$i]}"
   ((${#toks[@]})) || any=1
   for c in ${toks[@]+"${toks[@]}"}; do [[ $c =~ ^[0-9.:]+(/[0-9]+)?$ ]] && who+=" $c" || any=1; done
   ((any)) && who=
-  command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1 || range=49152:49251    # ufw writes a range with a colon
+  command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1 || range=49152:60999    # ufw writes a range with a colon
   open_port "GlusterFS management" 24007/tcp "$who"
   open_port "GlusterFS management" 24008/tcp "$who"
   open_port "GlusterFS bricks" "$range/tcp" "$who"

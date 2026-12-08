@@ -63,6 +63,8 @@ class GlusterShare(Fleet):
         self.assertIn('peer_addrs=10.0.0.9', text)
         self.assertIn('replica=2', text)
         self.assertIn("P_HOST=(pc)", text)
+        self.assertIn('49152-60999', text)
+        self.assertIn('49152:60999', text)
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
 
     def test_a_peer_that_moved_is_reached_at_its_new_address(self):
