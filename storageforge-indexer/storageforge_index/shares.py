@@ -385,11 +385,14 @@ def _host_overlays(conn: Conn, h: dict) -> dict[str, str]:
 def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str | None, str | None]:
     """The IP/host `ch` should use to reach `srv`, plus (overlay_key, client_overlay_ip) when routed over a shared overlay.
     When either host is a remote node (127.77.x.y tunnel), LAN ssh_host is unreachable across the tunnel: pick a shared
-    overlay network (StorageForge network, Tailscale, WireGuard, etc.) if both hosts are on one; otherwise return ('', None, None)."""
-    from . import remotes
+    overlay network (StorageForge network, Tailscale, WireGuard, etc.) if both hosts are on one; otherwise return ('', None, None).
+    Also prefers a shared overlay when the client itself is reached at an overlay IP (e.g. 100.64.0.0/10) while the server is on a LAN IP."""
+    from . import overlays, remotes
     srv_tunnel = remotes.is_tunnel(srv.get('ssh_host'))
     ch_tunnel = bool(ch and remotes.is_tunnel(ch.get('ssh_host')))
-    if not (srv_tunnel or ch_tunnel):
+    ch_overlay = bool(ch and overlays.network_of(None, ch.get('ssh_host')))
+    srv_overlay = bool(overlays.network_of(None, srv.get('ssh_host')))
+    if not (srv_tunnel or ch_tunnel or (ch_overlay and not srv_overlay)):
         return srv['ssh_host'], None, None
     if not ch:
         return ('' if srv_tunnel else srv['ssh_host']), None, None
@@ -397,6 +400,8 @@ def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str
     for net in OVERLAY_PREF:
         if net in so and net in co:
             return so[net], net, co[net]
+    if not (srv_tunnel or ch_tunnel):
+        return srv['ssh_host'], None, None
     return '', None, None
 
 
@@ -898,6 +903,12 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
         bare = [e['path'] for e in c['exports'] if e['proto'] == 'NFS' and not e['clients']]
         if bare:
             raise ValueError(f'the NFS share(s) {", ".join(bare)} name no clients: add the hosts or subnets that mount them, or "*" for every host')
+        srv_h = find_host(hs, srv)
+        unreach = [mt['host'] for e in c['exports'] for mt in e['mounts']
+                   if srv_h and find_host(hs, mt['host']) and not server_address_for(conn, srv_h, find_host(hs, mt['host']))[0]]
+        if unreach:
+            raise ValueError(f'remote node(s) {", ".join(sorted(set(unreach)))} share no private network with {srv}: '
+                             f'join both hosts to the StorageForge network or another overlay (Tailscale, WireGuard, etc.) and rescan before applying')
     allows: dict = {}
     text = script(conn, srv, prev, allows=allows)
     digest = design_hash(conn, srv)
