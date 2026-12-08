@@ -79,7 +79,7 @@ services:
     # no published port: plain HTTP stays on the compose network, and browsers come in through the proxy
     ulimits:
       nofile: { soft: 4096, hard: 8192 }
-      memlock: { soft: 16777216, hard: 16777216 }       # lets the vault mlock() decrypted key buffers
+      memlock: { soft: 65536, hard: 65536 }             # lets the vault mlock() decrypted key buffers within LXC/unprivileged limits
     deploy:
       resources:
         limits: { cpus: "2.0", memory: 2g, pids: 256 }   # 1g was hit constantly with a 6M-file index
