@@ -129,4 +129,27 @@ else
   say "the web UI is not served on the tailnet: turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then restart this container"
 fi
 
+# This shares the server container's network. When that container is made again alone (an update, or a manager such as Arcane
+# recreating it outside compose's depends_on), its network is made again and this is left in the old one, where only lo and
+# tailscale0 remain: no way out, so the node drops off the tailnet and keeps failing to reach DERP and the control server.
+# Stop then, so that Docker's restart policy starts this again in the network the server has now (the sfnet link does the same).
+# /proc/net/dev lists the interfaces of this process's own network, with no tool needed in the image.
+NETDEV=${STORAGEFORGE_TS_NETDEV:-/proc/net/dev}
+EVERY=${STORAGEFORGE_TS_WATCH_EVERY:-10}
+alone() {
+  [ -r "$NETDEV" ] || return 1
+  n=$(awk -F: 'NR > 2 { gsub(/[ \t]/, "", $1); if ($1 != "lo" && $1 != "tailscale0") c++ } END { print c + 0 }' "$NETDEV")
+  [ "$n" -eq 0 ]
+}
+stopping=0
+trap 'stopping=1; kill "$daemon" 2>/dev/null' TERM INT
+while [ "$stopping" = 0 ] && kill -0 "$daemon" 2>/dev/null; do
+  if alone; then
+    say "the network this was started in is gone (the server container was made again): stopping, to be started again in the one it has now"
+    kill "$daemon" 2>/dev/null || :
+    wait "$daemon" 2>/dev/null || :
+    exit 1
+  fi
+  sleep "$EVERY" & wait $! 2>/dev/null || :
+done
 wait "$daemon"

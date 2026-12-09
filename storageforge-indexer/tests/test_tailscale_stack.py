@@ -99,6 +99,21 @@ class Entrypoint(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('could not join the tailnet', r.stdout)
 
+    def test_left_in_a_gone_network_it_stops_to_be_restarted_in_the_new_one(self):
+        # the server container was made again alone: this one's network now holds only lo and tailscale0
+        dev = self.tmp / 'netdev'
+        dev.write_text('Inter-|   Receive\n face |bytes\n    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\ntailscale0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n')
+        r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_NETDEV=str(dev), STORAGEFORGE_TS_WATCH_EVERY='0.1')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('the network this was started in is gone', r.stdout)
+
+    def test_in_the_server_network_it_keeps_running(self):
+        dev = self.tmp / 'netdev'
+        dev.write_text('Inter-|   Receive\n face |bytes\n    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n  eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n')
+        r, _log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_NETDEV=str(dev), STORAGEFORGE_TS_WATCH_EVERY='0.1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('is gone', r.stdout)
+
     def test_a_bad_host_name_is_refused(self):
         r, log = self.run_it(key='tskey-auth-x', STORAGEFORGE_TS_HOSTNAME='bad;name')
         self.assertEqual(r.returncode, 2)
