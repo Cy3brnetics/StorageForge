@@ -92,6 +92,7 @@ async function loadDesigns({ background = false } = {}) {
   if (n !== T.loadReq || T.mode !== 'topo') return;
   for (const h of docs.keys()) if (T.docs.get(h)?.dirty) docs.set(h, T.docs.get(h));      // edited while this load was out
   T.docs = docs; T.order = want.map((h) => h.host); T.error = '';
+  T.addrs = new Map(hosts.map((h) => [h.host, h.addresses || []]));      // scanned, SSH and sfnet addresses: what a mount source may name a host by
   if (S.host && !want.length) T.error = `${S.host} has no design: it is not scanned and has no saved plan.`;
   if (T.sel && !(T.docs.get(T.sel.host) || {}).bp) T.sel = null;
   renderTopo();
@@ -837,6 +838,10 @@ function hostIndex() {
     if (!d.bp) continue;
     const md = d.bp.metadata || {};
     for (const k of [d.host, d.host.split('.')[0], md.ip]) if (k) idx.set(String(k).toLowerCase(), d.host);
+  }
+  for (const d of T.docs.values()) {      // then the SSH and sfnet addresses, never over a name or scanned address
+    if (!d.bp) continue;
+    for (const k of (T.addrs && T.addrs.get(d.host)) || []) if (k && !idx.has(String(k).toLowerCase())) idx.set(String(k).toLowerCase(), d.host);
   }
   return idx;
 }

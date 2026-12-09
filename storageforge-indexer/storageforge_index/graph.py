@@ -338,12 +338,50 @@ def store_blueprint(conn, bp: dict) -> str:
     return host
 
 
+def host_addresses(conn) -> dict[str, list[str]]:
+    """{hostname: the addresses a client may name it by in a mount source}: its scanned address, the address StorageForge
+    reaches it at, and its StorageForge-network (sfnet) addresses, so a share mounted over sfnet (10.203.0.1:/export) is still
+    traced to its server. Other interface addresses are left out: Docker's 172.17.0.1 and the like are on many hosts at once."""
+    import ipaddress
+    out: dict[str, list[str]] = {}
+
+    def add(host, addr):
+        if not host or not addr:
+            return
+        try:
+            if ipaddress.ip_address(str(addr)).is_loopback:     # a 127.77.x.y remote-node tunnel names no one else's mount
+                return
+        except ValueError:
+            pass                                                # a DNS name: kept
+        lst = out.setdefault(host, [])
+        if str(addr) not in lst:
+            lst.append(str(addr))
+
+    for name, ip, ssh_host in conn.all('SELECT hostname, ip_address, ssh_host FROM hosts'):
+        out.setdefault(name, [])
+        add(name, ip)
+        add(name, ssh_host)
+    try:
+        from . import sfnetwork
+        net = sfnetwork.load(conn) or {}
+    except Exception:            # no sfnet setting table yet, or an unreadable one: the hosts' own addresses still stand
+        net = {}
+    for m in net.get('members') or []:
+        if isinstance(m, dict) and m.get('state') == 'active':
+            add(m.get('host'), m.get('address'))
+            add(m.get('host'), m.get('address6'))
+    return out
+
+
 def rebuild_host(db, conn, hostname: str, rebuild_clients: bool = True) -> tuple[int, int]:
     """Rebuild one scanned host's graph from the index, overlaid with its stored blueprint."""
     from .payloads import merge_blueprint, node_from_blueprint, node_from_index, shares_from_inventory
     node = node_from_index(conn, hostname, stats=False)
     node['peers'] = {k.lower(): name for name, ip in conn.all('SELECT hostname, ip_address FROM hosts')
                      for k in (name, name.split('.')[0], ip) if k}
+    for name, addrs in host_addresses(conn).items():       # then SSH and sfnet addresses, never over a name or scanned address
+        for k in addrs:
+            node['peers'].setdefault(k.lower(), name)
     node['peer_mounts'] = {}                  # other hosts' mount points already in the graph: share targets
     for host, label in conn.all("SELECT host, label FROM graph_nodes WHERE kind = 'MountPoint' AND host IS NOT NULL"):
         node['peer_mounts'].setdefault(host, []).append(label)

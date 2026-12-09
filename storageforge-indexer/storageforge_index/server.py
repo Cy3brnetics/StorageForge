@@ -3470,6 +3470,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         for (name,) in conn().all('SELECT hostname FROM host_design_inputs WHERE position = 1 AND body_json IS NULL'):
             h = hosts.setdefault(name, {'host': name, 'scanned': False, 'last_scanned_at': None})
             h.update(planned=True, saved=False, saved_at=None)
+        for name, addrs in graph.host_addresses(conn()).items():     # what a client's mount source may name it by (sfnet too)
+            if name in hosts:
+                hosts[name]['addresses'] = addrs
         return jsonify(hosts=sorted(hosts.values(), key=lambda h: h['host']),
                        example=not alerts.get_setting(conn(), 'planner.hide_example'))
 
