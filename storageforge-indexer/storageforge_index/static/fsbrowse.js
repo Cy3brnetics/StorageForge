@@ -31,13 +31,23 @@ function fsBrowser({ host, path = '/', pick = 'folder', onPick, onChange, pickLa
     st.path = p || '/';
     const n = ++st.req;
     box.classList.add('loading');
+    const url = `/api/fs/browse?host=${encodeURIComponent(st.host)}&path=${encodeURIComponent(st.path)}`;
     try {
-      const d = await getJSON(`/api/fs/browse?host=${encodeURIComponent(st.host)}&path=${encodeURIComponent(st.path)}`);
+      let d;
+      try {
+        d = await getJSON(url);
+      } catch (err) {               // the connection dropped (a TypeError, no status): the GET only reads, so ask once more
+        if (err.status || n !== st.req) throw err;
+        await new Promise((ok) => setTimeout(ok, 1000));
+        if (n !== st.req) return;
+        d = await getJSON(url);
+      }
       if (n !== st.req) return;
       st.data = d; st.path = d.path;
     } catch (err) {
       if (n !== st.req) return;
-      st.data = { error: err.message, path: st.path, dirs: [], files: [], mounts: [], crumbs: [] };
+      const msg = err.status ? err.message : `Could not reach the server (${err.message})`;
+      st.data = { error: msg, failed: true, path: st.path, dirs: [], files: [], mounts: [], crumbs: [{ name: '/', path: '/' }] };
     }
     box.classList.remove('loading');
     render();
@@ -75,8 +85,9 @@ function fsBrowser({ host, path = '/', pick = 'folder', onPick, onChange, pickLa
       m ? el('div', { class: 'row' }, text('span', 'On', 'muted small'), button(m.target, () => go(m.target), 'link mono'), fsKindBadge(m),
         text('span', fsMountLine(m), 'muted small mono'), fsUsage(m)) : null,
       d.size ? text('span', `${fmtBytes(d.size.bytes)} · ${d.size.files.toLocaleString()} files here and below`, 'muted small') : null,
-      d.error ? text('p', d.error, 'st-failed') : null,
-      el('ul', { class: 'mvcheck' }, ...verdict(d).map(([lv, t]) => text('li', t, `lv-${lv}`))));
+      d.error ? el('div', { class: 'row' }, text('p', d.error, 'st-failed'), button('Retry', () => go(d.path), 'btn ghost sm')) : null,
+      // a failed read knows nothing about the folder: no verdict, or it says "not on a scanned mount" of a folder that is
+      d.failed ? null : el('ul', { class: 'mvcheck' }, ...verdict(d).map(([lv, t]) => text('li', t, `lv-${lv}`))));
     const list = el('ul', { class: 'fslist', role: 'listbox', 'aria-label': `Folders in ${d.path}` });
     function drawList() {
       const f = st.filter, kids = [];
@@ -108,7 +119,7 @@ function fsBrowser({ host, path = '/', pick = 'folder', onPick, onChange, pickLa
       list.replaceChildren(...kids);
     }
     drawList();
-    const mounts = el('details', { class: 'fsmounts', open: st.mountsOpen, ontoggle: (ev) => { st.mountsOpen = ev.target.open; } },
+    const mounts = d.failed ? el('div', { class: 'fsmounts' }) : el('details', { class: 'fsmounts', open: st.mountsOpen, ontoggle: (ev) => { st.mountsOpen = ev.target.open; } },
       el('summary', {}, `Mounts on ${d.host || st.host}`),
       el('ul', {}, ...d.mounts.filter((x) => x.kind !== 'virtual').map((x) => el('li', {},
         el('button', { type: 'button', class: `fsmnt${x.target === (m && m.target) ? ' cur' : ''}`, onclick: () => go(x.target), title: fsMountLine(x) },

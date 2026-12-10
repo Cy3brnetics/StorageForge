@@ -406,8 +406,11 @@ def first_level(conn: Conn, m: dict, path: str) -> dict[str, dict]:
     where, p = _subtree_sql(path, m['target'])
     base = path.rstrip('/') + '/'
     children: dict[str, dict] = {}
-    for parent, size, n in conn.all(f"""SELECT d.path, coalesce(sum(f.file_size_bytes), 0), count(*)
-                                        FROM file_records f JOIN directories d ON d.dir_id = f.dir_id WHERE {where} GROUP BY d.path""", {'m': m['id'], **p}):
+    # grouped by dir_id before the join (one dir_id per path on a mount): half the time of joining every row first, 2.5 s
+    # instead of 5.3 s for a 2.5M-row root filesystem, long enough that the browser's request was dropped on the way
+    for parent, size, n in conn.all(f"""SELECT d.path, s.b, s.n FROM (SELECT f.dir_id, coalesce(sum(f.file_size_bytes), 0) AS b, count(*) AS n
+                                        FROM file_records f WHERE {where} GROUP BY f.dir_id) s JOIN directories d ON d.dir_id = s.dir_id""",
+                                    {'m': m['id'], **p}):
         if parent == path or not parent.startswith(base):
             continue
         first = parent[len(base):].split('/', 1)[0]
