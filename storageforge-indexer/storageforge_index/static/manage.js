@@ -3,8 +3,8 @@
    target, ask what it would do to a path, and then report and apply: a device through its rollback timer, a Linux host through Changes and a signed deploy. DOM APIs only. */
 
 const MG = { view: 'fleet', me: null, device: null, draft: '', target: null, platforms: {}, fleetKind: '', fleetFind: '', devSec: 'all', devFwFind: '', trafficFind: '' };
-const VIEWS = [['fleet', 'Fleet'], ['devices', 'Devices'], ['compose', 'Compose'], ['changes', 'Changes'], ['traffic', 'Traffic']];
-const WANT = { fleet: 'devices.view', devices: 'devices.view', compose: 'devices.view', changes: 'devices.view', traffic: 'netscan.view', map: 'map.view', scan: 'netscan.view' };      // the map's own APIs ask for map.view
+const VIEWS = [['dash', 'Dashboard'], ['topology', 'Topology'], ['fleet', 'Fleet'], ['devices', 'Devices'], ['compose', 'Compose'], ['changes', 'Changes'], ['traffic', 'Traffic']];
+const WANT = { dash: 'devices.view', topology: 'devices.view', fleet: 'devices.view', devices: 'devices.view', compose: 'devices.view', changes: 'devices.view', traffic: 'netscan.view', map: 'map.view', scan: 'netscan.view' };      // the map's own APIs ask for map.view
 const TARGETS = ['routeros', 'nftables', 'iptables', 'firewalld', 'ufw', 'openwrt', 'pfsense', 'cisco', 'networkd', 'networkmanager'];
 const btn = (label, fn, cls = '') => sfOnClick(el('button', { type: 'button', class: `mg-btn ${cls}` }, label), fn);      // busy while an async handler runs
 const when = (t) => (t ? fmtTime(t) : 'not yet');
@@ -27,6 +27,7 @@ function manageHash() {
   if (MG.view === 'winbox' && typeof WB !== 'undefined') return sfFormatHash(['winbox', WB.section || 'firewall'], { host: MG.target || '', q: (WB.find || '').trim() });
   if (MG.view === 'map') return sfFormatHash(['map'], typeof mapRouteParams === 'function' ? mapRouteParams() : {});
   if (MG.view === 'scan') return sfFormatHash(['scan']);
+  if (MG.view === 'topology' && typeof TP !== 'undefined') return sfFormatHash(['topology'], TP.focus ? { focus: TP.focus, hops: String(TP.hops) } : {});
   return sfFormatHash([MG.view], { device: MG.view === 'devices' ? MG.device : '' });
 }
 function mgMapRouteSync(replace = false) {
@@ -60,8 +61,10 @@ function setView(view) {
   if (view === 'winbox' && typeof openWinBox === 'function') { openWinBox(WB.section || 'firewall', !MG.applying); return; }
   MG.view = view;
   if (!MG.applying) sfPushHash(manageHash());
-  const titles = { fleet: 'Fleet', devices: 'Devices', compose: 'Compose', changes: 'Changes', traffic: 'Traffic', map: 'Network Map', scan: 'Network Scan' };
+  const titles = { dash: 'Dashboard', topology: 'Topology', fleet: 'Fleet', devices: 'Devices', compose: 'Compose', changes: 'Changes', traffic: 'Traffic', map: 'Network Map', scan: 'Network Scan' };
   const sub = {
+    dash: 'How the network stands, and what to handle first.',
+    topology: 'How routers, switches, access points and hosts are cabled, from what they report.',
     fleet: 'Every machine StorageForge knows, and how it stands.',
     devices: 'Routers, switches and firewalls.',
     compose: 'One language for every target. Nothing goes anywhere until you apply it.',
@@ -88,7 +91,8 @@ function setView(view) {
   const real = $('#mgview'), fresh = latest('manage');
   real.replaceChildren(el('p', { class: 'muted' }, 'Loading…'));
   const box = { replaceChildren: (...kids) => { if (fresh()) real.replaceChildren(...kids); } };      // a slow view never lands on top of the view chosen after it
-  ({ fleet: viewFleet, devices: viewDevices, compose: viewCompose, changes: viewChanges, traffic: viewTraffic })[view](box).catch((err) => box.replaceChildren(el('p', { class: 'bad' }, err.message)));
+  if (view !== 'dash' && typeof ND !== 'undefined') clearTimeout(ND.timer);
+  ({ dash: viewDash, topology: viewTopology, fleet: viewFleet, devices: viewDevices, compose: viewCompose, changes: viewChanges, traffic: viewTraffic })[view](box).catch((err) => box.replaceChildren(el('p', { class: 'bad' }, err.message)));
 }
 
 function renderTree(machines) {
@@ -255,6 +259,7 @@ async function deviceCard(name) {
     can('devices.manage') ? btn('Read now', async () => { out.textContent = 'Reading…'; try { await call(`/api/devices/${encodeURIComponent(d.name)}/read`, 'POST', {}); setView('devices'); } catch (err) { out.textContent = err.message; out.className = 'small bad'; } }, 'pri') : null,
     btn('Firewall', () => { MG.target = d.name; if (typeof openWinBox === 'function') openWinBox('firewall'); else setView('compose'); }),
     btn('Compose', () => { MG.target = d.name; setView('compose'); }),
+    el('a', { class: 'mg-btn', href: `#/topology?focus=${encodeURIComponent(`dev:${d.name}`)}&hops=1` }, 'Topology'),
     el('a', { class: 'mg-btn', href: `#/map?filter=${encodeURIComponent(d.name)}` }, 'On the map'),
     can('devices.manage') ? btn('Remove', async () => { await call(`/api/devices/${encodeURIComponent(d.name)}`, 'DELETE'); MG.device = null; setView('devices'); }, 'danger') : null);
   const nonLo = (net.interfaces || []).filter((i) => i.kind !== 'loopback');
@@ -511,6 +516,7 @@ function mgApplyMapQuery(q) {
   if (at.host) MG.target = at.host;
   if (at.wb && typeof WB !== 'undefined') { WB.section = at.wb; if (at.wbq != null) WB.find = at.wbq; }
   if (at.view === 'map') mgApplyMapQuery(at.q);
+  if (at.view === 'topology' && typeof tpReadQuery === 'function') tpReadQuery(at.q);
   setView(at.view || first);
   MG.applying = false;
   sfReplaceHash(manageHash());
@@ -523,6 +529,7 @@ function mgApplyMapQuery(q) {
     if (r.host) MG.target = r.host;
     if (r.wb && typeof WB !== 'undefined') { WB.section = r.wb; if (r.wbq != null) WB.find = r.wbq; }
     if (r.view === 'map') mgApplyMapQuery(r.q);
+    if (r.view === 'topology' && typeof tpReadQuery === 'function') tpReadQuery(r.q);
     setView(r.view);
     MG.applying = false;
     sfReplaceHash(manageHash());

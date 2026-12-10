@@ -2,6 +2,13 @@
 
 Newest first. Releases are tagged `vX.Y.Z`, and a fix to a release `vX.Y.Z.N`. Everything before 0.3.0 was 0.2.0 and was never tagged.
 
+## Unreleased
+
+### Added
+- **A network dashboard**, the first view of `/manage`: reachability of devices and Linux hosts, active and Wi-Fi clients over 1 hour to 7 days, things to handle worst first (devices not answering, stale reads, routing sessions down, CPU and memory pressure, spanning-tree findings, changes on a timer, firmware a device says is out, and a device's clients or CPU far from its own usual hour of day), 30-day availability, capacity, the device mix, the busiest interfaces and recent network activity. It reads what readings hold; a five-minute sample goes into the new table `netdash_samples` (migration 96), kept 30 days. `GET /api/netdash`. [Network devices](docs/network-devices.md#the-dashboard)
+- **Topology**: the network cable by cable, from LLDP, CDP and MNDP (both ends of a cable merged, broadcast-only ports as shared segments, VLAN and tunnel sightings folded), spanning-tree roles (blocked cables, each device's way up, the root), OSPF adjacencies and the Linux hosts behind each router, drawn in tiers from the internet and gateways down, with clients at the access point they're on. Cards can be dragged and the drawing is shared; your own nodes, links drawn by hand, hidden links, named neighbours and link colours are kept (`devices.manage`, audited); a hop filter around one card; PNG and SVG export; a spanning-tree card with priority advice. `GET /api/netmap`. [Network devices](docs/network-devices.md#topology)
+- **RouterOS readings now include** each neighbour's far-end port, capabilities, board and description; bridges and their spanning-tree state (`/interface/bridge`, `/interface/bridge/monitor`, `/interface/bridge/port/monitor`); CPU load and memory use; and the `latest-version` the device's own update check found. Reading it starts no check. **Unit-tested only**: these commands have not been run on the lab CHR yet.
+
 ## 0.6.11 — 2026-11-28
 
 Backup jobs with restic, Borg and Kopia: a Moves step backs a folder up into a folder of the same host, a folder of another StorageForge host (through rclone or borg serve, under a forced command) or a storage service, with retention shown as deleting, checks, snapshots, browse and restore, and backups made by hand are found, imported, taken over and given back. The repository key is a root-only file on the host, so backups outlive the controller, or released at each run and kept nowhere on the host. Built and unit-tested on SQLite and PostgreSQL; nothing of it is lab-tested until 0.7.0's lab run (BK-15). The tenth version of the 0.7.0 roadmap.

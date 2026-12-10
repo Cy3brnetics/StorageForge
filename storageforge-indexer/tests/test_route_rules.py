@@ -242,6 +242,17 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/security/dash'),
     ('DELETE', '/api/security/dash/<int:dash_id>'),
     ('POST', '/api/map/views'),
+    ('PUT', '/api/netmap/layout'),                   # the network map's shared drawing: where cards sit, links drawn, hidden and named; nothing reaches a device
+    ('POST', '/api/netmap/layout/reset'),
+    ('POST', '/api/netmap/nodes'),
+    ('PUT', '/api/netmap/nodes/<nid>'),
+    ('DELETE', '/api/netmap/nodes/<nid>'),
+    ('POST', '/api/netmap/links'),
+    ('PUT', '/api/netmap/links/<lid>'),
+    ('DELETE', '/api/netmap/links/<lid>'),
+    ('POST', '/api/netmap/hidden'),
+    ('DELETE', '/api/netmap/hidden'),
+    ('PUT', '/api/netmap/neighbours/<nid>'),
     ('PUT', '/api/map/views/defaults'),
     ('DELETE', '/api/map/views/<int:view_id>'),
     ('POST', '/api/map/whatif'),
@@ -366,6 +377,7 @@ AUDITED_ELSEWHERE = {
 }
 NOT_AUDITED = {
     'api_dsl_compile': 'reads only: text in, text out',
+    'api_netmap_layout': 'moving a card on the network map: saved as it is dragged, a row each time would bury the log',
     'api_desktop_render': 'reads only: a profile in, the text of a configuration out',
     'api_dsl_whatif': 'reads only: rules against a copy of the facts',
     'api_falco_simulate': 'reads only: simulates Falco YAML rules against recorded events',

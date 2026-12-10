@@ -8,7 +8,7 @@ import re
 from flask import jsonify, request
 from flask_login import current_user, login_required
 
-from . import changes, deploy, exposure, hostkeys, inframeasure, netdevice, netfacts, netscan, reach, rostranspiler, secretstore, traffic, workloads
+from . import changes, deploy, exposure, hostkeys, inframeasure, netdash, netdevice, netfacts, netmap, netscan, reach, rostranspiler, secretstore, traffic, workloads
 from .vault import Vault
 
 
@@ -376,6 +376,84 @@ def register(web, ctx):
         res = netdevice.report(db, conn(), name, str(body.get('dsl') or ''), actor())
         core.audit(conn(), actor(), 'device.report', 'ok', res['device'], {'change': res['id']})
         return jsonify(res)
+
+    # ── the network map and dashboard ───────────────────────────────
+    @web.errorhandler(netmap.MapError)
+    def map_refused(exc):
+        return jsonify(error=str(exc)), 400
+
+    @web.get('/api/netdash')
+    @login_required
+    def api_netdash():
+        return jsonify(netdash.dashboard(conn(), str(request.args.get('range') or '6h'), 'security.view' in current_user.permissions))
+
+    @web.get('/api/netmap')
+    @login_required
+    def api_netmap():
+        return jsonify(netmap.build(conn()))
+
+    def _netmap_audit(action, res, detail=None):
+        core.audit(conn(), actor(), f'netmap.{action}', 'ok', None, detail or {})
+        return jsonify(res)
+
+    @web.put('/api/netmap/layout')
+    @login_required
+    def api_netmap_layout():
+        return jsonify(netmap.save_layout(conn(), json_body(), actor()))         # moving a card is not worth an audit entry each time
+
+    @web.post('/api/netmap/layout/reset')
+    @login_required
+    def api_netmap_layout_reset():
+        return _netmap_audit('layout.reset', netmap.reset_layout(conn(), json_body(), actor()))
+
+    @web.post('/api/netmap/nodes')
+    @login_required
+    def api_netmap_node_add():
+        node = netmap.add_node(conn(), json_body(), actor())
+        return _netmap_audit('node.add', node, {'name': node['name'], 'kind': node['kind']})
+
+    @web.put('/api/netmap/nodes/<nid>')
+    @login_required
+    def api_netmap_node_edit(nid):
+        return _netmap_audit('node.edit', netmap.edit_node(conn(), nid, json_body(), actor()), {'node': nid})
+
+    @web.delete('/api/netmap/nodes/<nid>')
+    @login_required
+    def api_netmap_node_delete(nid):
+        return _netmap_audit('node.delete', netmap.delete_node(conn(), nid, actor()), {'node': nid})
+
+    @web.post('/api/netmap/links')
+    @login_required
+    def api_netmap_link_add():
+        link = netmap.add_link(conn(), json_body(), actor())
+        return _netmap_audit('link.add', link, {'a': link['a'], 'b': link['b']})
+
+    @web.put('/api/netmap/links/<lid>')
+    @login_required
+    def api_netmap_link_edit(lid):
+        return _netmap_audit('link.edit', netmap.edit_link(conn(), lid, json_body(), actor()), {'link': lid})
+
+    @web.delete('/api/netmap/links/<lid>')
+    @login_required
+    def api_netmap_link_delete(lid):
+        return _netmap_audit('link.delete', netmap.delete_link(conn(), lid, actor()), {'link': lid})
+
+    @web.post('/api/netmap/hidden')
+    @login_required
+    def api_netmap_hide():
+        body = json_body()
+        return _netmap_audit('link.hide', netmap.hide_link(conn(), body, actor()), {'key': str(body.get('key') or '')[:200]})
+
+    @web.delete('/api/netmap/hidden')
+    @login_required
+    def api_netmap_unhide():
+        key = str(request.args.get('key') or '')
+        return _netmap_audit('link.show', netmap.unhide_link(conn(), key, actor()), {'key': key[:200]})
+
+    @web.put('/api/netmap/neighbours/<nid>')
+    @login_required
+    def api_netmap_name(nid):
+        return _netmap_audit('neighbour.name', netmap.name_neighbour(conn(), nid, json_body(), actor()), {'node': nid})
 
     # ── the one language ────────────────────────────────────────────
     @web.post('/api/dsl/compile')

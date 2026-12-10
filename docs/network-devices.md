@@ -166,6 +166,42 @@ On **Connections / Exposure**, **Drop** writes a forward rule for a container's 
 
 **Hits** shows what the backend counted: an nftables rule with a `counter`, and RouterOS's bytes and packets. With no counted rule there is no Hits column. RX and TX are the rates between the last two readings of a device with traffic monitoring on, not a live feed, and say when they were read.
 
+## The dashboard
+
+**Dashboard**, the first view of `/manage`, is how the network stands at a glance. It reads only what device readings already hold: nothing on it talks to a device.
+
+- **Status**: how many devices answered their last reading, how many Linux hosts reported in the last 26 hours, active and wireless clients, the number of things to handle, and availability over 30 days. A client seen by several devices (a laptop on Wi-Fi that the router also leased an address to) counts once; a MAC only in an ARP table is not counted.
+- **Updates available**: a RouterOS device whose own update check says a newer version is out. StorageForge reads `latest-version` from the device's last check and starts no check of its own, so it says nothing until the device has looked. Nothing here downloads or installs.
+- **Connected clients** over 1 hour to 7 days, and Wi-Fi clients within them. A sample is taken every five minutes after the devices are read, into `netdash_samples`, kept 30 days.
+- **Things to handle**, worst first: a device not answering, a reading gone stale, a device never read, CPU at 85 % or memory at 90 %, an OSPF neighbour not Full, a BGP session not established, a change still on its timer or lost, Telnet and old SSH ciphers, traffic out of the ordinary, spanning-tree findings (below), firmware the device says is out, and a device's clients or CPU in its last 30 minutes far from the same hour of day over 14 days (2.5 standard deviations, with at least six samples to compare with). A role without `security.view` does not see the changes and the transport warnings.
+- **Capacity** (CPU and memory per device, highest first), the **mix** of routers, switches, access points, firewalls and Linux hosts, the **busiest interfaces** over a day when traffic monitoring is on, and recent network **activity** from the audit log.
+
+A device's role is worked out from its reading: a firewall platform; a router when it serves DHCP, runs OSPF or BGP, or routes out of a WAN interface; an access point when it has radios and routes nothing; otherwise a switch. A device never read is shown as not read yet, not guessed at. `GET /api/netdash?range=1h|6h|24h|7d` (`devices.view`).
+
+## Topology
+
+**Topology** draws how routers, switches, access points and the hosts behind them are cabled, from what the devices report, in tiers from the top of the network down. It reads only what device readings already hold.
+
+Where a link comes from, most trusted first:
+
+- **LLDP, CDP and MNDP**: each device's `/ip/neighbor` rows, with the far end's port. A neighbour is matched to a managed device or host by MAC, then address, then name, each only where exactly one fits, so a VRRP MAC two routers share matches neither. When both ends report the same cable, it is drawn once with both port names.
+- A port that hears several neighbours over CDP or MNDP and none over LLDP is a broadcast domain, not a cable: they become one **Shared segment** card, an unmanaged switch or hub. On a port where LLDP names a switch, what CDP or MNDP also hears is behind that switch.
+- Sightings of the same two devices over a VLAN, bridge or bond fold into the cable between them, shown as **+N**. One heard only over a tunnel (WireGuard, GRE, EoIP, L2TP and the like) is dotted.
+- **Spanning tree**: each bridge's priority, mode and whether it is root, and each bridge port's role. A root port is the device's way up; an alternate or backup port is a **blocked** cable, drawn red and dashed. RouterOS 7 is asked with `/interface/bridge/monitor` and `/interface/bridge/port/monitor`; where the port monitor cannot be read, roles come from the port list if it has them.
+- **OSPF** adjacencies, which cross tunnels discovery doesn't. A router not managed here is a card named by its router ID. An adjacency that is not Full stays on the map, red and labelled.
+- A managed Linux host that no discovery heard hangs off the router that has its MAC in ARP or a lease, its port not known.
+- Clients are counted where they connect: at the access point whose registration table lists them, otherwise at the router that leased or saw them. The chip under a card opens the list.
+
+The top of the map is what you added as the edge of your network (an **Internet / WAN**, **ISP modem / ONT**, **Firewall** or **Router** node of your own, or a discovered neighbour you typed as one), then each gateway: a router whose default route leaves through an address no managed machine has. Everything else hangs under its way up, which spanning tree decides where it can.
+
+**The drawing is shared.** Drag cards and the positions are kept for everyone (`devices.manage`; a viewer can move cards to look around, and nothing is saved). **Arrange** lays out the cards in view again, and **Reset layout** forgets every position. Select a card or a link for its details in the side panel: give a link a colour, **hide** a discovered link that is wrong (listed under the map with **Show again**), give a discovered neighbour a better name or type, add **your own node**, and **Draw a link from here** to anything on the map, with the port at each end and a label. **1 / 2 / 3 hops** narrows the map to what is around one card (`#/topology?focus=dev:gw&hops=2`), and a device's page links to it. **Display** choices (detailed or compact cards, curved or straight links, top down or left to right, how much of each port name to show, clients, hosts not placed) are kept in this browser. **Export** saves the whole map as drawn, as PNG or SVG.
+
+Under the map: the discovered links in view, the spanning-tree card (each tree's root, every bridge's mode, priority, root port and cost, and what is worth knowing: a root on the default priority 0x8000 that won on lowest MAC, an access point as root, classic STP, bridges with spanning tree off, more than one tree), links drawn by hand, links hidden by hand and devices with no known connections.
+
+`GET /api/netmap` (`devices.view`) returns the map. The shared drawing (`devices.manage`, each change in the audit log except moving a card): `PUT /api/netmap/layout` (`positions: {id: {x, y}}`, `colors: {linkId: "#rrggbb"}`, null forgets one), `POST /api/netmap/layout/reset` (`keys`, or none for all), `POST`/`PUT`/`DELETE /api/netmap/nodes[/own:N]` (`name`, `kind`, `address`, `notes`), `POST`/`PUT`/`DELETE /api/netmap/links[/hand:N]` (`a`, `b` as map ids, `a_port`, `b_port`, `label`), `POST /api/netmap/hidden` (`key`: a discovered link's id) and `DELETE /api/netmap/hidden?key=…`, `PUT /api/netmap/neighbours/<id>` (`name`, `kind`; both null go back to what discovery says).
+
+The dashboard and topology were modelled on what [MikroTik Manager](https://github.com/2GT-Media-Group-LLC/mikrotik-manager) shows; none of its code is used.
+
 ## The network scanner
 
 Off until someone turns it on. With it off, nothing in StorageForge sends a packet to find out what exists, and lab tier 12 checks that with a capture.

@@ -163,6 +163,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/devices/changes/\d+', 'security.view'),       # a change holds the rule and its device commands, which /api/devices/<name> cuts out for a role without this (SF-63)
     (READ, r'/api/devices(/.*)?', 'devices.view'),
     (READ, r'/api/fleet', 'devices.view'),
+    (READ, r'/api/(netmap|netdash)', 'devices.view'),                 # the network map and dashboard: what devices report, nothing more
+    (_WRITE, r'/api/netmap/(layout|layout/reset|nodes|nodes/[^/]+|links|links/[^/]+|hidden|neighbours/[^/]+)', 'devices.manage'),     # the shared drawing
     (('POST',), r'/api/dsl/compile', 'devices.view'),
     (('POST',), r'/api/dsl/whatif', 'security.view'),
     (('POST',), r'/api/dsl/wg-psk', 'keys.manage'),                    # a WireGuard peer's preshared key, made in the vault as the Keys page makes a secret
