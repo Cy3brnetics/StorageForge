@@ -612,7 +612,7 @@ def build_server(ts: Toolset):
     """The MCP server object of the installed SDK with every enabled tool and the two catalog resources."""
     from mcp.types import ToolAnnotations
     cls, major = _sdk()
-    kwargs = {'instructions': INSTRUCTIONS}
+    kwargs = {'instructions': INSTRUCTIONS, 'log_level': 'WARNING'}
     if major == 1:
         kwargs |= {'stateless_http': True, 'json_response': True}
     srv = cls('storageforge', **kwargs)
