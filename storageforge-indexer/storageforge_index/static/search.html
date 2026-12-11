@@ -3,30 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Search · StorageForge</title>
+<title data-i18n="search.search_storageforge">Search · StorageForge</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/components.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="searchpage sf-shell">
-  <aside class="sf-sidebar" data-here="search" aria-label="Workspace navigation">
+  <aside class="sf-sidebar" data-here="search" aria-label="Workspace navigation" data-i18n-attr="aria-label:search.workspace_navigation">
     <div class="sf-context">
   <form id="sform" class="row wrap" role="search">
-    <input id="sq" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf" aria-label="Search files across hosts" autocomplete="off">
-    <label class="field"><span>Hosts</span><select id="shost" multiple size="3" aria-label="Hosts"><option value="">All hosts</option></select></label>
-    <label class="field"><span>Type</span><select id="stype"><option value="">Any</option><option value="f">Files</option><option value="d">Directories</option><option value="l">Symlinks</option></select></label>
-    <label class="field"><span>Extensions</span><input id="sexts" type="text" placeholder="mkv,iso" aria-label="Extensions"></label>
-    <label class="field"><span>Under path</span><input id="sunder" type="text" placeholder="/srv/media" aria-label="Under path"></label>
-    <label class="field"><span>Path contains</span><input id="spath" type="text" placeholder="invoices" aria-label="Path contains"></label>
-    <label class="field"><span>Min size</span><input id="sgt" type="text" placeholder="100M" size="7" aria-label="Min size"></label>
-    <label class="field"><span>Max size</span><input id="slt" type="text" placeholder="10G" size="7" aria-label="Max size"></label>
-    <label class="field"><span>Newer than</span><input id="snewer" type="text" placeholder="7d, 12h" size="7" aria-label="Newer than"></label>
-    <label class="field"><span>Older than</span><input id="solder" type="text" placeholder="30d" size="7" aria-label="Older than"></label>
-    <label class="field"><span>Sort</span><select id="ssort"><option value="path">Path</option><option value="name">Name</option><option value="size">Size</option><option value="mtime">Modified</option><option value="host">Host</option></select></label>
-    <label class="check"><input id="sdesc" type="checkbox"><span>Desc</span></label>
-    <label class="field"><span>Limit</span><input id="slimit" type="number" min="1" max="500" value="200" size="5" aria-label="Limit"></label>
-    <button class="btn pri" type="submit">Search</button>
+    <input id="sq" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf" aria-label="Search files across hosts" autocomplete="off" data-i18n-attr="placeholder:search.search_files_cr2_img_2019;aria-label:search.search_files_across_hosts">
+    <label class="field"><span data-i18n="search.hosts">Hosts</span><select id="shost" multiple size="3" aria-label="Hosts" data-i18n-attr="aria-label:search.hosts"><option value="" data-i18n="search.all_hosts">All hosts</option></select></label>
+    <label class="field"><span data-i18n="search.type">Type</span><select id="stype"><option value="" data-i18n="search.any">Any</option><option value="f" data-i18n="search.files">Files</option><option value="d" data-i18n="search.directories">Directories</option><option value="l" data-i18n="search.symlinks">Symlinks</option></select></label>
+    <label class="field"><span data-i18n="search.extensions">Extensions</span><input id="sexts" type="text" placeholder="mkv,iso" aria-label="Extensions" data-i18n-attr="placeholder:search.mkv_iso;aria-label:search.extensions"></label>
+    <label class="field"><span data-i18n="search.under_path">Under path</span><input id="sunder" type="text" placeholder="/srv/media" aria-label="Under path" data-i18n-attr="placeholder:search.srv_media;aria-label:search.under_path"></label>
+    <label class="field"><span data-i18n="search.path_contains">Path contains</span><input id="spath" type="text" placeholder="invoices" aria-label="Path contains" data-i18n-attr="placeholder:search.invoices;aria-label:search.path_contains"></label>
+    <label class="field"><span data-i18n="search.min_size">Min size</span><input id="sgt" type="text" placeholder="100M" size="7" aria-label="Min size" data-i18n-attr="aria-label:search.min_size"></label>
+    <label class="field"><span data-i18n="search.max_size">Max size</span><input id="slt" type="text" placeholder="10G" size="7" aria-label="Max size" data-i18n-attr="aria-label:search.max_size"></label>
+    <label class="field"><span data-i18n="search.newer_than">Newer than</span><input id="snewer" type="text" placeholder="7d, 12h" size="7" aria-label="Newer than" data-i18n-attr="aria-label:search.newer_than"></label>
+    <label class="field"><span data-i18n="search.older_than">Older than</span><input id="solder" type="text" placeholder="30d" size="7" aria-label="Older than" data-i18n-attr="aria-label:search.older_than"></label>
+    <label class="field"><span data-i18n="search.sort">Sort</span><select id="ssort"><option value="path" data-i18n="search.path">Path</option><option value="name" data-i18n="search.name">Name</option><option value="size" data-i18n="search.size">Size</option><option value="mtime" data-i18n="search.modified">Modified</option><option value="host" data-i18n="search.host">Host</option></select></label>
+    <label class="check"><input id="sdesc" type="checkbox"><span data-i18n="search.desc">Desc</span></label>
+    <label class="field"><span data-i18n="search.limit">Limit</span><input id="slimit" type="number" min="1" max="500" value="200" size="5" aria-label="Limit" data-i18n-attr="aria-label:search.limit"></label>
+    <button class="btn pri" type="submit" data-i18n="search.search">Search</button>
   </form>
     </div>
   </aside>
@@ -34,14 +34,16 @@
   <p id="smsg" class="muted" role="status"></p>
   <ol id="sresults" class="list"></ol>
   <details class="searchaccount">
-    <summary>Your password</summary>
+    <summary data-i18n="search.your_password">Your password</summary>
     <form id="spwform" class="row wrap">
-      <input id="spwold" type="password" autocomplete="current-password" placeholder="current password" aria-label="Current password" required>
-      <input id="spwnew" type="password" autocomplete="new-password" placeholder="new password" aria-label="New password" required>
-      <button class="btn" type="submit">Change password</button><span id="spwmsg" class="muted"></span>
+      <input id="spwold" type="password" autocomplete="current-password" placeholder="current password" aria-label="Current password" required data-i18n-attr="placeholder:search.current_password;aria-label:search.current_password_2">
+      <input id="spwnew" type="password" autocomplete="new-password" placeholder="new password" aria-label="New password" required data-i18n-attr="placeholder:search.new_password;aria-label:search.new_password_2">
+      <button class="btn" type="submit" data-i18n="search.change_password">Change password</button><span id="spwmsg" class="muted"></span>
     </form>
   </details>
 </main>
+<script src="/locales.js"></script>
+<script src="/i18n.js"></script>
 <script src="/session.js"></script>
 <script src="/kernel.js"></script>
 <script src="/chrome.js"></script>

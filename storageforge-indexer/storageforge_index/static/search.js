@@ -27,10 +27,10 @@ $id('sform').addEventListener('submit', async (ev) => {
   }
   if ($id('sdesc')?.checked) q.set('desc', '1');
   const msg = $id('smsg');
-  msg.textContent = 'Searching…';
+  msg.textContent = t('search.searching');
   try {
     const { results } = await call(`/api/search?${q}`);
-    msg.textContent = results.length ? `${results.length} found${results.length === limit ? ` (showing the first ${limit})` : ''}` : 'Nothing found.';
+    msg.textContent = results.length ? (results.length === limit ? t('search.found.limit', { n: results.length, limit }) : t('search.found', { n: results.length })) : t('search.none');
     $id('sresults').replaceChildren(...results.map((r) => {
       const li = document.createElement('li');
       const path = document.createElement('code'); path.textContent = r.path;

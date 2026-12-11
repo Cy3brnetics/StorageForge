@@ -10,73 +10,73 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="sf-shell sf-main-shell">
-<a class="skip" href="#stage" data-skip="stage">Skip to the view</a><a class="skip" href="#panel" data-skip="panel">Skip to the panel</a>
-  <aside class="sf-sidebar" data-here="main" aria-label="Workspace navigation">
+<a class="skip" href="#stage" data-skip="stage" data-i18n="main.skip_to_the_view">Skip to the view</a><a class="skip" href="#panel" data-skip="panel" data-i18n="main.skip_to_the_panel">Skip to the panel</a>
+  <aside class="sf-sidebar" data-here="main" aria-label="Workspace navigation" data-i18n-attr="aria-label:main.workspace_navigation">
     <div class="sf-context">
-    <div class="sf-ctx-tabs" role="tablist" aria-label="Sidebar explorer">
-      <button type="button" id="ctx-btn-panels" class="on" role="tab" data-ctx="panels" aria-selected="true">Panels</button>
+    <div class="sf-ctx-tabs" role="tablist" aria-label="Sidebar explorer" data-i18n-attr="aria-label:main.sidebar_explorer">
+      <button type="button" id="ctx-btn-panels" class="on" role="tab" data-ctx="panels" aria-selected="true" data-i18n="main.panels">Panels</button>
       <button type="button" id="ctx-btn-fleet" role="tab" data-ctx="fleet" aria-selected="false">Fleet <span id="fleet-cnt" class="cnt"></span></button>
     </div>
-    <nav class="tabs rail" role="tablist" aria-label="Panels" aria-orientation="vertical">
-      <span class="rgroup" aria-hidden="true">Inspect</span>
-      <button type="button" role="tab" data-tab="details" id="tabbtn-details" aria-controls="tab-details" title="Details of the selection" aria-label="Details of the selection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span class="lbl">Details</span></button>
-      <button type="button" role="tab" data-tab="search" id="tabbtn-search" aria-controls="tab-search" title="File search results" aria-label="File search results"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg><span class="lbl">Search</span><span id="nres" class="cnt"></span></button>
-      <button type="button" role="tab" data-tab="notifications" id="tabbtn-notifications" aria-controls="tab-notifications" title="Notifications: everything that wants attention, most critical first" aria-label="Notifications: everything that wants attention, most critical first"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4z"/><path d="M10 21h4"/></svg><span class="lbl">Notify</span><span id="ncrit" class="cnt"></span></button>
-      <span class="rgroup" aria-hidden="true">Plan</span>
-      <button type="button" role="tab" data-tab="changes" id="tabbtn-changes" aria-controls="tab-changes" title="Staged changes: folders, btrfs, mounts, drives" aria-label="Staged changes: folders, btrfs, mounts, drives"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="lbl">Changes</span></button>
-      <button type="button" role="tab" data-tab="moves" id="tabbtn-moves" aria-controls="tab-moves" title="Data moves with rsync" aria-label="Data moves with rsync"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg><span class="lbl">Moves</span></button>
-      <button type="button" role="tab" data-tab="deploy" id="tabbtn-deploy" aria-controls="tab-deploy" title="Deployments and scheduled cron tasks" aria-label="Deployments and scheduled cron tasks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></svg><span class="lbl">Deploy</span></button>
-      <button type="button" role="tab" data-tab="jobs" id="tabbtn-jobs" aria-controls="tab-jobs" title="Scan jobs and scan access" aria-label="Scan jobs and scan access"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v4h-4"/></svg><span class="lbl">Scans</span><span id="naccess" class="cnt"></span></button>
-      <span class="rgroup" aria-hidden="true">Estate</span>
-      <button type="button" role="tab" data-tab="infra" id="tabbtn-infra" aria-controls="tab-infra" title="Workloads, containers, toolbox, networks and exposure" aria-label="Workloads, containers, toolbox, networks and exposure"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="lbl">Infra</span></button>
-      <button type="button" role="tab" data-tab="git" id="tabbtn-git" aria-controls="tab-git" title="Git repositories and their copies" aria-label="Git repositories and their copies"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-8 4-11 8.5"/></svg><span class="lbl">Git</span></button>
-      <button type="button" role="tab" data-tab="rebuild" id="tabbtn-rebuild" aria-controls="tab-rebuild" title="Host configurations, second OS install and desktop profiles" aria-label="Host configurations, second OS install and desktop profiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/></svg><span class="lbl">Rebuild</span></button>
-      <button type="button" role="tab" data-tab="copies" id="tabbtn-copies" aria-controls="tab-copies" title="Likely copies and cold data" aria-label="Likely copies and cold data"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg><span class="lbl">Cleanup</span></button>
+    <nav class="tabs rail" role="tablist" aria-label="Panels" aria-orientation="vertical" data-i18n-attr="aria-label:main.panels">
+      <span class="rgroup" aria-hidden="true" data-i18n="main.inspect">Inspect</span>
+      <button type="button" role="tab" data-tab="details" id="tabbtn-details" aria-controls="tab-details" title="Details of the selection" aria-label="Details of the selection" data-i18n-attr="title:main.details_of_the_selection;aria-label:main.details_of_the_selection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span class="lbl" data-i18n="main.details">Details</span></button>
+      <button type="button" role="tab" data-tab="search" id="tabbtn-search" aria-controls="tab-search" title="File search results" aria-label="File search results" data-i18n-attr="title:main.file_search_results;aria-label:main.file_search_results"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg><span class="lbl" data-i18n="main.search">Search</span><span id="nres" class="cnt"></span></button>
+      <button type="button" role="tab" data-tab="notifications" id="tabbtn-notifications" aria-controls="tab-notifications" title="Notifications: everything that wants attention, most critical first" aria-label="Notifications: everything that wants attention, most critical first" data-i18n-attr="title:main.notifications_everything_that_wants_attention;aria-label:main.notifications_everything_that_wants_attention"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4z"/><path d="M10 21h4"/></svg><span class="lbl" data-i18n="main.notify">Notify</span><span id="ncrit" class="cnt"></span></button>
+      <span class="rgroup" aria-hidden="true" data-i18n="main.plan">Plan</span>
+      <button type="button" role="tab" data-tab="changes" id="tabbtn-changes" aria-controls="tab-changes" title="Staged changes: folders, btrfs, mounts, drives" aria-label="Staged changes: folders, btrfs, mounts, drives" data-i18n-attr="title:main.staged_changes_folders_btrfs_mounts;aria-label:main.staged_changes_folders_btrfs_mounts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="lbl" data-i18n="main.changes">Changes</span></button>
+      <button type="button" role="tab" data-tab="moves" id="tabbtn-moves" aria-controls="tab-moves" title="Data moves with rsync" aria-label="Data moves with rsync" data-i18n-attr="title:main.data_moves_with_rsync;aria-label:main.data_moves_with_rsync"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg><span class="lbl" data-i18n="main.moves">Moves</span></button>
+      <button type="button" role="tab" data-tab="deploy" id="tabbtn-deploy" aria-controls="tab-deploy" title="Deployments and scheduled cron tasks" aria-label="Deployments and scheduled cron tasks" data-i18n-attr="title:main.deployments_and_scheduled_cron_tasks;aria-label:main.deployments_and_scheduled_cron_tasks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></svg><span class="lbl" data-i18n="main.deploy">Deploy</span></button>
+      <button type="button" role="tab" data-tab="jobs" id="tabbtn-jobs" aria-controls="tab-jobs" title="Scan jobs and scan access" aria-label="Scan jobs and scan access" data-i18n-attr="title:main.scan_jobs_and_scan_access;aria-label:main.scan_jobs_and_scan_access"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v4h-4"/></svg><span class="lbl" data-i18n="main.scans">Scans</span><span id="naccess" class="cnt"></span></button>
+      <span class="rgroup" aria-hidden="true" data-i18n="main.estate">Estate</span>
+      <button type="button" role="tab" data-tab="infra" id="tabbtn-infra" aria-controls="tab-infra" title="Workloads, containers, toolbox, networks and exposure" aria-label="Workloads, containers, toolbox, networks and exposure" data-i18n-attr="title:main.workloads_containers_toolbox_networks_and;aria-label:main.workloads_containers_toolbox_networks_and"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="lbl" data-i18n="main.infra">Infra</span></button>
+      <button type="button" role="tab" data-tab="git" id="tabbtn-git" aria-controls="tab-git" title="Git repositories and their copies" aria-label="Git repositories and their copies" data-i18n-attr="title:main.git_repositories_and_their_copies;aria-label:main.git_repositories_and_their_copies"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-8 4-11 8.5"/></svg><span class="lbl">Git</span></button>
+      <button type="button" role="tab" data-tab="rebuild" id="tabbtn-rebuild" aria-controls="tab-rebuild" title="Host configurations, second OS install and desktop profiles" aria-label="Host configurations, second OS install and desktop profiles" data-i18n-attr="title:main.host_configurations_second_os_install;aria-label:main.host_configurations_second_os_install"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/></svg><span class="lbl" data-i18n="main.rebuild">Rebuild</span></button>
+      <button type="button" role="tab" data-tab="copies" id="tabbtn-copies" aria-controls="tab-copies" title="Likely copies and cold data" aria-label="Likely copies and cold data" data-i18n-attr="title:main.likely_copies_and_cold_data;aria-label:main.likely_copies_and_cold_data"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg><span class="lbl" data-i18n="main.cleanup">Cleanup</span></button>
     </nav>
-    <button type="button" id="railmore" class="railmore" aria-hidden="true" tabindex="-1" title="More panels below: scroll the list" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
-    <div id="fleet-tree" class="fleet-tree" hidden aria-label="Infrastructure fleet explorer"></div>
+    <button type="button" id="railmore" class="railmore" aria-hidden="true" tabindex="-1" title="More panels below: scroll the list" hidden data-i18n-attr="title:main.more_panels_below_scroll_the"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+    <div id="fleet-tree" class="fleet-tree" hidden aria-label="Infrastructure fleet explorer" data-i18n-attr="aria-label:main.infrastructure_fleet_explorer"></div>
     </div>
   </aside>
 <div class="sf-workspace">
 <header class="bar">
   <span id="sitename" class="sitename" hidden></span><span id="sfversion" class="sfversion" hidden></span>
-  <div id="viewmode" class="seg" role="group" aria-label="View"><button type="button" data-mode="topo" title="Edit what you own: tiers, protection, links and exports. The design of each host, as a table of its disks, pools and mounts" aria-pressed="true">Topology</button><button type="button" data-mode="graph" title="Explore how hosts, pools, mounts and links relate, and where copies of files are. Look here, edit in Topology" aria-pressed="false">Graph</button><button type="button" data-mode="tasks" title="Build storage tasks from blocks: backups, snapshots, syncs and scrubs, as one script" aria-pressed="false">Tasks</button></div>
-  <label class="field"><span>Host</span><select id="host"><option value="">All hosts</option></select></label>
-  <form id="searchform" class="search" role="search"><input id="q" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf  ( / )" aria-label="Search files across hosts" autocomplete="off"></form>
+  <div id="viewmode" class="seg" role="group" aria-label="View" data-i18n-attr="aria-label:main.view"><button type="button" data-mode="topo" title="Edit what you own: tiers, protection, links and exports. The design of each host, as a table of its disks, pools and mounts" aria-pressed="true" data-i18n-attr="title:main.edit_what_you_own_tiers" data-i18n="main.topology">Topology</button><button type="button" data-mode="graph" title="Explore how hosts, pools, mounts and links relate, and where copies of files are. Look here, edit in Topology" aria-pressed="false" data-i18n-attr="title:main.explore_how_hosts_pools_mounts" data-i18n="main.graph">Graph</button><button type="button" data-mode="tasks" title="Build storage tasks from blocks: backups, snapshots, syncs and scrubs, as one script" aria-pressed="false" data-i18n-attr="title:main.build_storage_tasks_from_blocks" data-i18n="main.tasks">Tasks</button></div>
+  <label class="field"><span data-i18n="main.host">Host</span><select id="host"><option value="" data-i18n="main.all_hosts">All hosts</option></select></label>
+  <form id="searchform" class="search" role="search"><input id="q" type="search" placeholder="Search files: *.cr2, IMG_2019*, report.pdf  ( / )" aria-label="Search files across hosts" autocomplete="off" data-i18n-attr="placeholder:main.search_files_cr2_img_2019;aria-label:main.search_files_across_hosts"></form>
   <div class="actions">
-      <label id="sessfield" class="field" title="How long a sign-in lasts (changing it asks for your password)" hidden><span>Session</span><select id="sesslen" aria-label="Session length"><option value="30">30 min</option><option value="60">1 h</option><option value="120">2 h</option><option value="240">4 h</option><option value="480">8 h</option></select></label>
-    <div id="graphsub" class="seg" role="group" aria-label="Graph view" hidden><button type="button" data-sub="files">Files</button><button type="button" data-sub="structure">Structure</button></div>
-    <label id="hopsfield" class="field"><span>Focus</span><select id="hops"><option value="1">1 hop</option><option value="2" selected>2 hops</option><option value="3">3 hops</option></select></label>
-    <button id="reset" type="button" class="btn">Show all</button>
-    <button id="export" type="button" class="btn">Export .canvas</button>
-    <button id="cmdk" type="button" class="btn ghost" title="Find a page, a panel or an action ( Ctrl+K )">Commands</button>
+      <label id="sessfield" class="field" title="How long a sign-in lasts (changing it asks for your password)" hidden data-i18n-attr="title:main.how_long_a_sign_in"><span data-i18n="main.session">Session</span><select id="sesslen" aria-label="Session length" data-i18n-attr="aria-label:main.session_length"><option value="30" data-i18n="main.30_min">30 min</option><option value="60">1 h</option><option value="120">2 h</option><option value="240">4 h</option><option value="480">8 h</option></select></label>
+    <div id="graphsub" class="seg" role="group" aria-label="Graph view" hidden data-i18n-attr="aria-label:main.graph_view"><button type="button" data-sub="files" data-i18n="main.files">Files</button><button type="button" data-sub="structure" data-i18n="main.structure">Structure</button></div>
+    <label id="hopsfield" class="field"><span data-i18n="main.focus">Focus</span><select id="hops"><option value="1" data-i18n="main.1_hop">1 hop</option><option value="2" selected data-i18n="main.2_hops">2 hops</option><option value="3" data-i18n="main.3_hops">3 hops</option></select></label>
+    <button id="reset" type="button" class="btn" data-i18n="main.show_all">Show all</button>
+    <button id="export" type="button" class="btn" data-i18n="main.export_canvas">Export .canvas</button>
+    <button id="cmdk" type="button" class="btn ghost" title="Find a page, a panel or an action ( Ctrl+K )" data-i18n-attr="title:main.find_a_page_a_panel" data-i18n="main.commands">Commands</button>
   </div>
 </header>
 
 <main class="layout">
-  <section class="stage" id="stage" tabindex="-1" aria-label="Storage topology">
-    <div id="topo" class="topo" aria-label="Editable topology: devices, pools, datasets, mount points, links and exports per host"></div>
+  <section class="stage" id="stage" tabindex="-1" aria-label="Storage topology" data-i18n-attr="aria-label:main.storage_topology">
+    <div id="topo" class="topo" aria-label="Editable topology: devices, pools, datasets, mount points, links and exports per host" data-i18n-attr="aria-label:main.editable_topology_devices_pools_datasets"></div>
     <section id="firstrun" class="firstrun" aria-labelledby="frtitle" hidden>
-      <div class="frhead"><h2 id="frtitle">Get started</h2><button type="button" class="btn ghost sm">Dismiss</button></div>
-      <p class="muted small">Three steps from an empty install to a first alert. Each one opens the panel where it is done.</p>
+      <div class="frhead"><h2 id="frtitle" data-i18n="main.get_started">Get started</h2><button type="button" class="btn ghost sm" data-i18n="main.dismiss">Dismiss</button></div>
+      <p class="muted small" data-i18n="main.three_steps_from_an_empty">Three steps from an empty install to a first alert. Each one opens the panel where it is done.</p>
       <ol class="frlist"></ol>
     </section>
     <div id="stagebar" class="stagebar" role="status" hidden></div>
-    <div id="savebar" class="savebar" role="status" hidden><span id="savemsg" class="muted"></span><button id="discarddesigns" type="button" class="btn ghost">Discard</button><button id="savedesigns" type="button" class="btn pri">Save design</button></div>
-    <div id="mapview" class="mapview" hidden aria-label="Infrastructure map: hosts, networks, services and workloads, derived from what hosts report"></div>
-    <div id="netscanview" class="netscanview" hidden aria-label="Network scan: what the opt-in nmap scanner found, linked back to what StorageForge manages"></div>
-    <div id="tasksview" class="tasksview" hidden aria-label="Storage tasks: blocks that copy, snapshot and check, run on a schedule"></div>
-    <canvas id="graph" aria-label="Force-directed storage graph. Select a node to see details; double-click to focus on its neighbourhood."></canvas>
-    <div id="filemap" class="filemap" hidden aria-label="File map: folders holding duplicate files, per host, with lines between the copies"></div>
+    <div id="savebar" class="savebar" role="status" hidden><span id="savemsg" class="muted"></span><button id="discarddesigns" type="button" class="btn ghost" data-i18n="main.discard">Discard</button><button id="savedesigns" type="button" class="btn pri" data-i18n="main.save_design">Save design</button></div>
+    <div id="mapview" class="mapview" hidden aria-label="Infrastructure map: hosts, networks, services and workloads, derived from what hosts report" data-i18n-attr="aria-label:main.infrastructure_map_hosts_networks_services"></div>
+    <div id="netscanview" class="netscanview" hidden aria-label="Network scan: what the opt-in nmap scanner found, linked back to what StorageForge manages" data-i18n-attr="aria-label:main.network_scan_what_the_opt"></div>
+    <div id="tasksview" class="tasksview" hidden aria-label="Storage tasks: blocks that copy, snapshot and check, run on a schedule" data-i18n-attr="aria-label:main.storage_tasks_blocks_that_copy"></div>
+    <canvas id="graph" aria-label="Force-directed storage graph. Select a node to see details; double-click to focus on its neighbourhood." data-i18n-attr="aria-label:main.force_directed_storage_graph_select"></canvas>
+    <div id="filemap" class="filemap" hidden aria-label="File map: folders holding duplicate files, per host, with lines between the copies" data-i18n-attr="aria-label:main.file_map_folders_holding_duplicate"></div>
     <div id="crumb" class="crumb" hidden></div>
     <div id="empty" class="empty" hidden>
-      <h2>No graph yet</h2>
-      <p>Scan a host or import a blueprint, then reload:</p>
+      <h2 data-i18n="main.no_graph_yet">No graph yet</h2>
+      <p data-i18n="main.scan_a_host_or_import">Scan a host or import a blueprint, then reload:</p>
       <pre>storageforge-index scan --host nas-02
 storageforge-index graph import --blueprint atlas.json</pre>
     </div>
     <div id="tip" class="tip" hidden></div>
-    <aside class="legend" aria-label="Legend">
+    <aside class="legend" aria-label="Legend" data-i18n-attr="aria-label:main.legend">
       <div><i class="dot protected"></i>Protected</div><div><i class="dot local-only"></i>Local-only</div>
       <div><i class="dot broken"></i>Broken / offline</div><div><i class="dot unknown"></i>No data</div>
       <hr>
@@ -88,134 +88,134 @@ storageforge-index graph import --blueprint atlas.json</pre>
     </aside>
   </section>
 
-  <aside id="panel" class="panel" tabindex="-1" aria-label="Panel">
+  <aside id="panel" class="panel" tabindex="-1" aria-label="Panel" data-i18n-attr="aria-label:main.panel">
     <div class="pbody">
-    <div id="pgrip" class="pgrip" role="separator" aria-orientation="vertical" aria-label="Resize panel" title="Drag to resize, double-click to reset" tabindex="0"></div>
-    <header class="phead"><div><small id="pgroup">Inspect</small><h2 id="ptitle">Details</h2></div><span class="pbtns"><button id="pwide" type="button" class="iconbtn" aria-pressed="false" title="Use the whole page for this panel" aria-label="Use the whole page for this panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button><button id="pclose" type="button" class="iconbtn" title="Hide panel ( \ )" aria-label="Hide panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button></span></header>
+    <div id="pgrip" class="pgrip" role="separator" aria-orientation="vertical" aria-label="Resize panel" title="Drag to resize, double-click to reset" tabindex="0" data-i18n-attr="aria-label:main.resize_panel;title:main.drag_to_resize_double_click"></div>
+    <header class="phead"><div><small id="pgroup" data-i18n="main.inspect">Inspect</small><h2 id="ptitle" data-i18n="main.details">Details</h2></div><span class="pbtns"><button id="pwide" type="button" class="iconbtn" aria-pressed="false" title="Use the whole page for this panel" aria-label="Use the whole page for this panel" data-i18n-attr="title:main.use_the_whole_page_for;aria-label:main.use_the_whole_page_for"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button><button id="pclose" type="button" class="iconbtn" title="Hide panel ( \ )" aria-label="Hide panel" data-i18n-attr="title:main.hide_panel;aria-label:main.hide_panel_2"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button></span></header>
     <div id="tab-details" class="tab" role="tabpanel" aria-labelledby="tabbtn-details"><p id="detailshint" class="muted"></p><div id="summary"></div></div>
     <div id="tab-search" class="tab" role="tabpanel" aria-labelledby="tabbtn-search" hidden>
-      <p class="muted">Type a pattern above or set filters below. Select a result to focus its mount point.</p>
+      <p class="muted" data-i18n="main.type_a_pattern_above_or">Type a pattern above or set filters below. Select a result to focus its mount point.</p>
       <details id="search-filters" class="search-filters">
-        <summary>Filters &amp; sort</summary>
+        <summary data-i18n="main.filters_sort">Filters &amp; sort</summary>
         <form id="sfilterform" class="row wrap">
-          <label class="field"><span>Type</span><select id="sf-type"><option value="">Any</option><option value="f">Files</option><option value="d">Directories</option><option value="l">Symlinks</option></select></label>
-          <label class="field"><span>Extensions</span><input id="sf-exts" type="text" placeholder="mkv,iso" aria-label="Extensions"></label>
-          <label class="field"><span>Path contains</span><input id="sf-path" type="text" placeholder="invoices" aria-label="Path contains"></label>
-          <label class="field"><span>Min size</span><input id="sf-gt" type="text" placeholder="100M" size="7" aria-label="Min size"></label>
-          <label class="field"><span>Max size</span><input id="sf-lt" type="text" placeholder="10G" size="7" aria-label="Max size"></label>
-          <label class="field"><span>Newer than</span><input id="sf-newer" type="text" placeholder="7d, 12h" size="7" aria-label="Newer than"></label>
-          <label class="field"><span>Older than</span><input id="sf-older" type="text" placeholder="30d" size="7" aria-label="Older than"></label>
-          <label class="field"><span>Sort</span><select id="sf-sort"><option value="path">Path</option><option value="name">Name</option><option value="size">Size</option><option value="mtime">Modified</option><option value="host">Host</option></select></label>
-          <label class="check"><input id="sf-desc" type="checkbox"><span>Desc</span></label>
-          <button class="btn pri sm" type="submit">Apply</button>
-          <button id="sf-clear" class="btn ghost sm" type="button">Clear</button>
+          <label class="field"><span data-i18n="main.type">Type</span><select id="sf-type"><option value="" data-i18n="main.any">Any</option><option value="f" data-i18n="main.files">Files</option><option value="d" data-i18n="main.directories">Directories</option><option value="l" data-i18n="main.symlinks">Symlinks</option></select></label>
+          <label class="field"><span data-i18n="main.extensions">Extensions</span><input id="sf-exts" type="text" placeholder="mkv,iso" aria-label="Extensions" data-i18n-attr="placeholder:main.mkv_iso;aria-label:main.extensions"></label>
+          <label class="field"><span data-i18n="main.path_contains">Path contains</span><input id="sf-path" type="text" placeholder="invoices" aria-label="Path contains" data-i18n-attr="placeholder:main.invoices;aria-label:main.path_contains"></label>
+          <label class="field"><span data-i18n="main.min_size">Min size</span><input id="sf-gt" type="text" placeholder="100M" size="7" aria-label="Min size" data-i18n-attr="aria-label:main.min_size"></label>
+          <label class="field"><span data-i18n="main.max_size">Max size</span><input id="sf-lt" type="text" placeholder="10G" size="7" aria-label="Max size" data-i18n-attr="aria-label:main.max_size"></label>
+          <label class="field"><span data-i18n="main.newer_than">Newer than</span><input id="sf-newer" type="text" placeholder="7d, 12h" size="7" aria-label="Newer than" data-i18n-attr="aria-label:main.newer_than"></label>
+          <label class="field"><span data-i18n="main.older_than">Older than</span><input id="sf-older" type="text" placeholder="30d" size="7" aria-label="Older than" data-i18n-attr="aria-label:main.older_than"></label>
+          <label class="field"><span data-i18n="main.sort">Sort</span><select id="sf-sort"><option value="path" data-i18n="main.path">Path</option><option value="name" data-i18n="main.name">Name</option><option value="size" data-i18n="main.size">Size</option><option value="mtime" data-i18n="main.modified">Modified</option><option value="host" data-i18n="main.host">Host</option></select></label>
+          <label class="check"><input id="sf-desc" type="checkbox"><span data-i18n="main.desc">Desc</span></label>
+          <button class="btn pri sm" type="submit" data-i18n="main.apply">Apply</button>
+          <button id="sf-clear" class="btn ghost sm" type="button" data-i18n="main.clear">Clear</button>
         </form>
       </details>
       <ol id="results" class="results"></ol>
     </div>
     <div id="tab-jobs" class="tab" role="tabpanel" aria-labelledby="tabbtn-jobs" hidden>
-      <div id="scans-subnav" class="seg sm" role="group" aria-label="Scan panels">
-        <button type="button" data-sub="jobs" aria-pressed="true">Scan jobs</button>
-        <button type="button" data-sub="access" id="scans-sub-access" aria-pressed="false">Blocked folders</button>
+      <div id="scans-subnav" class="seg sm" role="group" aria-label="Scan panels" data-i18n-attr="aria-label:main.scan_panels">
+        <button type="button" data-sub="jobs" aria-pressed="true" data-i18n="main.scan_jobs">Scan jobs</button>
+        <button type="button" data-sub="access" id="scans-sub-access" aria-pressed="false" data-i18n="main.blocked_folders">Blocked folders</button>
       </div>
       <section id="scans-pane-jobs" class="stack">
-        <form id="scanform" class="row"><input id="scanhost" type="text" placeholder="hostname or IP bound in the vault" aria-label="Host to scan" required><button class="btn pri" type="submit">Scan</button><button id="scanall" type="button" class="btn" title="Queue a scan of every host with a scan binding. Several hosts scan at once.">Scan all hosts</button></form>
+        <form id="scanform" class="row"><input id="scanhost" type="text" placeholder="hostname or IP bound in the vault" aria-label="Host to scan" required data-i18n-attr="placeholder:main.hostname_or_ip_bound_in;aria-label:main.host_to_scan"><button class="btn pri" type="submit" data-i18n="main.scan">Scan</button><button id="scanall" type="button" class="btn" title="Queue a scan of every host with a scan binding. Several hosts scan at once." data-i18n-attr="title:main.queue_a_scan_of_every" data-i18n="main.scan_all_hosts">Scan all hosts</button></form>
         <p id="scanmsg" hidden></p>
         <ol id="jobs" class="list"></ol>
       </section>
       <section id="scans-pane-access" class="stack" hidden>
-        <p class="muted">Folders the latest scan of each host could not open, and read-only scan access to fix it without running scans as root.</p>
+        <p class="muted" data-i18n="main.folders_the_latest_scan_of">Folders the latest scan of each host could not open, and read-only scan access to fix it without running scans as root.</p>
         <div id="accessbox" class="stack"></div>
       </section>
     </div>
     <div id="tab-copies" class="tab" role="tabpanel" aria-labelledby="tabbtn-copies" hidden>
-      <div id="copies-subnav" class="seg sm" role="group" aria-label="Cleanup panels">
-        <button type="button" data-sub="dupes" aria-pressed="true">Duplicates</button>
-        <button type="button" data-sub="cold" aria-pressed="false">Cold data</button>
-        <button type="button" data-sub="trends" aria-pressed="false">Trends &amp; changes</button>
+      <div id="copies-subnav" class="seg sm" role="group" aria-label="Cleanup panels" data-i18n-attr="aria-label:main.cleanup_panels">
+        <button type="button" data-sub="dupes" aria-pressed="true" data-i18n="main.duplicates">Duplicates</button>
+        <button type="button" data-sub="cold" aria-pressed="false" data-i18n="main.cold_data">Cold data</button>
+        <button type="button" data-sub="trends" aria-pressed="false" data-i18n="main.trends_changes">Trends &amp; changes</button>
       </div>
-      <section id="copies-dupes" class="stack" aria-label="Duplicates">
-        <h3>Copies on other hosts</h3>
-        <p class="muted">A folder with a copy on another host: each may be the backup of the other. Keep in sync prepares a plan in Moves that copies one side to the other on a timer. Nothing syncs until you deploy that plan there.</p>
+      <section id="copies-dupes" class="stack" aria-label="Duplicates" data-i18n-attr="aria-label:main.duplicates">
+        <h3 data-i18n="main.copies_on_other_hosts">Copies on other hosts</h3>
+        <p class="muted" data-i18n="main.a_folder_with_a_copy">A folder with a copy on another host: each may be the backup of the other. Keep in sync prepares a plan in Moves that copies one side to the other on a timer. Nothing syncs until you deploy that plan there.</p>
         <div id="pairsbox" class="stack"></div>
-        <h3>Duplicate folders</h3>
-        <p class="muted">Folders that hold the same file names and sizes in the same layout, so they are likely copies, on one host or across hosts. Checksums are not needed for these; they confirm the identical files below. A copy on another host is a possible backup: it is listed apart and never counted as space to free.</p>
+        <h3 data-i18n="main.duplicate_folders">Duplicate folders</h3>
+        <p class="muted" data-i18n="main.folders_that_hold_the_same">Folders that hold the same file names and sizes in the same layout, so they are likely copies, on one host or across hosts. Checksums are not needed for these; they confirm the identical files below. A copy on another host is a possible backup: it is listed apart and never counted as space to free.</p>
         <form id="copyform" class="row wrap">
-          <label class="field"><span>At least</span><input id="copyfiles" type="number" min="1" value="3" style="width:64px" aria-label="Minimum files"></label><span class="muted">files and</span>
-          <select id="copysize" aria-label="Minimum size"><option value="0">any size</option><option value="1MiB" selected>1 MiB</option><option value="100MiB">100 MiB</option><option value="1GiB">1 GiB</option></select>
-          <select id="copyscope" aria-label="Where the copies are"><option value="">on one host or across hosts</option><option value="same host">within a host</option><option value="across hosts">across hosts</option></select>
-          <button class="btn sm" type="submit">Check</button>
+          <label class="field"><span data-i18n="main.at_least">At least</span><input id="copyfiles" type="number" min="1" value="3" style="width:64px" aria-label="Minimum files" data-i18n-attr="aria-label:main.minimum_files"></label><span class="muted" data-i18n="main.files_and">files and</span>
+          <select id="copysize" aria-label="Minimum size" data-i18n-attr="aria-label:main.minimum_size"><option value="0" data-i18n="main.any_size">any size</option><option value="1MiB" selected data-i18n="main.1_mib">1 MiB</option><option value="100MiB" data-i18n="main.100_mib">100 MiB</option><option value="1GiB" data-i18n="main.1_gib">1 GiB</option></select>
+          <select id="copyscope" aria-label="Where the copies are" data-i18n-attr="aria-label:main.where_the_copies_are"><option value="" data-i18n="main.on_one_host_or_across">on one host or across hosts</option><option value="same host" data-i18n="main.within_a_host">within a host</option><option value="across hosts" data-i18n="main.across_hosts">across hosts</option></select>
+          <button class="btn sm" type="submit" data-i18n="main.check">Check</button>
         </form>
         <div id="copiesbox" class="stack"></div>
-        <h3>Identical files</h3>
+        <h3 data-i18n="main.identical_files">Identical files</h3>
         <div id="dupesbox" class="stack"></div>
       </section>
-      <section id="copies-cold" class="stack" aria-label="Cold data" hidden>
-        <p class="muted">Folders whose newest file is older than the cutoff: candidates for cold storage. Move… starts a step in Moves.</p>
+      <section id="copies-cold" class="stack" aria-label="Cold data" hidden data-i18n-attr="aria-label:main.cold_data">
+        <p class="muted" data-i18n="main.folders_whose_newest_file_is">Folders whose newest file is older than the cutoff: candidates for cold storage. Move… starts a step in Moves.</p>
         <form id="coldform" class="row">
-          <label class="field"><span>Untouched for</span><select id="coldyears" aria-label="Years untouched"><option value="1">1 year</option><option value="2" selected>2 years</option><option value="5">5 years</option></select></label>
-          <select id="coldsize" aria-label="Minimum size"><option value="100MiB">100 MiB+</option><option value="1GiB" selected>1 GiB+</option><option value="10GiB">10 GiB+</option></select>
-          <button class="btn sm" type="submit">Find</button>
+          <label class="field"><span data-i18n="main.untouched_for">Untouched for</span><select id="coldyears" aria-label="Years untouched" data-i18n-attr="aria-label:main.years_untouched"><option value="1" data-i18n="main.1_year">1 year</option><option value="2" selected data-i18n="main.2_years">2 years</option><option value="5" data-i18n="main.5_years">5 years</option></select></label>
+          <select id="coldsize" aria-label="Minimum size" data-i18n-attr="aria-label:main.minimum_size"><option value="100MiB" data-i18n="main.100_mib_2">100 MiB+</option><option value="1GiB" selected data-i18n="main.1_gib_2">1 GiB+</option><option value="10GiB" data-i18n="main.10_gib">10 GiB+</option></select>
+          <button class="btn sm" type="submit" data-i18n="main.find">Find</button>
         </form>
         <div id="coldbox" class="stack"></div>
       </section>
-      <section id="copies-trends" class="stack" aria-label="Trends and changes" hidden>
-        <h3>Capacity trend</h3>
+      <section id="copies-trends" class="stack" aria-label="Trends and changes" hidden data-i18n-attr="aria-label:main.trends_and_changes">
+        <h3 data-i18n="main.capacity_trend">Capacity trend</h3>
         <div id="trendbox" class="stack"></div>
-        <h3>What changed in the last scan</h3>
+        <h3 data-i18n="main.what_changed_in_the_last">What changed in the last scan</h3>
         <div id="changedbox" class="stack"></div>
       </section>
     </div>
     <div id="tab-changes" class="tab" role="tabpanel" aria-labelledby="tabbtn-changes" hidden>
-      <p class="muted">Staged changes to folders, btrfs, mounts and drives, in order, like an Ansible playbook. Stage them from the topology, check them against the index, then download the Bash script or the Ansible playbook.</p>
+      <p class="muted" data-i18n="main.staged_changes_to_folders_btrfs">Staged changes to folders, btrfs, mounts and drives, in order, like an Ansible playbook. Stage them from the topology, check them against the index, then download the Bash script or the Ansible playbook.</p>
       <div id="changesbox" class="stack"></div>
     </div>
     <div id="tab-moves" class="tab" role="tabpanel" aria-labelledby="tabbtn-moves" hidden>
-      <p class="muted">Plan where data goes: each step copies, moves, mirrors or snapshots a folder with rsync. Check it against the index, then download the script and run it like storage-setup.sh.</p>
+      <p class="muted" data-i18n="main.plan_where_data_goes_each">Plan where data goes: each step copies, moves, mirrors or snapshots a folder with rsync. Check it against the index, then download the script and run it like storage-setup.sh.</p>
       <div id="movesbox" class="stack"></div>
     </div>
     <div id="tab-infra" class="tab" role="tabpanel" aria-labelledby="tabbtn-infra" hidden>
-      <p class="muted">Workloads, containers, toolbox catalog, exposure, network and firewall of each host, read from scans and signed readings. Nothing here probes a network.</p>
+      <p class="muted" data-i18n="main.workloads_containers_toolbox_catalog_exposure">Workloads, containers, toolbox catalog, exposure, network and firewall of each host, read from scans and signed readings. Nothing here probes a network.</p>
       <div id="infrabox" class="stack"></div>
     </div>
     <div id="tab-deploy" class="tab" role="tabpanel" aria-labelledby="tabbtn-deploy" hidden>
-      <div id="deploy-subnav" class="seg sm" role="group" aria-label="Deploy panels">
-        <button type="button" data-sub="deploy" aria-pressed="true">Overview</button>
-        <button type="button" data-sub="jobs" aria-pressed="false">Jobs</button>
-        <button type="button" data-sub="history" aria-pressed="false">Past jobs</button>
-        <button type="button" data-sub="hosts" aria-pressed="false">Hosts</button>
-        <button type="button" data-sub="schedule" id="deploy-sub-schedule" aria-pressed="false">Schedule</button>
+      <div id="deploy-subnav" class="seg sm" role="group" aria-label="Deploy panels" data-i18n-attr="aria-label:main.deploy_panels">
+        <button type="button" data-sub="deploy" aria-pressed="true" data-i18n="main.overview">Overview</button>
+        <button type="button" data-sub="jobs" aria-pressed="false" data-i18n="main.jobs">Jobs</button>
+        <button type="button" data-sub="history" aria-pressed="false" data-i18n="main.past_jobs">Past jobs</button>
+        <button type="button" data-sub="hosts" aria-pressed="false" data-i18n="main.hosts">Hosts</button>
+        <button type="button" data-sub="schedule" id="deploy-sub-schedule" aria-pressed="false" data-i18n="main.schedule">Schedule</button>
       </div>
       <section id="deploy-pane-deploy" class="stack">
         <div id="deploybox" class="stack"></div>
       </section>
       <section id="deploy-pane-schedule" class="stack" hidden>
-        <p class="muted">Unified Scheduler: schedule Storage tasks, Change plans, Move plans, Shares or Commands as systemd timers on the host (cron where there is no systemd). The host runs them without the controller, and the controller verifies each run.</p>
+        <p class="muted" data-i18n="main.unified_scheduler_schedule_storage_tasks">Unified Scheduler: schedule Storage tasks, Change plans, Move plans, Shares or Commands as systemd timers on the host (cron where there is no systemd). The host runs them without the controller, and the controller verifies each run.</p>
         <div id="schedulebox" class="stack"></div>
       </section>
     </div>
     <div id="tab-rebuild" class="tab" role="tabpanel" aria-labelledby="tabbtn-rebuild" hidden>
-      <div id="rebuild-subnav" class="seg sm" role="group" aria-label="Rebuild panels">
-        <button type="button" data-sub="configs" aria-pressed="true">Host configs</button>
-        <button type="button" data-sub="os2" id="rebuild-sub-os2" aria-pressed="false">Second OS</button>
-        <button type="button" data-sub="desk" id="rebuild-sub-desk" aria-pressed="false">Desktop profiles</button>
+      <div id="rebuild-subnav" class="seg sm" role="group" aria-label="Rebuild panels" data-i18n-attr="aria-label:main.rebuild_panels">
+        <button type="button" data-sub="configs" aria-pressed="true" data-i18n="main.host_configs">Host configs</button>
+        <button type="button" data-sub="os2" id="rebuild-sub-os2" aria-pressed="false" data-i18n="main.second_os">Second OS</button>
+        <button type="button" data-sub="desk" id="rebuild-sub-desk" aria-pressed="false" data-i18n="main.desktop_profiles">Desktop profiles</button>
       </div>
       <section id="rebuild-pane-configs" class="stack">
-        <p class="muted">What it takes to rebuild each host: its fstab, mounts, subvolumes, accounts, shares and symlinks. Each scan saves a version when any of it changed, and these versions are in every essentials backup. The reinstall script mounts everything again on a fresh install. It never formats a drive.</p>
+        <p class="muted" data-i18n="main.what_it_takes_to_rebuild">What it takes to rebuild each host: its fstab, mounts, subvolumes, accounts, shares and symlinks. Each scan saves a version when any of it changed, and these versions are in every essentials backup. The reinstall script mounts everything again on a fresh install. It never formats a drive.</p>
         <div id="rebuildbox" class="stack"></div>
       </section>
       <section id="rebuild-pane-os2" class="stack" hidden>
         <section id="os2" class="stack" aria-labelledby="os2head">
-          <h3 id="os2head">A second system beside the first</h3>
-          <p class="muted">Another distribution on a host you reach over SSH, in unpartitioned space or on a blank disk, with a boot entry of its own. The host fetches the distribution's cloud image and checks it against the checksum its publisher lists. The form makes a change plan: nothing runs until you have read it and run it in Changes.</p>
+          <h3 id="os2head" data-i18n="main.a_second_system_beside_the">A second system beside the first</h3>
+          <p class="muted" data-i18n="main.another_distribution_on_a_host">Another distribution on a host you reach over SSH, in unpartitioned space or on a blank disk, with a boot entry of its own. The host fetches the distribution's cloud image and checks it against the checksum its publisher lists. The form makes a change plan: nothing runs until you have read it and run it in Changes.</p>
           <p id="os2msg" class="muted" role="status" hidden></p>
           <div id="os2box" class="stack"></div>
         </section>
       </section>
       <section id="rebuild-pane-desk" class="stack" hidden>
         <section id="desk" class="stack" aria-labelledby="deskhead">
-          <h3 id="deskhead">Desktop profiles</h3>
-          <p class="muted">Keys, window rules and displays written once and kept here, and written out as niri, Hyprland or Sway configuration by the desktop-profile step of a plan.</p>
+          <h3 id="deskhead" data-i18n="main.desktop_profiles">Desktop profiles</h3>
+          <p class="muted" data-i18n="main.keys_window_rules_and_displays">Keys, window rules and displays written once and kept here, and written out as niri, Hyprland or Sway configuration by the desktop-profile step of a plan.</p>
           <p id="deskmsg" class="muted" role="status" hidden></p>
           <div id="deskbox" class="stack"></div>
         </section>
@@ -223,70 +223,70 @@ storageforge-index graph import --blueprint atlas.json</pre>
     </div>
     <div id="tab-git" class="tab" role="tabpanel" aria-labelledby="tabbtn-git" hidden>
       <div class="git-header-bar row">
-        <button id="git-find-btn" type="button" class="btn pri sm" title="Scan or discover repositories on hosts">Find repos</button>
-        <input id="git-filter-text" type="search" placeholder="Filter repositories..." class="sm" aria-label="Filter repositories" style="max-width:180px">
+        <button id="git-find-btn" type="button" class="btn pri sm" title="Scan or discover repositories on hosts" data-i18n-attr="title:main.scan_or_discover_repositories_on" data-i18n="main.find_repos">Find repos</button>
+        <input id="git-filter-text" type="search" placeholder="Filter repositories..." class="sm" aria-label="Filter repositories" style="max-width:180px" data-i18n-attr="placeholder:main.filter_repositories;aria-label:main.filter_repositories_2">
         <span id="git-scan-msg" class="muted small" style="margin-left:auto"></span>
       </div>
-      <p class="muted">Every git repository the scans found. Copies are matched by their first commit, so a bare archive on another machine counts whatever it is called.</p>
+      <p class="muted" data-i18n="main.every_git_repository_the_scans">Every git repository the scans found. Copies are matched by their first commit, so a bare archive on another machine counts whatever it is called.</p>
       <div id="gitbox" class="stack"></div>
     </div>
     <div id="tab-notifications" class="tab" role="tabpanel" aria-labelledby="tabbtn-notifications" hidden>
-      <p class="muted">Everything that wants attention, most critical first. A critical notification, drift and a security finding cannot be snoozed or muted: they leave when they are resolved.</p>
+      <p class="muted" data-i18n="main.everything_that_wants_attention_most">Everything that wants attention, most critical first. A critical notification, drift and a security finding cannot be snoozed or muted: they leave when they are resolved.</p>
       <div class="row wrap">
-        <label class="field"><span>Host</span><select id="nt-host"><option value="">All hosts</option></select></label>
-        <label class="field"><span>Kind</span><select id="nt-kind"><option value="">Every kind</option></select></label>
-        <label class="field"><span>Level</span><select id="nt-level"><option value="">Every level</option><option value="crit">Critical</option><option value="warn">Warning</option><option value="info">Information</option></select></label>
+        <label class="field"><span data-i18n="main.host">Host</span><select id="nt-host"><option value="" data-i18n="main.all_hosts">All hosts</option></select></label>
+        <label class="field"><span data-i18n="main.kind">Kind</span><select id="nt-kind"><option value="" data-i18n="main.every_kind">Every kind</option></select></label>
+        <label class="field"><span data-i18n="main.level">Level</span><select id="nt-level"><option value="" data-i18n="main.every_level">Every level</option><option value="crit" data-i18n="main.critical">Critical</option><option value="warn" data-i18n="main.warning">Warning</option><option value="info" data-i18n="main.information">Information</option></select></label>
       </div>
       <p id="nt-count" class="small" role="status"></p>
       <div id="nt-groups"></div>
-      <details id="nt-quiet-box" hidden><summary id="nt-quiet-sum">Snoozed and muted</summary><div id="nt-quiet"></div><div id="nt-mutes"></div></details>
-      <details id="nt-history-box"><summary>History</summary>
+      <details id="nt-quiet-box" hidden><summary id="nt-quiet-sum" data-i18n="main.snoozed_and_muted">Snoozed and muted</summary><div id="nt-quiet"></div><div id="nt-mutes"></div></details>
+      <details id="nt-history-box"><summary data-i18n="main.history">History</summary>
         <div class="row wrap">
-          <input id="nt-hq" type="search" placeholder="Find in the history" aria-label="Find in the history" autocomplete="off">
-          <select id="nt-hkind" aria-label="History kind"><option value="">Every kind</option></select>
-          <select id="nt-hevent" aria-label="History event">
-            <option value="">Every event</option>
-            <option value="opened">Opened</option>
-            <option value="escalated">Became critical</option>
-            <option value="resolved">Resolved</option>
-            <option value="acknowledged">Acknowledged</option>
-            <option value="unacknowledged">Unacknowledged</option>
-            <option value="snoozed">Snoozed</option>
-            <option value="unsnoozed">Snooze ended</option>
-            <option value="fix-prepared">Fix prepared</option>
-            <option value="undo-prepared">Undo prepared</option>
+          <input id="nt-hq" type="search" placeholder="Find in the history" aria-label="Find in the history" autocomplete="off" data-i18n-attr="placeholder:main.find_in_the_history;aria-label:main.find_in_the_history">
+          <select id="nt-hkind" aria-label="History kind" data-i18n-attr="aria-label:main.history_kind"><option value="" data-i18n="main.every_kind">Every kind</option></select>
+          <select id="nt-hevent" aria-label="History event" data-i18n-attr="aria-label:main.history_event">
+            <option value="" data-i18n="main.every_event">Every event</option>
+            <option value="opened" data-i18n="main.opened">Opened</option>
+            <option value="escalated" data-i18n="main.became_critical">Became critical</option>
+            <option value="resolved" data-i18n="main.resolved">Resolved</option>
+            <option value="acknowledged" data-i18n="main.acknowledged">Acknowledged</option>
+            <option value="unacknowledged" data-i18n="main.unacknowledged">Unacknowledged</option>
+            <option value="snoozed" data-i18n="main.snoozed">Snoozed</option>
+            <option value="unsnoozed" data-i18n="main.snooze_ended">Snooze ended</option>
+            <option value="fix-prepared" data-i18n="main.fix_prepared">Fix prepared</option>
+            <option value="undo-prepared" data-i18n="main.undo_prepared">Undo prepared</option>
           </select>
         </div>
         <ul id="nt-history" class="list"></ul>
-        <button type="button" id="nt-older" class="btn ghost sm" hidden>Older</button>
+        <button type="button" id="nt-older" class="btn ghost sm" hidden data-i18n="main.older">Older</button>
       </details>
     </div>
-    <div id="gitdrawer" class="pdrawer collapsed" aria-label="Git Inspector">
+    <div id="gitdrawer" class="pdrawer collapsed" aria-label="Git Inspector" data-i18n-attr="aria-label:main.git_inspector">
       <div class="pdrawer-bar">
-        <button id="gitdrawer-toggle" type="button" class="pdrawer-toggle" title="Toggle Git Inspector">
+        <button id="gitdrawer-toggle" type="button" class="pdrawer-toggle" title="Toggle Git Inspector" data-i18n-attr="title:main.toggle_git_inspector">
           <svg class="pdrawer-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>
           <span class="pdrawer-title">
             <svg viewBox="0 0 24 24" class="pdrawer-git-icon" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-8 4-11 8.5"/></svg>
-            <b id="gitdrawer-title">Git Inspector</b>
+            <b id="gitdrawer-title" data-i18n="main.git_inspector">Git Inspector</b>
           </span>
           <span id="gitdrawer-pill" class="pill sm unknown" hidden></span>
         </button>
         <div class="pdrawer-actions">
-          <button id="gitdrawer-btn-sync" type="button" class="btn ghost sm" title="Quick sync" hidden>Sync</button>
-          <button id="gitdrawer-close" type="button" class="iconbtn sm" title="Collapse" aria-label="Collapse"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+          <button id="gitdrawer-btn-sync" type="button" class="btn ghost sm" title="Quick sync" hidden data-i18n-attr="title:main.quick_sync" data-i18n="main.sync">Sync</button>
+          <button id="gitdrawer-close" type="button" class="iconbtn sm" title="Collapse" aria-label="Collapse" data-i18n-attr="title:main.collapse;aria-label:main.collapse"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
         </div>
       </div>
       <div id="gitdrawer-body" class="pdrawer-body">
         <div class="pdrawer-subbar">
           <div class="pdrawer-meta">
             <span id="gitdrawer-host" class="mono small muted"></span>
-            <span id="gitdrawer-path" class="mono small" title="Repository path">Select a repository to inspect</span>
+            <span id="gitdrawer-path" class="mono small" title="Repository path" data-i18n-attr="title:main.repository_path" data-i18n="main.select_a_repository_to_inspect">Select a repository to inspect</span>
           </div>
-          <div id="gitdrawer-nav" class="seg sm" role="tablist" aria-label="Git inspector views">
-            <button type="button" data-gtab="status" aria-pressed="true">Status</button>
-            <button type="button" data-gtab="commits" aria-pressed="false">Commits</button>
-            <button type="button" data-gtab="changelog" aria-pressed="false">Changelog</button>
-            <button type="button" data-gtab="sync" aria-pressed="false">Sync</button>
+          <div id="gitdrawer-nav" class="seg sm" role="tablist" aria-label="Git inspector views" data-i18n-attr="aria-label:main.git_inspector_views">
+            <button type="button" data-gtab="status" aria-pressed="true" data-i18n="main.status">Status</button>
+            <button type="button" data-gtab="commits" aria-pressed="false" data-i18n="main.commits">Commits</button>
+            <button type="button" data-gtab="changelog" aria-pressed="false" data-i18n="main.changelog">Changelog</button>
+            <button type="button" data-gtab="sync" aria-pressed="false" data-i18n="main.sync">Sync</button>
           </div>
         </div>
         <div id="gitdrawer-content" class="pdrawer-content">
@@ -302,6 +302,8 @@ storageforge-index graph import --blueprint atlas.json</pre>
 </main>
 </div>
 
+<script src="/locales.js"></script>
+<script src="/i18n.js"></script>
 <script src="/session.js"></script>
 <script src="/kernel.js"></script>
 <script src="/chrome.js"></script>

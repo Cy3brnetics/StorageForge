@@ -1,6 +1,6 @@
 'use strict';
 /* Navigation, account controls, status updates and the command palette shared by the signed-in workspaces. */
-const SF_CHIP = { secure: 'Security: nothing wrong found', warning: 'Security: needs a look', critical: 'Security: incident', unknown: 'Security: not known' };
+const SF_CHIP = { secure: t('chip.security.secure'), warning: t('chip.security.warning'), critical: t('chip.security.critical'), unknown: t('chip.security.unknown') };
 const sfSecDraws = [];
 const sfNotifDraws = [];
 let sfLastScanMark = null;
@@ -53,11 +53,11 @@ function sfNotificationChip(chip, open, allowed = () => true, delay = 0) {
       chip.hidden = !total;
       const level = counts.crit ? 'crit' : counts.warn ? 'warn' : 'info';
       chip.className = `threat nt-${level}`;
-      const head = counts.crit ? `${counts.crit} critical notification${counts.crit === 1 ? '' : 's'}` : `${total} notification${total === 1 ? '' : 's'}`;
-      const rest = [counts.crit && counts.warn ? `${counts.warn} warning${counts.warn === 1 ? '' : 's'}` : '', counts.crit && counts.info ? `${counts.info} for information` : '',
-                    !counts.crit && counts.warn ? `${counts.warn} warning${counts.warn === 1 ? '' : 's'}, none critical` : '', !counts.crit && !counts.warn ? 'for information' : ''].filter(Boolean).join(', ');
+      const head = counts.crit ? tn('chip.notify.critical', counts.crit) : tn('chip.notify.total', total);
+      const rest = [counts.crit && counts.warn ? tn('chip.notify.warnings', counts.warn) : '', counts.crit && counts.info ? t('chip.notify.info.count', { n: counts.info }) : '',
+                    !counts.crit && counts.warn ? tn('chip.notify.warnings.nonecrit', counts.warn) : '', !counts.crit && !counts.warn ? t('chip.notify.info') : ''].filter(Boolean).join(t('list.sep'));
       chip.replaceChildren(sfNode('b', {}, head), sfNode('span', { class: 'threat-detail' }, rest));
-      chip.title = `${head}${rest ? `: ${rest}` : ''}. Open the notification center`;
+      chip.title = t('chip.notify.title', { what: rest ? t('chip.notify.headrest', { head, rest }) : head });
       const cnt = document.getElementById('ncrit'); if (cnt) cnt.textContent = counts.crit ? String(counts.crit) : '';
       if (mark) {
         const changed = prevMark !== null && prevMark !== mark;
@@ -108,13 +108,13 @@ document.addEventListener('visibilitychange', () => {
 
 // [key, href, label, the permission it needs]
 const SF_PAGES = [
-  ['main', '/', 'Topology', 'hosts.view'],
-  ['planner', '/planner', 'Planner', 'hosts.view'],
-  ['manage', '/manage', 'Network', 'devices.view'],
-  ['security', '/security', 'Security', 'security.view'],
-  ['workloads', '/workloads', 'Workloads', 'workloads.view'],
-  ['logs', '/logs', 'Host logs', 'hostlogs.view'],
-  ['admin', '/admin', 'Admin & vault', 'hosts.view'],
+  ['main', '/', t('page.main'), 'hosts.view'],
+  ['planner', '/planner', t('page.planner'), 'hosts.view'],
+  ['manage', '/manage', t('page.manage'), 'devices.view'],
+  ['security', '/security', t('page.security'), 'security.view'],
+  ['workloads', '/workloads', t('page.workloads'), 'workloads.view'],
+  ['logs', '/logs', t('page.logs'), 'hostlogs.view'],
+  ['admin', '/admin', t('page.admin'), 'hosts.view'],
 ];
 const SF_PAGE_ICONS = {
   main: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.2 10.8 15.8M15.8 7.2 13.2 15.8M8.5 6h7"/>',
@@ -138,8 +138,8 @@ function sfPageIcon(key) {
 }
 
 // the steps of a plan live in the main page's rail: one way in from here, under one name each
-const SF_PLAN = [['changes', '/#/topo/changes', 'Changes', 'plans.view'], ['moves', '/#/topo/moves', 'Moves', 'plans.view'], ['schedule', '/#/topo/schedule', 'Schedule', ['plans.view', 'deploy.view']]];
-const SF_SEARCH_PAGE = ['search', '/search', 'File search', 'search.files'];
+const SF_PLAN = [['changes', '/#/topo/changes', t('page.changes'), 'plans.view'], ['moves', '/#/topo/moves', t('page.moves'), 'plans.view'], ['schedule', '/#/topo/schedule', t('page.schedule'), ['plans.view', 'deploy.view']]];
+const SF_SEARCH_PAGE = ['search', '/search', t('page.search'), 'search.files'];
 const sfHasNeed = (perms, need) => (Array.isArray(need) ? need.every((p) => perms.has(p)) : perms.has(need));
 
 /* Links to Host Logs (/logs), shared across Topology, Details, Notifications and /manage. */
@@ -151,9 +151,9 @@ function hlUrlTime(secs) {
 function hlLink(host, { q = '', unit = '', from = null } = {}) {
   return `/logs${sfFormatHash([], { lhost: host, unit, q, ...(from != null ? { range: 'custom', from: hlUrlTime(from) } : {}) })}`;
 }
-function hlLinkEl(host, label = 'Logs', opts = {}) {
-  const what = opts.q ? ` that mention ${opts.q}` : opts.unit ? ` from ${opts.unit}` : '';
-  return sfNode('a', { class: opts.small ? 'btn ghost sm' : 'btn', href: hlLink(host, opts), title: `The lines of ${host}'s journal${what}` }, label);
+function hlLinkEl(host, label = t('logs.link'), opts = {}) {
+  const title = opts.q ? t('logs.link.title.q', { host, q: opts.q }) : opts.unit ? t('logs.link.title.unit', { host, unit: opts.unit }) : t('logs.link.title', { host });
+  return sfNode('a', { class: opts.small ? 'btn ghost sm' : 'btn', href: hlLink(host, opts), title }, label);
 }
 function hlDeviceWord(kind, name) {
   const v = String(name || '').trim();
@@ -164,36 +164,43 @@ function hlDeviceWord(kind, name) {
 function hlDeviceLinkEl(host, kind, name) {
   if (!host || typeof can !== 'function' || !can('hostlogs.view')) return null;
   const q = hlDeviceWord(kind, name);
-  return q ? hlLinkEl(host, 'Logs', { q, small: true }) : null;
+  return q ? hlLinkEl(host, t('logs.link'), { q, small: true }) : null;
 }
 
 /* What this session's connection used for its key exchange, from /api/me's tls (pqtls.py): post-quantum, classical, or not known when
    the request did not come through the proxy. Words always, the colour only follows them. */
 const SF_TLS = {
-  'post-quantum': ['tls-pq', 'Post-quantum connection'],
-  classical: ['tls-classical', 'Classical key exchange'],
-  unknown: ['tls-unknown', 'Key exchange not known'],
+  'post-quantum': ['tls-pq', t('tls.pq')],
+  classical: ['tls-classical', t('tls.classical')],
+  unknown: ['tls-unknown', t('tls.unknown')],
 };
 function sfTlsBadgeInfo(tls) {
-  const t = tls && typeof tls === 'object' ? tls : {};
-  const [cls, label] = SF_TLS[t.kind] || SF_TLS.unknown;
-  const why = t.kind === 'classical' ? 'This browser did not offer a post-quantum group: a newer browser protects the session against later decryption.'
-    : t.kind === 'post-quantum' ? 'The key exchange mixes ML-KEM with a classical curve, so recorded traffic stays safe from a future quantum computer.'
-      : 'Only the proxy can say which key exchange a connection used.';
-  return { cls, label, title: `${typeof t.text === 'string' && t.text ? t.text : label}. ${why}` };
+  const k = tls && typeof tls === 'object' ? tls : {};
+  const [cls, label] = SF_TLS[k.kind] || SF_TLS.unknown;
+  const why = k.kind === 'classical' ? t('tls.classical.why') : k.kind === 'post-quantum' ? t('tls.pq.why') : t('tls.unknown.why');
+  return { cls, label, title: t('tls.title', { text: typeof k.text === 'string' && k.text ? k.text : label, why }) };
 }
 function sfTlsBadge(tls) {
   const info = sfTlsBadgeInfo(tls);
   return sfNode('span', { id: 'sf-tls', class: `sf-tls ${info.cls}`, title: info.title, role: 'status' }, info.label);
 }
 
+/* The language switcher: a labelled <select> of the bundled catalogs, each named in its own language. A change reloads the page in it. */
+function sfLangSwitcher() {
+  const codes = sfLangAvailable();
+  const select = sfNode('select', { id: 'sf-lang', 'aria-label': t('chrome.lang') },
+    codes.map((code) => sfNode('option', { value: code, lang: code, selected: code === sfLang }, sfLangName(code))));
+  select.addEventListener('change', () => sfSetLang(select.value));
+  return sfNode('label', { class: 'sf-lang field', title: t('chrome.lang.tip') }, sfNode('span', {}, t('chrome.lang')), select);
+}
+
 /* A single sidebar for all workspaces. Each page supplies its own middle section in the HTML. */
 async function sfMountSidebar(sidebar) {
   const here = sidebar.dataset.here;
   const main = here === 'main';
-  const pages = sfNode('nav', { id: 'sf-pages', 'aria-label': 'Pages' });
+  const pages = sfNode('nav', { id: 'sf-pages', 'aria-label': t('chrome.pages') });
   const toggle = sfNode('button', { id: 'hmore', type: 'button', class: 'sf-btn ghost sf-menu-toggle',
-    'aria-expanded': 'false', 'aria-controls': 'sf-pages sf-account' }, 'Pages & account');
+    'aria-expanded': 'false', 'aria-controls': 'sf-pages sf-account' }, t('chrome.menu'));
   toggle.addEventListener('click', () => {
     toggle.setAttribute('aria-expanded', String(sidebar.toggleAttribute('data-open')));
   });
@@ -202,11 +209,11 @@ async function sfMountSidebar(sidebar) {
   sidebar.prepend(sfNode('div', { class: 'sf-global sf-chrome' }, brand, pages));
   const chip = sfNode('button', { id: 'threatbanner', type: 'button', class: 'threat sec-unknown', hidden: true });
   const bell = sfNode('button', { id: 'notifchip', type: 'button', class: 'threat nt-none', hidden: true });
-  const lock = sfNode('button', { id: 'lock', type: 'button', class: 'sf-btn ghost', onclick: sfSignOut }, 'Sign out');
+  const lock = sfNode('button', { id: 'lock', type: 'button', class: 'sf-btn ghost', onclick: sfSignOut }, t('chrome.signout'));
   const account = sfNode('div', { class: 'sf-user' },
-    sfNode('button', { id: 'prefs', type: 'button', class: 'sf-btn ghost', onclick: sfPreferences }, 'Preferences'),
+    sfNode('button', { id: 'prefs', type: 'button', class: 'sf-btn ghost', onclick: sfPreferences }, t('chrome.prefs')),
     lock);
-  sidebar.append(sfNode('div', { id: 'sf-account', class: 'sf-account sf-chrome' }, sfNode('div', { class: 'sf-status' }, chip, bell), account));
+  sidebar.append(sfNode('div', { id: 'sf-account', class: 'sf-account sf-chrome' }, sfNode('div', { class: 'sf-status' }, chip, bell), sfLangSwitcher(), account));
 
   const renderLinks = (links) => {
     const hostVal = main ? document.getElementById('host')?.value : '';
@@ -232,7 +239,7 @@ async function sfMountSidebar(sidebar) {
     if (cached && Array.isArray(cached.links)) {
       const planKeys = new Set(SF_PLAN.map(([k]) => k));
       renderLinks(main ? cached.links.filter(([k]) => !planKeys.has(k)) : cached.links);
-      if (cached.user) lock.textContent = `Sign out ${cached.user}`;
+      if (cached.user) lock.textContent = t('chrome.signout.user', { user: cached.user });
       if (cached.site) setSite(cached.site);
     }
   } catch { /* storage blocked */ }
@@ -243,7 +250,7 @@ async function sfMountSidebar(sidebar) {
   const links = [...SF_PAGES, ...(main ? [] : SF_PLAN)].filter(([, , , need]) => sfHasNeed(perms, need));
   if (!perms.has('hosts.view') && perms.has('search.files')) links.push(SF_SEARCH_PAGE);
   renderLinks(links);
-  lock.textContent = me.username ? `Sign out ${me.username}` : 'Sign out';
+  lock.textContent = me.username ? t('chrome.signout.user', { user: me.username }) : t('chrome.signout');
   setSite(me.site || '');
   account.before(sfTlsBadge(me.tls));
   try {
@@ -261,9 +268,9 @@ if (sfSidebar) sfMountSidebar(sfSidebar);
 /* Theme, density and reduced motion, kept in this browser for the account (kernel.js: sfPrefsRead, sfPrefsApply, sfPrefsSave), and applied as
    they are chosen. Nothing here goes to the server. Opened from the user menu, the main page's header and the command palette. */
 const SF_PREF_FIELDS = [
-  ['theme', 'Theme', [['system', 'Follow the system'], ['light', 'Light'], ['dark', 'Dark']]],
-  ['density', 'Density', [['comfortable', 'Comfortable'], ['compact', 'Compact: tighter rows and buttons']]],
-  ['motion', 'Motion', [['system', 'Follow the system'], ['reduce', 'Reduce motion']]],
+  ['theme', t('prefs.theme'), [['system', t('prefs.system')], ['light', t('prefs.theme.light')], ['dark', t('prefs.theme.dark')]]],
+  ['density', t('prefs.density'), [['comfortable', t('prefs.density.comfortable')], ['compact', t('prefs.density.compact')]]],
+  ['motion', t('prefs.motion'), [['system', t('prefs.system')], ['reduce', t('prefs.motion.reduce')]]],
 ];
 async function sfPreferences() {
   if (document.querySelector('dialog.sf-prefs')) return;
@@ -279,14 +286,14 @@ async function sfPreferences() {
     radios.set(`${name}:${value}`, input);
     return sfNode('label', {}, input, sfNode('span', {}, label));
   })));
-  const reset = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, 'Reset');
+  const reset = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, t('prefs.reset'));
   reset.addEventListener('click', () => {
     for (const [name, choices] of Object.entries(SF_PREF_CHOICES)) { change(name, choices[0]); radios.get(`${name}:${choices[0]}`).checked = true; }
-    announce('Preferences reset');
+    announce(t('prefs.reset.done'));
   });
-  const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, 'Preferences'),
-    sfNode('p', { class: 'muted small' }, `Kept in this browser for ${user}, not on the server. A change applies at once.`),
-    groups, sfNode('div', { class: 'sf-actions' }, reset, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, 'Done')));
+  const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('chrome.prefs')),
+    sfNode('p', { class: 'muted small' }, t('prefs.where', { user })),
+    groups, sfNode('div', { class: 'sf-actions' }, reset, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
   const dlg = sfModal(form, id);
   dlg.classList.add('sf-prefs');
   radios.values().next().value.focus();
@@ -300,7 +307,7 @@ sfPaletteSource(() => {
   const mainHasPanels = !!document.querySelector('.tabs button[data-tab]');            // there the panels are offered by the page itself
   const items = [...SF_PAGES, SF_SEARCH_PAGE, ...(mainHasPanels ? [] : SF_PLAN)]
     .filter(([, href, , need]) => sfHasNeed(sfPerms, need) && href !== location.pathname)
-    .map(([, href, label]) => ({ label: `Go to ${label}`, hint: 'Page', run: () => { location.href = href; } }));
+    .map(([, href, label]) => ({ label: t('palette.goto', { label }), hint: t('palette.page'), run: () => { location.href = href; } }));
   if (sfPerms.has('devices.view')) {
     items.push({ label: 'Go to Network Map', hint: 'Map', run: () => { if (location.pathname === '/manage' && typeof setView === 'function') setView('map'); else location.href = '/manage#/map'; } });
     items.push({ label: 'Go to Firewall', hint: 'Firewall', run: () => { if (location.pathname === '/manage' && typeof openWinBox === 'function') openWinBox('firewall'); else location.href = '/manage#/winbox/firewall'; } });
@@ -310,7 +317,8 @@ sfPaletteSource(() => {
   }
   return items;
 });
-sfPaletteSource(() => [{ label: 'Preferences', hint: 'Theme, density, motion', run: sfPreferences }, { label: 'Sign out', hint: 'Session', run: sfSignOut }]);
+sfPaletteSource(() => [{ label: t('chrome.prefs'), hint: t('palette.prefs.hint'), run: sfPreferences }, { label: t('chrome.lang'), hint: t('palette.lang.hint'), run: () => document.getElementById('sf-lang')?.focus() },
+  { label: t('chrome.signout'), hint: t('palette.session'), run: sfSignOut }]);
 
 /* ── first run: what to do on an empty install ─────────────────────── */
 /* sfFirstRun(card, { user, steps: [{ label, detail, href, done }] }) fills a card that has an <ol>, a heading and a Dismiss button. Each step is a
@@ -321,12 +329,12 @@ function sfFirstRun(card, { user = '', steps }) {
   const list = card.querySelector('ol'), dismiss = card.querySelector('button');
   if (sfRecall(sfFirstRunKey(user), false, user) || !steps.length || steps.every((s) => s.done)) { card.hidden = true; return false; }
   list.replaceChildren(...steps.map((s) => sfNode('li', { class: s.done ? 'done' : '' },
-    sfNode('span', { class: 'frstate' }, s.done ? '✓ Done' : 'To do'),
+    sfNode('span', { class: 'frstate' }, s.done ? t('firstrun.done') : t('firstrun.todo')),
     sfNode('a', { href: s.href }, s.label), sfNode('span', { class: 'muted small' }, s.detail))));
   dismiss.onclick = () => {
     sfStash(sfFirstRunKey(user), true, user);
     card.hidden = true;
-    announce('Checklist dismissed');
+    announce(t('firstrun.dismissed'));
     card.parentElement?.focus?.();
   };
   card.hidden = false;

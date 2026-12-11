@@ -129,6 +129,9 @@ kbd { font-family: var(--sf-mono); font-size: var(--sf-t2); background: var(--sf
 .sf-tls.tls-classical { border-left-color: var(--sf-warn); }
 .sf-tls.tls-unknown { border-left-color: var(--sf-unknown); }
 .sf-account .threat { width: 100%; max-width: none; box-sizing: border-box; overflow: hidden; }
+/* the language switcher (chrome.js sfLangSwitcher): a label and a select on one row */
+.sf-account .sf-lang { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; color: var(--sf-muted); }
+.sf-account .sf-lang select { flex: 1; min-width: 0; font-size: 11.5px; }
 .sf-account .sf-user { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; align-items: center; min-width: 0; }
 .sf-account .sf-user .sf-btn { padding: 4px 8px; font-size: 11.5px; text-align: center; border-color: var(--sf-line); background: var(--sf-panel); color: var(--sf-muted); overflow: hidden; text-overflow: ellipsis; }
 .sf-account .sf-user .sf-btn:hover { color: var(--sf-text); border-color: var(--sf-line-2); background: var(--sf-raise); }
