@@ -117,6 +117,9 @@ PLATFORM = {
     'Toolbox: catalog, signatures, installs and adapters': {'unit': ['test_toolbox.Schema', 'test_toolbox.Signatures', 'test_toolbox.Staging', 'test_toolbox_steps.Steps', 'test_toolbox_adapters.Adapters',
                                                                     'test_toolbox_routes.Routes', 'test_browser_toolbox.BrowserToolbox', 'test_backup_tieins.Toolbox'],
                                                            'lab': [(29, 'tb-signed'), (29, 'tb-tampered'), (29, 'tb-kuma-rootless'), (29, 'tb-kuma-remove'), (29, 'tb-wg-pair'), (29, 'tb-plan-changed')]},
+    'MCP server': {'unit': ['test_mcp_server.Registry', 'test_mcp_server.Permissions', 'test_mcp_server.Plans', 'test_mcp_server.Scans', 'test_mcp_server.Redaction',
+                            'test_mcp_server.BearerTokens', 'test_mcp_server.CommandLine', 'test_mcp_server.Http'], 'lab': [],
+                   'why': 'New in this release and not in the lab yet: it reads the index the other tiers fill, and its one tool that reaches a host starts the scan tier 1 runs. A tier would run a client against the endpoint in the controller container.'},
 }
 
 # On the roadmap and not built: nothing to test yet. docs/kvm-lab.md lists tier 12 for it, and tiers_network.py does not exist.
