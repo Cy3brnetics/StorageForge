@@ -84,7 +84,7 @@ La [guía de funciones](../features/README.md) cataloga todas las funciones, con
 | [Auditoría del código, 2026-11-01](../audit-2026-11-01-code.md) | Errores encontrados leyendo el código, y lo que se revisó y estaba bien |
 | [Auditoría de coherencia, 2026-10-29](../audit-2026-10-29.md) | Sitios en los que el código, el README y las reglas de [Conceptos](concepts.md) no coinciden, encontrados mientras se escribían estas páginas |
 | [Diseño de los despliegues](../../deployments-design.md) | El diseño original de los despliegues (2026-10-27) |
-| [Panorama competitivo](../competitive-landscape.md) | Herramientas similares en el sector, precedentes históricos (EPICSHELTER) y matriz de funciones |
+| [Panorama competitivo](../competitive-landscape.md) | Herramientas similares en el sector, el linaje de diseño (inventario de la flota, plan antes del cambio, SSH sin agente) y matriz de funciones |
 | [Auditoría de seguridad, 2026-10-28](../../security-audit-2026-10-28.md) | Hallazgos y correcciones |
 | [Parámetros de seguridad](../../security-parm.md) | El modelo de amenazas y la lista de comprobación de bastionado, del 2026-10-26 |
 | [Hoja de ruta](../../notebook/Roadmap.md) | El orden en que se trabajaron los hallazgos, hasta el 2026-11-01. El plan de versiones es la hoja de ruta de más abajo |

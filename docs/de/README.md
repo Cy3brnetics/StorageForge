@@ -86,7 +86,7 @@ Der [Funktionsleitfaden](../features/README.md) katalogisiert jede Funktion, mit
 | [Code-Audit, 2026-11-01](../audit-2026-11-01-code.md) | Durch Lesen des Codes gefundene Fehler und was geprüft und für in Ordnung befunden wurde |
 | [Konsistenz-Audit, 2026-10-29](../audit-2026-10-29.md) | Stellen, an denen Code, README und die Regeln in [Konzepte](concepts.md) einander widersprechen, gefunden beim Schreiben dieser Seiten |
 | [Deployment-Design](../../deployments-design.md) | Der ursprüngliche Entwurf für Deployments (2026-10-27) |
-| [Marktüberblick](../competitive-landscape.md) | Ähnliche Werkzeuge in der Branche, historische Vorläufer (EPICSHELTER) und Funktionsmatrix |
+| [Marktüberblick](../competitive-landscape.md) | Ähnliche Werkzeuge in der Branche, die Designlinie (Flotteninventar, Plan vor Änderung, SSH ohne Agent) und Funktionsmatrix |
 | [Sicherheitsaudit, 2026-10-28](../../security-audit-2026-10-28.md) | Befunde und Korrekturen |
 | [Sicherheitsparameter](../../security-parm.md) | Das Bedrohungsmodell und die Härtungs-Checkliste, vom 2026-10-26 |
 | [Roadmap](../../notebook/Roadmap.md) | Die Reihenfolge, in der die Befunde abgearbeitet wurden, bis 2026-11-01. Der Release-Plan ist die Roadmap weiter unten |

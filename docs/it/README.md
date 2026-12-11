@@ -84,7 +84,7 @@ La [guida alle funzionalità](../features/README.md) cataloga ogni funzionalità
 | [Audit del codice, 2026-11-01](../audit-2026-11-01-code.md) | Bug trovati leggendo il codice, e ciò che è stato verificato e trovato in ordine |
 | [Audit di coerenza, 2026-10-29](../audit-2026-10-29.md) | Punti in cui il codice, il README e le regole in [Concetti](concepts.md) non concordano, trovati durante la stesura di queste pagine |
 | [Progetto dei deploy](../../deployments-design.md) | Il progetto originale dei deploy (2026-10-27) |
-| [Panorama competitivo](../competitive-landscape.md) | Strumenti simili nel settore, precedenti storici (EPICSHELTER) e matrice delle funzionalità |
+| [Panorama competitivo](../competitive-landscape.md) | Strumenti simili nel settore, la genealogia del design (inventario del parco, piano prima della modifica, SSH senza agent) e matrice delle funzionalità |
 | [Audit di sicurezza, 2026-10-28](../../security-audit-2026-10-28.md) | Rilievi e correzioni |
 | [Parametri di sicurezza](../../security-parm.md) | Il modello delle minacce e la checklist di hardening, dal 2026-10-26 |
 | [Roadmap](../../notebook/Roadmap.md) | L'ordine in cui sono stati affrontati i rilievi, fino al 2026-11-01. Il piano dei rilasci è la roadmap qui sotto |
