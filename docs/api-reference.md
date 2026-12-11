@@ -32,6 +32,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | GET | `/login` | sign-in page; the only page served without a session |
 | GET | `/` | main page; without a session, a redirect to `/login?next=/` |
 | GET | `/planner` | planner; likewise |
+| GET | `/datacenter` | the Datacenter overview page (`hosts.view`); likewise |
 | GET | `/search` | the plain search page; without a session, a redirect to sign in |
 | GET | `/enroll#<token>` | the page an invite or reset link opens; no session needed |
 | POST | `/api/me/password` | `{"password", "new_password"}`: change your own password; your sessions end |
@@ -90,6 +91,10 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | DELETE | `/api/keys/<name>`, `/api/bindings/<id>` | remove a key with no bindings, or a binding (password confirmed) |
 | PUT | `/api/backups/target` | `{"host", "path"}`: copy each backup to that host; empty stops copying |
 | GET | `/api/capacity?host=` | each mount's usage over 30 days and when it fills up at that rate |
+| GET | `/api/datacenter` | the Datacenter page's overview, from the index (`hosts.view`): `fleet` (`hosts`, `online`, `offline`, `stale`, `never`, `pools`, `pools_degraded`, `alerts`, `disks`, `smart_warn`, `smart_fail`), `storage` (`used`, `total`, `free`, `mounts` with `growth_per_day` and `days_left`, `pools`, `protection` counts by 3-2-1 state, `largest`, `growing`) and `hosts`, each with `state` (`online`, `offline`: its last scan failed, `stale`: no scan for 7 days, `never`), its disks and S.M.A.R.T., capacity, protection and `location` |
+| GET | `/api/datacenter/locations` | `{"locations": {host: {"site", "room", "rack", "rack_u", "note", "updated_by", "updated_at"}}}` (`hosts.view`) |
+| PUT | `/api/datacenter/locations/<host>` | `{"site", "room", "rack", "rack_u", "note"}`, each optional: where a scanned host stands and a note. Names are one line of at most 64 characters, `rack_u` 1–99, the note at most 2000 characters; all empty clears it. `map.edit`, audited as `datacenter.location` (the note's length, not its text). 404 for a host never scanned, 400 for a value refused |
+| DELETE | `/api/datacenter/locations/<host>` | clear it (`map.edit`, audited as `datacenter.location.clear`); 404 when none was set |
 | GET | `/api/file-changes?host=&scan=&limit=` | what a scan found changed, grouped by folder |
 | GET | `/api/dupes?host=&min_size=&limit=` | identical files from checksum scans, with the same fields per group, and over all groups `total_groups`, `reclaimable` and `across_hosts` (`groups`, `bytes`). The limit is shared between the two classes |
 | GET, PUT | `/api/hosts/<name>/schedule` | the host's own scan interval and quiet hours: `{"interval": "1d", "quiet_hours": "22-6"}`; empty uses the global interval, no quiet hours |

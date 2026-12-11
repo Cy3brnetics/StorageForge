@@ -102,6 +102,7 @@ in scripts that look like words a person reads. Expect some noise either way. Us
 | **Topology** (the main view): its shell and header as above | `index.html` |
 | **Notifications**: the panel's filters and history, and everything the center draws (levels, events, actions, dialogs, counts) | `index.html`, `notifyview.js` |
 | **File search**: the Search panel's filters and the file search page | `index.html`, `search.html`, `search.js` |
+| **Datacenter**: the whole page, its sections, states, table, dialog and the Landing page preference | `datacenter.html`, `datacenterview.js`, `chrome.js` |
 
 The Topology view's own drawing (`topology.js`, `topoview.js`) and every other view are not extracted yet. `untranslated` lists them.
 

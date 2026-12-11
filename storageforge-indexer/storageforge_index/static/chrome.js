@@ -109,6 +109,7 @@ document.addEventListener('visibilitychange', () => {
 // [key, href, label, the permission it needs]
 const SF_PAGES = [
   ['main', '/', t('page.main'), 'hosts.view'],
+  ['datacenter', '/datacenter', t('page.datacenter'), 'hosts.view'],
   ['planner', '/planner', t('page.planner'), 'hosts.view'],
   ['manage', '/manage', t('page.manage'), 'devices.view'],
   ['security', '/security', t('page.security'), 'security.view'],
@@ -118,6 +119,7 @@ const SF_PAGES = [
 ];
 const SF_PAGE_ICONS = {
   main: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.2 10.8 15.8M15.8 7.2 13.2 15.8M8.5 6h7"/>',
+  datacenter: '<rect x="4" y="3" width="16" height="6" rx="1.5"/><rect x="4" y="15" width="16" height="6" rx="1.5"/><path d="M8 6h.01M8 18h.01M12 9v6"/>',
   planner: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/>',
   manage: '<rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/><path d="M10 7h5a2 2 0 0 1 2 2v5"/>',
   security: '<path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/>',
@@ -271,7 +273,23 @@ const SF_PREF_FIELDS = [
   ['theme', t('prefs.theme'), [['system', t('prefs.system')], ['light', t('prefs.theme.light')], ['dark', t('prefs.theme.dark')]]],
   ['density', t('prefs.density'), [['comfortable', t('prefs.density.comfortable')], ['compact', t('prefs.density.compact')]]],
   ['motion', t('prefs.motion'), [['system', t('prefs.system')], ['reduce', t('prefs.motion.reduce')]]],
+  ['landing', t('prefs.landing'), [['map', t('prefs.landing.map')], ['datacenter', t('prefs.landing.datacenter')]]],
 ];
+
+/* The landing page (a preference): someone who chose the Datacenter page lands there when a browser tab first opens a signed-in page at /
+   (signing in, a bookmark, a new tab), and not later in that tab, so the Topology link still opens the map. The mark is per tab
+   (sessionStorage) and is cleared when the session ends (session.js). The server sends no referrer, so it cannot be told that way. */
+function sfLandingRedirect() {
+  let landed = true, who = '';
+  try {
+    landed = sessionStorage.getItem('sf.landed') === '1';
+    sessionStorage.setItem('sf.landed', '1');
+    who = localStorage.getItem('sf.prefs.who') || '';
+  } catch { return; }
+  if (landed || location.pathname !== '/' || location.hash || location.search) return;
+  if (sfPrefsRead(who).landing === 'datacenter') location.replace('/datacenter');
+}
+if (sfSidebar) sfLandingRedirect();
 async function sfPreferences() {
   if (document.querySelector('dialog.sf-prefs')) return;
   let user = '';

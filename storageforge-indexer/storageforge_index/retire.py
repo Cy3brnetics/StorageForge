@@ -46,6 +46,7 @@ HOST_TABLES = (
     ('pq_legacy', 'host', None),                        # what an earlier version installed there before the key exchange policy (pqallow.py)
     ('secret_installs', 'host', None),                  # the proof its wg-peer steps took a preshared key (sfnetwork.py): a new host proves it again
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
+    ('host_locations', 'hostname', None),               # where it stood and its note (datacenter.py): the audit log keeps what was set
 )
 # Tables that name a machine by (subject_type, subject) rather than a host column: retire removes the host's rows, as netdevice.remove
 # removes a device's (pqpolicy.forget_machine). An exception left behind would let a later machine of the same name be reached with

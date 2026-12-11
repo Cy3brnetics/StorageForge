@@ -126,6 +126,8 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/planner/versions(/\d+)?', 'plans.view'),            # saved versions of a design (design_versions.py)
     (('POST',), r'/api/planner/versions/compare', 'plans.view'),      # a read: it saves nothing
     (READ, r'/api/cli/catalog', 'hosts.view'),
+    (READ, r'/api/datacenter(/locations)?', 'hosts.view'),            # the Datacenter page: what the index holds, and where machines stand
+    (_WRITE, r'/api/datacenter/locations/[^/]+', 'map.edit'),        # a machine's site, room, rack and note, as the map's annotations
     (READ, r'/api/(hosts|disks|graph|canvas|capacity|planner/.*)', 'hosts.view'),
     (READ, r'/api/hosts/[^/]+/schedule', 'hosts.view'),
     (READ, r'/api/(browse|fs/browse|file-changes|dupes|filemap|files/ignore|folders/.*)', 'files.browse'),

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Datacenter · StorageForge</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/components.css">
+<link rel="stylesheet" href="/window.css">
+</head>
+<body>
+<a class="skip" href="#dc-root" data-i18n="dc.skip">Skip to the overview</a>
+<div class="win sf-shell">
+  <aside class="sf-sidebar" data-here="datacenter" aria-label="Workspace navigation" data-i18n-attr="aria-label:dc.nav">
+    <div class="sf-context">
+    <div class="win-rail-sec">
+      <span class="win-lbl" data-i18n="dc.sections">Sections</span>
+      <nav class="win-nav" aria-label="Datacenter sections" data-i18n-attr="aria-label:dc.sections.nav">
+        <a href="#dc-fleet-head" data-i18n="dc.fleet">Fleet</a>
+        <a href="#dc-storage-head" data-i18n="dc.storage">Storage &amp; data</a>
+        <a href="#dc-hw-head" data-i18n="dc.hw">Hardware</a>
+        <a href="#dc-jobs-head" data-i18n="dc.jobs">Jobs</a>
+        <a href="#dc-logs-head" data-i18n="dc.logs">Logs</a>
+        <a href="#dc-loc-head" data-i18n="dc.loc">Locations &amp; notes</a>
+      </nav>
+    </div>
+    </div>
+  </aside>
+  <main class="win-main">
+    <header class="win-head">
+      <div>
+        <h1 data-i18n="dc.title">Datacenter</h1>
+        <p class="muted" data-i18n="dc.lede">The whole estate at a glance, from the index: hosts, storage, hardware, jobs, logs and where each machine stands.</p>
+      </div>
+      <div class="row">
+        <button id="dc-refresh" type="button" class="btn" data-i18n="dc.refresh">Refresh</button>
+        <a class="btn ghost" href="/" data-i18n="dc.to_map">Open the topology map</a>
+      </div>
+    </header>
+    <div class="win-body" id="dc-root" tabindex="-1">
+      <p id="dc-status" class="muted small" role="status"></p>
+
+      <section class="card stack" aria-labelledby="dc-fleet-head">
+        <h2 class="dc-h" id="dc-fleet-head" data-i18n="dc.fleet">Fleet</h2>
+        <div id="dc-fleet" class="pve-kpis" aria-busy="true"></div>
+      </section>
+
+      <section class="card stack" aria-labelledby="dc-storage-head">
+        <h2 class="dc-h" id="dc-storage-head" data-i18n="dc.storage">Storage &amp; data</h2>
+        <div id="dc-storage" aria-busy="true"></div>
+      </section>
+
+      <section class="card stack" aria-labelledby="dc-hw-head">
+        <h2 class="dc-h" id="dc-hw-head" data-i18n="dc.hw">Hardware</h2>
+        <p class="muted small" data-i18n="dc.hw.lede">Disks as the last scan listed them, and S.M.A.R.T. where the health collector runs. Sort by any column.</p>
+        <div id="dc-hw" class="mw-table-wrap" aria-busy="true"></div>
+      </section>
+
+      <div class="dc-two">
+        <section class="card stack" aria-labelledby="dc-jobs-head">
+          <h2 class="dc-h" id="dc-jobs-head" data-i18n="dc.jobs">Jobs</h2>
+          <div id="dc-jobs" aria-busy="true"></div>
+        </section>
+        <section class="card stack" aria-labelledby="dc-logs-head">
+          <h2 class="dc-h" id="dc-logs-head" data-i18n="dc.logs">Logs</h2>
+          <div id="dc-logs" aria-busy="true"></div>
+        </section>
+      </div>
+
+      <section class="card stack" aria-labelledby="dc-loc-head">
+        <h2 class="dc-h" id="dc-loc-head" data-i18n="dc.loc">Locations &amp; notes</h2>
+        <p class="muted small" data-i18n="dc.loc.lede">Where each machine stands, by site, room and rack, and a note for whoever goes there next. Typed here, not found by a scan.</p>
+        <div id="dc-loc" aria-busy="true"></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script src="/locales.js"></script>
+<script src="/i18n.js"></script>
+<script src="/session.js"></script>
+<script src="/kernel.js"></script>
+<script src="/chrome.js"></script>
+<script src="/ui.js"></script>
+<script src="/datacenterview.js"></script>
+</body>
+</html>
