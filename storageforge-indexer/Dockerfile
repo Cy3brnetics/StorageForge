@@ -2,6 +2,7 @@
 # StorageForge: multi-stage build, non-root minimal runtime on Wolfi.
 #   docker build -t storageforge:0.6.11 .
 #   docker build --build-arg EXTRAS=postgres -t storageforge-pg:0.6.11 .   # PostgreSQL: psycopg and the PostgreSQL client
+#   docker build --build-arg EXTRAS=mcp -t storageforge:0.6.11 .           # with the MCP server (docs/mcp.md); postgres-mcp for both
 # The base images are pinned by digest and every Python package by hash (docker/requirements*.lock). Wolfi packages
 # are not: a rebuild picks up the latest security updates. README "Updating dependencies" has the commands that refresh the pins.
 # Wolfi, not Debian: it ships fixes as upstream releases them and publishes a security feed Trivy and Grype both read, so
@@ -17,10 +18,10 @@ RUN apk add --no-cache python-3.14
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /src
 COPY pyproject.toml README.md ./
-COPY docker/requirements.lock docker/requirements-postgres.lock ./docker/
+COPY docker/requirements.lock docker/requirements-postgres.lock docker/requirements-mcp.lock docker/requirements-postgres-mcp.lock ./docker/
 COPY storageforge_index ./storageforge_index
 RUN lock="docker/requirements${EXTRAS:+-$EXTRAS}.lock" \
- && { [ -f "$lock" ] || { echo "no $lock: EXTRAS is empty or postgres" >&2; exit 1; }; } \
+ && { [ -f "$lock" ] || { echo "no $lock: EXTRAS is empty, postgres, mcp or postgres-mcp" >&2; exit 1; }; } \
  && python3.14 -m venv /opt/venv \
  && /opt/venv/bin/pip install --require-hashes --no-deps -r "$lock" \
  && /opt/venv/bin/pip install --no-deps --no-build-isolation --no-index . \
@@ -324,7 +325,7 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle tzdata openssl so
  && echo 'storageforge:x:10001:10001::/app/data/home:/sbin/nologin' >> /etc/passwd \
  && echo 'storageforge:!::0:::::' >> /etc/shadow \
  && install -d -o 10001 -g 10001 -m 0700 /app /app/data /app/backups /run/storageforge \
- && if [ "$EXTRAS" = postgres ]; then \
+ && if [ "$EXTRAS" = postgres ] || [ "$EXTRAS" = postgres-mcp ]; then \
       apk add --no-cache postgresql-17-client \
       && for t in pg_dump pg_restore psql; do \
            command -v "$t" >/dev/null || ln -s "$(find /usr -name "$t" -type f -perm -u+x | head -n 1)" "/usr/bin/$t"; \

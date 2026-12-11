@@ -1,0 +1,26 @@
+# Add this file to the production stack to serve the MCP endpoint (docs/mcp.md) from inside the controller container, beside the web
+# app, with its database, vault secret and known_hosts:
+#   docker compose -f docker-compose.yml -f docker-compose.mcp.yml up -d --build
+#   docker compose exec -T storageforge storageforge-mcp token --user NAME      # the account's password on stdin; prints a bearer token
+# The image is built with the MCP SDK (EXTRAS=mcp; postgres-mcp beside docker-compose.postgres.yml). The endpoint listens in the
+# container's own network namespace, and its port is published on this machine's loopback only unless STORAGEFORGE_MCP_BIND says
+# otherwise. Other containers on the compose network can reach it too: every request still needs a bearer token.
+# Without this file nothing changes: no SDK in the image, no endpoint, no port. stdio needs neither this file nor a port:
+#   docker compose exec -i storageforge storageforge-mcp stdio --user NAME      # the image still needs EXTRAS=mcp
+services:
+  init-secrets:
+    build:
+      args: { EXTRAS: "${STORAGEFORGE_MCP_EXTRAS:-mcp}" }
+  admin:
+    build:
+      args: { EXTRAS: "${STORAGEFORGE_MCP_EXTRAS:-mcp}" }
+  storageforge:
+    build:
+      args: { EXTRAS: "${STORAGEFORGE_MCP_EXTRAS:-mcp}" }
+    environment:
+      STORAGEFORGE_MCP_LISTEN: 0.0.0.0:8765             # in the container's namespace; the published port below is the way in
+      STORAGEFORGE_MCP_ALLOW_REMOTE: "1"                 # says that 0.0.0.0 there is meant
+      STORAGEFORGE_MCP_ALLOWED_HOSTS: ${STORAGEFORGE_MCP_ALLOWED_HOSTS:-}   # Host headers besides loopback's, comma-separated
+      STORAGEFORGE_MCP_DISABLE: ${STORAGEFORGE_MCP_DISABLE:-}               # tool groups to switch off: scan, plans
+    ports:
+      - "${STORAGEFORGE_MCP_BIND:-127.0.0.1}:${STORAGEFORGE_MCP_PORT:-8765}:8765"

@@ -109,5 +109,17 @@ elif [ -d "$IMPORT_DIR" ] && [ -n "$(ls -A "$IMPORT_DIR" 2>/dev/null)" ]; then
   storageforge-index ${db:+--db "$db"} vault import-dir "$IMPORT_DIR" >&2 || log "warning: some keys in $IMPORT_DIR were not imported"
 fi
 
+# 7. optional: the MCP server's streamable HTTP endpoint in this container, beside the web app, with this container's database, vault
+#    secret and known_hosts (docker-compose.mcp.yml, docs/mcp.md). Unset, nothing starts. Bearer tokens only. It is started again if
+#    it stops, and it goes when the container does: tini reaps it.
+if [ "$cmd" = serve ] && [ -n "${STORAGEFORGE_MCP_LISTEN:-}" ]; then
+  if python -c 'import mcp' 2>/dev/null; then
+    log "MCP endpoint: http://$STORAGEFORGE_MCP_LISTEN/mcp, bearer tokens only"
+    ( while :; do storageforge-mcp ${db:+--db "$db"} http >&2 || true; log "the MCP endpoint stopped: starting it again in 30 s"; sleep 30; done ) &
+  else
+    log "warning: STORAGEFORGE_MCP_LISTEN is set, and this image has no MCP SDK: build it with EXTRAS=mcp (docs/mcp.md). No MCP endpoint."
+  fi
+fi
+
 log "ready: data=$DATA runtime=$RUNTIME ($fstype)"
 exec storageforge-index "$@"
