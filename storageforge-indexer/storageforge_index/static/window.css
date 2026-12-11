@@ -326,7 +326,8 @@ button.pve-kpi:hover { border-color: var(--accent); background: var(--panel-2); 
 .dc-hw .m, .dc-loc-list .m { color: var(--muted); font-size: 11.5px; font-family: var(--mono); overflow-wrap: anywhere; }
 .dc-note { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
 .dc-msg { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
-.dc-empty { margin: 4px 0; }
+.dc-empty { margin: 4px 0; grid-column: 1 / -1; }
+.pve-kpis > .btn { grid-column: 1 / -1; justify-self: start; }
 .dc-site { display: flex; flex-direction: column; gap: 6px; }
 .dc-kpi-link { text-decoration: none; color: inherit; }
 .dc-kpi-link:hover { border-color: var(--accent); }
