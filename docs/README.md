@@ -1,3 +1,4 @@
+**English** | [Deutsch](de/README.md) | [Français](fr/README.md) | [Español](es/README.md) | [Italiano](it/README.md)
 # StorageForge documentation
 
 StorageForge maps, plans and changes the storage on a fleet of Linux machines from one place. It indexes every host over SSH with no agent, shows what it found as an editable topology and graph, checks every plan against that index, and turns plans into scripts that report before they change anything. Run those scripts yourself, or deploy them through a signed runner on each host.
