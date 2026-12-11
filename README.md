@@ -46,6 +46,7 @@ I built it because I wanted to use it, not because I wanted to maintain a storag
 - **Defends against ransomware and watches security:** decoys, retention holds, a host-side brake, logs and an optional [agent](docs/agent.md). See [Ransomware defense](docs/ransomware-defense.md).
 - **Raises alerts** for failed jobs, drift, disk and pool health, and a broken `/etc/fstab`, and sends them to your alert channels (ntfy, Gotify, webhook, SMS).
 - **Writes reports:** Markdown architecture reports and Obsidian `.canvas` exports.
+- **Answers AI assistants:** an optional [MCP server](docs/mcp.md) gives any MCP client read access to the whole index, scans and report-only plan scripts, as a StorageForge account with its role, and nothing that changes a host.
 
 [What StorageForge can do](docs/capabilities.md) lists all of it as one tree.
 

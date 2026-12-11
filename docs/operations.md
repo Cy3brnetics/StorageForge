@@ -354,7 +354,11 @@ The base images are pinned by digest and Python packages by hash. To move them f
 docker buildx imagetools inspect cgr.dev/chainguard/wolfi-base:latest | sed -n 's/^Digest: *//p'     # new digest for BASE_IMAGE in the Dockerfile
 uv pip compile pyproject.toml docker/build-requirements.in --universal --python-version 3.14 --generate-hashes --no-header --exclude-newer "$(date -d '14 days ago' +%F)" -o docker/requirements.lock
 uv pip compile pyproject.toml docker/build-requirements.in --extra postgres --universal --python-version 3.14 --generate-hashes --no-header --exclude-newer "$(date -d '14 days ago' +%F)" -o docker/requirements-postgres.lock
+uv pip compile pyproject.toml docker/build-requirements.in --extra mcp --universal --python-version 3.14 --generate-hashes --no-header --exclude-newer "$(date -d '14 days ago' +%F)" -c docker/requirements.lock -o docker/requirements-mcp.lock
+uv pip compile pyproject.toml docker/build-requirements.in --extra postgres --extra mcp --universal --python-version 3.14 --generate-hashes --no-header --exclude-newer "$(date -d '14 days ago' +%F)" -c docker/requirements-postgres.lock -o docker/requirements-postgres-mcp.lock
 ```
+
+The two MCP locks are made after the others and constrained by them (`-c`), so an image with the MCP server carries the same versions of everything else.
 
 Then copy the `cffi`, `cryptography` and `pycparser` entries of `docker/requirements.lock`, hashes and all, into `enclave/image/sign-requirements.txt`, what CI's enclave signing step installs; a test fails while the two differ.
 

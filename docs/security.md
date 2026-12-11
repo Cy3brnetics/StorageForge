@@ -412,6 +412,7 @@ What it does not stop: an attacker who controls the host's scan account, or root
 - A session ends 30 minutes after sign-in. Each user can raise their own to up to 8 hours from the header's **Session** menu. An open page clears itself and goes to `/login` when its session ends.
 - **Re-authentication:** anything that runs commands on hosts, and changing the session length, needs the password typed within the last 5 minutes (`POST /api/reauth`).
 - **Roles:** an account can do only what its role allows. The built-in roles are `search`, `viewer`, `operator` and `admin`, and custom roles draw on the permission catalogue in `permissions.py`. `operator` can deploy to every enrolled host, including destructive deploys. Only `admin` can write raw commands (`hosts.command`). See [Roles](features/administration.md#roles).
+- **MCP bearer tokens** ([MCP server](mcp.md)): `storageforge-mcp token` makes a server-side session for one account after its password, handed out as a bearer token that names the account and its session version. It is that account, with its role, for as long as its session length. Sign-out, a password change and disabling the account end it as they end a cookie. Only its hash is stored. The MCP server offers no deploy, apply, console or command tool, since their re-authentication lives in the browser session.
 
 ### Sign-in limits
 
