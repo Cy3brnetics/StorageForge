@@ -80,7 +80,7 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 | [Code audit, 2026-11-01](audit-2026-11-01-code.md) | Bugs found by reading the code, and what was checked and found fine |
 | [Consistency audit, 2026-10-29](audit-2026-10-29.md) | Places where the code, the README and the rules in [Concepts](concepts.md) disagree, found while writing these pages |
 | [Deployments design](../deployments-design.md) | The original design for deploys (2026-10-27) |
-| [Competitive landscape](competitive-landscape.md) | Similar tools across the industry, historical precedents (EPICSHELTER), and feature matrix |
+| [Competitive landscape](competitive-landscape.md) | Similar tools across the industry, the design lineage (fleet inventory, plan-before-change, agentless SSH), and feature matrix |
 | [Security audit, 2026-10-28](../security-audit-2026-10-28.md) | Findings and fixes |
 | [Security parameters](../security-parm.md) | The threat model and hardening checklist, from 2026-10-26 |
 | [Roadmap](../notebook/Roadmap.md) | The order the findings were worked in, up to 2026-11-01. The release plan is the roadmap below |
