@@ -19,7 +19,6 @@ The sections below join the infrastructure reading (inframeasure.py). What they 
 """
 from __future__ import annotations
 
-import json
 import math
 import re
 

@@ -30,7 +30,6 @@ import uuid
 
 from . import alerts, deploy, hostaction, readings, secscripts as sx
 from .db import Conn, epoch, loads
-from .runner import connect_address
 from .when import moment
 
 # ── limits and names ─────────────────────────────────────────────────

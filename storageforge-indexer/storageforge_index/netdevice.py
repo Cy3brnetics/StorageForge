@@ -22,7 +22,7 @@ from . import cisco, exposure, openwrt, pfsense, readings, rostranspiler, router
 from .db import Conn, loads
 from .keyinstall import HOST
 from .nettransport import DirectTransport, NetworkTransport, TelnetTransport
-from .remote import RemoteError, Transport
+from .remote import RemoteError
 
 _controller_ips = security.controller_ips
 

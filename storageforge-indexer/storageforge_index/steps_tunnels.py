@@ -29,7 +29,7 @@ import shlex
 from . import changes
 from .changes import F
 from .scriptkit import RELOAD_SYSTEMD
-from .secretstore import NAME, SECRET_DIR, secret_ok
+from .secretstore import SECRET_DIR, secret_ok
 
 SITE_ID = re.compile(r'[A-Za-z0-9_-]{4,64}')
 ENDPOINT = re.compile(r'https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?')

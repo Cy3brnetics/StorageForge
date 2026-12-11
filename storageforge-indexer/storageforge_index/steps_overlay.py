@@ -31,7 +31,7 @@ import time
 from . import changes, nebulaca, overlaykeys, steps_tunnels
 from .changes import F
 from .scriptkit import RELOAD_SYSTEMD
-from .secretstore import NAME, SECRET_DIR, secret_ok
+from .secretstore import SECRET_DIR, secret_ok
 
 HOSTNAME = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 URL = re.compile(r'https?://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?')

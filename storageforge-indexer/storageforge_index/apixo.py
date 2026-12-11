@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 
 from .apiparse import _b, _i, _list, _load, _s
 

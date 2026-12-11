@@ -16,7 +16,6 @@ import json
 import re
 import shlex
 import time
-import traceback
 from collections.abc import Iterator
 
 from . import deploy

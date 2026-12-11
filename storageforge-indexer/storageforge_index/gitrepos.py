@@ -13,7 +13,6 @@ import json
 import re
 import shlex
 import threading
-import time
 
 from . import pqpolicy
 from .db import Conn

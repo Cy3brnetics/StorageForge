@@ -20,7 +20,7 @@ import shlex
 
 from . import changes
 from .changes import CONFIRM, CONFIRM_ALL, DEVICES, F
-from .secretstore import NAME as SECRET, SECRET_DIR, secret_ok
+from .secretstore import SECRET_DIR, secret_ok
 
 MAPPER = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
 MD_NAME = re.compile(r'[A-Za-z0-9_-]{1,32}')

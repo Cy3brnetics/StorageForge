@@ -27,7 +27,6 @@ from . import access, deploy, pqpolicy
 from .alerts import get_setting, set_setting
 from .db import Conn
 from .remote import known_hosts_name
-from .scriptkit import host_name
 from .vault import AuditLog, Vault
 from .when import moment
 
