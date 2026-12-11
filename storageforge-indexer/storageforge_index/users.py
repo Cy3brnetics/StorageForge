@@ -96,6 +96,43 @@ def session_alive(conn: Conn, sid: str | None, user_id: int) -> bool:
                                           {'h': _sid_hash(sid), 'u': user_id}))
 
 
+# A bearer token for clients that hold no cookie (mcp_server.py): a web session row like any other, so it ends with "sign out everywhere",
+# a password change, a disabled account and the account's own session length, and only its hash is stored. The account's id and session
+# version travel in it, so a password change or a disabled account ends it at once, as it ends a cookie.
+BEARER = re.compile(r'sfmcp_(\d+)_(\d+)_([A-Za-z0-9_-]{43})')
+
+
+def issue_bearer(conn: Conn, user: User, client: str = 'mcp') -> str:
+    """A new session for user, as a bearer token. Shown once: only the session's hash is kept."""
+    return f'sfmcp_{user.user_id}_{user.session_version}_{start_session(conn, user.user_id, client)}'
+
+
+def bearer_user(conn: Conn, token: str | None) -> User | None:
+    """The account a bearer token signs in, or None: malformed, signed out, an old session version, a disabled account, or older than
+    the account's session length (that session is ended then)."""
+    m = BEARER.fullmatch(token or '')
+    if not m:
+        return None
+    uid, ver, sid = int(m[1]), int(m[2]), m[3]
+    created = conn.scalar('SELECT created_at FROM web_sessions WHERE sid_hash = :h AND user_id = :u', {'h': _sid_hash(sid), 'u': uid})
+    if created is None:
+        return None
+    user = load(conn, f'{uid}:{ver}')
+    if user is None:
+        return None
+    if time.time() - created > user.session_minutes * 60:
+        end_session(conn, sid)
+        return None
+    return user
+
+
+def revoke_bearer(conn: Conn, token: str | None) -> bool:
+    m = BEARER.fullmatch(token or '')
+    if not m:
+        return False
+    return bool(conn.execute('DELETE FROM web_sessions WHERE sid_hash = :h', {'h': _sid_hash(m[3])}).rowcount)
+
+
 def end_session(conn: Conn, sid: str | None) -> None:
     if sid:
         conn.execute('DELETE FROM web_sessions WHERE sid_hash = :h', {'h': _sid_hash(sid)})

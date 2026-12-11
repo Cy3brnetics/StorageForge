@@ -370,30 +370,36 @@ def _waiter(event: threading.Event, timeout: float | None = None) -> Callable:
     return wait
 
 
+def audit_key_of(db: Database):
+    """The audit MAC key a long-running process keeps (the web app, the MCP server), or None when the vault is locked: then its audit
+    entries use plain SHA-256 chaining. Only the MAC key stays in memory; the KEK is wiped right after unlock."""
+    conn = db.connect()
+    try:
+        with Vault(db, conn).unlock() as v:
+            if isinstance(v.audit_key, EnclaveMacKey):
+                return v.audit_key          # in the key enclave: there is nothing to keep here but where to ask
+            key = SecretBuffer(32)
+            key.buf[:32] = v.audit_key.view()
+            key.length = 32
+            return key
+    except VaultError as exc:
+        print(f'warning: vault locked ({exc}); API audit entries use plain SHA-256 chaining', file=sys.stderr)
+        address = os.environ.get('STORAGEFORGE_ENCLAVE') or ''
+        if address and not address.startswith('vm'):
+            return EnclaveMacKey(address)          # the key enclave has the MAC key from the moment it is unlocked, by the starter or a person
+        return None
+    finally:
+        conn.close()
+
+
 class App:
     def __init__(self, db: Database, scan_interval: int | None = None, parallel: int = 4, timers: bool = False):
         """timers: the App serve() makes, which closes the file scans a restart cut off and whose periodic loops serve() starts
         (start_loops). A test's App has them off: they outlive the test, and the nightly backup read STORAGEFORGE_BACKUP_DIR two
         minutes later, from whichever test ran then."""
         self.db, self.parallel, self.scan_db = db, parallel, db.patient()
-        self.audit_key = None
         self.progress: dict = {}          # job id → scanner.Progress, for the scans that are running now
-        conn = db.connect()
-        try:   # keep only the audit MAC key in memory; the KEK is wiped right after unlock
-            with Vault(db, conn).unlock() as v:
-                if isinstance(v.audit_key, EnclaveMacKey):
-                    self.audit_key = v.audit_key          # in the key enclave: there is nothing to keep here but where to ask
-                else:
-                    self.audit_key = SecretBuffer(32)
-                    self.audit_key.buf[:32] = v.audit_key.view()
-                    self.audit_key.length = 32
-        except VaultError as exc:
-            print(f'warning: vault locked ({exc}); API audit entries use plain SHA-256 chaining', file=sys.stderr)
-            address = os.environ.get('STORAGEFORGE_ENCLAVE') or ''
-            if address and not address.startswith('vm'):
-                self.audit_key = EnclaveMacKey(address)          # the key enclave has the MAC key from the moment it is unlocked, by the starter or a person
-        finally:
-            conn.close()
+        self.audit_key = audit_key_of(db)
         self.queue: queue.Queue[int] = queue.Queue()
         self.scan_done = threading.Event()
         self.enqueue_lock = threading.Lock()
