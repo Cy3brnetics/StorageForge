@@ -223,6 +223,9 @@ echo 'SF Files access removed'
 set -euo pipefail
 umask 022
 command -v sudo >/dev/null || {{ echo 'sudo is needed' >&2; exit 1; }}
+# hard links to another user's files are what the helper's root checks cannot see by name: the kernel must refuse to make them
+[ "$(cat /proc/sys/fs/protected_hardlinks 2>/dev/null)" = 1 ] || {{
+  echo 'fs.protected_hardlinks is not 1 here: set it (sysctl -w fs.protected_hardlinks=1, and in /etc/sysctl.d) first' >&2; exit 1; }}
 if ! id {principal} >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/storageforge-files --create-home --shell /bin/sh {principal}
   passwd -l {principal} >/dev/null
@@ -238,10 +241,12 @@ rm -f "$tmp"
 install -m 0644 -o root -g root /etc/storageforge-files/roots.new /etc/storageforge-files/roots
 rm -f /etc/storageforge-files/roots.new
 home=$(getent passwd {principal} | cut -d: -f6)
-install -d -m 0700 -o {principal} -g {principal} "$home/.ssh"
+# the key line belongs to root, so the account it lets in can never change what it lets in
+install -d -m 0755 -o root -g root "$home/.ssh"
 printf '%s\\n' {shlex.quote(akl)} > "$home/.ssh/authorized_keys"
-chown {principal}:{principal} "$home/.ssh/authorized_keys"; chmod 0600 "$home/.ssh/authorized_keys"
-printf '%s\\n' {shlex.quote(f'{principal} ALL=(root) NOPASSWD: {sshcert.HELPER}')} > /etc/sudoers.d/storageforge-files.new
+chown root:root "$home/.ssh/authorized_keys"; chmod 0644 "$home/.ssh/authorized_keys"
+# "" : the helper with no arguments and nothing else; its request comes on standard input
+printf '%s\\n' {shlex.quote(f'{principal} ALL=(root) NOPASSWD: {sshcert.HELPER} ""')} > /etc/sudoers.d/storageforge-files.new
 visudo -cf /etc/sudoers.d/storageforge-files.new >/dev/null
 install -m 0440 -o root -g root /etc/sudoers.d/storageforge-files.new /etc/sudoers.d/storageforge-files
 rm -f /etc/sudoers.d/storageforge-files.new

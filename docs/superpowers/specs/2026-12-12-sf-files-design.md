@@ -237,7 +237,7 @@ listing by name, and the view is updated in place:
 | `new` | on the host, not in the index | added, marked *new since the scan* |
 | `gone` | in the index, not on the host | kept, struck through, marked *gone since the scan* |
 | `changed` | in both, but the type, size or mtime differ | the host's values, marked *changed*, the index's in its tooltip |
-| `unchecked` | the listing was truncated before this entry, or the index's list was cut (the controller returns 300 files a folder) | as the index has it, marked *not checked* |
+| `unchecked` | the listing was truncated before this entry, or the index's list was cut (the controller returns at most 10 000 entries a folder) | as the index has it, marked *not checked* |
 
 and the folder itself gets one of:
 
@@ -378,11 +378,18 @@ per root, and `sftp`'s batch `ls` output is neither byte-exact for odd names nor
 
 ### Which identity on the host (open question 2)
 
-**Proposed default: the dedicated account `sf-files`, no password, no shell login, and one sudoers line that lets it run the helper
-as root and nothing else.** The helper reads (later writes) as root but only under the host's **roots** (one absolute path a line in
+**Proposed default: the dedicated account `sf-files`, no password, no interactive login (its shell is `/bin/sh` only because sshd
+runs the forced command through it; the certificate's and the key line's forced command, `restrict` and no pty leave nothing else),
+and one sudoers line that lets it run the helper as root with no arguments (`""`) and nothing else.** Its `.ssh/` and
+`authorized_keys` belong to root (0755, 0644), so the account cannot change what lets it in. The helper reads (later writes) as root but only under the host's **roots** (one absolute path a line in
 `/etc/storageforge-files/roots`; a host with none serves nothing), never through a symlink, never under `/proc`, `/sys`, `/dev` or
 `/run`, and never a file on its deny list: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d/*`, SSH host keys, any
-`.ssh/` folder, and the StorageForge data, vault and key folders. Reads are capped by the container and again by the helper.
+`.ssh/` folder, the StorageForge data, vault and key folders, and the usual secret stores (`/etc/ssl/private`, `/etc/pki/*/private`,
+keytabs, `/etc/wireguard`, `/etc/letsencrypt`, `/etc/openvpn`, NetworkManager's connections, IPsec secrets, `~/.gnupg`, `~/.aws`,
+`~/.kube`, `~/.docker`, `~/.netrc`, `~/.pgpass`, `~/.password-store`, gcloud, Azure and Vault tokens). A deny list is by name, and a
+hard link is another name: so the setup refuses a host where `fs.protected_hardlinks` is not 1 (users can then only link their own
+files), and the helper refuses to read a regular file with more than one link whose owner is not the owner of the root it lies under.
+Reads are capped by the container and again by the helper (the defaults below).
 Alternatives (root over SSH; one host account per Authelia user) as in the first pass, not by default.
 
 ### Paths
@@ -690,3 +697,8 @@ where staging happens (answer 11: the SF Files container), index write-back, Ope
 Recorded decision of the review of 2026-12-12 (the default it proposed): **a PDF is a download only in phase 1.** A browser's PDF
 viewer runs a PDF's own script and cannot be given a CSP sandbox without being stopped, so serving one inline from a host was a
 page outside the sandbox every other inline view is in. Our own PDF viewer comes with the editors.
+
+Size limits (defaults from the same review, configurable): a download is at most **16 GiB** (`STORAGEFORGE_FILES_DOWNLOAD_MOST`); the
+helper reads at most **16 GiB** a request (a host's own `/etc/storageforge-files/max-read`, a number of bytes, sets it lower or
+higher); the text view takes **8 MiB**; a listing **10 000** entries, 8 MiB and 15 s; a blocked open **10 s** (`OPEN_WAIT`), and a read
+that sends nothing for **60 s** is given up.

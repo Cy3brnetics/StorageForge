@@ -53,7 +53,7 @@ CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 SIGN_OUT = '/authelia/logout'
 MAX_BYTES = viewers.TEXT_MAX
 RANGE = re.compile(r'bytes=(\d{0,15})-(\d{0,15})')
-DOWNLOAD_MOST = 1 << 40
+DOWNLOAD_MOST = int(__import__('os').environ.get('STORAGEFORGE_FILES_DOWNLOAD_MOST') or 16 << 30)   # 16 GiB; the helper caps it again
 
 
 def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
@@ -267,6 +267,8 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
             raise Refused(409, 'not a regular file')
         rng = byte_range(e.size) if e.size else None
         start, end = rng if rng else (0, max(0, e.size - 1))
+        if (end - start + 1 if e.size else 0) > DOWNLOAD_MOST:
+            raise Refused(413, f'a download here is at most {DOWNLOAD_MOST} bytes (STORAGEFORGE_FILES_DOWNLOAD_MOST)')
         length = min(max(0, end - start + 1) if e.size else 0, DOWNLOAD_MOST)
         size, chunks = library.transport.read(host, path, start, length, actor=g.user['username'])
         audit_read('file.download', host, path, size, start, length)
