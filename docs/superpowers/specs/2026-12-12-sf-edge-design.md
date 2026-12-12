@@ -70,6 +70,9 @@ What Pangolin is made of, and what SF Edge puts in each place:
    remotely through the WireGuard tunnel, make it not need its own app, any WireGuard or VPN connection, and it will work as an always
    on VPN; it should function as a zero trust VPN / proxy hybrid". Then: "the phone WireGuard connection should connect through the
    proxy network to the services it accesses". Section *Remote devices*, *The path a device's request takes*.
+15. **Remote devices in v1** (later the same day): "WireGuard only first, private services only, use edge.internal". v1 has
+   WireGuard devices only (IKEv2 is post-1.0); a device reaches private services only, split tunnel, with no internet egress through
+   the exit; private names are under `edge.internal`.
 
 ## Goals
 
@@ -111,8 +114,8 @@ What Pangolin is made of, and what SF Edge puts in each place:
   `https://domain`, exit X, WAF block/detect, login authelia/none*. A resource in `detect` past its end date, an allow rule that matches everyone, or login `none`
   on a target the catalog marks `holds-credentials`, is a finding.
 
-- **Remote devices connect to an exit with the VPN they already have** (owner's answer 14): the official WireGuard app, or the VPN
-  built into iOS, Android, macOS and Windows (IKEv2), with no StorageForge app. A device can be set to always-on. What it reaches is
+- **Remote devices connect to an exit with the VPN they already have** (owner's answers 14 and 15): in v1 the official WireGuard
+  app, or any client that reads a WireGuard config, with no StorageForge app. A device can be set to always-on. What it reaches is
   decided per device and per person, deny by default, as a zero-trust proxy: it gets the resources it is allowed, never a route into
   a LAN.
 
@@ -255,7 +258,7 @@ of that host. The main controller already knows both: the Proxmox host as a scan
 workload on it. v1 covers this layout as a first-class case:
 
 - **Port forwards on the Proxmox host.** The plan adds DNAT from the host's public address to the guest for 80/tcp, 443/tcp and the
-  edge's WireGuard UDP port, plus the remote devices' WireGuard port and, when IKEv2 is on, 500/udp and 4500/udp, and nothing else, in a table of its own (`storageforge_edge_dnat`) written by `storageforge-fwrules` with
+  edge's WireGuard UDP port, plus the remote devices' WireGuard port, and nothing else, in a table of its own (`storageforge_edge_dnat`) written by `storageforge-fwrules` with
   its rollback timer, so a mistake cannot cut the Proxmox host off. The check refuses when one of those ports is already in use on
   the host itself, and it never touches 8006 (the Proxmox web UI) or 22.
 - **The guest's firewall** is the exit's firewall as above. The Proxmox firewall for the guest (`pve-firewall`), when it is on, gets
@@ -358,27 +361,23 @@ input:    80/tcp and 443/tcp from anywhere CrowdSec has not banned; the edge's W
 A phone, laptop or tablet connects to an exit as a **remote device**, with a VPN it already has, and from then on reaches what its
 rules allow, from anywhere, as if it were at home, without the services it uses being on the internet.
 
-**No app of our own.** Two protocols, both from distribution packages on the exit, chosen per device:
+**No app of our own.** v1 is WireGuard only (owner's answer 15): the official WireGuard app on iOS, Android, macOS, Windows and Linux,
+or any client that reads a WireGuard config. On the exit it is kernel WireGuard on a client interface of its own, `sfc-<8 hex>`, on
+its own port. IKEv2 through strongSwan, for the VPN built into the operating systems with no app at all, is post-1.0.
 
-| Protocol | Client | On the exit |
-| :--- | :--- | :--- |
-| WireGuard (default) | The official WireGuard app (iOS, Android, macOS, Windows, Linux), or any client that reads a WireGuard config | Kernel WireGuard, a client interface of its own, `sfc-<8 hex>`, on its own port |
-| IKEv2 (optional) | The VPN built into iOS, macOS, Android 11+ and Windows, with no app at all | strongSwan from the distribution (`charon-systemd`), certificate or EAP login |
-
-Adding a device gives, once: a QR code and a `.conf` file for WireGuard, or a `.mobileconfig` (Apple), an Android profile or a
-PowerShell line (Windows) for IKEv2. The page then forgets the private part.
+Adding a device gives, once: a QR code and a `.conf` file. The page then forgets the private part.
 
 **Keys.** The WireGuard key is best made on the device itself: the operator pastes the device's public key, and no private key ever
 leaves the phone. *Make it for me* is offered for convenience: the edge controller makes the key, shows the QR code once and keeps only
 the public half; that device is listed in the crypto inventory as an exception ("private key passed through the edge controller").
 Every device also gets a preshared key, made and kept as `sfedge`'s are, for post-quantum protection of the tunnel (the PQ
-directive). IKEv2 offers ML-KEM in the key exchange (RFC 9370) first where strongSwan 6 and the client support it, and records the
-classical fallback per device as an exception.
+directive).
 
-**Always on.** The configs are written for it: `PersistentKeepalive = 25`, the exit's address as the DNS server, and either a full
-tunnel (`0.0.0.0/0, ::/0`) or a split tunnel (only the exit's private resource range and DNS), chosen per device. The page shows how to
-switch on each platform's always-on: Android's *Always-on VPN* and *Block connections without VPN*, the WireGuard app's *On-demand*
-rules on iOS and macOS, and `OnDemandEnabled` in the Apple profile for IKEv2.
+**Always on.** The configs are written for it: `PersistentKeepalive = 25`, the exit's address as the DNS server for `edge.internal`,
+and a split tunnel: `AllowedIPs` is only the exit's private service range, so the device's other traffic goes out as usual and the
+tunnel can stay up all the time at little cost (owner's answer 15: private services only, no internet egress through the exit). The
+page shows how to switch on each platform's always-on: Android's *Always-on VPN*, and the WireGuard app's *On-demand* rules on iOS and
+macOS.
 
 **The path a device's request takes** (owner's answer 14). A device's connection goes through the proxy network to every service
 it reaches, the same path a public visitor's request takes after the exit, never a shortcut around it:
@@ -401,29 +400,26 @@ phone ──WireGuard (sfc-*)──► exit: nginx (access rules, WAF, login) �
 **Zero trust, a VPN and a proxy at once.** A device is an identity, and every request it makes is checked like a visitor's, with
 more to go on:
 
-- **The device's traffic is never routed into a site** (it is proxied there, above). On the exit, `sfc-*` reaches only the exit's own proxy addresses (and the
-  internet, if the device is full-tunnel and its rules allow egress), never `sfe-*`, `sfnet` or a LAN. The exit's firewall drops and
+- **The device's traffic is never routed into a site** (it is proxied there, above). On the exit, `sfc-*` reaches only the exit's own proxy addresses for
+  private services and its DNS, never the internet, `sfe-*`, `sfnet` or a LAN. The exit's firewall drops and
   logs the rest, deny by default as everywhere else.
 - **Private resources.** A resource gets an audience: `public` (as now), `private` (only remote devices, never on the internet), or
   `both`. A private resource is served by the same nginx, WAF, `upstream` and site connector as a public one, on the exit's address
-  inside the client network, with a name the exit's DNS answers only to devices (`*.edge.internal` by default, or the operator's own
-  zone). So a phone reaches `nextcloud.edge.internal` at full speed with the WAF in front, and the internet sees nothing.
+  inside the client network, with a name under `edge.internal` that the exit's DNS answers only to devices (owner's answer 15). So a phone reaches `nextcloud.edge.internal` at full speed with the WAF in front, and the internet sees nothing.
 - **Rules know the device and the person.** Access rules gain two matches: `device` (one device, or a device group) and `user`
   (through Authelia, when the resource asks for a login). A rule can say "Alex's phone and laptop may reach Home Assistant and
   Nextcloud, nothing else", and a lost phone is one click away from reaching nothing.
 - **TCP and UDP too.** Private TCP and UDP resources (SSH, a game server, SMB to one share) go through nginx `stream` per device
   address, so even non-HTTP services are reached through the proxy, never by routing.
-- **Internet egress** through the exit (full tunnel) is off per device by default, and when on, goes out through the exit's address
-  with CrowdSec and a DNS filter list optional.
+- **No internet egress** through the exit (owner's answer 15). A device's tunnel carries only its traffic to private services and
+  their names; it is not a privacy VPN. Full-tunnel egress is post-1.0.
 
-**Revoking.** Removing a device, or disabling it, takes its peer off the exit at the next bundle (seconds), and its IKEv2 certificate
-onto the exit's revocation list. Devices not seen for 90 days are flagged.
+**Revoking.** Removing a device, or disabling it, takes its peer off the exit at the next bundle (seconds). Devices not seen for 90 days are flagged.
 
 **Seen and logged.** Each device's handshakes, bytes and the resources it reached are logged like visitors' (section *Logging and
 monitoring*), shown on the device's page and in the Visitors tab with the device's name instead of an address.
 
-**Behind a Proxmox host's one address** (answer 11): the client WireGuard port, and 500/udp and 4500/udp when IKEv2 is on, are
-forwarded too, and listed in the wizard before anything is applied.
+**Behind a Proxmox host's one address** (answer 11): the devices' WireGuard port is forwarded too, and listed in the wizard before anything is applied.
 
 ### Access rules (deny by default)
 
@@ -577,7 +573,7 @@ edge_sites(name PK, host UNIQUE, state, image, allowed_targets_json, created_at,
 access_lists(name PK, entries_json, updated_at, updated_by)                -- on main: shared by sfnet and edge rules
 access_rules(scope, position, match_json, action, comment, PRIMARY KEY (scope, position))   -- on main: scope is 'sfnet' or
                                                                            -- 'edge:<resource>'; no row matching means deny
-edge_devices(name PK, owner, kind wireguard|ikev2, wg_public, key_made_here, tunnel full|split, egress, groups_json, state,
+edge_devices(name PK, owner, wg_public, key_made_here, groups_json, state,
              last_handshake, created_at, created_by)            -- remote devices; never a private key
 edge_visitors(resource, address, country, asn, asn_name, first_seen, last_seen, requests, waf_matches, blocked, bytes_in,
               bytes_out, PRIMARY KEY (resource, address))      -- counted from the exits' access logs, pruned at the retention
@@ -635,9 +631,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
 6. Login: Authelia via `auth_request`, its portal published as a resource on the same exit.
 6a. Remote devices: the `sfc-*` client network, device keys (pasted, or made once), QR and config downloads, private resources and
-   the exit's DNS for them, `device` and `user` rule matches, then IKEv2 through strongSwan. Tests: a device's traffic cannot reach
+   the exit's DNS for them, `device` and `user` rule matches; WireGuard only (answer 15). Tests: a device's traffic cannot reach
    `sfe-*`, `sfnet` or a site LAN in nft's check mode; a private resource is not served on the public address; a revoked device's
-   peer is gone from the next bundle; no private key is stored for a device made with *make it for me*.
+   peer is gone from the next bundle; a device's traffic to the internet through the exit is dropped; no private key is stored for a device made with *make it for me*.
 7. The deploy wizard and the main controller's connection to the edge controller: placement, exits, sites, enrolment, the Edge page
    inside its UI, and the nightly copy of the edge controller's backup. Tests: a host that is not a candidate cannot be picked as an
    exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
@@ -662,10 +658,8 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
 
 7. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
-8. **Remote devices.** Should IKEv2 (no app at all) be in v1, or WireGuard only first? Should full-tunnel internet egress through
-   the exit be offered, or private resources only? And the default private DNS zone: `edge.internal`, or your own domain?
 
 ## Post-1.0
 
-Single sign-on between the main controller and the edge controller; DNS failover through a DNS provider connection (the standby itself is in v1); DNS-01 and wildcard certificates; several active exits; Authentik,
+IKEv2 devices through strongSwan (no app at all); full-tunnel internet egress for devices; a private zone other than `edge.internal`; single sign-on between the main controller and the edge controller; DNS failover through a DNS provider connection (the standby itself is in v1); DNS-01 and wildcard certificates; several active exits; Authentik,
 Keycloak or Pomerium as the login; the WAF's rule updates as a scheduled plan.
