@@ -277,6 +277,36 @@ drop_fences_if_empty() {
   return 1
 }
 
+# ── the StorageForge network: default deny on its interface (accessrules.py) ──
+# One table, written whole by the controller for this member and replaced in one go, so nothing on the interface is open in between.
+# sfnet-set keeps the file it replaces under the stamp the plan gives, and sfnet-back puts that back (or takes the table away when
+# there was none): the rollback timer runs it, so a set always comes with an arm before it (steps_sfnetrules.py).
+SFNET=storageforge_sfnet
+sfnet_load() { # file [check]: the table in it replaces the one loaded, in one transaction; with check, nft only reads it
+  local c=(-f -); [[ ${2:-} == check ]] && c=(-c -f -)
+  { echo "table inet $SFNET {}"; echo "delete table inet $SFNET"; cat "$1"; } | nft "${c[@]}"
+}
+sfnet_set() { # file stamp
+  [[ -r $1 ]] || { echo "no such file: $1" >&2; return 1; }
+  mkdir -p "$DIR"
+  sfnet_load "$1" check || { echo "nft refused the storage network rules: nothing changed" >&2; return 1; }
+  if [[ -r $DIR/sfnet.nft ]]; then cp -f "$DIR/sfnet.nft" "$DIR/sfnet.nft.before-$2"; else : >"$DIR/sfnet.nft.before-$2"; fi
+  cp -f "$1" "$DIR/sfnet.nft.new" && mv -f "$DIR/sfnet.nft.new" "$DIR/sfnet.nft"
+  sfnet_load "$DIR/sfnet.nft"
+}
+sfnet_back() { # stamp: what was there before that set, or nothing when there was nothing
+  local f=$DIR/sfnet.nft.before-$1
+  [[ -e $f ]] || { echo "nothing kept under $1" >&2; return 1; }
+  if [[ -s $f ]]; then mv -f "$f" "$DIR/sfnet.nft"; sfnet_load "$DIR/sfnet.nft"
+  else rm -f "$f" "$DIR/sfnet.nft"; nft delete table inet "$SFNET" 2>/dev/null || true; fi
+}
+sfnet_del() { # stamp: take the table away, keeping it for sfnet-back
+  [[ -r $DIR/sfnet.nft ]] && mv -f "$DIR/sfnet.nft" "$DIR/sfnet.nft.before-$1"
+  nft delete table inet "$SFNET" 2>/dev/null || true
+}
+sfnet_same() { [[ -r $DIR/sfnet.nft ]] && cmp -s "$1" "$DIR/sfnet.nft" && nft list table inet "$SFNET" >/dev/null 2>&1; }
+sfnet_has() { [[ -r $DIR/sfnet.nft ]] || nft list table inet "$SFNET" >/dev/null 2>&1; }
+
 # ── the rollback timer ──────────────────────────────────────────────
 arm() { # minutes: undoes what is in the journal, unless `confirm` stops it first
   # a timer a failed run left behind still counts: the marker lets the plan confirm it once this run succeeds
@@ -303,15 +333,23 @@ case $cmd in
     for f in "$DIR"/rules/*; do [[ -e $f ]] || continue; read -r -a a <"$f"; ensure "${a[@]}"; done
     load_fences
     # NAT rules, address lists and drops by address list (steps_network.py) come back from their own files too
-    if [[ -x /usr/local/sbin/storageforge-netrules ]]; then /usr/local/sbin/storageforge-netrules load; fi ;;
+    if [[ -x /usr/local/sbin/storageforge-netrules ]]; then /usr/local/sbin/storageforge-netrules load; fi
+    # and the default deny of the StorageForge network, which the interface comes up into
+    if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi ;;
   fence-has) [[ -r $DIR/fences/$1 ]] && [[ $(cat "$DIR/fences/$1") == "$1 $2 $3 $4" ]] && nft list table inet "$SHARES" >/dev/null 2>&1 ;;
   fence-set) mkdir -p "$DIR/fences"; printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >"$DIR/fences/$1"; write_fences ;;
   fence-del) rm -f "$DIR/fences/$1"; drop_fences_if_empty || write_fences ;;
+  sfnet-has) sfnet_has ;;
+  sfnet-same) sfnet_same "$@" ;;
+  sfnet-check) sfnet_load "$1" check ;;
+  sfnet-set) sfnet_set "$@" ;;
+  sfnet-back) sfnet_back "$@" ;;
+  sfnet-del) sfnet_del "$@" ;;
   arm) arm "$@" ;;
   note) note "$@" ;;
   confirm) confirm ;;
   revert) revert ;;
-  *) echo "usage: storageforge-fwrules backend|has|ensure|remove|fence-has|fence-set|fence-del|arm|note|confirm|revert" >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules backend|has|ensure|remove|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|arm|note|confirm|revert" >&2; exit 2 ;;
 esac
 """
 

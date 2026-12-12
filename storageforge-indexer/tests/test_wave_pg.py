@@ -290,7 +290,7 @@ class ComposeOverlay(unittest.TestCase):
         text = (ROOT / 'Dockerfile').read_text()
         runtime = text[text.index('AS runtime'):]
         self.assertIn('ARG EXTRAS=""', runtime)
-        self.assertRegex(runtime, r'if \[ "\$EXTRAS" = postgres \]; then\s*\\\s*apk add --no-cache postgresql-\d+-client')
+        self.assertRegex(runtime, r'if \[ "\$EXTRAS" = postgres \](?: \|\| \[ "\$EXTRAS" = postgres-mcp \])?; then\s*\\\s*apk add --no-cache postgresql-\d+-client')
 
 
 class RetireLeftovers(unittest.TestCase):

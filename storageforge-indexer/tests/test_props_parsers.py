@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from props import HAVE, given, settings, st, scaled
-from storageforge_index import (apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pqsign, pvenode,
+from storageforge_index import (accessrules, apidockhand, backadopt, backfind, backuptools, apikomodo, apipangolin, apipbs, apipdm, apiportainer, apipve, apireadback, apitruenas, apixo, authkeys, cisco, clamav, firewall, gitrepos, health, hostconfig, hostlogs, inframeasure, netconfig, netconsole, netfacts, netscan, openwrt, payloads, pqpolicy, pqsign, pvenode,
                                 pfsense, pkglist, preflight, pstore, remote, routeros, secplus, security, sfnetwork, snapfind, snapjobs, snmp, steps_services, steps_workloads, updates)
 
 FIX = Path(__file__).parent / 'fixtures'
@@ -69,7 +69,7 @@ def mutated(draw, text: str):
 
 # parser: what it may do with text it can't read. 'reads' never raises; 'refuses' may raise ValueError and nothing else.
 READS = {
-    'sfnetwork.parse_nat_probe': sfnetwork.parse_nat_probe,
+    'sfnetwork.parse_nat_probe': sfnetwork.parse_nat_probe, 'accessrules.parse_drop': accessrules.parse_drop,
     'hostlogs.parse': hostlogs.parse, 'pstore.parse': pstore.parse, 'netconsole.parse_packet': lambda t: netconsole.parse_packet(t.encode('utf-8', 'surrogatepass')), 'updates.parse': updates.parse, 'health.parse_report': health.parse_report, 'health.parse_snapshots': health.parse_snapshots,
     'snapfind.parse': snapfind.parse, 'backfind.parse': backfind.parse, 'snapjobs.parse_entries': snapjobs.parse_entries, 'steps_services.parse': steps_services.parse, 'netfacts.parse_listeners': netfacts.parse_listeners,
     'netconfig.parse_netplan': netconfig.parse_netplan, 'netconfig.parse_networkd': netconfig.parse_networkd, 'netconfig.parse_nm': netconfig.parse_nm, 'netconfig.parse_ifupdown': netconfig.parse_ifupdown,

@@ -132,6 +132,9 @@ MEDIUM = {
     'test_agent.LxcOnly',
     'test_agent_tunnel.EgressRule',  # nft loading the agent's egress rule in a network namespace of its own
     'test_agent_tunnel.RealAgent',   # the real agent over TCP to a receiver in Python
+    'test_accessrules.NftCheck',     # nft reading the StorageForge network tables in check mode, and loading one, in a network namespace of its own
+    'test_accessrules.StepOnAHost',  # bash running the sfnet-rules step and storageforge-fwrules against a stand-in nft
+    'test_accessrules.Page',            # node running sfnetrulesview.js against the real routes, as test_wave_sfnetproof.OldLinkPage
     'test_agent_receiver.Identity',  # the receiver on a port of its own, with agents played over real Noise sessions
     'test_agent_receiver.Counted',
     'test_agent_receiver.Quotas',
