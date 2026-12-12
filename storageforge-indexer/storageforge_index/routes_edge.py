@@ -38,10 +38,10 @@ def register(web, ctx):
         try:
             if not body.get('remove'):
                 edgeconnection.ensure_key(db, c)
-            made = edgedeploy.stage(c, body.get('answers') or {}, actor(), remove=bool(body.get('remove')))
+            made = edgedeploy.stage(c, body.get('answers') or {}, actor(), remove=bool(body.get('remove')), db=db)
         except (edgedeploy.DeployError, edgeconnection.EdgeConnError) as exc:
             return failed(exc)
-        core.audit(c, actor(), 'edge.plan', 'ok', str(made['plan_id']), {k: made[k] for k in ('stage', 'tasks', 'followup_id')})
+        core.audit(c, actor(), 'edge.plan', 'ok', str(made['plan_id']), {k: made[k] for k in ('stage', 'tasks', 'followup_id', 'plans')})
         return jsonify(made)
 
     @web.post('/api/edge/adopt')

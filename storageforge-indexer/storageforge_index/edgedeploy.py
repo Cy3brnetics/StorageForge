@@ -23,6 +23,13 @@ the edge controller's own host is set up in the second, small plan (followup), a
 which is after that host's script has run. A certificate and the resource check need the resource to be there, which is after the
 exits' own runs: they are in the followup too.
 
+The edge controller's page is published on its host's LAN address, or 127.0.0.1 when it has none (default_bind), never on every
+address or a public one unless the answers say public_ok (then a warning and a standing finding, edge-mgmt-public). This controller
+reaches it there when its host (main_host) shares that network (direct); otherwise over the edge network, as a WireGuard device of
+the exit on the edge controller's host (edge: steps_edgectl's edge-admin-device and edge-admin-link). As a plan's script is written
+once, when it is applied, that takes plans of their own before the rest: the edge controller with its exit and the device, then the
+tunnel on this controller's host (which needs what the device step read back), then the other nodes (plans, in order).
+
 An exit in a new Proxmox VE guest is planned in two goes: the first plan makes the guest (pct or qm, Debian 13); once it is added
 and scanned, the wizard runs again and picks it. Nothing is installed before a plan is applied, and each plan is checked against the
 index like any other.
@@ -41,13 +48,15 @@ DEPLOY_KEY = 'edge.deploy'
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 DOMAIN = re.compile(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 PLACEMENTS = {
-    'exit': 'On an exit (the default): the management survives the loss of every site. Its page is published on the exit\'s address '
-            'for you, behind the sign-in service; its nodes reach it over the edge network only.',
-    'site': 'On a site host: the management stays inside the network it serves. It calls out to the exits over the edge network, so '
-            'nothing has to be published or forwarded to it, even behind NAT.',
-    'beside': 'Beside this controller: one place to manage everything, and both are lost together with that machine. It calls out to '
-              'the exits too: nothing has to be forwarded to it.',
+    'exit': 'On an exit (the default): the management survives the loss of every site. Its page is not on the internet: it is published '
+            'on the host\'s LAN address when it has one, else on 127.0.0.1 there, and reached from a device of the exit '
+            '(edge-admin.edge.internal) and by this controller over the edge network. Its nodes reach it over the edge network only.',
+    'site': 'On a site host: the management stays inside the network it serves, its page on the host\'s LAN address. It calls out to '
+            'the exits over the edge network, so nothing has to be published or forwarded to it, even behind NAT.',
+    'beside': 'Beside this controller: one place to manage everything, and both are lost together with that machine. Its page is on '
+              'the host\'s LAN address; it calls out to the exits too: nothing has to be forwarded to it.',
 }
+ADMIN_PATHS = ('auto', 'direct', 'edge')
 PORT_RANGE = (50000, 59999)
 ROLLBACK = '10'
 TEMPLATE_CT = 'debian-13-standard_13.1-2_amd64.tar.zst'
@@ -68,7 +77,7 @@ def _host_names(conn) -> list[str]:
     return [r[0] for r in conn.all('SELECT hostname FROM hosts ORDER BY hostname')]
 
 
-def _globals(net: dict | None) -> list[str]:
+def _globals(net: dict | None, versions=(4,)) -> list[str]:
     from .exposure import _iface_class
     out = []
     for i in (net or {}).get('interfaces') or []:
@@ -79,7 +88,7 @@ def _globals(net: dict | None) -> list[str]:
                 ip = ipaddress.ip_address(a.get('ip'))
             except (ValueError, TypeError):
                 continue
-            if ip.is_global and ip.version == 4:
+            if ip.is_global and ip.version in versions:
                 out.append(str(ip))
     return out
 
@@ -97,6 +106,28 @@ def _privates(net: dict | None) -> list[str]:
             if ip.version == 4 and ip.is_private and not ip.is_loopback and not ip.is_link_local:
                 out.append(str(ip))
     return out
+
+
+def _private_nets(net: dict | None) -> list[str]:
+    """The host's private networks as address/prefix (interface addresses), for what the page's port stays open to."""
+    out = []
+    for i in (net or {}).get('interfaces') or []:
+        if i.get('kind') in ('veth', 'dummy', 'loopback', 'wireguard') or (i.get('name') or '').startswith(('docker', 'br-', 'podman', 'lo')):
+            continue
+        for a in i.get('addresses') or []:
+            try:
+                ip = ipaddress.ip_interface(f'{a.get("ip")}/{int(a.get("prefix") or (32 if ":" not in str(a.get("ip")) else 128))}')
+            except (ValueError, TypeError):
+                continue
+            if ip.is_private and not ip.is_loopback and not ip.is_link_local:
+                out.append(str(ip))
+    return out
+
+
+def default_bind(f: dict) -> str:
+    """Where the edge controller's page is published when nobody says: the host's LAN address, else 127.0.0.1. Never every address
+    or a public one."""
+    return (f.get('private') or ['127.0.0.1'])[0]
 
 
 def _busy(net: dict | None, proto: str, port: int) -> str | None:
@@ -119,6 +150,7 @@ def facts(conn, host: str, wg_port: int | None = None) -> dict:
     return {'host': host, 'node': node_name(host), 'os': pf.get('os') or '', 'supported': any(w in os_name for w in SUPPORTED),
             'scanned': bool(pf.get('os')) or tb.get('scanned', False), 'docker': tb.get('docker', False), 'podman': tb.get('podman', False),
             'pm': tb.get('pm'), 'platform': pf.get('platform') or '', 'public': _globals(net), 'private': _privates(net),
+            'public6': _globals(net, versions=(6,)), 'networks': _private_nets(net),
             'busy': {f'{proto}/{p}': _busy(net, proto, p) for proto, p in (('tcp', 80), ('tcp', 443), ('tcp', 8470)) + ((('udp', wg_port),) if wg_port else ())
                      if _busy(net, proto, p)},
             'proxmox': pvenode.is_proxmox_host(conn, host, m), 'guests': guests, 'network_read': net is not None}
@@ -180,7 +212,8 @@ def candidates(conn) -> dict:
         swhy = _site_reasons(f)
         sites.append({'host': h, 'node': f['node'], 'ok': not swhy, 'why': swhy, 'needs_docker': not f['docker'], 'docker': f['docker'],
                       'private': f['private']})
-        ctl.append({'host': h, 'node': f['node'], 'ok': not swhy, 'why': swhy, 'public': f['public'], 'private': f['private']})
+        ctl.append({'host': h, 'node': f['node'], 'ok': not swhy, 'why': swhy, 'public': f['public'], 'private': f['private'],
+                    'bind': default_bind(f)})
         if f['proxmox'] and f['public']:
             pves.append({'host': h, 'public': f['public'], 'guests': f['guests']})
     return {'wg_port': port, 'exits': exits, 'sites': sites, 'controller': ctl, 'proxmox': pves, 'placements': PLACEMENTS,
@@ -226,13 +259,73 @@ def _check_controller(conn, c: dict) -> dict:
     if row.get('host') and row['host'] != ctl_host:
         raise DeployError(f'the edge controller runs on {row["host"]}: to move it, restore its backup on {ctl_host} first (the edge\'s documentation, '
                           '"Moving the edge controller"), then adopt it there and run this wizard again')
-    bind = str(c.get('bind') or '0.0.0.0')
+    f = facts(conn, ctl_host)
+    bind = str(c.get('bind') or '').strip() or default_bind(f)
     try:
-        ipaddress.ip_address(bind)
+        bind = str(ipaddress.ip_address(bind))
     except ValueError:
         raise DeployError('the address it is published on is an IP address') from None
+    public_ok = bool(c.get('public_ok'))
+    from .steps_edgectl import public_ways
+    why = public_ways(conn, ctl_host, bind)
+    if why and not public_ok:
+        raise DeployError(f'the edge controller\'s page would be on the internet: {why}. Leave the address empty for its LAN address (or '
+                          '127.0.0.1 when it has none, reached from a device of an exit), or say that you want your management page on the internet')
+    main = _need_host(conn, c.get('main_host'), 'this controller\'s host') if c.get('main_host') else None
+    admin = c.get('admin') or 'auto'
+    if admin not in ADMIN_PATHS:
+        raise DeployError(f'how this controller reaches it is one of {", ".join(ADMIN_PATHS)}')
     return {'host': ctl_host, 'domain': domain, 'port': cport, 'bind': bind, 'url': f'https://{domain}' + ('' if cport == 443 else f':{cport}'),
-            'adopted': False}
+            'adopted': False, 'public_ok': public_ok, 'exposed': why, 'main_host': main, 'admin': admin, 'admin_url': None, 'guard': ''}
+
+
+def _url(addr: str, port: int) -> str:
+    return f'https://{f"[{addr}]" if ":" in addr else addr}' + ('' if port == 443 else f':{port}')
+
+
+def _admin_path(conn, ctl: dict, local_exits: list[dict], wg: int) -> None:
+    """How this controller reaches the edge controller, into ctl: at an address of its host (direct: the LAN address it is published on,
+    which this controller's host shares a network with, or the public one a person chose), else over the edge network, as a device of
+    the exit on that host (edge). And the guard of the page's port when an exit runs there too."""
+    f = facts(conn, ctl['host'])
+    ip = ipaddress.ip_address(ctl['bind'])
+    if ip.is_unspecified:
+        reach = list(f['private']) + (list(f['public']) if ctl['public_ok'] else [])
+    elif ip.is_loopback:
+        reach = []
+    else:
+        reach = [ctl['bind']]
+    if ctl['main_host'] and ctl['main_host'] != ctl['host'] and reach:
+        from . import netfacts
+        mine = [ipaddress.ip_interface(n).network for n in _private_nets(netfacts.reading(conn, ctl['main_host']))]
+        reach = [r for r in reach if ipaddress.ip_address(r).is_global or any(ipaddress.ip_address(r) in n for n in mine)]
+    want = ctl['admin']
+    if want == 'direct' or (want == 'auto' and reach):
+        if not reach:
+            raise DeployError(f'this controller has no address to reach the edge controller at: it is published on {ctl["bind"]} on {ctl["host"]}. '
+                              'Publish it on an address this controller reaches, or let this controller reach it over the edge network')
+        ctl.update(admin='direct', admin_url=_url(reach[0], ctl['port']))
+    else:
+        if not local_exits:
+            raise DeployError(f'this controller cannot reach the edge controller at {ctl["bind"]} on {ctl["host"]}, and no exit runs there to reach '
+                              'it through: put an exit on that host, or publish the page on an address this controller reaches (its LAN address)')
+        if not ctl['main_host']:
+            raise DeployError('say which host this controller runs on: it reaches the edge controller over the edge network, and its tunnel is '
+                              'set up on that host')
+        if ctl['main_host'] == ctl['host']:
+            raise DeployError('this controller runs on the edge controller\'s host: publish the page on that host\'s LAN address')
+        ex = local_exits[0]
+        if not ex.get('devices_port'):
+            ex['devices_port'] = wg + 1
+        ctl.update(admin='edge', admin_via=ex['name'])
+    if local_exits and not (ctl['exposed'] and ctl['public_ok']):
+        from storageforge_edge.composefiles import ui_guard_nets
+        nets = ui_guard_nets(ctl['bind'], f['networks'])
+        if ctl['main_host'] == ctl['host']:
+            nets.append('172.16.0.0/12')          # this controller's own container, on a Docker network of that host
+        elif ctl['admin'] == 'direct' and ctl['main_host']:
+            nets += [n for n in facts(conn, ctl['main_host'])['private'][:1] if not any(ipaddress.ip_address(n) in ipaddress.ip_network(x) for x in nets)]
+        ctl['guard'] = ' '.join(nets)
 
 
 def check(conn, a: dict) -> dict:
@@ -330,6 +423,8 @@ def check(conn, a: dict) -> dict:
         r = {'name': rname, 'domain': rdomain, 'exit': rexit, 'standby': standby, 'site': rsite, 'address': r.get('address') if rsite else None,
              'port': int(r.get('port')) if rsite else None, 'rule': rule, 'sources': ' '.join(r.get('sources') or []) if isinstance(r.get('sources'), list) else str(r.get('sources') or ''),
              'protocol': r.get('protocol') if r.get('protocol') in ('http', 'https') else 'https'}
+    if not ctl['adopted'] and not any('new' in e for e in exits):          # a new guest first: the way in is planned with it
+        _admin_path(conn, ctl, [e for e in real if e['host'] == ctl['host']], port)
     return {'placement': placement, 'controller': ctl, 'wg_port': port, 'exits': exits, 'sites': sites, 'resource': r}
 
 
@@ -359,7 +454,7 @@ def plan_tasks(conn, answers: dict) -> dict:
                 tasks.append(_task('pve-vm', e['pve'], vmid=n.get('vmid') or '', name=n['hostname'], source='image', iso='', image='debian13',
                                    storage=n.get('storage') or 'local-lvm', disk_gb='16', cores='2', memory_mb='2048', bridge=n.get('bridge') or 'vmbr0',
                                    ostype='l26', user='debian', ssh_key=n.get('ssh_key') or '', onboot=True, start=True))
-        return {'stage': 'guests', 'tasks': tasks, 'followup': [], 'answers': a,
+        return {'stage': 'guests', 'tasks': tasks, 'followup': [], 'plans': [('Edge: new guest', tasks)], 'answers': a,
                 'notes': ['First the new guest: apply this plan, add the guest as a host and scan it, then run the wizard again and pick it as the exit '
                           '(behind its Proxmox VE host). An LXC container that runs Docker is made privileged here, as Docker inside an '
                           'unprivileged container needs nesting the pct step does not set: prefer a VM when that matters.']}
@@ -399,10 +494,19 @@ def plan_tasks(conn, answers: dict) -> dict:
     tasks = []
     if not ctl['adopted'] and not facts(conn, ctl['host'])['docker']:
         tasks.append(_docker(ctl['host']))
+    edge_way = not ctl['adopted'] and ctl.get('admin') == 'edge'
     if not ctl['adopted']:
-        tasks.append(_task('edge-controller', ctl['host'], domain=ctl['domain'], bind=ctl['bind'], port=str(ctl['port']), url=url, wg_port=str(wg),
-                           nodes=' '.join(local_word(n) for n in local), state='present'))
+        tasks.append(_task('edge-controller', ctl['host'], domain=ctl['domain'], bind=ctl['bind'], port=str(ctl['port']),
+                           url=ctl.get('admin_url') or url, wg_port=str(wg), nodes=' '.join(local_word(n) for n in local), state='present',
+                           public_ok=bool(ctl.get('public_ok')), guard=ctl.get('guard') or '', admin=ctl.get('admin') or 'direct'))
         tasks += [node_task(n) for n in local]
+    first = []
+    if edge_way:
+        wgset = alerts.get_setting(conn, edgeconnection.WG_SETTING)
+        public = wgset.get('public') if isinstance(wgset, dict) and (wgset.get('main_host'), wgset.get('ctl_host')) == (ctl['main_host'], ctl['host']) else ''
+        tasks.append(_task('edge-admin-device', ctl['host'], client=edgeconnection.CLIENT, exit=ctl['admin_via'], public=public or '',
+                           secret=edgeconnection.WG_PSK_SECRET, wait='300'))
+        first, tasks = tasks, []
     seen = set()
     o_exits, o_sites = [n for n in others if n['kind'] == 'exit'], [n for n in others if n['kind'] == 'site']
     tasks += [enrol_task(n) for n in o_exits]
@@ -436,20 +540,40 @@ def plan_tasks(conn, answers: dict) -> dict:
             if e['name'] in (r.get('exit'), r.get('standby')):
                 followup.append(_task('edge-cert', e['host'], domain=r['domain']))
                 followup.append(_task('edge-route', e['host'], name=r['name']))
+    plans = []
+    if edge_way:
+        plans += [('Edge: set up the edge controller', first),
+                  ('Edge: this controller\'s tunnel to it', [_task('edge-admin-link', ctl['main_host'], state='present', key=edgeconnection.WG_KEY_SECRET,
+                                                                     secret=edgeconnection.WG_PSK_SECRET)])]
+    plans += [('Edge: set up', tasks), ('Edge: the rest, once the exits have joined', followup)]
+    plans = [(n, ts) for n, ts in plans if ts]
     notes = [PLACEMENTS[a['placement']]]
     if ctl['adopted']:
         notes.append(f'The edge controller at {url} was installed by hand and adopted: this plan adds and removes nodes, and leaves its own '
                      'container as it is.')
-    elif ctl['bind'] in ('0.0.0.0', '::'):
-        notes.append(f'The edge controller\'s page is published on every address of {ctl["host"]}, port {ctl["port"]}, for you; its nodes never '
-                     'use it: they enrol and pull over the edge network, which the controller\'s link joins by calling out to each exit.')
+    elif ctl.get('exposed'):
+        notes.append(f'The edge controller\'s page is on the internet, as you chose ({ctl["exposed"]}): it is behind the sign-in service, and '
+                     'a warning (edge-mgmt-public) stays here and on the edge controller while it is.')
+    else:
+        notes.append(f'The edge controller\'s page is published on {ctl["bind"]}, port {ctl["port"]}, of {ctl["host"]} only: not on the '
+                     'internet. People reach it from that network, or from a device of an exit as edge-admin.edge.internal once the page is '
+                     'turned on for devices there.')
+    if edge_way:
+        notes.append(f'This controller reaches the edge controller over the edge network: its host ({ctl["main_host"]}) becomes a device of exit '
+                     f'{ctl["admin_via"]} (udp {next(e["devices_port"] for e in local)} there). Apply the plans in order: the edge controller first, '
+                     'then the tunnel on this controller\'s host, then the rest.')
+    elif not ctl['adopted']:
+        notes.append(f'This controller reaches the edge controller at {ctl["admin_url"]}.')
+    if ctl.get('guard'):
+        notes.append(f'An exit runs on {ctl["host"]} too: its tcp {ctl["port"]} is refused there to everything but {ctl["guard"]}, the edge '
+                     'network and the remote devices.')
     if not ctl['adopted']:
         notes.append('Nothing is forwarded to the edge controller, wherever it runs: it calls out to each exit. Each exit\'s WireGuard port has to '
                      'reach the exit from the controller\'s host, as from the sites.')
     if late:
         notes.append(f'Site {", ".join(n["name"] for n in late)} runs on the edge controller\'s host: it is set up by the second plan, once an exit '
                      'has joined (a site enrols through one).')
-    return {'stage': 'deploy', 'tasks': tasks, 'followup': followup, 'answers': a, 'notes': notes}
+    return {'stage': 'deploy', 'tasks': first + tasks, 'followup': followup, 'plans': plans, 'answers': a, 'notes': notes}
 
 
 def removal_tasks(conn) -> list[dict]:
@@ -489,6 +613,8 @@ def removal_tasks(conn) -> list[dict]:
     ctl_host = (a.get('controller') or {}).get('host') or row.get('host')
     if ctl_host and row.get('how') != 'adopted':          # an adopted install's container is whoever installed it's to remove
         c = a.get('controller') or {}
+        if c.get('admin') == 'edge' and c.get('main_host'):
+            tasks.append(_task('edge-admin-link', c['main_host'], state='absent', key=edgeconnection.WG_KEY_SECRET, secret=edgeconnection.WG_PSK_SECRET))
         tasks.append(_task('edge-controller', ctl_host, domain=c.get('domain') or 'edge.invalid', bind=c.get('bind') or '127.0.0.1',
                            port=str(c.get('port') or 8470), url=url, wg_port='', nodes='', state='absent'))
     if row:
@@ -496,20 +622,31 @@ def removal_tasks(conn) -> list[dict]:
     return tasks
 
 
-def stage(conn, answers: dict | None, actor: str, remove: bool = False) -> dict:
-    """The plan(s) saved: {'plan_id', 'followup_id', 'stage', 'notes', 'tasks'}. Nothing runs until a person applies them."""
+def stage(conn, answers: dict | None, actor: str, remove: bool = False, db=None) -> dict:
+    """The plan(s) saved: {'plan_id', 'followup_id', 'plans', 'stage', 'notes', 'tasks'}, plans in the order they are applied. Nothing
+    runs until a person applies them. db: to make this controller's WireGuard key for a way in over the edge network, when it needs one."""
     from . import changes
     if remove:
         tasks = removal_tasks(conn)
         if not tasks:
             raise DeployError('there is nothing of the edge to remove')
         pid = changes.stage(conn, 'Edge: remove', tasks, actor)
-        return {'plan_id': pid, 'followup_id': None, 'stage': 'remove', 'tasks': len(tasks),
+        return {'plan_id': pid, 'followup_id': None, 'plans': [{'id': pid, 'name': 'Edge: remove'}], 'stage': 'remove', 'tasks': len(tasks),
                 'notes': ['Removes every node\'s container (and, with destructive steps allowed, its keys), the Proxmox VE forwards and the edge '
                           'controller, after one last backup, which stays here.']}
+    a = check(conn, answers)
+    ctl = a['controller']
+    if not ctl['adopted'] and ctl.get('admin') == 'edge':
+        if db is None:
+            raise DeployError('this controller\'s way in over the edge network needs its vault')
+        from .vault import VaultError
+        try:
+            edgeconnection.ensure_wg(db, conn, ctl['main_host'], ctl['host'])
+        except VaultError as exc:
+            raise DeployError(f'this controller\'s WireGuard key for its way in could not be made: {exc}') from None
     made = plan_tasks(conn, answers)
     if made['stage'] == 'deploy':
         alerts.set_setting(conn, DEPLOY_KEY, made['answers'], actor)
-    pid = changes.stage(conn, 'Edge: set up' if made['stage'] == 'deploy' else 'Edge: new guest', made['tasks'], actor)
-    fid = changes.stage(conn, 'Edge: the rest, once the exits have joined', made['followup'], actor) if made['followup'] else None
-    return {'plan_id': pid, 'followup_id': fid, 'stage': made['stage'], 'tasks': len(made['tasks']), 'notes': made['notes']}
+    plans = [{'id': changes.stage(conn, name, ts, actor), 'name': name} for name, ts in made['plans']]
+    return {'plan_id': plans[0]['id'], 'followup_id': plans[-1]['id'] if len(plans) > 1 else None, 'plans': plans, 'stage': made['stage'],
+            'tasks': len(made['tasks']), 'notes': made['notes']}

@@ -7,7 +7,22 @@ edge-site, edge-dnat and the Proxmox VE and runtime steps that exist already. No
                       waits for its link to join it (so every token after it enrols over the edge network), and writes the one-time
                       token of an exit that runs on the same host into that host's secrets folder (never a command line, a plan or a
                       log), for the edge-exit step after it. It prints the address, the key fingerprint and the certificate's SHA-256,
-                      which the controller pins (on_output). absent: `docker compose down`, the volumes kept
+                      which the controller pins (on_output). Its page is published on bind:port only, never on 0.0.0.0 or a public
+                      address unless public_ok says it is meant to be (a crit in the check otherwise; a warning and a standing
+                      finding with it). On a host that runs an exit too, guard names the networks its port stays open to there
+                      (table inet storageforge_edge_ui, before Docker's forwarding), with the edge network's and the remote
+                      devices' ranges added on the host. absent: `docker compose down`, the volumes kept, the guard taken off
+    edge-admin-device on the edge controller's host, after its exit has started: this controller's own way in when it cannot reach the
+                      edge controller's address (an exit on the internet, this controller at home): a WireGuard device of this
+                      controller's host on that exit's client network, which reaches the edge controller's page (and its admin
+                      API, behind the same proxy) over the edge network. Its key pair and preshared key are this controller's,
+                      made into the vault when the plan was made; the step hands the public key and the preshared key (from the
+                      vault, on stdin) to `admin client-device`, and prints the exit's client address, endpoint and key, which
+                      this controller keeps (on_output)
+    edge-admin-link   on this controller's own host, in a plan after that: the WireGuard interface sfeadm0 to the exit's client
+                      address and nothing else (AllowedIPs one /32), with the key pair and the preshared key from the vault. The
+                      controller's container reaches the edge controller through it (its host routes and masquerades it).
+                      absent: taken down
     edge-enrol        in this controller: a node's one-time token from the edge controller (a signed admin request), put in the vault
                       for that node's host and step only, which the host's run then takes on its stdin. A site is added with its
                       allow list first. A node that is enrolled already is left alone. An exit's token carries its public address
@@ -31,11 +46,14 @@ import time
 
 from . import changes, edgeconnection, steps_tunnels
 from .changes import F
-from storageforge_edge.composefiles import CONTROLLER_PROJECT, DOMAIN, EDGE_URL, IMAGE, controller_compose
+from storageforge_edge.composefiles import CONTROLLER_PROJECT, DOMAIN, EDGE_URL, IMAGE, controller_compose, ui_guard_ruleset
 
 HOST = 'edge:controller'
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 CTL_ARGS = ('domain', 'bind', 'port', 'url', 'wg_port', 'nodes', 'state')
+WG_IFACE = 'sfeadm0'
+DEV_PIN = re.compile(r'^EDGE-ADMIN-DEVICE client=(\S+) exit=(\S+) address=(\S+) exit_address=(\S+) port=([0-9]+) endpoint=(\S+) exit_public=(\S+)\s*$',
+                     re.M)
 CTL_DIR = '/etc/storageforge-edge'
 PIN = re.compile(r'^EDGE-CONTROLLER-PIN url=(\S+) EDGE-IDENT fingerprint=([0-9a-f]{64}) tls=([0-9a-f]{64}) port=([0-9]*)\s*$', re.M)
 WAIT = 300
@@ -43,13 +61,14 @@ WAIT = 300
 # No apostrophes: the script text is checked for values that could end a quoted word.
 BASH = r"""
 # ── the edge controller, as a compose service ───────────────────────
-t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 state=${7:-present} compose64=${8:-} key64=${9:-} d=${SF_EDGE_DIR:-/etc/storageforge-edge} compose want e i n name kind ep cep tok f line way
+t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 state=${7:-present} compose64=${8:-} key64=${9:-} guard64=${10:-} d=${SF_EDGE_DIR:-/etc/storageforge-edge} compose want e i n name kind ep cep tok f line way
   compose=$d/compose.yml
   if ! command -v docker >/dev/null; then
     if [[ $state == absent ]]; then ok "Docker is not installed, so no edge controller runs here from it"; return 0; fi
     conflict "Docker is not installed: the edge controller runs as a compose service. Install Docker first (runtime-install)"; return 0
   fi
   if [[ $state == absent ]]; then
+    edge_ui_guard_off
     if [[ ! -e $compose ]]; then ok "no edge controller started by a plan is here"; return 0; fi
     act "stop the edge controller and remove its compose file. Its volumes stay, with its keys and database: a backup was taken first" || return 0
     if ! docker compose -p sf-edge -f "$compose" down >/dev/null 2>&1; then conflict "docker compose down failed: docker compose -p sf-edge -f $compose down says why"; return 0; fi
@@ -97,11 +116,116 @@ t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 
         ok "$kind $name is enrolled already"
       fi
     done
+    edge_ui_guard "$port" "$guard64" "$e" || return 0
     line=$($e ident) || { conflict "the edge controller did not say who it is"; return 0; }
     echo "EDGE-CONTROLLER-PIN url=$url $line"
   else
     missing "would: trust this controller as its admin client, make the edge network on udp ${wgport:-its port} when there is none, wait for its link to join it, and a token for each node on this host"
+    [[ -n $guard64 ]] && missing "would: refuse tcp $port on this host to everything but the network of $bind, the edge network and the remote devices"
   fi
+  return 0
+}
+
+# the guard of the page on an exit host: tcp PORT from the networks the plan names, and the two ranges the edge controller has
+edge_ui_guard() { local port=$1 g64=$2 e=$3 w r
+  if [[ -z $g64 ]]; then edge_ui_guard_off; return 0; fi
+  fw_tool
+  fw_need_nft || return 1
+  w=$(mktemp -d) || { conflict "could not make a temporary folder"; return 1; }
+  if ! printf "%s" "$g64" | base64 -d >"$w/ui.nft" 2>/dev/null; then rm -rf -- "$w"; conflict "the guard of the page did not come whole"; return 1; fi
+  r=$($e net ranges 2>/dev/null) || r=
+  if [[ -n $r && $r =~ ^[0-9./,\ ]+$ ]]; then printf "add element inet storageforge_edge_ui allowed_v4 { %s }\n" "$r" >>"$w/ui.nft"; fi
+  if "$FW" edgeui-same "$w/ui.nft"; then rm -rf -- "$w"; ok "tcp $port on this host is open to the network it is published on only"; return 0; fi
+  if ! "$FW" edgeui-check "$w/ui.nft" >/dev/null 2>"$w/err"; then
+    conflict "nft refuses the guard of the page: $(head -c 300 "$w/err" | tr "\n" " ")"; rm -rf -- "$w"; return 1
+  fi
+  if act "refuse tcp $port on this host to everything but the network it is published on, the edge network and the remote devices"; then
+    if "$FW" edgeui-set "$w/ui.nft"; then ok "tcp $port on this host is open to the network it is published on only"
+    else conflict "nft refused the guard of the page"; rm -rf -- "$w"; return 1; fi
+  fi
+  rm -rf -- "$w"
+  return 0
+}
+edge_ui_guard_off() {
+  command -v nft >/dev/null || return 0
+  fw_tool
+  "$FW" edgeui-has || return 0
+  act "take the guard of the page off this host" || return 0
+  "$FW" edgeui-del && ok "the guard of the page is off this host"
+}
+
+# ── this controller as a remote device of an exit: its own way in to the edge controller ──
+t_edge_admin_device() { local client=$1 exit=$2 public=$3 secret=$4 wait=${5:-300} d=${SF_EDGE_DIR:-/etc/storageforge-edge} e f line
+  e="docker compose -p sf-edge -f $d/compose.yml exec -T edge storageforge-edge"
+  if [[ ! -e $d/compose.yml ]]; then conflict "no edge controller started by a plan is here: its edge-controller step comes first"; return 0; fi
+  f=$(tun_secret_file "$secret")
+  if [[ ! -r $f ]]; then tun_secret_missing "$f" "$secret" "preshared key of this controller as a device"; return 0; fi
+  act "make this controller a device of exit $exit, which reaches the page of the edge controller over the edge network and nothing else" || return 0
+  if line=$($e admin client-device "$client" --exit "$exit" --public-key "$public" --psk-file - --wait "$wait" <"$f" 2>&1); then
+    printf "%s\n" "$line" | grep "^EDGE-ADMIN-DEVICE " || { conflict "the edge controller gave no device"; return 0; }
+    ok "this controller is a device of exit $exit: it reaches the page there, over the edge network"
+  else
+    conflict "$(printf "%s" "$line" | tail -n 3 | head -c 600)"
+  fi
+}
+
+# ── its tunnel, on this controller own host ──
+t_edge_admin_link() { local state=${1:-present} keyname=${2:-} pskname=${3:-} address=${4:-} peer=${5:-} endpoint=${6:-} public=${7:-} i=sfeadm0 kf pf w
+  if [[ $state == absent ]]; then
+    if ! ip link show dev "$i" >/dev/null 2>&1 && [[ ! -e /etc/systemd/system/storageforge-edge-admin.service ]]; then ok "no tunnel to the edge controller is here"; return 0; fi
+    act "take the tunnel to the edge controller down" || return 0
+    systemctl disable --now storageforge-edge-admin.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/storageforge-edge-admin.service /etc/storageforge-edge-admin/wg.conf
+    ip link del dev "$i" >/dev/null 2>&1 || true
+    ok "the tunnel to the edge controller is down"
+    return 0
+  fi
+  if [[ -z $address || -z $peer || -z $endpoint || -z $public ]]; then
+    conflict "this controller is not a device of an exit yet: apply the plan with the edge-admin-device step first"; return 0
+  fi
+  if ! command -v wg >/dev/null; then
+    if ((APPLY)); then
+      local m; for m in apt-get dnf yum zypper pacman; do command -v "$m" >/dev/null && break; done
+      doing "install wireguard-tools"
+      pkg_add "$m" wireguard-tools >/dev/null 2>&1
+    fi
+    command -v wg >/dev/null || { missing "wireguard-tools is not installed: --apply installs it"; return 0; }
+  fi
+  kf=$(tun_secret_file "$keyname"); pf=$(tun_secret_file "$pskname")
+  if [[ ! -r $kf ]]; then tun_secret_missing "$kf" "$keyname" "WireGuard key of this controller as a device"; return 0; fi
+  if [[ ! -r $pf ]]; then tun_secret_missing "$pf" "$pskname" "preshared key of this controller as a device"; return 0; fi
+  if ip link show dev "$i" >/dev/null 2>&1 && wg show "$i" peers 2>/dev/null | grep -qx "$public" \
+      && ip -4 -o address show dev "$i" | grep -q " $address/32 "; then
+    ok "the tunnel to the edge controller is up: $peer through $endpoint"; return 0
+  fi
+  act "bring up $i: this host as a device of the exit, $address, reaching $peer (the page of the edge controller) and nothing else" || return 0
+  install -d -m 0700 /etc/storageforge-edge-admin
+  w=/etc/storageforge-edge-admin/wg.conf
+  ( umask 077
+    { printf "[Interface]\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\nEndpoint = %s\nPersistentKeepalive = 25\n" \
+        "$(head -n 1 "$kf")" "$public" "$(head -n 1 "$pf")" "$peer" "$endpoint"; } >"$w.new" ) && mv -f "$w.new" "$w"
+  cat >/etc/systemd/system/storageforge-edge-admin.service <<SF_EDGEADM
+[Unit]
+Description=This controller as a device of the edge: its tunnel to the page of the edge controller
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/ip link del dev $i
+ExecStart=/usr/sbin/ip link add dev $i type wireguard
+ExecStart=/usr/bin/wg setconf $i $w
+ExecStart=/usr/sbin/ip address add $address/32 dev $i
+ExecStart=/usr/sbin/ip link set dev $i up
+ExecStart=/usr/sbin/ip route replace $peer/32 dev $i
+ExecStop=/usr/sbin/ip link del dev $i
+[Install]
+WantedBy=multi-user.target
+SF_EDGEADM
+  reload_systemd >/dev/null 2>&1 || systemctl daemon-reload
+  systemctl enable -q storageforge-edge-admin.service 2>/dev/null || true
+  if systemctl restart storageforge-edge-admin.service; then ok "the tunnel to the edge controller is up: $peer through $endpoint"
+  else conflict "the tunnel did not come up: systemctl status storageforge-edge-admin says why"; fi
 }
 """
 
@@ -129,14 +253,48 @@ def local_nodes(p: dict) -> list[tuple[str, str]]:
 def _ctl_args(conn, t) -> list[str]:
     p = t.get('params') or {}
     if p.get('state') == 'absent':
-        return ['', '']
+        return ['', '', '']
     image, proxy, link = _images(conn)
     try:
-        text = controller_compose(p['domain'], p['bind'], int(p['port']), image, proxy, p.get('tls_names') or '', link)
+        text = controller_compose(p['domain'], p['bind'], int(p['port']), image, proxy, p.get('tls_names') or '', link,
+                                  mgmt_public=bool(p.get('public_ok')))
+        nets = guard_nets(p)
+        guard = ui_guard_ruleset(int(p['port']), nets) if nets else ''
     except (KeyError, ValueError, TypeError):
-        return ['', '']
+        return ['', '', '']
     key = edgeconnection.admin_public(conn) if conn is not None else None
-    return [base64.b64encode(text.encode()).decode(), edgeconnection.admin_public_text(key) if key else '']
+    return [base64.b64encode(text.encode()).decode(), edgeconnection.admin_public_text(key) if key else '',
+            base64.b64encode(guard.encode()).decode() if guard else '']
+
+
+def guard_nets(p: dict) -> list[str]:
+    """The networks the page's port stays open to on a host that runs an exit too (the plan's guard): none when there is no guard."""
+    out = []
+    for w in str(p.get('guard') or '').split():
+        out.append(str(ipaddress.ip_network(w, strict=False)))
+    return out
+
+
+def public_ways(conn, host: str, bind: str) -> str | None:
+    """Why publishing on bind puts the page on the internet, or None: a public address, or every address of a host that has one (or
+    whose network has not been read, so that none can be ruled out)."""
+    try:
+        ip = ipaddress.ip_address(bind)
+    except ValueError:
+        return None
+    if ip.is_global:
+        return f'{bind} is a public address'
+    if not ip.is_unspecified:
+        return None
+    if conn is None:
+        return f'{bind} is every address of {host}'
+    from . import netfacts
+    from .edgedeploy import _globals
+    net = netfacts.reading(conn, host)
+    if net is None:
+        return f'{bind} is every address of {host}, whose network has not been read: none of them can be ruled out as public'
+    pub = _globals(net, versions=(4, 6))
+    return f'{bind} is every address of {host}, among them {pub[0]}, which is public' if pub else None
 
 
 def _check_ctl(conn, c, h, p, say):
@@ -182,9 +340,23 @@ def _check_ctl(conn, c, h, p, say):
         if busy:
             say('crit', f'tcp {port} is in use on {h["name"]} already ({busy[0].get("process") or "a process"}): choose another port')
     bind = p.get('bind') or '127.0.0.1'
-    if bind in ('0.0.0.0', '::'):
-        say('warn', f'publishes its page on every address of {h["name"]}, port {port}: it is behind the sign-in service with a second factor. Its '
-                    'nodes do not use it (they reach the controller over the edge network): a firewall in front should allow only you')
+    why = public_ways(conn, h['name'], bind)
+    if why and not p.get('public_ok'):
+        say('crit', f'its page would be on the internet: {why}. Publish it on a LAN address, or on 127.0.0.1 and reach it from a device of an '
+                    'exit; or say it is meant (Its page may be on the internet)')
+    elif why:
+        say('warn', f'its page is on the internet, as chosen: {why}. It is behind the sign-in service with a second factor; the edge controller '
+                    'and this one keep a warning (edge-mgmt-public) while it is')
+    else:
+        say('note', f'its page is published on {bind}, port {port}, only: nothing of it is on the internet')
+    try:
+        nets = guard_nets(p)
+        if nets:
+            ui_guard_ruleset(port or 8470, nets)
+            say('note', f'tcp {port} on {h["name"]} is refused to everything but {", ".join(nets)}, the edge network and the remote devices '
+                        '(an nftables table before Docker\'s forwarding): the exit here is on the internet')
+    except ValueError as exc:
+        say('crit', f'the guard of its page: {exc}')
     say('note', 'it trusts this controller\'s public key as its admin client (signed requests, no token) and prints its fingerprint and certificate\'s '
                 'SHA-256, which this controller pins. Its own admins are users of its sign-in service: make the first with `authelia user add` there')
 
@@ -196,11 +368,55 @@ def _on_ctl_output(db, host: str, tasks: list[dict], output: str) -> None:
     if not m:
         return
     from . import deploy
+    direct = not any((t.get('params') or {}).get('admin') == 'edge' for t in tasks or [])
     with deploy.hook_conn(db) as c:
-        row = edgeconnection.pin_deployed(c, m[1], m[2], m[3], 'system', host=host)
+        row = edgeconnection.pin_deployed(c, m[1], m[2], m[3], 'system', host=host, direct=direct)
         if m[4]:
             row['network_port'] = int(m[4])
             edgeconnection._save(c, row, 'system')
+
+
+def _check_device(conn, h, p, say):
+    from storageforge_edge import keys
+    if not keys.wireguard_public_ok(p.get('public') or ''):
+        say('crit', 'this controller\'s WireGuard public key is not one: plan it again from the Edge wizard, which makes it')
+    if not NAME.fullmatch(p.get('exit') or ''):
+        say('crit', 'the exit is a node\'s name')
+    say('note', f'makes this controller\'s host a device of exit {p.get("exit")} on the edge controller (its preshared key from the vault, on '
+                'standard input, sealed there to the exit): it reaches the edge controller\'s page on the exit\'s client address and nothing '
+                'else. Waits for the exit to have joined; then this controller sends its requests there, still signed and checked against the '
+                'pinned certificate')
+
+
+def _on_device_output(db, host: str, tasks: list[dict], output: str) -> None:
+    m = None
+    for m in DEV_PIN.finditer(output or ''):
+        pass
+    if not m:
+        return
+    from . import deploy
+    with deploy.hook_conn(db) as c:
+        edgeconnection.device_made(c, dict(zip(('client', 'exit', 'address', 'exit_address', 'port', 'endpoint', 'exit_public'), m.groups())),
+                                   'system')
+
+
+def _link_args(conn, t) -> list[str]:
+    d = edgeconnection.device(conn) if conn is not None else None
+    if not d or (t.get('params') or {}).get('state') == 'absent':
+        return ['', '', '', '']
+    return [d['address'], d['exit_address'], d['endpoint'], d['exit_public']]
+
+
+def _check_link(conn, h, p, say):
+    if p.get('state') == 'absent':
+        say('note', f'takes the tunnel to the edge controller down on {h["name"]}: this controller then reaches it at its address only')
+        return
+    d = edgeconnection.device(conn) if conn is not None else None
+    if not d:
+        say('crit', 'this controller is not a device of an exit yet: apply the plan with the edge-admin-device step first')
+        return
+    say('note', f'brings up {WG_IFACE} on {h["name"]}: {d["address"]}, to exit {d["exit"]} at {d["endpoint"]}, reaching {d["exit_address"]} '
+                f'(the edge controller\'s page) and nothing else; a systemd unit brings it up at boot. Needs WireGuard in the host\'s kernel')
 
 
 def _ansible(fn: str, args: tuple, more=None):
@@ -424,17 +640,47 @@ def _no_ansible(t, conn=None):
 changes.CHECKS['edgerule'] = re.compile(r'none|public|addresses')
 changes.register('edge-controller', {'group': 'Network', 'label': 'Run the edge controller (not lab-tested)', 'fields': [
     F('domain', 'text', 'The name browsers use', required=True, placeholder='edge.example.net'),
-    F('bind', 'ipv4', 'Published on (address)', required=True, default='127.0.0.1', placeholder='0.0.0.0'),
+    F('bind', 'ipv4', 'Published on (address: the host\'s LAN address, or 127.0.0.1)', required=True, default='127.0.0.1', placeholder='192.168.1.20'),
     F('port', 'number', 'Port', required=True, default='8470'),
     F('url', 'text', 'The address this controller reaches it at (its nodes use the edge network)', required=True, placeholder='https://edge.example.net:8470'),
     F('wg_port', 'number', 'The edge network\'s WireGuard port (made when there is none)', placeholder='53311'),
     F('nodes', 'text', 'Nodes on this host too (name:exit or name:site)', placeholder='exit1:exit'),
-    F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
+    F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present'),
+    F('public_ok', 'bool', 'Its page may be on the internet (a warning stays while it is)', default=False, added=True),
+    F('guard', 'text', 'On a host that runs an exit too: the networks its port stays open to (CIDR, space-separated)', placeholder='192.168.1.0/24',
+      added=True),
+    F('admin', 'choice', 'How this controller reaches it: at its address, or over the edge network', options=['direct', 'edge'], default='direct',
+      added=True)],
     'help': 'Runs the edge controller, its sign-in service and its proxy as a compose service, trusts this controller as its admin client and '
-            'pins it here. Removing it keeps its volumes.'},
+            'pins it here. Its page is published on the address given only: a public one is refused unless you say it is meant. '
+            'Removing it keeps its volumes.'},
     CTL_ARGS, lambda p: 'Stop the edge controller' if p['state'] == 'absent' else f'Run the edge controller for {p.get("url") or "its nodes"}',
     _check_ctl, _ansible('t_edge_controller', CTL_ARGS, _ctl_args), args_of=_ctl_args)
 changes.EXTRA['edge-controller']['on_output'] = _on_ctl_output
+
+DEV_ARGS = ('client', 'exit', 'public', 'secret', 'wait')
+changes.register('edge-admin-device', {'group': 'Network', 'label': 'This controller as a device of an edge exit (not lab-tested)', 'fields': [
+    F('client', 'name', 'This controller as the edge controller knows it', required=True, default=edgeconnection.CLIENT),
+    F('exit', 'name', 'The exit on this host', required=True, placeholder='exit1'),
+    F('public', 'text', 'This controller\'s WireGuard public key', required=True),
+    F('secret', 'name', 'Vault secret of its preshared key', required=True, default=edgeconnection.WG_PSK_SECRET),
+    F('wait', 'number', 'Seconds to wait for the exit to have joined', default=str(WAIT))],
+    'help': 'On the edge controller\'s host, after its exit started: this controller\'s host becomes a device of that exit, which reaches the '
+            'edge controller\'s page and nothing else, over the edge network. For when this controller cannot reach its address.'},
+    DEV_ARGS, lambda p: f'Make this controller a device of exit {p.get("exit")}', lambda conn, c, h, p, say: _check_device(conn, h, p, say),
+    _ansible('t_edge_admin_device', DEV_ARGS))
+changes.EXTRA['edge-admin-device']['on_output'] = lambda db, host, tasks, output: _on_device_output(db, host, tasks, output)
+
+LINK_ARGS = ('state', 'key', 'secret')
+changes.register('edge-admin-link', {'group': 'Network', 'label': 'This controller\'s tunnel to the edge controller (not lab-tested)', 'fields': [
+    F('state', 'choice', 'Up or down', options=['present', 'absent'], default='present'),
+    F('key', 'secret', 'Vault secret of its WireGuard key', required=True, default=edgeconnection.WG_KEY_SECRET),
+    F('secret', 'name', 'Vault secret of its preshared key', required=True, default=edgeconnection.WG_PSK_SECRET)],
+    'help': 'On this controller\'s own host, once the edge-admin-device step ran: its WireGuard interface to the exit\'s client address, '
+            'the one way it reaches the edge controller.'},
+    LINK_ARGS, lambda p: 'Take the tunnel to the edge controller down' if p.get('state') == 'absent' else 'Bring up the tunnel to the edge controller',
+    lambda conn, c, h, p, say: _check_link(conn, h, p, say), _ansible('t_edge_admin_link', LINK_ARGS, lambda conn, t: _link_args(conn, t)),
+    args_of=lambda conn, t: _link_args(conn, t))
 changes.MAKES_SECRET['edge-controller'] = lambda t: [f'edge-token-{n}' for n, _ in local_nodes(t.get('params') or {})] \
     if (t.get('params') or {}).get('state') != 'absent' else []
 

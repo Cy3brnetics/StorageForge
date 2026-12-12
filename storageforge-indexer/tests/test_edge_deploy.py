@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
         ec.alerts.set_setting(self.conn, ed.DEPLOY_KEY, {'wg_port': self.port}, 'test')
 
     def answers(self, **over):
-        a = {'placement': 'exit', 'controller': {'host': 'exit1', 'domain': 'edge.example.net', 'port': 8470, 'bind': '0.0.0.0'},
+        a = {'placement': 'exit', 'controller': {'host': 'exit1', 'domain': 'edge.example.net', 'port': 8470, 'main_host': 'nas'},
              'exits': [{'host': 'exit1'}, {'host': 'exit2', 'standby_of': 'exit1'}], 'sites': [{'host': 'nas', 'allow': ['192.168.1.10:443']}],
              'resource': {'name': 'files', 'domain': 'files.example.org', 'site': 'nas', 'address': '192.168.1.10', 'port': 443, 'rule': 'public'}}
         a.update(over)
@@ -105,16 +105,24 @@ class Candidates(Base):
 
 
 class Plan(Base):
-    def test_the_answers_as_one_plan_in_the_order_the_deploy_needs(self):
+    def test_the_answers_as_plans_in_the_order_the_deploy_needs(self):
         made = ed.plan_tasks(self.conn, self.answers())
-        seq = [(t['type'], t['host']) for t in made['tasks']]
-        # the exits first, then the sites (a site enrols through an exit that has joined)
-        self.assertEqual(seq, [('edge-controller', 'exit1'), ('edge-exit', 'exit1'),
-                               ('edge-enrol', 'edge:controller'), ('runtime-install', 'exit2'), ('edge-exit', 'exit2'),
-                               ('edge-enrol', 'edge:controller'), ('runtime-install', 'nas'), ('edge-site', 'nas'),
-                               ('edge-configure', 'edge:controller')])
+        # exit1 has a public address only: the page is on 127.0.0.1 there, and this controller (on nas, at home) gets in over the
+        # edge network, as a device of exit1: the edge controller first, its tunnel here next, then the rest
+        self.assertEqual([(n, [(t['type'], t['host']) for t in ts]) for n, ts in made['plans']], [
+            ('Edge: set up the edge controller', [('edge-controller', 'exit1'), ('edge-exit', 'exit1'), ('edge-admin-device', 'exit1')]),
+            ('Edge: this controller\'s tunnel to it', [('edge-admin-link', 'nas')]),
+            # the exits first, then the sites (a site enrols through an exit that has joined)
+            ('Edge: set up', [('edge-enrol', 'edge:controller'), ('runtime-install', 'exit2'), ('edge-exit', 'exit2'),
+                              ('edge-enrol', 'edge:controller'), ('runtime-install', 'nas'), ('edge-site', 'nas'), ('edge-configure', 'edge:controller')]),
+            ('Edge: the rest, once the exits have joined', [('edge-cert', 'exit1'), ('edge-route', 'exit1'), ('edge-cert', 'exit2'), ('edge-route', 'exit2')])])
         ctl = made['tasks'][0]['params']
         self.assertEqual((ctl['nodes'], ctl['url'], ctl['wg_port']), (f'exit1:exit:{PUBLIC}', 'https://edge.example.net:8470', str(self.port)))
+        self.assertEqual((ctl['bind'], ctl['public_ok'], ctl['admin'], ctl['guard']), ('127.0.0.1', False, 'edge', '127.0.0.0/8 ::1/128'))
+        local = next(t['params'] for t in made['tasks'] if t['type'] == 'edge-exit' and t['host'] == 'exit1')
+        self.assertEqual(local['devices_port'], str(self.port + 1), 'the exit with the controller takes remote devices: this controller is one')
+        dev = next(t['params'] for t in made['tasks'] if t['type'] == 'edge-admin-device')
+        self.assertEqual((dev['exit'], dev['client'], dev['secret']), ('exit1', 'main', 'edge-admin-wg-psk'))
         enrol = {t['params']['node']: t['params'] for t in made['tasks'] if t['type'] == 'edge-enrol'}
         self.assertEqual(enrol['nas']['allow'], '192.168.1.10:443/tcp')
         self.assertEqual(enrol['exit2']['target'], 'exit2')
@@ -130,24 +138,43 @@ class Plan(Base):
 
     def test_it_saves_as_ordinary_plans_and_its_secrets_are_the_vaults_but_one_made_on_the_host(self):
         ec.ensure_key(self.db, self.conn)
-        got = ed.stage(self.conn, self.answers(), 'gabe')
-        plan = changes.get_plan(self.conn, got['plan_id'])
-        self.assertEqual(plan['name'], 'Edge: set up')
-        self.assertIsNotNone(got['followup_id'])
-        wants = secretstore.plan_secrets(self.conn, plan)
-        self.assertNotIn('exit1', wants, 'the token of the exit on the controller\'s host is made there')
+        got = ed.stage(self.conn, self.answers(), 'gabe', db=self.db)
+        self.assertEqual([p['name'] for p in got['plans']], ['Edge: set up the edge controller', 'Edge: this controller\'s tunnel to it', 'Edge: set up',
+                                                             'Edge: the rest, once the exits have joined'])
+        self.assertEqual((got['plan_id'], got['followup_id']), (got['plans'][0]['id'], got['plans'][-1]['id']))
+        first, tunnel, rest = (changes.get_plan(self.conn, p['id']) for p in got['plans'][:3])
+        wants = secretstore.plan_secrets(self.conn, first)
+        self.assertEqual(wants, {'exit1': [('edge-admin-wg-psk', 'edge-admin-device', 'file')]},
+                         'the token of the exit on the controller\'s host is made there; the preshared key of this controller\'s device is the vault\'s')
+        self.assertEqual(secretstore.plan_secrets(self.conn, tunnel),
+                         {'nas': [('edge-admin-wg-key', 'edge-admin-link', 'file'), ('edge-admin-wg-psk', 'edge-admin-link', 'file')]})
+        wants = secretstore.plan_secrets(self.conn, rest)
         self.assertEqual([w[0] for w in wants['nas']], ['edge-token-nas'])
         self.assertEqual([w[0] for w in wants['exit2']], ['edge-token-exit2'])
-        chk = changes.check(self.conn, plan)
-        edge_crit = [(t['title'], i['text']) for t in chk['tasks'] for i in t['items']
-                     if i['level'] == 'crit' and any(w in t['title'].lower() for w in ('edge', 'enrol'))]
-        self.assertEqual(edge_crit, [])
-        text = changes.script(self.conn, plan)
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertEqual(len(base64.b64decode(v.credential('edge-admin-wg-key', host='nas', step='edge-admin-link')['password'])), 32)
+            with self.assertRaises(vault.VaultError):
+                v.credential('edge-admin-wg-key', host='exit1', step='edge-admin-device')
+            v.credential('edge-admin-wg-psk', host='exit1', step='edge-admin-device')
+        for plan in (first, rest):
+            chk = changes.check(self.conn, plan)
+            edge_crit = [(t['title'], i['text']) for t in chk['tasks'] for i in t['items']
+                         if i['level'] == 'crit' and any(w in t['title'].lower() for w in ('edge', 'enrol', 'device'))]
+            self.assertEqual(edge_crit, [])
+        # the tunnel cannot be checked clean before the device is made: it says so
+        self.assertIn('apply the plan with the edge-admin-device step first',
+                      ' '.join(i['text'] for t in changes.check(self.conn, tunnel)['tasks'] for i in t['items'] if i['level'] == 'crit'))
+        text = changes.script(self.conn, first)
         self.assertIn('t_edge_controller', text)
-        self.assertIn('runs in the', text)          # the controller steps are named in the script, not run by it
+        self.assertIn('t_edge_admin_device', text)
+        self.assertIn('runs in the', changes.script(self.conn, rest))          # the controller steps are named in the script, not run by it
+        # the same hosts again keep the key: the device is not replaced
+        pub = ec.alerts.get_setting(self.conn, ec.WG_SETTING)['public']
+        ed.stage(self.conn, self.answers(), 'gabe', db=self.db)
+        self.assertEqual(ec.alerts.get_setting(self.conn, ec.WG_SETTING)['public'], pub)
 
     def test_a_proxmox_exit_in_a_guest_gets_its_forwards_but_never_the_controllers_port_when_it_runs_there(self):
-        a = self.answers(controller={'host': 'guest1', 'domain': 'edge.example.net', 'port': 8470, 'bind': '0.0.0.0'},
+        a = self.answers(controller={'host': 'guest1', 'domain': 'edge.example.net', 'port': 8470, 'bind': '0.0.0.0', 'main_host': 'nas'},
                          exits=[{'host': 'guest1', 'via': {'pve': 'pve', 'iface': 'vmbr0'}}], sites=[{'host': 'nas', 'allow': ['192.168.1.10:443']}],
                          resource=None)
         made = ed.plan_tasks(self.conn, a)
@@ -155,7 +182,8 @@ class Plan(Base):
         self.assertEqual(dnat['host'], 'pve')
         p = dnat['params']
         self.assertNotIn('api_port', p)
-        self.assertEqual((p['public'], p['exit'], p['wg_ports'], p['rollback']), (PVE_PUBLIC, '10.10.10.20', str(self.port), '10'))
+        # this controller (nas, another network) reaches the edge controller as a device of that exit: its devices' port is forwarded too
+        self.assertEqual((p['public'], p['exit'], p['wg_ports'], p['rollback']), (PVE_PUBLIC, '10.10.10.20', f'{self.port} {self.port + 1}', '10'))
         rules = composefiles.dnat_ruleset(p['iface'], p['exit'], p['wg_ports'], p['public'])
         self.assertNotRegex(rules, r'dport (22|8006|8470|8471)\b')
         # the controller in the guest calls its own exit at the guest's address: the host's forwards match its public interface only
@@ -190,7 +218,7 @@ class Plan(Base):
     def test_removal_takes_every_part_away_after_a_backup_and_keeps_it(self):
         ec.ensure_key(self.db, self.conn)
         a = self.answers(exits=[{'host': 'exit1'}, {'host': 'guest1', 'via': {'pve': 'pve', 'iface': 'vmbr0'}}], resource=None)
-        ed.stage(self.conn, a, 'gabe')
+        ed.stage(self.conn, a, 'gabe', db=self.db)
         ec.pin_deployed(self.conn, 'https://edge.example.net:8470', 'a' * 64, 'b' * 64, 'system', host='exit1')
         tasks = ed.removal_tasks(self.conn)
         seq = [(t['type'], t['host'], t['params'].get('state')) for t in tasks]
@@ -200,6 +228,7 @@ class Plan(Base):
         self.assertIn(('edge-site', 'nas', 'absent'), seq)
         self.assertIn(('edge-dnat', 'pve', 'absent'), seq)
         self.assertIn(('edge-controller', 'exit1', 'absent'), seq)
+        self.assertLess(seq.index(('edge-admin-link', 'nas', 'absent')), seq.index(('edge-controller', 'exit1', 'absent')))
         self.assertIn('edge-exit-purge', [t['type'] for t in tasks])
         got = ed.stage(self.conn, None, 'gabe', remove=True)
         self.assertEqual(changes.get_plan(self.conn, got['plan_id'])['name'], 'Edge: remove')
@@ -221,7 +250,7 @@ class Plan(Base):
         self.assertEqual([t['params']['node'] for t in made['tasks'] if t['type'] == 'edge-enrol'], ['exit1', 'exit2', 'nas'])
         self.assertEqual({t['params']['url'] for t in made['tasks'] if t['type'] in ('edge-exit', 'edge-site')}, {'https://edge.home.example:8470'})
         self.assertIn('installed by hand and adopted', ' '.join(made['notes']))
-        ed.stage(self.conn, self.answers(controller={}), 'gabe')
+        ed.stage(self.conn, self.answers(controller={}), 'gabe', db=self.db)
         self.assertNotIn('edge-controller', [t['type'] for t in ed.removal_tasks(self.conn)])
 
 

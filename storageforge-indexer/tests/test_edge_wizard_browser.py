@@ -1,5 +1,6 @@
 """The edge deploy wizard in a real browser (the SF Edge design, phase 7): Infrastructure, Edge, Set up… walks the five steps,
-Placement, Exits (a host that cannot be one is greyed with why), Sites, First resource and Review, and saves one plan; nothing is run.
+Placement (its page on 127.0.0.1 there, not the internet; this controller's host), Exits (a host that cannot be one is greyed with
+why), Sites, First resource and Review, and saves the plans in the order to apply them; nothing is run.
 The page names no product."""
 import re
 import threading
@@ -57,6 +58,10 @@ class Wizard(Base):
         self.assertIn('Pick the host', page.inner_text('#ewmsg'))
         page.select_option('dialog.ewdlg select[aria-label="The edge controller\'s host"]', 'exit1')
         page.fill('dialog.ewdlg input[placeholder="edge.example.net"]', 'edge.example.net')
+        # its page: exit1 has no LAN address, so 127.0.0.1 there; never the internet unless ticked; this controller runs on nas
+        self.assertIn('Empty: 127.0.0.1', dlg.inner_text())
+        self.assertFalse(page.is_checked('dialog.ewdlg label:has-text("I want my management page on the internet") input'))
+        page.select_option('dialog.ewdlg select[aria-label="The host this controller runs on"]', 'nas')
         page.click('dialog.ewdlg button:has-text("Next")')
         # 2 Exits: only candidates can be picked; the rest say why
         page.wait_for_selector('dialog.ewdlg [aria-label="Exits"]')
@@ -84,14 +89,20 @@ class Wizard(Base):
         # 5 Review, then one saved plan
         self.assertIn('exit1, https://edge.example.net:8470', dlg.inner_text())
         page.click('dialog.ewdlg button:has-text("Save the plan")')
-        page.wait_for_selector('#ewsaved :text("Saved a plan with")')
+        page.wait_for_selector('#ewsaved :text("Saved 4 plans")')
+        # in the order to apply them: the edge controller, this controller's tunnel to it, the rest, and the follow-up
+        for i, name in enumerate(('Edge: set up the edge controller', 'Edge: this controller\'s tunnel to it', 'Edge: set up'), 1):
+            self.assertIn(f'{i}. {name}', dlg.inner_text())
         text = dlg.inner_text()
         self.assertEqual(PRODUCT.findall(text), [], text)
         self.assertEqual(PRODUCT.findall(page.inner_text('#infrabox')), [])
+        first = self.conn.scalar("SELECT plan_id FROM change_plans WHERE name = 'Edge: set up the edge controller'")
+        self.assertEqual([t['type'] for t in changes.get_plan(self.conn, first)['tasks']], ['edge-controller', 'edge-exit', 'edge-admin-device'])
+        ctl = changes.get_plan(self.conn, first)['tasks'][0]['params']
+        self.assertEqual((ctl['bind'], ctl['public_ok']), ('127.0.0.1', False))
         pid = self.conn.scalar("SELECT plan_id FROM change_plans WHERE name = 'Edge: set up'")
         self.assertIsNotNone(pid)
         types = [t['type'] for t in changes.get_plan(self.conn, pid)['tasks']]
-        self.assertEqual(types[:2], ['edge-controller', 'edge-exit'])
         self.assertIn('edge-site', types)
         self.assertEqual(types[-1], 'edge-configure')
         self.assertEqual(errors, [])
