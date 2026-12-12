@@ -14,6 +14,7 @@ except ImportError:
 
 from storageforge_index import server, users
 from storageforge_index.db import Database
+from test_capacity_once import fleet
 from test_datacenter import seed
 
 PW = 'correct horse battery staple'
@@ -27,7 +28,7 @@ class BrowserDatacenter(unittest.TestCase):
         from werkzeug.serving import make_server
         cls.tmp = tempfile.TemporaryDirectory()
         cls.servers, cls.base = [], {}
-        for name in ('full', 'empty'):
+        for name in ('full', 'empty', 'netfs'):
             db = Database(f'sqlite:///{cls.tmp.name}/{name}.db')
             conn = db.connect()
             db.migrate(conn)
@@ -35,6 +36,8 @@ class BrowserDatacenter(unittest.TestCase):
             users.create(conn, 'viewer', PW, 'viewer')
             if name == 'full':
                 seed(db, conn)
+            elif name == 'netfs':
+                fleet(db, conn, rpi01=False)
             conn.close()
             http = make_server('127.0.0.1', 0, server.create_app(server.App(db), 's' * 48), threaded=True)
             threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -99,6 +102,21 @@ class BrowserDatacenter(unittest.TestCase):
         self.assertIn('No errors in the collected host logs.', page.inner_text('#dc-logs'))
         self.assertEqual(page.get_attribute('#sf-pages a[aria-current="page"]', 'href'), '/datacenter')
         self.shot(page, 'datacenter-populated.png')
+
+    def test_a_disk_mounted_three_times_from_a_server_not_scanned_is_one_row(self):
+        page = self.open('netfs')
+        self.ready(page)
+        storage = page.inner_text('#dc-storage')
+        self.assertIn('across 4 filesystems', storage)
+        largest = page.inner_text('#dc-storage table:has(caption:text-is("Largest")) tbody')
+        self.assertEqual(largest.count('/mnt/ssd-shared'), 1)
+        self.assertIn('rpi01 (not scanned) · via rpi02', largest)
+        self.assertIn('also mounted at /mnt/net/rpi01-storage, /mnt/ssd-shared', largest)
+        self.assertEqual(page.locator('#dc-storage table:has(caption:text-is("Largest")) tbody tr').count(), 4)
+        hw = page.inner_text('#dc-hw')
+        self.assertIn('4 mounts from elsewhere, not counted here:', hw)
+        self.assertIn('from data01 (not scanned)', hw)
+        self.shot(page, 'datacenter-netfs.png')
 
     def test_the_hardware_table_sorts_from_the_keyboard_and_says_how(self):
         page = self.open()

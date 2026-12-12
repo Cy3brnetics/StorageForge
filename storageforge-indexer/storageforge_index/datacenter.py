@@ -1,7 +1,7 @@
 """The Datacenter page (/datacenter): the whole estate at a glance, read from the index, and where each machine stands.
 
 overview() puts together what other views already hold: the hosts and how fresh their scans are, pools from the graph, capacity from
-mount_usage (capacity.trends), 3-2-1 protection from the graph's health, and per host its disks and S.M.A.R.T. as the last scan read them.
+mount_usage (capacity.usage, each filesystem once: a network mount counts on the host that holds it), 3-2-1 protection from the graph's health, and per host its disks and S.M.A.R.T. as the last scan read them.
 It runs nothing on a host. Jobs and logs are read by the page from their own routes, each behind its own permission.
 
 Locations are the one thing here a person types: site, room, rack and rack unit, and a free-text note, per machine (host_locations,
@@ -122,43 +122,70 @@ def _hardware(conn: Conn) -> dict[str, dict]:
     return out
 
 
+def _export(source: str | None) -> str:
+    """The folder a network mount's source names on its server: 'nas:/srv/x[/sub]' → '/srv/x', '//nas/share' → 'share'."""
+    src = (source or '').split('[')[0]
+    if src.startswith('//'):
+        return src[2:].partition('/')[2].lower()
+    return src.partition(':')[2] or src
+
+
 def overview(conn: Conn, now: int | None = None) -> dict:
-    from .capacity import trends
+    from .capacity import mount_rows, remote_of, scanned_hosts, usage
+    from .graph import peer_names, worst
     now = int(now or time.time())
     hosts = conn.dicts('SELECT hostname, ip_address AS ip, os_info AS os, last_scanned_at FROM hosts ORDER BY hostname')
     last_job = dict(conn.all("""SELECT j.host, j.status FROM scan_jobs j
                                 WHERE j.job_id = (SELECT max(k.job_id) FROM scan_jobs k WHERE k.host = j.host AND k.status NOT IN ('queued', 'running'))"""))
     where = locations(conn)
     hw = _hardware(conn)
-    nodes = conn.all("SELECT kind, label, host, health, props_json FROM graph_nodes WHERE kind IN ('StoragePool', 'MountPoint') AND host IS NOT NULL")
-    pools, prot_host = [], {}
-    prot = dict.fromkeys(PROTECTION, 0)
+    nodes = conn.all("SELECT kind, label, host, health, props_json FROM graph_nodes WHERE kind IN ('StoragePool', 'MountPoint') AND host IS NOT NULL ORDER BY node_id")
+    info, peers, scanned = mount_rows(conn), peer_names(conn), scanned_hosts(conn)
+    pools, places = [], {}
     for kind, label, host, health, props in nodes:
         p = loads(props, {}) or {}
         if kind == 'StoragePool':
             pools.append({'host': host, 'name': label, 'type': p.get('type'), 'level': p.get('level'), 'state': p.get('state'),
                           'usable': p.get('usable_bytes'), 'raw': p.get('raw_bytes'), 'health': health})
         elif not p.get('bind'):
-            h = health if health in prot else 'unknown'
-            prot[h] += 1
-            prot_host.setdefault(host, dict.fromkeys(PROTECTION, 0))[h] += 1
+            # 3-2-1 protection is of the data in each place it lives. A network mount from a host we scan is that host's mount point,
+            # counted there; one from a server we do not scan counts once per export, however many binds and clients show it.
+            row = info.get((host, label))
+            rem = remote_of(row, peers, scanned)
+            if rem and rem['host']:
+                continue
+            key = ('remote', rem['server'].lower(), _export(row.get('source'))) if rem else (host, label)
+            h = health if health in PROTECTION else 'unknown'
+            if key in places:
+                places[key] = (places[key][0], worst(places[key][1], h))
+            else:
+                places[key] = (host, h)
+    prot, prot_host = dict.fromkeys(PROTECTION, 0), {}
+    for host, h in places.values():
+        prot[h] += 1
+        prot_host.setdefault(host, dict.fromkeys(PROTECTION, 0))[h] += 1
     pools.sort(key=lambda x: (x['host'] or '', x['name'] or ''))
 
+    cap = usage(conn)
     mounts = []
-    for m in trends(conn):
+    for m in cap['filesystems']:
         pts = m.get('points') or []
         growth = None
         if len(pts) >= 2 and pts[-1][0] > pts[0][0]:
             growth = int((pts[-1][1] - pts[0][1]) * 86400 / (pts[-1][0] - pts[0][0]))     # bytes a day over the window
-        mounts.append({'host': m['host'], 'mount': m['mount'], 'used': m['used'], 'total': m['total'], 'days_left': m.get('days_left'), 'growth_per_day': growth})
+        mounts.append({'host': m['host'], 'mount': m['mount'], 'used': m['used'], 'total': m['total'], 'days_left': m.get('days_left'), 'growth_per_day': growth,
+                       'server': m['server'], 'also': m['also']})
     mounts.sort(key=lambda x: (x['host'], x['mount']))
+    elsewhere = {}
+    for e in cap['elsewhere']:
+        elsewhere.setdefault(e['host'], []).append({k: e[k] for k in ('mount', 'used', 'total', 'fstype', 'server', 'counted_on', 'view')})
 
     out_hosts, states = [], dict.fromkeys(('online', 'offline', 'stale', 'never'), 0)
     for h in hosts:
         last = epoch(h['last_scanned_at'])
         st = _state(last, last_job.get(h['hostname']), now)
         states[st] += 1
-        mine = [m for m in mounts if m['host'] == h['hostname']]
+        mine = [m for m in mounts if m['host'] == h['hostname'] and not m['server']]     # its own storage, not what it mounts from elsewhere
         disks = (hw.get(h['hostname']) or {}).get('disks') or []
         smart = [d.get('smart') for d in disks]
         out_hosts.append({
@@ -171,6 +198,7 @@ def overview(conn: Conn, now: int | None = None) -> dict:
             'pools': sum(1 for p in pools if p['host'] == h['hostname']),
             'used': sum(m['used'] or 0 for m in mine), 'total': sum(m['total'] or 0 for m in mine),
             'protection': prot_host.get(h['hostname'], dict.fromkeys(PROTECTION, 0)),
+            'elsewhere': elsewhere.get(h['hostname'], []),
         })
     alerts_open = conn.scalar("SELECT count(*) FROM alerts WHERE state = 'open'") or 0
     used = sum(m['used'] or 0 for m in mounts)
@@ -180,7 +208,7 @@ def overview(conn: Conn, now: int | None = None) -> dict:
         'fleet': {'hosts': len(hosts), **states, 'pools': len(pools), 'pools_degraded': sum(1 for p in pools if p['health'] == 'broken'),
                   'alerts': int(alerts_open), 'disks': sum(h['disk_count'] for h in out_hosts),
                   'smart_fail': sum(h['smart']['fail'] for h in out_hosts), 'smart_warn': sum(h['smart']['warn'] for h in out_hosts)},
-        'storage': {'used': used, 'total': total, 'free': max(0, total - used), 'mounts': mounts, 'pools': pools, 'protection': prot,
+        'storage': {'used': used, 'total': total, 'free': max(0, total - used), 'filesystems': len(mounts), 'mounts': mounts, 'pools': pools, 'protection': prot,
                     'growing': sorted((m for m in mounts if (m['growth_per_day'] or 0) > 0), key=lambda m: -m['growth_per_day'])[:5],
                     'largest': sorted(mounts, key=lambda m: -(m['used'] or 0))[:5]},
         'hosts': out_hosts,

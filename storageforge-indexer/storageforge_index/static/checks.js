@@ -110,7 +110,8 @@ async function loadTrends() {
     if (!mounts.length) { box.replaceChildren(text('p', 'History starts with the next scan of each host.', 'muted')); return; }
     const order = [...mounts].sort((a, b) => (a.days_left ?? Infinity) - (b.days_left ?? Infinity));
     box.replaceChildren(el('ol', { class: 'copies' }, ...order.map((m) => el('li', { class: 'row' }, sparkline(m.points, m.total),
-      el('span', { class: 'mono small' }, `${m.host}:${m.mount}`),
+      el('span', { class: 'mono small' }, m.server ? `${m.server} (not scanned), via ${m.host}:${m.mount}` : `${m.host}:${m.mount}`,
+        (m.also || []).length ? el('div', { class: 'muted' }, `also mounted at ${m.also.map((a) => (a.host === m.host ? a.mount : `${a.host}:${a.mount}`)).join(', ')}`) : ''),
       text('span', `${fmtBytes(m.used)} of ${fmtBytes(m.total)}`, 'muted small'),
       m.days_left !== null ? text('span', `full in about ${m.days_left} days`, m.days_left <= 30 ? 'st-failed small' : 'st-running small') : ''))));
   } catch (err) { box.replaceChildren(text('p', err.message, 'muted')); }
