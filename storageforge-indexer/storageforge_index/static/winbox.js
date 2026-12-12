@@ -1000,7 +1000,7 @@ async function openWinBox(section = 'firewall', push = true, filterText = undefi
   $('#mgtitle').textContent = title;
   $('#mgsub').textContent = sub;
   const real = $('#mgview'), fresh = latest('manage');
-  real.replaceChildren(el('p', { class: 'muted' }, 'Loading WinBox view…'));
+  real.replaceChildren(el('p', { class: 'muted' }, 'Loading the network workbench…'));
   try {
     const fleet = await call('/api/fleet');
     if (!fresh()) return;

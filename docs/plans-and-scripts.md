@@ -62,7 +62,7 @@ Both findings are in the header of the generated script, under "What StorageForg
 sudo ./changes-plan.sh --apply                  # make the changes in order; stops at the first failure
 sudo ./changes-plan.sh --apply --destructive    # also partition, format and add devices to pools
 sudo ./changes-plan.sh --apply --task 3         # one task only
-./changes-plan.sh --host rocks@10.42.0.3 --apply
+./changes-plan.sh --host admin@192.0.2.10 --apply
 ```
 
 fstab is backed up before each edit and restored if `findmnt --verify` rejects the result. Trash goes to the host's one trash, `.storageforge-trash/<date>/<the whole path>` on the local drive with the most free space when the script runs (`SF_TRASH_HOME=/somewhere` picks it instead). On that drive it is a rename. From another drive every byte is copied there and the original removed only once the copy is whole; the task stops when the trash would be left with less than 1 GiB free, and refuses a folder with another filesystem mounted inside it. A folder turned into a subvolume is copied with reflinks and its original goes to the trash of its own filesystem, so it is never copied again.
@@ -148,7 +148,7 @@ sudo ./plan.sh --verify    # compare (add --checksum to read every byte)
 sudo ./plan.sh --cutover   # finish move steps after a clean verify
 sudo ./plan.sh --install   # mirror, rsnapshot and git timers
 sudo ./plan.sh --run --step 2
-./plan.sh --host rocks@10.42.0.3 --run
+./plan.sh --host admin@192.0.2.10 --run
 ```
 
 Each step runs on its destination host and pulls from the source over SSH with `rsync -aHAX --numeric-ids`. A step stops if its destination mount isn't mounted, so nothing lands on the root filesystem. Runs are logged to `/var/log/storageforge/`.

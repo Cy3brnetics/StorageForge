@@ -14,8 +14,8 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / 'docs'
-DEFAULT_REMOTE = 'ssh://git@10.42.0.3:2222/Gabe/StorageForge.wiki.git'
-DEFAULT_REPO = 'http://10.42.0.3:3000/Gabe/StorageForge'
+DEFAULT_REMOTE = 'git@github.com:Cy3brnetics/StorageForge.wiki.git'
+DEFAULT_REPO = 'https://github.com/Cy3brnetics/StorageForge'
 TOKEN = re.compile(r'(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)|(?P<before>!?\[[^\]]*\]\()(?P<url>[^)\s]+)(?P<after>\))')
 PREFIX = {'features': 'Feature', 'de': 'de', 'fr': 'fr', 'es': 'es', 'it': 'it'}
 

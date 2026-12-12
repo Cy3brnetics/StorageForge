@@ -1,6 +1,6 @@
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | **Italiano**
 
-> **Traduzione.** Questo documento è una traduzione dell'[originale inglese](README.md) al commit `8fee5da7`; introduzione, licenza e «A che punto è» seguono il commit `2405b95`. In caso di discrepanze, fa fede la versione inglese.
+> **Traduzione.** Questo documento è una traduzione dell'[originale inglese](README.md) nella versione del 12 dicembre 2026. In caso di discrepanze, fa fede la versione inglese.
 
 # StorageForge
 
@@ -10,9 +10,34 @@ StorageForge si collega alle macchine via SSH, tiene un indice di ciò che conti
 
 ![Vista topologia](docs/images/topology.jpg)
 
+## In breve
+
+**Come funziona**
+
+1. **Scansione.** Si collega agli host Linux via SSH e legge che cosa c'è con comandi comuni. Per scansionare un host non si installa nulla.
+2. **Visione.** Tutto finisce in un unico indice in cui cercare: file, dischi, pool, condivisioni, backup, reti, container e VM, disegnati come una mappa.
+3. **Piano.** Ogni modifica è un piano, verificato rispetto a quell'indice, che si legge prima che venga eseguito qualsiasi cosa.
+4. **Applicazione.** Il piano diventa uno script che gira sull'host e si limita a riferire finché non gli si dice di agire. Ciò che configura è configurazione comune, che continua a funzionare senza StorageForge.
+
+**Che cosa può sostituire**
+
+In molti homelab e piccole realtà, StorageForge può prendere il posto di:
+
+- la pagina wiki, il foglio di calcolo o lo schema disegnato a mano che dice quale disco, quale condivisione e quale backup si trovano dove;
+- gli script di backup con `rsync` e cron scritti a mano, e i controlli che nessuno ha scritto per loro;
+- l'accesso a ogni server per trovare un file, una cartella duplicata o che cosa ha riempito un disco;
+- la modifica a mano di `/etc/exports`, `smb.conf` e `/etc/fstab`, o un pannello web separato su ogni server per il suo storage e le sue condivisioni;
+- script firewall per singolo host e file di configurazione WireGuard tenuti allineati a mano;
+- un mosaico di script che avvisano di dischi pieni, unità che si guastano e job falliti;
+- una dashboard diversa per Docker, Podman, libvirt, Incus e Proxmox VE solo per vedere che cosa gira dove.
+
+Non sostituisce gli strumenti sottostanti. Li pilota: NFS, Samba, systemd, nftables, WireGuard, restic, Borg, ZFS, btrfs e gli altri restano quelli che fanno il lavoro.
+
 ## In che cosa crede
 
 **Libertà e controllo sulle proprie macchine e sui propri dati.** È lo scopo di ogni progetto dello stesso autore, e ne discende l'obiettivo principale di StorageForge: essere il più universale possibile, senza legarsi a nessun sistema in particolare. Funziona con ciò che già usate: distribuzioni Linux (Debian, Ubuntu, Fedora, openSUSE, Arch, Rocky Linux, AlmaLinux), filesystem e gestori di volumi (btrfs, ZFS, LVM, mdadm, LUKS, XFS), hypervisor e appliance di storage (Proxmox VE, TrueNAS, XCP-ng, libvirt, Incus), Docker e Podman, e apparati di rete (RouterOS, OpenWrt, OPNsense, Cisco IOS). Dove non arriva ancora, la documentazione lo dice. Nemmeno ciò che configura dipende da StorageForge stesso: smettete di usarlo, e tutto continua a funzionare come normale configurazione degli strumenti sottostanti. L'unica eccezione è un job di backup la cui chiave scegliete di far rilasciare a ogni esecuzione.
+
+**Fatene un fork e rendetelo vostro.** StorageForge vuole essere un buon mattone da costruzione, non un prodotto finito da prendere o lasciare così com'è. Fatene un fork, sfoltitelo, modificatelo o costruiteci sopra per adattarlo a ciò che vi serve: la licenza Apache lo consente, senza dover chiedere a nessuno. Le modifiche che vale la pena condividere sono benvenute (vedere [Contribuire](CONTRIBUTING.md)), ma non c'è alcun obbligo.
 
 ## A chi si rivolge
 
@@ -51,26 +76,29 @@ Gli strumenti di monitoraggio mostrano quanto è pieno un disco. Gli strumenti d
 
 StorageForge è sviluppato attivamente e in modo aperto. È giovane: leggere [A che punto è](#a-che-punto-è) prima di affidargli dati che non si possono perdere.
 
-## Che cosa fa
+## Funzionalità
 
-- **Trova i file su ogni host.** Ricerca per nome, dimensione, età, host o cartella dalla web UI o dalla CLI, e visualizzazione di ciò che è cambiato tra una scansione e l'altra, delle cartelle duplicate e dei dati freddi.
-- **Mappa lo storage.** Dischi, pool, dataset, mount, collegamenti, condivisioni e le copie tra di essi, come topologia modificabile e come grafo, con lo stato della protezione 3-2-1 su ciascuno. Legge i layout btrfs, ZFS, LVM, mdadm e LUKS.
-- **Progetta gli host.** Il planner copre dispositivi, mount, collegamenti, capacità e protezione RAID, ed esporta file Bash, Ansible, systemd e blueprint.
-- **Pianifica le modifiche.** Attività su cartelle, btrfs, ZFS e LVM, mount e unità, in ordine, come un playbook per lo storage.
-- **Sposta e protegge i dati.** Copie, cutover, mirror, rsnapshot, mirror git e invii di snapshot. I job rsnapshot e snapper esistenti possono essere importati.
-- **Distribuisce condivisioni**, per il server e per ogni client: NFS e SMB, e anche SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs e GlusterFS. Monta inoltre qualsiasi remote rclone su un host, con rclone crypt se richiesto. Vedere [Network filesystems](docs/network-filesystems.md).
-- **Costruisce attività di storage a blocchi**, con controlli di sicurezza come "require mounted", poi le esegue a mano o con un timer.
-- **Mostra l'inventario Docker, Podman e Git:** quali container usano una cartella, quali repository hanno lavoro non inviato (unpushed) o una sola copia.
-- **Mostra ogni container e VM** nella [pagina Workloads](docs/workloads-page.md), come un unico albero di host, runtime e workload. Le azioni e la procedura guidata per un nuovo workload si concludono con piani di modifica verificati, e i guest Proxmox VE vengono creati con `qm` e `pct`. Le impostazioni dell'engine di un runtime Docker si modificano allo stesso modo.
-- **Mappa la rete e l'infrastruttura:** reti, firewall, servizi in ascolto e chi può raggiungere che cosa, [dispositivi di rete](docs/network-devices.md) modificati con un unico linguaggio e con un rollback sul dispositivo stesso, e [connessioni alle piattaforme](docs/api-connections.md) per Proxmox VE, TrueNAS e altre.
-- **Installa strumenti e ricostruisce host:** un catalogo [Toolbox](docs/toolbox.md) firmato di strumenti come WireGuard, e la [clonazione o migrazione di un host](docs/host-migration.md) tra macchine e VM.
-- **Aiuta a individuare il ransomware e a limitarne i danni, e sorveglia la sicurezza:** esche, blocchi di retention, un freno lato host, log e un [agent](docs/agent.md) opzionale. Vedere [Ransomware defense](docs/ransomware-defense.md).
-- **Genera avvisi** per job falliti, drift, stato di dischi e pool e un `/etc/fstab` danneggiato, e li invia ai canali di notifica configurati (ntfy, Gotify, webhook, SMS).
-- **Scrive report:** report di architettura in Markdown ed esportazioni `.canvas` per Obsidian.
+[What StorageForge can do](docs/capabilities.md) elenca ogni funzionalità sotto forma di un unico albero. In sintesi:
 
-[What StorageForge can do](docs/capabilities.md) elenca tutto sotto forma di un unico albero.
+- **File:** un indice di ogni host via SSH, in cui cercare per nome, dimensione, età, host o cartella dalla web UI o dalla CLI; che cosa è cambiato tra una scansione e l'altra, cartelle duplicate, dati freddi, andamento della capacità e log degli host; inventario Git, Docker e Podman; passi sulle cartelle (creare, spostare, cestinare, permessi, cancellazione sicura, archivi).
+- **Storage:** dischi e partizioni, formattazione, stato SMART e cancellazione sicura; mount e `/etc/fstab`; btrfs, ZFS, LVM, mdadm e LUKS, dalla creazione di un pool alla sostituzione di un disco; un calcolatore RAID; un planner che progetta un intero host ed esporta file Bash, Ansible, systemd e blueprint.
+- **Condivisioni e storage remoto:** NFS, SMB, SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs e GlusterFS, server e client in un unico deploy e limitati ai propri client; qualsiasi remote rclone montato su un host, con rclone crypt.
+- **Backup e copie:** job di copia, mirror, rotazione, rsnapshot, archivio Git e verifica; invii di snapshot btrfs e ZFS tra host; restic, Borg, Kopia e Proxmox Backup Server; backup pianificati delle VM e test di ripristino; importazione dei job rsnapshot e snapper esistenti; una griglia di protezione 3-2-1 e avvisi sull'ultima copia; backup notturni di StorageForge stesso.
+- **Snapshot:** snapshot btrfs, ZFS, LVM e delle VM, stack di container messi in quiescenza, blocchi, criteri di retention e un'anteprima prima del rollback.
+- **Workload:** ogni container e VM in un'unica pagina, su Docker, Podman, LXC, Incus, libvirt e Proxmox VE; creare, modificare, avviare, fermare, fare snapshot, adottare e rimuovere, sempre come piano verificato; VM da immagini cloud, ISO o dischi fisici; runtime installati automaticamente; esportazioni verso Terraform, OpenTofu, Puppet e Ansible.
+- **Host e ricostruzioni:** configurazioni degli host salvate, con differenze e script di reinstallazione; clonazione e migrazione tra macchine fisiche e VM; un secondo sistema accanto al primo; aggiornamenti di sistema su host apt, dnf, zypper e pacman; disaster recovery del controller stesso.
+- **Rete:** bridge, VLAN, bond, rotte e indirizzi; regole firewall per nftables, iptables, firewalld e ufw con timer di rollback; reti private (la rete WireGuard propria di StorageForge, WireGuard, Tailscale, Headscale, NetBird, ZeroTier, Nebula, OpenZiti, Netmaker, OpenVPN, strongSwan); tunnel (Cloudflare Tunnel, Pangolin, frp, ngrok); dispositivi di rete (RouterOS, OpenWrt, OPNsense, Cisco IOS) tramite un unico linguaggio con rollback sul dispositivo; una mappa dell'infrastruttura che dice chi raggiunge una porta, che cosa è esposto e che cosa è cambiato.
+- **Sicurezza:** un centro sicurezza con una baseline di hardening, controlli di integrità e di rilevamento e pacchetti di evidenze; passi di hardening per kernel, SSH, SELinux e AppArmor; un'autorità di certificazione SSH; ruoli, chiavi FIDO2 e riautenticazione; un audit log concatenato tramite hash; un'enclave delle chiavi opzionale in una VM; scansione delle immagini con Trivy, Grype e OpenSCAP; una console web sottoposta ad audit.
+- **Difesa dal ransomware:** file esca, un freno lato host, blocchi di retention, passi di quarantena e airgap, viste del raggio d'impatto e della clean room, playbook e una timeline. Vedere [Ransomware defense](docs/ransomware-defense.md).
+- **Segreti e chiavi:** un vault cifrato di chiavi SSH (Argon2id, AES-256-GCM), un archivio di segreti che li consegna agli host sullo standard input, chiavi host fissate e token API di cui si controlla la scadenza.
+- **Monitoraggio e avvisi:** un centro notifiche alimentato da job, drift, scansioni, mount, dischi, pool, backup, certificati e dispositivi; canali per ntfy, Gotify, webhook, PagerDuty e SMS; regole e anomalie nei log; SMART, CPU, memoria, I/O, scrub e ricostruzioni RAID.
+- **Piani di modifica e deploy:** passi preparati e verificati che diventano Bash o Ansible; un runner firmato su ogni host; uno scheduler con finestre, jitter e limiti di concorrenza; rilevamento del drift su tutto ciò che è distribuito; nodi remoti dietro NAT tramite un tunnel.
+- **Toolbox:** un catalogo firmato di strumenti da installare e rimuovere sugli host, come WireGuard, Caddy, Prometheus, Grafana, Uptime Kuma e Wazuh, ciascuno con la sua esposizione e il suo rischio mostrati per primi. Vedere [Toolbox](docs/toolbox.md).
+- **Integrazioni:** Proxmox VE, Proxmox Backup Server, TrueNAS, Xen Orchestra, Portainer, Dockhand, Komodo e Pangolin tramite le loro API; esportazioni verso NetBox, Grafana, canvas di Obsidian e report Markdown.
+- **Agent (opzionale):** un piccolo agent in Rust che si collega da sé al controller per osservare le modifiche ai file ed eseguire plugin firmati, e che non resta mai in ascolto. Vedere [Agent](docs/agent.md).
+- **Interfacce:** una web UI con palette dei comandi, scorciatoie da tastiera e deep link, e contrasto WCAG AA nei temi chiaro e scuro (vedere [Accessibilità](ACCESSIBILITY.md)); una CLI completa; un'API con gli stessi permessi dell'interfaccia.
 
-## Come funziona
+## Come funziona, passo per passo
 
 1. **Scansione.** Una chiave del vault associata si connette via SSH ed esegue normali comandi di lettura: `find`, `findmnt`, `lsblk`, `df`, `ip`, `ss`, `journalctl`, `zpool`, `git`, `docker` e le interrogazioni del gestore di pacchetti. Legge anche file come `/etc/fstab`, la configurazione di Samba e l'`authorized_keys` di ogni account. Una scansione non installa nulla, e l'unica cosa che lascia è una cartella temporanea di breve durata in `/tmp`, che poi rimuove.
 2. **Consultazione.** Topologia, ricerca e pannelli di inventario rispondono a partire dall'indice, senza connettersi ad alcun host.
@@ -136,6 +164,16 @@ L'unica cosa da tenere a mente: una volta che un host ha l'accesso di deploy, ch
 ## Installazione
 
 **Occorre** una macchina Linux con Docker e Compose v2 che possa raggiungere gli host via SSH, e host con un server SSH. Non serve installare nulla su un host per scansionarlo. [Installazione e configurazione](docs/it/install.md) è la guida completa: impostazioni, certificati, primo amministratore, accesso in sola lettura e di deploy, componenti opzionali, aggiornamento e rimozione.
+
+**In una riga.** Sulla macchina che eseguirà StorageForge:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
+```
+
+Clona il repository, passa all'ultima release, costruisce e avvia lo stack, attende che sia in salute e mostra i passi successivi. Non installa mai Docker al posto vostro. Aggiungere `-s -- --branch mcp` (oppure `proxy`, `mcp-proxy`, `main`) dopo `sh` per eseguire un branch, `--postgres` per PostgreSQL, `--localhost` per tenere la web UI su questa macchina, e `--help` per il resto. Rieseguirlo per aggiornare. Per leggerlo prima: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+
+**Oppure a mano, passo per passo:**
 
 **1. Avviarlo.**
 

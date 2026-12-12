@@ -537,7 +537,7 @@ class SecurityPageUi(T.Base):
         self.assertEqual(r.status_code, 200, r.get_json())
         pk = self.client.get('/api/security/compliance/standards').get_json()['custom'][0]['pk']
         got = self.run_ui(sorted(permissions.ALL), self.ROUTES)
-        self.assertEqual(got['profiles'], [['Lab', 'CIS Linux Level 1', '70', 'as the base', 'Remove']])
+        self.assertEqual(got['profiles'], [['Lab', 'Linux hardening baseline, level 1', '70', 'as the base', 'Remove']])
         deletes = [c for c in got['calls'] if c['method'] == 'DELETE']
         self.assertEqual(deletes, [{'method': 'DELETE', 'path': f'/api/security/profiles/{pk}'}])
         self.assertEqual(self.client.delete(deletes[0]['path']).status_code, 200)       # the request the page made, against the real route

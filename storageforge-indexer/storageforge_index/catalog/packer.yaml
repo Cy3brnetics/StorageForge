@@ -7,6 +7,7 @@ category: provisioning
 summary: Builds machine images from templates. Makes the golden cloud images that VM templates start from.
 homepage: https://www.packer.io/
 license: BUSL-1.1
+labels: [source-available]
 install:
   methods:
     - kind: package
