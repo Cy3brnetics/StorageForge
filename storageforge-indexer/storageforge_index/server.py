@@ -213,6 +213,7 @@ from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
 from . import features, routes_features
+from . import routes_filesindex
 from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
@@ -3185,6 +3186,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         return jsonify(ok=True)
 
     routes_scheduler.register(web, ctx)
+    routes_filesindex.register(web, ctx)     # SF Files reads the index: read-only, a scoped bearer token (filesindex.py)
 
     @web.get('/api/hostconfigs')
     @login_required

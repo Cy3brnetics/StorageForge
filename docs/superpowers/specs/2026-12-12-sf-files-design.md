@@ -12,8 +12,8 @@ model, answer 5), the image editor, the decisions on the terminal and on office 
 holds of the first pass: the container, Authelia, the rules, the narrow door to the hosts, paths as bytes, our own editors, the
 guarded write path, the FTP client and the download manager.
 
-**Status (2026-12-12).** This design, with its open questions. Phase 1 (the read-only, index-first explorer) is being built on
-this branch: see *Build order*. Every default below marked **proposal** waits for the owner.
+**Status (2026-12-12).** This design, with its open questions. Phase 1 (the read-only, index-first explorer) is built, not
+lab-tested, on this branch ([docs/files.md](../../files.md)): see *Build order*. Every default below marked **proposal** waits for the owner.
 
 ## Intent
 
@@ -251,8 +251,9 @@ and the folder itself gets one of:
   the folders inside (from the controller, when the pointer rests on one, 150 ms), so opening one renders at once; its live check
   starts only when it is opened.
 - **Debounced and cancelled.** A verify starts 300 ms after the person stops on a folder; navigating away cancels a queued verify,
-  and a running one's result is dropped when it comes back (the page asks with a generation number, and the server cancels the
-  host request when the browser's connection closes).
+  and a running one's result is dropped when it comes back (the page asks with a generation number). On the server, a newer folder
+  asked for by the same person cancels that person's older check still running (its SSH connection is killed), since the WSGI
+  server cannot see a browser's connection close.
 - **Reused for a while.** A folder verified in the last 30 s is shown with that result, not listed again, unless the person asks
   (*Check again*).
 - **Limits.** Per host: at most 2 listings at once and 30 a minute. Per person: 60 a minute. Over a limit, the verify waits (shown

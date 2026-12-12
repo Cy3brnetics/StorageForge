@@ -1,0 +1,129 @@
+#!/bin/bash
+# storageforge-files-helper: what SF Files may do on this host, and nothing else. Written by StorageForge (SF Files, the
+# files-access step or `storageforge-files host-script`); whole by itself: bash and coreutils/findutils.
+#
+# It is the forced command of the sf-files account's certificate line, run as root through one sudoers line. It reads ONE request
+# on standard input, never from its command line, so no value it is given is ever parsed by a shell:
+#
+#   list <base64 path> <cap>             the folder's entries, not recursive, at most cap (and at most 10000)
+#   stat <base64 path>                   the path itself, a symlink reported as a link and never followed
+#   read <base64 path> <offset> <length> bytes of one regular file
+#
+# and answers "OK <op> [...]" then the data, or "ERR <code>" and one line saying why. Entries are NUL-separated fields, five a record:
+# type (find's %y), size, mtime, name, symlink target. Only paths under a root in /etc/storageforge-files/roots (one absolute path a
+# line; none: nothing is served), never through a symlink, never /proc, /sys, /dev or /run, never a secret (the deny list below).
+# It has no operation that writes.
+set -u
+export LC_ALL=C
+umask 077
+ROOTS=/etc/storageforge-files/roots
+MAX_LIST=10000
+MAX_READ=1099511627776
+
+die() { printf 'ERR %s\n%s\n' "$1" "$2"; exit 3; }
+
+decode() {   # base64 → the path in P; refused when it does not decode, holds a NUL byte or is not a clean absolute path
+  local b64=$1 n
+  [[ $b64 =~ ^[A-Za-z0-9+/]{1,8192}={0,2}$ ]] || die bad 'the path is not base64'
+  n=$(printf '%s' "$b64" | base64 -d 2>/dev/null | wc -c) || die bad 'the path is not base64'
+  P=$(printf '%s' "$b64" | base64 -d 2>/dev/null; printf x)
+  P=${P%x}
+  [ "${#P}" -eq "$n" ] || die bad 'the path holds a NUL byte'
+  [ "$n" -le 4096 ] || die bad 'the path is too long'
+  case "$P" in /*) ;; *) die bad 'the path is not absolute' ;; esac
+  case "$P" in *//*) die bad 'the path is not clean' ;; esac
+  case "$P/" in */./*|*/../*) die bad "the path has . or .. in it" ;; esac
+  if [ "$P" != / ]; then case "$P" in */) die bad 'the path is not clean' ;; esac; fi
+}
+
+denied() {   # never served, whatever the roots say
+  case "$1/" in /proc/*|/sys/*|/dev/*|/run/*) return 0 ;; esac
+  case "$1" in
+    /etc/shadow|/etc/shadow-|/etc/gshadow|/etc/gshadow-|/etc/sudoers|/etc/sudoers.d|/etc/sudoers.d/*) return 0 ;;
+    /etc/ssh/ssh_host_*|*/.ssh|*/.ssh/*) return 0 ;;
+    /etc/storageforge|/etc/storageforge/*|/etc/storageforge-*|/var/lib/storageforge|/var/lib/storageforge/*|/var/lib/storageforge-*) return 0 ;;
+  esac
+  return 1
+}
+
+in_roots() {
+  local r
+  [ -f "$ROOTS" ] || return 1
+  while IFS= read -r r || [ -n "$r" ]; do
+    case "$r" in /*) ;; *) continue ;; esac
+    [ "$r" = / ] || r=${r%/}
+    if [ "$r" = / ] || [ "$1" = "$r" ]; then return 0; fi
+    case "$1" in "$r"/*) return 0 ;; esac
+  done < "$ROOTS"
+  return 1
+}
+
+allowed() {
+  in_roots "$1" || die denied 'outside what this host serves'
+  if denied "$1"; then die denied 'this path is never served'; fi
+}
+
+no_symlinks() {   # the path as given is the path as it resolves: no symlink anywhere on the way
+  local real
+  real=$(realpath -e -- "$1" 2>/dev/null) || die notfound 'no such path'
+  [ "$real" = "$1" ] || die symlink 'the path goes through a symlink'
+}
+
+record() {   # find's fields for what it is given, NUL-separated
+  find -P "$@" -printf '%y\0%s\0%T@\0%f\0%l\0'
+}
+
+IFS= read -r -n 9000 line || die bad 'no request'
+read -r op a b c extra <<< "$line"
+[ -z "${extra:-}" ] || die bad 'too many fields'
+
+case "$op" in
+  list)
+    [ -z "${c:-}" ] || die bad 'list takes a path and a cap'
+    decode "$a"
+    [[ ${b:-} =~ ^[0-9]{1,6}$ ]] || die bad 'cap is a number'
+    cap=$b; [ "$cap" -le "$MAX_LIST" ] || cap=$MAX_LIST; [ "$cap" -ge 1 ] || cap=1
+    allowed "$P"
+    no_symlinks "$P"
+    [ -d "$P" ] || die notdir 'not a folder'
+    cd -P -- "$P" 2>/dev/null || die denied 'the folder cannot be opened'
+    [ "$(pwd -P)" = "$P" ] || die symlink 'the folder moved while it was opened'
+    printf 'OK list\n'
+    # one record past the cap says the folder holds more
+    record . -mindepth 1 -maxdepth 1 2>/dev/null | head -z -n $(( (cap + 1) * 5 ))
+    exit 0
+    ;;
+  stat)
+    [ -z "${b:-}" ] || die bad 'stat takes a path'
+    decode "$a"
+    allowed "$P"
+    if [ "$P" != / ]; then
+      parent=${P%/*}; [ -n "$parent" ] || parent=/
+      no_symlinks "$parent"
+    fi
+    [ -e "$P" ] || [ -L "$P" ] || die notfound 'no such path'
+    printf 'OK stat\n'
+    record "$P" -maxdepth 0 2>/dev/null
+    exit 0
+    ;;
+  read)
+    decode "$a"
+    [[ ${b:-} =~ ^[0-9]{1,15}$ && ${c:-} =~ ^[0-9]{1,15}$ ]] || die bad 'offset and length are numbers'
+    off=$b len=$c
+    [ "$len" -le "$MAX_READ" ] || len=$MAX_READ
+    allowed "$P"
+    no_symlinks "$P"
+    [ -f "$P" ] || die notfile 'not a regular file'
+    exec 3< "$P" || die denied 'the file cannot be opened'
+    [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'
+    [ -f /proc/self/fd/3 ] || die notfile 'not a regular file'
+    size=$(stat -L -c %s /proc/self/fd/3) || die io 'the file cannot be read'
+    printf 'OK read %s\n' "$size"
+    [ "$len" -gt 0 ] || exit 0
+    dd bs=65536 iflag=skip_bytes,count_bytes skip="$off" count="$len" status=none <&3
+    exit 0
+    ;;
+  *)
+    die bad 'list, stat or read'
+    ;;
+esac

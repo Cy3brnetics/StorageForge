@@ -17,6 +17,8 @@ PW = 'a long enough password'
 
 # Changes something, runs on a host or touches accounts and keys: asks for a password typed in the last 5 minutes.
 FRESH_PASSWORD = {
+    ('POST', '/api/files-index/tokens'),        # a read token for SF Files: every file name in its scope (filesindex.py)
+    ('DELETE', '/api/files-index/tokens/<token_id>'),
     ('POST', '/api/console/sessions'),          # a shell on a host: the password again for each session
     ('POST', '/api/enclave/unlock'),            # the vault secret, typed by a person
     ('POST', '/api/enclave/lock'),

@@ -84,6 +84,10 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_files_helper.HelperBash',     # SF Files' host helper in bash against a folder of its own
+    'test_files_helper.ThroughSsh',     # SshTransport through a stand-in ssh that runs the helper, with a CA key per test
+    'test_files_editor.EngineInNode',   # the editor engine's buffer and tokenizer in node (skips without it)
+    'test_files_controller.FilesIndex',  # a real local scan per test, read through the controller's files-index routes
     'test_wave_pqinventory.Guard',      # reads every source file of the app, the Rust crates and the image scripts
     'test_wave_pqnet.Visible',          # the app and its sign-in, five times over, each with a fresh database
     'test_wave_pqnet.SfnetPsk',         # a vault per test and plans that make, rotate and release preshared keys
