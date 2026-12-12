@@ -4,6 +4,17 @@
 
 # StorageForge
 
+**Quatre branches, un seul code.** Chaque branche est `main` plus les fonctionnalités de sa ligne :
+
+| Branche | Ce qui change | État |
+| :--- | :--- | :--- |
+| [`main`](https://github.com/Cy3brnetics/StorageForge/tree/main) | La base : stockage, réseau, sauvegardes, workloads et sécurité. Tout ce qui suit s'appuie dessus. | Globalement stable |
+| [`mcp`](https://github.com/Cy3brnetics/StorageForge/tree/mcp) | Ajoute un [serveur MCP](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md) : les assistants IA et autres clients MCP peuvent lire l'index, demander des scans et obtenir des scripts de plan qui ne font que rendre compte. Ils ne peuvent rien modifier sur un hôte. | Construit et couvert par des tests unitaires |
+| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Ajoute SF Edge : publier des services de vos réseaux locaux via un nœud de sortie choisi parmi vos propres hôtes, avec des règles d'accès qui refusent par défaut, des connexions via Authelia, un filtrage des requêtes et une carte de qui se connecte d'où. | Conception seulement, [la spécification](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) ; pas encore de code |
+| [`mcp-proxy`](https://github.com/Cy3brnetics/StorageForge/tree/mcp-proxy) | Les deux : le serveur MCP et SF Edge. | Suit `mcp` et `proxy` |
+
+Vous hésitez ? Prenez `main`, ou la dernière version publiée. L'[installateur](#installation) accepte `--branch mcp`, `proxy` ou `mcp-proxy`.
+
 **Le plan de contrôle auto-hébergé pour les homelabs et les petites entreprises.** Voyez, planifiez et modifiez vos serveurs Linux depuis un seul endroit : leur stockage, leur réseau, leurs sauvegardes et leurs workloads, depuis un contrôleur qui tourne sur votre propre matériel.
 
 StorageForge se connecte à vos machines via SSH, tient un index de ce que chacune contient et transforme chaque changement en un plan que vous lisez avant qu'il ne s'exécute : partages, pools, sauvegardes, règles de pare-feu, réseaux WireGuard, conteneurs et VM. Un hôte n'a besoin de rien d'installé pour être scanné. Ce que StorageForge met en place appartient à l'hôte : cela continue de fonctionner quand le contrôleur est arrêté, et fonctionne encore si le contrôleur disparaît pour de bon.
@@ -218,12 +229,7 @@ Pour l'essayer sans toucher à un vrai hôte, `examples/demo/demo.sh` déroule t
 - La version 0.6.11 (2026-11-27) est la dernière publiée ; `main` contient davantage depuis, listé sous *Unreleased* dans le [changelog](CHANGELOG.md). Les versions sont étiquetées `vX.Y.Z`.
 - Quatre branches sont maintenues, sur GitHub et sur le Forgejo du projet :
 
-  | Branche | Ce que c'est | État |
-  | :--- | :--- | :--- |
-  | `main` | La base : le stockage et l'essentiel | Globalement stable |
-  | `mcp` | `main` plus le [serveur MCP](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md) : les assistants IA et les autres clients MCP lisent l'index, demandent des scans et obtiennent des scripts de plan en mode compte rendu, et ne modifient rien sur un hôte | Construit et testé unitairement, pas testé en labo |
-  | `proxy` | `main` plus SF Edge : publier des services de réseaux locaux via un nœud de sortie choisi parmi vos hôtes, sur un réseau StorageForge dédié, derrière un WAF fait de paquets standard des distributions (nginx, ModSecurity avec l'OWASP Core Rule Set, CrowdSec), avec Authelia pour les connexions et une carte de qui se connecte et d'où | En conception : [la spécification](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
-  | `mcp-proxy` | Les deux | Suit `mcp` et `proxy` |
+  Les quatre branches sont décrites [en haut de cette page](#storageforge).
 
   `main` est fusionnée dans les trois autres au fil de son évolution, et `mcp-proxy` reprend `mcp` et `proxy` au fil des leurs. Une fonctionnalité n'entre dans `main` que lorsque le propriétaire le décide.
 - Il est prévu pour un réseau local, derrière son proxy TLS. Ne le publiez pas sur Internet. Le seul port qui peut y être exposé est celui du [tunnel pour les nœuds distants](docs/remote-nodes.md), facultatif.

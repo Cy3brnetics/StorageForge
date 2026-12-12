@@ -1,6 +1,17 @@
 **English** | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md)
 # StorageForge
 
+**Four branches, one codebase.** Every branch is `main` plus the features in its row:
+
+| Branch | What is different | State |
+| :--- | :--- | :--- |
+| [`main`](https://github.com/Cy3brnetics/StorageForge/tree/main) | The baseline: storage, network, backups, workloads and security. Everything below builds on it. | Mostly stable |
+| [`mcp`](https://github.com/Cy3brnetics/StorageForge/tree/mcp) | Adds an [MCP server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): AI assistants and other MCP clients can read the index, ask for scans and get report-only plan scripts. They can't change anything on a host. | Built and unit-tested |
+| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Adds SF Edge: publish services from your local networks through an exit node you pick from your own hosts, with access rules that deny by default, Authelia logins, request filtering, and a map of who connects from where. | Design only, [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md); no code yet |
+| [`mcp-proxy`](https://github.com/Cy3brnetics/StorageForge/tree/mcp-proxy) | Both: the MCP server and SF Edge. | Follows `mcp` and `proxy` |
+
+Not sure? Use `main`, or the latest release. The [installer](#install) takes `--branch mcp`, `proxy` or `mcp-proxy`.
+
 **The self-hosted control plane for homelabs and small businesses.** See, plan and change your Linux servers from one place: their storage, network, backups and workloads, from a controller that runs on your own hardware.
 
 StorageForge connects to your machines over SSH, keeps an index of what each one holds, and turns every change into a plan you read before it runs: shares, pools, backups, firewall rules, WireGuard networks, containers and VMs. A host needs nothing installed to be scanned. What StorageForge sets up belongs to the host: it keeps working when the controller is switched off, and still works if the controller is gone for good.
@@ -216,12 +227,7 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 - Version 0.6.11 (2026-11-27) is the latest release; `main` has more since, listed under *Unreleased* in the [changelog](CHANGELOG.md). Releases are tagged `vX.Y.Z`.
 - Four branches are maintained, on GitHub and on the project's Forgejo:
 
-  | Branch | What it is | State |
-  | :--- | :--- | :--- |
-  | `main` | The baseline: storage and the basics | Mostly stable |
-  | `mcp` | `main` plus the [MCP server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): AI assistants and other MCP clients read the index, ask for scans and get report-only plan scripts, and change nothing on a host | Built and unit-tested, not lab-tested |
-  | `proxy` | `main` plus SF Edge: publish services on local networks through an exit node chosen from your hosts, over a StorageForge network of its own, behind a WAF made of stock distribution packages (nginx, ModSecurity with the OWASP Core Rule Set, CrowdSec), with Authelia for logins and a map of who connects from where | Being designed: [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
-  | `mcp-proxy` | Both of the above | Follows `mcp` and `proxy` |
+  The four branches are described at the [top of this page](#storageforge).
 
   `main` is merged into the other three as it moves, and `mcp-proxy` takes `mcp` and `proxy` as they move. A feature graduates into `main` only when the owner says so.
 - It is meant for a LAN behind its TLS proxy. Don't publish it on the internet. The one port that may face it is the optional [tunnel for remote nodes](docs/remote-nodes.md).
