@@ -529,7 +529,7 @@ async function loadMaintenance() {
       el('div', { class: 'row wrap' },
         text('b', `Version ${v.version}`),
         v.update_available ? text('span', `Release ${v.latest} is available`, 'st-warn') : text('span', v.checking ? 'Up to date' : 'Release check not configured (STORAGEFORGE_UPDATE_URL)', 'muted small')),
-      v.source ? text('p', `Source: ${v.source}${v.checked_at ? ` · checked ${fmtTime(v.checked_at)}` : ''}${v.error ? ` · ${v.error}` : ''}`, 'muted small') : '',
+      v.source ? text('p', `Source: ${v.source}${v.channel && v.channel !== 'main' ? ` · ${v.channel} releases` : ''}${v.checked_at ? ` · checked ${fmtTime(v.checked_at)}` : ''}${v.error ? ` · ${v.error}` : ''}`, 'muted small') : '',
       el('div', { class: 'row wrap' },
         checkBtn,
         can('backups.view') ? button('Open Backups & Audit', () => adOpen('audit'), 'btn sm') : '',

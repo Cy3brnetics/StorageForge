@@ -33,7 +33,7 @@ def release(work, version, tag=None, sign=None):
     (work / 'storageforge_index' / '__init__.py').write_text(f"__version__ = '{version}'\n")
     (work / 'docker-compose.yml').write_text('services: {}\n')
     git(work, 'add', '-A')
-    git(work, 'commit', '-q', '-m', f'release {version}')
+    git(work, 'commit', '-q', '--allow-empty', '-m', f'release {version}')      # a branch's release of a version main has: the same tree here
     if sign:
         git(work, '-c', 'gpg.format=ssh', '-c', f'user.signingkey={sign}', 'tag', '-s', '-m', version, tag or f'v{version}')
     else:
@@ -62,6 +62,39 @@ class Versions(unittest.TestCase):
         body = b'001e# service=git-upload-pack\n0000' + b''.join(f'{len(line) + 5:04x}{line}\n'.encode() for line in lines) + b'0000'
         self.assertEqual(selfupdate.releases(body), ['0.5.3', '0.5.4.1', '0.5.10'])
         self.assertEqual(selfupdate.releases(b'<html>refs/tags/v9.9.9</html>'), [])
+
+    def test_each_channel_reads_its_own_release_tags_and_nothing_else(self):
+        """One series of release tags per maintained branch: vX.Y.Z[.N] for main, and the same with -mcp, -proxy or -mcp-proxy."""
+        sha = 'b' * 40
+        names = ['v0.7.0', 'v0.7.0.1', 'v0.7.0-mcp', 'v0.7.1-mcp', 'v0.7.0.2-mcp', 'v0.7.0-proxy', 'v0.7.0-mcp-proxy', 'v0.8.0-mcp-proxy',
+                 'v0.9.0-rc1', 'v0.9.0-mcp-rc1', 'v0.9.0-nightly', 'v0.9.0-MCP', 'v0.9.0-edge', 'v0.9.0-mcp-proxy-2', 'v0.9.0-proxy-mcp', 'v0.9-mcp',
+                 'nightly', 'mcp', 'v0.9.0-']
+        lines = [f'{sha} HEAD\x00multi_ack'] + [f'{sha} refs/tags/{n}' for n in names] + [f'{sha} refs/tags/v0.7.1-mcp^{{}}']
+        body = b'001e# service=git-upload-pack\n0000' + b''.join(f'{len(line) + 5:04x}{line}\n'.encode() for line in lines) + b'0000'
+        self.assertEqual(selfupdate.releases(body), ['0.7.0', '0.7.0.1'])
+        self.assertEqual(selfupdate.releases(body, 'main'), ['0.7.0', '0.7.0.1'])
+        self.assertEqual(selfupdate.releases(body, 'mcp'), ['0.7.0', '0.7.0.2', '0.7.1'])
+        self.assertEqual(selfupdate.releases(body, 'proxy'), ['0.7.0'])
+        self.assertEqual(selfupdate.releases(body, 'mcp-proxy'), ['0.7.0', '0.8.0'])
+        self.assertEqual(selfupdate.releases(body, 'edge'), [])
+        for tag, want in (('v0.7.0', ('0.7.0', 'main')), ('v0.7.0.3', ('0.7.0.3', 'main')), ('v0.7.0-mcp', ('0.7.0', 'mcp')),
+                          ('v0.7.0.1-proxy', ('0.7.0.1', 'proxy')), ('v0.7.0-mcp-proxy', ('0.7.0', 'mcp-proxy'))):
+            self.assertEqual(selfupdate.tag_channel(tag), want, tag)
+        for bad in names[8:] + ['v0.7.0-mcp\n', ' v0.7.0', 'v٠.7.0', None]:
+            self.assertIsNone(selfupdate.tag_channel(bad), bad)
+
+    def test_the_channel_is_main_unless_set_and_another_name_is_refused(self):
+        with mock.patch.dict(os.environ, {selfupdate.CHANNEL_ENV: ''}):
+            self.assertEqual(selfupdate.channel(), 'main')
+        for name in selfupdate.CHANNELS:
+            with mock.patch.dict(os.environ, {selfupdate.CHANNEL_ENV: name}):
+                self.assertEqual(selfupdate.channel(), name)
+        for bad in ('edge', 'MCP', 'mcp proxy', 'rc1', 'v0.7.0-mcp'):
+            with self.subTest(bad), mock.patch.dict(os.environ, {selfupdate.CHANNEL_ENV: bad}):
+                self.assertRaises(selfupdate.UpdateCheckError, selfupdate.channel)
+                got = selfupdate.status()
+                self.assertIsNone(got['channel'])
+                self.assertIn(selfupdate.CHANNEL_ENV, got['error'])
 
     def test_an_address_that_would_show_a_password_or_is_not_http_is_refused(self):
         for bad in ('ssh://git@host/x.git', 'https://user:secret@host/x.git', 'https://token@host/x.git', 'file:///srv/x.git', 'host/x.git', 'https://host/x.git?a=b'):
@@ -132,6 +165,22 @@ class Repository(unittest.TestCase):
         self.assertEqual((kind, about, level), ('update-available', 'storageforge', 'warn'))
         self.assertIn(self.ahead(), title)
         self.assertIn(__version__, text)
+
+    def test_an_installation_of_another_branch_is_told_only_of_its_own_releases(self):
+        release(self.work, self.ahead())                                  # main's
+        release(self.work, '0.0.2', tag='v0.0.2-mcp')
+        release(self.work, '0.0.3', tag='v0.0.3-proxy')
+        with self.lan(), mock.patch.dict(os.environ, {selfupdate.CHANNEL_ENV: 'mcp'}):
+            got = selfupdate.check()
+            self.assertEqual((got['channel'], got['latest'], got['update_available']), ('mcp', '0.0.2', False))
+            release(self.work, self.ahead(), tag=f'v{self.ahead()}-mcp')
+            got = selfupdate.check()
+            self.assertEqual((got['latest'], got['update_available']), (self.ahead(), True))
+            self.assertIn(f'{self.ahead()} (mcp)', selfupdate.problems()['update-available'][2])
+        with self.lan(), mock.patch.dict(os.environ, {selfupdate.CHANNEL_ENV: 'mcp-proxy'}):
+            got = selfupdate.check()
+        self.assertEqual((got['latest'], got['update_available']), (None, False), 'mcp\'s releases are not mcp-proxy\'s')
+        self.assertIn('no release tags for mcp-proxy', got['error'])
 
     def test_the_request_says_nothing_about_this_installation(self):
         release(self.work, '0.0.1')
@@ -330,6 +379,109 @@ esac
         got = self.run_it('apply', STORAGEFORGE_UPDATE_SIGNERS=str(signers))
         self.assertEqual((got.returncode, self.here()), (1, '0.5.4'), got.stdout + got.stderr)
         self.assertIn('no signature', got.stderr)
+
+    # ── channels: one series of release tags per maintained branch ──
+    def on(self, tag):
+        """The clone, moved to a release of another channel, as an installation of that branch would be."""
+        version = tag[1:].split('-', 1)[0]
+        release(self.upstream, version, tag=tag)
+        git(self.clone, 'fetch', '-q', '--tags', 'origin')
+        git(self.clone, 'checkout', '-q', '--detach', tag)
+
+    def head_tags(self):
+        return git(self.clone, 'tag', '--points-at', 'HEAD').split()
+
+    def test_main_never_installs_another_channels_release(self):
+        for tag in ('v0.5.5-mcp', 'v0.6.0-proxy', 'v0.7.0-mcp-proxy', 'v0.8.0-rc1', 'v0.8.0-edge'):
+            release(self.upstream, tag[1:].split('-')[0], tag=tag)
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (0, [], '0.5.4'), got.stderr)
+        self.assertIn('the newest release of main', got.stdout)
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.5', ['v0.5.5']), got.stderr + got.stdout)
+
+    def test_an_installation_of_a_branch_release_follows_that_branch(self):
+        self.on('v0.5.4-mcp')
+        for tag in ('v0.5.9', 'v0.5.9-proxy', 'v0.5.9-mcp-proxy', 'v0.5.8-mcp-rc1', 'v0.5.6-mcp', 'v0.5.3-mcp'):
+            release(self.upstream, tag[1:].split('-')[0], tag=tag)
+        check = self.run_it('check')
+        self.assertEqual(check.returncode, 10, check.stderr)
+        self.assertIn('0.5.6-mcp is released', check.stdout)
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.6', ['v0.5.6-mcp']), got.stderr + got.stdout)
+        again = self.run_it('apply')
+        self.assertEqual((again.returncode, len(self.calls())), (0, 2), again.stderr)
+        self.assertIn('this is 0.5.6-mcp, the newest release of mcp', again.stdout)
+
+    def test_a_clone_on_a_branch_follows_that_branchs_releases(self):
+        git(self.clone, 'checkout', '-q', '-b', 'proxy')                # install.sh --branch proxy: the branch, not a tag
+        release(self.upstream, '0.5.5')
+        release(self.upstream, '0.5.5', tag='v0.5.5-mcp')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.4'), got.stderr)
+        release(self.upstream, '0.5.5', tag='v0.5.5-proxy')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.5', ['v0.5.5-proxy']), got.stderr + got.stdout)
+
+    def test_a_commit_released_on_two_channels_is_not_guessed(self):
+        git(self.clone, 'tag', 'v0.5.4-mcp')
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'))
+        self.assertIn('release tags of two channels', got.stderr)
+
+    def test_a_clone_whose_channel_cannot_be_told_installs_nothing_until_it_is_set(self):
+        git(self.clone, 'commit', '-q', '--allow-empty', '-m', 'a commit of its own')    # detached, no release tag, no branch
+        release(self.upstream, '0.5.5')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'))
+        self.assertIn('cannot tell which channel', got.stderr)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_CHANNEL='main')
+        self.assertEqual((got.returncode, self.here()), (0, '0.5.5'), got.stderr + got.stdout)
+
+    def test_another_channel_only_when_it_is_set_and_never_an_unknown_one(self):
+        release(self.upstream, '0.5.3', tag='v0.5.3-mcp')
+        release(self.upstream, '0.5.4', tag='v0.5.4-mcp')
+        got = self.run_it('apply')
+        self.assertEqual((got.returncode, self.calls(), self.here(), self.head_tags()), (0, [], '0.5.4', ['v0.5.4']), 'not without being told')
+        for bad in ('edge', 'nightly', 'MCP'):
+            got = self.run_it('apply', STORAGEFORGE_UPDATE_CHANNEL=bad)
+            self.assertEqual((got.returncode, self.calls()), (1, []), bad)
+            self.assertIn('must be one of main mcp proxy mcp-proxy', got.stderr)
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_CHANNEL='mcp')
+        self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.4', ['v0.5.4-mcp']), got.stderr + got.stdout)
+        self.assertIn('moves it to mcp', got.stdout)
+        self.assertEqual(self.run_it('check').returncode, 0, 'from now on the clone is on mcp, and follows it')
+        got = self.run_it('apply', STORAGEFORGE_UPDATE_CHANNEL='proxy')
+        self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.4', ['v0.5.4-mcp']), 'proxy has no release yet')
+        self.assertIn('no release of proxy as new as 0.5.4', got.stdout)
+
+    @unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
+    def test_signatures_are_checked_for_every_channel_and_a_release_cannot_change_channel(self):
+        for name in ('ours', 'theirs'):
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', name, '-f', str(self.tmp / name)], check=True)
+        signers = self.tmp / 'signers'
+        signers.write_text(f'release@storageforge namespaces="git" {(self.tmp / "ours.pub").read_text()}')
+        self.on('v0.5.4-mcp-proxy')
+        signed = {'STORAGEFORGE_UPDATE_SIGNERS': str(signers)}
+        release(self.upstream, '0.5.5', tag='v0.5.5-mcp-proxy')
+        got = self.run_it('apply', **signed)
+        self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'), 'unsigned')
+        self.assertIn('not signed by a key', got.stderr)
+        release(self.upstream, '0.5.6', tag='v0.5.6-mcp-proxy', sign=str(self.tmp / 'theirs'))
+        got = self.run_it('apply', **signed)
+        self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'), 'signed by somebody else')
+        release(self.upstream, '0.5.7', sign=str(self.tmp / 'ours'))                  # main's, signed
+        obj = git(self.upstream, 'rev-parse', 'refs/tags/v0.5.7').strip()
+        git(self.upstream, 'update-ref', 'refs/tags/v0.5.8-mcp-proxy', obj)         # main's signed release, stored as mcp-proxy's
+        got = self.run_it('apply', **signed)
+        self.assertEqual((got.returncode, self.calls(), self.here()), (1, [], '0.5.4'), got.stdout + got.stderr)
+        self.assertIn('the signed tag of v0.5.7', got.stderr)
+        release(self.upstream, '0.5.9', tag='v0.5.9-mcp-proxy', sign=str(self.tmp / 'ours'))
+        got = self.run_it('apply', **signed)
+        self.assertEqual((got.returncode, self.here(), self.head_tags()), (0, '0.5.9', ['v0.5.9-mcp-proxy']), got.stderr + got.stdout)
+        self.assertIn('v0.5.9-mcp-proxy is signed by a key', got.stdout)
 
     def test_two_at_once_and_a_folder_that_is_not_an_installation(self):
         self.assertEqual(self.run_it('apply', STORAGEFORGE_DIR=str(self.tmp)).returncode, 1)

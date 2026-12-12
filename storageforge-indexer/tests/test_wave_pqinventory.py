@@ -141,6 +141,14 @@ class Fresh(FreshDb):
         with mock.patch.dict(os.environ, {'STORAGEFORGE_ENCLAVE': 'vm'}), mock.patch.object(enclave, 'Enclave', side_effect=AssertionError('never started')):
             self.assertIn('No key enclave runs here', by_id(cryptoinventory.inventory(self.conn))['enclave-channel']['detail'])
 
+    def test_release_tags_are_a_recorded_classical_exception(self):
+        """The signed release tags storageforge-update installs (all four branches) are SSH-signed only: an exception, with who, when, why
+        and until, never a silent classical use. A fresh install's one classical-exception row."""
+        got = by_id(cryptoinventory.inventory(self.conn))['release-tags']
+        self.assertEqual((got['area'], got['status']), ('Signatures', 'classical-exception'))
+        for part in ('2026-12-12', 'owner', 'until', 'ML-DSA-87', 'Why'):
+            self.assertIn(part, got['detail'])
+
     def test_release_signers_with_both_keys_are_hybrid(self):
         seed = bytes(range(32))
         line = pqsign.signer_line('storageforge', 'storageforge-enclave', pqsign.LocalSigner.from_seed(seed).public)
@@ -340,7 +348,7 @@ class Cli(Base):
         rc, out, err = self.inventory()
         self.assertEqual(rc, 0, err)
         first = out.splitlines()[0]
-        self.assertRegex(first, r'^Crypto inventory: \d+ pq · \d+ hybrid · 0 classical-exception · \d+ classical-no-pq · \d+ needs-action$')
+        self.assertRegex(first, r'^Crypto inventory: \d+ pq · \d+ hybrid · 1 classical-exception · \d+ classical-no-pq · \d+ needs-action$')
         for title in ('Our channels', 'Signatures', 'SSH', 'TLS', 'WireGuard', 'Other public-key crypto', 'Symmetric crypto'):
             self.assertIn(f'\n{title}\n', out)
         self.assertRegex(out, r'needs-action\s+host nas: SSH key exchange: curve25519-sha256\n.*refuses it.*\n\s+to do: Upgrade OpenSSH')
