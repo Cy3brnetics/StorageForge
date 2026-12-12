@@ -177,7 +177,7 @@ function stepCard(s, i) {
     }
   }
   opts.append(jobOptions(s));
-  const login = el('input', { type: 'text', placeholder: 'source login (default: its scan user), e.g. root@10.42.0.3', class: 'mono',
+  const login = el('input', { type: 'text', placeholder: 'source login (default: its scan user), e.g. root@192.0.2.10', class: 'mono',
     'aria-label': 'Source SSH login', onchange: () => { o.src_login = login.value.trim() || null; touch(); } });
   login.value = o.src_login || '';
   const result = (MV.result && MV.result.steps[i]) || null;

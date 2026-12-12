@@ -265,6 +265,9 @@ async function tbToolView(id) {
   }
   box.append(sfNode('div', { class: 'row wrap' }, sfNode('h3', { id: 'tbtooltitle' }, e.name), ...headBtns),
     sfNode('p', {}, e.summary),
+    sfNode('p', { class: 'muted small' }, `Licence: ${e.license || 'not stated'}. `,
+      (e.labels || []).filter((l) => ['source-available', 'non-commercial'].includes(l.label)).map((l) => sfNode('span', { class: 'st-warn' }, `This tool ${l.means}. `)),
+      'It is made and licensed by its own authors, not by StorageForge, and its own licence applies. A signed catalog entry proves the entry is intact, not that the tool is endorsed.'),
     sfNode('p', { class: 'muted' }, `${e.category} · entry revision ${e.revision}${e.app_version ? ` · ${e.app_version}` : ''} · `, sfNode('span', { class: tbLevel(e.trust === 'refused' ? 'crit' : e.trust === 'unsigned' ? 'warn' : 'ok') }, TB_TRUST[e.trust] || e.trust),
       ` · ${e.lab} · shown as ${e.gui_level}`),
     sfNode('p', { class: 'muted' }, e.trust_why),

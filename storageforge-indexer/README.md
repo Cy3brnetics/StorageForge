@@ -261,7 +261,7 @@ Change plans work like an Ansible playbook for storage: an ordered list of tasks
 ./changes-plan.sh                               # report: ok (already so), missing (would change), conflict (blocked)
 sudo ./changes-plan.sh --apply                  # make the changes in order; stops at the first failure
 sudo ./changes-plan.sh --apply --destructive    # also partition, format and add devices to pools
-./changes-plan.sh --host rocks@10.42.0.3 --apply
+./changes-plan.sh --host admin@192.0.2.10 --apply
 ```
 
 Every task looks before it acts, so reruns are safe. fstab is backed up before each edit, and the backup is restored if `findmnt --verify` rejects the result. Nothing is deleted unless a step says it deletes (secure delete and secure wipe, a mirror with delete, snapshot pruning): trashed paths go to the host's one trash, `.storageforge-trash/<date>/<the whole path>` on the local drive with the most free space when the script runs (`SF_TRASH_HOME=/somewhere` picks it instead). Drive tasks have three locks:
@@ -308,7 +308,7 @@ sudo ./plan.sh --run       # copy; resumable, safe to rerun
 sudo ./plan.sh --verify    # compare (add --checksum to read every byte)
 sudo ./plan.sh --cutover   # finish move steps after a clean verify
 sudo ./plan.sh --install   # mirror and rsnapshot timers
-./plan.sh --host rocks@10.42.0.3 --run   # run it on that machine (copies itself over, uses sudo there)
+./plan.sh --host admin@192.0.2.10 --run   # run it on that machine (copies itself over, uses sudo there)
 ```
 
 Each step runs on its destination host and pulls from the source over SSH, using `rsync -aHAX --numeric-ids`. A step stops if its destination mount isn't mounted, so nothing lands on the root filesystem. Every run is logged to `/var/log/storageforge/`.

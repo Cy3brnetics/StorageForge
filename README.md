@@ -7,9 +7,34 @@ StorageForge connects to your machines over SSH, keeps an index of what each one
 
 ![Topology view](docs/images/topology.jpg)
 
+## At a glance
+
+**How it works**
+
+1. **Scan.** It connects to your Linux hosts over SSH and reads what is there with ordinary commands. Nothing is installed on a host to scan it.
+2. **See.** Everything lands in one searchable index: files, disks, pools, shares, backups, networks, containers and VMs, drawn as a map.
+3. **Plan.** Each change is a plan, checked against that index, that you read before anything runs.
+4. **Apply.** The plan becomes a script that runs on the host and only reports until you tell it to act. What it sets up is ordinary configuration that keeps working without StorageForge.
+
+**What it can replace**
+
+For many homelabs and small sites, StorageForge can take the place of:
+
+- the wiki page, spreadsheet or hand-drawn diagram of which disk, share and backup lives where;
+- hand-written `rsync` and cron backup scripts, and the checks nobody wrote for them;
+- logging in to each server to find a file, a duplicate folder or what filled a disk;
+- editing `/etc/exports`, `smb.conf` and `/etc/fstab` by hand, or a separate web panel on each server for its storage and shares;
+- per-host firewall scripts and WireGuard config files kept in sync by hand;
+- a patchwork of scripts that alert on full disks, failing drives and failed jobs;
+- a different dashboard for each of Docker, Podman, libvirt, Incus and Proxmox VE just to see what runs where.
+
+It doesn't replace the tools underneath. It drives them: NFS, Samba, systemd, nftables, WireGuard, restic, Borg, ZFS, btrfs and the rest stay the ones doing the work.
+
 ## What it stands for
 
 **Freedom and control over your own machines and data.** That is the aim of every project from the same author, and StorageForge's main goal follows from it: to be as universal as possible, and tied to no one system. It works with what you already run, across Linux distributions (Debian, Ubuntu, Fedora, openSUSE, Arch, Rocky Linux, AlmaLinux), filesystems and volume managers (btrfs, ZFS, LVM, mdadm, LUKS, XFS), hypervisors and storage appliances (Proxmox VE, TrueNAS, XCP-ng, libvirt, Incus), Docker and Podman, and network gear (RouterOS, OpenWrt, OPNsense, Cisco IOS). Where it can't yet, the docs say so. Nothing it sets up depends on StorageForge itself either: stop using it, and everything keeps running as ordinary configuration of the tools underneath. The one exception is a backup job you set to have its key released at each run, by your own choice.
+
+**Fork it and make it yours.** StorageForge is meant as a good building block, not a finished product to take or leave as it is. Fork it, cut it down, change it or build on it to fit what you need: the Apache licence lets you, with no one to ask. Changes worth sharing are welcome back (see [Contributing](CONTRIBUTING.md)), but there is no obligation.
 
 ## Who it's for
 
@@ -48,27 +73,30 @@ Monitoring tools show how full a disk is. Backup tools copy what you point them 
 
 StorageForge is developed actively and in the open. It is young: read [Where it stands](#where-it-stands) before you trust it with data you can't lose.
 
-## What it does
+## Features
 
-- **Finds files on every host.** Search by name, size, age, host or folder from the web UI or the CLI, and see what changed between scans, duplicate folders and cold data.
-- **Maps the storage.** Disks, pools, datasets, mounts, links, shares and the copies between them, as an editable topology and a graph, with 3-2-1 protection health on each. It reads btrfs, ZFS, LVM, mdadm and LUKS layouts.
-- **Designs hosts.** The planner covers devices, mounts, links, RAID capacity and protection, and exports Bash, Ansible, systemd and blueprint files.
-- **Plans changes.** Folders, btrfs, ZFS and LVM tasks, mounts and drives, in order, like a playbook for storage.
-- **Moves and protects data.** Copies, cutovers, mirrors, rsnapshot, git mirrors and snapshot sends. Existing rsnapshot and snapper jobs can be imported.
-- **Deploys shares**, for the server and each client: NFS and SMB, and SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs and GlusterFS. It also mounts any rclone remote on a host, with rclone crypt if asked. See [Network filesystems](docs/network-filesystems.md).
-- **Builds storage tasks from blocks**, with guards such as "require mounted", then runs them by hand or on a timer.
-- **Shows Docker, Podman and Git inventory:** which containers use a folder, which repositories have unpushed work or only one copy.
-- **Shows every container and VM** on the [Workloads page](docs/workloads-page.md), as one tree of hosts, runtimes and workloads. Actions and the new-workload wizard end in checked change plans, and Proxmox VE guests are made with `qm` and `pct`. A Docker runtime's engine settings can be edited the same way.
-- **Maps the network and the infrastructure:** networks, firewalls, listeners and who can reach what, [network devices](docs/network-devices.md) changed through one language with a rollback on the device, and [platform connections](docs/api-connections.md) for Proxmox VE, TrueNAS and others.
-- **Installs tools and rebuilds hosts:** a signed [Toolbox](docs/toolbox.md) catalog of tools such as WireGuard, and [cloning or migrating a host](docs/host-migration.md) between machines and VMs.
-- **Helps detect and limit ransomware, and watches security:** decoys, retention holds, a host-side brake, logs and an optional [agent](docs/agent.md). See [Ransomware defense](docs/ransomware-defense.md).
-- **Raises alerts** for failed jobs, drift, disk and pool health, and a broken `/etc/fstab`, and sends them to your alert channels (ntfy, Gotify, webhook, SMS).
-- **Writes reports:** Markdown architecture reports and Obsidian `.canvas` exports.
-- **Answers AI assistants:** an optional [MCP server](docs/mcp.md) gives any MCP client read access to the whole index, scans and report-only plan scripts, as a StorageForge account with its role, and nothing that changes a host.
+[What StorageForge can do](docs/capabilities.md) lists every feature as one tree. In short:
 
-[What StorageForge can do](docs/capabilities.md) lists all of it as one tree.
+- **Files:** an index of every host over SSH, searched by name, size, age, host or folder from the web UI or the CLI; what changed between scans, duplicate folders, cold data, capacity trends and host logs; Git, Docker and Podman inventory; folder steps (create, move, trash, permissions, secure delete, archive).
+- **Storage:** disks and partitions, formatting, SMART health and secure wipe; mounts and `/etc/fstab`; btrfs, ZFS, LVM, mdadm and LUKS, from creating a pool to replacing a disk; a RAID calculator; a planner that designs a whole host and exports Bash, Ansible, systemd and blueprint files.
+- **Shares and remote storage:** NFS, SMB, SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs and GlusterFS, server and clients in one deploy and fenced to their clients; any rclone remote mounted on a host, with rclone crypt.
+- **Backups and copies:** copy, mirror, rotating, rsnapshot, Git archive and verify jobs; btrfs and ZFS snapshot sends between hosts; restic, Borg, Kopia and Proxmox Backup Server; scheduled VM backups and restore tests; existing rsnapshot and snapper jobs imported; a 3-2-1 protection grid and last-copy warnings; nightly backups of StorageForge itself.
+- **Snapshots:** btrfs, ZFS, LVM and VM snapshots, quiesced container stacks, holds, retention policies and a preview before rollback.
+- **Workloads:** every container and VM on one page, across Docker, Podman, LXC, Incus, libvirt and Proxmox VE; create, change, start, stop, snapshot, adopt and remove, each as a checked plan; VMs from cloud images, ISOs or physical disks; runtimes installed for you; exports to Terraform, OpenTofu, Puppet and Ansible.
+- **Hosts and rebuilds:** saved host configurations with diffs and reinstall scripts; cloning and migrating between physical machines and VMs; a second system beside the first; system updates on apt, dnf, zypper and pacman hosts; disaster recovery for the controller itself.
+- **Network:** bridges, VLANs, bonds, routes and addresses; firewall rules for nftables, iptables, firewalld and ufw with a rollback timer; private networks (StorageForge's own WireGuard network, WireGuard, Tailscale, Headscale, NetBird, ZeroTier, Nebula, OpenZiti, Netmaker, OpenVPN, strongSwan); tunnels (Cloudflare Tunnel, Pangolin, frp, ngrok); network devices (RouterOS, OpenWrt, OPNsense, Cisco IOS) through one language with a rollback on the device; an infrastructure map that answers who can reach a port, what is exposed and what changed.
+- **Security:** a security center with a hardening baseline, integrity and detection checks and evidence bundles; hardening steps for the kernel, SSH, SELinux and AppArmor; an SSH certificate authority; roles, FIDO2 keys and re-authentication; a hash-chained audit log; an optional key enclave VM; image scanning with Trivy, Grype and OpenSCAP; an audited web console.
+- **Ransomware defense:** decoy files, a host-side brake, retention holds, quarantine and airgap steps, blast-radius and clean-room views, playbooks and a timeline. See [Ransomware defense](docs/ransomware-defense.md).
+- **Secrets and keys:** an encrypted SSH key vault (Argon2id, AES-256-GCM), a secret store that delivers secrets to hosts on standard input, pinned host keys, and API tokens checked for expiry.
+- **Monitoring and alerts:** a notification center fed by jobs, drift, scans, mounts, disks, pools, backups, certificates and devices; channels for ntfy, Gotify, webhooks, PagerDuty and SMS; log rules and anomalies; SMART, CPU, memory, I/O, scrubs and RAID rebuilds.
+- **Change plans and deploys:** staged, checked steps that become Bash or Ansible; a signed runner on each host; a scheduler with windows, jitter and concurrency limits; drift detection on everything deployed; remote nodes behind NAT through a tunnel.
+- **Toolbox:** a signed catalog of tools to install and remove on hosts, such as WireGuard, Caddy, Prometheus, Grafana, Uptime Kuma and Wazuh, each with its exposure and risk shown first. See [Toolbox](docs/toolbox.md).
+- **Integrations:** Proxmox VE, Proxmox Backup Server, TrueNAS, Xen Orchestra, Portainer, Dockhand, Komodo and Pangolin through their APIs; exports to NetBox, Grafana, Obsidian canvas and Markdown reports.
+- **Agent (optional):** a small Rust agent that dials out to the controller for file-change watching and signed plugins, and never listens. See [Agent](docs/agent.md).
+- **AI assistants (this branch):** an optional [MCP server](docs/mcp.md) gives any MCP client read access to the whole index, scans and report-only plan scripts, as a StorageForge account with its role, and nothing that changes a host.
+- **Interfaces:** a web UI with a command palette, keyboard shortcuts and deep links, and WCAG AA contrast in its light and dark themes (see [Accessibility](ACCESSIBILITY.md)); a full CLI; an API with the same permissions as the UI.
 
-## How it works
+## How it works, step by step
 
 1. **Scan.** A bound vault key connects over SSH and runs ordinary commands that read: `find`, `findmnt`, `lsblk`, `df`, `ip`, `ss`, `journalctl`, `zpool`, `git`, `docker` and the package manager's queries. It also reads files such as `/etc/fstab`, the Samba configuration and each account's `authorized_keys`. A scan installs nothing, and the only thing it leaves behind is a short-lived temp folder in `/tmp`, which it removes.
 2. **Look.** Topology, search and the inventory panels answer from the index, without connecting to a host.
@@ -134,6 +162,16 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 ## Install
 
 **You need** a Linux machine with Docker and Compose v2 that can reach your hosts over SSH, and hosts with an SSH server. Nothing has to be installed on a host to scan it. [Install and set up](docs/install.md) is the full guide: settings, certificates, first admin, read-only and deploy access, the optional parts, upgrading and removing.
+
+**One line.** On the machine that will run StorageForge:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
+```
+
+It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+
+**Or by hand, step by step:**
 
 **1. Start it.**
 

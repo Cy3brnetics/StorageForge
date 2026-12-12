@@ -1517,17 +1517,17 @@ CHECKS = {
     'worm': 'A verified hold of the required length',
     'malware': 'ClamAV deployed and reporting',
     'runtime_audit': 'auditd rules for container and libvirt sockets and config',
-    'runtime_cis': 'CIS Docker, Podman and libvirt runtime hardening',
+    'runtime_cis': 'Docker, Podman and libvirt runtime hardening',
     'ssh_pq_kex': 'SSH server offers post-quantum key exchange, and under a strict policy nothing else',
 }
 STANDARDS = {
-    'cis-l1': {'name': 'CIS Linux Level 1', 'target_lynis': 78, 'min_worm_days': 7, 'controls': {
+    'cis-l1': {'name': 'Linux hardening baseline, level 1', 'target_lynis': 78, 'min_worm_days': 7, 'controls': {
         'sysctl': 'Network and kernel parameters', 'umask': 'Default umask', 'auditd': 'System auditing', 'aide': 'Filesystem integrity checking', 'time': 'Time synchronization'}},
-    'cis-l2': {'name': 'CIS Linux Level 2', 'target_lynis': 85, 'min_worm_days': 14, 'controls': {
+    'cis-l2': {'name': 'Linux hardening baseline, level 2', 'target_lynis': 85, 'min_worm_days': 14, 'controls': {
         'sysctl': 'Network and kernel parameters', 'umask': 'Default umask', 'auditd': 'System auditing', 'mac': 'Mandatory access control', 'booleans': 'Mandatory access control',
         'aide': 'Filesystem integrity checking', 'lynis': 'Hardening index', 'time': 'Time synchronization', 'nts': 'Time synchronization', 'fence': 'Host firewall', 'decoys': 'Detection', 'worm': 'Backups'}},
-    'cis-runtime': {'name': 'CIS Container and Virtualization (Docker, Podman, libvirt)', 'target_lynis': 82, 'min_worm_days': 7, 'controls': {
-        'runtime_audit': 'CIS Docker 1.1 / Podman / libvirt auditd', 'runtime_cis': 'CIS Docker 2.x / 5.x and libvirt daemon isolation', 'mac': 'Mandatory access control', 'auditd': 'System auditing', 'fence': 'Host firewall'}},
+    'cis-runtime': {'name': 'Container and virtualization hardening baseline (Docker, Podman, libvirt)', 'target_lynis': 82, 'min_worm_days': 7, 'controls': {
+        'runtime_audit': 'Docker, Podman and libvirt auditd rules', 'runtime_cis': 'Docker daemon and container settings, and libvirt daemon isolation', 'mac': 'Mandatory access control', 'auditd': 'System auditing', 'fence': 'Host firewall'}},
     'nist-800-53': {'name': 'NIST SP 800-53 Rev 5', 'target_lynis': 85, 'min_worm_days': 30, 'controls': {
         'auditd': 'AU-2, AU-12', 'decoys': 'SI-4', 'malware': 'SI-3', 'aide': 'SI-7', 'fence': 'SC-7', 'worm': 'CP-9, CP-10', 'mac': 'AC-3', 'time': 'AU-8', 'nts': 'AU-8', 'sysctl': 'CM-6',
         'ssh_pq_kex': 'SC-8(1), SC-13'}},

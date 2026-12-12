@@ -104,8 +104,21 @@ jobs:
         run: |
           docker build -t storageforge:ci --target runtime storageforge-indexer
           docker save storageforge:ci -o /tmp/image.tar
-          docker run --rm -v /tmp/image.tar:/image.tar:ro -v "$PWD/.trivyignore:/.trivyignore:ro" aquasec/trivy:latest \
+          docker run --rm -v /tmp/image.tar:/image.tar:ro -v "$PWD/.trivyignore:/.trivyignore:ro" aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             image --quiet --input /image.tar --severity CRITICAL --exit-code 1 --ignorefile /.trivyignore
+      - name: SBOM (CycloneDX)
+        # What the runtime image holds, package by package, for anyone who has to answer what is inside it (docs/privacy.md has the data,
+        # THIRD_PARTY_NOTICES.md the licences). The images are pinned by digest: :latest would scan with whatever was pushed last.
+        run: |
+          mkdir -p /tmp/sbom
+          docker run --rm -v /tmp/image.tar:/image.tar:ro anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a \
+            docker-archive:/image.tar -o cyclonedx-json > /tmp/sbom/storageforge-runtime.cdx.json
+          test -s /tmp/sbom/storageforge-runtime.cdx.json
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: sbom-cyclonedx
+          path: /tmp/sbom/storageforge-runtime.cdx.json
       - name: Kernel VEX is for this kernel
         run: |
           # security/vex.json was made for one kernel version (its @id); the enclave builds the one in the Dockerfile.
@@ -116,7 +129,7 @@ jobs:
       - name: Grype, with the kernel VEX
         run: |
           docker run --rm -v /tmp/image.tar:/image.tar:ro -v "$PWD/.grype.yaml:/.grype.yaml:ro" \
-            -v "$PWD/storageforge-indexer/security/vex.json:/vex.json:ro" anchore/grype:latest \
+            -v "$PWD/storageforge-indexer/security/vex.json:/vex.json:ro" anchore/grype@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c \
             docker-archive:/image.tar --config /.grype.yaml --vex /vex.json --fail-on high
 
   enclave:
@@ -145,7 +158,7 @@ jobs:
         run: diff enclave/image/kernel-sources.txt /tmp/enclave-a/kernel-sources.txt
       - name: Dependencies scanned
         run: |
-          docker run --rm -v "$PWD/Cargo.lock:/src/Cargo.lock:ro" aquasec/trivy:latest \
+          docker run --rm -v "$PWD/Cargo.lock:/src/Cargo.lock:ro" aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             fs --quiet --scanners vuln --severity HIGH,CRITICAL --exit-code 1 /src
       - name: arm64, cross-compiled
         run: |
@@ -204,7 +217,7 @@ jobs:
             sh enclave/image/sign.sh --verify /tmp/enclave-arm64 enclave/image/allowed_signers
           fi
       - name: Upload enclave signatures
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: enclave-signatures
           path: |

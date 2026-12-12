@@ -1,6 +1,6 @@
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | **Español** | [Italiano](README.it.md)
 
-> **Nota:** este documento es una traducción del original en inglés, [README.md](README.md), en el commit `8fee5da7`; la introducción, la licencia y «Estado actual» siguen el commit `2405b95`. Si hay discrepancias, prevalece la versión inglesa.
+> **Nota:** este documento es una traducción del original en inglés, [README.md](README.md), en su versión del 12 de diciembre de 2026. Si hay discrepancias, prevalece la versión inglesa.
 
 # StorageForge
 
@@ -10,9 +10,34 @@ StorageForge se conecta a sus máquinas por SSH, mantiene un índice de lo que c
 
 ![Vista de topología](docs/images/topology.jpg)
 
+## De un vistazo
+
+**Cómo funciona**
+
+1. **Escanear.** Se conecta a sus hosts Linux por SSH y lee lo que hay con comandos corrientes. No se instala nada en un host para escanearlo.
+2. **Ver.** Todo acaba en un único índice en el que buscar: ficheros, discos, pools, recursos compartidos, copias de seguridad, redes, contenedores y máquinas virtuales, dibujados como un mapa.
+3. **Planificar.** Cada cambio es un plan, comprobado contra ese índice, que usted lee antes de que se ejecute nada.
+4. **Aplicar.** El plan se convierte en un script que se ejecuta en el host y solo informa hasta que usted le dice que actúe. Lo que configura es configuración corriente, que sigue funcionando sin StorageForge.
+
+**Qué puede sustituir**
+
+En muchos homelabs y sitios pequeños, StorageForge puede ocupar el lugar de:
+
+- la página de wiki, la hoja de cálculo o el diagrama dibujado a mano que dice qué disco, qué recurso compartido y qué copia de seguridad está dónde;
+- los scripts de copia de seguridad con `rsync` y cron escritos a mano, y las comprobaciones que nadie escribió para ellos;
+- entrar en cada servidor para encontrar un fichero, una carpeta duplicada o qué llenó un disco;
+- editar a mano `/etc/exports`, `smb.conf` y `/etc/fstab`, o un panel web distinto en cada servidor para su almacenamiento y sus recursos compartidos;
+- scripts de cortafuegos por host y ficheros de configuración de WireGuard sincronizados a mano;
+- un mosaico de scripts que avisan de discos llenos, unidades que fallan y trabajos fallidos;
+- un panel distinto para Docker, Podman, libvirt, Incus y Proxmox VE solo para ver qué se ejecuta dónde.
+
+No sustituye a las herramientas de debajo. Las maneja: NFS, Samba, systemd, nftables, WireGuard, restic, Borg, ZFS, btrfs y las demás siguen siendo las que hacen el trabajo.
+
 ## Lo que defiende
 
 **Libertad y control sobre sus propias máquinas y datos.** Ese es el objetivo de cada proyecto del mismo autor, y de él nace el objetivo principal de StorageForge: ser tan universal como sea posible y no estar atado a ningún sistema. Funciona con lo que usted ya usa: distribuciones Linux (Debian, Ubuntu, Fedora, openSUSE, Arch, Rocky Linux, AlmaLinux), sistemas de archivos y gestores de volúmenes (btrfs, ZFS, LVM, mdadm, LUKS, XFS), hipervisores y appliances de almacenamiento (Proxmox VE, TrueNAS, XCP-ng, libvirt, Incus), Docker y Podman, y equipos de red (RouterOS, OpenWrt, OPNsense, Cisco IOS). Donde todavía no llega, la documentación lo dice. Nada de lo que configura depende tampoco del propio StorageForge: deje de usarlo y todo sigue funcionando como configuración normal de las herramientas que hay debajo. La única excepción es una tarea de copia de seguridad cuya clave usted elige que se libere en cada ejecución.
+
+**Haga un fork y hágalo suyo.** StorageForge pretende ser un buen bloque de construcción, no un producto terminado que se toma o se deja tal cual. Haga un fork, recórtelo, modifíquelo o construya sobre él para adaptarlo a lo que necesite: la licencia Apache se lo permite, sin tener que pedir permiso a nadie. Los cambios que merezca la pena compartir son bienvenidos (consulte [Cómo colaborar](CONTRIBUTING.md)), pero no hay ninguna obligación.
 
 ## Para quién es
 
@@ -51,26 +76,29 @@ Las herramientas de monitorización muestran lo lleno que está un disco. Las de
 
 StorageForge se desarrolla de forma activa y abierta. Es joven: lea [Estado actual](#estado-actual) antes de confiarle datos que no pueda perder.
 
-## Qué hace
+## Funciones
 
-- **Encuentra ficheros en todos los hosts.** Busque por nombre, tamaño, antigüedad, host o carpeta desde la interfaz web o la CLI, y vea qué cambió entre escaneos, las carpetas duplicadas y los datos fríos.
-- **Cartografía el almacenamiento.** Discos, pools, datasets, puntos de montaje, enlaces, recursos compartidos y las copias entre ellos, como topología editable y como grafo, con el estado de protección 3-2-1 de cada uno. Lee distribuciones btrfs, ZFS, LVM, mdadm y LUKS.
-- **Diseña hosts.** El planificador abarca dispositivos, puntos de montaje, enlaces, capacidad y protección RAID, y exporta ficheros Bash, Ansible, systemd y blueprint.
-- **Planifica cambios.** Tareas de carpetas, btrfs, ZFS y LVM, puntos de montaje y unidades, por orden, como un playbook para el almacenamiento.
-- **Traslada y protege datos.** Copias, migraciones con corte (cutover), réplicas, rsnapshot, réplicas de git y envíos de instantáneas. Se pueden importar trabajos de rsnapshot y snapper existentes.
-- **Despliega recursos compartidos**, para el servidor y para cada cliente: NFS y SMB, además de SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs y GlusterFS. También monta cualquier remoto de rclone en un host, con rclone crypt si se pide. Consulte [Sistemas de ficheros en red](docs/network-filesystems.md).
-- **Construye tareas de almacenamiento a partir de bloques**, con salvaguardas como «exigir montado», y luego las ejecuta a mano o con un temporizador.
-- **Muestra el inventario de Docker, Podman y Git:** qué contenedores usan una carpeta y qué repositorios tienen trabajo sin subir o una sola copia.
-- **Muestra todos los contenedores y máquinas virtuales** en la [página Workloads](docs/workloads-page.md), como un único árbol de hosts, entornos de ejecución y cargas de trabajo. Las acciones y el asistente de nueva carga de trabajo terminan en planes de cambios comprobados, y los invitados de Proxmox VE se crean con `qm` y `pct`. Los ajustes del motor de un entorno Docker se pueden editar de la misma forma.
-- **Cartografía la red y la infraestructura:** redes, cortafuegos, servicios a la escucha y quién puede llegar a qué; [dispositivos de red](docs/network-devices.md) que se modifican con un único lenguaje y con reversión en el propio dispositivo, y [conexiones con plataformas](docs/api-connections.md) para Proxmox VE, TrueNAS y otras.
-- **Instala herramientas y reconstruye hosts:** un catálogo firmado, el [Toolbox](docs/toolbox.md), con herramientas como WireGuard, y la [clonación o migración de un host](docs/host-migration.md) entre máquinas físicas y virtuales.
-- **Ayuda a detectar el ransomware y a limitar sus daños, y vigila la seguridad:** señuelos, bloqueos de retención, un freno en el lado del host, registros y un [agente](docs/agent.md) opcional. Consulte [Defensa contra ransomware](docs/ransomware-defense.md).
-- **Lanza alertas** por trabajos fallidos, deriva, estado de discos y pools, y un `/etc/fstab` roto, y las envía a sus canales de alerta (ntfy, Gotify, webhook, SMS).
-- **Redacta informes:** informes de arquitectura en Markdown y exportaciones `.canvas` de Obsidian.
+[Qué puede hacer StorageForge](docs/capabilities.md) recoge cada función en un único árbol. En resumen:
 
-[Qué puede hacer StorageForge](docs/capabilities.md) lo recoge todo en un único árbol.
+- **Ficheros:** un índice de cada host por SSH, en el que buscar por nombre, tamaño, antigüedad, host o carpeta desde la interfaz web o la CLI; qué cambió entre escaneos, carpetas duplicadas, datos fríos, tendencias de capacidad y registros de los hosts; inventario de Git, Docker y Podman; pasos sobre carpetas (crear, mover, enviar a la papelera, permisos, borrado seguro, archivos comprimidos).
+- **Almacenamiento:** discos y particiones, formateo, estado SMART y borrado seguro; puntos de montaje y `/etc/fstab`; btrfs, ZFS, LVM, mdadm y LUKS, desde crear un pool hasta sustituir un disco; una calculadora RAID; un planificador que diseña un host completo y exporta ficheros Bash, Ansible, systemd y blueprint.
+- **Recursos compartidos y almacenamiento remoto:** NFS, SMB, SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs y GlusterFS, servidor y clientes en un solo despliegue y limitados a sus clientes; cualquier remoto de rclone montado en un host, con rclone crypt.
+- **Copias de seguridad y copias:** trabajos de copia, réplica, rotación, rsnapshot, archivo de Git y verificación; envíos de instantáneas btrfs y ZFS entre hosts; restic, Borg, Kopia y Proxmox Backup Server; copias de seguridad programadas de máquinas virtuales y pruebas de restauración; importación de trabajos de rsnapshot y snapper existentes; una cuadrícula de protección 3-2-1 y avisos de última copia; copias de seguridad nocturnas del propio StorageForge.
+- **Instantáneas:** instantáneas de btrfs, ZFS, LVM y máquinas virtuales, pilas de contenedores en reposo, bloqueos, políticas de retención y una vista previa antes de revertir.
+- **Cargas de trabajo:** cada contenedor y cada máquina virtual en una sola página, en Docker, Podman, LXC, Incus, libvirt y Proxmox VE; crear, cambiar, arrancar, detener, hacer instantáneas, adoptar y eliminar, siempre como un plan comprobado; máquinas virtuales a partir de imágenes cloud, ISO o discos físicos; instalación de los entornos de ejecución por usted; exportaciones a Terraform, OpenTofu, Puppet y Ansible.
+- **Hosts y reconstrucciones:** configuraciones de host guardadas, con diferencias y scripts de reinstalación; clonación y migración entre máquinas físicas y virtuales; un segundo sistema junto al primero; actualizaciones del sistema en hosts con apt, dnf, zypper y pacman; recuperación ante desastres del propio controlador.
+- **Red:** puentes, VLAN, agregados (bonds), rutas y direcciones; reglas de cortafuegos para nftables, iptables, firewalld y ufw con temporizador de reversión; redes privadas (la red WireGuard propia de StorageForge, WireGuard, Tailscale, Headscale, NetBird, ZeroTier, Nebula, OpenZiti, Netmaker, OpenVPN, strongSwan); túneles (Cloudflare Tunnel, Pangolin, frp, ngrok); dispositivos de red (RouterOS, OpenWrt, OPNsense, Cisco IOS) mediante un único lenguaje con reversión en el dispositivo; un mapa de la infraestructura que responde quién llega a un puerto, qué está expuesto y qué ha cambiado.
+- **Seguridad:** un centro de seguridad con una base de bastionado, comprobaciones de integridad y detección y paquetes de evidencias; pasos de bastionado para el kernel, SSH, SELinux y AppArmor; una autoridad de certificación SSH; roles, llaves FIDO2 y reautenticación; un registro de auditoría encadenado por hash; un enclave de claves opcional en una máquina virtual; análisis de imágenes con Trivy, Grype y OpenSCAP; una consola web auditada.
+- **Defensa contra ransomware:** ficheros señuelo, un freno en el lado del host, bloqueos de retención, pasos de cuarentena y aislamiento (airgap), vistas de radio de impacto y de sala limpia, playbooks y una línea de tiempo. Consulte [Defensa contra ransomware](docs/ransomware-defense.md).
+- **Secretos y claves:** una bóveda cifrada de claves SSH (Argon2id, AES-256-GCM), un almacén de secretos que los entrega a los hosts por la entrada estándar, claves de host fijadas y tokens de API cuya caducidad se comprueba.
+- **Monitorización y alertas:** un centro de notificaciones alimentado por trabajos, deriva, escaneos, puntos de montaje, discos, pools, copias de seguridad, certificados y dispositivos; canales para ntfy, Gotify, webhooks, PagerDuty y SMS; reglas y anomalías en los registros; SMART, CPU, memoria, E/S, scrubs y reconstrucciones RAID.
+- **Planes de cambio y despliegues:** pasos preparados y comprobados que se convierten en Bash o Ansible; un ejecutor firmado en cada host; un planificador con ventanas, jitter y límites de concurrencia; detección de deriva en todo lo desplegado; nodos remotos tras NAT mediante un túnel.
+- **Toolbox:** un catálogo firmado de herramientas que instalar y quitar en los hosts, como WireGuard, Caddy, Prometheus, Grafana, Uptime Kuma y Wazuh, cada una con su exposición y su riesgo a la vista antes de nada. Consulte [Toolbox](docs/toolbox.md).
+- **Integraciones:** Proxmox VE, Proxmox Backup Server, TrueNAS, Xen Orchestra, Portainer, Dockhand, Komodo y Pangolin a través de sus API; exportaciones a NetBox, Grafana, canvas de Obsidian e informes en Markdown.
+- **Agente (opcional):** un pequeño agente en Rust que se conecta él mismo al controlador para vigilar cambios en ficheros y ejecutar plugins firmados, y que nunca escucha. Consulte [Agente](docs/agent.md).
+- **Interfaces:** una interfaz web con paleta de comandos, atajos de teclado y enlaces directos, y contraste WCAG AA en sus temas claro y oscuro (consulte [Accesibilidad](ACCESSIBILITY.md)); una CLI completa; una API con los mismos permisos que la interfaz.
 
-## Cómo funciona
+## Cómo funciona, paso a paso
 
 1. **Escanear.** Una clave vinculada de la bóveda se conecta por SSH y ejecuta comandos normales de solo lectura: `find`, `findmnt`, `lsblk`, `df`, `ip`, `ss`, `journalctl`, `zpool`, `git`, `docker` y las consultas del gestor de paquetes. También lee ficheros como `/etc/fstab`, la configuración de Samba y el `authorized_keys` de cada cuenta. Un escaneo no instala nada, y lo único que deja es una carpeta temporal de corta vida en `/tmp`, que él mismo elimina.
 2. **Consultar.** La topología, la búsqueda y los paneles de inventario responden desde el índice, sin conectarse a ningún host.
@@ -136,6 +164,16 @@ Lo único que conviene tener presente: una vez que un host tiene acceso de despl
 ## Instalación
 
 **Necesita** una máquina Linux con Docker y Compose v2 que pueda llegar a sus hosts por SSH, y hosts con un servidor SSH. No hay que instalar nada en un host para escanearlo. [Instalación y configuración](docs/es/install.md) es la guía completa: ajustes, certificados, primer administrador, acceso de solo lectura y de despliegue, los componentes opcionales, la actualización y la desinstalación.
+
+**En una línea.** En la máquina que vaya a ejecutar StorageForge:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
+```
+
+Clona el repositorio, cambia a la última versión publicada, construye y arranca la pila, espera a que esté sana y muestra los pasos siguientes. Nunca instala Docker por usted. Añada `-s -- --branch mcp` (o `proxy`, `mcp-proxy`, `main`) después de `sh` para ejecutar una rama, `--postgres` para PostgreSQL, `--localhost` para que la interfaz web quede en esta máquina, y `--help` para lo demás. Vuelva a ejecutarlo para actualizar. Para leerlo antes: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+
+**O a mano, paso a paso:**
 
 **1. Arránquelo.**
 

@@ -79,7 +79,7 @@ if [ ! -c /dev/net/tun ]; then
   say "no /dev/net/tun here: the web UI is served on the tailnet, but this server cannot reach tailnet hosts through it"
 fi
 
-TS_DEBUG_FIREWALL_MODE=nftables tailscaled --statedir="$STATE" --socket="$SOCK" --tun="$tun" &   # not legacy iptables, whatever the host runs
+TS_DEBUG_FIREWALL_MODE=nftables tailscaled --no-logs-no-support --statedir="$STATE" --socket="$SOCK" --tun="$tun" &   # not legacy iptables, whatever the host runs; no log upload to Tailscale (docs/privacy.md)
 daemon=$!
 trap 'kill "$daemon" 2>/dev/null' TERM INT
 i=0
