@@ -4,6 +4,17 @@
 
 # StorageForge
 
+**Cuatro ramas, un solo código.** Cada rama es `main` más las funciones de su fila:
+
+| Rama | Qué cambia | Estado |
+| :--- | :--- | :--- |
+| [`main`](https://github.com/Cy3brnetics/StorageForge/tree/main) | La base: almacenamiento, red, copias de seguridad, cargas de trabajo y seguridad. Todo lo demás se construye sobre ella. | Mayoritariamente estable |
+| [`mcp`](https://github.com/Cy3brnetics/StorageForge/tree/mcp) | Añade un [servidor MCP](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): los asistentes de IA y otros clientes MCP pueden leer el índice, pedir escaneos y obtener scripts de plan que solo informan. No pueden cambiar nada en un host. | Construida y con pruebas unitarias |
+| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Añade SF Edge: publicar servicios de sus redes locales a través de un nodo de salida que usted elige entre sus propios hosts, con reglas de acceso que deniegan por defecto, inicios de sesión con Authelia, filtrado de peticiones y un mapa de quién se conecta desde dónde. | Solo diseño, [la especificación](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md); aún sin código |
+| [`mcp-proxy`](https://github.com/Cy3brnetics/StorageForge/tree/mcp-proxy) | Ambas: el servidor MCP y SF Edge. | Sigue a `mcp` y `proxy` |
+
+¿No está seguro? Use `main`, o la última versión publicada. El [instalador](#instalación) acepta `--branch mcp`, `proxy` o `mcp-proxy`.
+
 **El plano de control autoalojado para homelabs y pequeñas empresas.** Vea, planifique y modifique sus servidores Linux desde un único sitio: su almacenamiento, su red, sus copias de seguridad y sus cargas de trabajo, desde un controlador que se ejecuta en su propio hardware.
 
 StorageForge se conecta a sus máquinas por SSH, mantiene un índice de lo que contiene cada una y convierte cada cambio en un plan que usted lee antes de que se ejecute: recursos compartidos, pools, copias de seguridad, reglas de cortafuegos, redes WireGuard, contenedores y máquinas virtuales. No hace falta instalar nada en un host para escanearlo. Lo que StorageForge configura pertenece al host: sigue funcionando cuando el controlador está apagado, y sigue funcionando aunque el controlador desaparezca para siempre.
@@ -218,12 +229,7 @@ Para probarlo sin tocar un host real, `examples/demo/demo.sh` ejecuta todo el fl
 - La versión 0.6.11 (2026-11-27) es la última publicada; `main` tiene más desde entonces, listado en *Unreleased* en el [registro de cambios](CHANGELOG.md). Las versiones se etiquetan `vX.Y.Z`.
 - Se mantienen cuatro ramas, en GitHub y en el Forgejo del proyecto:
 
-  | Rama | Qué es | Estado |
-  | :--- | :--- | :--- |
-  | `main` | La base: el almacenamiento y lo básico | Mayoritariamente estable |
-  | `mcp` | `main` más el [servidor MCP](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): los asistentes de IA y otros clientes MCP leen el índice, piden escaneos y obtienen scripts de plan que solo informan, sin cambiar nada en un host | Construido y con pruebas unitarias, sin probar en el laboratorio |
-  | `proxy` | `main` más SF Edge: publicar servicios de redes locales a través de un nodo de salida elegido entre sus hosts, sobre una red propia de StorageForge, detrás de un WAF hecho con paquetes estándar de la distribución (nginx, ModSecurity con el OWASP Core Rule Set, CrowdSec), con Authelia para los inicios de sesión y un mapa de quién se conecta desde dónde | En diseño: [la especificación](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
-  | `mcp-proxy` | Las dos anteriores | Sigue a `mcp` y `proxy` |
+  Las cuatro ramas se describen [al principio de esta página](#storageforge).
 
   `main` se fusiona en las otras tres a medida que avanza, y `mcp-proxy` recibe `mcp` y `proxy` a medida que avanzan. Una función pasa a `main` solo cuando lo decide el propietario.
 - Está pensado para una LAN, detrás de su proxy TLS. No lo publique en Internet. El único puerto que puede quedar expuesto es el del [túnel para nodos remotos](docs/remote-nodes.md), que es opcional.
