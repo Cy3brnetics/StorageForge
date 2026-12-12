@@ -1,8 +1,8 @@
 # SF Files: one library of every file on every host StorageForge manages
 
-Date: 2026-12-12. A new add-on, asked for by the owner on 2026-12-12, developed on a branch of its own from `proxy` (open question
-13) until the owner says where it lives. It ships as it is developed, with no version of its own, like SF Edge (edge answer 16).
-File names are from `proxy` at `4f69c4a`.
+Date: 2026-12-12. A new add-on, asked for by the owner on 2026-12-12. It lives on **`main`** (answer 13); it was first built on a
+branch from `proxy` (kept as `files-on-proxy`) and ported. It ships as it is developed, with no version of its own, like SF Edge
+(edge answer 16). File names are from `main` at `8cfc017`.
 
 **Revision (2026-12-12, second pass).** The first pass of this design (`6eee605f`) made SF Files a live file browser that lists
 folders over SSH and never uses the index. The owner's answers 6 to 8 say otherwise: SF Files browses **StorageForge's index**,
@@ -67,6 +67,14 @@ In the order they came, verbatim, with what each decides.
    proposal that phase 1 corrects nothing; section *Writing a verified folder back to the index*). (b) OpenDocument (`.odt`, `.ods`)
    is download-only, like Office. (c) Editor saves of non-text files are scanned, text saves are not (configurable). (d) Copies and
    moves between hosts inside the managed network are not scanned; anything entering from outside always is.
+13. "file browser goes to main"
+   SF Files moves from the `proxy` branch to `main`. On `main` it runs on its own, with its own nginx and Authelia
+   (`docker-compose.files.yml`); being published through SF Edge applies only where `proxy` is installed. What it took from the
+   edge controller is now `storageforge_common` on `main` (section *Shared with SF Edge*).
+14. "authelia will be ported to the main branch"
+   Authelia's support (the edge's `authelia.py` and the trusted-proxy identity of its `access.py`) comes to `main` in a port of
+   its own. Until it lands, SF Files keeps what it needs of it behind one temporary adapter, `storageforge_files/authn.py`, and no
+   shared Authelia or identity module is written beside it (section *Authentication: one adapter*).
 
 ## Goals
 
@@ -136,29 +144,80 @@ Two ways out of the container, for two different things:
 | How | HTTPS to the controller with a read token scoped to SF Files (section *The index client*) | SSH over sfnet with a short-lived certificate to the `sf-files` account, which can only run the helper (section *Reaching the hosts*) |
 | When the other side is down | no browsing from the index and no search (open question 6: a cached copy); verifying and opening still work | the index view stays, marked "could not check"; the file cannot be opened |
 
-**Published through SF Edge** (answer 2). The compose file publishes the proxy on an address the operator chooses (loopback by
-default). To reach it from elsewhere it becomes a resource of SF Edge, with its own domain, behind the exit's WAF and an access
-rule. The proxy in front of SF Files does its own forward-auth either way.
+**Published on its own, or through SF Edge where it is installed** (answers 2 and 13). The compose file publishes its proxy on an
+address the operator chooses (loopback by default): a LAN or VPN address on `main`. Where the `proxy` branch is installed, it can
+become a resource of SF Edge instead, with its own domain, behind the exit's WAF and an access rule. The proxy in front of SF Files
+does its own forward-auth either way, so it never depends on an exit to keep it closed.
 
 ### The container: `storageforge-files`
 
 A new Python package in this repository, `storageforge_files`, with the CLI `storageforge-files` and its own SQLite database. It
-imports the edge controller's pieces that are already general and does not copy them: the trusted-proxy check and identity headers
-(`storageforge_edge.access`, given SF Files' roles), the Authelia configuration (`storageforge_edge.authelia`), white-label checks
-(`storageforge_edge.brand`), TLS and its server (`storageforge_edge.tls`), private-file helpers (`storageforge_edge.keys`) and the
-hash-chained audit (`storageforge_edge.audit`, given its table). Where an edge module hard-codes an edge name (the audit table, the
-roles, the trusted-proxy variable, the session cookie), it gains a parameter whose default is the edge's, so the edge is unchanged.
+takes the hash-chained audit, private key files, white-label checks and TLS with its server from **`storageforge_common`** (section
+*Shared with SF Edge*), and who is asking and the Authelia configuration from **one adapter of its own**, `authn.py` (section
+*Authentication: one adapter*).
 From the main controller it imports the SSH transport (`remote.Transport`), the post-quantum key exchange policy (`pqpolicy`) and
 the SSH certificate builder (`sshca`). It never opens the main controller's database or vault; it reads the index only through
 the controller's read API.
 
-**The stack** (`docker-compose.files.yml`) mirrors `docker-compose.edge.yml`: `files` (read-only root, `cap_drop: ALL`,
-`no-new-privileges`, CPU, memory and PID limits, a tmpfs `/tmp`), `authelia` (pinned by digest, the edge's image), and `proxy`
+**The stack** (`docker-compose.files.yml`), hardened as the other StorageForge stacks: `files` (read-only root, `cap_drop: ALL`,
+`no-new-privileges`, CPU, memory and PID limits, a tmpfs `/tmp`), `authelia` (pinned by digest), and `proxy` (the `filesproxy`
+target, from the same nginx build as the main proxy, which now carries `auth_request`)
 (nginx, the only published port, TLS 1.3 with hybrid groups first, neutral error pages). Every hop inside is TLS 1.3 on an internal
 certificate only they trust.
 
-**Its own Authelia, by proposal** (open question 12), as the edge controller has, configured by `storageforge-files init`; a shared
-one for every StorageForge service once edge phase 6 publishes the portal.
+**Its own Authelia, by proposal** (open question 12), configured by `storageforge-files init`; a shared one for every StorageForge
+service once main's Authelia port (answer 14) and edge phase 6 make one possible.
+
+### Authentication: one adapter (answer 14)
+
+Everything SF Files takes from Authelia is in `storageforge_files/authn.py`, **temporary until main's Authelia port lands**; then
+that file is the only one to change. Its interface, which `web.py`, `cli.py` and the tests use:
+
+| Name | What it is |
+| :--- | :--- |
+| `ROLES`, `PERMISSIONS`, `DEFAULT_GROUPS` | SF Files' roles (admin, editor, viewer), what each may do, the groups they come from |
+| `HEADERS`, `AccessError` | the identity headers the proxy sets; the refusal of a request carrying them wrongly |
+| `trusted(spec=None)` | the peers identity headers are believed from (`STORAGEFORGE_FILES_TRUSTED_PROXIES`, loopback by default) |
+| `identity(remote_addr, headers, trusted, groups_to_roles)` | `{username, groups, role, permissions, name, email}`, None without identity headers, `AccessError` from an untrusted peer or for malformed values |
+| `client_address(remote_addr, headers, trusted)` | the browser's address (the proxy's `X-Forwarded-For`, only from a trusted peer) |
+| `parse_mapping(text)`, `mapping(conn)` | the group to role mapping, given or kept (`role_groups`) |
+| `folder(data_dir)`, `write_config(where, domain, port, groups_to_roles, display_name, tls_dir)` | Authelia's configuration for the compose file: file users with argon2id, `default_policy: deny`, `two_factor` for the domain and mapped groups, the `files_session` cookie, TLS on the internal pair |
+| `list_users`, `add_user`, `set_password`, `remove_user`, `AutheliaError`, `MIN_PASSWORD` | the users file: the break-glass way in |
+
+**What the adapter expects from main's Authelia port**, to be checked when it lands: identity from `Remote-User`, `Remote-Groups`,
+`Remote-Name` and `Remote-Email` believed only from configured trusted peers and refusing the request otherwise, with a caller's
+own roles and permissions; a trusted-proxy set from a service's own environment variable, names resolved again from time to time;
+Authelia configuration for a service of its own (domain, port, mapped groups, session cookie name, TLS files); and the users file
+(argon2id with Authelia's own parameters) with add, password, remove and list. Phase 1 does not need the second-factor API
+(re-confirm); the write phase will.
+
+### Shared with SF Edge: `storageforge_common` (answer 13)
+
+The parts of the edge controller SF Files uses that are not Authelia were written into `storageforge_common` on `main`, with the
+same behaviour and every edge name made a parameter: `audit`, `keyfiles`, `brand` and `tls`. **The edge is not touched** (it is not
+on `main`). When `main` is next merged into `proxy`, the edge should switch to the shared package and delete its own copies, each old
+name kept as an alias (rule 4). The mapping, mechanically:
+
+| `storageforge_edge` (proxy) | becomes |
+| :--- | :--- |
+| `audit.append(conn, key, …, detail)` / `verify(conn, key)` / `tail(conn, limit)` | `storageforge_common.audit.append(…, table='edge_audit')` / `verify(…, table='edge_audit')` / `tail(…, table='edge_audit')`; `GENESIS`, `AuditError` the same |
+| `keys.write_private(path, data)` | `storageforge_common.keyfiles.write_private(path, data)` |
+| `keys.read_private(path, limit)` | `storageforge_common.keyfiles.read_private(path, limit)`, which raises `KeyFileError`; the edge's alias catches it and raises `EdgeSignError`, as its callers and tests expect |
+| `brand.MAX_IMAGE`, `MAX_NAME`, `PNG_MAGIC`, `ICO_MAGIC`, `BrandError`, `transparent_png`, `ico_of_png`, `check_name`, `check_image`, `decode`, `fingerprint_of` | the same names in `storageforge_common.brand` |
+| `brand.get(conn)` | `common.brand.get(lambda k: store.get_setting(conn, k))` |
+| `brand.public(conn)` | `common.brand.public(get(conn))` |
+| `brand.set_(conn, display_name, logo, favicon)` | `common.brand.set_(lambda k, v: store.set_setting(conn, k, v), display_name, logo, favicon)` |
+| `brand.write_portal_assets(conn, folder)` | `common.brand.write_portal_assets(get(conn), folder)` |
+| `tls.CERT`, `KEY`, `INTERNAL_CERT`, `INTERNAL_KEY`, `DAYS`, `HYBRIDS`, `SERVER_GROUPS`, `HANDSHAKE_TIMEOUT`, `REQUEST_TIMEOUT`, `MAX_CONNECTIONS`, `TlsError`, `load_cert`, `fingerprint_of`, `colons`, `use`, `info`, `server_context`, `TlsServer`, `make_server`, `check` | the same names in `storageforge_common.tls` |
+| `tls.names_here(extra)` | `common.tls.names_here(extra, env='STORAGEFORGE_EDGE_TLS_NAMES')` |
+| `tls.tls_dir(data_dir)` | `common.tls.tls_dir(data_dir, env='STORAGEFORGE_EDGE_TLS_DIR')` |
+| `tls.make_self_signed(folder, names=None, …)` | `common.tls.make_self_signed(folder, names or names_here(…), …)` (names is required there) |
+| stays the edge's | `tls.INTERNAL_NAMES`, `tls.statement`, `tls.check_statement`, `tls.keep_check`, `tls.NS_TLS`, and the whole hybrid key of `keys.py` |
+| `access.*`, `authelia.*` | not in `storageforge_common`: they map to main's Authelia port when it lands (answer 14), as SF Files' `authn.py` will |
+
+The optional parameters the `files-on-proxy` branch added to the edge's `access`, `audit` and `authelia` (roles and permissions,
+the trusted-proxy variable, the audit table, the cookie and `made_by`) are not on `proxy` itself; they are what the shared package
+and the adapter take as parameters, so a merge needs none of them in the edge.
 
 ### Who is asking: identity and roles
 
@@ -608,12 +667,13 @@ The helper is whole by itself (rule 16): bash and coreutils/findutils, nothing o
 `list` (one folder, not recursive, capped), `stat` and `read` (offset and length, capped); it has no operation that writes. Until the
 step exists, `storageforge-files host-script` prints the same setup as a script to read and run by hand.
 
-## Installing it (open question 13)
+## Installing it (open question 13; on `main`, answer 13)
 
 - **From the main controller (preferred, phase 7):** a wizard picks where the container runs and which hosts get `files-access`
   with which roots, makes the read token, and hands SF Files its inventory (each host's name, SSH address and port, sfnet address,
   pinned host keys, key-exchange mode) as a document signed with the controller's key.
-- **Standalone (phase 1):** `docker compose -f docker-compose.files.yml up -d`, then `storageforge-files host add NAME --address A
+- **Standalone (phase 1, on `main`):** `STORAGEFORGE_FILES_DOMAIN=files.example.net docker compose -f docker-compose.files.yml up -d`,
+  which brings its own nginx and Authelia and needs nothing of SF Edge, then `storageforge-files host add NAME --address A
   --host-key 'ssh-ed25519 …'` per host (or `inventory import` of an unsigned document), `storageforge-files index set --url URL
   --token-file F --pin SHA256`, and the helper's script on each host.
 
@@ -626,7 +686,7 @@ files_settings(key PK, value)                                    -- role mapping
 files_hosts(name PK, address, port, user, host_keys_json, kex_mode, via, added_at, added_by, updated_at, updated_by)
 files_rules(position PK, rule_json, updated_at, updated_by)      -- ordered; no row matching means deny
 files_disagreements(id PK, host, path_b64, at, actor, new, gone, changed, examples_json)   -- what a verify found (also written back)
-files_audit(...)                                                 -- hash-chained, append-only, as edge_audit
+files_audit(...)                                                 -- hash-chained, append-only (storageforge_common.audit)
 ```
 
 Later phases add recent files, favourites, tags, saved views, the job queue, outside servers and the quarantine list. The CA key,
@@ -688,12 +748,13 @@ client's servers and the SSRF guard.
     And: SFTP and FTPS, plain FTP only where an admin allows; credentials encrypted in SF Files' database; SSRF guard as above;
     5 retries; 3 at once per person, 8 overall.
 12. **One Authelia or one each.** Proposal: SF Files runs its own beside it, as the edge controller does, for now.
-13. **Install path and branch.** Proposal: the controller's wizard with a signed inventory (phase 7), standalone now; developed on a
-    branch from `proxy`, since its address comes through SF Edge and it imports `storageforge_edge`.
+13. **Install path.** Proposal: the controller's wizard with a signed inventory (phase 7), standalone now. (The branch is decided:
+    `main`, answer 13.)
 14. **A fresh second factor on destructive operations** (delete, forced overwrite, extract over files). Proposal as in question 3.
 
 Decided and no longer open: editor libraries (answer 4: our own), a terminal (answer 5: never), office documents (answer 9: none),
-where staging happens (answer 11: the SF Files container), index write-back, OpenDocument, and what is scanned (answer 12).
+where staging happens (answer 11: the SF Files container), index write-back, OpenDocument, and what is scanned (answer 12), the
+branch (answer 13: `main`), and Authelia on `main` (answer 14: its own port; SF Files behind one adapter until then).
 Recorded decision of the review of 2026-12-12 (the default it proposed): **a PDF is a download only in phase 1.** A browser's PDF
 viewer runs a PDF's own script and cannot be given a CSP sandbox without being stopped, so serving one inline from a host was a
 page outside the sandbox every other inline view is in. Our own PDF viewer comes with the editors.
