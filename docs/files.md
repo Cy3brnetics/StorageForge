@@ -1,6 +1,6 @@
 # SF Files
 
-**Built, not lab-tested** (phase 1, 2026-12-12, on a branch from `proxy`). It has run only in unit tests here, against an index and
+**Built, not lab-tested** (phase 1, 2026-12-12, on `main`). It has run only in unit tests here, against an index and
 hosts in memory, a real local scan read through the controller's routes, and its host helper in bash on this machine through a
 stand-in `ssh`. It has not reached a real host, and the container has not been built. The design, with every open question, is
 [docs/superpowers/specs/2026-12-12-sf-files-design.md](superpowers/specs/2026-12-12-sf-files-design.md).
@@ -28,8 +28,9 @@ STORAGEFORGE_FILES_DOMAIN=files.example.net docker compose -f docker-compose.fil
 docker compose -f docker-compose.files.yml exec files storageforge-files authelia user add alice --role admin
 ```
 
-The proxy is published on `127.0.0.1:8480` unless `STORAGEFORGE_FILES_BIND` and `STORAGEFORGE_FILES_PORT` say otherwise. To reach it
-from elsewhere, publish it as an SF Edge resource.
+The proxy is published on `127.0.0.1:8480` unless `STORAGEFORGE_FILES_BIND` and `STORAGEFORGE_FILES_PORT` say otherwise. It brings its
+own nginx and Authelia and needs nothing else of StorageForge's stacks. To reach it from elsewhere, publish it on a LAN or VPN
+address; where SF Edge is installed (the `proxy` branch), it can be an edge resource behind an exit instead.
 
 **Sign-in and roles.** Authelia's groups give the role: `files-viewers` (browse, search, view, download), `files-editors` (the same
 for now; writing comes later), `files-admins` (and the audit log, what verifies found, and the settings). Identity headers are believed
