@@ -37,6 +37,7 @@ HEAVY = {
     'test_browser_toolbox.BrowserToolbox',
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
+    'test_browser_files_editor.BrowserFilesEditor',
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker
@@ -84,6 +85,7 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_files_editor.EditingInNode',   # the editor engine and its input model in node (skips without it)
     'test_files_upload.Scanner',        # a stand-in clamd on a Unix socket of its own, speaking clamd's protocol
     'test_files_upload.UploadRoute',
     'test_files_write.HelperWrite',     # the helper's guarded write in bash against a folder of its own

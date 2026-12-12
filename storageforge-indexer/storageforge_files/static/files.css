@@ -71,3 +71,13 @@ tr.gone .open { text-decoration: line-through; }
 .t-key { color: var(--t-key); } .t-str { color: var(--t-str); } .t-com { color: var(--t-com); font-style: italic; } .t-num { color: var(--t-num); }
 .t-kw { color: var(--t-kw); } .t-var { color: var(--t-var); } .t-op { color: var(--t-op); } .t-head { color: var(--t-key); font-weight: 600; }
 .hex .ed-line { padding-left: 96px; } .hex .ed-gutter { width: 88px; }
+/* editing (editview.js) */
+.ed.editing { cursor: text; }
+.ed-sel { position: absolute; top: 0; height: 20px; background: color-mix(in srgb, var(--focus) 30%, transparent); pointer-events: none; }
+.ed-caret { position: absolute; top: 1px; height: 18px; width: 2px; background: var(--fg); pointer-events: none; }
+.ed-composition { position: absolute; top: 0; background: var(--bg); text-decoration: underline; pointer-events: none; }
+.ed-input { position: absolute; width: 2px; height: 20px; opacity: 0; padding: 0; border: 0; resize: none; overflow: hidden; z-index: -1; }
+.ed-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+.diff { font: 13px/18px ui-monospace, monospace; max-height: 60vh; overflow: auto; white-space: pre; margin: 0; }
+.diff .add { color: var(--new); } .diff .del { color: var(--gone); }
+dialog { color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; max-width: min(90vw, 1000px); }

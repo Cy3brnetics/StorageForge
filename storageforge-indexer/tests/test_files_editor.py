@@ -69,3 +69,99 @@ class EngineInNode(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+EDITING = r'''
+const { Editor, lineDiff } = await import(process.argv[1] + '/editor.js');
+const { InputModel } = await import(process.argv[1] + '/input.js');
+const out = {};
+let now = 0; const clock = () => now;
+const ed = new Editor('alpha\nbeta\ngamma\n', { clock });
+// typing groups into one undo step while it is quick; a pause starts a new one
+ed.setCursors([{ anchor: 5, head: 5 }]);
+for (const ch of '12') { ed.insertText(ch); now += 100; }
+now += 5000; ed.insertText('3');
+out.typed = ed.text;
+ed.undo(); out.undo1 = ed.text; ed.undo(); out.undo2 = ed.text; ed.redo(); out.redo = ed.text;
+// several cursors: one edit each, one undo step for all
+const m = new Editor('a\nb\nc', { clock });
+m.setCursors([{ anchor: 1, head: 1 }, { anchor: 3, head: 3 }, { anchor: 5, head: 5 }]);
+m.insertText('!');
+out.multi = m.text; out.multiCursors = m.cursors.map(c => c.head);
+m.undo(); out.multiUndo = m.text;
+// a paste of three lines into three cursors puts one line at each
+m.setCursors([{ anchor: 0, head: 0 }, { anchor: 2, head: 2 }, { anchor: 4, head: 4 }]);
+m.insertText('x\ny\nz'); out.paste = m.text;
+// Ctrl+D: the word, then its next occurrences; Ctrl+Shift+L: all of them
+const w = new Editor('foo bar foo baz foo', { clock });
+w.addNextOccurrence(); w.addNextOccurrence(); w.addNextOccurrence(); out.ctrlD = w.cursors.map(c => [c.anchor, c.head]);
+w.insertText('qux'); out.ctrlDText = w.text;
+const w2 = new Editor('foo bar foo baz foo', { clock }); w2.selectAllOccurrences(); out.ctrlShiftL = w2.cursors.length;
+// overlapping cursors merge
+const o = new Editor('abcdef', { clock }); o.setCursors([{ anchor: 1, head: 4 }, { anchor: 3, head: 5 }]); out.merged = o.cursors;
+// backspace across CRLF and a surrogate pair removes the whole of each
+const c = new Editor('a\r\nb😀', { clock }); c.setCursors([{ anchor: 6, head: 6 }]); c.deleteBackward(); out.surrogate = c.text;
+c.setCursors([{ anchor: 3, head: 3 }]); c.deleteBackward(); out.crlf = c.text;
+// newline keeps the indentation and the file's line ending
+const n = new Editor('if x:\r\n    y', { eol: 'CRLF', clock }); n.setCursors([{ anchor: 12, head: 12 }]); n.newline(); out.newline = n.text;
+// find and replace, regular expressions with groups, whole words, case
+const f = new Editor('Cat cat CAT concat', { clock });
+out.findCase = f.findAll('cat', { caseSensitive: true }).length;
+out.findWord = f.findAll('cat', { wholeWord: true }).length;
+out.replaced = f.replaceAll('(c)(at)', '$2$1', { regex: true }); out.replacedText = f.text;
+f.undo(); out.replaceUndo = f.text;
+let bad = null; try { f.pattern('(', { regex: true }); } catch (e) { bad = 'error'; } out.badRegex = bad;
+// moving with shift extends; without, collapses
+const mv = new Editor('hello world', { clock }); mv.move('wordRight', true); out.sel = mv.selections(); mv.move('right'); out.collapsed = mv.cursors;
+// encoding back as the file came
+const enc = new Editor('é\n', { clock });
+out.utf8bom = Array.from(enc.encode('utf-8', true)); out.latin1 = Array.from(enc.encode('latin-1')); out.utf16 = Array.from(enc.encode('utf-16le', true));
+let nolatin = null; try { new Editor('€').encode('latin-1'); } catch (e) { nolatin = 'refused'; } out.noLatin = nolatin;
+// the diff a save shows
+out.diff = lineDiff('a\nb\nc\nd', 'a\nB\nc\nd\ne', 1).map(o => o.kind + o.text);
+// the input model: typing, IME composition, keys, paste
+const ed2 = new Editor('', { clock }); const commands = [];
+const im = new InputModel(ed2, { onCommand: (c, a) => commands.push([c, a]) });
+const ev = o => ({ preventDefault() { this.prevented = true; }, ...o });
+im.handle('beforeinput', ev({ inputType: 'insertText', data: 'a' }));
+im.handle('compositionstart', ev({}));
+im.handle('beforeinput', ev({ inputType: 'insertText', data: 'に', isComposing: true }));
+im.handle('compositionupdate', ev({ data: 'にほ' }));
+out.during = ed2.text;
+im.handle('compositionend', ev({ data: '日本' }));
+out.after = ed2.text;
+const k = ev({ key: 'Backspace' }); im.handle('keydown', k); out.backspace = ed2.text; out.prevented = k.prevented === true;
+im.handle('keydown', ev({ key: 'z', ctrlKey: true })); out.ctrlZ = ed2.text;
+im.handle('paste', ev({ clipboardData: { getData: () => 'pasted' } })); out.pasted = ed2.text;
+im.handle('keydown', ev({ key: 's', ctrlKey: true })); out.saveCommand = commands.some(([c]) => c === 'save');
+const copied = {}; ed2.selectAll(); im.handle('cut', ev({ clipboardData: { setData: (t, v) => { copied[t] = v; } } }));
+out.cut = [copied['text/plain'], ed2.text];
+console.log(JSON.stringify(out));
+'''
+
+
+@unittest.skipUnless(shutil.which('node'), 'node is not installed')
+class EditingInNode(unittest.TestCase):
+    def test_editing_undo_cursors_find_replace_encoding_and_input(self):
+        r = subprocess.run(['node', '--input-type=module', '-e', EDITING, str(EDITOR)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual((got['typed'], got['undo1'], got['undo2'], got['redo']),
+                         ('alpha123\nbeta\ngamma\n', 'alpha12\nbeta\ngamma\n', 'alpha\nbeta\ngamma\n', 'alpha12\nbeta\ngamma\n'))
+        self.assertEqual((got['multi'], got['multiCursors'], got['multiUndo']), ('a!\nb!\nc!', [2, 5, 8], 'a\nb\nc'))
+        self.assertEqual(got['paste'], 'xa\nyb\nzc')
+        self.assertEqual(got['ctrlD'], [[0, 3], [8, 11], [16, 19]])
+        self.assertEqual((got['ctrlDText'], got['ctrlShiftL']), ('qux bar qux baz qux', 3))
+        self.assertEqual(got['merged'], [{'anchor': 1, 'head': 5}])
+        self.assertEqual((got['surrogate'], got['crlf']), ('a\r\nb', 'ab'))
+        self.assertEqual(got['newline'], 'if x:\r\n    y\r\n    ')
+        self.assertEqual((got['findCase'], got['findWord'], got['replaced']), (2, 3, 4))     # 'cat' and the 'cat' in 'concat'
+        self.assertEqual((got['replacedText'], got['replaceUndo'], got['badRegex']), ('atC atc ATC conatc', 'Cat cat CAT concat', 'error'))
+        self.assertEqual((got['sel'], got['collapsed']), (['hello'], [{'anchor': 5, 'head': 5}]))
+        self.assertEqual((got['utf8bom'], got['latin1'], got['utf16'], got['noLatin']),
+                         ([0xef, 0xbb, 0xbf, 0xc3, 0xa9, 10], [0xe9, 10], [0xff, 0xfe, 0xe9, 0, 10, 0], 'refused'))
+        self.assertEqual(got['diff'], [' a', '-b', '+B', ' c', ' d', '+e'])
+        self.assertEqual((got['during'], got['after']), ('a', 'a日本'))           # nothing of a composition until it ends
+        self.assertEqual((got['backspace'], got['prevented'], got['ctrlZ']), ('a日', True, 'a日本'))
+        self.assertEqual((got['pasted'], got['saveCommand'], got['cut']), ('a日本pasted', True, ['a日本pasted', '']))
+
