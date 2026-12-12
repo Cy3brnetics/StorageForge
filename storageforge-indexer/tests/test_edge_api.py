@@ -54,7 +54,7 @@ class RoundTrip(unittest.TestCase):
             actions = [a['action'] for a in reversed(audit.tail(conn))]
         self.assertEqual((row['bundle_serial'], row['applied_serial'], row['state']), (1, 1, 'ok'))
         self.assertIsNotNone(row['last_pull'])
-        self.assertEqual(actions, ['init', 'token-new', 'enrol', 'bundle-new', 'bundle-applied'])
+        self.assertEqual(actions, ['init', 'token-new', 'enrol', 'net-create', 'net-join', 'bundle-new', 'bundle-applied'])
 
     def test_a_failed_check_is_reported_and_not_tried_again(self):
         node = self.e.join()
@@ -128,7 +128,8 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(oct((self.e.root / 'r' / 'current' / 'conf.d' / 'a.conf').stat().st_mode & 0o777), oct(0o600))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(['--data', data, 'nodes', 'list', '--json']), 0)
-        self.assertEqual(json.loads(out.getvalue())[0]['applied_serial'], 1)
+        # 1 is the site's own, published when it enrolled (its targets.conf); 2 is the one made here
+        self.assertEqual(json.loads(out.getvalue())[0]['applied_serial'], 2)
 
 
 class SignedRequests(unittest.TestCase):

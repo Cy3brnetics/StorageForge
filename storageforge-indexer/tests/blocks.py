@@ -38,6 +38,7 @@ HEAVY = {
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker
+    'test_edge_site_image.SiteImage',  # the site connector's image enrolling with a controller container (skips without the two images named)
     'test_edge_authelia.AutheliaChecksIt',  # the pinned Authelia image, pulled when missing, validating the configuration init wrote
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
@@ -307,6 +308,9 @@ MEDIUM = {
     'test_edge_tls.RealTls',                # the edge controller served over real TLS on loopback, nodes joining it, and openssl's handshake
     'test_edge_install.Options',            # install.sh run with its options, and shellcheck on it
     'test_edge_install.InstallEdge',        # install.sh's --edge part in sh, against a stand-in docker
+    'test_edge_net.RealWireGuard',          # the node's ip and wg commands, run by the kernel's WireGuard in a namespace of the test's own
+    'test_edge_sites.RealNft',              # the site connector's firewall through the kernel's nft, in a namespace of the test's own
+    'test_edge_sites.Step',                 # the edge-site step's bash, against a stand-in docker
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

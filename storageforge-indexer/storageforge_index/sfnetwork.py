@@ -40,20 +40,33 @@ from .when import now_text
 
 KEY = 'sfnet'
 NAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?){0,8}')
+# The networks kept with these helpers, each under a setting of its own, and the words a person reads for it. 'sfnet' is the storage
+# and management network; 'sfedge' is SF Edge's (docs/superpowers/specs/2026-12-12-sf-edge-design.md), whose own copy is the edge
+# controller's (storageforge_edge/edgenet.py). The main controller keeps one under 'sfedge' only as it is read back from there.
+NETWORKS = {'sfnet': 'the StorageForge network', 'sfedge': 'the StorageForge edge network'}
+IFACE_OF = {'sfnet': sfnet.IFACE_RE, 'sfedge': re.compile(r'sfe-[0-9a-f]{8}')}
 
 
-def load(conn: Conn) -> dict | None:
-    return alerts.get_setting(conn, KEY) or None
+def _named(key: str) -> str:
+    if key not in NETWORKS:
+        raise ValueError(f'{key!r} is not a network StorageForge keeps')
+    return NETWORKS[key]
 
 
-def _save(conn: Conn, network: dict, actor: str):
-    alerts.set_setting(conn, KEY, network, actor[:60])
+def load(conn: Conn, key: str = KEY) -> dict | None:
+    _named(key)
+    return alerts.get_setting(conn, key) or None
 
 
-def _network(conn: Conn) -> dict:
-    network = load(conn)
+def _save(conn: Conn, network: dict, actor: str, key: str = KEY):
+    _named(key)
+    alerts.set_setting(conn, key, network, actor[:60])
+
+
+def _network(conn: Conn, key: str = KEY) -> dict:
+    network = load(conn, key)
     if network is None:
-        raise sfnet.NetworkError('there is no StorageForge network yet')
+        raise sfnet.NetworkError(f'there is no {_named(key).removeprefix("the ")} yet')
     return network
 
 
@@ -72,12 +85,19 @@ def in_use(conn: Conn) -> list[str]:
 
 
 def create(conn: Conn, actor: str, range_: str | None = None, topology: str = 'mesh',
-           iface: str | None = None, port: int | None = None) -> dict:
+           iface: str | None = None, port: int | None = None, key: str = KEY) -> dict:
+    """key: the setting the network is kept under (NETWORKS). A network other than sfnet never takes a range another one has."""
+    name = _named(key)
+    if iface is not None and not IFACE_OF[key].fullmatch(str(iface)):
+        raise sfnet.NetworkError(f'interface {iface!r} is not a name {name} uses')
     with conn.tx():
-        if load(conn) is not None:
-            raise sfnet.NetworkError('the StorageForge network already exists')
-        network = sfnet.new(in_use(conn), range_ or None, topology, iface=iface, port=port)
-        _save(conn, network, actor)
+        if load(conn, key) is not None:
+            raise sfnet.NetworkError(f'{name} already exists')
+        others = [n['range'] for k in NETWORKS if k != key and (n := load(conn, k))]
+        network = sfnet.new(in_use(conn) + others, range_ or None, topology, iface=iface if key == KEY else None, port=port)
+        if iface is not None and key != KEY:
+            network['iface'] = str(iface)
+        _save(conn, network, actor, key)
     return network
 
 
@@ -105,26 +125,26 @@ def _called_at(conn: Conn, host: str) -> str | None:
     return (row[0][0] or row[0][1] or None) if row else None
 
 
-def join(conn: Conn, host, actor: str, endpoint: str | None = None, hub: bool = False, reachable: bool = True) -> dict:
+def join(conn: Conn, host, actor: str, endpoint: str | None = None, hub: bool = False, reachable: bool = True, key: str = KEY) -> dict:
     """endpoint: where the other members call this host; by default the address scans reach it at. reachable=False: nobody can
     call it (it is behind a NAT of its own), so it calls the others and keeps the path open."""
     name = security.known_host(conn, host)
     with conn.tx():
-        network = _network(conn)
+        network = _network(conn, key)
         where = _normalize_endpoint(endpoint) if endpoint else (_called_at(conn, name) if reachable else None)
         if where and not _callable(where):
             raise sfnet.NetworkError('where to call it is a host name, IPv4 or IPv6 address, without a port')
         member = dict(sfnet.join(network, name, where if reachable else None, hub))
-        _save(conn, network, actor)
+        _save(conn, network, actor, key)
     return member
 
 
-def leave(conn: Conn, host, actor: str) -> dict:
+def leave(conn: Conn, host, actor: str, key: str = KEY) -> dict:
     with conn.tx():
-        network = _network(conn)
+        network = _network(conn, key)
         name = next((m['host'] for m in network['members'] if m['host'].lower() == str(host or '').strip().lower()), str(host or ''))
         member = dict(sfnet.revoke(network, name))
-        _save(conn, network, actor)
+        _save(conn, network, actor, key)
     return member
 
 

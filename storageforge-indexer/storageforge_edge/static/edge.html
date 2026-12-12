@@ -25,6 +25,8 @@
       <button data-tab="nodes" class="tab">Nodes</button>
       <button data-tab="tokens" class="tab">Tokens</button>
       <button data-tab="resources" class="tab">Resources</button>
+      <button data-tab="sites" class="tab">Sites</button>
+      <button data-tab="network" class="tab">Network</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
       <button data-tab="audit" class="tab" data-need="audit">Audit log</button>
       <button data-tab="settings" class="tab">Settings</button>
@@ -64,7 +66,44 @@
     </form>
     <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
       blocks from the start; detect is for tuning, at most 14 days. The exits' config is made from resources in a later phase.</p>
-    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>Exit</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-sites" class="tab-body" hidden>
+    <form id="siteform" class="card row" data-need="change">
+      <b>Add a site</b>
+      <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="home"></label>
+      <label class="field">Host <input name="host" placeholder="nas.lan (optional)"></label>
+      <label class="field">Targets it allows <input name="allowed" placeholder="192.168.1.10:443, 192.168.1.20:53/udp"></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <p class="muted">A site is a network your services live on. Its connector runs there in a container, calls out to its exits and
+      forwards only to the targets of the resources it serves: everything else is dropped, counted and logged. A resource can only
+      be given a target its site allows. Applying the plan shows the connector's one-time token once.</p>
+    <table id="sites"><thead><tr><th>Site</th><th>State</th><th>Host</th><th>Address</th><th>Exits</th><th>Targets</th><th>Allows</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Targets</h2>
+    <form id="targetform" class="card row" data-need="change">
+      <label class="field">Resource <input name="resource" required placeholder="files"></label>
+      <label class="field">Site <input name="site" required placeholder="home"></label>
+      <label class="field">Address <input name="address" required placeholder="192.168.1.10"></label>
+      <label class="field">Port <input name="port" required inputmode="numeric" placeholder="443"></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <table id="targets"><thead><tr><th>Resource</th><th>Site</th><th>Target</th><th>Listens on</th><th>Exits</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-network" class="tab-body" hidden>
+    <p class="muted">The tunnel between exits and sites. Each site peers only with the exits its resources use, each exit only with
+      the sites of its own resources, and each trusts the other for its one address. Every pair also shares a preshared key, made
+      here, sealed to both ends and then forgotten.</p>
+    <dl id="netinfo" class="facts"></dl>
+    <div class="row" data-need="change">
+      <button class="btn" type="button" id="netrenew">New preshared keys for every pair…</button>
+    </div>
+    <h2>Members</h2>
+    <table id="netmembers"><thead><tr><th>Node</th><th>Kind</th><th>Address</th><th>Endpoint</th><th>Peers</th><th>Seal key</th><th>Bundle applied / made</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Pairs</h2>
+    <table id="netpairs"><thead><tr><th>Ends</th><th>Preshared key</th><th>Generation</th><th>Made</th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-plans" class="tab-body" hidden>

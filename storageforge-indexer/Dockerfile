@@ -374,6 +374,55 @@ STOPSIGNAL SIGQUIT
 USER 10003:10003
 ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 
+# ── nginx-stream: the site connector's nginx, from the same checked source as the nginx stage, with the stream module (TCP and
+# UDP forwarding, allow and deny) and no HTTP at all: the connector only passes bytes to its targets. Scanners cannot see a binary
+# built here: it is bumped with the nginx stage. README "Updating dependencies".
+FROM nginx AS nginx-stream
+RUN cd /src \
+ && make clean \
+ && ./configure --prefix=/var/lib/nginx --sbin-path=/usr/bin/nginx --conf-path=/run/storageforge-edge-site/nginx.conf \
+                --pid-path=/run/storageforge-edge-site/nginx.pid --lock-path=/run/storageforge-edge-site/nginx.lock \
+                --error-log-path=stderr --user=nobody --group=nobody --without-http --without-pcre --with-stream \
+                --without-stream_geo_module --without-stream_map_module --without-stream_split_clients_module \
+                --without-stream_return_module --without-stream_set_module --without-stream_limit_conn_module \
+                --without-stream_upstream_hash_module --without-stream_upstream_least_conn_module \
+                --without-stream_upstream_random_module --without-stream_upstream_zone_module \
+                --with-cc-opt='-O2 -fPIE -fstack-protector-strong -fstack-clash-protection -fcf-protection -D_FORTIFY_SOURCE=3' \
+                --with-ld-opt='-pie -Wl,-z,relro,-z,now,-z,noexecstack' \
+ && make -j"$(nproc)" \
+ && strip objs/nginx \
+ && install -D -m 0755 objs/nginx /out-stream/usr/bin/nginx
+
+# ── edgesite: the site connector, storageforge-edge-site (docker/edge-site/compose.yml). It runs on a site's network, as root with
+# NET_ADMIN (its WireGuard interface and its own nftables table, in its own network namespace) and SETUID and SETGID (nginx's
+# workers run as nobody), and no other capability. Its keys stay in its state volume; the bundles it applies in its root volume.
+# The firewall it makes from each bundle's targets.conf drops and logs everything but the exits, its targets, the controller and DNS.
+FROM ${BASE_IMAGE} AS edgesite
+ARG VERSION=0.6.12
+LABEL org.opencontainers.image.title="Edge site connector" \
+      org.opencontainers.image.description="Calls out to its exits over WireGuard and forwards only to the targets it is given" \
+      org.opencontainers.image.version="${VERSION}"
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables wireguard-tools \
+ && install -d -m 0700 /var/lib/storageforge-edge-site /etc/storageforge-edge /run/storageforge-edge-site \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --from=build /opt/venv /opt/venv
+COPY --from=nginx-stream /out-stream/ /
+COPY --chmod=0755 docker/edge-site/entrypoint.sh /usr/local/bin/storageforge-edge-site-entrypoint
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    STORAGEFORGE_EDGE_NODE_STATE=/var/lib/storageforge-edge-site \
+    STORAGEFORGE_EDGE_NODE_ROOT=/etc/storageforge-edge \
+    STORAGEFORGE_EDGE_SITE_RUN=/run/storageforge-edge-site \
+    STORAGEFORGE_EDGE_SITE_NGINX_USER="nobody nobody"
+RUN ["/opt/venv/bin/storageforge-edge-site", "--help"]
+RUN ["/usr/bin/nginx", "-V"]
+RUN ["/usr/sbin/nft", "--version"]
+RUN ["/usr/bin/wg", "--version"]
+VOLUME ["/var/lib/storageforge-edge-site", "/etc/storageforge-edge"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-site-entrypoint"]
+
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
 # kept equal to the package and the compose image tags by tests/test_bughunt_rest_a.py
