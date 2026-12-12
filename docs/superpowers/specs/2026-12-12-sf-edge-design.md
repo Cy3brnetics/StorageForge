@@ -20,6 +20,8 @@ What Pangolin is made of, and what SF Edge puts in each place:
 | Reverse proxy | Traefik | nginx from the distribution (StorageForge's own proxy already, `docker/nginx.conf`) |
 | WAF | Traefik plugins and CrowdSec, optional | ModSecurity v3 + OWASP Core Rule Set from the distribution, always on, and CrowdSec with the nftables bouncer (already a Toolbox entry) |
 | Login in front of a resource | Badger | Authelia through nginx `auth_request` |
+| Access rules | Per-resource rules (IP, CIDR, path, country), allow by default | The same matches plus ASN, method and Authelia groups, ordered, **deny by default** |
+| Load balancing | Several targets per resource | nginx `upstream`: several targets on one or more sites, passive health checks, a standby exit |
 | Site connector | Newt container (userspace WireGuard) | `storageforge-edge-site` container: stock wireguard-tools, nftables and nginx stream, outbound only |
 | Certificates | Traefik's ACME | certbot from the distribution, with its packaged renewal timer |
 | Visitor map and stats | Pangolin's logs, no map | nginx GeoIP2 module from the distribution, DB-IP Lite databases, counts per address and domain on the Edge page |
@@ -33,6 +35,16 @@ What Pangolin is made of, and what SF Edge puts in each place:
    both directions a goal of its own (section *Logging and monitoring*).
 3. **Login:** forward-auth to **Authelia**, from the Toolbox (the owner confirmed Authelia on 2026-12-12).
 4. **Exit nodes:** one per resource. Different resources may use different exits. Moving a resource to another exit is a plan.
+   Revised by answer 7: still one *active* exit per resource, with an optional standby.
+5. **Access rules, default deny** (later the same day): "block by default, only allow what has rules for". A resource with no rule
+   that allows a request serves nobody. This spec applies it at every layer (section *Access rules*), and takes it to mean the WAF
+   blocks by default too: `detect` becomes something a person turns on for a while, with an end date.
+6. **Site management:** sites are things of their own, listed, checked, paused, moved and removed (section *Sites*).
+7. **Load balancing and redundancy:** a resource may have several targets, on one site or several, balanced and health-checked, and
+   an exit may have a standby (section *Load balancing and redundancy*).
+8. **The same firewall, rules and monitoring on the StorageForge network** (`sfnet`), "so that the storage net can be monitored and
+   controlled the same way", with the rollback timer the firewall steps already have (section *SF Net gets the same rules*). That part
+   is baseline, so it is built on `main`, and SF Edge builds on it.
 
 ## Goals
 
@@ -44,11 +56,14 @@ What Pangolin is made of, and what SF Edge puts in each place:
   distribution. A host that is not a candidate is listed with the reason.
 - **Any managed host with a container runtime can be a site**, including a remote node behind the SSH tunnel: the site connector only
   dials out.
-- **A resource** is: a domain, an exit, a site, a target on the site's network (`address:port`), a protocol (`http`, `https`, `tcp`,
-  `udp`), a WAF mode (`detect` or `block`), a login (`none` or `authelia`), and a rate limit.
+- **A resource** is: a domain, an exit (and optionally a standby exit), one or more targets (each a site and an `address:port` on
+  that site's network, with a weight), a balancing method, a protocol (`http`, `https`, `tcp`, `udp`), an ordered list of access
+  rules, a WAF mode (`block`, or `detect` until a date), a login (`none` or `authelia`), and a rate limit.
+- **Deny by default, everywhere** (owner's answer 5). A request no rule allows is refused. A new resource has no allow rule, so it
+  serves nobody until one is added, and its page says so in those words.
 - **The WAF is always there for HTTP resources.** ModSecurity with CRS at paranoia level 1 and anomaly threshold 5 by default.
-  A new resource starts in `detect` (DetectionOnly) and the page shows what `block` would have blocked, so false positives are found
-  before anyone is locked out. Per-resource rule exclusions, including CRS's own exclusion plugins (Nextcloud, WordPress and the rest).
+  A new resource starts in `block`. `detect` (DetectionOnly) is turned on by a person, for tuning, with an end date of at most 14 days;
+  meanwhile the page shows what `block` would have blocked. Past the date it is a finding, and the next plan puts `block` back. Per-resource rule exclusions, including CRS's own exclusion plugins (Nextcloud, WordPress and the rest).
   TCP and UDP resources cannot have a WAF: they are marked *no WAF (not HTTP)* everywhere, with CrowdSec and rate limits only.
 - **Traffic in both directions is logged and monitored** (the owner's requirement, below).
 - **Post-quantum where it exists** (the PQ directive of 2026-12-03): every exit and site pair shares a WireGuard preshared key, made and
@@ -58,13 +73,14 @@ What Pangolin is made of, and what SF Edge puts in each place:
 - **What StorageForge makes outlives it (rule 16).** nginx, ModSecurity, certbot, CrowdSec, WireGuard and the site container all run
   from files on their own hosts. With the controller gone for good, every resource keeps serving, renewing its certificate and logging.
 - **Exposure and security views know it.** Each resource's target is `any` in exposure, *public through SF Edge at
-  `https://domain`, exit X, WAF block/detect, login authelia/none*. A resource in `detect` for more than 14 days, or with login `none`
+  `https://domain`, exit X, WAF block/detect, login authelia/none*. A resource in `detect` past its end date, an allow rule that matches everyone, or login `none`
   on a target the catalog marks `holds-credentials`, is a finding.
 
 ## Non-goals
 
 - A Pangolin-compatible server. SF Edge does not speak Newt's protocol, and Newt cannot join `sfedge`.
-- More than one exit serving one resource at once, and automatic failover (owner's answer 4). A standby exit is post-1.0.
+- More than one exit serving one resource *at once* (owner's answer 4). A standby exit is in scope (answer 7); failing over to it is a
+  DNS change, made by a person or, where a DNS provider is connected, by a plan. Nothing fails over without a plan.
 - Wildcard certificates and DNS-01. v1 uses HTTP-01 only, so the domain's A or AAAA record must already point at the exit. The plan
   check resolves it and refuses otherwise.
 - A WAF for TCP and UDP resources.
@@ -159,13 +175,107 @@ The new edge steps on the exit:
   `proxy_pass` to the site's `sfedge` address and port. TCP and UDP resources go in a `stream` file instead. The step checks with
   `nginx -t`, reloads, and restores the previous file if the check fails.
 
-The exit's `storageforge_edge` nftables table:
+The exit's firewall is written by `storageforge-fwrules`, the program the `fw-rule` and `fw-fence` steps already put on hosts
+(`steps_infra.py`), through the shared rule engine (section *SF Net gets the same rules*), and with its rollback timer: a change that
+could cut StorageForge off is journalled with its undo, and only the plan's second signed run, which gets through only if the path still
+works, stops the timer. Its rules, all deny by default:
 
 ```
 forward:  sfe-* never forwards. The exit proxies, it does not route
-output:   on sfe-*, only to the site /32s and ports of this exit's resources; drop+log the rest
-input:    on sfe-*, only replies to the exit's own connections; nothing reaches the exit's own services or sf0 from sfedge
+output:   on sfe-*, only to the targets' site /32s and ports of this exit's resources; drop+log the rest
+input:    80/tcp and 443/tcp from anywhere CrowdSec has not banned; the edge's WireGuard port; SSH only from StorageForge's own
+          paths (sfnet, or the addresses the plan names); on sfe-*, only replies to the exit's own connections; drop+log the rest
 ```
+
+### Access rules (deny by default)
+
+A resource has an ordered list of rules. The first rule that matches decides; when none matches, the request is refused (HTTP: `403`
+with a plain page, or the connection closed with nginx's `444` when the rule says so; TCP and UDP: the connection is dropped).
+
+| Matches on | HTTP | TCP, UDP |
+| :--- | :--- | :--- |
+| Source address or CIDR, or a named address list | yes | yes |
+| Country and ASN (from the exit's GeoIP) | yes | yes |
+| CrowdSec decision (banned, or on a blocklist it follows) | yes | yes |
+| Path prefix or regular expression, method, `Host` | yes | no |
+| Authelia user or group (once logged in) | yes | no |
+| Time of day and day of week, in the exit's time zone | yes | yes |
+
+| Action | What it does |
+| :--- | :--- |
+| `allow` | On to the WAF, then the login if the resource has one, then the targets |
+| `allow-no-login` | As `allow`, without the login: for a health URL or a webhook. A finding when it matches more than one path |
+| `require-group` | On to the login, and only these Authelia groups get through |
+| `deny` | Refused, and logged as a rule hit |
+
+**Rule lists** are named and shared: *home addresses*, *the office*, *EU only*, *monitoring probes*. A resource's rule can name a list,
+so changing the list changes every resource that uses it, through one plan. **There is no built-in rule that allows everyone**: a
+resource meant for the whole internet needs an explicit `allow` with source `any`, and the page marks it *public to everyone*.
+
+How the rules become configuration, with stock programs only:
+
+- Address, CIDR and CrowdSec decisions: nftables sets through `storageforge-fwrules`, so a denied address never reaches nginx, and
+  nginx `geo` blocks for the per-resource part.
+- Country, ASN, path, method and `Host`: nginx `geoip2`, `geo` and `map` blocks, generated per resource. Each rule becomes a flag, and a
+  final `map` over the flags, written in rule order, picks the first rule that matched; its `default` is deny.
+- Users and groups: Authelia's own `access_control` rules for the resource's domain, generated with `default_policy: deny`.
+- Every generated file is checked (`nginx -t`, `authelia validate-config`) before it is loaded, and a unit test runs a table of
+  requests against each generated rule set in a real nginx in a container, so the first-match and default-deny behaviour is proved,
+  not assumed.
+
+Sites follow the same rule: a site connector forwards only to the targets of resources it serves, and its nftables drops and logs the
+rest. On the exit, the firewall drops and logs what no rule allows.
+
+### Sites
+
+A site is a thing of its own, not a field of a resource. **Infrastructure → Edge → Sites** lists each with: its host, the connector's
+state (*online* from a handshake in the last 3 minutes, *offline*, *paused*, *pending*), the connector's image version, its exits and
+the handshake age to each, the resources and targets it serves, traffic in and out over 24 hours, and egress drops.
+
+| Action | What the plan does |
+| :--- | :--- |
+| Add | Deploys the connector on a managed host with a container runtime; pending until a scan reads its public key |
+| Pause | Stops the connector; its resources' targets there are marked down and the exit stops sending to them |
+| Resume | Starts it again |
+| Rotate key | The `sfnet` rotation in two halves: the connector makes a second key, every exit learns both, the old one comes off |
+| Update | Moves the connector to the image version this StorageForge release pins |
+| Move | Puts the connector on another host of the same network and moves its targets with it |
+| Remove | Takes the connector off its exits and its host; refused while a resource has its only target there |
+
+A site also has its own **target allow list**: the `address:port` pairs on its network that resources may name. A resource cannot be
+given a target its site does not allow, so a person who manages resources cannot point the exit at anything on a site's network.
+
+### Load balancing and redundancy
+
+- **Several targets per resource**, on one site or several, each with a weight. nginx `upstream` with `round_robin` (the default),
+  `least_conn` or `ip_hash` (sticky by client address); `hash` on a cookie for HTTP. Stock nginx has passive health checks only:
+  `max_fails` and `fail_timeout` per target, so a target that keeps failing is skipped for a while. That is what v1 uses, plus the
+  monitoring below, because active checks are an nginx Plus feature, not one the distribution ships.
+- **Site redundancy:** targets on two sites keep a resource up when one site's connector, host or uplink is down. The Sites page
+  shows, per resource, how many sites it can lose.
+- **A target marked `backup`** gets traffic only when every other target is down (nginx's own `backup` flag).
+- **A standby exit** per resource: the same route, certificate request and rules are deployed to it, and it holds the site peers, so
+  it can serve the moment DNS points at it. Its certificate comes from HTTP-01 too, which works only once DNS points at it; until then
+  the standby is *ready except for the certificate*, and the page says so. Failover is changing the DNS record: by a person, or by a plan
+  where a DNS provider is connected (post-1.0 for the connection itself).
+- **Redundancy view:** per resource, its targets and their state, its sites, its exit and standby, and a single line saying what one
+  failure would take it down (*the exit*, *site X*, *nothing*).
+- Alerts: a target marked down by nginx, a resource with no healthy target, a resource whose standby has drifted from its exit.
+
+### SF Net gets the same rules (owner's answer 8, built on `main`)
+
+The rule engine, the firewall writer and the monitoring are not SF Edge's alone. They are built on `main` as `accessrules.py`, for the
+StorageForge network (`sfnet`, the storage and management network), and SF Edge uses them on `proxy`:
+
+- **Default deny on `sf0`:** an `sfnet` member takes on its StorageForge interface only what the rules allow. The rules StorageForge
+  needs for itself are generated and named as such: SSH from the controller, the agent's receiver port, the console. Storage traffic is
+  allowed per rule: *NFS from these members to that one*, *SMB from the office list*, a `fw-fence` in all but name.
+- **Written by `storageforge-fwrules`**, always with a rollback timer, because a wrong rule on `sf0` can cut the controller off. The
+  plan check refuses a change to `sf0` rules without one.
+- **Monitored the same way:** per member and per rule, packet and byte counters, and every drop logged with a rate limit (`nft` `log`
+  with `limit`), read by scans and the agent's log plugin like the edge logs. **Infrastructure → StorageForge network** gains a
+  **Traffic** tab: who talks to whom and on which port, what was dropped and from where, and rules that matched nothing for 30 days.
+- The same page for rules on both networks: one rule editor, one list of rule lists, the same first-match order and default deny.
 
 ### Logging and monitoring (the owner's requirement)
 
@@ -217,11 +327,17 @@ drop, a resource in `detect` for over 14 days, and ModSecurity turned off on the
 
 ### Data
 
-`sfedge` is a setting, as `sfnet` is. Resources get a table, migration `098_edge_resources.sql` for both SQLite and Postgres:
+`sfedge` is a setting, as `sfnet` is. `access_lists` and `access_rules` come on `main` (the next free migration there); the edge's
+own tables come on `proxy` in a migration after it, for both SQLite and Postgres:
 
 ```
-edge_resources(name PK, domain UNIQUE, exit_host, site_host, target, protocol, waf_mode, paranoia, login, rate_limit,
-               exclusions_json, geo_allow, geo_deny, state, created_at, created_by, updated_at, updated_by)
+edge_resources(name PK, domain UNIQUE, exit_host, standby_host, protocol, balance, waf_mode, detect_until, paranoia, login,
+               rate_limit, exclusions_json, state, created_at, created_by, updated_at, updated_by)
+edge_targets(resource, site, address, port, weight, backup, PRIMARY KEY (resource, site, address, port))
+edge_sites(name PK, host UNIQUE, state, image, allowed_targets_json, created_at, created_by, updated_at, updated_by)
+access_lists(name PK, entries_json, updated_at, updated_by)                -- on main: shared by sfnet and edge rules
+access_rules(scope, position, match_json, action, comment, PRIMARY KEY (scope, position))   -- on main: scope is 'sfnet' or
+                                                                           -- 'edge:<resource>'; no row matching means deny
 edge_visitors(resource, address, country, asn, asn_name, first_seen, last_seen, requests, waf_matches, blocked, bytes_in,
               bytes_out, PRIMARY KEY (resource, address))      -- counted from the exits' access logs, pruned at the retention
 ```
@@ -234,6 +350,8 @@ Every change goes through a change plan with the usual review, password and audi
 | :--- | :--- |
 | `edgevisitors.py` | access-log lines counted into `edge_visitors`, pruning, the per-country and per-address views |
 | `static/worldmap.svg` | Natural Earth country outlines (public domain), simplified |
+| `accessrules.py` (on `main`) | rules and rule lists, first-match with default deny, compiled to `storageforge-fwrules` sets and rules, to nginx `geo`/`geoip2`/`map` blocks and to Authelia `access_control`; counters and drop logs read back |
+| `edgesites.py` | sites: add, pause, resume, rotate, update, move, remove; target allow lists |
 | `edgenet.py` | `sfedge` through `sfnetwork.py`'s functions with the setting key passed; exit candidates; resources; `plan()` |
 | `steps_edge.py` | `edge-exit`, `edge-cert`, `edge-route`, `edge-site` |
 | `routes_edge.py`, `static/edgeview.js` | the Edge page and its API |
@@ -248,10 +366,14 @@ Changed: `sfnetwork.py` (the setting key as a parameter), `overlays.py` (interfa
 
 Each phase is its own commits, with unit tests on both databases, and each is *built, not lab-tested* until the lab tier runs.
 
+0. On `main`: `accessrules.py`, its tables, default deny on `sf0` through `storageforge-fwrules` with the rollback timer, the
+   Traffic tab. Tests: first match and default deny over a table of packets in nft's check mode; the rules StorageForge needs for
+   itself are always generated; a change to `sf0` rules without a rollback timer is refused. Then `main` is merged into `proxy`.
 1. `sfedge` network: `sfnetwork.py` generalised, `edgenet.py`, migration 098, interface naming, CLI. Tests: separate range and port
    from `sfnet`; a site trusts only its exits' `/32`; an exit trusts only its resources' sites.
-2. Site connector image and `edge-site` step. Tests: nftables rules from `targets.conf`; key made in place, never in a plan.
-3. Exit: catalog entries, `edge-exit`, `edge-cert`, `edge-route`. Tests: generated nginx passes `nginx -t` in a container; a failed
+2. Site connector image, `edge-site` step and site management. Tests: nftables rules from `targets.conf`; key made in place, never in a plan.
+3. Exit: catalog entries, `edge-exit`, `edge-cert`, `edge-route`, access rules compiled to nginx, several targets and `upstream`,
+   the standby exit. Tests: generated nginx passes `nginx -t` in a container; a failed
    check restores the previous file; refused when DNS does not point at the exit.
 4. Logging, monitoring, alerts, the Edge page; GeoIP on the exit (module, databases, timer), `edge_visitors`, the Visitors tab and map.
    Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
@@ -271,8 +393,10 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 5. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
 6. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
    (more accurate, needs a free MaxMind account and its licence key in the vault)?
+7. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
+   `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
 
 ## Post-1.0
 
-A standby exit with DNS failover through a DNS API connection; DNS-01 and wildcard certificates; several active exits; Authentik,
+DNS failover through a DNS provider connection (the standby itself is in v1); DNS-01 and wildcard certificates; several active exits; Authentik,
 Keycloak or Pomerium as the login; the WAF's rule updates as a scheduled plan.
