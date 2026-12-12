@@ -103,7 +103,7 @@ RUN sed -i 's/=.*//' /etc/apk/world \
  && ./configure --prefix=/var/lib/nginx --sbin-path=/usr/bin/nginx --conf-path=/etc/nginx/nginx.conf \
                 --pid-path=/tmp/nginx.pid --lock-path=/tmp/nginx.lock --error-log-path=stderr --http-log-path=/dev/null \
                 --http-client-body-temp-path=/tmp/client_temp --http-proxy-temp-path=/tmp/proxy_temp \
-                --user=nginx --group=nginx --with-http_ssl_module --with-http_v2_module \
+                --user=nginx --group=nginx --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module \
                 --without-http_gzip_module --without-http_ssi_module --without-http_userid_module --without-http_access_module \
                 --without-http_auth_basic_module --without-http_mirror_module --without-http_autoindex_module \
                 --without-http_geo_module --without-http_map_module --without-http_split_clients_module \
@@ -306,18 +306,20 @@ RUN ["/usr/bin/wg", "--version"]
 ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
 
 # ── edge: SF Edge's controller, storageforge-edge (docker-compose.edge.yml). It runs on its own, with or without the rest of the
-# stack: its own database, hybrid signing key and audit log in one volume, and the API nodes pull their signed bundles from.
-# The same Python and package as the runtime, and nothing else: no ssh, no nmap, no enclave.
+# stack: its own database, hybrid signing key and audit log in one volume, its certificates in another, the sign-in service's
+# configuration and users in a third. It serves the page and the API nodes pull their signed bundles from, over TLS (hybrid key
+# exchange first: Wolfi's OpenSSL is 3.5 or later), behind edgeproxy. The same Python and package as the runtime, age for backups
+# to post-quantum recipients, openssl for its TLS self-check, and nothing else: no ssh, no nmap, no enclave.
 FROM ${BASE_IMAGE} AS edge
 ARG VERSION=0.6.12
 LABEL org.opencontainers.image.title="StorageForge SF Edge controller" \
-      org.opencontainers.image.description="SF Edge (alias SFProxy): the edge controller, its API and signed config bundles" \
+      org.opencontainers.image.description="SF Edge (alias SFProxy): the edge controller, its page, API and signed config bundles" \
       org.opencontainers.image.version="${VERSION}"
-RUN apk add --no-cache python-3.14 tini ca-certificates-bundle \
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle age openssl \
  && echo 'sfedge:x:10003:' >> /etc/group \
  && echo 'sfedge:x:10003:10003::/var/lib/storageforge-edge:/sbin/nologin' >> /etc/passwd \
  && echo 'sfedge:!::0:::::' >> /etc/shadow \
- && install -d -o 10003 -g 10003 -m 0700 /var/lib/storageforge-edge \
+ && install -d -o 10003 -g 10003 -m 0700 /var/lib/storageforge-edge /tls /authelia \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -326,12 +328,50 @@ ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     STORAGEFORGE_EDGE_DATA=/var/lib/storageforge-edge
 RUN ["/opt/venv/bin/storageforge-edge", "--help"]
+RUN ["/usr/bin/age", "--version"]
 USER 10003:10003
 VOLUME ["/var/lib/storageforge-edge"]
 EXPOSE 8470
+# the certificate is pinned from the data folder (the internal one behind the proxy: STORAGEFORGE_EDGE_INTERNAL=1): a server that
+# answers with another one is unhealthy
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8470/api/v1/health', timeout=4)"]
+  CMD ["/opt/venv/bin/storageforge-edge", "healthcheck", "--listen", "127.0.0.1:8470"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-entrypoint"]
+
+# ── edgeproxy: nginx in front of the edge controller and its sign-in service (docker/edge/nginx.conf): TLS for browsers and nodes,
+# forward-auth through Authelia for the page, neutral error pages. Built as the main proxy is, from the same nginx stage.
+FROM nginx AS edgeproxy-check
+RUN apk add --no-cache openssl \
+ && echo 'nginx:x:101:' >> /etc/group \
+ && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
+COPY docker/edge/nginx.conf /check/nginx.conf
+RUN install -d /tls \
+ && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=check \
+        -keyout /tls/tls.key -out /tls/tls.crt 2>/dev/null \
+ && cp /tls/tls.crt /tls/internal.crt \
+ && /out/usr/bin/nginx -e /dev/stderr -t -c /check/nginx.conf \
+ && install -d /ok && cp /check/nginx.conf /ok/
+
+FROM ${BASE_IMAGE} AS edgeproxy
+RUN apk add --no-cache so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
+ && echo 'sfedge:x:10003:' >> /etc/group \
+ && echo 'sfedge:x:10003:10003::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'sfedge:!::0:::::' >> /etc/shadow \
+ && install -d -m 0755 /etc/nginx /var/lib/nginx \
+ && install -d -o 10003 -g 10003 -m 0700 /tls \
+ && rm -rf /var/cache/apk /etc/apk/cache \
+ && cp /bin/busybox /tmp/busybox \
+ && apk del --no-cache wolfi-base apk-tools busybox \
+ && for l in /usr/bin/*; do if [ "$(/tmp/busybox readlink "$l")" = /bin/busybox ]; then /tmp/busybox rm "$l"; fi; done \
+ && /tmp/busybox rm /tmp/busybox
+COPY --from=nginx /out/ /
+RUN ["/usr/bin/nginx", "-V"]
+COPY --from=edgeproxy-check /ok/nginx.conf /etc/nginx/nginx.conf
+COPY docker/edge/errors/ /etc/nginx/_errors/
+EXPOSE 8443
+STOPSIGNAL SIGQUIT
+USER 10003:10003
+ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
