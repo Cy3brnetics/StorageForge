@@ -68,7 +68,8 @@ What Pangolin is made of, and what SF Edge puts in each place:
    `storageforge-index edge …`). Internal names stay as they are: network `sfedge`, steps `edge-*`, image `storageforge-edge`.
 14. **Phones and laptops through the exit** (later the same day): "with the exit node there should be a way to connect a phone
    remotely through the WireGuard tunnel, make it not need its own app, any WireGuard or VPN connection, and it will work as an always
-   on VPN; it should function as a zero trust VPN / proxy hybrid". Section *Remote devices*.
+   on VPN; it should function as a zero trust VPN / proxy hybrid". Then: "the phone WireGuard connection should connect through the
+   proxy network to the services it accesses". Section *Remote devices*, *The path a device's request takes*.
 
 ## Goals
 
@@ -379,10 +380,28 @@ tunnel (`0.0.0.0/0, ::/0`) or a split tunnel (only the exit's private resource r
 switch on each platform's always-on: Android's *Always-on VPN* and *Block connections without VPN*, the WireGuard app's *On-demand*
 rules on iOS and macOS, and `OnDemandEnabled` in the Apple profile for IKEv2.
 
+**The path a device's request takes** (owner's answer 14). A device's connection goes through the proxy network to every service
+it reaches, the same path a public visitor's request takes after the exit, never a shortcut around it:
+
+```
+phone ──WireGuard (sfc-*)──► exit: nginx (access rules, WAF, login) ──sfedge (WireGuard)──► site connector ──► the service
+```
+
+- **Hop by hop, each one checked.** The phone's tunnel ends on the exit. The exit's proxy decides, per device and per person, whether
+  the request may go on; only then does it travel over `sfedge` to the site connector, which forwards it to the one declared
+  `address:port`, as it does for public requests. Each hop is a WireGuard tunnel of its own, with its own keys and preshared key.
+- **The device's home exit.** A device belongs to one exit, the one it connects to. Every resource its rules allow, public or
+  private, is served on that exit; when a resource's site does not yet peer with that exit, the plan adds that peering on `sfedge`,
+  for that resource's targets only. So a device on exit A reaches a service on a site normally published through exit B, through A,
+  without anything being routed between exits.
+- **Why not route the phone straight into `sfedge`.** A phone that was a peer on `sfedge` could reach every site address the exit
+  can, and a lost phone would be a key to the whole proxy network. Ending its tunnel at the exit's proxy keeps the zero-trust promise:
+  the phone reaches services, never networks.
+
 **Zero trust, a VPN and a proxy at once.** A device is an identity, and every request it makes is checked like a visitor's, with
 more to go on:
 
-- **The device's traffic is never routed into a site.** On the exit, `sfc-*` reaches only the exit's own proxy addresses (and the
+- **The device's traffic is never routed into a site** (it is proxied there, above). On the exit, `sfc-*` reaches only the exit's own proxy addresses (and the
   internet, if the device is full-tunnel and its rules allow egress), never `sfe-*`, `sfnet` or a LAN. The exit's firewall drops and
   logs the rest, deny by default as everywhere else.
 - **Private resources.** A resource gets an audience: `public` (as now), `private` (only remote devices, never on the internet), or
