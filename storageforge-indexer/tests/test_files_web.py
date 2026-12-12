@@ -17,7 +17,7 @@ class OneFile(unittest.TestCase):
     def setUp(self):
         host = {'/srv': ('dir', 0, T, None), '/srv/a.txt': ('file', None, T, b'hello\nworld\n'), '/srv/pic.png': ('file', None, T, PNG),
                 '/srv/fake.png': ('file', None, T, HTML), '/srv/page.html': ('file', None, T, HTML), '/srv/link': ('symlink', 0, T, b'/etc'),
-                ODD: ('file', None, T, b'odd'), '/srv/video.webm': ('file', None, T, b'\x1aE\xdf\xa3' + bytes(range(256)) * 4)}
+                ODD: ('file', None, T, b'odd'), '/srv/doc.pdf': ('file', None, T, b'%PDF-1.7\n<</OpenAction<</S/JavaScript>>>>'), '/srv/video.webm': ('file', None, T, b'\x1aE\xdf\xa3' + bytes(range(256)) * 4)}
         self.f = Files(hosts={'nas': host}, rules=[allow(paths='/srv')])
         self.addCleanup(self.f.close)
         self.b = self.f.browser('alice')
@@ -47,6 +47,14 @@ class OneFile(unittest.TestCase):
         # HTML from a host is never a page of this origin, whatever it is called
         for p in (b'/srv/fake.png', b'/srv/page.html'):
             self.assertEqual(self.b.get(self.url('inline', p)).status_code, 415, p)
+
+    def test_a_pdf_is_a_download_only_in_phase_one(self):
+        st = self.b.get(self.url('stat', b'/srv/doc.pdf')).get_json()
+        self.assertEqual((st['viewer']['kind'], st['viewer']['view'], st['viewer']['inline']), ('pdf', 'download', False))
+        self.assertEqual(self.b.get(self.url('inline', b'/srv/doc.pdf')).status_code, 415)
+        r = self.b.get(self.url('download', b'/srv/doc.pdf'))
+        self.assertIn('attachment', r.headers['Content-Disposition'])
+        self.assertTrue(r.headers['Content-Security-Policy'].startswith('sandbox'))
 
     def test_a_range_seeks_without_reading_the_whole_file(self):
         r = self.b.get(self.url('inline', b'/srv/video.webm'), headers={'Range': 'bytes=4-7'})

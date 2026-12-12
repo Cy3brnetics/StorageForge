@@ -16,7 +16,7 @@ Authelia sign-in. Phase 1 is a **read-only explorer**:
 - **Search is StorageForge's** network-wide search, filtered by your access rules. SF Files never crawls.
 - **A file is opened from its host, one at a time**: text in the editor engine's read-only view (highlighting for shell, YAML, JSON,
   TOML, INI, nginx, systemd, Dockerfile, compose, Python, JavaScript, Markdown, SQL and HCL; Ctrl+F finds, Ctrl+G goes to a line),
-  images, PDF, audio and video in the browser's own viewers (sandboxed), anything else as hex; and download.
+  images, audio and video in the browser's own viewers (sandboxed), anything else as hex; and download. A PDF is a download only for now.
 
 Nothing in phase 1 writes to a host or to the index. There is no terminal, by the owner's decision, and Office documents are only
 files (download and hex).

@@ -407,7 +407,7 @@ bytes allow. Each entry says how the file is shown, how big it may be, and later
 | CSV, TSV | as text | a grid of our own, on the same undo model |
 | PNG, JPEG, GIF, WebP, BMP, ICO, AVIF | the image, typed by its signature | the image editor |
 | SVG | as text (it can hold script: never rendered inline) | the editor |
-| PDF | the browser's own viewer, in a sandboxed frame | none |
+| PDF | download only (a recorded decision: the browsers' PDF viewers run a file's own script) | a viewer of our own, with the other editors |
 | Audio, video | the browser's own player | none |
 | Archives | hex | list contents; extract through a confirm (later) |
 | Office (docx, xlsx, pptx) | hex, and download (answer 9) | none (answer 9) |
@@ -416,7 +416,7 @@ bytes allow. Each entry says how the file is shown, how big it may be, and later
 
 **No CDN, nothing from outside, no editor library** (answer 4). Everything the page uses is ours and served from the container.
 
-**Serving host bytes safely.** Inline views (images, PDF, audio, video) come from one route that types the response by the
+**Serving host bytes safely.** Inline views (images, audio, video) come from one route that types the response by the
 detected type only, with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. Anything not
 on that short list is sent only as an attachment.
 
@@ -634,7 +634,7 @@ Each phase is its own commits with unit tests, and each is *built, not lab-teste
    rules (applied to index answers too), the database and audit, the **index client** with the controller's read route family and
    its scoped token, the **host transport** (SSH with the helper) and fakes for both, the **verify loop and diff**, the page (all-hosts
    sidebar, index-first folder view with the live overlay, StorageForge's search, read-only viewers: text through the editor engine's
-   first slice, image, PDF, audio/video, hex; download). `docs/files.md`.
+   first slice, image, audio/video, hex; download; a PDF is a download). `docs/files.md`.
 2. **The write path and the code editor:** the guarded write (hash, trash, atomic rename, audit, managed-file warning, re-confirm),
    make folder, rename, delete; **upload, with staging, the container's ClamAV and quarantine** (answer 10: an upload is scanned
    before it reaches a host, so the scanner comes with the first write that brings bytes from outside); the editor engine's editing, undo, cursors, find/replace, folding, minimap, palette,
@@ -687,3 +687,6 @@ client's servers and the SSRF guard.
 
 Decided and no longer open: editor libraries (answer 4: our own), a terminal (answer 5: never), office documents (answer 9: none),
 where staging happens (answer 11: the SF Files container), index write-back, OpenDocument, and what is scanned (answer 12).
+Recorded decision of the review of 2026-12-12 (the default it proposed): **a PDF is a download only in phase 1.** A browser's PDF
+viewer runs a PDF's own script and cannot be given a CSP sandbox without being stopped, so serving one inline from a host was a
+page outside the sandbox every other inline view is in. Our own PDF viewer comes with the editors.

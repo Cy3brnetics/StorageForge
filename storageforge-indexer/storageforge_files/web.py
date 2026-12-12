@@ -12,7 +12,7 @@ path (library.py), deny by default.
     GET /api/search?q=&host=&...        StorageForge's search, filtered by your rules
     GET /api/stat?host=&p=              one path, live, with the viewer it opens in
     GET /api/bytes?host=&p=&offset=&length=   bytes of one file for the text and hex viewers (at most 8 MiB a request)
-    GET /api/inline?host=&p=            an image, PDF, audio or video, typed by its bytes, sandboxed; Range for seeking
+    GET /api/inline?host=&p=            an image, audio or video, typed by its bytes, sandboxed; Range for seeking
     GET /api/download?host=&p=          the file as an attachment, streamed
     GET /api/audit, /api/disagreements  admins: the audit log, and what verifies found
     GET /api/settings                   admins: the inventory, the rules, the index client's state
@@ -43,10 +43,9 @@ SECURITY_HEADERS = {
     'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
     'Cross-Origin-Opener-Policy': 'same-origin', 'Cache-Control': 'no-store',
 }
-# a host's bytes, shown inline: typed by its bytes, sandboxed (no script as this origin), framed only by this page. A PDF is not
-# given `sandbox`, which stops the browsers' PDF viewers; they run a PDF's own script in their own sandbox, never as this origin.
+# a host's bytes, shown inline: typed by its bytes, sandboxed (no script as this origin), framed only by this page. Images, audio and
+# video only: a PDF is a download in phase 1 (viewers.VIEW).
 INLINE_CSP = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'"
-PDF_CSP = "default-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
 PAGE = {'/': ('files.html', 'text/html'), '/files.js': ('files.js', 'text/javascript'), '/files.css': ('files.css', 'text/css'),
         '/editor/buffer.js': ('editor/buffer.js', 'text/javascript'), '/editor/view.js': ('editor/view.js', 'text/javascript'),
         '/editor/highlight.js': ('editor/highlight.js', 'text/javascript'), '/editor/hex.js': ('editor/hex.js', 'text/javascript')}
@@ -252,7 +251,7 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         resp.headers['Accept-Ranges'] = 'bytes'
         if rng:
             resp.headers['Content-Range'] = f'bytes {start}-{end}/{size}'
-        resp.headers['Content-Security-Policy'] = PDF_CSP if kind == 'pdf' else INLINE_CSP
+        resp.headers['Content-Security-Policy'] = INLINE_CSP
         resp.headers['X-Frame-Options'] = 'SAMEORIGIN'
         resp.headers['Content-Disposition'] = 'inline'
         return resp
