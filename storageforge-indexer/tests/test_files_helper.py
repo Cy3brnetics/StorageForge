@@ -35,7 +35,8 @@ class _Tree(unittest.TestCase):
         self.roots = self.tmp / 'roots'
         self.roots.write_text(f'{self.root}\n')
         self.helper = self.tmp / 'helper'
-        self.helper.write_text(transport.helper_text().replace('ROOTS=/etc/storageforge-files/roots', f'ROOTS={self.roots}'))
+        self.helper.write_text(transport.helper_text().replace('ROOTS=/etc/storageforge-files/roots', f'ROOTS={self.roots}')
+                               .replace('LIMITS=/etc/storageforge-files/max-read', f'LIMITS={self.tmp}/max-read'))
 
     def ask(self, line: bytes) -> bytes:
         return subprocess.run(['bash', str(self.helper)], input=line, capture_output=True, timeout=30).stdout
@@ -80,6 +81,28 @@ class HelperBash(_Tree):
             self.assertEqual((status, words[0]), ('ERR', 'denied'), path)
         self.roots.write_text('')
         self.assertTrue(self.answer('list', os.fsencode(self.root), 10).startswith(b'ERR denied'))
+
+    def test_secret_stores_are_never_served_whatever_the_roots_say(self):
+        for rel in ('.gnupg/pubring.kbx', 'home/u/.aws/credentials', 'home/u/.kube/config', 'home/u/.netrc', 'home/u/.pgpass',
+                    'home/u/.docker/config.json', 'home/u/.password-store/x.gpg'):
+            f = self.root / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text('secret')
+            status, words, _ = transport.split_answer(self.answer('read', os.fsencode(f), 0, 10))
+            self.assertEqual((status, words[0]), ('ERR', 'denied'), rel)
+        text = transport.helper_text()
+        for path in ('/etc/ssl/private', '/etc/pki/*/private', '/etc/krb5.keytab', '/etc/wireguard', '/etc/letsencrypt',
+                     '/etc/NetworkManager/system-connections', '/etc/ipsec.secrets', '/etc/openvpn'):
+            self.assertIn(path, text)
+
+    def test_a_read_is_capped_by_the_hosts_own_limit(self):
+        (self.tmp / 'max-read').write_text('4\n')
+        self.assertEqual(self.answer('read', os.fsencode(self.root / 'a.txt'), 0, 10), b'OK read 10\n0123')
+        self.assertNotIn('1099511627776', transport.helper_text())
+
+    def test_a_hardlinked_file_of_the_roots_owner_is_read(self):
+        os.link(self.root / 'a.txt', self.root / 'twin.txt')
+        self.assertTrue(self.answer('read', os.fsencode(self.root / 'twin.txt'), 0, 3).startswith(b'OK read 10'))
 
     def test_a_request_that_is_not_one_is_refused(self):
         b64 = lambda raw: base64.b64encode(raw).decode()        # noqa: E731
@@ -232,6 +255,11 @@ class ThroughSsh(_Tree):
         self.assertEqual(subprocess.run(['bash', '-n'], input=cli.host_script(self.ca.public_line, []).encode()).returncode, 0)
         with self.assertRaises(ValueError):
             cli.host_script(self.ca.public_line, ["/srv'\n rm -rf /"])
+        # the review's L7 and L8: no arguments to the helper through sudo, a key file its account cannot change, hardlinks protected
+        self.assertIn('NOPASSWD: /usr/local/libexec/storageforge-files-helper ""', script)
+        self.assertIn('install -d -m 0755 -o root -g root "$home/.ssh"', script)
+        self.assertIn('chown root:root "$home/.ssh/authorized_keys"; chmod 0644', script)
+        self.assertIn('/proc/sys/fs/protected_hardlinks', script)
 
     def test_the_inventory_pins_what_it_is_given(self):
         with self.assertRaises(store.StoreError):

@@ -18,7 +18,12 @@ export LC_ALL=C
 umask 077
 ROOTS=/etc/storageforge-files/roots
 MAX_LIST=10000
-MAX_READ=1099511627776
+MAX_READ=17179869184     # 16 GiB at most a request; /etc/storageforge-files/max-read (a number of bytes) sets this host's own
+LIMITS=/etc/storageforge-files/max-read
+if [ -f "$LIMITS" ]; then
+  own=$(head -c 32 "$LIMITS" | tr -d ' \n')
+  if [[ $own =~ ^[0-9]{1,15}$ ]]; then MAX_READ=$own; fi
+fi
 OPEN_WAIT=10      # seconds an open may block (a FIFO swapped in after the regular-file check) before the helper ends itself
 
 die() { printf 'ERR %s\n%s\n' "$1" "$2"; exit 3; }
@@ -43,6 +48,13 @@ denied() {   # never served, whatever the roots say
     /etc/shadow|/etc/shadow-|/etc/gshadow|/etc/gshadow-|/etc/sudoers|/etc/sudoers.d|/etc/sudoers.d/*) return 0 ;;
     /etc/ssh/ssh_host_*|*/.ssh|*/.ssh/*) return 0 ;;
     /etc/storageforge|/etc/storageforge/*|/etc/storageforge-*|/var/lib/storageforge|/var/lib/storageforge/*|/var/lib/storageforge-*) return 0 ;;
+    # secret stores: private keys, keytabs, VPN and Wi-Fi secrets, and the credential files of the usual tools
+    /etc/ssl/private|/etc/ssl/private/*|/etc/pki/*/private|/etc/pki/*/private/*|/etc/krb5.keytab|/etc/*.keytab) return 0 ;;
+    /etc/wireguard|/etc/wireguard/*|/etc/letsencrypt|/etc/letsencrypt/*|/etc/openvpn|/etc/openvpn/*) return 0 ;;
+    /etc/NetworkManager/system-connections|/etc/NetworkManager/system-connections/*|/etc/ipsec.secrets|/etc/ipsec.d/private|/etc/ipsec.d/private/*) return 0 ;;
+    /etc/security/opasswd|/etc/master.passwd) return 0 ;;
+    */.gnupg|*/.gnupg/*|*/.aws|*/.aws/*|*/.kube|*/.kube/*|*/.docker|*/.docker/*|*/.netrc|*/.pgpass|*/.password-store|*/.password-store/*) return 0 ;;
+    */.config/gcloud|*/.config/gcloud/*|*/.azure|*/.azure/*|*/.vault-token) return 0 ;;
   esac
   return 1
 }
@@ -53,8 +65,8 @@ in_roots() {
   while IFS= read -r r || [ -n "$r" ]; do
     case "$r" in /*) ;; *) continue ;; esac
     [ "$r" = / ] || r=${r%/}
-    if [ "$r" = / ] || [ "$1" = "$r" ]; then return 0; fi
-    case "$1" in "$r"/*) return 0 ;; esac
+    if [ "$r" = / ] || [ "$1" = "$r" ]; then ROOT=$r; return 0; fi
+    case "$1" in "$r"/*) ROOT=$r; return 0 ;; esac
   done < "$ROOTS"
   return 1
 }
@@ -124,6 +136,12 @@ case "$op" in
     kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
     [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'
     [ -f /proc/self/fd/3 ] || die notfile 'not a regular file'
+    # a hard link to a file of another owner is how a name under the roots can reach something outside them (with
+    # fs.protected_hardlinks on, which the setup requires, only that file's owner or root could have made it)
+    read -r links owner <<< "$(stat -L -c '%h %u' /proc/self/fd/3)"
+    if [ "${links:-1}" -gt 1 ] && [ "$owner" != "$(stat -c %u -- "$ROOT")" ]; then
+      die denied 'a hard link to a file of another owner than its root'
+    fi
     size=$(stat -L -c %s /proc/self/fd/3) || die io 'the file cannot be read'
     printf 'OK read %s\n' "$size"
     [ "$len" -gt 0 ] || exit 0

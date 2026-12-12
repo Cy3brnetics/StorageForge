@@ -76,6 +76,13 @@ class OneFile(unittest.TestCase):
         self.assertIn('filename="caf_xe9.txt"', r.headers['Content-Disposition'])
         self.assertEqual(self.f.audit()[0]['action'], 'file.download')
 
+    def test_a_download_over_the_limit_is_refused(self):
+        from unittest import mock
+        from storageforge_files import web
+        with mock.patch.object(web, 'DOWNLOAD_MOST', 2):
+            self.assertEqual(self.b.get(self.url('download', b'/srv/a.txt')).status_code, 413)
+        self.assertLess(web.DOWNLOAD_MOST, 1 << 40)
+
     def test_a_symlink_is_reported_and_never_followed(self):
         st = self.b.get(self.url('stat', b'/srv/link')).get_json()
         self.assertEqual((st['type'], st['target']), ('symlink', '/etc'))
