@@ -182,7 +182,7 @@ Lo único que conviene tener presente: una vez que un host tiene acceso de despl
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-Clona el repositorio, cambia a la última versión publicada, construye y arranca la pila, espera a que esté sana y muestra los pasos siguientes. Nunca instala Docker por usted. Añada `-s -- --branch mcp` (o `proxy`, `mcp-proxy`, `main`) después de `sh` para ejecutar una rama, `--postgres` para PostgreSQL, `--localhost` para que la interfaz web quede en esta máquina, y `--help` para lo demás. Vuelva a ejecutarlo para actualizar. Para leerlo antes: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+Clona el repositorio, cambia a la última versión publicada, construye y arranca la pila, espera a que esté sana y muestra los pasos siguientes. Nunca instala Docker por usted. Añada `-s -- --branch mcp` (o `proxy`, `mcp-proxy`, `main`) después de `sh` para ejecutar una rama, `--postgres` para PostgreSQL, `--localhost` para que la interfaz web quede en esta máquina, `--auto-update` para instalar desde entonces cada nueva versión firmada de esa rama, y `--help` para lo demás. Vuelva a ejecutarlo para actualizar. Para leerlo antes: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **O a mano, paso a paso:**
 
@@ -226,7 +226,7 @@ Para probarlo sin tocar un host real, `examples/demo/demo.sh` ejecuta todo el fl
 ## Estado actual
 
 - **`main` es mayoritariamente estable** (el propietario, 2026-12-12). Es la base: el almacenamiento y lo básico. Las correcciones llegan ahí primero, y es lo que debe ejecutar si sigue una rama en lugar de una versión publicada. «Mayoritariamente» significa que lo que el [registro de cambios](CHANGELOG.md) marca como *built, not lab-tested* aún no se ha probado con una máquina real en el laboratorio (consulte [Cómo se prueba](#cómo-se-prueba)).
-- La versión 0.6.11 (2026-11-27) es la última publicada; `main` tiene más desde entonces, listado en *Unreleased* en el [registro de cambios](CHANGELOG.md). Las versiones se etiquetan `vX.Y.Z`, solo en `main`: `mcp`, `proxy` y `mcp-proxy` se publican a medida que se desarrollan.
+- La versión 0.6.11 (2026-11-27) es la última publicada; `main` tiene más desde entonces, listado en *Unreleased* en el [registro de cambios](CHANGELOG.md). Cada rama tiene sus propias etiquetas de versión firmadas: `vX.Y.Z` en `main`, y `vX.Y.Z-mcp`, `vX.Y.Z-proxy` y `vX.Y.Z-mcp-proxy` en las demás, todas de la misma versión, de modo que una instalación de cualquier rama puede actualizarse sola ([Updates](docs/operations.md#updates)).
 - Se mantienen cuatro ramas, en GitHub y en el Forgejo del proyecto:
 
   Las cuatro ramas se describen [al principio de esta página](#storageforge).

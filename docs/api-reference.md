@@ -54,7 +54,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST | `/api/logout` | | end it, server-side too |
 | POST | `/api/reauth` | `{"password"}` | confirm the password for 5 minutes; returns `until` |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
-| GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
+| GET | `/api/version` | | this version, its `channel` (`STORAGEFORGE_UPDATE_CHANNEL`), the newest release of that channel in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
 | POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |
 | GET | `/api/branding` | | no session needed: the display name and logo and favicon URLs (`name`, `logo`, `favicon`, `logo_type`, `favicon_type`; each null when not set) ([white label](web-ui.md#your-own-name-and-logo)) |
 | GET | `/branding/logo`, `/branding/favicon` | | no session needed: the image, with a CSP that runs nothing; 404 when not set |
