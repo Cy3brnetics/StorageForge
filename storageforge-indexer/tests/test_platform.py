@@ -1506,7 +1506,7 @@ class ServerTests(DBCase):
         self.assertEqual(self.client.get('/api/hosts').status_code, 200)
         allowed = {'/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/me/password', '/api/jobs/report', '/api/jobs/state', '/api/map/whatif', '/api/dsl/compile', '/api/dsl/whatif', '/api/planner/versions/compare',
                    '/api/toolbox/catalog/validate', '/api/toolbox/preview', '/api/toolbox/bundles/preview',
-                   '/api/cloudinit/render', '/api/cloudinit/from-step',    # a what-if, a compile, an entry checked, a plan or bundle previewed, a cloud-init template rendered or made from a step, read only
+                   '/api/cloudinit/render', '/api/cloudinit/from-step', '/api/access-rules/evaluate',    # a what-if, a compile, an entry checked, a plan or bundle previewed, a cloud-init template rendered or made from a step, a packet tried against the access rules, read only
                    '/api/security/webauthn/register/begin', '/api/security/webauthn/register/finish', '/api/security/webauthn/assert/begin',
                    '/api/security/webauthn/assert/finish', '/api/security/webauthn/<int:key_id>'}    # the account's own hardware keys
         wrote = []
