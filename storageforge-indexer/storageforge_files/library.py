@@ -117,16 +117,16 @@ class Library:
                                         'more': (listing or {}).get('more') or 0, 'exists': (listing or {}).get('exists')},
                               'entries': entries, 'hidden': hidden, 'reachable': store.host(conn, host) is not None})
 
-    def verify(self, conn, user: dict, host: str, path: bytes, gen: int | None = None, fresh: bool = False) -> dict:
-        return way_only(self._visible(conn, user, host, path)[1], self._verify(conn, user, host, path, gen, fresh))
+    def verify(self, conn, user: dict, host: str, path: bytes, gen: int | None = None, fresh: bool = False, tab: str = '') -> dict:
+        return way_only(self._visible(conn, user, host, path)[1], self._verify(conn, user, host, path, gen, fresh, tab))
 
-    def _verify(self, conn, user, host, path, gen, fresh):
+    def _verify(self, conn, user, host, path, gen, fresh, tab=''):
         rules, vis = self._visible(conn, user, host, path)
         listing, istate, iwhy = self._index_listing(user, host, path)
         result = {'host': host, **paths.wire(path), 'access': vis, 'gen': gen,
                   'index': {'state': istate, 'why': iwhy, 'scanned_at': (listing or {}).get('scanned_at'), 'more': (listing or {}).get('more') or 0}}
         try:
-            live, truncated, checked_at, cached = self.verifier.live(user['username'], host, path, gen, fresh)
+            live, truncated, checked_at, cached = self.verifier.live(user['username'], host, path, gen, fresh, tab)
         except TransportError as exc:
             if exc.kind == 'cancelled':
                 raise Refused(409, 'a newer folder was asked for', cancelled=True) from None

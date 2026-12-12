@@ -10,6 +10,8 @@ import { HexView } from './editor/hex.js';
 const $ = id => document.getElementById(id);
 const B64_ROOT = 'Lw';
 const VERIFY_AFTER = 300, PREFETCH_AFTER = 150;
+// each page counts its folders on its own: two tabs of one person never cancel each other's checks
+const TAB = Array.from(crypto.getRandomValues(new Uint8Array(9)), b => b.toString(16).padStart(2, '0')).join('');
 const state = { host: null, p: B64_ROOT, gen: 0, folder: null, view: localStorage.getItem('sff.view') || 'list', prefetched: new Map(), abort: null };
 
 function say(text) { const l = $('live'); l.textContent = ''; setTimeout(() => { l.textContent = text; }, 30); }
@@ -106,7 +108,7 @@ async function openFolder(host, p) {
 async function verify(gen, fresh) {
   let res;
   try {
-    res = await api('/api/verify', { host: state.host, p: state.p, gen, fresh: fresh ? 1 : '' }, { signal: state.abort.signal });
+    res = await api('/api/verify', { host: state.host, p: state.p, gen, tab: TAB, fresh: fresh ? 1 : '' }, { signal: state.abort.signal });
   } catch (e) {
     if (e.name === 'AbortError' || (e.data && e.data.cancelled)) return;
     if (gen === state.gen) renderStatus(`✕ Could not check: ${e.message}`);

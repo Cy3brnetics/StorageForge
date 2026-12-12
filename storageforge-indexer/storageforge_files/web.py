@@ -8,7 +8,7 @@ path (library.py), deny by default.
     GET /api/whoami                     who you are, your role
     GET /api/hosts                      the sidebar: hosts you may read in, from SF Files' inventory and the index
     GET /api/folder?host=&p=            one folder from StorageForge's index, at once
-    GET /api/verify?host=&p=&gen=&fresh=   that folder listed live on its host and set against the index
+    GET /api/verify?host=&p=&gen=&tab=&fresh=   that folder listed live on its host and set against the index
     GET /api/search?q=&host=&...        StorageForge's search, filtered by your rules
     GET /api/stat?host=&p=              one path, live, with the viewer it opens in
     GET /api/bytes?host=&p=&offset=&length=   bytes of one file for the text and hex viewers (at most 8 MiB a request)
@@ -177,7 +177,10 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
     def api_verify():
         gen = request.args.get('gen', type=int)
         fresh = request.args.get('fresh') in ('1', 'true')
-        return jsonify(library.verify(conn(), g.user, host_arg(), path_arg(), gen, fresh))
+        tab = request.args.get('tab') or ''
+        if not re.fullmatch(r'[A-Za-z0-9_-]{0,32}', tab):
+            raise Refused(400, 'tab is a short id of the page')
+        return jsonify(library.verify(conn(), g.user, host_arg(), path_arg(), gen, fresh, tab))
 
     @route('/api/search', 'view')
     def api_search():
