@@ -44,6 +44,8 @@ don't submit code an assistant reproduced from somewhere else under a licence th
 
 ## Making a release
 
+Releases are tagged on `main` only. `mcp`, `proxy` and `mcp-proxy` ship as they are developed, with no version tags of their own, and the release workflow refuses a tag that is not on `main`.
+
 1. Set the version in `storageforge_index/__init__.py`, `pyproject.toml`, the Dockerfile's `ARG VERSION` and every compose file's image tag (`test_bughunt_rest_a` checks they agree), and turn the changelog's *Unreleased* heading into `## X.Y.Z — YYYY-MM-DD`.
 2. Tag and push the tag to both forges: `git tag -s vX.Y.Z -m "StorageForge X.Y.Z"`, then `git push github vX.Y.Z` and `git push origin vX.Y.Z`.
 3. On GitHub, [the release workflow](.github/workflows/release.yml) makes a **draft** release: the changelog section as its notes, a source tarball and its `SHA256SUMS`. It fails if the tag isn't the version in the code, or the changelog has no section for it (`python tools/release_notes.py X.Y.Z` shows what it will use).

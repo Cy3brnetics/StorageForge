@@ -226,7 +226,7 @@ Para probarlo sin tocar un host real, `examples/demo/demo.sh` ejecuta todo el fl
 ## Estado actual
 
 - **`main` es mayoritariamente estable** (el propietario, 2026-12-12). Es la base: el almacenamiento y lo básico. Las correcciones llegan ahí primero, y es lo que debe ejecutar si sigue una rama en lugar de una versión publicada. «Mayoritariamente» significa que lo que el [registro de cambios](CHANGELOG.md) marca como *built, not lab-tested* aún no se ha probado con una máquina real en el laboratorio (consulte [Cómo se prueba](#cómo-se-prueba)).
-- La versión 0.6.11 (2026-11-27) es la última publicada; `main` tiene más desde entonces, listado en *Unreleased* en el [registro de cambios](CHANGELOG.md). Las versiones se etiquetan `vX.Y.Z`.
+- La versión 0.6.11 (2026-11-27) es la última publicada; `main` tiene más desde entonces, listado en *Unreleased* en el [registro de cambios](CHANGELOG.md). Las versiones se etiquetan `vX.Y.Z`, solo en `main`: `mcp`, `proxy` y `mcp-proxy` se publican a medida que se desarrollan.
 - Se mantienen cuatro ramas, en GitHub y en el Forgejo del proyecto:
 
   Las cuatro ramas se describen [al principio de esta página](#storageforge).
