@@ -12,13 +12,15 @@ the lab's controller (sf-ctl) as the main controller. Without that file every ch
     {"pve":      {"ssh": "root@pve.example.net", "public": "<the Proxmox VE host's one public IPv4>", "iface": "vmbr0",
                   "bridge": "vmbr0", "storage": "local-lvm", "guest_ip": "10.10.10.50/24", "gateway": "10.10.10.1"},
      "site":     {"ssh": "admin@site.lan", "target_port": 18330},
-     "domains":  {"controller": "edge.example.net", "resource": "files.example.net"},
+     "domains":  {"controller": "edge.example.net", "resource": "files.example.net", "home_controller": "edge.home.example.net"},
      "acme_email": "someone@example.net",
      "phone":    true}
 
 The operator's own set-up, as the owner runs it: a Proxmox VE host on the internet with one public IPv4 (the exit is a new Debian 13
 LXC guest on it, behind its forwards), a site in the homelab, and a phone with the WireGuard app. Before the tier: both domains
-point at the Proxmox host's public address; the Proxmox host and the site host are hosts of sf-ctl (scanned, a key bound for scan
+point at the Proxmox host's public address (home_controller, optional, at the site host's LAN address in the resolver sf-ctl uses);
+the edge controller's port is never forwarded, so sf-ctl and the machine running the lab reach the exit guest's own address for the
+edge page and the admin link (the lab's resolver points the controller's domain at the guest's address); the Proxmox host and the site host are hosts of sf-ctl (scanned, a key bound for scan
 and deploy, as `lab.sh` does for its own VMs), and the machine running the lab reaches both over SSH as the file says, with sudo.
 Certificates come from Let's Encrypt's staging directory only, so a run spends none of the real rate limits.
 
@@ -31,9 +33,11 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
                         target, a first resource open to everyone) saved as one plan, and nothing installed before it is applied: no
                         container on the guest or the site, no forward table on the Proxmox host
     edge-deploy         the plan applied: the main controller's connection pinned and signed, every node pulling, the status green
-    edge-no-token       no one-time token (sfe1.) in the plan, its script, the runs' output, the audit log or the container's log
-    edge-forwards       the Proxmox host's table forwards 80, 443, the edge network's port and the controller's API to the guest,
-                        and nothing on 22 or 8006
+    edge-no-token       no one-time token (sfe1. or sfe2.) in the plan, its script, the runs' output, the audit log or the container's log
+    edge-forwards       the Proxmox host's table forwards 80, 443 and the edge network's port to the guest, and nothing on 22, 8006,
+                        8470 or 8471 (the controller's API is reached over the edge network only)
+    edge-mgmt-tunnel    every node's last pull came over the edge network (tunnel_pull_at set, url_pull_at empty) and its node.json
+                        names the controller's edge address
     edge-acme-staging   the ACME directory set to Let's Encrypt staging on the edge page's plan; the follow-up plan's edge-cert
                         and edge-route pass, and the certificate the resource's domain serves from the internet is issued by
                         "(STAGING)"
@@ -53,9 +57,21 @@ Certificates come from Let's Encrypt's staging directory only, so a run spends n
     edge-remove         the wizard's remove: no edge container on the guest or the site, no forward table on the Proxmox host, the
                         connection forgotten and the last backup still on the main controller
 
+Then the edge controller at home, behind NAT, with the same exit (skipped without domains.home_controller):
+
+    edge-home-plan      the wizard's answers with the placement "site": the controller and its link on the site host, the exit guest
+                        enrolled first with its public address, the site in the follow-up; no URL in any token's step
+    edge-home-deploy    both plans applied: the link up (a handshake with the exit), every node pulling, the status green
+    edge-home-tunnel    every node pulled over the edge network only (tunnel_pull_at set, url_pull_at empty), and no
+                        node-public-url alert
+    edge-home-closed    nothing forwarded to the site host: the Proxmox host's table has no 8470 or 8471; from inside the exit, the
+                        site host's 8470 and 8471 do not answer; the exit's files and environment hold no address of the site host
+    edge-home-serve     the marker served through the resource's domain from the internet, as edge-serve
+    edge-home-remove    the wizard's remove, as edge-remove
+
 What this tier does not cover: a standby exit, adoption of a standalone install (test_edge_admin.py and test_edge_connection.py
-cover it with an edge controller on loopback), the edge controller in the homelab with exits on the internet (an open item of the
-spec) and a VM made by pve-vm.
+cover it with an edge controller on loopback) and a VM made by pve-vm. The controller at home is covered by the edge-home checks,
+which have not run either.
 """
 import json
 import re
@@ -72,9 +88,15 @@ import tiers as t  # noqa: F401  (for the path set-up, as the other tier files d
 STAGING = 'https://acme-staging-v02.api.letsencrypt.org/directory'
 MARKER = 'edge-lab-marker-7f3c'
 GUEST = 'sf-edge-exit'
-CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'edge-deploy', 'edge-no-token', 'edge-forwards',
+CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'edge-deploy', 'edge-no-token', 'edge-forwards', 'edge-mgmt-tunnel',
           'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
-          'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-remove')
+          'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-remove', 'edge-home-plan', 'edge-home-deploy',
+          'edge-home-tunnel', 'edge-home-closed', 'edge-home-serve', 'edge-home-remove')
+HOME = CHECKS[CHECKS.index('edge-home-plan'):]
+EDGE_DB = ('python3 -c "import json, os, sqlite3; c = sqlite3.connect(os.environ.get(\'STORAGEFORGE_EDGE_DATA\', \'/data\') + \'/edge.db\'); '
+           'print(json.dumps(c.execute(\'select name, kind, url_pull_at, tunnel_pull_at from edge_nodes\').fetchall()))"')
+PROBE = ('python3 -c "import socket,sys; s=socket.socket(); s.settimeout(4); '
+         'sys.exit(0 if s.connect_ex((sys.argv[1], int(sys.argv[2]))) == 0 else 1)"')
 EDGE_CLI = 'docker compose -p sf-edge exec -T edge storageforge-edge'
 EXIT_EXEC = 'docker compose -p sf-edge-exit exec -T exit'
 
@@ -225,17 +247,26 @@ def tier30(r):
         texts = [api.text(f'/api/changes/{state["plan"]}/script'), json.dumps(api.get(f'/api/changes/{state["plan"]}')),
                  json.dumps(state.get('runs')), json.dumps(api.get('/api/audit?limit=500')),
                  demo.ssh('sf-ctl', f'{demo.COMPOSE} logs --no-color storageforge 2>&1 | tail -5000')]
-        want(not [x for x in texts if 'sfe1.' in x], 'a one-time token is in a plan, script, run, audit entry or log')
-        return 'no sfe1. token anywhere'
+        want(not [x for x in texts if 'sfe1.' in x or 'sfe2.' in x], 'a one-time token is in a plan, script, run, audit entry or log')
+        return 'no sfe1. or sfe2. token anywhere'
     r.check('edge-no-token', state['guest'], no_token)
 
     def forwards():
         table = hw(pve['ssh'], 'nft list table ip storageforge_edge_dnat')
-        for p in ('80', '443', '8470'):
+        for p in ('80', '443'):
             want(re.search(rf'dport {p}\b', table), f'no forward of tcp {p}: {table}')
-        want(not re.search(r'dport (22|8006)\b', table), 'a forward of 22 or 8006')
-        return 'tcp 80, 443 and the API, and the WireGuard port, to the guest; not 22 or 8006'
+        want(not re.search(r'dport (22|8006|8470|8471)\b', table), f'a forward of 22, 8006 or the controller\'s port: {table}')
+        return 'tcp 80 and 443 and the WireGuard port to the guest; not 22, 8006, 8470 or 8471'
     r.check('edge-forwards', state['pve'], forwards)
+
+    def nodes_db(target):
+        return [dict(zip(('name', 'kind', 'url', 'tunnel'), x)) for x in json.loads(hw(target, f'{EDGE_CLI.replace("storageforge-edge", "")} {EDGE_DB}').strip() or '[]')]
+
+    def mgmt_tunnel():
+        nodes = [n for n in nodes_db(f'sfadmin@{state["guest_ip"]}') if n['kind'] != 'controller']
+        want(nodes and all(n['tunnel'] and not n['url'] for n in nodes), f'a node pulled at the controller\'s URL, or never over the edge network: {nodes}')
+        return f'{len(nodes)} nodes pull over the edge network only'
+    r.check('edge-mgmt-tunnel', state['guest'], mgmt_tunnel)
 
     def acme():
         hw(f'sfadmin@{state["guest_ip"]}', f'{EDGE_CLI} plan new acme-set --set email={shlex.quote(hwf["acme_email"])} --set directory={STAGING} --apply')
@@ -347,3 +378,79 @@ def tier30(r):
         hw(site['ssh'], f'pkill -f "http.server {port}"; rm -rf /tmp/edgelab', check=False)
         return 'nothing of the edge left on the hosts; the last backup kept'
     r.check('edge-remove', state['guest'], remove)
+
+    if not dom.get('home_controller'):
+        for check in HOME:
+            r.add(check, '-', None, 'no domains.home_controller in edge-hardware.json')
+        return
+    site_ssh = site['ssh']
+
+    def home_plan():
+        name = re.sub(r'[^a-z0-9-]+', '-', state['site'].split('.')[0].lower()).strip('-')
+        answers = {'placement': 'site', 'controller': {'host': state['site'], 'domain': dom['home_controller']},
+                   'exits': [{'host': state['guest'], 'via': {'pve': state['pve'], 'public': pve['public'], 'guest': state['guest_ip'],
+                                                              'iface': pve.get('iface') or 'vmbr0'}}],
+                   'sites': [{'host': state['site'], 'allow': [f'{target_ip}:{port}']}],
+                   'resource': {'name': 'homefiles', 'domain': dom['resource'], 'site': name, 'address': target_ip, 'port': port, 'rule': 'public'}}
+        made = api.post('/api/edge/plan', {'answers': answers})
+        want(made['stage'] == 'deploy', f'not a deploy plan: {made}')
+        state.update(home=made['plan_id'], home_followup=made.get('followup_id'))
+        enrols = [x for x in api.get(f'/api/changes/{made["plan_id"]}').get('tasks') or [] if x.get('type') == 'edge-enrol']
+        want(enrols and not any((x.get('params') or {}).get('url') for x in enrols), f'an enrolment step names the controller\'s URL: {enrols}')
+        return f'plan {made["plan_id"]}, follow-up {made.get("followup_id")}'
+    r.check('edge-home-plan', state['site'], home_plan)
+    if not state.get('home'):
+        for check in HOME[1:]:
+            r.add(check, '-', None, 'edge-home-plan did not pass')
+        return
+
+    def home_deploy():
+        hw(site_ssh, f'mkdir -p /tmp/edgelab && echo {MARKER} >/tmp/edgelab/index.html && cd /tmp/edgelab && '
+                     f'(nohup python3 -m http.server {port} --bind {target_ip} >/dev/null 2>&1 &)')
+        demo.deploy(api, 'changes', state['home'], 'edge at home: set up')
+        if state.get('home_followup'):
+            demo.deploy(api, 'changes', state['home_followup'], 'edge at home: the rest')
+        shakes = hw(site_ssh, 'docker compose -p sf-edge exec -T link wg show all latest-handshakes')
+        want(re.search(r'\s[1-9]\d*\s*$', shakes, re.M), f'the link has no handshake with the exit: {shakes}')
+        api.post('/api/edge/refresh', {})
+        edge = demo.wait('the edge status', lambda: (lambda e: e if e['status'].get('ok') else None)(api.get('/api/edge')), timeout=300)
+        want(all(n.get('last_pull') for n in edge['nodes']), f'not every node pulls: {edge["nodes"]}')
+        return f'{len(edge["nodes"])} nodes pulling, the link up'
+    r.check('edge-home-deploy', state['site'], home_deploy)
+
+    def home_tunnel():
+        nodes = [n for n in nodes_db(site_ssh) if n['kind'] != 'controller']
+        want(nodes and all(n['tunnel'] and not n['url'] for n in nodes), f'a node pulled at the controller\'s URL: {nodes}')
+        alerts = hw(site_ssh, f'{EDGE_CLI} alerts', check=False)
+        want('node-public-url' not in alerts, f'a node-public-url alert: {alerts[-400:]}')
+        return f'{len(nodes)} nodes over the edge network only, no node-public-url alert'
+    r.check('edge-home-tunnel', state['site'], home_tunnel)
+
+    def home_closed():
+        table = hw(pve['ssh'], 'nft list table ip storageforge_edge_dnat', check=False)
+        want(not re.search(r'dport (8470|8471)\b', table), f'the Proxmox host forwards the controller\'s port: {table}')
+        for p in (8470, 8471):
+            reached = subprocess.run(['ssh', '-o', 'BatchMode=yes', f'sfadmin@{state["guest_ip"]}',
+                                      f'sudo -n {EXIT_EXEC} {PROBE} {target_ip} {p}'], capture_output=True, timeout=60).returncode == 0
+            want(not reached, f'the exit reached the site host\'s {p}')
+        held = hw(f'sfadmin@{state["guest_ip"]}', f'{EXIT_EXEC} sh -c "env; cat /var/lib/storageforge-edge-exit/node.json; '
+                  f'find /etc/storageforge-edge/current/ -type f -exec cat {{}} +"', check=False)
+        for word in (target_ip, dom['home_controller']):
+            want(word not in held, f'the exit holds {word}')
+        return 'no forward to the controller, the exit cannot call it and holds no address of its host'
+    r.check('edge-home-closed', state['site'], home_closed)
+
+    def home_serve():
+        status, body = fetch(f'https://{dom["resource"]}/')
+        want(status == 200 and MARKER in body, f'the marker was not served through the edge: {status} {body[:200]}')
+        return 'the marker came back from the internet with the controller at home'
+    r.check('edge-home-serve', state['site'], home_serve)
+
+    def home_remove():
+        made = api.post('/api/edge/plan', {'remove': True})
+        demo.deploy(api, 'changes', made['plan_id'], 'edge at home: remove', destructive=True)
+        for target in (f'sfadmin@{state["guest_ip"]}', site_ssh):
+            want('sf-edge' not in hw(target, 'docker ps -a --format "{{.Names}}"'), f'an edge container is left on {target}')
+        hw(site_ssh, f'pkill -f "http.server {port}"; rm -rf /tmp/edgelab', check=False)
+        return 'nothing of the edge left'
+    r.check('edge-home-remove', state['site'], home_remove)

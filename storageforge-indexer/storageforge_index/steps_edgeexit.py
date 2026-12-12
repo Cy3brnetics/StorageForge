@@ -13,8 +13,10 @@
                       it (it also does so by itself every ten minutes for what it lacks or what ends within 30 days)
     edge-dnat         on a Proxmox VE host with one public address: forwards 80, 443 and the edge network's WireGuard port(s), and
                       nothing else, to the exit's guest, as nftables table ip storageforge_edge_dnat. Always with a rollback timer,
-                      through storageforge-fwrules (steps_infra.py), as the storage network's rules are. Port 22 and 8006 are never
-                      forwarded: refused when the plan is saved, by the check, by the table's writer and by the host's script
+                      through storageforge-fwrules (steps_infra.py), as the storage network's rules are. A management port (22, 8006,
+                      and the edge controller's 8470 and 8471) is never forwarded: refused when the plan is saved, by the check, by
+                      the table's writer and by the host's script. The edge controller's API is reached over the edge network only,
+                      even with the controller in the exit's guest
 
 <dir> is /etc/storageforge-edge-exit. Hosts with Podman instead of Docker are not handled yet.
 """
@@ -71,10 +73,10 @@ t_edge_exit() { local secret=$1 url=$2 image=$3 wgport=$4 state=${5:-present} co
   want=$(printf "%s" "$compose64" | base64 -d 2>/dev/null) || want=
   if [[ -z $want ]]; then conflict "this plan brings no compose file for the exit: its settings are not valid"; return 0; fi
   if [[ ! -r $f && -e $compose && $(cat "$compose") == "$want" && -s $d/token && -s $d/env ]] && edge_exit_running "$compose" "$d/env"; then
-    ok "the exit runs here ($image), for $url, on 80, 443 and $wgport/udp"; return 0
+    ok "the exit runs here ($image), for ${url:-its edge controller over the edge network}, on 80, 443 and $wgport/udp"; return 0
   fi
   if [[ ! -r $f && ! -s $d/token ]]; then tun_secret_missing "$f" "$secret" "exit enrolment token"; return 0; fi
-  act "run the exit ($image) for $url as the compose project sf-edge-exit, from $compose: it publishes 80 and 443 and $wgport/udp and nothing else. Its token goes in $d/token and the CrowdSec key it makes here in $d/env, which only root reads" || return 0
+  act "run the exit ($image) for ${url:-its edge controller, which it reaches over the edge network,} as the compose project sf-edge-exit, from $compose: it publishes 80 and 443 and $wgport/udp and nothing else. Its token goes in $d/token and the CrowdSec key it makes here in $d/env, which only root reads" || return 0
   mkdir -p "$d" && chmod 0700 "$d" || { conflict "could not make $d"; return 0; }
   if [[ -r $f ]]; then
     rc=0; tun_secret_take "$f" "$d/token" || rc=$?
@@ -149,14 +151,14 @@ t_edge_dnat() { local state=${1:-present} roll=${2:-} rules=${3:-} sum=${4:-} wh
   if ! printf "%s" "$rules" | base64 -d >"$w/dnat.nft" 2>/dev/null || [[ $(sha256sum "$w/dnat.nft" | cut -c1-64) != "$sum" ]]; then
     rm -rf -- "$w"; conflict "the forwards did not decode to what the controller wrote: nothing changed"; return 0
   fi
-  if grep -Eq "dport (22|8006)([^0-9]|$)|:(22|8006)([^0-9]|$)" "$w/dnat.nft"; then
-    rm -rf -- "$w"; conflict "these forwards name port 22 or 8006, which are never forwarded to an exit: nothing changed"; return 0
+  if grep -Eq "dport (22|8006|8470|8471)([^0-9]|$)|:(22|8006|8470|8471)([^0-9]|$)" "$w/dnat.nft"; then
+    rm -rf -- "$w"; conflict "these forwards name a management port (22, 8006, 8470 or 8471), which is never forwarded to an exit: nothing changed"; return 0
   fi
   if "$FW" edgednat-same "$w/dnat.nft"; then rm -rf -- "$w"; ok "the forwards to the exit are in place: $what"; return 0; fi
   if ! "$FW" edgednat-check "$w/dnat.nft" >/dev/null 2>"$w/err"; then
     conflict "nft refuses these forwards: $(head -c 300 "$w/err" | tr "\n" " ")"; rm -rf -- "$w"; return 0
   fi
-  if ! act "forward $what, undone in $roll minutes unless confirmed. 22 and 8006 stay this host"; then rm -rf -- "$w"; return 0; fi
+  if ! act "forward $what, undone in $roll minutes unless confirmed. 22 and 8006 stay this host, and the edge controller is never forwarded"; then rm -rf -- "$w"; return 0; fi
   fw_arm "$roll" "$FW edgednat-back $stamp"
   if "$FW" edgednat-set "$w/dnat.nft" "$stamp"; then ok "the forwards to the exit are in place: $what"; else conflict "nft refused the forwards: nothing changed"; fi
   rm -rf -- "$w"
@@ -185,8 +187,11 @@ def _check_exit(conn, c, h, p, say):
         say('note', 'stops the exit and CrowdSec StorageForge started here and removes their compose file, token and key. The volumes stay, with the '
                     'exit\'s keys and certificates, so it comes back as the same node; edge-exit-purge removes them. What it published is no longer reached')
         return
-    if not steps_edge.EDGE_URL.fullmatch(p['url'] or ''):
-        say('crit', 'the edge controller is https://address:port, as its nodes reach it, such as https://edge.example.net:8470')
+    if p.get('url') and not steps_edge.EDGE_URL.fullmatch(p['url']):
+        say('crit', 'the edge controller is https://address:port, as its nodes reach it, such as https://edge.example.net:8470, or nothing')
+    elif not p.get('url'):
+        say('note', 'no edge controller URL: the token has to be one that enrols over the edge network (the controller calls the exit at the '
+                    'public address given when the token was made). Only a controller whose link has not joined its network needs the URL')
     if not steps_edge.IMAGE.fullmatch(p['image'] or ''):
         say('crit', 'the image is the exit\'s image, built from the Dockerfile\'s edgeexit target, such as registry.example.net/storageforge-edgeexit:0.6.12')
     try:
@@ -236,8 +241,11 @@ def _check_cert(conn, c, h, p, say):
 
 
 def dnat_of(p: dict) -> str:
-    return dnat_ruleset(str(p.get('iface') or ''), str(p.get('exit') or ''), p.get('wg_ports') or '', str(p.get('public') or ''),
-                        p.get('api_port') or None)
+    if p.get('api_port') not in (None, ''):
+        # a plan saved before the controller moved onto the edge network asked for its port: it is never forwarded now
+        raise DnatError('the edge controller\'s port is never forwarded to an exit: its nodes reach it over the edge network, through its '
+                        'link. Take the port out of this plan')
+    return dnat_ruleset(str(p.get('iface') or ''), str(p.get('exit') or ''), p.get('wg_ports') or '', str(p.get('public') or ''))
 
 
 def _dnat_what(p: dict) -> str:
@@ -245,8 +253,7 @@ def _dnat_what(p: dict) -> str:
         udp = parse_udp_ports(p.get('wg_ports') or '')
     except DnatError:
         udp = []
-    api = f' and {p["api_port"]} (the edge controller)' if p.get('api_port') else ''
-    return f'tcp 80 and 443{api} and udp {", ".join(map(str, udp)) or "?"} on {p.get("iface")} to {p.get("exit")}'
+    return f'tcp 80 and 443 and udp {", ".join(map(str, udp)) or "?"} on {p.get("iface")} to {p.get("exit")}'
 
 
 def _dnat_args(conn, t) -> list[str]:
@@ -284,7 +291,8 @@ def _check_dnat(conn, c, h, p, say):
     except DnatError as exc:
         say('crit', str(exc))
         return
-    say('note', f'loads table ip {DNAT_TABLE} on {h["name"]}: forwards {_dnat_what(p)}, and nothing else. Port 22 and 8006 stay the host\'s, always. '
+    say('note', f'loads table ip {DNAT_TABLE} on {h["name"]}: forwards {_dnat_what(p)}, and nothing else. Port 22 and 8006 stay the host\'s, always, '
+                'and the edge controller\'s 8470 is never forwarded (its nodes reach it over the edge network). '
                 'TCP or UDP resources on other ports are not forwarded by this step')
     say('note', 'the guest\'s default gateway has to be this host (its replies come back through it), and a Proxmox VE firewall that filters forwarded '
                 'traffic has to let these ports through to the guest')
@@ -306,7 +314,7 @@ def _ansible_dnat(t, conn=None):
 
 changes.register('edge-exit', {'group': 'Network', 'label': 'Run an edge exit (not lab-tested)', 'fields': [
     F('secret', 'name', 'Enrolment token (a vault secret)', required=True, placeholder='edge-exit-token'),
-    F('url', 'text', 'Edge controller', required=True, placeholder='https://edge.example.net:8470'),
+    F('url', 'text', 'Edge controller (only for a token that enrols at its URL)', placeholder='https://edge.example.net:8470'),
     F('image', 'image', 'Image', required=True, placeholder='storageforge-edgeexit:0.6.12'),
     F('wg_port', 'number', 'The edge network\'s WireGuard port', required=True, placeholder='53311'),
     F('devices_port', 'number', 'Remote devices\' WireGuard port (only with devices)', placeholder='51821'),
@@ -338,10 +346,9 @@ changes.register('edge-dnat', {'group': 'Firewall', 'label': 'Forward to an edge
     F('public', 'ipv4', 'Public address (empty: every address on it)', placeholder='203.0.113.7'),
     F('exit', 'ipv4', 'The exit guest\'s address', required=True, placeholder='10.10.10.20'),
     F('wg_ports', 'ports', 'WireGuard port(s), udp', required=True, placeholder='53311'),
-    F('api_port', 'number', 'The edge controller\'s port, tcp (only when it runs in the guest)', placeholder='8470', added=True),
     ROLLBACK],
     'help': 'On a Proxmox VE host with one public address: forwards 80, 443 and the edge network\'s WireGuard port to the exit\'s guest, and nothing '
-            'else (22 and 8006 never). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
+            'else (22, 8006 and the edge controller\'s 8470 never: its nodes reach it over the edge network). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
             'Needs a rollback timer.'},
     DNAT_ARGS, lambda p: _when(p['state'], f'Forward 80, 443 and WireGuard to the edge exit {p.get("exit") or ""}'.rstrip()),
     _check_dnat, _ansible_dnat, args_of=_dnat_args)

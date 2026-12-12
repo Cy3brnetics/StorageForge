@@ -814,7 +814,12 @@ def nft_ruleset(cfg: dict) -> str:
         output   on the edge interface only to its resources' targets (the site connectors' address and port) and the controller
                  when it is reached over it; the rest counted, logged and dropped. Elsewhere out is open: certificates, DB-IP,
                  CrowdSec's hub and the controller over the internet all need it
-        forward  nothing: the exit proxies, it never routes
+        forward  nothing, but one flow when the controller is on the edge network: the sites this exit relays (relay) to the
+                 controller's API (controller_net), and its answers, on the edge interface only. The exit proxies, it never routes
+                 anything else
+
+    With the controller on the edge network and no other way to it in use (api_only, its API port), the controller's API is reached
+    on the edge interface alone: that port is dropped on every other interface.
 
     With a client network (remote devices, cfg['clients']): its addresses come in on its interface only (anything else claiming one
     is dropped); a packet from a device to any address but the exit's client address is dropped as it comes in (prerouting, before
@@ -828,6 +833,7 @@ def nft_ruleset(cfg: dict) -> str:
     ships to the controller with its status.
 
     cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)],
+          controller_net: (address, port) | None, relay: [site address], api_only: port | None,
           banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit,
           clients: {iface, address, range, port, tcp: [port], udp: [port]} or None}
     """
@@ -889,6 +895,10 @@ def nft_ruleset(cfg: dict) -> str:
           '\tchain output {', '\t\ttype filter hook output priority filter; policy accept;', '\t\toif "lo" accept',
           '\t\tct state established,related accept',
           *([f'\t\toifname "{c_if}" counter name "dropped_out" drop comment "the exit opens nothing towards a device"'] if cl else [])]
+    api_only = cfg.get('api_only')
+    if api_only:
+        L.append(f'\t\toifname != "{iface}" tcp dport {int(api_only)} counter name "dropped_out" drop '
+                 'comment "the controller\'s API: over the edge network only"')
     for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('targets') or [])):
         fam = 'ip6' if ':' in addr else 'ip'
         L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "a target"')
@@ -904,6 +914,7 @@ def nft_ruleset(cfg: dict) -> str:
              'no egress, whether or not this namespace forwards"',
              f'\t\tiifname "{c_if}" meta nfproto ipv6 counter name "device_egress" drop', '\t}'] if cl else []),
           '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
+          *_relay_lines(iface, cfg),
           *([f'\t\tiifname "{c_if}" limit rate {LOG_RATE} log prefix "edge-exit device egress: " level warn',
              f'\t\tiifname "{c_if}" counter name "device_egress" drop comment "a remote device reaches services, never networks: no egress"']
             if cl else []),
@@ -911,8 +922,26 @@ def nft_ruleset(cfg: dict) -> str:
     return '\n'.join(L) + '\n'
 
 
-def lockdown_ruleset() -> str:
-    """What the exit loads before its first bundle: nothing in but replies; out open (it has to reach its controller)."""
+def _relay_lines(iface: str, cfg: dict) -> list[str]:
+    ctl, sites = cfg.get('controller_net'), sorted({str(ipaddress.IPv4Address(a)) for a in cfg.get('relay') or []})
+    if not ctl or not sites:
+        return []
+    addr, port = str(ipaddress.IPv4Address(ctl[0])), int(ctl[1])
+    els = ', '.join(sites)
+    return [f'\t\tiifname "{iface}" oifname "{iface}" ip saddr {{ {els} }} ip daddr {addr} tcp dport {port} counter accept '
+            'comment "its sites to the controller\'s API, relayed"',
+            f'\t\tiifname "{iface}" oifname "{iface}" ip saddr {addr} ip daddr {{ {els} }} tcp sport {port} ct state established counter accept '
+            'comment "the controller\'s answers to its sites"']
+
+
+def lockdown_ruleset(boot: dict | None = None) -> str:
+    """What the exit loads before its first bundle: nothing in but replies; out open (it has to reach its controller). boot: a
+    token's join information (tokens.py, sfe2), when it enrols over the edge network: the edge network's port is open too, for the
+    controller to call it, and the controller's API is reached on the edge interface only."""
+    if boot:
+        ctl = (boot['c']['a'], int(boot['c']['p']))
+        return nft_ruleset({'iface': boot['i'], 'wg_port': int(boot['l']), 'gate': ([], []), 'stream': [], 'targets': [], 'controller': [ctl],
+                            'api_only': ctl[1]})
     return nft_ruleset({'iface': 'sfe-00000000', 'gate': ([], []), 'stream': [], 'targets': [], 'controller': []})
 
 

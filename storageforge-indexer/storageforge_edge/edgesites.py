@@ -346,12 +346,18 @@ def _q(text: str) -> str:
     return '"' + re.sub(r'[^A-Za-z0-9 ._:,/-]', '_', text)[:120] + '"'
 
 
-def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
+def nft_ruleset(t: dict, controller=(), resolvers=(), tunnel=None, peers=()) -> str:
     """The connector's nftables table from a parsed targets.conf: deny by default in, out and through, every rule counted, every
-    drop logged at a rate limit and counted. controller: [(address, port)] of the edge controller's API (where bundles come from);
-    resolvers: DNS servers outside the container (Docker's own, on loopback, needs nothing). Loaded as one transaction that replaces
-    the table whole."""
+    drop logged at a rate limit and counted. tunnel: (address, port) of the edge controller's API on the edge network, let out on
+    the edge interface only (where bundles come from once the controller is on the network); controller: [(address, port)] of its
+    API at its URL, only while the connector still calls it there (enrolled at the URL, and until a call over the edge network went
+    through); resolvers: DNS servers outside the container (Docker's own, on loopback, needs nothing); peers: [(name, address,
+    port)] of the exits the set's net.json dials besides those of targets.conf (the exit it reaches the controller through, which may
+    serve none of its resources). Loaded as one transaction that replaces the table whole."""
     iface, me, wg = t['iface'], t['address'], t['listen']
+    dial = {name: e['endpoint'] for name, e in t['exits'].items() if e['endpoint']}
+    for name, addr, port in peers:
+        dial.setdefault(name, (addr, port))
     L = [f'# written by the site connector from targets.conf (site {t["site"]}): deny by default, both ways',
          f'table inet {TABLE}', f'delete table inet {TABLE}', f'table inet {TABLE} {{',
          '\tcounter dropped_in { comment "in: nothing allowed it" }',
@@ -360,10 +366,8 @@ def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
          '\tchain input {', '\t\ttype filter hook input priority filter; policy drop;',
          '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
          '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept']
-    for name, e in sorted(t['exits'].items()):
-        if e['endpoint']:
-            addr, port = e['endpoint']
-            L.append(f'\t\t{_fam(addr)} saddr {addr} udp sport {port} udp dport {wg} counter accept comment {_q("WireGuard from exit " + name)}')
+    for name, (addr, port) in sorted(dial.items()):
+        L.append(f'\t\t{_fam(addr)} saddr {addr} udp sport {port} udp dport {wg} counter accept comment {_q("WireGuard from exit " + name)}')
     for f in t['forwards']:
         for name in f['exits']:
             ex = t['exits'][name]['address']
@@ -373,15 +377,17 @@ def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
           '\tchain output {', '\t\ttype filter hook output priority filter; policy drop;',
           '\t\toif "lo" accept', '\t\tct state invalid counter name "dropped_out" drop', '\t\tct state established,related accept',
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept']
-    for name, e in sorted(t['exits'].items()):
-        if e['endpoint']:
-            addr, port = e['endpoint']
-            L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {wg} counter accept comment {_q("WireGuard to exit " + name)}')
+    for name, (addr, port) in sorted(dial.items()):
+        L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {wg} counter accept comment {_q("WireGuard to exit " + name)}')
     for f in t['forwards']:
         L.append(f'\t\t{_fam(f["address"])} daddr {f["address"]} {f["proto"]} dport {f["target_port"]} counter accept '
                  f'comment {_q(f["resource"] + ": its target")}')
-    for addr, port in sorted(set(controller)):
-        L.append(f'\t\t{_fam(addr)} daddr {addr} tcp dport {int(port)} counter accept comment "the edge controller: bundles and reports"')
+    if tunnel:
+        addr = str(ipaddress.ip_address(tunnel[0]))
+        L.append(f'\t\toifname "{iface}" {_fam(addr)} daddr {addr} tcp dport {int(tunnel[1])} counter accept '
+                 'comment "the edge controller, over the edge network: bundles and reports"')
+    for addr, port in sorted(set(controller) - ({tuple(tunnel)} if tunnel else set())):
+        L.append(f'\t\t{_fam(addr)} daddr {addr} tcp dport {int(port)} counter accept comment "the edge controller at its URL, until the edge network works"')
     for addr in sorted(set(resolvers)):
         for proto in ('udp', 'tcp'):
             L.append(f'\t\t{_fam(addr)} daddr {addr} {proto} dport 53 counter accept comment "DNS"')
@@ -392,10 +398,38 @@ def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
     return '\n'.join(L) + '\n'
 
 
-def lockdown_ruleset(controller=(), resolvers=()) -> str:
-    """What the connector loads before it has any targets.conf: only the controller and DNS out, nothing in."""
-    return nft_ruleset({'site': '-', 'iface': 'sfe-00000000', 'address': '127.0.0.1', 'listen': 1, 'exits': {}, 'forwards': []},
-                       controller, resolvers)
+def lockdown_ruleset(controller=(), resolvers=(), boot: dict | None = None, tunnel=None, net: dict | None = None) -> str:
+    """What the connector loads before it has any targets.conf: only the controller and DNS out, nothing in. boot: a token's join
+    information (tokens.py, sfe2), when it enrols over the edge network: WireGuard to the exit it joins through, and the controller's
+    API through it on the edge interface only. tunnel: the controller on the edge network, once enrolled (sfedge/controller.json);
+    net: the set's net.json as net_of reads it (its interface, listen port and the exits it dials), which the tunnel is through."""
+    if boot:
+        x = boot['x']
+        addr, port = edgenet.parse_endpoint(x['e'])
+        t = {'site': boot['n'], 'iface': boot['i'], 'address': boot['a'].split('/')[0], 'listen': int(boot['l']),
+             'exits': {x['n']: {'address': x['a'], 'endpoint': (addr, port)}}, 'forwards': []}
+        return nft_ruleset(t, (), resolvers, (boot['c']['a'], int(boot['c']['p'])))
+    net = net or {}
+    t = {'site': '-', 'iface': net.get('iface') or 'sfe-00000000', 'address': '127.0.0.1', 'listen': net.get('port') or 1, 'exits': {},
+         'forwards': []}
+    return nft_ruleset(t, controller, resolvers, tunnel if net.get('iface') else None, net.get('peers', ()))
+
+
+def net_of(text: str | None) -> dict | None:
+    """{iface, port, peers: [(name, address, port)]} of a set's sfedge/net.json, for the firewall: the exits it dials. None when there
+    is none, or it is not one (the node's own check refuses it)."""
+    try:
+        cfg = json.loads(text or '')
+        peers = []
+        for p in cfg['peers']:
+            if p.get('endpoint'):
+                addr, port = edgenet.parse_endpoint(p['endpoint'])
+                peers.append((str(p['name']), addr, int(port)))
+        if not edgenet.IFACE.fullmatch(cfg['iface']) or type(cfg['port']) is not int:
+            return None
+        return {'iface': cfg['iface'], 'port': cfg['port'], 'peers': peers}
+    except (ValueError, TypeError, KeyError, AttributeError, edgenet.NetError):
+        return None
 
 
 def nginx_conf(t: dict, run_dir: str, module: str | None = None, user: str | None = None) -> str:

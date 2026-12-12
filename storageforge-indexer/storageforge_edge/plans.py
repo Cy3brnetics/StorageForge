@@ -68,7 +68,7 @@ from . import brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit')
-PUBLISHES = ('device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
+PUBLISHES = ('token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set') else 'change') for k in KINDS}
 GOOD_FOR = 24 * 3600
@@ -138,8 +138,11 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         m = edgenet.member(network, name) if network else None
         if m is None or m['state'] != 'active' or m.get('kind') != 'exit':
             return None
-        return {'address on the edge network': m['address'],
-                'endpoint': edgenet.sfnet.format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port']) if m.get('endpoint') else '(none: sites cannot call it)'}
+        out = {'address on the edge network': m['address'],
+               'endpoint': edgenet.sfnet.format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port']) if m.get('endpoint') else '(none: sites cannot call it)'}
+        if m.get('ctl_endpoint'):
+            out['the controller calls it at'] = edgenet.ctl_endpoint_of(network, m)
+        return out
     if what == 'site':
         st = edgesites.get(conn, name)
         if st is None:
@@ -203,6 +206,41 @@ def edgeexits_default_directory() -> str:
     return exit_.LETSENCRYPT + ' (the default)'
 
 
+def _way_in(conn, kind: str, p: dict) -> dict:
+    """How a token's node reaches the controller (bootstrap.py): {'kept': the plan's params, 'shown': for its diff}. Over the edge
+    network once the controller's link has enrolled: an exit needs the address the controller calls it at, a site the exit it joins
+    through (the first enrolled one when not named)."""
+    from . import bootstrap
+    kept, shown = {}, {}
+    endpoint, ctl_ep, via = (str(p.get(k) or '').strip() or None for k in ('endpoint', 'controller_endpoint', 'via'))
+    try:
+        for v in (endpoint, ctl_ep):
+            if v:
+                edgenet.parse_endpoint(v)
+    except edgenet.NetError as exc:
+        raise PlanError(str(exc)) from None
+    if via and not tokens.NAME.fullmatch(via):
+        raise PlanError('via is an exit\'s name')
+    network = bootstrap.ready(conn)
+    if kind == 'exit':
+        kept = {k: v for k, v in (('endpoint', endpoint), ('controller_endpoint', ctl_ep)) if v}
+        if network is not None and not endpoint:
+            raise PlanError('the controller calls a new exit at its public address: give endpoint (address, or address:port)')
+    elif kind == 'site' and via:
+        kept = {'via': via}
+    if network is None:
+        shown['enrols'] = 'at the controller\'s URL (the controller is not on the edge network yet: its link has not joined)'
+    elif kind == 'exit':
+        shown['enrols'] = f'over the edge network: the controller calls it at {ctl_ep or endpoint} and it enrols through that tunnel'
+    else:
+        try:
+            via = bootstrap.pick_via(network, via)
+        except bootstrap.BootstrapError as exc:
+            raise PlanError(str(exc)) from None
+        shown['enrols'] = f'over the edge network, through exit {via}'
+    return {'kept': kept, 'shown': shown}
+
+
 def _change(conn, obj: str, after) -> dict:
     return {'object': obj, 'before': current(conn, obj), 'after': after}
 
@@ -222,16 +260,20 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             tokens.check_name(name, nkind)
         except tokens.TokenError as exc:
             raise PlanError(str(exc)) from None
+        if nkind not in tokens.NODE_KINDS:
+            raise PlanError('a token is for an exit or a site: the controller\'s own link has its token from the controller itself')
+        way = _way_in(conn, nkind, p)
         replace = bool(p.get('replace'))
         before = current(conn, f'node:{name}')
         if before and not replace:
             raise PlanError(f'{name} is enrolled already: a token for it re-enrols it only with replace')
         if before and before['kind'] != nkind:
             raise PlanError(f'{name} is enrolled as {before["kind"]}, not {nkind}')
-        after = {'kind': nkind, 'enrolment token': f'one new, shown once when this plan is applied, good for {tokens.HOURS} hours'}
+        after = {'kind': nkind, 'enrolment token': f'one new, shown once when this plan is applied, good for {tokens.HOURS} hours',
+                 **way['shown']}
         if before:
             after['enrolled'] = before['enrolled'] + ' (its keys are pinned anew when it joins with the token)'
-        return ({'name': name, 'kind': nkind, 'replace': replace}, [_change(conn, f'node:{name}', after)],
+        return ({'name': name, 'kind': nkind, 'replace': replace, **way['kept']}, [_change(conn, f'node:{name}', after)],
                 f'{"re-enrol" if before else "enrol"} {nkind} {name}: a one-time token')
     if kind == 'node-remove':
         name = _need(p.get('name'), 'the node name', tokens.NAME)
@@ -372,10 +414,21 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError(str(exc)) from None
         network = edgenet.load(conn)
         after = {**before, 'endpoint': edgenet.sfnet.format_endpoint(address, port or network['port'])}
+        kept = {'name': name, 'endpoint': f'[{address}]:{port}' if ':' in address and port else (f'{address}:{port}' if port else address)}
+        if 'controller_endpoint' in p:
+            ce = str(p.get('controller_endpoint') or '').strip()
+            after.pop('the controller calls it at', None)
+            if ce:
+                try:
+                    ca, cp = edgenet.parse_endpoint(ce)
+                except edgenet.NetError as exc:
+                    raise PlanError(str(exc)) from None
+                after['the controller calls it at'] = edgenet.sfnet.format_endpoint(ca, cp or network['port'])
+            kept['controller_endpoint'] = ce
         if after == before:
             raise PlanError('that changes nothing')
-        return ({'name': name, 'endpoint': f'[{address}]:{port}' if ':' in address and port else (f'{address}:{port}' if port else address)},
-                [_change(conn, f'exit:{name}', after)], f'sites call exit {name} at {after["endpoint"]}')
+        return (kept, [_change(conn, f'exit:{name}', after)], f'sites call exit {name} at {after["endpoint"]}'
+                + (f'; the controller at {after["the controller calls it at"]}' if after.get('the controller calls it at') else ''))
     if kind == 'net-renew':
         network = edgenet.load(conn)
         if network is None:
@@ -547,11 +600,12 @@ def _plan_site(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
     if kind == 'site-add':
         name, host, allowed = edgesites.check_add(conn, p.get('name'), p.get('host'), p.get('allowed'))
         enrolled = conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'site'", (name,)).fetchone()
+        way = {'kept': {}, 'shown': {}} if enrolled else _way_in(conn, 'site', p)
         after = {'host': host or '(not named)', 'allows': allowed or '(nothing yet)',
                  'connector': 'enrolled' if enrolled else
                  f'not enrolled yet: a one-time token for it, shown once when this plan is applied, good for {tokens.HOURS} hours',
-                 'targets': 0}
-        return ({'name': name, 'host': host, 'allowed': allowed}, [_change(conn, f'site:{name}', after)],
+                 'targets': 0, **way['shown']}
+        return ({'name': name, 'host': host, 'allowed': allowed, **way['kept']}, [_change(conn, f'site:{name}', after)],
                 f'add site {name}' + ('' if enrolled else ': a one-time token for its connector'))
     if kind == 'site-allow':
         name = _need(p.get('name'), 'the site name', tokens.NAME)
@@ -731,7 +785,9 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         from . import standalone
         return standalone.apply(ctl, conn, plan, actor, now, shown)
     if kind == 'token-new':
-        shown['token'] = tokens.make(conn, p['name'], p['kind'], ctl.fingerprint, actor, now, replace=p['replace'])
+        from . import bootstrap
+        shown['token'] = bootstrap.make_token(ctl, conn, p['name'], p['kind'], actor, now, replace=p['replace'], endpoint=p.get('endpoint'),
+                                              ctl_endpoint=p.get('controller_endpoint'), via=p.get('via'))
         ctl.audit(conn, actor, 'token-new', 'ok', p['name'], {'kind': p['kind'], 'replace': p['replace'], 'plan': plan['id'],
                                                                'expires_at': now + tokens.HOURS * 3600})
         return {'expires_at': now + tokens.HOURS * 3600}
@@ -816,6 +872,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     if kind == 'exit-endpoint':
         network = edgenet.load(conn)
         m = edgenet.set_endpoint(network, p['name'], p['endpoint'])
+        if 'controller_endpoint' in p:
+            m = edgenet.set_ctl_endpoint(network, p['name'], p['controller_endpoint'] or None)
         edgenet.save(conn, network)
         ctl.audit(conn, actor, 'net-endpoint', 'ok', p['name'], {'endpoint': m['endpoint'], 'port': m.get('endpoint_port'), 'plan': plan['id']})
         return {}
@@ -829,7 +887,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         ctl.audit(conn, actor, 'site-add', 'ok', p['name'], {'host': p['host'], 'allowed': p['allowed'], 'plan': plan['id']})
         if enrolled:
             return {'enrolment': 'enrolled already'}
-        shown['token'] = tokens.make(conn, p['name'], 'site', ctl.fingerprint, actor, now)
+        from . import bootstrap
+        shown['token'] = bootstrap.make_token(ctl, conn, p['name'], 'site', actor, now, via=p.get('via'))
         ctl.audit(conn, actor, 'token-new', 'ok', p['name'], {'kind': 'site', 'replace': False, 'plan': plan['id'],
                                                                'expires_at': now + tokens.HOURS * 3600})
         return {'enrolment': 'one-time code shown once', 'expires_at': now + tokens.HOURS * 3600}

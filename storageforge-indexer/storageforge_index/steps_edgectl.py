@@ -1,15 +1,18 @@
 """The edge controller's own plan steps (SF Edge phase 7): what the deploy wizard's plan (edgedeploy.py) is made of, beside edge-exit,
 edge-site, edge-dnat and the Proxmox VE and runtime steps that exist already. Not lab-tested.
 
-    edge-controller   on a host: the edge controller, its sign-in service and its proxy as the compose project sf-edge, from images
-                      (composefiles.controller_compose). It trusts this controller's public key as its admin client (`admin trust`),
-                      makes the edge network on the port the plan chose when there is none, and writes the one-time token of a node
-                      that runs on the same host into that host's secrets folder (never a command line, a plan or a log), for the
-                      edge-exit or edge-site step after it. It prints the address, the key fingerprint and the certificate's SHA-256,
+    edge-controller   on a host: the edge controller, its sign-in service, its proxy and its link to the edge network as the
+                      compose project sf-edge, from images (composefiles.controller_compose). It trusts this controller's public key
+                      as its admin client (`admin trust`), makes the edge network on the port the plan chose when there is none,
+                      waits for its link to join it (so every token after it enrols over the edge network), and writes the one-time
+                      token of an exit that runs on the same host into that host's secrets folder (never a command line, a plan or a
+                      log), for the edge-exit step after it. It prints the address, the key fingerprint and the certificate's SHA-256,
                       which the controller pins (on_output). absent: `docker compose down`, the volumes kept
     edge-enrol        in this controller: a node's one-time token from the edge controller (a signed admin request), put in the vault
                       for that node's host and step only, which the host's run then takes on its stdin. A site is added with its
-                      allow list first. A node that is enrolled already is left alone
+                      allow list first. A node that is enrolled already is left alone. An exit's token carries its public address
+                      (endpoint), where the controller calls it to enrol it over the edge network; a site's names the exit it joins
+                      through, so it waits (up to wait seconds) for one to have joined
     edge-configure    in this controller, after the nodes' runs: each exit's public address, and the optional first resource (its
                       exit, its target on a site, its access rule), as plans on the edge controller. It waits for the exits to join
     edge-backup       in this controller: the edge controller's encrypted backup, pulled now (before a removal)
@@ -21,13 +24,14 @@ controller audits each as admin:main.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import re
 import shlex
 import time
 
 from . import changes, edgeconnection, steps_tunnels
 from .changes import F
-from storageforge_edge.composefiles import CONTROLLER_PROJECT, DOMAIN, EDGE_URL, IMAGE, NEVER, controller_compose
+from storageforge_edge.composefiles import CONTROLLER_PROJECT, DOMAIN, EDGE_URL, IMAGE, controller_compose
 
 HOST = 'edge:controller'
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
@@ -39,7 +43,7 @@ WAIT = 300
 # No apostrophes: the script text is checked for values that could end a quoted word.
 BASH = r"""
 # ── the edge controller, as a compose service ───────────────────────
-t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 state=${7:-present} compose64=${8:-} key64=${9:-} d=${SF_EDGE_DIR:-/etc/storageforge-edge} compose want e i n name kind tok f line
+t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 state=${7:-present} compose64=${8:-} key64=${9:-} d=${SF_EDGE_DIR:-/etc/storageforge-edge} compose want e i n name kind ep cep tok f line way
   compose=$d/compose.yml
   if ! command -v docker >/dev/null; then
     if [[ $state == absent ]]; then ok "Docker is not installed, so no edge controller runs here from it"; return 0; fi
@@ -79,9 +83,12 @@ t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 
       $e net create --port "$wgport" >/dev/null 2>&1 || { conflict "the edge network could not be made on port $wgport"; return 0; }
       ok "the edge network is made, its WireGuard on udp $wgport"
     fi
+    if line=$($e link wait --seconds "${SF_EDGE_LINK_WAIT:-180}" 2>&1); then ok "$line: its nodes enrol and pull over it, never at its URL"
+    else conflict "$line"; return 0; fi
     for n in $nodes; do
-      name=${n%%:*}; kind=${n#*:}
-      tok=$($e node-token "$name" --kind "$kind" 2>/dev/null) || { conflict "no token for $name"; return 0; }
+      IFS=: read -r name kind ep cep <<<"$n"
+      way=(); [[ -n $ep ]] && way+=(--endpoint "$ep"); [[ -n $cep ]] && way+=(--controller-endpoint "$cep")
+      tok=$($e node-token "$name" --kind "$kind" "${way[@]}" 2>/dev/null) || { conflict "no token for $name"; return 0; }
       if [[ -n $tok ]]; then
         f=$(tun_secret_file "edge-token-$name"); mkdir -p "${f%/*}" && chmod 0700 "${f%/*}"
         ( umask 077; printf "%s\n" "$tok" >"$f" ); tok=
@@ -93,24 +100,27 @@ t_edge_controller() { local domain=$1 bind=$2 port=$3 url=$4 wgport=$5 nodes=$6 
     line=$($e ident) || { conflict "the edge controller did not say who it is"; return 0; }
     echo "EDGE-CONTROLLER-PIN url=$url $line"
   else
-    missing "would: trust this controller as its admin client, make the edge network on udp ${wgport:-its port} when there is none, and a token for each node on this host"
+    missing "would: trust this controller as its admin client, make the edge network on udp ${wgport:-its port} when there is none, wait for its link to join it, and a token for each node on this host"
   fi
 }
 """
 
 
 # ── edge-controller ──────────────────────────────────────────────────
-def _images(conn) -> tuple[str, str]:
+def _images(conn) -> tuple[str, str, str]:
+    """The edge controller's, its proxy's and its link's (the site connector's image) images."""
     from . import __version__
     imgs = edgeconnection.alerts.get_setting(conn, 'edge.images') if conn is not None else None
     imgs = imgs if isinstance(imgs, dict) else {}
-    return imgs.get('edge') or f'storageforge-edge:{__version__}', imgs.get('proxy') or f'storageforge-edgeproxy:{__version__}'
+    return (imgs.get('edge') or f'storageforge-edge:{__version__}', imgs.get('proxy') or f'storageforge-edgeproxy:{__version__}',
+            imgs.get('site') or f'storageforge-edgesite:{__version__}')
 
 
 def local_nodes(p: dict) -> list[tuple[str, str]]:
+    """(name, kind) of the nodes on the controller's host: nodes is name:kind[:endpoint[:controller endpoint]] words."""
     out = []
     for w in str(p.get('nodes') or '').split():
-        name, _, kind = w.partition(':')
+        name, kind = (w.split(':') + ['', ''])[:2]
         if NAME.fullmatch(name) and kind in ('exit', 'site'):
             out.append((name, kind))
     return out
@@ -120,9 +130,9 @@ def _ctl_args(conn, t) -> list[str]:
     p = t.get('params') or {}
     if p.get('state') == 'absent':
         return ['', '']
-    image, proxy = _images(conn)
+    image, proxy, link = _images(conn)
     try:
-        text = controller_compose(p['domain'], p['bind'], int(p['port']), image, proxy, p.get('tls_names') or '')
+        text = controller_compose(p['domain'], p['bind'], int(p['port']), image, proxy, p.get('tls_names') or '', link)
     except (KeyError, ValueError, TypeError):
         return ['', '']
     key = edgeconnection.admin_public(conn) if conn is not None else None
@@ -140,18 +150,31 @@ def _check_ctl(conn, c, h, p, say):
         port = int(p.get('port') or 0)
     except (TypeError, ValueError):
         port = 0
-    if not 1024 <= port <= 65535 or port in NEVER:
-        say('crit', 'the port is 1024 to 65535 (8470 by default)')
+    if not 1024 <= port <= 65535 or port in (22, 8006, 8471):
+        say('crit', 'the port is 1024 to 65535 (8470 by default), not 8471 (its nodes\' listener, inside the compose project)')
     if not EDGE_URL.fullmatch(p.get('url') or ''):
         say('crit', 'the address nodes reach it at is https://address:port')
     for name, kind in local_nodes(p):
         say('note', f'{kind} {name} runs on this host too: its one-time token is made here and written to a file only root reads, for the step that runs it')
+    for w in str(p.get('nodes') or '').split():
+        name, kind, ep, cep = (w.split(':') + ['', '', ''])[:4]
+        if kind == 'site':
+            say('crit', f'site {name} cannot have its token made here: a site enrols through an exit that has joined, so it is enrolled after the exits')
+        for addr in (ep, cep):
+            if addr:
+                try:
+                    ipaddress.ip_address(addr)
+                except ValueError:
+                    say('crit', f'{name}: {addr} is not an IP address')
     if conn is not None and not edgeconnection.admin_public(conn):
         say('crit', 'this controller has no key for the edge controller yet: plan it again from the Edge wizard, which makes one')
-    image, proxy = _images(conn)
-    if not IMAGE.fullmatch(image) or not IMAGE.fullmatch(proxy):
+    image, proxy, link = _images(conn)
+    if not IMAGE.fullmatch(image) or not IMAGE.fullmatch(proxy) or not IMAGE.fullmatch(link):
         say('crit', 'the edge controller\'s images are not image names (setting edge.images)')
-    say('note', f'pulls {image} and {proxy} (and the sign-in service\'s image, pinned by digest): the host must be able to pull them')
+    say('note', f'pulls {image}, {proxy} and {link} (and the sign-in service\'s image, pinned by digest): the host must be able to pull them')
+    say('note', 'its link (the site connector\'s image, as root with NET_ADMIN in its own network namespace) puts the controller on the edge '
+                'network and calls out to every exit: its nodes enrol and pull over that only, and nothing of it is published to the internet. '
+                'Needs WireGuard in the host\'s kernel')
     if conn is not None:
         from . import netfacts
         net = netfacts.reading(conn, h['name']) or {}
@@ -160,8 +183,8 @@ def _check_ctl(conn, c, h, p, say):
             say('crit', f'tcp {port} is in use on {h["name"]} already ({busy[0].get("process") or "a process"}): choose another port')
     bind = p.get('bind') or '127.0.0.1'
     if bind in ('0.0.0.0', '::'):
-        say('warn', f'publishes its page and API on every address of {h["name"]}, port {port}: the page is behind the sign-in service with a second factor, '
-                    'and the nodes\' API takes only signed requests; a firewall in front should still allow only the nodes and you')
+        say('warn', f'publishes its page on every address of {h["name"]}, port {port}: it is behind the sign-in service with a second factor. Its '
+                    'nodes do not use it (they reach the controller over the edge network): a firewall in front should allow only you')
     say('note', 'it trusts this controller\'s public key as its admin client (signed requests, no token) and prints its fingerprint and certificate\'s '
                 'SHA-256, which this controller pins. Its own admins are users of its sign-in service: make the first with `authelia user add` there')
 
@@ -209,6 +232,11 @@ def _check_enrol(conn, c, h, p, say):
     say('note', f'asks the edge controller for a one-time token for {p.get("kind")} {p.get("node")} (a signed request), and puts it in the vault as '
                 f'{p.get("secret")}, released only to {p.get("target")} for its {"edge-exit" if p.get("kind") == "exit" else "edge-site"} step. '
                 'Nothing is asked for a node that is enrolled already')
+    if p.get('kind') == 'exit' and p.get('endpoint'):
+        say('note', f'the edge controller calls exit {p.get("node")} at {p.get("controller_endpoint") or p["endpoint"]} to enrol it over the edge network')
+    if p.get('kind') == 'site':
+        say('note', f'site {p.get("node")} enrols through {p.get("via") or "the first exit that has joined"}: this waits up to '
+                    f'{p.get("wait") or WAIT} seconds for one')
     if conn is not None and not edgeconnection.get(conn):
         say('note', 'no edge controller is connected yet: the plan\'s edge-controller step pins it before this runs')
 
@@ -232,10 +260,21 @@ def run_enrol(db, conn, plan: dict, t: dict, mode: str, actor: str, out: list) -
         if mode != 'apply':
             _say(out, 'missing', f'would: ask the edge controller for a one-time token for {p["kind"]} {p["node"]}, into the vault for {p["target"]}')
             return 0
-        if p['kind'] == 'site' and not any(s.get('name') == p['node'] for s in st.get('sites') or []):
-            got = edgeconnection.plan(db, conn, 'site-add', {'name': p['node'], 'allowed': allow})
-        else:
-            got = edgeconnection.plan(db, conn, 'token-new', {'name': p['node'], 'kind': p['kind'], 'replace': False})
+        way = {k: p[k] for k in ('endpoint', 'controller_endpoint', 'via') if p.get(k)}
+        deadline = time.time() + int(p.get('wait') or WAIT)
+        while True:
+            try:
+                if p['kind'] == 'site' and not any(s.get('name') == p['node'] for s in st.get('sites') or []):
+                    got = edgeconnection.plan(db, conn, 'site-add', {'name': p['node'], 'allowed': allow, **way})
+                else:
+                    got = edgeconnection.plan(db, conn, 'token-new', {'name': p['node'], 'kind': p['kind'], 'replace': False, **way})
+                break
+            except edgeconnection.EdgeConnError as exc:
+                # a site joins through an exit that has joined: the exits of the same plan may still be starting
+                if p['kind'] != 'site' or 'joined' not in str(exc) or time.time() >= deadline:
+                    raise
+                time.sleep(5)
+                st = _status(db, conn)
         token = (got.get('shown_once') or {}).get('token')
         if not token:
             _say(out, 'conflict', 'the edge controller gave no token')
@@ -384,10 +423,10 @@ def _no_ansible(t, conn=None):
 
 changes.CHECKS['edgerule'] = re.compile(r'none|public|addresses')
 changes.register('edge-controller', {'group': 'Network', 'label': 'Run the edge controller (not lab-tested)', 'fields': [
-    F('domain', 'text', 'The name browsers and nodes use', required=True, placeholder='edge.example.net'),
+    F('domain', 'text', 'The name browsers use', required=True, placeholder='edge.example.net'),
     F('bind', 'ipv4', 'Published on (address)', required=True, default='127.0.0.1', placeholder='0.0.0.0'),
     F('port', 'number', 'Port', required=True, default='8470'),
-    F('url', 'text', 'The address nodes reach it at', required=True, placeholder='https://edge.example.net:8470'),
+    F('url', 'text', 'The address this controller reaches it at (its nodes use the edge network)', required=True, placeholder='https://edge.example.net:8470'),
     F('wg_port', 'number', 'The edge network\'s WireGuard port (made when there is none)', placeholder='53311'),
     F('nodes', 'text', 'Nodes on this host too (name:exit or name:site)', placeholder='exit1:exit'),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
@@ -404,8 +443,13 @@ changes.register('edge-enrol', {'group': 'Network', 'label': 'Enrol an edge node
     F('kind', 'choice', 'Kind', options=['exit', 'site'], default='exit'),
     F('allow', 'text', 'A site\'s allow list (address:port[/udp], space-separated)', placeholder='192.168.1.10:443'),
     F('secret', 'name', 'Vault secret for its token', required=True, placeholder='edge-token-exit1'),
-    F('target', 'host', 'The host it runs on', required=True, placeholder='exit1')],
-    'help': 'Runs in this controller: a one-time token for the node from the edge controller, into the vault for its host only.'},
+    F('target', 'host', 'The host it runs on', required=True, placeholder='exit1'),
+    F('endpoint', 'text', 'An exit\'s public address, where the edge controller calls it', placeholder='203.0.113.7', added=True),
+    F('controller_endpoint', 'text', 'An exit\'s address as the edge controller\'s host reaches it, when not the public one', placeholder='10.10.10.20', added=True),
+    F('via', 'name', 'A site\'s exit, which it joins through (empty: the first that has joined)', placeholder='exit1', added=True),
+    F('wait', 'number', 'Seconds a site waits for an exit to have joined', placeholder='300', added=True)],
+    'help': 'Runs in this controller: a one-time token for the node from the edge controller, into the vault for its host only. The node enrols over '
+            'the edge network: the edge controller calls an exit at its public address, and a site joins through an exit.'},
     ('node', 'kind', 'allow', 'secret', 'target'), _title_enrol, _check_enrol, _no_ansible)
 changes.CONTROLLER['edge-enrol'] = run_enrol
 changes.register('edge-configure', {'group': 'Network', 'label': 'Set up edge exits and a first resource (not lab-tested)', 'fields': [

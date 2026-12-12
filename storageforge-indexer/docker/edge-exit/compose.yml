@@ -1,13 +1,17 @@
 # The exit, on an internet-facing machine (or a guest behind a Proxmox host's one public address, whose forwards the edge-dnat
 # step adds): it serves the resources the edge controller gives it, deny by default, behind a WAF, and reaches the services only
 # through the site connectors over WireGuard. Nothing but Docker is installed on the machine (owner's answer 16).
-#   1. On the edge controller, make a token for it (Tokens: an exit, or `token new --kind exit --name NAME`): shown once.
+#   1. On the edge controller, make a token for it (Tokens: an exit, or `token new --kind exit --name NAME --endpoint ADDRESS`, its
+#      public address, where the controller calls it to enrol it over the edge network): shown once.
 #   2. Here, put the token in a file only you can read, and make the CrowdSec bouncer's key:
 #        install -m 0600 /dev/null ./edge-exit.token && $EDITOR ./edge-exit.token
 #        printf 'STORAGEFORGE_EDGE_CROWDSEC_KEY=%s\n' "$(openssl rand -hex 32)" >> .env && chmod 0600 .env
 #   3. Start it, with the edge network's WireGuard port (the edge controller's Network tab, or `net show`):
-#        STORAGEFORGE_EDGE_URL=https://edge.example.net:8470 STORAGEFORGE_EDGE_WG_PORT=53311 docker compose -f compose.yml up -d
-#   4. On the edge controller, give it its public address (Network: Endpoint, or `net endpoint NAME ADDRESS`).
+#        STORAGEFORGE_EDGE_WG_PORT=53311 docker compose -f compose.yml up -d
+#      The edge controller calls it on that port and it enrols over that tunnel: it is never given the controller's address, and
+#      reaches the controller over the edge network only. Its WireGuard port has to reach it from the controller's host.
+#   (A controller whose link has not joined its edge network makes the older kind of token: then set STORAGEFORGE_EDGE_URL too,
+#   and give the exit its public address afterwards, Network: Endpoint.)
 # Needs WireGuard in the Docker host's kernel (any since 5.6) and nf_tables.
 #
 #   exit      nginx with ModSecurity v3, the OWASP CRS and GeoIP2; acme.sh; WireGuard; nftables; the node. Its own network
@@ -19,7 +23,7 @@
 # 127.0.0.1 only (its portal is published by the exit's nginx on the domain the edge controller sets: Settings, sign-in portal).
 #
 # Settings, in .env beside this file or the environment:
-#   STORAGEFORGE_EDGE_URL           the edge controller, https://address:port (required to join)
+#   STORAGEFORGE_EDGE_URL           the edge controller, https://address:port: only for a token that enrols at its URL
 #   STORAGEFORGE_EDGE_WG_PORT       the edge network's UDP port (required)
 #   STORAGEFORGE_EDGE_CROWDSEC_KEY  the CrowdSec bouncer key, 64 hex digits (required; step 2 makes one)
 #   STORAGEFORGE_EDGE_TOKEN_FILE    the token's file on this machine (default ./edge-exit.token)
@@ -45,6 +49,8 @@ services:
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"     # nginx binds 80 and 443 without NET_BIND_SERVICE
       net.ipv4.conf.all.src_valid_mark: "1"
+      net.ipv4.ip_forward: "1"                     # the sites it relays to the controller's API, and nothing else (its firewall)
+      net.ipv4.conf.all.send_redirects: "0"
     ports:                 # 80 and 443 for visitors, the edge network's WireGuard port for the sites, and nothing else
       - "80:80/tcp"
       - "443:443/tcp"

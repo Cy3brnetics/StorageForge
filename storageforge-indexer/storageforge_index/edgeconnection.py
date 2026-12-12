@@ -485,7 +485,8 @@ def findings(conn, now: int | None = None) -> list[dict]:
                 'Paths: ' + ', '.join(paths[:8]) + ('…' if len(paths) > 8 else '') + '. Keep allow-no-login to the one path that needs it.')
     kinds = {'node-silent': ('edge-node-silent', 'crit'), 'cert-expiring': ('edge-cert', None), 'rule-unmatched': ('edge-rule-unmatched', 'info'),
              'device-unseen': ('edge-device-unseen', 'info'), 'tunnel-down': ('edge-tunnel-down', 'crit'), 'no-login-wide': ('edge-no-login-wide', 'warn'),
-             'waf-spike': ('edge-waf-spike', 'warn'), 'egress-drop': ('edge-egress-drop', 'warn'), 'device-egress': ('edge-device-egress', 'warn')}
+             'waf-spike': ('edge-waf-spike', 'warn'), 'egress-drop': ('edge-egress-drop', 'warn'), 'device-egress': ('edge-device-egress', 'warn'),
+             'node-public-url': ('edge-node-public-url', 'warn')}
     for a in data.get('alerts') or []:
         code, level = kinds.get(a.get('kind'), ('edge-alert', None))
         lv = level or {'crit': 'crit', 'warn': 'warn'}.get(a.get('level'), 'info')

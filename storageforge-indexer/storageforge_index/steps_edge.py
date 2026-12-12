@@ -32,11 +32,13 @@ PURGE_ARGS = ('project',)
 # No apostrophes: the script text is checked for values that could end a quoted word.
 BASH = r"""
 # ── the edge site connector, as a compose service ───────────────────
-edge_site_compose() { # $1 the URL, $2 the image, $3 the token file: the compose file, on stdout
+edge_site_compose() { # $1 the URL (empty: the token enrols over the edge network), $2 the image, $3 the token file: the compose file, on stdout
+  local env=("    environment:")
+  [[ -n $1 ]] && env+=("      STORAGEFORGE_EDGE_URL: \"$1\"")
   printf "%s\n" "# the edge site connector, written by StorageForge (edge-site step): it opens no port on this host" \
     "name: sf-edge-site" "services:" "  site:" "    image: $2" "    restart: unless-stopped" "    read_only: true" "    user: \"0:0\"" \
     "    cap_drop: [ALL]" "    cap_add: [NET_ADMIN, SETUID, SETGID]" "    security_opt: [\"no-new-privileges:true\"]" \
-    "    environment:" "      STORAGEFORGE_EDGE_URL: \"$1\"" "      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-site-token" \
+    "${env[@]}" "      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-site-token" \
     "    secrets: [edge-site-token]" "    volumes:" "      - state:/var/lib/storageforge-edge-site" "      - root:/etc/storageforge-edge" \
     "    tmpfs:" "      - /run/storageforge-edge-site:rw,noexec,nosuid,nodev,size=4m,mode=0700" "      - /tmp:rw,noexec,nosuid,nodev,size=4m" \
     "    deploy: {resources: {limits: {cpus: \"0.5\", memory: 128m, pids: 64}}}" \
@@ -62,10 +64,10 @@ t_edge_site() { local secret=$1 url=$2 image=$3 state=${4:-present} d=${SF_EDGE_
   docker compose version >/dev/null 2>&1 || { conflict "the docker compose plugin is not installed"; return 0; }
   want=$(edge_site_compose "$url" "$image" "$d/token")
   if [[ ! -r $f && -e $compose && $(cat "$compose") == "$want" && -s $d/token ]] && edge_site_running "$compose"; then
-    ok "the site connector runs here ($image), for $url"; return 0
+    ok "the site connector runs here ($image), for ${url:-its edge controller over the edge network}"; return 0
   fi
   if [[ ! -r $f && ! -s $d/token ]]; then tun_secret_missing "$f" "$secret" "site enrolment token"; return 0; fi
-  act "run the site connector ($image) for $url as the compose project sf-edge-site, from $compose, with its enrolment token in $d/token, which only root reads. It calls out to its exits and opens no port here" || return 0
+  act "run the site connector ($image) for ${url:-its edge controller, which it reaches through its exit,} as the compose project sf-edge-site, from $compose, with its enrolment token in $d/token, which only root reads. It calls out to its exits and opens no port here" || return 0
   mkdir -p "$d" && chmod 0700 "$d" || { conflict "could not make $d"; return 0; }
   if [[ -r $f ]]; then
     rc=0; tun_secret_take "$f" "$d/token" || rc=$?
@@ -105,8 +107,11 @@ def _check_site(conn, c, h, p, say):
         say('note', 'stops the site connector StorageForge started here and removes its compose file and token file. Its volumes stay, with its keys, so '
                     'it comes back as the same node; edge-site-purge removes them')
         return
-    if not EDGE_URL.fullmatch(p['url'] or ''):
-        say('crit', 'the edge controller is https://address:port, as its nodes reach it, such as https://edge.example.net:8470')
+    if p.get('url') and not EDGE_URL.fullmatch(p['url']):
+        say('crit', 'the edge controller is https://address:port, as its nodes reach it, such as https://edge.example.net:8470, or nothing')
+    elif not p.get('url'):
+        say('note', 'no edge controller URL: the token has to be one that enrols over the edge network, through the exit it names. Only a '
+                    'controller whose link has not joined its network needs the URL')
     if not IMAGE.fullmatch(p['image'] or ''):
         say('crit', 'the image is the site connector\'s image, built from the Dockerfile\'s edgesite target, such as registry.example.net/storageforge-edgesite:0.6.12')
     say('note', f'the enrolment token is read on {h["name"]} from {SECRET_DIR}/{p["secret"]}: before running, storageforge-index vault send-secret {p["secret"]} --host {h["name"]}. '
@@ -130,7 +135,7 @@ def _ansible(fn: str, args: tuple):
 
 changes.register('edge-site', {'group': 'Network', 'label': 'Run an edge site connector (not lab-tested)', 'fields': [
     F('secret', 'name', 'Enrolment token (a vault secret)', required=True, placeholder='edge-site-token'),
-    F('url', 'text', 'Edge controller', required=True, placeholder='https://edge.example.net:8470'),
+    F('url', 'text', 'Edge controller (only for a token that enrols at its URL)', placeholder='https://edge.example.net:8470'),
     F('image', 'image', 'Image', required=True, placeholder='storageforge-edgesite:0.6.12'),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
     'help': 'Runs the site connector as a compose service: it enrols with the one-time token the edge controller showed when the site was added, '

@@ -333,7 +333,7 @@ class LabMark(Steps):
 # scope. An expression can replace a function a script defines (openTask, renderChanges) to see how it is called.
 HARNESS = r"""
 const fs = require('fs');
-const [files, expr, given] = [JSON.parse(process.argv[2]), process.argv[3], JSON.parse(process.argv[4] || '{}')];
+const [files, expr, given] = [JSON.parse(process.argv[2]), process.argv[3], JSON.parse(require('fs').readFileSync(0, 'utf8') || '{}')];   // on stdin: every step type is more than one argument may hold
 const stub = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => '' : k === Symbol.iterator ? undefined : stub),
                                           apply: () => stub, construct: () => stub });
 const loose = () => new Proxy({}, { get: (t, k) => (k in t ? t[k] : stub) });
@@ -367,8 +367,8 @@ class StageUi(unittest.TestCase):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
     def js(self, files, expr, **given):
-        r = subprocess.run(['node', str(self.harness), json.dumps([str(STATIC / f) for f in files]), expr, json.dumps(given)],
-                           capture_output=True, text=True, timeout=60)
+        r = subprocess.run(['node', str(self.harness), json.dumps([str(STATIC / f) for f in files]), expr],
+                           input=json.dumps(given), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 

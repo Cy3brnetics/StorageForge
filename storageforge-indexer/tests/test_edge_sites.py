@@ -347,7 +347,7 @@ class Connector(unittest.TestCase):
         self.assertTrue(ok, said)
         self.assertIn('not running yet', said)
         self.assertIn('listen 172.22.208.3:20000;', (self.d / 'run' / 'nginx.conf').read_text())
-        (self.d / 'run' / 'nginx.pid').write_text('1\n')
+        (self.d / 'run' / 'nginx.pid').write_text(f'{os.getpid()}\n')
         ok, said = edgesite.reload(self.d / 'state', root)
         self.assertTrue(ok, said)
         self.assertEqual([c.split()[0] + ' ' + c.split()[-1] for c in self.calls()][-2:], [f'nft {self.d}/run/ruleset.nft', 'nginx reload'])

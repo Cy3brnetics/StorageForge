@@ -9,7 +9,7 @@
         authelia/      the sign-in service's configuration, users and secrets (authelia.py), unless $STORAGEFORGE_EDGE_AUTHELIA_DIR
                        puts it elsewhere
 
-Settings made at init and kept in the database: domain and public_port (the address browsers and nodes use, which Authelia's
+Settings made at init and kept in the database: domain and public_port (the address browsers use, which Authelia's
 cookie is for), role_groups (access.py) and the display name and images (brand.py).
 
 Nothing here reads the main controller's database, vault or settings, so the edge controller keeps working with it gone.
@@ -180,11 +180,18 @@ class Controller:
         return audit.verify(conn, self.audit_key)
 
     # ── tokens and enrolment ─────────────────────────────────────────
-    def new_token(self, conn, name: str, kind: str, actor: str, *, replace: bool = False, now: int | None = None) -> str:
+    def new_token(self, conn, name: str, kind: str, actor: str, *, replace: bool = False, now: int | None = None,
+                  endpoint: str | None = None, ctl_endpoint: str | None = None, via: str | None = None) -> str:
+        """A one-time token for a node (bootstrap.make_token): it enrols over the edge network when the controller is on it."""
+        from . import bootstrap
         now = int(now if now is not None else time.time())
         with store.tx(conn):
-            text = tokens.make(conn, name, kind, self.fingerprint, actor, now, replace=replace)
-            self.audit(conn, actor, 'token-new', 'ok', name, {'kind': kind, 'replace': replace, 'expires_at': now + tokens.HOURS * 3600})
+            text = bootstrap.make_token(self, conn, name, kind, actor, now, replace=replace, endpoint=endpoint, ctl_endpoint=ctl_endpoint,
+                                        via=via)
+            self.audit(conn, actor, 'token-new', 'ok', name, {'kind': kind, 'replace': replace, 'expires_at': now + tokens.HOURS * 3600,
+                                                              'over': 'the edge network' if text.startswith(tokens.PREFIX2) else 'the URL'})
+        if text.startswith(tokens.PREFIX2):
+            self.publish(conn, actor, quiet=True)
         return text
 
     def enrol(self, conn, body, now: int | None = None) -> dict:
@@ -232,10 +239,19 @@ class Controller:
                     self.audit(conn, 'node:' + name, 'enrol', 'ok', name,
                                {'kind': kind, 'replaced': bool(exists), 'node_key': node_fp, 'wg_public': body['wg_public'],
                                 'seal_key': seal.fingerprint(seal_public) if seal_public is not None else None})
+                    net = edgenet.load(conn)
+                    m = edgenet.member(net, name) if net else None
+                    booted = bool(m and m.get('boot'))
                     self._join_network(conn, name, kind, body['wg_public'])
                     joined = {'node': name, 'kind': kind, 'controller_public': self.key.public}
         if joined:
             self.publish(conn, 'node:' + name, quiet=True)
+            if not booted:
+                return joined
+            # a node that enrolled over its bootstrap tunnel gets its first bundle with the answer: it takes its own keys at once, as
+            # the controller's side does at its next pull, so neither waits on the other
+            row = conn.execute('SELECT manifest, signature FROM edge_bundles WHERE node = ? ORDER BY serial DESC LIMIT 1', (name,)).fetchone()
+            joined['bundle'] = {'manifest': json.loads(row[0]), 'signature': json.loads(row[1])} if row else None
             return joined
         if why:      # a token that exists but was used or is out of date; an unknown one is not written down
             with store.tx(conn):
@@ -270,8 +286,9 @@ class Controller:
             return {'made': {}, 'failed': str(exc)}
 
     # ── signed requests from nodes ───────────────────────────────────
-    def check_request(self, conn, envelope, purpose: str, now: int | None = None) -> tuple[dict, dict]:
-        """(the request, the node's row) of a signed request from an enrolled node, or Refused."""
+    def check_request(self, conn, envelope, purpose: str, now: int | None = None, via: str | None = None) -> tuple[dict, dict]:
+        """(the request, the node's row) of a signed request from an enrolled node, or Refused. via 'url': it came to the controller's
+        own address, which a node that has reached the controller over the edge network once may not use any more."""
         now = int(now if now is not None else time.time())
         if not isinstance(envelope, dict) or set(envelope) != {'request', 'signature'} or not isinstance(envelope['request'], dict):
             raise Refused(400, 'a signed request has exactly request and signature')
@@ -282,7 +299,7 @@ class Controller:
         if not isinstance(req['node'], str) or type(req['ts']) is not int or not isinstance(req['nonce'], str) \
                 or not NONCE.fullmatch(req['nonce']):
             raise Refused(400, 'node is a name, ts whole seconds and nonce 32 hex digits')
-        row = conn.execute('SELECT name, kind, sign_public, bundle_serial, applied_serial FROM edge_nodes WHERE name = ?',
+        row = conn.execute('SELECT name, kind, sign_public, bundle_serial, applied_serial, tunnel_pull_at FROM edge_nodes WHERE name = ?',
                            (req['node'],)).fetchone()
         if not row:
             raise Refused(403, 'no such node is enrolled')
@@ -294,6 +311,8 @@ class Controller:
             raise Refused(403, 'the request is for another edge controller')
         if abs(now - req['ts']) > WINDOW:
             raise Refused(403, f'the request\'s time is more than {WINDOW} seconds from ours: check the node\'s clock')
+        if via == 'url' and row[5] and edgenet.controller_of(edgenet.load(conn)):
+            raise Refused(403, 'this node reaches the controller over the edge network only, as it has before: not at its URL')
         with store.tx(conn):
             conn.execute('DELETE FROM edge_nonces WHERE seen_at < ?', (now - 2 * WINDOW,))
             try:
@@ -302,19 +321,23 @@ class Controller:
                 raise Refused(403, 'that request was seen before: a replay') from None
         return req, {'name': row[0], 'kind': row[1], 'bundle_serial': row[3], 'applied_serial': row[4]}
 
-    def fetch_bundle(self, conn, envelope, now: int | None = None) -> dict | None:
-        """The newest bundle for the node that signed envelope, or None when none was made yet."""
+    def fetch_bundle(self, conn, envelope, now: int | None = None, via: str | None = None) -> dict | None:
+        """The newest bundle for the node that signed envelope, or None when none was made yet. via: 'tunnel' when it came over the
+        edge network (the nodes' own listener), 'url' when it came to the controller's own address: the time of the last pull that
+        way is kept, for the node-public-url alert; once a node has pulled over the edge network, its URL is closed to it."""
         now = int(now if now is not None else time.time())
-        req, node = self.check_request(conn, envelope, 'bundle', now)
+        req, node = self.check_request(conn, envelope, 'bundle', now, via)
         with store.tx(conn):
             conn.execute('UPDATE edge_nodes SET last_pull = ? WHERE name = ?', (now, node['name']))
+            if via in ('url', 'tunnel'):
+                conn.execute(f'UPDATE edge_nodes SET {via}_pull_at = ? WHERE name = ?', (now, node['name']))
         row = conn.execute('SELECT manifest, signature FROM edge_bundles WHERE node = ? ORDER BY serial DESC LIMIT 1',
                            (node['name'],)).fetchone()
         return {'manifest': json.loads(row[0]), 'signature': json.loads(row[1])} if row else None
 
-    def take_report(self, conn, envelope, now: int | None = None) -> None:
+    def take_report(self, conn, envelope, now: int | None = None, via: str | None = None) -> None:
         now = int(now if now is not None else time.time())
-        req, node = self.check_request(conn, envelope, 'report', now)
+        req, node = self.check_request(conn, envelope, 'report', now, via)
         rep = req['report']
         if not isinstance(rep, dict) or set(rep) != {'serial', 'ok', 'reason'} or type(rep['serial']) is not int \
                 or type(rep['ok']) is not bool or not isinstance(rep['reason'], str):
@@ -329,12 +352,12 @@ class Controller:
             self.audit(conn, 'node:' + node['name'], 'bundle-applied' if rep['ok'] else 'bundle-failed', state, node['name'],
                        {'serial': rep['serial'], 'reason': reason[:300]})
 
-    def take_logs(self, conn, envelope, now: int | None = None) -> dict:
+    def take_logs(self, conn, envelope, now: int | None = None, via: str | None = None) -> dict:
         """A batch of a node's log lines and its status (logship.py): counted once, by its number. The batch the node last sent, sent
         again, is answered as taken; an older number gets 409 and the number expected; a batch sooner than SHIP_GAP seconds after the
         last one gets 429."""
         now = int(now if now is not None else time.time())
-        req, node = self.check_request(conn, envelope, 'logs', now)
+        req, node = self.check_request(conn, envelope, 'logs', now, via)
         try:
             batch = edgevisitors.check_batch(req['logs'])
         except edgevisitors.BatchError as exc:
