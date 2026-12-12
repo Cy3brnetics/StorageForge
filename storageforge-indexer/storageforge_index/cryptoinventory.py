@@ -860,6 +860,7 @@ ACCOUNTED = {
     'storageforge_index/catalog/openvpn.yaml': {'rsa': 'third-party-tools'},
     'storageforge_index/catalog/sops.yaml': {'pgp': 'third-party-tools'},
     'storageforge_index/changes.py': {'nebula': 'nebula'},
+    'storageforge_index/mcp_server.py': {'webauthn': 'webauthn'},    # says FIDO2 step-up stays in the browser, never a tool
     'storageforge_index/cli.py': {'ed25519': 'ssh-user-keys', 'nebula': 'nebula', 'webauthn': 'webauthn'},
     'storageforge_index/cloudinit.py': {'ed25519': 'ssh-user-keys'},
     'storageforge_index/confread.py': {'nebula': 'nebula'},
