@@ -63,6 +63,7 @@ h2 { font-size: var(--c-t5); margin: var(--c-s5) 0 var(--c-s2); }
 .findings { margin: 0; padding-left: 1.2em; font-size: var(--c-t2); }
 .findings .warn { color: var(--c-warn); }
 .card.once { border-color: var(--c-warn); }
+.qr { display: block; width: 280px; max-width: 100%; height: auto; background: #fff; padding: 8px; margin: 8px 0; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--c-s3); }
 .card.stat b { font: 600 var(--c-t4) var(--c-mono); word-break: break-all; }
 .card.stat.bad b { color: var(--c-bad); }

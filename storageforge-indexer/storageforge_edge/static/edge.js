@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -161,6 +161,11 @@ function review(p) {
   $('#applycode').value = '';
   say($('#applymsg'), p.state === 'planned' ? '' : `This plan is ${p.state}.`, p.state === 'applied');
   $('#shown').hidden = true;
+  $('#shownqr').hidden = true;
+  $('#shownqr').removeAttribute('src');
+  $('#showndownload').hidden = true;
+  $('#showndownload').removeAttribute('href');
+  $('#shownhelp').hidden = true;
   if (p.state === 'planned') $('#applycode').focus();
 }
 
@@ -172,6 +177,7 @@ async function applyWith(confirmation) {
       $('#shownvalue').textContent = done.shown_once.token;
       $('#shown').hidden = false;
     }
+    if (done.shown_once.device) showDevice(done.shown_once.device);
     if (done.plan.kind === 'brand-change') await loadBrand();
     await loadPlans(false);
   } catch (err) {
@@ -195,6 +201,24 @@ $('#applykey').addEventListener('click', async () => {
 $('#discard').addEventListener('click', async () => {
   try { review(await api('POST', `/api/plans/${reviewing.id}/discard`, {})); await loadPlans(false); } catch (err) { say($('#applymsg'), err.message); }
 });
+
+// A device's configuration, shown once: the text, a download, and with a key made here its QR code for the WireGuard app.
+function showDevice(d) {
+  $('#shownvalue').textContent = d.conf;
+  const a = $('#showndownload');
+  a.href = `data:text/plain;charset=utf-8,${encodeURIComponent(d.conf)}`;
+  a.download = d.filename;
+  a.hidden = false;
+  if (d.qr_svg) {
+    $('#shownqr').src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(d.qr_svg)}`;
+    $('#shownqr').hidden = false;
+  }
+  say($('#shownhelp'), d.private_key_included
+    ? 'Scan the QR code with the WireGuard app (add a tunnel, from QR code), or import the file. It holds the device\'s private key: do not send it by email or chat, and delete the file once it is imported.'
+    : 'The device keeps its own private key: in its WireGuard app, edit the tunnel it made and add these lines (Address, DNS, and the [Peer]); its PrivateKey line stays as it is.', true);
+  $('#shownhelp').className = 'muted small';
+  $('#shown').hidden = false;
+}
 
 $('#copyshown').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText($('#shownvalue').textContent));
 
@@ -273,7 +297,9 @@ loaders.resources = async () => {
 $('#resourceform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
-  const params = { name: f.elements.name.value, domain: f.domain.value, protocol: f.protocol.value };
+  const params = { name: f.elements.name.value, protocol: f.protocol.value };
+  if (f.domain.value.trim()) params.domain = f.domain.value.trim();
+  if (f.audience.value !== 'public') params.audience = f.audience.value;
   if (f.port.value.trim()) params.port = Number(f.port.value);
   plan('resource-add', params);
 });
@@ -301,13 +327,14 @@ function tuneResource(r) {
 // ── a resource's access rules: a draft, planned whole ───────────────
 const RULES = { name: null, draft: [], editing: null };
 const splitList = (text) => String(text || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
-const MATCH_FIELDS = ['source', 'country', 'asn', 'methods', 'hosts', 'days', 'users'];
+const MATCH_FIELDS = ['source', 'country', 'asn', 'methods', 'hosts', 'days', 'users', 'device', 'user'];
 const ACTIONS = { allow: 'allow', 'allow-no-login': 'allow, no sign-in', 'require-group': 'allow groups after sign-in', deny: 'deny' };
 
 function ruleWhen(m) {
   const parts = [];
   for (const [k, label] of [['country', 'country'], ['asn', 'network'], ['path', 'path from'], ['path_exact', 'path'], ['path_regex', 'path ~'],
-    ['methods', 'method'], ['hosts', 'host'], ['days', 'on'], ['hours', 'at'], ['users', 'user'], ['groups', 'group'], ['crowdsec', 'CrowdSec']]) {
+    ['methods', 'method'], ['hosts', 'host'], ['days', 'on'], ['hours', 'at'], ['users', 'user'], ['groups', 'group'], ['crowdsec', 'CrowdSec'],
+    ['device', 'device'], ['user', 'devices of']]) {
     const v = m[k];
     if (v !== undefined && v !== '' && !(Array.isArray(v) && !v.length)) parts.push(`${label} ${Array.isArray(v) ? v.join(', ') : v}`);
   }
@@ -326,7 +353,7 @@ function drawRules() {
         el('button', { class: 'btn sm ghost danger', onclick: () => { RULES.draft.splice(i, 1); drawRules(); } }, 'Remove'));
     }
     const then = (ACTIONS[r.action] || r.action) + (r.close ? ' (close)' : '') + (r.groups ? `: ${r.groups.join(', ')}` : '');
-    const from = (m.source || []).includes('any') ? 'anyone (public to everyone)' : (m.source || []).join(', ');
+    const from = (m.source || []).includes('any') ? 'anyone (public to everyone)' : (m.source || []).join(', ') || (m.device || m.user ? 'remote devices' : '');
     return [String(i + 1), then, from, ruleWhen(m), r.comment || '', acts];
   }));
   const tbody = $('#rules tbody');
@@ -399,6 +426,54 @@ $('#listform').addEventListener('submit', (ev) => {
 });
 
 const targetText = (t) => `${t.address.includes(':') ? `[${t.address}]` : t.address}:${t.port}/${t.proto}`;
+
+// ── remote devices: per person, added by a plan, revoked by one ─────
+function age(seconds) {
+  if (seconds === null || seconds === undefined) return 'never';
+  if (seconds < 120) return `${seconds} s ago`;
+  if (seconds < 7200) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 172800) return `${Math.round(seconds / 3600)} h ago`;
+  return `${Math.round(seconds / 86400)} days ago`;
+}
+
+loaders.devices = async () => {
+  const data = await api('GET', '/api/devices');
+  const sel = $('#deviceform').elements.exit;
+  const was = sel.value;
+  sel.replaceChildren(...data.exits.map((x) => el('option', { value: x }, x)));
+  if (data.exits.includes(was)) sel.value = was;
+  const n = data.network;
+  $('#devnet').replaceChildren(...(n ? [el('dt', {}, 'Client network'), el('dd', {}, `${n.range}, devices call their exit on UDP port ${n.port}`),
+    ...Object.entries(n.exits).flatMap(([x, e]) => [el('dt', {}, `Exit ${x}`), el('dd', {}, `${e.address} on ${e.subnet}: its DNS and its private resources`)])]
+    : [el('dt', {}, 'Client network'), el('dd', {}, 'made when the first device is added')]));
+  const rows = [];
+  for (const p of data.people) {
+    for (const d of p.devices) {
+      const reached = d.hits.map((h) => `${h.resource}: ${h.requests}${h.denied ? ` (${h.denied} refused)` : ''}`).join('; ') || 'nothing';
+      const stale = d.handshake_age === null ? (data.now - d.created_at) > data.unseen_days * 86400 : d.handshake_age > data.unseen_days * 86400;
+      rows.push([p.owner, d.name + (d.groups.length ? ` (${d.groups.join(', ')})` : ''), d.exit, d.address,
+        d.key_made_here ? 'made here, shown once' : 'made on the device',
+        el('span', { class: stale ? 'bad' : '' }, age(d.handshake_age)), reached,
+        may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('device-revoke', { name: d.name }) }, 'Revoke…') : '']);
+    }
+  }
+  fill($('#devices'), rows);
+  fill($('#privres'), data.private.map((r) => [r.name, r.host + (r.port ? ` port ${r.port}` : ''), r.protocol, r.exits.join(', ') || '(no exit yet)',
+    r.audience === 'both' ? 'remote devices and the internet' : 'remote devices only']));
+};
+$('#deviceform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const params = { name: f.name.value.trim(), owner: f.owner.value.trim(), exit: f.exit.value, groups: splitList(f.groups.value) };
+  if (f.make.checked) params.make = true; else params.public_key = f.public_key.value.trim();
+  plan('device-add', params);
+});
+$('#deviceform').addEventListener('change', (ev) => {
+  if (ev.target.name !== 'make') return;
+  const k = $('#deviceform').elements.public_key;
+  k.disabled = ev.target.checked;
+  if (ev.target.checked) k.value = '';
+});
 
 loaders.sites = async () => {
   const data = await api('GET', '/api/sites');
@@ -538,7 +613,7 @@ $('#alertform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target.elements;
   const thresholds = {};
-  for (const k of ['cert_days', 'silent_minutes', 'handshake_seconds', 'waf_spike_min', 'waf_spike_factor']) if (f[k].value) thresholds[k] = Number(f[k].value);
+  for (const k of ['cert_days', 'silent_minutes', 'handshake_seconds', 'waf_spike_min', 'waf_spike_factor', 'device_unseen_days']) if (f[k].value) thresholds[k] = Number(f[k].value);
   plan('alerts-set', { webhook: f.webhook.value.trim(), thresholds,
     email: { to: f.to.value.trim(), from: f.from.value.trim(), host: f.host.value.trim(), port: Number(f.port.value) || 587, user: f.user.value.trim() } });
 });
@@ -589,7 +664,7 @@ loaders.visitors = async () => {
     c.resources.join(', '),
     may('change') && c.country && chosen ? el('button', { class: 'btn sm danger', onclick: () => blockCountry(chosen, c.country) }, `Block on ${chosen}…`) : '']));
   $('#vaddrtitle').textContent = VISIT.country ? `Addresses from ${countryName(VISIT.country)}` : 'Addresses';
-  fill($('#vaddrs'), v.addresses.map((a) => [a.address, a.country, a.asn ? `AS${a.asn} ${a.asn_name}` : '', num(a.requests), num(a.denied), num(a.blocked),
+  fill($('#vaddrs'), v.addresses.map((a) => [a.device ? `${a.device} (device, ${a.address})` : a.address, a.country, a.asn ? `AS${a.asn} ${a.asn_name}` : '', num(a.requests), num(a.denied), num(a.blocked),
     when(a.first_seen), when(a.last_seen), a.resources.map((r) => `${r.resource} ${num(r.requests)}`).join(', '),
     may('change') ? el('button', { class: 'btn sm danger', onclick: () => banAddress(a.address) }, 'Ban…') : '']));
   fill($('#vbans'), v.bans.map((b) => [b.address, b.comment,
