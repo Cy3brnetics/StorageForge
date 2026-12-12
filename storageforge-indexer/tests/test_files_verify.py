@@ -139,6 +139,23 @@ class Folder(unittest.TestCase):
         found = self.b.get('/api/disagreements').get_json()['disagreements']
         self.assertEqual((found[0]['host'], found[0]['path'], found[0]['new'], found[0]['gone']), ('nas', '/srv', 1, 1))
 
+    def test_a_folder_that_differs_is_sent_back_to_the_index_and_a_refusal_does_not_fail_the_check(self):
+        got = self.f.browser('alice').get(f'/api/verify?host=nas&p={self.p}').get_json()
+        self.assertEqual(got['write_back']['state'], 'sent')
+        body = [c for c in self.f.index.calls if c[0] == 'refresh'][-1][1]
+        self.assertEqual((body['host'], body['complete'], body['user']), ('nas', True, 'authelia:alice'))
+        self.assertEqual({paths.unb64_name(e['n']) for e in body['entries']}, {b'kept.txt', b'new.txt'})
+        self.f.index.refused = 'this token may read the index, not correct it'
+        got = self.f.browser('alice').get(f'/api/verify?host=nas&p={self.p}&fresh=1').get_json()
+        self.assertEqual((got['state'], got['write_back']['state']), ('verified', 'refused'))
+
+    def test_a_folder_as_the_index_has_it_sends_nothing(self):
+        self.f.transport.files['nas'][b'/srv/gone.txt'] = ('file', 1, T, b'g')
+        del self.f.transport.files['nas'][b'/srv/new.txt']
+        got = self.f.browser('alice').get(f'/api/verify?host=nas&p={self.p}').get_json()
+        self.assertIsNone(got['write_back'])
+        self.assertFalse([c for c in self.f.index.calls if c[0] == 'refresh'])
+
     def test_an_unreachable_host_keeps_the_index_view_marked_could_not_check(self):
         self.f.transport.unreachable.add('nas')
         got = self.f.browser('alice').get(f'/api/verify?host=nas&p={self.p}').get_json()

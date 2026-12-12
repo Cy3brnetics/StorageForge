@@ -55,7 +55,11 @@ storageforge-files index test
 ```
 
 The controller answers only within the token's scope (`/api/files-index/v1/hosts|listing|search|duplicates`), and SF Files filters
-again by each person's rules. With the controller down, browsing from the index and search are unavailable; checking a folder live
+again by each person's rules. **Correcting the index** (the owner's answer 12): give the token `"write_back": true` and,
+after a check finds a folder differs from the index, SF Files sends that folder's live listing back
+(`POST /api/files-index/v1/refresh`). The controller corrects that one folder only: new entries added, changed files updated, gone
+files removed when the listing was complete; a gone folder waits for a scan. Each correction is in the host's file events, labelled
+*checked by SF Files* with who and when, and in the controller's audit log. The status line says whether the index was corrected. With the controller down, browsing from the index and search are unavailable; checking a folder live
 and opening a file still work on any host that answers.
 
 **Hosts.** SF Files reaches a host over SSH as an account that can run only its helper, with a certificate from its own CA that lasts

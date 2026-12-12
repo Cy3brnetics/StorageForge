@@ -205,6 +205,7 @@ FRESH_PASSWORD = {
 }
 # No fresh password: plans that only sit in the database, reads over SSH or signed read-only probes, or the sign-in routes themselves.
 NO_FRESH_PASSWORD = {
+    ('POST', '/api/files-index/v1/refresh'),     # SF Files' write-back: a bearer token, no session, so no password to ask for
     ('POST', '/api/routecode'),                  # this session's route key again: it takes the password in its body, not the fresh-password rule
     ('PUT', '/api/desktop/profiles/<name>'),         # a profile sits in the database; the plan step that writes it to a host is run like any other
     ('DELETE', '/api/desktop/profiles/<name>'),

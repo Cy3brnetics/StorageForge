@@ -124,7 +124,10 @@ async function verify(gen, fresh) {
     denied: `✕ Not checked: ${res.why}. Shown as the index has it (${scanned}).`,
     'index-unavailable': `! The index is not answering: shown live from ${state.host}.`,
   }[res.state] || `${res.state}: ${res.why || ''}`;
-  renderStatus(text + (res.hidden ? ` ${res.hidden} hidden by your access rules.` : ''));
+  const wb = res.write_back;
+  const wbText = !wb ? '' : wb.state === 'sent' ? ` The index was corrected (${['added', 'updated', 'removed'].filter(k => wb[k]).map(k => `${wb[k]} ${k}`).join(', ') || 'nothing to change'}${wb.needs_scan ? `; ${wb.needs_scan} wait for a scan` : ''}).`
+    : wb.state === 'off' ? '' : ` ! The index was not corrected: ${wb.why}.`;
+  renderStatus(text + wbText + (res.hidden ? ` ${res.hidden} hidden by your access rules.` : ''));
   say(text);
 }
 

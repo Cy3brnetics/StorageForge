@@ -53,7 +53,7 @@ In the order they came, verbatim, with what each decides.
    No editing of Office formats (docx, xlsx, pptx) and no Collabora or OnlyOffice beside it: an Office file is a file (download,
    hex view, its size and dates). Document editing is Markdown with a live preview, and the other open text document formats in the
    same engine: AsciiDoc, reStructuredText, Org, HTML (as source, preview sandboxed), plain text, and CSV/TSV in a grid. Whether
-   OpenDocument (`.odt`, `.ods`) counts as an "open doc standard" here and gets more than download is open question 9.
+   OpenDocument (`.odt`, `.ods`) counts as an "open doc standard" here and gets more than download was open question 9 (answer 12 (b): download only).
 10. "they get ran thru SF and new file uploads get scanned for viruses before copying to the final host"
    Downloads (from URLs and the FTP client) and new uploads are fetched or received on the StorageForge side, staged there,
    virus-scanned, and only clean files are copied to the target host; anything flagged or unscannable is quarantined and never
@@ -61,6 +61,12 @@ In the order they came, verbatim, with what each decides.
 11. "sf files container"
    (Asked where staging and scanning happen.) In the SF Files container: it stages, runs its own ClamAV (`clamd` and `freshclam`)
    and keeps the quarantine, so uploads and downloads keep working with the main controller down.
+12. "that all sounds good so far"
+   (Given in reply to four proposals, which are decided by it.) (a) A folder verify **does** send its corrections back to
+   StorageForge's index, recorded the way `agentfiles.py` records the agent's disagreements with a scan (this overrules the
+   proposal that phase 1 corrects nothing; section *Writing a verified folder back to the index*). (b) OpenDocument (`.odt`, `.ods`)
+   is download-only, like Office. (c) Editor saves of non-text files are scanned, text saves are not (configurable). (d) Copies and
+   moves between hosts inside the managed network are not scanned; anything entering from outside always is.
 
 ## Goals
 
@@ -262,12 +268,43 @@ and the folder itself gets one of:
 - **Paths are bytes.** Names that are not UTF-8 are compared as bytes and shown with `\xNN` for each invalid byte (section *Paths*).
 - **Symlinks are reported, not followed**: their target is shown, and opening one is a new request checked like any other.
 
-**What a verify does with the index (open question 5).** **Proposal: phase 1 corrects nothing in StorageForge's index.** The view
-is corrected for the person looking; the difference is recorded in SF Files' database (`files_disagreements`: host, folder, counts,
-up to 50 example names, when, who looked), as the controller records the agent's disagreements with a scan (`agentfiles.after_scan`).
-A later phase posts it back to the controller as a **folder hint**: the controller records it as a disagreement and may queue a
-scan of that folder's subtree (`--path`, which deletes only within it, rule 3). Writing a live listing straight into the index from
-SF Files is not proposed: the index's rows come from a scan's walk with its guardrails, and SF Files' read token stays read-only.
+**What a verify does with the index (answer 12 (a), decided; built in phase 1).** The view is corrected for the person looking;
+the difference is recorded in SF Files' own database (`files_disagreements`); and the folder's live listing is **sent back to the
+main controller, which corrects that one folder of its index** (section *Writing a verified folder back to the index* below).
+
+### Writing a verified folder back to the index (security checkpoint)
+
+This is the one way anything outside a scan writes to StorageForge's file index from SF Files, so it is narrow by construction:
+
+- **When:** after a fresh (not reused) verify of a folder whose live listing differs from the index (new, gone or changed).
+  A folder as the index has it sends nothing. A failed or refused write-back never fails the verify; the page says what happened.
+- **What is posted:** `POST /api/files-index/v1/refresh` with `{host, p (the folder, URL-safe base64), complete, at (when it was
+  listed), user ("authelia:<name>", whose check it was), entries: [{n (one name, base64), type, size, mtime, target?}]}`: the whole
+  live listing of that one folder as the host gave it, at most 10 000 entries. `complete` is false when the listing was truncated.
+- **Who may post:** a bearer token issued with **`write_back`**, a separate scope a controller admin grants when making the token
+  (password confirmed, audited); a read-only token gets 403. The folder must lie wholly inside the token's hosts and paths (above
+  them, where only the way down is visible, is refused as not there). The listing must be fresh: `at` within the last ten minutes.
+  Rate-limited to 30 a minute per token and host, beside the read routes' 600 a minute per token.
+- **How the controller applies it** (`filesindex.refresh`): to the host's index rows **of that folder only**, never recursively.
+  Each entry must be one name (no `/`, NUL, `.` or `..`), so nothing outside the requested path can be named; names are stored as a
+  scan stores them (`backslashreplace`). A new file, symlink or folder is added (a folder as its own row: what is inside it waits for
+  a scan); a changed file or symlink has its size, mtime and target updated, its checksum dropped when the size changed; a gone file
+  or symlink is removed **only when the listing was complete**. A gone folder, or an entry that changed between folder and file, is
+  **never** applied (it would leave or delete what is below it): it is recorded as waiting for a scan of that folder. Nothing is
+  applied while a scan of the host runs (409), to a folder the index does not know (409: a scan adds it), or to an entry that is
+  another mount's mount point. The owner uid and gid of existing rows are left as the scan found them.
+- **How it is recorded:** like the agent's claims (`agentfiles.py`), each change and the check itself is a row in
+  `agent_file_events`, with `process` `sf-files`, `user_name` the Authelia person, `at` when the folder was listed, actions
+  `sf-new`, `sf-changed`, `sf-gone`, `sf-type` and `sf-verified` (the folder, with the counts), `indexed` what was done, and
+  `checked` "checked on the host by SF Files". These actions are outside every burst and hand-edit check `agentfiles.py` runs, so a
+  correction is never mistaken for ransomware or drift. No migration is needed. Each write-back that changed something is also one
+  entry in the controller's audit log (the token's name, host, path, person and counts).
+- **What the main UI shows:** the folder's own rows as any index answer (so browse, search and the Files map see the correction at
+  once), and the host's file events list labels these rows **checked by SF Files** (`agentfiles.recent`), with who and when, beside
+  the agent's *reported by agent* and the scan's *measured by scan*. A dedicated filter for them in the file events panel is left
+  for the UI's next pass.
+- **What it does not do:** it never queues a scan (an admin or the schedule does), never trusts SF Files' per-person rules (the
+  token's scope is what the controller checks), and never accepts content, owners or modes.
 
 **Search never verifies.** A search hit is shown as the index has it, with the scan time; opening its folder verifies that folder.
 
@@ -374,7 +411,7 @@ bytes allow. Each entry says how the file is shown, how big it may be, and later
 | Audio, video | the browser's own player | none |
 | Archives | hex | list contents; extract through a confirm (later) |
 | Office (docx, xlsx, pptx) | hex, and download (answer 9) | none (answer 9) |
-| OpenDocument (odt, ods) | hex, and download | open question 9 |
+| OpenDocument (odt, ods) | hex, and download (answer 12 (b)) | none (answer 12 (b)) |
 | Anything else | hex | our hex editor |
 
 **No CDN, nothing from outside, no editor library** (answer 4). Everything the page uses is ours and served from the container.
@@ -498,8 +535,9 @@ A queue of downloads, per person, with progress and history:
 
 **What is scanned.** Everything **entering the managed network from outside**: a download from a URL, a file fetched from an
 outside FTP, FTPS or SFTP server, and a file uploaded from a browser. **Saves from the editors** (an existing file, through the guarded
-write path): proposal, scanned when the content is not text (images, archives, anything the hex editor saved), not for text edits;
-an admin setting can scan every save. **Cross-host copy and move between managed hosts**: proposal, not scanned (the bytes never left
+write path): decided (answer 12 (c)), scanned when the content is not text (images, archives, anything the hex editor saved), not
+for text edits; an admin setting can scan every save. **Cross-host copy and move between managed hosts**: decided (answer 12 (d)),
+not scanned (the bytes never left
 the managed network, and the hosts' own deployed ClamAV covers them), with an admin setting to scan them too.
 
 **Where staging happens: the SF Files container** (answer 11, decided). The `files` container receives or fetches into a
@@ -580,7 +618,7 @@ Its own SQLite database (`/var/lib/storageforge-files/files.db`), migrations cou
 files_settings(key PK, value)                                    -- role mapping, brand, the domain, the index client's settings
 files_hosts(name PK, address, port, user, host_keys_json, kex_mode, via, added_at, added_by, updated_at, updated_by)
 files_rules(position PK, rule_json, updated_at, updated_by)      -- ordered; no row matching means deny
-files_disagreements(id PK, host, path_b64, at, actor, new, gone, changed, examples_json)   -- what a verify found (open question 5)
+files_disagreements(id PK, host, path_b64, at, actor, new, gone, changed, examples_json)   -- what a verify found (also written back)
 files_audit(...)                                                 -- hash-chained, append-only, as edge_audit
 ```
 
@@ -629,19 +667,17 @@ client's servers and the SSRF guard.
 4. **How SF Files authenticates to the controller's index (security checkpoint).** Proposal: a read-only route family with a token
    per SF Files instance, scoped to hosts and path prefixes on the controller, each person filtered by SF Files' rules. Alternative:
    the controller trusts SF Files' identity and applies its own per-user rights.
-5. **Does a verify correct StorageForge's index?** Proposal: not in phase 1 (recorded in SF Files only); later, a folder hint to the
-   controller that records a disagreement and may queue a scan of that subtree. Never a direct write.
+5. ~~**Does a verify correct StorageForge's index?**~~ Decided (answer 12 (a)): yes, that folder only, as designed above.
 6. **An index cache when the controller is down.** Proposal: none in phase 1; if wanted, the last answer per opened folder, 24 h.
 7. **Where thumbnails are made.** Proposal: in the container, from the one file, on first view, cached with a size limit.
    Alternative: on the host by the helper (needs image tools there).
 8. **PSD import.** About 3 to 5 weeks for layers, masks, blend modes and text as raster. Wanted in v1?
-9. **OpenDocument.** Does "other open doc standards" (answer 9) include `.odt`/`.ods`? Proposal: download and hex only, like Office;
-   a text-only preview of `.odt` is about a week.
+9. ~~**OpenDocument.**~~ Decided (answer 12 (b)): download only.
 10. **Tags across moves.** The index has no file identity that survives a move outside SF Files. Proposal: re-attach by name and
     size after the next scan; or tags only follow moves made in SF Files.
 11. **FTP, downloads and scanning.** Decided (answers 10 and 11): downloads, outside transfers and uploads go through the SF Files
-    container, are scanned there by its own ClamAV, and only clean files reach a host. Still to confirm: scanning editor saves of non-text files (proposal: yes, configurable) and not host-to-host copies
-    (proposal: no, configurable); staging limits (20 GiB a file, 10 GiB a person, 100 GiB in all) and quarantine kept 30 days.
+    container, are scanned there by its own ClamAV, and only clean files reach a host; editor saves of non-text files are scanned,
+    text saves not, host-to-host copies not (answer 12 (c), (d)). Still to confirm: staging limits (20 GiB a file, 10 GiB a person, 100 GiB in all) and quarantine kept 30 days.
     And: SFTP and FTPS, plain FTP only where an admin allows; credentials encrypted in SF Files' database; SSRF guard as above;
     5 retries; 3 at once per person, 8 overall.
 12. **One Authelia or one each.** Proposal: SF Files runs its own beside it, as the edge controller does, for now.
@@ -649,4 +685,5 @@ client's servers and the SSRF guard.
     branch from `proxy`, since its address comes through SF Edge and it imports `storageforge_edge`.
 14. **A fresh second factor on destructive operations** (delete, forced overwrite, extract over files). Proposal as in question 3.
 
-Decided and no longer open: editor libraries (answer 4: our own), a terminal (answer 5: never), office documents (answer 9: none).
+Decided and no longer open: editor libraries (answer 4: our own), a terminal (answer 5: never), office documents (answer 9: none),
+where staging happens (answer 11: the SF Files container), index write-back, OpenDocument, and what is scanned (answer 12).
