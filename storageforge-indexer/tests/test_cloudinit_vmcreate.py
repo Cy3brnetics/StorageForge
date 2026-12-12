@@ -134,7 +134,7 @@ class Pin(Base):
 
     def test_a_value_is_checked_again_once_it_is_filled(self):
         """A parameter's kind is only the first check: the filled field is checked as a save checks it, and markers are refused."""
-        for values, why in ((VALUES + '&motd=%40%40SF%3Ab64%3Ax%40%40', 'markers'), (VALUES + '&conf=%2Froot%2F.ssh%2Fauthorized_keys', 'StorageForge keeps that file')):
+        for values, why in ((VALUES + '&motd=%40%40SF%3Ab64%3Ax%40%40', 'markers'), (VALUES + '&conf=%2Froot%2F.ssh%2Fauthorized_keys', 'the controller keeps that file')):
             with self.subTest(why):
                 with self.assertRaisesRegex(ValueError, why):
                     self.saved(vm(cloudinit_values=values))
@@ -209,7 +209,7 @@ class Script(Base):
             with self.subTest(values):
                 body = test_vm.plan(vm(cloudinit=pinned, cloudinit_values=values))
                 items = changes.check(self.conn, changes.normalize(body))['tasks'][0]['items']
-                self.assertIn('crit', [i['level'] for i in items if 'Parameters' in i['text'] or 'StorageForge' in i['text']], items)
+                self.assertIn('crit', [i['level'] for i in items if 'Parameters' in i['text'] or 'the controller keeps' in i['text']], items)
                 with self.assertRaises(ValueError):
                     changes.script(self.conn, body)
 
@@ -256,7 +256,7 @@ class Check(Base):
     def test_a_key_the_vendored_list_does_not_know_is_a_warning(self):
         store.save(self.conn, 'odd', {'extra': 'snapp:\n  commands: []\n'}, 'ann')
         got = self.items(test_vm.task(cloudinit='odd'))
-        self.assertIn(('warn', 'cloud-init would ignore snapp in the user-data of odd v1 (did you mean snap?): a newer cloud-init than the list StorageForge holds may know it'), got)
+        self.assertIn(('warn', 'cloud-init would ignore snapp in the user-data of odd v1 (did you mean snap?): a newer cloud-init than the list the controller holds may know it'), got)
         self.assertNotIn('crit', [lv for lv, _ in got])
 
     def test_a_vault_key_not_in_the_vault_is_a_crit(self):

@@ -403,10 +403,10 @@ def build(conn: Conn, source: str, target: str, *, packages: bool = True, skip: 
             if any(p == '/home' or p.startswith('/home/') for p in paths):
                 if mode == 'test':
                     notes.append(f'home folders: each .ssh/authorized_keys of {tgt["name"]} stays as it is, so whoever set the copy up '
-                                 'can still log in, StorageForge too. Private keys in .ssh are copied with the rest')
+                                 'can still log in, the controller too. Private keys in .ssh are copied with the rest')
                 else:
                     risks.append({'level': 'warn', 'id': 'logins-replaced', 'text': f'home folders: each .ssh/authorized_keys of {src["name"]} replaces the one on '
-                                  f'{tgt["name"]} (kept beside it as authorized_keys.sf-replaced-<date>). The key StorageForge uses for {tgt["name"]} '
+                                  f'{tgt["name"]} (kept beside it as authorized_keys.sf-replaced-<date>). The key the controller uses for {tgt["name"]} '
                                   'must be in the one from the source, or scans and the console lose it'})
     if snapshots and before:
         after = _snapshot_tasks(conn, tgt, 'after', stamp, notes, risks)
@@ -559,7 +559,7 @@ def cutover(conn: Conn, source: str, target: str, actor: str) -> dict:
                 'tasks': [{'type': 'unit-state', 'host': s, 'params': {'unit': u, 'state': 'stopped'}} for u in units]}
         order.append({'kind': 'changes', 'id': _save_named(conn, stop, actor), 'name': stop['name'], 'what': f'stop the services on {s}'})
     elif not systemd:
-        last.append(f'Stop the services on {s} by hand first: it starts them with {src_sv.get("init") or "an init"} StorageForge has no stop step for.')
+        last.append(f'Stop the services on {s} by hand first: it starts them with {src_sv.get("init") or "an init"} the controller has no stop step for.')
     files = _files_plan(conn, s, t)
     if files:
         order.append({'kind': 'moves', 'id': files['id'], 'name': files['name'], 'what': 'copy what changed since, the last delta sync'})

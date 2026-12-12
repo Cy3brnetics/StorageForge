@@ -244,7 +244,7 @@ class Sftp(Driver):
         command-line flag (-F and the like)."""
         bad = [o for o in opts if o.startswith('-') or o.split('=', 1)[0].strip().lower() in REFUSED_OPTS]
         if bad:
-            raise ValueError(f'{", ".join(bad)} cannot be set on an SFTP mount: StorageForge sets its ssh itself (the key exchange the '
+            raise ValueError(f'{", ".join(bad)} cannot be set on an SFTP mount: the controller sets its ssh itself (the key exchange the '
                              'policy allows, the pinned host keys, the key and the port), and an option here would override it')
 
     def normalize(self, s: dict) -> dict:
@@ -277,7 +277,7 @@ class Sftp(Driver):
         if 'root' in users:
             say('crit', 'root cannot be chrooted to a share: name the accounts that use it')
         say('note', f'{", ".join(users) or "the accounts"} are chrooted to {e["name"]} with internal-sftp only: no shell, no forwarding. '
-                    'StorageForge does not make the accounts; each needs one on the server')
+                    'the controller does not make the accounts; each needs one on the server')
         st = e.get('settings') or {}
         if st.get('readonly'):
             say('note', 'read only: clients can list and download, not change anything')
@@ -293,7 +293,7 @@ class Sftp(Driver):
         if not st.get('public_key'):
             say('warn', f'{ch["name"]}:{mt["path"]}: no public key: its account on {srv["name"]} must already accept the key')
         if not srv.get('host_keys'):
-            say('warn', f'StorageForge has no host key pinned for {srv["name"]}: rescan it, or the mount refuses to connect')
+            say('warn', f'The controller has no host key pinned for {srv["name"]}: rescan it, or the mount refuses to connect')
 
     def server_params(self, e, srv, hs):
         st = e.get('settings') or {}

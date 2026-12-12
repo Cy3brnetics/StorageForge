@@ -80,7 +80,8 @@ function sfSetLang(code) {
 /* Translates the markup under `root`. Does nothing in English: the markup is the English text. */
 function sfApplyI18n(root = document) {
   if (sfLang === 'en') return;
-  for (const el of root.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
+  const brand = document.querySelector('meta[name="sf-brand"]')?.content?.trim();     // the operator's name stays after a translated tab title
+  for (const el of root.querySelectorAll('[data-i18n]')) el.textContent = el.tagName === 'TITLE' && brand ? `${t(el.dataset.i18n)} · ${brand}` : t(el.dataset.i18n);
   for (const el of root.querySelectorAll('[data-i18n-attr]')) {
     for (const pair of el.dataset.i18nAttr.split(';')) {
       const [attr, key] = pair.split(':').map((s) => s.trim());

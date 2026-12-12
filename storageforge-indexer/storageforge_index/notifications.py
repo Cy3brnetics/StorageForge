@@ -250,7 +250,7 @@ def _ssh_failed_refusal(conn: Conn, host: str, ip) -> str | None:
         return f'refusing to block {ip}: it is on the controller\'s own interfaces; inspect SSH keys and logs on {host} instead'
     for raw in security.controller_ips(conn, host):
         if _parse_ip(raw) == ip:
-            return f'refusing to block {ip}: it is how StorageForge reaches {host}; inspect SSH keys and logs on {host} instead'
+            return f'refusing to block {ip}: it is how the controller reaches {host}; inspect SSH keys and logs on {host} instead'
     for raw_vip in security.vip_list(conn):
         try:
             net = ipaddress.ip_network(raw_vip, strict=False)
@@ -267,7 +267,7 @@ def _ssh_failed_refusal(conn: Conn, host: str, ip) -> str | None:
             if m.get('host') in (ctrl_name, sfcontroller.NAME):
                 for field in ('address', 'endpoint'):
                     if _parse_ip(m.get(field)) == ip:
-                        return f'refusing to block {ip}: it is a StorageForge controller SFNet address; inspect SSH keys and logs on {host} instead'
+                        return f'refusing to block {ip}: it is an address of the controller on the storage network; inspect SSH keys and logs on {host} instead'
     rep = sfcontroller.report()
     for iface in rep.get('interfaces') or ():
         if not isinstance(iface, dict):

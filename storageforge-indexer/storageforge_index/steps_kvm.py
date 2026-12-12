@@ -699,7 +699,7 @@ def _shell(fn, args):
 
 def _ansible_send(t):
     return {'name': changes.title(t), 'ansible.builtin.fail': {'msg': (
-        'A VM copy is a send: a signed run on both hosts, with a key of its own and no root login between them. A playbook has neither: deploy this plan from StorageForge.')}}
+        'A VM copy is a send: a signed run on both hosts, with a key of its own and no root login between them. A playbook has neither: deploy this plan from the controller.')}}
 
 
 SNAP_ARGS = ('name', 'snapshot', 'action', 'disk_only', 'quiesce')
@@ -803,7 +803,7 @@ def copy_plan(conn, source: str, vm: str, target: str, *, name: str = '', pool: 
     hs = changes.hosts(conn)
     src, dst = find_host(hs, source), find_host(hs, target)
     if not src or not dst:
-        raise ValueError(f'{source if not src else target} is not a host StorageForge knows')
+        raise ValueError(f'{source if not src else target} is not a host the controller knows')
     r, t = inframeasure.reading(conn, src['name']), inframeasure.reading(conn, dst['name'])
     if not r or not t:
         raise ValueError(f'{src["name"] if not r else dst["name"]} has no infrastructure reading: measure it first')

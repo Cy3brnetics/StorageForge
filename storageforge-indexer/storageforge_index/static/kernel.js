@@ -19,6 +19,16 @@ function sfNode(tag, attrs = {}, ...kids) {
   return e;
 }
 let sfSeq = 0;
+
+/* ── the operator's own name (white label) ───────────────────────── */
+/* The server writes the display name an admin gave this install into <meta name="sf-brand"> (branding.py). With none set there is no name
+   anywhere: no placeholder, and the tab title is the page alone. sfDocTitle(site, 'Workloads') gives "site · Workloads · Name". */
+function sfBrandName() {
+  return document.querySelector('meta[name="sf-brand"]')?.content?.trim() || '';
+}
+function sfDocTitle(...parts) {
+  return [...parts, sfBrandName()].filter((p) => p != null && String(p).trim()).join(' · ');
+}
 let sfUserName = '';              // the pages set this when they know who is signed in: it only lets a password manager fill the right account
 
 /* ── latest answer wins (UX-12) ──────────────────────────────────── */
@@ -558,7 +568,7 @@ function confirmHostKey(hk) {
     const host = hk.port && hk.port !== 22 ? `${hk.host} (port ${hk.port})` : hk.host;
     const form = sfNode('form', { method: 'dialog' },
       sfNode('h2', { id: 'hktitle' }, 'Check this host’s SSH key'),
-      sfNode('p', { class: 'muted' }, 'A password is about to go to ', sfNode('b', {}, host), '. StorageForge has not talked to it before, or nobody has checked its key yet. Run this on that machine and compare:'),
+      sfNode('p', { class: 'muted' }, 'A password is about to go to ', sfNode('b', {}, host), '. The controller has not talked to it before, or nobody has checked its key yet. Run this on that machine and compare:'),
       sfNode('pre', {}, 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'),
       sfNode('ul', { class: 'sf-keys' }, hk.keys.map((k) => sfNode('li', {}, sfNode('code', {}, k.fingerprint), k.type ? ` ${k.type}` : ''))),
       sfNode('p', { class: 'muted small' }, 'If the fingerprints differ, something else answered at that address: cancel, and nothing is sent.'),

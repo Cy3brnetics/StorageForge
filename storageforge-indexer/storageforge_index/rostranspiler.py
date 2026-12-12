@@ -1171,7 +1171,7 @@ def compile_text(text: str, target: str, **options) -> dict:
     stmts = parse(text)
     out = emit(stmts, target, **options)
     if vault_refs(stmts):
-        out['notes'] = out['notes'] + ['preshared-key names a vault secret: StorageForge puts the key in only when it applies the change to a device or a host. '
+        out['notes'] = out['notes'] + ['preshared-key names a vault secret: the controller puts the key in only when it applies the change to a device or a host. '
                                        'Pasted elsewhere as it is, the line has no key']
     return out
 

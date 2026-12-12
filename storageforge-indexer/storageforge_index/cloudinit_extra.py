@@ -168,16 +168,16 @@ def load(text: str) -> tuple[dict, list[str]]:
             raise ExtraError(f'extra: {key} is a field of this template ({FIELD_KEYS[key]}): put it there, so the preview and the '
                              'comparison of versions show it')
         if key in LOGIN_KEYS:
-            raise ExtraError(f'extra: {key} would change StorageForge\'s login account, its key, or how cloud-init merges what '
-                             'StorageForge writes: the login comes from each VM step')
+            raise ExtraError(f'extra: {key} would change the controller\'s login account, its key, or how cloud-init merges what '
+                             'the controller writes: the login comes from each VM step')
         if key in CALL_KEYS:
-            raise ExtraError(f'extra: {key} makes the VM call an address at first boot. What StorageForge makes keeps working with the '
+            raise ExtraError(f'extra: {key} makes the VM call an address at first boot. What the controller makes keeps working with the '
                              'controller gone, and nothing on a host calls back to it')
         if key in SECRET_TOP:
             raise ExtraError(f'extra: {key} carries a token in the template\'s text, where everyone who reads the template sees it')
         if key in SOURCE_KEYS:
             raise ExtraError(f'extra: {key} changes where cloud-init reads its configuration from, or which of its modules run: '
-                             'StorageForge keeps that')
+                             'the controller keeps that')
         if key in PULL_KEYS:
             raise ExtraError(f'extra: {key} makes the VM pull its configuration from another server, so it depends on that server: '
                              'use the template\'s commands and files, or a plan step after the VM is made')

@@ -159,6 +159,20 @@ Anything that runs a command on a host from the web UI (key install, scan access
 
 **Preferences**, in the user menu, the header and the palette, sets the theme (system, light or dark), the density (comfortable or compact) and reduced motion. They are kept in this browser for your account only, and nothing is sent to the server. The planner's own theme button still overrides the theme on that page.
 
+## Your own name and logo
+
+The web UI is white label: once installed it shows no product name. Give it the name of your lab or company, and a logo and a browser tab icon if you like, and every page shows those instead.
+
+- **Where**: **Preferences → Name and logo**, for an account whose role has `settings.manage` (admins have it). The name is at most 64 characters. The logo and the tab icon are SVG or PNG files, at most 256 KiB and 64 KiB; a PNG may be at most 4096 pixels on a side.
+- **At first setup**: `storageforge-index site init --name home --display-name "Acme Lab" --logo logo.svg --favicon icon.png`. All three are optional.
+- **Where it shows**: the browser tab title (*Workloads · Acme Lab*), the top of the sidebar, the sign-in and account pages, and the title of each alert sent to ntfy, Gotify, a webhook, PagerDuty or SMS (*Disk failing · Acme Lab*; an SMS without a sender number of its own is sent from the name).
+- **With no name**: there is no placeholder. The brand slot is left out, the page links move up into its place, and a tab title is the page's name alone. With no logo there is no image, and the tab icon is a plain grey square.
+- **Who can see it**: the name and the two image URLs are public, since the sign-in page shows them (`GET /api/branding`). Nothing else about the install is.
+- **Safe images**: an SVG is read and written out again with only shapes, paints and gradients: scripts, styles, event handlers, links out of the file and embedded documents are dropped, and a file with a DOCTYPE or entities is refused. Both images are served with a Content-Security-Policy that runs and loads nothing, so even a logo opened on its own is inert.
+- **Clearing it**: empty the name, or tick **Remove it** under the logo or icon, and save. Changes are in the audit log as `settings.branding`.
+
+The About dialog (Preferences → About this app, or the palette) shows the version, the Apache licence and the third-party licences in the app itself, without the product name. Commands, program and account names on hosts (`storageforge-index`, `storageforge-agentctl`, `storageforge-deploy`), paths, environment variables and these docs keep the name.
+
 ## First run
 
 On an install with no hosts yet, the main page shows a checklist: enrol a host, run the first scan, set up a backup alert. Each item opens the panel that does it and says *Done* or *To do*. It goes away when you dismiss it (remembered for your account) or when every item is done.

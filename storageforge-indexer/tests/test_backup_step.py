@@ -109,7 +109,7 @@ class Normalize(unittest.TestCase):
     def test_refusals(self):
         self.refused(step('borg', 'backend'), backuptools.BORG_BACKEND)
         self.refused(step('kopia', 'host', append_only=True), 'Kopia cannot keep an append-only repository')
-        self.refused(step(append_only=True), 'append-only needs a repository on another StorageForge host')
+        self.refused(step(append_only=True), 'append-only needs a repository on another managed host')
         self.refused(step(tool='duplicati'), 'tool must be one of restic, borg, kopia')
         self.refused(step(kind='nfs'), 'repository kind must be one of')
         self.refused({**step(), 'dst': {'host': 'nas01', 'path': '/srv/photos/repo'}}, 'cannot be the folder backed up or inside it')
@@ -245,7 +245,7 @@ class Check(unittest.TestCase):
 
     def test_a_key_released_at_each_run(self):
         self.has('warn', 'Released at each run: the repository key never stays on nas01', step(key_mode='run'))
-        self.assertIn('backups stop while StorageForge is down or its vault is locked', self.has('warn', 'Released at each run', step(key_mode='run'))['text'])
+        self.assertIn('backups stop while the controller is down or its vault is locked', self.has('warn', 'Released at each run', step(key_mode='run'))['text'])
         self.assertFalse([t for t in self.lines(step()) if 'Released at each run' in t])
         self.secret('RESTIC-PHOTOS', {'steps': [], 'hosts': [], 'platforms': [], 'sensitive': True})
         self.has('crit', 'a sensitive secret needs a person\'s step-up at each release, and a scheduled run has nobody to give it', step(key_mode='run'))
@@ -332,7 +332,7 @@ class Api(unittest.TestCase):
         form = self.client.get('/api/moves').get_json()['backup']
         self.assertEqual(form['backends']['borg'], [])
         self.assertEqual(form['credentials']['restic:s3'], ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'])
-        self.assertIn('backups stop while StorageForge is down', form['run_warning'])
+        self.assertIn('backups stop while the controller is down', form['run_warning'])
         r = self.client.post('/api/moves', json=plan(step('borg', 'backend'), name='other'))
         self.assertEqual(r.status_code, 400)
         self.assertIn('Borg reaches a folder or another host over SSH only', r.get_json()['error'])

@@ -104,7 +104,7 @@ def findings(facts: dict, now: float | None = None) -> list[dict]:
     out = []
     say = lambda level, text: out.append({'level': level, 'text': text})   # noqa: E731
     if 'bash' in facts and not facts['bash']:
-        say('crit', 'no bash: every StorageForge script needs it. Install bash, then rescan')
+        say('crit', 'no bash: every script the controller runs needs it. Install bash, then rescan')
     if 'sudo' in facts and not facts['sudo']:
         say('crit', 'no sudo: deploys run through it. Install sudo, then rescan')
     if facts.get('init') and facts['init'] != 'systemd':
@@ -120,7 +120,7 @@ def findings(facts: dict, now: float | None = None) -> list[dict]:
         say('warn', "Proxmox's paid repository is on: without a subscription apt-get update fails with a 401, so deploys can't install "
                     'packages. Turn it off and turn on the no-subscription repository under Node > Updates > Repositories')
     if facts.get('pm') == 'none':
-        say('warn', 'no package manager StorageForge knows (apt, dnf, yum, zypper, pacman): install what a deploy needs by hand')
+        say('warn', 'no package manager the controller knows (apt, dnf, yum, zypper, pacman): install what a deploy needs by hand')
     if facts.get('clock') and _number(facts['clock']) is None:
         say('warn', f'its clock could not be read (the probe said {str(facts["clock"])[:40]!r}): signed requests are refused when it is 300 s off')
     elif facts.get('clock'):

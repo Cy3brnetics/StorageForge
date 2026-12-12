@@ -98,7 +98,7 @@ class BrowserMoves(unittest.TestCase):
         # the key released at each run: the warning in full
         page.check('.bkstep input[type=radio][value="run"]')
         page.wait_for_selector('.bkrun.st-running')
-        self.assertIn('backups stop while StorageForge is down or its vault is locked', page.inner_text('.bkrun'))
+        self.assertIn('backups stop while the controller is down or its vault is locked', page.inner_text('.bkrun'))
         self.assertIn('the repository key never stays on nas01', page.inner_text('.bkrun'))
         self.assertIn('a five-field cron expression such as 30 2 * * *', page.inner_text('.bkrunwhen'))      # BK-09: what its schedule may be
         page.check('.bkstep input[type=radio][value="file"]')
@@ -137,8 +137,8 @@ class BrowserMoves(unittest.TestCase):
         page.click('#deploy-subnav button[data-sub="jobs"]')
         row = page.locator('.dpjob:has-text("p9-s1"), .dpjob:has-text("/srv/photos")').first
         row.wait_for(state='visible')
-        self.assertIn('runs only while StorageForge is up', row.inner_text())
-        self.assertIn('backups stop while StorageForge is down or its vault is locked', row.inner_text())
+        self.assertIn('runs only while the controller is up', row.inner_text())
+        self.assertIn('backups stop while the controller is down or its vault is locked', row.inner_text())
         self.assertEqual(self.errors, [])
 
     def test_a_backup_jobs_snapshots_browse_and_check_on_the_jobs_page(self):

@@ -35,7 +35,7 @@ NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}')
 ADDRESS_RE = re.compile(r'[A-Za-z0-9.:_\[\]-]{1,255}')
 ADOPT_RE = re.compile(r'storageforge-agent-adopt ([0-9a-f]{32}) ssh-ed25519 ([A-Za-z0-9+/]{68})')
 FEATURES = ('change plans', 'deploys', 'Moves', 'sends', 'clone', 'holds', 'quarantine')
-WHY = ('{host} is monitoring only: StorageForge reaches it through storageforge-agentctl alone, which runs the agent and nothing else, '
+WHY = ('{host} is monitoring only: the controller reaches it through storageforge-agentctl alone, which runs the agent and nothing else, '
        'so {what} cannot be done there. Set up SSH access to the host to have it')
 
 
@@ -121,7 +121,7 @@ def register(conn, name: str, address: str, port: int, arch: str, actor: str, os
         raise MonitoringError(NO_WINDOWS)
     with conn.tx():
         if conn.scalar('SELECT count(*) FROM hosts WHERE lower(hostname) = lower(:h) OR ssh_host = :a', {'h': name, 'a': address}):
-            raise MonitoringError(f'{name} or {address} is a host StorageForge has already: switch the agent on for it instead')
+            raise MonitoringError(f'{name} or {address} is a host the controller has already: switch the agent on for it instead')
         if conn.scalar('SELECT count(*) FROM network_devices WHERE name = :n', {'n': name}):
             raise MonitoringError(f'{name} is a network device: routers, firewalls, switches and appliances stay agentless')
         import json
@@ -196,7 +196,7 @@ def _pin(conn, address: str, port: int, key_b64: str, actor: str) -> str:
     kh = known_hosts_path()
     pinned = known_host_keys(address, port, str(kh))
     if pinned and fp not in pinned:
-        raise MonitoringError(f'StorageForge holds another host key for {address}: {", ".join(pinned)}. If the host was reinstalled, '
+        raise MonitoringError(f'The controller holds another host key for {address}: {", ".join(pinned)}. If the host was reinstalled, '
                               'forget the old key first (storageforge-index hosts rekey)')
     if not pinned:
         with kh.open('a') as f:

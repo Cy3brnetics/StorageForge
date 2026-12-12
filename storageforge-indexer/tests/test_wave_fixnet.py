@@ -271,7 +271,7 @@ class PskProof(pqnet.PskStepBase):
         self.assertFalse(pairs[('ctl', 'pi')]['pending'])
         self.assertTrue(pairs[('nas', 'pi')]['pending'])
         _, _, title, _, _ = pqnet.sfnetwork.problems(self.conn)['sfnet-psk']
-        self.assertIn('1 pair(s) on the StorageForge network without a preshared key', title)
+        self.assertIn('1 pair(s) on the storage network without a preshared key', title)
         self.assertIn('2 not yet confirmed', title)
         row = next(r for r in cryptoinventory.rows(cryptoinventory.inventory(self.conn)) if r['id'] == 'sfnet-pair:ctl|pi')
         self.assertEqual(row['mechanism'], 'X25519 alone')

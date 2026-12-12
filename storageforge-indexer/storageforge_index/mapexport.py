@@ -146,7 +146,7 @@ def drawio(graph: dict) -> str:
         if e['src'] in ids and e['dst'] in ids:
             dash = 'dashed=1;' if (e.get('props') or {}).get('confidence') in ('inferred', 'manual') else ''
             cells.append(f'<mxCell id="e{i}" value="{_xml(e["rel"])}" style="endArrow=block;{dash}" edge="1" parent="1" source="{ids[e["src"]]}" target="{ids[e["dst"]]}"><mxGeometry relative="1" as="geometry"/></mxCell>')
-    return '<mxfile><diagram name="StorageForge"><mxGraphModel><root>' + ''.join(cells) + '</root></mxGraphModel></diagram></mxfile>\n'
+    return '<mxfile><diagram name="Fleet map"><mxGraphModel><root>' + ''.join(cells) + '</root></mxGraphModel></diagram></mxfile>\n'
 
 
 def canvas(graph: dict) -> str:
@@ -203,7 +203,7 @@ def grafana(graph: dict) -> str:
     edges = [{'id': f'e{i}', 'source': e['src'], 'target': e['dst'], 'mainStat': e['rel']} for i, e in enumerate(graph['edges'])]
     dash = {
         'schemaVersion': 39,
-        'title': 'StorageForge Fleet Map',
+        'title': 'Fleet Map',
         'tags': ['storageforge', 'infrastructure'],
         'panels': [
             {'id': 1, 'type': 'nodeGraph', 'title': 'Fleet Topology', 'gridPos': {'h': 16, 'w': 24, 'x': 0, 'y': 0},

@@ -1211,7 +1211,7 @@ $('#export').addEventListener('click', async () => {
     const blob = await res.blob();
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `storageforge-${S.host || 'network'}.canvas`;
+    a.download = `${S.host || 'network'}.canvas`;
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   } catch (err) { alertPanel(err.message); }
@@ -1269,7 +1269,7 @@ const takeLink = routeTake;
 
 function showSite(name) {   // on every page, so nobody acts on the wrong client
   if (!name) return;
-  document.title = `${name} · StorageForge`;
+  document.title = sfDocTitle(name, 'Topology');
   const b = $('#sitename'); b.textContent = name; b.hidden = false;
 }
 

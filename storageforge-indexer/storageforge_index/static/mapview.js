@@ -539,7 +539,7 @@ function mapDetail() {
     for (const e of links) rows.push(text('p', `${e.rel}: ${((e.props || {}).evidence || {}).source || 'from the scan'}`, 'small'));
   }
   if (n.confidence === 'manual') rows.push(el('div', { class: 'row wrap' }, text('p', 'Placed by hand. A scan will never confirm or change this.', 'muted small'), can('map.edit') ? button('Remove', async () => { await api(`/api/map/manual/${n.props.manual_id}`, { method: 'DELETE' }); loadMap(); }, 'btn small') : ''));
-  if (n.props.placeholder) rows.push(el('div', { class: 'stack' }, text('p', `Not managed by StorageForge. Seen as ${n.props.seen_as || 'a neighbour'}${n.props.vendor ? `, made by ${n.props.vendor}` : ''}.`, 'muted small'),
+  if (n.props.placeholder) rows.push(el('div', { class: 'stack' }, text('p', `Not managed by this server. Seen as ${n.props.seen_as || 'a neighbour'}${n.props.vendor ? `, made by ${n.props.vendor}` : ''}.`, 'muted small'),
     can('keys.manage') ? button('Promote to host', async () => { const r = await (await postJSON(`/api/map/placeholders/${encodeURIComponent(n.id)}/promote`, {})).json(); box.append(text('p', r.message, 'st-ok small')); }, 'btn small') : ''));
   const notes = MP.notes.filter((x) => x.target === n.id);
   for (const x of notes) rows.push(el('div', { class: 'row wrap small' }, text('span', `Note: ${x.text}`), can('map.edit') ? button('Remove', async () => { await api(`/api/map/annotations/${x.id}`, { method: 'DELETE' }); loadMap(); }, 'btn small') : ''));
@@ -680,7 +680,7 @@ function mapSaveSvg() {
   const box = svg.getBBox();
   copy.setAttribute('viewBox', `${box.x - 10} ${box.y - 10} ${box.width + 20} ${box.height + 20}`);
   const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(copy)], { type: 'image/svg+xml' }));
-  const a = el('a', { href: url, download: 'storageforge-map.svg' });
+  const a = el('a', { href: url, download: 'network-map.svg' });
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -719,7 +719,7 @@ function mapSavePng() {
   img.onload = () => {
     const c = el('canvas', {}); c.width = (box.width + 20) * scale; c.height = (box.height + 20) * scale;
     const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.scale(scale, scale); x.drawImage(img, 0, 0);
-    c.toBlob((b) => { const a = el('a', { href: URL.createObjectURL(b), download: 'storageforge-map.png' }); a.click(); });
+    c.toBlob((b) => { const a = el('a', { href: URL.createObjectURL(b), download: 'network-map.png' }); a.click(); });
   };
   img.onerror = () => { $('#mpdetail').prepend(text('p', 'This browser would not draw the map as an image. The SVG export has the same picture.', 'st-failed small')); };
   // a data: address, because the page's CSP allows those for images, and not blob:
@@ -864,7 +864,7 @@ function mapManualPanel() {
   const box = $('#mpmanual');
   if (!box || !can('map.edit')) return;
   const kind = el('select', { 'aria-label': 'Kind' }, ...['Switch', 'Router', 'Modem', 'AccessPoint', 'Firewall', 'IoT', 'Server', 'Other'].map((k) => new Option(k, k))), label = el('input', { type: 'text', placeholder: 'Label', 'aria-label': 'Label' }), to = el('input', { type: 'text', placeholder: 'Links to: host:nas-01', 'aria-label': 'Links to' }), url = el('input', { type: 'text', placeholder: 'https://… (optional)', 'aria-label': 'Link' }), out = el('div', {});
-  box.append(text('h4', 'Place something by hand'), text('p', 'Gear StorageForge has no access to. It stays marked as placed by hand.', 'muted small'), el('div', { class: 'mpform' }, kind, label, url, to, button('Place it', async () => {
+  box.append(text('h4', 'Place something by hand'), text('p', 'Gear this server has no access to. It stays marked as placed by hand.', 'muted small'), el('div', { class: 'mpform' }, kind, label, url, to, button('Place it', async () => {
     try { await postJSON('/api/map/manual', { kind: kind.value, label: label.value.trim(), url: url.value.trim(), links: to.value.trim() ? [{ to: to.value.trim() }] : [] }); label.value = ''; loadMap(); } catch (err) { out.replaceChildren(text('p', err.body?.error || err.message, 'st-failed small')); }
   }, 'btn small')), out);
 }

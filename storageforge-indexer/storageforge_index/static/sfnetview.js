@@ -12,7 +12,7 @@ const SFN_STEP = {
   'make the key': 'the next plan makes a second key on the host', 'tell the peers': 'the next plan tells its peers the new key', switch: 'the next plan switches it to the new key',
   'key refused': 'the key the host made is one another member has: take the rotation back',
 };
-const SFN_LINK_NAME = 'StorageForge controller';
+const SFN_LINK_NAME = 'The controller';
 const SFN = { tab: 'network' };          // the network, its access rules or its traffic (sfnetrulesview.js)
 
 function sfnErr(err) { return (err.body && err.body.error) || err.message; }
@@ -72,13 +72,13 @@ function sfnMemberRow(d, m, may) {
       }));
     }
     acts.push(sfnAct('Remove', `Take ${m.host} off the network`, async () => {
-      const yes = await confirmDialog({ title: `Remove ${m.host} from the StorageForge network`, confirm: 'Remove', danger: true,
+      const yes = await confirmDialog({ title: `Remove ${m.host} from the storage network`, confirm: 'Remove', danger: true,
         body: 'The next plan takes its key off every other member and removes its interface and its key. Its address is not given to another host.' });
       if (!yes) return false;
         await postJSON('/api/sfnet/members/remove', { host: m.host });
     }));
   }
-  const name = sfNode('span', { 'data-member': m.host }, m.host, m.is_controller && !m.link ? sfNode('span', { class: 'muted' }, ' (the controller runs here)') : null,
+  const name = sfNode('span', { 'data-member': m.host }, m.link ? SFN_LINK_NAME : m.host, m.is_controller && !m.link ? sfNode('span', { class: 'muted' }, ' (the controller runs here)') : null,
     m.hub ? sfNode('span', { class: 'muted' }, ' · hub') : null);
   return [name, m.address, state, m.public_key ? sfNode('code', { title: m.public_key }, `${m.public_key.slice(0, 12)}…`) : sfNode('span', { class: 'muted' }, 'not made yet'),
     sfNode('span', { class: 'stack' }, peers, rot), m.endpoint || sfNode('span', { class: 'muted' }, 'calls the others'), sfNode('span', { class: 'row wrap' }, acts)];
@@ -101,7 +101,7 @@ function sfnController(d, may) {
     say('The controller is not on the network. As a member, its scans, deploys and consoles reach the other members over it.');
   } else {
     say('The controller is not on the network, and this server was not started with a link for it. With Docker, start the stack with docker-compose.sfnet.yml as well. '
-      + 'Where StorageForge runs on a host it also scans, add that host as a member and say here that the controller runs on it.');
+      + 'Where the controller runs on a host it also scans, add that host as a member and say here that the controller runs on it.');
   }
   if (!may) return box;
   const row = sfNode('div', { class: 'row wrap' });
@@ -120,7 +120,7 @@ function sfnController(d, may) {
   const hosts = d.members.filter((m) => !m.link && m.state !== 'revoked');
   if (!mine && hosts.length) {
     const pick = sfNode('select', { id: 'sfn-on', 'aria-label': 'The member the controller runs on' }, hosts.map((m) => sfNode('option', { value: m.host }, m.host)));
-    row.append(pick, sfnAct('The controller runs on this member', 'StorageForge runs on that host, with no container, and uses its interface', () => postJSON('/api/sfnet/controller', { on: pick.value })));
+    row.append(pick, sfnAct('The controller runs on this member', 'The controller runs on that host, with no container, and uses its interface', () => postJSON('/api/sfnet/controller', { on: pick.value })));
   }
   if (row.childNodes.length) box.append(row);
   return box;
@@ -234,10 +234,10 @@ async function sfnView(content) {
     getJSON('/api/sfnet/directory').catch(() => null),
   ]);
   const may = can('security.manage');
-  const intro = sfNode('p', { class: 'muted' }, 'A WireGuard network of StorageForge\'s own between the hosts you choose, so that what passes between them and the controller is encrypted even on the LAN. '
+  const intro = sfNode('p', { class: 'muted' }, 'A WireGuard network of the controller\'s own between the hosts you choose, so that what passes between them and the controller is encrypted even on the LAN. '
     + 'It needs no outside service. Each host makes its own key pair, and the private key never leaves it.');
   if (!d.network) {
-    const kids = [intro, sfNode('p', { id: 'sfn-none' }, 'There is no StorageForge network yet.')];
+    const kids = [intro, sfNode('p', { id: 'sfn-none' }, 'There is no storage network yet.')];
     if (may) {
       const topo = sfNode('select', { id: 'sfn-topology' }, sfNode('option', { value: 'mesh' }, 'Mesh: every member talks to every other'), sfNode('option', { value: 'hub' }, 'Hub: members meet at the hubs'));
       const range = sfNode('input', { id: 'sfn-range', type: 'text', placeholder: 'picked for you', maxlength: 18, autocomplete: 'off', spellcheck: false });

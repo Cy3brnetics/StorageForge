@@ -86,7 +86,7 @@ def _check(conn, c, h, p, say):
     if p.get('state') == 'absent':
         say('note', f'removes {path}')
         return
-    say('note', f'the secret reaches {h["name"]} on the runner stdin when this plan is applied from StorageForge, and is copied to {path}; '
+    say('note', f'the secret reaches {h["name"]} on the runner stdin when this plan is applied from the controller, and is copied to {path}; '
                 'the report has no value to compare with. A policy on the secret that names steps must name secret-file')
 
 
@@ -110,6 +110,6 @@ changes.register('secret-file', {'group': 'Software', 'label': 'Write a vault se
     F('prepare', 'bool', 'Make its folder, and wait for an owner account that a later Toolbox install makes'),
     F('state', 'choice', 'Write or remove', options=['present', 'absent'], default='present')],
     'help': 'Copies a secret from the vault into a file a service reads, with the owner and mode given. The secret comes with the plan '
-            'when it is applied from StorageForge, on the signed runner stdin, and is in no plan, script or log.'},
+            'when it is applied from the controller, on the signed runner stdin, and is in no plan, script or log.'},
     ARGS, _title, _check, _ansible)
 changes.EXTRA_BASH.append(BASH)

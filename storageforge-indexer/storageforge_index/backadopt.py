@@ -122,17 +122,17 @@ def _fit(found: dict) -> list[dict]:
     out = []
     if found.get('via') not in OPENS:
         if found.get('via') == 'systemd' or any(e.get('unit') for e in found.get('schedule') or []):
-            out.append({'level': 'note', 'text': 'started by a unit that holds its repository password where StorageForge only sees it hidden: '
+            out.append({'level': 'note', 'text': 'started by a unit that holds its repository password where the controller only sees it hidden: '
                                                  'it can be run, paused and resumed, but its snapshots are not listed here. Take it over to have them'})
         else:
-            out.append({'level': 'note', 'text': 'started by a cron line that holds its repository password where StorageForge only sees it hidden: '
+            out.append({'level': 'note', 'text': 'started by a cron line that holds its repository password where the controller only sees it hidden: '
                                                  'it can be paused and resumed; run it on the host or take it over. Its snapshots are not listed here'})
     elif not _opens(found):
         if found.get('via') == 'kopia':
-            out.append({'level': 'note', 'text': 'Kopia keeps no password beside this connection file, so StorageForge cannot open the repository: '
+            out.append({'level': 'note', 'text': 'Kopia keeps no password beside this connection file, so the controller cannot open the repository: '
                                                  'its snapshots are not listed here'})
         else:
-            out.append({'level': 'note', 'text': f'{found.get("via") or "this backup"} has no readable repository in its configuration, so StorageForge cannot open it: '
+            out.append({'level': 'note', 'text': f'{found.get("via") or "this backup"} has no readable repository in its configuration, so the controller cannot open it: '
                                                  'its snapshots are not listed here'})
     hidden = _hidden(found)
     if hidden:
@@ -370,7 +370,7 @@ def _tool(spec: dict) -> tuple[str, str]:
     """(the guard, the command) that reaches the repository through the host's own config."""
     q, via = shlex.quote, spec.get('via')
     if via not in OPENS or not spec.get('config'):
-        raise ValueError('nothing on the host that StorageForge can use opens its repository: it is run by hand with a password StorageForge '
+        raise ValueError('nothing on the host that the controller can use opens its repository: it is run by hand with a password the controller '
                          'only saw hidden. Take it over to have its snapshots')
     path = _safe_path(spec['config'], 'config')
     conf = q(path)
@@ -379,7 +379,7 @@ def _tool(spec: dict) -> tuple[str, str]:
         return guard, f'borgmatic --config {conf}'
     if via == 'resticprofile':
         return guard, f'resticprofile --config {conf} --name {q(_profile(spec))}'
-    nokey = q(f'Kopia keeps no password beside {path}: StorageForge cannot open its repository')
+    nokey = q(f'Kopia keeps no password beside {path}: the controller cannot open its repository')
     return guard + f'[[ -e {conf}.kopia-password ]] || die {nokey}\n', f'kopia --config-file {conf}'
 
 
@@ -388,8 +388,8 @@ def _opened(spec: dict) -> tuple[str, str]:
     out = _tool(spec)
     if not spec.get('opens'):
         if spec.get('via') == 'kopia':
-            raise ValueError('Kopia keeps no password beside this connection file, so StorageForge cannot open its repository')
-        raise ValueError(f'{spec.get("via") or "this backup"} has no readable repository in its configuration, so StorageForge cannot open it')
+            raise ValueError('Kopia keeps no password beside this connection file, so the controller cannot open its repository')
+        raise ValueError(f'{spec.get("via") or "this backup"} has no readable repository in its configuration, so the controller cannot open it')
     return out
 
 
@@ -399,7 +399,7 @@ def _borg_repo(spec: dict) -> str:
     if len(repos) < 2:
         return ''
     if '<hidden>' in repos[0] or repos[0].startswith('-') or '\n' in repos[0]:
-        raise ValueError('its first repository holds a password StorageForge only saw hidden: take it over to open it')
+        raise ValueError('its first repository holds a password the controller only saw hidden: take it over to open it')
     return ' --repository ' + shlex.quote(repos[0])
 
 
@@ -507,7 +507,7 @@ def script(j: dict, verb: str) -> str:
             unit = units[0]['unit'] + '.service'
             return f'systemctl start --no-block {q(unit)} && echo {q("started " + unit)}\n'
         if spec.get('via') not in OPENS:
-            raise ValueError('it is started by a cron line StorageForge only saw with its secrets hidden: run it on the host, or take it over')
+            raise ValueError('it is started by a cron line the controller only saw with its secrets hidden: run it on the host, or take it over')
         guard, cmd = _opened(spec) if spec['via'] == 'kopia' else _tool(spec)
         what = {'borgmatic': 'create', 'resticprofile': 'backup', 'kopia': 'snapshot create --all'}[spec['via']]
         return (HEAD + guard + f'systemd-run --no-block --collect --unit="sf-import-{jid}-$(date +%s)" -p Nice=10 -p IOSchedulingClass=idle '
@@ -596,7 +596,7 @@ def original_of(spec: dict, snapshot: str, rel: str) -> str:
         return _safe_path('/' + rel)
     folder = (spec.get('seen') or {}).get(snapshot)
     if not folder:
-        raise ValueError('list its snapshots first, so StorageForge knows which folder this snapshot saved')
+        raise ValueError('list its snapshots first, so the controller knows which folder this snapshot saved')
     return _safe_path(folder.rstrip('/') + '/' + rel)
 
 
@@ -701,7 +701,7 @@ def retention(db, conn: Conn, jid: str, keep: dict, actor: str) -> dict:
         raise ValueError('only an imported backup\'s retention changes here: a deployed job\'s is set in its plan')
     spec = j['spec']
     if spec.get('via') not in OPENS or not spec.get('config'):
-        raise ValueError('its retention is in its command line, which StorageForge does not edit: take it over to change it')
+        raise ValueError('its retention is in its command line, which the controller does not edit: take it over to change it')
     if not keep or not isinstance(keep, dict):
         raise ValueError('say how many to keep for which level')
     kopia = spec['via'] == 'kopia'

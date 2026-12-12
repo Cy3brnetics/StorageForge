@@ -259,13 +259,13 @@ def _check(conn, c, h, p, say):
     if p.get('crypt'):
         if not p.get('crypt_secret'):
             say('crit', 'encryption needs a second vault secret with its passwords: password = …, and password2 = … for the salt')
-        say('warn', 'the files are encrypted with the crypt secret: without it nobody can read them again, StorageForge included. '
+        say('warn', 'the files are encrypted with the crypt secret: without it nobody can read them again, the controller included. '
                     'Keep a copy of that secret offline, beside the vault backups')
         if p.get('filename_encryption') == 'off':
             say('note', 'file and folder names stay readable in the remote: only contents are encrypted')
     if (p.get('cache') or 'writes') == 'off':
         say('note', 'no VFS cache: many programs that write files (office documents, databases) fail on a mount without it')
-    say('note', f'the secrets reach {h["name"]} on the runner stdin when this plan is applied from StorageForge, into a root-only '
+    say('note', f'the secrets reach {h["name"]} on the runner stdin when this plan is applied from the controller, into a root-only '
                 f'/etc/storageforge/rclone/{p.get("name")}.conf. A policy on a secret that names steps must name rclone-mount')
 
 

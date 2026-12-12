@@ -860,7 +860,7 @@ class StartWarning(Db):
         self.use(OPENSSH_80, 'OpenSSH_8.0p1')
         said = self.serve_says()
         self.assertEqual(said.count("warning: this controller's OpenSSH offers no post-quantum key exchange"), 1, said)
-        self.assertIn('refuses every SSH connection, to every host: StorageForge needs OpenSSH 9.0 or later', said)
+        self.assertIn('refuses every SSH connection, to every host: the controller needs OpenSSH 9.0 or later', said)
         pqpolicy.set_policy_mode(self.conn, 'prefer', 'gabe')
         self.assertNotIn('post-quantum', self.serve_says())
         self.assertIsNone(pqpolicy.start_warning(self.conn))

@@ -70,7 +70,7 @@ def drift(captured: dict, now: dict) -> list[dict]:
 
 # ── the definitions ─────────────────────────────────────────────────
 def _head(w: dict, comment: str) -> str:
-    return (f'{comment} Captured by StorageForge from {w["host"]} on {dt.date.today().isoformat()}: {w["runtime"]} {w["name"]}.\n'
+    return (f'{comment} Captured from {w["host"]} on {dt.date.today().isoformat()}: {w["runtime"]} {w["name"]}.\n'
             f'{comment} A scan never reads environment values, so none are here: give them with an env file of your own.\n')
 
 
@@ -123,7 +123,7 @@ def compose(w: dict) -> str:
 
 def quadlet(w: dict) -> str:
     sec = w.get('security') or {}
-    lines = [f'[Unit]', f'Description={w["name"]}, captured by StorageForge', '', '[Container]', f'Image={w.get("image") or ""}', f'ContainerName={w["name"]}']
+    lines = [f'[Unit]', f'Description={w["name"]}, captured from its host', '', '[Container]', f'Image={w.get("image") or ""}', f'ContainerName={w["name"]}']
     for p in w.get('ports') or []:
         bind = p.get('host_ip') or '0.0.0.0'
         lines.append(f'PublishPort={"" if bind in ("0.0.0.0", "::") else bind + ":"}{p["host_port"]}:{p["port"]}{"" if (p.get("proto") or "tcp") == "tcp" else "/" + p["proto"]}')
@@ -189,7 +189,7 @@ def libvirt(w: dict) -> str:
         tpm = ET.SubElement(dev, 'tpm', model='tpm-crb')
         ET.SubElement(tpm, 'backend', type='emulator', version='2.0')
     ET.indent(d)
-    head = f'Captured by StorageForge from {w["host"]} on {dt.date.today().isoformat()}: libvirt {w["name"]}. The fields the reading keeps, not every device.'
+    head = f'Captured from {w["host"]} on {dt.date.today().isoformat()}: libvirt {w["name"]}. The fields the reading keeps, not every device.'
     return f'<!-- {head.replace("--", "- -")} -->\n' + ET.tostring(d, encoding='unicode') + '\n'
 
 

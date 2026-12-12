@@ -201,7 +201,7 @@ def _ssh_path(fleet_before: reach.Fleet, fleet_after: reach.Fleet, conn: Conn, h
         before = _ssh_verdict(fleet_before.hosts[host], ctrl, h, port)
         after = _ssh_verdict(facts, ctrl, h, port)
         if before['verdict'] != 'drop' and after['verdict'] == 'drop':
-            out.append({'level': 'crit', 'text': f'this cuts SSH from {ctrl} to {host}, which is how StorageForge reaches it: {after["rule"]}', 'host': host, 'blocks_ssh': True})
+            out.append({'level': 'crit', 'text': f'this cuts SSH from {ctrl} to {host}, which is how the controller reaches it: {after["rule"]}', 'host': host, 'blocks_ssh': True})
     return out
 
 
@@ -217,7 +217,7 @@ def _ssh_iface(tasks: list[dict], facts: dict, host: str, h: dict) -> list[dict]
         names = ((p.get('ports') or '').split(',') if t['type'] in ('net-bridge', 'net-bond') else [p.get('iface')] if t['type'] in ('net-mtu', 'net-dhcp') else
                  [p.get('iface')] if t['type'] == 'net-address' and p.get('state') == 'absent' and p.get('address', '').split('/')[0] == addr else [])
         if iface in names:
-            out.append({'level': 'crit', 'text': f'{changes.title(t)} touches {iface}, which is how StorageForge reaches {host}', 'host': host, 'blocks_ssh': True})
+            out.append({'level': 'crit', 'text': f'{changes.title(t)} touches {iface}, which is how the controller reaches {host}', 'host': host, 'blocks_ssh': True})
     return out
 
 

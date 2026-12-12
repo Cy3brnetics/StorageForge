@@ -299,7 +299,7 @@ class StackRemoveCheck(unittest.TestCase):
         ])
         got = self.check_remove('legacy')
         crits = [t for lvl, t in got if lvl == 'crit']
-        self.assertTrue(any('not managed by StorageForge' in t for t in crits), got)
+        self.assertTrue(any('not managed by the controller' in t for t in crits), got)
 
     def test_partially_labelled_stack_is_crit(self):
         self.seed_containers([
@@ -310,7 +310,7 @@ class StackRemoveCheck(unittest.TestCase):
         ])
         got = self.check_remove('mix')
         crits = [t for lvl, t in got if lvl == 'crit']
-        self.assertTrue(any('not managed by StorageForge' in t for t in crits), got)
+        self.assertTrue(any('not managed by the controller' in t for t in crits), got)
 
     def test_storageforge_labelled_stack_says_only_warn(self):
         self.seed_containers([
@@ -504,7 +504,7 @@ class WaveWluiJS(unittest.TestCase):
         )
         self.assertIn('Remove stack…', res['sfBtns'])
         self.assertNotIn('Remove stack…', res['extBtns'])
-        self.assertIn('Not made by StorageForge', res['extText'])
+        self.assertIn('Not made from here', res['extText'])
 
     def test_infra_guest_lxc_and_proxmox_actions_and_guards(self):
         res = run_node_js(

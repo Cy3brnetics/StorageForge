@@ -52,7 +52,7 @@ GUIDE = {
     'why_role': ('Dockhand enforces roles only with an enterprise key: without one every signed-in user, and so every token, has full access. '
                  'The built-in Viewer role also gives containers inspect and logs; inspect shows each container environment, where secrets often '
                  'are, so a role of its own without inspect and logs is narrower. Viewer is the fallback.'),
-    'scope': 'A role can be global or tied to one environment: give the role once per environment StorageForge should see. A token carries its user exactly: the user is the boundary.',
+    'scope': 'A role can be global or tied to one environment: give the role once per environment the controller should see. A token carries its user exactly: the user is the boundary.',
     'read': {f: {'what': v['what'], 'privs': [v['perm']], 'paths': ['the environments the role is given on']} for f, v in READ.items()},
     'actions': {
         'redeploy': {'title': 'redeploy or update a stack', 'privs': ['stacks:edit', 'stacks:start'], 'on': 'the one environment', 'role': 'a role with stack edit and start on that environment'},
@@ -61,7 +61,7 @@ GUIDE = {
     'never': ['the Admin role or a token of an administrator', 'a Hawser agent token: it is the agent connection, not an API key',
               'Dockhand without an enterprise key: every user is an administrator there, so the read-back raises a finding for it',
               'plain HTTP: Dockhand serves HTTP on port 3000 by itself; put it behind an HTTPS proxy'],
-    'check': 'Settings, Authentication, Roles and Users in Dockhand: the user holds only the StorageForge role',
+    'check': 'Settings, Authentication, Roles and Users in Dockhand: the user holds only the "StorageForge read" role',
     'expiry': {'allowed': True, 'read_back': True, 'how': 'a token is made with an expiry date (expiresAt); the read-back reads it from the token list, and a warning comes 30 days before it lapses'},
     'token_id_placeholder': 'storageforge',
     'scope_hint': ('The environments it should see, by name, separated by spaces (only for the guide).', 'docker1 docker2'),
@@ -74,9 +74,9 @@ def steps(user: str, token: str, scope, expire: int) -> list[dict]:
     envs = [e for e in (scope if isinstance(scope, list) else str(scope or '').split()) if e] or ['<environment>']
     when = time.strftime('%Y-%m-%d', time.gmtime(expire))
     return [
-        {'where': 'Dockhand, Settings, License', 'say': 'Check that an enterprise key is active. Without one, Dockhand gives every user full access and no role can narrow a token: StorageForge then reads it, but raises a finding that says so.', 'run': []},
+        {'where': 'Dockhand, Settings, License', 'say': 'Check that an enterprise key is active. Without one, Dockhand gives every user full access and no role can narrow a token: the controller then reads it, but raises a finding that says so.', 'run': []},
         {'where': 'Settings, Authentication, Roles, Add role', 'say': 'Make a role "StorageForge read" with view on environments, containers, stacks, images and volumes, and nothing else: not inspect, logs, exec, edit, users, settings, license or secrets. '
-         f'Tie it to each environment StorageForge should see ({", ".join(envs)}), not to all.', 'run': []},
+         f'Tie it to each environment the controller should see ({", ".join(envs)}), not to all.', 'run': []},
         {'where': 'Settings, Authentication, Users, Add user', 'say': f'Make a user {user} with a long random password, and give it only that role.', 'run': []},
         {'where': f'signed in as {user}: Profile, API tokens, Create', 'say': f'Make a token named {token} with an expiry date ({when}, a year from now); Dockhand asks the password again. The token (dh_ and 43 characters) is shown once: copy it for the next screen.',
          'run': []},
@@ -172,7 +172,7 @@ def token_prefix(secret: str | None) -> str | None:
 
 def judge(lic: dict, reads: dict, users_visible: bool, actions: list[str] | None = None, token: dict | None = None) -> dict:
     from .apireadback import verdict
-    features = {f: {'ok': bool(reads.get(f)), 'what': v['what'], 'on': reads.get(f) or [], 'add': f'{v["perm"]} in the StorageForge role, on the environment'} for f, v in READ.items()}
+    features = {f: {'ok': bool(reads.get(f)), 'what': v['what'], 'on': reads.get(f) or [], 'add': f'{v["perm"]} in the "StorageForge read" role, on the environment'} for f, v in READ.items()}
     over, extra, unknown = [], [], []
     if not lic['enforces_roles']:
         over.append({'path': 'Dockhand', 'priv': 'no enterprise key: every user has full access', 'admin': True})

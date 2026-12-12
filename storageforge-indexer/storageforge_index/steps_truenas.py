@@ -123,7 +123,7 @@ def check_truenas(conn, c, h, p, say):
     if why:
         say('crit', why)
         return
-    say('note', f'runs in the controller, over SSH as root: StorageForge logs in to {name} with the vault key bound to it for deploy '
+    say('note', f'runs in the controller, over SSH as root: it logs in to {name} with the vault key bound to it for deploy '
                 '(root, or an account that may run sudo without a password), not with the read-only key of a TrueNAS connection. It '
                 f'writes one seed file into {p["dataset"]} and runs midclt call vm.device.create, both kept by TrueNAS across upgrades')
     say('note', NEEDS)
@@ -381,11 +381,11 @@ def makers(conn) -> list[dict]:
 
 
 def ansible_of(t):
-    raise ValueError('a TrueNAS seed is written by StorageForge itself, over SSH: not in a playbook')
+    raise ValueError('a TrueNAS seed is written by the controller itself, over SSH: not in a playbook')
 
 
 changes.register(KIND, {'group': 'Workloads', 'label': 'Seed a TrueNAS VM with cloud-init', 'fields': FIELDS,
-                        'help': 'For a VM made in TrueNAS that has not started yet: StorageForge writes a NoCloud seed (the login account, '
+                        'help': 'For a VM made in TrueNAS that has not started yet: the controller writes a NoCloud seed (the login account, '
                                 'and a cloud-init template) into a dataset of the appliance and attaches it to the VM with midclt, as root '
                                 'over SSH with the vault key bound to the appliance for deploy. A dataset a share reaches is refused, and so '
                                 'is a template that names a vault secret.'},

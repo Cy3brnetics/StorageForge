@@ -65,13 +65,13 @@ function setView(view) {
   const sub = {
     dash: 'How the network stands, and what to handle first.',
     topology: 'How routers, switches, access points and hosts are cabled, from what they report.',
-    fleet: 'Every machine StorageForge knows, and how it stands.',
+    fleet: 'Every machine this server knows, and how it stands.',
     devices: 'Routers, switches and firewalls.',
     compose: 'One language for every target. Nothing goes anywhere until you apply it.',
     changes: 'What was reported, applied, confirmed and rolled back.',
     traffic: 'Interface counters over time, from readings only.',
     map: 'Networks, listeners, firewalls, peers and workloads across hosts — and who can reach what.',
-    scan: 'What the opt-in network scanner found, linked back to what StorageForge manages.',
+    scan: 'What the opt-in network scanner found, linked back to what this server manages.',
   };
   $('#mgtitle').textContent = titles[view] || view;
   $('#mgsub').textContent = sub[view] || '';
@@ -385,8 +385,8 @@ async function viewCompose(box) {
       }
       const rep = await call(`/api/devices/${encodeURIComponent(m.name)}/report`, 'POST', { dsl: editor.value });
       const parts = [el('h2', {}, `Report for ${m.name}`), el('pre', {}, rep.native)];
-      if (rep.cuts_off?.cuts) parts.push(el('p', { class: 'bad' }, `This blocks the SSH StorageForge comes in on (${rep.cuts_off.rule}). The timer would take it back, and that is all that would.`));
-      if (rep.cuts_off?.cuts === null) parts.push(el('p', { class: 'warn' }, `Whether this cuts StorageForge off can't be said: ${rep.cuts_off.why}.`));
+      if (rep.cuts_off?.cuts) parts.push(el('p', { class: 'bad' }, `This blocks the SSH the controller comes in on (${rep.cuts_off.rule}). The timer would take it back, and that is all that would.`));
+      if (rep.cuts_off?.cuts === null) parts.push(el('p', { class: 'warn' }, `Whether this cuts the controller off can't be said: ${rep.cuts_off.why}.`));
       parts.push(...rep.unsupported.map((u) => el('p', { class: 'bad small' }, `Can't be written for this device: ${u.statement}. ${u.why}`)));
       const state = el('p', { class: 'small muted' });
       if (rep.can_apply && can('devices.apply')) {
@@ -411,7 +411,7 @@ async function viewCompose(box) {
     el('div', { class: 'mg-card' }, el('div', { class: 'mg-row' }, el('label', { class: 'fld' }, 'On', on), el('label', { class: 'fld' }, 'Show as', as), go, btn('Load what it runs', async () => { try { const r = await call(`/api/dsl/of?host=${encodeURIComponent(on.value)}`);
       if (MG.draft && MG.draft !== EXAMPLE && MG.draft !== r.dsl && !(await confirmDialog({ title: 'Replace what you have written?', body: `The editor holds your own text. This puts what ${on.value} runs now in its place.`, confirm: 'Replace it', danger: true }))) return;
       editor.value = r.dsl; MG.draft = r.dsl; sfStash('sf.compose.draft', MG.draft, MG.me?.username); render(); } catch (err) { notes.replaceChildren(el('p', { class: 'bad' }, err.message)); } })),
-      el('p', { class: 'small muted' }, 'On a device, Check reports what would be sent and whether it cuts StorageForge off, and Apply then has its own rollback timer. On a Linux host, Stage in Changes turns the rules into steps there, to check and deploy like any other.'),
+      el('p', { class: 'small muted' }, 'On a device, Check reports what would be sent and whether it cuts the controller off, and Apply then has its own rollback timer. On a Linux host, Stage in Changes turns the rules into steps there, to check and deploy like any other.'),
       el('div', { class: 'mg-snippets' }, el('span', { class: 'small muted' }, 'Rule presets:'), ...SNIPPETS.map(([lbl, dsl]) => btn(lbl, () => insertSnippet(dsl))), compareDialects)),
     el('div', { class: 'mg-cols' }, el('div', { class: 'mg-card' }, el('h2', {}, 'What you write'), editor), el('div', { class: 'mg-card' }, el('h2', {}, 'What it becomes'), native, notes)),
     matrixBox,

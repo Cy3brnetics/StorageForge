@@ -183,7 +183,7 @@ class ContainerTool(Adapter):
 
     def status(self, reading, ctx, found):
         code = ctx.get('health', {}).get(self.name)
-        mine = [] if found.get('managed') else [_tile('Installed by', 'not StorageForge: found on the host', 'warn')]
+        mine = [] if found.get('managed') else [_tile('Installed by', 'not this server: found on the host', 'warn')]
         return {'health': 'ok' if found['running'] and code in (None, 200) else 'down', 'version': found.get('version'),
                 'tiles': _container_tiles(found, code, mine)}
 

@@ -166,7 +166,7 @@ def viewer(conn, host: str) -> dict | None:
         return None
     if s['via'] == 'local':
         return {'uri': 'qemu:///system', 'vm': host, 'command': f'virt-viewer --connect qemu:///system {host}',
-                'note': 'the VM runs on the machine StorageForge runs on: run this there, or over SSH to it with -X'}
+                'note': 'the VM runs on the machine the controller runs on: run this there, or over SSH to it with -X'}
     rows = conn.all('SELECT ssh_host, ssh_user, ssh_port FROM hosts WHERE lower(hostname) = lower(:h)', {'h': s['host']})
     addr, user, port = rows[0] if rows else (s['host'], None, 22)
     where = f'{user + "@" if user else ""}{addr}' + (f':{port}' if port and port != 22 else '')
@@ -585,7 +585,7 @@ def reap():
             s.close(f'open for {MAX_LIFE // 3600} hours')
 
 
-def close_all(reason: str = 'StorageForge stopped'):
+def close_all(reason: str = 'the server stopped'):
     with _LOCK:
         all_ = list(_REGISTRY.values())
     for s in all_:

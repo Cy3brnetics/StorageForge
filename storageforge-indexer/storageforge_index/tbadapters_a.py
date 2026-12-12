@@ -196,7 +196,7 @@ class SshCa(Adapter):
         return {'running': True, 'how': 'sshd', **ca} if ca else None
 
     def status(self, reading, ctx, found):
-        return {'health': 'ok', 'version': None, 'tiles': [_tile('Trusts', f'the StorageForge SSH CA, {found["fingerprint"]}'),
+        return {'health': 'ok', 'version': None, 'tiles': [_tile('Trusts', f'the controller\'s SSH CA, {found["fingerprint"]}'),
                                                           _tile('Users with principals', str(found['users']))]}
 
 

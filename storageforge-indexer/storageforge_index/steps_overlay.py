@@ -363,7 +363,7 @@ def _check_nebula(conn, c, h, p, say):
         say('crit', 'a CA name is letters, digits, _ and -, up to 32')
         return
     if p['state'] == 'absent':
-        say('note', f'stops the Nebula StorageForge started here and removes its configuration, certificates and host key. Nebula stays installed. '
+        say('note', f'stops the Nebula the controller started here and removes its configuration, certificates and host key. Nebula stays installed. '
                     f'The certificate is not revoked by this: storageforge-index vault nebula-revoke {p["ca"]} NAME')
         return
     record = overlaykeys.cas(conn).get(p['ca'])

@@ -147,7 +147,7 @@ def wanted() -> str | None:
 def write(text: str):
     path = _file(WANT_ENV, 'want')
     if path is None:
-        raise sfnet.NetworkError('this controller was not started with a link for the StorageForge network: see docs/infrastructure-map.md')
+        raise sfnet.NetworkError('this controller was not started with a link for the storage network: see docs/infrastructure-map.md')
     tmp = path.with_suffix('.tmp')
     try:
         tmp.write_text(text)
@@ -169,7 +169,7 @@ def write_psk(values: dict[str, str]):
     folder = psk_dir()
     if folder is None:
         if values:
-            raise sfnet.NetworkError('this controller was not started with a link for the StorageForge network: see docs/infrastructure-map.md')
+            raise sfnet.NetworkError('this controller was not started with a link for the storage network: see docs/infrastructure-map.md')
         return
     try:
         if folder.is_symlink() or (folder.exists() and not folder.is_dir()):

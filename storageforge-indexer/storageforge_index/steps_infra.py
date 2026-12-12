@@ -46,7 +46,7 @@ changes.CHECKS.update({
 
 ACTION = F('action', 'choice', 'What to do', options=['allow', 'deny'], required=True)
 PROTO = F('proto', 'choice', 'Protocol', options=['tcp', 'udp'], required=True)
-ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unless StorageForge can still reach the host', placeholder='10')
+ROLLBACK = F('rollback', 'number', 'Undo by itself after this many minutes unless the controller can still reach the host', placeholder='10')
 
 # ── what runs on the host ───────────────────────────────────────────
 FWRULES = r"""#!/usr/bin/env bash
@@ -1133,7 +1133,7 @@ def _check_fw_rule(conn, c, h, p, say):
         nets, _ = _nets(p['source'])
         hit = not nets or not ctrl or any(ipaddress.ip_address(a) in n for a in ctrl for n in nets if ipaddress.ip_address(a).version == n.version)
         if hit:
-            say('crit' if not p['rollback'] else 'warn', f'this blocks SSH from where StorageForge comes in ({", ".join(ctrl) or "address not known"})' + ('' if p['rollback'] else ': stage a rollback timer, or this cuts the host off'))
+            say('crit' if not p['rollback'] else 'warn', f'this blocks SSH from where the controller comes in ({", ".join(ctrl) or "address not known"})' + ('' if p['rollback'] else ': stage a rollback timer, or this cuts the host off'))
     if p['action'] == 'allow' and not p['source'] and p['hook'] != 'forward':
         say('warn', f'opens {p["proto"]}/{p["port"]} to every address on every interface')
     if p['hook'] == 'forward':
@@ -1195,9 +1195,9 @@ def _check_ssh_path(conn, h, iface: dict | None, roll: str, say):
     addr = h.get('ssh_host')
     if addr and any(a.get('ip') == addr for a in iface.get('addresses') or []):
         if roll:
-            say('warn', f'{iface["name"]} carries the address StorageForge reaches this host on: the rollback timer undoes it if the path is lost')
+            say('warn', f'{iface["name"]} carries the address the controller reaches this host on: the rollback timer undoes it if the path is lost')
         else:
-            say('crit', f'{iface["name"]} carries the address StorageForge reaches this host on: stage a rollback timer')
+            say('crit', f'{iface["name"]} carries the address the controller reaches this host on: stage a rollback timer')
 
 
 def _check_net_bridge(conn, c, h, p, say):
@@ -1247,9 +1247,9 @@ def _check_net_mtu(conn, c, h, p, say):
 
 def _check_sshd(conn, c, h, p, say):
     if p['key'] == 'PermitRootLogin' and p['value'].lower() == 'no' and (h.get('ssh_user') or '') == 'root':
-        say('crit', 'StorageForge scans this host as root: this cuts the scan off')
+        say('crit', 'The controller scans this host as root: this cuts the scan off')
     if p['key'] in ('PasswordAuthentication', 'PermitRootLogin', 'AllowTcpForwarding') and not p['rollback']:
-        say('warn', 'this changes how people get in. A rollback timer undoes it if StorageForge cannot get back in')
+        say('warn', 'this changes how people get in. A rollback timer undoes it if the controller cannot get back in')
     say('note', 'sshd -t checks the result, and a rejected change is put back')
 
 
@@ -1308,7 +1308,7 @@ def _check_wg(conn, c, h, p, say):
             if conn is not None and not secretstore.meta(conn, p['psk']):
                 say('crit', f'the vault holds no secret named {p["psk"]}: there is no preshared key to send')
             else:
-                say('note', 'the preshared key is sent from the vault when the plan runs from StorageForge; a downloaded script has none to set')
+                say('note', 'the preshared key is sent from the vault when the plan runs from the controller; a downloaded script has none to set')
     elif p.get('state') != 'absent':
         # allowed, as the other end may have no way to take one, but never in silence: the crypto inventory lists such a peer too
         say('warn', 'no preshared key: this peer\'s handshake is X25519 alone, which a recording can be opened with once X25519 is broken. '
@@ -1368,9 +1368,9 @@ def _check_wg_interface(conn, c, h, p, say):
     m = _infra(conn, h)
     seen = {w['name'] for w in (m.get('access') or {}).get('wireguard') or []} if m else set()
     if m and (m.get('access') or {}).get('wireguard') is not None and p['iface'] not in seen and any(i.get('name') == p['iface'] for i in (net or {}).get('interfaces') or []):
-        say('crit', f'{p["iface"]} is on this host and is not a WireGuard interface. On the machine that runs the StorageForge containers their bridge has this name: '
+        say('crit', f'{p["iface"]} is on this host and is not a WireGuard interface. On the machine that runs the controller\'s containers their bridge has this name: '
                     'give the bridge another with STORAGEFORGE_BRIDGE before this host joins')
-    say('note', f'{p["iface"]} was seen at the last reading: the script changes it only if StorageForge made it' if p['iface'] in seen
+    say('note', f'{p["iface"]} was seen at the last reading: the script changes it only if the controller made it' if p['iface'] in seen
         else 'the key pair is made on the host and the private key stays there; the next reading takes the public key')
     say('note', f'UDP port {p["port"]} must be open on this host\'s firewall for peers that call it')
 
@@ -1566,7 +1566,7 @@ changes.register('fw-fence', {'group': 'Firewall', 'label': 'Fence a share to it
 
 changes.register('net-bridge', {'group': 'Network', 'label': 'Create a bridge', 'fields': [
     F('name', 'iface', 'Bridge', required=True, placeholder='br0'), F('ports', 'word', 'Interfaces to put in it', placeholder='eth1'), F('address', 'cidr', 'Address', placeholder='10.0.5.1/24'), ROLLBACK],
-    'help': 'With NetworkManager or systemd-networkd. Moving the interface StorageForge comes in on needs a rollback timer.'},
+    'help': 'With NetworkManager or systemd-networkd. Moving the interface the controller comes in on needs a rollback timer.'},
     ('name', 'ports', 'address', 'rollback'), lambda p: f'Create bridge {p["name"]}' + (f' over {p["ports"]}' if p['ports'] else ''), _check_net_bridge, _ansible_bash('t_net_bridge', ('name', 'ports', 'address', 'rollback')))
 
 changes.register('net-vlan', {'group': 'Network', 'label': 'Create a VLAN', 'fields': [
@@ -1636,7 +1636,7 @@ changes.EXTRA['wg-peer']['on_output'] = _psk_heard
 changes.register('wg-interface', {'group': 'Network', 'label': 'WireGuard interface', 'fields': [
     F('iface', 'iface', 'Interface', required=True, placeholder='sf0'), F('address', 'cidr', 'This host\'s address and range', required=True, placeholder='10.203.0.2/20'),
     F('port', 'port', 'UDP port', required=True, placeholder='51903'), F('state', 'choice', 'Make or remove', options=['present', 'absent'], default='present')],
-    'help': 'Makes the interface and its key pair on the host. The private key never leaves the host. An interface StorageForge did not make is left alone.'},
+    'help': 'Makes the interface and its key pair on the host. The private key never leaves the host. An interface the controller did not make is left alone.'},
     ('iface', 'address', 'port', 'state'), lambda p: _when(p['state'], f'WireGuard interface {p["iface"]} at {p["address"]}'), _check_wg_interface,
     _ansible_bash('t_wg_interface', ('iface', 'address', 'port', 'state')))
 
@@ -1705,7 +1705,7 @@ t_sfnet_directory() { local state=${1:-present} rec=${2:-} payload=${3:-} sig=${
     act "remove $d/directory.json" && try rm -f -- "$d/directory.json" && ok "removed the copy of the signed directory"
     return 0
   fi
-  if [[ -z $rec || -z $payload || -z $sig || ! $seq =~ ^[0-9]+$ ]]; then conflict "there is no signed SFNet directory yet: sign it on the StorageForge network page"; return 0; fi
+  if [[ -z $rec || -z $payload || -z $sig || ! $seq =~ ^[0-9]+$ ]]; then conflict "there is no signed SFNet directory yet: sign it on the storage network page"; return 0; fi
   have=$(cat -- "$d/seq" 2>/dev/null || true); [[ $have =~ ^[0-9]+$ ]] || have=0
   if ((have > seq)); then ok "holds a newer signed directory (seq $have) than this plan brings (seq $seq): left as it is"; return 0; fi
   if ((have == seq)) && [[ -f $d/directory.json ]]; then ok "holds the signed directory, seq $seq"; return 0; fi
@@ -1776,7 +1776,7 @@ def _check_sfnet_directory(conn, c, h, p, say):
         return
     rec = sfnetwork.cached_directory(conn)
     if not rec:
-        say('crit', 'there is no signed SFNet directory yet: sign it on the StorageForge network page')
+        say('crit', 'there is no signed SFNet directory yet: sign it on the storage network page')
         return
     say('note', f'writes the signed directory as it is when the plan runs (now seq {rec["directory"]["seq"]}) to /var/lib/storageforge-sfnet/directory.json, '
                 'checked against the signing key where ssh-keygen is there, and against its ML-DSA-87 twin where openssl can (3.5 or later). '
@@ -1793,7 +1793,7 @@ def _ansible_sfnet_directory(t, conn=None):
 
 changes.register('sfnet-directory', {'group': 'Network', 'label': 'SFNet signed directory', 'fields': [
     F('state', 'choice', 'Write or remove', options=['present', 'absent'], default='present')],
-    'help': 'Copies the signed directory of StorageForge\'s own network to the host, where a roaming peer falls back on it and a member can serve it as a mirror.'},
+    'help': 'Copies the signed directory of the storage network to the host, where a roaming peer falls back on it and a member can serve it as a mirror.'},
     ('state',), lambda p: _when(p['state'], 'SFNet signed directory'), _check_sfnet_directory, _ansible_sfnet_directory, args_of=_sfnet_directory_args)
 
 # ── sfnet-roam: pull script and systemd timer for roaming members (reachable=False, no endpoint) ──
@@ -1904,7 +1904,7 @@ def _check_sfnet_roam(conn, c, h, p, say):
         say('crit', 'give a directory URL or set report_url in Settings')
     rec = sfnetwork.cached_directory(conn)
     if not rec:
-        say('crit', 'there is no signed SFNet directory yet: sign it on the StorageForge network page or with sfnet directory sign')
+        say('crit', 'there is no signed SFNet directory yet: sign it on the storage network page or with sfnet directory sign')
         return
     net = sfnetwork.load(conn)
     if net:

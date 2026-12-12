@@ -358,7 +358,7 @@ function remoteNodesCard() {
   };
   refresh();
   return el('details', { class: 'card stack' }, el('summary', {}, 'Remote nodes'),
-    text('p', 'For hosts StorageForge cannot reach: they dial in through the tunnel. Only that port needs to be open to them.', 'muted small'),
+    text('p', 'For hosts the controller cannot reach: they dial in through the tunnel. Only that port needs to be open to them.', 'muted small'),
     list, el('div', { class: 'row wrap' }, name, endpoint, button('Add node', async () => {
       try {
         const r = await (await postJSON('/api/remote/nodes', { name: name.value.trim(), endpoint: endpoint.value.trim() })).json();
@@ -524,7 +524,7 @@ async function jobHistory(j) {
   catch (err) { notify(err.message, 'error'); }
 }
 // a backup job whose key is released at each run: nothing on its host starts it, so say so wherever it is shown
-const RUN_KEY_LINE = 'Key released at each run: the repository key never stays on the host, and StorageForge starts every backup and check of this job itself, so backups stop while StorageForge is down or its vault is locked, and start again when it is back.';
+const RUN_KEY_LINE = 'Key released at each run: the repository key never stays on the host, and the controller starts every backup and check of this job itself, so backups stop while the controller is down or its vault is locked, and start again when it is back.';
 function jobMenu(j) {
   const a = (label, verb, extra = {}) => ({ label, run: () => jobAction(j, verb), ...extra });
   if (j.imported) return j.method === 'backup' ? backupImportMenu(j, a) : snapJobMenu(j, a);
@@ -612,7 +612,7 @@ function jobRow(j) {
   const canRun = !taken && j.runnable !== false;
   const li = el('li', { class: 'dpjob', dataset: { jid: j.id } },
     el('div', { class: 'dp-job-head' }, text('span', shownState, `pill ${JOB_STATE[shownState] || 'unknown'}`), el('b', { class: 'dp-job-name' }, j.name),
-      j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while StorageForge is up') : '',
+      j.key_mode === 'run' ? el('span', { class: 'pill local-only', title: RUN_KEY_LINE }, 'runs only while the controller is up') : '',
       el('span', { class: 'row tools' },
         canRun ? button('Run now', () => jobAction(j, 'run'), 'btn ghost sm') : '',
         canOpen ? button(j.method === 'snapper' ? 'Show config' : 'Dry run', () => jobAction(j, 'dryrun'), 'btn ghost sm') : '',
@@ -947,7 +947,7 @@ async function takeOverBackup(j) {
   fields.push({ name: 'credentials', label: 'Cloud backend credentials (optional, NAME=vault-secret)', placeholder: 'AWS_ACCESS_KEY_ID=s3-key, AWS_SECRET_ACCESS_KEY=s3-sec', hint: 'Comma-separated NAME=secret pairs for cloud backends.' });
   const form = await dpFormDialog({
     title: `Take over ${j.name}?`,
-    body: `This makes a Moves plan with a backup step for each folder, filled from what was found on ${j.runner}. Nothing changes on the host until you deploy it: then its config is copied to <config>.sf-takeover-<time>, its cron lines are commented out (#sf-taken-over) or its timer disabled, and nothing is deleted. Give back puts them back.\n\nThe repository key: a vault secret (add it under Keys > Secrets first), or the host's own root-only password file, named by its path, which StorageForge never reads.`,
+    body: `This makes a Moves plan with a backup step for each folder, filled from what was found on ${j.runner}. Nothing changes on the host until you deploy it: then its config is copied to <config>.sf-takeover-<time>, its cron lines are commented out (#sf-taken-over) or its timer disabled, and nothing is deleted. Give back puts them back.\n\nThe repository key: a vault secret (add it under Keys > Secrets first), or the host's own root-only password file, named by its path, which the controller never reads.`,
     confirm: 'Make the plan',
     fields,
   });
@@ -969,7 +969,7 @@ async function takeOverBackup(j) {
   } catch (err) { notify(err.message, 'error'); }
 }
 async function giveBack(j, name) {
-  if (!(await confirmDialog({ title: `Give back ${name}?`, body: `Its cron lines and timer on ${j.runner} run it again, as the host set it up, and the plan's applies leave it alone from now on. A StorageForge job that took it over keeps running as its plan says: remove its step to stop it. Nothing is deleted.`, confirm: 'Give back' }))) return;
+  if (!(await confirmDialog({ title: `Give back ${name}?`, body: `Its cron lines and timer on ${j.runner} run it again, as the host set it up, and the plan's applies leave it alone from now on. A job of this server that took it over keeps running as its plan says: remove its step to stop it. Nothing is deleted.`, confirm: 'Give back' }))) return;
   try {
     const r = await (await postJSON(`/api/deploy/jobs/${j.id}/give-back`, {})).json();
     DP.job = { job: j, title: 'give back', output: r.output }; renderJobPanel(); loadDeploy();
@@ -1126,7 +1126,7 @@ function renderDeploy() {
 function deployHosts(d) {
   const hosts = [];
   hosts.push(el('section', { class: 'stack' }, el('h3', {}, 'Deploy access'),
-    text('p', 'A host set up here runs scripts StorageForge signed, as root, and nothing else. Every deploy shows a read-only report before it changes anything.', 'muted small'),
+    text('p', 'A host set up here runs scripts the controller signed, as root, and nothing else. Every deploy shows a read-only report before it changes anything.', 'muted small'),
     el('ul', { class: 'dklist' }, ...d.access.map((a) => {
       const actions = deployAccessActions(a, setupForm);
       const li = el('li', {}, el('div', { class: 'row' }, el('b', { class: 'mono' }, a.host),
@@ -1257,7 +1257,7 @@ async function showHistory(host) {
 function settingsForm(s) {
   if (DP.settingsForm) return DP.settingsForm;
   const f = (v, attrs) => { const i = el('input', { type: 'text', autocomplete: 'off', class: 'mono', ...attrs }); i.value = v || ''; return i; };
-  const url = f(s.report_url, { placeholder: `e.g. https://10.42.0.100:8443 (how hosts reach StorageForge)` });
+  const url = f(s.report_url, { placeholder: `e.g. https://10.42.0.100:8443 (how hosts reach this server)` });
   const a = s.alerts;
   const nUrl = f(a.ntfy.url, { placeholder: 'https://ntfy.sh' }), nTopic = f(a.ntfy.topic, { placeholder: 'topic' }), nTok = f(a.ntfy.token, { placeholder: 'token (optional)', type: 'password' });
   const gUrl = f(a.gotify.url, { placeholder: 'https://gotify.example' }), gTok = f(a.gotify.token, { placeholder: 'app token', type: 'password' });
@@ -1278,7 +1278,7 @@ function settingsForm(s) {
   const form = el('details', { class: 'card stack' }, el('summary', {}, 'Reporting and alerts'),
     row('Report URL: jobs post each run here', url),
     !s.report_url && !/^(localhost|127\.)/.test(location.hostname) ? button(`Use ${location.origin}`, () => { url.value = location.origin; }, 'btn ghost sm') : '',
-    text('p', 'Without it, runs still reach StorageForge with the next scan of each host. Alerts (failed or stale jobs, verify differences, drift) always show here; they can also be pushed:', 'muted small'),
+    text('p', 'Without it, runs still reach this server with the next scan of each host. Alerts (failed or stale jobs, verify differences, drift) always show here; they can also be pushed:', 'muted small'),
     row('ntfy', nUrl, nTopic, nTok), row('Gotify', gUrl, gTok), row('Webhook', wUrl), row('SMS', sUrl, sTok, sFrom, sTo),
     el('label', { class: 'check' }, res, 'also notify when an alert resolves'),
     el('div', { class: 'row end' }, button('Send a test', async () => {

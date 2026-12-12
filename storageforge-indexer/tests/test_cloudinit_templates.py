@@ -131,7 +131,7 @@ class Fields(unittest.TestCase):
         for p in ('/etc/shadow', '/etc/gshadow', '/etc/passwd', '/etc/sudoers', '/root/.ssh/authorized_keys', '/root/.ssh',
                   '/home/gabe/.ssh/authorized_keys', '/home/gabe/.ssh/authorized_keys2', '/var/lib/cloud/seed/x', '/etc/cloud/cloud.cfg.d/x',
                   '/etc/../etc/shadow', '//etc/shadow', '/etc/cloud/'):
-            refused(self, {'write_files': [{'path': p}]}, 'StorageForge keeps that file')
+            refused(self, {'write_files': [{'path': p}]}, 'the controller keeps that file')
         refused(self, {'write_files': [{'path': 'etc/motd'}]}, 'absolute path')
         refused(self, {'write_files': [{'path': '/a', 'owner': 'root'}]}, 'user:group')
         refused(self, {'write_files': [{'path': '/a', 'mode': '0999'}]}, 'octal')
@@ -245,9 +245,9 @@ class Params(unittest.TestCase):
 
     def test_a_path_value_the_save_would_refuse_is_a_crit(self):
         b = ok({'write_files': [{'path': '{where}', 'content': KEY}], 'params': [{'name': 'where', 'kind': 'path', 'default': '/etc/motd'}]})
-        with self.assertRaisesRegex(ci.TemplateError, 'StorageForge keeps that file'):
+        with self.assertRaisesRegex(ci.TemplateError, 'the controller keeps that file'):
             ci.fill_values(b, 'web-01', {'where': '/root/.ssh/authorized_keys'})
-        with self.assertRaisesRegex(ValueError, 'StorageForge keeps that file'):
+        with self.assertRaisesRegex(ValueError, 'the controller keeps that file'):
             ci.render(b, dict(VM, values={'where': '/root/.ssh/authorized_keys'}), 'vm-create')
 
     def test_a_mount_device_with_a_space_is_a_crit(self):
@@ -315,7 +315,7 @@ class Extra(unittest.TestCase):
         self.no('mounts: []\n', '(Disks)')
         self.no('users: []\n', '(Users)')
         for k in ('disable_root', 'ssh_pwauth', 'ssh_deletekeys', 'ssh_keys', 'ssh_genkeytypes', 'chpasswd', 'merge_how', 'merge_type', 'user', 'system_info'):
-            self.no(f'{k}: {{}}\n', f'extra: {k} would change StorageForge\'s login account')
+            self.no(f'{k}: {{}}\n', f'extra: {k} would change the controller\'s login account')
         self.no('phone_home: {url: "http://x/"}\n', 'extra: phone_home makes the VM call an address at first boot', 'nothing on a host calls back')
         self.no('reporting: {}\n', 'extra: reporting makes the VM call')
         self.no('rh_subscription: {password: x}\n', 'rh_subscription.password sets a password')

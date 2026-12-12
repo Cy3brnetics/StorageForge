@@ -86,6 +86,9 @@ GET  /api/shares/script?host=        the script that deploys them on the server 
 POST /api/shares/validate  {"host", "export", "index"|"was", "takeover"}   check one share before saving it (folder, access, mount points)
 POST /api/shares  {"host", "export", "index"|"was"}   add the share to the host's design, or replace share #index or the share "was" {protocol, name, path}
 DELETE /api/shares?host=&index= or &protocol=&name=&path=      remove a designed share from the host's design
+GET  /api/shares/old?host=           the shares in the host's own config (not the design's): can each be removed, the lines that go, queued?
+POST /api/shares/old  {"host", "shares": [{protocol, name, path, clients?}]}   queue their removal from the host's own config in its design
+DELETE /api/shares/old?host=&protocol=&name=&path=    keep that share after all: its queued removal leaves the design
 GET  /api/fs/browse?host=&path=&brief=  folders and files at a path from the index, with mounts, shares and planned mounts; brief=1 only folders and files
 GET  /api/tasks                      saved storage tasks, block types, templates and where tasks are installed
 POST /api/tasks  {"name", "host", "schedule", "blocks": [...], "on_fail": [...]}   save a new task
@@ -208,6 +211,8 @@ from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice,
 from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
+from . import branding, routes_branding
+from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
 from .db import Database, epoch
@@ -993,9 +998,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     # pages: only /login without a session; the app and planner pages and their scripts need one
     def page(name):
-        resp = send_from_directory(STATIC, name, max_age=0)
-        resp.headers['Cache-Control'] = 'no-store'      # never kept for the back button after signing out
-        return resp
+        return branding.page(STATIC, name, conn())      # the operator's name, logo and icon written in (white label); no-store
 
     def safe_next(value: str | None) -> str:
         # a path on this site only: "//evil" or "/\\evil" would leave it
@@ -1445,7 +1448,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_canvas():
         host = request.args.get('host') or None
-        name = f'storageforge-{host or "network"}.canvas'.replace('/', '_').replace('"', '')
+        name = f'{host or "network"}.canvas'.replace('/', '_').replace('"', '')
         return Response(canvas.dumps(graph.load(conn(), host), canvas.extras(conn(), host)), mimetype='application/json',
                         headers={'Content-Disposition': f'attachment; filename="{name}"'})
 
@@ -1977,6 +1980,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
+    routes_branding.register(web, ctx)     # the operator's own name, logo and favicon (white label), and the licences About shows
 
     # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
     rotation_runs: dict[tuple, dict] = {}
@@ -2123,6 +2127,26 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             core.audit(conn(), actor(), 'shares.save', 'ok', res['host'],
                        {'index': res['index'], 'path': res['export']['path'], 'proto': res['export']['protocol'],
                         **({'takeover': res['export']['takeover']} if body.get('takeover') else {})})
+            return jsonify(res)
+        except LookupError as exc:
+            return jsonify(error=str(exc)), 404
+
+    @web.route('/api/shares/old', methods=['GET', 'POST', 'DELETE'])
+    @login_required
+    def api_shares_old():
+        """The old shares a scan found in a host's own config (/etc/exports, smb.conf): removing one queues it in the design, and the
+        next shares deploy takes it out (oldshares.py)."""
+        try:
+            if request.method == 'GET':
+                return jsonify(oldshares.listing(conn(), request.args.get('host', '')))
+            if request.method == 'DELETE':
+                host = request.args.get('host', '')
+                res = oldshares.unqueue(db, conn(), host, {k: request.args[k] for k in ('protocol', 'name', 'path') if k in request.args})
+                core.audit(conn(), actor(), 'shares.remove_old.keep', 'ok', res['host'], res['kept'])
+                return jsonify(res)
+            body = json_body()
+            res = oldshares.queue(db, conn(), str(body.get('host', '')), body.get('shares'), actor())
+            core.audit(conn(), actor(), 'shares.remove_old', 'ok', res['host'], {'shares': res['queued']})
             return jsonify(res)
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
@@ -3072,9 +3096,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @limiter.limit('10 per minute')
     def api_deploy_settings_test():
         core.audit(conn(), actor(), 'deploy.settings.test', 'info', None, {})
-        return jsonify(sent=alerts.send(alerts.get_setting(conn(), 'alerts'), 'StorageForge test alert',
+        return jsonify(sent=alerts.send(alerts.get_setting(conn(), 'alerts'), 'Test alert',
                                         f'Sent by {current_user.username} from the Deploy tab.', 'ok',
-                                        {'state': 'test', 'kind': 'test', 'key': 'storageforge-test'}))     # PagerDuty: triggered, then resolved under this key
+                                        {'state': 'test', 'kind': 'test', 'key': 'storageforge-test'}, branding.name(conn())))     # PagerDuty: triggered, then resolved under this key
 
     @web.route('/api/remote/nodes', methods=['GET', 'POST'])
     @login_required
@@ -3602,6 +3626,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             kept = (graph.stored_blueprint(conn(), host) or {}).get('layout')
             if kept:
                 bp['layout'] = kept
+        # old shares queued for removal from the host's own config change only through /api/shares/old: a page that loaded the
+        # design before one was queued must not drop it, nor bring back one a deploy has done
+        bp.pop('share_removals', None)
+        queued_rm = (graph.stored_blueprint(conn(), host) or {}).get('share_removals')
+        if queued_rm:
+            bp['share_removals'] = queued_rm
         graph.store_blueprint(conn(), bp)
         rebuilt = None
         if scanned(host):            # overlay the design on the scanned graph right away

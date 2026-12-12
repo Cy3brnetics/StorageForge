@@ -654,7 +654,7 @@ class Vault:
 
     def _generate_mldsa(self, name: str, comment: str | None) -> dict:
         """An ML-DSA-87 key (pqsign.py): its 32-byte seed sealed as an SSH key's private half is, made inside the enclave when there
-        is one. It signs StorageForge's own signatures beside an Ed25519 key and logs in nowhere."""
+        is one. It signs the controller's own signatures beside an Ed25519 key and logs in nowhere."""
         from . import pqsign
         kek = None if self.enclave else self._need_kek()
         self._not_rotating()

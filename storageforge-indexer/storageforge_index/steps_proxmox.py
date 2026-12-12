@@ -539,7 +539,7 @@ def _say_template(conn, h, p, node, say):
     stem = f'sf-{p.get("vmid") or "VMID"}-{p["name"]}'
     files = f'user-data{" and network-config" if tmpl["network"]["mode"] != "image" else ""} of {tv}'
     where = f'{stem}-user.yaml' + (f' and {stem}-net.yaml' if tmpl['network']['mode'] != 'image' else '')
-    stays = (f'a snippet stays on {host} when the VM is removed outside StorageForge, and a VM that moves to another node needs its snippets '
+    stays = (f'a snippet stays on {host} when the VM is removed outside this server, and a VM that moves to another node needs its snippets '
              'on a storage both nodes share')
     if not node:
         say('note', f'the storages of {host} are not read yet: the script writes the {files} as snippets when a storage of the node holds them, and '

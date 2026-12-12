@@ -145,7 +145,7 @@ def plan(conn, design: dict, blank=()) -> dict:
         if d.get('member') or not new_parts:
             pass
         elif os_disk:
-            by_hand(f'Partitions on /dev/{dev}', 'it holds the running system: StorageForge never repartitions it')
+            by_hand(f'Partitions on /dev/{dev}', 'it holds the running system: the controller never repartitions it')
         elif now and not all(x['id'] in kept for x in now):
             by_hand(f'Partitions on /dev/{dev}', 'it already has partitions and the design changes them. Repartitioning '
                     'erases the disk: stage "Partition a disk" with "replace them" yourself if you mean it')
