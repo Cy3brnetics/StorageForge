@@ -313,11 +313,13 @@ ARG VERSION=0.6.12
 LABEL org.opencontainers.image.title="StorageForge SF Files" \
       org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
       org.opencontainers.image.version="${VERSION}"
-RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcrypto.so.4 so:libz.so.1 \
+# clamav: the container's own clamd and freshclam (the owner's answers 10 and 11): every upload is scanned here before it may reach
+# a host. GPL-2.0, run as separate programs (THIRD_PARTY_NOTICES.md).
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcrypto.so.4 so:libz.so.1 clamav \
  && echo 'sffiles:x:10004:' >> /etc/group \
  && echo 'sffiles:x:10004:10004::/var/lib/storageforge-files:/sbin/nologin' >> /etc/passwd \
  && echo 'sffiles:!::0:::::' >> /etc/shadow \
- && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /tls /authelia \
+ && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /var/lib/storageforge-files-staging /var/lib/storageforge-files-clamav /tls /authelia \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -328,6 +330,7 @@ ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
     STORAGEFORGE_FILES_DATA=/var/lib/storageforge-files
 RUN ["/opt/venv/bin/storageforge-files", "--help"]
 RUN ["/usr/bin/ssh", "-V"]
+RUN clamd --version && freshclam --version
 USER 10004:10004
 VOLUME ["/var/lib/storageforge-files"]
 EXPOSE 8480

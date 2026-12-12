@@ -84,6 +84,8 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_files_upload.Scanner',        # a stand-in clamd on a Unix socket of its own, speaking clamd's protocol
+    'test_files_upload.UploadRoute',
     'test_files_write.HelperWrite',     # the helper's guarded write in bash against a folder of its own
     'test_files_helper.HelperBash',     # SF Files' host helper in bash against a folder of its own
     'test_files_helper.ThroughSsh',     # SshTransport through a stand-in ssh that runs the helper, with a CA key per test

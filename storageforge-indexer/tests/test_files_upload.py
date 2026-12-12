@@ -1,0 +1,209 @@
+"""SF Files phase 2, uploads (the owner's answers 10 and 11): staged in the container, scanned by its own clamd, copied to the host only
+when clean, quarantined otherwise, failing closed. The clamd here is a stand-in that speaks clamd's protocol (zVERSION, zINSTREAM) on a
+Unix socket of the test's own and flags the EICAR test string, as the real one does."""
+import base64
+import hashlib
+import io
+import os
+import shutil
+import socket
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from storageforge_files import paths, scanner, staging
+from storageforge_files.web import create_app
+from storageforge_files import authn
+
+from filesfake import Browser, Files, allow
+
+T = 1_700_000_000
+# the EICAR anti-virus test file, built here so no scanner on this machine flags this source
+EICAR = b'X5O!P%@AP[4\\PZX54(P^)7CC)7}$' + b'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+EICAR_ZIP_ENCRYPTED = b'PK\x03\x04\x14\x00\x01\x00'          # a zip whose first entry says it is encrypted
+
+
+class FakeClamd(threading.Thread):
+    """clamd's protocol on a Unix socket: VERSION names the signatures' date; INSTREAM finds EICAR, reports an encrypted zip as
+    Heuristics.Encrypted.Zip, and refuses streams over limit bytes."""
+
+    def __init__(self, path: str, signatures_at: float | None = None, limit: int = 1 << 20):
+        super().__init__(daemon=True)
+        self.path, self.limit = path, limit
+        self.signatures_at = signatures_at or time.time() - 3600
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        self.sock.listen(8)
+        self.scans = 0
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                cmd = b''
+                while not cmd.endswith(b'\0'):
+                    got = conn.recv(1)
+                    if not got:
+                        break
+                    cmd += got
+                if cmd == b'zVERSION\0':
+                    when = time.strftime('%a %b %d %H:%M:%S %Y', time.gmtime(self.signatures_at))
+                    conn.sendall(f'ClamAV 1.4.1/27493/{when}\0'.encode())
+                elif cmd == b'zINSTREAM\0':
+                    self.scans += 1
+                    data = b''
+                    while True:
+                        n = struct.unpack('>I', self._exact(conn, 4))[0]
+                        if n == 0:
+                            break
+                        data += self._exact(conn, n)
+                        if len(data) > self.limit:
+                            conn.sendall(b'INSTREAM size limit exceeded. ERROR\0')
+                            break
+                    else:
+                        pass
+                    if len(data) <= self.limit:
+                        if EICAR in data:
+                            conn.sendall(b'stream: Win.Test.EICAR_HDB-1 FOUND\0')
+                        elif data.startswith(EICAR_ZIP_ENCRYPTED):
+                            conn.sendall(b'stream: Heuristics.Encrypted.Zip FOUND\0')
+                        else:
+                            conn.sendall(b'stream: OK\0')
+
+    @staticmethod
+    def _exact(conn, n):
+        buf = b''
+        while len(buf) < n:
+            got = conn.recv(n - len(buf))
+            if not got:
+                raise OSError('short')
+            buf += got
+        return buf
+
+    def stop(self):
+        self.sock.close()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sffu-', dir='/tmp'))       # a short path: a Unix socket's is at most 107 bytes
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.sock = str(self.tmp / 'clamd.sock')
+        self.clamd = FakeClamd(self.sock)
+        self.clamd.start()
+        self.addCleanup(self.clamd.stop)
+
+
+class Scanner(Base):
+    def test_clean_flagged_and_unscannable(self):
+        c = scanner.Clamd(self.sock)
+        for content, state in ((b'hello', 'clean'), (b'xx' + EICAR, 'flagged'), (EICAR_ZIP_ENCRYPTED + b'rest', 'unscannable'),
+                               (os.urandom(2 << 20), 'unscannable')):
+            f = self.tmp / 'f'
+            f.write_bytes(content)
+            self.assertEqual(c.scan(f).state, state, content[:12])
+        self.assertEqual(c.scan(self.tmp / 'f').signatures.split('/')[1], '27493')
+
+    def test_it_fails_closed_when_the_scanner_is_down_or_its_signatures_are_old(self):
+        f = self.tmp / 'f'
+        f.write_bytes(b'hello')
+        self.assertEqual(scanner.Clamd(str(self.tmp / 'nobody.sock')).scan(f).state, 'unscannable')
+        self.clamd.signatures_at = time.time() - 8 * 86400
+        got = scanner.Clamd(self.sock).scan(f)
+        self.assertEqual((got.state, 'older than 7 days' in got.why), ('unscannable', True))
+        self.assertEqual(self.clamd.scans, 0)                                # not even sent
+
+    def test_answers_it_does_not_know_are_not_clean(self):
+        for answer in ('', 'stream: OK extra', 'stream: x FOUND; rm', 'garbage'):
+            self.assertNotEqual(scanner.verdict_of(answer).state, 'clean', answer)
+
+
+class StagingArea(Base):
+    def test_limits_per_file_and_per_person_and_the_sweep(self):
+        st = staging.Staging(self.tmp / 'stage', file_most=10, user_most=15)
+        part = st.receive('alice', io.BytesIO(b'0123456789'), 10)
+        self.assertEqual(oct(part['path'].stat().st_mode & 0o777), '0o600')
+        with self.assertRaises(staging.StagingError):
+            st.receive('alice', io.BytesIO(b'01234567'), 8)                 # over her 15 while the first is staged
+        st.receive('bob', io.BytesIO(b'01234567'), 8)                       # another person is not held up
+        with self.assertRaises(staging.StagingError):
+            st.receive('carol', io.BytesIO(b'01234567890'), None)           # a file over 10, its length unsaid
+        self.assertEqual(len(list((self.tmp / 'stage' / 'parts').iterdir())), 2)
+        st.drop(part['id'])
+        old = time.time() + staging.PART_KEEP + 10
+        for p in (self.tmp / 'stage' / 'parts').iterdir():
+            os.utime(p, (time.time() - staging.PART_KEEP - 10,) * 2)
+        self.assertEqual(st.sweep(old)['parts'], 0)                         # bob's is still being uploaded
+        st._owner.clear()
+        self.assertEqual(st.sweep(old)['parts'], 1)
+
+
+class UploadRoute(Base):
+    def setUp(self):
+        super().setUp()
+        self.f = Files(hosts={'nas': {'/srv': ('dir', 0, T, None), '/srv/old.txt': ('file', None, T, b'old')}},
+                       rules=[allow(ops=('read', 'write'))])
+        self.addCleanup(self.f.close)
+        self.stage = staging.Staging(self.tmp / 'stage')
+        self.app = create_app(self.f.data, self.f.library, authn.trusted('127.0.0.1 ::1'), staging=self.stage,
+                              scanner=scanner.Clamd(self.sock))
+        self.ed = Browser(self.app, 'erin', ['files-editors'])
+
+    def upload(self, content: bytes, name=b'new.bin', who=None, headers=None, **q):
+        b = who or self.ed
+        qs = '&'.join([f'host=nas', f'p={paths.b64(b"/srv")}', f'name={paths.b64(name)}', *(f'{k}={v}' for k, v in q.items())])
+        h = {**b.identity, 'Sec-Fetch-Site': 'same-origin', 'X-SF-Files-Upload': '1', **(headers or {})}
+        return b.client.post(f'/api/upload?{qs}', data=content, headers=h, content_type='application/octet-stream', base_url='https://localhost')
+
+    def test_a_clean_file_reaches_the_host_and_nothing_stays_staged(self):
+        r = self.upload(b'hello world')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/new.bin'][3], b'hello world')
+        self.assertEqual(r.get_json()['verdict']['state'], 'clean')
+        self.assertEqual(list((self.tmp / 'stage' / 'parts').iterdir()), [])
+        entry = [e for e in self.f.audit() if e['action'] == 'file.upload'][0]
+        self.assertEqual((entry['outcome'], entry['detail']['sha256']), ('ok', hashlib.sha256(b'hello world').hexdigest()))
+
+    def test_eicar_is_quarantined_never_copied_and_shown_to_its_owner_and_admins(self):
+        r = self.upload(b'prefix ' + EICAR, b'evil.com')
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(r.get_json()['verdict'], {'state': 'flagged', 'why': 'Win.Test.EICAR_HDB-1', 'signatures': r.get_json()['verdict']['signatures']})
+        self.assertNotIn(b'/srv/evil.com', self.f.transport.files['nas'])
+        qid = r.get_json()['quarantined']
+        self.assertEqual([q['id'] for q in self.ed.get('/api/quarantine').get_json()['quarantined']], [qid])
+        self.assertEqual(Browser(self.app, 'eve', ['files-editors']).get('/api/quarantine').get_json()['quarantined'], [])
+        admin = Browser(self.app, 'ada', ['files-admins'])
+        self.assertEqual(len(admin.get('/api/quarantine').get_json()['quarantined']), 1)
+        self.assertEqual(admin.post(f'/api/quarantine/{qid}/release').status_code, 403)             # waits for the second factor
+        self.assertEqual(Browser(self.app, 'eve', ['files-editors']).post(f'/api/quarantine/{qid}/dismiss').status_code, 404)
+        self.assertEqual(self.ed.post(f'/api/quarantine/{qid}/dismiss').status_code, 200)
+        self.assertEqual(self.stage.quarantined(), [])
+        self.assertTrue(any(e['outcome'] == 'quarantined: flagged' for e in self.f.audit()))
+
+    def test_with_the_scanner_down_nothing_is_copied(self):
+        self.clamd.stop()
+        os.unlink(self.sock)
+        r = self.upload(b'harmless')
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(r.get_json()['verdict']['state'], 'unscannable')
+        self.assertNotIn(b'/srv/new.bin', self.f.transport.files['nas'])
+
+    def test_replacing_a_file_needs_its_hash_and_an_upload_needs_its_header(self):
+        self.assertEqual(self.upload(b'x', b'old.txt').status_code, 409)
+        r = self.upload(b'x', b'old.txt', sha256=hashlib.sha256(b'old').hexdigest())
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNotNone(r.get_json()['backup'])
+        self.assertEqual(self.upload(b'x', b'y.txt', headers={'X-SF-Files-Upload': ''}).status_code, 403)
+        self.assertEqual(self.upload(b'x', b'y.txt', headers={'Sec-Fetch-Site': 'cross-site'}).status_code, 403)
+        self.assertEqual(self.upload(b'x', b'y.txt', who=Browser(self.app, 'vic', ['files-viewers'])).status_code, 403)
+        self.assertEqual(self.upload(b'x', b'../etc').status_code, 400)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -24,7 +24,16 @@ Authelia sign-in. Phase 1 is a **read-only explorer**:
 mode, copies the old file to `<root>/.storageforge-trash/<date>/<its whole path>`, and renames the new one over it in one step. A file
 StorageForge manages (its deploys wrote it) is warned about first: a change there is drift. Writing over someone else's change
 needs a fresh second factor, which SF Files cannot ask for yet, so it is refused. Every save is in the audit log with both digests.
-Otherwise the rules of a read hold: the roots, the deny list, no symlinks, no hard link to another owner's file. There is no terminal, by the owner's decision, and Office documents are only
+Otherwise the rules of a read hold: the roots, the deny list, no symlinks, no hard link to another owner's file.
+
+**Uploads (phase 2).** An upload is received into the container's staging volume, scanned there by the container's own ClamAV
+(`clamd`, its signatures kept new by `freshclam`), and copied to its host through the same guarded write path only when the scan
+says it is clean. Anything flagged, or that cannot be scanned (the scanner down, signatures older than 7 days, an encrypted archive,
+a file over the scanner's limits), goes to quarantine and never reaches a host; the person who uploaded it and admins see it with
+its verdict (`/api/quarantine`), and may delete it; releasing one waits for the second factor. Limits: 20 GiB a file
+(`STORAGEFORGE_FILES_UPLOAD_MOST`), 10 GiB staged per person, 100 GiB in all, never past 90 % of the staging disk; parts no upload
+owns are removed after a day, quarantined files after 30 days. The container needs 2 GiB of memory for clamd's signatures, and
+outbound HTTPS to ClamAV's mirror (`STORAGEFORGE_FILES_CLAMAV_MIRROR` names another). There is no terminal, by the owner's decision, and Office documents are only
 files (download and hex).
 
 ## Running it
