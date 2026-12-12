@@ -8,11 +8,15 @@
 #   list <base64 path> <cap>             the folder's entries, not recursive, at most cap (and at most 10000)
 #   stat <base64 path>                   the path itself, a symlink reported as a link and never followed
 #   read <base64 path> <offset> <length> bytes of one regular file
+#   write <base64 path> <size> <sha256 | new>   then exactly size bytes: the file replaced (or made, with new), only when its
+#                                        content is still the one whose SHA-256 the caller loaded; the old one kept in the trash
 #
 # and answers "OK <op> [...]" then the data, or "ERR <code>" and one line saying why. Entries are NUL-separated fields, five a record:
 # type (find's %y), size, mtime, name, symlink target. Only paths under a root in /etc/storageforge-files/roots (one absolute path a
 # line; none: nothing is served), never through a symlink, never /proc, /sys, /dev or /run, never a secret (the deny list below).
-# It has no operation that writes.
+# A write is the guarded write path of the design: the same roots, deny list, no-symlink and hard-link rules as a read; the hash taken
+# at load checked against the file now; a temporary file in the same folder, fsynced, given the old file's owner and mode, renamed
+# over it in one step; the old file copied first to <root>/.storageforge-trash/<date>/<its whole path>. Nothing else writes.
 set -u
 export LC_ALL=C
 umask 077
@@ -27,6 +31,24 @@ fi
 OPEN_WAIT=10      # seconds an open may block (a FIFO swapped in after the regular-file check) before the helper ends itself
 
 die() { printf 'ERR %s\n%s\n' "$1" "$2"; exit 3; }
+
+open3() {   # the regular file P opened as fd 3, and checked once it is open: not moved, not a FIFO, not a hard link of another owner
+  # A path checked as a regular file can be swapped for a FIFO before it is opened, and opening a FIFO blocks until a writer comes.
+  # A watchdog ends this helper with SIGALRM if the open has not returned in OPEN_WAIT seconds. It is a subshell of its own, its
+  # output away from the session's pipe; killed once the open returns, it never signals anything else.
+  ( sleep "$OPEN_WAIT"; kill -ALRM $$ ) </dev/null >/dev/null 2>&1 &
+  watchdog=$!
+  exec 3< "$P" || die denied 'the file cannot be opened'
+  kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
+  [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'
+  [ -f /proc/self/fd/3 ] || die notfile 'not a regular file'
+  # a hard link to a file of another owner is how a name under the roots can reach something outside them (with
+  # fs.protected_hardlinks on, which the setup requires, only that file's owner or root could have made it)
+  read -r links owner <<< "$(stat -L -c '%h %u' /proc/self/fd/3)"
+  if [ "${links:-1}" -gt 1 ] && [ "$owner" != "$(stat -c %u -- "$ROOT")" ]; then
+    die denied 'a hard link to a file of another owner than its root'
+  fi
+}
 
 decode() {   # base64 → the path in P; refused when it does not decode, holds a NUL byte or is not a clean absolute path
   local b64=$1 n
@@ -127,28 +149,58 @@ case "$op" in
     allowed "$P"
     no_symlinks "$P"
     [ -f "$P" ] || die notfile 'not a regular file'
-    # A path checked as a regular file can be swapped for a FIFO before it is opened, and opening a FIFO blocks until a writer comes.
-    # A watchdog ends this helper with SIGALRM if the open has not returned in OPEN_WAIT seconds. It is a subshell of its own, its
-    # output away from the session's pipe; killed once the open returns, it never signals anything else.
-    ( sleep "$OPEN_WAIT"; kill -ALRM $$ ) </dev/null >/dev/null 2>&1 &
-    watchdog=$!
-    exec 3< "$P" || die denied 'the file cannot be opened'
-    kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
-    [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'
-    [ -f /proc/self/fd/3 ] || die notfile 'not a regular file'
-    # a hard link to a file of another owner is how a name under the roots can reach something outside them (with
-    # fs.protected_hardlinks on, which the setup requires, only that file's owner or root could have made it)
-    read -r links owner <<< "$(stat -L -c '%h %u' /proc/self/fd/3)"
-    if [ "${links:-1}" -gt 1 ] && [ "$owner" != "$(stat -c %u -- "$ROOT")" ]; then
-      die denied 'a hard link to a file of another owner than its root'
-    fi
+    open3
     size=$(stat -L -c %s /proc/self/fd/3) || die io 'the file cannot be read'
     printf 'OK read %s\n' "$size"
     [ "$len" -gt 0 ] || exit 0
     dd bs=65536 iflag=skip_bytes,count_bytes skip="$off" count="$len" status=none <&3
     exit 0
     ;;
+  write)
+    decode "$a"
+    [[ ${b:-} =~ ^[0-9]{1,15}$ ]] || die bad 'size is a number'
+    [[ ${c:-} =~ ^([0-9a-f]{64}|new)$ ]] || die bad 'the hash at load is 64 hex digits, or new'
+    size=$b want=$c
+    [ "$size" -le "$MAX_READ" ] || die toolarge "a write is at most $MAX_READ bytes here"
+    [ "$P" != / ] || die notfile 'not a regular file'
+    allowed "$P"
+    dir=${P%/*}; [ -n "$dir" ] || dir=/
+    no_symlinks "$dir"
+    [ -d "$dir" ] || die notdir 'its folder is not there'
+    [ ! -L "$P" ] || die symlink 'the path is a symlink'
+    if [ -e "$P" ]; then
+      [ -f "$P" ] || die notfile 'not a regular file'
+      [ "$want" != new ] || die conflict 'a file of that name is there already'
+      open3
+      have=$(sha256sum <&3 | cut -d' ' -f1) || die io 'the file cannot be read'
+      [ "$have" = "$want" ] || die conflict "the file changed since it was loaded: $have"
+    else
+      [ "$want" = new ] || die conflict 'the file is gone since it was loaded'
+    fi
+    tmp=$(mktemp -p "$dir" .sff-write.XXXXXXXXXX) || die io 'no temporary file in that folder'
+    trap 'rm -f -- "$tmp"' EXIT
+    head -c "$size" > "$tmp" || die io 'the content could not be written'
+    [ "$(stat -c %s -- "$tmp")" = "$size" ] || die short 'the content ended before its size'
+    new=$(sha256sum < "$tmp" | cut -d' ' -f1)
+    backup=-
+    if [ -n "${have:-}" ]; then
+      chown --reference=/proc/self/fd/3 -- "$tmp" && chmod --reference=/proc/self/fd/3 -- "$tmp" || die io 'owner and mode could not be kept'
+      day=$(date +%F)
+      backup="$ROOT/.storageforge-trash/$day$P"
+      [ ! -e "$backup" ] || backup="$backup.$(date +%H%M%S).$$"
+      install -d -m 0700 -- "${backup%/*}" || die io 'no trash folder'
+      cp --preserve=all -- /proc/self/fd/3 "$backup" || die io 'the old file could not be kept'
+    else
+      chown --reference="$dir" -- "$tmp" && chmod 0644 -- "$tmp" || die io 'owner and mode could not be set'
+    fi
+    sync -- "$tmp" || die io 'the content could not be flushed'
+    mv -f -T -- "$tmp" "$P" || die io 'the file could not be replaced'
+    trap - EXIT
+    sync -- "$dir" 2>/dev/null || true
+    printf 'OK write %s %s %s\n' "$size" "$new" "$(printf '%s' "$backup" | base64 -w0)"
+    exit 0
+    ;;
   *)
-    die bad 'list, stat or read'
+    die bad 'list, stat, read or write'
     ;;
 esac

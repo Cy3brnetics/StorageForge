@@ -84,6 +84,7 @@ HEAVY = {
 }
 
 MEDIUM = {
+    'test_files_write.HelperWrite',     # the helper's guarded write in bash against a folder of its own
     'test_files_helper.HelperBash',     # SF Files' host helper in bash against a folder of its own
     'test_files_helper.ThroughSsh',     # SshTransport through a stand-in ssh that runs the helper, with a CA key per test
     'test_files_editor.EngineInNode',   # the editor engine's buffer and tokenizer in node (skips without it)

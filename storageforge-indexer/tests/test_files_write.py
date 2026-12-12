@@ -1,0 +1,189 @@
+"""SF Files phase 2, the guarded write path: the helper's write in bash against a folder of the test's own (hash at load, a temporary
+file, owner and mode kept, the old file in the trash, one rename), its refusals (conflict, symlink, FIFO, outside the roots, the deny
+list, a short or too large content), and the web route (CSRF, roles, rules, the managed-file warning, the second factor's hook, audit)."""
+import base64
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from storageforge_files import paths, transport
+
+from filesfake import Files, allow
+
+HAVE = shutil.which('bash') and shutil.which('find') and shutil.which('realpath') and shutil.which('sha256sum')
+T = 1_700_000_000
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@unittest.skipUnless(HAVE, 'bash and GNU coreutils')
+class HelperWrite(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sff-write-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / 'srv'
+        (self.root / 'sub').mkdir(parents=True)
+        self.file = self.root / 'sub' / 'notes.txt'
+        self.file.write_bytes(b'first\n')
+        os.chmod(self.file, 0o640)
+        (self.tmp / 'roots').write_text(f'{self.root}\n')
+        self.helper = self.tmp / 'helper'
+        self.helper.write_text(transport.helper_text().replace('ROOTS=/etc/storageforge-files/roots', f'ROOTS={self.tmp}/roots')
+                               .replace('LIMITS=/etc/storageforge-files/max-read', f'LIMITS={self.tmp}/max-read'))
+
+    def write(self, path, data: bytes, loaded, size=None):
+        req = transport.write_request(os.fsencode(path), len(data) if size is None else size, loaded)
+        out = subprocess.run(['bash', str(self.helper)], input=req + data, capture_output=True, timeout=30).stdout
+        status, words, rest = transport.split_answer(out)
+        if status == 'ERR':
+            raise transport.error_of(words, rest)
+        return transport.write_answer(words)
+
+    def test_a_save_replaces_the_file_keeps_its_mode_and_the_old_one_in_the_trash(self):
+        got = self.write(self.file, b'second\n', sha(b'first\n'))
+        self.assertEqual((self.file.read_bytes(), got['sha256'], got['size']), (b'second\n', sha(b'second\n'), 7))
+        self.assertEqual(oct(self.file.stat().st_mode & 0o777), '0o640')
+        backup = Path(os.fsdecode(got['backup']))
+        self.assertTrue(str(backup).startswith(f'{self.root}/.storageforge-trash/{time.strftime("%Y-%m-%d")}{self.root}/sub/notes.txt'))
+        self.assertEqual(backup.read_bytes(), b'first\n')
+        self.assertEqual([p.name for p in (self.root / 'sub').iterdir() if p.name.startswith('.sff-')], [])   # no temporary left
+        again = self.write(self.file, b'third\n', sha(b'second\n'))                                            # a second save that day
+        self.assertNotEqual(again['backup'], got['backup'])
+
+    def test_a_file_that_changed_since_it_was_loaded_is_not_overwritten(self):
+        self.file.write_bytes(b'someone else\n')
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(self.file, b'mine\n', sha(b'first\n'))
+        self.assertEqual(caught.exception.kind, 'conflict')
+        self.assertIn(sha(b'someone else\n'), str(caught.exception))
+        self.assertEqual(self.file.read_bytes(), b'someone else\n')
+
+    def test_new_makes_a_file_only_when_none_is_there(self):
+        new = self.root / 'sub' / 'new.txt'
+        got = self.write(new, b'hello', None)
+        self.assertEqual((new.read_bytes(), got['backup']), (b'hello', None))
+        self.assertEqual(oct(new.stat().st_mode & 0o777), '0o644')
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(new, b'again', None)
+        self.assertEqual(caught.exception.kind, 'conflict')
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(self.root / 'sub' / 'gone.txt', b'x', sha(b'x'))
+        self.assertEqual(caught.exception.kind, 'conflict')
+
+    def test_symlinks_fifos_folders_and_paths_outside_are_refused(self):
+        os.symlink(self.file, self.root / 'link')
+        os.symlink(self.root / 'sub', self.root / 'linkdir')
+        os.mkfifo(self.root / 'fifo')
+        (self.root / '.ssh').mkdir()
+        cases = [(self.root / 'link', sha(b'first\n'), 'symlink'), (self.root / 'linkdir' / 'notes.txt', sha(b'first\n'), 'symlink'),
+                 (self.root / 'fifo', sha(b''), 'notfile'), (self.root / 'sub', sha(b''), 'notfile'),
+                 (self.tmp / 'outside.txt', None, 'denied'), (self.root / '.ssh' / 'authorized_keys', None, 'denied'),
+                 (self.root / 'nowhere' / 'x', None, 'notfound')]
+        for path, loaded, kind in cases:
+            with self.assertRaises(transport.TransportError, msg=path) as caught:
+                self.write(path, b'x', loaded)
+            self.assertEqual(caught.exception.kind, kind, path)
+        self.assertFalse((self.tmp / 'outside.txt').exists())
+
+    def test_content_shorter_than_its_size_or_over_the_cap_changes_nothing(self):
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(self.file, b'abc', sha(b'first\n'), size=10)
+        self.assertEqual(caught.exception.kind, 'short')
+        (self.tmp / 'max-read').write_text('4\n')
+        with self.assertRaises(transport.TransportError) as caught:
+            self.write(self.file, b'too long', sha(b'first\n'))
+        self.assertEqual(caught.exception.kind, 'toolarge')
+        self.assertEqual(self.file.read_bytes(), b'first\n')
+        self.assertEqual([p.name for p in (self.root / 'sub').iterdir() if p.name.startswith('.sff-')], [])
+
+    def test_a_file_swapped_for_a_fifo_before_the_hash_does_not_hang_it(self):
+        slow = self.tmp / 'slow'
+        text = self.helper.read_text()
+        slow.write_text(text.replace('exec 3< "$P"', 'sleep 1; exec 3< "$P"', 1).replace('OPEN_WAIT=10', 'OPEN_WAIT=2'))
+        proc = subprocess.Popen(['bash', str(slow)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.stdin.write(transport.write_request(os.fsencode(self.file), 1, sha(b'first\n')) + b'x')
+        proc.stdin.close()
+        proc.stdin = None
+        time.sleep(0.4)
+        self.file.unlink()
+        os.mkfifo(self.file)
+        try:
+            out = proc.communicate(timeout=15)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            self.fail('the helper hung on a FIFO')
+        self.assertFalse(out.startswith(b'OK'), out)
+
+
+class WriteRoute(unittest.TestCase):
+    def setUp(self):
+        host = {'/srv': ('dir', 0, T, None), '/srv/a.txt': ('file', None, T, b'one\n'), '/etc': ('dir', 0, T, None),
+                '/etc/fstab': ('file', None, T, b'# fstab\n')}
+        self.f = Files(hosts={'nas': host}, rules=[allow(ops=('read', 'write'))])
+        self.addCleanup(self.f.close)
+        self.f.index.managed_paths['nas'] = {'/etc/fstab'}
+        self.ed = self.f.browser('erin', 'editor')
+
+    def save(self, browser, path=b'/srv/a.txt', content=b'two\n', loaded=sha(b'one\n'), **extra):
+        return browser.post('/api/write', {'host': 'nas', 'p': paths.b64(path), 'sha256': loaded,
+                                           'content': base64.b64encode(content).decode(), **extra})
+
+    def test_an_editor_saves_and_it_is_audited_with_both_digests(self):
+        r = self.save(self.ed)
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(r.get_json()['sha256'], sha(b'two\n'))
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.txt'][3], b'two\n')
+        entry = [e for e in self.f.audit() if e['action'] == 'file.write'][0]
+        self.assertEqual((entry['actor'], entry['outcome']), ('authelia:erin', 'ok'))
+        self.assertEqual((entry['detail']['old_sha256'], entry['detail']['new_sha256']), (sha(b'one\n'), sha(b'two\n')))
+        self.assertNotIn('two', str(entry['detail']).replace(sha(b'two\n'), ''))
+
+    def test_the_hash_at_load_comes_with_the_file(self):
+        r = self.ed.get(f'/api/bytes?host=nas&p={paths.b64(b"/srv/a.txt")}')
+        self.assertEqual(r.headers['X-File-SHA256'], sha(b'one\n'))
+
+    def test_a_conflict_says_so_with_the_hash_now_and_a_forced_save_waits_for_the_second_factor(self):
+        r = self.save(self.ed, loaded=sha(b'something else'))
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual((r.get_json()['conflict'], r.get_json()['sha256']), (True, sha(b'one\n')))
+        r = self.save(self.ed, loaded=sha(b'something else'), force=True)
+        self.assertEqual(r.status_code, 403)
+        self.assertTrue(r.get_json()['second_factor'])
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.txt'][3], b'one\n')
+
+    def test_a_file_storageforge_manages_is_warned_about_first(self):
+        r = self.save(self.ed, b'/etc/fstab', b'# mine\n', sha(b'# fstab\n'))
+        self.assertEqual((r.status_code, r.get_json()['managed']), (409, True))
+        r = self.save(self.ed, b'/etc/fstab', b'# mine\n', sha(b'# fstab\n'), managed_ok=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue([e for e in self.f.audit() if e['action'] == 'file.write'][0]['detail']['managed'])
+
+    def test_viewers_no_rule_and_other_sites_are_refused(self):
+        self.assertEqual(self.save(self.f.browser('vic', 'viewer')).status_code, 403)
+        self.f.set_rules([allow(ops=('read',))])
+        self.assertEqual(self.save(self.ed).status_code, 403)
+        self.f.set_rules([allow(ops=('read', 'write'))])
+        body = {'host': 'nas', 'p': paths.b64(b'/srv/a.txt'), 'sha256': sha(b'one\n'), 'content': base64.b64encode(b'x').decode()}
+        for h in ({'Sec-Fetch-Site': 'cross-site'}, {'Sec-Fetch-Site': '', 'Origin': 'https://evil.example'}):
+            self.assertEqual(self.ed.post('/api/write', body, headers=h).status_code, 403, h)
+        r = self.ed.client.post('/api/write', data='host=nas', headers={**self.ed.identity, 'Sec-Fetch-Site': 'same-origin'},
+                                content_type='application/x-www-form-urlencoded', base_url='https://localhost')
+        self.assertEqual(r.status_code, 415)
+        self.assertEqual(self.f.transport.files['nas'][b'/srv/a.txt'][3], b'one\n')
+
+    def test_bad_values_are_refused(self):
+        for extra in ({'sha256': 'abc'}, {'content': '!!'}, {'host': 'nas;x'}, {'p': paths.b64(b'/srv/../etc/shadow')}):
+            r = self.ed.post('/api/write', {'host': 'nas', 'p': paths.b64(b'/srv/a.txt'), 'sha256': sha(b'one\n'), 'content': '', **extra})
+            self.assertEqual(r.status_code, 400, extra)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -4,6 +4,7 @@
     GET  /api/files-index/v1/listing?host=&p=|path=&limit=   one folder from the index (p: the path's URL-safe base64)
     GET  /api/files-index/v1/search?...                  the search /api/search runs, its fields, filtered to the scope
     GET  /api/files-index/v1/duplicates?host=&min_files=&min_size=   folders.duplicate_folders, filtered to the scope
+    GET  /api/files-index/v1/managed?host=&p=            whether StorageForge manages that file (agentfiles: a deploy wrote it, drift watches it)
     POST /api/files-index/v1/refresh {host, p, complete, at, user, entries}   one folder SF Files just checked on its host, applied
          to that folder of the index only (filesindex.refresh; a token issued with write_back; 30 a minute per token and host)
          Authorization: Bearer <token>; no session. X-SF-Files-User names the person SF Files asks for (logged, not trusted).
@@ -136,6 +137,19 @@ def register(web, ctx):
             return jsonify(results=[])
         sq = search_query(request.args, hosts, ctx.arg_num)
         return jsonify(results=filesindex.filter_search(s, run_search(ctx.db, conn(), sq)))
+
+    @web.get('/api/files-index/v1/managed')
+    @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)
+    @limiter.limit(PER_TOKEN, key_func=token_key)
+    def api_files_index_managed():
+        s = scope()
+        if not s:
+            return refused()
+        from .agentfiles import is_managed, managed_paths
+        host, path = request.args.get('host') or '', path_arg()
+        if not filesindex.in_scope(s, host, path):
+            return jsonify(error=f'{host} is not in the index'), 404
+        return jsonify(managed=is_managed(path, managed_paths(conn(), host)))
 
     @web.get('/api/files-index/v1/duplicates')
     @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)

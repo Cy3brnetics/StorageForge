@@ -57,6 +57,10 @@ class IndexClient:
     def refresh(self, body: dict) -> dict:
         raise NotImplementedError
 
+    def managed(self, host: str, path: str) -> bool:
+        """Whether StorageForge manages host:path (a file its deploys wrote and its drift check watches)."""
+        raise NotImplementedError
+
 
 class HttpIndex(IndexClient):
     def __init__(self, url: str, token: str, pin: str | None = None, cafile: str | None = None, user: str = '', timeout: int = TIMEOUT):
@@ -125,6 +129,10 @@ class HttpIndex(IndexClient):
     def refresh(self, body):
         return self.get('refresh', None, body)
 
+    def managed(self, host, path):
+        from . import paths
+        return self.get('managed', {'host': host, 'p': paths.b64(paths.of_index(path))})['managed']
+
 
 def _answer(status: int, body: bytes):
     if len(body) > MAX_ANSWER:
@@ -162,6 +170,7 @@ class FakeIndex(IndexClient):
         self.scanned_at = scanned_at or int(time.time()) - 3600
         self.down = down
         self.refused = None             # a message: refresh() is refused with it (a token without write_back)
+        self.managed_paths: dict[str, set] = {}     # host → paths StorageForge manages
         self.calls: list[tuple] = []
 
     def _up(self, *call):
@@ -208,3 +217,7 @@ class FakeIndex(IndexClient):
         if self.refused:
             raise IndexRefused(403, self.refused)
         return {'host': body['host'], 'complete': body['complete'], 'added': 0, 'updated': 0, 'removed': 0, 'needs_scan': 0, 'same': 0}
+
+    def managed(self, host, path):
+        self._up('managed', host, path)
+        return path in self.managed_paths.get(host, set())

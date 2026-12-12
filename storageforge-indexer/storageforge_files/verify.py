@@ -163,6 +163,11 @@ class Verifier:
             return self._slots.setdefault(host, threading.BoundedSemaphore(self.parallel))
 
     # ── one check ───────────────────────────────────────────────────
+    def forget(self, host: str, path: bytes) -> None:
+        """A folder SF Files just changed: its next check lists it again."""
+        with self._lock:
+            self._cache.pop((host, path), None)
+
     def cached(self, host: str, path: bytes):
         with self._lock:
             hit = self._cache.get((host, path))

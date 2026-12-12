@@ -211,6 +211,24 @@ class Library:
         return {'results': out[:limit], 'hidden': hidden, 'more': len(out) > limit, 'index': 'ok'}
 
     # ── one path, one file ───────────────────────────────────────────
+    def may_write(self, conn, user: dict, host: str, path: bytes) -> None:
+        """The role first (an editor or an admin), then a rule allowing write, then the host in the inventory."""
+        if not rules_mod.decide(self._rules(conn), user, host, path, 'write'):
+            raise Refused(403, 'no rule lets you change this')
+        if store.host(conn, host) is None:
+            raise Refused(404, f'{host} is not in SF Files\' inventory (storageforge-files host add)')
+
+    def managed(self, user: dict, host: str, path: bytes) -> bool | None:
+        """Whether StorageForge manages this file on the host (agentfiles: what its deploys wrote and its drift check watches): an edit
+        there is drift the next deploy may undo. None when the controller cannot be asked."""
+        idx = self._index_for(user)
+        if idx is None:
+            return None
+        try:
+            return bool(idx.managed(host, paths.to_index(path)))
+        except (index_mod.IndexUnavailable, index_mod.IndexRefused, NotImplementedError):
+            return None
+
     def may_read(self, conn, user: dict, host: str, path: bytes) -> None:
         if not rules_mod.decide(self._rules(conn), user, host, path, 'read'):
             raise Refused(403, 'no rule lets you read this')

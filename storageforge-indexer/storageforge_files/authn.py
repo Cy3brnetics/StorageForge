@@ -300,3 +300,16 @@ def remove_user(where, username: str) -> None:
     if users.pop(username, None) is None:
         raise AutheliaError(f'no user {username!r}')
     _save_users(where, users)
+
+
+# ── HOOK: a fresh second factor (waits for the sign-in redesign) ─────
+class SecondFactorPending(Exception):
+    """A change that needs a fresh second factor, asked for before the sign-in redesign gives SF Files one."""
+
+
+def require_fresh_second_factor(user: dict, why: str, proof=None) -> None:
+    """HOOK, NOT BUILT: delete and a forced overwrite (writing over a file someone else changed since it was loaded) need a fresh
+    second factor (the design's *The guarded write path*). How SF Files asks for one waits for the sign-in redesign now under way on
+    the edge (the coordinator's instruction of 2026-12-12), so for now every such change is refused here, and this is the one place
+    that changes when it lands. proof is what the page will send (a TOTP code or a security key's assertion)."""
+    raise SecondFactorPending(f'{why} needs a fresh second factor, which SF Files cannot ask for yet: reload the file and save again')
