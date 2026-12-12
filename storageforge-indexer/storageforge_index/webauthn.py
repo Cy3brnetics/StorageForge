@@ -97,9 +97,10 @@ def _check_auth_data(auth: bytes, rp_id: str) -> tuple[int, int]:
     return flags, struct.unpack('>I', auth[33:37])[0]
 
 
-def register_options(username: str, rp_id: str, existing: list[str]) -> tuple[dict, str]:
+def register_options(username: str, rp_id: str, existing: list[str], rp_name: str | None = None) -> tuple[dict, str]:
+    """rp_name: what the browser's security-key prompt calls this site, the operator's display name (branding.py), else its host name."""
     challenge = b64u(secrets.token_bytes(32))
-    return ({'challenge': challenge, 'rp': {'id': rp_id, 'name': 'StorageForge'}, 'user': {'id': b64u(hashlib.sha256(username.encode()).digest()), 'name': username, 'displayName': username},
+    return ({'challenge': challenge, 'rp': {'id': rp_id, 'name': rp_name or rp_id}, 'user': {'id': b64u(hashlib.sha256(username.encode()).digest()), 'name': username, 'displayName': username},
              'pubKeyCredParams': [{'type': 'public-key', 'alg': -7}], 'timeout': 60000, 'attestation': 'none',
              'authenticatorSelection': {'userVerification': 'discouraged'}, 'excludeCredentials': [{'type': 'public-key', 'id': c} for c in existing]}, challenge)
 

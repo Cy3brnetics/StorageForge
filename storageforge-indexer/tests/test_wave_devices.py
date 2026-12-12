@@ -413,7 +413,7 @@ class PagerDutyTest(Base):
         (u1, trigger), (u2, resolve) = self.posts
         self.assertEqual({u1, u2}, {alerts.PAGERDUTY_URL})
         self.assertEqual((trigger['event_action'], trigger['routing_key'], trigger['payload']['severity'], trigger['payload']['summary']),
-                         ('trigger', self.KEY, 'info', 'StorageForge test alert'))
+                         ('trigger', self.KEY, 'info', 'Test alert'))
         self.assertEqual(resolve, {'routing_key': self.KEY, 'event_action': 'resolve', 'dedup_key': trigger['dedup_key']})
         self.assertEqual(trigger['dedup_key'], 'storageforge-test')
 

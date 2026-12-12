@@ -270,9 +270,12 @@ def routed(cfg: dict, level: str, ref, host: str | None = None) -> set | None:
     return {c for r in hits for c in r.get('channels') or []} or None
 
 
-def send(cfg: dict, title: str, message: str, level: str = 'warn', extra: dict | None = None) -> list[str]:
-    """Push one notification to every configured channel. Returns what was sent (or why not), per channel."""
+def send(cfg: dict, title: str, message: str, level: str = 'warn', extra: dict | None = None, brand: str | None = None) -> list[str]:
+    """Push one notification to every configured channel. Returns what was sent (or why not), per channel. brand: the display name the
+    operator gave this install (branding.py), after the title as a tab title has it; with none, the title alone and no product name."""
     out = []
+    if brand:
+        title = f'{title} · {brand}'
     prio = {'crit': 5, 'warn': 4, 'ok': 2}.get(level, 3)
     n, g, w, pd, sm = cfg.get('ntfy') or {}, cfg.get('gotify') or {}, cfg.get('webhook') or {}, cfg.get('pagerduty') or {}, cfg.get('sms') or {}
     chosen = routed(cfg, level, (extra or {}).get('ref'), (extra or {}).get('host'))
@@ -286,7 +289,7 @@ def send(cfg: dict, title: str, message: str, level: str = 'warn', extra: dict |
         try:
             sev = 'info' if level == 'ok' else ('critical' if level == 'crit' else 'warning')
             _post(PAGERDUTY_URL, json.dumps({'routing_key': pd['routing_key'], 'event_action': 'trigger', 'dedup_key': dedup,
-                                             'payload': {'summary': title[:1024], 'source': 'storageforge', 'severity': sev, 'custom_details': {'message': message[:2000]}}}).encode(),
+                                             'payload': {'summary': title[:1024], 'source': brand or 'controller', 'severity': sev, 'custom_details': {'message': message[:2000]}}}).encode(),
                   {'Content-Type': 'application/json'})
             out.append('pagerduty: sent')
         except Exception as exc:
@@ -328,7 +331,7 @@ def send(cfg: dict, title: str, message: str, level: str = 'warn', extra: dict |
             h = {'Content-Type': 'application/json'}
             if sm.get('token'):
                 h['Authorization'] = f'Bearer {sm["token"]}'
-            _post(sm['url'], json.dumps({'to': sm['to_number'], 'from': sm.get('from_number') or 'StorageForge',
+            _post(sm['url'], json.dumps({'to': sm['to_number'], 'from': sm.get('from_number') or (brand or 'Alerts')[:11],
                                          'body': f'[{level.upper()}] {title}: {message}'[:320]}).encode(), h)
             out.append('sms: sent')
         except Exception as exc:
@@ -753,7 +756,7 @@ def evaluate(db) -> dict:
     """Open new alerts, refresh open ones, resolve the ones that are gone; notify on each change. Each alert keeps its level and the host it
     is about, and every opening, worsening and resolving goes into the notification center's history (notifications.py). One that is muted
     or snoozed there is not pushed; what cannot be ignored always is."""
-    from . import notifications
+    from . import branding, notifications
     with _lock:
         conn = db.connect()
         try:
@@ -797,8 +800,9 @@ def evaluate(db) -> dict:
                     notifications.record(conn, key, kind, host, notifications.level_of(level), title, 'resolved', at=now_t)
                     if cfg.get('notify_resolved', True) and not quiet(kind, host, notifications.level_of(level), snoozed):
                         to_send.append((None, f'Resolved: {title}', f'Resolved: {title}', 'ok', {'state': 'resolved', 'key': key, 'host': host}))
+            brand = branding.name(conn) if to_send else None
             for key, title, body, level, extra in to_send:
-                res = send(cfg, title, body, level, extra)
+                res = send(cfg, title, body, level, extra, **({'brand': brand} if brand else {}))
                 if key is not None:
                     if not res[0].startswith('no channel'):
                         conn.execute('UPDATE alerts SET notified_at = :t WHERE alert_key = :k', {'t': now_t, 'k': key})

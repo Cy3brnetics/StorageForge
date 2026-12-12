@@ -208,6 +208,7 @@ from . import (__version__, access, selfupdate, alerts, inframeasure, netdevice,
 from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rotate_keys, routecode, routes_enclave, routes_planner
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
+from . import branding, routes_branding
 from .runtimes import docker
 from .capacity import parse_size, trends
 from .db import Database, epoch
@@ -987,9 +988,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
 
     # pages: only /login without a session; the app and planner pages and their scripts need one
     def page(name):
-        resp = send_from_directory(STATIC, name, max_age=0)
-        resp.headers['Cache-Control'] = 'no-store'      # never kept for the back button after signing out
-        return resp
+        return branding.page(STATIC, name, conn())      # the operator's name, logo and icon written in (white label); no-store
 
     def safe_next(value: str | None) -> str:
         # a path on this site only: "//evil" or "/\\evil" would leave it
@@ -1439,7 +1438,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @login_required
     def api_canvas():
         host = request.args.get('host') or None
-        name = f'storageforge-{host or "network"}.canvas'.replace('/', '_').replace('"', '')
+        name = f'{host or "network"}.canvas'.replace('/', '_').replace('"', '')
         return Response(canvas.dumps(graph.load(conn(), host), canvas.extras(conn(), host)), mimetype='application/json',
                         headers={'Content-Disposition': f'attachment; filename="{name}"'})
 
@@ -1971,6 +1970,7 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     routes_toolbox.register(web, ctx)      # the Toolbox: catalog, installs, adapters (0.5.12)
     routes_cloudinit.register(web, ctx)    # cloud-init templates (0.6.10)
     routes_pq.register(web, ctx)           # post-quantum SSH key exchange: policy, exceptions, Check now (pqpolicy.py)
+    routes_branding.register(web, ctx)     # the operator's own name, logo and favicon (white label), and the licences About shows
 
     # ── Web key rotation (after routes_secplus.register so ctx.step_up is set) ──
     rotation_runs: dict[tuple, dict] = {}
@@ -3066,9 +3066,9 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
     @limiter.limit('10 per minute')
     def api_deploy_settings_test():
         core.audit(conn(), actor(), 'deploy.settings.test', 'info', None, {})
-        return jsonify(sent=alerts.send(alerts.get_setting(conn(), 'alerts'), 'StorageForge test alert',
+        return jsonify(sent=alerts.send(alerts.get_setting(conn(), 'alerts'), 'Test alert',
                                         f'Sent by {current_user.username} from the Deploy tab.', 'ok',
-                                        {'state': 'test', 'kind': 'test', 'key': 'storageforge-test'}))     # PagerDuty: triggered, then resolved under this key
+                                        {'state': 'test', 'kind': 'test', 'key': 'storageforge-test'}, branding.name(conn())))     # PagerDuty: triggered, then resolved under this key
 
     @web.route('/api/remote/nodes', methods=['GET', 'POST'])
     @login_required

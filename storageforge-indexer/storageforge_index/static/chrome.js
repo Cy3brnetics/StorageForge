@@ -196,6 +196,15 @@ function sfLangSwitcher() {
   return sfNode('label', { class: 'sf-lang field', title: t('chrome.lang.tip') }, sfNode('span', {}, t('chrome.lang')), select);
 }
 
+/* The brand slot: the operator's logo and name, or nothing at all (null) when neither is set. */
+function sfBrandSlot() {
+  const name = sfBrandName();
+  const logo = document.querySelector('meta[name="sf-brand-logo"]')?.content || '';
+  if (!name && !logo) return null;
+  return sfNode('div', { class: 'sf-brand brand' }, logo ? sfNode('img', { class: 'sf-brand-logo', src: logo, alt: '' }) : null,
+    name ? sfNode('b', { title: name }, name) : null);
+}
+
 /* A single sidebar for all workspaces. Each page supplies its own middle section in the HTML. */
 async function sfMountSidebar(sidebar) {
   const here = sidebar.dataset.here;
@@ -206,9 +215,12 @@ async function sfMountSidebar(sidebar) {
   toggle.addEventListener('click', () => {
     toggle.setAttribute('aria-expanded', String(sidebar.toggleAttribute('data-open')));
   });
-  const brand = sfNode('div', { class: 'sf-brand brand' }, sfNode('img', { src: '/favicon.svg', alt: '', width: 22, height: 22 }),
-    sfNode('b', {}, 'StorageForge'), toggle);
-  sidebar.prepend(sfNode('div', { class: 'sf-global sf-chrome' }, brand, pages));
+  // White label: the operator's name and logo when an admin set them (branding.py writes them into the page), and no brand slot at all
+  // when not, so the site chip, the page links and the page's own title take its place. The head row keeps the small-screen menu button.
+  const head = sfNode('div', { class: 'sf-head' }, sfBrandSlot(), toggle);
+  const markBare = () => head.classList.toggle('bare', !head.querySelector('.sf-brand, .sf-site'));
+  markBare();
+  sidebar.prepend(sfNode('div', { class: 'sf-global sf-chrome' }, head, pages));
   const chip = sfNode('button', { id: 'threatbanner', type: 'button', class: 'threat sec-unknown', hidden: true });
   const bell = sfNode('button', { id: 'notifchip', type: 'button', class: 'threat nt-none', hidden: true });
   const lock = sfNode('button', { id: 'lock', type: 'button', class: 'sf-btn ghost', onclick: sfSignOut }, t('chrome.signout'));
@@ -231,10 +243,11 @@ async function sfMountSidebar(sidebar) {
     }, sfPageIcon(key), sfNode('span', {}, label))));
   };
   const setSite = (site) => {
-    const existing = brand.querySelector('.sf-site');
-    if (!site) { existing?.remove(); return; }
+    const existing = head.querySelector('.sf-site');
+    if (!site) { existing?.remove(); markBare(); return; }
     if (existing) { existing.textContent = site; existing.title = site; return; }
-    brand.firstElementChild.after(sfNode('span', { class: 'sf-site', title: site }, site));
+    toggle.before(sfNode('span', { class: 'sf-site', title: site }, site));
+    markBare();
   };
   try {
     const cached = JSON.parse(sessionStorage.getItem('sf.sidebar.links') || 'null');
@@ -266,25 +279,96 @@ async function sfMountSidebar(sidebar) {
 const sfSidebar = document.querySelector('.sf-sidebar');
 if (sfSidebar) sfMountSidebar(sfSidebar);
 
-/* ── About StorageForge: the licence, the warranty and what it can do on a host ── */
-/* Opened from Preferences and the command palette. The version comes from /api/version; the dialog opens without it if that fails. */
-const SF_REPO = 'https://github.com/Cy3brnetics/StorageForge/blob/main/';
+/* ── About: the version, the licence, the warranty and what it can do on a host ── */
+/* Opened from Preferences and the command palette. White label: no product name, and no link out to the project. The Apache licence and
+   the third-party notices are shown in the dialog itself, from /api/licences. The version comes from /api/version; the dialog opens
+   without it if that fails. */
 async function sfAbout() {
   if (document.querySelector('dialog.sf-about')) return;
   const v = await getJSON('/api/version').catch(() => null);
   const id = `sf-dlg-${++sfSeq}`;
-  const link = (file, label) => sfNode('a', { href: SF_REPO + file, target: '_blank', rel: 'noopener noreferrer' }, label);
-  const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('about.title')),
-    v && v.version ? sfNode('p', { class: 'muted small' }, t('about.version', { version: v.version })) : null,
-    sfNode('p', {}, t('about.licence'), ' ', link('LICENSE', t('about.licence.link'))),
+  const view = sfNode('pre', { class: 'sf-licence', tabindex: 0, hidden: true });
+  const back = sfNode('button', { type: 'button', class: 'sf-btn ghost', hidden: true }, t('about.back'));
+  const main = sfNode('div', { class: 'sf-about-main' });
+  const show = async (which) => {
+    main.hidden = true; view.hidden = false; back.hidden = false;
+    view.textContent = t('about.loading');
+    const got = await getJSON('/api/licences').catch(() => null);
+    view.textContent = got && typeof got[which] === 'string' ? got[which] : t('about.unavailable');
+    view.focus();
+  };
+  back.addEventListener('click', () => { main.hidden = false; view.hidden = true; back.hidden = true; });
+  const open = (which, label) => sfNode('button', { type: 'button', class: 'sf-btn ghost', onclick: () => show(which) }, label);
+  main.append(
+    v && v.version ? sfNode('p', { class: 'muted small' }, t('about.version', { version: v.version })) : '',
+    sfNode('p', {}, t('about.licence')),
     sfNode('p', {}, t('about.warranty')),
     sfNode('p', {}, t('about.root')),
-    sfNode('ul', {}, sfNode('li', {}, link('THIRD_PARTY_NOTICES.md', t('about.thirdparty'))),
-      sfNode('li', {}, link('docs/privacy.md', t('about.privacy'))), sfNode('li', {}, link('SECURITY.md', t('about.security')))),
-    sfNode('div', { class: 'sf-actions' }, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
+    sfNode('div', { class: 'sf-actions sf-about-links' }, open('licence', t('about.licence.link')), open('third_party', t('about.thirdparty'))));
+  const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('about.title')), main, view,
+    sfNode('div', { class: 'sf-actions' }, back, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
   const dlg = sfModal(form, id);
   dlg.classList.add('sf-about');
   dlg.querySelector('button[type=submit]').focus();
+}
+
+/* ── This server's name and logo (white label) ─────────────────────── */
+/* For an account with settings.manage, from Preferences: the display name every page and alert shows, and an optional logo and favicon
+   (SVG or PNG; the server cleans an SVG and limits the size). Blank name: no name anywhere, and the brand slot is left out. */
+const SF_BRAND_LIMITS = { logo: 256 << 10, favicon: 64 << 10 };
+function sfReadImage(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve({ type: file.type, data: String(r.result).split(',', 2)[1] || '' });
+    r.onerror = () => reject(new Error(t('brand.unreadable')));
+    r.readAsDataURL(file);
+  });
+}
+async function sfBrandingDialog() {
+  if (document.querySelector('dialog.sf-branding')) return;
+  const cur = await getJSON('/api/branding').catch(() => ({}));
+  const id = `sf-dlg-${++sfSeq}`;
+  const name = sfNode('input', { type: 'text', id: 'sf-brand-name', maxlength: 64, autocomplete: 'off', value: cur.name || '' });
+  const msg = sfNode('p', { class: 'sf-err', role: 'alert', hidden: true });
+  const picker = (kind) => {
+    const file = sfNode('input', { type: 'file', id: `sf-brand-${kind}`, accept: 'image/svg+xml,image/png' });
+    const clear = sfNode('input', { type: 'checkbox', id: `sf-brand-${kind}-clear` });
+    const now = cur[kind] ? sfNode('img', { class: 'sf-brand-preview', src: cur[kind], alt: t(`brand.${kind}.current`) }) : sfNode('span', { class: 'muted small' }, t('brand.none'));
+    const row = sfNode('fieldset', {}, sfNode('legend', {}, t(`brand.${kind}`)), now,
+      sfNode('label', { class: 'field col' }, sfNode('span', {}, t('brand.file', { kib: SF_BRAND_LIMITS[kind] >> 10 })), file),
+      cur[kind] ? sfNode('label', {}, clear, sfNode('span', {}, t('brand.remove'))) : null);
+    return { row, file, clear };
+  };
+  const logo = picker('logo'), icon = picker('favicon');
+  const save = sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('brand.save'));
+  const cancel = sfNode('button', { type: 'button', class: 'sf-btn ghost', onclick: () => save.closest('dialog')?.close() }, t('brand.cancel'));
+  const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('brand.title')),
+    sfNode('p', { class: 'muted small' }, t('brand.what')),
+    sfNode('label', { class: 'field col' }, sfNode('span', {}, t('brand.name')), name),
+    logo.row, icon.row, msg, sfNode('div', { class: 'sf-actions' }, cancel, save));
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    msg.hidden = true;
+    const body = { name: name.value.trim() };
+    try {
+      for (const [kind, p] of [['logo', logo], ['favicon', icon]]) {
+        const f = p.file.files[0];
+        if (f) {
+          if (f.size > SF_BRAND_LIMITS[kind]) throw new Error(t('brand.toolarge', { kib: SF_BRAND_LIMITS[kind] >> 10 }));
+          body[kind] = await sfReadImage(f);
+        } else if (p.clear.checked) body[kind] = null;
+      }
+      await api('/api/settings/branding', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      announce(t('brand.saved'));
+      location.reload();              // the server writes the name into every page it serves
+    } catch (err) {
+      msg.textContent = err.message || String(err);
+      msg.hidden = false;
+    }
+  });
+  const dlg = sfModal(form, id);
+  dlg.classList.add('sf-branding');
+  name.focus();
 }
 
 /* ── Preferences: how this browser shows the page ──────────────────── */
@@ -332,9 +416,16 @@ async function sfPreferences() {
   });
   const about = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, t('about.title'));
   about.addEventListener('click', () => { about.closest('dialog')?.close(); sfAbout(); });
+  let brand = null;
+  try {
+    if ((await sfMe()).permissions?.includes('settings.manage')) {
+      brand = sfNode('button', { type: 'button', id: 'sf-brand-open', class: 'sf-btn ghost' }, t('brand.open'));
+      brand.addEventListener('click', () => { brand.closest('dialog')?.close(); sfBrandingDialog(); });
+    }
+  } catch { /* no account: no button */ }
   const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('chrome.prefs')),
     sfNode('p', { class: 'muted small' }, t('prefs.where', { user })),
-    groups, sfNode('div', { class: 'sf-actions' }, reset, about, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
+    groups, sfNode('div', { class: 'sf-actions' }, reset, brand, about, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
   const dlg = sfModal(form, id);
   dlg.classList.add('sf-prefs');
   radios.values().next().value.focus();

@@ -5,10 +5,10 @@
 const AD_SECS = {
   keys: ['SSH Keys', 'Generate and inspect SSH keys kept in the vault.'],
   connections: ['Connections', 'Manage SSH access and platform APIs from one place.'],
-  enclave: ['Enclave, Agent & SSH CA', 'Vault step-up verification, StorageForge host agents, and short-lived SSH certificates.'],
+  enclave: ['Enclave, Agent & SSH CA', 'Vault step-up verification, host agents, and short-lived SSH certificates.'],
   secrets: ['Secrets', 'Manage vault secrets used by plan steps.'],
   users: ['User Management', 'Manage user accounts, one-time invite links, password resets and role permissions.'],
-  audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and StorageForge essentials backups.'],
+  audit: ['Audit Log & Backups', 'Tamper-evident audit chain verification and essentials backups of this server.'],
   maintenance: ['Controller maintenance', 'Configuration, upgrades and service operations.'],
   account: ['My Password', 'Change the password and the hardware keys of your signed-in account.'],
 };
@@ -73,7 +73,7 @@ sfPaletteSource(() => {
   try {
     const me = await sfMe();
     setMe(me);
-    if (me.site) document.title = `${me.site} · Admin & Vault · StorageForge`;
+    if (me.site) document.title = sfDocTitle(me.site, 'Admin & Vault');
     document.querySelectorAll('#adnav button').forEach((b) => { b.hidden = !adAllowed(b.dataset.sec); });
     const p = sfParseHash();
     const initial = location.pathname === '/admin/users' ? 'users' : (p.parts[0] || p.q.get('tab') || 'keys');

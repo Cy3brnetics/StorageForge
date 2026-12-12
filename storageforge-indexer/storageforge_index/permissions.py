@@ -83,7 +83,8 @@ BUILTIN = {
     'admin': ('Everything, including keys, accounts and settings', ALL),
 }
 
-ANYONE = ('/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/version', '/api/me/password', '/api/enroll', '/api/enroll/check')
+ANYONE = ('/api/login', '/api/login/webauthn/begin', '/api/login/webauthn/finish', '/api/logout', '/api/reauth', '/api/routecode', '/api/me', '/api/version', '/api/me/password', '/api/enroll', '/api/enroll/check',
+          '/api/branding', '/api/licences')
 # An account's own hardware keys: any signed-in account lists, enrolls, touches and removes its own, and so can sign in with
 # one. The routes touch nothing but current_user's keys, and enrolling or removing still takes a fresh password and, once a
 # key is there, a touch on it. What a touch unlocks (holds, the offline key, the airgap) keeps its own permission below.
@@ -104,6 +105,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (_ANY, r'/api/console(/.*)?', 'console.open'),
     (_WRITE, r'/api/planner/example', 'settings.manage'),
     (('POST',), r'/api/version/check', 'settings.manage'),
+    (('PUT',), r'/api/settings/branding', 'settings.manage'),       # the display name, logo and favicon every page shows (branding.py)
     # post-quantum SSH key exchange (routes_pq.py): the policy and its exceptions are an admin's, each with a fresh password and step-up
     (READ, r'/api/crypto/ssh', 'security.view'),
     (READ, r'/api/crypto/inventory', 'security.view'),               # the crypto inventory (cryptoinventory.py): what is recorded, no connection to a host

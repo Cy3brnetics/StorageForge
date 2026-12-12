@@ -287,7 +287,7 @@ async function dcLoad() {
   try {
     const me = await getJSON('/api/me');
     setMe(me);
-    document.title = me.site ? t('dc.doctitle.site', { site: me.site }) : t('dc.doctitle');
+    document.title = sfDocTitle(me.site ? t('dc.doctitle.site', { site: me.site }) : t('dc.doctitle'));
     if (!can('hosts.view')) {
       dcCard('dc-root').replaceChildren(el('p', { class: 'st-failed' }, t('dc.denied.page')));
       return;

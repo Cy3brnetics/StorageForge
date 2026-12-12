@@ -645,6 +645,7 @@ body.loginpage { min-height: 100vh; align-items: center; justify-content: center
              border: 1px solid var(--line-2); border-radius: 10px; padding: 22px; }
 .logincard h1 { margin: 0; font-size: 18px; }
 .logincard .brand { display: flex; align-items: center; gap: 8px; }
+.logincard .brand .brand-logo { max-height: 32px; max-width: 160px; object-fit: contain; }
 .logincard .btn.pri { align-self: stretch; padding: 8px 12px; }
 .logincard p { margin: 0; }
 .linkbox { display: grid; gap: 6px; margin: 8px 0; padding: 10px; background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 6px; }

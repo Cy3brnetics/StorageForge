@@ -20,7 +20,7 @@ import shlex
 import time
 import uuid
 
-from . import alerts, changes, deploy, errlog, hostaction, names, readings, secscripts as sx, security
+from . import alerts, branding, changes, deploy, errlog, hostaction, names, readings, secscripts as sx, security
 from .db import Conn, loads
 from .scriptkit import HELPERS, PACKAGES, need_line
 
@@ -405,7 +405,7 @@ def stage_lynis(conn: Conn, body: dict, actor: str) -> dict:
 
 # Why a failing check is left to a person: each has a way of its own, or is a call a step should not make.
 BY_HAND = {
-    'auditd': 'Set the baseline (above) installs auditd and loads the StorageForge rules',
+    'auditd': 'Set the baseline (above) installs auditd and loads the controller\'s audit rules',
     'runtime_audit': 'Set the baseline (above) loads the sf_runtime audit rules',
     'fence': 'Set the baseline (above) adds the quarantine table',
     'mac': 'Turning SELinux or AppArmor on is your call: it can stop services, and SELinux needs a relabel and a reboot',
@@ -654,7 +654,7 @@ def stage_rollback(conn: Conn, body: dict, actor: str) -> dict:
 
 
 # ── evidence: a signed record of what was measured and done ──────────
-STATEMENT = ('This is a record of what StorageForge measured and did, signed so it can be shown not to have been changed since. It is evidence, '
+STATEMENT = ('This is a record of what the controller measured and did, signed so it can be shown not to have been changed since. It is evidence, '
              'not an attestation: a check passing is not a control met, a hold shown here could be released by root on that host, and only an auditor can attest.')
 
 
@@ -1740,7 +1740,7 @@ def run_actions(db, conn: Conn, pb: dict, host: str, event: dict, fields: dict) 
             m = security.measure(db, conn, host, actor)
             steps.append({'step': 'measure', 'status': 'ok' if m.get('ok') else 'failed', 'detail': m.get('error') or ''})
         elif act == 'notify':
-            res = alerts.send(alerts.get_setting(conn, 'alerts'), f'{pb["name"]}: {host}', event['summary'], 'crit', {'kind': 'playbook', 'ref': host})
+            res = alerts.send(alerts.get_setting(conn, 'alerts'), f'{pb["name"]}: {host}', event['summary'], 'crit', {'kind': 'playbook', 'ref': host}, branding.name(conn))
             steps.append({'step': 'notify', 'status': 'ok', 'detail': '; '.join(res)})
     return {'steps': steps, 'failed': failed}
 

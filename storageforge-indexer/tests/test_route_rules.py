@@ -272,6 +272,7 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/clamav/hosts/<host>/collect'),
     ('POST', '/api/backups'),
     ('POST', '/api/version/check'),                # checks for a newer StorageForge release through tlspeers; changes nothing on a host
+    ('PUT', '/api/settings/branding'),             # the display name, logo and favicon the pages show (white label); nothing on a host, audited
     ('POST', '/api/changes'),
     ('DELETE', '/api/changes/<int:plan_id>'),
     ('PUT', '/api/changes/<int:plan_id>'),
