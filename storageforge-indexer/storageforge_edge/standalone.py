@@ -7,6 +7,10 @@ owner's answer 12). It asks what the main controller's wizard asks, but for each
                 nftables.nft: the forwards to the guest (80, 443 and the WireGuard ports, never 22, 8006 or 8470), as the edge-dnat step
                 writes them, to load with nft -f, since this controller has no way into the Proxmox host
 
+An exit marked dns is to be a domain's nameserver (edge-dns, the wizard's domains step): its compose file publishes 53 (udp and tcp)
+and its Proxmox VE host forwards 53 to it. The domain itself is added on the Domains page once the exit has joined and has its public
+address, as a nameserver needs that for its glue.
+
 It is a plan like any other (deploy-kit: made, reviewed as a diff, applied with a fresh second factor, audited). The tokens are made
 when it is applied and are in that one answer only (shown_once.kit): never in the plan, its result, or the audit log. The edge network
 is made then too if there is none yet, since each exit's compose file publishes its port.
@@ -88,7 +92,8 @@ def check(conn, p: dict) -> dict:
         if network is not None and not address:
             raise KitError(f'{name}: its public address is needed: this controller calls the exit there to enrol it')
         standby = str(e.get('standby_of') or '').strip() or None
-        rec = {'name': name, 'address': address or None, 'standby_of': standby, 'devices_port': _port(e.get('devices_port'), f'{name}: the devices\' port')}
+        rec = {'name': name, 'address': address or None, 'standby_of': standby, 'devices_port': _port(e.get('devices_port'), f'{name}: the devices\' port'),
+               'dns': bool(e.get('dns'))}
         if ctl_ep:
             rec['controller_endpoint'] = ctl_ep
         px = e.get('proxmox') or None
@@ -139,9 +144,12 @@ def plan(conn, p: dict, change) -> tuple[dict, list[dict], str]:
             after['standby of'] = e['standby_of']
         if network is not None and bootstrap.ready(conn):
             after['enrols'] = f'over the edge network: this controller calls it at {e.get("controller_endpoint") or e["address"]}'
+        if e.get('dns'):
+            after['nameserver'] = 'publishes 53 (udp and tcp) for the domains it serves (Domains, once it has joined)'
         if e.get('proxmox'):
             after['forwards on the Proxmox VE host'] = (f'tcp 80 and 443 and the edge network\'s WireGuard port'
                                                        + (f' and {e["devices_port"]}/udp' if e['devices_port'] else '')
+                                                       + (' and 53 (udp and tcp)' if e.get('dns') else '')
                                                        + f' on {e["proxmox"]["iface"]} to {e["proxmox"]["guest"]}; never 22, 8006 or this controller\'s 8470')
         changes.append(change(f'node:{e["name"]}', after))
     for s in kept['sites']:
@@ -189,7 +197,8 @@ def apply(ctl, conn, plan_: dict, actor: str, now: int, shown: dict) -> dict:
         ctl.audit(conn, actor, 'token-new', 'ok', e['name'], {'kind': 'exit', 'replace': False, 'plan': plan_['id'], 'kit': True,
                                                               'expires_at': now + tokens.HOURS * 3600})
         over = token.startswith(tokens.PREFIX2)
-        compose = _prose_free(composefiles.exit_compose('' if over else p['url'], p['images']['exit'], port, folder='.', devices_port=e.get('devices_port')))
+        compose = _prose_free(composefiles.exit_compose('' if over else p['url'], p['images']['exit'], port, folder='.', devices_port=e.get('devices_port'),
+                                                            dns=bool(e.get('dns'))))
         files = {'setup.sh': _setup(token, compose, crowdsec=True), 'compose.yml': compose}
         if over:
             notes = [f'This controller calls exit {e["name"]} at {e.get("controller_endpoint") or e["address"]} to enrol it, over the edge network: '
@@ -201,7 +210,7 @@ def apply(ctl, conn, plan_: dict, actor: str, now: int, shown: dict) -> dict:
         if e.get('proxmox'):
             px = e['proxmox']
             udp = [port] + ([e['devices_port']] if e.get('devices_port') else [])
-            nft = _prose_free(composefiles.dnat_ruleset(px['iface'], px['guest'], udp, px['public']))
+            nft = _prose_free(composefiles.dnat_ruleset(px['iface'], px['guest'], udp, px['public'], dns=bool(e.get('dns'))))
             files['nftables.nft'] = ('# On the Proxmox VE host, as root: nft -f nftables.nft. To keep it across reboots, add the file to\n'
                                      '# /etc/nftables.conf (include it), or load it from a systemd unit after the network is up.\n'
                                      '# The guest\'s default gateway has to be the Proxmox VE host.\n' + nft)

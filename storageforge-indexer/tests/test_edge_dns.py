@@ -422,5 +422,41 @@ class FakeOPNsense(_FakeLan):
         return {'status': 'ok'}
 
 
+class Deploy(DnsCase):
+    """The wizard's domains: through the admin API a deploy adds a domain on the exits, kept by hand or internal, never a provider's
+    (its token would pass through the main controller's plans); the wizard's answers are checked the same way."""
+
+    def test_the_admin_client_adds_only_domains_without_secrets(self):
+        from storageforge_edge import admin
+        from storageforge_index import edgedeploy
+        with self.e.ctl.connect() as conn:
+            for params in ({'name': 'example.net', 'hosting': 'provider', 'provider': 'desec', 'secret': {'token': 'x'}},
+                           {'name': 'home.example.net', 'kind': 'internal', 'lan': {'kind': 'pihole'}}):
+                with self.assertRaises(admin.AdminError) as cm:
+                    admin.plan(self.e.ctl, conn, 'admin:main', {'kind': 'domain-add', 'params': params})
+                self.assertEqual(cm.exception.status, 400)
+            done = admin.plan(self.e.ctl, conn, 'admin:main', {'kind': 'domain-add', 'params': {'name': 'example.org', 'hosting': 'manual'}})
+            self.assertEqual(done['plan']['state'], 'applied')
+            self.assertEqual(edgedns.domain(conn, 'example.org')['hosting'], 'manual')
+        real = [{'name': 'exit1', 'address': '203.0.113.7'}, {'name': 'exit2', 'address': None}]
+        self.assertEqual(edgedeploy._check_domains([{'name': 'Example.org.', 'hosting': 'exits', 'exits': ['exit1']}], real),
+                         [{'name': 'example.org', 'kind': 'external', 'hosting': 'exits', 'exits': ['exit1'], 'wildcard': False}])
+        for bad, why in (([{'name': 'example.org', 'hosting': 'provider'}], 'edge controller\'s page'),
+                         ([{'name': 'example.org', 'hosting': 'exits', 'exits': ['exit2']}], 'public address'),
+                         ([{'name': 'example.org', 'hosting': 'exits', 'exits': ['exit9']}], 'one to eight'),
+                         ([{'name': 'a.edge.internal', 'kind': 'internal'}], 'remote devices'),
+                         ([{'name': 'example.org'}, {'name': 'example.org'}], 'twice')):
+            with self.assertRaisesRegex(edgedeploy.DeployError, why):
+                edgedeploy._check_domains(bad, real)
+        doms = edgedeploy._check_domains([{'name': 'example.org', 'hosting': 'exits', 'exits': ['exit1'], 'wildcard': True},
+                                          {'name': 'home.example.org', 'kind': 'internal'}], real)
+        self.assertEqual(edgedeploy.domains_text(doms), 'example.org:external:exits:exit1:1 home.example.org:internal:internal')
+        from storageforge_index import steps_edgectl
+        self.assertEqual(steps_edgectl._domains({'domains': edgedeploy.domains_text(doms)}),
+                         [{'name': 'example.org', 'kind': 'external', 'hosting': 'exits', 'exits': ['exit1'], 'wildcard': True},
+                          {'name': 'home.example.org', 'kind': 'internal', 'hosting': 'internal'}])
+        self.assertEqual(edgedeploy.nameserver_exits(doms), {'exit1'})
+
+
 if __name__ == '__main__':
     unittest.main()

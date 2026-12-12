@@ -384,6 +384,8 @@
       <p class="muted small">An exit needs a public address, ports 80 and 443 and the edge network's port free, and Docker.</p>
       <div id="kitexits" class="stack"></div>
       <button class="btn sm" type="button" id="kitaddexit">Add an exit</button>
+      <p class="muted small">An exit that is to be a domain's nameserver (ns1, ns2… of the domain) publishes port 53 too. The domain itself
+        is added on the Domains page once its exits have joined, with its records, its registrar's nameservers and glue.</p>
       <h2>Sites</h2>
       <p class="muted small">A site needs Docker. Its allow list is what resources may be pointed at there, as address:port or address:port/udp.</p>
       <div id="kitsites" class="stack"></div>

@@ -829,7 +829,8 @@ function kitRow(box, kind) {
       kitField('Name', 'name', 'exit1', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }), kitField('Public address', 'address', '203.0.113.7'),
       kitField('Standby of', 'standby_of', '(none)'), kitField('Devices\' port (udp)', 'devices_port', '(none)', { inputmode: 'numeric' }),
       kitField('Proxmox VE: public interface', 'iface', 'vmbr0 (only for a guest)'), kitField('its public address', 'public', '203.0.113.7'),
-      kitField('the guest\'s address', 'guest', '10.10.10.20'), rm)
+      kitField('the guest\'s address', 'guest', '10.10.10.20'),
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', name: 'dns' }), 'a nameserver of a domain (Domains): publishes 53, udp and tcp'), rm)
     : el('fieldset', { class: 'card row wrap', 'data-kind': 'site' }, el('legend', {}, 'Site'),
       kitField('Name', 'name', 'home', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }),
       kitField('Allows', 'allow', '192.168.1.10:443, 192.168.1.20:53/udp'), rm);
@@ -844,6 +845,7 @@ function kitAnswers() {
   const exits = [...document.querySelectorAll('#kitexits fieldset')].map((r) => {
     const e = { name: val(r, 'name'), address: val(r, 'address'), standby_of: val(r, 'standby_of'), devices_port: val(r, 'devices_port') };
     if (val(r, 'iface') || val(r, 'guest')) e.proxmox = { iface: val(r, 'iface'), public: val(r, 'public'), guest: val(r, 'guest') };
+    if ($('[name="dns"]', r).checked) e.dns = true;
     return e;
   });
   const sites = [...document.querySelectorAll('#kitsites fieldset')].map((r) => ({ name: val(r, 'name'), allow: splitList(val(r, 'allow')) }));

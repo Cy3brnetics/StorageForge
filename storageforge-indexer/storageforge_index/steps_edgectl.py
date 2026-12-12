@@ -28,7 +28,7 @@ edge-site, edge-dnat and the Proxmox VE and runtime steps that exist already. No
                       allow list first. A node that is enrolled already is left alone. An exit's token carries its public address
                       (endpoint), where the controller calls it to enrol it over the edge network; a site's names the exit it joins
                       through, so it waits (up to wait seconds) for one to have joined
-    edge-configure    in this controller, after the nodes' runs: each exit's public address, and the optional first resource (its
+    edge-configure    in this controller, after the nodes' runs: each exit's public address, the domains, and the optional first resource (its
                       exit, its target on a site, its access rule), as plans on the edge controller. It waits for the exits to join
     edge-backup       in this controller: the edge controller's encrypted backup, pulled now (before a removal)
     edge-forget       in this controller: the connection is forgotten (the last step of a removal); the backups stay
@@ -533,10 +533,28 @@ def first_rules(p: dict) -> list[dict]:
     return []
 
 
+def _domains(p: dict) -> list[dict]:
+    """edge-configure's domains: name:kind:hosting:exit,exit:wildcard, space-separated (edgedeploy.domains_text)."""
+    out = []
+    for w in str(p.get('domains') or '').split():
+        name, kind, hosting, exits, wc = (w.split(':') + ['', '', '', '', ''])[:5]
+        if name and kind in ('external', 'internal') and hosting in ('exits', 'manual', 'internal'):
+            d = {'name': name, 'kind': kind, 'hosting': hosting}
+            if hosting == 'exits':
+                d['exits'] = [x for x in exits.split(',') if NAME.fullmatch(x)]
+            if wc == '1':
+                d['wildcard'] = True
+            out.append(d)
+    return out
+
+
 def _check_configure(conn, c, h, p, say):
     eps = _endpoints(p)
     for name, addr in eps:
         say('note', f'sites call exit {name} at {addr}')
+    for d in _domains(p):
+        say('note', f'adds {d["kind"]} domain {d["name"]}' + (f', its nameservers exits {", ".join(d["exits"])}' if d.get('exits') else
+                                                           ', its DNS kept by hand' if d['hosting'] == 'manual' else ''))
     if p.get('resource'):
         say('note', f'adds resource {p["resource"]} ({p.get("domain")}) served from exit {p.get("exit")}'
                     + (f', standby {p["standby"]}' if p.get('standby') else '')
@@ -569,6 +587,9 @@ def run_configure(db, conn, plan: dict, t: dict, mode: str, actor: str, out: lis
             return 1
         for name, addr in _endpoints(p):
             _done(out, db, conn, 'exit-endpoint', {'name': name, 'endpoint': addr}, f'sites call exit {name} at {addr}')
+        for d in _domains(p):
+            _done(out, db, conn, 'domain-add', {k: v for k, v in d.items() if not (k == 'hosting' and d['kind'] == 'internal')},
+                  f'domain {d["name"]} ({d["kind"]})')
         if p.get('resource'):
             have = {r['name'] for r in st.get('resources') or []}
             if p['resource'] not in have:
@@ -702,6 +723,8 @@ changes.register('edge-enrol', {'group': 'Network', 'label': 'Enrol an edge node
 changes.CONTROLLER['edge-enrol'] = run_enrol
 changes.register('edge-configure', {'group': 'Network', 'label': 'Set up edge exits and a first resource (not lab-tested)', 'fields': [
     F('endpoints', 'text', 'Exits\' public addresses (name=address, space-separated)', placeholder='exit1=203.0.113.7'),
+    F('domains', 'text', 'Domains (name:external|internal:exits|manual|internal:exit,exit, space-separated)', placeholder='example.org:external:exits:exit1,exit2',
+      added=True),
     F('resource', 'name', 'First resource (optional)', placeholder='files'),
     F('domain', 'text', 'Its domain', placeholder='files.example.org'),
     F('protocol', 'choice', 'Protocol', options=['https', 'http'], default='https'),
@@ -712,7 +735,7 @@ changes.register('edge-configure', {'group': 'Network', 'label': 'Set up edge ex
     F('sources', 'text', 'Addresses it allows (with addresses)', placeholder='198.51.100.0/24'),
     F('wait', 'number', 'Seconds to wait for the exits to join', default=str(WAIT))],
     'help': 'Runs in this controller, after the exits started: their public addresses and the optional first resource, as plans on the edge controller.'},
-    ('endpoints', 'resource', 'domain', 'protocol', 'exit', 'standby', 'site', 'address', 'port', 'rule', 'sources', 'wait'),
+    ('endpoints', 'domains', 'resource', 'domain', 'protocol', 'exit', 'standby', 'site', 'address', 'port', 'rule', 'sources', 'wait'),
     lambda p: 'Set up the edge exits' + (f' and resource {p["resource"]}' if p.get('resource') else ''), _check_configure, _no_ansible)
 changes.CONTROLLER['edge-configure'] = run_configure
 changes.register('edge-backup', {'group': 'Network', 'label': 'Keep a backup of the edge controller (not lab-tested)', 'fields': [],

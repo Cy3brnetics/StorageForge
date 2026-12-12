@@ -1,11 +1,11 @@
 'use strict';
 /* The edge, under Infrastructure: what the edge controller last reported (its nodes, alerts, findings and backups), and the wizard
-   that sets it up as one change plan: 1 Placement, 2 Exits, 3 Sites, 4 First resource, 5 Review. Adding hosts and removing it start
+   that sets it up as one change plan: 1 Placement, 2 Exits, 3 Sites, 4 Domains, 5 First resource, 6 Review. Adding hosts and removing it start
    from where things stand. An edge controller installed without this one is adopted with its address and a one-time admin token.
    Nothing here names a product: it is "the edge controller". Loaded after infraview.js; uses the shared helpers. DOM APIs only. */
 
 const EW = { dlg: null, step: 0, cand: null, a: null, saved: null, busy: false };
-const EW_STEPS = ['Placement', 'Exits', 'Sites', 'First resource', 'Review'];
+const EW_STEPS = ['Placement', 'Exits', 'Sites', 'Domains', 'First resource', 'Review'];
 const EW_LEVEL = { crit: 'st-failed', warn: 'st-warn', info: 'muted' };
 
 function ewWhen(t) { return t ? fmtTime(t) : 'never'; }
@@ -116,12 +116,14 @@ async function openEdgeWizard(mode = 'setup') {
   EW.step = 0;
   EW.saved = null;
   EW.a = last && mode !== 'setup' ? JSON.parse(JSON.stringify(last)) : {
-    placement: 'exit', controller: { host: '', domain: '', port: 8470, bind: '', public_ok: false, main_host: '' }, exits: [], sites: [], resource: null };
+    placement: 'exit', controller: { host: '', domain: '', port: 8470, bind: '', public_ok: false, main_host: '' }, exits: [], sites: [], domains: [], resource: null };
   // the page's address is the host's LAN address (or 127.0.0.1) unless a person types one: never every address by default
   EW.a.controller = { bind: '', public_ok: false, main_host: '', ...(EW.a.controller || {}) };
   EW.a.exits = (EW.a.exits || []).filter((e) => e.host).map((e) => ({ host: e.host, standby_of: e.standby_of || '', devices_port: e.devices_port || '',
     via: e.pve ? { pve: e.pve, iface: e.iface, public: e.public, guest: e.guest } : null }));
   EW.a.sites = (EW.a.sites || []).map((s) => ({ host: s.host, allow: (s.allow || []).join(', ') }));
+  EW.a.domains = (EW.a.domains || []).map((d) => ({ name: d.name, kind: d.kind, hosting: d.hosting === 'internal' ? 'manual' : d.hosting,
+    exits: d.exits || [], wildcard: !!d.wildcard }));
   if (EW.dlg) EW.dlg.remove();
   EW.dlg = el('dialog', { class: 'swdlg ewdlg', 'aria-label': 'Set up the edge' });
   EW.dlg.addEventListener('cancel', (ev) => { ev.preventDefault(); EW.dlg.close(); });
@@ -133,7 +135,7 @@ async function openEdgeWizard(mode = 'setup') {
 function ewRender() {
   const steps = el('ol', { class: 'swsteps row', 'aria-label': 'Steps' }, ...EW_STEPS.map((s, i) => el('li', { class: i === EW.step ? 'on' : '', 'aria-current': i === EW.step ? 'step' : 'false' }, `${i + 1}. ${s}`)));
   const body = el('div', { class: 'stack', id: 'ewbody' });
-  [ewPlacement, ewExits, ewSites, ewResource, ewReview][EW.step](body);
+  [ewPlacement, ewExits, ewSites, ewDomains, ewResource, ewReview][EW.step](body);
   const msg = el('p', { id: 'ewmsg', role: 'status', class: 'small' });
   const nav = el('div', { class: 'row' },
     button('Back', () => { EW.step -= 1; ewRender(); }, 'btn'), el('span', { class: 'grow' }),
@@ -150,6 +152,12 @@ function ewCheck() {
     if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(a.controller.domain || '')) return 'The edge controller needs a domain name, such as edge.example.net.';
   }
   if (EW.step === 1 && !a.exits.length && !(EW.cand.state || {}).connected) return 'Pick at least one exit.';
+  if (EW.step === 3) {
+    for (const d of a.domains) {
+      if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{2,}$/i.test(d.name || '')) return 'Each domain needs its name, such as example.org.';
+      if (d.kind === 'external' && d.hosting === 'exits' && !d.exits.length) return `Pick the exits that are ${d.name}'s nameservers.`;
+    }
+  }
   return '';
 }
 
@@ -288,6 +296,45 @@ function ewSites(body) {
   }
 }
 
+const ewExitNames = () => EW.a.exits.filter((e) => e.host).map((e) => e.host.split('.')[0].toLowerCase());
+
+function ewDomains(body) {
+  const a = EW.a;
+  body.append(text('p', 'Optional. A domain keeps all of its records on the edge controller, as plain records you can edit, import and export. '
+    + 'External: on the internet, with the exits as its nameservers (ns1, ns2… of the domain itself, set at its registrar with their glue) or its DNS '
+    + 'kept where it is. Internal: private networks only, for remote devices and the LAN. A domain whose DNS is at a provider (deSEC, Hetzner, '
+    + 'Cloudflare and others) is added on the edge controller\'s page, where its token is typed and sealed: it never passes through a plan here.', 'muted small'));
+  for (const d of a.domains) {
+    const row = el('div', { class: 'card stack', 'aria-label': `Domain ${d.name || ''}` });
+    const kind = ewSelect(d, 'kind', [['external', 'external: on the internet'], ['internal', 'internal: private networks only']], 'Kind');
+    kind.addEventListener('change', () => ewRender());
+    row.append(el('div', { class: 'row wrap' }, ewField('Domain', ewInput(d, 'name', { placeholder: 'example.org' })), ewField('Kind', kind)));
+    if (d.kind === 'external') {
+      const hosting = ewSelect(d, 'hosting', [['exits', 'the exits are its nameservers'], ['manual', 'its DNS stays where it is (by hand)']], 'Where its DNS lives');
+      hosting.addEventListener('change', () => ewRender());
+      row.append(ewField('Where its DNS lives', hosting));
+      if (d.hosting === 'exits') {
+        const boxes = ewExitNames().map((x, i) => {
+          const cb = el('input', { type: 'checkbox', value: x, 'aria-label': `Nameserver ${x}` });
+          cb.checked = d.exits.includes(x);
+          cb.addEventListener('change', () => { d.exits = cb.checked ? [...d.exits, x] : d.exits.filter((y) => y !== x); ewRender(); });
+          return el('label', { class: 'row' }, cb, `${x}`, d.exits.includes(x) ? text('span', ` as ns${d.exits.indexOf(x) + 1}.${d.name || 'the domain'}`, 'muted small') : '');
+        });
+        row.append(el('div', { class: 'row wrap' }, ...boxes));
+        if (d.exits.length === 1) row.append(text('p', 'One nameserver only: registries ask for two. Pick a second exit, or add an external secondary on the edge controller\'s page.', 'st-warn small'));
+        row.append(text('p', 'Each exit that is a nameserver publishes port 53 (udp and tcp); behind a Proxmox VE host, 53 is forwarded to it too.', 'muted small'));
+      }
+    }
+    const wc = el('input', { type: 'checkbox', 'aria-label': 'Wildcard certificate' });
+    wc.checked = !!d.wildcard;
+    wc.addEventListener('change', () => { d.wildcard = wc.checked; });
+    row.append(el('label', { class: 'row' }, wc, `A wildcard certificate (*.${d.name || 'domain'}), proved over DNS`),
+      button('Remove', () => { a.domains = a.domains.filter((x) => x !== d); ewRender(); }, 'btn sm'));
+    body.append(row);
+  }
+  body.append(button('Add a domain', () => { a.domains.push({ name: '', kind: 'external', hosting: 'exits', exits: [], wildcard: false }); ewRender(); }, 'btn sm'));
+}
+
 function ewResource(body) {
   const a = EW.a;
   const on = el('input', { type: 'checkbox' });
@@ -313,6 +360,8 @@ function ewAnswers() {
     placement: a.placement, controller: { ...a.controller, port: Number(a.controller.port) || 8470 },
     exits: a.exits.map((e) => ({ host: e.host || undefined, standby_of: e.standby_of || undefined, devices_port: e.devices_port || undefined, via: e.via || undefined })),
     sites: a.sites.map((s) => ({ host: s.host, allow: String(s.allow || '').split(/[\s,]+/).filter(Boolean) })),
+    domains: a.domains.map((d) => ({ name: d.name.trim().toLowerCase(), kind: d.kind, hosting: d.kind === 'internal' ? 'internal' : d.hosting,
+      exits: d.kind === 'external' && d.hosting === 'exits' ? d.exits : [], wildcard: d.wildcard })),
     resource: a.resource ? { ...a.resource, port: Number(a.resource.port) || undefined, sources: String(a.resource.sources || '').split(/[\s,]+/).filter(Boolean) } : null,
   };
 }
@@ -322,9 +371,10 @@ function ewReview(body) {
   const rows = [['Edge controller', ewAdopted() ? `${EW.cand.state.connection.url} (adopted: left as it is)` : `${a.controller.host}, https://${a.controller.domain}:${a.controller.port} (${a.placement})`],
     ...a.exits.map((e) => ['Exit', e.host ? `${e.host}${e.via ? ` behind ${e.via.pve}` : ''}${e.standby_of ? `, standby of ${e.standby_of}` : ''}` : `a new guest ${e.via.new.hostname} on ${e.via.pve}`]),
     ...a.sites.map((s) => ['Site', `${s.host}: allows ${s.allow || 'nothing yet'}`]),
+    ...a.domains.map((d) => ['Domain', `${d.name} (${d.kind})${d.kind === 'internal' ? '' : d.hosting === 'exits' ? `: nameservers ${d.exits.map((x, i) => `ns${i + 1}.${d.name} (${x})`).join(', ')}` : ': its DNS kept by hand'}`]),
     ...(a.resource ? [['First resource', `${a.resource.name} at ${a.resource.domain}, rule: ${a.resource.rule}`]] : [])];
   body.append(infTable(['Part', 'What'], rows),
-    text('p', 'This saves the change plans (one, or up to four when this controller reaches the edge controller over the edge network): the edge controller\'s container, Docker where it is missing, a one-time token per node from the edge controller into the vault, each exit and site container, the Proxmox VE forwards, and the exits\' addresses and first resource. It is checked against the index like any plan, and nothing is installed until you apply it from Changes.', 'muted small'));
+    text('p', 'This saves the change plans (one, or up to four when this controller reaches the edge controller over the edge network): the edge controller\'s container, Docker where it is missing, a one-time token per node from the edge controller into the vault, each exit and site container, the Proxmox VE forwards, and the exits\' addresses, domains and first resource. It is checked against the index like any plan, and nothing is installed until you apply it from Changes.', 'muted small'));
   const out = el('div', { id: 'ewsaved' });
   body.append(button('Save the plan', async () => {
     try {
