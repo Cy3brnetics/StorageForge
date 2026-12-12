@@ -44,6 +44,11 @@ exit gets its next bundle (edgeexits.py).
 
 A plan that changes who peers with whom on the edge network, or with which keys (PUBLISHES), is followed by a publish
 (publish.py): the nodes it touches get their next bundle in the same answer.
+
+Remote devices (edgedevices.py): device-add adds a phone or laptop for a person, by the public key it made or, with make, a key
+made here that the answer shows once in its .conf and QR code and that nothing keeps; device-revoke takes it out. Both publish,
+so the exit has the device, or no longer has it, at the bundle made in the same answer. A resource's audience says who reaches
+it: public (the internet, as before), private (remote devices only, as <name>.edge.internal) or both.
 """
 from __future__ import annotations
 
@@ -56,17 +61,18 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, monitor, store, tokens
+from . import brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, monitor, store, tokens
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
-         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set')
-PUBLISHES = ('node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
+         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke')
+PUBLISHES = ('device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set') else 'change') for k in KINDS}
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
+AUDIENCES = compile_nginx.AUDIENCES
 LOGINS = ('none', 'authelia')
 MAX_DETECT_DAYS = 14
 RESOURCE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
@@ -91,13 +97,15 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
     if what == 'resource':
         row = conn.execute('SELECT domain, protocol, waf_mode, detect_until, login, state, balance, rate_limit, paranoia, exclusions_json, '
-                           'public_port, forward_identity FROM edge_resources WHERE name = ?', (name,)).fetchone()
+                           'public_port, forward_identity, audience FROM edge_resources WHERE name = ?', (name,)).fetchone()
         if not row:
             return None
         http = row[1] in ('http', 'https')
         out = {'domain': row[0], 'protocol': row[1], 'waf': row[2] if http else 'none (not HTTP)',
                'login': row[4], 'state': row[5], 'access': compile_nginx.access_summary(edgeexits.rules_of(conn, name)),
                'balance': row[6] or 'round_robin'}
+        if (row[12] or 'public') != 'public':
+            out['audience'] = _audience_text(row[12], name)
         if http:
             out['rate limit'] = row[7] or compile_nginx.DEFAULT_RATE
             out['paranoia'] = row[8]
@@ -175,7 +183,14 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         b = brand.get(conn)
         return {'display name': b['display_name'] or '(none: no name is shown)', 'logo': brand.fingerprint_of(b['logo']),
                 'favicon': brand.fingerprint_of(b['favicon'])}
+    if what == 'device':
+        return edgedevices.current(conn, name)
     raise PlanError(f'no such kind of object: {what}')
+
+
+def _audience_text(audience: str, name: str) -> str:
+    return {'private': f'private: remote devices only, as {edgedevices.private_name(name)}; never on the internet',
+            'both': f'both: the internet, and remote devices as {edgedevices.private_name(name)}'}.get(audience, 'public')
 
 
 def edgeexits_default_directory() -> str:
@@ -220,7 +235,17 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         return {'name': name}, [_change(conn, f'node:{name}', None)], f'remove node {name}: its pinned keys and its bundles'
     if kind == 'resource-add':
         name = _need(p.get('name'), 'the resource name (lower-case letters, digits and -)', RESOURCE_NAME)
-        domain = _need(str(p.get('domain') or '').lower().rstrip('.'), 'the domain', DOMAIN)
+        audience = p.get('audience') or 'public'
+        if audience not in AUDIENCES:
+            raise PlanError(f'the audience is one of {", ".join(AUDIENCES)}')
+        if audience == 'private':
+            if p.get('domain') and str(p['domain']).lower().rstrip('.') != edgedevices.private_name(name):
+                raise PlanError(f'a private resource has no public domain: remote devices reach it as {edgedevices.private_name(name)}')
+            domain = edgedevices.private_name(name)
+        else:
+            domain = _need(str(p.get('domain') or '').lower().rstrip('.'), 'the domain', DOMAIN)
+            if domain == edgedevices.SUFFIX or domain.endswith('.' + edgedevices.SUFFIX):
+                raise PlanError(f'{edgedevices.SUFFIX} is the remote devices\' own name space: a public resource has a domain of yours')
         protocol = p.get('protocol') or 'https'
         if protocol not in PROTOCOLS:
             raise PlanError(f'the protocol is one of {", ".join(PROTOCOLS)}')
@@ -232,6 +257,9 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         after = {'domain': domain, 'protocol': protocol, 'waf': 'block' if http else 'none (not HTTP)',
                  'login': 'none', 'state': 'new', 'access': NOBODY, 'balance': 'round_robin'}
         kept = {'name': name, 'domain': domain, 'protocol': protocol}
+        if audience != 'public':
+            kept['audience'] = audience
+            after['audience'] = _audience_text(audience, name)
         if http:
             after['rate limit'], after['paranoia'] = compile_nginx.DEFAULT_RATE, 1
             if p.get('port') is not None:
@@ -239,11 +267,15 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         else:
             port = p.get('port')
             if type(port) is not int or not 1 <= port <= 65535 or port in (80, 443):
-                raise PlanError('a TCP or UDP resource has a public port of its own, 1 to 65535 but not 80 or 443')
+                raise PlanError('a TCP or UDP resource has a port of its own on its exit, 1 to 65535 but not 53, 80 or 443'
+                            if audience == 'private' else 'a TCP or UDP resource has a public port of its own, 1 to 65535 but not 80 or 443')
+            if port == 53 and audience != 'public':
+                raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
             if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ?', (port, protocol)).fetchone():
                 raise PlanError(f'{protocol} port {port} is another resource\'s')
             kept['port'] = after['port'] = port
-        return (kept, [_change(conn, f'resource:{name}', after)], f'add resource {name} ({protocol}://{domain})')
+        return (kept, [_change(conn, f'resource:{name}', after)],
+                f'add {"private " if audience == "private" else ""}resource {name} ({protocol}://{domain})')
     if kind == 'resource-change':
         name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
         before = current(conn, f'resource:{name}')
@@ -303,6 +335,19 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             after.pop('WAF exclusions', None)
             if kept['exclusions']:
                 after['WAF exclusions'] = kept['exclusions']
+        if p.get('audience') is not None:
+            was = 'private' if 'private:' in str(before.get('audience', '')) else ('both' if before.get('audience') else 'public')
+            if p['audience'] not in AUDIENCES:
+                raise PlanError(f'the audience is one of {", ".join(AUDIENCES)}')
+            if p['audience'] != was and 'private' in (p['audience'], was):
+                raise PlanError('a private resource has no public domain, and a public one has one: between private and the others, '
+                                'remove the resource and add it again (both is a public resource remote devices reach too)')
+            if p['audience'] == 'both' and before['protocol'] in ('tcp', 'udp') and before.get('port') == 53:
+                raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
+            kept['audience'] = p['audience']
+            after.pop('audience', None)
+            if p['audience'] != 'public':
+                after['audience'] = _audience_text(p['audience'], name)
         if after == before:
             raise PlanError('that changes nothing')
         return kept, [_change(conn, f'resource:{name}', after)], f'change resource {name}'
@@ -345,6 +390,21 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             return _plan_rules(conn, kind, p)
         except edgeexits.ExitConfError as exc:
             raise PlanError(str(exc), 404 if str(exc).startswith('no ') else 400) from None
+    if kind == 'device-add':
+        try:
+            kept = edgedevices.check_add(conn, p)
+        except edgedevices.DeviceError as exc:
+            raise PlanError(str(exc)) from None
+        how = 'a key made here, shown once' if kept['make'] else 'the public key it made'
+        return (kept, [_change(conn, f'device:{kept["name"]}', edgedevices.plan_after(kept))],
+                f'add device {kept["name"]} for {kept["owner"]} on exit {kept["exit"]} ({how})')
+    if kind == 'device-revoke':
+        name = _need(p.get('name'), 'the device name', edgedevices.NAME)
+        before = current(conn, f'device:{name}')
+        if not before:
+            raise PlanError(f'no device {name}', 404)
+        return ({'name': name}, [_change(conn, f'device:{name}', None)],
+                f'revoke device {name} of {before["owner"]}: exit {before["exit"]} drops it at the bundle this plan publishes')
     if kind in SITE_KINDS:
         try:
             return _plan_site(conn, kind, p)
@@ -642,7 +702,8 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
-    except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, sqlite3.IntegrityError) as exc:
+    except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, edgedevices.DeviceError,
+            sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
@@ -673,9 +734,12 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return {'bundles_removed': bundles}
     if kind == 'resource-add':
         waf = 'block' if p['protocol'] in ('http', 'https') else 'none'
-        conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by, public_port, balance) "
-                     "VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin')", (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port')))
-        ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id']})
+        audience = p.get('audience') or 'public'
+        conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by, public_port, balance, "
+                     "audience) VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin', ?)",
+                     (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port'), audience))
+        ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id'],
+                                                                 **({'audience': audience} if audience != 'public' else {})})
         return {}
     if kind == 'resource-change':
         sets, args = ['updated_at = ?', 'updated_by = ?'], [now, actor]
@@ -683,7 +747,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
             sets += ['waf_mode = ?', 'detect_until = ?']
             args += [p['waf_mode'], now + p['detect_days'] * 86400 if p['waf_mode'] == 'detect' else None]
         for k, col in (('login', 'login'), ('balance', 'balance'), ('rate_limit', 'rate_limit'), ('paranoia', 'paranoia'),
-                       ('forward_identity', 'forward_identity')):
+                       ('forward_identity', 'forward_identity'), ('audience', 'audience')):
             if k in p:
                 sets.append(f'{col} = ?')
                 args.append(int(p[k]) if k == 'forward_identity' else p[k])
@@ -693,6 +757,21 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute(f'UPDATE edge_resources SET {", ".join(sets)} WHERE name = ?', (*args, p['name']))
         ctl.audit(conn, actor, 'resource-change', 'ok', p['name'], {k: v for k, v in p.items() if k != 'name'} | {'plan': plan['id']})
         return {}
+    if kind == 'device-add':
+        network = edgenet.load(conn)
+        row, once = edgedevices.add(conn, p, actor, now, avoid=[network['range']] if network else ())
+        shown['device'] = once
+        # never the private key or the preshared key: the public key, and where the private one was made
+        ctl.audit(conn, actor, 'device-add', 'ok', p['name'], {'owner': row['owner'], 'exit': row['exit'], 'address': row['address'],
+                                                               'public_key': row['wg_public'], 'key_made_here': row['key_made_here'],
+                                                               'groups': row['groups'], 'preshared_key': 'sealed to the exit',
+                                                               'plan': plan['id']})
+        return {'address': row['address'], 'public_key': row['wg_public'], 'key_made_here': row['key_made_here']}
+    if kind == 'device-revoke':
+        d = edgedevices.revoke(conn, p['name'], now)
+        ctl.audit(conn, actor, 'device-revoke', 'ok', p['name'], {'owner': d['owner'], 'exit': d['exit'], 'address': d['address'],
+                                                                  'public_key': d['wg_public'], 'plan': plan['id']})
+        return {'address': d['address']}
     if kind == 'rules-set':
         edgeexits.set_rules(conn, p['resource'], p['rules'])
         edgevisitors.know_rules(conn, p['resource'], p['rules'], now)

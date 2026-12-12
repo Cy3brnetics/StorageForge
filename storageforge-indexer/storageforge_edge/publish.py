@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import edgeexits, edgelogin, edgenet, edgesites, store
+from . import edgedevices, edgeexits, edgelogin, edgenet, edgesites, store
 
 
 def _last(conn, node: str) -> dict | None:
@@ -56,7 +56,7 @@ def desired(ctl, conn, now: int | None = None) -> dict:
             had = any(p.startswith('exit/') for p in files)
             # an exit that serves nothing and never did gets no exit files: it runs its own empty set until it has a resource
             exit_files = edgeexits.bundle_files(conn, network, lk, name, now, edgelogin.users_text(ctl)) \
-                if had or edgeexits.resources_on(conn, name) else None
+                if had or edgeexits.resources_on(conn, name) or edgedevices.on_exit(conn, name) else None
             if exit_files is not None or had:
                 # an exit the network has no place for keeps serving nothing: the empty set, which only closes connections
                 for p in [p for p in files if p.startswith('exit/')]:

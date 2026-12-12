@@ -22,6 +22,10 @@ is made here, with the controller's address added when it is reached over the ed
 settings) and authelia/access_control.yml (phase 6 hands it to the sign-in). The exit fills the @...@ in and writes the tree to its
 run folder: that is what nginx reads.
 
+Remote devices (edgedevices.py, phase 6a): with clients.json in the set, reload first brings the client interface (sfc-*) to it with
+`wg syncconf` (the devices that stay keep their sessions; a revoked one is gone), then the firewall and nginx; and the run loop
+keeps the devices' DNS (clientdns.py) on the client address. Each device's handshake and bytes go out with the status.
+
 Certificates are acme.sh's (Wolfi packages it; certbot is not): HTTP-01 on port 80 through this exit, an ECDSA P-256 key made here,
 never sent anywhere. A domain with no certificate yet gets a self-signed one of its own, so nginx starts and the check can be made;
 it is replaced as soon as the authority issues one, and renewed 30 days before it ends. A standby exit tries only when the domain
@@ -51,7 +55,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import compile_nginx as cn, drops, edgenet, keys, logship, node as edgenode, tokens
+from . import clientdns, compile_nginx as cn, drops, edgedevices, edgenet, keys, logship, node as edgenode, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -491,10 +495,13 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
         files = read_set(Path(folder))
         rules = firewall(files, state)
         ensure_placeholders(files, state)
+        clients = check_clients(files, state)
     except (ExitError, cn.CompileError, OSError, ValueError, KeyError) as exc:
         return False, str(exc)
     said = [f'exit: {len([f for f in files if f.startswith("http/")])} http and {len([f for f in files if f.startswith("stream/")])} '
             f'stream resource(s)']
+    if clients:
+        said.append(clients)
     work = run_dir() / f'.check-{os.getpid()}'
     try:
         conf = render(files, work, state)
@@ -529,6 +536,55 @@ def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | 
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return True, '; '.join(said)
+
+
+def check_clients(files: dict, state: Path) -> str | None:
+    """clients.json, when the set has one, checked as the exit will take it: every value, and with this exit's keys at hand every
+    device's preshared key opened (and forgotten). ExitError when it is refused."""
+    text = files.get(edgedevices.FILE)
+    if not text:
+        return None
+    try:
+        cfg = edgedevices.parse_clients(text)
+        if (state / 'seal.key').exists() and (state / 'wg.key').exists():
+            private = keys.read_private(state / 'wg.key', 128).decode('ascii', 'replace').strip()
+            edgedevices.wg_conf(cfg, private, edgedevices.seal.load(state / 'seal.key'))
+            opened = ', each preshared key opens'
+        else:
+            opened = ', not opened here (no keys)'
+    except (edgedevices.DeviceError, edgedevices.seal.SealError, keys.EdgeSignError) as exc:
+        raise ExitError(f'the client network: {exc}') from None
+    n = len(cfg['peers'])
+    return f'devices: {n} on {cfg["iface"]}{opened}'
+
+
+def _runner(argv: list[str], cwd: str, env: dict) -> tuple[int, str]:
+    tool = _tool(argv[0])
+    if not tool:
+        return 127, f'there is no {argv[0]} here'
+    return _call([tool, *argv[1:]], timeout=60)
+
+
+def clients_applied() -> Path:
+    return run_dir() / 'clients.applied'
+
+
+def apply_clients(files: dict, state: Path, run=None) -> tuple[bool, str]:
+    """The client interface brought to the set's clients.json (or taken down when it has none), from the one last applied."""
+    want = files.get(edgedevices.FILE)
+    try:
+        had = clients_applied().read_text()
+    except OSError:
+        had = None
+    if want is None and had is None:
+        return True, ''
+    ok, said = edgedevices.apply(want, had, state, None, run or _runner)
+    if ok:
+        if want is None:
+            clients_applied().unlink(missing_ok=True)
+        else:
+            _write(clients_applied(), want, 0o600)
+    return ok, said
 
 
 def load_firewall(rules: str) -> tuple[bool, str]:
@@ -599,6 +655,13 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     try:
         files = current_set(state, root) or empty_set()
         rules = firewall(files, state)
+    except (ExitError, cn.CompileError, OSError, ValueError) as exc:
+        return False, str(exc)
+    # the devices first: when their interface cannot be set, nothing else of the set is taken, and the node puts the old set back
+    ok, said0 = apply_clients(files, state)
+    if not ok:
+        return False, said0
+    try:
         put_live(files, state)
     except (ExitError, cn.CompileError, OSError, ValueError) as exc:
         return False, str(exc)
@@ -606,7 +669,7 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     if not ok:
         return False, said
     ok2, said2 = nginx_reload()
-    return ok2, f'{said}; {said2}'
+    return ok2, '; '.join(x for x in (said0, said, said2) if x)
 
 
 def lockdown() -> tuple[bool, str]:
@@ -700,6 +763,8 @@ def certs_once(state: Path, now: float | None = None, force: list[str] | None = 
     meta = _json(files, 'exit.json', {})
     st, said = _cert_state(state), []
     for d in cfg.get('domains') or []:
+        if d.get('private'):
+            continue          # <name>.edge.internal: no authority issues it; its own self-signed certificate stays (ensure_placeholders)
         domain, role = d['domain'], d.get('role', 'exit')
         info = cert_info(state, domain)
         due = info['state'] == 'none' or info.get('placeholder') or info.get('not_after', 0) - now < RENEW_DAYS * 86400
@@ -913,6 +978,25 @@ def handshakes(iface: str | None) -> list[dict]:
     return out
 
 
+def device_status(files: dict) -> list[dict]:
+    """[{peer, at, rx, tx}] of the client interface: each device's latest handshake and bytes, from `wg show` (never its keys)."""
+    try:
+        iface = json.loads(files.get(edgedevices.FILE) or '{}').get('iface')
+    except ValueError:
+        return []
+    wg = _tool('wg')
+    if not wg or not iface or not edgedevices.IFACE.fullmatch(str(iface)):
+        return []
+    out = {h['peer']: {**h, 'rx': None, 'tx': None} for h in handshakes(iface)}
+    code, text = _call([wg, 'show', iface, 'transfer'], timeout=10)
+    if code == 0:
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0][:44] in out and parts[1].isdigit() and parts[2].isdigit():
+                out[parts[0][:44]].update(rx=int(parts[1]), tx=int(parts[2]))
+    return list(out.values())
+
+
 def iface_in_use(state: Path) -> str | None:
     try:
         root = Path(edgenode.Node(state).state['root'])
@@ -934,7 +1018,8 @@ def ship_status(state: Path, now: float | None = None) -> dict:
         applied = None
     return {**fw, 'bans': [{'address': k, **v} for k, v in sorted(bans.items(), key=lambda kv: -kv[1]['until'])[:200]],
             'bans_total': len(bans), 'certs': [cert_info(state, d['domain']) for d in _json(files, 'certs.json', {}).get('domains') or []],
-            'handshakes': handshakes(iface_in_use(state)), 'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
+            'handshakes': handshakes(iface_in_use(state)), 'devices': device_status(files),
+            'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
             'at': int(now)}
 
 
@@ -1105,6 +1190,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     upkeep = Upkeep(state, out)
     transport = n.transport()
     shipper = logship.Shipper(state, logs_dir(), lambda: ship_status(state))
+    dns = clientdns.Resolver()
     while True:
         try:
             result = n.pull_once(transport)
@@ -1120,6 +1206,13 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
                 print(f'edge exit: {said}', file=out)
         except (ExitError, OSError, ValueError) as exc:
             print(f'edge exit: sign-in: {exc}', file=out)
+        try:
+            applied = clients_applied().read_text() if clients_applied().exists() else None
+            said = dns.sync(edgedevices.parse_clients(applied) if applied else None)
+            if said:
+                print(f'edge exit: {said}', file=out)
+        except (edgedevices.DeviceError, OSError, ValueError) as exc:
+            print(f'edge exit: the devices\' DNS: {exc}', file=out)
         upkeep()
         try:
             shipped = shipper.once(n, transport)
@@ -1154,18 +1247,35 @@ def sample_set(now: int | None = None) -> dict[str, str]:
     ssh = {'name': 'ssh', 'protocol': 'tcp', 'port': 2222, 'balance': 'ip_hash',
            'targets': [{'address': '10.99.0.2', 'port': 20002, 'site': 'home'}],
            'rules': [{'action': 'allow', 'match': {'source': ['192.0.2.0/24', '198.51.100.0/24'], 'hours': '08:00-18:00'}}]}
+    client = {'address': '172.29.160.1', 'range': '172.29.160.0/24'}
+    devices = {'alex-phone': {'address': '172.29.160.2', 'owner': 'alex', 'groups': ['family']}}
+    nas = {'name': 'nas', 'domain': 'nas.edge.internal', 'protocol': 'http', 'audience': 'private', 'clients': devices,
+           'targets': [{'address': '10.99.0.2', 'port': 20003, 'site': 'home'}],
+           'rules': [{'action': 'allow', 'match': {'device': ['group:family']}}, {'action': 'allow', 'match': {'user': ['alex']}}]}
+    git = {'name': 'git', 'protocol': 'tcp', 'port': 2223, 'audience': 'private', 'clients': devices,
+           'targets': [{'address': '10.99.0.2', 'port': 20004, 'site': 'home'}],
+           'rules': [{'action': 'allow', 'match': {'device': ['alex-phone']}}]}
     portal = {'portal': 'signin.example.test', 'cookie_domain': 'example.test'}
     web['signin'] = app['signin'] = portal
     app['forward_identity'] = True
     files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages('')}
-    for r in (web, app, empty):
-        files[f'http/{r["name"]}.conf'] = cn.http_conf(r, lists, now)
+    for r in (web, app, empty, nas):
+        files[f'http/{r["name"]}.conf'] = cn.http_conf(r, lists, now, client)
         files[f'modsec/{r["name"]}.conf'] = cn.modsec_conf(r, now)
+    files['http/_clients.conf'] = cn.clients_conf(client)
     files['stream/ssh.conf'] = cn.stream_conf(ssh, lists)
+    files['stream/git.conf'] = cn.stream_conf(git, lists, client)
     files['firewall.json'] = json.dumps({'iface': 'sfe-0123abcd', 'wg_port': 51820, 'gate': cn.gate([web, app, ssh], lists),
-                                         'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]]})
+                                         'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]],
+                                         'clients': {'iface': 'sfc-0123abcd', 'address': client['address'], 'range': '172.29.160.0/20',
+                                                     'port': 51821, 'tcp': [2223], 'udp': []}})
     files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test',
-                                                                            'signin.example.test')]})
+                                                                            'signin.example.test')]
+                                      + [{'domain': 'nas.edge.internal', 'role': 'private', 'private': True}]})
+    files[edgedevices.FILE] = edgedevices.config_text({
+        'version': 1, 'exit': 'selftest', 'iface': 'sfc-0123abcd', 'address': client['address'], 'prefix': 24, 'port': 51821,
+        'range': client['range'], 'names': {'git.edge.internal': client['address'], 'nas.edge.internal': client['address']},
+        'peers': []})
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([web, app], lists))
     files['http/_signin.conf'] = cn.portal_conf(portal, [web, app], lists)
     files['modsec/_signin.conf'] = cn.portal_modsec_conf(portal, now)

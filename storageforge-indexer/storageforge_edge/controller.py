@@ -33,7 +33,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import access, audit, authelia, brand, bundles, edgenet, edgevisitors, keys, seal, store, tls, tokens
+from . import access, audit, authelia, brand, bundles, edgedevices, edgenet, edgevisitors, keys, seal, store, tls, tokens
 
 DEFAULT_DATA = '/var/lib/storageforge-edge'
 WINDOW = 300                       # seconds a signed request is good for, either side of now
@@ -351,6 +351,8 @@ class Controller:
             if last and now - last < SHIP_GAP:
                 raise Refused(429, f'at most one batch every {SHIP_GAP} seconds')
             counted = edgevisitors.ingest(conn, node['name'], batch, now)
+            if node.get('kind') == 'exit':
+                edgedevices.take_status(conn, node['name'], batch.get('status') or {})
             conn.execute('UPDATE edge_nodes SET ship_seq = ?, last_ship = ?, status_json = ? WHERE name = ?',
                          (batch['seq'], now, status, node['name']))
         return {'ok': True, **counted}

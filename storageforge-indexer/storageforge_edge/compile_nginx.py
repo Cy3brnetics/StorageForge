@@ -45,6 +45,14 @@ allow skips it there. What a visitor sends as Remote-User, Remote-Groups, Remote
 those headers are always set by the exit, empty unless the resource asked for the signed-in identity (forward_identity), and then
 from Authelia's answer only.
 
+**Remote devices (phase 6a).** A rule's device and user matches are this exit's devices' addresses on its client network (the
+controller passes them in res['clients']), as a geo block on $remote_addr: WireGuard ties each address to one device's key. A
+resource whose audience is private or both is also served on the exit's client address only, at <name>.edge.internal (443 with a
+self-signed certificate the exit makes, and 80, both inside the device's tunnel), behind the same rules and WAF, and a guard that
+refuses any address outside the client network. A private TCP or UDP resource listens on its port with the guard, and the firewall
+opens that port on the client interface only. The sign-in's cookie is not for edge.internal, so a rule that needs a sign-in refuses
+there (403): devices are told apart by device and user instead.
+
 Every value that reaches a configuration file is checked by accessrules.validate before it is stored, and quoted again here.
 """
 from __future__ import annotations
@@ -72,12 +80,14 @@ MAX_FAILS, FAIL_TIMEOUT = 3, '30s'
 SIGNIN = '127.0.0.1:9091'          # the exit's Authelia: loopback only, TLS
 SIGNIN_RATE = '10r/s'
 IDENTITY = ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email')
-NGINX_ONLY = ('country', 'asn', 'days', 'hours', 'hosts', 'crowdsec')   # what a rule can match that Authelia cannot see
+NGINX_ONLY = ('country', 'asn', 'days', 'hours', 'hosts', 'crowdsec', 'device', 'user')   # what a rule can match that Authelia cannot see
 HTTP_PROTOCOLS = ('http', 'https')
 CODES = {400: 'Bad request', 403: 'Access denied', 404: 'Not found', 405: 'Not allowed', 408: 'Too slow', 413: 'Too large',
          414: 'Too long', 429: 'Too many requests', 500: 'Something went wrong', 502: 'Not reachable', 503: 'Not available',
          504: 'Not reachable in time'}
 VERDICTS = ('allow', 'login', 'deny', 'close')
+AUDIENCES = ('public', 'private', 'both')
+PRIVATE_SUFFIX = 'edge.internal'
 
 
 class CompileError(ValueError):
@@ -216,8 +226,8 @@ def verdict_of(rule: dict, login: str) -> str:
 class _Blocks:
     """The geo and map blocks of one resource, each condition one variable."""
 
-    def __init__(self, stem: str, stream: bool = False):
-        self.stem, self.stream, self.lines = stem, stream, []
+    def __init__(self, stem: str, stream: bool = False, clients: dict | None = None):
+        self.stem, self.stream, self.lines, self.clients = stem, stream, [], clients or {}
 
     def block(self, name: str, kind: str, source: str, entries: list[tuple[str, str]], extra: str = '') -> str:
         v = f'${self.stem}_{name}'
@@ -245,12 +255,32 @@ class _Blocks:
         return self.block(name, 'map', src, [(q('~1'), '1')])
 
 
+def client_addresses(m: dict, clients: dict | None) -> list[str] | None:
+    """The addresses of this exit's devices a rule's device and user matches name (both must hold when both are given), or None
+    when it names neither. clients: {device: {'address', 'owner', 'groups'}}."""
+    if not m.get('device') and not m.get('user'):
+        return None
+    out = []
+    for name, d in sorted((clients or {}).items()):
+        if m.get('device') and name not in m['device'] and not any(f'group:{g}' in m['device'] for g in d.get('groups') or []):
+            continue
+        if m.get('user') and d.get('owner') not in m['user']:
+            continue
+        out.append(str(ipaddress.IPv4Address(d['address'])))
+    return out
+
+
 def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
     """The flag of rule i (1-based): a variable, or the constant 1 or 0."""
     m = rule.get('match') or {}
     deny = rule['action'] == 'deny'
     flags: list[str] = []
     n = f'r{i}'
+    devices = client_addresses(m, b.clients)
+    if devices is not None:
+        if not devices:
+            return '0'                                   # no device of this exit is one it names: the rule matches nobody here
+        flags.append(b.block(f'{n}_dev', 'geo', '$remote_addr', [(a, '1') for a in devices]))
     src = m.get('source') or []
     if src and 'any' not in src:
         nets, ccs, asns = _source_parts(src, lists)
@@ -288,11 +318,11 @@ def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
     return b.all_of(n, flags)
 
 
-def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', stream: bool = False) -> str:
+def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', stream: bool = False, clients: dict | None = None) -> str:
     """Every flag of a resource's rules, then ${stem}_verdict, ${stem}_rule (its position) and ${stem}_rkey (accessrules.rule_key:
     the rule's own name, which stays when others move around it, for the controller's rule hits): first match in rule order, deny
     by default."""
-    b = _Blocks(stem, stream)
+    b = _Blocks(stem, stream, clients)
     flags = [_rule_flag(b, i, r, lists) for i, r in enumerate(rules, 1)]
     verdicts = [verdict_of(r, login) for r in rules]
     live = [(i, f, v) for i, (f, v) in enumerate(zip(flags, verdicts), 1)]
@@ -325,6 +355,11 @@ def check_resource(res: dict) -> dict:
     if (res.get('balance') or 'round_robin') not in BALANCES:
         raise CompileError(f'{res["name"]}: the balance is one of {", ".join(BALANCES)}')
     out['balance'] = res.get('balance') or 'round_robin'
+    out['audience'] = res.get('audience') or 'public'
+    if out['audience'] not in AUDIENCES:
+        raise CompileError(f'{res["name"]}: the audience is public, private or both')
+    for d in (res.get('clients') or {}).values():
+        ipaddress.IPv4Address(d['address'])
     if res.get('waf_mode') not in (None, 'block', 'detect', 'none'):
         raise CompileError(f'{res["name"]}: the WAF mode is block or detect')
     if type(res.get('paranoia', 1)) is not int or not 1 <= res.get('paranoia', 1) <= 4:
@@ -373,51 +408,107 @@ def upstream(stem: str, res: dict, stream: bool = False) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def http_conf(res: dict, lists: dict, now: int) -> str:
-    """One HTTP resource: its rules' flags and verdict, its upstream, its rate limit, its https server and its port-80 server."""
+def private_name(resource: str) -> str:
+    return f'{resource}.{PRIVATE_SUFFIX}'
+
+
+def _client(client: dict | None) -> dict | None:
+    """The exit's place on the client network as the compiler takes it, {'address', 'range'}, checked again."""
+    if not client:
+        return None
+    addr, rng = ipaddress.IPv4Address(client['address']), ipaddress.IPv4Network(client['range'])
+    if addr not in rng:
+        raise CompileError('the exit\'s client address is outside the client network')
+    return {'address': str(addr), 'range': str(rng)}
+
+
+def _guard(stem: str, client: dict) -> list[str]:
+    """$<stem>_client: 1 only for an address of the client network (the devices'), 0 for anything else."""
+    return [f'# only remote devices: an address of the client network', f'geo $remote_addr ${stem}_client {{', '    default 0;',
+            f'    {client["range"]} 1;', '}']
+
+
+def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> str:
+    """One HTTP resource: its rules' flags and verdict, its upstream, its rate limit, its https server and its port-80 server; and,
+    when its audience is private or both and the exit has a client network (client: {'address', 'range'}), its servers on the
+    client address at <name>.edge.internal."""
     res = check_resource(res)
+    client = _client(client)
     stem, domain, name = var(res['name']), res['domain'], res['name']
     r, burst = rate(res.get('rate_limit'))
     has_targets = bool(res.get('targets'))
-    out = [f'# resource {name} ({res["protocol"]}://{domain}): written by the edge controller. Deny by default: what no rule below allows is refused.',
-           rule_blocks(stem, res['rules'], lists, res.get('login') or 'none'),
+    audience = res['audience']
+    public = audience in ('public', 'both')
+    out = [f'# resource {name} ({res["protocol"]}://{domain if public else private_name(name)}): written by the edge controller. '
+           'Deny by default: what no rule below allows is refused.',
+           rule_blocks(stem, res['rules'], lists, res.get('login') or 'none', clients=res.get('clients')),
            f'limit_req_zone $binary_remote_addr zone={stem}:5m rate={r};']
     if has_targets:
         out.append(upstream(stem, res).rstrip('\n'))
     scheme = 'https' if res['protocol'] == 'https' else 'http'
-    out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
-            f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
-            f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
-            f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/server.conf;']
     login = any(verdict_of(x, res.get('login') or 'none') == 'login' for x in res['rules'])
-    signin = bool(res.get('signin')) and login
-    if signin:
-        # asked of the exit's Authelia only when the verdict is login; allow answers here at once. $sfe_verdict was set by the
-        # request itself (a subrequest shares its variables): its $uri here would be this location's
-        out += ['    location = /.sfe-auth {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
-                '        include @CONF@/common/signin-ask.conf;', '    }']
-    out += ['    location / {', f'        if (${stem}_verdict = close) {{ return 444; }}']
-    if signin:
-        out += [f'        if (${stem}_verdict = deny) {{ return 403; }}', '        auth_request /.sfe-auth;',
-                '        include @CONF@/common/signin-answer.conf;']
-    else:
+
+    def proxy_lines(identity: str) -> list[str]:
+        lines = ['        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
+                 f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;',
+                 f'        include @CONF@/common/identity-{identity}.conf;']
+        if has_targets:
+            lines.append(f'        proxy_pass {scheme}://{stem};')
+            if scheme == 'https':
+                lines += ['        proxy_ssl_server_name on;', f'        proxy_ssl_name {domain if public else private_name(name)};',
+                          '        proxy_ssl_protocols TLSv1.2 TLSv1.3;', f'        proxy_ssl_conf_command Groups {GROUPS.replace("/", ":")};']
+        else:
+            lines.append('        return 503;   # no target yet')
+        return lines
+
+    if public:
+        out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
+                f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
+                f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
+                f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/server.conf;']
+        signin = bool(res.get('signin')) and login
+        if signin:
+            # asked of the exit's Authelia only when the verdict is login; allow answers here at once. $sfe_verdict was set by the
+            # request itself (a subrequest shares its variables): its $uri here would be this location's
+            out += ['    location = /.sfe-auth {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
+                    '        include @CONF@/common/signin-ask.conf;', '    }']
+        out += ['    location / {', f'        if (${stem}_verdict = close) {{ return 444; }}']
+        if signin:
+            out += [f'        if (${stem}_verdict = deny) {{ return 403; }}', '        auth_request /.sfe-auth;',
+                    '        include @CONF@/common/signin-answer.conf;']
+        else:
+            if login:
+                out.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)')
+            out.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
+        out += proxy_lines('on' if res.get('forward_identity') and signin else 'off')
+        out += ['    }', '}',
+                'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
+                '    location / { return 301 https://$host$request_uri; }', '}']
+    if audience in ('private', 'both') and client:
+        pname, addr = private_name(name), client['address']
+        out += [f'# remote devices reach it at {pname}, on the exit\'s client address only, through this proxy', *_guard(stem, client)]
+        loc = ['    location / {', f'        if (${stem}_client = 0) {{ return 444; }}', f'        if (${stem}_verdict = close) {{ return 444; }}']
         if login:
-            out.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)')
-        out.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
-    out += ['        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
-            f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;',
-            '        include @CONF@/common/identity-' + ('on' if res.get('forward_identity') and signin else 'off') + '.conf;']
-    if has_targets:
-        out.append(f'        proxy_pass {scheme}://{stem};')
-        if scheme == 'https':
-            out += ['        proxy_ssl_server_name on;', f'        proxy_ssl_name {domain};',
-                    '        proxy_ssl_protocols TLSv1.2 TLSv1.3;', f'        proxy_ssl_conf_command Groups {GROUPS.replace("/", ":")};']
-    else:
-        out.append('        return 503;   # no target yet')
-    out += ['    }', '}',
-            'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
-            '    location / { return 301 https://$host$request_uri; }', '}']
+            loc.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in\'s cookie is not for {PRIVATE_SUFFIX}: device and user tell devices apart')
+        loc += [f'        if (${stem}_verdict != allow) {{ return 403; }}', *proxy_lines('off'), '    }']
+        for port, tls in ((443, True), (80, False)):
+            out += ['server {', f'    listen {addr}:{port}{" ssl" if tls else ""};', *(['    http2 on;'] if tls else []), f'    server_name {pname};']
+            if tls:
+                out += [f'    ssl_certificate @CERTS@/{pname}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{pname}/key.pem;']
+            out += [f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
+                    f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/private.conf;', *loc, '}']
     return '\n'.join(out) + '\n'
+
+
+def clients_conf(client: dict) -> str:
+    """http/_clients.conf: on the exit's client address, a name it does not serve gets no answer (80) and no handshake (443)."""
+    client = _client(client)
+    addr = client['address']
+    return '\n'.join([
+        '# the client network\'s defaults: written by the edge controller. A name no private resource has is refused here.',
+        'server {', f'    listen {addr}:80 default_server;', '    server_name _;', '    set $sfe_resource "";', '    set $sfe_verdict "";',
+        '    set $sfe_rule "";', '    set $sfe_rkey "";', '    set $sfe_user "";', '    location / { return 444; }', '}',
+        'server {', f'    listen {addr}:443 ssl default_server;', '    ssl_reject_handshake on;', '}']) + '\n'
 
 
 def portal_rules(resources: list[dict]) -> list[dict]:
@@ -430,6 +521,8 @@ def portal_rules(resources: list[dict]) -> list[dict]:
         for r in res.get('rules') or []:
             if verdict_of(r, res.get('login') or 'none') != 'login':
                 continue
+            if (r.get('match') or {}).get('device') or (r.get('match') or {}).get('user'):
+                continue                                 # a device's rule: devices never reach the portal (its cookie is not for them)
             m = {k: v for k, v in (r.get('match') or {}).items() if k in ('source', 'country', 'asn')}
             rule = {'action': 'allow', 'match': m or {'source': ['any']}}
             if rule not in out:
@@ -467,17 +560,25 @@ def portal_modsec_conf(portal: dict, now: int) -> str:
     return text + 'SecRuleUpdateTargetByTag "OWASP_CRS" "!ARGS:json.password"\n'
 
 
-def stream_conf(res: dict, lists: dict) -> str:
+def stream_conf(res: dict, lists: dict, client: dict | None = None) -> str:
     """One TCP or UDP resource: its rules' flags and verdict, its upstream, and a server on its own port. A refused connection is
-    passed to sfe_closed, whose one server is down, so nginx closes it at once."""
+    passed to sfe_closed, whose one server is down, so nginx closes it at once. A private one (audience private) also refuses every
+    address outside the client network (client), whatever the rules say: the firewall opens its port on the client interface only."""
     res = check_resource(res)
+    client = _client(client)
     stem, name = var(res['name']), res['name']
+    guard = res['audience'] == 'private'
     out = [f'# resource {name} ({res["protocol"]}, port {res["port"]}): written by the edge controller. Deny by default.',
-           rule_blocks(stem, res['rules'], lists, 'none', stream=True)]
+           rule_blocks(stem, res['rules'], lists, 'none', stream=True, clients=res.get('clients'))]
     if res.get('targets'):
         out.append(upstream(stem, res, stream=True).rstrip('\n'))
-    out += [f'map ${stem}_verdict ${stem}_pass {{', f'    default sfe_closed;', f'    allow {stem if res.get("targets") else "sfe_closed"};', '}',
-            'server {', f'    listen {res["port"]}{" udp" if res["protocol"] == "udp" else ""};', f'    set $sfe_resource {name};',
+    if guard:
+        out += _guard(stem, client) if client else [f'map $remote_addr ${stem}_client {{ default 0; }}   # no client network here: nobody']
+        out += [f'map "${{{stem}_client}}${{{stem}_verdict}}" ${stem}_pass {{', '    default sfe_closed;',
+                f'    1allow {stem if res.get("targets") else "sfe_closed"};', '}']
+    else:
+        out += [f'map ${stem}_verdict ${stem}_pass {{', f'    default sfe_closed;', f'    allow {stem if res.get("targets") else "sfe_closed"};', '}']
+    out += ['server {', f'    listen {res["port"]}{" udp" if res["protocol"] == "udp" else ""};', f'    set $sfe_resource {name};',
             f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rkey ${stem}_rkey;', f'    proxy_pass ${stem}_pass;',
             '    proxy_connect_timeout 5s;', '}']
     return '\n'.join(out) + '\n'
@@ -609,6 +710,10 @@ def common_files() -> dict[str, str]:
                               'include @CONF@/common/errors.conf;\n'
                               'location ^~ /.sfe-error/ { internal; alias @CONF@/errors/; }\n'
                               'add_header Strict-Transport-Security "max-age=31536000" always;\n',
+        'common/private.conf': '# a private resource\'s servers on the client network: its error pages; no HSTS (its certificate is the exit\'s own,\n'
+                               '# and plain http inside the tunnel stays usable)\n'
+                               'include @CONF@/common/errors.conf;\n'
+                               'location ^~ /.sfe-error/ { internal; alias @CONF@/errors/; }\n',
         'common/acme.conf': '# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere\n'
                             'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }\n',
         'common/proxy.conf': '# what goes to a target: who asked (the identity headers are identity-on.conf\'s or identity-off.conf\'s)\n'
@@ -617,7 +722,7 @@ def common_files() -> dict[str, str]:
                              'proxy_set_header Upgrade $http_upgrade;\n'
                              'proxy_set_header Connection $sfe_connection;\n'
                              'proxy_set_header X-Forwarded-For $remote_addr;\n'
-                             'proxy_set_header X-Forwarded-Proto https;\n'
+                             'proxy_set_header X-Forwarded-Proto $scheme;\n'
                              'proxy_set_header X-Forwarded-Host $host;\n'
                              'proxy_set_header X-Real-IP $remote_addr;\n'
                              'proxy_connect_timeout 5s;\n'
@@ -681,9 +786,13 @@ def gate(resources: list[dict], lists: dict) -> tuple[list[str], list[str]] | No
     a country or an ASN (nftables cannot tell those), so nothing can be dropped before nginx."""
     nets: list[str] = []
     for res in resources:
+        if (res.get('audience') or 'public') == 'private':
+            continue                                     # served on the client network only: nothing of it is on the public ports
         for r in res.get('rules') or []:
             if r['action'] not in accessrules.ALLOWS:
                 continue
+            if (r.get('match') or {}).get('device') or (r.get('match') or {}).get('user'):
+                continue                                 # remote devices come in on the client interface, never through the gate
             src = (r.get('match') or {}).get('source') or ['any']
             if 'any' in src:
                 return None
@@ -707,20 +816,39 @@ def nft_ruleset(cfg: dict) -> str:
                  CrowdSec's hub and the controller over the internet all need it
         forward  nothing: the exit proxies, it never routes
 
+    With a client network (remote devices, cfg['clients']): its addresses come in on its interface only (anything else claiming one
+    is dropped); a packet from a device to any address but the exit's client address is dropped as it comes in (prerouting, before
+    routing: device_egress), so nothing it sends is forwarded or reaches the exit's other addresses; on that interface only the
+    exit's own client address is reached, on 53 (its DNS), 80 and 443 (the private HTTP
+    resources) and the private TCP and UDP resources' ports; the rest a device sends is counted (dropped_devices), logged and dropped,
+    and whatever a device sends through the exit (the internet, a LAN, the edge network) is counted (device_egress), logged and
+    dropped in forward: no egress, whatever the device's own configuration says. The exit opens nothing towards a device.
+
     Every drop is counted, logged at a limited rate, and its address noted in the table's own drop sets (drops.py), which the exit
     ships to the controller with its status.
 
     cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)],
-          banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit}
+          banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit,
+          clients: {iface, address, range, port, tcp: [port], udp: [port]} or None}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
     if not re.fullmatch(r'sfe-[0-9a-f]{8}', iface):
         raise CompileError(f'{iface!r} is not an edge interface name')
+    cl = cfg.get('clients')
+    if cl:
+        if not re.fullmatch(r'sfc-[0-9a-f]{8}', str(cl.get('iface') or '')):
+            raise CompileError(f'{cl.get("iface")!r} is not a client interface name')
+        c_addr, c_range = str(ipaddress.IPv4Address(cl['address'])), str(ipaddress.IPv4Network(cl['range']))
+        c_tcp = sorted({int(p) for p in cl.get('tcp') or [] if 1 <= int(p) <= 65535} | {53, 80, 443})
+        c_udp = sorted({int(p) for p in cl.get('udp') or [] if 1 <= int(p) <= 65535} | {53})
+        c_if = cl['iface']
     L = [f'# the exit\'s firewall: written by the edge controller. Deny by default in, through, and out on {iface}.',
          f'table inet {TABLE}', f'delete table inet {TABLE}', f'table inet {TABLE} {{',
          '\tcounter dropped_in { comment "in: nothing allowed it" }', '\tcounter dropped_out { comment "out on the edge network: not a target" }',
          '\tcounter dropped_forward { comment "through: the exit never routes" }', '\tcounter crowdsec_dropped { comment "banned by CrowdSec" }',
          '\tcounter banned_dropped { comment "banned by the operator" }',
+         *(['\tcounter dropped_devices { comment "in from a remote device: not the proxy or its DNS" }',
+            '\tcounter device_egress { comment "through, from a remote device: never" }'] if cl else []),
          '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }', *drops.set_lines()]
     banned = [ipaddress.ip_network(str(b), strict=False) for b in cfg.get('banned') or []]
     for fam in (4, 6):
@@ -733,6 +861,13 @@ def nft_ruleset(cfg: dict) -> str:
     L += ['\tchain input {', '\t\ttype filter hook input priority filter; policy drop;', '\t\tiif "lo" accept',
           '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
           f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
+          *([f'\t\tiifname != "{c_if}" ip saddr {c_range} counter name "dropped_in" drop comment "the client network comes in on its interface only"',
+             f'\t\tiifname "{c_if}" ip daddr {c_addr} tcp dport {{ {", ".join(map(str, c_tcp))} }} counter accept comment "remote devices: the proxy and its DNS"',
+             f'\t\tiifname "{c_if}" ip daddr {c_addr} udp dport {{ {", ".join(map(str, c_udp))} }} counter accept comment "remote devices: the proxy and its DNS"',
+             f'\t\tiifname "{c_if}" ip daddr {c_addr} icmp type echo-request limit rate 10/second accept',
+             f'\t\tiifname "{c_if}" limit rate {LOG_RATE} log prefix "edge-exit drop device: " level warn',
+             *drops.update_lines('in', f'iifname "{c_if}" '),
+             f'\t\tiifname "{c_if}" counter name "dropped_devices" drop'] if cl else []),
           '\t\tip saddr @banned_v4 counter name "banned_dropped" drop', '\t\tip6 saddr @banned_v6 counter name "banned_dropped" drop',
           '\t\tip saddr @crowdsec_v4 counter name "crowdsec_dropped" drop', '\t\tip6 saddr @crowdsec_v6 counter name "crowdsec_dropped" drop',
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept',
@@ -748,11 +883,12 @@ def nft_ruleset(cfg: dict) -> str:
     wg = cfg.get('wg_port')
     if wg:
         L.append(f'\t\tudp dport {int(wg)} counter accept comment "the edge network\'s WireGuard"')
-    for port in cfg.get('devices_wg') or []:
+    for port in sorted(set([int(p) for p in cfg.get('devices_wg') or []] + ([int(cl['port'])] if cl and cl.get('port') else []))):
         L.append(f'\t\tudp dport {int(port)} counter accept comment "remote devices\' WireGuard"')
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop in: " level warn', *drops.update_lines('in'), '\t\tcounter name "dropped_in" drop', '\t}',
           '\tchain output {', '\t\ttype filter hook output priority filter; policy accept;', '\t\toif "lo" accept',
-          '\t\tct state established,related accept']
+          '\t\tct state established,related accept',
+          *([f'\t\toifname "{c_if}" counter name "dropped_out" drop comment "the exit opens nothing towards a device"'] if cl else [])]
     for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('targets') or [])):
         fam = 'ip6' if ':' in addr else 'ip'
         L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "a target"')
@@ -762,7 +898,15 @@ def nft_ruleset(cfg: dict) -> str:
         L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "the edge controller"')
     L += [f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn', *drops.update_lines('out', f'oifname "{iface}" '),
           f'\t\toifname "{iface}" counter name "dropped_out" drop', '\t}',
+          *(['\tchain prerouting {', '\t\ttype filter hook prerouting priority raw; policy accept;',
+             f'\t\tiifname "{c_if}" ip daddr != {c_addr} limit rate {LOG_RATE} log prefix "edge-exit device egress: " level warn',
+             f'\t\tiifname "{c_if}" ip daddr != {c_addr} counter name "device_egress" drop comment "a remote device reaches the proxy only: '
+             'no egress, whether or not this namespace forwards"',
+             f'\t\tiifname "{c_if}" meta nfproto ipv6 counter name "device_egress" drop', '\t}'] if cl else []),
           '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
+          *([f'\t\tiifname "{c_if}" limit rate {LOG_RATE} log prefix "edge-exit device egress: " level warn',
+             f'\t\tiifname "{c_if}" counter name "device_egress" drop comment "a remote device reaches services, never networks: no egress"']
+            if cl else []),
           f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}', '}']
     return '\n'.join(L) + '\n'
 

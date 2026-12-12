@@ -289,6 +289,11 @@ def _applied(done: dict) -> int:
     if done['shown_once'].get('token'):
         print('One-time token, shown only now:', file=sys.stderr)
         print(done['shown_once']['token'])
+    dev = done['shown_once'].get('device')
+    if dev:
+        print(f'The device\'s configuration ({dev["filename"]}), shown only now'
+              + (': it holds its private key, kept nowhere else' if dev['private_key_included'] else '') + ':', file=sys.stderr)
+        print(dev['conf'], end='')
     if done.get('published'):
         made = done['published'].get('made') or {}
         print(f'published: {", ".join(f"{n} bundle {s}" for n, s in sorted(made.items())) or "no bundle changed"}', file=sys.stderr)

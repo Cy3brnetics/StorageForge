@@ -20,10 +20,14 @@ and match holds, each condition and-ed with the others:
     country     ['DE', 'FR']   asn [3320]   crowdsec 'banned' | 'not-banned'                SF Edge only (the exit's GeoIP and CrowdSec)
     path 'prefix'   path_exact '/health'   path_regex '^/api/'   methods ['GET']   hosts ['a.example']   HTTP only
     users ['alice']   groups ['admins']                                                     HTTP only, once Authelia has logged them in
+    device ['alex-phone', 'group:family']   user ['alex']                                   SF Edge only: a remote device on an exit's
+                                                    client network, by its WireGuard key (machine identity, not a sign-in): the device
+                                                    itself or one of its groups, and the person it belongs to. HTTP, TCP and UDP
 
 A target has a kind: 'sfnet' (packets on a member's sf0), 'http', 'tcp' or 'udp' (an SF Edge resource). validate() refuses a field
 the kind cannot match on, because a condition that would be silently left out turns a narrow allow into a wide one: a TCP rule with a
-path, or an sfnet rule with a country (sfnet has no GeoIP). The model holds every field, so SF Edge reuses it whole.
+path, or an sfnet rule with a country (sfnet has no GeoIP), or an sfnet rule with a device (sfnet has no remote devices). The model
+holds every field, so SF Edge reuses it whole. A rule with a device or a user needs no source: the devices are where it comes from.
 
 Named, shared rule lists ('home-addresses', 'the-office', 'eu-only') hold addresses, networks, ranges, `country:XX` and `asn:N`. A rule
 names one with '@name' in its source; changing the list changes every rule that names it, through one plan.
@@ -60,13 +64,16 @@ NFT_DAYS = {'mon': 'Monday', 'tue': 'Tuesday', 'wed': 'Wednesday', 'thu': 'Thurs
 PROTOCOLS = ('any', 'tcp', 'udp', 'icmp')
 HTTP_ONLY = ('path', 'path_exact', 'path_regex', 'methods', 'hosts', 'users', 'groups')
 EDGE_ONLY = ('country', 'asn', 'crowdsec')
+CLIENT_ONLY = ('device', 'user')    # SF Edge's remote devices (phase 6a): who a client network address is, by its WireGuard key
 SFNET_ONLY = ('to', 'protocol')
-FIELDS = ('source', 'to', 'protocol', 'ports', 'days', 'hours', *EDGE_ONLY, *HTTP_ONLY)
+FIELDS = ('source', 'to', 'protocol', 'ports', 'days', 'hours', *EDGE_ONLY, *CLIENT_ONLY, *HTTP_ONLY)
 METHODS = ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS')
 UNMATCHED_DAYS = 30
 MAX_RULES, MAX_ENTRIES, MAX_ITEMS = 500, 4096, 256
 
 LIST_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
+DEVICE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+DEVICE_GROUP = re.compile(r'group:[a-z0-9][a-z0-9-]{0,39}')
 SCOPE = re.compile(r'sfnet|edge:[a-z0-9][a-z0-9.-]{0,252}')
 HOST = re.compile(r'[A-Za-z0-9]([A-Za-z0-9_.-]{0,252})?')
 WORD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}')
@@ -187,6 +194,9 @@ def validate(rule: dict, kind: str = 'sfnet', lists: dict | None = None) -> dict
     for f in EDGE_ONLY:
         if m.get(f) not in (None, '', []) and kind == 'sfnet':
             raise AccessError(f'{f} is matched by SF Edge only: the storage network has no GeoIP or CrowdSec to ask')
+    for f in CLIENT_ONLY:
+        if m.get(f) not in (None, '', []) and kind == 'sfnet':
+            raise AccessError(f'{f} matches SF Edge\'s remote devices, by their WireGuard key: the storage network has none')
     for f in SFNET_ONLY:
         if m.get(f) not in (None, '', [], 'any') and kind != 'sfnet':
             raise AccessError(f'{f} is for storage network rules: an SF Edge resource has its own')
@@ -217,10 +227,21 @@ def validate(rule: dict, kind: str = 'sfnet', lists: dict | None = None) -> dict
             src.append(s)
     if 'any' in src and len(src) > 1:
         raise AccessError('a source of any already takes every address: leave the others out')
-    if action in ALLOWS and not src:
-        raise AccessError('an allow names where it comes from: an address, a list, a member, or any for every address')
+    devices = _strings(m.get('device'), 'device')
+    for d in devices:
+        if not (DEVICE_NAME.fullmatch(d) or DEVICE_GROUP.fullmatch(d)):
+            raise AccessError(f'{d[:60]!r} is not a device: its name, or group:<name> for a group of devices')
+    owners = _strings(m.get('user'), 'user')
+    if any(not WORD.fullmatch(x) for x in owners):
+        raise AccessError('user names the person a device belongs to: letters, digits and . _ @ + -')
+    if action in ALLOWS and not src and not devices and not owners:
+        raise AccessError('an allow names where it comes from: an address, a list, a member, any for every address, or a device or a user')
     if src:
         out['source'] = src
+    if devices:
+        out['device'] = devices
+    if owners:
+        out['user'] = owners
     to = _strings(m.get('to'), 'to')
     for h in to:
         if not HOST.fullmatch(h):
@@ -452,6 +473,11 @@ def matches(rule: dict, packet: dict, lists: dict | None = None, members: dict |
         h = str(packet.get('host') or '').lower()
         if not any(h == x or (x.startswith('*.') and h.endswith(x[1:])) for x in m['hosts']):
             return False
+    if m.get('device') and not (packet.get('device') in m['device']
+                                or {f'group:{g}' for g in packet.get('device_groups') or []} & set(m['device'])):
+        return False
+    if m.get('user') and (not packet.get('device') or packet.get('device_owner') not in m['user']):
+        return False
     if m.get('users') and packet.get('user') not in m['users']:
         return False
     if m.get('groups') and not set(packet.get('groups') or []) & set(m['groups']):
@@ -696,7 +722,7 @@ def findings(scope: str, rules: list[dict], lists: dict, hits: dict | None = Non
         m = r.get('match') or {}
         if open_ is not None:
             out.append({'level': 'warn', 'rule': i, 'code': 'shadowed', 'text': f'rule {i} comes after rule {open_}, which matches everything: it never decides anything'})
-        if r['action'] in ALLOWS and 'any' in (m.get('source') or []):
+        if r['action'] in ALLOWS and 'any' in (m.get('source') or []) and not (m.get('device') or m.get('user')):
             what = 'every member of the storage network' if scope == 'sfnet' else 'everyone on the internet'
             out.append({'level': 'warn', 'rule': i, 'code': 'public', 'text': f'rule {i} is public to everyone: it allows {what}'})
         if r['action'] == 'allow-no-login' and not (m.get('path_exact') and not m.get('path') and not m.get('path_regex')):
