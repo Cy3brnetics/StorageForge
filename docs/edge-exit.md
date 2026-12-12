@@ -42,7 +42,9 @@ the host once. `edge-exit` with state absent stops it and keeps its volumes (its
 guest as the nftables table `ip storageforge_edge_dnat`, through `storageforge-fwrules`, always with a rollback timer. Port 22 and 8006
 are never forwarded: the plan is refused when saved, by its check, by the table's writer, by the script on the host and by
 `storageforge-fwrules`. The guest's default gateway has to be the host, and a Proxmox VE firewall that filters forwarded traffic has to
-let these ports through. TCP and UDP resources on other ports are not forwarded by it.
+let these ports through. TCP and UDP resources on other ports are not forwarded by it. When the edge controller runs in the same guest
+(the wizard's default placement, on an exit), `api_port` forwards its port (8470) too, so nodes and browsers reach its page and API
+there; nothing else of the guest is published.
 
 ## Publishing a resource
 
@@ -161,7 +163,7 @@ days of them: see [SF Edge: monitoring](edge-monitoring.md).
 
 ## What is not done yet
 
-Remote devices (6a), the deploy wizard and the main controller's Edge page (7), exposure ratings and the guest made by `pct` or `qm`
-on a Proxmox VE host. The exit has been built and run in containers on one machine with a controller, a site connector, a target and
+Every part is built: remote devices are on [their page](edge-devices.md), and the deploy wizard (which can make the guest with `pct`
+or `qm`), the main controller's Edge view and the exposure ratings are on [SF Edge](edge.md). The exit has been built and run in containers on one machine with a controller, a site connector, a target and
 clients on a throwaway Docker network (including a sign-in through its portal), and with Pebble (Let's Encrypt's test authority) for
 certificates; nothing has run across the internet.

@@ -1040,6 +1040,63 @@
   - wipe and stop
   - storageforge-agentctl
   - fanotify watchers
+- edge (proxy branch)
+  - edge controller
+    - runs without the main controller
+    - authelia sign-in
+    - roles
+    - plans and re-confirm
+    - signed bundles
+    - enrolment tokens
+    - hash-chained audit
+    - encrypted backup and restore
+    - white-label
+    - crypto inventory
+    - install.sh --edge
+    - admin clients
+  - edge network
+    - wireguard between exits and sites
+    - sealed preshared keys
+  - sites
+    - site connector container
+    - allow lists
+    - outbound only
+  - exits
+    - exit container
+    - modsecurity and owasp crs
+    - access rules deny by default
+    - rule lists
+    - acme certificates
+    - crowdsec bans
+    - standby exit
+    - proxmox single-address forwards
+    - sign-in in front of resources
+  - remote devices
+    - wireguard app configs and qr codes
+    - private resources
+    - device and user rules
+    - revoke
+  - monitoring
+    - shipped logs
+    - visitors and map
+    - edge alerts
+  - deploy wizard
+    - placement
+    - exit candidates with reasons
+    - new proxmox guest
+    - sites with allow lists
+    - first resource
+    - one plan
+    - add, move and remove
+  - main controller connection
+    - pinned certificate
+    - hybrid signed requests
+    - adoption
+    - nightly backup copy
+    - findings
+    - exposure
+    - inventory rows
+  - standalone set-up kit
 - lab/testing
   - kvm lab
     - disposable VMs

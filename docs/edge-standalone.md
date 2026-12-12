@@ -8,7 +8,8 @@ What you get today (phases 1 to 3): the edge controller's page and API over TLS,
 enrolment tokens for exits and sites, signed config bundles that nodes pull, plans that are reviewed and confirmed again before they
 change anything, a hash-chained audit log, a crypto inventory and encrypted backups; the edge network (WireGuard between exits and
 sites, a preshared key on every pair); sites, with the site connector's container; and exits, with their reverse proxy, WAF, access
-rules and certificates ([SF Edge: the exit](edge-exit.md)). The sign-in in front of resources and the wizard come in later phases.
+rules and certificates ([SF Edge: the exit](edge-exit.md)); the sign-in in front of resources; remote devices; and the **Set up
+hosts** tab, the wizard's questions answered with files for each host. [SF Edge](edge.md) is the overview.
 
 ## What runs
 
@@ -172,6 +173,52 @@ An exit serves the resources it is given on the internet, deny by default and be
 connectors: [SF Edge: the exit](edge-exit.md) has how to run one, publish a resource, write its access rules and rule lists, and get
 its certificates, and put a sign-in in front of a resource.
 
+## Setting up hosts
+
+The **Set up hosts** tab asks what the main controller's wizard asks (which hosts are exits, which are sites with their allow lists,
+which exit is a guest behind a Proxmox VE host's one public address) and answers with files instead of a plan of steps, since this
+controller has no way into those hosts. It is a plan like any other (`deploy-kit`: reviewed, applied with a fresh second factor,
+audited); applying it shows, once:
+
+| For | Files |
+| :--- | :--- |
+| each exit | `setup.sh` and `compose.yml`: the exit and CrowdSec, with the node's one-time token (24 hours) in a file only root reads |
+| each site | `setup.sh` and `compose.yml`: the site connector with its token; the site is added with its allow list when the plan is applied |
+| a Proxmox VE host in front of an exit | `nftables.nft`: the forwards of 80, 443 and the WireGuard ports to the guest, never 22 or 8006, to load with `nft -f` |
+
+Copy each host's files there, run `setup.sh` as root, and delete them once the node has joined. The tokens are in that one answer
+only: never in the plan, its result or the audit log. The first resource is made on the Resources page once its exit has joined.
+From the command line: `storageforge-edge kit --answers answers.json --apply`.
+
+## Adopted by StorageForge
+
+A StorageForge main controller (on the `proxy` or `mcp-proxy` branch) can take over an install made this way, with nothing
+reinstalled and no node enrolled again:
+
+    docker compose -f docker-compose.edge.yml exec edge storageforge-edge admin token main     # one-time, 24 hours, shown once
+    docker compose -f docker-compose.edge.yml exec edge storageforge-edge tls show             # the fingerprint to compare
+
+On the main controller, **Infrastructure → Edge → Adopt** takes the address, the token and the fingerprint (it shows what the edge
+controller offers, to compare with `tls show`), and asks for your password. The token is spent at once on the main controller's own
+hybrid public key (ML-DSA-87 with Ed25519): from then on every request is signed with it, and `admin list` shows it. Its nodes are
+matched to the hosts StorageForge has scanned by name. `admin remove main` ends it.
+
+## Moving the edge controller
+
+The wizard on the main controller does not move the edge controller to another host by itself: the keys nodes trust are in its data
+volume. Move it by its backup:
+
+1. Take a backup (the main controller keeps the nightly ones in its backup folder under `edge/`, with the passphrase in its vault as
+   `edge-backup-passphrase`) and stop the stack on the old host.
+2. Install it on the new host (`install.sh --edge --domain` the same name, `--no-start`) and restore the backup there, as above.
+3. Point the domain at the new host and start the stack. Nodes find it by name and check its certificate against the signed
+   statement they already trust.
+4. Adopt it again from the main controller: on the new host `admin remove main` (the restored database trusts the old key, and a
+   name is trusted once), then `admin token main`, and **Adopt** under Edge, which replaces the old connection. From then on it is an
+   adopted install: the wizard adds and removes its nodes and leaves its container alone.
+5. Take the old host's stack down for good (`docker compose -p sf-edge down` where the wizard had installed it); its volumes stay
+   until you remove them.
+
 ## Monitoring and alerts
 
 Exits and sites send their logs and status to the controller, which keeps counts for 14 days and shows them on the Monitoring and
@@ -179,6 +226,6 @@ Visitors tabs, and sends alerts to a webhook or an email: [SF Edge: monitoring](
 
 ## What is not done yet
 
-Remote devices, the wizard, and the main StorageForge controller's Edge page (phase 7). Nothing here has run in the lab: the stack has been built and started on one machine, the sign-in configuration checked by
+Everything is built. Nothing here has run in the lab: the stack has been built and started on one machine, the sign-in configuration checked by
 the pinned Authelia's `validate-config`, the site connector's and the exit's images built and run against a controller container on a
 test network, and the rest unit-tested.

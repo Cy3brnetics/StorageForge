@@ -7,7 +7,7 @@
 | :--- | :--- | :--- |
 | [`main`](https://github.com/Cy3brnetics/StorageForge/tree/main) | The baseline: storage, network, backups, workloads and security. Everything below builds on it. | Mostly stable |
 | [`mcp`](https://github.com/Cy3brnetics/StorageForge/tree/mcp) | Adds an [MCP server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): AI assistants and other MCP clients can read the index, ask for scans and get report-only plan scripts. They can't change anything on a host. | Built and unit-tested |
-| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Adds SF Edge (also called SFProxy): publish services from your local networks through an exit node you pick from your own hosts, with access rules that deny by default, Authelia logins, request filtering, and a map of who connects from where. | Design only, [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md); no code yet |
+| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Adds SF Edge (also called SFProxy): publish services from your local networks through an exit node you pick from your own hosts, with access rules that deny by default, Authelia logins, request filtering, and a map of who connects from where. | Every phase built and unit-tested, not lab-tested; [overview](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/edge.md), [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
 | [`mcp-proxy`](https://github.com/Cy3brnetics/StorageForge/tree/mcp-proxy) | Both: the MCP server and SF Edge. | Follows `mcp` and `proxy` |
 
 Not sure? Use `main`, or the latest release. The [installer](#install) takes `--branch mcp`, `proxy` or `mcp-proxy`.
@@ -86,7 +86,7 @@ StorageForge is developed actively and in the open. It is young: read [Where it 
 
 ## Features
 
-**879 features are built**, and 35 more are planned. [What StorageForge can do](docs/capabilities.md) lists every one of them as one tree. In short:
+**927 features are built**, and 35 more are planned. [What StorageForge can do](docs/capabilities.md) lists every one of them as one tree. In short:
 
 - **Files:** an index of every host over SSH, searched by name, size, age, host or folder from the web UI or the CLI; what changed between scans, duplicate folders, cold data, capacity trends and host logs; Git, Docker and Podman inventory; folder steps (create, move, trash, permissions, secure delete, archive).
 - **Storage:** disks and partitions, formatting, SMART health and secure wipe; mounts and `/etc/fstab`; btrfs, ZFS, LVM, mdadm and LUKS, from creating a pool to replacing a disk; a RAID calculator; a planner that designs a whole host and exports Bash, Ansible, systemd and blueprint files.
@@ -101,6 +101,7 @@ StorageForge is developed actively and in the open. It is young: read [Where it 
 - **Secrets and keys:** an encrypted SSH key vault (Argon2id, AES-256-GCM), a secret store that delivers secrets to hosts on standard input, pinned host keys, and API tokens checked for expiry.
 - **Monitoring and alerts:** a notification center fed by jobs, drift, scans, mounts, disks, pools, backups, certificates and devices; channels for ntfy, Gotify, webhooks, PagerDuty and SMS; log rules and anomalies; SMART, CPU, memory, I/O, scrubs and RAID rebuilds.
 - **Change plans and deploys:** staged, checked steps that become Bash or Ansible; a signed runner on each host; a scheduler with windows, jitter and concurrency limits; drift detection on everything deployed; remote nodes behind NAT through a tunnel.
+- **Edge (on the `proxy` branch):** publish local services through an exit you pick from your own hosts, or a guest behind a Proxmox VE host's one public address: nginx with ModSecurity and the OWASP CRS, access rules that deny by default, Authelia sign-ins, certificates over ACME, CrowdSec, phones and laptops on an always-on WireGuard tunnel, a visitors map and alerts; set up from a five-step wizard as one plan, or on its own and adopted later. Not lab-tested. See [SF Edge](docs/edge.md).
 - **Toolbox:** a signed catalog of tools to install and remove on hosts, such as WireGuard, Caddy, Prometheus, Grafana, Uptime Kuma and Wazuh, each with its exposure and risk shown first. See [Toolbox](docs/toolbox.md).
 - **Integrations:** Proxmox VE, Proxmox Backup Server, TrueNAS, Xen Orchestra, Portainer, Dockhand, Komodo and Pangolin through their APIs; exports to NetBox, Grafana, Obsidian canvas and Markdown reports.
 - **Agent (optional):** a small Rust agent that dials out to the controller for file-change watching and signed plugins, and never listens. See [Agent](docs/agent.md).
