@@ -44,7 +44,8 @@ HOST_TABLES = (
     ('host_tls', 'host', None),                         # the key exchange its last report came with (pqtls.py)
     ('pq_allowances', 'host', None),                    # what its installed scripts allowed of classical key exchange (pqallow.py)
     ('pq_legacy', 'host', None),                        # what an earlier version installed there before the key exchange policy (pqallow.py)
-    ('secret_installs', 'host', None),                  # the proof its wg-peer steps took a preshared key (sfnetwork.py): a new host proves it again
+    ('secret_installs', 'host', None),
+    ('access_counters', 'host', None),                  # its StorageForge network rule counters (accessrules.py): read again from a new member                  # the proof its wg-peer steps took a preshared key (sfnetwork.py): a new host proves it again
     ('host_design_sections', 'hostname', 'design'),     # unless keep_design
     ('host_locations', 'hostname', None),               # where it stood and its note (datacenter.py): the audit log keeps what was set
 )

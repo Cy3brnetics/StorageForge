@@ -13,6 +13,7 @@ const SFN_STEP = {
   'key refused': 'the key the host made is one another member has: take the rotation back',
 };
 const SFN_LINK_NAME = 'StorageForge controller';
+const SFN = { tab: 'network' };          // the network, its access rules or its traffic (sfnetrulesview.js)
 
 function sfnErr(err) { return (err.body && err.body.error) || err.message; }
 
@@ -247,6 +248,19 @@ async function sfnView(content) {
     content.replaceChildren(...kids);
     return;
   }
+  // the network, its rules and its traffic: the last two say how to get in, so they are for security.view, as the firewall view is
+  const tabs = can('security.view') ? sfNode('div', { class: 'seg sm', role: 'group', 'aria-label': t('sfr.tabs') },
+    [['network', t('sfr.tab.network')], ['rules', t('sfr.tab.rules')], ['traffic', t('sfr.tab.traffic')]].map(([id, label]) => {
+      const b = button(label, () => { SFN.tab = id; loadInfra(); }, SFN.tab === id ? 'on' : '');
+      b.setAttribute('aria-pressed', String(SFN.tab === id));
+      return b;
+    })) : null;
+  if (tabs && SFN.tab !== 'network') {
+    const body = sfNode('div', { class: 'stack' }, sfNode('p', { class: 'muted small' }, t('sfr.loading')));
+    content.replaceChildren(tabs, body);
+    try { await (SFN.tab === 'rules' ? sfrRules : sfrTraffic)(body); } catch (err) { body.replaceChildren(sfNode('p', { class: 'st-failed' }, sfnErr(err))); }
+    return;
+  }
   const n = d.network, found = sfnFindings(d), live = d.members.filter((m) => !m.host.includes('(revoked'));
   const findings = sfNode('section', { id: 'sfn-findings', class: 'stack', 'aria-labelledby': 'sfn-findings-h' }, sfNode('h3', { id: 'sfn-findings-h' }, 'Findings'),
     found.length ? sfNode('ul', { class: 'list' }, found.map((f) => sfNode('li', { 'data-level': f.level }, sfNode('span', { class: f.level === 'crit' ? 'st-failed' : 'st-warn' }, f.text))))
@@ -254,7 +268,7 @@ async function sfnView(content) {
   const planOut = sfNode('span', { id: 'sfn-plan-out', role: 'status' });
   const plan = can('plans.edit') ? sfNode('div', { class: 'row wrap' },
     button('Save the plan', () => sfnPlan(planOut), 'btn'), planOut) : null;
-  content.replaceChildren(intro,
+  content.replaceChildren(...(tabs ? [tabs] : []), intro,
     sfNode('p', { id: 'sfn-summary' }, `Range ${n.range} · UDP port ${n.port} · ${n.topology === 'hub' ? 'hub and spokes' : 'mesh'} · interface ${d.interface} · `
       + `${live.filter((m) => m.state !== 'revoked').length} member${live.filter((m) => m.state !== 'revoked').length === 1 ? '' : 's'}`),
     findings,

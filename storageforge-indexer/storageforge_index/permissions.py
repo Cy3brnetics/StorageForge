@@ -196,6 +196,13 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (READ, r'/api/cloudinit(/.*)?', 'plans.view'),                     # templates, their versions and comparisons
     (READ, r'/api/os-install/offer', 'plans.view'),
     (('POST',), r'/api/os-install/plan', 'plans.edit'),
+    # access rules (accessrules.py): they say how to get in, so reading them is security.view, as the firewall view is
+    (READ, r'/api/access-rules', 'security.view'),
+    (('POST',), r'/api/access-rules/evaluate', 'security.view'),    # a what-if against the rules: reads only
+    (('PUT', 'DELETE'), r'/api/access-rules/lists/[^/]+', 'security.manage'),
+    (('PUT',), r'/api/access-rules/rules/[^/]+', 'security.manage'),    # a plan loads them, with its rollback timer
+    (READ, r'/api/sfnet/(traffic|rules/preview)', 'security.view'),
+    (('POST',), r'/api/sfnet/rules/plan', 'plans.edit'),           # saves a plan that loads the default deny on each member; runs nothing
     (READ, r'/api/sfnet(/directory)?', 'hosts.view'),
     (('POST',), r'/api/sfnet(/directory)?', 'security.manage'),
     (('POST',), r'/api/sfnet/members(/remove|/rotate)?', 'security.manage'),
