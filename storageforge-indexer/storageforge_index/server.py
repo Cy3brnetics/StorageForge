@@ -86,6 +86,9 @@ GET  /api/shares/script?host=        the script that deploys them on the server 
 POST /api/shares/validate  {"host", "export", "index"|"was", "takeover"}   check one share before saving it (folder, access, mount points)
 POST /api/shares  {"host", "export", "index"|"was"}   add the share to the host's design, or replace share #index or the share "was" {protocol, name, path}
 DELETE /api/shares?host=&index= or &protocol=&name=&path=      remove a designed share from the host's design
+GET  /api/shares/old?host=           the shares in the host's own config (not the design's): can each be removed, the lines that go, queued?
+POST /api/shares/old  {"host", "shares": [{protocol, name, path, clients?}]}   queue their removal from the host's own config in its design
+DELETE /api/shares/old?host=&protocol=&name=&path=    keep that share after all: its queued removal leaves the design
 GET  /api/fs/browse?host=&path=&brief=  folders and files at a path from the index, with mounts, shares and planned mounts; brief=1 only folders and files
 GET  /api/tasks                      saved storage tasks, block types, templates and where tasks are installed
 POST /api/tasks  {"name", "host", "schedule", "blocks": [...], "on_fail": [...]}   save a new task
@@ -209,6 +212,7 @@ from . import backadopt, backtakeover, copies, steps_restoretest, netshares, rot
 from . import agentguard, agentingest, names
 from . import pqpolicy, routes_pq
 from . import branding, routes_branding
+from . import oldshares
 from .runtimes import docker
 from .capacity import parse_size, trends
 from .db import Database, epoch
@@ -2121,6 +2125,26 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
         except LookupError as exc:
             return jsonify(error=str(exc)), 404
 
+    @web.route('/api/shares/old', methods=['GET', 'POST', 'DELETE'])
+    @login_required
+    def api_shares_old():
+        """The old shares a scan found in a host's own config (/etc/exports, smb.conf): removing one queues it in the design, and the
+        next shares deploy takes it out (oldshares.py)."""
+        try:
+            if request.method == 'GET':
+                return jsonify(oldshares.listing(conn(), request.args.get('host', '')))
+            if request.method == 'DELETE':
+                host = request.args.get('host', '')
+                res = oldshares.unqueue(db, conn(), host, {k: request.args[k] for k in ('protocol', 'name', 'path') if k in request.args})
+                core.audit(conn(), actor(), 'shares.remove_old.keep', 'ok', res['host'], res['kept'])
+                return jsonify(res)
+            body = json_body()
+            res = oldshares.queue(db, conn(), str(body.get('host', '')), body.get('shares'), actor())
+            core.audit(conn(), actor(), 'shares.remove_old', 'ok', res['host'], {'shares': res['queued']})
+            return jsonify(res)
+        except LookupError as exc:
+            return jsonify(error=str(exc)), 404
+
     @web.get('/api/fs/browse')
     @login_required
     def api_fs_browse():
@@ -3596,6 +3620,12 @@ def create_app(core: App, session_secret: str, secure_cookies: bool = False, pro
             kept = (graph.stored_blueprint(conn(), host) or {}).get('layout')
             if kept:
                 bp['layout'] = kept
+        # old shares queued for removal from the host's own config change only through /api/shares/old: a page that loaded the
+        # design before one was queued must not drop it, nor bring back one a deploy has done
+        bp.pop('share_removals', None)
+        queued_rm = (graph.stored_blueprint(conn(), host) or {}).get('share_removals')
+        if queued_rm:
+            bp['share_removals'] = queued_rm
         graph.store_blueprint(conn(), bp)
         rebuilt = None
         if scanned(host):            # overlay the design on the scanned graph right away

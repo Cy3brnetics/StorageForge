@@ -357,6 +357,8 @@ NO_FRESH_PASSWORD = {
     ('DELETE', '/api/shares'),
     ('POST', '/api/shares'),
     ('POST', '/api/shares/validate'),
+    ('POST', '/api/shares/old'),                 # queues an old share's removal in the design, as DELETE /api/shares; deploying asks
+    ('DELETE', '/api/shares/old'),
     ('POST', '/api/tasks'),
     ('DELETE', '/api/tasks/<int:task_id>'),
     ('PUT', '/api/tasks/<int:task_id>'),
