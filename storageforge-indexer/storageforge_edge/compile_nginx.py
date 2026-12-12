@@ -78,6 +78,7 @@ RATE = re.compile(r'([1-9][0-9]{0,4})r/(s|m)')
 LOG_RATE = '10/minute burst 20 packets'
 MAX_FAILS, FAIL_TIMEOUT = 3, '30s'
 SIGNIN = '127.0.0.1:9091'          # the exit's Authelia: loopback only, TLS
+ADMIN, ADMIN_PORT = 'edge-admin', 8443   # the controller's own page on the client address (edgedevices.ADMIN, ADMIN_PORT)
 SIGNIN_RATE = '10r/s'
 IDENTITY = ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email')
 NGINX_ONLY = ('country', 'asn', 'days', 'hours', 'hosts', 'crowdsec', 'device', 'user')   # what a rule can match that Authelia cannot see
@@ -497,6 +498,30 @@ def http_conf(res: dict, lists: dict, now: int, client: dict | None = None) -> s
                 out += [f'    ssl_certificate @CERTS@/{pname}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{pname}/key.pem;']
             out += [f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
                     f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/private.conf;', *loc, '}']
+    return '\n'.join(out) + '\n'
+
+
+def admin_conf(client: dict, allowed: list[str], controller: tuple[str, int] | None) -> str:
+    """stream/_admin.conf: the controller's own page on the exit's client address (edge-admin.edge.internal, port 8443), passed on as
+    bytes over the edge network to the controller's link (controller: its address there and the page's port), which hands it to the
+    controller's sign-in proxy: TLS is end to end, and the sign-in service with its second factor stands in front, as on the LAN. Only
+    the addresses in allowed (the devices of the controller's admins, operators and viewers, and of its admin clients) get through;
+    every other connection, and any while the controller is not on the edge network, is closed at once. Its variables start with
+    sfe__, which no resource's can (a resource's name has no _)."""
+    client = _client(client)
+    addrs = sorted({str(ipaddress.IPv4Address(a)) for a in allowed if ipaddress.IPv4Address(a) in ipaddress.IPv4Network(client['range'])},
+                   key=ipaddress.IPv4Address)
+    out = ['# the controller\'s own page for remote devices: written by the edge controller. Bytes only: TLS is the controller\'s own.',
+           'geo $remote_addr $sfe__admin_ok {', '    default 0;', *[f'    {a}/32 1;' for a in addrs], '}']
+    if controller:
+        addr, port = str(ipaddress.ip_address(controller[0])), int(controller[1])
+        out += ['upstream sfe__admin {', f'    server {addr}:{port} max_fails=0;', '}',
+                'map $sfe__admin_ok $sfe__admin_pass {', '    default sfe_closed;', '    1 sfe__admin;', '}']
+    else:
+        out += ['map $sfe__admin_ok $sfe__admin_pass { default sfe_closed; }   # the controller is not on the edge network: nobody']
+    out += ['map $sfe__admin_ok $sfe__admin_verdict {', '    default deny;', '    1 allow;', '}',
+            'server {', f'    listen {client["address"]}:{ADMIN_PORT};', f'    set $sfe_resource {ADMIN};', '    set $sfe_verdict $sfe__admin_verdict;',
+            '    set $sfe_rkey "";', '    proxy_pass $sfe__admin_pass;', '    proxy_connect_timeout 5s;', '    proxy_timeout 1h;', '}']
     return '\n'.join(out) + '\n'
 
 

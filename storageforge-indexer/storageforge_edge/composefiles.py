@@ -9,6 +9,9 @@ main controller) write the same thing.
     site_compose     the site connector, as the edge-site step writes it (docker/edge-site/compose.yml)
     dnat_ruleset     table ip storageforge_edge_dnat for a Proxmox VE host with one public address: 80, 443 and the WireGuard port(s)
                      to the exit's guest, and nothing else; a management port (NEVER) never
+    ui_guard_ruleset table inet storageforge_edge_ui for an exit's host that runs the edge controller too: the page's published port
+                     is refused to everything but the network of the address it is published on (and the edge network and the
+                     remote devices' ranges, which the deploy adds), before Docker's forwarding sees it
 
 The edge controller's API is never published to the internet nor forwarded to it: the nodes reach it over the edge network only,
 through the controller's link (storageforge_edge/link.py), which calls out to the exits.
@@ -136,6 +139,57 @@ def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '') -> 
     return text
 
 
+# ── the page's port on an exit's host that runs the edge controller too ──
+UI_TABLE = 'storageforge_edge_ui'
+
+
+def ui_guard_nets(bind: str, networks=()) -> list[str]:
+    """The networks the page's port is left open to on its host, from the address it is published on: loopback for a loopback address;
+    for an address of the host, the network of its interface (networks: the host's interface networks, as CIDR); for every address
+    (0.0.0.0, ::), all of the host's networks. None when that is not known or the page is meant for anyone (an empty list: no guard)."""
+    ip = ipaddress.ip_address(bind)
+    nets = []
+    for n in networks or ():
+        try:
+            nets.append(ipaddress.ip_interface(n).network)
+        except ValueError:
+            continue
+    if ip.is_loopback:
+        return ['127.0.0.0/8', '::1/128']
+    if ip.is_unspecified:
+        return sorted({str(n) for n in nets if not n.is_global and n.version == ip.version}, key=lambda x: ipaddress.ip_network(x))
+    mine = [n for n in nets if ip in n]
+    return [str(mine[0])] if mine else [f'{ip}/{ip.max_prefixlen}']
+
+
+def ui_guard_ruleset(port: int, nets) -> str:
+    """table inet storageforge_edge_ui: tcp port (the page's, as Docker publishes it) is let through from loopback and nets only. It
+    hooks prerouting at mangle priority (-150, before Docker's DNAT at -100) for addresses of this host (fib daddr type local), and
+    input for a listener of its own: a connection from anywhere else is counted and dropped. More ranges are added after the table
+    with `add element` lines (the edge network's and the remote devices', which are known only on the host)."""
+    port = int(port)
+    if not 1024 <= port <= 65535 or port in (22, 8006, 8471):
+        raise ValueError('the page\'s port is 1024 to 65535')
+    v4, v6 = [], []
+    for n in nets or ():
+        net = ipaddress.ip_network(str(n), strict=False)
+        if net.prefixlen == 0:
+            raise ValueError(f'{net} is everyone: the page\'s port is guarded for a network, not opened to the internet')
+        (v4 if net.version == 4 else v6).append(net)
+    v4 = [str(x) for x in ipaddress.collapse_addresses(v4)]
+    v6 = [str(x) for x in ipaddress.collapse_addresses(v6)]
+    L = [f'# the edge controller\'s page on this host: written by StorageForge (edge-controller step). tcp {port} from these networks only.',
+         f'table inet {UI_TABLE} {{', '\tcounter refused { comment "the page\'s port, from elsewhere" }']
+    for fam, els in ((4, v4), (6, v6)):
+        L.append(f'\tset allowed_v{fam} {{ type ipv{fam}_addr; flags interval; auto-merge;' + (f' elements = {{ {", ".join(els)} }}' if els else '') + ' }')
+    L += ['\tchain prerouting {', '\t\ttype filter hook prerouting priority -150; policy accept;',
+          f'\t\ttcp dport {port} fib daddr type local jump guard', '\t}',
+          '\tchain input {', '\t\ttype filter hook input priority -150; policy accept;', f'\t\ttcp dport {port} jump guard', '\t}',
+          '\tchain guard {', '\t\tiif "lo" accept', '\t\tip saddr @allowed_v4 accept', '\t\tip6 saddr @allowed_v6 accept',
+          '\t\tlimit rate 6/minute log prefix "edge-page refused: " level warn', '\t\tcounter name "refused" drop', '\t}', '}']
+    return '\n'.join(L) + '\n'
+
+
 # ── the site connector's compose file ───────────────────────────────
 def site_compose(url: str, image: str, token_file: str = '/etc/storageforge-edge-site/token') -> str:
     """The compose file edge-site writes (steps_edge.edge_site_compose, in the host's script, has the same lines): the connector,
@@ -161,11 +215,14 @@ CONTROLLER_PROJECT = 'sf-edge'
 DOMAIN = re.compile(r'(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
 
 
-def controller_compose(domain: str, bind: str, port: int, image: str, proxy_image: str, tls_names: str = '', link_image: str = '') -> str:
+def controller_compose(domain: str, bind: str, port: int, image: str, proxy_image: str, tls_names: str = '', link_image: str = '',
+                       mgmt_public: bool = False) -> str:
     """docker-compose.edge.yml as the edge-controller step writes it: the same four services, limits and volumes, with images a
     registry serves instead of builds (tests/test_edge_deploy.py holds the two to the same services, ports and volumes). link_image:
     the site connector's image, which the controller's link runs from (link.py); without one, no link, and nodes enrol and pull at
-    the controller's URL as before."""
+    the controller's URL as before. The page is published on bind:port only; the link passes it on from remote devices too
+    (edgedevices.ADMIN). mgmt_public: the operator chose to publish the page on the internet (the plan's public_ok), which the
+    controller then reports as a standing finding (monitor.py, mgmt-public)."""
     try:
         ipaddress.ip_address(bind)
     except ValueError:
@@ -183,6 +240,7 @@ def controller_compose(domain: str, bind: str, port: int, image: str, proxy_imag
         f'      STORAGEFORGE_EDGE_DOMAIN: "{domain}"', f'      STORAGEFORGE_EDGE_PORT: "{int(port)}"', f'      STORAGEFORGE_EDGE_TLS_NAMES: "{tls_names}"',
         '      STORAGEFORGE_EDGE_TLS_DIR: /tls', '      STORAGEFORGE_EDGE_AUTHELIA_DIR: /authelia', '      STORAGEFORGE_EDGE_INTERNAL: "1"',
         '      STORAGEFORGE_EDGE_TRUSTED_PROXIES: proxy 127.0.0.1 ::1', '      STORAGEFORGE_EDGE_CHECK_ADDRESS: proxy:8443',
+        f'      STORAGEFORGE_EDGE_PUBLISHED: "{pub}:{int(port)}"', f'      STORAGEFORGE_EDGE_MGMT_PUBLIC: "{"1" if mgmt_public else ""}"',
         *(['      STORAGEFORGE_EDGE_NODES_LISTEN: "0.0.0.0:8471"', '      STORAGEFORGE_EDGE_LINK_TOKEN_FILE: /link/token'] if link_image else []),
         '    volumes: ["data:/var/lib/storageforge-edge", "tls:/tls", "authelia:/authelia"' + (', "link:/link"]' if link_image else ']'),
         '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]',
@@ -202,6 +260,7 @@ def controller_compose(domain: str, bind: str, port: int, image: str, proxy_imag
             '    cap_add: [NET_ADMIN, SETUID, SETGID]', '    group_add: ["10003"]',
             '    sysctls: {net.ipv4.conf.all.src_valid_mark: "1"}', '    environment:',
             '      STORAGEFORGE_EDGE_URL: "https://edge:8471"', '      STORAGEFORGE_EDGE_LINK_UPSTREAM: "edge:8471"',
+            '      STORAGEFORGE_EDGE_LINK_PAGE_UPSTREAM: "proxy:8443"',
             '      STORAGEFORGE_EDGE_TOKEN_FILE: /link/token',
             '    volumes: ["link:/link:ro", "link-state:/var/lib/storageforge-edge-site", "link-root:/etc/storageforge-edge"]',
             '    tmpfs: ["/run/storageforge-edge-site:rw,noexec,nosuid,nodev,size=4m,mode=0700", "/tmp:rw,noexec,nosuid,nodev,size=4m"]',

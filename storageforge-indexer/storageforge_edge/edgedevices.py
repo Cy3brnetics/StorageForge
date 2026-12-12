@@ -19,6 +19,13 @@ anywhere, always on, as a zero-trust proxy: it reaches services, never networks.
     the path             device ──WireGuard (sfc-*)──► the exit's proxy (rules, WAF) ──sfedge──► site connector ──► the service.
                          Never routed into a LAN: the exit never forwards anything from sfc-*
 
+The edge controller's own page (ADMIN): a built-in private resource, edge-admin.edge.internal on ADMIN_PORT of the exit's client
+address, that the operator turns on (admin-page-set). The exit passes the connection on as bytes, over sfedge, to the controller's
+link, which passes it to the controller's sign-in proxy: TLS stays end to end (the controller's own certificate) and the sign-in
+service with its second factor is in front, as on the LAN. Only the devices of people with an admin, operator or viewer role on the
+controller (their sign-in name is the device's owner) reach it, and the devices of an admin client (the main controller's own way
+in, add_admin_client): every other device's connection is closed.
+
 Access rules gain `device` (a device, or group:<name>) and `user` (the person a device belongs to), matched by the device's address
 on the client network, which WireGuard ties to its key. They compile to nginx geo blocks of this exit's devices' addresses, for
 HTTP and stream resources alike.
@@ -61,6 +68,10 @@ MAX_GROUPS = 16
 MAX_PEERS = 253
 TTL = 60
 _WGKEY = re.compile(r'[A-Za-z0-9+/]{43}=')
+ADMIN = 'edge-admin'                 # the built-in private resource: the controller's own page, for its staff's devices
+ADMIN_PORT = 8443                    # where the exit serves it on its client address, and the link takes it on the edge network
+ADMIN_KEY = 'admin_page'             # {'on': bool}: the operator's switch (admin-page-set)
+CLIENTS_KEY = 'admin_clients'        # {device: client}: devices of an admin client (the main controller), set on the controller's host only
 
 
 class DeviceError(ValueError):
@@ -69,6 +80,44 @@ class DeviceError(ValueError):
 
 def private_name(resource: str) -> str:
     return f'{resource}.{SUFFIX}'
+
+
+# ── the controller's own page, as a private resource ───────────────
+def admin_on(conn) -> bool:
+    try:
+        return bool(json.loads(store.get_setting(conn, ADMIN_KEY) or '{}').get('on'))
+    except (ValueError, AttributeError):
+        return False
+
+
+def set_admin(conn, on: bool) -> None:
+    store.set_setting(conn, ADMIN_KEY, json.dumps({'on': bool(on)}))
+
+
+def admin_clients(conn) -> dict:
+    try:
+        v = json.loads(store.get_setting(conn, CLIENTS_KEY) or '{}')
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+def admin_addresses(conn, exit_: str, staff) -> list[str]:
+    """The addresses on this exit's client network that may reach the controller's page: with the page turned on, the active devices
+    whose owner is one of staff (the sign-in names with an admin, operator or viewer role); and always the admin clients' devices."""
+    staff = set(staff or ())
+    clients = admin_clients(conn)
+    on = admin_on(conn)
+    return sorted({d['address'] for d in rows(conn, exit_) if d['state'] == 'active' and (d['name'] in clients or (on and d['owner'] in staff))},
+                  key=ipaddress.IPv4Address)
+
+
+def admin_served(conn, exit_: str) -> bool:
+    """Whether this exit serves the page on its client address: the operator turned it on, or an admin client's device is on it."""
+    if admin_on(conn):
+        return True
+    clients = admin_clients(conn)
+    return any(d['name'] in clients for d in rows(conn, exit_))
 
 
 # ── the client network ──────────────────────────────────────────────
@@ -326,10 +375,75 @@ def revoke(conn, name: str, now: int) -> dict:
     return d
 
 
+def admin_device_name(client: str) -> str:
+    return f'admin-{client}'[:63]
+
+
+def add_admin_client(conn, client: str, exit_: str, public: str, psk: str, actor: str, now: int, avoid=()) -> dict:
+    """The device of an admin client (the main controller: its host's WireGuard, admin_clients), inside the caller's transaction, on
+    the controller's own host only (`storageforge-edge admin client-device`, run by the main controller's deploy): its key pair and
+    preshared key were made by the main controller, which keeps them in its vault; the preshared key is sealed here to the exit at
+    once, as every device's is, and nothing keeps it in the clear. It reaches the controller's page on the exit's client address
+    (and through the page's proxy, the admin API the main controller signs its requests to), whether or not the page is turned on
+    for people's devices, and nothing else: no access rule names it. The same key again changes only the preshared key; another
+    key, or another exit, replaces the device. Returns what the main controller's host needs for its tunnel (nothing secret)."""
+    from . import admin as admin_
+    admin_._check_name(client)
+    name = admin_device_name(client)
+    if not keys.wireguard_public_ok(public):
+        raise DeviceError('the admin client\'s WireGuard public key is not one')
+    if not _WGKEY.fullmatch(psk or ''):
+        raise DeviceError('the preshared key is 32 bytes in base64, as wg genpsk prints it')
+    clients = admin_clients(conn)
+    d = get(conn, name)
+    if d and name not in clients:
+        raise DeviceError(f'{name} is someone\'s device: revoke it first')
+    if conn.execute('SELECT name FROM edge_devices WHERE wg_public = ? AND name != ?', (public, name)).fetchone() or \
+            conn.execute('SELECT name FROM edge_nodes WHERE wg_public = ?', (public,)).fetchone():
+        raise DeviceError('that public key is in use already: every device has its own')
+    if d and (d['wg_public'] != public or d['exit'] != exit_):
+        revoke(conn, name, now)
+        d = None
+    member, seal_pub = _exit_ready(conn, exit_)
+    net = ensure(conn, avoid)
+    slot_of(net, exit_, create=True)
+    sealed = seal.seal(seal_pub, psk.encode('ascii'), psk_context(exit_, name, 1))
+    if d is None:
+        address = allocate(conn, net, exit_, now)
+        save(conn, net)
+        conn.execute('INSERT INTO edge_devices (name, owner, exit, address, wg_public, key_made_here, groups_json, state, psk_json, psk_seal, '
+                     "created_at, created_by) VALUES (?, ?, ?, ?, ?, 0, '[]', 'active', ?, ?, ?, ?)",
+                     (name, client, exit_, address, public, json.dumps({'gen': 1, 'sealed': sealed}, sort_keys=True), seal.fingerprint(seal_pub),
+                      now, actor))
+    else:
+        save(conn, net)
+        address = d['address']
+        conn.execute('UPDATE edge_devices SET psk_json = ?, psk_seal = ? WHERE name = ?',
+                     (json.dumps({'gen': 1, 'sealed': sealed}, sort_keys=True), seal.fingerprint(seal_pub), name))
+    store.set_setting(conn, CLIENTS_KEY, json.dumps({**clients, name: client}, sort_keys=True))
+    return {'device': name, 'client': client, 'exit': exit_, 'address': address, 'exit_address': exit_address(net, exit_), 'port': ADMIN_PORT,
+            'endpoint': sfnet.format_endpoint(member['endpoint'], int(net['port'])), 'exit_public': member['public_key']}
+
+
+def remove_admin_client(conn, client: str, now: int) -> bool:
+    """An admin client's device taken out (the client is no longer trusted), inside the caller's transaction."""
+    name = admin_device_name(client)
+    clients = admin_clients(conn)
+    if name not in clients:
+        return False
+    if get(conn, name):
+        revoke(conn, name, now)
+    clients.pop(name, None)
+    store.set_setting(conn, CLIENTS_KEY, json.dumps(clients, sort_keys=True))
+    return True
+
+
 def client_map(conn, exit_: str) -> dict:
-    """{device: {'address', 'owner', 'groups'}} of an exit's active devices: what `device` and `user` rules compile to."""
+    """{device: {'address', 'owner', 'groups'}} of an exit's active devices: what `device` and `user` rules compile to. An admin
+    client's device is not one of them: it reaches the controller's page and nothing else."""
+    clients = admin_clients(conn)
     return {d['name']: {'address': d['address'], 'owner': d['owner'], 'groups': d['groups']}
-            for d in rows(conn, exit_) if d['state'] == 'active'}
+            for d in rows(conn, exit_) if d['state'] == 'active' and d['name'] not in clients}
 
 
 def by_address(conn, exit_: str | None = None) -> dict:
@@ -337,13 +451,14 @@ def by_address(conn, exit_: str | None = None) -> dict:
 
 
 # ── what an exit's bundle holds ─────────────────────────────────────
-def exit_clients(conn, network: dict | None, exit_: str, served: list[dict]) -> dict | None:
+def exit_clients(conn, network: dict | None, exit_: str, served: list[dict], admin: bool = False) -> dict | None:
     """The exit's client network, or None when it has none yet (no device was ever added on it):
 
         {'cfg': what exit/clients.json holds, 'firewall': its part of firewall.json, 'skipped': [{name, why}]}
 
     served: the resources the exit serves, [{name, protocol, audience, port}], for the names its DNS answers and the ports devices
-    may reach. A device whose preshared key was sealed to a seal key the exit no longer has is left out, and says so."""
+    may reach. admin: the exit serves the controller's page too (edge-admin.edge.internal, ADMIN_PORT). A device whose preshared key was
+    sealed to a seal key the exit no longer has is left out, and says so."""
     net = load(conn)
     rec = slot_of(net, exit_) if net else None
     if rec is None:
@@ -372,6 +487,9 @@ def exit_clients(conn, network: dict | None, exit_: str, served: list[dict]) -> 
             tcp.add(int(r['port']))
         elif r['protocol'] == 'udp':
             udp.add(int(r['port']))
+    if admin:
+        names[private_name(ADMIN)] = addr
+        tcp.add(ADMIN_PORT)
     cfg = {'version': 1, 'exit': exit_, 'iface': rec['iface'], 'address': addr, 'prefix': SLOT_PREFIX, 'port': int(net['port']),
            'range': str(sub), 'names': dict(sorted(names.items())), 'peers': peers}
     fw = {'iface': rec['iface'], 'address': addr, 'range': net['range'], 'port': int(net['port']), 'tcp': sorted(tcp), 'udp': sorted(udp)}

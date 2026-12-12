@@ -211,7 +211,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         days = min(max(request.args.get('days', edgevisitors.KEEP_DAYS, type=int) or 1, 1), edgevisitors.KEEP_DAYS)
         exits = [n for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name").fetchall()]
         return jsonify(**edgedevices.listing(c, days=days), exits=exits, unseen_days=monitor.thresholds(c)['device_unseen_days'],
-                       now=int(time.time()))
+                       now=int(time.time()), admin_page=edgedevices.admin_on(c),
+                       admin_name=f'{edgedevices.private_name(edgedevices.ADMIN)}:{edgedevices.ADMIN_PORT}')
 
     @route('/api/sites', 'view')
     def api_sites():

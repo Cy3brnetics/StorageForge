@@ -47,8 +47,12 @@ class Init(unittest.TestCase):
     def test_init_writes_a_deny_by_default_two_factor_configuration(self):
         cfg = yaml.safe_load((self.where / 'configuration.yml').read_text())
         self.assertEqual(cfg['access_control']['default_policy'], 'deny')
-        self.assertEqual(cfg['access_control']['rules'], [{'domain': 'edge.example.net', 'policy': 'two_factor',
-                                                           'subject': ['group:edge-admins', 'group:edge-operators', 'group:edge-viewers']}])
+        staff = ['group:edge-admins', 'group:edge-operators', 'group:edge-viewers']
+        # the page's own name and the name remote devices reach it by through an exit: the same two factors, the same groups
+        self.assertEqual(cfg['access_control']['rules'], [{'domain': 'edge.example.net', 'policy': 'two_factor', 'subject': staff},
+                                                          {'domain': 'edge-admin.edge.internal', 'policy': 'two_factor', 'subject': staff}])
+        self.assertEqual(cfg['session']['cookies'][1], {'domain': 'edge-admin.edge.internal', 'authelia_url': 'https://edge-admin.edge.internal:8443/authelia',
+                                                        'default_redirection_url': 'https://edge-admin.edge.internal:8443/'})
         self.assertEqual(cfg['authentication_backend']['file']['path'], '/config/users_database.yml')
         self.assertTrue(cfg['authentication_backend']['password_reset']['disable'])
         self.assertEqual(cfg['authentication_backend']['file']['password']['argon2']['variant'], 'argon2id')

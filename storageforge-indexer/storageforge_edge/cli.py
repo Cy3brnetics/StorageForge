@@ -74,8 +74,9 @@ import ssl
 import sys
 import threading
 import time
+from pathlib import Path
 
-from . import access, admin, authelia, backup, bootstrap, brand, bundles, controller, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
+from . import access, admin, authelia, backup, bootstrap, brand, bundles, controller, edgedevices, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
@@ -217,8 +218,11 @@ def _authelia(args, ctl: Controller) -> int:
         authelia.set_password(where, args.name, _read_password(args, f'New password for {args.name}'))
     elif args.usub == 'remove':
         authelia.remove_user(where, args.name)
-    with ctl.connect() as conn, store.tx(conn):
-        ctl.audit(conn, _actor(), f'authelia-user-{args.usub}', 'ok', args.name, detail)
+    with ctl.connect() as conn:
+        with store.tx(conn):
+            ctl.audit(conn, _actor(), f'authelia-user-{args.usub}', 'ok', args.name, detail)
+        if args.usub in ('add', 'remove'):
+            ctl.publish(conn, _actor(), quiet=True)       # whose devices reach the page as a private resource
     print({'add': f'added {args.name}', 'passwd': f'new password for {args.name}',
            'remove': f'removed {args.name}'}[args.usub] + ' (the sign-in service reads the file again by itself)')
     return 0
@@ -289,8 +293,17 @@ def _admin(args, ctl: Controller) -> int:
             print(f'{args.name} {"is trusted" if got["changed"] else "was trusted already"}, key {got["fingerprint"]}')
             return 0
         if args.sub == 'remove':
-            print(f'{args.name} ' + ('is no longer trusted' if admin.remove(ctl, conn, args.name, _actor()) else 'was not trusted'))
+            gone = admin.remove(ctl, conn, args.name, _actor())
+            with store.tx(conn):
+                dev = edgedevices.remove_admin_client(conn, args.name, int(time.time()))
+                if dev:
+                    ctl.audit(conn, _actor(), 'device-revoke', 'ok', edgedevices.admin_device_name(args.name), {'admin_client': args.name})
+            if dev:
+                ctl.publish(conn, _actor(), quiet=True)
+            print(f'{args.name} ' + ('is no longer trusted' if gone else 'was not trusted') + ('; its device is revoked' if dev else ''))
             return 0
+        if args.sub == 'client-device':
+            return _admin_device(args, ctl, conn)
         rows = admin.listing(conn)
     if args.json:
         print(json.dumps(rows, indent=1))
@@ -300,6 +313,35 @@ def _admin(args, ctl: Controller) -> int:
     for r in rows:
         seen = time.strftime('%Y-%m-%d %H:%M', time.gmtime(r['last_seen'])) if r['last_seen'] else 'never'
         print(f'{r["name"]:<20} {r["how"]:<9} key {r["fingerprint"][:16]}…  last request {seen}')
+    return 0
+
+
+def _admin_device(args, ctl: Controller, conn) -> int:
+    """A main controller's own way in (edgedevices.add_admin_client): its host's WireGuard device on an exit's client network, which
+    reaches this controller's page there over the edge network. Run by its deploy on this host; the preshared key comes on standard
+    input (or a file only root reads), never on a command line. Waits for the exit to have joined. Prints one line the deploy reads
+    back, with nothing secret in it."""
+    psk = (sys.stdin.readline() if args.psk_file == '-' else Path(args.psk_file).read_text()).strip()
+    if not conn.execute('SELECT 1 FROM edge_admins WHERE name = ?', (args.name,)).fetchone():
+        raise ValueError(f'{args.name} is not a trusted admin client here: admin trust {args.name} first')
+    end = time.time() + args.wait
+    while True:
+        try:
+            network = edgenet.load(conn)
+            with store.tx(conn):
+                got = edgedevices.add_admin_client(conn, args.name, args.exit, args.public_key, psk, _actor(), int(time.time()),
+                                                   avoid=[network['range']] if network else ())
+                ctl.audit(conn, _actor(), 'device-add', 'ok', got['device'], {'admin_client': args.name, 'exit': args.exit, 'address': got['address'],
+                                                                             'public_key': args.public_key, 'preshared_key': 'sealed to the exit'})
+            break
+        except edgedevices.DeviceError as exc:
+            if time.time() >= end or not any(w in str(exc) for w in ('not an enrolled exit', 'no place on the edge network', 'no public address')):
+                raise
+            time.sleep(3)
+    psk = None
+    ctl.publish(conn, _actor(), quiet=True)
+    print(f'EDGE-ADMIN-DEVICE client={got["client"]} exit={got["exit"]} address={got["address"]} exit_address={got["exit_address"]} '
+          f'port={got["port"]} endpoint={got["endpoint"]} exit_public={got["exit_public"]}')
     return 0
 
 
@@ -477,6 +519,12 @@ def _net(args, ctl: Controller) -> int:
                 params['controller_endpoint'] = '' if args.controller == '-' else args.controller
             return _applied(plans.apply(ctl, conn, plans.make(ctl, conn, 'exit-endpoint', params, _actor(), ALL)['id'],
                                         _actor(), ALL, reconfirm='cli'))
+        if args.sub == 'ranges':
+            # for a deploy on this host: the edge network's range and the remote devices' (comma-separated, nothing when none), which
+            # the host's guard of the page's port lets in besides the address it is published on
+            network, clients = edgenet.load(conn), edgedevices.load(conn)
+            print(', '.join(r for r in ((network or {}).get('range'), (clients or {}).get('range')) if r))
+            return 0
         if args.sub == 'renew-psk':
             plan = plans.make(ctl, conn, 'net-renew', {'node': args.node} if args.node else {}, _actor(), ALL)
             return _applied(plans.apply(ctl, conn, plan['id'], _actor(), ALL, reconfirm='cli'))
@@ -823,7 +871,14 @@ def build_parser() -> argparse.ArgumentParser:
     atr.add_argument('name')
     atr.add_argument('--key-file', required=True, help='its public key as JSON, or - for standard input')
     adm.add_parser('list', help='who is trusted').add_argument('--json', action='store_true')
-    adm.add_parser('remove', help='trust one no longer').add_argument('name')
+    adm.add_parser('remove', help='trust one no longer (its device, if it has one, is revoked)').add_argument('name')
+    acd = adm.add_parser('client-device', help='a main controller\'s own way in: its host\'s WireGuard device on an exit\'s client network '
+                                               '(a deploy does this)')
+    acd.add_argument('name')
+    acd.add_argument('--exit', required=True)
+    acd.add_argument('--public-key', required=True)
+    acd.add_argument('--psk-file', required=True, help='its preshared key, or - for standard input')
+    acd.add_argument('--wait', type=float, default=300, help='seconds to wait for the exit to have joined')
     ntk = sub.add_parser('node-token', help='for a deploy on this host: the token of a node that runs here too, on stdout only')
     ntk.add_argument('name')
     ntk.add_argument('--kind', required=True, choices=tokens.NODE_KINDS)
@@ -856,6 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     nc.add_argument('--avoid', action='append', help='a range or port in use where it runs, such as the storage network\'s; repeat it')
     ne.add_parser('show', help='its members and their pairs').add_argument('--json', action='store_true')
     ne.add_parser('publish', help='a new bundle for every node whose part of it changed')
+    ne.add_parser('ranges', help='for a deploy: the edge network\'s and the remote devices\' ranges, comma-separated')
     nep = ne.add_parser('endpoint', help='the public address (and port) sites call an exit at')
     nep.add_argument('exit')
     nep.add_argument('endpoint', help='an IP address, or address:port ([v6]:port)')

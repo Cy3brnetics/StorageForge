@@ -62,6 +62,7 @@ HANDSHAKE_TIMEOUT = 10
 REQUEST_TIMEOUT = 30
 MAX_CONNECTIONS = 32
 NS_TLS = keys.NS_TLS
+PAGE_NAME = 'edge-admin.edge.internal'      # authelia.PAGE_NAME
 
 
 class TlsError(ValueError):
@@ -70,11 +71,12 @@ class TlsError(ValueError):
 
 # ── the certificate ─────────────────────────────────────────────────
 def names_here(extra=()) -> list[str]:
-    """The names and addresses a self-signed certificate is made for: loopback, this host's name, and extra (STORAGEFORGE_EDGE_TLS_NAMES,
-    --tls-name), which is how the address a browser uses gets in when the controller runs in a container."""
+    """The names and addresses a self-signed certificate is made for: loopback, this host's name, extra (STORAGEFORGE_EDGE_TLS_NAMES,
+    --tls-name), which is how the address a browser uses gets in when the controller runs in a container, and PAGE_NAME, the name
+    remote devices reach the page by through an exit (edgedevices.ADMIN)."""
     short = socket.gethostname().split('.')[0] or 'localhost'
     out = ['localhost', '127.0.0.1', '::1', short]
-    for n in [*extra, *os.environ.get('STORAGEFORGE_EDGE_TLS_NAMES', '').replace(',', ' ').split()]:
+    for n in [*extra, *os.environ.get('STORAGEFORGE_EDGE_TLS_NAMES', '').replace(',', ' ').split(), PAGE_NAME]:
         n = n.strip()
         if n and n not in out:
             out.append(n)

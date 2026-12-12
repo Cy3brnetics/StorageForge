@@ -3,7 +3,9 @@ for (the owner's decision of 2026-12-12: Authelia is the sign-in for everything)
 
     <authelia>/                 $STORAGEFORGE_EDGE_AUTHELIA_DIR, <data>/authelia by default; /config in the authelia container
         configuration.yml       written by init, again on each init (it holds no secret): file users, SQLite, default_policy: deny,
-                                two_factor for the edge controller's domain and only for the mapped groups
+                                two_factor for the edge controller's domain and only for the mapped groups; the same for
+                                PAGE_NAME, the name remote devices reach the page by through an exit (edgedevices.ADMIN), with
+                                a session cookie of its own
         users_database.yml      the users, argon2id hashes; `storageforge-edge authelia user add|passwd|remove|list` edits it,
                                 and Authelia reads it again when it changes (watch: true)
         secrets/                jwt, session, storage_key: 64 random characters each, 0600, made once
@@ -45,6 +47,7 @@ COOKIE = 'edge_session'
 CONTAINER_DIR = '/config'
 TLS_IN_CONTAINER = '/tls'          # the TLS volume, read-only in the authelia container
 ELEVATE_TIMEOUT = 10
+PAGE_NAME, PAGE_PORT = 'edge-admin.edge.internal', 8443     # edgedevices.private_name(ADMIN), ADMIN_PORT
 
 
 class AutheliaError(ValueError):
@@ -97,6 +100,8 @@ def config(domain: str, port: int, groups_to_roles: dict[str, str], display_name
     if not re.fullmatch(r'(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?', domain or ''):
         raise AutheliaError(f'{domain!r} is not a domain name: the sign-in cookie needs a name with a dot in it, not an address')
     url = f'https://{domain}' + ('' if port == 443 else f':{port}')
+    page = f'https://{PAGE_NAME}:{PAGE_PORT}'
+    subject = [f'group:{g}' for g in sorted(groups_to_roles)]
     return {
         'theme': 'auto',
         'server': {'address': 'tcp://:9091/authelia', 'asset_path': f'{CONTAINER_DIR}/assets/',
@@ -110,9 +115,11 @@ def config(domain: str, port: int, groups_to_roles: dict[str, str], display_name
                      'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', **ARGON2}}}},
         'access_control': {
             'default_policy': 'deny',
-            'rules': [{'domain': domain, 'policy': 'two_factor', 'subject': [f'group:{g}' for g in sorted(groups_to_roles)]}]},
+            'rules': [{'domain': domain, 'policy': 'two_factor', 'subject': subject},
+                      {'domain': PAGE_NAME, 'policy': 'two_factor', 'subject': subject}]},
         'session': {'name': COOKIE, 'expiration': '8h', 'inactivity': '30m',
-                    'cookies': [{'domain': domain, 'authelia_url': f'{url}/authelia', 'default_redirection_url': f'{url}/'}]},
+                    'cookies': [{'domain': domain, 'authelia_url': f'{url}/authelia', 'default_redirection_url': f'{url}/'},
+                                {'domain': PAGE_NAME, 'authelia_url': f'{page}/authelia', 'default_redirection_url': f'{page}/'}]},
         'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
         'storage': {'local': {'path': f'{CONTAINER_DIR}/db.sqlite3'}},
         'notifier': {'filesystem': {'filename': f'{CONTAINER_DIR}/notification.txt'}},
