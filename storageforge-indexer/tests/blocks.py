@@ -223,6 +223,8 @@ MEDIUM = {
     'test_osinstall_more.StartedByBios',
     'test_osoffer.OnlyInThatSystem',
     'test_selfupdate.Installer',
+    'test_release_channels.Workflow',          # release.yml's own shell in bash, against a clone whose origin has the four branches
+    'test_release_channels.Installer',         # install.sh --auto-update against a local repository, with stand-in docker and systemctl
     'test_sfnetwork.InterfaceStep',
     'test_sfnet_paths.RealSsh',     # a real sshd on a loopback address, and real ssh to it
     'test_selfupdate.Repository',

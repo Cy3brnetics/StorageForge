@@ -58,10 +58,15 @@ function dcFleet(d) {
 }
 
 /* ── storage ────────────────────────────────────────────────────────── */
+/* One filesystem: where it is shown, and every other place it is mounted ("also mounted at"). One from a server that is not scanned
+   is named by its server, with the host it is mounted on. */
 function dcMountRow(m, extra) {
+  const hostLink = el('a', { href: `/#/topo/details?host=${encodeURIComponent(m.host)}` }, m.host);
+  const where = m.server ? [t('dc.remote', { server: m.server }), ' · ', t('dc.via'), ' ', hostLink] : [hostLink];
+  const also = (m.also || []).map((a) => (a.host === m.host ? a.mount : `${a.host}:${a.mount}`));
   return el('tr', {},
-    el('td', {}, el('a', { href: `/#/topo/details?host=${encodeURIComponent(m.host)}` }, m.host)),
-    el('td', { class: 'm' }, m.mount),
+    el('td', {}, ...where),
+    el('td', {}, el('span', { class: 'm' }, m.mount), also.length ? el('div', { class: 'muted small' }, t('dc.also', { list: also.join(', ') })) : null),
     el('td', {}, dcBar(m.used || 0, m.total || 0), ' ', el('span', { class: 'small' }, t('dc.of', { used: fmtBytes(m.used), total: fmtBytes(m.total), pct: dcPct(m.used, m.total) }))),
     el('td', {}, extra));
 }
@@ -75,7 +80,7 @@ function dcStorage(d) {
   const p = s.protection, counted = p.protected + p['local-only'] + p.broken + p.unknown;
   const tiles = el('div', { class: 'pve-kpis' },
     dcTile(fmtBytes(s.used), t('dc.storage.used'), t('dc.storage.used.sub', { pct: dcPct(s.used, s.total), total: fmtBytes(s.total) }), dcPct(s.used, s.total) >= 85 ? 'warn' : 'accent'),
-    dcTile(fmtBytes(s.free), t('dc.storage.free'), tn('dc.storage.free.sub', s.mounts.length)),
+    dcTile(fmtBytes(s.free), t('dc.storage.free'), tn('dc.storage.free.sub', s.filesystems ?? s.mounts.length)),
     dcTile(p.protected, t('dc.prot.protected'), t('dc.prot.of', { n: counted }), 'ok'),
     dcTile(p['local-only'], t('dc.prot.local'), t('dc.prot.local.sub'), p['local-only'] ? 'warn' : ''),
     dcTile(p.broken, t('dc.prot.broken'), t('dc.prot.broken.sub'), p.broken ? 'bad' : ''),
@@ -114,6 +119,14 @@ function dcSmartText(h) {
   if (h.smart.warn) return el('span', { class: 'st-warn' }, t('dc.smart.warn', { n: h.smart.warn }));
   return el('span', { class: 'st-ok' }, t('dc.smart.ok'));
 }
+/* What a host mounts that is not its own storage, so not in its used space: network mounts, and views such as mergerfs over its own disks. */
+function dcElsewhere(h) {
+  const list = h.elsewhere || [];
+  if (!list.length) return null;
+  return el('div', { class: 'muted small dc-elsewhere' }, tn('dc.elsewhere', list.length),
+    el('ul', {}, list.map((e) => el('li', {}, el('span', { class: 'm' }, e.mount), ' ',
+      e.view ? t('dc.elsewhere.view') : t('dc.elsewhere.from', { server: e.counted_on || t('dc.remote', { server: e.server }) })))));
+}
 function dcHardware(d) {
   if (!d.hosts.length) { dcEmpty('dc-hw', t('dc.hw.empty')); return; }
   const [, , get] = DC_HW_COLS.find(([k]) => k === DC.sort.key) || DC_HW_COLS[0];
@@ -137,7 +150,7 @@ function dcHardware(d) {
     el('td', {}, h.disk_bytes ? fmtBytes(h.disk_bytes) : '—'),
     el('td', {}, dcSmartText(h)),
     el('td', {}, h.max_temp == null ? '—' : t('dc.temp', { n: h.max_temp })),
-    el('td', {}, h.total ? [dcBar(h.used, h.total), ' ', el('span', { class: 'small' }, `${dcPct(h.used, h.total)}%`)] : '—'),
+    el('td', {}, h.total ? [dcBar(h.used, h.total), ' ', el('span', { class: 'small' }, `${dcPct(h.used, h.total)}%`)] : '—', dcElsewhere(h)),
     el('td', {}, h.last_scanned_at ? timeEl(h.last_scanned_at) : t('dc.never'))));
   dcDone('dc-hw', el('table', { class: 'mw-table dc-hw' }, el('caption', { class: 'dc-cap' }, t('dc.hw.caption')),
     el('thead', {}, el('tr', {}, head)), el('tbody', {}, body)),

@@ -54,7 +54,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST | `/api/logout` | | end it, server-side too |
 | POST | `/api/reauth` | `{"password"}` | confirm the password for 5 minutes; returns `until` |
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
-| GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
+| GET | `/api/version` | | this version, its `channel` (`STORAGEFORGE_UPDATE_CHANNEL`), the newest release of that channel in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
 | POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |
 | GET | `/api/branding` | | no session needed: the display name and logo and favicon URLs (`name`, `logo`, `favicon`, `logo_type`, `favicon_type`; each null when not set) ([white label](web-ui.md#your-own-name-and-logo)) |
 | GET | `/branding/logo`, `/branding/favicon` | | no session needed: the image, with a CSP that runs nothing; 404 when not set |
@@ -94,7 +94,7 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | DELETE | `/api/hosts/<name>[?keep_design=1]` | retire a host (password confirmed); 409 while anything is deployed there. Its SSH key exchange exception goes with it, and `removed.kex_exception` says what it was |
 | DELETE | `/api/keys/<name>`, `/api/bindings/<id>` | remove a key with no bindings, or a binding (password confirmed) |
 | PUT | `/api/backups/target` | `{"host", "path"}`: copy each backup to that host; empty stops copying |
-| GET | `/api/capacity?host=` | each mount's usage over 30 days and when it fills up at that rate |
+| GET | `/api/capacity?host=` | each filesystem's usage over 30 days, once, and when it fills up at that rate |
 | GET | `/api/datacenter` | the Datacenter page's overview, from the index (`hosts.view`): `fleet` (`hosts`, `online`, `offline`, `stale`, `never`, `pools`, `pools_degraded`, `alerts`, `disks`, `smart_warn`, `smart_fail`), `storage` (`used`, `total`, `free`, `mounts` with `growth_per_day` and `days_left`, `pools`, `protection` counts by 3-2-1 state, `largest`, `growing`) and `hosts`, each with `state` (`online`, `offline`: its last scan failed, `stale`: no scan for 7 days, `never`), its disks and S.M.A.R.T., capacity, protection and `location` |
 | GET | `/api/datacenter/locations` | `{"locations": {host: {"site", "room", "rack", "rack_u", "note", "updated_by", "updated_at"}}}` (`hosts.view`) |
 | PUT | `/api/datacenter/locations/<host>` | `{"site", "room", "rack", "rack_u", "note"}`, each optional: where a scanned host stands and a note. Names are one line of at most 64 characters, `rack_u` 1–99, the note at most 2000 characters; all empty clears it. `map.edit`, audited as `datacenter.location` (the note's length, not its text). 404 for a host never scanned, 400 for a value refused |
