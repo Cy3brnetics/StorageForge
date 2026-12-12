@@ -376,5 +376,199 @@ class Smoke(unittest.TestCase):
         return json.loads(got.stdout.strip().splitlines()[-1])
 
 
+
+# a TCP connection tried to each address:port; 'open' or why not
+REACH = r"""
+import json, socket, sys
+out = []
+for host, port in json.loads(sys.argv[1]):
+    try:
+        socket.create_connection((host, port), timeout=4).close(); out.append('open')
+    except OSError as exc:
+        out.append(type(exc).__name__)
+print(json.dumps(out))
+"""
+# a home router: forwards from home to the internet (masqueraded), and back only what answers that; nothing starts from outside
+ROUTER = """table inet router {{
+    chain forward {{ type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        ip saddr {home}.0/24 ip daddr {pub}.0/24 accept
+    }}
+    chain postrouting {{ type nat hook postrouting priority srcnat;
+        ip saddr {home}.0/24 ip daddr {pub}.0/24 masquerade
+    }}
+}}
+"""
+
+
+@unittest.skipUnless(shutil.which('docker') and EDGE and SITE and EXIT,
+                     'needs docker and STORAGEFORGE_TEST_EDGE_IMAGE, STORAGEFORGE_TEST_EDGESITE_IMAGE and STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+class ManagementOverTheEdgeNetwork(unittest.TestCase):
+    """The controller at home, behind a router the exit cannot start a connection through: two internal networks, home (the
+    controller, its link, a site and its target) and pub (the exit and a visitor), joined by a router container that masquerades
+    home's connections out and lets nothing in that home did not start. The link calls the exit; the exit enrols over that tunnel
+    with a token that names no URL; the site, at home too, joins through the exit and reaches the controller through it; a visitor's
+    request goes exit → site → target. No file of the exit names the controller's own address, and the exit cannot open a TCP
+    connection to it, even with a route to home through the router."""
+
+    def setUp(self):
+        tag = secrets.token_hex(4)
+        self.base = f'sfe-mgmt-{tag}'
+        self.home, self.pub = f'{self.base}-home', f'{self.base}-pub'
+        self.names = {k: f'{self.base}-{k}' for k in ('router', 'ctl', 'link', 'target', 'site', 'exit')}
+        self.volumes = [f'{self.base}-{v}' for v in ('link', 'exit-state', 'exit-root', 'exit-logs', 'site-state', 'site-root')]
+        self.nets = []
+        self.addCleanup(self.clean)
+        for net in (self.home, self.pub):
+            for _ in range(20):
+                prefix = f'172.31.{secrets.randbelow(200) + 20}'
+                if docker('network', 'create', '--internal', '--subnet', f'{prefix}.0/24', net, check=False).returncode == 0:
+                    self.nets.append(net)
+                    break
+            else:
+                self.skipTest('no free /24 for a test network')
+            if net == self.home:
+                self.H = prefix
+            else:
+                self.P = prefix
+
+    def clean(self):
+        docker('rm', '-f', '-v', *self.names.values(), check=False)
+        for net in self.nets:
+            docker('network', 'rm', net, check=False)
+        docker('volume', 'rm', *self.volumes, check=False)
+
+    def edge(self, *args, check=True):
+        return docker('exec', self.names['ctl'], 'storageforge-edge', *args, check=check).stdout
+
+    def wait(self, what, test, seconds=180):
+        end = time.time() + seconds
+        while time.time() < end:
+            if test():
+                return
+            time.sleep(2)
+        logs = {k: docker('logs', '--tail', '30', self.names[k], check=False) for k in ('link', 'exit', 'site', 'ctl')}
+        self.fail(f'{what} did not happen in {seconds} s\n' + '\n'.join(f'--- {k}\n{v.stdout}{v.stderr}' for k, v in logs.items())
+                  + '\nnodes: ' + self.edge('nodes', 'list', '--json', check=False))
+
+    def nodes(self):
+        return {n['name']: n for n in json.loads(self.edge('nodes', 'list', '--json'))}
+
+    def applied(self, *names):
+        nodes = self.nodes()
+        return all(n in nodes and nodes[n]['applied_serial'] and nodes[n]['applied_serial'] == nodes[n]['bundle_serial'] for n in names)
+
+    def db(self, sql):
+        q = f'import json, sqlite3; print(json.dumps(sqlite3.connect("/var/lib/storageforge-edge/edge.db").execute({sql!r}).fetchall()))'
+        return json.loads(docker('exec', self.names['ctl'], PY, '-c', q).stdout)
+
+    def via_router(self, container):
+        docker('exec', container, 'ip', 'route', 'replace', f'{self.P}.0/24', 'via', f'{self.H}.254')
+
+    def reach(self, container, targets):
+        got = docker('exec', container, PY, '-c', REACH, json.dumps(targets), check=False)
+        return json.loads(got.stdout.strip().splitlines()[-1]) if got.returncode == 0 else [got.stderr[-200:]]
+
+    def test_the_controller_calls_out_and_every_node_reaches_it_over_the_edge_network_only(self):
+        H, P, n = self.H, self.P, self.names
+        W = 'web.example.test'
+        # the router, on both networks
+        docker('run', '-d', '--name', n['router'], '--network', self.home, '--ip', f'{H}.254', '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+               '--sysctl', 'net.ipv4.ip_forward=1', '--entrypoint', PY, EXIT, '-c', 'import time; time.sleep(10**6)')
+        docker('network', 'connect', '--ip', f'{P}.254', self.pub, n['router'])
+        docker('exec', '-i', n['router'], 'nft', '-f', '-', input=ROUTER.format(home=H, pub=P))
+        # the controller and its link, at home, as docker-compose.edge.yml runs them
+        docker('run', '-d', '--name', n['ctl'], '--network', self.home, '--ip', f'{H}.3', '--network-alias', 'edge', '--read-only',
+               '--tmpfs', '/tmp', '--tmpfs', '/var/lib/storageforge-edge:uid=10003,gid=10003,mode=0700',
+               '--tmpfs', '/tls:uid=10003,gid=10003,mode=0700', '--tmpfs', '/authelia:uid=10003,gid=10003,mode=0700',
+               '-v', f'{self.volumes[0]}:/link', '-e', 'STORAGEFORGE_EDGE_NODES_LISTEN=0.0.0.0:8471',
+               '-e', 'STORAGEFORGE_EDGE_LINK_TOKEN_FILE=/link/token',
+               '-e', 'STORAGEFORGE_EDGE_DOMAIN=edge.example.test', '-e', 'STORAGEFORGE_EDGE_TLS_DIR=/tls', '-e', 'STORAGEFORGE_EDGE_AUTHELIA_DIR=/authelia', EDGE)
+        self.wait('the controller answering', lambda: docker('exec', n['ctl'], 'storageforge-edge', 'healthcheck', '--listen', '127.0.0.1:8470',
+                                                            check=False).returncode == 0)
+        self.edge('net', 'create', '--port', '51888')
+        docker('run', '-d', '--name', n['link'], '--network', self.home, '--ip', f'{H}.4', *HARDEN, '--group-add', '10003',
+               '--sysctl', 'net.ipv4.conf.all.src_valid_mark=1',
+               '--tmpfs', '/run/storageforge-edge-site:mode=0700', '--tmpfs', '/tmp', '--tmpfs', '/var/lib/storageforge-edge-site:mode=0700',
+               '--tmpfs', '/etc/storageforge-edge', '-v', f'{self.volumes[0]}:/link:ro',
+               '-e', 'STORAGEFORGE_EDGE_URL=https://edge:8471', '-e', 'STORAGEFORGE_EDGE_LINK_UPSTREAM=edge:8471',
+               '-e', 'STORAGEFORGE_EDGE_TOKEN_FILE=/link/token', '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', SITE, 'link', 'run')
+        self.via_router(n['link'])
+        got = docker('exec', n['ctl'], 'storageforge-edge', 'link', 'wait', '--seconds', '120', check=False)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr + docker('logs', n['link'], check=False).stderr)
+        ctl_addr = re.search(r'at (\S+)$', got.stdout.strip())[1]
+
+        # the exit, on the internet side: its token names where the controller calls it, and no URL
+        token = self.edge('token', 'new', '--kind', 'exit', '--name', 'exit1', '--endpoint', f'{P}.2').strip()
+        self.assertTrue(token.startswith('sfe2.'), token[:5])
+        docker('run', '-d', '--name', n['exit'], '--network', self.pub, '--ip', f'{P}.2', *HARDEN, '--cap-add', 'CHOWN',
+               '--sysctl', 'net.ipv4.ip_unprivileged_port_start=0', '--sysctl', 'net.ipv4.conf.all.src_valid_mark=1',
+               '--sysctl', 'net.ipv4.ip_forward=1', '--sysctl', 'net.ipv4.conf.all.send_redirects=0',
+               '--tmpfs', '/run/storageforge-edge-exit:mode=0711', '--tmpfs', '/tmp',
+               '-v', f'{self.volumes[1]}:/var/lib/storageforge-edge-exit', '-v', f'{self.volumes[2]}:/etc/storageforge-edge',
+               '-v', f'{self.volumes[3]}:/var/log/storageforge-edge-exit', '-e', f'STORAGEFORGE_EDGE_TOKEN={token}',
+               '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', '-e', 'STORAGEFORGE_EDGE_SHIP_EVERY=3', '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', EXIT)
+        self.wait('the exit enrolling over the tunnel the controller called', lambda: 'exit1' in self.nodes())
+
+        # the site and its target, at home: the site joins through the exit
+        docker('run', '-d', '--name', n['target'], '--network', self.home, '--ip', f'{H}.10', '--read-only', '--entrypoint', PY, EXIT, '-c', TARGET, 'home')
+        self.edge('plan', 'new', 'resource-add', '--set', 'name=web', '--set', f'domain={W}', '--set', 'protocol=http', '--apply')
+        self.edge('site', 'exit', 'web', 'exit1')
+        site_token = self.edge('site', 'add', 'home', '--allow', f'{H}.10:8080').strip().splitlines()[-1]
+        self.assertTrue(site_token.startswith('sfe2.'), site_token[:5])
+        self.edge('site', 'target', 'add', 'web', 'home', f'{H}.10', '8080')
+        self.edge('plan', 'new', 'rules-set', '--set', 'resource=web', '--set', 'rules=' + json.dumps([{'action': 'allow', 'match': {'source': [f'{P}.21']}}]), '--apply')
+        docker('run', '-d', '--name', n['site'], '--network', self.home, '--ip', f'{H}.11', *HARDEN,
+               '--tmpfs', '/run/storageforge-edge-site:mode=0700', '--tmpfs', '/tmp',
+               '-v', f'{self.volumes[4]}:/var/lib/storageforge-edge-site', '-v', f'{self.volumes[5]}:/etc/storageforge-edge',
+               '-e', f'STORAGEFORGE_EDGE_TOKEN={site_token}', '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', SITE)
+        self.via_router(n['site'])
+        self.wait('every node applying its bundles over the edge network', lambda: self.applied('controller', 'exit1', 'home'), 240)
+
+        # the visitor's request: exit -> site -> target
+        def ask():
+            got = docker('run', '--rm', '--network', self.pub, '--ip', f'{P}.21', '--entrypoint', PY, EXIT, '-c', CLIENT,
+                         json.dumps([[W, 'GET', '/', '']]), f'{P}.2', timeout=300)
+            return json.loads(got.stdout.strip().splitlines()[-1])
+        self.wait('the first request through the tunnel', lambda: ask() == ['200'], 120)
+
+        # every node calls the controller at its edge network address, and has pulled there
+        for c, state in ((n['exit'], '/var/lib/storageforge-edge-exit'), (n['site'], '/var/lib/storageforge-edge-site')):
+            st = json.loads(docker('exec', c, 'cat', f'{state}/node.json').stdout)
+            self.assertEqual(st['controller_url'], f'https://{ctl_addr}:8470', c)
+            self.assertNotIn('fallback_url', st)
+        rows = {r[0]: r[1:] for r in self.db('SELECT name, url_pull_at, tunnel_pull_at FROM edge_nodes')}
+        self.assertEqual(rows['exit1'][0], None, 'never pulled at the URL')
+        self.assertEqual(rows['home'][0], None)
+        self.assertTrue(rows['exit1'][1] and rows['home'][1], rows)
+        self.assertNotIn('node-public-url', self.edge('alerts', check=False))
+
+        # nothing the exit holds names the controller's own address, its name or its nodes' listener
+        held = docker('exec', n['exit'], 'sh', '-c', 'cat /var/lib/storageforge-edge-exit/node.json; '
+                      'find /etc/storageforge-edge/current/ -type f -exec cat {} +').stdout
+        env = json.dumps(json.loads(docker('inspect', n['exit']).stdout)[0]['Config']['Env'])
+        for text in (held, env):
+            for needle in ('edge.example.test', 'edge:8471'):
+                self.assertNotIn(needle, text)
+            # the home network's addresses it holds are the resource's target only (part of the resource, as before): not the
+            # controller's (.3), its link's (.4), the site's (.11) or the router's (.254)
+            self.assertLessEqual(set(re.findall(rf'{re.escape(H)}\.\d+', text)), {f'{H}.10'}, text[:2000])
+        self.assertIn(ctl_addr, held)
+
+        # the exit cannot open a TCP connection to the controller's address, even given a route home through the router
+        targets = [[f'{H}.3', 8470], [f'{H}.3', 8471], [f'{H}.4', 8470]]
+        before = self.reach(n['exit'], targets)
+        self.assertNotIn('open', before, before)
+        docker('exec', n['exit'], 'ip', 'route', 'replace', f'{H}.0/24', 'via', f'{P}.254')
+        after = self.reach(n['exit'], targets)
+        self.assertNotIn('open', after, after)
+
+        # the controller's link holds a handshake with the exit, and the site's calls come through the exit
+        shakes = docker('exec', n['link'], 'wg', 'show', 'all', 'latest-handshakes').stdout
+        self.assertTrue(any(int(line.split()[-1]) > 0 for line in shakes.splitlines() if line.strip()), shakes)
+        fw = docker('exec', n['exit'], 'nft', 'list', 'chain', 'inet', 'storageforge_edge_exit', 'forward').stdout
+        self.assertRegex(fw, rf'ip daddr {re.escape(ctl_addr)} tcp dport 8470 counter packets [1-9]', fw)
+
+
 if __name__ == '__main__':
     unittest.main()
