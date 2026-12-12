@@ -32,7 +32,7 @@ KINDS = {'f': 'file', 'd': 'dir', 'l': 'symlink', 'p': 'fifo', 's': 'socket', 'c
 MAX_LIST = 10_000
 LIST_TIMEOUT = 15
 LIST_OUTPUT = 8 << 20
-READ_TIMEOUT = 60
+READ_IDLE = 60.0          # seconds a read may go without a byte, from the request on: then its ssh is killed
 CHUNK = 1 << 16
 
 
@@ -253,12 +253,15 @@ class SshTransport(Transport):
 
     def read(self, host, path, offset=0, length=1 << 20, actor=''):
         t, folder, proc = self._start(host, request('read', paths.check(path), max(0, int(offset)), max(0, int(length))), actor)
-        timer = threading.Timer(READ_TIMEOUT, proc.kill)
+        idle = _Idle(proc, READ_IDLE)          # from the request on, before the first byte, and again after every block
         try:
             head = proc.stdout.readline(256)
+            idle.touch()
             if not head:
                 err = proc.stderr.read(4096) if proc.stderr else b''
                 rc = proc.wait()
+                if idle.fired:
+                    raise TransportError('unreachable', f'{host} sent nothing for {READ_IDLE:.0f} s')
                 raise TransportError('unreachable', (_ssh_said(err) if rc == 255 else '') or f'{host} did not answer')
             status, words, rest = split_answer(head + (b'' if head.endswith(b'\n') else b'\n'))
             if status == 'ERR':
@@ -267,24 +270,51 @@ class SshTransport(Transport):
                 raise TransportError('bad', 'the host did not answer as the helper does')
             size = int(words[1])
         except BaseException:
+            idle.stop()
             self._finish(t, folder, proc)
             raise
 
         def chunks():
-            timer.start()
             sent = 0
             try:
                 while sent < length:
-                    block = proc.stdout.read(min(CHUNK, length - sent))
+                    block = proc.stdout.read1(min(CHUNK, length - sent)) if hasattr(proc.stdout, 'read1') else proc.stdout.read(min(CHUNK, length - sent))
                     if not block:
                         break
+                    idle.touch()
                     sent += len(block)
-                    timer.cancel()
                     yield block
+                if idle.fired:
+                    raise TransportError('unreachable', f'{host} stopped sending for {READ_IDLE:.0f} s')
             finally:
-                timer.cancel()
+                idle.stop()
                 self._finish(t, folder, proc)
         return size, chunks()
+
+
+class _Idle:
+    """Kills proc when nothing was read from it for `seconds`; touch() after every read starts the wait again."""
+
+    def __init__(self, proc, seconds: float):
+        self.proc, self.seconds, self.fired = proc, seconds, False
+        self._at, self._stop = time.monotonic(), threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def touch(self):
+        self._at = time.monotonic()
+
+    def stop(self):
+        self._stop.set()
+
+    def _watch(self):
+        while not self._stop.wait(min(0.25, self.seconds / 4)):
+            if time.monotonic() - self._at > self.seconds:
+                self.fired = True
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                return
 
 
 def _ssh_said(err: bytes) -> str:
