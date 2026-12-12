@@ -7,9 +7,11 @@ file names are from HEAD `dc9163b`. The worktree has the uncommitted host-users 
 **Status (2026-12-12).** Phase 1 is built on `proxy`, not lab-tested: the edge controller (1a: its database, tokens, signed
 bundles and the node's pull loop; 1b: TLS for its page and API, sign-in through Authelia, the page with its plans and re-confirm,
 white-label, backup and restore with age, `install.sh --edge`, and its crypto inventory). Phases 2 and 3 are built on `proxy`, not
-lab-tested: the `sfedge` network (2) and sites with the site connector's image and the `edge-site` step (3). Phases 4 to 8 are not
-started. Where phase 1b departs from what is written below, answers 18 and 19 say why, and the sections they touch say so; where
-phases 2 and 3 do, "As built in phases 2 and 3" says how.
+lab-tested: the `sfedge` network (2) and sites with the site connector's image and the `edge-site` step (3). Phase 4, the exit, is
+built on `proxy`, not lab-tested: it has run in containers on one machine (controller, site connector, target, exit and clients on a
+throwaway network, and Pebble for certificates), never across the internet. Phases 5 to 8 are not started. Where phase 1b departs
+from what is written below, answers 18 and 19 say why, and the sections they touch say so; where phases 2 to 4 do, "As built in
+phases 2 and 3" and "As built in phase 4" say how.
 
 ## Intent
 
@@ -380,6 +382,46 @@ Where the code departs from the sections above, and why:
   can only be given a target its site allows, each target gets a port of its own on the site's edge address (from 20000), and a resource
   names its exit and standby (`resource-exit`). Retiring a site is refused while a resource has its only targets there.
 
+### As built in phase 4
+
+Where the exit departs from the sections below, and why ([docs/edge-exit.md](../../edge-exit.md) is the operator's page):
+
+- **One base, Wolfi, no Debian exception.** Wolfi packages ModSecurity 3.0.17 (with its headers), `modsecurity-config`, the OWASP CRS
+  4.31, libmaxminddb, nftables, wireguard-tools and acme.sh, but not the ModSecurity-nginx connector, the GeoIP2 module, certbot,
+  lego or CrowdSec (checked 2026-12-12). The connector (v1.0.4) and `ngx_http_geoip2_module` (3.4) are built in as static
+  modules into the same nginx source the other images use (stage `nginx-exit`), from release tarballs checked by SHA-256 in the
+  Dockerfile. Certificates use **acme.sh** (Wolfi 3.1.8), not certbot. CrowdSec is the upstream image pinned by digest, a recorded
+  supply-chain exception, and **the bouncer is the exit's own code**: it polls CrowdSec's local API (shared network namespace) and puts
+  the bans into the exit's nftables sets with their time left, so no bouncer program is needed.
+- **The exit's container has `CHOWN`, `SETUID` and `SETGID` besides `NET_ADMIN`**: nginx's workers run as `nobody`, and their
+  temporary folders on the exit's tmpfs are made theirs.
+- **Access rules compile to stock nginx `geo`/`geoip2`/`map` blocks** (`storageforge_edge/compile_nginx.py`): a flag per condition, a
+  flag per rule, and one verdict `map` whose regexes are tried in order, so the first rule that matches decides, with `default deny`.
+  There is no built-in allow. A deny can close the connection (444) instead of a 403 (`close`, a new field of `accessrules.py`, HTTP
+  only). The day is a `map` the exit writes each day, since nginx has no weekday variable. An unknown country or ASN (no database
+  yet, or an address DB-IP does not know) makes a country or ASN deny match: it fails closed, and the plan says so.
+- **nftables, in the exit's table `inet storageforge_edge_exit`**: 443 and each TCP or UDP resource's port are open only to the union
+  of the addresses some allow rule names, or to everyone when an allow names `any`, a country or an ASN (nftables cannot tell those);
+  CrowdSec's bans are dropped first; on the edge interface only replies come in, and only the targets' site connectors (and the
+  controller) are reached. A rule's own addresses are decided in nginx, not in nftables, so the order of the rules is kept.
+- **The WAF's audit log is written by the exit, not by ModSecurity.** ModSecurity's part H holds what each rule matched, which can be
+  part of a request body; so it posts each entry (`SecAuditLogType HTTPS`) to a listener of the exit on 127.0.0.1, which keeps the rule
+  ids and messages and drops the matched values and the query string. Only transactions a rule matched are kept. Nothing is written
+  when the listener is down.
+- **Logs** are JSON lines with the resource, the rule that decided and the TLS group, never the query string; a copy in nginx's own
+  shape is for CrowdSec. The exit rotates them daily and deletes them after 14 days.
+- **Login is not wired yet (phase 6)**: a rule that needs a sign-in (an allow on a resource whose login is Authelia, a
+  require-group, or a rule with users or groups) refuses with 403 and is marked so; the Authelia `access_control` for the exit's
+  resources is generated in each bundle (default deny, `two_factor` per rule, a deny after each rule with users or groups) and
+  checked by the pinned Authelia's `validate-config`, but nothing reads it yet. Authelia's rules cannot express countries, ASNs or
+  hours, so they are stricter than nginx's, which decide first.
+- **The standby exit** gets the same resources and certificates and is served when DNS is pointed at it; it retries a failed
+  certificate every six hours. DNS failover itself is not built (post-1.0).
+- **On the main controller**, `edge-route` asks the exit whether it serves a resource (the resource is defined on the edge
+  controller), and `edge-cert` asks for its certificate now; the DNS check is the exit's, before it asks the authority. `edge-dnat`
+  forwards 80, 443 and the WireGuard port(s) only, never 22 or 8006. The guest made by `pct` or `qm` and the exposure ratings are not
+  built yet.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -703,6 +745,10 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    An exit that is a guest on a Proxmox VE host with one public address (answer 11): the DNAT table on the host, with its rollback
    timer, and the guest made by `pct` or `qm` when asked. Tests: only 80, 443 and the WireGuard port are forwarded; 8006 and 22 are
    refused; exposure rates the guest `any` for exactly those ports.
+   **Built, not lab-tested** (2026-12-12), but for the guest made by `pct` or `qm` and the exposure ratings: compiled rules served by
+   the image's nginx to clients at addresses of their own (first match, default deny, close, the WAF), Pebble issuing a certificate
+   through the exit, and an end-to-end run with the controller, a site connector, a target and the exit, all in containers on one
+   machine. See "As built in phase 4".
 5. Logging, monitoring, alerts, the Edge page; GeoIP on the exit (module, databases, timer), `edge_visitors`, the Visitors tab and map.
    Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
 6. Login: Authelia via `auth_request`, its portal published as a resource on the same exit.

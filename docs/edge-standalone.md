@@ -7,8 +7,8 @@ It is on the `proxy` branch. **Built and unit-tested, not lab-tested.**
 What you get today (phases 1 to 3): the edge controller's page and API over TLS, sign-in through Authelia with a second factor,
 enrolment tokens for exits and sites, signed config bundles that nodes pull, plans that are reviewed and confirmed again before they
 change anything, a hash-chained audit log, a crypto inventory and encrypted backups; the edge network (WireGuard between exits and
-sites, a preshared key on every pair); and sites, with the site connector's container. The exit's container, the WAF and the wizard
-come in later phases.
+sites, a preshared key on every pair); sites, with the site connector's container; and exits, with their reverse proxy, WAF, access
+rules and certificates ([SF Edge: the exit](edge-exit.md)). The sign-in in front of resources and the wizard come in later phases.
 
 ## What runs
 
@@ -166,9 +166,15 @@ from its exits and, on the edge interface, each exit to the ports of its own tar
 (`docker compose exec site storageforge-edge-site status` shows the counters). Retiring a site (`site retire home`) takes it off its
 exits and the controller; it is refused while a resource has its only targets there.
 
+## Exits
+
+An exit serves the resources it is given on the internet, deny by default and behind a WAF, and reaches them only through the site
+connectors: [SF Edge: the exit](edge-exit.md) has how to run one, publish a resource, write its access rules and rule lists, and get
+its certificates.
+
 ## What is not done yet
 
-Exits enrol and pull bundles, and sites now run their connector, but there is no exit container yet, so nothing is published on the
-internet: no nginx, WAF or certificates on an exit, no access rules compiled for it, and no wizard. Nothing here has run in the lab: the
-stack has been built and started on one machine, the sign-in configuration checked by the pinned Authelia's `validate-config`, the
-site connector's image built and run against a controller container on a test network, and the rest unit-tested.
+The sign-in in front of a resource (until then a rule that needs one refuses), the Visitors tab and alerts, remote devices and the
+wizard. Nothing here has run in the lab: the stack has been built and started on one machine, the sign-in configuration checked by
+the pinned Authelia's `validate-config`, the site connector's and the exit's images built and run against a controller container on a
+test network, and the rest unit-tested.
