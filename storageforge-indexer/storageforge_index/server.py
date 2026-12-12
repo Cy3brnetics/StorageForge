@@ -26,7 +26,7 @@ POST /api/enroll  {"token", "username", "password"}   use the link: make the acc
 GET  /search                         the search-only page, where accounts that cannot see hosts land
 GET  /api/search/hosts               host names, for filtering a search
 PUT  /api/backups/target  {"host", "path"}   after each nightly backup, copy it to that host over its deploy binding
-GET  /api/capacity?host=             each mount's usage over 30 days and when it fills up at that rate
+GET  /api/capacity?host=             each filesystem's usage over 30 days, once, and when it fills up at that rate
 GET  /api/file-changes?host=&scan=&limit=   what a scan found changed, grouped by folder (not /api/changes: those are change plans)
 GET  /api/dupes?host=&min_size=&limit=   identical files from checksum scans
 GET  /api/clamav?host=&closed=           ClamAV on each host and what it found; POST .../detections/<id>/quarantine|restore|ignore

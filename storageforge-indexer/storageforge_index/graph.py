@@ -34,12 +34,18 @@ def worst(*healths) -> str:
 
 
 def _remote_host(endpoint: str) -> str:
+    """The server a network mount's source names: 'nas:/srv' and '//nas/share' → 'nas', 'me@nas:' (sshfs) → 'nas',
+    '[fd00::1]:/srv' → 'fd00::1'."""
     e = endpoint or ''
     if e.startswith('//'):
-        return e[2:].split('/')[0]
-    if ':' in e:
-        return e.split(':')[0]
-    return e.split('/')[0]
+        e = e[2:].split('/')[0]
+    elif e.startswith('[') and ']' in e:
+        e = e[1:].split(']')[0]
+    elif ':' in e:
+        e = e.split(':')[0]
+    else:
+        e = e.split('/')[0]
+    return e.rpartition('@')[2]
 
 
 def _target_name(text: str) -> str | None:
@@ -373,15 +379,37 @@ def host_addresses(conn) -> dict[str, list[str]]:
     return out
 
 
+def peer_names(conn) -> dict[str, str]:
+    """{name or address, lowercased: hostname} for every scanned host: its name, its short name and scanned address first, then its
+    SSH and sfnet addresses, never over a name or scanned address. How a mount source's server is traced to a host we scan."""
+    peers = {k.lower(): name for name, ip in conn.all('SELECT hostname, ip_address FROM hosts')
+             for k in (name, name.split('.')[0], ip) if k}
+    for name, addrs in host_addresses(conn).items():
+        for k in addrs:
+            peers.setdefault(k.lower(), name)
+    return peers
+
+
+def server_host(server: str, peers: dict[str, str]) -> str | None:
+    """The scanned host a mount source's server names, by name, address or short name ('rpi01.lan' is rpi01)."""
+    key = (server or '').lower()
+    if not key:
+        return None
+    if key in peers:
+        return peers[key]
+    try:
+        import ipaddress
+        ipaddress.ip_address(key)
+        return None
+    except ValueError:
+        return peers.get(key.split('.')[0])
+
+
 def rebuild_host(db, conn, hostname: str, rebuild_clients: bool = True) -> tuple[int, int]:
     """Rebuild one scanned host's graph from the index, overlaid with its stored blueprint."""
     from .payloads import merge_blueprint, node_from_blueprint, node_from_index, shares_from_inventory
     node = node_from_index(conn, hostname, stats=False)
-    node['peers'] = {k.lower(): name for name, ip in conn.all('SELECT hostname, ip_address FROM hosts')
-                     for k in (name, name.split('.')[0], ip) if k}
-    for name, addrs in host_addresses(conn).items():       # then SSH and sfnet addresses, never over a name or scanned address
-        for k in addrs:
-            node['peers'].setdefault(k.lower(), name)
+    node['peers'] = peer_names(conn)
     node['peer_mounts'] = {}                  # other hosts' mount points already in the graph: share targets
     for host, label in conn.all("SELECT host, label FROM graph_nodes WHERE kind = 'MountPoint' AND host IS NOT NULL"):
         node['peer_mounts'].setdefault(host, []).append(label)
