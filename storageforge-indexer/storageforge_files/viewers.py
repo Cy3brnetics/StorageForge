@@ -33,10 +33,12 @@ SIGNATURES = [
 ]
 INLINE = {
     'png': 'image/png', 'jpeg': 'image/jpeg', 'gif': 'image/gif', 'bmp': 'image/bmp', 'ico': 'image/x-icon', 'webp': 'image/webp',
-    'avif': 'image/avif', 'pdf': 'application/pdf', 'mp3': 'audio/mpeg', 'ogg': 'audio/ogg', 'flac': 'audio/flac', 'wav': 'audio/wav',
+    'avif': 'image/avif', 'mp3': 'audio/mpeg', 'ogg': 'audio/ogg', 'flac': 'audio/flac', 'wav': 'audio/wav',
     'webm': 'video/webm', 'mp4': 'video/mp4',
 }
-VIEW = {**{k: 'image' for k in ('png', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'avif')}, 'pdf': 'pdf',
+# A PDF is a download in phase 1 (a recorded decision of the design): a browser's PDF viewer runs the file's own script, and a viewer of
+# our own comes with the editors.
+VIEW = {**{k: 'image' for k in ('png', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'avif')}, 'pdf': 'download',
         **{k: 'audio' for k in ('mp3', 'ogg', 'flac', 'wav')}, 'webm': 'video', 'mp4': 'video', 'text': 'text', 'svg': 'text',
         'html': 'text'}
 OFFICE = ('.docx', '.xlsx', '.pptx', '.doc', '.xls', '.ppt', '.odt', '.ods', '.odp')

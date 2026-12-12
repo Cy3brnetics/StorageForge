@@ -217,7 +217,11 @@ async function openFile(host, p, name) {
   $('viewer-info').textContent = `${size(st.size)}, modified ${when(st.mtime)}, ${st.viewer.kind}`;
   const inline = `/api/inline?${dl}`;
   if (view === 'image') { const img = document.createElement('img'); img.alt = name; img.src = inline; body.append(img); }
-  else if (view === 'pdf') { const f = document.createElement('iframe'); f.title = name; f.src = inline; body.append(f); }
+  else if (view === 'download') {
+    const p_ = document.createElement('p'); p_.className = 'note';
+    p_.textContent = 'This kind of file is not shown here yet: use Download to open it on your computer.';
+    body.append(p_);
+  }
   else if (view === 'audio' || view === 'video') { const m = document.createElement(view); m.controls = true; m.src = inline; m.setAttribute('aria-label', name); body.append(m); }
   else if (view === 'text' && st.size <= st.text_max) {
     const r = await fetch(`/api/bytes?${new URLSearchParams({ host, p, offset: 0, length: st.text_max })}`, { credentials: 'same-origin' });
