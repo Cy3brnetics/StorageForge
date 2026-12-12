@@ -778,15 +778,15 @@ function fmOpButtons(items, folders) {
   });
   out.push(button('Trash', () => fmTrash(items.map(({ host, path }) => ({ host, path }))), 'btn ghost sm danger'));
   if (items.length === 1) {
-    const it = items[0], t = (type, preset) => () => openTask(type, it.host, preset);
-    out.push(button('Compress…', t('archive', { path: it.path, dest: `${it.path}.tar.zst`, codec: 'zstd-ultra', verify: true }), 'btn ghost sm'));
+    const it = items[0], task = (type, preset) => () => openTask(type, it.host, preset);
+    out.push(button('Compress…', task('archive', { path: it.path, dest: `${it.path}.tar.zst`, codec: 'zstd-ultra', verify: true }), 'btn ghost sm'));
     if (it.file && /\.(tar\.(zst|xz|gz|bz2)|t[gx]z|tbz2|tzst|7z)$/i.test(it.path)) {
-      out.push(button('Extract…', t('archive-extract', { archive: it.path, dest: `${it.path.replace(/\.(tar\.(zst|xz|gz|bz2)|t[gx]z|tbz2|tzst|7z)$/i, '')}-extracted`, verify_checksum: true }), 'btn ghost sm'));
+      out.push(button('Extract…', task('archive-extract', { archive: it.path, dest: `${it.path.replace(/\.(tar\.(zst|xz|gz|bz2)|t[gx]z|tbz2|tzst|7z)$/i, '')}-extracted`, verify_checksum: true }), 'btn ghost sm'));
     }
-    out.push(button('Rename…', t('rename', { path: it.path, dest: it.path }), 'btn ghost sm'),
-      button('Owner…', t('perms', { path: it.path }), 'btn ghost sm'),
-      button('Link…', t('symlink', { target: it.path }), 'btn ghost sm'));
-    if (!it.file) out.push(button('New folder…', t('dir', { path: `${it.path}/` }), 'btn ghost sm'));
+    out.push(button('Rename…', task('rename', { path: it.path, dest: it.path }), 'btn ghost sm'),
+      button('Owner…', task('perms', { path: it.path }), 'btn ghost sm'),
+      button('Link…', task('symlink', { target: it.path }), 'btn ghost sm'));
+    if (!it.file) out.push(button('New folder…', task('dir', { path: `${it.path}/` }), 'btn ghost sm'));
   }
   return out;
 }

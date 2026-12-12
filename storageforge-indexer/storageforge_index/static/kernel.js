@@ -164,7 +164,7 @@ function sfRecall(key, fallback, user) {
    through sfStash(), one key per account (sf.prefs.<name>) and so never leak to another account on the same browser. The choice becomes an
    attribute of <html>: data-theme (tokens.css already follows it), data-density and data-motion (components.css and style.css). It is applied
    the moment the kernel loads, from the account last seen here, and again once /api/me says who is signed in. The dialog is in chrome.js. */
-const SF_PREF_CHOICES = { theme: ['system', 'light', 'dark'], density: ['comfortable', 'compact'], motion: ['system', 'reduce'] };
+const SF_PREF_CHOICES = { theme: ['system', 'light', 'dark'], density: ['comfortable', 'compact'], motion: ['system', 'reduce'], landing: ['map', 'datacenter'] };   // landing: chrome.js
 const sfPrefKey = (user) => `sf.prefs.${user}`;
 function sfPrefsRead(user) {
   const got = sfRecall(sfPrefKey(user), {}, user), out = {};

@@ -259,6 +259,8 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/map/stage'),
     ('POST', '/api/map/annotations'),
     ('DELETE', '/api/map/annotations/<int:note_id>'),
+    ('PUT', '/api/datacenter/locations/<name>'),     # where a machine stands and a note: typed text in the database, as a map annotation
+    ('DELETE', '/api/datacenter/locations/<name>'),
     ('POST', '/api/map/designs'),
     ('DELETE', '/api/map/designs/<int:design_id>'),
     ('POST', '/api/map/designs/<int:design_id>/stage'),

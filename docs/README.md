@@ -60,6 +60,7 @@ The [feature guide](features/README.md) catalogues every feature, with how it wo
 | [Infrastructure map](infrastructure-map.md) | Networks, firewalls, listeners, containers and VMs across hosts, who can reach what, and planning from it |
 | [KVM lab](kvm-lab.md) | The disposable test VMs, the test tiers and the distributions they cover |
 | [Troubleshooting](troubleshooting.md) | Common messages, what causes them and what to do |
+| [Translating the interface](translating.md) | The language layer of the web interface, adding a language, extracting more strings, and the words never translated |
 | [CLI reference](cli-reference.md) | Every `storageforge-index` command |
 | [API reference](api-reference.md) | Every HTTP route |
 | [Database](database.md) | Schema, migrations, how queries use the indexes |

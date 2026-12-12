@@ -13,6 +13,8 @@ what has been done, what is known not to work well, and how to report a barrier.
 - **Colour.** Text and controls meet WCAG AA contrast (4.5:1) in both the light and dark themes, which a test checks for every colour pair.
   Status never relies on colour alone: health marks have shapes, status words carry a sign (✓, !, ✕), and the map's ports carry a word.
 - **Preferences.** Light or dark theme, a compact density, and reduced motion, kept per account in the browser.
+- **Language.** The page's `<html lang>` follows the interface language, so a screen reader reads it in the right voice. The interface is in English
+  only for now; see [Translating](docs/translating.md).
 - **Small screens.** At 1000 pixels wide and below, the header folds its extra controls behind a **More** button.
 
 ## Known limitations
