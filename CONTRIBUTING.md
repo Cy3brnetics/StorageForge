@@ -11,6 +11,10 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[postgres,test]"
 
 The suite is in three blocks, light, medium and heavy, of controlled tests, plus random tests that run in light with a few fixed examples and again in `deep` with many: see [tests/README.md](storageforge-indexer/tests/README.md). Without the install, every test that needs Flask errors with `ModuleNotFoundError`, so a bare `python3 -m unittest` says little. To run the suite on PostgreSQL as well, see [Operations](docs/operations.md#tests). CI runs each block on both databases, plus ruff and shellcheck, from `.forgejo/workflows/ci.yml`.
 
+## Fork it
+
+StorageForge is meant as a good building block. You don't have to send anything back to use it your way: fork it, cut it down, change it or build on it to fit what you need, under the Apache License 2.0. If a change could help others too, a pull request is welcome, and the rules below are what one needs to be merged here.
+
 ## Branches
 
 Four branches are maintained, each pushed to both GitHub (`github`) and Forgejo (`origin`):
@@ -23,6 +27,20 @@ Four branches are maintained, each pushed to both GitHub (`github`) and Forgejo 
 | `mcp-proxy` | `mcp` + `proxy` | merging `mcp` and `proxy` in |
 
 A fix to anything `main` has goes to `main`, then flows out by those merges, never the other way. Work on the MCP server goes to `mcp`, on SF Edge to `proxy`, and only what needs both to `mcp-proxy`. Merge rather than rebase a maintained branch: each is pushed, and others build on it.
+
+## Licence and sign-off
+
+StorageForge is licensed under the [Apache License 2.0](LICENSE), and so is every contribution to it (section 5 of the licence). By
+contributing you also certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change or
+otherwise have the right to submit it under that licence. Say so by signing off every commit:
+
+```bash
+git commit -s        # adds "Signed-off-by: Your Name <you@example.com>"
+```
+
+**AI assistance is welcome, and must be said.** Much of StorageForge was written with AI assistance, and the commits say so with a
+`Co-Authored-By:` (or `Assisted-by:`) trailer naming the tool. Do the same. You remain responsible for every line: read it, test it, and
+don't submit code an assistant reproduced from somewhere else under a licence that doesn't fit Apache 2.0.
 
 ## Rules every change follows
 

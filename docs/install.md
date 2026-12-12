@@ -38,6 +38,26 @@ Each host needs:
 
 ## 2. Install
 
+### In one line
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
+```
+
+[`install.sh`](../install.sh) does what the rest of this section describes by hand: it clones the repository (into `/opt/storageforge` as root, `~/storageforge` otherwise), checks out the latest release, writes the settings you ask for into `.env`, builds and starts the stack, waits until `storageforge-index healthcheck` passes and prints how to back up the vault secret, make the first admin and check the certificate. It checks for Git, Docker and Compose v2 but never installs them. Run it again to upgrade to the newest release, or the newest commit of a branch.
+
+| Option | What it does |
+| :--- | :--- |
+| `--branch NAME` | Run `main`, `mcp`, `proxy` or `mcp-proxy` instead of the latest release |
+| `--ref REF` | Run this tag or commit |
+| `--dir DIR` | Clone into this folder |
+| `--postgres` | Use PostgreSQL: makes a `POSTGRES_PASSWORD` and sets `COMPOSE_FILE` in `.env`, so later `docker compose` commands take both files |
+| `--localhost` | Publish the web UI on 127.0.0.1 only (`STORAGEFORGE_HTTPS_BIND`) |
+| `--port PORT` | Publish the web UI on this port (`STORAGEFORGE_HTTPS_PORT`) |
+| `--no-start` | Clone and configure, but don't build or start |
+
+Options go after `sh -s --`, for example `curl -fsSL …/install.sh | sh -s -- --branch mcp --localhost`. To read the script before it runs, download it first: `curl -fsSL …/install.sh -o install.sh && less install.sh && sh install.sh`. Then go on at [Back up the vault secret now](#back-up-the-vault-secret-now).
+
 ### Get the code
 
 ```bash

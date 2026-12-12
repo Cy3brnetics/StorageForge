@@ -266,6 +266,27 @@ async function sfMountSidebar(sidebar) {
 const sfSidebar = document.querySelector('.sf-sidebar');
 if (sfSidebar) sfMountSidebar(sfSidebar);
 
+/* ── About StorageForge: the licence, the warranty and what it can do on a host ── */
+/* Opened from Preferences and the command palette. The version comes from /api/version; the dialog opens without it if that fails. */
+const SF_REPO = 'https://github.com/Cy3brnetics/StorageForge/blob/main/';
+async function sfAbout() {
+  if (document.querySelector('dialog.sf-about')) return;
+  const v = await getJSON('/api/version').catch(() => null);
+  const id = `sf-dlg-${++sfSeq}`;
+  const link = (file, label) => sfNode('a', { href: SF_REPO + file, target: '_blank', rel: 'noopener noreferrer' }, label);
+  const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('about.title')),
+    v && v.version ? sfNode('p', { class: 'muted small' }, t('about.version', { version: v.version })) : null,
+    sfNode('p', {}, t('about.licence'), ' ', link('LICENSE', t('about.licence.link'))),
+    sfNode('p', {}, t('about.warranty')),
+    sfNode('p', {}, t('about.root')),
+    sfNode('ul', {}, sfNode('li', {}, link('THIRD_PARTY_NOTICES.md', t('about.thirdparty'))),
+      sfNode('li', {}, link('docs/privacy.md', t('about.privacy'))), sfNode('li', {}, link('SECURITY.md', t('about.security')))),
+    sfNode('div', { class: 'sf-actions' }, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
+  const dlg = sfModal(form, id);
+  dlg.classList.add('sf-about');
+  dlg.querySelector('button[type=submit]').focus();
+}
+
 /* ── Preferences: how this browser shows the page ──────────────────── */
 /* Theme, density and reduced motion, kept in this browser for the account (kernel.js: sfPrefsRead, sfPrefsApply, sfPrefsSave), and applied as
    they are chosen. Nothing here goes to the server. Opened from the user menu, the main page's header and the command palette. */
@@ -309,9 +330,11 @@ async function sfPreferences() {
     for (const [name, choices] of Object.entries(SF_PREF_CHOICES)) { change(name, choices[0]); radios.get(`${name}:${choices[0]}`).checked = true; }
     announce(t('prefs.reset.done'));
   });
+  const about = sfNode('button', { type: 'button', class: 'sf-btn ghost' }, t('about.title'));
+  about.addEventListener('click', () => { about.closest('dialog')?.close(); sfAbout(); });
   const form = sfNode('form', { method: 'dialog' }, sfNode('h2', { id }, t('chrome.prefs')),
     sfNode('p', { class: 'muted small' }, t('prefs.where', { user })),
-    groups, sfNode('div', { class: 'sf-actions' }, reset, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
+    groups, sfNode('div', { class: 'sf-actions' }, reset, about, sfNode('button', { type: 'submit', class: 'sf-btn pri' }, t('prefs.done'))));
   const dlg = sfModal(form, id);
   dlg.classList.add('sf-prefs');
   radios.values().next().value.focus();
@@ -335,7 +358,7 @@ sfPaletteSource(() => {
   }
   return items;
 });
-sfPaletteSource(() => [{ label: t('chrome.prefs'), hint: t('palette.prefs.hint'), run: sfPreferences }, { label: t('chrome.lang'), hint: t('palette.lang.hint'), run: () => document.getElementById('sf-lang')?.focus() },
+sfPaletteSource(() => [{ label: t('chrome.prefs'), hint: t('palette.prefs.hint'), run: sfPreferences }, { label: t('about.title'), hint: t('palette.about.hint'), run: sfAbout }, { label: t('chrome.lang'), hint: t('palette.lang.hint'), run: () => document.getElementById('sf-lang')?.focus() },
   { label: t('chrome.signout'), hint: t('palette.session'), run: sfSignOut }]);
 
 /* ── first run: what to do on an empty install ─────────────────────── */

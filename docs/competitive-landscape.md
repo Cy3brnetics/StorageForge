@@ -2,11 +2,17 @@
 
 A comprehensive survey of software, architectures, and tools that overlap with, resemble, or solve adjacent problems to **StorageForge**.
 
+> **Read this as a dated survey, not a verdict.** It was written in November 2026 from each project's public documentation and websites,
+> as understood then. Other products change, and so does StorageForge: some lines below about what StorageForge leaves out are already
+> out of date (it now serves iSCSI and NVMe over TCP, and deploys containers through change plans; [What StorageForge can do](capabilities.md)
+> is current). Product names are the trademarks of their owners and are used only to identify those products; none of them is affiliated
+> with StorageForge or endorses it. Corrections are welcome.
+
 ---
 
 ## Executive Summary
 
-**StorageForge** occupies a unique position in the systems administration, homelab, and fleet management ecosystem. It combines five distinct capabilities into a single, cohesive workflow:
+**StorageForge** occupies an unusual position in the systems administration, homelab, and fleet management ecosystem. It combines five distinct capabilities into a single, cohesive workflow:
 
 1. **Agentless SSH Discovery & Walking:** Connects via vaulted keys using standard utilities (`lsblk`, `findmnt`, `df`, `find`, `zpool`, `btrfs`, `docker`, `git`) without requiring background daemons on managed hosts.
 2. **Global Metadata & File Indexing:** Maintains a searchable index of files, sizes, ages, duplicate folders, and cold data, with scan-to-scan diff tracking.
@@ -217,27 +223,27 @@ While StorageForge excels at fleet-wide topology, indexing, and change planning,
 How do storage systems defend against malware and ransomware, how widely is ClamAV used, and what does the industry consider a "better solution"?
 
 #### How Many NAS Systems Use ClamAV?
-Almost **every open-source and commercial NAS platform that advertises an antivirus feature relies on ClamAV under the hood**:
+Public documentation suggests that **many NAS platforms that advertise an antivirus feature build on ClamAV**, as far as we could tell in November 2026; check each vendor's current documentation:
 
-* **Synology DSM:** Its native "Antivirus Essential" package is a customized GUI wrapper around ClamAV.
-* **QNAP QTS:** Its built-in free antivirus engine is ClamAV (with optional paid McAfee licenses).
+* **Synology DSM:** Its free "Antivirus Essential" package is widely described as being based on ClamAV.
+* **QNAP QTS:** Its built-in free antivirus is documented as ClamAV-based, with a paid third-party engine offered as an option.
 * **OpenMediaVault (OMV):** Features an official `openmediavault-clamav` plugin to scan shares on a cron schedule.
 * **TrueNAS (SCALE/CORE):** Does not bundle an antivirus in its base image, but provides official Docker/App containers running ClamAV.
 * **Samba Integration:** Standard Linux Samba file servers implement ClamAV through the **`vfs_virusfilter`** (or legacy `vfs_clamav`) module, intercepting client read/write calls to scan files on-access via `clamd`.
 
 #### The Problems with ClamAV on Large Storage Fleets
-While ClamAV is the industry's default open-source scanner, systems administrators and enterprise storage engineers frequently avoid running it across multi-terabyte pools for several reasons:
+ClamAV is a widely used open-source scanner, and StorageForge deploys it too. Running full scans across multi-terabyte pools has known costs:
 
-1. **Catastrophic I/O and Resource Overhead:** ClamAV's signature database is massive. Running a recursive `clamscan` across 20TB–100TB of data can take days or weeks, pinning CPU cores at 100%, evicting filesystem cache, and degrading client throughput.
-2. **Signature Blindness (Zero-Day Ransomware):** ClamAV is strictly signature-based. Modern polymorphic ransomware or novel encryptors will not match existing ClamAV virus signatures until hours or days after an outbreak has already finished encrypting files.
+1. **I/O and resource overhead:** a full recursive `clamscan` across tens of terabytes can take a long time, keep CPU cores busy, evict the filesystem cache and slow clients down. Scanning only what changed avoids most of that.
+2. **New ransomware:** ClamAV relies mainly on signatures. Modern polymorphic ransomware or novel encryptors will not match existing ClamAV virus signatures until hours or days after an outbreak has already finished encrypting files.
 3. **Post-Mortem Detection:** Scheduled cron scans catch infected files *after* they have been written to the disk. By the time a nightly ClamAV scan flags an encrypted file, thousands of companion files may have already been permanently altered.
 
 #### What Are the "Better Solutions"?
 Modern enterprise storage platforms (NetApp, Cohesity, Rubrik, TrueNAS Enterprise) and security engineers rely on three modern paradigms that supersede traditional antivirus scanning:
 
 ##### 1. Immutable Snapshots & WORM (The Real Antivirus)
-* **The Concept:** You cannot scan your way out of ransomware; you must make your filesystem impervious to unauthorized destruction.
-* **How it works:** ZFS and Btrfs snapshots are read-only copy-on-write pointers. Even if a ransomware worm compromises a Windows desktop, connects to an SMB share with full write permissions, and encrypts every file, **it cannot encrypt or delete the read-only ZFS/Btrfs snapshots**.
+* **The Concept:** Scanning alone does not undo ransomware; what you can recover from matters more, so make snapshots hard to destroy without authorization.
+* **How it works:** ZFS and Btrfs snapshots are read-only copy-on-write pointers. Ransomware on a Windows desktop that encrypts every file on an SMB share it can write to **cannot change the read-only ZFS/Btrfs snapshots through that share**. Someone with root on the storage host itself still can (`zfs release`, then destroy), which is why StorageForge's holds and off-host copies matter ([Ransomware defense](ransomware-defense.md)).
 * **Recovery:** Instead of paying a ransom or attempting file decryption, the administrator rolls back the dataset or clones the snapshot from 10 minutes prior to the attack, restoring petabytes in seconds.
 
 ##### 2. Ransomware Canaries & Decoy Tripwires
@@ -250,7 +256,7 @@ Modern enterprise storage platforms (NetApp, Cohesity, Rubrik, TrueNAS Enterpris
 * **How it works:** When ransomware encrypts files, two things happen:
   1. **Mass Modification / Renaming Surge:** A sudden spike where thousands of files are touched within minutes.
   2. **High Entropy:** Encrypted data looks like pure mathematical randomness (high Shannon entropy) compared to standard document or image structures.
-* **Why StorageForge is Uniquely Poised for This:**
+* **Why StorageForge is well placed for this:**
   * Because StorageForge already maintains a scan diff history (`file_changes` table recording every added, modified, or deleted file between scans), it can detect a sudden anomaly in modified file volume.
   * Instead of running brute-force ClamAV scans across hundreds of terabytes, an agentless system can perform **differential targeted scanning**: running lightweight YARA rules, entropy checks, or ClamAV *only against the files that changed since the last scan*.
 

@@ -16,5 +16,6 @@
 - [ ] UI text reaches the page through DOM APIs only, never as markup
 - [ ] The docs and the changelog's *Unreleased* say what changed
 - [ ] No passwords, keys, tokens or real host names in the code, tests or this description
+- [ ] Every commit is signed off (`git commit -s`, the [Developer Certificate of Origin](https://developercertificate.org/)), and AI assistance is named in a trailer
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for the rules every change follows.
