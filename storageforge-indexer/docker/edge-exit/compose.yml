@@ -15,7 +15,8 @@
 #   crowdsec  the CrowdSec engine, reading the exit's logs, in the exit's network namespace; the exit itself puts its bans into its
 #             firewall (no bouncer program is needed). The upstream image, pinned by digest: Wolfi does not package CrowdSec, a
 #             recorded supply-chain exception (docs/edge-exit.md)
-#   authelia  the sign-in in front of resources that ask for one: phase 6 wires it (profile login, not started yet)
+# The sign-in in front of resources that ask for one is the exit's own Authelia, run inside the exit container as its own uid on
+# 127.0.0.1 only (its portal is published by the exit's nginx on the domain the edge controller sets: Settings, sign-in portal).
 #
 # Settings, in .env beside this file or the environment:
 #   STORAGEFORGE_EDGE_URL           the edge controller, https://address:port (required to join)
@@ -36,7 +37,8 @@ services:
     user: "0:0"            # root, with the capabilities below and no others
     cap_drop: [ALL]
     # NET_ADMIN: its WireGuard interface and its own nftables table, in this container's network namespace only.
-    # SETUID, SETGID: nginx's workers drop to nobody. CHOWN: their temporary folders are made theirs (on its own tmpfs).
+    # SETUID, SETGID: nginx's workers drop to nobody, and the sign-in (Authelia) runs as its own uid 10005. CHOWN: their folders
+    # are made theirs.
     cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]
     security_opt:
       - no-new-privileges:true
@@ -93,19 +95,6 @@ services:
         limits: { cpus: "1", memory: 512m, pids: 128 }
     logging: *logging
 
-  authelia:
-    profiles: [login]      # phase 6: the sign-in in front of resources whose login is authelia
-    image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
-    restart: unless-stopped
-    network_mode: service:exit
-    depends_on: [exit]
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    volumes:
-      - authelia-config:/config
-    logging: *logging
-
 configs:
   crowdsec-acquis:
     content: |
@@ -129,4 +118,3 @@ volumes:
   edge-exit-logs:
   crowdsec-data:
   crowdsec-config:
-  authelia-config:

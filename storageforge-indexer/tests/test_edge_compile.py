@@ -129,9 +129,12 @@ class Server(unittest.TestCase):
         self.assertIn('return 503;', cn.http_conf(res([], targets=[]), {}, NOW))
 
     def test_the_sign_in_headers_are_never_taken_from_the_visitor(self):
-        proxy = cn.common_files()['common/proxy.conf']
+        common = cn.common_files()
         for h in ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email'):
-            self.assertIn(f'proxy_set_header {h} "";', proxy)
+            self.assertIn(f'proxy_set_header {h} "";', common['common/identity-off.conf'])
+            self.assertRegex(common['common/identity-on.conf'], rf'proxy_set_header {h} \$sfe_[a-z]+;')
+        # every server that proxies sets them one way or the other, so a visitor's own are never copied
+        self.assertIn('include @CONF@/common/identity-off.conf;', cn.http_conf(res([]), {}, NOW))
 
     def test_default_servers_answer_nobody(self):
         main = cn.main_conf()
@@ -247,7 +250,7 @@ class Findings(unittest.TestCase):
         self.assertIn('no-login-wide', wide)
         narrow = self.codes([{'action': 'allow-no-login', 'match': {'source': ['192.0.2.1'], 'path_exact': '/health'}}])
         self.assertNotIn('no-login-wide', narrow)
-        self.assertIn('login-later', self.codes([{'action': 'allow', 'match': {'source': ['192.0.2.1']}}], login='authelia'))
+        self.assertIn('no-portal', self.codes([{'action': 'allow', 'match': {'source': ['192.0.2.1']}}], login='authelia'))
         self.assertIn('geo-closed', self.codes([{'action': 'deny', 'match': {'country': ['RU']}}]))
 
     def test_the_summary_says_public(self):

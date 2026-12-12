@@ -32,14 +32,14 @@ AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff
 PEBBLE_IMAGE = 'ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef'
 PY = '/opt/venv/bin/python'
 
-# a target that answers 200 to anything, saying which target it is and what it was asked
+# a target that answers 200 to anything, saying which target it is, what it was asked, and who the exit said signed in
 TARGET = r'''
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def answer(self):
         n = int(self.headers.get('Content-Length') or 0)
         self.rfile.read(n)
-        body = f'target {sys.argv[1]} {self.command} {self.path}'.encode()
+        body = f'target {sys.argv[1]} {self.command} {self.path} user={self.headers.get("Remote-User", "")} groups={self.headers.get("Remote-Groups", "")}'.encode()
         self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     do_GET = do_POST = do_HEAD = answer
     def log_message(self, *a): pass

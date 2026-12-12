@@ -77,6 +77,15 @@ def _exit_rows(conn) -> list[dict]:
             'Issued by a public authority (Let\'s Encrypt unless set otherwise) to a key made on the exit. Recorded exception: no public '
             'authority issues a post-quantum certificate and no browser would accept one. Until the first is issued the exit serves a '
             'self-signed ECDSA one.'),
+        row('exit-signin', 'Exits', 'The exit to its own sign-in (Authelia), and the portal', f'TLS 1.3, {first} first; a self-signed ECDSA P-256 '
+            'certificate made on the exit', 'hybrid',
+            'nginx asks the exit\'s Authelia about each request that needs a sign-in, and publishes its portal, over loopback TLS 1.3 '
+            '(Go\'s TLS takes the hybrid group). Visitors reach the portal as any resource (the row above). The certificate\'s '
+            'signature is classical, trusted by being on 127.0.0.1 in the same container.'),
+        row('signin-users', 'Exits', 'The sign-in\'s users file, sent to each exit with a portal', 'sealed: X25519 + ML-KEM-1024, '
+            'HKDF-SHA512, AES-256-GCM', 'hybrid',
+            'Argon2id hashes of the people who sign in to resources (not the controller\'s own admins), sealed to each exit\'s seal key '
+            'inside its signed bundle; only that exit opens it.'),
         row('exit-to-target', 'Exits', 'From the exit to a target (protocol https)', f'TLS 1.2 and 1.3, {first} first', 'hybrid',
             'Inside the edge network\'s WireGuard tunnel; the exit offers the hybrid groups to a target that speaks TLS. The target\'s '
             'certificate is not checked: the tunnel, with its preshared key, is what carries trust there.'),
@@ -192,8 +201,10 @@ ACCOUNTED = {
     'storageforge_edge/web.py': {'webauthn': 'signin-webauthn'},
     'storageforge_edge/cli.py': {'age': 'backup', 'ed25519': 'signing-key', 'x25519': 'backup'},
     'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
-    'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target'), 'ecdh': 'exit-tls', 'nist-curve': ('exit-tls', 'exit-to-target')},
-    'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate'},
+    'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target', 'exit-signin'), 'ecdh': 'exit-tls',
+                                           'nist-curve': ('exit-tls', 'exit-to-target')},
+    'storageforge_edge/edgelogin.py': {'x25519': 'signin-users'},
+    'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate', 'webauthn': 'signin-webauthn'},
     'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
 }

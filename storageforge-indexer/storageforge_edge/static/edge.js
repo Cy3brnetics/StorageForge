@@ -254,6 +254,9 @@ loaders.resources = async () => {
           : el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, waf_mode: 'block' }) }, 'Block'));
         acts.append(el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, login: r.login === 'none' ? 'authelia' : 'none' }) },
           r.login === 'none' ? 'Login: Authelia' : 'Login: none'));
+        const ident = !!r['identity to targets'];
+        acts.append(el('button', { class: 'btn sm', title: 'Remote-User, Remote-Groups, Remote-Name and Remote-Email to its targets, from the sign-in',
+          onclick: () => plan('resource-change', { name: r.name, forward_identity: !ident }) }, ident ? 'Identity: off' : 'Identity: on'));
       }
       acts.append(el('button', { class: 'btn sm', onclick: () => {
         const ex = prompt(`The exit ${r.name} is served from (empty for none)`, r.exit === '(none)' ? '' : r.exit);
@@ -627,6 +630,12 @@ loaders.settings = async () => {
   $('#acmeform').elements.email.value = (s.acme && s.acme.email) || '';
   $('#acmeform').elements.directory.value = (s.acme && s.acme.directory) || '';
   fill($('#rolemap'), Object.entries(s.role_groups).map(([g, r]) => [g, r]));
+  fill($('#portals'), Object.entries(s.portals || {}).map(([exit, p]) => [exit, p.portal || 'none', p.cookie_domain || '',
+    may('settings') ? el('button', { class: 'btn sm', onclick: () => {
+      const d = prompt(`The domain of ${exit}'s sign-in portal, as auth.example.org (empty: none)`, p.portal || '');
+      if (d !== null) plan('login-set', { exit, portal: d.trim() });
+    } }, 'Portal…') : '']));
+  $('#loginusers').textContent = `${s.login_users || 0} people may sign in to resources.`;
   $('#signinurl').textContent = s.url ? `This page and its sign-in portal: ${s.url}` : 'No domain is set: the sign-in portal is not configured.';
   const dl = $('#certinfo');
   dl.replaceChildren();

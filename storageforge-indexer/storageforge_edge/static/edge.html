@@ -292,6 +292,15 @@
       <p id="signinurl" class="muted"></p>
     </div>
     <div class="card">
+      <h2>Sign-in in front of resources</h2>
+      <p class="muted">Each exit runs its own sign-in portal, on a domain you choose: its session cookie is for the domain above it
+        (auth.example.org signs in for every resource under example.org). Rules that need a sign-in (a group, a user, or a resource
+        whose login is on) refuse on an exit with no portal. The people who sign in to resources are kept apart from this page's own,
+        on the controller's host (login user add); each exit gets them sealed to its own key.</p>
+      <table id="portals"><thead><tr><th>Exit</th><th>Portal</th><th>Cookie for</th><th></th></tr></thead><tbody></tbody></table>
+      <p id="loginusers" class="muted small"></p>
+    </div>
+    <div class="card">
       <h2>Certificates of published resources</h2>
       <p class="muted">The exits get each resource's certificate from this ACME authority over HTTP-01, through port 80 of the exit,
         and renew it 30 days before it ends. With no directory, Let's Encrypt. The email gets the authority's expiry warnings.</p>

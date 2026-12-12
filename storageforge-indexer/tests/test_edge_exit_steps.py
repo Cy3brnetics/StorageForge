@@ -66,7 +66,7 @@ class Compose(unittest.TestCase):
         mine = yaml.safe_load(se.exit_compose(URL, IMG, 53311))
         theirs = yaml.safe_load((ROOT / 'docker' / 'edge-exit' / 'compose.yml').read_text())
         self.assertEqual(sorted(mine['services']), sorted(theirs['services']))
-        for svc in ('exit', 'crowdsec', 'authelia'):
+        for svc in ('exit', 'crowdsec'):
             a, b = mine['services'][svc], theirs['services'][svc]
             for key in ('cap_drop', 'cap_add', 'security_opt', 'network_mode', 'profiles', 'read_only', 'user', 'deploy'):
                 self.assertEqual(a.get(key), b.get(key), f'{svc}.{key}')

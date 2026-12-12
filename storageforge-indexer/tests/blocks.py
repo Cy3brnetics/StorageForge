@@ -43,8 +43,9 @@ HEAVY = {
     'test_edge_authelia.AutheliaChecksIt',  # the pinned Authelia image, pulled when missing, validating the configuration init wrote
     'test_edge_exit_image.RulesInNginx',  # the exit's image serving compiled rules to clients at addresses of their own (skips without STORAGEFORGE_TEST_EDGEEXIT_IMAGE)
     'test_edge_exit_image.AutheliaTakes',  # the pinned Authelia image validating the access_control an exit is given
+    'test_edge_login.AutheliaValidates',  # a real authelia binary validating the configuration an exit renders (skips without STORAGEFORGE_TEST_AUTHELIA_BIN)
     'test_edge_exit_image.Pebble',        # acme.sh in the exit's image getting a certificate from a Pebble container over HTTP-01
-    'test_edge_exit_smoke.Smoke',         # controller, site connector, target, exit and clients in containers: published, allowed, denied, blocked
+    'test_edge_exit_smoke.Smoke',         # controller, site connector, target, exit and clients in containers: published, allowed, denied, blocked, logs shipped, signed in
     'test_agent_files.InDocker',     # the real files plugin under the real kernel's fanotify, in a container with its capabilities
     'test_infra.RealDocker',
     'test_workload_steps.RealDockerStack',   # a compose stack brought up and taken down by the real Docker

@@ -257,10 +257,236 @@ def render(files: dict[str, str], out: Path, state: Path, today: dt.date | None 
     return conf_path / 'nginx.conf'
 
 
+# ── the sign-in: the exit's own Authelia (phase 6) ──────────────────
+SIGNIN_SECRETS = ('jwt', 'session', 'storage_key')
+SIGNIN_ENV = {'jwt': 'AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE', 'session': 'AUTHELIA_SESSION_SECRET_FILE',
+              'storage_key': 'AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE'}
+SIGNIN_COOKIE = 'auth_session'      # no product name in what a visitor's browser keeps
+
+
+def signin_uid() -> int | None:
+    """The uid (and gid) Authelia runs as: its own, never root's. None when this does not run as root (a test)."""
+    return int(_env('STORAGEFORGE_EDGE_EXIT_SIGNIN_UID', '10005')) if os.geteuid() == 0 else None
+
+
+def signin_state(state: Path) -> Path:
+    """Authelia's own, kept: its database (the second factors), its secrets, its TLS key and the codes it sends."""
+    return state / 'signin'
+
+
+def _own(path: Path, mode: int) -> None:
+    """Root's, in Authelia's group. The exit has no CAP_DAC_OVERRIDE, so root keeps owning what it writes and removes, and Authelia
+    reads it through the group (and writes only in its kept folder, which is the group's to write)."""
+    os.chmod(path, mode)
+    uid = signin_uid()
+    if uid is not None:
+        os.chown(path, -1, uid)
+
+
+def _signin_keep(state: Path) -> Path:
+    from . import tls
+    keep = signin_state(state)
+    keep.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if signin_uid() is not None:
+        os.chmod(state, 0o711)                 # Authelia's uid passes through to its own folder, and reads nothing else here
+    _own(keep, 0o770)                          # its database and the codes it writes are made here
+    for name in SIGNIN_SECRETS:
+        f = keep / name
+        if not f.exists():
+            _write(f, os.urandom(48).hex(), 0o600)
+        _own(f, 0o640)
+    if not (keep / 'tls.crt').exists() or not (keep / 'tls.key').exists():
+        tls.make_self_signed(keep, ['localhost', '127.0.0.1'], cert_name='tls.crt', key_name='tls.key')
+    for name in ('tls.crt', 'tls.key'):
+        _own(keep / name, 0o640)
+    return keep
+
+
+def signin_env(state: Path) -> dict:
+    keep = signin_state(state)
+    return {SIGNIN_ENV[k]: str(keep / k) for k in SIGNIN_SECRETS}
+
+
+def _access_control(files: dict) -> dict:
+    text = files.get('authelia/access_control.yml') or ''
+    body = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+    try:
+        return (json.loads(body) if body.strip() else {}).get('access_control') or {'default_policy': 'deny'}
+    except ValueError:
+        raise ExitError('exit/authelia/access_control.yml is not what the controller writes') from None
+
+
+def signin_users(login: dict, state: Path, name: str | None = None) -> bytes:
+    """The users file, opened with this exit's seal key; an empty one when the controller sent none."""
+    from . import edgelogin, seal
+    rec = login.get('users')
+    if not rec:
+        return b'users: {}\n'
+    if name is None:
+        name = edgenode.Node(state).name
+    try:
+        text = seal.load(state / 'seal.key').open(rec['sealed'], edgelogin.context(name, rec['sha']), limit=seal.MAX_LARGE)
+    except (OSError, KeyError, TypeError, seal.SealError) as exc:
+        raise ExitError(f'the sign-in\'s users file did not open with this exit\'s seal key: {exc}') from None
+    import hashlib
+    if hashlib.sha256(text).hexdigest() != rec['sha']:
+        raise ExitError('the sign-in\'s users file is not the one the controller sealed')
+    return text
+
+
+def signin_config(login: dict, access: dict, conf: Path, keep: Path) -> dict:
+    """Authelia's configuration on the exit: its portal on 127.0.0.1 over TLS (nginx publishes it on the portal's domain), the
+    users file the controller sent (read only: no password reset here), the access_control compiled for this exit, a session cookie
+    for the portal's parent domain, SQLite in its own folder, and a notifier that writes to a file (the exit has no mail server)."""
+    portal = cn._domain(login['portal'])
+    name = str(login.get('name') or '')[:60]
+    return {
+        'theme': 'auto',
+        'server': {'address': f'tcp://{cn.SIGNIN}/', 'asset_path': f'{conf}/assets/',
+                   'tls': {'certificate': f'{keep}/tls.crt', 'key': f'{keep}/tls.key'}},
+        'log': {'level': 'info', 'format': 'json'},
+        'totp': {'issuer': name or portal},
+        'webauthn': {'disable': False, 'display_name': name or portal},
+        'authentication_backend': {
+            'password_reset': {'disable': True},
+            'file': {'path': f'{conf}/users_database.yml', 'watch': False,
+                     'password': {'algorithm': 'argon2', 'argon2': {'variant': 'argon2id', 'iterations': 3, 'memory': 65536,
+                                                                   'parallelism': 4, 'key_length': 32, 'salt_length': 16}}}},
+        'access_control': access,
+        'session': {'name': SIGNIN_COOKIE, 'expiration': '8h', 'inactivity': '1h',
+                    'cookies': [{'domain': cn._domain(login['cookie_domain']), 'authelia_url': f'https://{portal}/'}]},
+        'regulation': {'max_retries': 5, 'find_time': '2m', 'ban_time': '15m'},
+        'storage': {'local': {'path': f'{keep}/db.sqlite3'}},
+        'notifier': {'filesystem': {'filename': f'{keep}/notification.txt'}},
+    }
+
+
+def render_signin(files: dict, state: Path, out: Path, name: str | None = None) -> Path | None:
+    """Authelia's configuration, users file and portal images written to out, from the set; None when the set has no sign-in."""
+    import base64
+    from . import brand
+    login = _json(files, 'authelia/login.json', None)
+    if not login:
+        return None
+    keep = _signin_keep(state)
+    if signin_uid() is not None:              # Authelia's uid passes through to its configuration, and lists nothing on the way
+        for d in {run_dir(), out.parent}:     # (the node's umask makes a check's folder 0700)
+            os.chmod(d, os.stat(d).st_mode & 0o7777 | 0o111)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(mode=0o700, parents=True)
+    _own(out, 0o750)
+    (out / 'assets').mkdir(mode=0o700)
+    _own(out / 'assets', 0o750)
+    logo = base64.b64decode(login.get('logo') or '') or brand.transparent_png(1)
+    fav = base64.b64decode(login.get('favicon') or '')
+    fav = brand.ico_of_png(fav) if fav.startswith(brand.PNG_MAGIC) else fav or brand.ico_of_png(brand.transparent_png(16))
+    for rel, data in (('assets/logo.png', logo), ('assets/favicon.ico', fav), ('users_database.yml', signin_users(login, state, name)),
+                      ('configuration.yml', json.dumps(signin_config(login, _access_control(files), out, keep), indent=1).encode())):
+        _write(out / rel, data, 0o600)
+        _own(out / rel, 0o640)
+    return out / 'configuration.yml'
+
+
+def signin_validate(conf: Path, state: Path) -> tuple[bool, str]:
+    authelia = _tool('authelia')
+    if not authelia:
+        return True, 'sign-in: no authelia here, not checked'
+    uid = signin_uid()            # as Authelia's uid, so what it may make in its folder is its own and it reads what it will run with
+    argv = [authelia, 'validate-config', '--config', str(conf)]
+    code, out = _call(argv, env=signin_env(state)) if uid is None else _call_as(uid, argv, signin_env(state))
+    return code == 0, ('sign-in: authelia validate-config passed' if code == 0 else f'Authelia refuses its configuration:\n{out}')
+
+
+class Signin:
+    """Authelia as a child of the exit, as its own uid: started when the set in use has a sign-in, started again when what it was
+    given changed (it reads its configuration once) or when it stopped, and stopped when the set has none."""
+
+    def __init__(self, state: Path, out=sys.stderr):
+        self.state, self.out, self.proc, self.digest = state, out, None, None
+
+    def folder(self) -> Path:
+        return run_dir() / 'signin'
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+    def sync(self, files: dict | None) -> str | None:
+        import hashlib
+        login = (files or {}).get('authelia/login.json')
+        if not login:
+            if self.proc:
+                self.stop()
+                self.digest = None
+                return 'sign-in: stopped (no portal in the set in use)'
+            return None
+        digest = hashlib.sha256((login + (files.get('authelia/access_control.yml') or '')).encode()).hexdigest()
+        if digest == self.digest and self.proc and self.proc.poll() is None:
+            return None
+        authelia = _tool('authelia')
+        if not authelia:
+            return 'sign-in: there is no authelia here'
+        self.stop()
+        try:
+            conf = render_signin(files, self.state, self.folder())
+        except (ExitError, OSError, ValueError, cn.CompileError) as exc:
+            self.digest = None
+            return f'sign-in: not started: {exc}'
+        uid = signin_uid()
+        self.proc = subprocess.Popen([authelia, '--config', str(conf)], stdin=subprocess.DEVNULL, cwd=str(signin_state(self.state)),
+                                     env={'PATH': '/usr/bin:/bin', 'TZ': os.environ.get('TZ', 'UTC'), **signin_env(self.state)},
+                                     **({'user': uid, 'group': uid, 'extra_groups': []} if uid is not None else {}))
+        self.digest = digest
+        return f'sign-in: started for {json.loads(login)["portal"]}'
+
+
+def signin_cmd(state: Path, args) -> int:
+    """`login codes`: the one-time codes Authelia wrote (registering a second factor asks for one); `login totp USER`: a TOTP secret
+    for a user made here (for a person who cannot take the portal's registration, and for tests)."""
+    keep = signin_state(state)
+    if args.sub == 'codes':
+        uid = signin_uid()            # Authelia's file, which root here (no CAP_DAC_OVERRIDE) reads as Authelia's uid
+        try:
+            text = (keep / 'notification.txt').read_text() if uid is None else \
+                _call_as(uid, ['/bin/cat', str(keep / 'notification.txt')], signin_env(state))[1] \
+                if (keep / 'notification.txt').exists() else ''
+        except OSError:
+            text = ''
+        print(''.join(text.splitlines(keepends=True)[-40:]) or 'none yet')
+        return 0
+    authelia = _tool('authelia')
+    conf = run_dir() / 'signin' / 'configuration.yml'
+    if not authelia or not conf.exists():
+        raise ExitError('the sign-in is not running here: this exit has no portal in its set')
+    uid = signin_uid()
+    code, out = _call([authelia, 'storage', 'user', 'totp', 'generate', args.user, '--force', '--config', str(conf)], env=signin_env(state)) \
+        if uid is None else _call_as(uid, [authelia, 'storage', 'user', 'totp', 'generate', args.user, '--force', '--config', str(conf)],
+                                     signin_env(state))
+    print(out.strip())
+    return code
+
+
+def _call_as(uid: int, argv: list[str], env: dict) -> tuple[int, str]:
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False,
+                              env={'PATH': '/usr/bin:/bin', **env}, cwd=str(Path(env[SIGNIN_ENV['jwt']]).parent), user=uid, group=uid,
+                              extra_groups=[])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, str(exc)
+    return done.returncode, done.stdout.decode('utf-8', 'replace')[-4000:]
+
+
 # ── check and reload ────────────────────────────────────────────────
-def check(folder, state: Path, firewall_rights: bool = True) -> tuple[bool, str]:
-    """Renders the set into a scratch folder and asks nft -c and nginx -t. firewall_rights=False (the image's self-test, built with no
-    NET_ADMIN) lets nft's 'Operation not permitted' through as not checked; the exit itself always has the right."""
+def check(folder, state: Path, firewall_rights: bool = True, signin_name: str | None = None) -> tuple[bool, str]:
+    """Renders the set into a scratch folder and asks nft -c, nginx -t and, with a sign-in, Authelia's validate-config.
+    firewall_rights=False (the image's self-test, built with no NET_ADMIN) lets nft's 'Operation not permitted' through as not
+    checked; the exit itself always has the right."""
     try:
         files = read_set(Path(folder))
         rules = firewall(files, state)
@@ -292,6 +518,14 @@ def check(folder, state: Path, firewall_rights: bool = True) -> tuple[bool, str]
             said.append('nginx: nginx -t passed')
         else:
             said.append('nginx: no nginx here, not checked')
+        if files.get('authelia/login.json'):
+            sconf = render_signin(files, state, work / 'signin', name=signin_name)
+            ok, out = signin_validate(sconf, state)
+            if not ok:
+                return False, out
+            said.append(out)
+    except ExitError as exc:
+        return False, str(exc)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return True, '; '.join(said)
@@ -857,10 +1091,12 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     print(f'edge exit: {reload(state, Path(n.state["root"]))[1]}', file=out)
     AuditSink()
     proc = start_nginx(out)
+    signin = Signin(state, out)
 
     def _stop(*_):
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGQUIT)
+        signin.stop()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _stop)
     back = n.restore()
@@ -878,6 +1114,12 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         if proc and proc.poll() is not None:
             print(f'edge exit: nginx stopped ({proc.returncode}): starting it again', file=out)
             proc = start_nginx(out)
+        try:
+            said = signin.sync(current_set(state, Path(n.state['root'])))
+            if said:
+                print(f'edge exit: {said}', file=out)
+        except (ExitError, OSError, ValueError) as exc:
+            print(f'edge exit: sign-in: {exc}', file=out)
         upkeep()
         try:
             shipped = shipper.once(n, transport)
@@ -912,6 +1154,9 @@ def sample_set(now: int | None = None) -> dict[str, str]:
     ssh = {'name': 'ssh', 'protocol': 'tcp', 'port': 2222, 'balance': 'ip_hash',
            'targets': [{'address': '10.99.0.2', 'port': 20002, 'site': 'home'}],
            'rules': [{'action': 'allow', 'match': {'source': ['192.0.2.0/24', '198.51.100.0/24'], 'hours': '08:00-18:00'}}]}
+    portal = {'portal': 'signin.example.test', 'cookie_domain': 'example.test'}
+    web['signin'] = app['signin'] = portal
+    app['forward_identity'] = True
     files = {'nginx.conf': cn.main_conf(), **cn.common_files(), **cn.error_pages('')}
     for r in (web, app, empty):
         files[f'http/{r["name"]}.conf'] = cn.http_conf(r, lists, now)
@@ -919,13 +1164,19 @@ def sample_set(now: int | None = None) -> dict[str, str]:
     files['stream/ssh.conf'] = cn.stream_conf(ssh, lists)
     files['firewall.json'] = json.dumps({'iface': 'sfe-0123abcd', 'wg_port': 51820, 'gate': cn.gate([web, app, ssh], lists),
                                          'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]]})
-    files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test')]})
+    files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test',
+                                                                            'signin.example.test')]})
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([web, app], lists))
+    files['http/_signin.conf'] = cn.portal_conf(portal, [web, app], lists)
+    files['modsec/_signin.conf'] = cn.portal_modsec_conf(portal, now)
+    files['authelia/login.json'] = json.dumps({'portal': portal['portal'], 'cookie_domain': portal['cookie_domain'], 'name': '',
+                                               'logo': '', 'favicon': '', 'users': None})
     return files
 
 
 def selftest(out=sys.stdout) -> int:
     tmp = Path(tempfile.mkdtemp(prefix='edge-exit-selftest-'))
+    os.chmod(tmp, 0o711)                       # the sign-in's uid passes through to the sample's state, as it does to the real one
     try:
         os.environ.setdefault('STORAGEFORGE_EDGE_EXIT_RUN', str(tmp / 'run'))
         os.environ['STORAGEFORGE_EDGE_EXIT_LOGS'] = str(tmp / 'logs')
@@ -935,7 +1186,7 @@ def selftest(out=sys.stdout) -> int:
             folder = tmp / label.replace(' ', '-')
             for rel, text in files.items():
                 _write(folder / 'exit' / rel, text)
-            ok, said = check(folder, state, firewall_rights=False)
+            ok, said = check(folder, state, firewall_rights=False, signin_name='selftest')
             print(f'{label}: {said}', file=out)
             if not ok:
                 return 1
@@ -992,6 +1243,9 @@ def main(argv=None) -> int:
     sub.add_parser('pull-once', help='fetch, verify and apply the newest bundle, and report')
     sub.add_parser('selftest', help='compile a sample and check it with this nginx')
     sub.add_parser('status', help='the node, the firewall\'s counters and the certificates')
+    lg = sub.add_parser('login', help='the sign-in (this exit\'s Authelia)').add_subparsers(dest='sub', required=True)
+    lg.add_parser('codes', help='the one-time codes it wrote: registering a second factor on the portal asks for one')
+    lg.add_parser('totp', help='make a TOTP secret for a user here, and show it once').add_argument('user')
     args = p.parse_args(argv)
     state = state_path(args.state)
     try:
@@ -1019,6 +1273,8 @@ def main(argv=None) -> int:
             ok, said = route(state, args.name)
             print(said)
             return 0 if ok else 1
+        if args.cmd == 'login':
+            return signin_cmd(state, args)
         if args.cmd == 'pull-once':
             n = edgenode.Node(state)
             result = n.pull_once(n.transport())

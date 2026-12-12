@@ -6,6 +6,11 @@ network's WireGuard → the site connector → the target, and come back; the ot
 public health path is added (so the exit's port is open to everyone), it gets a 403 everywhere else. The WAF blocks an XSS and a path
 traversal, and no log on the exit holds a request's body.
 
+Then phase 5: the exit's logs reach the controller, counted per resource and per visitor with nothing of a query string. And phase 6:
+the exit gets a sign-in portal, a person in the group a rule asks for and one who is not; not signed in is a redirect to the portal,
+signed in (password and TOTP, through the portal's own API) reaches the target with the identity the exit set, the other person gets
+403, and a Remote-User a visitor sends never reaches the target.
+
 The three images are the caller's, built before:
 
     docker build --target edge -t edge-test:1 . && docker build --target edgesite -t edgesite-test:1 . \\
@@ -17,13 +22,48 @@ Needs WireGuard and nf_tables in the Docker host's kernel."""
 from __future__ import annotations
 
 import json
+import subprocess
 import os
+import re
 import secrets
 import shutil
 import time
 import unittest
 
 from test_edge_exit_image import CLIENT, PY, TARGET, docker
+
+# a browser in a few lines: requests to a host at the exit's address with its SNI, a cookie jar, and TOTP codes from a secret
+LOGIN = r'''
+import base64, hashlib, hmac, http.client, json, socket, ssl, struct, sys, time
+steps, ip = json.loads(sys.argv[1]), sys.argv[2]
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+jar = {}
+def totp(secret):
+    key = base64.b32decode(secret + '=' * (-len(secret) % 8))
+    h = hmac.new(key, struct.pack('>Q', int(time.time()) // 30), hashlib.sha1).digest()
+    o = h[-1] & 15
+    return '%06d' % ((struct.unpack('>I', h[o:o + 4])[0] & 0x7fffffff) % 1000000)
+out = []
+for who, host, method, path, body, headers in steps:
+    if isinstance(body, dict) and body.get('totp'):
+        body = {'token': totp(body['totp'])}
+    conn = http.client.HTTPSConnection(host, 443, timeout=15)
+    conn.sock = ctx.wrap_socket(socket.create_connection((ip, 443), timeout=15), server_hostname=host)
+    h = dict(headers)
+    if jar.get(who):
+        h['Cookie'] = jar[who]
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode(); h['Content-Type'] = 'application/json'
+    conn.request(method, path, body=data, headers=h)
+    r = conn.getresponse()
+    text = r.read().decode('utf-8', 'replace')
+    for k, v in r.getheaders():
+        if k.lower() == 'set-cookie' and v.startswith('auth_session='):
+            jar[who] = v.split(';', 1)[0]
+    out.append([r.status, r.getheader('Location') or '', text[:300]])
+print(json.dumps(out))
+'''
 
 EDGE = os.environ.get('STORAGEFORGE_TEST_EDGE_IMAGE')
 SITE = os.environ.get('STORAGEFORGE_TEST_EDGESITE_IMAGE')
@@ -98,7 +138,7 @@ class Smoke(unittest.TestCase):
                '-v', f'{self.volumes[2]}:/var/lib/storageforge-edge-exit', '-v', f'{self.volumes[3]}:/etc/storageforge-edge',
                '-v', f'{self.volumes[4]}:/var/log/storageforge-edge-exit',
                '-e', 'STORAGEFORGE_EDGE_URL=https://edge.example.test:8470', '-e', f'STORAGEFORGE_EDGE_TOKEN={exit_token}',
-               '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', EXIT)
+               '-e', 'STORAGEFORGE_EDGE_PULL_EVERY=2', '-e', 'STORAGEFORGE_EDGE_SHIP_EVERY=3', '-e', 'STORAGEFORGE_EDGE_EXIT_GEOIP=off', EXIT)
         self.wait('the exit joining', lambda: 'exit1' in self.edge('nodes', 'list', '--json'))
         self.edge('net', 'endpoint', 'exit1', f'{P}.2')
 
@@ -146,6 +186,78 @@ class Smoke(unittest.TestCase):
         self.assertEqual(route.returncode, 0, route.stdout + route.stderr)
         self.assertIn('self-signed, waiting for the authority', route.stdout, 'no ACME authority on this network: the placeholder serves')
         self.assertNotIn(exit_token.split('.')[1], docker('logs', n['exit']).stderr, 'the token is never logged')
+
+        # phase 5: the exit's logs reach the controller and are counted, per resource and per visitor
+        def counted():
+            m = json.loads(self.edge('monitor', '--json'))
+            web = next(r for r in m['resources'] if r['name'] == 'web')
+            return web['day']['requests'] >= 10 and web['day']['waf_blocks'] >= 3
+        self.wait('the exit\'s logs counted on the controller', counted, 90)
+        m = json.loads(self.edge('monitor', '--json'))
+        exit1 = next(x for x in m['nodes'] if x['name'] == 'exit1')
+        self.assertTrue(exit1['handshakes'] and exit1['handshakes'][0]['peer'] == 'home', exit1)
+        self.assertIsInstance(exit1['counters']['dropped_in']['packets'], int, 'the counters are shipped (the new rules\' table began them at 0)')
+        db = docker('exec', n['ctl'], 'sh', '-c', 'python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); '
+                    'print(list(c.execute(\'SELECT address, requests, denied FROM edge_visitors ORDER BY address\')))" '
+                    '/var/lib/storageforge-edge/edge.db', check=False)
+        if db.returncode == 0:
+            self.assertIn(f"'{P}.21'", db.stdout)
+            self.assertIn(f"'{P}.22'", db.stdout)
+        dump = subprocess.run(['docker', 'exec', n['ctl'], 'sh', '-c', 'cat /var/lib/storageforge-edge/edge.db*'], capture_output=True,
+                              timeout=60, check=False).stdout
+        self.assertTrue(dump)
+        self.assertNotIn(b'etc/passwd', dump, 'no query string is ever shipped')
+
+        # phase 6: exit1's sign-in portal, a person in staff and one who is not; /app/ needs staff, and its targets are told who
+        self.plan('login-set', exit='exit1', portal='auth.example.test')
+        pw = 'correct horse battery staple'
+        for who, group in (('alice', 'staff'), ('bob', 'other')):
+            docker('exec', '-i', n['ctl'], 'storageforge-edge', 'login', 'user', 'add', who, '--group', group, '--password-stdin', input=pw + '\n')
+        self.plan('resource-change', name='web', forward_identity=True)
+        self.plan('rules-set', resource='web', rules=[
+            {'action': 'allow-no-login', 'match': {'source': ['any'], 'path_exact': '/health', 'methods': ['GET']}},
+            {'action': 'require-group', 'match': {'source': ['any'], 'path': '/app/'}, 'groups': ['staff']}])
+        self.wait('the exit applying the sign-in', lambda: self.applied('exit1'))
+        self.wait('the portal answering', lambda: self.login(22, [['-', 'auth.example.test', 'GET', '/api/health', None, {}]])[0][0] == 200, 90)
+        secrets_ = {}
+        for who in ('alice', 'bob'):
+            got = docker('exec', n['exit'], 'storageforge-edge-exit', 'login', 'totp', who).stdout
+            found = re.search(r'secret=([A-Z2-7]+)', got)
+            self.assertTrue(found, got)
+            secrets_[who] = found.group(1)
+        spoof = {'Remote-User': 'mallory', 'Remote-Groups': 'staff'}
+        first = {'username': None, 'password': pw, 'keepMeLoggedIn': False}
+        got = self.login(22, [
+            ['-', W, 'GET', '/app/x', None, spoof],                                                  # 0: not signed in
+            ['-', W, 'GET', '/health', None, spoof],                                                 # 1: no sign-in, spoofed headers
+            ['alice', 'auth.example.test', 'POST', '/api/firstfactor', {**first, 'username': 'alice'}, {}],
+            ['alice', 'auth.example.test', 'POST', '/api/secondfactor/totp', {'totp': secrets_['alice']}, {}],
+            ['alice', W, 'GET', '/app/x', None, spoof],                                              # 4: alice, staff
+            ['bob', 'auth.example.test', 'POST', '/api/firstfactor', {**first, 'username': 'bob'}, {}],
+            ['bob', 'auth.example.test', 'POST', '/api/secondfactor/totp', {'totp': secrets_['bob']}, {}],
+            ['bob', W, 'GET', '/app/x', None, {}],                                                   # 7: bob, not staff
+            ['-', W, 'GET', '/private', None, {}]])                                                  # 8: no rule
+        self.assertEqual(got[0][0], 302, got[0])
+        self.assertTrue(got[0][1].startswith('https://auth.example.test/'), got[0])
+        self.assertEqual(got[1][0], 200)
+        self.assertIn('user= groups=', got[1][2], 'a Remote-User a visitor sends never reaches the target')
+        self.assertEqual([g[0] for g in got[2:4]], [200, 200], got[2:4])
+        self.assertEqual(got[4][0], 200, got[4])
+        self.assertIn('user=alice groups=staff', got[4][2], 'the identity is the sign-in\'s, not the spoofed one')
+        self.assertEqual([g[0] for g in got[5:7]], [200, 200], got[5:7])
+        self.assertEqual(got[7][0], 403, 'signed in, not in the group: refused')
+        self.assertEqual(got[8][0], 403)
+        access = [json.loads(line) for line in docker('exec', n['exit'], 'cat', '/var/log/storageforge-edge-exit/access.json').stdout.splitlines()]
+        self.assertTrue(any(a['path'] == '/app/x' and a['user'] == 'alice' and a['status'] == 200 for a in access))
+        self.assertNotIn(pw, docker('exec', n['exit'], 'sh', '-c', 'cat /var/log/storageforge-edge-exit/*').stdout, 'no password logged')
+        self.assertNotIn(pw, docker('logs', n['exit']).stdout + docker('logs', n['exit']).stderr)
+
+    def login(self, ip, steps):
+        got = docker('run', '--rm', '--network', self.net, '--ip', f'{self.p}.{ip}', '--entrypoint', PY, EXIT, '-c', LOGIN,
+                     json.dumps(steps), f'{self.p}.2', timeout=300, check=False)
+        if got.returncode != 0:
+            return [[0, '', got.stderr[-300:]]]
+        return json.loads(got.stdout.strip().splitlines()[-1])
 
 
 if __name__ == '__main__':

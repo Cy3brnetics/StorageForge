@@ -11,7 +11,9 @@ its `default` is deny: no rule matching is a refusal. Its value is the verdict:
 
     allow   on to the WAF, then the targets
     login   the rule needs a sign-in (a require-group, a users or groups match, or any allow on a resource whose login is authelia).
-            Authelia decides (its access_control, below); until phase 6 wires auth_request, a login verdict is refused like deny
+            nginx asks the exit's Authelia (auth_request): not signed in is a redirect to the portal, signed in but not one of the
+            rule's users or groups is a 403, and only Authelia's yes goes on to the WAF and the targets. On an exit with no
+            sign-in portal set (login-set), a login verdict is refused like deny
     deny    403, with a plain page that names nothing
     close   444: nginx closes the connection without an answer (a deny with close: true)
 
@@ -35,6 +37,13 @@ rule for its domain with its addresses, paths and methods, then, when it names u
 so a person who is not one of them is refused there instead of falling through to a later rule. Authelia cannot match a country,
 an ASN or a time of day: such a rule is broader in Authelia, but nginx has already checked those, so a request reaches Authelia's
 rule only through nginx's (stricter in Authelia, never looser).
+
+**The sign-in (phase 6).** An exit with a portal (login_conf) serves Authelia's portal on that domain, with its own WAF, rate limit
+and access (the sources of the exit's sign-in rules), and proxies it to the exit's own Authelia on 127.0.0.1 over TLS. A resource
+with a login rule asks it through an internal location (/.sfe-auth) on each request whose verdict is login; one whose verdict is
+allow skips it there. What a visitor sends as Remote-User, Remote-Groups, Remote-Name or Remote-Email never reaches a target:
+those headers are always set by the exit, empty unless the resource asked for the signed-in identity (forward_identity), and then
+from Authelia's answer only.
 
 Every value that reaches a configuration file is checked by accessrules.validate before it is stored, and quoted again here.
 """
@@ -60,6 +69,10 @@ DEFAULT_RATE = '20r/s'
 RATE = re.compile(r'([1-9][0-9]{0,4})r/(s|m)')
 LOG_RATE = '10/minute burst 20 packets'
 MAX_FAILS, FAIL_TIMEOUT = 3, '30s'
+SIGNIN = '127.0.0.1:9091'          # the exit's Authelia: loopback only, TLS
+SIGNIN_RATE = '10r/s'
+IDENTITY = ('Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email')
+NGINX_ONLY = ('country', 'asn', 'days', 'hours', 'hosts', 'crowdsec')   # what a rule can match that Authelia cannot see
 HTTP_PROTOCOLS = ('http', 'https')
 CODES = {400: 'Bad request', 403: 'Access denied', 404: 'Not found', 405: 'Not allowed', 408: 'Too slow', 413: 'Too large',
          414: 'Too long', 429: 'Too many requests', 500: 'Something went wrong', 502: 'Not reachable', 503: 'Not available',
@@ -375,12 +388,25 @@ def http_conf(res: dict, lists: dict, now: int) -> str:
     out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
             f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
             f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
-            f'    set $sfe_rkey ${stem}_rkey;', '    include @CONF@/common/server.conf;', '    location / {',
-            f'        if (${stem}_verdict = close) {{ return 444; }}',
-            f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in (auth_request to Authelia) comes with phase 6',
-            f'        if (${stem}_verdict != allow) {{ return 403; }}',
-            '        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
-            f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;']
+            f'    set $sfe_rkey ${stem}_rkey;', '    set $sfe_user "";', '    include @CONF@/common/server.conf;']
+    login = any(verdict_of(x, res.get('login') or 'none') == 'login' for x in res['rules'])
+    signin = bool(res.get('signin')) and login
+    if signin:
+        # asked of the exit's Authelia only when the verdict is login; allow answers here at once. $sfe_verdict was set by the
+        # request itself (a subrequest shares its variables): its $uri here would be this location's
+        out += ['    location = /.sfe-auth {', '        internal;', '        if ($sfe_verdict = allow) { return 200; }',
+                '        include @CONF@/common/signin-ask.conf;', '    }']
+    out += ['    location / {', f'        if (${stem}_verdict = close) {{ return 444; }}']
+    if signin:
+        out += [f'        if (${stem}_verdict = deny) {{ return 403; }}', '        auth_request /.sfe-auth;',
+                '        include @CONF@/common/signin-answer.conf;']
+    else:
+        if login:
+            out.append(f'        if (${stem}_verdict = login) {{ return 403; }}   # no sign-in portal on this exit (login-set)')
+        out.append(f'        if (${stem}_verdict != allow) {{ return 403; }}')
+    out += ['        modsecurity on;', f'        modsecurity_rules_file @CONF@/modsec/{name}.conf;', '        modsecurity_transaction_id "$request_id";',
+            f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;',
+            '        include @CONF@/common/identity-' + ('on' if res.get('forward_identity') and signin else 'off') + '.conf;']
     if has_targets:
         out.append(f'        proxy_pass {scheme}://{stem};')
         if scheme == 'https':
@@ -392,6 +418,53 @@ def http_conf(res: dict, lists: dict, now: int) -> str:
             'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
             '    location / { return 301 https://$host$request_uri; }', '}']
     return '\n'.join(out) + '\n'
+
+
+def portal_rules(resources: list[dict]) -> list[dict]:
+    """Who may reach the sign-in portal: whoever some sign-in rule of these resources could let in (its source, country and
+    network), and nobody else. Deny by default here too."""
+    out = []
+    for res in resources:
+        if res['protocol'] not in HTTP_PROTOCOLS:
+            continue
+        for r in res.get('rules') or []:
+            if verdict_of(r, res.get('login') or 'none') != 'login':
+                continue
+            m = {k: v for k, v in (r.get('match') or {}).items() if k in ('source', 'country', 'asn')}
+            rule = {'action': 'allow', 'match': m or {'source': ['any']}}
+            if rule not in out:
+                out.append(rule)
+    return out
+
+
+def portal_conf(portal: dict, resources: list[dict], lists: dict) -> str:
+    """http/_signin.conf: the sign-in portal of this exit on its own domain (login-set), behind its own rules (portal_rules), WAF
+    (modsec/_signin.conf) and rate limit, proxied to the exit's Authelia."""
+    domain = _domain(portal['portal'])
+    stem = 'sfp_signin'
+    rules = accessrules.validate_rules(portal_rules(resources), 'http', None)
+    r, burst = rate(SIGNIN_RATE)
+    out = [f'# the sign-in portal of this exit ({domain}): written by the edge controller. Who may reach it: whoever a sign-in rule could let in.',
+           rule_blocks(stem, rules, lists), f'limit_req_zone $binary_remote_addr zone={stem}:5m rate={r};',
+           'server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
+           f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
+           '    set $sfe_resource "";', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;', '    set $sfe_rkey "";',
+           '    set $sfe_user "";', '    include @CONF@/common/server.conf;', '    location / {',
+           f'        if (${stem}_verdict = close) {{ return 444; }}', f'        if (${stem}_verdict != allow) {{ return 403; }}',
+           '        modsecurity on;', '        modsecurity_rules_file @CONF@/modsec/_signin.conf;', '        modsecurity_transaction_id "$request_id";',
+           f'        limit_req zone={stem} burst={burst} nodelay;', '        include @CONF@/common/proxy.conf;',
+           '        include @CONF@/common/identity-off.conf;', '        include @CONF@/common/signin-proxy.conf;', '    }', '}',
+           'server {', '    listen 80;', f'    server_name {domain};', '    include @CONF@/common/acme.conf;',
+           '    location / { return 301 https://$host$request_uri; }', '}']
+    return '\n'.join(out) + '\n'
+
+
+def portal_modsec_conf(portal: dict, now: int) -> str:
+    """The portal's WAF: block, paranoia 1, and the password the portal is sent left out of what the rules look at (a strong
+    password looks like an attack to the CRS)."""
+    text = modsec_conf({'name': 'signin', 'domain': _domain(portal['portal']), 'protocol': 'https', 'waf_mode': 'block', 'paranoia': 1,
+                        'rules': []}, now)
+    return text + 'SecRuleUpdateTargetByTag "OWASP_CRS" "!ARGS:json.password"\n'
 
 
 def stream_conf(res: dict, lists: dict) -> str:
@@ -478,7 +551,7 @@ http {
         '"host":"$host","path":"$sfe_path","status":$status,"bytes_in":$request_length,"bytes_out":$bytes_sent,'
         '"upstream_time":"$upstream_response_time","tls":"$ssl_protocol","group":"$ssl_curve","request_id":"$request_id",'
         '"country":"$sfe_country","asn":"$sfe_asn","asn_org":"$sfe_asn_org","verdict":"$sfe_verdict","rule":"$sfe_rule",'
-        '"rule_key":"$sfe_rkey"}';
+        '"rule_key":"$sfe_rkey","user":"$sfe_user"}';
     # the same requests as CrowdSec's nginx parser reads them, still without the query string and with no referrer
     log_format sfe_crowdsec '$remote_addr - - [$time_local] "$request_method $sfe_path $server_protocol" $status $body_bytes_sent "-" "$http_user_agent"';
     access_log @LOGS@/access.json sfe_json;
@@ -494,6 +567,7 @@ http {
         set $sfe_verdict "";
         set $sfe_rule "";
         set $sfe_rkey "";
+        set $sfe_user "";
         include @CONF@/common/acme.conf;
         location / { return 444; }
     }
@@ -525,15 +599,19 @@ stream {
 
 def common_files() -> dict[str, str]:
     """The pieces every server includes."""
-    errors = '\n'.join(f'    error_page {c} /.sfe-error/{c}.html;' for c in CODES)
+    errors = '\n'.join(f'error_page {c} /.sfe-error/{c}.html;' for c in CODES)
+    tls_to_signin = ('proxy_ssl_protocols TLSv1.3;\n'
+                     f'proxy_ssl_conf_command Groups {GROUPS.split("/")[0]}:X25519;\n')
     return {
-        'common/server.conf': '# every resource\'s https server: its error pages, which name nothing, and HSTS\n'
-                              f'{errors.replace("    ", "")}\n'
+        'common/errors.conf': '# the error pages, which name nothing (a location with an error_page of its own includes these again)\n'
+                              f'{errors}\n',
+        'common/server.conf': '# every resource\'s https server: its error pages and HSTS\n'
+                              'include @CONF@/common/errors.conf;\n'
                               'location ^~ /.sfe-error/ { internal; alias @CONF@/errors/; }\n'
                               'add_header Strict-Transport-Security "max-age=31536000" always;\n',
         'common/acme.conf': '# HTTP-01: the certificate authority checks the token here, on port 80, from anywhere\n'
                             'location ^~ /.well-known/acme-challenge/ { root @ACME@; default_type text/plain; try_files $uri =404; }\n',
-        'common/proxy.conf': '# what goes to a target: who asked, never an identity header a visitor sent (the sign-in sets those, phase 6)\n'
+        'common/proxy.conf': '# what goes to a target: who asked (the identity headers are identity-on.conf\'s or identity-off.conf\'s)\n'
                              'proxy_http_version 1.1;\n'
                              'proxy_set_header Host $host;\n'
                              'proxy_set_header Upgrade $http_upgrade;\n'
@@ -542,13 +620,43 @@ def common_files() -> dict[str, str]:
                              'proxy_set_header X-Forwarded-Proto https;\n'
                              'proxy_set_header X-Forwarded-Host $host;\n'
                              'proxy_set_header X-Real-IP $remote_addr;\n'
-                             'proxy_set_header Remote-User "";\n'
-                             'proxy_set_header Remote-Groups "";\n'
-                             'proxy_set_header Remote-Name "";\n'
-                             'proxy_set_header Remote-Email "";\n'
                              'proxy_connect_timeout 5s;\n'
                              'proxy_read_timeout 300s;\n'
                              'proxy_next_upstream error timeout;\n',
+        'common/identity-off.conf': '# never an identity header a visitor sent: an empty value is not passed on, and a header named here is\n'
+                                    '# never copied from the request\n'
+                                    + ''.join(f'proxy_set_header {h} "";\n' for h in IDENTITY),
+        'common/identity-on.conf': '# the signed-in identity, from the sign-in\'s answer only (a resource that asked for it): what a visitor sent\n'
+                                   '# in these headers is never copied\n'
+                                   + ''.join(f'proxy_set_header {h} $sfe_{h.split("-")[1].lower()};\n' for h in IDENTITY),
+        'common/signin-ask.conf': '# the question to the exit\'s Authelia (its auth-request endpoint): the request, never its body or credentials\n'
+                                  f'proxy_pass https://{SIGNIN}/api/authz/auth-request;\n'
+                                  'proxy_pass_request_body off;\n'
+                                  'proxy_http_version 1.1;\n'
+                                  'proxy_set_header Content-Length "";\n'
+                                  'proxy_set_header Connection "";\n'
+                                  'proxy_set_header Host $host;\n'
+                                  'proxy_set_header X-Original-Method $request_method;\n'
+                                  'proxy_set_header X-Original-URL https://$host$request_uri;\n'
+                                  'proxy_set_header X-Forwarded-For $remote_addr;\n'
+                                  'proxy_set_header X-Forwarded-Proto https;\n'
+                                  'proxy_set_header X-Forwarded-Host $host;\n'
+                                  'proxy_set_header Authorization "";\n'
+                                  'proxy_set_header Proxy-Authorization "";\n'
+                                  + ''.join(f'proxy_set_header {h} "";\n' for h in IDENTITY)
+                                  + tls_to_signin
+                                  + 'proxy_connect_timeout 3s;\nproxy_read_timeout 10s;\n',
+        'common/signin-answer.conf': '# Authelia\'s answer: who it is (kept for the log, and for identity-on.conf), or where to sign in\n'
+                                     'auth_request_set $sfe_user $upstream_http_remote_user;\n'
+                                     'auth_request_set $sfe_groups $upstream_http_remote_groups;\n'
+                                     'auth_request_set $sfe_name $upstream_http_remote_name;\n'
+                                     'auth_request_set $sfe_email $upstream_http_remote_email;\n'
+                                     'auth_request_set $sfe_signin $upstream_http_location;\n'
+                                     'error_page 401 =302 $sfe_signin;\n'
+                                     'include @CONF@/common/errors.conf;\n',
+        'common/signin-proxy.conf': '# the portal, to the exit\'s Authelia\n'
+                                    f'proxy_pass https://{SIGNIN};\n'
+                                    + tls_to_signin,
     }
 
 
@@ -673,9 +781,16 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
         if res['protocol'] not in HTTP_PROTOCOLS:
             continue
         login = res.get('login') or 'none'
-        for r in res.get('rules') or []:
-            if verdict_of(r, login) != 'login':
-                continue
+        logins = [(i, r) for i, r in enumerate(res.get('rules') or [], 1) if verdict_of(r, login) == 'login']
+        for k, (i, r) in enumerate(logins):
+            blind = [f for f in NGINX_ONLY if (r.get('match') or {}).get(f)]
+            later = [j for j, x in logins[k + 1:] if _subject(x) != _subject(r)]
+            if blind and later:
+                # Authelia would take rule i for requests nginx gave to rule j, and let i's users in where j's should decide
+                raise CompileError(f'{res["name"]}: rule {i} needs a sign-in and matches by {", ".join(blind)}, which the sign-in cannot '
+                                   f'see, and rule {later[0]} after it needs a sign-in for other users or groups: the sign-in would '
+                                   f'use rule {i} for both. Put rule {later[0]} first, or tell them apart by path or address')
+        for i, r in logins:
             m = r.get('match') or {}
             cond: dict = {'domain': [res['domain']]}
             src = m.get('source') or []
@@ -703,6 +818,11 @@ def authelia_access_control(resources: list[dict], lists: dict) -> dict:
     return {'default_policy': 'deny', 'rules': rules}
 
 
+def _subject(r: dict) -> tuple:
+    m = r.get('match') or {}
+    return (tuple(sorted(m.get('users') or [])), tuple(sorted((m.get('groups') or []) + (r.get('groups') or []))))
+
+
 def authelia_yaml(ac: dict) -> str:
     """access_control as YAML (JSON is YAML: one dump, no YAML library needed)."""
     return '# Authelia access_control for the exit\'s resources: written by the edge controller. Deny by default.\n' + \
@@ -712,16 +832,22 @@ def authelia_yaml(ac: dict) -> str:
 # ── findings ─────────────────────────────────────────────────────────
 def findings(res: dict, lists: dict) -> list[dict]:
     """What wants a look on one resource: the shared engine's findings (public to everyone, allow-no-login on more than one path,
-    shadowed rules, empty lists), and the exit's: no allow at all, a sign-in not wired yet, GeoIP that fails closed."""
+    shadowed rules, empty lists), and the exit's: no allow at all, a sign-in with no portal on the exit, GeoIP that fails closed,
+    and a sign-in rule the sign-in cannot tell from a later one."""
     rules = res.get('rules') or []
     out = accessrules.findings(f'edge:{res["name"]}', rules, lists)
     if not any(r['action'] in accessrules.ALLOWS for r in rules):
         out.insert(0, {'level': 'note', 'rule': None, 'code': 'nobody', 'text': 'deny by default: no rule allows anyone, so it serves nobody'})
+    try:
+        authelia_access_control([{**res, 'protocol': res.get('protocol') or 'https', 'domain': res.get('domain') or 'x.invalid'}], lists)
+    except CompileError as exc:
+        out.append({'level': 'warn', 'rule': None, 'code': 'signin-blind', 'text': str(exc).split(': ', 1)[-1]})
     for i, r in enumerate(rules, 1):
         m = r.get('match') or {}
-        if verdict_of(r, res.get('login') or 'none') == 'login':
-            out.append({'level': 'note', 'rule': i, 'code': 'login-later',
-                        'text': f'rule {i} needs a sign-in: until the sign-in is wired to the exit, it refuses (403)'})
+        if verdict_of(r, res.get('login') or 'none') == 'login' and not res.get('signin'):
+            out.append({'level': 'warn', 'rule': i, 'code': 'no-portal',
+                        'text': f'rule {i} needs a sign-in, and the exit has no sign-in portal yet (Settings: sign-in portal): it '
+                                'refuses (403) until it has one'})
         if r['action'] == 'deny' and (m.get('country') or m.get('asn')):
             out.append({'level': 'note', 'rule': i, 'code': 'geo-closed',
                         'text': f'rule {i} denies by country or network: an address the GeoIP databases do not know is denied by it too'})

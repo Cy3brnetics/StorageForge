@@ -236,6 +236,10 @@ MIGRATIONS: list[str] = [
         cleared_at INTEGER
     );
     """,
+    # 6: phase 6, the sign-in: whether a resource's targets are told who signed in (Remote-User and the rest), off unless asked
+    """
+    ALTER TABLE edge_resources ADD COLUMN forward_identity INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
