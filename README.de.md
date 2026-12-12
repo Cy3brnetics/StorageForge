@@ -91,7 +91,7 @@ StorageForge wird aktiv und offen entwickelt. Es ist jung: Lesen Sie [Aktueller 
 
 ## Funktionen
 
-**876 Funktionen sind gebaut**, 35 weitere sind geplant. [Was StorageForge kann](docs/capabilities.md) listet jede davon als einen Baum auf. Kurz gefasst:
+**879 Funktionen sind gebaut**, 35 weitere sind geplant. [Was StorageForge kann](docs/capabilities.md) listet jede davon als einen Baum auf. Kurz gefasst:
 
 - **Dateien:** ein Index jedes Hosts per SSH, durchsuchbar nach Name, Größe, Alter, Host oder Ordner in der Web-Oberfläche oder per CLI; was sich zwischen Scans geändert hat, doppelte Ordner, kalte Daten, Kapazitätstrends und Host-Logs; Git-, Docker- und Podman-Inventar; Ordnerschritte (anlegen, verschieben, in den Papierkorb, Berechtigungen, sicheres Löschen, Archive).
 - **Speicher:** Festplatten und Partitionen, Formatieren, SMART-Zustand und sicheres Löschen; Mounts und `/etc/fstab`; btrfs, ZFS, LVM, mdadm und LUKS, vom Anlegen eines Pools bis zum Tausch einer Festplatte; ein RAID-Rechner; ein Planer, der einen ganzen Host entwirft und Bash-, Ansible-, systemd- und Blueprint-Dateien exportiert.

@@ -506,7 +506,9 @@ StorageForge's own WireGuard network ([how to set it up](infrastructure-map.md#s
 
 - **The network is a path, not an identity.** A connection StorageForge makes over it still checks the SSH host key pinned for that host, strictly, and logs in with the same vault key. The network address is used only when the controller's own interface holds the host's key on record for that address, so what answers there holds that host's private key.
 
-What it does not do: it is not a firewall. A member can open any port of another member over the network that the other's firewall allows. Add `fw-fence` steps where a service should be reached only by some.
+- **Default deny, once the rules are loaded.** Each member's `sf0` then takes only what StorageForge needs for itself (replies to its own connections, SSH from the controller, the agent receiver's port on the controller, ICMP errors) and what a rule on the network page allows, tried in order, and drops and logs the rest ([who may reach a member](infrastructure-map.md#who-may-reach-a-member-default-deny)). An allow rule must name where it lets traffic in from; one that names `any` is flagged as public to everyone. A change to the rules is refused, both when the plan is saved and on the host, without a rollback timer, so a wrong rule is undone by itself when the controller can no longer reach the member. Built, not lab-tested.
+
+What it does not do until the rules are loaded: before that, a member can open any port of another member over the network that the other's firewall allows. The rules look only at packets that come in on `sf0`; `fw-fence` steps still fence a service on the host's other interfaces.
 
 ## What is signed
 
