@@ -1,14 +1,27 @@
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | **Italiano**
 
-> **Traduzione.** Questo documento è una traduzione dell'[originale inglese](README.md) al commit `8fee5da7`. In caso di discrepanze, fa fede la versione inglese.
+> **Traduzione.** Questo documento è una traduzione dell'[originale inglese](README.md) al commit `8fee5da7`; introduzione, licenza e «A che punto è» seguono il commit `2405b95`. In caso di discrepanze, fa fede la versione inglese.
 
 # StorageForge
 
-Mappare, pianificare e modificare lo storage di un parco di macchine Linux da un unico punto. StorageForge indicizza ogni host via SSH senza agent (un agent opzionale si attiva host per host), mostra ciò che ha trovato come una topologia modificabile, verifica ogni piano rispetto a quell'indice e trasforma i piani in script che prima fanno un resoconto e solo dopo modificano qualcosa.
+**Il control plane self-hosted per homelab e piccole imprese.** Vedere, pianificare e modificare i propri server Linux da un unico punto: storage, rete, backup e workload, da un controller che gira sul proprio hardware.
 
-Lo si può pensare come un client SSH con qualcosa in più. Ciò che configura su un host appartiene a quell'host: condivisioni, pool, pianificazioni, job, tunnel e regole firewall continuano a funzionare quando il controller è spento, e funzionano ancora anche se il controller e il suo database sparissero per sempre.
+StorageForge si collega alle macchine via SSH, tiene un indice di ciò che contiene ciascuna e trasforma ogni modifica in un piano che si legge prima che venga eseguito: condivisioni, pool, backup, regole firewall, reti WireGuard, container e VM. Per essere scansionato un host non ha bisogno di nulla di installato. Ciò che StorageForge configura appartiene all'host: continua a funzionare quando il controller è spento, e funziona ancora anche se il controller sparisse per sempre.
 
 ![Vista topologia](docs/images/topology.jpg)
+
+## A chi si rivolge
+
+- **Homelab cresciuti oltre la singola macchina:** un NAS, un hypervisor, qualche container, una o due VPS, e una configurazione che vive nella cronologia della shell e nella memoria di una sola persona.
+- **Piccole imprese con una o due persone che si occupano dell'IT,** che devono sapere quali dati hanno una sola copia, chi può raggiungere che cosa e che cosa è cambiato, senza una suite enterprise né un abbonamento cloud.
+
+## L'infrastruttura resta vostra
+
+- **Self-hosted, senza alcun account da creare.** StorageForge gira come stack Docker Compose su una macchina di vostra proprietà, e non esiste un servizio cloud di StorageForge a cui iscriversi. Il suo indice degli host resta nel suo database, su quella macchina, e non contatta nulla al di fuori della vostra rete di sua iniziativa: il controllo delle release e ogni canale di avviso sono disattivati finché non li si configura.
+- **Strumenti ordinari, risultati ordinari.** Una condivisione creata è una condivisione NFS o Samba, una pianificazione è un timer systemd, una regola firewall è una regola nftables, un backup è un repository restic, Borg o Kopia. Se si smette di usare StorageForge, non c'è nulla da cui migrare.
+- **Open source con [Apache License 2.0](LICENSE).** Potete leggerlo, verificarlo, modificarlo ed eseguirlo. Tutto ciò che questo README descrive è nel codice open source.
+- **Scambio di chiavi post-quantistico sui canali che controlla,** X25519 ibrido con ML-KEM-1024, e firme affiancate da ML-DSA-87. Dove un protocollo di terze parti non ha ancora un'opzione post-quantistica, l'inventario crittografico lo elenca come eccezione invece di nasconderlo. Vedere [Security](docs/security.md).
+- **La protezione dei dati è più facile quando i dati non escono.** Tenere indice e log in sede aiuta a rispettare obblighi come il GDPR, ma nessuno strumento rende conformi da solo, e StorageForge non lo pretende.
 
 ## Che cosa è, e che cosa non è
 
@@ -22,17 +35,17 @@ Prende inoltre in carico ciò che esiste già, in modo che si possa modificare d
 - **Container e VM** possono essere acquisiti come compose, unità Quadlet, XML libvirt o YAML Incus, e le letture successive vengono confrontate con l'acquisizione.
 - **Impostazioni del Docker engine:** le chiavi modificate vengono unite al `daemon.json` già presente sull'host, e il vecchio file viene conservato.
 
-È quindi sicuro più o meno quanto eseguire quei comandi a mano, e richiede la stessa attenzione. Ogni script mostra che cosa farebbe prima di fare qualsiasi cosa: leggerlo prima di applicarlo. Conservare backup, e un modo per accedere a ogni macchina oltre a SSH, come si farebbe comunque. Eseguirlo nella LAN dietro il suo proxy TLS, non su internet.
+Comporta quindi gli stessi rischi che eseguire quei comandi a mano, e richiede la stessa attenzione. Ogni script mostra che cosa farebbe prima di fare qualsiasi cosa: leggerlo prima di applicarlo. Conservare backup, e un modo per accedere a ogni macchina oltre a SSH, come si farebbe comunque. Eseguirlo nella LAN dietro il suo proxy TLS, non su internet.
 
-È distribuito con licenza [WTFPL](LICENSE), versione 2, senza alcuna garanzia. Buona parte del codice è stata scritta con l'aiuto dell'IA, e alcune funzionalità non sono ancora passate dal laboratorio (vedere [Come viene testato](#come-viene-testato)).
+È distribuito con licenza [Apache License, versione 2.0](LICENSE), senza alcuna garanzia, e nessuno dei suoi autori risponde di ciò che fa alle vostre macchine o ai vostri dati (sezioni 7 e 8 della licenza). Le release fino alla 0.6.11 inclusa sono state pubblicate con licenza WTFPL, versione 2, e restano disponibili con quella licenza. Buona parte del codice è stata scritta con l'aiuto dell'IA, e alcune funzionalità non sono ancora passate dal laboratorio (vedere [Come viene testato](#come-viene-testato)).
 
-## Perché esiste
+## Perché un control plane
 
-Lo storage di qualche macchina Linux tende a vivere nella cronologia della shell, in una vecchia pagina wiki e nella memoria di una sola persona. Da lì è difficile rispondere alle domande che contano: quali dati hanno una sola copia, quali container usano questa cartella, questa copia ci starà, e che cosa succede se questo disco manca quando parte il job?
+Lo storage e le reti di qualche macchina tendono a vivere nella cronologia della shell, in una vecchia pagina wiki e nella memoria di una sola persona. Da lì è difficile rispondere alle domande che contano: quali dati hanno una sola copia, quali container usano questa cartella, questa copia ci starà, chi può raggiungere questa condivisione, e che cosa succede se questo disco manca quando parte il job?
 
 Gli strumenti di monitoraggio mostrano quanto è pieno un disco. Gli strumenti di backup copiano ciò che si indica loro. Gli strumenti di configurazione applicano ciò che si descrive, ma non sanno che cosa c'è sul disco. StorageForge mette insieme questi pezzi: tiene un registro ricercabile di ciò che contiene ogni host e verifica ogni piano rispetto a quel registro prima che qualsiasi cosa venga eseguita.
 
-L'ho costruito perché volevo usarlo, non perché volessi mantenere uno strumento di storage. Rubate pure l'idea, prendete dal codice ciò che serve e fatene uno migliore. Finché nessuno lo farà, continuerò a sviluppare questo.
+StorageForge è sviluppato attivamente e in modo aperto. È giovane: leggere [A che punto è](#a-che-punto-è) prima di affidargli dati che non si possono perdere.
 
 ## Che cosa fa
 
@@ -47,7 +60,7 @@ L'ho costruito perché volevo usarlo, non perché volessi mantenere uno strument
 - **Mostra ogni container e VM** nella [pagina Workloads](docs/workloads-page.md), come un unico albero di host, runtime e workload. Le azioni e la procedura guidata per un nuovo workload si concludono con piani di modifica verificati, e i guest Proxmox VE vengono creati con `qm` e `pct`. Le impostazioni dell'engine di un runtime Docker si modificano allo stesso modo.
 - **Mappa la rete e l'infrastruttura:** reti, firewall, servizi in ascolto e chi può raggiungere che cosa, [dispositivi di rete](docs/network-devices.md) modificati con un unico linguaggio e con un rollback sul dispositivo stesso, e [connessioni alle piattaforme](docs/api-connections.md) per Proxmox VE, TrueNAS e altre.
 - **Installa strumenti e ricostruisce host:** un catalogo [Toolbox](docs/toolbox.md) firmato di strumenti come WireGuard, e la [clonazione o migrazione di un host](docs/host-migration.md) tra macchine e VM.
-- **Difende dal ransomware e sorveglia la sicurezza:** esche, blocchi di retention, un freno lato host, log e un [agent](docs/agent.md) opzionale. Vedere [Ransomware defense](docs/ransomware-defense.md).
+- **Aiuta a individuare il ransomware e a limitarne i danni, e sorveglia la sicurezza:** esche, blocchi di retention, un freno lato host, log e un [agent](docs/agent.md) opzionale. Vedere [Ransomware defense](docs/ransomware-defense.md).
 - **Genera avvisi** per job falliti, drift, stato di dischi e pool e un `/etc/fstab` danneggiato, e li invia ai canali di notifica configurati (ntfy, Gotify, webhook, SMS).
 - **Scrive report:** report di architettura in Markdown ed esportazioni `.canvas` per Obsidian.
 
@@ -129,6 +142,8 @@ git checkout v0.6.11
 docker compose up -d --build
 ```
 
+`v0.6.11` è l'ultima release. Per ciò che è stato aggiunto da allora, fare invece il checkout di `main`, oppure di `mcp`, `proxy` o `mcp-proxy` per quelle funzionalità (vedere [A che punto è](#a-che-punto-è)).
+
 **2. Conservare il segreto del vault altrove.** Senza di esso le chiavi SSH del vault non possono essere lette, e i backup non lo contengono mai.
 
 ```bash
@@ -157,7 +172,18 @@ Per provarlo senza toccare un host reale, `examples/demo/demo.sh` esegue l'inter
 
 ## A che punto è
 
-- Versione 0.6.11 (2026-11-27). Le release sono taggate `vX.Y.Z`; vedere il [changelog](CHANGELOG.md).
+- **`main` è per lo più stabile** (il titolare del progetto, 2026-12-12). È la base: lo storage e le funzioni di base. Le correzioni arrivano lì per prime, ed è ciò che conviene eseguire se si segue un branch invece di una release. "Per lo più" significa che ciò che il [changelog](CHANGELOG.md) indica come *built, not lab-tested* non ha ancora incontrato una macchina reale in laboratorio (vedere [Come viene testato](#come-viene-testato)).
+- La versione 0.6.11 (2026-11-27) è l'ultima release; `main` contiene altro da allora, elencato sotto *Unreleased* nel [changelog](CHANGELOG.md). Le release sono taggate `vX.Y.Z`.
+- Sono mantenuti quattro branch, su GitHub e sul Forgejo del progetto:
+
+  | Branch | Che cos'è | Stato |
+  | :--- | :--- | :--- |
+  | `main` | La base: lo storage e le funzioni di base | Per lo più stabile |
+  | `mcp` | `main` più il [server MCP](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): assistenti IA e altri client MCP leggono l'indice, chiedono scansioni e ottengono script di piano che fanno solo un resoconto, senza modificare nulla su un host | Costruito e coperto da unit test, non testato in laboratorio |
+  | `proxy` | `main` più SF Edge: pubblicare servizi delle reti locali tramite un exit node scelto tra i propri host, su una rete StorageForge dedicata, dietro un WAF fatto di pacchetti standard delle distribuzioni (nginx, ModSecurity con l'OWASP Core Rule Set, CrowdSec), con Authelia per gli accessi e una mappa di chi si connette e da dove | In fase di progettazione: [la specifica](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
+  | `mcp-proxy` | Entrambi i precedenti | Segue `mcp` e `proxy` |
+
+  `main` viene unito negli altri tre man mano che avanza, e `mcp-proxy` riceve `mcp` e `proxy` man mano che avanzano. Una funzionalità entra in `main` solo quando lo decide il titolare del progetto.
 - È pensato per una LAN, dietro il suo proxy TLS. Non pubblicarlo su internet. L'unica porta che può essere esposta è quella opzionale del [tunnel per i nodi remoti](docs/remote-nodes.md).
 - Dalla 0.6.2 in poi si segue la [roadmap 0.7.0](roadmap-0.7.0.md): il backend viene consolidato in modo che ogni compito sia svolto in un unico punto, con correzioni lungo il percorso. Ciò che non è ancora stato provato con un dispositivo o un servizio reale è elencato nel [changelog](CHANGELOG.md), in [roadmap.md](roadmap.md) e in [progress.md](progress.md).
 

@@ -17,7 +17,7 @@ StorageForge connects to your machines over SSH, keeps an index of what each one
 - **Self-hosted, with no account to make.** StorageForge runs as a Docker Compose stack on a machine you own, and there is no StorageForge cloud service to sign up to. Its index of your hosts stays in its own database, on that machine, and it contacts nothing outside your network on its own: the release check and every alert channel are off until you set them up.
 - **Ordinary tools, ordinary results.** A share it makes is an NFS or Samba share, a schedule is a systemd timer, a firewall rule is an nftables rule, a backup is a restic, Borg or Kopia repository. Stop using StorageForge and there is nothing to migrate away from.
 - **Open source under the [Apache License 2.0](LICENSE).** Read it, audit it, change it and run it. Everything this README describes is in the open-source code.
-- **Post-quantum key exchange on the channels it controls,** hybrid X25519 with ML-KEM-1024, and signatures paired with ML-DSA-87. Where a third-party protocol has no post-quantum option yet, the crypto inventory lists it as an exception instead of hiding it. See [Security](docs/security.md).
+- **Post-quantum key exchange on the channels it controls,** hybrid X25519 with ML-KEM-1024 (NIST FIPS 203), and Ed25519 signatures paired with ML-DSA-87 (FIPS 204). Where a third-party protocol has no post-quantum option yet, the crypto inventory lists it as an exception instead of hiding it. See [Security](docs/security.md).
 - **Data protection is easier when the data never leaves.** Keeping your index and logs on premises helps you meet obligations such as the GDPR, but no tool makes you compliant by itself, and StorageForge doesn't claim to.
 
 ## What it is, and what it isn't
@@ -32,9 +32,9 @@ It also takes over what you already have, so it can be edited from one place:
 - **Containers and VMs** can be captured as compose, a Quadlet unit, libvirt XML or Incus YAML, and later readings are compared with the capture.
 - **Docker engine settings:** the keys you change are merged into the host's existing `daemon.json`, and the old file is kept.
 
-So it is about as safe as running those commands yourself, and the same care applies. Every script shows what it would do before it does anything, so read that before you apply. Keep backups, and a way into each machine besides SSH, as you would anyway. Run it on your LAN behind its TLS proxy rather than on the internet.
+So it carries the same risks as running those commands yourself, and needs the same care. Every script shows what it would do before it does anything, so read that before you apply. Keep backups, and a way into each machine besides SSH, as you would anyway. Run it on your LAN behind its TLS proxy rather than on the internet.
 
-It is released under the [Apache License, version 2.0](LICENSE), with no warranty. Releases up to and including 0.6.11 were released under the WTFPL, version 2, and stay available under it. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
+It is released under the [Apache License, version 2.0](LICENSE), with no warranty of any kind, and nobody who wrote it is liable for what it does to your machines or data (sections 7 and 8 of the licence). Releases up to and including 0.6.11 were released under the WTFPL, version 2, and stay available under it. A good part of the code was written with AI assistance, and some features haven't been through the lab yet (see [How it is tested](#how-it-is-tested)).
 
 ## Why a control plane
 
@@ -57,7 +57,7 @@ StorageForge is developed actively and in the open. It is young: read [Where it 
 - **Shows every container and VM** on the [Workloads page](docs/workloads-page.md), as one tree of hosts, runtimes and workloads. Actions and the new-workload wizard end in checked change plans, and Proxmox VE guests are made with `qm` and `pct`. A Docker runtime's engine settings can be edited the same way.
 - **Maps the network and the infrastructure:** networks, firewalls, listeners and who can reach what, [network devices](docs/network-devices.md) changed through one language with a rollback on the device, and [platform connections](docs/api-connections.md) for Proxmox VE, TrueNAS and others.
 - **Installs tools and rebuilds hosts:** a signed [Toolbox](docs/toolbox.md) catalog of tools such as WireGuard, and [cloning or migrating a host](docs/host-migration.md) between machines and VMs.
-- **Defends against ransomware and watches security:** decoys, retention holds, a host-side brake, logs and an optional [agent](docs/agent.md). See [Ransomware defense](docs/ransomware-defense.md).
+- **Helps detect and limit ransomware, and watches security:** decoys, retention holds, a host-side brake, logs and an optional [agent](docs/agent.md). See [Ransomware defense](docs/ransomware-defense.md).
 - **Raises alerts** for failed jobs, drift, disk and pool health, and a broken `/etc/fstab`, and sends them to your alert channels (ntfy, Gotify, webhook, SMS).
 - **Writes reports:** Markdown architecture reports and Obsidian `.canvas` exports.
 

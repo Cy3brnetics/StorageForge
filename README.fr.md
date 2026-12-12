@@ -1,14 +1,27 @@
 [English](README.md) | [Deutsch](README.de.md) | **Français** | [Español](README.es.md) | [Italiano](README.it.md)
 
-> **Traduction.** Ce document est une traduction de l'[original anglais](README.md) au commit `8fee5da7`. En cas de divergence, c'est la version anglaise qui fait foi.
+> **Traduction.** Ce document est une traduction de l'[original anglais](README.md) au commit `8fee5da7` ; l'introduction, la licence et « Où en est le projet » suivent le commit `2405b95`. En cas de divergence, c'est la version anglaise qui fait foi.
 
 # StorageForge
 
-Cartographiez, planifiez et modifiez le stockage d'un parc de machines Linux depuis un seul endroit. StorageForge indexe chaque hôte via SSH, sans agent (un agent facultatif peut être activé hôte par hôte), présente ce qu'il a trouvé sous forme de topologie modifiable, vérifie chaque plan par rapport à cet index et transforme les plans en scripts qui font d'abord un état des lieux avant de modifier quoi que ce soit.
+**Le plan de contrôle auto-hébergé pour les homelabs et les petites entreprises.** Voyez, planifiez et modifiez vos serveurs Linux depuis un seul endroit : leur stockage, leur réseau, leurs sauvegardes et leurs workloads, depuis un contrôleur qui tourne sur votre propre matériel.
 
-Voyez-le comme un client SSH enrichi. Ce qu'il met en place sur un hôte appartient à cet hôte : partages, pools, planifications, tâches, tunnels et règles de pare-feu continuent de fonctionner quand le contrôleur est arrêté, et fonctionnent encore si le contrôleur et sa base de données disparaissent pour de bon.
+StorageForge se connecte à vos machines via SSH, tient un index de ce que chacune contient et transforme chaque changement en un plan que vous lisez avant qu'il ne s'exécute : partages, pools, sauvegardes, règles de pare-feu, réseaux WireGuard, conteneurs et VM. Un hôte n'a besoin de rien d'installé pour être scanné. Ce que StorageForge met en place appartient à l'hôte : cela continue de fonctionner quand le contrôleur est arrêté, et fonctionne encore si le contrôleur disparaît pour de bon.
 
 ![Vue topologie](docs/images/topology.jpg)
+
+## À qui il s'adresse
+
+- **Aux homelabs qui ont dépassé la machine unique :** un NAS, un hyperviseur, quelques conteneurs, un ou deux VPS, et une configuration qui vit dans l'historique du shell et la mémoire d'une seule personne.
+- **Aux petites entreprises où une ou deux personnes s'occupent de l'informatique,** et qui ont besoin de savoir quelles données n'existent qu'en un seul exemplaire, qui peut joindre quoi et ce qui a changé, sans suite d'entreprise ni abonnement cloud.
+
+## Votre infrastructure reste la vôtre
+
+- **Auto-hébergé, sans compte à créer.** StorageForge tourne comme une stack Docker Compose sur une machine qui vous appartient, et il n'existe aucun service cloud StorageForge auquel s'inscrire. Son index de vos hôtes reste dans sa propre base de données, sur cette machine, et il ne contacte rien en dehors de votre réseau de lui-même : la vérification des nouvelles versions et chaque canal d'alerte sont désactivés tant que vous ne les avez pas configurés.
+- **Des outils ordinaires, des résultats ordinaires.** Un partage qu'il crée est un partage NFS ou Samba, une planification est un timer systemd, une règle de pare-feu est une règle nftables, une sauvegarde est un dépôt restic, Borg ou Kopia. Si vous cessez d'utiliser StorageForge, il n'y a rien à migrer.
+- **Open source sous [licence Apache 2.0](LICENSE).** Lisez-le, auditez-le, modifiez-le et faites-le tourner. Tout ce que décrit ce README se trouve dans le code open source.
+- **Échange de clés post-quantique sur les canaux qu'il maîtrise,** X25519 hybride avec ML-KEM-1024, et des signatures doublées par ML-DSA-87. Lorsqu'un protocole tiers n'offre pas encore d'option post-quantique, l'inventaire cryptographique le liste comme une exception au lieu de le cacher. Voir [Sécurité](docs/security.md).
+- **La protection des données est plus simple quand les données ne sortent pas.** Garder votre index et vos journaux sur site vous aide à respecter des obligations comme le RGPD, mais aucun outil ne vous rend conforme à lui seul, et StorageForge ne le prétend pas.
 
 ## Ce que c'est, et ce que ce n'est pas
 
@@ -22,17 +35,17 @@ Il reprend aussi l'existant, afin que tout puisse être modifié depuis un seul 
 - **Les conteneurs et les VM** peuvent être capturés sous forme de fichier compose, d'unité Quadlet, de XML libvirt ou de YAML Incus, et les relevés ultérieurs sont comparés à cette capture.
 - **Paramètres du moteur Docker :** les clés que vous modifiez sont fusionnées dans le `daemon.json` existant de l'hôte, et l'ancien fichier est conservé.
 
-C'est donc à peu près aussi sûr que de lancer ces commandes vous-même, et les mêmes précautions s'imposent. Chaque script montre ce qu'il ferait avant de faire quoi que ce soit : lisez ce compte rendu avant d'appliquer. Gardez des sauvegardes, ainsi qu'un accès à chaque machine qui ne passe pas par SSH, comme vous le feriez de toute façon. Faites-le tourner sur votre réseau local derrière son proxy TLS, pas sur Internet.
+Il comporte donc les mêmes risques que de lancer ces commandes vous-même, et demande les mêmes précautions. Chaque script montre ce qu'il ferait avant de faire quoi que ce soit : lisez ce compte rendu avant d'appliquer. Gardez des sauvegardes, ainsi qu'un accès à chaque machine qui ne passe pas par SSH, comme vous le feriez de toute façon. Faites-le tourner sur votre réseau local derrière son proxy TLS, pas sur Internet.
 
-Il est publié sous la licence [WTFPL](LICENSE), version 2, sans aucune garantie. Une bonne partie du code a été écrite avec l'aide de l'IA, et certaines fonctionnalités ne sont pas encore passées par le labo (voir [Comment il est testé](#comment-il-est-testé)).
+Il est publié sous la [licence Apache, version 2.0](LICENSE), sans aucune garantie, et aucun de ses auteurs n'est responsable de ce qu'il fait à vos machines ou à vos données (sections 7 et 8 de la licence). Les versions jusqu'à la 0.6.11 incluse ont été publiées sous la WTFPL, version 2, et restent disponibles sous celle-ci. Une bonne partie du code a été écrite avec l'aide de l'IA, et certaines fonctionnalités ne sont pas encore passées par le labo (voir [Comment il est testé](#comment-il-est-testé)).
 
-## Pourquoi il existe
+## Pourquoi un plan de contrôle
 
-Sur quelques machines Linux, le stockage a tendance à vivre dans l'historique du shell, une vieille page de wiki et la mémoire d'une seule personne. Les questions importantes sont alors difficiles à trancher : quelles données n'existent qu'en un seul exemplaire, quels conteneurs utilisent ce dossier, cette copie tiendra-t-elle, et que se passe-t-il si ce disque est absent au moment où la tâche s'exécute ?
+Sur une poignée de machines, le stockage et le réseau ont tendance à vivre dans l'historique du shell, une vieille page de wiki et la mémoire d'une seule personne. Les questions importantes sont alors difficiles à trancher : quelles données n'existent qu'en un seul exemplaire, quels conteneurs utilisent ce dossier, cette copie tiendra-t-elle, qui peut joindre ce partage, et que se passe-t-il si ce disque manque quand la tâche s'exécute ?
 
-Les outils de supervision montrent le taux de remplissage d'un disque. Les outils de sauvegarde copient ce que vous leur désignez. Les outils de gestion de configuration appliquent ce que vous décrivez, mais ignorent ce qui se trouve sur le disque. StorageForge fait le lien entre les trois : il tient un registre consultable de ce que contient chaque hôte et confronte chaque plan à ce registre avant toute exécution.
+Les outils de supervision montrent le taux de remplissage d'un disque. Les outils de sauvegarde copient ce que vous leur désignez. Les outils de gestion de configuration appliquent ce que vous décrivez, mais ignorent ce qui se trouve sur le disque. StorageForge fait le lien entre eux : il tient un registre consultable de ce que contient chaque hôte et vérifie chaque plan par rapport à ce registre avant que quoi que ce soit ne s'exécute.
 
-Je l'ai créé parce que je voulais m'en servir, pas parce que je voulais maintenir un outil de stockage. N'hésitez pas à voler l'idée, à reprendre ce qui vous sert dans le code et à en faire un meilleur. En attendant que quelqu'un s'y mette, je continuerai à développer celui-ci.
+StorageForge est développé activement et ouvertement. Il est jeune : lisez [Où en est le projet](#où-en-est-le-projet) avant de lui confier des données que vous ne pouvez pas perdre.
 
 ## Ce qu'il fait
 
@@ -47,7 +60,7 @@ Je l'ai créé parce que je voulais m'en servir, pas parce que je voulais mainte
 - **Affiche chaque conteneur et chaque VM** sur la [page Workloads](docs/workloads-page.md), en un seul arbre d'hôtes, de runtimes et de workloads. Les actions et l'assistant de création de workload aboutissent à des plans de changement vérifiés, et les invités Proxmox VE sont créés avec `qm` et `pct`. Les paramètres du moteur d'un runtime Docker se modifient de la même manière.
 - **Cartographie le réseau et l'infrastructure :** réseaux, pare-feu, services en écoute et qui peut joindre quoi, [équipements réseau](docs/network-devices.md) modifiés via un langage unique avec retour arrière sur l'équipement, et [connexions aux plateformes](docs/api-connections.md) pour Proxmox VE, TrueNAS et d'autres.
 - **Installe des outils et reconstruit des hôtes :** un catalogue [Toolbox](docs/toolbox.md) signé d'outils comme WireGuard, et le [clonage ou la migration d'un hôte](docs/host-migration.md) entre machines physiques et VM.
-- **Protège contre les rançongiciels et surveille la sécurité :** leurres, verrous de rétention, frein côté hôte, journaux et un [agent](docs/agent.md) facultatif. Voir [Défense contre les rançongiciels](docs/ransomware-defense.md).
+- **Aide à détecter les rançongiciels et à en limiter les dégâts, et surveille la sécurité :** leurres, verrous de rétention, frein côté hôte, journaux et un [agent](docs/agent.md) facultatif. Voir [Défense contre les rançongiciels](docs/ransomware-defense.md).
 - **Lève des alertes** pour les tâches en échec, la dérive, l'état des disques et des pools, et un `/etc/fstab` cassé, et les envoie vers vos canaux d'alerte (ntfy, Gotify, webhook, SMS).
 - **Rédige des rapports :** rapports d'architecture en Markdown et exports `.canvas` pour Obsidian.
 
@@ -129,6 +142,8 @@ git checkout v0.6.11
 docker compose up -d --build
 ```
 
+`v0.6.11` est la dernière version publiée. Basculez plutôt sur `main` pour ce qui a été ajouté depuis, ou sur `mcp`, `proxy` ou `mcp-proxy` pour ces fonctionnalités (voir [Où en est le projet](#où-en-est-le-projet)).
+
 **2. Conservez le secret du coffre ailleurs.** Sans lui, les clés SSH du coffre sont illisibles, et les sauvegardes ne le contiennent jamais.
 
 ```bash
@@ -157,7 +172,18 @@ Pour l'essayer sans toucher à un vrai hôte, `examples/demo/demo.sh` déroule t
 
 ## Où en est le projet
 
-- Version 0.6.11 (2026-11-27). Les versions sont étiquetées `vX.Y.Z` ; voir le [changelog](CHANGELOG.md).
+- **`main` est globalement stable** (le propriétaire, 2026-12-12). C'est la base : le stockage et l'essentiel. Les correctifs y arrivent en premier, et c'est elle qu'il faut faire tourner si vous suivez une branche plutôt qu'une version publiée. « Globalement » signifie que ce que le [changelog](CHANGELOG.md) marque *built, not lab-tested* n'a toujours pas rencontré de vraie machine au labo (voir [Comment il est testé](#comment-il-est-testé)).
+- La version 0.6.11 (2026-11-27) est la dernière publiée ; `main` contient davantage depuis, listé sous *Unreleased* dans le [changelog](CHANGELOG.md). Les versions sont étiquetées `vX.Y.Z`.
+- Quatre branches sont maintenues, sur GitHub et sur le Forgejo du projet :
+
+  | Branche | Ce que c'est | État |
+  | :--- | :--- | :--- |
+  | `main` | La base : le stockage et l'essentiel | Globalement stable |
+  | `mcp` | `main` plus le [serveur MCP](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md) : les assistants IA et les autres clients MCP lisent l'index, demandent des scans et obtiennent des scripts de plan en mode compte rendu, et ne modifient rien sur un hôte | Construit et testé unitairement, pas testé en labo |
+  | `proxy` | `main` plus SF Edge : publier des services de réseaux locaux via un nœud de sortie choisi parmi vos hôtes, sur un réseau StorageForge dédié, derrière un WAF fait de paquets standard des distributions (nginx, ModSecurity avec l'OWASP Core Rule Set, CrowdSec), avec Authelia pour les connexions et une carte de qui se connecte et d'où | En conception : [la spécification](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
+  | `mcp-proxy` | Les deux | Suit `mcp` et `proxy` |
+
+  `main` est fusionnée dans les trois autres au fil de son évolution, et `mcp-proxy` reprend `mcp` et `proxy` au fil des leurs. Une fonctionnalité n'entre dans `main` que lorsque le propriétaire le décide.
 - Il est prévu pour un réseau local, derrière son proxy TLS. Ne le publiez pas sur Internet. Le seul port qui peut y être exposé est celui du [tunnel pour les nœuds distants](docs/remote-nodes.md), facultatif.
 - Depuis la 0.6.2, le développement suit la [feuille de route 0.7.0](roadmap-0.7.0.md) : le backend est consolidé pour que chaque travail soit fait à un seul endroit, avec des corrections au passage. Ce qui n'a pas encore rencontré un vrai équipement ou service est listé dans le [changelog](CHANGELOG.md), [roadmap.md](roadmap.md) et [progress.md](progress.md).
 
