@@ -4,6 +4,11 @@ Date: 2026-12-12. A new feature, asked for by the owner on 2026-12-12, developed
 server) until the owner merges it into `main`. It ships as it is developed, with no version of its own: version tags are for `main` only (owner's answer 16). Line numbers and
 file names are from HEAD `dc9163b`. The worktree has the uncommitted host-users work (migration 097); the edge controller's tables are in its own database (owner's answer 9), so only `access_rules` takes a migration on `main`.
 
+**Status (2026-12-12).** Phase 1 is built on `proxy`, not lab-tested: the edge controller (1a: its database, tokens, signed
+bundles and the node's pull loop; 1b: TLS for its page and API, sign-in through Authelia, the page with its plans and re-confirm,
+white-label, backup and restore with age, `install.sh --edge`, and its crypto inventory). Phases 2 to 8 are not started. Where
+phase 1b departs from what is written below, answers 18 and 19 say why, and the sections they touch say so.
+
 ## Intent
 
 The owner's request of 2026-12-12: publish services that sit on local networks the way Pangolin does, but with the **exit node picked
@@ -79,6 +84,22 @@ What Pangolin is made of, and what SF Edge puts in each place:
    runs as Docker containers: nothing is installed on an exit host but Docker (section *The exit*).
 17. **Logs** (later the same day): "audit bodies off, 14 days retention, DB-IP is fine". Request and response bodies are never
    captured; logs and visitor counts are kept 14 days; the GeoIP databases are DB-IP Lite only.
+18. **Authelia is the sign-in for everything** (later the same day; this answers open question 2): the edge controller has no local
+   password accounts and no FIDO2 of its own. Its page and human API sit behind Authelia's forward-auth (nginx `auth_request`), and
+   it believes the identity headers (`Remote-User`, `Remote-Groups`, `Remote-Name`, `Remote-Email`) only from its trusted proxy;
+   the same headers from anywhere else get the request refused. Roles come from Authelia groups through a mapping
+   (`edge-admins`, `edge-operators`, `edge-viewers` by default); no mapped group, no access. The compose file runs Authelia (pinned
+   by digest) with a generated configuration: file users, SQLite, `default_policy: deny`, `two_factor` for the edge domain, secrets
+   made at init, 0600. The break-glass way in is the controller's command line, which needs no sign-in, with
+   `storageforge-edge authelia user add|passwd` editing Authelia's users file with argon2id hashes. Enrolment tokens and signed
+   bundles are unchanged. Plans keep their review and re-confirm; the re-confirm is a fresh second factor checked by Authelia (see
+   *Accounts and the re-confirm* below), and the audit is keyed by the Authelia username.
+19. **White-label** (later the same day): StorageForge, SF Edge included, is a white-label product. Once installed, what a browser
+   sees of the edge controller (its page, its proxy's error pages, the sign-in portal) shows no product name or logo: the display
+   name, logo and favicon are the operator's, set at init or from the page, and served from the controller's settings. With none
+   set there is no name at all: no brand slot, the tab title is the page's own name, and the portal's logo is transparent. Third-party
+   licences are on a neutral *Open-source licences* page. Product names stay in the CLI, binaries, images, code, the repository's
+   docs and logs.
 
 ## Goals
 
@@ -166,7 +187,7 @@ What Pangolin is made of, and what SF Edge puts in each place:
 **What it is.** A new image, a target `edge` in the existing `Dockerfile` on the same Wolfi base, with its own compose file
 `docker-compose.edge.yml` and its own Python package, `storageforge_edge`, in this repository. It holds everything SF Edge manages:
 exits, sites, resources, targets, access rules, certificates' state, visitor counts and alerts, in **its own SQLite database** in its
-own volume. It has its own web UI (the Edge page, standing alone), its own API, its own local accounts with roles and FIDO2, its own
+own volume. It has its own web UI (the Edge page, standing alone), its own API, its own sign-in (Authelia beside it, answer 18), its own
 audit log (hash-chained, as the main controller's is), and its own hybrid signing key (Ed25519 with ML-DSA-87, as `pqsign` makes for
 releases). It shares pure code with the main controller by importing the same modules (`accessrules.py`, `sfnet.py`'s arithmetic,
 `pqsign`), never a copy, and never the main controller's database or vault.
@@ -179,7 +200,8 @@ releases). It shares pure code with the main controller by importing the same mo
 | On a site | Management stays inside the network it serves | The LAN of that site |
 | On an exit | Management survives the loss of every site | The exit's `sfedge` address, through WireGuard only |
 
-It never publishes its management on the internet by itself. Its UI listens on loopback and on its `sfedge` address. To reach it from
+It never publishes its management on the internet by itself. Its UI listens on loopback and on its `sfedge` address (built so far:
+published on an address the operator chooses, loopback by default, `STORAGEFORGE_EDGE_BIND`). To reach it from
 outside, it is published as one of its own resources, behind Authelia and an access rule, like any other.
 
 **How it changes exits and sites without the main controller.** The main controller changes hosts through SSH and its signed runner.
@@ -190,8 +212,8 @@ The edge controller has neither. Instead each exit and site runs a small node co
   the site container takes the token. The node makes its WireGuard key and its own signing key in place, and the edge controller pins
   both. Without a main controller the operator does the same by hand: the edge controller shows the token once, and
   `storageforge-edge-node join <controller> <token>` on an exit, or the token in the site container's environment, enrols the node.
-- **Config as signed bundles.** Every change is a plan in the edge controller with the same review, re-entered password and audit as
-  in the main controller. Applying it makes one bundle per node (nginx files, `targets.conf`, firewall rules, certificate requests),
+- **Config as signed bundles.** Every change is a plan in the edge controller with the same review, re-confirm and audit as in the
+  main controller (the re-confirm is a fresh second factor through Authelia, answer 18). Applying it makes one bundle per node (nginx files, `targets.conf`, firewall rules, certificate requests),
   signed with the edge controller's hybrid key, numbered so a replayed or older bundle is refused.
 - **Pulled over `sfedge`.** Nodes fetch their bundle over the WireGuard network, never over the internet in the clear. A node
   checks the signature and the number, writes the files, runs `nginx -t`, and swaps them in, keeping the previous set. A change to a
@@ -213,8 +235,21 @@ Through it the main controller:
 Nothing in the edge controller calls the main controller. Unplug the main controller and the Edge UI, its API, its plans and its nodes
 carry on unchanged.
 
+**Accounts and the re-confirm (answer 18, built in phase 1b).** The page and its API are behind a reverse proxy (nginx) that asks
+Authelia about every request and passes on who the user is; the nodes' signed API goes through without, and the proxy strips the
+identity headers from it. Authelia 4.39's elevated sessions guard its own settings only, and its forward-auth answer carries no time
+of authentication, so neither can tell the controller that a person proved who they are a moment ago. The re-confirm before a plan
+is applied is therefore a fresh second factor (a TOTP code or a security key's assertion) that the controller hands to Authelia's
+own second-factor API with the user's Authelia session cookie; only Authelia's OK applies the plan. Authelia refuses a code used
+before and counts failures in its regulation; the controller also counts them (5 a minute, 20 an hour per user) and audits each,
+with the method. The password is never typed anywhere but Authelia's portal.
+
 **Backup, restore and moving it.** `storageforge-edge backup` writes its database, signing key and enrolment state into one encrypted
-file (age, with a passphrase or a recipient key), the same way the main controller's backups work. Restoring that file on another
+file (age, with a passphrase or a recipient key), the same way the main controller's backups work. Built in phase 1b: the file also
+holds the certificates and Authelia's configuration, users and database; a passphrase uses age's scrypt format, written in Python
+(`age -d` opens it); recipients must be `age1pq1…` (ML-KEM-768 with X25519, the only post-quantum recipient age has, a recorded
+exception to ML-KEM-1024) unless a classical one is allowed and recorded as an exception; a restore refuses another controller's
+backup unless forced. Restoring that file on another
 host, then pointing the nodes at the new address with one signed bundle from the old controller (or a re-enrolment when the old one is
 gone), is how the management moves between a site, an exit and the main controller's host.
 
@@ -246,8 +281,10 @@ every node's config, container and firewall table away and keeps the edge contro
 Supported, not preferred: without the main controller there is no scan, no index, no exposure view, no Toolbox and no nightly copy of
 the edge controller's backup, and the wizard knows only what each node reports when it joins.
 
-- **The edge controller:** `curl -fsSL …/install.sh | sh -s -- --edge` installs only `storageforge-edge`, with
-  `docker-compose.edge.yml`, on the machine it runs on. It prints the address of its UI and a one-time link for its first admin.
+- **The edge controller:** `curl -fsSL …/install.sh | sh -s -- --edge --domain NAME` installs only `storageforge-edge`, with
+  `docker-compose.edge.yml` (the controller, Authelia and the proxy), on the machine it runs on. It prints the address of its UI,
+  the certificate's fingerprint and the command that makes the first admin in Authelia's users file (answer 18; built in phase 1b,
+  [docs/edge-standalone.md](../../edge-standalone.md)).
 - **Exits and sites join from its UI.** The edge controller's own wizard asks the same questions as the main controller's, but for
   each host it gives a compose file instead of a plan, with the node's one-time token in it, to start there with
   `docker compose up -d`. A Proxmox VE host's port
@@ -624,7 +661,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    Traffic tab. Tests: first match and default deny over a table of packets in nft's check mode; the rules StorageForge needs for
    itself are always generated; a change to `sf0` rules without a rollback timer is refused. Then `main` is merged into `proxy`.
 1. The edge controller: the `edge` image, `docker-compose.edge.yml`, its database, accounts, audit and an empty Edge page;
-   enrolment tokens; signed bundles and the node's pull loop. Tests: once started, it runs with the main controller stopped and
+   enrolment tokens; signed bundles and the node's pull loop. **Built, not lab-tested** in two slices: 1a (database, tokens, bundles,
+   pull loop) and 1b (TLS, Authelia sign-in and roles, the page with plans and re-confirm, white-label, backup with age,
+   `install.sh --edge`, the crypto inventory). Accounts are Authelia's (answer 18), so they are not the edge controller's own. Tests: once started, it runs with the main controller stopped and
    never reads the main controller's database; a bundle with a bad signature, an older number or for another node is refused; a node keeps its old config when a
    bundle fails `nginx -t`.
 2. `sfedge` network: `sfnetwork.py` generalised, `edgenet.py` in the edge controller's own schema, interface naming, CLI. Tests: separate range and port
@@ -656,7 +695,8 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 
 1. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
-2. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
+2. ~~**Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?~~ Answered on
+   2026-12-12: Authelia for everything, no local accounts (answer 18).
 
 ## Post-1.0
 
