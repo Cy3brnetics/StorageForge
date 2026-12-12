@@ -58,11 +58,19 @@ What Pangolin is made of, and what SF Edge puts in each place:
    by default. The owner's own setup, which v1 has to cover: **the exit is a guest on a Proxmox VE host with a single public IPv4
    address**, and **the edge controller (the admin panel) lives in the homelab**, on a site (section *An exit behind its hypervisor's
    one public address*).
+12. **Two ways to install, one preferred** (later the same day): "SFProxy can install and run without SF, but SF can install and
+   manage it, and is the preferred method". This refines answer 10. Installed and managed from StorageForge is the recommended path,
+   and the docs lead with it. SF Edge can also be installed and run with no StorageForge at all (section *Installing it without
+   StorageForge*), and a StorageForge controller can take over such an install later. (The owner called it *SFProxy* here: the name
+   is open question 2.)
 
 ## Goals
 
-- **An add-on that StorageForge deploys** (owner's answer 10). The main controller installs SF Edge through a wizard that asks which
-  connected hosts take which part: the edge controller, the exits, their standbys and the sites. Every answer becomes one plan.
+- **Installed from StorageForge, by preference** (owner's answers 10 and 12). The main controller installs SF Edge through a wizard
+  that asks which connected hosts take which part: the edge controller, the exits, their standbys and the sites. Every answer
+  becomes one plan. This is the path the docs and the README lead with.
+- **Or installed without StorageForge** (owner's answer 12). One command installs the edge controller alone, and exits and sites join
+  it with a token. A main controller can adopt that install later without reinstalling anything.
 - **The edge controller keeps running on its own** (owner's answer 9). One container, `storageforge-edge`, with its own web UI, API,
   database, accounts and signing key, placed on an exit, on a site, or beside the main controller. If the main controller is down,
   the Edge management stays up; if the edge controller is down, every resource keeps serving (rule 16), and only changes wait.
@@ -154,8 +162,8 @@ The edge controller has neither. Instead each exit and site runs a small node co
 - **Enrolment.** The deploy plan asks the edge controller for a one-time token per node (valid 24 hours, never shown in the plan or
   the audit) and hands it to the node on the signed runner's standard input. On an exit the plan installs the node service; on a site
   the site container takes the token. The node makes its WireGuard key and its own signing key in place, and the edge controller pins
-  both. Enrolling a node by hand (`storageforge-edge-node join <controller> <token>`) is there for recovery, when the main controller
-  is gone.
+  both. Without a main controller the operator does the same by hand: the edge controller shows the token once, and
+  `storageforge-edge-node join <controller> <token>` on an exit, or the token in the site container's environment, enrols the node.
 - **Config as signed bundles.** Every change is a plan in the edge controller with the same review, re-entered password and audit as
   in the main controller. Applying it makes one bundle per node (nginx files, `targets.conf`, firewall rules, certificate requests),
   signed with the edge controller's hybrid key, numbered so a replayed or older bundle is refused.
@@ -164,8 +172,10 @@ The edge controller has neither. Instead each exit and site runs a small node co
   firewall goes through `storageforge-fwrules` with its rollback timer, confirmed only by the node's next successful pull. A node that
   cannot apply keeps the old config and says why at its next pull.
 - **Exits keep stock programs.** The node on an exit is a small root service (a systemd unit) that writes config for the distribution's
-  nginx, ModSecurity, CRS, certbot and CrowdSec and reloads them. The main controller installs those packages through the Toolbox when
-  it deploys the exit; the node never installs software. They are the distribution's packages, as before.
+  nginx, ModSecurity, CRS, certbot and CrowdSec and reloads them. When the main controller deploys the exit, it installs those packages
+  through the Toolbox and the node installs nothing. When SF Edge runs without StorageForge, `storageforge-edge-node join` installs
+  the same packages with the distribution's package manager, once, at enrolment, and says each one before it does. Either way they
+  are the distribution's packages, as before.
 
 **With the main controller.** After the deploy, the main controller treats the edge controller as a platform connection, like Proxmox VE
 or Pangolin (`api-connections`): a token that can only do what its role allows, a pinned certificate, read-back of what it holds.
@@ -206,6 +216,22 @@ ports, container runtime, whether it is a remote node behind NAT) and asks, one 
 
 Adding a host later, moving the edge controller, or removing SF Edge runs the same wizard from where things stand. Removing it takes
 every node's config, container and firewall table away and keeps the edge controller's last backup in the main controller.
+
+### Installing it without StorageForge (owner's answer 12)
+
+Supported, not preferred: without the main controller there is no scan, no index, no exposure view, no Toolbox and no nightly copy of
+the edge controller's backup, and the wizard knows only what each node reports when it joins.
+
+- **The edge controller:** `curl -fsSL …/install.sh | sh -s -- --edge` installs only `storageforge-edge`, with
+  `docker-compose.edge.yml`, on the machine it runs on. It prints the address of its UI and a one-time link for its first admin.
+- **Exits and sites join from its UI.** The edge controller's own wizard asks the same questions as the main controller's, but for
+  each host it gives a command to run there instead of a plan: `storageforge-edge-node join …` on an exit (which checks the
+  distribution and installs the packages), and a `docker run` or compose snippet for the site container. A Proxmox VE host's port
+  forwards (answer 11) are given as the nftables lines to add, since the edge controller has no access to the Proxmox host.
+- **Adopted by StorageForge later.** On the main controller, Edge → **Adopt an existing SF Edge** takes the edge controller's address
+  and an admin token, pins its certificate, scans the hosts its nodes run on (they must be reachable over SSH and bound to a vault
+  key, like any host), and from then on manages it as if it had deployed it. Nothing is reinstalled, no node re-enrols, and every
+  resource keeps serving throughout.
 
 ### An exit behind its hypervisor's one public address (owner's answer 11)
 
@@ -489,6 +515,7 @@ and `edge_audit` (hash-chained).
 | `storageforge_edge/` | the edge controller: its app, database, accounts, audit, plans, bundles, enrolment, backup |
 | `Dockerfile` target `edge`, `docker-compose.edge.yml` | the edge controller's image and the compose file the deploy puts on its host |
 | `static/edgewizard.js`, `edgedeploy.py` | the main controller's deploy wizard and the plan it makes |
+| `install.sh --edge`, the edge controller's own wizard, `storageforge-edge-node join` | installing without StorageForge, and adopting such an install |
 | `storageforge-edge-node` | the node service on exits, and the pull loop in the site container |
 | `edgeconnection.py` | the main controller's platform connection to an edge controller |
 
@@ -521,6 +548,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 7. The deploy wizard and the main controller's connection to the edge controller: placement, exits, sites, enrolment, the Edge page
    inside its UI, and the nightly copy of the edge controller's backup. Tests: a host that is not a candidate cannot be picked as an
    exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
+   Then installing without StorageForge (`install.sh --edge`, the edge controller's own wizard, `join` installing the exit's
+   packages) and adopting such an install. Tests: an install made without StorageForge is adopted with no node re-enrolled and no
+   resource interrupted.
 8. Exposure, security findings, crypto inventory, `docs/edge.md`, and a lab tier: an exit VM with a public-like address, a site VM,
    a target, an exit as a guest behind a Proxmox host's one address, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
    main controller stopped (the Edge UI keeps working), then the edge controller stopped too (everything keeps serving).
@@ -528,7 +558,7 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 ## Open questions for the owner
 
 1. **Version.** The feature freeze is at 0.8.0, and 0.7.0's list is cleanup. Is SF Edge 0.7.x, or its own version before 0.8.0?
-2. **Name.** "SF Edge", with network `sfedge` and steps `edge-*`, or another name?
+2. **Name.** "SF Edge", with network `sfedge` and steps `edge-*`, or "SFProxy", which the owner used in answer 12? A rename is one search and replace while there is no code.
 3. **Exit distributions.** Debian and Ubuntu only in v1, or also Fedora, RHEL and Arch with Apache + `mod_security2` + CRS (packaged
    there) as a second WAF backend? Same rules, twice the config to keep.
 4. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
