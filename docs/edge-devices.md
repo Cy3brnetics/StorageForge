@@ -55,6 +55,26 @@ A resource has an audience: **public** (the internet, as before), **private** (r
   `nas` alone works too. The WireGuard apps send every DNS question to the tunnel's DNS, so the exit passes the others on to its own
   resolver and back (nothing is cached or logged): that is the only traffic of a device that leaves the exit.
 
+## The edge controller's own page
+
+The edge controller's page is not on the internet ([Its own page](edge.md#its-own-page-not-on-the-internet)). From away, its admins
+reach it from their devices: **This page from devices** under Remote devices (a plan, `admin-page-set`, settings permission) turns it
+on, and each exit with devices then serves `https://edge-admin.edge.internal:8443/` on its client address.
+
+- **Who gets in**: the devices whose owner is a sign-in name of the edge controller with the admin, operator or viewer role. A
+  device of anyone else, or of someone removed from the sign-in service, is refused at the exit (nginx closes the connection) at
+  the next publish, which adding or removing a sign-in name, or a role, makes. The page asks for the sign-in with its second
+  factor as on the LAN.
+- **The way**: the exit passes the connection on as bytes, over the edge network, to the edge controller's link, which hands it to
+  the edge controller's proxy. TLS is the edge controller's own, end to end; the exit sees nothing inside. The exit's firewall opens
+  port 8443 on the client interface only, and the link takes it only from the exits that serve the page.
+- **The certificate** is the edge controller's own, with `edge-admin.edge.internal` among its names: a browser warns once, as for
+  any private resource. Its sign-in cookie is for that name too.
+- **The name and port are taken**: no resource may be called `edge-admin`, and no private TCP resource may use port 8443.
+- **StorageForge's own device**: when StorageForge reaches the edge controller over the edge network, its host is a device of the
+  exit on the edge controller's host, named `admin-main`, which reaches the page whether or not it is turned on for people. It is
+  listed with its owner `main` and taken out when that admin client is removed (`storageforge-edge admin remove main`).
+
 ## Access rules for devices
 
 Two matches, for HTTP and TCP/UDP resources alike, on SF Edge only (a rule on the storage network that names them is refused):
@@ -112,5 +132,7 @@ The page shows it per platform; in short:
   design's "home exit" peering is for later.
 - `user` is the person a device belongs to, not a sign-in through Authelia: a device is a machine identity.
 - IPv4 only on the client network. Disabling a device (rather than revoking it) is not there.
+- The page for devices is served by the exits that have devices; a person whose device is on another exit than the edge
+  controller's uses that exit, as for any private resource.
 - Built, not lab-tested: it has run in containers on one machine (a WireGuard client container, the exit, a site connector and a
   target), never with a real phone across the internet.

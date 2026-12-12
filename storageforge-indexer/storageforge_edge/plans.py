@@ -28,6 +28,8 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     never-ban-set     addresses and networks CrowdSec's decisions never ban on an exit (and no ban may touch)   admin
     alerts-set        the alerts' thresholds, webhook and email (monitor.py); the secrets are set on the host   admin
     login-set         an exit's sign-in portal: the domain its Authelia's portal is served on (edgelogin.py), or none   admin
+    admin-page-set    the controller's own page as a private resource (edge-admin.edge.internal on the exits' client address),
+                      for the remote devices of its admins, operators and viewers, turned on or off      admin
     deploy-kit        the wizard without a main controller (standalone.py): exits and sites, each given its compose file with a
                       one-time token, and a Proxmox VE host's nftables lines, shown once when applied
 
@@ -67,10 +69,12 @@ from . import brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, 
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
-         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit')
-PUBLISHES = ('token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
+         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
+         'admin-page-set')
+PUBLISHES = ('admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
-PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set') else 'change') for k in KINDS}
+PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set') else 'change')
+              for k in KINDS}
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
@@ -190,6 +194,12 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
                 'favicon': brand.fingerprint_of(b['favicon'])}
     if what == 'device':
         return edgedevices.current(conn, name)
+    if what == 'settings' and name == 'admin_page':
+        if not edgedevices.admin_on(conn):
+            return {'the page as a private resource': 'off: reached on the address it is published on only'}
+        return {'the page as a private resource': f'on, as {edgedevices.private_name(edgedevices.ADMIN)}:{edgedevices.ADMIN_PORT} on each exit\'s '
+                                                  'client address',
+                'reached by': 'the remote devices of people with an admin, operator or viewer role, through the sign-in service'}
     if what == 'net' and name == 'edge':
         network = edgenet.load(conn)
         return {'range': network['range'], 'port': network['port']} if network else None
@@ -282,6 +292,8 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         return {'name': name}, [_change(conn, f'node:{name}', None)], f'remove node {name}: its pinned keys and its bundles'
     if kind == 'resource-add':
         name = _need(p.get('name'), 'the resource name (lower-case letters, digits and -)', RESOURCE_NAME)
+        if name == edgedevices.ADMIN:
+            raise PlanError(f'{name} is the controller\'s own page (admin-page-set): give the resource another name')
         audience = p.get('audience') or 'public'
         if audience not in AUDIENCES:
             raise PlanError(f'the audience is one of {", ".join(AUDIENCES)}')
@@ -318,6 +330,8 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
                             if audience == 'private' else 'a TCP or UDP resource has a public port of its own, 1 to 65535 but not 80 or 443')
             if port == 53 and audience != 'public':
                 raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
+            if port == edgedevices.ADMIN_PORT and audience != 'public' and protocol == 'tcp':
+                raise PlanError(f'tcp {port} on the exit\'s client address is the controller\'s own page ({edgedevices.private_name(edgedevices.ADMIN)})')
             if conn.execute('SELECT name FROM edge_resources WHERE public_port = ? AND protocol = ?', (port, protocol)).fetchone():
                 raise PlanError(f'{protocol} port {port} is another resource\'s')
             kept['port'] = after['port'] = port
@@ -391,6 +405,8 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
                                 'remove the resource and add it again (both is a public resource remote devices reach too)')
             if p['audience'] == 'both' and before['protocol'] in ('tcp', 'udp') and before.get('port') == 53:
                 raise PlanError('port 53 on the exit\'s client address is the remote devices\' DNS')
+            if p['audience'] == 'both' and before['protocol'] == 'tcp' and before.get('port') == edgedevices.ADMIN_PORT:
+                raise PlanError(f'tcp {edgedevices.ADMIN_PORT} on the exit\'s client address is the controller\'s own page')
             kept['audience'] = p['audience']
             after.pop('audience', None)
             if p['audience'] != 'public':
@@ -463,6 +479,18 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError(f'no device {name}', 404)
         return ({'name': name}, [_change(conn, f'device:{name}', None)],
                 f'revoke device {name} of {before["owner"]}: exit {before["exit"]} drops it at the bundle this plan publishes')
+    if kind == 'admin-page-set':
+        on = p.get('on')
+        if not isinstance(on, bool):
+            raise PlanError('on is true or false')
+        if on == edgedevices.admin_on(conn):
+            raise PlanError('that changes nothing')
+        after = ({'the page as a private resource': f'on, as {edgedevices.private_name(edgedevices.ADMIN)}:{edgedevices.ADMIN_PORT} on each '
+                                                    'exit\'s client address',
+                  'reached by': 'the remote devices of people with an admin, operator or viewer role, through the sign-in service'}
+                 if on else {'the page as a private resource': 'off: reached on the address it is published on only'})
+        return {'on': on}, [_change(conn, 'settings:admin_page', after)], \
+            f'the controller\'s own page for remote devices: {"on" if on else "off"}'
     if kind == 'deploy-kit':
         from . import standalone
         try:
@@ -837,6 +865,10 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
                                                                'groups': row['groups'], 'preshared_key': 'sealed to the exit',
                                                                'plan': plan['id']})
         return {'address': row['address'], 'public_key': row['wg_public'], 'key_made_here': row['key_made_here']}
+    if kind == 'admin-page-set':
+        edgedevices.set_admin(conn, p['on'])
+        ctl.audit(conn, actor, 'admin-page-set', 'ok', 'settings:admin_page', {'on': p['on'], 'plan': plan['id']})
+        return {}
     if kind == 'device-revoke':
         d = edgedevices.revoke(conn, p['name'], now)
         ctl.audit(conn, actor, 'device-revoke', 'ok', p['name'], {'owner': d['owner'], 'exit': d['exit'], 'address': d['address'],

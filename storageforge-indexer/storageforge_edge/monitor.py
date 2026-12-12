@@ -17,6 +17,8 @@ and per node, the alerts, and the notifier that sends them.
     no-login-wide   an allow-no-login rule that lets requests past the sign-in on more than one path (accessrules.findings)
     device-unseen   a remote device (edgedevices.py) has had no handshake with its exit for device_unseen_days (90), or none
                     since it was added that long ago: a lost phone or an old laptop still trusted
+    mgmt-public     the controller's own page is published on the internet, by the operator's choice (STORAGEFORGE_EDGE_MGMT_PUBLIC,
+                    which the deploy sets only with its "on the internet" option): a standing warning for as long as it is
     device-egress   an exit dropped traffic a remote device tried to send anywhere but the exit's client address (to the internet,
                     or to a network behind the exit): the device's own config says more than its .conf did
 
@@ -32,6 +34,7 @@ from __future__ import annotations
 import email.message
 import ipaddress
 import json
+import os
 import smtplib
 import socket
 import ssl
@@ -421,6 +424,13 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                                   f'Exit {exit_} and site {site} have had no WireGuard handshake for over {th["handshake_seconds"]} seconds'
                                   + ('' if ages else ' (never, as far as their last reports say)')
                                   + ': the resources served through this pair are not reachable there.'))
+    if os.environ.get('STORAGEFORGE_EDGE_MGMT_PUBLIC') == '1':
+        where = os.environ.get('STORAGEFORGE_EDGE_PUBLISHED') or 'a public address'
+        out.append(_alert('mgmt-public', 'page', 'warn', 'The controller\'s page is published on the internet',
+                          f'Its page and people\'s API are published on {where}, which the internet reaches, by your choice: anyone can try '
+                          'the sign-in service there (a second factor stands in front). Publish it on a private address instead, and reach '
+                          f'it from the LAN or from a remote device of yours as {edgedevices.private_name(edgedevices.ADMIN)}:'
+                          f'{edgedevices.ADMIN_PORT}.'))
     for d in edgedevices.unseen(conn, th['device_unseen_days'], now):
         seen = d['last_handshake']
         out.append(_alert('device-unseen', d['name'], 'note', f'Device {d["name"]} not seen for {th["device_unseen_days"]} days',
@@ -496,7 +506,8 @@ def _title_of(kind: str, subject: str) -> str:
             'egress-drop': f'Site {subject}: no more refused traffic', 'rule-unmatched': f'Rule {subject} matched again or changed',
             'no-login-wide': f'Rule {subject} changed', 'device-unseen': f'Device {subject} was seen again or revoked',
             'device-egress': f'Exit {subject}: its remote devices send only what they should again',
-            'node-public-url': f'{subject} calls the controller over the edge network only'}.get(kind, f'{kind} {subject}')
+            'node-public-url': f'{subject} calls the controller over the edge network only',
+            'mgmt-public': 'The controller\'s page is no longer published on the internet'}.get(kind, f'{kind} {subject}')
 
 
 def listing(conn, limit: int = 200) -> list[dict]:

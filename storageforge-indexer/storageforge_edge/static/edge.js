@@ -448,7 +448,11 @@ loaders.devices = async () => {
   const n = data.network;
   $('#devnet').replaceChildren(...(n ? [el('dt', {}, 'Client network'), el('dd', {}, `${n.range}, devices call their exit on UDP port ${n.port}`),
     ...Object.entries(n.exits).flatMap(([x, e]) => [el('dt', {}, `Exit ${x}`), el('dd', {}, `${e.address} on ${e.subnet}: its DNS and its private resources`)])]
-    : [el('dt', {}, 'Client network'), el('dd', {}, 'made when the first device is added')]));
+    : [el('dt', {}, 'Client network'), el('dd', {}, 'made when the first device is added')]),
+    // this page for remote devices: off until turned on, and then for the devices of its admins, operators and viewers only
+    el('dt', {}, 'This page from devices'),
+    el('dd', {}, data.admin_page ? `on: https://${data.admin_name}/ for the devices of people with a role here, behind the same sign-in` : 'off: reach this page on the network it is published on',
+      may('settings') ? el('button', { class: 'btn sm', onclick: () => plan('admin-page-set', { on: !data.admin_page }) }, data.admin_page ? 'Turn off…' : 'Turn on…') : ''));
   const rows = [];
   for (const p of data.people) {
     for (const d of p.devices) {

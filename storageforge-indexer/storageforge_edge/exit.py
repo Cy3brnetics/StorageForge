@@ -197,13 +197,17 @@ def controller_addresses(state: Path) -> list[tuple[str, int]]:
 def firewall(files: dict, state: Path) -> str:
     """The exit's table from firewall.json and where this exit calls its controller. With the controller on the edge network
     (firewall.json's controller_net), its API is let out on the edge interface to that address, and when nothing else is used to reach
-    it any more (no URL, no fallback), its port is dropped on every other interface; the sites this exit relays reach it through."""
+    it any more (no URL, no fallback), its port is dropped on every other interface; the sites this exit relays reach it through.
+    With the controller's page served to remote devices (controller_page), the page's port at that address is let out on the edge
+    interface too."""
     cfg = _json(files, 'firewall.json', {})
     g = cfg.get('gate')
     net = cfg.get('controller_net')
     net = (str(net[0]), int(net[1])) if isinstance(net, list) and len(net) == 2 else None
+    page = cfg.get('controller_page')
+    page = (str(page[0]), int(page[1])) if isinstance(page, list) and len(page) == 2 else None
     other = [a for a in controller_addresses(state) if a != net]
-    cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': ([net] if net else []) + other,
+    cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': ([net] if net else []) + ([page] if page else []) + other,
            'controller_net': net, 'api_only': net[1] if net and not other else None}
     return cn.nft_ruleset(cfg)
 

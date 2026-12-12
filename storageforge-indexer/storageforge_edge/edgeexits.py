@@ -208,7 +208,8 @@ def resources_on(conn, exit_: str) -> list[str]:
     return [r[0] for r in conn.execute('SELECT name FROM edge_resources WHERE exit_host = ? OR standby_host = ? ORDER BY name', (exit_, exit_)).fetchall()]
 
 
-def exit_files(conn, network: dict | None, links_: set, name: str, now: int | None = None, users: bytes | None = None) -> dict[str, str] | None:
+def exit_files(conn, network: dict | None, links_: set, name: str, now: int | None = None, users: bytes | None = None,
+               staff=None) -> dict[str, str] | None:
     """{path under exit/: content} for one exit, or None when it is not an active exit of the edge network. A resource that does not
     compile (a list taken away under it, say) is left out and named in exit.json; the others are served. users: the resource
     users file (edgelogin), sealed to the exit when it has a sign-in portal."""
@@ -221,7 +222,8 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     served, skipped, models = [], [], []
     stream_ports, target_ports, domains = [], set(), []
     on = resources_on(conn, name)
-    clients = edgedevices.exit_clients(conn, network, name, [resource_row(conn, r) for r in on])
+    admin = edgedevices.admin_served(conn, name)
+    clients = edgedevices.exit_clients(conn, network, name, [resource_row(conn, r) for r in on], admin=admin)
     client = {'address': clients['cfg']['address'], 'range': clients['cfg']['range']} if clients else None
     for rname in on:
         res = model(conn, network, links_, rname, name)
@@ -259,10 +261,13 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         files[edgelogin.FILE] = edgelogin.login_json(conn, name, portal, users)
         domains.append({'domain': portal['portal'], 'role': 'exit'})
     g = cn.gate(models, lists)
+    ctl = edgenet.controller_of(network)
     if clients:
         files[edgedevices.FILE] = edgedevices.config_text(clients['cfg'])
         files['http/_clients.conf'] = cn.clients_conf(client)
-    ctl = edgenet.controller_of(network)
+        if admin:
+            files['stream/_admin.conf'] = cn.admin_conf(client, edgedevices.admin_addresses(conn, name, staff),
+                                                        (ctl['address'], edgedevices.ADMIN_PORT) if ctl else None)
     files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
                                          'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
                                          'targets': sorted([a, p] for a, p in target_ports),
@@ -272,11 +277,14 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                                          # the controller on the edge network: the exit reaches its API there only, and forwards
                                          # to it from the sites it relays (and nothing else)
                                          'controller_net': [ctl['address'], edgenet.api_port(network)] if ctl else None,
+                                         # and its page, passed on from the remote devices of its staff (stream/_admin.conf)
+                                         'controller_page': [ctl['address'], edgedevices.ADMIN_PORT] if ctl and clients and admin else None,
                                          'relay': edgenet.relayed(network, links_, name)}, sort_keys=True)
     files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,
                                      'devices': len(clients['cfg']['peers']) if clients else 0,
+                                     'admin_page': bool(clients and admin),
                                      'devices_skipped': clients['skipped'] if clients else []}, sort_keys=True)
     return files
 
@@ -288,8 +296,9 @@ def empty_files() -> dict[str, str]:
             'certs.json': json.dumps({'domains': []})}
 
 
-def bundle_files(conn, network, links_, name: str, now: int | None = None, users: bytes | None = None) -> list[tuple[str, int, str]] | None:
-    files = exit_files(conn, network, links_, name, now, users)
+def bundle_files(conn, network, links_, name: str, now: int | None = None, users: bytes | None = None,
+                 staff=None) -> list[tuple[str, int, str]] | None:
+    files = exit_files(conn, network, links_, name, now, users, staff)
     if files is None:
         return None
     return [(f'exit/{k}', 0o600 if k == edgedevices.FILE else 0o644, v) for k, v in sorted(files.items())]

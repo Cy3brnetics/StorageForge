@@ -13,6 +13,13 @@ One edge controller per main controller. What holds for it:
     what it asks     status (nodes, alerts, resources with their exposure, sites, devices, the edge's crypto inventory), an encrypted backup
                      every night, and plans of the few kinds a deploy needs (edge-enrol, edge-configure in steps_edgectl.py). Every change
                      of what the edge serves is made on the edge controller's own page.
+    the way in       the address in the record (url) when this controller reaches the edge controller's host: its LAN address, as a
+                     deploy publishes the page there and never on the internet unless a person said so. When it cannot (an exit on the
+                     internet, this controller at home), its host is a WireGuard device of that exit's client network (admin_url, set
+                     by the edge-admin-device step): its requests go to the exit's client address, and over the edge network to the
+                     page's proxy, still signed and still checked against the pinned certificate. The key pair and preshared key of that
+                     device are this controller's, in the vault (WG_KEY_SECRET, WG_PSK_SECRET), released to its own host's
+                     edge-admin-link step and the preshared key to the edge controller's host's edge-admin-device step only.
     the backup       every night, with a passphrase of the vault (PASS_SECRET) sent in the signed request: age's scrypt format, which the edge's restore
                      opens. Kept in the main backups' folder under edge/, the newest KEEP. Removing the edge
                      keeps them.
@@ -41,6 +48,11 @@ STATUS_KEY = 'edge.status'
 BACKUP_KEY = 'edge.backup'
 KEY_SECRET = 'edge-admin-key'
 PASS_SECRET = 'edge-backup-passphrase'
+WG_KEY_SECRET = 'edge-admin-wg-key'
+WG_PSK_SECRET = 'edge-admin-wg-psk'
+WG_SETTING = 'edge.admin_wg'
+DEVICE_SETTING = 'edge.admin_device'
+DEVICE_STEP, LINK_STEP = 'edge-admin-device', 'edge-admin-link'
 PLATFORM = 'edge:controller'
 CLIENT = 'main'
 TIMEOUT = 20
@@ -100,7 +112,7 @@ def public_row(row: dict | None) -> dict | None:
     if not row:
         return None
     return {k: row.get(k) for k in ('url', 'controller', 'tls_sha256', 'how', 'client', 'host', 'pinned_at', 'pinned_by', 'nodes_hosts',
-                                     'cert_offered')}
+                                     'cert_offered', 'admin_url', 'admin_via')}
 
 
 # ── the key, in the vault ────────────────────────────────────────────
@@ -162,6 +174,58 @@ def admin_public_text(public: dict) -> str:
     return _b64(json.dumps(public, sort_keys=True, separators=(',', ':')).encode())
 
 
+def ensure_wg(db, conn, main_host: str, ctl_host: str) -> str:
+    """The WireGuard public key of this controller's host as a device of the edge (its way in over the edge network), made with its
+    preshared key into the vault the first time, or again when the hosts change. Returns the public key, which a plan names."""
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    have = alerts.get_setting(conn, WG_SETTING)
+    have = have if isinstance(have, dict) else {}
+    with _vault(db, conn) as v:
+        names = {c['name'] for c in v.list_credentials()}
+        if have.get('public') and (have.get('main_host'), have.get('ctl_host')) == (main_host, ctl_host) and {WG_KEY_SECRET, WG_PSK_SECRET} <= names:
+            return have['public']
+        k = X25519PrivateKey.generate()
+        private = _b64(k.private_bytes_raw())
+        public = _b64(k.public_key().public_bytes_raw())
+        now = int(time.time())
+        try:
+            v.store_credential(WG_KEY_SECRET, 'wireguard', private, policy={'hosts': [main_host], 'steps': [LINK_STEP]},
+                               made={'origin': 'generated', 'created_at': now})
+            v.store_credential(WG_PSK_SECRET, 'wireguard', _b64(os.urandom(32)),
+                               policy={'hosts': sorted({main_host, ctl_host}), 'steps': [DEVICE_STEP, LINK_STEP]},
+                               made={'origin': 'generated', 'created_at': now})
+        finally:
+            private = None
+    alerts.set_setting(conn, WG_SETTING, {'public': public, 'main_host': main_host, 'ctl_host': ctl_host}, 'system')
+    return public
+
+
+def device(conn) -> dict | None:
+    """What the edge-admin-device step read back: this controller's host as a device of an exit (nothing secret)."""
+    v = alerts.get_setting(conn, DEVICE_SETTING)
+    return v if isinstance(v, dict) and v.get('address') else None
+
+
+def device_made(conn, got: dict, actor: str) -> dict:
+    """The edge-admin-device step's line: kept, and the record's way in set to the exit's client address."""
+    import ipaddress
+    for k in ('address', 'exit_address'):
+        ipaddress.ip_address(got[k])
+    rec = {k: str(got[k]) for k in ('client', 'exit', 'address', 'exit_address', 'port', 'endpoint', 'exit_public')}
+    alerts.set_setting(conn, DEVICE_SETTING, rec, actor)
+    row = get(conn)
+    if row:
+        row['admin_url'] = f'https://{rec["exit_address"]}:{int(rec["port"])}'
+        row['admin_via'] = rec['exit']
+        _save(conn, row, actor)
+    return rec
+
+
+def way_in(row: dict) -> str:
+    """The address this controller sends its requests to: over the edge network when its host is a device of an exit, else url."""
+    return row.get('admin_url') or row['url']
+
+
 def _signing_key(db, conn):
     with _vault(db, conn) as v:
         cred = v.credential(KEY_SECRET, platform=PLATFORM)
@@ -197,7 +261,8 @@ def _context() -> ssl.SSLContext:
 
 def https_send(row: dict, path: str, payload: dict, timeout: float = TIMEOUT) -> tuple[int, dict, dict]:
     """(status, answer, what the handshake took). The certificate the edge controller presents must be the pinned one, or nothing is sent."""
-    host, port = _split(row['url'])
+    url = way_in(row)
+    host, port = _split(url)
     c = http.client.HTTPSConnection(host.strip('[]'), port, timeout=timeout, context=_context())
     try:
         try:
@@ -205,10 +270,10 @@ def https_send(row: dict, path: str, payload: dict, timeout: float = TIMEOUT) ->
             der = c.sock.getpeercert(binary_form=True) or b''
             seen = {'protocol': c.sock.version(), 'group': _group(c.sock)}
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
-            raise EdgeConnError(f'the edge controller at {row["url"]} did not answer: {type(exc).__name__}') from None
+            raise EdgeConnError(f'the edge controller at {url} did not answer: {type(exc).__name__}') from None
         got = hashlib.sha256(der).hexdigest()
         if got != row.get('tls_sha256'):
-            raise CertificateChanged(f'the edge controller at {row["url"]} presented another certificate ({got}) than the one accepted '
+            raise CertificateChanged(f'the edge controller at {url} presented another certificate ({got}) than the one accepted '
                                      f'({row.get("tls_sha256")}): nothing was sent', got)
         body = json.dumps(payload).encode()
         try:
@@ -216,7 +281,7 @@ def https_send(row: dict, path: str, payload: dict, timeout: float = TIMEOUT) ->
             resp = c.getresponse()
             raw = resp.read(MAX_ANSWER + 1)
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
-            raise EdgeConnError(f'the edge controller at {row["url"]} did not answer: {type(exc).__name__}') from None
+            raise EdgeConnError(f'the edge controller at {url} did not answer: {type(exc).__name__}') from None
         if len(raw) > MAX_ANSWER:
             raise EdgeConnError('the edge controller\'s answer is too large')
         try:
@@ -254,13 +319,20 @@ def offered(url: str) -> str:
 
 
 # ── pinning: by a deploy, or by adoption ─────────────────────────────
-def pin_deployed(conn, url: str, controller: str, tls_sha256: str, actor: str, host: str | None = None) -> dict:
-    """What the edge-controller step read on the host it installed: the address its nodes use, its fingerprint and its certificate."""
+def pin_deployed(conn, url: str, controller: str, tls_sha256: str, actor: str, host: str | None = None, direct: bool = False) -> dict:
+    """What the edge-controller step read on the host it installed: the address this controller reaches it at, its fingerprint and its
+    certificate. direct: the deploy reaches it at that address, not over the edge network (a way in over it is dropped)."""
     if not FP.fullmatch(controller or ''):
         raise EdgeConnError('the edge controller\'s fingerprint is 64 hex digits', 400)
     row = get(conn) or {}
     row.update({'url': check_url(url), 'controller': controller, 'tls_sha256': normalize_sha(tls_sha256), 'how': 'deployed', 'client': CLIENT,
                 'host': host, 'pinned_at': int(time.time()), 'pinned_by': actor, 'cert_offered': None})
+    if direct:
+        row.pop('admin_url', None)
+        row.pop('admin_via', None)
+    elif device(conn) and not row.get('admin_url'):          # the device was read back first: its way in holds
+        d = device(conn)
+        row.update(admin_url=f'https://{d["exit_address"]}:{int(d["port"])}', admin_via=d['exit'])
     row.setdefault('nodes_hosts', {})
     _save(conn, row, actor)
     return row
@@ -311,8 +383,8 @@ def accept_certificate(conn, tls_sha256: str, actor: str, seen: str | None = Non
     if not row:
         raise EdgeConnError('no edge controller is connected', 404)
     want = normalize_sha(tls_sha256)
-    if (seen or offered(row['url'])) != want:
-        raise EdgeConnError(f'{row["url"]} now presents a different certificate than the one you compared: nothing was pinned')
+    if (seen or offered(way_in(row))) != want:
+        raise EdgeConnError(f'{way_in(row)} now presents a different certificate than the one you compared: nothing was pinned')
     row.update({'tls_sha256': want, 'cert_offered': None, 'pinned_at': int(time.time()), 'pinned_by': actor})
     _save(conn, row, actor)
     return row
@@ -336,9 +408,10 @@ def match_hosts(conn, actor: str) -> dict:
 
 
 def forget(conn, actor: str) -> bool:
-    """After a removal: the record and the cached status go; the backups and the vault's key stay (a later deploy reuses the key)."""
+    """After a removal: the record, the cached status and the device this controller was on an exit go; the backups and the vault's
+    keys stay (a later deploy reuses them)."""
     had = get(conn) is not None
-    for k in (SETTING, STATUS_KEY):
+    for k in (SETTING, STATUS_KEY, DEVICE_SETTING):
         conn.execute('DELETE FROM settings WHERE key = :k', {'k': k})
     return had
 
@@ -486,12 +559,17 @@ def findings(conn, now: int | None = None) -> list[dict]:
     kinds = {'node-silent': ('edge-node-silent', 'crit'), 'cert-expiring': ('edge-cert', None), 'rule-unmatched': ('edge-rule-unmatched', 'info'),
              'device-unseen': ('edge-device-unseen', 'info'), 'tunnel-down': ('edge-tunnel-down', 'crit'), 'no-login-wide': ('edge-no-login-wide', 'warn'),
              'waf-spike': ('edge-waf-spike', 'warn'), 'egress-drop': ('edge-egress-drop', 'warn'), 'device-egress': ('edge-device-egress', 'warn'),
-             'node-public-url': ('edge-node-public-url', 'warn')}
+             'node-public-url': ('edge-node-public-url', 'warn'), 'mgmt-public': ('edge-mgmt-public', 'warn')}
     for a in data.get('alerts') or []:
         code, level = kinds.get(a.get('kind'), ('edge-alert', None))
         lv = level or {'crit': 'crit', 'warn': 'warn'}.get(a.get('level'), 'info')
         add(code, lv, str(a.get('subject') or a.get('kind')), str(a.get('text') or a.get('kind'))[:200],
             'Reported by the edge controller, which has the detail on its Monitoring tab.')
+    ctl = (alerts.get_setting(conn, 'edge.deploy') or {}).get('controller') if isinstance(alerts.get_setting(conn, 'edge.deploy'), dict) else None
+    if isinstance(ctl, dict) and ctl.get('public_ok') and not any(f['code'] == 'edge-mgmt-public' for f in out):
+        add('edge-mgmt-public', 'warn', 'page', 'The edge controller\'s page is on the internet',
+            f'It is published on {ctl.get("bind")}, port {ctl.get("port")}, as chosen in the deploy: anyone can reach its sign-in. Publish it '
+            'on a LAN address instead, or reach it from a device of an exit (its private name), and run the deploy again.')
     seen_nodes = {f['ref'] for f in out if f['code'] == 'edge-node-silent'}
     for n in data.get('nodes') or []:
         if n['name'] in seen_nodes:
@@ -560,11 +638,17 @@ def inventory_rows(conn) -> list[dict]:
     tls_seen = st.get('tls') or {}
     group = tls_seen.get('group')
     hybrid_tls = bool(group) and 'mlkem' in group.lower()
-    out = [row('edge-admin-link', 'Edge controller', f'Requests to the edge controller at {c["url"]}',
+    out = [row('edge-admin-link', 'Edge controller', f'Requests to the edge controller at {way_in(c)}',
                f'ML-DSA-87 with a classical half (both must verify) on every request; TLS {tls_seen.get("protocol") or "?"} with {group or "a group not seen yet"}, '
                'the certificate pinned by its SHA-256', 'hybrid' if hybrid_tls or not group else 'classical-no-pq',
                'Signed requests with a nonce and the time; no bearer token. The nightly backup is age\'s scrypt passphrase format (symmetric).',
                '' if hybrid_tls or not group else 'The edge controller\'s proxy offers the hybrid groups first from OpenSSL 3.5: update its image.')]
+    d = device(conn)
+    if d and c.get('admin_url'):
+        out.append(row('edge-admin-tunnel', 'WireGuard', f'This controller\'s tunnel to exit {d["exit"]}, its way in to the edge controller',
+                       'X25519 + a preshared key (WireGuard PSK, 256 bits)', 'hybrid',
+                       'The key pair and the preshared key were made here, into the vault; the exit holds the preshared key sealed to its '
+                       'ML-KEM-1024 key. Inside it, the requests are signed and the TLS is the edge controller\'s, as above.'))
     for r in ((st.get('data') or {}).get('crypto') or {}).get('rows') or []:
         status = r.get('status') if r.get('status') in STATUSES else 'needs-action'
         out.append(row(f'edge:{r.get("id")}', f'Edge: {r.get("area") or ""}'.rstrip(), str(r.get('item') or '')[:300], str(r.get('mechanism') or '')[:300],

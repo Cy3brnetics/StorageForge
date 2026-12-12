@@ -15,7 +15,8 @@
 #   link       the controller's link to the edge network (the site connector's image, `link run`): a WireGuard member of its own,
 #              in its own network namespace, that calls out to every exit, so this machine can sit behind NAT and publishes
 #              nothing for its nodes. Every node enrols and pulls over the edge network, at the link's address there, which passes
-#              the bytes on to edge:8471 (TLS end to end). It joins with a token the controller writes to the link volume
+#              the bytes on to edge:8471 (TLS end to end); and the page's port (8443) for the exits that offer the page to
+#              remote devices, passed on to proxy:8443. It joins with a token the controller writes to the link volume
 # Every hop between them is TLS 1.3 too, on an internal certificate made at the first start that only they trust.
 #
 # Settings, in .env beside this file or the environment:
@@ -24,7 +25,9 @@
 #                                 choose, such as this machine's LAN address, when your browser is elsewhere. Nodes never use it
 #   STORAGEFORGE_EDGE_PORT        the port (default 8470)
 #   STORAGEFORGE_EDGE_TLS_NAMES   other names and addresses the self-signed certificate is made for (space-separated)
-# Its page is never published on the internet by itself: put it behind an exit as one of its own resources for that. Its nodes'
+#   STORAGEFORGE_EDGE_MGMT_PUBLIC 1 only when you publish the page on a public address on purpose: it is then a standing finding
+# Its page is never published on the internet by itself. Away from the LAN, reach it from a remote device of yours, through an exit,
+# as edge-admin.edge.internal:8443 (turn it on with the admin-page-set plan; docs/edge-devices.md). Its nodes'
 # API is never published or forwarded at all: they reach it over the edge network only. Needs WireGuard in this machine's kernel
 # (the link) and nf_tables.
 name: storageforge-edge
@@ -50,6 +53,8 @@ services:
       STORAGEFORGE_EDGE_CHECK_ADDRESS: proxy:8443
       STORAGEFORGE_EDGE_NODES_LISTEN: 0.0.0.0:8471           # the nodes' listener, for the link only (not published)
       STORAGEFORGE_EDGE_LINK_TOKEN_FILE: /link/token          # the link's one-time token, while it has not joined
+      STORAGEFORGE_EDGE_PUBLISHED: ${STORAGEFORGE_EDGE_BIND:-127.0.0.1}:${STORAGEFORGE_EDGE_PORT:-8470}   # where the page is published
+      STORAGEFORGE_EDGE_MGMT_PUBLIC: ${STORAGEFORGE_EDGE_MGMT_PUBLIC:-}  # 1: you chose to publish it on the internet (a standing finding)
     volumes:
       - sf-edge-data:/var/lib/storageforge-edge
       - sf-edge-tls:/tls
@@ -131,6 +136,7 @@ services:
     environment:
       STORAGEFORGE_EDGE_URL: https://edge:8471                # where it joins and pulls: the nodes' listener beside it
       STORAGEFORGE_EDGE_LINK_UPSTREAM: edge:8471             # where it passes the nodes' connections on to
+      STORAGEFORGE_EDGE_LINK_PAGE_UPSTREAM: proxy:8443       # and the page, from the exits that offer it to remote devices
       STORAGEFORGE_EDGE_TOKEN_FILE: /link/token
     volumes:
       - sf-edge-link:/link:ro

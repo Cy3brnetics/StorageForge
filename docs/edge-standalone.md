@@ -27,7 +27,9 @@ they trust. Volumes: the data (database, keys, audit), the certificates, Autheli
 token, keys (`sf-edge-link-state`) and bundles.
 
 Nodes never call the published port: they enrol and pull over the edge network only ([How nodes reach the edge
-controller](edge.md#how-nodes-reach-the-edge-controller)). Only the page is published, for you.
+controller](edge.md#how-nodes-reach-the-edge-controller)). Only the page is published, for you, on one address of this machine
+(127.0.0.1 unless you name its LAN address), and from elsewhere it is reached from a remote device of an exit as
+`edge-admin.edge.internal`, which an admin turns on ([the page for devices](edge-devices.md#the-edge-controllers-own-page)).
 
 ## Install
 
@@ -138,7 +140,8 @@ into `replaced-<time>/` in the data volume, never deleted.
 | `.env` | Default | Meaning |
 | :--- | :--- | :--- |
 | `STORAGEFORGE_EDGE_DOMAIN` | none (required) | the name browsers use (and nodes enrolled before the edge network) |
-| `STORAGEFORGE_EDGE_BIND` | `127.0.0.1` | the address the proxy is published on |
+| `STORAGEFORGE_EDGE_BIND` | `127.0.0.1` | the address the proxy is published on: this machine, or its LAN address. Not a public one: from elsewhere, use a remote device ([the page for devices](edge-devices.md#the-edge-controllers-own-page)) |
+| `STORAGEFORGE_EDGE_MGMT_PUBLIC` | empty | `1` only when you publish the page on a public address on purpose: the controller then keeps the `mgmt-public` warning on its Monitoring tab for as long as it is |
 | `STORAGEFORGE_EDGE_PORT` | `8470` | its port |
 | `STORAGEFORGE_EDGE_TLS_NAMES` | none | other names and addresses for the self-signed certificate |
 
