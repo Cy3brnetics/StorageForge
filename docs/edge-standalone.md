@@ -4,10 +4,11 @@ SF Edge (alias SFProxy) is meant to be installed and managed from StorageForge (
 owner's answer 12). This page is the other way: the edge controller alone, on a machine with Docker and nothing else of StorageForge.
 It is on the `proxy` branch. **Built and unit-tested, not lab-tested.**
 
-What you get today (phase 1): the edge controller's page and API over TLS, sign-in through Authelia with a second factor, enrolment
-tokens for exits and sites, signed config bundles that nodes pull, plans that are reviewed and confirmed again before they change
-anything, a hash-chained audit log, a crypto inventory and encrypted backups. The `sfedge` network, the exit and site containers, the
-WAF and the wizard come in later phases.
+What you get today (phases 1 to 3): the edge controller's page and API over TLS, sign-in through Authelia with a second factor,
+enrolment tokens for exits and sites, signed config bundles that nodes pull, plans that are reviewed and confirmed again before they
+change anything, a hash-chained audit log, a crypto inventory and encrypted backups; the edge network (WireGuard between exits and
+sites, a preshared key on every pair); and sites, with the site connector's container. The exit's container, the WAF and the wizard
+come in later phases.
 
 ## What runs
 
@@ -134,8 +135,40 @@ into `replaced-<time>/` in the data volume, never deleted.
 | `STORAGEFORGE_EDGE_PORT` | `8470` | its port |
 | `STORAGEFORGE_EDGE_TLS_NAMES` | none | other names and addresses for the self-signed certificate |
 
+## The edge network
+
+Exits and sites meet on a WireGuard network of their own, made when the first node enrols: a range and UDP port apart from the
+StorageForge network's, interfaces named `sfe-` and eight hex digits. Each site peers only with the exits its resources are served
+from, each exit only with the sites of its own resources, and each trusts the other for its one address. Every pair also shares a
+preshared key, made on the controller, sealed to both ends (X25519 with ML-KEM-1024) and then forgotten. The Network tab shows the
+members and pairs; from the controller's command line:
+
+    docker compose -f docker-compose.edge.yml exec edge storageforge-edge net show
+    docker compose -f docker-compose.edge.yml exec edge storageforge-edge net endpoint exit1 203.0.113.7     # where sites call exit1
+    docker compose -f docker-compose.edge.yml exec edge storageforge-edge net renew-psk                     # new preshared keys
+
+## Sites
+
+A site is a network your services live on. Add it on the Sites tab (or `storageforge-edge site add home --allow 192.168.1.10:443`):
+the plan, once applied, shows a one-time token for its connector. Give a resource its exit (`site exit files exit1`) and a target
+on the site (`site target add files home 192.168.1.10 443`); a target must be on the site's allow list.
+
+The connector runs in a container on a machine of the site's network, from the Dockerfile's `edgesite` target and
+[docker/edge-site/compose.yml](../storageforge-indexer/docker/edge-site/compose.yml):
+
+    install -m 0600 /dev/null edge-site.token && $EDITOR edge-site.token      # the token, one line
+    STORAGEFORGE_EDGE_URL=https://edge.example.net:8470 docker compose -f compose.yml up -d
+
+It opens no port. It locks its firewall down first, enrols, makes its keys in its own volume, and then pulls its bundles: its edge
+network interface, and `targets.conf`, from which it makes its nftables table and its nginx (stream). Its firewall lets in WireGuard
+from its exits and, on the edge interface, each exit to the ports of its own targets; it lets out WireGuard to the exits, each target
+`address:port`, the controller and DNS. Everything else is dropped, counted and logged at a limited rate
+(`docker compose exec site storageforge-edge-site status` shows the counters). Retiring a site (`site retire home`) takes it off its
+exits and the controller; it is refused while a resource has its only targets there.
+
 ## What is not done yet
 
-Exits and sites are enrolled with tokens and pull bundles, but there is no exit or site container yet, no `sfedge` network, no
-access rules compiled for an exit, and no wizard. Nothing here has run in the lab: the stack has been built and started on one
-machine, the sign-in configuration checked by the pinned Authelia's `validate-config`, and the rest unit-tested.
+Exits enrol and pull bundles, and sites now run their connector, but there is no exit container yet, so nothing is published on the
+internet: no nginx, WAF or certificates on an exit, no access rules compiled for it, and no wizard. Nothing here has run in the lab: the
+stack has been built and started on one machine, the sign-in configuration checked by the pinned Authelia's `validate-config`, the
+site connector's image built and run against a controller container on a test network, and the rest unit-tested.

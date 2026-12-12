@@ -6,8 +6,10 @@ file names are from HEAD `dc9163b`. The worktree has the uncommitted host-users 
 
 **Status (2026-12-12).** Phase 1 is built on `proxy`, not lab-tested: the edge controller (1a: its database, tokens, signed
 bundles and the node's pull loop; 1b: TLS for its page and API, sign-in through Authelia, the page with its plans and re-confirm,
-white-label, backup and restore with age, `install.sh --edge`, and its crypto inventory). Phases 2 to 8 are not started. Where
-phase 1b departs from what is written below, answers 18 and 19 say why, and the sections they touch say so.
+white-label, backup and restore with age, `install.sh --edge`, and its crypto inventory). Phases 2 and 3 are built on `proxy`, not
+lab-tested: the `sfedge` network (2) and sites with the site connector's image and the `edge-site` step (3). Phases 4 to 8 are not
+started. Where phase 1b departs from what is written below, answers 18 and 19 say why, and the sections they touch say so; where
+phases 2 and 3 do, "As built in phases 2 and 3" says how.
 
 ## Intent
 
@@ -354,6 +356,30 @@ When the main controller is there, a plan step, `edge-site`, runs it as a Quadle
 follows `t_pangolin_site`'s pattern for files and units (`steps_tunnels.py`): it looks before it acts, a rerun picks up where it
 stopped, and `state: absent` removes the unit and the config but keeps the key volume until a second, destructive step.
 
+### As built in phases 2 and 3
+
+Where the code departs from the sections above, and why:
+
+- **`edgenet.py` uses `sfnet.py`'s arithmetic, not `sfnetwork.py`.** `sfnetwork.py` now takes the setting key (`sfnet` or `sfedge`) and
+  its tests pass unchanged, but it reads the main controller's database; the edge controller must run without it (answer 9), so its
+  network lives in its own settings and only the pure helpers (ranges, addresses, keys' pair names) are shared.
+- **Preshared keys are sealed, not sent through the vault.** The edge controller has no vault and no runner. A pair's key is made
+  when the pair first exists, sealed at once to each end's hybrid seal key (X25519 + ML-KEM-1024, HKDF-SHA512, AES-256-GCM, sent at
+  enrolment) and forgotten: only the sealed copies are kept and put in each end's bundle. A node enrolled without a seal key gets no
+  peers until it enrols again. WireGuard itself stays classical, a recorded exception in the crypto inventory, with the key on every pair.
+- **`peers.conf` and `targets.conf` are two files of a signed bundle**, not files a plan writes into a volume: `sfedge/net.json` (the
+  interface, the peers and their sealed keys) and `targets.conf`. The connector's node applies them with the bundle's check
+  (`storageforge-edge-site check`: `nft -c` and `nginx -t` on what they make) and reload, and swaps back on failure.
+- **The connector's firewall also lets out the controller's API and DNS**, since it pulls its bundles itself, and before it has any
+  `targets.conf` it loads a lockdown table with only those two. Everything it drops is counted (named counters, `storageforge-edge-site
+  status`) and logged at 10 a minute.
+- **The connector has `SETUID` and `SETGID` besides `NET_ADMIN`**, so that nginx's workers run as `nobody`; nothing is published.
+- **The key is made by the connector in its own volume at enrolment** (with a one-time token from the site's plan), not read by a scan.
+  The `edge-site` step runs it as a compose service where the host has Docker; Podman Quadlet is not built yet.
+- **Sites are added, allowed and retired on the edge controller**, with an allow list of `address:port/protocol` per site: a resource
+  can only be given a target its site allows, each target gets a port of its own on the site's edge address (from 20000), and a resource
+  names its exit and standby (`resource-exit`). Retiring a site is refused while a resource has its only targets there.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -667,8 +693,10 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    never reads the main controller's database; a bundle with a bad signature, an older number or for another node is refused; a node keeps its old config when a
    bundle fails `nginx -t`.
 2. `sfedge` network: `sfnetwork.py` generalised, `edgenet.py` in the edge controller's own schema, interface naming, CLI. Tests: separate range and port
-   from `sfnet`; a site trusts only its exits' `/32`; an exit trusts only its resources' sites.
+   from `sfnet`; a site trusts only its exits' `/32`; an exit trusts only its resources' sites. **Built, not lab-tested** (2026-12-12).
 3. Site connector image, `edge-site` step and site management. Tests: nftables rules from `targets.conf`; key made in place, never in a plan.
+   **Built, not lab-tested** (2026-12-12): the image was built and run against a controller container on a throwaway Docker network
+   (enrol, pull, WireGuard, nftables, nginx), but not against a real exit or across the internet.
 4. Exit: the `edgeexit` image and its compose file, `edge-exit`, `edge-cert`, `edge-route`, access rules compiled to nginx, several targets and `upstream`,
    the standby exit. Tests: generated nginx passes `nginx -t` in a container; a failed
    check restores the previous file; refused when DNS does not point at the exit.
