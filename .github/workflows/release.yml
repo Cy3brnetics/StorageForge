@@ -1,0 +1,53 @@
+# A GitHub release for each version tag. Pushing `vX.Y.Z` (or `vX.Y.Z.N`) makes a *draft* release: its notes are that version's
+# section of CHANGELOG.md, and it carries the source as a tarball with its SHA-256. Nothing is public until the owner reads the
+# draft on GitHub and presses Publish. Signatures made offline with release/sign.sh are added to the draft with
+# `gh release upload vX.Y.Z FILE...` before publishing. Forgejo has no copy of this workflow yet: its releases are made by hand.
+name: Release
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions: {}
+
+jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write    # to make the draft release and upload its files
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag matches the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n "s/^__version__ = ['\"]\(.*\)['\"]$/\1/p" storageforge-indexer/storageforge_index/__init__.py)
+          case "$TAG" in
+            "v$version") echo "v$version" ;;
+            *) echo "the tag $TAG is not v$version, the version in storageforge_index/__init__.py"; exit 1 ;;
+          esac
+
+      - name: Notes from the changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 storageforge-indexer/tools/release_notes.py "$TAG" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+
+      - name: Source tarball and checksum
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="StorageForge-${TAG#v}"
+          git archive --format=tar.gz --prefix="$name/" -o "$RUNNER_TEMP/$name.tar.gz" "$GITHUB_SHA"
+          (cd "$RUNNER_TEMP" && sha256sum "$name.tar.gz" > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="StorageForge-${TAG#v}"
+          gh release create "$TAG" --draft --verify-tag --title "StorageForge ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$RUNNER_TEMP/$name.tar.gz" "$RUNNER_TEMP/SHA256SUMS"
