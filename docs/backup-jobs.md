@@ -89,7 +89,7 @@ The file outlives the controller: a timer that fires with StorageForge gone find
 
 > Released at each run: the repository key never stays on the host. StorageForge starts every backup of this job itself, so **backups stop while StorageForge is down or its vault is locked**, and start again when it is back. Keep a copy of the key somewhere else: without it nobody can read these backups, StorageForge included.
 
-The step form, the check, the job's row on the Jobs page (a badge, *runs only while StorageForge is up*) and this page say so every time. It is the one exception to [Concepts](concepts.md#the-rules) rule 16, and the owner's choice.
+The step form, the check, the job's row on the Jobs page (a badge, *runs only while the controller is up*) and this page say so every time. It is the one exception to [Concepts](concepts.md#the-rules) rule 16, and the owner's choice.
 
 The repository key never stays on the host, and neither do the credentials of a storage service. The deploy writes the job's conf and its services but no timer, removes a key or credential file an earlier deploy of the job left there, and its job test makes the repository when none is there, with the key released for that alone. The schedule is `hourly`, `daily`, `weekly`, `monthly` or a five-field cron expression such as `30 2 * * *`, read in UTC; a systemd calendar time is refused, since StorageForge has to read it.
 

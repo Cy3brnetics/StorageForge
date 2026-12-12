@@ -56,6 +56,10 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
 | GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
 | POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |
+| GET | `/api/branding` | | no session needed: the display name and logo and favicon URLs (`name`, `logo`, `favicon`, `logo_type`, `favicon_type`; each null when not set) ([white label](web-ui.md#your-own-name-and-logo)) |
+| GET | `/branding/logo`, `/branding/favicon` | | no session needed: the image, with a CSP that runs nothing; 404 when not set |
+| PUT | `/api/settings/branding` | `{"name"?, "logo"?, "favicon"?}`: an image is `{"type": "image/svg+xml"\|"image/png", "data": base64}`, null removes it, a field left out is kept | `settings.manage`, audited; up to 1 MiB of body |
+| GET | `/api/licences` | | the Apache licence and the third-party notices as text, without the product name (the About dialog) |
 | GET | `/api/me` | | user, session length, when it ends; `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
 | PUT 🔑 | `/api/me` | `{"session_minutes"}` | 30–480 |
 
