@@ -154,6 +154,88 @@ MIGRATIONS: list[str] = [
     );
     ALTER TABLE edge_resources ADD COLUMN public_port INTEGER;
     """,
+    # 5: phase 5, monitoring: what the nodes ship (logship.py) counted, never the lines themselves (edgevisitors.py), and the
+    # alerts (monitor.py). Every table with an address in it is pruned at the retention, 14 days (owner's answer 17).
+    """
+    ALTER TABLE edge_nodes ADD COLUMN ship_seq INTEGER NOT NULL DEFAULT 0;   -- the newest batch taken from it
+    ALTER TABLE edge_nodes ADD COLUMN last_ship INTEGER;
+    ALTER TABLE edge_nodes ADD COLUMN status_json TEXT;                      -- its last status: counters, drops, bans, certs, handshakes
+    CREATE TABLE edge_visitors (
+        resource TEXT NOT NULL,
+        address TEXT NOT NULL,
+        country TEXT,
+        asn INTEGER,
+        asn_name TEXT,
+        first_seen INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,       -- answers of 400 and up that no rule refused
+        denied INTEGER NOT NULL DEFAULT 0,       -- refused by an access rule (403 or no answer)
+        waf_matches INTEGER NOT NULL DEFAULT 0,
+        blocked INTEGER NOT NULL DEFAULT 0,      -- blocked by the WAF
+        bytes_in INTEGER NOT NULL DEFAULT 0,
+        bytes_out INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (resource, address)
+    );
+    CREATE INDEX edge_visitors_seen ON edge_visitors (last_seen);
+    CREATE INDEX edge_visitors_country ON edge_visitors (country);
+    CREATE TABLE edge_traffic (
+        resource TEXT NOT NULL,
+        hour INTEGER NOT NULL,                   -- unix seconds at the start of the hour, UTC
+        requests INTEGER NOT NULL DEFAULT 0,
+        errors_4xx INTEGER NOT NULL DEFAULT 0,
+        errors_5xx INTEGER NOT NULL DEFAULT 0,
+        denied INTEGER NOT NULL DEFAULT 0,
+        waf_matches INTEGER NOT NULL DEFAULT 0,
+        waf_blocks INTEGER NOT NULL DEFAULT 0,
+        bytes_in INTEGER NOT NULL DEFAULT 0,
+        bytes_out INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (resource, hour)
+    );
+    CREATE TABLE edge_paths (
+        resource TEXT NOT NULL,
+        day INTEGER NOT NULL,                    -- unix seconds at the start of the day, UTC
+        path TEXT NOT NULL,                      -- never a query string
+        requests INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (resource, day, path)
+    );
+    CREATE TABLE edge_waf (
+        waf_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        node TEXT NOT NULL,
+        resource TEXT,
+        client TEXT NOT NULL,
+        country TEXT,
+        asn INTEGER,
+        method TEXT,
+        path TEXT,                               -- never a query string, never what a rule matched
+        status INTEGER,
+        blocked INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        message TEXT
+    );
+    CREATE INDEX edge_waf_at ON edge_waf (at);
+    CREATE TABLE edge_rule_hits (
+        resource TEXT NOT NULL,
+        rule_key TEXT NOT NULL,                  -- accessrules.rule_key: the rule's own name, kept when others move around it
+        first_seen INTEGER NOT NULL,             -- since when the controller has known the rule
+        last_hit INTEGER,
+        hits INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (resource, rule_key)
+    );
+    CREATE TABLE edge_alerts (
+        key TEXT PRIMARY KEY,                    -- kind:subject
+        kind TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        level TEXT NOT NULL,
+        text TEXT NOT NULL,
+        first_at INTEGER NOT NULL,
+        last_at INTEGER NOT NULL,
+        notified_at INTEGER,
+        cleared_at INTEGER
+    );
+    """,
 ]
 
 

@@ -33,20 +33,22 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import access, audit, authelia, brand, bundles, edgenet, keys, seal, store, tls, tokens
+from . import access, audit, authelia, brand, bundles, edgenet, edgevisitors, keys, seal, store, tls, tokens
 
 DEFAULT_DATA = '/var/lib/storageforge-edge'
 WINDOW = 300                       # seconds a signed request is good for, either side of now
 NONCE = re.compile(r'[0-9a-f]{32}')
 MAX_REASON = 2000
+MAX_STATUS = 64 * 1024            # bytes of a node's status, as JSON
+SHIP_GAP = 2                      # seconds at least between two batches of a node's logs
 
 
 class Refused(Exception):
     """A request the API answers with status and a message for a person. Never holds a token or a key."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, **extra):
         super().__init__(message)
-        self.status, self.message = status, message
+        self.status, self.message, self.extra = status, message, extra
 
 
 def data_dir(path=None) -> Path:
@@ -274,7 +276,7 @@ class Controller:
         if not isinstance(envelope, dict) or set(envelope) != {'request', 'signature'} or not isinstance(envelope['request'], dict):
             raise Refused(400, 'a signed request has exactly request and signature')
         req = envelope['request']
-        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({'report'} if purpose == 'report' else set())
+        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({purpose} if purpose in ('report', 'logs') else set())
         if set(req) != allowed or req['purpose'] != purpose:
             raise Refused(400, f'a {purpose} request has exactly {", ".join(sorted(allowed))}')
         if not isinstance(req['node'], str) or type(req['ts']) is not int or not isinstance(req['nonce'], str) \
@@ -326,6 +328,32 @@ class Controller:
                          (state, json.dumps({'serial': rep['serial'], 'ok': rep['ok'], 'reason': reason, 'at': now}), node['name']))
             self.audit(conn, 'node:' + node['name'], 'bundle-applied' if rep['ok'] else 'bundle-failed', state, node['name'],
                        {'serial': rep['serial'], 'reason': reason[:300]})
+
+    def take_logs(self, conn, envelope, now: int | None = None) -> dict:
+        """A batch of a node's log lines and its status (logship.py): counted once, by its number. The batch the node last sent, sent
+        again, is answered as taken; an older number gets 409 and the number expected; a batch sooner than SHIP_GAP seconds after the
+        last one gets 429."""
+        now = int(now if now is not None else time.time())
+        req, node = self.check_request(conn, envelope, 'logs', now)
+        try:
+            batch = edgevisitors.check_batch(req['logs'])
+        except edgevisitors.BatchError as exc:
+            raise Refused(400, str(exc)) from None
+        status = json.dumps(batch.get('status') or {}, sort_keys=True)
+        if len(status) > MAX_STATUS:
+            status = json.dumps({'error': f'the status was over {MAX_STATUS} bytes'})
+        with store.tx(conn):
+            seq, last = conn.execute('SELECT ship_seq, last_ship FROM edge_nodes WHERE name = ?', (node['name'],)).fetchone()
+            if batch['seq'] == seq:
+                return {'ok': True, 'duplicate': True}
+            if batch['seq'] < seq:
+                raise Refused(409, f'the next batch is number {seq + 1}', expected=seq + 1)
+            if last and now - last < SHIP_GAP:
+                raise Refused(429, f'at most one batch every {SHIP_GAP} seconds')
+            counted = edgevisitors.ingest(conn, node['name'], batch, now)
+            conn.execute('UPDATE edge_nodes SET ship_seq = ?, last_ship = ?, status_json = ? WHERE name = ?',
+                         (batch['seq'], now, status, node['name']))
+        return {'ok': True, **counted}
 
     # ── bundles ──────────────────────────────────────────────────────
     def make_bundle(self, conn, node: str, files, check=None, reload=None, actor: str = 'cli', now: int | None = None) -> dict:

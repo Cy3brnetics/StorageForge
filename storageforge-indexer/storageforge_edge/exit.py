@@ -51,7 +51,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import compile_nginx as cn, keys, node as edgenode, tokens
+from . import compile_nginx as cn, drops, edgenet, keys, logship, node as edgenode, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-exit'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -558,9 +558,21 @@ def _seconds(duration: str) -> int:
     return max(1, int(total))
 
 
-def bouncer_lines(answer: dict) -> list[str]:
-    """nft commands for a decisions stream answer: bans of single addresses added with their time left, deleted ones taken out."""
+def _never(never_ban) -> list:
     out = []
+    for n in never_ban or []:
+        try:
+            out.append(ipaddress.ip_network(str(n), strict=False))
+        except ValueError:
+            continue
+    return out
+
+
+def bouncer_lines(answer: dict, never_ban=()) -> list[str]:
+    """nft commands for a decisions stream answer: bans of single addresses added with their time left, deleted ones taken out. An
+    address on the never-ban list (the controller's, a never-ban-set plan) is never added: the operator said so."""
+    out = []
+    never = _never(never_ban)
     for verb, items in (('add', answer.get('new') or []), ('delete', answer.get('deleted') or [])):
         for d in items:
             if str(d.get('type')).lower() != 'ban' or str(d.get('scope')).lower() != 'ip':
@@ -568,6 +580,8 @@ def bouncer_lines(answer: dict) -> list[str]:
             try:
                 ip = ipaddress.ip_address(str(d.get('value')))
             except ValueError:
+                continue
+            if verb == 'add' and any(ip.version == n.version and ip in n for n in never):
                 continue
             s = f'crowdsec_v{ip.version}'
             if verb == 'add':
@@ -592,7 +606,9 @@ def crowdsec_once(fetch=None) -> str | None:
         answer = json.loads(fetch(url) or b'{}') or {}
     except (OSError, ValueError) as exc:
         return f'CrowdSec is not reachable: {exc}'
-    lines = bouncer_lines(answer)
+    files = current_set(state_path()) or {}
+    lines = bouncer_lines(answer, _json(files, 'firewall.json', {}).get('never_ban') or [])
+    note_bans(answer, startup)
     nft = _tool('nft')
     if lines and nft:
         path = run_dir() / 'crowdsec.nft'
@@ -603,6 +619,89 @@ def crowdsec_once(fetch=None) -> str | None:
     flag.unlink(missing_ok=True)
     (run_dir() / 'crowdsec.synced').touch()
     return f'CrowdSec: {len(lines)} change(s)'
+
+
+MAX_BANS = 5000
+
+
+def _bans_file() -> Path:
+    return run_dir() / 'crowdsec.bans.json'
+
+
+def note_bans(answer: dict, startup: bool, now: float | None = None) -> dict:
+    """CrowdSec's bans as the exit last heard them, {address: {until, scenario, origin}}, for its status: at most MAX_BANS, those
+    ending last kept. A startup answer is the whole list."""
+    now = now if now is not None else time.time()
+    try:
+        bans = {} if startup else json.loads(_bans_file().read_text())
+    except (OSError, ValueError):
+        bans = {}
+    for d in answer.get('deleted') or []:
+        bans.pop(str(d.get('value')), None)
+    for d in answer.get('new') or []:
+        if str(d.get('type')).lower() != 'ban' or str(d.get('scope')).lower() != 'ip':
+            continue
+        try:
+            ip = str(ipaddress.ip_address(str(d.get('value'))))
+        except ValueError:
+            continue
+        bans[ip] = {'until': int(now) + _seconds(str(d.get('duration') or '4h')), 'scenario': str(d.get('scenario') or '')[:120],
+                    'origin': str(d.get('origin') or '')[:20]}
+    bans = {k: v for k, v in bans.items() if v.get('until', 0) > now}
+    if len(bans) > MAX_BANS:
+        bans = dict(sorted(bans.items(), key=lambda kv: -kv[1]['until'])[:MAX_BANS])
+    _write(_bans_file(), json.dumps(bans, sort_keys=True), 0o600)
+    return bans
+
+
+def bans_now(now: float | None = None) -> dict:
+    now = now if now is not None else time.time()
+    try:
+        return {k: v for k, v in json.loads(_bans_file().read_text()).items() if v.get('until', 0) > now}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+# ── the exit's status, shipped with its logs ────────────────────────
+def handshakes(iface: str | None) -> list[dict]:
+    """[{peer (its WireGuard public key), at (unix seconds, 0 for never)}] of the edge network's interface."""
+    wg = _tool('wg')
+    if not wg or not iface:
+        return []
+    code, text = _call([wg, 'show', iface, 'latest-handshakes'], timeout=10)
+    if code:
+        return []
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            out.append({'peer': parts[0][:44], 'at': int(parts[1])})
+    return out
+
+
+def iface_in_use(state: Path) -> str | None:
+    try:
+        root = Path(edgenode.Node(state).state['root'])
+        return json.loads((root / 'current' / edgenet.NET_FILE).read_text()).get('iface')
+    except (OSError, ValueError, KeyError, edgenode.NodeError):
+        return None
+
+
+def ship_status(state: Path, now: float | None = None) -> dict:
+    """What the exit ships with each batch: its firewall's counters and the addresses it dropped, CrowdSec's bans (the 200 that end
+    last), its certificates, its handshakes, whether it has the GeoIP databases, and the serial in use."""
+    now = now if now is not None else time.time()
+    fw = drops.read(_tool('nft'), cn.TABLE)
+    bans = bans_now(now)
+    files = current_set(state) or {}
+    try:
+        applied = edgenode.Node(state).state.get('last_applied')
+    except (edgenode.NodeError, OSError, ValueError):
+        applied = None
+    return {**fw, 'bans': [{'address': k, **v} for k, v in sorted(bans.items(), key=lambda kv: -kv[1]['until'])[:200]],
+            'bans_total': len(bans), 'certs': [cert_info(state, d['domain']) for d in _json(files, 'certs.json', {}).get('domains') or []],
+            'handshakes': handshakes(iface_in_use(state)), 'geoip': [p is not None for p in geoip_files(state)], 'applied': applied,
+            'at': int(now)}
 
 
 # ── logs: 14 days ───────────────────────────────────────────────────
@@ -769,6 +868,7 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         print(f'edge exit: the edge network: {back[1]}', file=out)
     upkeep = Upkeep(state, out)
     transport = n.transport()
+    shipper = logship.Shipper(state, logs_dir(), lambda: ship_status(state))
     while True:
         try:
             result = n.pull_once(transport)
@@ -779,6 +879,12 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
             print(f'edge exit: nginx stopped ({proc.returncode}): starting it again', file=out)
             proc = start_nginx(out)
         upkeep()
+        try:
+            shipped = shipper.once(n, transport)
+            if shipped is not None and not shipped['ok']:
+                print(f'{n.name}: its logs were not taken ({shipped["status"]}): {shipped["error"]}', file=out)
+        except (OSError, ValueError, edgenode.NodeError) as exc:
+            print(f'{n.name}: its logs could not be shipped: {exc}', file=out)
         time.sleep(every)
 
 
@@ -848,15 +954,10 @@ def status(state: Path) -> dict:
            'counters': None, 'certificates': [], 'geoip': [p is not None for p in geoip_files(state)]}
     files = current_set(state) or {}
     out['certificates'] = [cert_info(state, d['domain']) for d in _json(files, 'certs.json', {}).get('domains') or []]
-    nft = _tool('nft')
-    if nft:
-        code, text = _call([nft, '-j', 'list', 'counters', 'table', 'inet', cn.TABLE])
-        if code == 0:
-            try:
-                out['counters'] = {c['counter']['name']: {'packets': c['counter']['packets'], 'bytes': c['counter']['bytes']}
-                                   for c in json.loads(text)['nftables'] if 'counter' in c}
-            except (ValueError, KeyError, TypeError):
-                pass
+    fw = drops.read(_tool('nft'), cn.TABLE, top=20)
+    out['counters'] = fw['counters'] or None
+    out['dropped_in'], out['dropped_out'] = fw['dropped_in'], fw['dropped_out']
+    out['bans'] = len(bans_now())
     return out
 
 

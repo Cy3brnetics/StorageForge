@@ -34,7 +34,7 @@ import json
 import re
 import time
 
-from . import edgenet, tokens
+from . import drops, edgenet, tokens
 
 TARGETS_FILE = 'targets.conf'
 CHECK = ('storageforge-edge-site', 'check', '{staging}')
@@ -356,7 +356,7 @@ def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
          f'table inet {TABLE}', f'delete table inet {TABLE}', f'table inet {TABLE} {{',
          '\tcounter dropped_in { comment "in: nothing allowed it" }',
          '\tcounter dropped_out { comment "out: nothing allowed it" }',
-         '\tcounter dropped_forward { comment "through: the connector never routes" }',
+         '\tcounter dropped_forward { comment "through: the connector never routes" }', *drops.set_lines(),
          '\tchain input {', '\t\ttype filter hook input priority filter; policy drop;',
          '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
          '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept']
@@ -369,7 +369,7 @@ def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
             ex = t['exits'][name]['address']
             L.append(f'\t\tiifname "{iface}" {_fam(ex)} saddr {ex} {_fam(me)} daddr {me} {f["proto"]} dport {f["port"]} counter accept '
                      f'comment {_q(f"{f["resource"]} from exit {name}")}')
-    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop in: " level warn', '\t\tcounter name "dropped_in" drop', '\t}',
+    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop in: " level warn', *drops.update_lines('in'), '\t\tcounter name "dropped_in" drop', '\t}',
           '\tchain output {', '\t\ttype filter hook output priority filter; policy drop;',
           '\t\toif "lo" accept', '\t\tct state invalid counter name "dropped_out" drop', '\t\tct state established,related accept',
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept']
@@ -385,7 +385,7 @@ def nft_ruleset(t: dict, controller=(), resolvers=()) -> str:
     for addr in sorted(set(resolvers)):
         for proto in ('udp', 'tcp'):
             L.append(f'\t\t{_fam(addr)} daddr {addr} {proto} dport 53 counter accept comment "DNS"')
-    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop out: " level warn', '\t\tcounter name "dropped_out" drop', '\t}',
+    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop out: " level warn', *drops.update_lines('out'), '\t\tcounter name "dropped_out" drop', '\t}',
           '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
           f'\t\tlimit rate {LOG_RATE} log prefix "edge-site drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}',
           '}']

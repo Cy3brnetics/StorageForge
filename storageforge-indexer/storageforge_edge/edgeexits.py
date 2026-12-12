@@ -15,6 +15,7 @@ exit checks it (CHECK: nft -c and nginx -t on the set rendered for that exit) be
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import time
@@ -26,6 +27,9 @@ from . import brand, compile_nginx as cn, edgenet, edgesites, store
 CHECK = ('storageforge-edge-exit', 'check', '{staging}')
 RELOAD = ('storageforge-edge-exit', 'reload')
 ACME_KEY = 'acme'
+BANS_KEY = 'bans'
+NEVER_KEY = 'never_ban'
+MAX_BANS = 2000
 EMAIL = re.compile(r'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}')
 DIRECTORY = re.compile(r'https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?')
 
@@ -134,6 +138,41 @@ def check_acme(email, directory) -> dict:
 
 
 # ── a resource as the compiler takes it ─────────────────────────────
+# ── bans: the operator's (ban-set) and the addresses CrowdSec never bans (never-ban-set) ──
+def bans(conn, key: str = BANS_KEY) -> list[dict]:
+    """[{address, comment}]: an address or network each, as the plan kept it."""
+    try:
+        v = json.loads(store.get_setting(conn, key) or '[]')
+        return v if isinstance(v, list) else []
+    except ValueError:
+        return []
+
+
+def check_bans(entries, what: str = 'ban', against: list[dict] | None = None) -> list[dict]:
+    """[{address, comment}] from [{address, comment}] or [address]: each an address or network (a /0 or a host's whole IPv6 /0 is
+    refused), sorted, no two the same. against: networks none of these may touch (the never-ban list, for bans)."""
+    if not isinstance(entries, list) or len(entries) > MAX_BANS:
+        raise ExitConfError(f'a {what} list has at most {MAX_BANS} entries')
+    out = {}
+    for e in entries:
+        rec = e if isinstance(e, dict) else {'address': e}
+        try:
+            net = ipaddress.ip_network(str(rec.get('address') or '').strip(), strict=False)
+        except ValueError:
+            raise ExitConfError(f'{str(rec.get("address"))[:60]!r} is not an address or a network') from None
+        if net.prefixlen < (8 if net.version == 4 else 16):
+            raise ExitConfError(f'{net} is too wide to {what}: at most a /8 (IPv4) or a /16 (IPv6)')
+        comment = ''.join(c for c in str(rec.get('comment') or '') if c.isprintable())[:200]
+        out[str(net)] = {'address': str(net), 'comment': comment}
+    for guard in against or []:
+        g = ipaddress.ip_network(guard['address'], strict=False)
+        for a in out:
+            n = ipaddress.ip_network(a)
+            if n.version == g.version and n.overlaps(g):
+                raise ExitConfError(f'{a} overlaps {g}, which is on the never-ban list')
+    return [out[k] for k in sorted(out, key=lambda a: (ipaddress.ip_network(a).version, ipaddress.ip_network(a)))]
+
+
 def resource_row(conn, name: str) -> dict | None:
     row = conn.execute('SELECT name, domain, protocol, exit_host, standby_host, balance, waf_mode, detect_until, paranoia, login, rate_limit, '
                        'exclusions_json, public_port FROM edge_resources WHERE name = ?', (name,)).fetchone()
@@ -197,7 +236,9 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     g = cn.gate(models, lists)
     files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
                                          'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
-                                         'targets': sorted([a, p] for a, p in target_ports)}, sort_keys=True)
+                                         'targets': sorted([a, p] for a, p in target_ports),
+                                         'banned': [b['address'] for b in bans(conn)],
+                                         'never_ban': [b['address'] for b in bans(conn, NEVER_KEY)]}, sort_keys=True)
     files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([m for m in models if m['protocol'] in cn.HTTP_PROTOCOLS], lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped}, sort_keys=True)

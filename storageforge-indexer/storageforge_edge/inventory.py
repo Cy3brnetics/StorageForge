@@ -83,6 +83,27 @@ def _exit_rows(conn) -> list[dict]:
     ]
 
 
+def _monitor_rows(conn) -> list[dict]:
+    """Logs from the nodes, and alerts out of the controller (monitor.py)."""
+    from . import monitor
+    n = monitor.notify_settings(conn)
+    channels = [c for c, on in (('webhook', n['webhook']), ('email', n['email']['to'] and n['email']['host'])) if on]
+    out = [row('node-logs', 'Monitoring', 'Logs and status from the nodes', 'the API\'s TLS (above), each batch signed Ed25519 + ML-DSA-87',
+               'hybrid', 'Sent over the same TLS connection as the bundles, and signed as every request a node makes. No request or '
+                         'response body, no query string, no cookie is ever in them.')]
+    if channels:
+        out.append(row('alerts-out', 'Monitoring', f'Alerts sent out ({", ".join(channels)})',
+                       'TLS 1.2 and 1.3, X25519MLKEM768 offered first (OpenSSL 3.5), the server\'s certificate checked', 'classical-exception',
+                       'Recorded exception: the webhook\'s server and the mail server choose. Most mail servers, and many webhook '
+                       'receivers, answer only classical groups today; the alert text has no secret in it. Email goes only over '
+                       'STARTTLS, never in the clear.'))
+    else:
+        out.append(row('alerts-out', 'Monitoring', 'Alerts sent out', 'none set up: nothing leaves the controller', 'pq',
+                       'Once a webhook or an email is set (Alerts), this row says how they are reached: TLS with the hybrid group offered '
+                       'first, recorded as an exception because the receiving server chooses.'))
+    return out
+
+
 def inventory(ctl, conn) -> dict:
     out = []
     nodes = conn.execute('SELECT kind, count(*) FROM edge_nodes GROUP BY kind').fetchall()
@@ -131,6 +152,7 @@ def inventory(ctl, conn) -> dict:
                    'pq', 'Authelia\'s session cookie is a random id held server-side; audit.key is 32 random bytes and never leaves the data folder.'))
     out += _network_rows(conn)
     out += _exit_rows(conn)
+    out += _monitor_rows(conn)
 
     last = _json_setting(conn, 'last_backup')
     if not last:
@@ -172,5 +194,6 @@ ACCOUNTED = {
     'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
     'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target'), 'ecdh': 'exit-tls', 'nist-curve': ('exit-tls', 'exit-to-target')},
     'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate'},
+    'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
 }

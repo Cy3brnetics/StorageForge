@@ -49,6 +49,8 @@ import re
 
 from storageforge_index import accessrules
 
+from . import drops
+
 TABLE = 'storageforge_edge_exit'
 CRS = '/etc/nginx/owasp-modsecurity-crs'
 MODSEC_RECOMMENDED = '/etc/modsecurity/modsecurity.conf-recommended'
@@ -138,16 +140,18 @@ def clock_conf(today: dt.date, days_back: int = 7, days_ahead: int = 400) -> str
 
 
 def geoip_conf(country_db: str | None, asn_db: str | None, stream: bool = False) -> str:
-    """$sfe_country and $sfe_asn from the exit's DB-IP Lite databases, or "" for both when it has none yet (the exit fetches them)."""
+    """$sfe_country, $sfe_asn and $sfe_asn_org (the network's name, for the visitors' table) from the exit's DB-IP Lite databases, or
+    "" for each when it has none yet (the exit fetches them)."""
     lines = ['# GeoIP2 from DB-IP Lite (CC BY 4.0, db-ip.com): written by the exit when it has the databases']
     if country_db:
         lines += [f'geoip2 {q(country_db)} {{', '    $sfe_country default= country iso_code;', '}']
     else:
         lines += ['map $remote_addr $sfe_country { default ""; }']
     if asn_db:
-        lines += [f'geoip2 {q(asn_db)} {{', '    $sfe_asn default= autonomous_system_number;', '}']
+        lines += [f'geoip2 {q(asn_db)} {{', '    $sfe_asn default= autonomous_system_number;',
+                  '    $sfe_asn_org default= autonomous_system_organization;', '}']
     else:
-        lines += ['map $remote_addr $sfe_asn { default ""; }']
+        lines += ['map $remote_addr $sfe_asn { default ""; }', 'map $remote_addr $sfe_asn_org { default ""; }']
     return '\n'.join(lines) + '\n'
 
 
@@ -272,14 +276,17 @@ def _rule_flag(b: _Blocks, i: int, rule: dict, lists: dict) -> str:
 
 
 def rule_blocks(stem: str, rules: list[dict], lists: dict, login: str = 'none', stream: bool = False) -> str:
-    """Every flag of a resource's rules, then ${stem}_verdict and ${stem}_rule: first match in rule order, deny by default."""
+    """Every flag of a resource's rules, then ${stem}_verdict, ${stem}_rule (its position) and ${stem}_rkey (accessrules.rule_key:
+    the rule's own name, which stays when others move around it, for the controller's rule hits): first match in rule order, deny
+    by default."""
     b = _Blocks(stem, stream)
     flags = [_rule_flag(b, i, r, lists) for i, r in enumerate(rules, 1)]
     verdicts = [verdict_of(r, login) for r in rules]
     live = [(i, f, v) for i, (f, v) in enumerate(zip(flags, verdicts), 1)]
     src = q(''.join('1' if f == '1' else '0' if f == '0' else '${' + f[1:] + '}' for _, f, _ in live)) if live else '""'
     b.lines.append(f'# first match in rule order; no rule matching is deny')
-    for name, pick in (('verdict', lambda i, v: v), ('rule', lambda i, v: str(i))):
+    keys = {i: accessrules.rule_key(r) for i, r in enumerate(rules, 1)}
+    for name, pick in (('verdict', lambda i, v: v), ('rule', lambda i, v: str(i)), ('rkey', lambda i, v: keys[i])):
         b.lines.append(f'map {src} ${stem}_{name} {{')
         b.lines.append(f'    default {"deny" if name == "verdict" else "default"};')
         for pos, (i, f, v) in enumerate(live):
@@ -368,7 +375,7 @@ def http_conf(res: dict, lists: dict, now: int) -> str:
     out += ['server {', '    listen 443 ssl;', '    http2 on;', f'    server_name {domain};',
             f'    ssl_certificate @CERTS@/{domain}/fullchain.pem;', f'    ssl_certificate_key @CERTS@/{domain}/key.pem;',
             f'    set $sfe_resource {name};', f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rule ${stem}_rule;',
-            '    include @CONF@/common/server.conf;', '    location / {',
+            f'    set $sfe_rkey ${stem}_rkey;', '    include @CONF@/common/server.conf;', '    location / {',
             f'        if (${stem}_verdict = close) {{ return 444; }}',
             f'        if (${stem}_verdict = login) {{ return 403; }}   # the sign-in (auth_request to Authelia) comes with phase 6',
             f'        if (${stem}_verdict != allow) {{ return 403; }}',
@@ -398,7 +405,8 @@ def stream_conf(res: dict, lists: dict) -> str:
         out.append(upstream(stem, res, stream=True).rstrip('\n'))
     out += [f'map ${stem}_verdict ${stem}_pass {{', f'    default sfe_closed;', f'    allow {stem if res.get("targets") else "sfe_closed"};', '}',
             'server {', f'    listen {res["port"]}{" udp" if res["protocol"] == "udp" else ""};', f'    set $sfe_resource {name};',
-            f'    set $sfe_verdict ${stem}_verdict;', f'    proxy_pass ${stem}_pass;', '    proxy_connect_timeout 5s;', '}']
+            f'    set $sfe_verdict ${stem}_verdict;', f'    set $sfe_rkey ${stem}_rkey;', f'    proxy_pass ${stem}_pass;',
+            '    proxy_connect_timeout 5s;', '}']
     return '\n'.join(out) + '\n'
 
 
@@ -469,7 +477,8 @@ http {
     log_format sfe_json escape=json '{"time":"$time_iso8601","resource":"$sfe_resource","client":"$remote_addr","method":"$request_method",'
         '"host":"$host","path":"$sfe_path","status":$status,"bytes_in":$request_length,"bytes_out":$bytes_sent,'
         '"upstream_time":"$upstream_response_time","tls":"$ssl_protocol","group":"$ssl_curve","request_id":"$request_id",'
-        '"country":"$sfe_country","asn":"$sfe_asn","verdict":"$sfe_verdict","rule":"$sfe_rule"}';
+        '"country":"$sfe_country","asn":"$sfe_asn","asn_org":"$sfe_asn_org","verdict":"$sfe_verdict","rule":"$sfe_rule",'
+        '"rule_key":"$sfe_rkey"}';
     # the same requests as CrowdSec's nginx parser reads them, still without the query string and with no referrer
     log_format sfe_crowdsec '$remote_addr - - [$time_local] "$request_method $sfe_path $server_protocol" $status $body_bytes_sent "-" "$http_user_agent"';
     access_log @LOGS@/access.json sfe_json;
@@ -484,6 +493,7 @@ http {
         set $sfe_resource "";          # the log's variables exist with no resource at all (a set anywhere declares them)
         set $sfe_verdict "";
         set $sfe_rule "";
+        set $sfe_rkey "";
         include @CONF@/common/acme.conf;
         location / { return 444; }
     }
@@ -498,13 +508,14 @@ stream {
     include @CONF@/clock.conf;
     log_format sfe_stream escape=json '{"time":"$time_iso8601","resource":"$sfe_resource","client":"$remote_addr","protocol":"$protocol",'
         '"status":$status,"bytes_in":$bytes_received,"bytes_out":$bytes_sent,"session_time":"$session_time",'
-        '"country":"$sfe_country","asn":"$sfe_asn","verdict":"$sfe_verdict"}';
+        '"country":"$sfe_country","asn":"$sfe_asn","asn_org":"$sfe_asn_org","verdict":"$sfe_verdict","rule_key":"$sfe_rkey"}';
     access_log @LOGS@/stream.json sfe_stream;
     upstream sfe_closed { server 127.0.0.1:9 down; }
     server {                           # never reached: it declares the log's variables when no TCP or UDP resource does
         listen unix:@RUN@/stream-none.sock;
         set $sfe_resource "";
         set $sfe_verdict "";
+        set $sfe_rkey "";
         return "";
     }
     include @CONF@/stream/*.conf;
@@ -580,7 +591,7 @@ def gate(resources: list[dict], lists: dict) -> tuple[list[str], list[str]] | No
 def nft_ruleset(cfg: dict) -> str:
     """The exit's own table (inet storageforge_edge_exit), deny by default in and through, and out on the edge network:
 
-        input    what the exit opened; CrowdSec's bans dropped; 80 from anyone; 443 and the stream ports from the addresses some
+        input    what the exit opened; the operator's bans and CrowdSec's dropped; 80 from anyone; 443 and the stream ports from the addresses some
                  rule could let through (all of them when a rule allows any, a country or an ASN); the edge network's WireGuard
                  port; on the edge interface only replies; the rest counted, logged at a limited rate and dropped
         output   on the edge interface only to its resources' targets (the site connectors' address and port) and the controller
@@ -588,7 +599,11 @@ def nft_ruleset(cfg: dict) -> str:
                  CrowdSec's hub and the controller over the internet all need it
         forward  nothing: the exit proxies, it never routes
 
-    cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)]}
+    Every drop is counted, logged at a limited rate, and its address noted in the table's own drop sets (drops.py), which the exit
+    ships to the controller with its status.
+
+    cfg: {iface, wg_port, gate: (v4, v6) | None, stream: [(proto, port)], targets: [(address, port)], controller: [(address, port)],
+          banned: [address or network]: the operator's bans from the controller (a ban-set plan), on every exit}
     """
     iface = cfg.get('iface') or 'sfe-00000000'
     if not re.fullmatch(r'sfe-[0-9a-f]{8}', iface):
@@ -597,7 +612,12 @@ def nft_ruleset(cfg: dict) -> str:
          f'table inet {TABLE}', f'delete table inet {TABLE}', f'table inet {TABLE} {{',
          '\tcounter dropped_in { comment "in: nothing allowed it" }', '\tcounter dropped_out { comment "out on the edge network: not a target" }',
          '\tcounter dropped_forward { comment "through: the exit never routes" }', '\tcounter crowdsec_dropped { comment "banned by CrowdSec" }',
-         '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }']
+         '\tcounter banned_dropped { comment "banned by the operator" }',
+         '\tset crowdsec_v4 { type ipv4_addr; flags timeout; }', '\tset crowdsec_v6 { type ipv6_addr; flags timeout; }', *drops.set_lines()]
+    banned = [ipaddress.ip_network(str(b), strict=False) for b in cfg.get('banned') or []]
+    for fam in (4, 6):
+        els = [str(n) for n in ipaddress.collapse_addresses(n for n in banned if n.version == fam)]
+        L.append(f'\tset banned_v{fam} {{ type ipv{fam}_addr; flags interval; auto-merge;' + (f' elements = {{ {", ".join(els)} }}' if els else '') + ' }')
     g = cfg.get('gate')
     if g is not None:
         for fam, els in ((4, g[0]), (6, g[1])):
@@ -605,6 +625,7 @@ def nft_ruleset(cfg: dict) -> str:
     L += ['\tchain input {', '\t\ttype filter hook input priority filter; policy drop;', '\t\tiif "lo" accept',
           '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept',
           f'\t\tiifname "{iface}" counter name "dropped_in" drop comment "the edge network: replies only"',
+          '\t\tip saddr @banned_v4 counter name "banned_dropped" drop', '\t\tip6 saddr @banned_v6 counter name "banned_dropped" drop',
           '\t\tip saddr @crowdsec_v4 counter name "crowdsec_dropped" drop', '\t\tip6 saddr @crowdsec_v6 counter name "crowdsec_dropped" drop',
           '\t\ticmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept',
           '\t\ticmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept',
@@ -621,7 +642,7 @@ def nft_ruleset(cfg: dict) -> str:
         L.append(f'\t\tudp dport {int(wg)} counter accept comment "the edge network\'s WireGuard"')
     for port in cfg.get('devices_wg') or []:
         L.append(f'\t\tudp dport {int(port)} counter accept comment "remote devices\' WireGuard"')
-    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop in: " level warn', '\t\tcounter name "dropped_in" drop', '\t}',
+    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop in: " level warn', *drops.update_lines('in'), '\t\tcounter name "dropped_in" drop', '\t}',
           '\tchain output {', '\t\ttype filter hook output priority filter; policy accept;', '\t\toif "lo" accept',
           '\t\tct state established,related accept']
     for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('targets') or [])):
@@ -631,7 +652,7 @@ def nft_ruleset(cfg: dict) -> str:
     for addr, port in sorted(set((str(ipaddress.ip_address(a)), int(p)) for a, p in cfg.get('controller') or [])):
         fam = 'ip6' if ':' in addr else 'ip'
         L.append(f'\t\toifname "{iface}" {fam} daddr {addr} tcp dport {port} counter accept comment "the edge controller"')
-    L += [f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn',
+    L += [f'\t\toifname "{iface}" limit rate {LOG_RATE} log prefix "edge-exit drop out: " level warn', *drops.update_lines('out', f'oifname "{iface}" '),
           f'\t\toifname "{iface}" counter name "dropped_out" drop', '\t}',
           '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
           f'\t\tlimit rate {LOG_RATE} log prefix "edge-exit drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}', '}']

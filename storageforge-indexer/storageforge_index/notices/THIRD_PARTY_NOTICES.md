@@ -42,6 +42,7 @@ If prebuilt images are published later, two things change, and they will be deal
 | bash, coreutils, grep | from Wolfi | GPL-3.0-or-later | sfnet image | [gnu.org](https://www.gnu.org) |
 | iproute2 | from Wolfi | GPL-2.0-or-later | sfnet image | [kernel.org](https://git.kernel.org/pub/scm/network/iproute2/iproute2.git) |
 | wireguard-tools | from Wolfi | GPL-2.0-only | sfnet image | [wireguard.com](https://www.wireguard.com) |
+| DB-IP Lite country and ASN databases (data, not a program) | monthly, fetched by each exit at run time, not in the image | CC BY 4.0: "IP Geolocation by DB-IP" | Edge exit: the country and network of a visitor's address, shown on the edge controller's Visitors page | [db-ip.com](https://db-ip.com/db/lite.php) |
 
 StorageForge runs these programs as separate programs. It does not link to the GPL ones.
 
@@ -50,6 +51,7 @@ StorageForge runs these programs as separate programs. It does not link to the G
 | Component | Version | Licence | Notice |
 | :--- | :--- | :--- | :--- |
 | xterm.js and `@xterm/addon-fit` | 6.0.0 and 0.11.0 | MIT | [`static/xterm-LICENSE.txt`](storageforge-indexer/storageforge_index/static/xterm-LICENSE.txt) |
+| Natural Earth 1:110m Admin 0 countries (outlines only, simplified, Antarctica left out) | GitHub `nvkelso/natural-earth-vector`, master as of 2026-12-12 | Public domain | The edge controller's Visitors map (its `static/worldmap.json`). "Made with Natural Earth." [naturalearthdata.com](https://www.naturalearthdata.com/about/terms-of-use/) |
 
 ## Python packages
 

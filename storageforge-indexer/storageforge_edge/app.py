@@ -6,6 +6,7 @@ app or touches its database. It is served over TLS only (tls.py; storageforge-ed
     POST /api/v1/enrol     a node joins with its token and public keys (controller.Controller.enrol)
     POST /api/v1/bundle    a node fetches its newest bundle, by a signed request
     POST /api/v1/report    a node says how applying a bundle went, by a signed request
+    POST /api/v1/logs      a node sends a batch of its log lines and its status, by a signed request (logship.py)
 
 A node proves itself by its signature on every request; no cookie is read for these routes, and the proxy in front strips the
 identity headers from them (a request that carries any from elsewhere is refused, as on every route: web.py).
@@ -45,7 +46,7 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None) ->
 
     @app.errorhandler(Refused)
     def refused(exc: Refused):
-        return jsonify(error=exc.message), exc.status
+        return jsonify(error=exc.message, **getattr(exc, 'extra', {})), exc.status
 
     @app.errorhandler(bundles.BundleError)
     def bad_bundle(exc):
@@ -90,6 +91,11 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None) ->
         with controller.connect() as conn:
             controller.take_report(conn, body())
         return jsonify(ok=True)
+
+    @node_route('/api/v1/logs', ('POST',))
+    def logs():
+        with controller.connect() as conn:
+            return jsonify(controller.take_logs(conn, body()))
 
     web.install(app, controller, limiter, trusted)
     return app

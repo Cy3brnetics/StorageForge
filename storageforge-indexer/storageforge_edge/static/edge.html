@@ -25,6 +25,8 @@
       <button data-tab="nodes" class="tab">Nodes</button>
       <button data-tab="tokens" class="tab">Tokens</button>
       <button data-tab="resources" class="tab">Resources</button>
+      <button data-tab="monitor" class="tab">Monitoring <span id="alertbadge" class="badge" hidden></span></button>
+      <button data-tab="visitors" class="tab">Visitors</button>
       <button data-tab="lists" class="tab">Rule lists</button>
       <button data-tab="sites" class="tab">Sites</button>
       <button data-tab="network" class="tab">Network</button>
@@ -103,6 +105,88 @@
       <p class="row" data-need="change"><button id="ruleplan" class="btn pri">Plan these rules</button>
         <button id="ruleclose" type="button" class="btn ghost">Close</button></p>
     </div>
+  </section>
+
+  <section id="tab-monitor" class="tab-body" hidden>
+    <h2>Alerts</h2>
+    <table id="alerts"><thead><tr><th>Level</th><th>Alert</th><th>Since</th><th>Sent</th><th>State</th></tr></thead><tbody></tbody></table>
+    <h2>Resources</h2>
+    <p class="muted">The last 24 hours (and 7 days) of each resource, as its exit's logs say. Counts are kept for <span id="keepdays">14</span> days.</p>
+    <table id="monres"><thead><tr><th>Resource</th><th>Requests 24h</th><th>Last 24 hours</th><th>Errors</th><th>Refused by a rule</th><th>WAF blocks</th><th>7 days</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="mondetail" class="card" hidden>
+      <h2 id="mondetailtitle"></h2>
+      <div class="cards" id="moncards"></div>
+      <div class="split">
+        <div><h3>Top clients</h3><table id="montopclients"><thead><tr><th>Address</th><th>Country</th><th>Network</th><th>Requests</th><th>Blocked</th><th></th></tr></thead><tbody></tbody></table></div>
+        <div><h3>Top countries</h3><table id="montopcountries"><thead><tr><th>Country</th><th>Requests</th><th>Addresses</th><th>Refused</th><th></th></tr></thead><tbody></tbody></table></div>
+      </div>
+      <h3>Top paths</h3>
+      <table id="montoppaths"><thead><tr><th>Path</th><th>Requests</th><th>Errors</th></tr></thead><tbody></tbody></table>
+      <h3>Access rules and their hits</h3>
+      <table id="monrules"><thead><tr><th>#</th><th>Rule</th><th>Hits</th><th>Last hit</th></tr></thead><tbody></tbody></table>
+      <h3>WAF: rules that matched most</h3>
+      <table id="monwafrules"><thead><tr><th>Rule</th><th>Message</th><th>Matches</th><th>Blocked</th></tr></thead><tbody></tbody></table>
+      <h3>WAF: last matches</h3>
+      <table id="monwaf"><thead><tr><th>Time</th><th>Client</th><th>Request</th><th>Rule</th><th>Blocked</th></tr></thead><tbody></tbody></table>
+    </div>
+    <h2>Exits and sites</h2>
+    <table id="monnodes"><thead><tr><th>Node</th><th>Kind</th><th>Last pull</th><th>Bundle applied / made</th><th>Tunnel handshakes</th><th>Certificates</th><th>Firewall drops</th><th>Last status</th></tr></thead><tbody></tbody></table>
+    <div class="card">
+      <h2>Where alerts go</h2>
+      <p class="muted">A webhook gets a JSON post; an email goes through your SMTP server over STARTTLS. The SMTP password and the webhook's
+        token are set on the controller's host (alerts secret), never here. Each alert is sent when it opens, again each day it stays
+        open, and once when it clears.</p>
+      <form id="alertform" class="card grid" data-need="settings">
+        <label class="field">Webhook <input name="webhook" placeholder="https://"></label>
+        <label class="field">Email to <input name="to" type="email"></label>
+        <label class="field">Email from <input name="from" type="email"></label>
+        <label class="field">SMTP server <input name="host"></label>
+        <label class="field">SMTP port <input name="port" type="number" min="1" max="65535" value="587"></label>
+        <label class="field">SMTP user <input name="user"></label>
+        <label class="field">Certificate ends within (days) <input name="cert_days" type="number" min="1" max="60"></label>
+        <label class="field">Not pulling for (minutes) <input name="silent_minutes" type="number" min="2" max="1440"></label>
+        <label class="field">No handshake for (seconds) <input name="handshake_seconds" type="number" min="180" max="86400"></label>
+        <label class="field">WAF blocks an hour, at least <input name="waf_spike_min" type="number" min="1"></label>
+        <label class="field">and times the day's average <input name="waf_spike_factor" type="number" min="1" max="1000"></label>
+        <button class="btn pri">Plan it</button>
+      </form>
+      <p id="alertsecrets" class="muted small"></p>
+    </div>
+  </section>
+
+  <section id="tab-visitors" class="tab-body" hidden>
+    <p class="muted">Who reached the published resources, by the address the exit saw and the country and network the exit's GeoIP
+      databases (DB-IP Lite) gave it. Kept <span id="vkeepdays">14</span> days, then deleted.</p>
+    <form id="visitform" class="row">
+      <label class="field">Resource <select name="resource"><option value="">all</option></select></label>
+      <label class="field">Days <input name="days" type="number" min="1" max="14" value="14"></label>
+      <label class="field">Country <input name="country" maxlength="2" size="3" placeholder="all"></label>
+      <button class="btn">Show</button>
+    </form>
+    <figure class="mapbox">
+      <svg id="worldmap" viewBox="0 0 1000 500" role="img" aria-labelledby="maptitle"><title id="maptitle">Requests by country</title></svg>
+      <figcaption class="muted small">Shaded by requests. Click a country to list its addresses. Country outlines: Natural Earth (public domain).
+        <span id="mapscale" class="scale"></span></figcaption>
+    </figure>
+    <h2>Countries</h2>
+    <table id="vcountries"><thead><tr><th>Country</th><th>Requests</th><th>Addresses</th><th>Refused</th><th>WAF blocks</th><th>Resources</th><th></th></tr></thead><tbody></tbody></table>
+    <h2 id="vaddrtitle">Addresses</h2>
+    <table id="vaddrs"><thead><tr><th>Address</th><th>Country</th><th>Network</th><th>Requests</th><th>Refused</th><th>WAF blocks</th><th>First seen</th><th>Last seen</th><th>Resources</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Bans</h2>
+    <p class="muted">Addresses and networks every exit drops before anything else. The never-ban list is what CrowdSec never bans
+      and no ban may touch (an admin's setting).</p>
+    <table id="vbans"><thead><tr><th>Banned</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>
+    <form id="banform" class="row" data-need="change">
+      <label class="field">Ban an address or network <input name="address" placeholder="203.0.113.7 or 203.0.113.0/24"></label>
+      <label class="field">Note <input name="comment" maxlength="200"></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <table id="vnever"><thead><tr><th>Never banned</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>
+    <form id="neverform" class="row" data-need="settings">
+      <label class="field">Never ban <input name="address" placeholder="your office's address"></label>
+      <label class="field">Note <input name="comment" maxlength="200"></label>
+      <button class="btn">Plan it</button>
+    </form>
   </section>
 
   <section id="tab-lists" class="tab-body" hidden>

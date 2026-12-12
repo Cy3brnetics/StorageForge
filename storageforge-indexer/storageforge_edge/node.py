@@ -351,6 +351,10 @@ class Node:
         status, _ = transport('/api/v1/report', self.signed('report', now, report=rep))
         return status == 200
 
+    def ship(self, transport, batch: dict, now: int | None = None) -> tuple[int, dict]:
+        """A batch of logs and status (logship.py), signed as every request is. (status, the controller's answer)."""
+        return transport('/api/v1/logs', self.signed('logs', now, logs=batch))
+
     def pull_once(self, transport, now: int | None = None, run=run_command) -> dict:
         """Fetches the newest bundle, verifies it, applies it and reports. The result: {serial, ok, reason, reported}."""
         last = self.state.get('last_applied', 0)
@@ -409,9 +413,9 @@ def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: st
     return Node(where)
 
 
-def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = None, sleep=time.sleep, out=sys.stderr) -> None:
+def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = None, sleep=time.sleep, out=sys.stderr, after=None) -> None:
     """Pulls every `every` seconds, for ever or for `rounds`. An unreachable controller is said and tried again: the node goes on
-    serving what it has (rule 16)."""
+    serving what it has (rule 16). after(): what the node does after each pull (a site connector ships its status, logship.py)."""
     done = 0
     while rounds is None or done < rounds:
         try:
@@ -419,6 +423,11 @@ def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = Non
             print(f'{node.name}: {"ok" if result["ok"] else "failed"}: {result["reason"].splitlines()[0]}', file=out)
         except (OSError, ValueError, NodeError) as exc:
             print(f'{node.name}: the controller could not be reached: {exc}', file=out)
+        if after is not None:
+            try:
+                after()
+            except (OSError, ValueError, NodeError) as exc:
+                print(f'{node.name}: shipping its status failed: {exc}', file=out)
         done += 1
         if rounds is None or done < rounds:
             sleep(every)
