@@ -5,6 +5,8 @@ bundle had them (a file put there with `storageforge-edge bundle new`, say, unti
 
     sfedge/net.json   every member that has a peer, or had the file before: its interface, address, port and peers, each peer's
                       preshared key sealed to it (edgenet.py)
+    targets.conf      every site: its exits and the targets it forwards to, from which its connector makes its firewall and its
+                      nginx (edgesites.py); a site's bundle is checked and reloaded by the connector (edgesites.CHECK, RELOAD)
 
 A node whose files would be the same as in its last bundle gets none. A pair's preshared key is made here when it has none (sealed
 to both ends at once), and each one made is in the audit log by its pair and generation, never the key. Publishing runs after every
@@ -15,7 +17,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import edgenet, store
+from . import edgenet, edgesites, store
 
 
 def _last(conn, node: str) -> dict | None:
@@ -41,6 +43,12 @@ def desired(ctl, conn, now: int | None = None) -> dict:
         cfg = edgenet.node_config(network, lk, psks, name) if network else None
         if cfg is not None and (cfg['peers'] or edgenet.NET_FILE in files):
             files[edgenet.NET_FILE] = (0o600, edgenet.config_text(cfg))
+        if kind == 'site':
+            conf = edgesites.site_files(conn, network, lk, name)
+            if conf is not None or edgesites.TARGETS_FILE in files:
+                # a site the network has no place for (retired, not a member) keeps a targets.conf that forwards nothing
+                files[edgesites.TARGETS_FILE] = (0o644, conf if conf is not None else edgesites.off_text(name))
+                check, reload = list(edgesites.CHECK), list(edgesites.RELOAD)
         if not files:
             continue
         want = sorted((p, m, c) for p, (m, c) in files.items())

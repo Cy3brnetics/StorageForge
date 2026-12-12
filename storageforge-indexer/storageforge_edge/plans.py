@@ -12,6 +12,13 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     brand-change      the display name, logo and favicon (white-label)      admin
     exit-endpoint     the public address and port sites call an exit at    operator, admin
     net-renew         new preshared keys for every pair on the edge network, or every pair of one node
+    site-add          a site and its target allow list; a one-time token for its connector, shown once
+    site-allow        a site's target allow list (what is a target of a resource stays on it)
+    site-retire       a site: its targets, its connector's node and its place on the edge network; refused while a resource
+                      has its only targets there
+    target-add        a target of a resource on a site, from the site's allow list
+    target-remove     a target
+    resource-exit     the exit (and standby exit) a resource is served from
 
 People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
 
@@ -37,10 +44,11 @@ import time
 
 import base64
 
-from . import brand, edgenet, store, tokens
+from . import brand, edgenet, edgesites, store, tokens
 
-KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew')
-PUBLISHES = ('node-remove', 'exit-endpoint', 'net-renew')
+KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
+         'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
+PUBLISHES = ('node-remove', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
 PERMISSION = {k: ('settings' if k == 'brand-change' else 'change') for k in KINDS}
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
@@ -82,6 +90,28 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
             return None
         return {'address on the edge network': m['address'],
                 'endpoint': edgenet.sfnet.format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port']) if m.get('endpoint') else '(none: sites cannot call it)'}
+    if what == 'site':
+        st = edgesites.get(conn, name)
+        if st is None:
+            return None
+        if st['state'] == 'retired':
+            return {'state': 'retired'}
+        enrolled = conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'site'", (name,)).fetchone()
+        return {'host': st['host'] or '(not named)', 'allows': st['allowed'] or '(nothing yet)',
+                'connector': 'enrolled' if enrolled else 'not enrolled yet', 'targets': len(edgesites.targets(conn, name))}
+    if what == 'target':
+        resource, _, rest = name.partition('/')
+        site, _, where = rest.partition('/')
+        rows = [t for t in edgesites.targets(conn, site, resource) if edgesites.target_text(t['address'], t['port'], t['proto']) == where]
+        if not rows:
+            return None
+        t = rows[0]
+        return {'listens on': f'port {t["listen_port"]} of the site\'s edge network address', 'exits that may reach it': t['exits'] or '(none yet)'}
+    if what == 'route':
+        row = conn.execute('SELECT exit_host, standby_host FROM edge_resources WHERE name = ?', (name,)).fetchone()
+        if not row:
+            return None
+        return {'exit': row[0] or '(none)', 'standby': row[1] or '(none)'}
     if what == 'net' and name == 'keys':
         st = edgenet.psk_state(conn)
         return {'pairs with a preshared key': len(st['pairs']), 'generations': sorted({int(r['gen']) for r in st['pairs'].values()}),
@@ -205,6 +235,11 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         after = {**before, 'asked to renew': f'{n} pair(s): new keys, sealed to both ends, at the next publish (right after this plan)'}
         return {'node': node} if node else {}, [_change(conn, 'net:keys', after)], \
             f'new preshared keys for {"every pair of " + node if node else "every pair"} on the edge network'
+    if kind in SITE_KINDS:
+        try:
+            return _plan_site(conn, kind, p)
+        except (edgesites.SiteError, tokens.TokenError) as exc:
+            raise PlanError(str(exc), 404 if str(exc).startswith('no ') else 400) from None
     if kind == 'brand-change':
         before, after, kept = current(conn, 'settings:brand'), {}, {}
         try:
@@ -226,6 +261,83 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError('that changes nothing')
         return kept, [_change(conn, 'settings:brand', after)], 'change the display name and images'
     raise PlanError(f'no such kind of plan: {kind}')
+
+
+SITE_KINDS = ('site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit')
+
+
+def _target_obj(t: dict) -> str:
+    return f'target:{t["resource"]}/{t["site"]}/{edgesites.target_text(t["address"], t["port"], t["proto"])}'
+
+
+def _plan_site(conn, kind: str, p: dict) -> tuple[dict, list[dict], str]:
+    if kind == 'site-add':
+        name, host, allowed = edgesites.check_add(conn, p.get('name'), p.get('host'), p.get('allowed'))
+        enrolled = conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'site'", (name,)).fetchone()
+        after = {'host': host or '(not named)', 'allows': allowed or '(nothing yet)',
+                 'connector': 'enrolled' if enrolled else
+                 f'not enrolled yet: a one-time token for it, shown once when this plan is applied, good for {tokens.HOURS} hours',
+                 'targets': 0}
+        return ({'name': name, 'host': host, 'allowed': allowed}, [_change(conn, f'site:{name}', after)],
+                f'add site {name}' + ('' if enrolled else ': a one-time token for its connector'))
+    if kind == 'site-allow':
+        name = _need(p.get('name'), 'the site name', tokens.NAME)
+        allowed = edgesites.check_allow(conn, name, p.get('allowed'))
+        before = current(conn, f'site:{name}')
+        after = {**before, 'allows': allowed or '(nothing yet)'}
+        if after == before:
+            raise PlanError('that changes nothing')
+        return {'name': name, 'allowed': allowed}, [_change(conn, f'site:{name}', after)], f'change what site {name} allows'
+    if kind == 'site-retire':
+        name = _need(p.get('name'), 'the site name', tokens.NAME)
+        edgesites.check_retire(conn, name)
+        changes = [_change(conn, f'site:{name}', {'state': 'retired'})]
+        changes += [_change(conn, _target_obj(t), None) for t in edgesites.targets(conn, name)]
+        if current(conn, f'node:{name}'):
+            changes.append(_change(conn, f'node:{name}', None))
+        return {'name': name}, changes, f'retire site {name}: its targets, its connector and its place on the edge network'
+    if kind == 'target-add':
+        t = edgesites.check_target(conn, p.get('resource'), p.get('site'), p.get('address'), p.get('port'))
+        obj = _target_obj(t)
+        if current(conn, obj):
+            raise PlanError(f'{t["resource"]} has that target already')
+        exits = [e for e in (current(conn, f'route:{t["resource"]}') or {}).values() if e != '(none)']
+        after = {'listens on': 'a port of the site\'s edge network address, picked when this plan is applied',
+                 'exits that may reach it': exits or '(none yet)'}
+        return ({k: t[k] for k in ('resource', 'site', 'address', 'port')}, [_change(conn, obj, after)],
+                f'{t["resource"]} forwards to {edgesites.target_text(t["address"], t["port"], t["proto"])} on site {t["site"]}')
+    if kind == 'target-remove':
+        t = edgesites.check_target(conn, p.get('resource'), p.get('site'), p.get('address'), p.get('port'))
+        obj = _target_obj(t)
+        if not current(conn, obj):
+            raise PlanError(f'{t["resource"]} has no such target', 404)
+        return ({k: t[k] for k in ('resource', 'site', 'address', 'port')}, [_change(conn, obj, None)],
+                f'{t["resource"]} no longer forwards to {edgesites.target_text(t["address"], t["port"], t["proto"])} on site {t["site"]}')
+    if kind == 'resource-exit':
+        name = _need(p.get('name'), 'the resource name', RESOURCE_NAME)
+        before = current(conn, f'route:{name}')
+        if not before:
+            raise PlanError(f'no resource {name}', 404)
+        kept, after = {'name': name}, dict(before)
+        for what in ('exit', 'standby'):
+            if p.get(what) is None:
+                continue
+            value = p[what] or None
+            if value is not None:
+                _need(value, f'the {what} exit\'s name', tokens.NAME)
+                if not conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'exit'", (value,)).fetchone():
+                    raise PlanError(f'{value} is not an enrolled exit')
+            kept[what] = value
+            after[what] = value or '(none)'
+        if after['standby'] != '(none)' and after['standby'] == after['exit']:
+            raise PlanError('the standby is another exit than the exit')
+        if after['standby'] != '(none)' and after['exit'] == '(none)':
+            raise PlanError('a standby goes with an exit')
+        if after == before:
+            raise PlanError('that changes nothing')
+        return kept, [_change(conn, f'route:{name}', after)], f'{name} is served from {after["exit"]}' + \
+            (f', standby {after["standby"]}' if after['standby'] != '(none)' else '')
+    raise PlanError(f'no such kind of plan: {kind}')        # pragma: no cover
 
 
 def _row(r) -> dict:
@@ -321,7 +433,7 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
-    except (brand.BrandError, tokens.TokenError, edgenet.NetError, sqlite3.IntegrityError) as exc:
+    except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
@@ -383,6 +495,55 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         renewed = edgenet.renew(conn, network, edgenet.links(conn), p.get('node'))
         ctl.audit(conn, actor, 'net-renew', 'ok', p.get('node'), {'pairs': [x.split('\n') for x in renewed], 'plan': plan['id']})
         return {'pairs': len(renewed)}
+    if kind == 'site-add':
+        enrolled = edgesites.add(conn, p['name'], p['host'], p['allowed'], actor, now)
+        ctl.audit(conn, actor, 'site-add', 'ok', p['name'], {'host': p['host'], 'allowed': p['allowed'], 'plan': plan['id']})
+        if enrolled:
+            return {'enrolment': 'enrolled already'}
+        shown['token'] = tokens.make(conn, p['name'], 'site', ctl.fingerprint, actor, now)
+        ctl.audit(conn, actor, 'token-new', 'ok', p['name'], {'kind': 'site', 'replace': False, 'plan': plan['id'],
+                                                               'expires_at': now + tokens.HOURS * 3600})
+        return {'enrolment': 'one-time code shown once', 'expires_at': now + tokens.HOURS * 3600}
+    if kind == 'site-allow':
+        conn.execute('UPDATE edge_sites SET allowed_targets_json = ?, updated_at = ?, updated_by = ? WHERE name = ?',
+                     (json.dumps(p['allowed']), now, actor, p['name']))
+        ctl.audit(conn, actor, 'site-allow', 'ok', p['name'], {'allowed': p['allowed'], 'plan': plan['id']})
+        return {}
+    if kind == 'site-retire':
+        targets = edgesites.retire(conn, p['name'], now)
+        bundles = conn.execute('DELETE FROM edge_bundles WHERE node = ?', (p['name'],)).rowcount
+        conn.execute('DELETE FROM edge_tokens WHERE name = ? AND used_at IS NULL', (p['name'],))
+        conn.execute('DELETE FROM edge_nonces WHERE node = ?', (p['name'],))
+        node = conn.execute("DELETE FROM edge_nodes WHERE name = ? AND kind = 'site'", (p['name'],)).rowcount
+        network = edgenet.load(conn)
+        left = bool(network and edgenet.remove(network, p['name']))
+        if left:
+            edgenet.save(conn, network)
+        ctl.audit(conn, actor, 'site-retire', 'ok', p['name'], {'targets': targets, 'node_removed': bool(node), 'bundles': bundles,
+                                                                 'left_network': left, 'plan': plan['id']})
+        return {'targets_removed': targets}
+    if kind == 'target-add':
+        listen = edgesites.free_listen_port(conn, p['site'])
+        conn.execute('INSERT INTO edge_targets (resource, site, address, port, listen_port) VALUES (?, ?, ?, ?, ?)',
+                     (p['resource'], p['site'], p['address'], p['port'], listen))
+        ctl.audit(conn, actor, 'target-add', 'ok', p['resource'], {'site': p['site'], 'address': p['address'], 'port': p['port'],
+                                                                    'listen_port': listen, 'plan': plan['id']})
+        return {'listen_port': listen}
+    if kind == 'target-remove':
+        conn.execute('DELETE FROM edge_targets WHERE resource = ? AND site = ? AND address = ? AND port = ?',
+                     (p['resource'], p['site'], p['address'], p['port']))
+        ctl.audit(conn, actor, 'target-remove', 'ok', p['resource'], {'site': p['site'], 'address': p['address'], 'port': p['port'],
+                                                                       'plan': plan['id']})
+        return {}
+    if kind == 'resource-exit':
+        sets, args = ['updated_at = ?', 'updated_by = ?'], [now, actor]
+        for what, col in (('exit', 'exit_host'), ('standby', 'standby_host')):
+            if what in p:
+                sets.append(f'{col} = ?')
+                args.append(p[what])
+        conn.execute(f'UPDATE edge_resources SET {", ".join(sets)} WHERE name = ?', (*args, p['name']))
+        ctl.audit(conn, actor, 'resource-exit', 'ok', p['name'], {k: v for k, v in p.items() if k != 'name'} | {'plan': plan['id']})
+        return {}
     if kind == 'brand-change':
         brand.set_(conn, p.get('display_name'), *(base64.b64decode(p[w]) if w in p else None for w in ('logo', 'favicon')))
         ctl.after_brand(conn)

@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -255,15 +255,51 @@ loaders.resources = async () => {
         acts.append(el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, login: r.login === 'none' ? 'authelia' : 'none' }) },
           r.login === 'none' ? 'Login: Authelia' : 'Login: none'));
       }
+      acts.append(el('button', { class: 'btn sm', onclick: () => {
+        const ex = prompt(`The exit ${r.name} is served from (empty for none)`, r.exit === '(none)' ? '' : r.exit);
+        if (ex !== null) plan('resource-exit', { name: r.name, exit: ex.trim() });
+      } }, 'Exit…'));
       acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('resource-remove', { name: r.name }) }, 'Remove…'));
     }
-    return [r.name, r.domain, r.protocol, r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
+    return [r.name, r.domain, r.protocol, r.exit + (r.standby !== '(none)' ? `, standby ${r.standby}` : ''), r.waf + (r['detect until'] ? ` until ${r['detect until']}` : ''), r.login, r.access, acts];
   }));
 };
 $('#resourceform').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
   plan('resource-add', { name: f.elements.name.value, domain: f.domain.value, protocol: f.protocol.value });
+});
+
+const targetText = (t) => `${t.address.includes(':') ? `[${t.address}]` : t.address}:${t.port}/${t.proto}`;
+
+loaders.sites = async () => {
+  const data = await api('GET', '/api/sites');
+  fill($('#sites'), data.sites.map((s) => {
+    const acts = el('span', { class: 'row' });
+    if (may('change') && s.state !== 'retired') {
+      acts.append(el('button', { class: 'btn sm', onclick: () => {
+        const a = prompt(`The targets ${s.name} allows, as address:port or address:port/udp, separated by commas`, s.allowed.join(', '));
+        if (a !== null) plan('site-allow', { name: s.name, allowed: a });
+      } }, 'Allows…'));
+      acts.append(el('button', { class: 'btn sm danger', onclick: () => plan('site-retire', { name: s.name }) }, 'Retire…'));
+    }
+    const state = s.state + (s.node && s.node.last_report && !s.node.last_report.ok ? ' (last bundle failed)' : '');
+    return [s.name, state, s.host || '', s.address || '', s.exits.join(', ') || 'none', String(s.targets.length),
+      s.allowed.join(', ') || 'nothing yet', acts];
+  }));
+  fill($('#targets'), data.targets.map((t) => [t.resource, t.site, targetText(t), t.listen_port ? String(t.listen_port) : '',
+    t.exits.join(', ') || 'none yet',
+    may('change') ? el('button', { class: 'btn sm danger', onclick: () => plan('target-remove', { resource: t.resource, site: t.site, address: t.address, port: t.port }) }, 'Remove…') : '']));
+};
+$('#siteform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  plan('site-add', { name: f.elements.name.value, host: f.host.value, allowed: f.allowed.value });
+});
+$('#targetform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  plan('target-add', { resource: f.resource.value, site: f.site.value, address: f.address.value.trim(), port: Number(f.port.value) });
 });
 
 loaders.network = async () => {

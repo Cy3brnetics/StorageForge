@@ -129,7 +129,7 @@ def inventory(ctl, conn) -> dict:
 
 
 # A file (from storageforge-indexer/) → {primitive: the id of the row that covers it, or a tuple of ids}. inventory.py itself is skipped.
-SCAN = (('storageforge_edge', ('.py', '.js', '.html', '.css')), ('docker/edge', ('.sh', '.conf')))
+SCAN = (('storageforge_edge', ('.py', '.js', '.html', '.css')), ('docker/edge', ('.sh', '.conf')), ('docker/edge-site', ('.sh', '.yml')))
 SCAN_SKIP = ('storageforge_edge/inventory.py',)
 ACCOUNTED = {
     'storageforge_edge/__init__.py': {'ed25519': 'signing-key', 'x25519': 'psk-delivery'},

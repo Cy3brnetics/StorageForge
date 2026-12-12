@@ -1,0 +1,57 @@
+# The site connector, on a machine of the site's network: it calls out to its exits over WireGuard and forwards only to the
+# targets of the resources it serves. Nothing is published: it opens no port on this machine.
+#   1. On the edge controller, add the site (the Sites page, or `site add NAME --allow ADDRESS:PORT` on its command line): the
+#      plan shows a one-time token once.
+#   2. Here, put the token in a file only you can read, then start it:
+#        install -m 0600 /dev/null ./edge-site.token && $EDITOR ./edge-site.token
+#        STORAGEFORGE_EDGE_URL=https://edge.example.net:8470 docker compose -f compose.yml up -d
+#      After it has joined, the token is used up and the file can go.
+# Needs WireGuard in the Docker host's kernel (any since 5.6) and nf_tables.
+#
+# Settings, in .env beside this file or the environment:
+#   STORAGEFORGE_EDGE_URL         the edge controller, https://address:port (required to join)
+#   STORAGEFORGE_EDGE_TOKEN_FILE  the token's file on this machine (default ./edge-site.token)
+#   STORAGEFORGE_EDGE_SITE_IMAGE  the image (default storageforge-edgesite:0.6.12, built from this repository's Dockerfile)
+name: edge-site
+services:
+  site:
+    build:
+      context: ../..
+      target: edgesite
+    image: ${STORAGEFORGE_EDGE_SITE_IMAGE:-storageforge-edgesite:0.6.12}
+    restart: unless-stopped
+    read_only: true
+    user: "0:0"            # root, with the capabilities below and no others
+    cap_drop: [ALL]
+    # NET_ADMIN: its WireGuard interface and its own nftables table, in this container's network namespace only.
+    # SETUID, SETGID: nginx's workers drop to nobody.
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      STORAGEFORGE_EDGE_URL: ${STORAGEFORGE_EDGE_URL:-}
+      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-site-token
+    secrets:
+      - edge-site-token
+    volumes:
+      - edge-site-state:/var/lib/storageforge-edge-site     # its keys: they never leave this volume
+      - edge-site-root:/etc/storageforge-edge               # the bundles it applied
+    tmpfs:
+      - /run/storageforge-edge-site:rw,noexec,nosuid,nodev,size=4m,mode=0700
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: "1"
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128m, pids: 64 }
+    logging:
+      driver: json-file
+      options: { max-size: 5m, max-file: "3" }
+
+secrets:
+  edge-site-token:
+    file: ${STORAGEFORGE_EDGE_TOKEN_FILE:-./edge-site.token}
+
+volumes:
+  edge-site-state:
+  edge-site-root:

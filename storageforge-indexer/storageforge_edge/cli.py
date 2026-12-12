@@ -17,6 +17,10 @@
     storageforge-edge net show [--json] | publish | endpoint EXIT ADDRESS[:PORT] | renew-psk [--node N]
                                                               the edge network: its members and pairs, a bundle for every node whose
                                                               part changed, where sites call an exit, new preshared keys
+    storageforge-edge site add NAME [--host H] [--allow ADDRESS:PORT[/udp]]... | list [--json] | allow NAME TARGET... | retire NAME
+    storageforge-edge site target add|remove RESOURCE SITE ADDRESS PORT   | exit RESOURCE EXIT [--standby EXIT]
+                                                              sites, their allow lists and the targets each resource has on them,
+                                                              and the exit a resource is served from (each a plan, applied as cli)
     storageforge-edge plan new KIND [--set KEY=VALUE]... [--apply] | list [--json] | apply ID | discard ID
                                                               the page's plans, from the host (break-glass: applied as cli)
     storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
@@ -49,7 +53,7 @@ import sys
 import threading
 import time
 
-from . import access, authelia, backup, brand, bundles, controller, edgenet, inventory, keys, plans, store, tls, tokens
+from . import access, authelia, backup, brand, bundles, controller, edgenet, edgesites, inventory, keys, plans, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
@@ -324,6 +328,36 @@ def _net(args, ctl: Controller) -> int:
     return 0
 
 
+def _site(args, ctl: Controller) -> int:
+    def now_(kind, params):
+        with ctl.connect() as conn:
+            return _applied(plans.apply(ctl, conn, plans.make(ctl, conn, kind, params, _actor(), ALL)['id'], _actor(), ALL, reconfirm='cli'))
+    if args.sub == 'add':
+        return now_('site-add', {'name': args.name, 'host': args.host, 'allowed': args.allow or []})
+    if args.sub == 'allow':
+        return now_('site-allow', {'name': args.name, 'allowed': args.targets})
+    if args.sub == 'retire':
+        return now_('site-retire', {'name': args.name})
+    if args.sub == 'exit':
+        return now_('resource-exit', {'name': args.resource, 'exit': args.exit, **({'standby': args.standby} if args.standby is not None else {})})
+    if args.sub == 'target':
+        return now_(f'target-{args.op}', {'resource': args.resource, 'site': args.site, 'address': args.address, 'port': args.port})
+    with ctl.connect() as conn:
+        rows = edgesites.listing(conn)
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    if not rows:
+        print('no sites yet: storageforge-edge site add NAME --allow ADDRESS:PORT')
+    for s in rows:
+        print(f'{s["name"]:<20} {s["state"]:<8} {s["address"] or "-":<15} exits: {", ".join(s["exits"]) or "none"}; '
+              f'allows: {", ".join(s["allowed"]) or "nothing yet"}')
+        for t in s['targets']:
+            print(f'    {t["resource"]:<16} {edgesites.target_text(t["address"], t["port"], t["proto"]):<28} listens on {t["listen_port"]}'
+                  f', from {", ".join(t["exits"]) or "no exit yet"}')
+    return 0
+
+
 # ── TLS ─────────────────────────────────────────────────────────────
 def _tls(args, ctl: Controller) -> int:
     if args.sub == 'use':
@@ -535,6 +569,26 @@ def build_parser() -> argparse.ArgumentParser:
     nep.add_argument('exit')
     nep.add_argument('endpoint', help='an IP address, or address:port ([v6]:port)')
     ne.add_parser('renew-psk', help='new preshared keys for every pair, or every pair of one node').add_argument('--node')
+    si = sub.add_parser('site', help='sites, their targets, and the exit each resource is served from').add_subparsers(dest='sub', required=True)
+    sa = si.add_parser('add', help='a site, and a one-time token for its connector, shown once')
+    sa.add_argument('name')
+    sa.add_argument('--host', help='the host it runs on (for the page)')
+    sa.add_argument('--allow', action='append', help='a target it allows: ADDRESS:PORT, or ADDRESS:PORT/udp (again for more)')
+    si.add_parser('list', help='the sites, their targets and allow lists').add_argument('--json', action='store_true')
+    sl = si.add_parser('allow', help='set what a site allows (a target in use stays)')
+    sl.add_argument('name')
+    sl.add_argument('targets', nargs='*')
+    si.add_parser('retire', help='retire a site: its targets, its connector and its place on the edge network').add_argument('name')
+    st = si.add_parser('target', help='a resource\'s target on a site')
+    st.add_argument('op', choices=('add', 'remove'))
+    st.add_argument('resource')
+    st.add_argument('site')
+    st.add_argument('address')
+    st.add_argument('port', type=int)
+    se = si.add_parser('exit', help='the exit a resource is served from (empty: none)')
+    se.add_argument('resource')
+    se.add_argument('exit')
+    se.add_argument('--standby', help='a second exit (empty: none)')
     aud = sub.add_parser('audit', help='the audit log').add_subparsers(dest='sub', required=True)
     aud.add_parser('verify', help='check its hash chain')
 
@@ -583,7 +637,7 @@ def main(argv=None) -> int:
             return _restore(args)
         ctl = Controller(args.data)
         return {'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
-                'plan': _plan_cmd, 'net': _net,
+                'plan': _plan_cmd, 'net': _net, 'site': _site,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
             backup.BackupError, plans.PlanError, ValueError) as exc:

@@ -30,7 +30,7 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import access, authelia, brand, edgenet, inventory, plans, store, tls
+from . import access, authelia, brand, edgenet, edgesites, inventory, plans, store, tls
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -186,7 +186,12 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     @route('/api/resources', 'view')
     def api_resources():
         rows = conn().execute('SELECT name FROM edge_resources ORDER BY name').fetchall()
-        return jsonify(resources=[{'name': r[0], **plans.current(conn(), f'resource:{r[0]}')} for r in rows])
+        return jsonify(resources=[{'name': r[0], **plans.current(conn(), f'resource:{r[0]}'), **plans.current(conn(), f'route:{r[0]}'),
+                                   'targets': edgesites.targets(conn(), resource=r[0])} for r in rows])
+
+    @route('/api/sites', 'view')
+    def api_sites():
+        return jsonify(sites=edgesites.listing(conn()), targets=edgesites.targets(conn()))
 
     @route('/api/net', 'view')
     def api_net():

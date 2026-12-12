@@ -33,6 +33,9 @@ class FakeIp:
         self.links, self.calls, self.confs, self.fail = {}, [], [], set()
 
     def __call__(self, argv, cwd, env):
+        if argv[0] == 'storageforge-edge-site':
+            self.calls.append(list(argv))
+            return 0, 'stand-in'
         if argv[0] not in ('ip', 'wg'):
             return edgenode.run_command(argv, cwd, env)
         self.calls.append(list(argv))
