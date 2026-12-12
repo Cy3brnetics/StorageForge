@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 
 from flask import g, jsonify, request
 from flask_login import login_required
 
-from . import filesindex
+from . import errlog, filesindex
 
 PER_TOKEN = '600 per minute'
+WRONG_TOKEN = '20 per minute'     # failed token checks, per client address
 REFRESH_LIMIT = '30 per minute'
 
 
@@ -64,7 +66,12 @@ def register(web, ctx):
         return auth[7:].strip() if auth.startswith('Bearer ') else ''
 
     def token_key() -> str:
-        return 'files-index:' + (bearer()[-12:] or request.remote_addr or '?')
+        """A live token's own id; anything else (no token, a wrong one) the client's address, so trying many tokens is one budget."""
+        row = filesindex.check(conn(), bearer())
+        return f'files-index:{row["id"]}' if row else f'files-index-addr:{request.remote_addr}'
+
+    def wrong_token(resp) -> bool:
+        return resp.status_code == 401
 
     def scope():
         row = filesindex.check(conn(), bearer())
@@ -72,6 +79,8 @@ def register(web, ctx):
             return None
         g.files_index_token = row
         filesindex.touch(conn(), row)
+        who = re.sub(r'[^A-Za-z0-9._@:-]', '', request.headers.get('X-SF-Files-User') or '')[:128] or '-'
+        errlog.say(f'files-index {row["name"]} for {who}: {request.method} {request.path}')   # on whose behalf; logged, not trusted
         return row
 
     def refused():
@@ -89,6 +98,7 @@ def register(web, ctx):
         return filesindex._clean_path(text)
 
     @web.get('/api/files-index/v1/hosts')
+    @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)
     @limiter.limit(PER_TOKEN, key_func=token_key)
     def api_files_index_hosts():
         s = scope()
@@ -99,6 +109,7 @@ def register(web, ctx):
         return jsonify(hosts=[{'name': n, 'scanned_at': epoch(t)} for n, t in rows if filesindex.host_in_scope(s, n)])
 
     @web.get('/api/files-index/v1/listing')
+    @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)
     @limiter.limit(PER_TOKEN, key_func=token_key)
     def api_files_index_listing():
         s = scope()
@@ -111,6 +122,7 @@ def register(web, ctx):
             return jsonify(error=str(exc)), 404
 
     @web.get('/api/files-index/v1/search')
+    @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)
     @limiter.limit(PER_TOKEN, key_func=token_key)
     def api_files_index_search():
         s = scope()
@@ -126,6 +138,7 @@ def register(web, ctx):
         return jsonify(results=filesindex.filter_search(s, run_search(ctx.db, conn(), sq)))
 
     @web.get('/api/files-index/v1/duplicates')
+    @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)
     @limiter.limit(PER_TOKEN, key_func=token_key)
     def api_files_index_duplicates():
         s = scope()
@@ -144,6 +157,7 @@ def register(web, ctx):
         return token_key() + ':' + str((body or {}).get('host') if isinstance(body, dict) else '')[:253]
 
     @web.post('/api/files-index/v1/refresh')
+    @limiter.limit(WRONG_TOKEN, key_func=lambda: f'files-index-wrong:{request.remote_addr}', deduct_when=wrong_token)
     @limiter.limit(REFRESH_LIMIT, key_func=token_host_key)
     def api_files_index_refresh():
         s = scope()

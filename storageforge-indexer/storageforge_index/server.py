@@ -743,7 +743,8 @@ FOLDER_PARALLEL = 1       # folder analyses built at once
 # a list of hosts (1 ms) waited 2 s behind them (tests/stress/hammer.py). At most EXPENSIVE_PARALLEL run at once, so the other threads stay
 # free. One that can't start almost at once is told to come back in a second: waiting for a slot held a thread too, and with ten of them
 # waiting the light routes were starved all the same.
-EXPENSIVE_ROUTES = frozenset({'/api/search', '/api/dupes', '/api/hostlogs/export', '/api/log/export'})
+EXPENSIVE_ROUTES = frozenset({'/api/search', '/api/dupes', '/api/hostlogs/export', '/api/log/export',
+                              '/api/files-index/v1/search', '/api/files-index/v1/duplicates'})     # SF Files' search and duplicates too
 EXPENSIVE_PARALLEL = 4
 EXPENSIVE_WAIT = 0.25
 FOLDER_WAIT = 0.25        # seconds a request waits for one before it is told to come back: at 64 clients, waits of 2 s held most threads again

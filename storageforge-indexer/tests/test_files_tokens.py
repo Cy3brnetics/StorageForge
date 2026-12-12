@@ -48,3 +48,40 @@ class Tokens(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Routes(unittest.TestCase):
+    """The read route family on a real app: what it logs, how it is limited, which routes share the expensive slots."""
+
+    def setUp(self):
+        import tempfile
+        from storageforge_index import server
+        self.tmp = Path(tempfile.mkdtemp(prefix='sff-tokr-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        shutil.copy(template_db(), self.tmp / 'db')
+        self.db = Database(f'sqlite:///{self.tmp}/db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        self.token, _ = filesindex.issue(self.conn, 'sf', ['*'], ['/'], 30, 'admin')
+        self.web = server.create_app(server.App(self.db), 's' * 48)
+        self.client = self.web.test_client()
+
+    def test_search_and_duplicates_share_the_expensive_slots(self):
+        from storageforge_index import server
+        self.assertTrue({'/api/files-index/v1/search', '/api/files-index/v1/duplicates'} <= server.EXPENSIVE_ROUTES)
+
+    def test_the_log_says_on_whose_behalf_the_index_was_read(self):
+        from storageforge_index import errlog
+        with mock.patch.object(errlog, 'say') as say:
+            r = self.client.get('/api/files-index/v1/hosts', headers={'Authorization': f'Bearer {self.token}', 'X-SF-Files-User': 'alice\x1b[31m forged'})
+        self.assertEqual(r.status_code, 200)
+        said = ' '.join(str(c.args[0]) for c in say.call_args_list)
+        self.assertIn('files-index sf for alice', said)
+        self.assertNotIn('\x1b', said)
+
+    def test_wrong_tokens_from_one_address_are_limited_whatever_their_ending(self):
+        codes = [self.client.get('/api/files-index/v1/hosts', headers={'Authorization': f'Bearer sffi_wrong{i:04d}'}).status_code for i in range(40)]
+        self.assertIn(429, codes)
+        self.assertEqual(self.client.get('/api/files-index/v1/hosts', headers={'Authorization': f'Bearer {self.token}'},
+                                         environ_base={'REMOTE_ADDR': '192.0.2.9'}).status_code, 200)
