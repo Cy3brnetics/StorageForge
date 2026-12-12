@@ -216,7 +216,7 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     # certificate and asking which certificate an address presents are security.manage; the wizard's plan runs nothing
     (READ, r'/api/edge(/candidates)?', 'hosts.view'),
     (('POST',), r'/api/edge/plan', 'plans.edit'),
-    (('POST',), r'/api/edge/refresh', 'hosts.view'),
+    (('POST',), r'/api/edge/refresh', 'scans.run'),                   # asks the edge controller now: an operator's, as a scan is
     (('POST',), r'/api/edge/(adopt|certificate|offered)', 'security.manage'),
     (READ, r'/api/infra/settings', 'hosts.view'),
     (('POST',), r'/api/infra/settings', 'security.manage'),

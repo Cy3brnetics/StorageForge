@@ -60,7 +60,8 @@ async function edgeView(content) {
 }
 
 async function edgeRemove(content) {
-  if (!window.confirm('Plan the removal of the edge? Every node\'s container and its forwards are taken off and the edge controller is stopped, after one last backup, which stays here. Nothing runs until you apply the plan in Changes.')) return;
+  if (!(await confirmDialog({ title: 'Plan the removal of the edge?', confirm: 'Plan the removal', danger: true,
+    body: 'Every node\'s container and its forwards are taken off and the edge controller is stopped, after one last backup, which stays here. Nothing runs until you apply the plan in Changes.' }))) return;
   const r = await (await postJSON('/api/edge/plan', { remove: true })).json();
   content.prepend(ewSaved(r));
 }
@@ -139,13 +140,15 @@ function ewRender() {
 
 function ewCheck() {
   const a = EW.a;
-  if (EW.step === 0) {
+  if (EW.step === 0 && !ewAdopted()) {
     if (!a.controller.host) return 'Pick the host the edge controller runs on.';
     if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(a.controller.domain || '')) return 'The edge controller needs a domain name, such as edge.example.net.';
   }
   if (EW.step === 1 && !a.exits.length && !(EW.cand.state || {}).connected) return 'Pick at least one exit.';
   return '';
 }
+
+function ewAdopted() { return ((EW.cand.state || {}).connection || {}).how === 'adopted'; }
 
 function ewField(label, input) { return el('label', { class: 'field' }, `${label} `, input); }
 function ewInput(obj, key, attrs = {}) {
@@ -163,9 +166,14 @@ function ewSelect(obj, key, options, label) {
 function ewPlacement(body) {
   const a = EW.a;
   if (EW.mode === 'move') {
-    body.append(text('p', 'Moving the edge controller keeps its keys, nodes and resources: its backup (kept here every night) is restored on the new host, '
-      + 'then its nodes are pointed at the new address. This plan sets up the new host\'s containers only after that restore, which is done by hand '
-      + '(see the edge\'s documentation, "Moving the edge controller"); picking another host here is refused until then.', 'st-warn small'));
+    body.append(text('p', 'Moving the edge controller keeps its keys, nodes and resources: its backup (kept here every night) is restored on the new host '
+      + 'by hand, its name pointed there, and it is adopted again (see the edge\'s documentation, "Moving the edge controller"). Picking another '
+      + 'host here is refused until then.', 'st-warn small'));
+  }
+  if (ewAdopted()) {
+    const c = EW.cand.state.connection;
+    body.append(text('p', `The edge controller at ${c.url} was installed by hand and adopted. This wizard adds and removes its nodes and leaves its own container as it is.`, 'muted small'));
+    return;
   }
   const box = el('fieldset', { class: 'stack' }, el('legend', {}, 'Where the edge controller runs'));
   for (const [k, says] of Object.entries(EW.cand.placements)) {
@@ -290,7 +298,7 @@ function ewAnswers() {
 
 function ewReview(body) {
   const a = EW.a;
-  const rows = [['Edge controller', `${a.controller.host}, https://${a.controller.domain}:${a.controller.port} (${a.placement})`],
+  const rows = [['Edge controller', ewAdopted() ? `${EW.cand.state.connection.url} (adopted: left as it is)` : `${a.controller.host}, https://${a.controller.domain}:${a.controller.port} (${a.placement})`],
     ...a.exits.map((e) => ['Exit', e.host ? `${e.host}${e.via ? ` behind ${e.via.pve}` : ''}${e.standby_of ? `, standby of ${e.standby_of}` : ''}` : `a new guest ${e.via.new.hostname} on ${e.via.pve}`]),
     ...a.sites.map((s) => ['Site', `${s.host}: allows ${s.allow || 'nothing yet'}`]),
     ...(a.resource ? [['First resource', `${a.resource.name} at ${a.resource.domain}, rule: ${a.resource.rule}`]] : [])];

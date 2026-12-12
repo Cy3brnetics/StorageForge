@@ -29,10 +29,10 @@
                                                               main controllers that manage this one by signed requests (admin.py):
                                                               a one-time token to adopt it, shown once, or a public key a deploy pins
     storageforge-edge node-token NAME --kind exit|site [--allow ADDRESS:PORT[/udp]]...
-    storageforge-edge ident                                  for a deploy: fingerprint, certificate SHA-256 and the edge network's port
                                                               for a deploy on this controller's own host: the one-time token of a
                                                               node that runs here too, on stdout only (nothing when it is enrolled);
                                                               a site is added first, with its allow list
+    storageforge-edge ident                                  for a deploy: fingerprint, certificate SHA-256 and the edge network's port
     storageforge-edge kit --answers FILE [--apply]            the wizard without a main controller (standalone.py): a plan that,
                                                               applied, gives each host its compose file with its token, and the
                                                               nftables lines for a Proxmox VE host's forwards

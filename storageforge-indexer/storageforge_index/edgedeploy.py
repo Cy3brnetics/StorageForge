@@ -23,6 +23,7 @@ from __future__ import annotations
 import ipaddress
 import random
 import re
+import urllib.parse
 
 from . import alerts, edgeconnection
 
@@ -195,14 +196,14 @@ def _need_host(conn, name: str, what: str) -> str:
     return h['name']
 
 
-def check(conn, a: dict) -> dict:
-    if not isinstance(a, dict):
-        raise DeployError('the answers are an object')
-    placement = a.get('placement') or 'exit'
-    if placement not in PLACEMENTS:
-        raise DeployError(f'the placement is one of {", ".join(PLACEMENTS)}')
-    port = network_port(conn)
-    c = a.get('controller') or {}
+def _check_controller(conn, c: dict) -> dict:
+    """Where the edge controller runs and how nodes reach it. An install made by hand and adopted keeps its address, and the wizard
+    leaves its container to whoever installed it: it adds and removes nodes only."""
+    row = edgeconnection.get(conn) or {}
+    if row.get('how') == 'adopted':
+        u = urllib.parse.urlsplit(row['url'])
+        host = c.get('host') if c.get('host') in _host_names(conn) else None
+        return {'host': host, 'domain': u.hostname, 'port': u.port or 443, 'bind': None, 'url': row['url'].rstrip('/'), 'adopted': True}
     domain = str(c.get('domain') or '').lower().rstrip('.')
     if not DOMAIN.fullmatch(domain):
         raise DeployError('the edge controller\'s domain is a name with a dot, such as edge.example.net: browsers and nodes reach it by that name')
@@ -213,15 +214,26 @@ def check(conn, a: dict) -> dict:
     if not 1024 <= cport <= 65535 or cport in (8006,):
         raise DeployError('the edge controller\'s port is 1024 to 65535')
     ctl_host = _need_host(conn, c.get('host'), 'the edge controller\'s host')
-    row = edgeconnection.get(conn) or {}
     if row.get('host') and row['host'] != ctl_host:
         raise DeployError(f'the edge controller runs on {row["host"]}: to move it, restore its backup on {ctl_host} first (the edge\'s documentation, '
-                          '"Moving the edge controller"), then run this wizard again')
-    bind = str(c.get('bind') or ('0.0.0.0' if placement == 'exit' else '0.0.0.0'))
+                          '"Moving the edge controller"), then adopt it there and run this wizard again')
+    bind = str(c.get('bind') or '0.0.0.0')
     try:
         ipaddress.ip_address(bind)
     except ValueError:
         raise DeployError('the address it is published on is an IP address') from None
+    return {'host': ctl_host, 'domain': domain, 'port': cport, 'bind': bind, 'url': f'https://{domain}' + ('' if cport == 443 else f':{cport}'),
+            'adopted': False}
+
+
+def check(conn, a: dict) -> dict:
+    if not isinstance(a, dict):
+        raise DeployError('the answers are an object')
+    placement = a.get('placement') or 'exit'
+    if placement not in PLACEMENTS:
+        raise DeployError(f'the placement is one of {", ".join(PLACEMENTS)}')
+    port = network_port(conn)
+    ctl = _check_controller(conn, a.get('controller') or {})
     names: dict[str, str] = {}
     exits = []
     for e in a.get('exits') or []:
@@ -309,9 +321,7 @@ def check(conn, a: dict) -> dict:
         r = {'name': rname, 'domain': rdomain, 'exit': rexit, 'standby': standby, 'site': rsite, 'address': r.get('address') if rsite else None,
              'port': int(r.get('port')) if rsite else None, 'rule': rule, 'sources': ' '.join(r.get('sources') or []) if isinstance(r.get('sources'), list) else str(r.get('sources') or ''),
              'protocol': r.get('protocol') if r.get('protocol') in ('http', 'https') else 'https'}
-    return {'placement': placement, 'controller': {'host': ctl_host, 'domain': domain, 'port': cport, 'bind': bind,
-                                                     'url': f'https://{domain}' + ('' if cport == 443 else f':{cport}')},
-            'wg_port': port, 'exits': exits, 'sites': sites, 'resource': r}
+    return {'placement': placement, 'controller': ctl, 'wg_port': port, 'exits': exits, 'sites': sites, 'resource': r}
 
 
 # ── the tasks ────────────────────────────────────────────────────────
@@ -352,8 +362,8 @@ def plan_tasks(conn, answers: dict) -> dict:
     exit_image = images.get('exit') or EXIT_IMAGE.format(version=__version__)
     site_image = images.get('site') or SITE_IMAGE.format(version=__version__)
     nodes = [{'kind': 'exit', **e} for e in a['exits']] + [{'kind': 'site', **s} for s in a['sites']]
-    local = [n for n in nodes if n['host'] == ctl['host']]
-    others = [n for n in nodes if n['host'] != ctl['host']]
+    local = [n for n in nodes if n['host'] == ctl['host'] and not ctl['adopted']]
+    others = [n for n in nodes if n not in local]
 
     def node_task(n):
         if n['kind'] == 'exit':
@@ -362,11 +372,12 @@ def plan_tasks(conn, answers: dict) -> dict:
         return _task('edge-site', n['host'], secret=f'edge-token-{n["name"]}', url=url, image=site_image, state='present')
 
     tasks = []
-    if not facts(conn, ctl['host'])['docker']:
+    if not ctl['adopted'] and not facts(conn, ctl['host'])['docker']:
         tasks.append(_docker(ctl['host']))
-    tasks.append(_task('edge-controller', ctl['host'], domain=ctl['domain'], bind=ctl['bind'], port=str(ctl['port']), url=url, wg_port=str(wg),
-                       nodes=' '.join(f'{n["name"]}:{n["kind"]}' for n in local), state='present'))
-    tasks += [node_task(n) for n in local]
+    if not ctl['adopted']:
+        tasks.append(_task('edge-controller', ctl['host'], domain=ctl['domain'], bind=ctl['bind'], port=str(ctl['port']), url=url, wg_port=str(wg),
+                           nodes=' '.join(f'{n["name"]}:{n["kind"]}' for n in local), state='present'))
+        tasks += [node_task(n) for n in local]
     for n in others:
         tasks.append(_task('edge-enrol', 'edge:controller', node=n['name'], kind=n['kind'], allow=' '.join(n.get('allow') or []),
                            secret=f'edge-token-{n["name"]}', target=n['host']))
@@ -394,7 +405,10 @@ def plan_tasks(conn, answers: dict) -> dict:
                 followup.append(_task('edge-cert', e['host'], domain=r['domain']))
                 followup.append(_task('edge-route', e['host'], name=r['name']))
     notes = [PLACEMENTS[a['placement']]]
-    if ctl['bind'] in ('0.0.0.0', '::'):
+    if ctl['adopted']:
+        notes.append(f'The edge controller at {url} was installed by hand and adopted: this plan adds and removes nodes, and leaves its own '
+                     'container as it is.')
+    elif ctl['bind'] in ('0.0.0.0', '::'):
         notes.append(f'The edge controller is published on every address of {ctl["host"]}, port {ctl["port"]}: its nodes reach it at {url}.')
     if a['placement'] != 'exit':
         notes.append('Exits on the internet must reach the edge controller at that address to join and pull: forward its port to it, or place it on an exit.')
@@ -436,7 +450,7 @@ def removal_tasks(conn) -> list[dict]:
             tasks.append(_task('edge-dnat', e['pve'], state='absent', iface=e['iface'], public=e['public'], exit=e['guest'], wg_ports=str(a.get('wg_port') or ''),
                                api_port='', rollback=ROLLBACK))
     ctl_host = (a.get('controller') or {}).get('host') or row.get('host')
-    if ctl_host:
+    if ctl_host and row.get('how') != 'adopted':          # an adopted install's container is whoever installed it's to remove
         c = a.get('controller') or {}
         tasks.append(_task('edge-controller', ctl_host, domain=c.get('domain') or 'edge.invalid', bind=c.get('bind') or '127.0.0.1',
                            port=str(c.get('port') or 8470), url=url, wg_port='', nodes='', state='absent'))

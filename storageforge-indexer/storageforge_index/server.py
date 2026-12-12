@@ -589,10 +589,13 @@ class App:
                     out['hostconfigs_error'] = str(exc)
                     self.audit(conn, 'system', 'hostconfig.export', 'failed', None, {'error': str(exc)[:300]})
             from . import edgeconnection
-            if edgeconnection.get(conn):         # the edge controller's encrypted backup, kept beside these (edge/), and its status
-                got = edgeconnection.nightly(self.db, conn)
-                out['edge'] = {k: v for k, v in got.items() if k != 'backup'} | ({'backup': got['backup']['path']} if got.get('backup') else {})
-                self.audit(conn, 'system', 'edge.backup', 'failed' if got.get('backup_error') else 'ok', None, out['edge'])
+            try:
+                if edgeconnection.get(conn):         # the edge controller's encrypted backup, kept beside these (edge/), and its status
+                    got = edgeconnection.nightly(self.db, conn)
+                    out['edge'] = {k: v for k, v in got.items() if k != 'backup'} | ({'backup': got['backup']['path']} if got.get('backup') else {})
+                    self.audit(conn, 'system', 'edge.backup', 'failed' if got.get('backup_error') else 'ok', None, out['edge'])
+            except Exception as exc:                 # noqa: BLE001  (the edge must not stop the rest of the nightly)
+                out['edge_error'] = str(exc)[:300]
             out['pruned'] = self.db.prune(conn)
         finally:
             conn.close()

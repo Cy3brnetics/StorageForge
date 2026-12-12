@@ -202,6 +202,20 @@ class Plan(Base):
         self.assertIn('restore its backup', str(cm.exception))
 
 
+    def test_an_adopted_install_gets_nodes_and_its_own_container_is_left_alone(self):
+        row = {'url': 'https://edge.home.example:8470', 'controller': 'a' * 64, 'tls_sha256': 'b' * 64, 'how': 'adopted', 'client': 'main',
+               'host': None, 'pinned_at': 1, 'pinned_by': 'gabe', 'nodes_hosts': {}, 'cert_offered': None}
+        ec._save(self.conn, row, 'gabe')
+        made = ed.plan_tasks(self.conn, self.answers(controller={'host': 'exit1'}))
+        types = [(t['type'], t['host']) for t in made['tasks']]
+        self.assertNotIn('edge-controller', [t for t, _ in types])
+        self.assertEqual([t['params']['node'] for t in made['tasks'] if t['type'] == 'edge-enrol'], ['exit1', 'exit2', 'nas'])
+        self.assertEqual({t['params']['url'] for t in made['tasks'] if t['type'] in ('edge-exit', 'edge-site')}, {'https://edge.home.example:8470'})
+        self.assertIn('installed by hand and adopted', ' '.join(made['notes']))
+        ed.stage(self.conn, self.answers(controller={}), 'gabe')
+        self.assertNotIn('edge-controller', [t['type'] for t in ed.removal_tasks(self.conn)])
+
+
 class ControllerCompose(unittest.TestCase):
     def test_the_step_writes_what_docker_compose_edge_yml_runs(self):
         ref = yaml.safe_load((ROOT / 'docker-compose.edge.yml').read_text())
