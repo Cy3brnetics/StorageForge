@@ -420,6 +420,9 @@
       - hub forwarding
       - peer revocation
       - controller as a member
+      - default deny
+      - access rules
+      - traffic view
     - wireguard
       - peer
       - interface

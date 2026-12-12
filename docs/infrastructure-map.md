@@ -257,6 +257,47 @@ Not carried: Sends, Moves and sync run between two hosts and keep a tunnel of th
 
 Built, not lab-tested.
 
+### Who may reach a member: default deny
+
+Joining the network does not open a member to every other member. Once you load the rules, each member's `sf0` takes only what StorageForge needs for itself and what a rule allows, and drops the rest. The rules are on the network page, in the **Rules** tab, and what they let through and drop is in the **Traffic** tab. Both tabs are for accounts with `security.view`; changing a rule takes `security.manage` and your password again.
+
+Built, not lab-tested: the table has been loaded by `nft` in check mode and in a network namespace in the tests, but not on a real member with traffic going through it.
+
+**What every member takes before any rule.** These are made for each member when the plan is written, are shown at the top of the Rules tab, and cannot be edited or put after a rule of yours:
+
+- replies to connections the member opened itself (`ct state established,related`), and a drop of packets conntrack calls invalid;
+- SSH from the controller's addresses on the member's SSH port. This carries scans, deploys, readings and the web console;
+- on the controller, when it is a member, the agent receiver's port (TCP 7843) from the network's range;
+- ICMP errors, which path MTU discovery needs.
+
+**Your rules.** They are tried in order and the first one that matches decides. Nothing matching is dropped. A rule matches on:
+
+- **from**: addresses, CIDRs, ranges (`10.0.0.1-10.0.0.9`), a member (`member:nas`), a rule list (`@office`), or `any`. An allow rule must say where from: there is no rule that lets everyone in by default, and a rule with `any` is flagged as public to everyone;
+- **to**: the members it is loaded on. Without it, the rule is loaded on every member;
+- **protocol and ports**: `tcp`, `udp` or `icmp`, and ports or port ranges for TCP and UDP;
+- **days and hours**: for example Monday to Friday, 08:00-18:00. A window may cross midnight (22:00-06:00). The hour is the member's own clock.
+
+Its action is **allow** or **deny**. The other actions and match fields (country, ASN, CrowdSec, path, method, host name, signed-in user and group) are for SF Edge resources and are refused here: the network has no GeoIP or login to ask.
+
+**Rule lists** are named sets of addresses (`office`, `backup-sites`) that several rules can name. A list a rule still names cannot be removed. A list that holds a country or an ASN cannot be used on the network.
+
+**The findings** under the rules point out a rule that is public to everyone, a rule that comes after one that matches everything and so never decides anything, a list that is empty, and a rule that has matched nothing for 30 days. **Test a packet** says which rule would decide a packet to a member, counting what StorageForge needs for itself, before anything is saved.
+
+**Loading the rules.** Saving the rules changes nothing on a host. **Save a plan** writes one `sfnet-rules` step per member, which opens in Changes. Each step writes the whole table `inet storageforge_sfnet` for that member and replaces it in one go, through `storageforge-fwrules`, so nothing on `sf0` is open in between. The table stands beside your host firewall: it only looks at packets that come in on `sf0`, and a host firewall can still drop what it allows.
+
+A change to these rules always has a rollback timer, 1 to 9999 minutes (10 by default). The plan refuses to save without one, and the step on the host refuses to run without one. When the step loads the new table it keeps the old one; a systemd timer puts the old one back when it runs out, unless the next signed run from the controller, which can only happen while the controller can still reach the host, stops it. An Ansible export of this step refuses to run, because it has no rollback timer. **Take off** (`state: absent`) removes the table, with the same timer.
+
+**Counters and the drop log.** Every rule, every source member and the final drop have a counter. The infrastructure reading brings the counters back, so the Traffic tab shows which member talks to which, which rule let what in, and how often. The counters count from when the table was last loaded. Before the final drop, the table logs dropped packets to the kernel log with the prefix `sf-sfnet-drop`, at most 10 a minute per member, so the log is a sample. The host log reading brings those lines in, and the Traffic tab lists what was dropped, from which address or member, to which port, over the last 7 days.
+
+The API:
+
+- `GET /api/access-rules?scope=sfnet` returns the rules, the lists, the members and the findings.
+- `PUT /api/access-rules/rules/sfnet` replaces the rules, whole and in order. `PUT` and `DELETE /api/access-rules/lists/<name>` change a list. These take `security.manage` and a fresh password, and are audited.
+- `POST /api/access-rules/evaluate` with a `packet` (and the draft `rules`, if any) says which rule decides it.
+- `GET /api/sfnet/rules/preview?host=<member>` shows the table that member would load.
+- `POST /api/sfnet/rules/plan` with `rollback` in minutes saves the plan. It takes `plans.edit`.
+- `GET /api/sfnet/traffic?days=7` returns the counters and the drops, 1 to 30 days.
+
 ## Designs
 
 A design is what should be there: hosts, bridges, VLANs, containers, VMs and rules. **Compare** lists what is missing, what differs, and what is there that it does not name, against what scans found. What has not been read is **not known**, and is not counted as missing. **Stage what is missing** turns the gap into a plan.

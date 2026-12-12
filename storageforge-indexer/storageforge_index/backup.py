@@ -44,6 +44,7 @@ ESSENTIAL = ('vault_meta', 'ssh_keys', 'device_credentials', 'key_bindings', 'us
              'scan_signers', 'security_waivers', 'security_profiles', 'security_retention_policies', 'security_playbooks', 'security_yara_rules', 'security_dashboards', 'security_webauthn',
              'design_versions', 'enclave_stepup',
              'host_locations',                       # where each machine stands and its note, typed on the Datacenter page
+             'access_lists', 'access_rules',         # rule lists and each scope's rules in order (accessrules.py): typed by people
              'ssh_certificates', 'ssh_ca_hosts',     # which SSH certificates were issued and revoked, and the hosts opted in: the revocation list is made from the first
              'agents',                               # each agent's pinned key and the last manifest counter signed for its host, which must not start again from 1
              'agent_peers',                          # the last batch counter taken from each agent: restored at 0, a recorded old batch would be taken again
@@ -73,7 +74,8 @@ REBUILDABLE = ('host_kex', 'network_scans', 'network_scan_hosts', 'traffic_sampl
                'toolbox_status',                    # each tool's adapter status: the next reading makes it again
                'host_tls',                          # the key exchange of each host's last report (pqtls.py): the next report records it again
                'secret_installs',                   # which host proved it took a preshared key (sfnetwork.py): lost, its pairs are staged again
-               'tls_peers')                         # what the controller's TLS clients met (tlspeers.py): the next connection and check record it
+               'tls_peers',                         # what the controller's TLS clients met (tlspeers.py): the next connection and check record it
+               'access_counters')                   # the access rules' counters as readings last saw them: the next readings count again
 ENC_MAGIC, ENC_SUFFIX, ENC_CHUNK = b'STORAGEFORGE-BACKUP-1\n', '.enc', 1 << 20
 ENC_KDF = {'time_cost': 3, 'memory_kib': 65536, 'lanes': 4}    # as the vault's own key
 PREFIX = {'essentials': 'storageforge-essentials-', 'full': 'storageforge-full-'}
