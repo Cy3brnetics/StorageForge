@@ -11,6 +11,11 @@ the exit gets a sign-in portal, a person in the group a rule asks for and one wh
 signed in (password and TOTP, through the portal's own API) reaches the target with the identity the exit set, the other person gets
 403, and a Remote-User a visitor sends never reaches the target.
 
+And phase 6a, remote devices: a device is added with "make it for me"; a WireGuard client container (the exit's image, for its
+wireguard-tools, with NET_ADMIN) brings up the .conf it was shown, resolves app.edge.internal through the exit's DNS and reaches the
+private resource through exit → site → target; what it sends to an "internet" container through the tunnel is dropped and counted;
+once the device is revoked, the next bundle takes its peer off and it reaches nothing.
+
 The three images are the caller's, built before:
 
     docker build --target edge -t edge-test:1 . && docker build --target edgesite -t edgesite-test:1 . \\
@@ -68,6 +73,51 @@ print(json.dumps(out))
 EDGE = os.environ.get('STORAGEFORGE_TEST_EDGE_IMAGE')
 SITE = os.environ.get('STORAGEFORGE_TEST_EDGESITE_IMAGE')
 EXIT = os.environ.get('STORAGEFORGE_TEST_EDGEEXIT_IMAGE')
+# a phone in a few lines: the .conf it was shown brought up by hand (wg setconf, ip), then a DNS question to the tunnel's DNS, and HTTP
+DEVICE = r'''
+import json, socket, struct, subprocess, sys, time
+conf, steps = sys.argv[1], json.loads(sys.argv[2])
+def sh(*a, check=True):
+    p = subprocess.run(list(a), capture_output=True, text=True)
+    if check and p.returncode:
+        raise SystemExit(f'{a}: {p.stdout}{p.stderr}')
+    return p
+lines = conf.splitlines()
+addr = next(l.split('=', 1)[1].strip() for l in lines if l.startswith('Address'))
+dns = next(l.split('=', 1)[1].split(',')[0].strip() for l in lines if l.startswith('DNS'))
+allowed = [a.strip() for l in lines if l.startswith('AllowedIPs') for a in l.split('=', 1)[1].split(',')]
+extra = [s for s in steps if s[0] == 'route']
+wg = [l for l in lines if not l.startswith(('Address', 'DNS', '#'))]
+wg = [l + (', ' + ', '.join(e[1] for e in extra) if l.startswith('AllowedIPs') and extra else '') for l in wg]
+open('/tmp/wg.conf', 'w').write('\n'.join(wg) + '\n')
+if not sh('ip', 'link', 'show', 'wg0', check=False).returncode == 0:
+    sh('ip', 'link', 'add', 'wg0', 'type', 'wireguard')
+sh('wg', 'setconf', 'wg0', '/tmp/wg.conf')
+sh('ip', 'address', 'replace', addr, 'dev', 'wg0')
+sh('ip', 'link', 'set', 'wg0', 'up')
+for a in allowed + [e[1] for e in extra]:
+    sh('ip', 'route', 'replace', a, 'dev', 'wg0')
+def resolve(name):
+    q = struct.pack('!6H', 7, 0x0100, 1, 0, 0, 0) + b''.join(bytes([len(p)]) + p.encode() for p in name.split('.')) + b'\0\0\1\0\1'
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    for _ in range(5):
+        try:
+            s.sendto(q, (dns, 53)); r = s.recv(512)
+            return socket.inet_ntoa(r[-4:]) if struct.unpack('!H', r[6:8])[0] else 'NXDOMAIN'
+        except OSError:
+            time.sleep(1)
+    return 'no answer'
+out = []
+for step in steps:
+    if step[0] == 'resolve':
+        out.append(resolve(step[1]))
+    elif step[0] == 'get':
+        host, ip = step[1], step[2]
+        r = sh('curl', '-s', '-o', '/dev/stderr', '-w', '%{http_code}', '--max-time', '8', '--resolve', f'{host}:80:{ip}', f'http://{host}/', check=False)
+        out.append([r.stdout or '000', r.stderr[:200]])
+print(json.dumps(out))
+'''
+
 HARDEN = ('--read-only', '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN', '--cap-add', 'SETUID', '--cap-add', 'SETGID',
           '--security-opt', 'no-new-privileges:true')
 
@@ -78,7 +128,8 @@ class Smoke(unittest.TestCase):
     def setUp(self):
         tag = secrets.token_hex(4)
         self.net = f'sfe-smoke-{tag}'
-        self.names = {k: f'{self.net}-{k}' for k in ('ctl', 'target', 'site', 'exit')}
+        self.names = {k: f'{self.net}-{k}' for k in ('ctl', 'target', 'site', 'exit', 'internet', 'device')}
+        self.inet = f'{self.net}-inet'
         self.volumes = [f'{self.net}-{v}' for v in ('site-state', 'site-root', 'exit-state', 'exit-root', 'exit-logs')]
         for _ in range(20):
             self.p = f'172.30.{secrets.randbelow(200) + 20}'
@@ -91,6 +142,7 @@ class Smoke(unittest.TestCase):
     def clean(self):
         docker('rm', '-f', '-v', *self.names.values(), check=False)
         docker('network', 'rm', self.net, check=False)
+        docker('network', 'rm', self.inet, check=False)
         docker('volume', 'rm', *self.volumes, check=False)
 
     def edge(self, *args):
@@ -251,6 +303,70 @@ class Smoke(unittest.TestCase):
         self.assertTrue(any(a['path'] == '/app/x' and a['user'] == 'alice' and a['status'] == 200 for a in access))
         self.assertNotIn(pw, docker('exec', n['exit'], 'sh', '-c', 'cat /var/log/storageforge-edge-exit/*').stdout, 'no password logged')
         self.assertNotIn(pw, docker('logs', n['exit']).stdout + docker('logs', n['exit']).stderr)
+
+        # phase 6a: remote devices
+        self.devices_phase()
+
+    def device(self, conf, steps):
+        """The device container (started once, kept for the test), its tunnel brought up from conf, then steps."""
+        n = self.names['device']
+        if docker('inspect', n, check=False).returncode != 0:
+            docker('run', '-d', '--name', n, '--network', self.net, '--ip', f'{self.p}.40', '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+                   '--cap-add', 'NET_RAW', '--entrypoint', 'sleep', EXIT, 'infinity')
+        got = docker('exec', n, PY, '-c', DEVICE, conf, json.dumps(steps), timeout=120, check=False)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        return json.loads(got.stdout.strip().splitlines()[-1])
+
+    def devices_phase(self):
+        """Phase 6a, on the controller, exit, site and target the test made."""
+        P, n = self.p, self.names
+        self.plan('resource-add', name='app', audience='private', protocol='http')
+        self.edge('site', 'exit', 'app', 'exit1')
+        self.edge('site', 'target', 'add', 'app', 'home', f'{P}.10', '8080')
+        self.plan('rules-set', resource='app', rules=[{'action': 'allow', 'match': {'device': ['group:family']}}])
+        out = self.plan('device-add', name='alex-phone', owner='alex', exit='exit1', make=True, groups=['family'])
+        conf = out[out.index('[Interface]'):]
+        self.assertIn('PrivateKey = ', conf)
+        self.assertNotRegex(conf.lower(), r'storageforge|sf ?edge', 'white-label: the file names no product')
+        allowed = re.search(r'^AllowedIPs = (\S+)$', conf, re.M)[1]
+        exit_addr = allowed.split('/')[0]
+        # an "internet" host the exit can reach on a second network: a device that routes it into the tunnel must not get there
+        docker('network', 'create', '--internal', '--subnet', '198.51.100.0/24', self.inet)
+        docker('network', 'connect', self.inet, n['exit'])
+        docker('run', '-d', '--name', n['internet'], '--network', self.inet, '--ip', '198.51.100.80', '--read-only',
+               '--entrypoint', PY, EXIT, '-c', TARGET, 'internet')
+        self.wait('the exit applying the device', lambda: self.applied('exit1'))
+        steps = [['resolve', 'app.edge.internal'], ['resolve', 'nope.edge.internal'], ['get', 'app.edge.internal', exit_addr]]
+        got = None
+        end = time.time() + 90
+        while time.time() < end:
+            got = self.device(conf, steps)
+            if got[2][0] == '200':
+                break
+            time.sleep(2)
+        self.assertEqual(got[0], exit_addr, 'the exit\'s DNS answers its own names with its client address')
+        self.assertEqual(got[1], 'NXDOMAIN')
+        self.assertEqual(got[2][0], '200', got)
+        self.assertIn('target home GET /', got[2][1], 'device → exit → site → target')
+        # a device that routes more into its tunnel than its .conf said: the exit forwards nothing it sends
+        sneaky = self.device(conf, [['route', '198.51.100.0/24'], ['get', 'x.example', '198.51.100.80']])
+        self.assertEqual(sneaky[0][0], '000', 'the internet host is not reached through the exit')
+        status = json.loads(docker('exec', n['exit'], 'storageforge-edge-exit', 'status').stdout)
+        self.assertGreater(status['counters']['device_egress']['packets'], 0, 'dropped and counted')
+        # an address that is not a device's own is answered 444 by the proxy on the client network
+        self.assertEqual(self.device(conf, [['get', 'web.example.test', exit_addr]])[0][0], '000')
+        # monitoring: the handshake reaches the controller
+        def seen():
+            d = json.loads(self.edge('monitor', '--json'))
+            exit1 = next(x for x in d['nodes'] if x['name'] == 'exit1')
+            return any(x['device'] == 'alex-phone' and x['at'] for x in exit1.get('devices') or [])
+        self.wait('the device\'s handshake on the controller', seen, 90)
+        # revoked: the next bundle takes the peer off and the device reaches nothing
+        self.plan('device-revoke', name='alex-phone')
+        self.wait('the exit applying the revoke', lambda: self.applied('exit1'))
+        time.sleep(3)
+        got = self.device(conf, [['get', 'app.edge.internal', exit_addr]])
+        self.assertEqual(got[0][0], '000', 'a revoked device has no peer on the exit')
 
     def login(self, ip, steps):
         got = docker('run', '--rm', '--network', self.net, '--ip', f'{self.p}.{ip}', '--entrypoint', PY, EXIT, '-c', LOGIN,
