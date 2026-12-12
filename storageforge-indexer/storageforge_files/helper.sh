@@ -19,6 +19,7 @@ umask 077
 ROOTS=/etc/storageforge-files/roots
 MAX_LIST=10000
 MAX_READ=1099511627776
+OPEN_WAIT=10      # seconds an open may block (a FIFO swapped in after the regular-file check) before the helper ends itself
 
 die() { printf 'ERR %s\n%s\n' "$1" "$2"; exit 3; }
 
@@ -114,7 +115,13 @@ case "$op" in
     allowed "$P"
     no_symlinks "$P"
     [ -f "$P" ] || die notfile 'not a regular file'
+    # A path checked as a regular file can be swapped for a FIFO before it is opened, and opening a FIFO blocks until a writer comes.
+    # A watchdog ends this helper with SIGALRM if the open has not returned in OPEN_WAIT seconds. It is a subshell of its own, its
+    # output away from the session's pipe; killed once the open returns, it never signals anything else.
+    ( sleep "$OPEN_WAIT"; kill -ALRM $$ ) </dev/null >/dev/null 2>&1 &
+    watchdog=$!
     exec 3< "$P" || die denied 'the file cannot be opened'
+    kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
     [ "$(readlink /proc/self/fd/3)" = "$P" ] || die symlink 'the file moved while it was opened'
     [ -f /proc/self/fd/3 ] || die notfile 'not a regular file'
     size=$(stat -L -c %s /proc/self/fd/3) || die io 'the file cannot be read'

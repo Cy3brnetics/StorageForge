@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -88,6 +89,29 @@ class HelperBash(_Tree):
                      b'read ' + b64(os.fsencode(self.root / 'a.txt')).encode() + b' -1 5\n', b'list $(id) 10\n'):
             self.assertTrue(self.ask(line).startswith(b'ERR '), line)
 
+    def test_a_file_swapped_for_a_fifo_while_it_is_opened_does_not_hang_the_helper(self):
+        # the window between the regular-file check and the open, widened as the review's probe did
+        slow = self.tmp / 'slow-helper'
+        text = self.helper.read_text()
+        self.assertIn('exec 3< "$P"', text)
+        slow.write_text(text.replace('exec 3< "$P"', 'sleep 1; exec 3< "$P"', 1).replace('OPEN_WAIT=10', 'OPEN_WAIT=2'))
+        target = self.root / 'swapped'
+        target.write_text('x')
+        proc = subprocess.Popen(['bash', str(slow)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.stdin.write(transport.request('read', os.fsencode(target), 0, 10))
+        proc.stdin.close()
+        proc.stdin = None
+        time.sleep(0.4)
+        target.unlink()
+        os.mkfifo(target)
+        try:
+            out = proc.communicate(timeout=15)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            self.fail('the helper hung on a FIFO')
+        self.assertFalse(out.startswith(b'OK'), out)
+
     def test_it_passes_shellcheck(self):
         try:
             from shellcheck_py import shellcheck   # noqa: F401
@@ -113,6 +137,8 @@ done
 [ -f "$key" ] && [ -f "$key-cert.pub" ] || { echo 'no key or certificate' >&2; exit 255; }
 cp "$key-cert.pub" "$SFF_CERT"
 [ "${SFF_DOWN:-}" = 1 ] && { echo 'ssh: connect to host nas.lan port 22: Connection refused' >&2; exit 255; }
+[ "${SFF_HANG:-}" = before ] && exec sleep 30
+[ "${SFF_HANG:-}" = after ] && { printf 'OK read 1000000\n'; head -c 70000 /dev/zero; exec sleep 30; }
 exec bash "$SFF_HELPER"
 """
 
@@ -127,7 +153,7 @@ class ThroughSsh(_Tree):
         (bindir / 'ssh').chmod(0o755)
         self.env = {'PATH': f'{bindir}:{os.environ["PATH"]}', 'SFF_ARGS': str(self.tmp / 'args'), 'SFF_KNOWN': str(self.tmp / 'known'),
                     'SFF_CERT': str(self.tmp / 'cert'), 'SFF_HELPER': str(self.helper)}
-        self.saved = {k: os.environ.get(k) for k in [*self.env, 'SFF_DOWN']}
+        self.saved = {k: os.environ.get(k) for k in [*self.env, 'SFF_DOWN', 'SFF_HANG']}
         os.environ.update(self.env)
         self.addCleanup(self.restore)
         from storageforge_index import pqpolicy
@@ -166,6 +192,24 @@ class ThroughSsh(_Tree):
         with self.assertRaises(transport.TransportError) as caught:
             self.t.read('nas', os.fsencode(self.root / 'to-sub' / 'deeper' / 'hidden.txt'), 0, 5)
         self.assertEqual(caught.exception.kind, 'symlink')
+
+    def test_a_read_that_goes_silent_is_given_up_before_and_after_its_first_block(self):
+        from unittest import mock
+        with mock.patch.object(transport, 'READ_IDLE', 1.5):
+            os.environ['SFF_HANG'] = 'before'
+            t0 = time.monotonic()
+            with self.assertRaises(transport.TransportError) as caught:
+                self.t.read('nas', os.fsencode(self.root / 'a.txt'), 0, 5)
+            self.assertLess(time.monotonic() - t0, 10)
+            self.assertEqual(caught.exception.kind, 'unreachable')
+            os.environ['SFF_HANG'] = 'after'
+            t0 = time.monotonic()
+            size, chunks = self.t.read('nas', os.fsencode(self.root / 'a.txt'), 0, 1000000)
+            with self.assertRaises(transport.TransportError):
+                for _ in chunks:
+                    pass
+            self.assertLess(time.monotonic() - t0, 10)
+        os.environ.pop('SFF_HANG', None)
 
     def test_a_host_that_does_not_answer_or_is_not_known_is_unreachable(self):
         os.environ['SFF_DOWN'] = '1'
