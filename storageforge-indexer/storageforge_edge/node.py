@@ -27,6 +27,13 @@ files and says why in its next report.
 The controller is reached through a transport, a callable (path, payload) -> (status, answer), so tests need no network. The real
 one is HttpsTransport: TLS 1.3, hybrid groups first, and the controller's certificate pinned through a statement its hybrid key
 signs (tls.py), never trusted on its own.
+
+**Where the controller is.** Over the edge network, once the controller is on it (edgenet.py): a node that enrols with an sfe2
+token (tokens.py) brings up its bootstrap tunnel from the token first (join_with) and enrols at the controller's edge network
+address, so it never needs the controller's URL; its first bundle comes with the answer and it takes its own keys at once. A node
+enrolled at the URL before (sfe1) is moved by its next bundle: sfedge/controller.json names the controller's address there, the
+node calls it there from then on and keeps the URL as a fallback only until a request over the edge network has gone through, then
+drops it (NodeTransport). Nothing else of the URL is kept.
 """
 from __future__ import annotations
 
@@ -153,6 +160,42 @@ class HttpsTransport:
 
 def http_transport(base_url: str, timeout: float = 30, **kw) -> HttpsTransport:
     return HttpsTransport(base_url, timeout, **kw)
+
+
+class NodeTransport:
+    """A joined node's way to its controller: its controller_url (the edge network address once it has one), and while it moves
+    there from the URL it enrolled at, that URL as a fallback, used only when the controller cannot be reached over the edge
+    network. The first answer over the edge network drops the fallback for good (the node's state forgets it), and on_switched is
+    told, so the node's firewall can stop letting the URL through."""
+
+    def __init__(self, node: Node, factory=None):
+        self.node, self.factory = node, factory or self._https
+
+    def _https(self, url: str) -> HttpsTransport:
+        def repinned(sha256: str) -> None:
+            self.node.state['tls_sha256'] = sha256
+            self.node.save()
+        return HttpsTransport(url, pin=self.node.state.get('tls_sha256'), controller_public=self.node.state['controller_public'],
+                              on_repin=repinned)
+
+    def establish(self, controller_fp: str) -> str:
+        return self.factory(self.node.state['controller_url']).establish(controller_fp)
+
+    def __call__(self, path: str, payload: dict) -> tuple[int, dict]:
+        st = self.node.state
+        fallback = st.get('fallback_url')
+        try:
+            got = self.factory(st['controller_url'])(path, payload)
+        except (OSError, NodeError):
+            if not fallback:
+                raise
+            return self.factory(fallback)(path, payload)
+        if fallback:
+            st.pop('fallback_url', None)
+            self.node.save()
+            if self.node.on_switched:
+                self.node.on_switched()
+        return got
 
 
 # ── running a command ───────────────────────────────────────────────
@@ -307,7 +350,10 @@ def _save(path: Path, state: dict) -> None:
 
 
 class Node:
-    """A node that has joined: its state folder, read."""
+    """A node that has joined: its state folder, read. on_switched(): what the node does when it stops using the URL it enrolled at
+    (the exit and the site connector load their firewall again)."""
+
+    on_switched = None
 
     def __init__(self, path=None):
         self.path = state_dir(path)
@@ -324,13 +370,36 @@ class Node:
     def save(self) -> None:
         _save(self.state_file, self.state)
 
-    def transport(self) -> HttpsTransport:
-        """The controller over TLS, its certificate pinned as join learnt it; a new one the controller signs for is kept."""
-        def repinned(sha256: str) -> None:
-            self.state['tls_sha256'] = sha256
-            self.save()
-        return HttpsTransport(self.state['controller_url'], pin=self.state.get('tls_sha256'),
-                              controller_public=self.state['controller_public'], on_repin=repinned)
+    def transport(self, factory=None) -> NodeTransport:
+        """The controller over TLS, its certificate pinned as join learnt it; a new one the controller signs for is kept. At the edge
+        network address once the node has one, with the URL as a fallback until that works (NodeTransport)."""
+        return NodeTransport(self, factory)
+
+    def urls(self) -> list[str]:
+        """The controller's addresses this node may call now: its controller_url, and the fallback while it has one."""
+        return [u for u in (self.state.get('controller_url'), self.state.get('fallback_url')) if u]
+
+    def follow_controller(self) -> bool:
+        """After a bundle is applied: when it names the controller's edge network address (sfedge/controller.json) and that is not
+        where this node calls yet, it calls there from now on, and keeps the URL it called before as the fallback. True when it moved."""
+        if self.state.get('kind') == 'controller':
+            return False                          # the controller's own link reaches it beside it, never over itself
+        try:
+            text = (Path(self.state['root']) / 'current' / edgenet.CTL_FILE).read_text()
+        except OSError:
+            return False
+        where = edgenet.parse_controller(text)
+        if where is None:
+            return False
+        url = edgenet.controller_url(*where)
+        if self.state.get('controller_url') == url:
+            return False
+        old = self.state.get('controller_url')
+        if old and not self.state.get('fallback_url'):
+            self.state['fallback_url'] = old
+        self.state['controller_url'] = url
+        self.save()
+        return True
 
     def signed(self, purpose: str, now: int | None = None, **extra) -> dict:
         req = {'purpose': purpose, 'node': self.name, 'ts': int(now if now is not None else time.time()),
@@ -355,37 +424,62 @@ class Node:
         """A batch of logs and status (logship.py), signed as every request is. (status, the controller's answer)."""
         return transport('/api/v1/logs', self.signed('logs', now, logs=batch))
 
+    def take(self, bundle, run=run_command) -> dict | None:
+        """A bundle the controller gave (a pull's answer, or the enrolment's), verified and applied. None when it is the one in use
+        (or there is none); {..., 'again': True} when it is one that failed before, which is not tried again; else the report."""
+        last = self.state.get('last_applied', 0)
+        claimed = bundle.get('manifest', {}).get('serial') if isinstance(bundle, dict) and isinstance(bundle.get('manifest'), dict) else None
+        if bundle is None or claimed == last:
+            return None
+        failed = self.state.get('last_failed') or {}
+        if claimed is not None and failed.get('serial') == claimed:
+            return {**failed, 'ok': False, 'again': True}
+        try:
+            manifest = bundles.verify(bundle, self.state['controller_public'], self.name, last)
+        except bundles.BundleError as exc:
+            return {'serial': claimed if type(claimed) is int else 0, 'ok': False, 'reason': str(exc)}
+        rep = apply_bundle(self.state['root'], manifest, run, self.network(run))
+        if rep['ok']:
+            self.state['last_applied'], self.state['last_failed'] = rep['serial'], None
+        else:
+            self.state['last_failed'] = {'serial': rep['serial'], 'reason': rep['reason']}
+        self.save()
+        if rep['ok'] and self.follow_controller():
+            rep['reason'] += f'; the controller is called at {self.state["controller_url"]} from now on'
+        return rep
+
     def pull_once(self, transport, now: int | None = None, run=run_command) -> dict:
         """Fetches the newest bundle, verifies it, applies it and reports. The result: {serial, ok, reason, reported}."""
         last = self.state.get('last_applied', 0)
         status, answer = transport('/api/v1/bundle', self.signed('bundle', now))
         if status != 200:
             return {'serial': last, 'ok': False, 'reason': f'the controller answered {status}: {answer.get("error", "")}', 'reported': False}
-        bundle = answer.get('bundle')
-        claimed = bundle.get('manifest', {}).get('serial') if isinstance(bundle, dict) and isinstance(bundle.get('manifest'), dict) else None
-        if bundle is None or claimed == last:
+        rep = self.take(answer.get('bundle'), run)
+        if rep is None:
+            owed = self.state.get('unreported')
+            if owed and self.report(transport, owed, now):
+                self.state.pop('unreported', None)
+                self.save()
             return {'serial': last, 'ok': True, 'reason': 'up to date', 'reported': False}
-        failed = self.state.get('last_failed') or {}
-        if claimed is not None and failed.get('serial') == claimed:
-            return {**failed, 'ok': False, 'reported': False}       # the same bundle failed before; it is not tried again
+        if rep.pop('again', False):
+            return {**rep, 'reported': False}       # the same bundle failed before; it is not tried again
         try:
-            manifest = bundles.verify(bundle, self.state['controller_public'], self.name, last)
-        except bundles.BundleError as exc:
-            rep = {'serial': claimed if type(claimed) is int else 0, 'ok': False, 'reason': str(exc)}
+            told = self.report(transport, rep, now)
+        except (OSError, NodeError, ValueError):
+            told = False          # a bundle that changed the edge network can drop the call that tells of it: told at the next pull
+        if told:
+            self.state.pop('unreported', None)
         else:
-            rep = apply_bundle(self.state['root'], manifest, run, self.network(run))
-            if rep['ok']:
-                self.state['last_applied'], self.state['last_failed'] = rep['serial'], None
-            else:
-                self.state['last_failed'] = {'serial': rep['serial'], 'reason': rep['reason']}
-            self.save()
-        return {**rep, 'reported': self.report(transport, rep, now)}
+            self.state['unreported'] = rep
+        self.save()
+        return {**rep, 'reported': told}
 
 
-def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: str = '') -> Node:
+def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: str = '', run=run_command) -> Node:
     """Enrols this node with the token. Its keys are made here; the controller's key is pinned only when its fingerprint is the
-    one in the token."""
+    one in the token. The first bundle, when the answer has one, is taken at once (and reported when the controller can be told)."""
     secret, controller_fp = tokens.parse(token_text)
+    info = tokens.join_info(token_text)
     where = state_dir(path)
     where.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(where, 0o700)
@@ -405,12 +499,61 @@ def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: st
         if keys.fingerprint(answer.get('controller_public')) != controller_fp:
             raise keys.EdgeSignError('its key is not the one the token names')
         tokens.check_name(answer.get('node'), answer.get('kind'))
+        if info and (answer['node'], answer['kind']) != (info['n'], info['k']):
+            raise tokens.TokenError('it enrolled another node than the token names')
     except (keys.EdgeSignError, tokens.TokenError) as exc:
         raise NodeError(f'the controller that answered is not the one that made the token: {exc}') from None
     _save(where / 'node.json', {'name': answer['node'], 'kind': answer['kind'], 'controller_url': controller_url,
                                 'controller_public': answer['controller_public'], 'controller_fingerprint': controller_fp,
                                 'root': str(Path(root).absolute()), 'last_applied': 0, 'last_failed': None, 'tls_sha256': pin})
-    return Node(where)
+    node = Node(where)
+    if answer.get('bundle'):
+        rep = node.take(answer['bundle'], run)
+        if rep is not None:
+            rep.pop('again', None)
+            try:
+                told = node.report(transport, rep)
+            except (OSError, NodeError, ValueError):
+                told = False                   # over a tunnel that has just changed keys: told at the next pull
+            if not told:
+                node.state['unreported'] = rep
+                node.save()
+    return node
+
+
+def join_with(path, token_text: str, root=DEFAULT_ROOT, url: str = '', run=run_command, prepare=None, factory=http_transport,
+              tries: int = 60, wait: float = 5, sleep=time.sleep, out=sys.stderr) -> Node:
+    """Enrols with whatever token this node was given. sfe2: prepare(info) first (the node's firewall for the bootstrap tunnel), the
+    bootstrap tunnel up from the token, then join at the controller's edge network address, tried again for a while (the
+    controller calls this exit, or the site's exit picks up the new peer, within its next pull). sfe1: join at url."""
+    info = tokens.join_info(token_text)
+    if info is None:
+        if not url:
+            raise NodeError('this node has not joined yet, and its token does not say how to reach the controller over the edge '
+                            'network: set STORAGEFORGE_EDGE_URL to the edge controller, https://address:port')
+        return join(path, factory(url), token_text, root, url, run=run)
+    secret, _ = tokens.parse(token_text)
+    where = state_dir(path)
+    where.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(where, 0o700)
+    if prepare:
+        prepare(info)
+    private, _public, psk = tokens.boot_keys(secret)
+    try:
+        said = edgenet.boot_up(info, private, psk, where, run)
+    finally:
+        private = psk = None
+    print(f'edge node: {said}', file=out)
+    ctl_url = edgenet.controller_url(info['c']['a'], info['c']['p'])
+    for attempt in range(1, tries + 1):
+        try:
+            return join(path, factory(ctl_url), token_text, root, ctl_url, run=run)
+        except (OSError, NodeError) as exc:
+            if attempt == tries or 'refused the enrolment' in str(exc) or 'is not the one' in str(exc):
+                raise
+            print(f'edge node: the controller is not reached over the edge network yet ({exc}); again in {wait:g} s', file=out)
+            sleep(wait)
+    raise NodeError('the controller was not reached over the edge network')
 
 
 def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = None, sleep=time.sleep, out=sys.stderr, after=None) -> None:
@@ -439,7 +582,7 @@ def main(argv=None) -> int:
     p.add_argument('--state', help=f'its state folder (default $STORAGEFORGE_EDGE_NODE_STATE or {DEFAULT_STATE})')
     sub = p.add_subparsers(dest='cmd', required=True)
     j = sub.add_parser('join', help='enrol with an edge controller, once')
-    j.add_argument('url', help='the edge controller, https://address:port')
+    j.add_argument('url', help='the edge controller, https://address:port (- with a token that enrols over the edge network)')
     j.add_argument('token', nargs='?', default='-', help='the enrolment token; - or nothing reads it from standard input, out of the process list')
     j.add_argument('--root', default=os.environ.get('STORAGEFORGE_EDGE_NODE_ROOT') or DEFAULT_ROOT,
                    help=f'the folder bundles write in (default $STORAGEFORGE_EDGE_NODE_ROOT or {DEFAULT_ROOT})')
@@ -450,7 +593,7 @@ def main(argv=None) -> int:
     try:
         if args.cmd == 'join':
             token = sys.stdin.readline().strip() if args.token == '-' else args.token
-            node = join(args.state, http_transport(args.url), token, args.root, args.url)
+            node = join_with(args.state, token, args.root, '' if args.url == '-' else args.url)
             print(f'joined as {node.name} ({node.state["kind"]}); controller key {node.state["controller_fingerprint"][:16]}… pinned')
             return 0
         node = Node(args.state)

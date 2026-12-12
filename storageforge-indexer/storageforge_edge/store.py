@@ -298,6 +298,51 @@ MIGRATIONS: list[str] = [
         used_at INTEGER
     );
     """,
+    # 9: the controller on the edge network. The last time a node pulled at the controller's own address instead of over the edge
+    # network (the node-public-url alert), and over the edge network (after which its URL is closed to it). The tokens' bootstrap
+    # members live in the network's own setting.
+    # The controller's own link is a node of kind controller: both tables are made again with that kind allowed (SQLite cannot
+    # change a CHECK in place), every row and column kept.
+    """
+    CREATE TABLE edge_nodes_new (
+        name TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('exit', 'site', 'controller')),
+        host TEXT,
+        wg_public TEXT NOT NULL,
+        sign_public TEXT NOT NULL,              -- the node's hybrid public key, as JSON
+        enrolled_at INTEGER NOT NULL,
+        last_pull INTEGER,
+        bundle_serial INTEGER NOT NULL DEFAULT 0,   -- the newest bundle made for it
+        applied_serial INTEGER NOT NULL DEFAULT 0,  -- the newest it said it applied
+        state TEXT NOT NULL DEFAULT 'enrolled',
+        last_report TEXT,                        -- its last report, as JSON
+        seal_public TEXT,
+        ship_seq INTEGER NOT NULL DEFAULT 0,
+        last_ship INTEGER,
+        status_json TEXT,
+        url_pull_at INTEGER,                     -- its last pull at the controller's own address
+        tunnel_pull_at INTEGER                   -- its last pull over the edge network
+    );
+    INSERT INTO edge_nodes_new (name, kind, host, wg_public, sign_public, enrolled_at, last_pull, bundle_serial, applied_serial, state,
+                                last_report, seal_public, ship_seq, last_ship, status_json)
+        SELECT name, kind, host, wg_public, sign_public, enrolled_at, last_pull, bundle_serial, applied_serial, state, last_report,
+               seal_public, ship_seq, last_ship, status_json FROM edge_nodes;
+    DROP TABLE edge_nodes;
+    ALTER TABLE edge_nodes_new RENAME TO edge_nodes;
+    CREATE TABLE edge_tokens_new (
+        token_hash TEXT PRIMARY KEY,             -- SHA-256 of the secret, in hex; the secret itself is never kept
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('exit', 'site', 'controller')),
+        replace_node INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_at INTEGER
+    );
+    INSERT INTO edge_tokens_new SELECT token_hash, name, kind, replace_node, created_at, created_by, expires_at, used_at FROM edge_tokens;
+    DROP TABLE edge_tokens;
+    ALTER TABLE edge_tokens_new RENAME TO edge_tokens;
+    """,
 ]
 
 

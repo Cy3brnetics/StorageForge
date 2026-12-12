@@ -108,15 +108,20 @@ class Plan(Base):
     def test_the_answers_as_one_plan_in_the_order_the_deploy_needs(self):
         made = ed.plan_tasks(self.conn, self.answers())
         seq = [(t['type'], t['host']) for t in made['tasks']]
+        # the exits first, then the sites (a site enrols through an exit that has joined)
         self.assertEqual(seq, [('edge-controller', 'exit1'), ('edge-exit', 'exit1'),
-                               ('edge-enrol', 'edge:controller'), ('edge-enrol', 'edge:controller'),
-                               ('runtime-install', 'exit2'), ('edge-exit', 'exit2'), ('runtime-install', 'nas'), ('edge-site', 'nas'),
+                               ('edge-enrol', 'edge:controller'), ('runtime-install', 'exit2'), ('edge-exit', 'exit2'),
+                               ('edge-enrol', 'edge:controller'), ('runtime-install', 'nas'), ('edge-site', 'nas'),
                                ('edge-configure', 'edge:controller')])
         ctl = made['tasks'][0]['params']
-        self.assertEqual((ctl['nodes'], ctl['url'], ctl['wg_port']), ('exit1:exit', 'https://edge.example.net:8470', str(self.port)))
+        self.assertEqual((ctl['nodes'], ctl['url'], ctl['wg_port']), (f'exit1:exit:{PUBLIC}', 'https://edge.example.net:8470', str(self.port)))
         enrol = {t['params']['node']: t['params'] for t in made['tasks'] if t['type'] == 'edge-enrol'}
         self.assertEqual(enrol['nas']['allow'], '192.168.1.10:443/tcp')
         self.assertEqual(enrol['exit2']['target'], 'exit2')
+        self.assertTrue(enrol['exit2']['endpoint'], 'the controller calls the exit at its public address to enrol it')
+        self.assertEqual(enrol['nas'].get('endpoint', ''), '')
+        # no node is given the controller's URL: they enrol and pull over the edge network
+        self.assertEqual({t['params']['url'] for t in made['tasks'] if t['type'] in ('edge-exit', 'edge-site')}, {''})
         conf = made['tasks'][-1]['params']
         self.assertEqual((conf['resource'], conf['exit'], conf['standby'], conf['rule']), ('files', 'exit1', 'exit2', 'public'))
         self.assertIn(f'exit1={PUBLIC}', conf['endpoints'])
@@ -141,7 +146,7 @@ class Plan(Base):
         self.assertIn('t_edge_controller', text)
         self.assertIn('runs in the', text)          # the controller steps are named in the script, not run by it
 
-    def test_a_proxmox_exit_in_a_guest_gets_its_forwards_and_the_controllers_port_when_it_runs_there(self):
+    def test_a_proxmox_exit_in_a_guest_gets_its_forwards_but_never_the_controllers_port_when_it_runs_there(self):
         a = self.answers(controller={'host': 'guest1', 'domain': 'edge.example.net', 'port': 8470, 'bind': '0.0.0.0'},
                          exits=[{'host': 'guest1', 'via': {'pve': 'pve', 'iface': 'vmbr0'}}], sites=[{'host': 'nas', 'allow': ['192.168.1.10:443']}],
                          resource=None)
@@ -149,10 +154,14 @@ class Plan(Base):
         dnat = next(t for t in made['tasks'] if t['type'] == 'edge-dnat')
         self.assertEqual(dnat['host'], 'pve')
         p = dnat['params']
-        self.assertEqual((p['public'], p['exit'], p['wg_ports'], p['api_port'], p['rollback']), (PVE_PUBLIC, '10.10.10.20', str(self.port), '8470', '10'))
-        rules = composefiles.dnat_ruleset(p['iface'], p['exit'], p['wg_ports'], p['public'], p['api_port'])
-        self.assertIn('tcp dport 8470', rules)
-        self.assertNotRegex(rules, r'dport (22|8006)\b')
+        self.assertNotIn('api_port', p)
+        self.assertEqual((p['public'], p['exit'], p['wg_ports'], p['rollback']), (PVE_PUBLIC, '10.10.10.20', str(self.port), '10'))
+        rules = composefiles.dnat_ruleset(p['iface'], p['exit'], p['wg_ports'], p['public'])
+        self.assertNotRegex(rules, r'dport (22|8006|8470|8471)\b')
+        # the controller in the guest calls its own exit at the guest's address: the host's forwards match its public interface only
+        ctl = made['tasks'][0]['params'] if made['tasks'][0]['type'] == 'edge-controller' else made['tasks'][1]['params']
+        self.assertEqual(ctl['nodes'], f'guest1:exit:{PVE_PUBLIC}:10.10.10.20')
+        self.assertEqual([t['params'].get('node') for t in made['tasks'] if t['type'] == 'edge-enrol'], ['nas'])
         conf = made['tasks'][-1]['params']
         self.assertEqual(conf['endpoints'], f'guest1={PVE_PUBLIC}')
 
@@ -219,8 +228,17 @@ class Plan(Base):
 class ControllerCompose(unittest.TestCase):
     def test_the_step_writes_what_docker_compose_edge_yml_runs(self):
         ref = yaml.safe_load((ROOT / 'docker-compose.edge.yml').read_text())
-        mine = yaml.safe_load(composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1'))
+        mine = yaml.safe_load(composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1', '', 'r/site:1'))
         self.assertEqual(set(mine['services']), set(ref['services']))
+        self.assertEqual(set(mine['volumes']), {v.removeprefix('sf-edge-') for v in ref['volumes']})
+        for key in ('command', 'cap_add', 'group_add', 'user', 'depends_on'):
+            self.assertEqual(mine['services']['link'].get(key), ref['services']['link'].get(key), key)
+        self.assertEqual(mine['services']['link']['environment'], ref['services']['link']['environment'])
+        # the link publishes nothing, and nothing publishes the API to nodes: only the page's port, on the bind address
+        self.assertNotIn('ports', mine['services']['link'])
+        self.assertNotIn('ports', ref['services']['link'])
+        old = yaml.safe_load(composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1'))
+        self.assertNotIn('link', old['services'], 'without the link\'s image, no link: nodes use the URL as before')
         self.assertEqual(mine['services']['authelia']['image'], ref['services']['authelia']['image'])
         for name, svc in ref['services'].items():
             self.assertEqual(mine['services'][name]['deploy'], svc['deploy'], name)

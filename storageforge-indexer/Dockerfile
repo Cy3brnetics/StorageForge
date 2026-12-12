@@ -308,7 +308,8 @@ ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
 # ── edge: SF Edge's controller, storageforge-edge (docker-compose.edge.yml). It runs on its own, with or without the rest of the
 # stack: its own database, hybrid signing key and audit log in one volume, its certificates in another, the sign-in service's
 # configuration and users in a third. It serves the page and the API nodes pull their signed bundles from, over TLS (hybrid key
-# exchange first: Wolfi's OpenSSL is 3.5 or later), behind edgeproxy. The same Python and package as the runtime, age for backups
+# exchange first: Wolfi's OpenSSL is 3.5 or later), behind edgeproxy; the nodes reach it over the edge network, through its link
+# (the edgesite image, `link run`), which joins with a token written to /link, a volume only the two mount. The same Python and package as the runtime, age for backups
 # to post-quantum recipients, openssl for its TLS self-check, and nothing else: no ssh, no nmap, no enclave.
 FROM ${BASE_IMAGE} AS edge
 ARG VERSION=0.6.12
@@ -320,6 +321,7 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle age openssl \
  && echo 'sfedge:x:10003:10003::/var/lib/storageforge-edge:/sbin/nologin' >> /etc/passwd \
  && echo 'sfedge:!::0:::::' >> /etc/shadow \
  && install -d -o 10003 -g 10003 -m 0700 /var/lib/storageforge-edge /tls /authelia \
+ && install -d -o 10003 -g 10003 -m 0750 /link \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
@@ -392,7 +394,8 @@ RUN cd /src \
  && strip objs/nginx \
  && install -D -m 0755 objs/nginx /out-stream/usr/bin/nginx
 
-# ── edgesite: the site connector, storageforge-edge-site (docker/edge-site/compose.yml). It runs on a site's network, as root with
+# ── edgesite: the site connector, storageforge-edge-site (docker/edge-site/compose.yml), and the edge controller's link to the edge
+# network (`link run`, docker-compose.edge.yml). It runs on a site's network, as root with
 # NET_ADMIN (its WireGuard interface and its own nftables table, in its own network namespace) and SETUID and SETGID (nginx's
 # workers run as nobody), and no other capability. Its keys stay in its state volume; the bundles it applies in its root volume.
 # The firewall it makes from each bundle's targets.conf drops and logs everything but the exits, its targets, the controller and DNS.

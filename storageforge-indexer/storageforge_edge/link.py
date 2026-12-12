@@ -1,0 +1,335 @@
+"""The edge controller's own link to the edge network (storageforge-edge-site link): a node of kind controller, named controller, that
+runs beside the controller (the compose file's link service, in the site connector's image) so that the controller is a member of
+the edge network like any node. It is what makes the nodes' calls go over the edge network only (the SF Edge design, "Management over
+the edge network"):
+
+    - it calls out to every exit (at the exit's public address, or the address the controller's host reaches it at), with a
+      keepalive, so it works from behind NAT and needs nothing published at home; the exits never call it
+    - it listens on the controller's edge network address, at the API port (8470), and passes each connection on, as bytes, to the
+      controller's nodes' listener beside it (STORAGEFORGE_EDGE_LINK_UPSTREAM, default edge:8471): TLS stays end to end, with the
+      certificate the nodes pin
+    - sites with no way to it but an exit reach it through that exit, which forwards only their calls to the API (edgenet.relayed)
+
+It joins with a token the controller writes for it on a volume only the two share (bootstrap.link_token), at the controller's
+nodes' listener on the compose network (STORAGEFORGE_EDGE_URL), and pulls its bundles there: its net.json and controller.json. Its
+firewall (nftables table storageforge_edge_link, in its own network namespace) lets in only WireGuard from the exits it calls and,
+on the edge interface only, the API port at the controller's address; out, WireGuard to its exits, the controller beside it, and DNS.
+
+    run            what the container runs: locked down, join once (waiting for the token file), the set in use brought back,
+                   then pulls for ever (every 5 s by default: a new node's bootstrap peer is called within seconds)
+    check DIR      a bundle's check (CHECK): the firewall and nginx made from DIR are checked (nft -c, nginx -t)
+    reload         a bundle's reload (RELOAD): the firewall and nginx from the set in use
+    render [DIR]   prints them
+    status         the node, its handshakes with the exits and the firewall's counters
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import sys
+import time
+from pathlib import Path
+
+from . import drops, edgenet, keys, logship, node as edgenode
+
+TABLE = 'storageforge_edge_link'
+CHECK = ('storageforge-edge-site', 'link', 'check', '{staging}')
+RELOAD = ('storageforge-edge-site', 'link', 'reload')
+DEFAULT_UPSTREAM = 'edge:8471'
+DEFAULT_URL = 'https://edge:8471'
+DEFAULT_TOKEN_FILE = '/link/token'
+LOG_RATE = '6/minute'
+
+
+class LinkError(RuntimeError):
+    """The link cannot do what it was asked. The text says why, for a person."""
+
+
+def upstream() -> tuple[str, int]:
+    """(host, port) the link passes the API on to: the controller's nodes' listener beside it."""
+    text = os.environ.get('STORAGEFORGE_EDGE_LINK_UPSTREAM') or DEFAULT_UPSTREAM
+    host, _, port = text.rpartition(':')
+    host = host.strip('[]')
+    if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise LinkError(f'STORAGEFORGE_EDGE_LINK_UPSTREAM={text!r} is not host:port')
+    return host, int(port)
+
+
+def resolve(host: str) -> str:
+    """The upstream's address: nginx here has no resolver at run time (no map or set module), so the address is written in, and the
+    link reloads when the name moves (the controller's container started again)."""
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise LinkError(f'{host} does not resolve: {exc}') from None
+    return sorted({i[4][0] for i in infos}, key=lambda a: (':' in a, a))[0]
+
+
+def read_set(folder) -> dict:
+    """{node, iface, address, port, peers: [(name, address, port)], api: (address, port)} from a set's net.json and controller.json."""
+    folder = Path(folder)
+    try:
+        cfg = json.loads((folder / edgenet.NET_FILE).read_text())
+        ctl = edgenet.parse_controller((folder / edgenet.CTL_FILE).read_text())
+    except (OSError, ValueError) as exc:
+        raise LinkError(f'the set has no net.json or controller.json: {exc}') from None
+    try:
+        cfg = edgenet.parse_config(json.dumps(cfg), cfg.get('node') if isinstance(cfg, dict) else '')
+    except edgenet.NetError as exc:
+        raise LinkError(str(exc)) from None
+    if ctl is None:
+        raise LinkError('controller.json is not one the link takes')
+    if ctl[0] != cfg['address']:
+        raise LinkError(f'controller.json puts the controller at {ctl[0]}, and the link is {cfg["address"]}')
+    peers = []
+    for p in cfg['peers']:
+        if p['endpoint']:
+            addr, port = edgenet.parse_endpoint(p['endpoint'])
+            peers.append((p['name'], addr, port))
+    return {'node': cfg['node'], 'iface': cfg['iface'], 'address': cfg['address'], 'port': cfg['port'], 'peers': peers, 'api': ctl}
+
+
+def _fam(addr: str) -> str:
+    return 'ip6' if ':' in addr else 'ip'
+
+
+def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=()) -> str:
+    """The link's table: deny by default in, out and through. s None: before it has a set (only the controller beside it and DNS)."""
+    L = ['# written by the controller\'s link: deny by default, both ways', f'table inet {TABLE}', f'delete table inet {TABLE}',
+         f'table inet {TABLE} {{',
+         '\tcounter dropped_in { comment "in: nothing allowed it" }', '\tcounter dropped_out { comment "out: nothing allowed it" }',
+         '\tcounter dropped_forward { comment "through: the link never routes" }', *drops.set_lines(),
+         '\tchain input {', '\t\ttype filter hook input priority filter; policy drop;',
+         '\t\tiif "lo" accept', '\t\tct state invalid counter name "dropped_in" drop', '\t\tct state established,related accept']
+    if s:
+        for name, addr, port in sorted(s['peers']):
+            L.append(f'\t\t{_fam(addr)} saddr {addr} udp sport {port} udp dport {s["port"]} counter accept comment "WireGuard from exit {name}"')
+        a, p = s['api']
+        L.append(f'\t\tiifname "{s["iface"]}" {_fam(a)} daddr {a} tcp dport {p} counter accept '
+                 'comment "the nodes, over the edge network only: the controller\'s API"')
+    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-link drop in: " level warn', *drops.update_lines('in'),
+          '\t\tcounter name "dropped_in" drop', '\t}',
+          '\tchain output {', '\t\ttype filter hook output priority filter; policy drop;',
+          '\t\toif "lo" accept', '\t\tct state invalid counter name "dropped_out" drop', '\t\tct state established,related accept']
+    if s:
+        for name, addr, port in sorted(s['peers']):
+            L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {s["port"]} counter accept comment "WireGuard to exit {name}"')
+    ua, up_port = up
+    not_edge = f'oifname != "{s["iface"]}" ' if s else ''
+    L.append(f'\t\t{not_edge}{_fam(ua)} daddr {ua} tcp dport {int(up_port)} counter accept comment "the controller beside it"')
+    for addr in sorted(set(resolvers)):
+        for proto in ('udp', 'tcp'):
+            L.append(f'\t\t{not_edge}{_fam(addr)} daddr {addr} {proto} dport 53 counter accept comment "DNS"')
+    L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-link drop out: " level warn', *drops.update_lines('out'),
+          '\t\tcounter name "dropped_out" drop', '\t}',
+          '\tchain forward {', '\t\ttype filter hook forward priority filter; policy drop;',
+          f'\t\tlimit rate {LOG_RATE} log prefix "edge-link drop through: " level warn', '\t\tcounter name "dropped_forward" drop', '\t}', '}']
+    return '\n'.join(L) + '\n'
+
+
+def nginx_conf(s: dict | None, up: tuple[str, int], run_dir: str, user: str | None = None, listen: str | None = None) -> str:
+    """nginx (stream only): the API port at the controller's edge network address, passed on as bytes to the controller beside it.
+    listen: another address to listen on (the check's loopback)."""
+    L = ['# written by the controller\'s link']
+    if user:
+        L.append(f'user {user};')
+    L += ['worker_processes 1;', f'pid {run_dir}/nginx.pid;', 'error_log stderr warn;', 'events { worker_connections 1024; }', 'stream {',
+          '    log_format edge \'$remote_addr [$time_local] $protocol $status $bytes_sent $bytes_received $session_time "$upstream_addr"\';',
+          '    access_log /dev/stdout edge;']
+    if s:
+        a, p = s['api']
+        a = listen or a
+        me = f'[{a}]' if ':' in a else a
+        ua = f'[{up[0]}]' if ':' in up[0] else up[0]
+        L += ['    server {', f'        listen {me}:{p};', f'        proxy_pass {ua}:{up[1]};', '        proxy_connect_timeout 5s;',
+              '        proxy_timeout 10m;', '    }']
+    L.append('}')
+    return '\n'.join(L) + '\n'
+
+
+# ── in the container ────────────────────────────────────────────────
+def _site():
+    from . import site
+    return site
+
+
+def render(folder, up_addr: str | None = None, listen: str | None = None) -> tuple[dict | None, str, str]:
+    site = _site()
+    s = read_set(folder) if folder is not None else None
+    host, port = upstream()
+    up = (up_addr or resolve(host), port)
+    user = os.environ.get('STORAGEFORGE_EDGE_SITE_NGINX_USER') or None
+    return s, nft_ruleset(s, up, site.resolvers()), nginx_conf(s, up, str(site.run_dir()), user, listen)
+
+
+def check(folder) -> tuple[bool, str]:
+    site = _site()
+    try:
+        s, ruleset, _ = render(folder)
+        _, _, conf = render(folder, listen='127.0.0.1')
+    except (LinkError, edgenet.NetError) as exc:
+        return False, str(exc)
+    said = [f'link: {s["address"]} on {s["iface"]}, {len(s["peers"])} exit(s) called']
+    work = site.run_dir() / f'.check-{os.getpid()}'
+    work.mkdir(mode=0o700, exist_ok=True)
+    try:
+        (work / 'ruleset.nft').write_text(ruleset)
+        (work / 'nginx.conf').write_text(conf)
+        for tool, argv, what in (('nft', ['-c', '-f', str(work / 'ruleset.nft')], 'firewall: nft -c'),
+                                 ('nginx', ['-e', 'stderr', '-t', '-q', '-c', str(work / 'nginx.conf')], 'nginx: nginx -t')):
+            path = site._tool(tool)
+            if not path:
+                said.append(f'no {tool} here, not checked')
+                continue
+            code, out = site._call([path, *argv])
+            if code:
+                return False, f'{what} refused it:\n{out}'
+            said.append(f'{what} passed')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return True, '; '.join(said)
+
+
+_RENDERED = {'upstream': None}
+
+
+def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
+    site = _site()
+    if root is None:
+        root = Path(edgenode.Node(state).state['root'])
+    current = Path(root) / 'current'
+    try:
+        s, ruleset, conf = render(current if (current / edgenet.CTL_FILE).exists() else None)
+    except (LinkError, edgenet.NetError) as exc:
+        return False, str(exc)
+    ok, said = site.load_firewall(ruleset)
+    if not ok:
+        return False, said
+    _RENDERED['upstream'] = resolve(upstream()[0])
+    ok2, said2 = site.nginx_signal(conf)
+    return ok2, f'{said.replace(site.edgesites.TABLE, TABLE)}; {said2}'
+
+
+def wait_token(path: Path, every: float = 2, tries: int = 300, sleep=time.sleep, out=sys.stderr) -> str:
+    """The link's one-time token from the file the controller writes while the link has not joined."""
+    for i in range(tries):
+        try:
+            text = path.read_text().strip()
+            if text:
+                return text
+        except OSError:
+            pass
+        if i == 0:
+            print(f'edge link: waiting for the controller to write its token to {path}', file=out)
+        sleep(every)
+    raise LinkError(f'no token in {path}: is the controller running, with STORAGEFORGE_EDGE_LINK_TOKEN_FILE set?')
+
+
+def ship_status(state: Path) -> dict:
+    site = _site()
+    n = edgenode.Node(state)
+    try:
+        iface = json.loads((Path(n.state['root']) / 'current' / edgenet.NET_FILE).read_text()).get('iface')
+    except (OSError, ValueError):
+        iface = None
+    return {**drops.read(site._tool('nft'), TABLE), 'handshakes': site.handshakes(iface), 'applied': n.state.get('last_applied'),
+            'at': int(time.time())}
+
+
+def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
+    site = _site()
+    url = os.environ.get('STORAGEFORGE_EDGE_URL') or DEFAULT_URL
+    joined = (state / 'node.json').exists()
+    try:
+        _, ruleset, _ = render(None)
+    except LinkError as exc:
+        print(f'edge link: {exc}', file=out)
+        return 1
+    ok, said = site.load_firewall(ruleset)
+    print(f'edge link: locked down first: {said.replace(site.edgesites.TABLE, TABLE)}', file=out)
+    if not ok and not os.environ.get('STORAGEFORGE_EDGE_SITE_NO_FIREWALL'):
+        return 1
+    if not joined:
+        token = wait_token(Path(os.environ.get('STORAGEFORGE_EDGE_TOKEN_FILE') or DEFAULT_TOKEN_FILE), out=out)
+        n = edgenode.join(state, edgenode.http_transport(url), token, root, url)
+        if n.state['kind'] != 'controller':
+            raise LinkError(f'the token was for an {n.state["kind"]}, not the controller\'s link')
+        print(f'edge link: joined; the controller\'s key {n.state["controller_fingerprint"][:16]}… is pinned', file=out)
+    n = edgenode.Node(state)
+    proc = site.start_nginx(out)
+    import signal
+
+    def _stop(*_):
+        if proc and proc.poll() is None:
+            proc.send_signal(signal.SIGQUIT)
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, _stop)
+    back = n.restore()
+    if back is not None:
+        print(f'edge link: the set in use: {back[1]}', file=out)
+    if (Path(n.state['root']) / 'current').exists():
+        print(f'edge link: {reload(state, Path(n.state["root"]))[1]}', file=out)
+    transport = n.transport()
+    shipper = logship.Shipper(state, None, lambda: ship_status(state))
+
+    def after():
+        try:
+            moved = resolve(upstream()[0]) != _RENDERED['upstream']
+        except LinkError:
+            moved = False
+        if moved and (Path(n.state['root']) / 'current').exists():
+            print(f'edge link: the controller beside it moved: {reload(state, Path(n.state["root"]))[1]}', file=out)
+        got = shipper.once(n, transport)
+        if got is not None and not got['ok']:
+            print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)
+    edgenode.pull_loop(n, transport, every, out=out, after=after)
+    return 0
+
+
+def status(state: Path) -> dict:
+    n = edgenode.Node(state)
+    st = ship_status(state)
+    return {'node': n.name, 'kind': n.state['kind'], 'last_applied': n.state.get('last_applied'), 'last_failed': n.state.get('last_failed'),
+            'handshakes': st['handshakes'], 'counters': st.get('counters') or None}
+
+
+def main(argv, state: Path, root_default: str) -> int:
+    import argparse
+    p = argparse.ArgumentParser(prog='storageforge-edge-site link', description='The edge controller\'s own link to the edge network.')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run', help='lock down, join once, then pull for ever')
+    r.add_argument('--root', default=os.environ.get('STORAGEFORGE_EDGE_NODE_ROOT') or root_default)
+    r.add_argument('--every', type=float, default=float(os.environ.get('STORAGEFORGE_EDGE_PULL_EVERY') or 5))
+    sub.add_parser('check', help='check a staged set (a bundle\'s check)').add_argument('folder')
+    sub.add_parser('reload', help='the firewall and nginx from the set in use (a bundle\'s reload)')
+    sub.add_parser('render', help='print the firewall and nginx configuration of a set').add_argument('folder', nargs='?')
+    sub.add_parser('status', help='the node, its handshakes and the firewall\'s counters')
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == 'run':
+            return run(state, args.root, args.every)
+        if args.cmd == 'check':
+            ok, said = check(args.folder)
+            print(said)
+            return 0 if ok else 1
+        if args.cmd == 'reload':
+            ok, said = reload(state)
+            print(said)
+            return 0 if ok else 1
+        if args.cmd == 'render':
+            folder = args.folder or Path(edgenode.Node(state).state['root']) / 'current'
+            _, ruleset, conf = render(folder)
+            print(ruleset + '\n' + conf, end='')
+            return 0
+        print(json.dumps(status(state), indent=1, sort_keys=True))
+        return 0
+    except (LinkError, edgenode.NodeError, edgenet.NetError, keys.EdgeSignError, OSError) as exc:
+        print(f'edge link: {exc}', file=sys.stderr)
+        return 1

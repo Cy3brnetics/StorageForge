@@ -9,14 +9,21 @@
     storageforge-edge authelia codes            the one-time codes it wrote (registering a second factor needs one)
     storageforge-edge authelia config           its configuration, made again from the settings
     storageforge-edge brand set [--display-name N] [--logo F | --no-logo] [--favicon F | --no-favicon]
-    storageforge-edge token new --kind exit|site --name N     a one-time enrolment token, shown once, good for 24 hours
+    storageforge-edge token new --kind exit|site --name N [--endpoint A[:P]] [--controller-endpoint A[:P]] [--via EXIT]
+                                                              a one-time enrolment token, shown once, good for 24 hours. Once the
+                                                              controller is on the edge network it enrols over it (bootstrap.py):
+                                                              an exit's endpoint is where the controller calls it, a site's via is
+                                                              the enrolled exit it joins through
+    storageforge-edge link token --file F | wait [--seconds S] the controller's own link to the edge network (link.py): its token,
+                                                              written while it has not joined, and a wait until it has
     storageforge-edge nodes list                              the enrolled nodes and how their last bundle went
     storageforge-edge bundle new --node N --file DEST=SRC[:MODE] [--check CMD] [--reload CMD]   the next signed bundle for a node
     storageforge-edge audit verify                            checks the audit log's hash chain
     storageforge-edge net create [--range R] [--port P] [--avoid RANGE_OR_PORT]...   the edge network (else made at the first enrolment)
-    storageforge-edge net show [--json] | publish | endpoint EXIT ADDRESS[:PORT] | renew-psk [--node N]
+    storageforge-edge net show [--json] | publish | endpoint EXIT ADDRESS[:PORT] [--controller A[:P]|-] | renew-psk [--node N]
                                                               the edge network: its members and pairs, a bundle for every node whose
-                                                              part changed, where sites call an exit, new preshared keys
+                                                              part changed, where sites (and the controller) call an exit, new
+                                                              preshared keys
     storageforge-edge site add NAME [--host H] [--allow ADDRESS:PORT[/udp]]... | list [--json] | allow NAME TARGET... | retire NAME
     storageforge-edge site target add|remove RESOURCE SITE ADDRESS PORT   | exit RESOURCE EXIT [--standby EXIT]
                                                               sites, their allow lists and the targets each resource has on them,
@@ -28,7 +35,7 @@
     storageforge-edge admin token NAME | trust NAME --key-file F|- | list [--json] | remove NAME
                                                               main controllers that manage this one by signed requests (admin.py):
                                                               a one-time token to adopt it, shown once, or a public key a deploy pins
-    storageforge-edge node-token NAME --kind exit|site [--allow ADDRESS:PORT[/udp]]...
+    storageforge-edge node-token NAME --kind exit|site [--allow ADDRESS:PORT[/udp]]... [--endpoint ...] [--controller-endpoint ...]
                                                               for a deploy on this controller's own host: the one-time token of a
                                                               node that runs here too, on stdout only (nothing when it is enrolled);
                                                               a site is added first, with its allow list
@@ -38,8 +45,10 @@
                                                               nftables lines for a Proxmox VE host's forwards
     storageforge-edge backup --out FILE [--passphrase-file F | --recipient age1pq1...]
     storageforge-edge restore FILE [--passphrase-file F | --identity F] [--force]
-    storageforge-edge serve [--listen 127.0.0.1:8470] [--internal]   the page and the API, over TLS (--internal: with the certificate
-                                                              only the reverse proxy trusts, as in the compose file)
+    storageforge-edge serve [--listen 127.0.0.1:8470] [--internal] [--nodes-listen 0.0.0.0:8471]
+                                                              the page and the API, over TLS (--internal: with the certificate
+                                                              only the reverse proxy trusts, as in the compose file); the nodes'
+                                                              own listener, which the link forwards to from the edge network
     storageforge-edge healthcheck [--listen ...] [--internal]  whether serve answers, its certificate pinned (Docker's HEALTHCHECK)
 
 The data folder is --data, else $STORAGEFORGE_EDGE_DATA, else /var/lib/storageforge-edge. What the command line changes is
@@ -66,7 +75,7 @@ import sys
 import threading
 import time
 
-from . import access, admin, authelia, backup, brand, bundles, controller, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
+from . import access, admin, authelia, backup, bootstrap, brand, bundles, controller, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
@@ -231,10 +240,31 @@ def _brand(args, ctl: Controller) -> int:
 # ── tokens, nodes, bundles, audit ───────────────────────────────────
 def _token(args, ctl: Controller) -> int:
     with ctl.connect() as conn:
-        text = ctl.new_token(conn, args.name, args.kind, _actor(), replace=args.replace)
-    print(f'One-time token for {args.kind} {args.name}, good for {tokens.HOURS} hours. It is shown only now:', file=sys.stderr)
+        text = ctl.new_token(conn, args.name, args.kind, _actor(), replace=args.replace, endpoint=args.endpoint,
+                             ctl_endpoint=args.controller_endpoint, via=args.via)
+    how = ('It enrols over the edge network: the node needs no address of this controller.' if text.startswith(tokens.PREFIX2) else
+           'It enrols at this controller\'s URL (STORAGEFORGE_EDGE_URL on the node): this controller is not on the edge network yet.')
+    print(f'One-time token for {args.kind} {args.name}, good for {tokens.HOURS} hours. {how} It is shown only now:', file=sys.stderr)
     print(text)
     return 0
+
+
+def _link(args, ctl: Controller) -> int:
+    """The controller's own link to the edge network (link.py, the compose file's link service)."""
+    if args.sub == 'token':
+        print(bootstrap.link_token(ctl, args.file, int(time.time())))
+        return 0
+    end = time.time() + args.seconds
+    while True:
+        with ctl.connect() as conn:
+            c = edgenet.controller_of(edgenet.load(conn))
+        if c:
+            print(f'the controller is on the edge network at {c["address"]}')
+            return 0
+        if time.time() >= end:
+            print('the controller\'s link has not joined the edge network: docker compose logs link says why', file=sys.stderr)
+            return 1
+        time.sleep(2)
 
 
 def _admin(args, ctl: Controller) -> int:
@@ -282,11 +312,12 @@ def _node_token(args, ctl: Controller) -> int:
             return 0
         site = conn.execute('SELECT state FROM edge_sites WHERE name = ?', (args.name,)).fetchone()
         if args.kind == 'site' and not site:
-            done = plans.apply(ctl, conn, plans.make(ctl, conn, 'site-add', {'name': args.name, 'allowed': args.allow or []}, _actor(), ALL)['id'],
-                               _actor(), ALL, reconfirm='cli')
+            params = {'name': args.name, 'allowed': args.allow or [], **({'via': args.via} if args.via else {})}
+            done = plans.apply(ctl, conn, plans.make(ctl, conn, 'site-add', params, _actor(), ALL)['id'], _actor(), ALL, reconfirm='cli')
             text = done['shown_once'].get('token')
         else:
-            text = ctl.new_token(conn, args.name, args.kind, _actor())
+            text = ctl.new_token(conn, args.name, args.kind, _actor(), endpoint=args.endpoint, ctl_endpoint=args.controller_endpoint,
+                                 via=args.via)
     if text:
         sys.stdout.write(text + '\n')
     return 0
@@ -441,7 +472,10 @@ def _net(args, ctl: Controller) -> int:
             print(f'published: {", ".join(f"{n} bundle {s}" for n, s in sorted(made.items())) or "no bundle changed"}')
             return 0
         if args.sub == 'endpoint':
-            return _applied(plans.apply(ctl, conn, plans.make(ctl, conn, 'exit-endpoint', {'name': args.exit, 'endpoint': args.endpoint}, _actor(), ALL)['id'],
+            params = {'name': args.exit, 'endpoint': args.endpoint}
+            if args.controller is not None:
+                params['controller_endpoint'] = '' if args.controller == '-' else args.controller
+            return _applied(plans.apply(ctl, conn, plans.make(ctl, conn, 'exit-endpoint', params, _actor(), ALL)['id'],
                                         _actor(), ALL, reconfirm='cli'))
         if args.sub == 'renew-psk':
             plan = plans.make(ctl, conn, 'net-renew', {'node': args.node} if args.node else {}, _actor(), ALL)
@@ -454,7 +488,8 @@ def _net(args, ctl: Controller) -> int:
         print('there is no edge network yet: it is made when the first node enrols (or storageforge-edge net create)')
         return 0
     n = st['network']
-    print(f'{n["range"]}  interface {n["iface"]}  UDP port {n["port"]}')
+    print(f'{n["range"]}  interface {n["iface"]}  UDP port {n["port"]}  controller '
+          + (f'{n["controller"]}:{n["api_port"]}' if n.get('controller') else 'not on it yet (its link has not joined)'))
     for m in st['members']:
         print(f'  {m["name"]:<20} {m["kind"] or "?":<5} {m["address"]:<15} {m["endpoint"] or "-":<24} peers: {", ".join(m["peers"]) or "none"}'
               + ('' if m['seal_key'] else '  (no seal key: enrol it again)'))
@@ -621,6 +656,20 @@ def _serve(args, ctl: Controller) -> int:
     from .app import create_app
     host, port = _split(args.listen)
     server = tls.make_server(host, port, ctl.tls_dir, create_app(ctl), internal=args.internal)
+    if args.nodes_listen:
+        # the nodes' own listener: their routes only, on the certificate they pin (never the internal one), for the link to forward to
+        nhost, nport = _split(args.nodes_listen)
+        nodes_server = tls.make_server(nhost, nport, ctl.tls_dir, create_app(ctl, nodes_only=True), internal=False)
+        threading.Thread(target=nodes_server.serve_forever, daemon=True).start()
+        print(f'storageforge-edge: the nodes\' listener on https://{args.nodes_listen}', file=sys.stderr)
+    link_file = os.environ.get('STORAGEFORGE_EDGE_LINK_TOKEN_FILE')
+    if link_file:
+        # the controller's own link joins with a token written for it here (on a volume only the two share); refreshed every minute
+        try:
+            said = bootstrap.link_token(ctl, link_file, int(time.time()))
+            print(f'storageforge-edge: the link\'s token: {"its link has joined" if said == "enrolled" else said} ({link_file})', file=sys.stderr)
+        except (OSError, tokens.TokenError) as exc:
+            print(f'storageforge-edge: the link\'s token could not be written: {exc}', file=sys.stderr)
     print(f'storageforge-edge on https://{args.listen}{" (behind the proxy)" if args.internal else ""}, key {ctl.fingerprint[:16]}…, '
           f'certificate SHA-256 {tls.colons(ctl.tls_fingerprint)}', file=sys.stderr)
     check_at = args.check_address or os.environ.get('STORAGEFORGE_EDGE_CHECK_ADDRESS') or _url(args.listen).split('//')[1].rstrip('/')
@@ -651,6 +700,17 @@ def _serve(args, ctl: Controller) -> int:
                 monitor.tick(ctl)
             except Exception as exc:        # noqa: BLE001
                 print(f'monitor: {exc}', file=sys.stderr)
+            try:
+                now_ = int(time.time())
+                with ctl.connect() as conn:
+                    with store.tx(conn):
+                        gone = bootstrap.prune(ctl, conn, now_)
+                    if gone:
+                        ctl.publish(conn, 'system', quiet=True)
+                if link_file:
+                    bootstrap.link_token(ctl, link_file, now_)
+            except Exception as exc:        # noqa: BLE001
+                print(f'the edge network: {exc}', file=sys.stderr)
     if not args.no_upkeep:
         threading.Thread(target=upkeep, daemon=True).start()
     try:
@@ -684,6 +744,12 @@ def _healthcheck(args, ctl: Controller) -> int:
         conn.close()
     print('healthy' if ok else 'unhealthy: another controller answers')
     return 0 if ok else 1
+
+
+def _way_args(p) -> None:
+    p.add_argument('--endpoint', help='an exit: the public address[:port] this controller calls it at, to enrol over the edge network')
+    p.add_argument('--controller-endpoint', help='an exit on this controller\'s host or behind its NAT: the address[:port] it is called at instead')
+    p.add_argument('--via', help='a site: the enrolled exit it joins through (default: the first by name)')
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -744,9 +810,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     tok = sub.add_parser('token', help='enrolment tokens').add_subparsers(dest='sub', required=True)
     new = tok.add_parser('new', help='a one-time token for a node, shown once')
-    new.add_argument('--kind', required=True, choices=tokens.KINDS)
+    new.add_argument('--kind', required=True, choices=tokens.NODE_KINDS)
     new.add_argument('--name', required=True)
     new.add_argument('--replace', action='store_true', help='re-enrol a node that is enrolled already (its keys are pinned anew)')
+    _way_args(new)
+    lk = sub.add_parser('link', help='this controller\'s own link to the edge network (the compose file\'s link service)').add_subparsers(dest='sub', required=True)
+    lk.add_parser('token', help='write the link\'s one-time token to a file while it has not joined (the entrypoint does)').add_argument('--file', required=True)
+    lk.add_parser('wait', help='wait until the controller is on the edge network').add_argument('--seconds', type=float, default=120)
     adm = sub.add_parser('admin', help='main controllers that manage this one by signed requests').add_subparsers(dest='sub', required=True)
     adm.add_parser('token', help='a one-time token a main controller adopts this one with, shown once').add_argument('name')
     atr = adm.add_parser('trust', help='trust a main controller\'s public key (a deploy does this)')
@@ -756,8 +826,9 @@ def build_parser() -> argparse.ArgumentParser:
     adm.add_parser('remove', help='trust one no longer').add_argument('name')
     ntk = sub.add_parser('node-token', help='for a deploy on this host: the token of a node that runs here too, on stdout only')
     ntk.add_argument('name')
-    ntk.add_argument('--kind', required=True, choices=tokens.KINDS)
+    ntk.add_argument('--kind', required=True, choices=tokens.NODE_KINDS)
     ntk.add_argument('--allow', action='append', default=[], help='a site\'s allow list, when it is added now (repeat it)')
+    _way_args(ntk)
     sub.add_parser('ident', help='for a deploy: the key fingerprint, the certificate\'s SHA-256 and the edge network\'s port, on one line')
     kit = sub.add_parser('kit', help='the wizard without a main controller: compose files with tokens, and a Proxmox host\'s nftables lines')
     kit.add_argument('--answers', required=True, help='the answers, as JSON (docs/edge-standalone.md)')
@@ -788,6 +859,8 @@ def build_parser() -> argparse.ArgumentParser:
     nep = ne.add_parser('endpoint', help='the public address (and port) sites call an exit at')
     nep.add_argument('exit')
     nep.add_argument('endpoint', help='an IP address, or address:port ([v6]:port)')
+    nep.add_argument('--controller', help='where this controller calls the exit, when not there (an exit on its own host or behind the '
+                     'same NAT: its private address[:port]); - goes back to the public one')
     ne.add_parser('renew-psk', help='new preshared keys for every pair, or every pair of one node').add_argument('--node')
     si = sub.add_parser('site', help='sites, their targets, and the exit each resource is served from').add_subparsers(dest='sub', required=True)
     sa = si.add_parser('add', help='a site, and a one-time token for its connector, shown once')
@@ -841,6 +914,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help='serve the internal certificate, which only the reverse proxy trusts (default $STORAGEFORGE_EDGE_INTERNAL=1)')
     srv.add_argument('--check-address', help='host:port whose TLS is checked for the inventory (default $STORAGEFORGE_EDGE_CHECK_ADDRESS, '
                      'else --listen): the proxy\'s, behind one')
+    srv.add_argument('--nodes-listen', default=os.environ.get('STORAGEFORGE_EDGE_NODES_LISTEN') or '',
+                     help='address:port of the nodes\' own listener (their routes only, with the certificate they pin), which the '
+                     'controller\'s link forwards to from its edge network address (default $STORAGEFORGE_EDGE_NODES_LISTEN, else none)')
     srv.add_argument('--check-after', type=float, default=2.0, help=argparse.SUPPRESS)
     srv.add_argument('--no-upkeep', action='store_true', help=argparse.SUPPRESS)
     sub.add_parser('monitor', help='each resource\'s last 24 hours and each node\'s health').add_argument('--json', action='store_true')
@@ -864,7 +940,7 @@ def main(argv=None) -> int:
         if args.cmd == 'restore':
             return _restore(args)
         ctl = Controller(args.data)
-        return {'admin': _admin, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
+        return {'admin': _admin, 'link': _link, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
                 'plan': _plan_cmd, 'net': _net, 'site': _site, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,

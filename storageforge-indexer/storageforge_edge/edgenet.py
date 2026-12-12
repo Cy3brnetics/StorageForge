@@ -9,7 +9,22 @@ which the edge controller never opens.
 
     exits are hubs   each exit peers only with the sites of its own resources, and trusts each for that site's /32
     sites are spokes  each site peers only with the exits its resources use, and trusts each for that exit's /32; it dials out
+    the controller   is a member too (its link, a node of kind controller, beside it), with its own address, key and preshared
+                     keys. It dials out to every exit, with a keepalive, so a controller behind NAT needs nothing forwarded to it;
+                     an exit has no endpoint for it. It reaches a site through that site's relay exit (relay_of): the controller's
+                     peer for that exit is trusted for the sites it relays too, the site's peer for that exit for the controller's
+                     /32 too, and the exit forwards that one flow (a site to the controller's API) on its edge interface, nothing else
     interface        sfe-<8 hex>, its own UDP port, a range from sfnet.CANDIDATES taken from the end, never one it is told to avoid
+
+**The controller's API on the network.** Every node reaches the controller at its address here only (sfedge/controller.json in
+its bundle), on API_PORT: pulls, reports, logs, and the enrolment itself (tokens.py, sfe2). The page and the people's API stay on
+the controller's own address; nothing of the management is published on the internet in any layout.
+
+**Bootstrap members.** A token made while the controller is on the network puts its node on the network at once (pre_join), with
+a WireGuard key derived from the token (tokens.boot_keys) and its one bootstrap pair: the controller and a new exit, or a new site
+and the exit it joins through (via). That pair's preshared key is derived from the token too, and sealed to the other end only. At
+enrolment the member keeps its address and takes the key the node made itself, and the pair gets a fresh preshared key. A bootstrap
+member whose tokens are all used or out of date is taken off again (prune_boot).
 
 A node's WireGuard key is made on the node and pinned at enrolment (controller.enrol), so a member is active from the moment it joins.
 
@@ -42,10 +57,12 @@ from . import keys, seal, store
 KEY = 'sfedge'
 PSK_KEY = 'sfedge_psk'
 NET_FILE = 'sfedge/net.json'
+CTL_FILE = 'sfedge/controller.json'
 IFACE = re.compile(r'sfe-[0-9a-f]{8}')
 LABEL = 'the edge network'
-KINDS = ('exit', 'site')
+KINDS = ('exit', 'site', 'controller')
 KEEPALIVE = 25
+API_PORT = 8470                     # the controller's API on its edge network address
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 MAX_PEERS = 500
 
@@ -141,10 +158,18 @@ def enrol(conn, network: dict, name: str, kind: str, wg_public: str) -> dict:
     (the old one may still be written on a peer that has not pulled since); its old key stays refused, unless it is this same
     node's key coming back with a new enrolment, which the operator asked for."""
     if kind not in KINDS:
-        raise NetError('a member is an exit or a site')
+        raise NetError('a member is an exit, a site or the controller')
     m = sfnet.member(network, name)
     if m and m['state'] == 'active' and m['public_key'] == wg_public:
         m['kind'], m['hub'] = kind, kind == 'exit'
+        m.pop('boot', None)
+        return m
+    if m and m['state'] == 'active' and m.get('boot') and m.get('kind') == kind:
+        # its token put it here with a bootstrap key: it keeps its address and peers, and takes the key it made itself
+        if any(wg_public in (x['public_key'], x.get('next_public_key')) for x in network['members'] if x is not m):
+            raise NetError('another member has that key: a key pair belongs to one node')
+        m['public_key'] = wg_public
+        m.pop('boot', None)
         return m
     if m and m['state'] != 'revoked':
         sfnet.revoke(network, name)
@@ -152,8 +177,10 @@ def enrol(conn, network: dict, name: str, kind: str, wg_public: str) -> dict:
         if old['state'] == 'revoked' and old['host'].split(' (revoked')[0] == name and old['public_key'] == wg_public:
             old['public_key'] = None
     keep, keep_port = ((m or {}).get('endpoint'), (m or {}).get('endpoint_port')) if kind == 'exit' else (None, None)
+    kept = {k: (m or {}).get(k) for k in ('ctl_endpoint', 'ctl_endpoint_port', 'via') if (m or {}).get(k)}
     m = sfnet.join(network, name, keep, kind == 'exit')
     m['kind'], m['endpoint_port'] = kind, keep_port
+    m.update(kept)
     try:
         sfnet.set_key(network, name, wg_public)
     except sfnet.NetworkError as exc:
@@ -166,6 +193,108 @@ def remove(network: dict, name: str) -> dict | None:
     if m is None or m['state'] == 'revoked':
         return None
     return sfnet.revoke(network, name)
+
+
+def pre_join(network: dict, name: str, kind: str, boot_public: str, endpoint=None, ctl_endpoint=None, via: str | None = None) -> dict:
+    """The node of a token on the network before it enrols, with its bootstrap key (tokens.boot_keys): an exit with the endpoint the
+    controller calls it at, a site with the exit it joins through. Any earlier place of the same name (an unused token's, or the node
+    a replacing token re-enrols) is revoked first: its address is not given out again."""
+    if kind not in ('exit', 'site'):
+        raise NetError('only an exit or a site joins over the edge network')
+    ep = parse_endpoint(endpoint) if endpoint else None
+    cep = parse_endpoint(ctl_endpoint) if ctl_endpoint else None
+    m = sfnet.member(network, name)
+    if m and m['state'] != 'revoked':
+        sfnet.revoke(network, name)
+    m = sfnet.join(network, name, None, kind == 'exit')
+    m['kind'], m['endpoint_port'], m['boot'] = kind, None, True
+    try:
+        sfnet.set_key(network, name, boot_public)
+    except sfnet.NetworkError as exc:
+        raise NetError(str(exc)) from None
+    if ep:
+        m['endpoint'], m['endpoint_port'] = ep
+    if cep:
+        m['ctl_endpoint'], m['ctl_endpoint_port'] = cep
+    if via:
+        m['via'] = via
+    return m
+
+
+def prune_boot(conn, network: dict, now: int) -> list[str]:
+    """Bootstrap members with no token left to enrol with (used by another enrolment, out of date, or removed) are revoked."""
+    gone = []
+    for m in list(network['members']):
+        if m['state'] == 'active' and m.get('boot'):
+            alive = conn.execute('SELECT 1 FROM edge_tokens WHERE name = ? AND used_at IS NULL AND expires_at > ?', (m['host'], now)).fetchone()
+            if not alive:
+                sfnet.revoke(network, m['host'])
+                gone.append(m['host'])
+    return gone
+
+
+def api_port(network: dict) -> int:
+    return int(network.get('api_port') or API_PORT)
+
+
+def _active(m: dict | None) -> bool:
+    return bool(m) and m['state'] == 'active' and bool(m.get('public_key'))
+
+
+def controller_of(network: dict | None) -> dict | None:
+    """The controller's own member (its link), once it has enrolled."""
+    if not network:
+        return None
+    return next((m for m in network['members'] if m.get('kind') == 'controller' and _active(m) and not m.get('boot')), None)
+
+
+def ctl_endpoint_of(network: dict, m: dict) -> str | None:
+    """Where the controller calls an exit: its own endpoint for the controller (beside it on one host, behind one NAT) or its public one."""
+    where = m.get('ctl_endpoint') or m.get('endpoint')
+    port = (m.get('ctl_endpoint_port') if m.get('ctl_endpoint') else m.get('endpoint_port')) or network['port']
+    return sfnet.format_endpoint(where, port) if where else None
+
+
+def relay_of(network: dict, links_: set, site: str) -> str | None:
+    """The exit a site reaches the controller through: the one it joined through while that one is on the network, else the first
+    of its exits by name. None when it has none yet."""
+    s = sfnet.member(network, site)
+    if not _active(s) or s.get('kind') != 'site':
+        return None
+    exits = {m['host'] for m in network['members'] if m.get('kind') == 'exit' and _active(m) and not m.get('boot')}
+    if s.get('via') in exits:
+        return s['via']
+    if s.get('boot'):
+        return None
+    linked = sorted(e for e, x in links_ if x == site and e in exits)
+    return linked[0] if linked else None
+
+
+def controller_text(network: dict | None) -> str | None:
+    """sfedge/controller.json: where every node reaches the controller once the network has it. None before the link has enrolled."""
+    c = controller_of(network)
+    if c is None:
+        return None
+    return json.dumps({'version': 1, 'address': c['address'], 'port': api_port(network)}, indent=1, sort_keys=True) + '\n'
+
+
+def parse_controller(text: str | None) -> tuple[str, int] | None:
+    """(address, port) of a controller.json, or None when it is not one this node takes."""
+    try:
+        cfg = json.loads(text or '')
+        if not isinstance(cfg, dict) or set(cfg) != {'version', 'address', 'port'} or cfg['version'] != 1 \
+                or type(cfg['port']) is not int or not 1 <= cfg['port'] <= 65535:
+            return None
+        ip = ipaddress.ip_address(cfg['address'])
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+        return None
+    return str(ip), cfg['port']
+
+
+def controller_url(address: str, port: int) -> str:
+    return f'https://{address}:{int(port)}' if ':' not in address else f'https://[{address}]:{int(port)}'
 
 
 def parse_endpoint(text) -> tuple[str, int | None]:
@@ -206,6 +335,20 @@ def set_endpoint(network: dict, name: str, endpoint) -> dict:
 
 
 # ── who peers with whom ──────────────────────────────────────────────
+def set_ctl_endpoint(network: dict, name: str, endpoint) -> dict:
+    """Where the controller calls this exit, when not at its public endpoint (an exit on the controller's own host, or behind the
+    same NAT, is reached at its private address). None puts it back to the public endpoint."""
+    m = sfnet.member(network, name)
+    if m is None or m['state'] != 'active' or m.get('kind') != 'exit':
+        raise NetError(f'{name} is not an exit on the edge network')
+    if endpoint:
+        m['ctl_endpoint'], m['ctl_endpoint_port'] = parse_endpoint(endpoint)
+    else:
+        m.pop('ctl_endpoint', None)
+        m.pop('ctl_endpoint_port', None)
+    return m
+
+
 def links(conn) -> set[tuple[str, str]]:
     """(exit, site) for every exit a resource uses (as its exit or its standby) and every site one of its targets is on, but a
     retired site's."""
@@ -214,27 +357,73 @@ def links(conn) -> set[tuple[str, str]]:
     return {(e, site) for exit_, standby, site in rows for e in (exit_, standby) if e and site not in retired}
 
 
-def desired_peers(network: dict, links_: set, name: str) -> list[dict]:
-    """This member's peers: [{'name', 'public_key', 'allowed', 'endpoint', 'keepalive'}]. Every peer is trusted for its own /32
-    and nothing more: an exit is never a route into a site, and two sites never meet."""
-    me = sfnet.member(network, name)
-    if me is None or me['state'] != 'active' or not me.get('public_key'):
-        return []
-    out = []
-    for m in network['members']:
-        if m is me or m['state'] != 'active' or not m.get('public_key'):
-            continue
-        if me.get('kind') == 'exit' and m.get('kind') == 'site' and (name, m['host']) in links_:
-            out.append({'name': m['host'], 'public_key': m['public_key'], 'allowed': [f'{m["address"]}/32'], 'endpoint': None, 'keepalive': None})
-        elif me.get('kind') == 'site' and m.get('kind') == 'exit' and (m['host'], name) in links_:
-            endpoint = sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network['port'])
-            out.append({'name': m['host'], 'public_key': m['public_key'], 'allowed': [f'{m["address"]}/32'], 'endpoint': endpoint,
-                        'keepalive': KEEPALIVE})
+def edges(network: dict, links_: set) -> set[tuple[str, str]]:
+    """Every pair of members that peer, each once, (a, b) with a before b. Symmetric by construction, so the two ends of a pair
+    always agree. A bootstrap member has its one bootstrap pair and nothing else."""
+    act = {m['host']: m for m in network['members'] if _active(m)}
+    out = set()
+    for e, s in links_:
+        me, ms = act.get(e), act.get(s)
+        if me and ms and me.get('kind') == 'exit' and ms.get('kind') == 'site' and not me.get('boot') and not ms.get('boot'):
+            out.add(tuple(sorted((e, s))))
+    for name, m in act.items():
+        if m.get('kind') == 'site':
+            r = relay_of(network, links_, name)
+            if r:
+                out.add(tuple(sorted((r, name))))
+    c = controller_of(network)
+    if c:
+        for name, m in act.items():
+            if m.get('kind') == 'exit' and ctl_endpoint_of(network, m):
+                out.add(tuple(sorted((c['host'], name))))
     return out
 
 
+def desired_peers(network: dict, links_: set, name: str) -> list[dict]:
+    """This member's peers: [{'name', 'public_key', 'allowed', 'endpoint', 'keepalive'}]. Every peer is trusted for its own /32,
+    and only these for more: the controller's peer for an exit for the sites that exit relays, a site's peer for its relay exit for
+    the controller. An exit is never a route into a site but for the controller's API, and two sites never meet. Only the controller
+    (towards exits) and sites (towards exits) have endpoints and keepalives: they dial out, an exit never does."""
+    me = sfnet.member(network, name)
+    if not _active(me):
+        return []
+    ctl = controller_of(network)
+    relays: dict[str, list[str]] = {}
+    if ctl:
+        for m in network['members']:
+            if m.get('kind') == 'site' and _active(m):
+                r = relay_of(network, links_, m['host'])
+                if r:
+                    relays.setdefault(r, []).append(m['address'])
+    out = []
+    for a, b in sorted(edges(network, links_)):
+        if name not in (a, b):
+            continue
+        m = sfnet.member(network, b if a == name else a)
+        mine, theirs = me.get('kind'), m.get('kind')
+        allowed, endpoint, keepalive = [f'{m["address"]}/32'], None, None
+        if mine == 'controller' and theirs == 'exit':
+            allowed += sorted(f'{x}/32' for x in relays.get(m['host'], []))
+            endpoint, keepalive = ctl_endpoint_of(network, m), KEEPALIVE
+        elif mine == 'site' and theirs == 'exit':
+            endpoint = sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network['port'])
+            keepalive = KEEPALIVE
+            if ctl and relay_of(network, links_, name) == m['host']:
+                allowed.append(f'{ctl["address"]}/32')
+        out.append({'name': m['host'], 'public_key': m['public_key'], 'allowed': allowed, 'endpoint': endpoint, 'keepalive': keepalive})
+    return out
+
+
+def relayed(network: dict, links_: set, exit_: str) -> list[str]:
+    """The addresses of the sites this exit relays to the controller's API."""
+    if not controller_of(network):
+        return []
+    return sorted(m['address'] for m in network['members']
+                  if m.get('kind') == 'site' and _active(m) and relay_of(network, links_, m['host']) == exit_)
+
+
 def pairs(network: dict, links_: set) -> set[str]:
-    return {sfnet.pair_key(m['host'], p['name']) for m in network['members'] for p in desired_peers(network, links_, m['host'])}
+    return {sfnet.pair_key(a, b) for a, b in edges(network, links_)}
 
 
 # ── preshared keys ───────────────────────────────────────────────────
@@ -286,6 +475,13 @@ def ensure_psk(conn, network: dict, links_: set, now: int | None = None) -> tupl
     made, missing = [], {}
     for p in sorted(want):
         ends = p.split('\n')
+        boot = [n for n in ends if (sfnet.member(network, n) or {}).get('boot')]
+        if boot:
+            # a bootstrap pair keeps the key its token made (sealed to the other end when the token was made) until it enrols
+            if (st['pairs'].get(p) or {}).get('boot') != boot[0]:
+                missing[p] = f'{boot[0]} has not enrolled yet, and this is not its bootstrap pair'
+                st['pairs'].pop(p, None)
+            continue
         lacking = [n for n in ends if n not in pubs]
         if lacking:
             missing[p] = f'{" and ".join(lacking)} was enrolled without a seal key: enrol it again to give this pair a preshared key'
@@ -293,7 +489,7 @@ def ensure_psk(conn, network: dict, links_: set, now: int | None = None) -> tupl
             continue
         fps = {n: seal.fingerprint(pubs[n]) for n in ends}
         rec = st['pairs'].get(p)
-        if rec and p not in st['renew'] and rec.get('seal') == fps:
+        if rec and p not in st['renew'] and rec.get('seal') == fps and not rec.get('boot'):
             continue
         gen = int((rec or {}).get('gen') or 0) + 1
         psk = bytearray(base64.b64encode(secrets.token_bytes(32)))
@@ -309,6 +505,22 @@ def ensure_psk(conn, network: dict, links_: set, now: int | None = None) -> tupl
 
 
 # ── a node's configuration ───────────────────────────────────────────
+def boot_psk(conn, network: dict, name: str, other: str, psk: str, now: int) -> int:
+    """The bootstrap pair of name (a token's node) and other: its preshared key, derived from the token, sealed to other alone,
+    inside the caller's transaction. Returns its generation."""
+    pubs = seal_keys(conn)
+    if other not in pubs:
+        raise NetError(f'{other} was enrolled without a seal key: enrol it again before it can take a new node')
+    st = psk_state(conn)
+    pair = sfnet.pair_key(name, other)
+    gen = int((st['pairs'].get(pair) or {}).get('gen') or 0) + 1
+    st['pairs'][pair] = {'gen': gen, 'made_at': int(now), 'boot': name, 'seal': {other: seal.fingerprint(pubs[other])},
+                         'sealed': {other: seal.seal(pubs[other], psk.encode('ascii'), psk_context(pair, gen, other))}}
+    st['renew'] = [p for p in st['renew'] if p != pair]
+    _psk_save(conn, st)
+    return gen
+
+
 def node_config(network: dict, links_: set, psks: dict, name: str) -> dict | None:
     """What sfedge/net.json holds for this node, or None when it is not an active member. A peer whose pair has no key is left out."""
     me = sfnet.member(network, name)
@@ -344,16 +556,22 @@ def status(conn) -> dict:
         peers = desired_peers(network, lk, m['host'])
         members.append({'name': m['host'], 'kind': m.get('kind'), 'address': m['address'], 'public_key': m['public_key'], 'state': m['state'],
                         'endpoint': sfnet.format_endpoint(m.get('endpoint'), m.get('endpoint_port') or network['port']) if m.get('endpoint') else None,
+                        'controller_endpoint': ctl_endpoint_of(network, m) if m.get('kind') == 'exit' else None,
+                        'relay': relay_of(network, lk, m['host']) if m.get('kind') == 'site' else None, 'bootstrap': bool(m.get('boot')),
                         'peers': [p['name'] for p in peers], 'seal_key': m['host'] in pubs, 'node': nodes.get(m['host'])})
     out_pairs = []
     for p in sorted(pairs(network, lk)):
         rec = st['pairs'].get(p)
         ends = p.split('\n')
         why = None if rec else next((f'{n} has no seal key: enrol it again' for n in ends if n not in pubs), 'made at the next publish')
+        if rec and rec.get('boot'):
+            why = f'{rec["boot"]} has not enrolled yet: the bootstrap key its token made'
+
         out_pairs.append({'ends': ends, 'psk': bool(rec), 'gen': (rec or {}).get('gen'), 'made_at': (rec or {}).get('made_at'), 'why': why,
                           'renew': p in st['renew']})
-    return {'network': {'range': network['range'], 'port': network['port'], 'iface': network.get('iface')}, 'label': LABEL,
-            'members': members, 'pairs': out_pairs}
+    c = controller_of(network)
+    return {'network': {'range': network['range'], 'port': network['port'], 'iface': network.get('iface'), 'api_port': api_port(network),
+                        'controller': c['address'] if c else None}, 'label': LABEL, 'members': members, 'pairs': out_pairs}
 
 
 # ── on the node: bringing the interface up ───────────────────────────
@@ -438,19 +656,9 @@ def _down(iface: str, run, cwd: str) -> None:
         run(['ip', 'link', 'del', 'dev', iface], cwd, {})
 
 
-def _up(cfg: dict, state: Path, run) -> None:
-    cwd, iface = str(state), cfg['iface']
-    private = keys.read_private(state / 'wg.key', 128).decode('ascii', 'replace').strip()
-    if not _WGKEY.fullmatch(private):
-        raise NetError(f'{state / "wg.key"} does not hold a WireGuard private key')
-    try:
-        seal_key = seal.load(state / 'seal.key')
-    except FileNotFoundError:
-        raise NetError('this node has no seal key, so it cannot open its preshared keys: enrol it again') from None
-    try:
-        text = wg_conf(cfg, private, seal_key)
-    except seal.SealError as exc:
-        raise NetError(f'a preshared key did not open: {exc}') from None
+def _up_text(iface: str, address: str, prefix: int, text: str, state: Path, run) -> None:
+    """The interface made when it is not there, then set from a WireGuard configuration's text (written 0600, removed at once)."""
+    cwd = str(state)
     if run(['ip', 'link', 'show', 'dev', iface], cwd, {})[0] != 0:
         _must(run, ['ip', 'link', 'add', 'dev', iface, 'type', 'wireguard'], cwd, 'making the interface')
     folder = state / 'run'
@@ -463,8 +671,54 @@ def _up(cfg: dict, state: Path, run) -> None:
     finally:
         conf.unlink(missing_ok=True)
     _must(run, ['ip', 'address', 'flush', 'dev', iface], cwd, 'clearing its address')
-    _must(run, ['ip', 'address', 'add', f'{cfg["address"]}/{cfg["prefix"]}', 'dev', iface], cwd, 'giving it its address')
+    _must(run, ['ip', 'address', 'add', f'{address}/{prefix}', 'dev', iface], cwd, 'giving it its address')
     _must(run, ['ip', 'link', 'set', 'dev', iface, 'up'], cwd, 'bringing it up')
+
+
+def boot_peer(info: dict) -> dict:
+    """The one peer of a token's bootstrap tunnel (tokens.py, sfe2): the controller for an exit (it dials in: no endpoint here), the
+    exit it joins through for a site (dialled, and trusted for the controller's address too)."""
+    ctl = f'{info["c"]["a"]}/32'
+    if info['k'] == 'exit':
+        return {'public_key': info['c']['k'], 'allowed': [ctl], 'endpoint': None, 'keepalive': None}
+    x = info['x']
+    return {'public_key': x['k'], 'allowed': [f'{x["a"]}/32', ctl], 'endpoint': x['e'], 'keepalive': KEEPALIVE}
+
+
+def boot_conf(info: dict, private: str, psk: str) -> str:
+    p = boot_peer(info)
+    lines = ['[Interface]', f'PrivateKey = {private}', f'ListenPort = {int(info["l"])}', '', '[Peer]', f'PublicKey = {p["public_key"]}',
+             f'PresharedKey = {psk}', f'AllowedIPs = {", ".join(p["allowed"])}']
+    if p['endpoint']:
+        lines.append(f'Endpoint = {p["endpoint"]}')
+    if p['keepalive']:
+        lines.append(f'PersistentKeepalive = {p["keepalive"]}')
+    return '\n'.join(lines) + '\n'
+
+
+def boot_up(info: dict, private: str, psk: str, state, run) -> str:
+    """The bootstrap tunnel up, from a token's join information and the keys derived from its secret. Returns what it did."""
+    for k in (private, psk):
+        if not _WGKEY.fullmatch(k):
+            raise NetError('the token did not give a WireGuard key')
+    iface = ipaddress.ip_interface(info['a'])
+    _up_text(info['i'], str(iface.ip), iface.network.prefixlen, boot_conf(info, private, psk), Path(state), run)
+    return f'{info["i"]} is up as {info["a"]} for enrolment, with one peer: ' + ('the controller' if info['k'] == 'exit' else f'exit {info["x"]["n"]}')
+
+
+def _up(cfg: dict, state: Path, run) -> None:
+    private = keys.read_private(state / 'wg.key', 128).decode('ascii', 'replace').strip()
+    if not _WGKEY.fullmatch(private):
+        raise NetError(f'{state / "wg.key"} does not hold a WireGuard private key')
+    try:
+        seal_key = seal.load(state / 'seal.key')
+    except FileNotFoundError:
+        raise NetError('this node has no seal key, so it cannot open its preshared keys: enrol it again') from None
+    try:
+        text = wg_conf(cfg, private, seal_key)
+    except seal.SealError as exc:
+        raise NetError(f'a preshared key did not open: {exc}') from None
+    _up_text(cfg['iface'], cfg['address'], cfg['prefix'], text, state, run)
 
 
 def apply(want: str | None, had: str | None, state, node: str, run) -> tuple[bool, str]:

@@ -165,11 +165,7 @@ def _json(files: dict, name: str, default) -> dict:
         raise ExitError(f'exit/{name} is not JSON') from None
 
 
-def controller_addresses(state: Path) -> list[tuple[str, int]]:
-    try:
-        url = json.loads(keys.read_private(state / 'node.json', 1024 * 1024)).get('controller_url') or ''
-    except (OSError, ValueError, keys.EdgeSignError):
-        url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
+def _url_addresses(url: str) -> list[tuple[str, int]]:
     parts = urllib.parse.urlsplit(url)
     if not parts.hostname:
         return []
@@ -184,10 +180,31 @@ def controller_addresses(state: Path) -> list[tuple[str, int]]:
         return []
 
 
+def controller_urls(state: Path) -> list[str]:
+    """Where this exit calls its controller now: its controller_url, and the URL it enrolled at while it still falls back to it."""
+    try:
+        st = json.loads(keys.read_private(state / 'node.json', 1024 * 1024))
+        return [u for u in (st.get('controller_url'), st.get('fallback_url')) if u]
+    except (OSError, ValueError, keys.EdgeSignError):
+        url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
+        return [url] if url else []
+
+
+def controller_addresses(state: Path) -> list[tuple[str, int]]:
+    return sorted({a for url in controller_urls(state) for a in _url_addresses(url)})
+
+
 def firewall(files: dict, state: Path) -> str:
+    """The exit's table from firewall.json and where this exit calls its controller. With the controller on the edge network
+    (firewall.json's controller_net), its API is let out on the edge interface to that address, and when nothing else is used to reach
+    it any more (no URL, no fallback), its port is dropped on every other interface; the sites this exit relays reach it through."""
     cfg = _json(files, 'firewall.json', {})
     g = cfg.get('gate')
-    cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': controller_addresses(state)}
+    net = cfg.get('controller_net')
+    net = (str(net[0]), int(net[1])) if isinstance(net, list) and len(net) == 2 else None
+    other = [a for a in controller_addresses(state) if a != net]
+    cfg = {**cfg, 'gate': (g[0], g[1]) if g is not None else None, 'controller': ([net] if net else []) + other,
+           'controller_net': net, 'api_only': net[1] if net and not other else None}
     return cn.nft_ruleset(cfg)
 
 
@@ -672,8 +689,10 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     return ok2, '; '.join(x for x in (said0, said, said2) if x)
 
 
-def lockdown() -> tuple[bool, str]:
-    return load_firewall(cn.lockdown_ruleset())
+def lockdown(boot: dict | None = None) -> tuple[bool, str]:
+    """Replies only, before the first bundle; with a token's join information (sfe2), the edge network's port open for the controller
+    to call this exit, and the controller's API reached on the edge interface only."""
+    return load_firewall(cn.lockdown_ruleset(boot))
 
 
 # ── certificates ────────────────────────────────────────────────────
@@ -1159,6 +1178,15 @@ class Upkeep:
                 print(f'edge exit: {s}', file=self.out)
 
 
+def _boot_firewall(info: dict, out) -> None:
+    if info['k'] != 'exit':
+        raise ExitError(f'the token is for a {info["k"]}, not an exit')
+    ok, said = lockdown(info)
+    print(f'edge exit: for its enrolment over the edge network: {said}', file=out)
+    if not ok and not os.environ.get('STORAGEFORGE_EDGE_EXIT_NO_FIREWALL'):
+        raise ExitError(said)
+
+
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
     ok, said = lockdown()
@@ -1166,13 +1194,13 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     if not ok and not os.environ.get('STORAGEFORGE_EDGE_EXIT_NO_FIREWALL'):
         return 1
     if not (state / 'node.json').exists():
-        if not url:
-            raise ExitError('this exit has not joined yet: set STORAGEFORGE_EDGE_URL to the edge controller, https://address:port')
-        n = edgenode.join(state, edgenode.http_transport(url), _token(), root, url)
+        n = edgenode.join_with(state, _token(), root, url, prepare=lambda info: _boot_firewall(info, out), out=out)
         print(f'edge exit: joined as {n.name}; the controller\'s key {n.state["controller_fingerprint"][:16]}… is pinned', file=out)
         if n.state['kind'] != 'exit':
             raise ExitError(f'the token was for a {n.state["kind"]}, not an exit')
     n = edgenode.Node(state)
+    n.on_switched = lambda: print(f'edge exit: the controller is reached over the edge network only now; {reload(state, Path(n.state["root"]))[1]}',
+                                  file=out)
     print(f'edge exit: {reload(state, Path(n.state["root"]))[1]}', file=out)
     AuditSink()
     proc = start_nginx(out)
@@ -1268,7 +1296,8 @@ def sample_set(now: int | None = None) -> dict[str, str]:
     files['firewall.json'] = json.dumps({'iface': 'sfe-0123abcd', 'wg_port': 51820, 'gate': cn.gate([web, app, ssh], lists),
                                          'stream': [['tcp', 2222]], 'targets': [['10.99.0.2', 20000], ['10.99.0.3', 20000]],
                                          'clients': {'iface': 'sfc-0123abcd', 'address': client['address'], 'range': '172.29.160.0/20',
-                                                     'port': 51821, 'tcp': [2223], 'udp': []}})
+                                                     'port': 51821, 'tcp': [2223], 'udp': []},
+                                         'controller_net': ['10.99.0.1', 8470], 'relay': ['10.99.0.2', '10.99.0.3']})
     files['certs.json'] = json.dumps({'domains': [{'domain': d} for d in ('web.example.test', 'app.example.test', 'nothing.example.test',
                                                                             'signin.example.test')]
                                       + [{'domain': 'nas.edge.internal', 'role': 'private', 'private': True}]})

@@ -262,12 +262,17 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
     if clients:
         files[edgedevices.FILE] = edgedevices.config_text(clients['cfg'])
         files['http/_clients.conf'] = cn.clients_conf(client)
+    ctl = edgenet.controller_of(network)
     files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
                                          'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
                                          'targets': sorted([a, p] for a, p in target_ports),
                                          'banned': [b['address'] for b in bans(conn)],
                                          'never_ban': [b['address'] for b in bans(conn, NEVER_KEY)],
-                                         'clients': clients['firewall'] if clients else None}, sort_keys=True)
+                                         'clients': clients['firewall'] if clients else None,
+                                         # the controller on the edge network: the exit reaches its API there only, and forwards
+                                         # to it from the sites it relays (and nothing else)
+                                         'controller_net': [ctl['address'], edgenet.api_port(network)] if ctl else None,
+                                         'relay': edgenet.relayed(network, links_, name)}, sort_keys=True)
     files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,

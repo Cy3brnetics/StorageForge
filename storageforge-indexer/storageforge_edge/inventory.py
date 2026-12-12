@@ -218,6 +218,7 @@ ACCOUNTED = {
     'storageforge_edge/keys.py': {'ed25519': ('signing-key', 'node-keys'), 'x25519': 'wireguard-node-keys'},
     'storageforge_edge/seal.py': {'x25519': 'psk-delivery'},
     'storageforge_edge/edgenet.py': {'x25519': 'wireguard-node-keys'},
+    'storageforge_edge/tokens.py': {'x25519': 'wireguard-node-keys'},
     'storageforge_edge/bundles.py': {'ed25519': 'signing-key'},
     'storageforge_edge/tls.py': {'x25519': 'tls-api', 'nist-curve': ('tls-api', 'tls-certificate'), 'ecdsa': 'tls-certificate',
                                  'ed25519': 'signing-key', 'rsa': 'tls-certificate'},

@@ -12,6 +12,7 @@ the edge network up, and forwards to the targets of the resources it serves, and
                    told to reload
     render [FILE]  prints the firewall and nginx configuration a targets.conf makes
     status         the node, and the firewall's counters
+    link ...       the edge controller's own link to the edge network, from the same image (link.py)
 
 The firewall is made from targets.conf and nothing else (edgesites.nft_ruleset): whatever nginx is told, the only ways in are
 WireGuard from the exits and, on the edge interface, each exit to the ports of its own targets; the only ways out are the targets,
@@ -107,18 +108,50 @@ def resolvers(path: str = '/etc/resolv.conf') -> list[str]:
     return out
 
 
-def _controller_url(state: Path) -> str:
+def _controller_urls(state: Path) -> list[str]:
+    """Where the connector calls its controller now: its controller_url, and the URL it enrolled at while it still falls back to it."""
     try:
-        return json.loads(keys.read_private(state / 'node.json', 1024 * 1024)).get('controller_url') or ''
+        st = json.loads(keys.read_private(state / 'node.json', 1024 * 1024))
+        return [u for u in (st.get('controller_url'), st.get('fallback_url')) if u]
     except (OSError, ValueError, keys.EdgeSignError):
-        return os.environ.get('STORAGEFORGE_EDGE_URL', '')
+        url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
+        return [url] if url else []
 
 
-def render(text: str, state: Path) -> tuple[dict, str, str]:
-    """(parsed, nft ruleset, nginx configuration) from a targets.conf's text."""
+def _controller_url(state: Path) -> str:
+    urls = _controller_urls(state)
+    return urls[0] if urls else ''
+
+
+def tunnel_of(folder: Path | None) -> tuple[str, int] | None:
+    """The controller's address and API port on the edge network, from a set's sfedge/controller.json."""
+    if folder is None:
+        return None
+    try:
+        return edgenet.parse_controller((Path(folder) / edgenet.CTL_FILE).read_text())
+    except OSError:
+        return None
+
+
+def net_of(folder: Path | None) -> dict | None:
+    if folder is None:
+        return None
+    try:
+        return edgesites.net_of((Path(folder) / edgenet.NET_FILE).read_text())
+    except OSError:
+        return None
+
+
+def render(text: str, state: Path, folder: Path | None = None) -> tuple[dict, str, str]:
+    """(parsed, nft ruleset, nginx configuration) from a targets.conf's text; folder: the set it is in (its net.json and
+    controller.json: the exits it dials, and the controller on the edge network)."""
     t = edgesites.parse_targets(text)
-    allowed = (controller_addresses(_controller_url(state)), resolvers())
-    ruleset = edgesites.lockdown_ruleset(*allowed) if t['off'] else edgesites.nft_ruleset(t, *allowed)
+    tunnel, net = tunnel_of(folder), net_of(folder)
+    urls = sorted({a for u in _controller_urls(state) for a in controller_addresses(u)} - ({tunnel} if tunnel else set()))
+    if t['off']:
+        ruleset = edgesites.lockdown_ruleset(urls, resolvers(), tunnel=tunnel, net=net)
+    else:
+        ruleset = edgesites.nft_ruleset(t, urls, resolvers(), tunnel, (net or {}).get('peers', ()))
     conf = nginx_conf(t)
     return t, ruleset, conf
 
@@ -136,7 +169,7 @@ def nginx_conf(t: dict | None) -> str:
 def check(folder, state: Path) -> tuple[bool, str]:
     folder = Path(folder)
     try:
-        t, ruleset, _ = render((folder / edgesites.TARGETS_FILE).read_text(), state)
+        t, ruleset, _ = render((folder / edgesites.TARGETS_FILE).read_text(), state, folder)
     except OSError as exc:
         return False, f'no {edgesites.TARGETS_FILE}: {exc}'
     except edgesites.SiteError as exc:
@@ -186,6 +219,15 @@ def load_firewall(ruleset: str) -> tuple[bool, str]:
     return (code == 0), (f'the firewall is loaded ({edgesites.TABLE})' if code == 0 else f'nft -f failed:\n{out}')
 
 
+def nginx_running() -> bool:
+    """A pid file can be left empty or stale (a check, a stop): only a process that answers is a running nginx."""
+    try:
+        os.kill(int((run_dir() / 'nginx.pid').read_text().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def nginx_signal(conf: str) -> tuple[bool, str]:
     """nginx told to read conf again; when it is not running (the run command starts it), the file waits for it."""
     path = run_dir() / 'nginx.conf'
@@ -193,7 +235,7 @@ def nginx_signal(conf: str) -> tuple[bool, str]:
     nginx = _tool('nginx')
     if not nginx:
         return False, 'there is no nginx here'
-    if not (run_dir() / 'nginx.pid').exists():
+    if not nginx_running():
         return True, 'nginx is not running yet: it reads this when it starts'
     code, out = _call([nginx, '-e', 'stderr', '-c', str(path), '-s', 'reload'])
     return (code == 0), ('nginx reloaded' if code == 0 else f'nginx -s reload failed:\n{out}')
@@ -204,7 +246,7 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     if root is None:
         root = Path(edgenode.Node(state).state['root'])
     try:
-        t, ruleset, conf = render((Path(root) / 'current' / edgesites.TARGETS_FILE).read_text(), state)
+        t, ruleset, conf = render((Path(root) / 'current' / edgesites.TARGETS_FILE).read_text(), state, Path(root) / 'current')
     except OSError as exc:
         return False, f'no {edgesites.TARGETS_FILE} in the set in use: {exc}'
     except edgesites.SiteError as exc:
@@ -216,8 +258,12 @@ def reload(state: Path, root: Path | None = None) -> tuple[bool, str]:
     return ok2, f'{said}; {said2}'
 
 
-def lockdown(url: str) -> tuple[bool, str]:
-    return load_firewall(edgesites.lockdown_ruleset(controller_addresses(url), resolvers()))
+def lockdown(url: str | list, boot: dict | None = None, folder: Path | None = None) -> tuple[bool, str]:
+    """Only the controller and DNS out, nothing in: at its URL(s), from boot (a token's join information) or, over the edge network,
+    as the set in folder has it."""
+    urls = [url] if isinstance(url, str) else list(url)
+    return load_firewall(edgesites.lockdown_ruleset(sorted({a for u in urls for a in controller_addresses(u)}), resolvers(), boot,
+                                                    tunnel_of(folder), net_of(folder)))
 
 
 # ── run ─────────────────────────────────────────────────────────────
@@ -242,21 +288,31 @@ def start_nginx(out=sys.stderr) -> subprocess.Popen | None:
     return subprocess.Popen([nginx, '-e', 'stderr', '-c', str(path), '-g', 'daemon off;'], stdin=subprocess.DEVNULL)
 
 
+def _boot_firewall(info: dict, out) -> None:
+    if info['k'] != 'site':
+        raise SiteError(f'the token is for an {info["k"]}, not a site')
+    ok, said = lockdown([], info)
+    print(f'edge site: for its enrolment over the edge network: {said}', file=out)
+    if not ok and not os.environ.get('STORAGEFORGE_EDGE_SITE_NO_FIREWALL'):
+        raise SiteError(said)
+
+
 def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
     url = os.environ.get('STORAGEFORGE_EDGE_URL', '')
     joined = (state / 'node.json').exists()
-    ok, said = lockdown(_controller_url(state) if joined else url)
+    folder = Path(json.loads(keys.read_private(state / 'node.json', 1024 * 1024))['root']) / 'current' if joined else None
+    ok, said = lockdown(_controller_urls(state) if joined else ([url] if url else []), folder=folder)
     print(f'edge site: locked down first: {said}', file=out)
     if not ok and not os.environ.get('STORAGEFORGE_EDGE_SITE_NO_FIREWALL'):
         return 1
     if not joined:
-        if not url:
-            raise SiteError('this connector has not joined yet: set STORAGEFORGE_EDGE_URL to the edge controller, https://address:port')
-        n = edgenode.join(state, edgenode.http_transport(url), _token(), root, url)
+        n = edgenode.join_with(state, _token(), root, url, prepare=lambda info: _boot_firewall(info, out), out=out)
         print(f'edge site: joined as {n.name}; the controller\'s key {n.state["controller_fingerprint"][:16]}… is pinned', file=out)
         if n.state['kind'] != 'site':
             raise SiteError(f'the token was for an {n.state["kind"]}, not a site')
     n = edgenode.Node(state)
+    n.on_switched = lambda: print(f'edge site: the controller is reached over the edge network only now; {reload(state, Path(n.state["root"]))[1]}',
+                                  file=out)
     proc = start_nginx(out)
 
     def _stop(*_):
@@ -316,6 +372,12 @@ def status(state: Path) -> dict:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if 'link' in argv[:3] and argv[:argv.index('link')] in ([], ['--state'] + argv[1:2]):
+        # the edge controller's own link runs from this image too (link.py)
+        from . import link
+        at = argv.index('link')
+        return link.main(argv[at + 1:], state_path(argv[1] if at == 2 else None), DEFAULT_ROOT)
     p = argparse.ArgumentParser(prog='storageforge-edge-site', description='The site connector.')
     p.add_argument('--state', help=f'its state folder (default $STORAGEFORGE_EDGE_NODE_STATE or {DEFAULT_STATE})')
     sub = p.add_subparsers(dest='cmd', required=True)

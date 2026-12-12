@@ -5,7 +5,10 @@ and per node, the alerts, and the notifier that sends them.
 
     cert-expiring   an exit's certificate for a domain ends within cert_days (14); one still self-signed after a day, too
     node-silent     an exit or a site has not pulled for silent_minutes (10)
-    tunnel-down     an exit and a site that should be peers have not had a WireGuard handshake for handshake_seconds (300) as
+    node-public-url a node fetched its configuration at the controller's URL, not over the edge network, while the controller is on
+                    it (in the last twice silent_minutes)
+    tunnel-down     an exit and a site that should be peers (or the controller's link and an exit) have not had a WireGuard
+                    handshake for handshake_seconds (300) as
                     either end last saw it
     waf-spike       a resource's WAF blocked at least waf_spike_min (50) requests in the last hour, and waf_spike_factor (5) times
                     its hourly average over the 24 hours before
@@ -374,7 +377,37 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                                   f'The connector on site {n["name"]} dropped {out_drops} packet(s) going out since its firewall was last '
                                   f'loaded, to: {where}. Something there tried to reach what it was never given.'))
     network = edgenet.load(conn)
+    ctl = edgenet.controller_of(network)
+    if ctl:
+        recent = now - 2 * th['silent_minutes'] * 60
+        for name, kind, at in conn.execute('SELECT name, kind, url_pull_at FROM edge_nodes WHERE url_pull_at > ? AND kind != ? '
+                                           'ORDER BY name', (recent, 'controller')).fetchall():
+            out.append(_alert('node-public-url', name, 'warn', f'{kind.capitalize()} {name} still calls the controller at its URL',
+                              f'{kind.capitalize()} {name} fetched its configuration at the controller\'s own address '
+                              f'({time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(at))}), not over the edge network at {ctl["address"]}. '
+                              'It moves there with its next bundle and keeps the URL only until a call over the edge network went '
+                              'through: check its tunnel (its exit\'s endpoint, the controller\'s link, the network page).'))
     if network:
+        if ctl:
+            lk = edgenet.links(conn)
+            for a, b in sorted(edgenet.edges(network, lk)):
+                if ctl['host'] not in (a, b):
+                    continue
+                exit_ = b if a == ctl['host'] else a
+                c, e = by_name.get(ctl['host']), by_name.get(exit_)
+                if not c or not e:
+                    continue
+                fresh = [x for x in (c, e) if x['status_at'] and now - x['status_at'] <= th['silent_minutes'] * 60]
+                if not fresh:
+                    continue
+                ages = [h['age'] for x, other in ((c, exit_), (e, ctl['host'])) for h in x['handshakes'] if h['peer'] == other and h['age'] is not None]
+                if not ages or min(ages) > th['handshake_seconds']:
+                    out.append(_alert('tunnel-down', f'{ctl["host"]}/{exit_}', 'crit', f'The controller\'s tunnel to {exit_} is down',
+                                      f'The controller\'s link and exit {exit_} have had no WireGuard handshake for over '
+                                      f'{th["handshake_seconds"]} seconds' + ('' if ages else ' (never, as far as their last reports say)')
+                                      + ': the exit, and the sites that reach the controller through it, cannot fetch configuration. '
+                                      'The controller calls the exit: check the exit\'s endpoint (or its controller endpoint) and its '
+                                      'WireGuard port.'))
         for exit_, site in sorted(edgenet.links(conn)):
             e, s = by_name.get(exit_), by_name.get(site)
             if not e or not s:
@@ -462,7 +495,8 @@ def _title_of(kind: str, subject: str) -> str:
             'tunnel-down': f'Tunnel {subject} is up', 'waf-spike': f'WAF blocks on {subject} are back to normal',
             'egress-drop': f'Site {subject}: no more refused traffic', 'rule-unmatched': f'Rule {subject} matched again or changed',
             'no-login-wide': f'Rule {subject} changed', 'device-unseen': f'Device {subject} was seen again or revoked',
-            'device-egress': f'Exit {subject}: its remote devices send only what they should again'}.get(kind, f'{kind} {subject}')
+            'device-egress': f'Exit {subject}: its remote devices send only what they should again',
+            'node-public-url': f'{subject} calls the controller over the edge network only'}.get(kind, f'{kind} {subject}')
 
 
 def listing(conn, limit: int = 200) -> list[dict]:

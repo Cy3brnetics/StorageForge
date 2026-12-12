@@ -34,10 +34,11 @@ Usage: install.sh [options]
   --no-start       clone and configure, but do not build or start
   --edge           install only SF Edge's controller (alias SFProxy), not the StorageForge stack; it runs the proxy branch
                    unless --branch or --ref says otherwise
-  --domain NAME    with --edge: the name browsers and nodes reach it by (default this machine's full name, when it has a dot);
+  --domain NAME    with --edge: the name browsers reach it by (default this machine's full name, when it has a dot);
                    the sign-in cookie is for it, so it has to be a name, not an address
-  --bind ADDR      with --edge: publish its page and API on this address (default 127.0.0.1, this machine only; use the
-                   LAN address or 0.0.0.0 for browsers and nodes elsewhere). --port sets its port (default 8470)
+  --bind ADDR      with --edge: publish its page on this address (default 127.0.0.1, this machine only; use the LAN
+                   address for a browser elsewhere). --port sets its port (default 8470). Its nodes never use it: they
+                   reach it over the edge network, which its link joins by calling out to each exit
   --auto-update    also install a systemd timer that installs each new signed release of this branch
                    (main, or the --branch you name), checked against the release key in the repository
   -h, --help       show this help
@@ -231,7 +232,7 @@ install_edge() {
     if [ -z "$domain" ]; then
         domain=$(hostname -f 2>/dev/null || true)
         case $domain in *.*) set_env STORAGEFORGE_EDGE_DOMAIN "$domain" ;;
-            *) die "give --domain NAME: the name browsers and nodes reach SF Edge by (the sign-in cookie is for it)" ;; esac
+            *) die "give --domain NAME: the name browsers reach SF Edge by (the sign-in cookie is for it)" ;; esac
     fi
     bind=${bind:-127.0.0.1}; port=${port:-8470}
     lan=$(hostname -I 2>/dev/null | awk '{print $1}')
@@ -287,7 +288,7 @@ install_edge() {
     fi
     reach=''
     [ "$addr" = 127.0.0.1 ] && reach="
-   It is published on this machine only. For browsers and nodes elsewhere, run this installer again with
+   Its page is published on this machine only. For a browser elsewhere, run this installer again with
    --edge --bind <this machine's LAN address>."
 
     cat <<EOF
