@@ -20,6 +20,7 @@ WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY docker/requirements.lock docker/requirements-postgres.lock docker/requirements-mcp.lock docker/requirements-postgres-mcp.lock ./docker/
 COPY storageforge_index ./storageforge_index
+COPY storageforge_edge ./storageforge_edge
 RUN lock="docker/requirements${EXTRAS:+-$EXTRAS}.lock" \
  && { [ -f "$lock" ] || { echo "no $lock: EXTRAS is empty, postgres, mcp or postgres-mcp" >&2; exit 1; }; } \
  && python3.14 -m venv /opt/venv \
@@ -304,6 +305,34 @@ RUN apk add --no-cache bash coreutils grep iproute2 wireguard-tools \
 COPY --from=build --chmod=0755 /out/storageforge-sfnet-link /usr/local/bin/storageforge-sfnet-link
 RUN ["/usr/bin/wg", "--version"]
 ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
+
+# ── edge: SF Edge's controller, storageforge-edge (docker-compose.edge.yml). It runs on its own, with or without the rest of the
+# stack: its own database, hybrid signing key and audit log in one volume, and the API nodes pull their signed bundles from.
+# The same Python and package as the runtime, and nothing else: no ssh, no nmap, no enclave.
+FROM ${BASE_IMAGE} AS edge
+ARG VERSION=0.6.12
+LABEL org.opencontainers.image.title="StorageForge SF Edge controller" \
+      org.opencontainers.image.description="SF Edge (alias SFProxy): the edge controller, its API and signed config bundles" \
+      org.opencontainers.image.version="${VERSION}"
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle \
+ && echo 'sfedge:x:10003:' >> /etc/group \
+ && echo 'sfedge:x:10003:10003::/var/lib/storageforge-edge:/sbin/nologin' >> /etc/passwd \
+ && echo 'sfedge:!::0:::::' >> /etc/shadow \
+ && install -d -o 10003 -g 10003 -m 0700 /var/lib/storageforge-edge \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --from=build /opt/venv /opt/venv
+COPY --chmod=0755 docker/edge/entrypoint.sh /usr/local/bin/storageforge-edge-entrypoint
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    STORAGEFORGE_EDGE_DATA=/var/lib/storageforge-edge
+RUN ["/opt/venv/bin/storageforge-edge", "--help"]
+USER 10003:10003
+VOLUME ["/var/lib/storageforge-edge"]
+EXPOSE 8470
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8470/api/v1/health', timeout=4)"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-edge-entrypoint"]
 
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime

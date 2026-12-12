@@ -19,6 +19,8 @@ test = ["hypothesis>=6.100", "shellcheck-py>=0.10"]    # the random tests (tests
 storageforge-index = "storageforge_index.cli:main"
 storageforge-askpass = "storageforge_index.askpass:main"
 storageforge-mcp = "storageforge_index.mcp_server:main"
+storageforge-edge = "storageforge_edge.cli:main"
+storageforge-edge-node = "storageforge_edge.node:main"
 
 [tool.ruff]
 line-length = 160
@@ -27,7 +29,7 @@ line-length = 160
 select = ["E9", "F63", "F7", "F82"]    # syntax errors and code that cannot work; style stays a matter of review
 
 [tool.setuptools.packages.find]
-include = ["storageforge_index*"]
+include = ["storageforge_index*", "storageforge_edge*"]
 
 [tool.setuptools.package-data]
 storageforge_index = ["migrations/*/*.sql", "static/*", "static/locales/*", "catalog/*"]

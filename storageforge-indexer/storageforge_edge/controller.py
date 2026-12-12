@@ -1,0 +1,242 @@
+"""The edge controller's data folder and what it does with it: enrol nodes, make bundles, hand them out, take reports.
+
+    <data>/            0700, $STORAGEFORGE_EDGE_DATA, /var/lib/storageforge-edge by default
+        edge.db        the database (store.py)
+        signing.key    the hybrid signing key (keys.py), 0600
+        audit.key      32 random bytes, 0600: the audit log's HMAC key
+
+Nothing here reads the main controller's database, vault or settings, so the edge controller keeps working with it gone.
+
+A node proves who it is on every request by signing it with the key it was pinned with at enrolment:
+
+    {"request": {"purpose": "bundle" | "report", "node": "<name>", "ts": <unix seconds>, "nonce": "<32 hex>",
+                 "controller": "<this controller's fingerprint>", ["report": {...}]},
+     "signature": <both halves over keys.canonical(request), namespace storageforge-edge-request>}
+
+A request is refused unless both halves verify against the pinned key, it names this controller, its time is within WINDOW of
+ours, and its nonce has not been seen from that node in that time.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+
+from . import audit, bundles, keys, store, tokens
+
+DEFAULT_DATA = '/var/lib/storageforge-edge'
+WINDOW = 300                       # seconds a signed request is good for, either side of now
+NONCE = re.compile(r'[0-9a-f]{32}')
+MAX_REASON = 2000
+
+
+class Refused(Exception):
+    """A request the API answers with status and a message for a person. Never holds a token or a key."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def data_dir(path=None) -> Path:
+    return Path(path or os.environ.get('STORAGEFORGE_EDGE_DATA') or DEFAULT_DATA)
+
+
+class Controller:
+    """An initialised data folder. Controller.init makes one, Controller(path) opens one."""
+
+    def __init__(self, path=None):
+        self.path = data_dir(path)
+        self.db_path = self.path / 'edge.db'
+        if not self.db_path.exists() or not (self.path / 'signing.key').exists():
+            raise FileNotFoundError(f'{self.path} is not an edge controller\'s data folder: run storageforge-edge init')
+        self.key = keys.load(self.path / 'signing.key')
+        self.audit_key = keys.read_private(self.path / 'audit.key', 64)
+        if len(self.audit_key) != 32:
+            raise ValueError(f'{self.path / "audit.key"} is not 32 bytes')
+        self.fingerprint = self.key.fingerprint
+        with self.connect() as conn:
+            if store.version(conn) != len(store.MIGRATIONS):
+                store.migrate(conn)
+
+    @classmethod
+    def init(cls, path=None, actor: str = 'cli') -> tuple[Controller, bool]:
+        """Makes what is missing of a data folder: the folder, the keys, the database. (controller, made) where made says whether
+        this was the first init. A key that is there is kept, never replaced."""
+        where = data_dir(path)
+        where.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(where, 0o700)
+        made = not (where / 'signing.key').exists()
+        if made:
+            keys.generate(where / 'signing.key')
+        if not (where / 'audit.key').exists():
+            keys.write_private(where / 'audit.key', os.urandom(32))
+        conn = store.connect(where / 'edge.db')
+        try:
+            os.chmod(where / 'edge.db', 0o600)
+            store.migrate(conn)
+        finally:
+            conn.close()
+        ctl = cls(where)
+        with ctl.connect() as conn:
+            store.set_setting(conn, 'controller_fingerprint', ctl.fingerprint)
+            if made:
+                store.set_setting(conn, 'created_at', str(int(time.time())))
+                ctl.audit(conn, actor, 'init', 'ok', detail={'fingerprint': ctl.fingerprint})
+        return ctl, made
+
+    def connect(self) -> _Conn:
+        return _Conn(store.connect(self.db_path))
+
+    def audit(self, conn, actor: str, action: str, outcome: str, subject: str | None = None, detail: dict | None = None) -> str:
+        return audit.append(conn, self.audit_key, actor, action, outcome, subject, detail)
+
+    def verify_audit(self, conn) -> tuple[bool, int, int | None]:
+        return audit.verify(conn, self.audit_key)
+
+    # ── tokens and enrolment ─────────────────────────────────────────
+    def new_token(self, conn, name: str, kind: str, actor: str, *, replace: bool = False, now: int | None = None) -> str:
+        now = int(now if now is not None else time.time())
+        with store.tx(conn):
+            text = tokens.make(conn, name, kind, self.fingerprint, actor, now, replace=replace)
+            self.audit(conn, actor, 'token-new', 'ok', name, {'kind': kind, 'replace': replace, 'expires_at': now + tokens.HOURS * 3600})
+        return text
+
+    def enrol(self, conn, body, now: int | None = None) -> dict:
+        """A node joins: its token is taken and its WireGuard and signing public keys are pinned. The node signs what it sends with
+        the key it asks to be pinned, so it is shown to hold it."""
+        now = int(now if now is not None else time.time())
+        if not isinstance(body, dict) or set(body) != {'token', 'wg_public', 'sign_public', 'proof'}:
+            raise Refused(400, 'an enrolment has exactly token, wg_public, sign_public and proof')
+        if not keys.wireguard_public_ok(body['wg_public']):
+            raise Refused(400, 'wg_public is not a WireGuard public key')
+        try:
+            node_fp = keys.fingerprint(body['sign_public'])
+            proof = {'purpose': 'enrol', 'wg_public': body['wg_public'], 'sign_public': body['sign_public'], 'controller': self.fingerprint}
+            keys.verify(body['sign_public'], keys.NS_ENROL, keys.canonical(proof), body['proof'])
+        except keys.EdgeSignError as exc:
+            raise Refused(400, f'the node\'s key: {exc}') from None
+        with store.tx(conn):
+            took = tokens.redeem(conn, body['token'], now)
+            if took is None:
+                why = tokens.why_not(conn, body['token'], now)
+                name = tokens.name_of(conn, body['token'])
+            else:
+                name, kind, replace = took
+                exists = conn.execute('SELECT 1 FROM edge_nodes WHERE name = ?', (name,)).fetchone()
+                if exists and not replace:
+                    why = 'enrolled already'
+                else:
+                    conn.execute('DELETE FROM edge_nodes WHERE name = ?', (name,))
+                    conn.execute('INSERT INTO edge_nodes (name, kind, wg_public, sign_public, enrolled_at, state) VALUES (?, ?, ?, ?, ?, ?)',
+                                 (name, kind, body['wg_public'], json.dumps(body['sign_public'], sort_keys=True), now, 'enrolled'))
+                    self.audit(conn, 'node:' + name, 'enrol', 'ok', name,
+                               {'kind': kind, 'replaced': bool(exists), 'node_key': node_fp, 'wg_public': body['wg_public']})
+                    return {'node': name, 'kind': kind, 'controller_public': self.key.public}
+        if why:      # a token that exists but was used or is out of date; an unknown one is not written down
+            with store.tx(conn):
+                self.audit(conn, 'anonymous', 'enrol', 'refused', name, {'why': why})
+        raise Refused(403, 'that token is unknown, used or out of date')
+
+    # ── signed requests from nodes ───────────────────────────────────
+    def check_request(self, conn, envelope, purpose: str, now: int | None = None) -> tuple[dict, dict]:
+        """(the request, the node's row) of a signed request from an enrolled node, or Refused."""
+        now = int(now if now is not None else time.time())
+        if not isinstance(envelope, dict) or set(envelope) != {'request', 'signature'} or not isinstance(envelope['request'], dict):
+            raise Refused(400, 'a signed request has exactly request and signature')
+        req = envelope['request']
+        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({'report'} if purpose == 'report' else set())
+        if set(req) != allowed or req['purpose'] != purpose:
+            raise Refused(400, f'a {purpose} request has exactly {", ".join(sorted(allowed))}')
+        if not isinstance(req['node'], str) or type(req['ts']) is not int or not isinstance(req['nonce'], str) \
+                or not NONCE.fullmatch(req['nonce']):
+            raise Refused(400, 'node is a name, ts whole seconds and nonce 32 hex digits')
+        row = conn.execute('SELECT name, kind, sign_public, bundle_serial, applied_serial FROM edge_nodes WHERE name = ?',
+                           (req['node'],)).fetchone()
+        if not row:
+            raise Refused(403, 'no such node is enrolled')
+        try:
+            keys.verify(json.loads(row[2]), keys.NS_REQUEST, keys.canonical(req), envelope['signature'])
+        except (keys.EdgeSignError, ValueError) as exc:
+            raise Refused(403, f'the request\'s signature: {exc}') from None
+        if req['controller'] != self.fingerprint:
+            raise Refused(403, 'the request is for another edge controller')
+        if abs(now - req['ts']) > WINDOW:
+            raise Refused(403, f'the request\'s time is more than {WINDOW} seconds from ours: check the node\'s clock')
+        with store.tx(conn):
+            conn.execute('DELETE FROM edge_nonces WHERE seen_at < ?', (now - 2 * WINDOW,))
+            try:
+                conn.execute('INSERT INTO edge_nonces (node, nonce, seen_at) VALUES (?, ?, ?)', (req['node'], req['nonce'], now))
+            except sqlite3.IntegrityError:
+                raise Refused(403, 'that request was seen before: a replay') from None
+        return req, {'name': row[0], 'kind': row[1], 'bundle_serial': row[3], 'applied_serial': row[4]}
+
+    def fetch_bundle(self, conn, envelope, now: int | None = None) -> dict | None:
+        """The newest bundle for the node that signed envelope, or None when none was made yet."""
+        now = int(now if now is not None else time.time())
+        req, node = self.check_request(conn, envelope, 'bundle', now)
+        with store.tx(conn):
+            conn.execute('UPDATE edge_nodes SET last_pull = ? WHERE name = ?', (now, node['name']))
+        row = conn.execute('SELECT manifest, signature FROM edge_bundles WHERE node = ? ORDER BY serial DESC LIMIT 1',
+                           (node['name'],)).fetchone()
+        return {'manifest': json.loads(row[0]), 'signature': json.loads(row[1])} if row else None
+
+    def take_report(self, conn, envelope, now: int | None = None) -> None:
+        now = int(now if now is not None else time.time())
+        req, node = self.check_request(conn, envelope, 'report', now)
+        rep = req['report']
+        if not isinstance(rep, dict) or set(rep) != {'serial', 'ok', 'reason'} or type(rep['serial']) is not int \
+                or type(rep['ok']) is not bool or not isinstance(rep['reason'], str):
+            raise Refused(400, 'a report has exactly serial (a whole number), ok (true or false) and reason (text)')
+        reason = ''.join(ch if ch.isprintable() or ch == '\n' else '?' for ch in rep['reason'])[:MAX_REASON]
+        state = 'ok' if rep['ok'] else 'failed'
+        with store.tx(conn):
+            if rep['ok']:
+                conn.execute('UPDATE edge_nodes SET applied_serial = max(applied_serial, ?) WHERE name = ?', (rep['serial'], node['name']))
+            conn.execute('UPDATE edge_nodes SET state = ?, last_report = ? WHERE name = ?',
+                         (state, json.dumps({'serial': rep['serial'], 'ok': rep['ok'], 'reason': reason, 'at': now}), node['name']))
+            self.audit(conn, 'node:' + node['name'], 'bundle-applied' if rep['ok'] else 'bundle-failed', state, node['name'],
+                       {'serial': rep['serial'], 'reason': reason[:300]})
+
+    # ── bundles ──────────────────────────────────────────────────────
+    def make_bundle(self, conn, node: str, files, check=None, reload=None, actor: str = 'cli', now: int | None = None) -> dict:
+        """The next bundle for node, from [(path, mode, content)], signed and stored. The audit has its serial, how many files and
+        the SHA-256 of the manifest, never the content."""
+        now = int(now if now is not None else time.time())
+        with store.tx(conn):
+            row = conn.execute('SELECT bundle_serial FROM edge_nodes WHERE name = ?', (node,)).fetchone()
+            if not row:
+                raise bundles.BundleError(f'{node} is not enrolled')
+            serial = row[0] + 1
+            m = bundles.manifest(node, serial, now, files, check, reload)
+            signed = bundles.sign(self.key, m)
+            body = keys.canonical(m)
+            conn.execute('INSERT INTO edge_bundles (node, serial, created_at, created_by, manifest, signature) VALUES (?, ?, ?, ?, ?, ?)',
+                         (node, serial, now, actor, body.decode('utf-8'), json.dumps(signed['signature'])))
+            conn.execute('UPDATE edge_nodes SET bundle_serial = ? WHERE name = ?', (serial, node))
+            self.audit(conn, actor, 'bundle-new', 'ok', node,
+                       {'serial': serial, 'files': len(m['files']), 'manifest_sha256': hashlib.sha256(body).hexdigest()})
+        return signed
+
+    def nodes(self, conn) -> list[dict]:
+        cols = ('name', 'kind', 'wg_public', 'enrolled_at', 'last_pull', 'bundle_serial', 'applied_serial', 'state', 'last_report')
+        rows = conn.execute(f'SELECT {", ".join(cols)} FROM edge_nodes ORDER BY name').fetchall()
+        return [dict(zip(cols, r)) | {'last_report': json.loads(r[-1]) if r[-1] else None} for r in rows]
+
+
+class _Conn:
+    """A connection that closes at the end of a with block; anything else is the sqlite3 connection's."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn
+
+    def __exit__(self, *exc):
+        self._conn.close()
+        return False
