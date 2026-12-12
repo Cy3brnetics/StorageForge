@@ -9,6 +9,9 @@ and what checks and reloads the programs it configures (nginx -t, nginx -s reloa
                        last serial applied, the last failure
         signing.key    its hybrid key (keys.py), 0600, made here and never sent anywhere
         wg.key         its WireGuard private key, 0600, made here; only the public key leaves the host
+        seal.key       its hybrid X25519 + ML-KEM-1024 key (seal.py), 0600, made here: the edge network's preshared keys come
+                       sealed to it, and only the public half is sent, at join
+        run/           0700: the WireGuard configuration while `wg setconf` reads it, removed at once
 
     <root>/            the only folder a bundle writes in: --root at join, else $STORAGEFORGE_EDGE_NODE_ROOT, else /etc/storageforge-edge
         sets/<serial>/ one whole set of files per bundle: the one in use and the one before it are kept
@@ -16,8 +19,10 @@ and what checks and reloads the programs it configures (nginx -t, nginx -s reloa
         previous       a symlink to the set before
 
 Applying a bundle: every file is written to a new staging folder, the bundle's check command runs ({staging} in it is that
-folder), and only when it passes is the folder moved into sets/ and current swapped to it. Then the reload command runs; if that
-fails, current is swapped back. A node that cannot apply a bundle keeps its old files and says why in its next report.
+folder), and only when it passes is the folder moved into sets/ and current swapped to it. When the bundle has the edge network's
+configuration (sfedge/net.json, edgenet.py), the interface is set up from it next, and put back as it was if that fails. Then the
+reload command runs; if that fails, current is swapped back and so is the network. A node that cannot apply a bundle keeps its old
+files and says why in its next report.
 
 The controller is reached through a transport, a callable (path, payload) -> (status, answer), so tests need no network. The real
 one is HttpsTransport: TLS 1.3, hybrid groups first, and the controller's certificate pinned through a statement its hybrid key
@@ -40,7 +45,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import bundles, keys, tls, tokens
+from . import bundles, edgenet, keys, seal, tls, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-node'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -217,9 +222,25 @@ def _prune(sets: Path, keep: set[str]) -> None:
             shutil.rmtree(child, ignore_errors=True)
 
 
-def apply_bundle(root, manifest: dict, run=run_command) -> dict:
-    """Applies a verified manifest under root. The report: {serial, ok, reason}. On any failure the files in use are the old ones."""
+def _net_text(manifest: dict) -> str | None:
+    return next((f['content'] for f in manifest['files'] if f['path'] == edgenet.NET_FILE), None)
+
+
+def _net_in_use(root: Path) -> str | None:
+    path = root / 'current' / edgenet.NET_FILE
+    try:
+        return path.read_text() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def apply_bundle(root, manifest: dict, run=run_command, network=None) -> dict:
+    """Applies a verified manifest under root. The report: {serial, ok, reason}. On any failure the files in use are the old ones.
+    network(want, had) -> (ok, why) sets the edge network up from a net.json's text (edgenet.apply); it is called only for a bundle
+    that has one, after the files are in and before the reload, and again with the two the other way round to put it back."""
     root, serial = Path(root), manifest['serial']
+    net_want = _net_text(manifest) if network else None
+    net_had = _net_in_use(root) if net_want is not None else None
     sets = root / 'sets'
     try:
         root.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -250,16 +271,28 @@ def apply_bundle(root, manifest: dict, run=run_command) -> dict:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     _point(root, 'current', f'sets/{serial}')
+    net_note = ''
+    if net_want is not None and net_want != net_had:
+        ok, why = network(net_want, net_had)
+        if not ok:
+            _point(root, 'current', old)
+            shutil.rmtree(final, ignore_errors=True)
+            return {'serial': serial, 'ok': False, 'reason': f'{why}; the previous set is back'}
+        net_note = f'; {why}'
     if manifest['reload']:
         code, out = run(list(manifest['reload']), str(root), {'SF_EDGE_SERIAL': str(serial)})
         if code != 0:
             _point(root, 'current', old)
             shutil.rmtree(final, ignore_errors=True)
+            back = ''
+            if net_note:
+                ok, why = network(net_had, net_want)
+                back = ' and so is the edge network' if ok else f'; the edge network could not be put back: {why}'
             return {'serial': serial, 'ok': False,
-                    'reason': f'the reload {" ".join(manifest["reload"])} failed (exit {code}); the previous set is back\n{out}'.strip()}
+                    'reason': f'the reload {" ".join(manifest["reload"])} failed (exit {code}); the previous set is back{back}\n{out}'.strip()}
     _point(root, 'previous', old)
     _prune(sets, {str(serial), *([old.removeprefix('sets/')] if old else [])})
-    return {'serial': serial, 'ok': True, 'reason': f'bundle {serial} applied, {len(manifest["files"])} files'}
+    return {'serial': serial, 'ok': True, 'reason': f'bundle {serial} applied, {len(manifest["files"])} files{net_note}'}
 
 
 # ── the node's state ────────────────────────────────────────────────
@@ -304,6 +337,16 @@ class Node:
                'nonce': secrets.token_hex(16), 'controller': self.state['controller_fingerprint'], **extra}
         return {'request': req, 'signature': self.key.sign(keys.NS_REQUEST, keys.canonical(req))}
 
+    def network(self, run=run_command):
+        """The callable apply_bundle sets the edge network up with: edgenet.apply with this node's keys."""
+        return lambda want, had: edgenet.apply(want, had, self.path, self.name, run)
+
+    def restore(self, run=run_command) -> tuple[bool, str] | None:
+        """The edge network as the set in use has it, set up again (after the container started anew, its interface is gone).
+        None when the set in use has no network configuration."""
+        want = _net_in_use(Path(self.state['root']))
+        return None if want is None else edgenet.apply(want, None, self.path, self.name, run)
+
     def report(self, transport, rep: dict, now: int | None = None) -> bool:
         status, _ = transport('/api/v1/report', self.signed('report', now, report=rep))
         return status == 200
@@ -326,7 +369,7 @@ class Node:
         except bundles.BundleError as exc:
             rep = {'serial': claimed if type(claimed) is int else 0, 'ok': False, 'reason': str(exc)}
         else:
-            rep = apply_bundle(self.state['root'], manifest, run)
+            rep = apply_bundle(self.state['root'], manifest, run, self.network(run))
             if rep['ok']:
                 self.state['last_applied'], self.state['last_failed'] = rep['serial'], None
             else:
@@ -346,9 +389,11 @@ def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: st
         raise NodeError(f'{where} has joined already')
     key = keys.load(where / 'signing.key') if (where / 'signing.key').exists() else keys.generate(where / 'signing.key')
     wg_public = keys.wireguard_public(where / 'wg.key') if (where / 'wg.key').exists() else keys.generate_wireguard(where / 'wg.key')
+    sealer = seal.load(where / 'seal.key') if (where / 'seal.key').exists() else seal.generate(where / 'seal.key')
+    (where / 'wg.pub').write_text(wg_public + '\n')            # the public half, for a scan of the host to read
     pin = transport.establish(controller_fp) if hasattr(transport, 'establish') else None
-    proof = {'purpose': 'enrol', 'wg_public': wg_public, 'sign_public': key.public, 'controller': controller_fp}
-    status, answer = transport('/api/v1/enrol', {'token': secret, 'wg_public': wg_public, 'sign_public': key.public,
+    proof = {'purpose': 'enrol', 'wg_public': wg_public, 'sign_public': key.public, 'controller': controller_fp, 'seal_public': sealer.public}
+    status, answer = transport('/api/v1/enrol', {'token': secret, 'wg_public': wg_public, 'sign_public': key.public, 'seal_public': sealer.public,
                                                  'proof': key.sign(keys.NS_ENROL, keys.canonical(proof))})
     if status != 200:
         raise NodeError(f'the controller refused the enrolment ({status}): {answer.get("error", "")}')

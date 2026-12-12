@@ -25,6 +25,7 @@
       <button data-tab="nodes" class="tab">Nodes</button>
       <button data-tab="tokens" class="tab">Tokens</button>
       <button data-tab="resources" class="tab">Resources</button>
+      <button data-tab="network" class="tab">Network</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
       <button data-tab="audit" class="tab" data-need="audit">Audit log</button>
       <button data-tab="settings" class="tab">Settings</button>
@@ -65,6 +66,20 @@
     <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
       blocks from the start; detect is for tuning, at most 14 days. The exits' config is made from resources in a later phase.</p>
     <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-network" class="tab-body" hidden>
+    <p class="muted">The tunnel between exits and sites. Each site peers only with the exits its resources use, each exit only with
+      the sites of its own resources, and each trusts the other for its one address. Every pair also shares a preshared key, made
+      here, sealed to both ends and then forgotten.</p>
+    <dl id="netinfo" class="facts"></dl>
+    <div class="row" data-need="change">
+      <button class="btn" type="button" id="netrenew">New preshared keys for every pair…</button>
+    </div>
+    <h2>Members</h2>
+    <table id="netmembers"><thead><tr><th>Node</th><th>Kind</th><th>Address</th><th>Endpoint</th><th>Peers</th><th>Seal key</th><th>Bundle applied / made</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Pairs</h2>
+    <table id="netpairs"><thead><tr><th>Ends</th><th>Preshared key</th><th>Generation</th><th>Made</th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-plans" class="tab-body" hidden>

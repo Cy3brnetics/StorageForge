@@ -1,0 +1,63 @@
+"""Publishing: the next bundle for each node whose part of the edge network, or whose site files, changed.
+
+A node's bundle (bundles.py) is its whole set of files. Publishing manages some of them and keeps the rest as the node's last
+bundle had them (a file put there with `storageforge-edge bundle new`, say, until phase 4 writes the exits' own):
+
+    sfedge/net.json   every member that has a peer, or had the file before: its interface, address, port and peers, each peer's
+                      preshared key sealed to it (edgenet.py)
+
+A node whose files would be the same as in its last bundle gets none. A pair's preshared key is made here when it has none (sealed
+to both ends at once), and each one made is in the audit log by its pair and generation, never the key. Publishing runs after every
+plan that changes the network or a site, and after a node enrols; `storageforge-edge net publish` runs it by hand.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from . import edgenet, store
+
+
+def _last(conn, node: str) -> dict | None:
+    row = conn.execute('SELECT manifest FROM edge_bundles WHERE node = ? ORDER BY serial DESC LIMIT 1', (node,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def desired(ctl, conn, now: int | None = None) -> dict:
+    """{node: {'files': [(path, mode, content)], 'check', 'reload'}} for each node whose bundle should change. Inside the caller's
+    transaction: the pairs' preshared keys are made (and audited) here."""
+    network = edgenet.load(conn)
+    lk = edgenet.links(conn) if network else set()
+    if network:
+        made, _missing = edgenet.ensure_psk(conn, network, lk, now)
+        for m in made:
+            ctl.audit(conn, 'system', 'net-psk', 'ok', ' and '.join(m['pair']), {'gen': m['gen'], 'sealed_to': m['pair']})
+    psks = edgenet.psk_state(conn)['pairs']
+    out = {}
+    for name, kind in conn.execute('SELECT name, kind FROM edge_nodes ORDER BY name').fetchall():
+        last = _last(conn, name)
+        files = {f['path']: (f['mode'], f['content']) for f in (last or {}).get('files', [])}
+        check, reload = (last or {}).get('check'), (last or {}).get('reload')
+        cfg = edgenet.node_config(network, lk, psks, name) if network else None
+        if cfg is not None and (cfg['peers'] or edgenet.NET_FILE in files):
+            files[edgenet.NET_FILE] = (0o600, edgenet.config_text(cfg))
+        if not files:
+            continue
+        want = sorted((p, m, c) for p, (m, c) in files.items())
+        if last is not None and want == sorted((f['path'], f['mode'], f['content']) for f in last['files']) \
+                and check == last['check'] and reload == last['reload']:
+            continue
+        out[name] = {'files': want, 'check': check, 'reload': reload}
+    return out
+
+
+def publish(ctl, conn, actor: str, now: int | None = None) -> dict:
+    """Makes the bundles desired() says. Returns {'made': {node: serial}}."""
+    now = int(now if now is not None else time.time())
+    with store.tx(conn):
+        wants = desired(ctl, conn, now)
+    made = {}
+    for node, want in wants.items():
+        signed = ctl.make_bundle(conn, node, want['files'], want['check'], want['reload'], actor, now)
+        made[node] = signed['manifest']['serial']
+    return {'made': made}

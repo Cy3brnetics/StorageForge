@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -265,6 +265,26 @@ $('#resourceform').addEventListener('submit', (ev) => {
   const f = ev.target;
   plan('resource-add', { name: f.elements.name.value, domain: f.domain.value, protocol: f.protocol.value });
 });
+
+loaders.network = async () => {
+  const n = await api('GET', '/api/net');
+  const dl = $('#netinfo');
+  dl.replaceChildren();
+  if (!n.network) {
+    dl.append(el('dt', {}, 'State'), el('dd', {}, 'Not made yet: it is made when the first node enrols.'));
+  } else {
+    for (const [k, v] of [['Range', n.network.range], ['Interface', n.network.iface], ['Port (UDP)', String(n.network.port)]]) dl.append(el('dt', {}, k), el('dd', {}, v));
+  }
+  fill($('#netmembers'), n.members.map((m) => [m.name, m.kind, m.address, m.endpoint || (m.kind === 'exit' ? 'none: sites cannot call it' : 'calls out'),
+    m.peers.join(', ') || 'none', m.seal_key ? 'yes' : 'no: enrol it again', m.node ? `${m.node.applied} / ${m.node.made}` : '',
+    m.kind === 'exit' && may('change') ? el('button', { class: 'btn sm', onclick: () => {
+      const ep = prompt(`The public address sites call ${m.name} at, as address or address:port`, m.endpoint || '');
+      if (ep) plan('exit-endpoint', { name: m.name, endpoint: ep });
+    } }, 'Endpoint…') : '']));
+  fill($('#netpairs'), n.pairs.map((p) => [p.ends.join(' and '), p.psk ? (p.renew ? 'yes, renewal asked' : 'yes') : `none: ${p.why}`,
+    p.gen ? String(p.gen) : '', when(p.made_at)]));
+};
+$('#netrenew').addEventListener('click', () => plan('net-renew', {}));
 
 async function loadAudit(more = false) {
   const data = await api('GET', `/api/audit?limit=100${more && auditBefore ? `&before=${auditBefore}` : ''}`);

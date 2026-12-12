@@ -33,7 +33,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import access, audit, authelia, brand, bundles, keys, store, tls, tokens
+from . import access, audit, authelia, brand, bundles, edgenet, keys, seal, store, tls, tokens
 
 DEFAULT_DATA = '/var/lib/storageforge-edge'
 WINDOW = 300                       # seconds a signed request is good for, either side of now
@@ -186,19 +186,30 @@ class Controller:
         return text
 
     def enrol(self, conn, body, now: int | None = None) -> dict:
-        """A node joins: its token is taken and its WireGuard and signing public keys are pinned. The node signs what it sends with
-        the key it asks to be pinned, so it is shown to hold it."""
+        """A node joins: its token is taken and its WireGuard, signing and seal public keys are pinned. The node signs what it sends
+        with the key it asks to be pinned, so it is shown to hold it. It becomes a member of the edge network (edgenet.py) with the
+        WireGuard key it made, and the nodes whose peers change get a new bundle."""
         now = int(now if now is not None else time.time())
-        if not isinstance(body, dict) or set(body) != {'token', 'wg_public', 'sign_public', 'proof'}:
-            raise Refused(400, 'an enrolment has exactly token, wg_public, sign_public and proof')
+        fields = {'token', 'wg_public', 'sign_public', 'proof'}
+        if not isinstance(body, dict) or set(body) not in (fields, fields | {'seal_public'}):
+            raise Refused(400, 'an enrolment has exactly token, wg_public, sign_public, proof and seal_public')
         if not keys.wireguard_public_ok(body['wg_public']):
             raise Refused(400, 'wg_public is not a WireGuard public key')
+        seal_public = body.get('seal_public')
+        if seal_public is not None:
+            try:
+                seal.public_raw(seal_public)
+            except seal.SealError as exc:
+                raise Refused(400, f'seal_public: {exc}') from None
         try:
             node_fp = keys.fingerprint(body['sign_public'])
             proof = {'purpose': 'enrol', 'wg_public': body['wg_public'], 'sign_public': body['sign_public'], 'controller': self.fingerprint}
+            if seal_public is not None:
+                proof['seal_public'] = seal_public
             keys.verify(body['sign_public'], keys.NS_ENROL, keys.canonical(proof), body['proof'])
         except keys.EdgeSignError as exc:
             raise Refused(400, f'the node\'s key: {exc}') from None
+        joined, why = None, None
         with store.tx(conn):
             took = tokens.redeem(conn, body['token'], now)
             if took is None:
@@ -211,15 +222,50 @@ class Controller:
                     why = 'enrolled already'
                 else:
                     conn.execute('DELETE FROM edge_nodes WHERE name = ?', (name,))
-                    conn.execute('INSERT INTO edge_nodes (name, kind, wg_public, sign_public, enrolled_at, state) VALUES (?, ?, ?, ?, ?, ?)',
-                                 (name, kind, body['wg_public'], json.dumps(body['sign_public'], sort_keys=True), now, 'enrolled'))
+                    # a node enrolled again goes on from the newest bundle made for its name: serials only go up
+                    conn.execute('INSERT INTO edge_nodes (name, kind, wg_public, sign_public, enrolled_at, state, seal_public, bundle_serial) '
+                                 'VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(serial), 0) FROM edge_bundles WHERE node = ?))',
+                                 (name, kind, body['wg_public'], json.dumps(body['sign_public'], sort_keys=True), now, 'enrolled',
+                                  json.dumps(seal_public, sort_keys=True) if seal_public is not None else None, name))
                     self.audit(conn, 'node:' + name, 'enrol', 'ok', name,
-                               {'kind': kind, 'replaced': bool(exists), 'node_key': node_fp, 'wg_public': body['wg_public']})
-                    return {'node': name, 'kind': kind, 'controller_public': self.key.public}
+                               {'kind': kind, 'replaced': bool(exists), 'node_key': node_fp, 'wg_public': body['wg_public'],
+                                'seal_key': seal.fingerprint(seal_public) if seal_public is not None else None})
+                    self._join_network(conn, name, kind, body['wg_public'])
+                    joined = {'node': name, 'kind': kind, 'controller_public': self.key.public}
+        if joined:
+            self.publish(conn, 'node:' + name, quiet=True)
+            return joined
         if why:      # a token that exists but was used or is out of date; an unknown one is not written down
             with store.tx(conn):
                 self.audit(conn, 'anonymous', 'enrol', 'refused', name, {'why': why})
         raise Refused(403, 'that token is unknown, used or out of date')
+
+    def _join_network(self, conn, name: str, kind: str, wg_public: str) -> None:
+        """Inside the enrolment's transaction: the node on the edge network, made first when there is none yet."""
+        try:
+            network = edgenet.load(conn)
+            if network is None:
+                network = edgenet.create(conn)
+                self.audit(conn, 'node:' + name, 'net-create', 'ok', None,
+                           {'range': network['range'], 'port': network['port'], 'iface': network['iface']})
+            m = edgenet.enrol(conn, network, name, kind, wg_public)
+            edgenet.save(conn, network)
+            self.audit(conn, 'node:' + name, 'net-join', 'ok', name, {'kind': kind, 'address': m['address']})
+        except edgenet.NetError as exc:
+            self.audit(conn, 'node:' + name, 'net-join', 'refused', name, {'why': str(exc)[:300]})
+
+    def publish(self, conn, actor: str, quiet: bool = False) -> dict:
+        """A new bundle for every node whose network or site files changed (publish.py). quiet: a failure is audited, not raised,
+        for callers whose own change is done already (an enrolment, an applied plan)."""
+        from . import publish
+        try:
+            return publish.publish(self, conn, actor)
+        except (edgenet.NetError, bundles.BundleError, seal.SealError, ValueError) as exc:
+            if not quiet:
+                raise
+            with store.tx(conn):
+                self.audit(conn, actor, 'net-publish', 'failed', None, {'why': str(exc)[:300]})
+            return {'made': {}, 'failed': str(exc)}
 
     # ── signed requests from nodes ───────────────────────────────────
     def check_request(self, conn, envelope, purpose: str, now: int | None = None) -> tuple[dict, dict]:

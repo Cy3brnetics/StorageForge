@@ -54,7 +54,7 @@ class RoundTrip(unittest.TestCase):
             actions = [a['action'] for a in reversed(audit.tail(conn))]
         self.assertEqual((row['bundle_serial'], row['applied_serial'], row['state']), (1, 1, 'ok'))
         self.assertIsNotNone(row['last_pull'])
-        self.assertEqual(actions, ['init', 'token-new', 'enrol', 'bundle-new', 'bundle-applied'])
+        self.assertEqual(actions, ['init', 'token-new', 'enrol', 'net-create', 'net-join', 'bundle-new', 'bundle-applied'])
 
     def test_a_failed_check_is_reported_and_not_tried_again(self):
         node = self.e.join()

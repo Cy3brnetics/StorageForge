@@ -1,7 +1,8 @@
 """The edge controller's crypto inventory: every place it uses public-key crypto, and what each uses, in the main controller's form
 (storageforge_index/cryptoinventory.py: the same statuses, the same rule). By the owner's directive of 2026-12-03 StorageForge is
 post-quantum everywhere, and classical crypto is allowed only as a recorded exception or where no post-quantum option exists, each
-listed here with why. The page shows it (Crypto tab) and so does `storageforge-edge crypto`.
+listed here with why. The page shows it (Crypto tab) and so does `storageforge-edge crypto`. What the page shows names no product
+(white-label): a command is named by its subcommand only, as run on the controller's command line.
 
 ACCOUNTED, at the end, maps each file of the edge controller (and its image's scripts) that names a classical public-key primitive
 to the row that covers it. The guard (tests/test_edge_tls.py) scans them with the main controller's patterns and fails on a use no
@@ -33,6 +34,33 @@ def _json_setting(conn, key: str) -> dict:
         return {}
 
 
+def _network_rows(conn) -> list[dict]:
+    """The edge network: WireGuard's X25519, a recorded exception with a preshared key on every pair; the keys themselves; and how
+    they reach the nodes, sealed to each one with X25519 + ML-KEM-1024."""
+    from . import edgenet
+    st = edgenet.status(conn)
+    pairs = st['pairs']
+    bare = [p for p in pairs if not p['psk']]
+    nodes = conn.execute('SELECT count(*), count(seal_public) FROM edge_nodes').fetchone()
+    detail = ('Made on each node; only the public key leaves it. WireGuard has no post-quantum handshake, so every exit and site pair '
+              'also shares a preshared key (below), which a quantum computer does not break.')
+    if bare:
+        out = [row('wireguard-node-keys', 'WireGuard', 'The edge network\'s handshakes', 'X25519', 'needs-action',
+                   f'{detail} {len(bare)} of {len(pairs)} pair(s) have none yet: '
+                   + '; '.join(f'{" and ".join(p["ends"])}: {p["why"]}' for p in bare[:5]),
+                   'Publish again (net publish on the controller\'s command line); enrol again any node that has no seal key')]
+    else:
+        out = [row('wireguard-node-keys', 'WireGuard', 'The edge network\'s handshakes', 'X25519 + a preshared key per pair', 'classical-exception',
+                   f'{detail} Recorded exception: WireGuard is classical. {len(pairs)} pair(s), each with its preshared key.')]
+    out.append(row('edge-net-psk', 'WireGuard', 'Preshared keys, one per exit and site pair', '256-bit symmetric, mixed into the handshake', 'pq',
+                   'Made by the controller when a pair first needs one, or when asked again (net renew-psk). Not kept: only the copies '
+                   'sealed to the two ends are.'))
+    out.append(row('psk-delivery', 'WireGuard', 'How a preshared key reaches a node', 'X25519 + ML-KEM-1024, HKDF-SHA512, AES-256-GCM', 'hybrid',
+                   f'Sealed to each node\'s seal key, made on the node and pinned at enrolment. {nodes[1]} of {nodes[0]} node(s) have one'
+                   + ('; a node without one gets no peers until it is enrolled again.' if nodes[1] < nodes[0] else '.')))
+    return out
+
+
 def inventory(ctl, conn) -> dict:
     out = []
     nodes = conn.execute('SELECT kind, count(*) FROM edge_nodes GROUP BY kind').fetchall()
@@ -50,11 +78,11 @@ def inventory(ctl, conn) -> dict:
     elif check.get('hybrid') is False:
         out.append(row('tls-api', 'TLS', 'The web page and API (https)', check.get('group') or 'classical', 'needs-action',
                        f'Checked {_day(check.get("at"))}: {check.get("note") or ""}'.strip(),
-                       'Run the controller with an OpenSSL of 3.5 or later (the image has it), then storageforge-edge tls check'))
+                       'Run the controller with an OpenSSL of 3.5 or later (the image has it), then tls check on its command line'))
     else:
         out.append(row('tls-api', 'TLS', 'The web page and API (https)', f'{groups} first (OpenSSL 3.5 defaults)', 'needs-action',
                        f'Not checked yet{": " + check["note"] if check.get("note") else ""}.',
-                       'storageforge-edge tls check (serve checks itself once it is up)'))
+                       'tls check on the controller\'s command line (serve checks itself once it is up)'))
     try:
         cert = tls.info(ctl.tls_dir)
         mech = f'{cert["algorithm"]} ({"self-signed" if cert["self_signed"] else "your certificate"})'
@@ -79,14 +107,12 @@ def inventory(ctl, conn) -> dict:
                    'the only one, and the signature is checked live, so a later quantum attack on a recording gains nothing.'))
     out.append(row('sessions-audit', 'Symmetric crypto', 'Sign-in sessions and the audit chain', 'random session ids; HMAC-SHA256, 256-bit keys',
                    'pq', 'Authelia\'s session cookie is a random id held server-side; audit.key is 32 random bytes and never leaves the data folder.'))
-    out.append(row('wireguard-node-keys', 'WireGuard', 'Nodes\' WireGuard keys', 'X25519', 'needs-action',
-                   'Made on each node; only the public key leaves it. WireGuard has no post-quantum handshake.',
-                   'The sfedge network (phase 2) adds a preshared key to every exit and site pair, as sfnet does'))
+    out += _network_rows(conn)
 
     last = _json_setting(conn, 'last_backup')
     if not last:
         out.append(row('backup', 'Backups', 'Backups (age)', 'none made yet', 'needs-action', '',
-                       'storageforge-edge backup --out FILE (a passphrase), or --recipient age1pq1… (from age-keygen -pq)'))
+                       'backup --out FILE on the controller\'s command line (a passphrase), or --recipient age1pq1… (from age-keygen -pq)'))
     elif last.get('encryption') == 'passphrase':
         out.append(row('backup', 'Backups', 'Backups (age)', 'age scrypt passphrase, ChaCha20-Poly1305', 'pq',
                        f'Last made {_day(last.get("at"))} by {last.get("by")}: symmetric, 256-bit keys.'))
@@ -106,12 +132,14 @@ def inventory(ctl, conn) -> dict:
 SCAN = (('storageforge_edge', ('.py', '.js', '.html', '.css')), ('docker/edge', ('.sh', '.conf')))
 SCAN_SKIP = ('storageforge_edge/inventory.py',)
 ACCOUNTED = {
-    'storageforge_edge/__init__.py': {'ed25519': 'signing-key'},
+    'storageforge_edge/__init__.py': {'ed25519': 'signing-key', 'x25519': 'psk-delivery'},
     'storageforge_edge/keys.py': {'ed25519': ('signing-key', 'node-keys'), 'x25519': 'wireguard-node-keys'},
+    'storageforge_edge/seal.py': {'x25519': 'psk-delivery'},
+    'storageforge_edge/edgenet.py': {'x25519': 'wireguard-node-keys'},
     'storageforge_edge/bundles.py': {'ed25519': 'signing-key'},
     'storageforge_edge/tls.py': {'x25519': 'tls-api', 'nist-curve': ('tls-api', 'tls-certificate'), 'ecdsa': 'tls-certificate',
                                  'ed25519': 'signing-key', 'rsa': 'tls-certificate'},
-    'storageforge_edge/node.py': {'x25519': 'tls-api', 'nist-curve': 'tls-api'},
+    'storageforge_edge/node.py': {'x25519': ('tls-api', 'psk-delivery'), 'nist-curve': 'tls-api'},
     'storageforge_edge/backup.py': {'x25519': 'backup', 'ed25519': 'backup', 'rsa': 'backup', 'age': 'backup', 'webauthn': 'signin-webauthn'},
     'storageforge_edge/authelia.py': {'webauthn': 'signin-webauthn', 'x25519': 'tls-internal'},
     'storageforge_edge/plans.py': {'webauthn': 'signin-webauthn'},

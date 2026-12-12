@@ -10,6 +10,8 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     resource-change   a resource's WAF mode (detect for up to 14 days) and login
     resource-remove   a resource and its targets
     brand-change      the display name, logo and favicon (white-label)      admin
+    exit-endpoint     the public address and port sites call an exit at    operator, admin
+    net-renew         new preshared keys for every pair on the edge network, or every pair of one node
 
 People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
 
@@ -22,6 +24,9 @@ object's "before" is no longer what it was, the plan is stale and refused, and a
 in those words. Its WAF starts in block (the owner's default for open question 1); detect is something a person turns on for at
 most 14 days. TCP and UDP resources have no WAF: they are marked so. Resources are kept here now; the exit config made from them
 comes with phase 4, so applying one changes no node yet.
+
+A plan that changes who peers with whom on the edge network, or with which keys (PUBLISHES), is followed by a publish
+(publish.py): the nodes it touches get their next bundle in the same answer.
 """
 from __future__ import annotations
 
@@ -32,9 +37,10 @@ import time
 
 import base64
 
-from . import brand, store, tokens
+from . import brand, edgenet, store, tokens
 
-KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change')
+KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew')
+PUBLISHES = ('node-remove', 'exit-endpoint', 'net-renew')
 PERMISSION = {k: ('settings' if k == 'brand-change' else 'change') for k in KINDS}
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
@@ -69,6 +75,17 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         if row[2] == 'detect' and row[3]:
             out['detect until'] = time.strftime('%Y-%m-%d', time.gmtime(row[3]))
         return out
+    if what == 'exit':
+        network = edgenet.load(conn)
+        m = edgenet.member(network, name) if network else None
+        if m is None or m['state'] != 'active' or m.get('kind') != 'exit':
+            return None
+        return {'address on the edge network': m['address'],
+                'endpoint': edgenet.sfnet.format_endpoint(m['endpoint'], m.get('endpoint_port') or network['port']) if m.get('endpoint') else '(none: sites cannot call it)'}
+    if what == 'net' and name == 'keys':
+        st = edgenet.psk_state(conn)
+        return {'pairs with a preshared key': len(st['pairs']), 'generations': sorted({int(r['gen']) for r in st['pairs'].values()}),
+                'asked to renew': len(st['renew'])}
     if what == 'settings' and name == 'brand':
         b = brand.get(conn)
         return {'display name': b['display_name'] or '(none: no name is shown)', 'logo': brand.fingerprint_of(b['logo']),
@@ -159,6 +176,35 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         if not current(conn, f'resource:{name}'):
             raise PlanError(f'no resource {name}', 404)
         return {'name': name}, [_change(conn, f'resource:{name}', None)], f'remove resource {name} and its targets'
+    if kind == 'exit-endpoint':
+        name = _need(p.get('name'), 'the exit\'s name', tokens.NAME)
+        before = current(conn, f'exit:{name}')
+        if not before:
+            raise PlanError(f'{name} is not an exit on the edge network', 404)
+        try:
+            address, port = edgenet.parse_endpoint(p.get('endpoint'))
+        except edgenet.NetError as exc:
+            raise PlanError(str(exc)) from None
+        network = edgenet.load(conn)
+        after = {**before, 'endpoint': edgenet.sfnet.format_endpoint(address, port or network['port'])}
+        if after == before:
+            raise PlanError('that changes nothing')
+        return ({'name': name, 'endpoint': f'[{address}]:{port}' if ':' in address and port else (f'{address}:{port}' if port else address)},
+                [_change(conn, f'exit:{name}', after)], f'sites call exit {name} at {after["endpoint"]}')
+    if kind == 'net-renew':
+        network = edgenet.load(conn)
+        if network is None:
+            raise PlanError('there is no edge network yet: it is made when the first node enrols')
+        node = p.get('node') or None
+        if node is not None and not edgenet.member(network, _need(node, 'the node name', tokens.NAME)):
+            raise PlanError(f'{node} is not on the edge network', 404)
+        n = len([x for x in edgenet.pairs(network, edgenet.links(conn)) if node is None or node in x.split('\n')])
+        if not n:
+            raise PlanError('no pair of peers has a key to renew')
+        before = current(conn, 'net:keys')
+        after = {**before, 'asked to renew': f'{n} pair(s): new keys, sealed to both ends, at the next publish (right after this plan)'}
+        return {'node': node} if node else {}, [_change(conn, 'net:keys', after)], \
+            f'new preshared keys for {"every pair of " + node if node else "every pair"} on the edge network'
     if kind == 'brand-change':
         before, after, kept = current(conn, 'settings:brand'), {}, {}
         try:
@@ -275,13 +321,14 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
             conn.execute("UPDATE edge_plans SET state = 'applied', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
-    except (brand.BrandError, tokens.TokenError, sqlite3.IntegrityError) as exc:
+    except (brand.BrandError, tokens.TokenError, edgenet.NetError, sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'failed', f'plan:{plan_id}', {'kind': plan['kind'], 'why': str(exc)[:300]})
         raise PlanError(f'the plan could not be applied: {exc}', 409) from None
-    return {'plan': get(conn, plan_id), 'shown_once': shown}
+    published = ctl.publish(conn, actor, quiet=True) if plan['kind'] in PUBLISHES else None
+    return {'plan': get(conn, plan_id), 'shown_once': shown, 'published': published}
 
 
 def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
@@ -298,6 +345,10 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute('DELETE FROM edge_nonces WHERE node = ?', (p['name'],))
         conn.execute('DELETE FROM edge_nodes WHERE name = ?', (p['name'],))
         ctl.audit(conn, actor, 'node-remove', 'ok', p['name'], {'bundles': bundles, 'plan': plan['id']})
+        network = edgenet.load(conn)
+        if network and edgenet.remove(network, p['name']):
+            edgenet.save(conn, network)
+            ctl.audit(conn, actor, 'net-leave', 'ok', p['name'], {'plan': plan['id']})
         return {'bundles_removed': bundles}
     if kind == 'resource-add':
         waf = 'block' if p['protocol'] in ('http', 'https') else 'none'
@@ -321,6 +372,17 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         conn.execute('DELETE FROM edge_resources WHERE name = ?', (p['name'],))
         ctl.audit(conn, actor, 'resource-remove', 'ok', p['name'], {'plan': plan['id']})
         return {}
+    if kind == 'exit-endpoint':
+        network = edgenet.load(conn)
+        m = edgenet.set_endpoint(network, p['name'], p['endpoint'])
+        edgenet.save(conn, network)
+        ctl.audit(conn, actor, 'net-endpoint', 'ok', p['name'], {'endpoint': m['endpoint'], 'port': m.get('endpoint_port'), 'plan': plan['id']})
+        return {}
+    if kind == 'net-renew':
+        network = edgenet.load(conn)
+        renewed = edgenet.renew(conn, network, edgenet.links(conn), p.get('node'))
+        ctl.audit(conn, actor, 'net-renew', 'ok', p.get('node'), {'pairs': [x.split('\n') for x in renewed], 'plan': plan['id']})
+        return {'pairs': len(renewed)}
     if kind == 'brand-change':
         brand.set_(conn, p.get('display_name'), *(base64.b64decode(p[w]) if w in p else None for w in ('logo', 'favicon')))
         ctl.after_brand(conn)

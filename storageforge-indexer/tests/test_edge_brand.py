@@ -33,7 +33,12 @@ class NoProductName(unittest.TestCase):
         e = Edge()
         self.addCleanup(e.close)
         b = e.browser('alice', 'admin')
-        for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope'):
+        # with nodes on the edge network, so its page and the plans, audit and crypto inventory that name it have something to say
+        e.join('exit1', 'exit')
+        e.join('site1', 'site')
+        b.post('/api/plans', {'kind': 'exit-endpoint', 'params': {'name': 'exit1', 'endpoint': '203.0.113.7'}})
+        for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net',
+                     '/api/crypto', '/api/plans', '/api/audit', '/api/overview'):
             resp = b.get(path)
             self.assertEqual(hits(resp.get_data(as_text=True)), [], path)
             self.assertEqual(hits(' '.join(f'{k}: {v}' for k, v in resp.headers.items())), [], path)

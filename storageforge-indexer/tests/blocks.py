@@ -307,6 +307,7 @@ MEDIUM = {
     'test_edge_tls.RealTls',                # the edge controller served over real TLS on loopback, nodes joining it, and openssl's handshake
     'test_edge_install.Options',            # install.sh run with its options, and shellcheck on it
     'test_edge_install.InstallEdge',        # install.sh's --edge part in sh, against a stand-in docker
+    'test_edge_net.RealWireGuard',          # the node's ip and wg commands, run by the kernel's WireGuard in a namespace of the test's own
 }
 
 BLOCKS = ('light', 'medium', 'heavy')

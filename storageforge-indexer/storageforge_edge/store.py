@@ -4,7 +4,7 @@ Not the main controller's database, migrations or dbfactory: the edge controller
 answer 9). Each migration is a step in MIGRATIONS, applied once, in order, and counted in PRAGMA user_version.
 
 edge_resources, edge_targets and edge_sites are made now, empty, as the spec's Data section has them, so later phases fill them
-without moving anything. edge_tokens, edge_bundles and edge_nonces are this slice's own: an enrolment token is kept only as its
+without moving anything (phases 2 and 3 add the network's settings, sites and targets). edge_tokens, edge_bundles and edge_nonces are phase 1's: an enrolment token is kept only as its
 SHA-256, a bundle as the signed manifest a node fetches, a nonce for as long as a request carrying it could still be taken.
 """
 from __future__ import annotations
@@ -126,6 +126,14 @@ MIGRATIONS: list[str] = [
         decided_by TEXT,
         result_json TEXT
     );
+    """,
+    # 3: phases 2 and 3: the edge network and sites. A node's public seal key (seal.py), which its preshared keys are sealed to;
+    # the port a site listens on for each target, on its edge network address; when a site was retired.
+    """
+    ALTER TABLE edge_nodes ADD COLUMN seal_public TEXT;
+    ALTER TABLE edge_targets ADD COLUMN listen_port INTEGER;
+    ALTER TABLE edge_sites ADD COLUMN retired_at INTEGER;
+    CREATE UNIQUE INDEX edge_targets_listen ON edge_targets (site, listen_port);
     """,
 ]
 
