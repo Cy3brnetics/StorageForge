@@ -1,0 +1,319 @@
+"""storageforge-edge-node: the part of SF Edge on an exit or a site. It joins once, then pulls signed bundles and applies them.
+
+    <state>/           0700, $STORAGEFORGE_EDGE_NODE_STATE, /var/lib/storageforge-edge-node by default
+        node.json      its name, kind, the controller's address and pinned key, its root, the last serial applied, the last failure
+        signing.key    its hybrid key (keys.py), 0600, made here and never sent anywhere
+        wg.key         its WireGuard private key, 0600, made here; only the public key leaves the host
+
+    <root>/            the only folder a bundle writes in, /etc/storageforge-edge by default
+        sets/<serial>/ one whole set of files per bundle: the one in use and the one before it are kept
+        current        a symlink to sets/<serial>, swapped in one rename: what nginx and the rest include
+        previous       a symlink to the set before
+
+Applying a bundle: every file is written to a new staging folder, the bundle's check command runs ({staging} in it is that
+folder), and only when it passes is the folder moved into sets/ and current swapped to it. Then the reload command runs; if that
+fails, current is swapped back. A node that cannot apply a bundle keeps its old files and says why in its next report.
+
+The controller is reached through a transport, a callable (path, payload) -> (status, answer), so tests need no network.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from . import bundles, keys, tokens
+
+DEFAULT_STATE = '/var/lib/storageforge-edge-node'
+DEFAULT_ROOT = '/etc/storageforge-edge'
+COMMAND_TIMEOUT = 120
+OUTPUT_TAIL = 1500
+
+
+class NodeError(RuntimeError):
+    pass
+
+
+# ── the transport ───────────────────────────────────────────────────
+def http_transport(base_url: str, timeout: float = 30):
+    """POSTs JSON to the controller and reads JSON back. Any status is returned, not raised: the caller says what it means."""
+    if not base_url.startswith(('http://', 'https://')):
+        raise NodeError(f'{base_url!r} is not an http:// or https:// address')
+    base = base_url.rstrip('/')
+
+    def post(path: str, payload: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method='POST',
+                                     headers={'Content-Type': 'application/json', 'User-Agent': 'storageforge-edge-node'})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read(16 * 1024 * 1024) or b'{}')
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read(64 * 1024) or b'{}')
+            except ValueError:
+                return exc.code, {}
+    return post
+
+
+# ── running a command ───────────────────────────────────────────────
+def run_command(argv: list[str], cwd: str, env: dict) -> tuple[int, str]:
+    """(exit status, the end of its output). No shell: the words are the program and its arguments."""
+    try:
+        done = subprocess.run(argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=COMMAND_TIMEOUT, check=False)
+    except FileNotFoundError:
+        return 127, f'{argv[0]}: no such program'
+    except subprocess.TimeoutExpired:
+        return 124, f'{argv[0]}: still running after {COMMAND_TIMEOUT} s, stopped'
+    return done.returncode, done.stdout.decode('utf-8', 'replace')[-OUTPUT_TAIL:]
+
+
+# ── applying a bundle ───────────────────────────────────────────────
+def _no_symlink(path: Path, what: str) -> None:
+    if path.is_symlink():
+        raise NodeError(f'{path} is a symlink: {what} is never followed through one')
+
+
+def _write_set(staging: Path, manifest: dict) -> None:
+    """Every file of the manifest under staging, a folder this call made, so nothing in it can be a link someone else put."""
+    for f in manifest['files']:
+        parts = bundles.check_path(f['path'])
+        folder = staging
+        for part in parts[:-1]:
+            folder = folder / part
+            if not folder.exists():
+                folder.mkdir(mode=0o755)
+            _no_symlink(folder, 'a bundle folder')
+        target = folder / parts[-1]
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(f['content'].encode('utf-8'))
+            out.flush()
+            os.fchmod(out.fileno(), f['mode'])
+            os.fsync(out.fileno())
+        if not str(target.resolve()).startswith(str(staging.resolve()) + os.sep):
+            raise NodeError(f'{f["path"]} left the staging folder')
+
+
+def _point(root: Path, link: str, target: str | None) -> None:
+    """root/link made a symlink to target (relative to root) in one rename, or removed when target is None."""
+    path = root / link
+    if target is None:
+        if path.is_symlink():
+            path.unlink()
+        return
+    tmp = root / f'.{link}.{secrets.token_hex(4)}'
+    os.symlink(target, tmp)
+    os.replace(tmp, path)
+
+
+def _link_target(root: Path, link: str) -> str | None:
+    path = root / link
+    if path.is_symlink():
+        return os.readlink(path)
+    if path.exists():
+        raise NodeError(f'{path} is there and is not a symlink: it is not this node\'s to replace')
+    return None
+
+
+def _prune(sets: Path, keep: set[str]) -> None:
+    for child in sets.iterdir():
+        if child.name not in keep and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def apply_bundle(root, manifest: dict, run=run_command) -> dict:
+    """Applies a verified manifest under root. The report: {serial, ok, reason}. On any failure the files in use are the old ones."""
+    root, serial = Path(root), manifest['serial']
+    sets = root / 'sets'
+    try:
+        root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        _no_symlink(sets, 'the sets folder')
+        sets.mkdir(mode=0o755, exist_ok=True)
+        old = _link_target(root, 'current')
+        _link_target(root, 'previous')
+        staging = sets / f'.staging-{serial}-{secrets.token_hex(4)}'
+        staging.mkdir(mode=0o755)
+    except (OSError, NodeError) as exc:
+        return {'serial': serial, 'ok': False, 'reason': f'the node\'s root is not as it should be: {exc}; nothing was written'}
+    try:
+        _write_set(staging, manifest)
+        if manifest['check']:
+            argv = [str(staging) if w == '{staging}' else w for w in manifest['check']]
+            code, out = run(argv, str(staging), {'SF_EDGE_STAGING': str(staging), 'SF_EDGE_SERIAL': str(serial)})
+            if code != 0:
+                return {'serial': serial, 'ok': False,
+                        'reason': f'the check {" ".join(manifest["check"])} failed (exit {code}); the old files are kept\n{out}'.strip()}
+        final = sets / str(serial)
+        if final.exists() or final.is_symlink():
+            _no_symlink(final, 'an old set')
+            shutil.rmtree(final)
+        os.rename(staging, final)
+    except (OSError, NodeError, bundles.BundleError) as exc:
+        return {'serial': serial, 'ok': False, 'reason': f'could not write the new files: {exc}; the old files are kept'}
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    _point(root, 'current', f'sets/{serial}')
+    if manifest['reload']:
+        code, out = run(list(manifest['reload']), str(root), {'SF_EDGE_SERIAL': str(serial)})
+        if code != 0:
+            _point(root, 'current', old)
+            shutil.rmtree(final, ignore_errors=True)
+            return {'serial': serial, 'ok': False,
+                    'reason': f'the reload {" ".join(manifest["reload"])} failed (exit {code}); the previous set is back\n{out}'.strip()}
+    _point(root, 'previous', old)
+    _prune(sets, {str(serial), *([old.removeprefix('sets/')] if old else [])})
+    return {'serial': serial, 'ok': True, 'reason': f'bundle {serial} applied, {len(manifest["files"])} files'}
+
+
+# ── the node's state ────────────────────────────────────────────────
+def state_dir(path=None) -> Path:
+    return Path(path or os.environ.get('STORAGEFORGE_EDGE_NODE_STATE') or DEFAULT_STATE)
+
+
+def _save(path: Path, state: dict) -> None:
+    tmp = path.with_name(f'.{path.name}.{secrets.token_hex(4)}')
+    keys.write_private(tmp, json.dumps(state, indent=1, sort_keys=True).encode())
+    os.replace(tmp, path)
+
+
+class Node:
+    """A node that has joined: its state folder, read."""
+
+    def __init__(self, path=None):
+        self.path = state_dir(path)
+        self.state_file = self.path / 'node.json'
+        if not self.state_file.exists():
+            raise NodeError(f'{self.path} holds no joined node: run storageforge-edge-node join')
+        self.state = json.loads(keys.read_private(self.state_file, 1024 * 1024))
+        self.key = keys.load(self.path / 'signing.key')
+
+    @property
+    def name(self) -> str:
+        return self.state['name']
+
+    def save(self) -> None:
+        _save(self.state_file, self.state)
+
+    def signed(self, purpose: str, now: int | None = None, **extra) -> dict:
+        req = {'purpose': purpose, 'node': self.name, 'ts': int(now if now is not None else time.time()),
+               'nonce': secrets.token_hex(16), 'controller': self.state['controller_fingerprint'], **extra}
+        return {'request': req, 'signature': self.key.sign(keys.NS_REQUEST, keys.canonical(req))}
+
+    def report(self, transport, rep: dict, now: int | None = None) -> bool:
+        status, _ = transport('/api/v1/report', self.signed('report', now, report=rep))
+        return status == 200
+
+    def pull_once(self, transport, now: int | None = None, run=run_command) -> dict:
+        """Fetches the newest bundle, verifies it, applies it and reports. The result: {serial, ok, reason, reported}."""
+        last = self.state.get('last_applied', 0)
+        status, answer = transport('/api/v1/bundle', self.signed('bundle', now))
+        if status != 200:
+            return {'serial': last, 'ok': False, 'reason': f'the controller answered {status}: {answer.get("error", "")}', 'reported': False}
+        bundle = answer.get('bundle')
+        claimed = bundle.get('manifest', {}).get('serial') if isinstance(bundle, dict) and isinstance(bundle.get('manifest'), dict) else None
+        if bundle is None or claimed == last:
+            return {'serial': last, 'ok': True, 'reason': 'up to date', 'reported': False}
+        failed = self.state.get('last_failed') or {}
+        if claimed is not None and failed.get('serial') == claimed:
+            return {**failed, 'ok': False, 'reported': False}       # the same bundle failed before; it is not tried again
+        try:
+            manifest = bundles.verify(bundle, self.state['controller_public'], self.name, last)
+        except bundles.BundleError as exc:
+            rep = {'serial': claimed if type(claimed) is int else 0, 'ok': False, 'reason': str(exc)}
+        else:
+            rep = apply_bundle(self.state['root'], manifest, run)
+            if rep['ok']:
+                self.state['last_applied'], self.state['last_failed'] = rep['serial'], None
+            else:
+                self.state['last_failed'] = {'serial': rep['serial'], 'reason': rep['reason']}
+            self.save()
+        return {**rep, 'reported': self.report(transport, rep, now)}
+
+
+def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: str = '') -> Node:
+    """Enrols this node with the token. Its keys are made here; the controller's key is pinned only when its fingerprint is the
+    one in the token."""
+    secret, controller_fp = tokens.parse(token_text)
+    where = state_dir(path)
+    where.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(where, 0o700)
+    if (where / 'node.json').exists():
+        raise NodeError(f'{where} has joined already')
+    key = keys.load(where / 'signing.key') if (where / 'signing.key').exists() else keys.generate(where / 'signing.key')
+    wg_public = keys.wireguard_public(where / 'wg.key') if (where / 'wg.key').exists() else keys.generate_wireguard(where / 'wg.key')
+    proof = {'purpose': 'enrol', 'wg_public': wg_public, 'sign_public': key.public, 'controller': controller_fp}
+    status, answer = transport('/api/v1/enrol', {'token': secret, 'wg_public': wg_public, 'sign_public': key.public,
+                                                 'proof': key.sign(keys.NS_ENROL, keys.canonical(proof))})
+    if status != 200:
+        raise NodeError(f'the controller refused the enrolment ({status}): {answer.get("error", "")}')
+    try:
+        if keys.fingerprint(answer.get('controller_public')) != controller_fp:
+            raise keys.EdgeSignError('its key is not the one the token names')
+        tokens.check_name(answer.get('node'), answer.get('kind'))
+    except (keys.EdgeSignError, tokens.TokenError) as exc:
+        raise NodeError(f'the controller that answered is not the one that made the token: {exc}') from None
+    _save(where / 'node.json', {'name': answer['node'], 'kind': answer['kind'], 'controller_url': controller_url,
+                                'controller_public': answer['controller_public'], 'controller_fingerprint': controller_fp,
+                                'root': str(Path(root).absolute()), 'last_applied': 0, 'last_failed': None})
+    return Node(where)
+
+
+def pull_loop(node: Node, transport, every: float = 60, rounds: int | None = None, sleep=time.sleep, out=sys.stderr) -> None:
+    """Pulls every `every` seconds, for ever or for `rounds`. An unreachable controller is said and tried again: the node goes on
+    serving what it has (rule 16)."""
+    done = 0
+    while rounds is None or done < rounds:
+        try:
+            result = node.pull_once(transport)
+            print(f'{node.name}: {"ok" if result["ok"] else "failed"}: {result["reason"].splitlines()[0]}', file=out)
+        except (OSError, ValueError, NodeError) as exc:
+            print(f'{node.name}: the controller could not be reached: {exc}', file=out)
+        done += 1
+        if rounds is None or done < rounds:
+            sleep(every)
+
+
+# ── the command ─────────────────────────────────────────────────────
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog='storageforge-edge-node', description='The SF Edge node on an exit or a site.')
+    p.add_argument('--state', help=f'its state folder (default $STORAGEFORGE_EDGE_NODE_STATE or {DEFAULT_STATE})')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    j = sub.add_parser('join', help='enrol with an edge controller, once')
+    j.add_argument('url', help='the edge controller, http(s)://address:port')
+    j.add_argument('token', nargs='?', default='-', help='the enrolment token; - or nothing reads it from standard input, out of the process list')
+    j.add_argument('--root', default=DEFAULT_ROOT, help=f'the folder bundles write in (default {DEFAULT_ROOT})')
+    sub.add_parser('pull-once', help='fetch, verify and apply the newest bundle, and report')
+    loop = sub.add_parser('pull', help='pull for ever')
+    loop.add_argument('--every', type=float, default=60, help='seconds between pulls (default 60)')
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == 'join':
+            token = sys.stdin.readline().strip() if args.token == '-' else args.token
+            node = join(args.state, http_transport(args.url), token, args.root, args.url)
+            print(f'joined as {node.name} ({node.state["kind"]}); controller key {node.state["controller_fingerprint"][:16]}… pinned')
+            return 0
+        node = Node(args.state)
+        transport = http_transport(node.state['controller_url'])
+        if args.cmd == 'pull-once':
+            result = node.pull_once(transport)
+            print(json.dumps(result, indent=1))
+            return 0 if result['ok'] else 1
+        pull_loop(node, transport, args.every)
+        return 0
+    except (NodeError, tokens.TokenError, keys.EdgeSignError, OSError) as exc:
+        print(f'storageforge-edge-node: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
