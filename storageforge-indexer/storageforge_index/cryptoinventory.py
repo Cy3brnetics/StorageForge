@@ -975,5 +975,6 @@ ACCOUNTED = {
     'docker/init-volumes.sh': {'nist-curve': 'tls-certificates'},
     'docker/nginx*.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},
     'docker/edge/nginx.conf': {'x25519': 'tls-proxy', 'ecdh': 'tls-proxy', 'nist-curve': 'tls-proxy'},    # the edge controller's proxy; its own inventory (storageforge_edge/inventory.py) has the detail
+    'storageforge_index/steps_edgeexit.py': {'ecdsa': 'tls-certificates', 'nist-curve': 'tls-certificates'},    # an exit's public ACME certificate (P-384); the edge controller's own inventory has the row, exit-certificate
     'docker/tunnel/entrypoint.sh': {'ed25519': 'ssh-host-keys', 'ssh-keygen-t': 'ssh-host-keys'},
 }
