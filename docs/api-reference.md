@@ -250,6 +250,9 @@ Each plan type has the same shape: list, create, one, check, script.
 | POST | `/api/shares/validate` | `{"host", "export", "index"?}`: check one share before saving |
 | POST | `/api/shares` | `{"host", "export", "index"?}`: add, or replace share `index` |
 | DELETE | `/api/shares?host=&index=` | remove a designed share |
+| GET | `/api/shares/old?host=` | the shares in the host's own config: whether each can be removed (and why not), the lines that would go, whether a removal is queued |
+| POST | `/api/shares/old` | `{"host", "shares": [{"protocol", "name", "path", "clients"?}]}`: queue their removal from the host's own config in its design, all or none |
+| DELETE | `/api/shares/old?host=&protocol=&name=&path=` | keep that share after all: its queued removal leaves the design |
 | GET, POST | `/api/tasks` | list (with block types, templates, schedules, where installed); create from `{"name", "host", "schedule", "blocks", "on_fail"}` |
 | GET, PUT, DELETE | `/api/tasks/<id>` | DELETE answers 409 while installed |
 | POST | `/api/tasks/check`, `/api/tasks/script` | for a task body, saved or not |
