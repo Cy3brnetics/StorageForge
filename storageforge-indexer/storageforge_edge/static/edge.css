@@ -112,3 +112,31 @@ td { border-bottom: 1px solid var(--c-line); padding: 6px 8px; vertical-align: t
 .facts dd { margin: 0; font-family: var(--c-mono); overflow-wrap: anywhere; }
 a { color: var(--c-accent); }
 a.btn { text-decoration: none; }
+
+/* monitoring and visitors */
+h3 { font-size: var(--c-t4); margin: var(--c-s4) 0 var(--c-s2); }
+.split { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: var(--c-s4); }
+.spark { display: flex; align-items: flex-end; gap: 1px; height: 24px; min-width: 120px; }
+.spark i { display: block; width: 4px; background: var(--c-accent); min-height: 1px; }
+.spark i.blk { background: var(--c-bad); }
+.h0 { height: 1px; } .h1 { height: 3px; } .h2 { height: 6px; } .h3 { height: 9px; } .h4 { height: 12px; } .h5 { height: 15px; }
+.h6 { height: 18px; } .h7 { height: 21px; } .h8 { height: 24px; }
+.level { font-weight: 600; }
+.level.crit { color: var(--c-bad); }
+.level.warn { color: var(--c-warn); }
+.level.note { color: var(--c-muted); }
+.mapbox { margin: var(--c-s3) 0; border: 1px solid var(--c-line); border-radius: var(--c-radius); background: var(--c-panel); padding: var(--c-s2); }
+#worldmap { width: 100%; height: auto; display: block; }
+#worldmap path { fill: var(--c-panel-2); stroke: var(--c-line-2); stroke-width: 0.4; cursor: pointer; }
+#worldmap path:hover { stroke: var(--c-text); stroke-width: 0.8; }
+#worldmap path.s1 { fill: #1f3a66; } #worldmap path.s2 { fill: #28508f; } #worldmap path.s3 { fill: #3667b5; }
+#worldmap path.s4 { fill: #4a85d8; } #worldmap path.s5 { fill: #7fb0ff; }
+#worldmap path.sel { stroke: var(--c-warn); stroke-width: 1.2; }
+@media (prefers-color-scheme: light) {
+  #worldmap path.s1 { fill: #d6e4fa; } #worldmap path.s2 { fill: #aac8f4; } #worldmap path.s3 { fill: #78a6ea; }
+  #worldmap path.s4 { fill: #3f7fdc; } #worldmap path.s5 { fill: #1d58b5; }
+}
+.scale { display: inline-flex; gap: 2px; margin-left: var(--c-s2); vertical-align: middle; }
+.scale i { display: inline-block; width: 14px; height: 10px; border: 1px solid var(--c-line-2); }
+.scale i.s0 { background: var(--c-panel-2); } .scale i.s1 { background: #1f3a66; } .scale i.s2 { background: #28508f; }
+.scale i.s3 { background: #3667b5; } .scale i.s4 { background: #4a85d8; } .scale i.s5 { background: #7fb0ff; }

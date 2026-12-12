@@ -15,7 +15,8 @@ the edge network up, and forwards to the targets of the resources it serves, and
 
 The firewall is made from targets.conf and nothing else (edgesites.nft_ruleset): whatever nginx is told, the only ways in are
 WireGuard from the exits and, on the edge interface, each exit to the ports of its own targets; the only ways out are the targets,
-the controller and DNS. Everything else is dropped, counted and logged at a limited rate.
+the controller and DNS. Everything else is dropped, counted and logged at a limited rate, its address noted in the table's drop sets
+(drops.py), which the connector ships to the controller with its status.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-from . import edgesites, keys, node as edgenode, tokens
+from . import drops, edgenet, edgesites, keys, logship, node as edgenode, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-site'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -268,24 +269,49 @@ def run(state: Path, root: str, every: float, out=sys.stderr) -> int:
         print(f'edge site: the set in use: {back[1]}', file=out)
     if (Path(n.state['root']) / 'current' / edgesites.TARGETS_FILE).exists():
         print(f'edge site: {reload(state, Path(n.state["root"]))[1]}', file=out)
-    edgenode.pull_loop(n, n.transport(), every, out=out)
+    transport = n.transport()
+    shipper = logship.Shipper(state, None, lambda: ship_status(state))
+
+    def ship():
+        got = shipper.once(n, transport)
+        if got is not None and not got['ok']:
+            print(f'{n.name}: its status was not taken ({got["status"]}): {got["error"]}', file=out)
+    edgenode.pull_loop(n, transport, every, out=out, after=ship)
     return 0
 
 
 # ── status ──────────────────────────────────────────────────────────
+def handshakes(iface: str | None) -> list[dict]:
+    """[{peer, at}] of the edge network's interface: when each exit was last heard."""
+    wg = _tool('wg')
+    if not wg or not iface:
+        return []
+    code, text = _call([wg, 'show', iface, 'latest-handshakes'])
+    if code:
+        return []
+    return [{'peer': p[0][:44], 'at': int(p[1])} for p in (line.split() for line in text.splitlines()) if len(p) == 2 and p[1].isdigit()]
+
+
+def ship_status(state: Path) -> dict:
+    """What the connector ships after each pull (logship.py): its firewall's counters, the addresses it dropped coming in and the
+    destinations it refused going out (the design's egress drops), and its handshakes with its exits."""
+    import time
+    n = edgenode.Node(state)
+    try:
+        iface = json.loads((Path(n.state['root']) / 'current' / edgenet.NET_FILE).read_text()).get('iface')
+    except (OSError, ValueError):
+        iface = None
+    return {**drops.read(_tool('nft'), edgesites.TABLE), 'handshakes': handshakes(iface), 'applied': n.state.get('last_applied'),
+            'at': int(time.time())}
+
+
 def status(state: Path) -> dict:
     n = edgenode.Node(state)
     out = {'node': n.name, 'kind': n.state['kind'], 'last_applied': n.state.get('last_applied'), 'last_failed': n.state.get('last_failed'),
            'counters': None}
-    nft = _tool('nft')
-    if nft:
-        code, text = _call([nft, '-j', 'list', 'counters', 'table', 'inet', edgesites.TABLE])
-        if code == 0:
-            try:
-                out['counters'] = {c['counter']['name']: {'packets': c['counter']['packets'], 'bytes': c['counter']['bytes']}
-                                   for c in json.loads(text)['nftables'] if 'counter' in c}
-            except (ValueError, KeyError, TypeError):
-                pass
+    fw = drops.read(_tool('nft'), edgesites.TABLE, top=20)
+    out['counters'] = fw['counters'] or None
+    out['dropped_in'], out['dropped_out'] = fw['dropped_in'], fw['dropped_out']
     return out
 
 

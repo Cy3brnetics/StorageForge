@@ -7,7 +7,7 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     token-new         a one-time enrolment token for a node              operator, admin
     node-remove       a node, its bundles and its unused tokens           operator, admin
     resource-add      a resource: domain, protocol; WAF block, no rule    operator, admin
-    resource-change   a resource's WAF mode (detect for up to 14 days) and login
+    resource-change   a resource's WAF mode (detect for up to 14 days), login, and whether its targets are told who signed in
     resource-remove   a resource and its targets
     brand-change      the display name, logo and favicon (white-label)      admin
     exit-endpoint     the public address and port sites call an exit at    operator, admin
@@ -24,6 +24,10 @@ second factor was not taken, refused when the plan is stale or out of date) and 
                       rules name it changes with it
     list-remove       a rule list no rule names
     acme-set          the ACME account email and directory the exits get their certificates with      admin
+    ban-set           the operator's bans, whole: addresses and networks every exit drops before anything else
+    never-ban-set     addresses and networks CrowdSec's decisions never ban on an exit (and no ban may touch)   admin
+    alerts-set        the alerts' thresholds, webhook and email (monitor.py); the secrets are set on the host   admin
+    login-set         an exit's sign-in portal: the domain its Authelia's portal is served on (edgelogin.py), or none   admin
 
 People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
 
@@ -52,14 +56,14 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx, edgeexits, edgenet, edgesites, store, tokens
+from . import brand, compile_nginx, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, monitor, store, tokens
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
-         'acme-set')
+         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set')
 PUBLISHES = ('node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
-             'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change')
-PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set') else 'change') for k in KINDS}
+             'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
+PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set') else 'change') for k in KINDS}
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
@@ -87,7 +91,7 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
     if what == 'resource':
         row = conn.execute('SELECT domain, protocol, waf_mode, detect_until, login, state, balance, rate_limit, paranoia, exclusions_json, '
-                           'public_port FROM edge_resources WHERE name = ?', (name,)).fetchone()
+                           'public_port, forward_identity FROM edge_resources WHERE name = ?', (name,)).fetchone()
         if not row:
             return None
         http = row[1] in ('http', 'https')
@@ -103,6 +107,8 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
             out['port'] = row[10]
         if row[2] == 'detect' and row[3]:
             out['detect until'] = time.strftime('%Y-%m-%d', time.gmtime(row[3]))
+        if http and row[11]:
+            out['identity to targets'] = 'Remote-User, Remote-Groups, Remote-Name and Remote-Email, from the sign-in'
         return out
     if what == 'rules':
         if not conn.execute('SELECT 1 FROM edge_resources WHERE name = ?', (name,)).fetchone():
@@ -151,6 +157,20 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
         st = edgenet.psk_state(conn)
         return {'pairs with a preshared key': len(st['pairs']), 'generations': sorted({int(r['gen']) for r in st['pairs'].values()}),
                 'asked to renew': len(st['renew'])}
+    if what == 'settings' and name in ('bans', 'never_ban'):
+        key = edgeexits.BANS_KEY if name == 'bans' else edgeexits.NEVER_KEY
+        return {'entries': [f'{b["address"]}' + (f' ({b["comment"]})' if b['comment'] else '') for b in edgeexits.bans(conn, key)] or '(none)'}
+    if what == 'portal':
+        if not conn.execute("SELECT 1 FROM edge_nodes WHERE name = ? AND kind = 'exit'", (name,)).fetchone():
+            return None
+        p = edgelogin.portal_of(conn, name)
+        return {'sign-in portal': p['portal'] if p else '(none: rules that need a sign-in refuse)',
+                **({'session cookie for': p['cookie_domain']} if p else {})}
+    if what == 'settings' and name == 'alerts':
+        n = monitor.notify_settings(conn)
+        e = n['email']
+        return {'thresholds': monitor.thresholds(conn), 'webhook': n['webhook'] or '(none)',
+                'email': f'to {e["to"]} from {e["from"]} via {e["host"]}:{e["port"]}' + (f' as {e["user"]}' if e['user'] else '') if e['to'] else '(none)'}
     if what == 'settings' and name == 'brand':
         b = brand.get(conn)
         return {'display name': b['display_name'] or '(none: no name is shown)', 'logo': brand.fingerprint_of(b['logo']),
@@ -268,6 +288,13 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             if not http or type(p['paranoia']) is not int or not 1 <= p['paranoia'] <= 4:
                 raise PlanError('the paranoia level of an HTTP resource\'s WAF is 1 to 4')
             kept['paranoia'] = after['paranoia'] = p['paranoia']
+        if p.get('forward_identity') is not None:
+            if not http or type(p['forward_identity']) is not bool:
+                raise PlanError('forward_identity is true or false, for an HTTP resource')
+            kept['forward_identity'] = p['forward_identity']
+            after.pop('identity to targets', None)
+            if p['forward_identity']:
+                after['identity to targets'] = 'Remote-User, Remote-Groups, Remote-Name and Remote-Email, from the sign-in'
         if p.get('exclusions') is not None:
             ex = p['exclusions']
             if not http or not isinstance(ex, list) or len(ex) > 200 or any(type(x) is not int or not 1 <= x <= 999999 for x in ex):
@@ -323,6 +350,58 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             return _plan_site(conn, kind, p)
         except (edgesites.SiteError, tokens.TokenError) as exc:
             raise PlanError(str(exc), 404 if str(exc).startswith('no ') else 400) from None
+    if kind in ('ban-set', 'never-ban-set'):
+        key, obj = (edgeexits.BANS_KEY, 'settings:bans') if kind == 'ban-set' else (edgeexits.NEVER_KEY, 'settings:never_ban')
+        try:
+            entries = edgeexits.check_bans(p.get('entries'), 'ban' if kind == 'ban-set' else 'never-ban',
+                                           edgeexits.bans(conn, edgeexits.NEVER_KEY) if kind == 'ban-set' else None)
+            if kind == 'never-ban-set':
+                edgeexits.check_bans([b['address'] for b in edgeexits.bans(conn)], 'ban', entries)
+        except edgeexits.ExitConfError as exc:
+            raise PlanError(str(exc)) from None
+        before = current(conn, obj)
+        after = {'entries': [f'{b["address"]}' + (f' ({b["comment"]})' if b['comment'] else '') for b in entries] or '(none)'}
+        if after == before:
+            raise PlanError('that changes nothing')
+        what = 'the bans every exit drops' if kind == 'ban-set' else 'the addresses CrowdSec never bans'
+        return {'entries': entries}, [_change(conn, obj, after)], f'{len(entries)} entr{"y" if len(entries) == 1 else "ies"}: {what}'
+    if kind == 'login-set':
+        exit_ = _need(p.get('exit'), 'the exit\'s name', tokens.NAME)
+        before = current(conn, f'portal:{exit_}')
+        if before is None:
+            raise PlanError(f'no exit {exit_} is enrolled', 404)
+        portal = None
+        if p.get('portal'):
+            try:
+                portal = edgelogin.check_portal(conn, exit_, p['portal'])
+            except edgelogin.LoginError as exc:
+                raise PlanError(str(exc)) from None
+        after = {'sign-in portal': portal or '(none: rules that need a sign-in refuse)'}
+        if portal:
+            after['session cookie for'] = edgelogin.cookie_domain(portal)
+            outside = [r[0] for r in conn.execute('SELECT name, domain FROM edge_resources WHERE (exit_host = ? OR standby_host = ?) '
+                                                   "AND protocol IN ('http', 'https')", (exit_, exit_)).fetchall()
+                       if edgelogin.outside({'cookie_domain': after['session cookie for']}, r[1])]
+            if outside:
+                after['not under it (their sign-in refuses)'] = outside
+        if after == before:
+            raise PlanError('that changes nothing')
+        return {'exit': exit_, 'portal': portal}, [_change(conn, f'portal:{exit_}', after)], \
+            f'exit {exit_}\'s sign-in portal: {portal or "none"}'
+    if kind == 'alerts-set':
+        try:
+            kept = monitor.check_settings(p)
+        except monitor.MonitorError as exc:
+            raise PlanError(str(exc)) from None
+        before = current(conn, 'settings:alerts')
+        th = {**before['thresholds'], **kept.get('thresholds', {})}
+        n = monitor.notify_settings(conn)
+        e = kept.get('email', n['email'])
+        after = {'thresholds': th, 'webhook': kept.get('webhook', n['webhook']) or '(none)',
+                 'email': f'to {e["to"]} from {e["from"]} via {e["host"]}:{e["port"]}' + (f' as {e["user"]}' if e['user'] else '') if e['to'] else '(none)'}
+        if after == before:
+            raise PlanError('that changes nothing')
+        return kept, [_change(conn, 'settings:alerts', after)], 'the alerts\' thresholds and where they are sent'
     if kind == 'brand-change':
         before, after, kept = current(conn, 'settings:brand'), {}, {}
         try:
@@ -603,10 +682,11 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         if 'waf_mode' in p:
             sets += ['waf_mode = ?', 'detect_until = ?']
             args += [p['waf_mode'], now + p['detect_days'] * 86400 if p['waf_mode'] == 'detect' else None]
-        for k, col in (('login', 'login'), ('balance', 'balance'), ('rate_limit', 'rate_limit'), ('paranoia', 'paranoia')):
+        for k, col in (('login', 'login'), ('balance', 'balance'), ('rate_limit', 'rate_limit'), ('paranoia', 'paranoia'),
+                       ('forward_identity', 'forward_identity')):
             if k in p:
                 sets.append(f'{col} = ?')
-                args.append(p[k])
+                args.append(int(p[k]) if k == 'forward_identity' else p[k])
         if 'exclusions' in p:
             sets.append('exclusions_json = ?')
             args.append(json.dumps(p['exclusions']))
@@ -615,6 +695,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return {}
     if kind == 'rules-set':
         edgeexits.set_rules(conn, p['resource'], p['rules'])
+        edgevisitors.know_rules(conn, p['resource'], p['rules'], now)
         ctl.audit(conn, actor, 'rules-set', 'ok', p['resource'], {'rules': len(p['rules']), 'plan': plan['id'],
                                                                   'access': compile_nginx.access_summary(p['rules'])})
         return {}
@@ -634,6 +715,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         return {}
     if kind == 'resource-remove':
         conn.execute('DELETE FROM edge_rules WHERE resource = ?', (p['name'],))
+        conn.execute('DELETE FROM edge_rule_hits WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_targets WHERE resource = ?', (p['name'],))
         conn.execute('DELETE FROM edge_resources WHERE name = ?', (p['name'],))
         ctl.audit(conn, actor, 'resource-remove', 'ok', p['name'], {'plan': plan['id']})
@@ -697,6 +779,28 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
                 args.append(p[what])
         conn.execute(f'UPDATE edge_resources SET {", ".join(sets)} WHERE name = ?', (*args, p['name']))
         ctl.audit(conn, actor, 'resource-exit', 'ok', p['name'], {k: v for k, v in p.items() if k != 'name'} | {'plan': plan['id']})
+        return {}
+    if kind in ('ban-set', 'never-ban-set'):
+        store.set_setting(conn, edgeexits.BANS_KEY if kind == 'ban-set' else edgeexits.NEVER_KEY, json.dumps(p['entries'], sort_keys=True))
+        ctl.audit(conn, actor, kind, 'ok', 'settings:' + ('bans' if kind == 'ban-set' else 'never_ban'),
+                  {'entries': [b['address'] for b in p['entries']][:100], 'count': len(p['entries']), 'plan': plan['id']})
+        return {}
+    if kind == 'login-set':
+        portals = edgelogin.portals(conn)
+        if p['portal']:
+            portals[p['exit']] = {'portal': p['portal']}
+        else:
+            portals.pop(p['exit'], None)
+        store.set_setting(conn, edgelogin.LOGIN_KEY, json.dumps(portals, sort_keys=True))
+        ctl.audit(conn, actor, 'login-set', 'ok', p['exit'], {'portal': p['portal'], 'plan': plan['id']})
+        return {}
+    if kind == 'alerts-set':
+        if 'thresholds' in p:
+            th = {**monitor.thresholds(conn), **p['thresholds']}
+            store.set_setting(conn, 'alert_thresholds', json.dumps(th, sort_keys=True))
+        n = {**monitor.notify_settings(conn), **{k: p[k] for k in ('webhook', 'email') if k in p}}
+        store.set_setting(conn, 'alert_notify', json.dumps(n, sort_keys=True))
+        ctl.audit(conn, actor, 'alerts-set', 'ok', 'settings:alerts', {'changed': sorted(p), 'plan': plan['id']})
         return {}
     if kind == 'brand-change':
         brand.set_(conn, p.get('display_name'), *(base64.b64decode(p[w]) if w in p else None for w in ('logo', 'favicon')))

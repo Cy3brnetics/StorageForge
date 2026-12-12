@@ -53,10 +53,40 @@ import sys
 import threading
 import time
 
-from . import access, authelia, backup, brand, bundles, controller, edgenet, edgesites, inventory, keys, plans, store, tls, tokens
+from . import access, authelia, backup, brand, bundles, controller, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
+
+
+def _login(args, ctl: Controller) -> int:
+    """The people who sign in to published resources (edgelogin.py): not the controller's own users. A change is published at
+    once: each exit with a sign-in portal gets the file again, sealed to it."""
+    where = edgelogin.ensure(ctl)
+    if args.usub == 'list':
+        rows = authelia.list_users(where)
+        if args.json:
+            print(json.dumps(rows, indent=1))
+        for u in [] if args.json else rows:
+            print(f'{u["username"]:<24} {",".join(u["groups"]):<32} {"disabled" if u["disabled"] else ""}')
+        if not rows and not args.json:
+            print('no one yet: storageforge-edge login user add NAME --group GROUP')
+        return 0
+    detail: dict = {}
+    if args.usub == 'add':
+        authelia.add_user(where, args.name, _read_password(args, f'Password for {args.name}'), args.group, args.email or '', args.display or '')
+        detail = {'groups': args.group}
+    elif args.usub == 'passwd':
+        authelia.set_password(where, args.name, _read_password(args, f'New password for {args.name}'))
+    elif args.usub == 'remove':
+        authelia.remove_user(where, args.name)
+    with ctl.connect() as conn:
+        with store.tx(conn):
+            ctl.audit(conn, _actor(), f'login-user-{args.usub}', 'ok', args.name, detail)
+        done = ctl.publish(conn, _actor(), quiet=True)
+    if done.get('made'):
+        print(f'sent to {", ".join(sorted(done["made"]))}')
+    return 0
 
 
 def _actor() -> str:
@@ -435,6 +465,52 @@ def _restore(args) -> int:
     return 0
 
 
+# ── monitoring and alerts ───────────────────────────────────────────
+def _monitor(args, ctl: Controller) -> int:
+    with ctl.connect() as conn:
+        out = {'resources': monitor.resources(conn), 'nodes': monitor.health(conn)}
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    for r in out['resources']:
+        d = r['day']
+        print(f'{r["name"]:<20} 24h: {d["requests"]} requests, {d["errors_4xx"] + d["errors_5xx"]} errors, {d["denied"]} refused by a rule, '
+              f'{d["waf_blocks"]} WAF blocks')
+    now = int(time.time())
+    for n in out['nodes']:
+        pull = f'{now - n["last_pull"]} s ago' if n['last_pull'] else 'never'
+        shakes = ', '.join(f'{h["peer"]} {h["age"]} s' if h['age'] is not None else f'{h["peer"]} never' for h in n['handshakes']) or 'none'
+        print(f'{n["kind"]:<5} {n["name"]:<20} last pull {pull}, serial {n["applied"]}/{n["made"]}, handshakes: {shakes}')
+    return 0
+
+
+def _alerts(args, ctl: Controller) -> int:
+    if args.sub == 'secret':
+        value = sys.stdin.readline().strip() if not sys.stdin.isatty() else getpass.getpass(f'{args.name} (empty: remove it): ')
+        monitor.set_secret(ctl, args.name, value)
+        print(f'{args.name} {"set" if value else "removed"}')
+        with ctl.connect() as conn, store.tx(conn):
+            ctl.audit(conn, _actor(), 'alerts-secret', 'ok', args.name, {'set': bool(value)})
+        return 0
+    with ctl.connect() as conn:
+        if args.sub == 'check':
+            print(json.dumps(monitor.tick(ctl), indent=2, sort_keys=True))
+            return 0
+        if args.sub == 'test':
+            said = monitor.notify(ctl, conn, {'key': 'test', 'kind': 'test', 'subject': 'test', 'level': 'note', 'title': 'Test alert',
+                                              'text': 'A test of where alerts are sent. Nothing is wrong.'}, 'open')
+            print('\n'.join(said))
+            return 0 if any(x.endswith(': sent') for x in said) else 1
+        rows = monitor.listing(conn)
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    for a in rows:
+        state = 'cleared' if a['cleared_at'] else 'open'
+        print(f'{state:<8} {a["level"]:<5} {a["key"]}: {a["text"]}')
+    return 0
+
+
 # ── serving ─────────────────────────────────────────────────────────
 def _serve(args, ctl: Controller) -> int:
     from .app import create_app
@@ -461,6 +537,17 @@ def _serve(args, ctl: Controller) -> int:
             time.sleep(15)
         print(f'TLS at {check_at}: not checked ({result["note"]}); storageforge-edge tls check asks again', file=sys.stderr)
     threading.Thread(target=self_check, daemon=True).start()
+
+    def upkeep():
+        # the retention (14 days) and the alerts, every minute (monitor.tick); a failure is said and the next minute tries again
+        while True:
+            time.sleep(monitor.TICK)
+            try:
+                monitor.tick(ctl)
+            except Exception as exc:        # noqa: BLE001
+                print(f'monitor: {exc}', file=sys.stderr)
+    if not args.no_upkeep:
+        threading.Thread(target=upkeep, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -527,6 +614,19 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument('name')
     up.add_argument('--password-stdin', action='store_true')
     au.add_parser('codes', help='the one-time codes it wrote, which registering a second factor asks for')
+    lg = sub.add_parser('login', help='the people who sign in to published resources (each exit\'s portal)').add_subparsers(dest='sub', required=True)
+    lu = lg.add_parser('user', help='add, list, remove them or set a password; each change is sent to the exits at once').add_subparsers(dest='usub', required=True)
+    la = lu.add_parser('add', help='add one (asks for the password)')
+    la.add_argument('name')
+    la.add_argument('--group', action='append', required=True, help='a group of theirs, which require-group rules name (repeat it)')
+    la.add_argument('--email')
+    la.add_argument('--display', help='the name the portal greets them with')
+    la.add_argument('--password-stdin', action='store_true')
+    lu.add_parser('list', help='list them').add_argument('--json', action='store_true')
+    lu.add_parser('remove', help='remove one').add_argument('name')
+    lp = lu.add_parser('passwd', help='set a password')
+    lp.add_argument('name')
+    lp.add_argument('--password-stdin', action='store_true')
     au.add_parser('config', help='make its configuration again from the settings')
 
     br = sub.add_parser('brand', help='the display name and images').add_subparsers(dest='sub', required=True)
@@ -622,6 +722,14 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument('--check-address', help='host:port whose TLS is checked for the inventory (default $STORAGEFORGE_EDGE_CHECK_ADDRESS, '
                      'else --listen): the proxy\'s, behind one')
     srv.add_argument('--check-after', type=float, default=2.0, help=argparse.SUPPRESS)
+    srv.add_argument('--no-upkeep', action='store_true', help=argparse.SUPPRESS)
+    sub.add_parser('monitor', help='each resource\'s last 24 hours and each node\'s health').add_argument('--json', action='store_true')
+    al = sub.add_parser('alerts', help='the alerts and where they are sent').add_subparsers(dest='sub', required=True)
+    al.add_parser('list', help='open and recently cleared alerts').add_argument('--json', action='store_true')
+    al.add_parser('check', help='prune and work the alerts out now, sending what is new (serve does this every minute)')
+    al.add_parser('test', help='send a test alert to the webhook and the email that are set')
+    asec = al.add_parser('secret', help='set the SMTP password or the webhook\'s bearer token (read from stdin, or asked for)')
+    asec.add_argument('name', choices=monitor.SECRETS)
     hc = sub.add_parser('healthcheck', help='whether serve answers here, with this data folder\'s certificate and key')
     hc.add_argument('--listen', default=DEFAULT_LISTEN)
     hc.add_argument('--internal', action='store_true', default=os.environ.get('STORAGEFORGE_EDGE_INTERNAL') == '1')
@@ -637,10 +745,10 @@ def main(argv=None) -> int:
             return _restore(args)
         ctl = Controller(args.data)
         return {'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
-                'plan': _plan_cmd, 'net': _net, 'site': _site,
+                'plan': _plan_cmd, 'net': _net, 'site': _site, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
-            backup.BackupError, plans.PlanError, ValueError) as exc:
+            backup.BackupError, plans.PlanError, monitor.MonitorError, ValueError) as exc:
         print(f'storageforge-edge: {exc}', file=sys.stderr)
         return 1
 

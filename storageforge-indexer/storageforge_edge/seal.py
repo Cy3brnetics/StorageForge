@@ -37,6 +37,7 @@ HEADER = 'storageforge-edge-seal 1'
 INFO = b'STORAGEFORGE-EDGE-SEAL-V1\x00'
 X_LEN, KEM_PUBLIC_LEN, KEM_CT_LEN, KEM_SEED_LEN, NONCE_LEN = 32, 1568, 1568, 64, 12
 MAX_SECRET = 4096
+MAX_LARGE = 1024 * 1024
 
 
 class SealError(ValueError):
@@ -88,12 +89,14 @@ def _context(context) -> str:
     return context
 
 
-def seal(public, secret: bytes, context: str) -> dict:
-    """secret sealed to the node whose public seal key this is, for this context."""
+def seal(public, secret: bytes, context: str, limit: int = MAX_SECRET) -> dict:
+    """secret sealed to the node whose public seal key this is, for this context. limit: its longest (MAX_SECRET, a key; a sign-in's
+    users file is allowed more, MAX_LARGE)."""
     x_pub, kem_pub = public_raw(public)
     context = _context(context)
-    if not isinstance(secret, (bytes, bytearray)) or not 0 < len(secret) <= MAX_SECRET:
-        raise SealError(f'a sealed secret is 1 to {MAX_SECRET} bytes')
+    limit = min(int(limit), MAX_LARGE)
+    if not isinstance(secret, (bytes, bytearray)) or not 0 < len(secret) <= limit:
+        raise SealError(f'a sealed secret is 1 to {limit} bytes')
     eph = x25519.X25519PrivateKey.generate()
     epk = eph.public_key().public_bytes_raw()
     shared_x = eph.exchange(x25519.X25519PublicKey.from_public_bytes(x_pub))
@@ -111,7 +114,7 @@ class SealKey:
         self._x, self._kem = x, kem
         self.public = {'x25519': _b64(x.public_key().public_bytes_raw()), 'mlkem1024': _b64(kem.public_key().public_bytes_raw())}
 
-    def open(self, sealed, context: str) -> bytes:
+    def open(self, sealed, context: str, limit: int = MAX_SECRET) -> bytes:
         """The secret, or SealError when it was not sealed to this key for this context, or was changed."""
         context = _context(context)
         if not isinstance(sealed, dict) or set(sealed) != {'v', 'epk', 'kem', 'nonce', 'ct'} or sealed['v'] != 1:
@@ -120,7 +123,7 @@ class SealKey:
         kem_ct = _unb64(sealed['kem'], KEM_CT_LEN, 'the ML-KEM-1024 ciphertext')
         nonce = _unb64(sealed['nonce'], NONCE_LEN, 'the nonce')
         ct = _unb64(sealed['ct'], None, 'the ciphertext')
-        if len(ct) > MAX_SECRET + 16:
+        if len(ct) > min(int(limit), MAX_LARGE) + 16:
             raise SealError('the ciphertext is too long')
         x_pub, kem_pub = public_raw(self.public)
         try:

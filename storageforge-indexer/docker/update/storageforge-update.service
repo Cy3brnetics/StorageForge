@@ -1,5 +1,6 @@
 # Installs the newest StorageForge release (docker/update/storageforge-update). docs/operations.md "Updates".
-# Copy this and the timer to /etc/systemd/system, set the two paths, then: systemctl enable --now storageforge-update.timer
+# install.sh --auto-update writes this for its folder and branch. By hand: copy this and the timer to /etc/systemd/system, set the
+# paths, the account and the channel, then: systemctl enable --now storageforge-update.timer
 [Unit]
 Description=Install the newest StorageForge release
 Wants=network-online.target
@@ -10,6 +11,8 @@ Type=oneshot
 # The account that runs docker compose for the installation
 User=storageforge
 Environment=STORAGEFORGE_DIR=/opt/StorageForge/storageforge-indexer
-# Without a signers file apply installs nothing: the release key's public half, as release@storageforge namespaces="git" <key>
-Environment=STORAGEFORGE_UPDATE_SIGNERS=/etc/storageforge/release-signers
+# Which branch's releases to install: main, mcp, proxy or mcp-proxy (unset: the one the clone has checked out)
+Environment=STORAGEFORGE_UPDATE_CHANNEL=main
+# Without a signers file apply installs nothing: the release key's public half, shipped in docker/update/release_signers
+Environment=STORAGEFORGE_UPDATE_SIGNERS=/opt/StorageForge/storageforge-indexer/docker/update/release_signers
 ExecStart=/opt/StorageForge/storageforge-indexer/docker/update/storageforge-update apply

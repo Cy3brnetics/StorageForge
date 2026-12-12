@@ -44,12 +44,44 @@ don't submit code an assistant reproduced from somewhere else under a licence th
 
 ## Making a release
 
-Releases are tagged on `main` only. `mcp`, `proxy` and `mcp-proxy` ship as they are developed, with no version tags of their own, and the release workflow refuses a tag that is not on `main`.
+Each of the four maintained branches is released, with its own signed tag, so an installation of any of them can update itself ([Updates](docs/operations.md#updates)):
 
-1. Set the version in `storageforge_index/__init__.py`, `pyproject.toml`, the Dockerfile's `ARG VERSION` and every compose file's image tag (`test_bughunt_rest_a` checks they agree), and turn the changelog's *Unreleased* heading into `## X.Y.Z — YYYY-MM-DD`.
-2. Tag and push the tag to both forges: `git tag -s vX.Y.Z -m "StorageForge X.Y.Z"`, then `git push github vX.Y.Z` and `git push origin vX.Y.Z`.
-3. On GitHub, [the release workflow](.github/workflows/release.yml) makes a **draft** release: the changelog section as its notes, a source tarball and its `SHA256SUMS`. It fails if the tag isn't the version in the code, or the changelog has no section for it (`python tools/release_notes.py X.Y.Z` shows what it will use).
-4. Sign what needs signing offline with `release/sign.sh` (the enclave image, the agent, the Toolbox catalog), add the signatures with `gh release upload vX.Y.Z FILE...`, read the draft, and press **Publish**.
+| Branch | Tag |
+| :--- | :--- |
+| `main` | `vX.Y.Z` (a fix to a release: `vX.Y.Z.N`) |
+| `mcp` | `vX.Y.Z-mcp` |
+| `proxy` | `vX.Y.Z-proxy` |
+| `mcp-proxy` | `vX.Y.Z-mcp-proxy` |
+
+`X.Y.Z` is the same version on all four. The release workflow refuses a tag that is not on its branch, or whose version is not the one in the code it tags, and `storageforge-update` installs only a tag signed by the key in [`docker/update/release_signers`](storageforge-indexer/docker/update/release_signers), so sign every tag with `git tag -s` and the SSH signing key (`git config gpg.format ssh` and `user.signingkey` pointing at it).
+
+1. On `main`, set the version in `storageforge_index/__init__.py`, `pyproject.toml`, the Dockerfile's `ARG VERSION` and every compose file's image tag (`test_bughunt_rest_a` checks they agree), turn the changelog's *Unreleased* heading into `## X.Y.Z — YYYY-MM-DD`, commit and push `main` to both forges.
+2. Tag in this order, main first, then `mcp` and `proxy` once `main` is merged into them, then `mcp-proxy` once both are merged into it, so each branch carries the release's version and changelog. With `V=X.Y.Z`:
+
+   ```bash
+   git switch main && git pull --ff-only origin main
+   git tag -s "v$V" -m "StorageForge $V"
+   for b in mcp proxy; do
+     git switch "$b" && git pull --ff-only origin "$b" && git merge --no-edit main
+     git tag -s "v$V-$b" -m "StorageForge $V ($b)"
+   done
+   git switch mcp-proxy && git pull --ff-only origin mcp-proxy && git merge --no-edit mcp && git merge --no-edit proxy
+   git tag -s "v$V-mcp-proxy" -m "StorageForge $V (mcp-proxy)"
+   for t in "v$V" "v$V-mcp" "v$V-proxy" "v$V-mcp-proxy"; do
+     git verify-tag "$t" && git cat-file tag "$t" | sed -n 's/^tag //p'    # signed, and the name inside is the tag's own
+   done
+   ```
+
+   A merge that conflicts is resolved and tested on its branch before it is tagged. Then push the branches and the tags to both forges:
+
+   ```bash
+   for r in github origin; do
+     git push "$r" main mcp proxy mcp-proxy
+     git push "$r" "v$V" "v$V-mcp" "v$V-proxy" "v$V-mcp-proxy"
+   done
+   ```
+3. On GitHub, [the release workflow](.github/workflows/release.yml) makes a **draft** release for each tag: the changelog section of `X.Y.Z` as its notes, a source tarball and its `SHA256SUMS`, titled `StorageForge X.Y.Z` for `main` and `StorageForge X.Y.Z (mcp)` and so on for the others. Only `main`'s is marked the latest release. It fails if the tag is not on its branch, isn't the version in the code, or the changelog has no section for it (`python tools/release_notes.py X.Y.Z` shows what it will use).
+4. Sign what needs signing offline with `release/sign.sh` (the enclave image, the agent, the Toolbox catalog), add the signatures with `gh release upload TAG FILE...`, read each draft, and press **Publish**.
 
 Forgejo has no release workflow yet: make its release by hand from the same notes.
 

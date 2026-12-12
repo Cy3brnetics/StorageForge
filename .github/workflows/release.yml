@@ -1,7 +1,12 @@
-# A GitHub release for each version tag on main (the other branches ship as they are developed, with no version tags). Pushing `vX.Y.Z` (or `vX.Y.Z.N`) makes a *draft* release: its notes are that version's
-# section of CHANGELOG.md, and it carries the source as a tarball with its SHA-256. Nothing is public until the owner reads the
-# draft on GitHub and presses Publish. Signatures made offline with release/sign.sh are added to the draft with
-# `gh release upload vX.Y.Z FILE...` before publishing. Forgejo has no copy of this workflow yet: its releases are made by hand.
+# A GitHub release for each release tag of the four maintained branches. Each branch has its own series of tags:
+#
+#   main  vX.Y.Z (or vX.Y.Z.N)    mcp  vX.Y.Z-mcp    proxy  vX.Y.Z-proxy    mcp-proxy  vX.Y.Z-mcp-proxy
+#
+# A tag must be on its branch, and its X.Y.Z must be the version in the code it tags. Pushing one makes a *draft* release: its
+# notes are that version's section of CHANGELOG.md, and it carries the source as a tarball with its SHA-256. Only main's release
+# is marked as the latest. Nothing is public until the owner reads the draft on GitHub and presses Publish. Signatures made
+# offline with release/sign.sh are added to the draft with `gh release upload TAG FILE...` before publishing. Forgejo has no
+# copy of this workflow yet: its releases are made by hand. CONTRIBUTING.md, "Making a release".
 name: Release
 on:
   push:
@@ -19,32 +24,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0    # the whole history, to check the tag is on main
+          fetch-depth: 0    # the whole history, to check the tag is on its branch
 
-      - name: The tag is on main
+      - name: The tag, its branch and its version
+        id: tag
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          # releases are tagged on main only; mcp, proxy and mcp-proxy ship as they are developed, with no version tags
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
-            echo "$TAG is not on main: releases are tagged on main only"; exit 1
-          fi
-
-      - name: The tag matches the version
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(sed -n "s/^__version__ = ['\"]\(.*\)['\"]$/\1/p" storageforge-indexer/storageforge_index/__init__.py)
+          # vX.Y.Z or vX.Y.Z.N is a release of main; the same with -mcp, -proxy or -mcp-proxy is one of that branch. Nothing else is.
           case "$TAG" in
-            "v$version") echo "v$version" ;;
-            *) echo "the tag $TAG is not v$version, the version in storageforge_index/__init__.py"; exit 1 ;;
+            *-mcp-proxy) branch=mcp-proxy ;;
+            *-mcp) branch=mcp ;;
+            *-proxy) branch=proxy ;;
+            *) branch=main ;;
           esac
+          version=${TAG#v}
+          [ "$branch" = main ] || version=${version%"-$branch"}
+          if ! printf '%s\n' "$version" | grep -Eqx '[0-9]{1,5}(\.[0-9]{1,5}){2,3}'; then
+            echo "$TAG is not a release tag: vX.Y.Z or vX.Y.Z.N, alone or with -mcp, -proxy or -mcp-proxy"; exit 1
+          fi
+          code=$(sed -n "s/^__version__ = ['\"]\(.*\)['\"]$/\1/p" storageforge-indexer/storageforge_index/__init__.py)
+          if [ "$version" != "$code" ]; then
+            echo "the tag $TAG is for $version, and the version in storageforge_index/__init__.py is $code"; exit 1
+          fi
+          git fetch --no-tags origin "refs/heads/$branch"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "$TAG is not on $branch: a release of $branch is tagged on $branch"; exit 1
+          fi
+          echo "$TAG: $version of $branch"
+          { echo "version=$version"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
 
       - name: Notes from the changelog
         env:
-          TAG: ${{ github.ref_name }}
-        run: python3 storageforge-indexer/tools/release_notes.py "$TAG" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: python3 storageforge-indexer/tools/release_notes.py "$VERSION" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
 
       - name: Source tarball and checksum
         env:
@@ -58,7 +71,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          BRANCH: ${{ steps.tag.outputs.branch }}
         run: |
           name="StorageForge-${TAG#v}"
-          gh release create "$TAG" --draft --verify-tag --title "StorageForge ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md" \
+          if [ "$BRANCH" = main ]; then title="StorageForge $VERSION"; latest=true; else title="StorageForge $VERSION ($BRANCH)"; latest=false; fi
+          gh release create "$TAG" --draft --verify-tag --latest="$latest" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" \
             "$RUNNER_TEMP/$name.tar.gz" "$RUNNER_TEMP/SHA256SUMS"

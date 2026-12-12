@@ -7,6 +7,7 @@ other exception is listed with its reason in EXCEPTIONS."""
 import base64
 import json
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path

@@ -15,17 +15,21 @@ exit checks it (CHECK: nft -c and nginx -t on the set rendered for that exit) be
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import time
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx as cn, edgenet, edgesites, store
+from . import brand, compile_nginx as cn, edgelogin, edgenet, edgesites, store
 
 CHECK = ('storageforge-edge-exit', 'check', '{staging}')
 RELOAD = ('storageforge-edge-exit', 'reload')
 ACME_KEY = 'acme'
+BANS_KEY = 'bans'
+NEVER_KEY = 'never_ban'
+MAX_BANS = 2000
 EMAIL = re.compile(r'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}')
 DIRECTORY = re.compile(r'https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?')
 
@@ -134,14 +138,49 @@ def check_acme(email, directory) -> dict:
 
 
 # ── a resource as the compiler takes it ─────────────────────────────
+# ── bans: the operator's (ban-set) and the addresses CrowdSec never bans (never-ban-set) ──
+def bans(conn, key: str = BANS_KEY) -> list[dict]:
+    """[{address, comment}]: an address or network each, as the plan kept it."""
+    try:
+        v = json.loads(store.get_setting(conn, key) or '[]')
+        return v if isinstance(v, list) else []
+    except ValueError:
+        return []
+
+
+def check_bans(entries, what: str = 'ban', against: list[dict] | None = None) -> list[dict]:
+    """[{address, comment}] from [{address, comment}] or [address]: each an address or network (a /0 or a host's whole IPv6 /0 is
+    refused), sorted, no two the same. against: networks none of these may touch (the never-ban list, for bans)."""
+    if not isinstance(entries, list) or len(entries) > MAX_BANS:
+        raise ExitConfError(f'a {what} list has at most {MAX_BANS} entries')
+    out = {}
+    for e in entries:
+        rec = e if isinstance(e, dict) else {'address': e}
+        try:
+            net = ipaddress.ip_network(str(rec.get('address') or '').strip(), strict=False)
+        except ValueError:
+            raise ExitConfError(f'{str(rec.get("address"))[:60]!r} is not an address or a network') from None
+        if net.prefixlen < (8 if net.version == 4 else 16):
+            raise ExitConfError(f'{net} is too wide to {what}: at most a /8 (IPv4) or a /16 (IPv6)')
+        comment = ''.join(c for c in str(rec.get('comment') or '') if c.isprintable())[:200]
+        out[str(net)] = {'address': str(net), 'comment': comment}
+    for guard in against or []:
+        g = ipaddress.ip_network(guard['address'], strict=False)
+        for a in out:
+            n = ipaddress.ip_network(a)
+            if n.version == g.version and n.overlaps(g):
+                raise ExitConfError(f'{a} overlaps {g}, which is on the never-ban list')
+    return [out[k] for k in sorted(out, key=lambda a: (ipaddress.ip_network(a).version, ipaddress.ip_network(a)))]
+
+
 def resource_row(conn, name: str) -> dict | None:
     row = conn.execute('SELECT name, domain, protocol, exit_host, standby_host, balance, waf_mode, detect_until, paranoia, login, rate_limit, '
-                       'exclusions_json, public_port FROM edge_resources WHERE name = ?', (name,)).fetchone()
+                       'exclusions_json, public_port, forward_identity FROM edge_resources WHERE name = ?', (name,)).fetchone()
     if not row:
         return None
     return {'name': row[0], 'domain': row[1], 'protocol': row[2], 'exit': row[3], 'standby': row[4], 'balance': row[5] or 'round_robin',
             'waf_mode': row[6], 'detect_until': row[7], 'paranoia': row[8], 'login': row[9], 'rate_limit': row[10] or cn.DEFAULT_RATE,
-            'exclusions': json.loads(row[11] or '[]'), 'port': row[12]}
+            'exclusions': json.loads(row[11] or '[]'), 'port': row[12], 'forward_identity': bool(row[13])}
 
 
 def model(conn, network: dict | None, links_: set, name: str, exit_: str) -> dict:
@@ -149,6 +188,8 @@ def model(conn, network: dict | None, links_: set, name: str, exit_: str) -> dic
     and the port it listens on for the target). A target whose site is not a peer of this exit yet is left out."""
     res = resource_row(conn, name)
     res['rules'] = rules_of(conn, name)
+    portal = edgelogin.portal_of(conn, exit_)
+    res['signin'] = portal if portal and res['protocol'] in cn.HTTP_PROTOCOLS and not edgelogin.outside(portal, res['domain']) else None
     targets = []
     for t in edgesites.targets(conn, resource=name):
         m = edgenet.member(network, t['site']) if network else None
@@ -164,9 +205,10 @@ def resources_on(conn, exit_: str) -> list[str]:
     return [r[0] for r in conn.execute('SELECT name FROM edge_resources WHERE exit_host = ? OR standby_host = ? ORDER BY name', (exit_, exit_)).fetchall()]
 
 
-def exit_files(conn, network: dict | None, links_: set, name: str, now: int | None = None) -> dict[str, str] | None:
+def exit_files(conn, network: dict | None, links_: set, name: str, now: int | None = None, users: bytes | None = None) -> dict[str, str] | None:
     """{path under exit/: content} for one exit, or None when it is not an active exit of the edge network. A resource that does not
-    compile (a list taken away under it, say) is left out and named in exit.json; the others are served."""
+    compile (a list taken away under it, say) is left out and named in exit.json; the others are served. users: the resource
+    users file (edgelogin), sealed to the exit when it has a sign-in portal."""
     now = int(now if now is not None else time.time())
     me = edgenet.member(network, name) if network else None
     if me is None or me['state'] != 'active' or me.get('kind') != 'exit':
@@ -179,6 +221,8 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         res = model(conn, network, links_, rname, name)
         try:
             if res['protocol'] in cn.HTTP_PROTOCOLS:
+                if res['signin']:
+                    cn.authelia_access_control([res], lists)       # a sign-in rule Authelia could not tell apart: refused here
                 files[f'http/{rname}.conf'] = cn.http_conf(res, lists, now)
                 files[f'modsec/{rname}.conf'] = cn.modsec_conf(res, now)
                 domains.append({'domain': res['domain'], 'role': 'exit' if res['exit'] == name else 'standby'})
@@ -194,12 +238,21 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
         served.append({'name': rname, 'domain': res.get('domain'), 'protocol': res['protocol'], 'role': 'exit' if res['exit'] == name else 'standby',
                        'waf': cn.waf_mode(res, now) if res['protocol'] in cn.HTTP_PROTOCOLS else 'none (not HTTP)', 'targets': len(res['targets']),
                        'access': cn.access_summary(res['rules'])})
+    portal = edgelogin.portal_of(conn, name)
+    signed = [m for m in models if m.get('signin')]
+    if portal:
+        files['http/_signin.conf'] = cn.portal_conf(portal, signed, lists)
+        files['modsec/_signin.conf'] = cn.portal_modsec_conf(portal, now)
+        files[edgelogin.FILE] = edgelogin.login_json(conn, name, portal, users)
+        domains.append({'domain': portal['portal'], 'role': 'exit'})
     g = cn.gate(models, lists)
     files['firewall.json'] = json.dumps({'iface': edgenet.iface_of(network), 'wg_port': int(network['port']),
                                          'gate': [g[0], g[1]] if g is not None else None, 'stream': stream_ports,
-                                         'targets': sorted([a, p] for a, p in target_ports)}, sort_keys=True)
+                                         'targets': sorted([a, p] for a, p in target_ports),
+                                         'banned': [b['address'] for b in bans(conn)],
+                                         'never_ban': [b['address'] for b in bans(conn, NEVER_KEY)]}, sort_keys=True)
     files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
-    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control([m for m in models if m['protocol'] in cn.HTTP_PROTOCOLS], lists))
+    files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped}, sort_keys=True)
     return files
 
@@ -211,8 +264,8 @@ def empty_files() -> dict[str, str]:
             'certs.json': json.dumps({'domains': []})}
 
 
-def bundle_files(conn, network, links_, name: str, now: int | None = None) -> list[tuple[str, int, str]] | None:
-    files = exit_files(conn, network, links_, name, now)
+def bundle_files(conn, network, links_, name: str, now: int | None = None, users: bytes | None = None) -> list[tuple[str, int, str]] | None:
+    files = exit_files(conn, network, links_, name, now, users)
     if files is None:
         return None
     return [(f'exit/{k}', 0o644, v) for k, v in sorted(files.items())]
@@ -223,4 +276,11 @@ def findings(conn, name: str) -> list[dict]:
     if not res:
         return []
     res['rules'] = rules_of(conn, name)
-    return cn.findings(res, lists_of(conn))
+    portal = edgelogin.portal_of(conn, res['exit']) if res['exit'] else None
+    res['signin'] = portal if portal and not edgelogin.outside(portal, res['domain'] or '') else None
+    out = cn.findings(res, lists_of(conn))
+    if portal and res['signin'] is None and any(cn.verdict_of(r, res['login']) == 'login' for r in res['rules']):
+        out.append({'level': 'warn', 'rule': None, 'code': 'outside-portal',
+                    'text': f'{res["domain"]} is not under {portal["cookie_domain"]}, the domain of exit {res["exit"]}\'s sign-in portal: '
+                            'its sign-in rules refuse (403)'})
+    return out

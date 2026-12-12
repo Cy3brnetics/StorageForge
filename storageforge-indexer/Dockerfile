@@ -463,14 +463,22 @@ RUN apk add --no-cache modsecurity libmaxminddb-dev \
  && strip objs/nginx \
  && install -D -m 0755 objs/nginx /out-exit/usr/bin/nginx
 
+# ── signin-bin: Authelia's own binary, from its release image pinned by digest (the same one the edge controller runs beside it),
+# for the exit's sign-in (SF Edge phase 6). Wolfi does not package Authelia: a recorded supply-chain exception, as the controller's
+# authelia service is (docs/edge-exit.md). The binary is linked against glibc, which Wolfi has; nothing else of that image is taken.
+FROM docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54 AS signin-bin
+
 # ── edgeexit: the exit, storageforge-edge-exit (docker/edge-exit/compose.yml). Internet-facing: nginx with ModSecurity v3, the OWASP
 # CRS and GeoIP2 (DB-IP Lite, fetched by the exit itself), acme.sh for its certificates (HTTP-01), WireGuard and nftables, and the
 # node that enrols once and pulls its signed bundles. It runs as root with NET_ADMIN (its WireGuard interface and its own nftables
 # table, in its own network namespace) and SETUID and SETGID (nginx's workers run as nobody), and no other capability; the ports
 # below 1024 are opened to it by the compose file's net.ipv4.ip_unprivileged_port_start, not by a capability. Wolfi throughout: the
 # packages are Wolfi's, and the two nginx modules Wolfi lacks are built in the nginx-exit stage, so no Debian exception was needed.
-# The image checks itself before it is done: `storageforge-edge-exit selftest` compiles a sample of resources and rules and runs
-# nginx -t on the result, so a configuration the compiler makes that this nginx would refuse fails the build.
+# The sign-in (phase 6) is Authelia's binary from the signin-bin stage, run by the exit as a child of its own, as uid 10005, on
+# 127.0.0.1 only; nginx asks it (auth_request) and publishes its portal.
+# The image checks itself before it is done: `storageforge-edge-exit selftest` compiles a sample of resources and rules, a sign-in
+# portal among them, and runs nginx -t and authelia validate-config on the result, so a configuration the compiler makes that this
+# nginx or this Authelia would refuse fails the build.
 FROM ${BASE_IMAGE} AS edgeexit
 ARG VERSION=0.6.12
 LABEL org.opencontainers.image.title="Edge exit" \
@@ -481,10 +489,15 @@ RUN apk add --no-cache python-3.14 tini ca-certificates-bundle iproute2 nftables
         so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
  && install -d -m 0700 /var/lib/storageforge-edge-exit /etc/storageforge-edge /run/storageforge-edge-exit \
  && install -d -m 0755 /var/log/storageforge-edge-exit \
+ && echo 'signin:x:10005:' >> /etc/group \
+ && echo 'signin:x:10005:10005::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'signin:!::0:::::' >> /etc/shadow \
  && apk del --no-cache wolfi-base apk-tools \
  && rm -rf /var/cache/apk /etc/apk/cache
 COPY --from=build /opt/venv /opt/venv
 COPY --from=nginx-exit /out-exit/ /
+COPY --from=signin-bin --chmod=0755 /app/authelia /usr/bin/authelia
+COPY --from=signin-bin /app/LICENSE /usr/share/licenses/authelia/LICENSE
 COPY --chmod=0755 docker/edge-exit/entrypoint.sh /usr/local/bin/storageforge-edge-exit-entrypoint
 ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
@@ -496,6 +509,7 @@ ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
 RUN ["/usr/bin/nginx", "-V"]
 RUN ["/usr/sbin/nft", "--version"]
 RUN ["/usr/bin/wg", "--version"]
+RUN ["/usr/bin/authelia", "--version"]
 RUN ["/opt/venv/bin/storageforge-edge-exit", "selftest"]
 VOLUME ["/var/lib/storageforge-edge-exit", "/etc/storageforge-edge", "/var/log/storageforge-edge-exit"]
 EXPOSE 80 443

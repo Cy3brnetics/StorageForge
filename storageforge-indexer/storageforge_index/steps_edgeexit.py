@@ -34,7 +34,6 @@ from .steps_infra import ROLLBACK, _when
 
 PROJECT = 'sf-edge-exit'
 CROWDSEC_IMAGE = 'docker.io/crowdsecurity/crowdsec:v1.8.3@sha256:37c8e8120838a18e1e27e1cd175764018143121972f3934ae801129fcc3c3c42'
-AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54'
 DNAT_TABLE = 'storageforge_edge_dnat'
 NEVER = (22, 8006)          # ssh and the Proxmox VE web interface: never forwarded to an exit, whatever a plan says
 TCP_PORTS = (80, 443)
@@ -76,12 +75,10 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         '    volumes: ["logs:/var/log/edge-exit:ro", "crowdsec-data:/var/lib/crowdsec/data", "crowdsec-config:/etc/crowdsec"]',
         '    configs: [{source: crowdsec-acquis, target: /etc/crowdsec/acquis.d/edge-exit.yaml}]',
         '    deploy: {resources: {limits: {cpus: "1", memory: 512m, pids: 128}}}', log,
-        '  authelia:', '    profiles: [login]', f'    image: {AUTHELIA_IMAGE}', '    restart: unless-stopped', '    network_mode: service:exit',
-        '    depends_on: [exit]', '    cap_drop: [ALL]', '    security_opt: ["no-new-privileges:true"]', '    volumes: ["authelia-config:/config"]', log,
         'configs:', '  crowdsec-acquis:', '    content: |', '      filenames: [/var/log/edge-exit/access.log, /var/log/edge-exit/error.log]',
         '      labels: {type: nginx}',
         'secrets:', '  edge-exit-token:', f'    file: {folder}/token', '  crowdsec-bouncer-key:', '    environment: STORAGEFORGE_EDGE_CROWDSEC_KEY',
-        'volumes:', '  state:', '  root:', '  logs:', '  crowdsec-data:', '  crowdsec-config:', '  authelia-config:']
+        'volumes:', '  state:', '  root:', '  logs:', '  crowdsec-data:', '  crowdsec-config:']
     return '\n'.join(lines) + '\n'
 
 

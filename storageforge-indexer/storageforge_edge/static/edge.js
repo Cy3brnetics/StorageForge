@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', lists: 'Rule lists', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -254,6 +254,9 @@ loaders.resources = async () => {
           : el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, waf_mode: 'block' }) }, 'Block'));
         acts.append(el('button', { class: 'btn sm', onclick: () => plan('resource-change', { name: r.name, login: r.login === 'none' ? 'authelia' : 'none' }) },
           r.login === 'none' ? 'Login: Authelia' : 'Login: none'));
+        const ident = !!r['identity to targets'];
+        acts.append(el('button', { class: 'btn sm', title: 'Remote-User, Remote-Groups, Remote-Name and Remote-Email to its targets, from the sign-in',
+          onclick: () => plan('resource-change', { name: r.name, forward_identity: !ident }) }, ident ? 'Identity: off' : 'Identity: on'));
       }
       acts.append(el('button', { class: 'btn sm', onclick: () => {
         const ex = prompt(`The exit ${r.name} is served from (empty for none)`, r.exit === '(none)' ? '' : r.exit);
@@ -464,6 +467,152 @@ async function loadAudit(more = false) {
   $('#auditmore').hidden = data.entries.length < 100;
 }
 loaders.audit = () => loadAudit(false);
+
+// ── monitoring: per resource, per node, the alerts ──────────────────
+const num = (n) => Number(n || 0).toLocaleString();
+const ago = (ts, now) => (ts ? `${Math.max(0, Math.round((now - ts) / 60))} min ago` : 'never');
+
+function spark(hours) {
+  const top = Math.max(1, ...hours.map((h) => h.requests));
+  return el('span', { class: 'spark', title: 'requests an hour, the last 24 hours (red: an hour with WAF blocks)' },
+    ...hours.map((h) => el('i', { class: `h${Math.round((h.requests / top) * 8)}${h.blocks ? ' blk' : ''}` })));
+}
+
+async function blockCountry(resource, cc) {
+  if (!resource || !cc) return;
+  const r = await api('GET', `/api/rules/${encodeURIComponent(resource)}`);
+  plan('rules-set', { resource, rules: [{ action: 'deny', match: { source: ['any'], country: [cc] }, comment: `blocked from the Visitors map` }, ...r.rules] });
+}
+
+function banAddress(address) {
+  api('GET', '/api/visitors?days=1').then((v) => {
+    const entries = v.bans.filter((b) => b.address !== address);
+    entries.push({ address, comment: 'from the visitors table' });
+    plan('ban-set', { entries });
+  }).catch((err) => say($('#banner'), err.message));
+}
+
+async function openMonitor(name) {
+  const d = await api('GET', `/api/monitor/${encodeURIComponent(name)}`);
+  $('#mondetail').hidden = false;
+  $('#mondetailtitle').textContent = `${d.name} (${d.domain}), the last ${d.days} days`;
+  $('#moncards').replaceChildren(card('Requests', num(d.week.requests)), card('Client errors (4xx)', num(d.week.errors_4xx)),
+    card('Server errors (5xx)', num(d.week.errors_5xx)), card('Refused by a rule', num(d.week.denied)),
+    card('WAF matches', num(d.week.waf_matches)), card('WAF blocks', num(d.week.waf_blocks)),
+    card('Bytes in / out', `${num(d.week.bytes_in)} / ${num(d.week.bytes_out)}`));
+  fill($('#montopclients'), d.clients.map((c) => [c.address, c.country, c.asn ? `AS${c.asn} ${c.asn_name}` : '', num(c.requests), num(c.blocked),
+    may('change') ? el('button', { class: 'btn sm danger', onclick: () => banAddress(c.address) }, 'Ban…') : '']));
+  fill($('#montopcountries'), d.countries.map((c) => [c.country || 'unknown', num(c.requests), num(c.addresses), num(c.denied),
+    may('change') && c.country ? el('button', { class: 'btn sm danger', onclick: () => blockCountry(d.name, c.country) }, 'Block…') : '']));
+  fill($('#montoppaths'), d.paths.map((p) => [p.path, num(p.requests), num(p.errors)]));
+  fill($('#monrules'), d.rules.map((r) => [String(r.position), r.text, num(r.hits), r.last_hit ? when(r.last_hit) : `none since ${when(r.since)}`]));
+  fill($('#monwafrules'), d.waf_rules.map((r) => [r.rule_id, r.message, num(r.matches), num(r.blocked)]));
+  fill($('#monwaf'), d.waf.map((w) => [when(w.at), `${w.client} ${w.country}`, `${w.method} ${w.path} → ${w.status}`, `${w.rule_id} ${w.message}`, w.blocked ? 'yes' : 'no']));
+  $('#mondetail').scrollIntoView({ block: 'start' });
+}
+
+loaders.monitor = async () => {
+  const [m, a] = await Promise.all([api('GET', '/api/monitor'), api('GET', '/api/alerts')]);
+  $('#keepdays').textContent = String(m.keep_days);
+  fill($('#alerts'), a.alerts.map((x) => [el('span', { class: `level ${x.level}` }, x.level), x.text, when(x.first_at),
+    x.notified_at ? when(x.notified_at) : 'not sent', x.cleared_at ? `cleared ${when(x.cleared_at)}` : 'open']));
+  const open = a.alerts.filter((x) => !x.cleared_at).length;
+  $('#alertbadge').hidden = !open;
+  $('#alertbadge').textContent = String(open);
+  fill($('#monres'), m.resources.map((r) => [r.name, num(r.day.requests), spark(r.hours), num(r.day.errors_4xx + r.day.errors_5xx),
+    num(r.day.denied), num(r.day.waf_blocks), `${num(r.week.requests)} requests, ${num(r.week.waf_blocks)} blocks`,
+    el('button', { class: 'btn sm', onclick: () => openMonitor(r.name).catch((err) => say($('#banner'), err.message)) }, 'Details')]));
+  fill($('#monnodes'), m.nodes.map((n) => [n.name, n.kind, ago(n.last_pull, m.now), `${n.applied} / ${n.made}`,
+    n.handshakes.map((h) => `${h.peer}: ${h.age === null ? 'never' : `${h.age} s`}`).join(', ') || 'none',
+    n.certs.map((c) => `${c.domain}: ${c.placeholder ? 'self-signed until issued' : `until ${new Date(c.not_after * 1000).toLocaleDateString()}`}`).join(', ') || (n.kind === 'exit' ? 'none' : ''),
+    `in ${num((n.counters.dropped_in || {}).packets)}, out ${num((n.counters.dropped_out || {}).packets)}` + (n.bans_total ? `, ${num(n.bans_total)} CrowdSec bans` : ''),
+    ago(n.status_at, m.now)]));
+  const f = $('#alertform').elements;
+  f.webhook.value = a.notify.webhook;
+  for (const k of ['to', 'from', 'host', 'port', 'user']) f[k].value = a.notify.email[k] || '';
+  for (const k of Object.keys(a.thresholds)) f[k].value = String(a.thresholds[k]);
+  $('#alertsecrets').textContent = `SMTP password: ${a.secrets.smtp_password ? 'set' : 'not set'}; webhook token: ${a.secrets.webhook_token ? 'set' : 'not set'}.`;
+};
+
+$('#alertform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const thresholds = {};
+  for (const k of ['cert_days', 'silent_minutes', 'handshake_seconds', 'waf_spike_min', 'waf_spike_factor']) if (f[k].value) thresholds[k] = Number(f[k].value);
+  plan('alerts-set', { webhook: f.webhook.value.trim(), thresholds,
+    email: { to: f.to.value.trim(), from: f.from.value.trim(), host: f.host.value.trim(), port: Number(f.port.value) || 587, user: f.user.value.trim() } });
+});
+
+// ── visitors: the map, countries, addresses, bans ───────────────────
+let worldmap = null;
+const VISIT = { country: '' };
+
+async function drawMap(countries) {
+  if (!worldmap) worldmap = await api('GET', '/worldmap.json');
+  const svg = $('#worldmap');
+  const ns = 'http://www.w3.org/2000/svg';
+  const by = Object.fromEntries(countries.map((c) => [c.country, c.requests]));
+  const top = Math.max(1, ...countries.filter((c) => c.country).map((c) => c.requests));
+  const paths = [];
+  for (const [cc, c] of Object.entries(worldmap.countries)) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', c.d);
+    const n = by[cc] || 0;
+    const shade = n ? Math.min(5, 1 + Math.floor((Math.log(n) / Math.log(top + 1)) * 5)) : 0;
+    p.setAttribute('class', `s${shade}${cc === VISIT.country ? ' sel' : ''}`);
+    const t = document.createElementNS(ns, 'title');
+    t.textContent = `${c.name}: ${num(n)} requests`;
+    p.append(t);
+    p.addEventListener('click', () => { $('#visitform').elements.country.value = cc; loaders.visitors(); });
+    paths.push(p);
+  }
+  svg.replaceChildren(svg.querySelector('title'), ...paths);
+  $('#mapscale').replaceChildren(...[0, 1, 2, 3, 4, 5].map((i) => el('i', { class: `s${i}` })));
+}
+
+const countryName = (cc) => (worldmap && worldmap.countries[cc] ? `${worldmap.countries[cc].name} (${cc})` : cc || 'unknown');
+
+loaders.visitors = async () => {
+  const f = $('#visitform').elements;
+  VISIT.country = f.country.value.trim().toUpperCase();
+  const q = new URLSearchParams({ days: f.days.value || '14' });
+  if (f.resource.value) q.set('resource', f.resource.value);
+  if (VISIT.country) q.set('country', VISIT.country);
+  const v = await api('GET', `/api/visitors?${q}`);
+  $('#vkeepdays').textContent = String(v.keep_days);
+  const sel = f.resource;
+  const chosen = sel.value;
+  sel.replaceChildren(el('option', { value: '' }, 'all'), ...v.resources.map((r) => el('option', { value: r }, r)));
+  sel.value = chosen;
+  await drawMap(v.countries);
+  fill($('#vcountries'), v.countries.map((c) => [countryName(c.country), num(c.requests), num(c.addresses), num(c.denied), num(c.blocked),
+    c.resources.join(', '),
+    may('change') && c.country && chosen ? el('button', { class: 'btn sm danger', onclick: () => blockCountry(chosen, c.country) }, `Block on ${chosen}…`) : '']));
+  $('#vaddrtitle').textContent = VISIT.country ? `Addresses from ${countryName(VISIT.country)}` : 'Addresses';
+  fill($('#vaddrs'), v.addresses.map((a) => [a.address, a.country, a.asn ? `AS${a.asn} ${a.asn_name}` : '', num(a.requests), num(a.denied), num(a.blocked),
+    when(a.first_seen), when(a.last_seen), a.resources.map((r) => `${r.resource} ${num(r.requests)}`).join(', '),
+    may('change') ? el('button', { class: 'btn sm danger', onclick: () => banAddress(a.address) }, 'Ban…') : '']));
+  fill($('#vbans'), v.bans.map((b) => [b.address, b.comment,
+    may('change') ? el('button', { class: 'btn sm', onclick: () => plan('ban-set', { entries: v.bans.filter((x) => x.address !== b.address) }) }, 'Lift…') : '']));
+  fill($('#vnever'), v.never_ban.map((b) => [b.address, b.comment,
+    may('settings') ? el('button', { class: 'btn sm', onclick: () => plan('never-ban-set', { entries: v.never_ban.filter((x) => x.address !== b.address) }) }, 'Remove…') : '']));
+  VISIT.bans = v.bans;
+  VISIT.never = v.never_ban;
+};
+
+$('#visitform').addEventListener('submit', (ev) => { ev.preventDefault(); loaders.visitors().catch((err) => say($('#banner'), err.message)); });
+$('#banform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  plan('ban-set', { entries: [...(VISIT.bans || []), { address: f.address.value.trim(), comment: f.comment.value.trim() }] });
+});
+$('#neverform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  plan('never-ban-set', { entries: [...(VISIT.never || []), { address: f.address.value.trim(), comment: f.comment.value.trim() }] });
+});
+
+
 $('#auditmore').addEventListener('click', () => loadAudit(true));
 
 function readB64(file) {
@@ -481,6 +630,12 @@ loaders.settings = async () => {
   $('#acmeform').elements.email.value = (s.acme && s.acme.email) || '';
   $('#acmeform').elements.directory.value = (s.acme && s.acme.directory) || '';
   fill($('#rolemap'), Object.entries(s.role_groups).map(([g, r]) => [g, r]));
+  fill($('#portals'), Object.entries(s.portals || {}).map(([exit, p]) => [exit, p.portal || 'none', p.cookie_domain || '',
+    may('settings') ? el('button', { class: 'btn sm', onclick: () => {
+      const d = prompt(`The domain of ${exit}'s sign-in portal, as auth.example.org (empty: none)`, p.portal || '');
+      if (d !== null) plan('login-set', { exit, portal: d.trim() });
+    } }, 'Portal…') : '']));
+  $('#loginusers').textContent = `${s.login_users || 0} people may sign in to resources.`;
   $('#signinurl').textContent = s.url ? `This page and its sign-in portal: ${s.url}` : 'No domain is set: the sign-in portal is not configured.';
   const dl = $('#certinfo');
   dl.replaceChildren();

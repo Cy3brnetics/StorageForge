@@ -45,8 +45,18 @@ class NoProductName(unittest.TestCase):
                                  ('target-add', {'resource': 'files', 'site': 'site1', 'address': '192.168.1.10', 'port': 443})):
                 plans.apply(e.ctl, conn, plans.make(e.ctl, conn, kind, params, 'authelia:alice', ('change',))['id'], 'authelia:alice', ('change',))
         b.post('/api/plans', {'kind': 'site-add', 'params': {'name': 'site2', 'allowed': '10.0.0.5:22'}})
+        # phase 5: an alert open (a node that never pulled), for the Monitoring page, and what it sends
+        from storageforge_edge import monitor
+        sent = []
+        with e.ctl.connect() as conn:
+            plans.apply(e.ctl, conn, plans.make(e.ctl, conn, 'alerts-set', {'webhook': 'https://hooks.example.net/x'}, 'authelia:alice',
+                                                ('settings',))['id'], 'authelia:alice', ('settings',))
+            monitor.sync(e.ctl, conn, send=lambda *a: sent.append(a))
+        self.assertTrue(sent)
+        self.assertEqual(hits(json.dumps(sent)), [], 'an alert names no product')
         for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net',
-                     '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens'):
+                     '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens',
+                     '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json'):
             resp = b.get(path)
             self.assertEqual(hits(resp.get_data(as_text=True)), [], path)
             self.assertEqual(hits(' '.join(f'{k}: {v}' for k, v in resp.headers.items())), [], path)

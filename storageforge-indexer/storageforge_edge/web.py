@@ -30,7 +30,7 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import access, authelia, brand, compile_nginx, edgeexits, edgenet, edgesites, inventory, plans, store, tls
+from . import access, authelia, brand, compile_nginx, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, inventory, monitor, plans, store, tls
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -42,7 +42,7 @@ SECURITY_HEADERS = {
 }
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 FILES = {'/': ('edge.html', 'text/html'), '/edge.js': ('edge.js', 'text/javascript'), '/edge.css': ('edge.css', 'text/css'),
-         '/licences': ('licences.html', 'text/html')}
+         '/licences': ('licences.html', 'text/html'), '/worldmap.json': ('worldmap.json', 'application/json')}
 SIGN_OUT = '/authelia/logout'
 
 
@@ -221,7 +221,39 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_settings():
         c = conn()
         return jsonify(url=ctl.public_url(c), domain=store.get_setting(c, 'domain'), role_groups=access.mapping(c),
-                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT, acme=edgeexits.acme(c))
+                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT, acme=edgeexits.acme(c),
+                       portals={n: (edgelogin.portal_of(c, n) or {}) for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name")},
+                       login_users=len(authelia.list_users(edgelogin.users_dir(ctl))) if (edgelogin.users_dir(ctl) / 'users_database.yml').exists() else 0)
+
+    # ── monitoring, visitors, alerts (monitor.py, edgevisitors.py) ──
+    @route('/api/monitor', 'view')
+    def api_monitor():
+        c = conn()
+        return jsonify(resources=monitor.resources(c), nodes=monitor.health(c), now=int(time.time()), keep_days=edgevisitors.KEEP_DAYS)
+
+    @route('/api/monitor/<name>', 'view')
+    def api_monitor_resource(name: str):
+        days = min(max(request.args.get('days', 7, type=int) or 7, 1), edgevisitors.KEEP_DAYS)
+        d = monitor.resource_detail(conn(), name, days=days)
+        return (jsonify(d), 200) if d else (jsonify(error='no such resource'), 404)
+
+    @route('/api/visitors', 'view')
+    def api_visitors():
+        c = conn()
+        resource = request.args.get('resource') or None
+        country = (request.args.get('country') or '').upper()[:2] or None
+        days = min(max(request.args.get('days', edgevisitors.KEEP_DAYS, type=int) or 1, 1), edgevisitors.KEEP_DAYS)
+        since = int(time.time()) - days * 86400
+        return jsonify(countries=edgevisitors.countries(c, resource, since),
+                       addresses=edgevisitors.addresses(c, resource, country, since, limit=200),
+                       resources=[r[0] for r in c.execute('SELECT name FROM edge_resources ORDER BY name').fetchall()],
+                       bans=edgeexits.bans(c), never_ban=edgeexits.bans(c, edgeexits.NEVER_KEY), days=days, keep_days=edgevisitors.KEEP_DAYS)
+
+    @route('/api/alerts', 'view')
+    def api_alerts():
+        c = conn()
+        return jsonify(alerts=monitor.listing(c), thresholds=monitor.thresholds(c), defaults=monitor.THRESHOLDS, limits=monitor.LIMITS,
+                       notify=monitor.notify_settings(c), secrets={k: bool(monitor._secret(ctl, k)) for k in monitor.SECRETS})
 
     @route('/api/audit', 'audit')
     def api_audit():

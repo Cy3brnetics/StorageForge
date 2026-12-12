@@ -2,7 +2,8 @@
 
 The exit is the internet-facing part of SF Edge (alias SFProxy): a reverse proxy with a WAF that serves the resources the edge
 controller gives it, deny by default, and reaches the services only through the site connectors over the edge network's WireGuard.
-It is on the `proxy` branch (phase 4 of the [design](superpowers/specs/2026-12-12-sf-edge-design.md#as-built-in-phase-4)).
+It is on the `proxy` branch (phases 4 and 6 of the [design](superpowers/specs/2026-12-12-sf-edge-design.md#as-built-in-phase-4)); what
+it ships to the controller, and the alerts, are in [SF Edge: monitoring](edge-monitoring.md).
 **Built and tested in containers on one machine, not lab-tested:** no real internet path, public DNS or public ACME authority yet.
 
 ## What runs
@@ -12,13 +13,13 @@ StorageForge manages, starts:
 
 | Container | What it does | Image |
 | :--- | :--- | :--- |
-| `exit` | nginx 1.31 (built from the same checked source as every StorageForge nginx) with the ModSecurity v3 connector and the GeoIP2 module; ModSecurity 3.0.17 and the OWASP CRS 4.31 as Wolfi packages; acme.sh for certificates; WireGuard; nftables; the node that pulls signed bundles; the CrowdSec bouncer (in Python, into the exit's own nftables sets) | the Dockerfile's `edgeexit` target, Wolfi throughout |
+| `exit` | nginx 1.31 (built from the same checked source as every StorageForge nginx) with the ModSecurity v3 connector and the GeoIP2 module; ModSecurity 3.0.17 and the OWASP CRS 4.31 as Wolfi packages; acme.sh for certificates; WireGuard; nftables; the node that pulls signed bundles and ships its logs; the CrowdSec bouncer (in Python, into the exit's own nftables sets); Authelia 4.39.28 for the sign-in, started only when the exit has a portal | the Dockerfile's `edgeexit` target, Wolfi throughout; the `authelia` binary is copied from the upstream image pinned by digest, a recorded supply-chain exception |
 | `crowdsec` | the CrowdSec engine, reading the exit's access and error logs, in the exit's network namespace | `crowdsecurity/crowdsec:v1.8.3`, pinned by digest: a recorded supply-chain exception, as Wolfi does not package CrowdSec |
-| `authelia` | the sign-in in front of resources that ask for one: wired to nginx in phase 6, so not started yet (profile `login`) | `authelia/authelia:4.39.28`, pinned by digest |
 
 The exit publishes 80/tcp, 443/tcp and the edge network's WireGuard port, and nothing else. It runs as root inside its container with
 every capability dropped but `NET_ADMIN` (its WireGuard interface and its own nftables table, in its own network namespace),
-`SETUID` and `SETGID` (nginx's workers run as `nobody`) and `CHOWN` (their temporary folders); its root file system is read-only.
+`SETUID` and `SETGID` (nginx's workers run as `nobody`, Authelia as uid 10005) and `CHOWN` (their temporary folders); its root file
+system is read-only.
 
 ## Install
 
@@ -59,7 +60,7 @@ target's certificate: the WireGuard tunnel, with its preshared key, is what carr
 A resource's rules are tried in order: **the first that matches decides, and when none matches the answer is deny.** There is no
 built-in rule that allows everyone: an allow from `any` has to be written, and is marked *public to everyone*. A rule matches on any
 of: where it comes from (addresses, networks, ranges, `@list`), country, network (ASN), path (prefix, exact or regular expression),
-method, host name, days and hours, and, once Authelia is wired, users and groups. Its outcome is allow, allow with no sign-in,
+method, host name, days and hours, and users and groups (after the sign-in). Its outcome is allow, allow with no sign-in,
 allow these groups after sign-in, or deny (a 403, or the connection closed with no answer).
 
 | Finding | When |
@@ -68,7 +69,9 @@ allow these groups after sign-in, or deny (a 403, or the connection closed with 
 | no sign-in on every path | an allow-no-login that does not narrow the path |
 | shadowed | a rule after one that matches everything |
 | serves nobody | no rule allows anyone |
-| needs a sign-in, refuses until phase 6 | an allow that goes through Authelia |
+| needs a sign-in, no portal | a rule needs a sign-in and the resource's exit has no sign-in portal: it refuses (403) until it has one |
+| the sign-in cannot tell | a rule that needs a sign-in and also matches on a country, network, day, hour, host or CrowdSec comes before a sign-in rule for other people: the sign-in cannot see those, so the exit leaves the resource out of its set |
+| not under the portal | the resource's domain is not under the portal's cookie domain: its sign-in rules refuse (403) |
 | fails closed | a deny by country or ASN: an address the GeoIP databases do not know is denied by it too |
 
 **Rule lists** (the Rule lists tab) hold addresses, networks, ranges, `country:XX` and `asn:N`. A rule names one as `@name`; changing
@@ -98,6 +101,39 @@ message, and drops what the rule matched (which can be part of a body) and the q
 `access.log` in nginx's own shape for CrowdSec) never hold the query string, a cookie or an Authorization header. Logs are kept 14
 days. nginx's error log keeps its usual request line for a request the WAF blocked, so a blocked request's query string is there.
 
+## The sign-in
+
+A resource whose login is Authelia, a rule with `require-group`, or a rule naming users or groups needs a sign-in. Each exit runs its
+own Authelia (inside the exit's container, on 127.0.0.1 over TLS, as its own user), and nginx asks it about each request with
+`auth_request`; `allow-no-login` rules skip it. Without a sign-in, a visitor is sent to the portal and back.
+
+1. Give the exit a portal: a domain that points at the exit, under which the resources that need a sign-in sit (Settings: Sign-in in
+   front of resources, or `plan new login-set --set exit=exit1 --set portal=auth.example.net`). The session cookie is for the portal's
+   domain minus its first label (`example.net` here), so `files.example.net` can share it and `files.example.org` cannot (a finding
+   says so). The exit gets a certificate for the portal like any resource's, and the portal has the WAF in front of it (with the
+   password field left out of its targets).
+2. Add the people who sign in, on the controller (they are not the controller's admins):
+
+        storageforge-edge login user add alice --group staff --email alice@example.net    # asks for the password
+        storageforge-edge login user list | passwd alice | remove alice
+
+   The users file is sealed (hybrid ML-KEM-1024) to each exit that has a portal, and sent with its next set; each change publishes.
+3. Write the rules: `{"action": "require-group", "groups": ["staff"]}`, or an allow with `"users"` or `"groups"`. They become the
+   portal's `access_control` with `default_policy: deny`, `two_factor` for each rule and a deny after each rule naming people.
+
+Signing in takes a password and a second factor (TOTP or a security key), registered per exit on its portal. Registering asks for a
+one-time code Authelia sends by mail; there is no mail server on the exit, so it is written to a file the operator reads:
+
+    docker compose -f compose.yml exec exit storageforge-edge-exit login codes
+    docker compose -f compose.yml exec exit storageforge-edge-exit login totp alice    # or make a TOTP secret for someone here
+
+**Identity to targets.** `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` from a visitor are always removed. A resource
+can opt in (Resources: Identity, or `plan new resource-change --set name=files --set forward_identity=true`) to pass the signed-in person's to its targets;
+otherwise they get none. The access log names the user.
+
+The portal shows the display name and logo set under Settings, and no product name. Authelia's own small "Powered by Authelia" line
+may still be shown.
+
 ## Certificates
 
 The exit gets each of its domains' certificates from an ACME authority over HTTP-01 through its own port 80 (acme.sh), with a key
@@ -120,11 +156,12 @@ older browsers. To a target that speaks HTTPS, the exit offers the hybrid groups
     docker compose -f compose.yml exec exit storageforge-edge-exit cert list
 
 The logs are in the `edge-exit-logs` volume: `access.json` (one JSON line per request, with the rule that decided), `access.log`,
-`stream.json`, `error.log`, `modsec_audit.json` and `acme.log`.
+`stream.json`, `error.log`, `modsec_audit.json` and `acme.log`. The exit also ships them to the edge controller, which keeps 14
+days of them: see [SF Edge: monitoring](edge-monitoring.md).
 
 ## What is not done yet
 
-The sign-in in front of a resource (phase 6: until then a rule that needs one refuses with 403), the Visitors tab and alerts (phase 5),
-remote devices (6a), the deploy wizard (7), exposure ratings and the guest made by `pct` or `qm` on a Proxmox VE host. The exit has
-been built and run in containers on one machine with a controller, a site connector, a target and clients on a throwaway Docker
-network, and with Pebble (Let's Encrypt's test authority) for certificates; nothing has run across the internet.
+Remote devices (6a), the deploy wizard and the main controller's Edge page (7), exposure ratings and the guest made by `pct` or `qm`
+on a Proxmox VE host. The exit has been built and run in containers on one machine with a controller, a site connector, a target and
+clients on a throwaway Docker network (including a sign-in through its portal), and with Pebble (Let's Encrypt's test authority) for
+certificates; nothing has run across the internet.
