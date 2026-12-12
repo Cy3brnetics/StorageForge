@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nodes</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/edge.css">
+</head>
+<body>
+<noscript><p class="card">This page needs JavaScript. The command line on the controller's host works without it.</p></noscript>
+
+<main id="signin" class="center" hidden>
+  <div class="card narrow">
+    <h1>Not signed in</h1>
+    <p id="signinmsg" class="muted">Open this page through its sign-in portal: reload it, and the portal asks you to sign in.</p>
+    <button class="btn pri" type="button" id="reload">Reload</button>
+  </div>
+</main>
+
+<div id="app" hidden>
+  <header class="top">
+    <div id="brand" class="brand" hidden><img id="brandlogo" alt="" hidden><b id="brandname"></b></div>
+    <nav id="tabs" aria-label="Sections">
+      <button data-tab="nodes" class="tab">Nodes</button>
+      <button data-tab="tokens" class="tab">Tokens</button>
+      <button data-tab="resources" class="tab">Resources</button>
+      <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
+      <button data-tab="audit" class="tab" data-need="audit">Audit log</button>
+      <button data-tab="settings" class="tab">Settings</button>
+      <button data-tab="crypto" class="tab">Crypto</button>
+    </nav>
+    <div class="who"><span id="whoami"></span> <a id="signout" class="btn ghost sm" href="/authelia/logout">Sign out</a></div>
+  </header>
+  <p id="banner" class="msg bad" hidden></p>
+
+  <section id="tab-nodes" class="tab-body">
+    <div class="cards" id="ovcards"></div>
+    <h2>Nodes</h2>
+    <table id="nodes"><thead><tr><th>Name</th><th>Kind</th><th>State</th><th>Bundle applied / made</th><th>Last pull</th><th>Last report</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Bundles</h2>
+    <table id="bundles"><thead><tr><th>Node</th><th>Serial</th><th>Made</th><th>By</th><th>Size</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-tokens" class="tab-body" hidden>
+    <form id="tokenform" class="card row" data-need="change">
+      <b>Enrol a node</b>
+      <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="exit1"></label>
+      <label class="field">Kind <select name="kind"><option value="exit">exit</option><option value="site">site</option></select></label>
+      <label class="check"><input type="checkbox" name="replace"> re-enrol a node that is enrolled</label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <p class="muted">A token is shown once, when its plan is applied, and is good for 24 hours. Only its hash is kept.</p>
+    <table id="tokens"><thead><tr><th>Node</th><th>Kind</th><th>State</th><th>Made</th><th>By</th><th>Expires</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-resources" class="tab-body" hidden>
+    <form id="resourceform" class="card row" data-need="change">
+      <b>Add a resource</b>
+      <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="files"></label>
+      <label class="field">Domain <input name="domain" required placeholder="files.example.org"></label>
+      <label class="field">Protocol <select name="protocol"><option>https</option><option>http</option><option>tcp</option><option>udp</option></select></label>
+      <button class="btn pri">Plan it</button>
+    </form>
+    <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
+      blocks from the start; detect is for tuning, at most 14 days. The exits' config is made from resources in a later phase.</p>
+    <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-plans" class="tab-body" hidden>
+    <div id="review" class="card" hidden>
+      <h2>Review: <span id="reviewtitle"></span></h2>
+      <p class="muted">Nothing has changed yet. Read the diff, then confirm it is you with your second factor to apply it.</p>
+      <pre id="diff" class="diff"></pre>
+      <form id="applyform" class="row">
+        <label class="field">Code from your authenticator app <input id="applycode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8"></label>
+        <button class="btn pri" type="submit">Apply with the code</button>
+        <button class="btn" type="button" id="applykey">Apply with a security key</button>
+        <button class="btn ghost" type="button" id="discard">Discard</button>
+      </form>
+      <p id="applymsg" class="msg" hidden></p>
+      <div id="shown" class="card once" hidden>
+        <b>Shown once.</b> Copy it now: it is not kept and cannot be shown again.
+        <pre id="shownvalue"></pre>
+        <button class="btn sm" type="button" id="copyshown">Copy</button>
+      </div>
+    </div>
+    <table id="plans"><thead><tr><th>#</th><th>Plan</th><th>State</th><th>Made</th><th>By</th><th>Decided</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-audit" class="tab-body" hidden>
+    <p id="chain"></p>
+    <table id="audit"><thead><tr><th>#</th><th>Time</th><th>Who</th><th>Action</th><th>On</th><th>Outcome</th><th>Detail</th></tr></thead><tbody></tbody></table>
+    <button class="btn" id="auditmore" hidden>Older</button>
+  </section>
+
+  <section id="tab-settings" class="tab-body" hidden>
+    <div class="card">
+      <h2>Name and images</h2>
+      <p class="muted">What this page and the sign-in portal show. With no name there is no name at all; with no logo, no image.
+        The portal shows a change once its service restarts.</p>
+      <form id="brandform" class="row" data-need="settings">
+        <label class="field">Display name <input name="display_name" maxlength="60"></label>
+        <label class="field">Logo (PNG) <input name="logo" type="file" accept="image/png"></label>
+        <label class="check"><input type="checkbox" name="nologo"> no logo</label>
+        <label class="field">Favicon (PNG or ICO) <input name="favicon" type="file" accept="image/png,image/x-icon,image/vnd.microsoft.icon"></label>
+        <label class="check"><input type="checkbox" name="nofavicon"> no favicon</label>
+        <button class="btn pri">Plan it</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Sign-in</h2>
+      <p class="muted">People, their passwords and their groups are kept by the sign-in service, in its users file on the controller's
+        host. Their groups give them a role here:</p>
+      <table id="rolemap"><thead><tr><th>Group</th><th>Role</th></tr></thead><tbody></tbody></table>
+      <p class="muted">viewer: sees everything but the audit log. operator: and the audit log, and plans for tokens, nodes and resources.
+        admin: and these settings.</p>
+      <p id="signinurl" class="muted"></p>
+    </div>
+    <div class="card">
+      <h2>Certificate</h2>
+      <dl id="certinfo" class="facts"></dl>
+    </div>
+    <p><a href="/licences">Open-source licences</a></p>
+  </section>
+
+  <section id="tab-crypto" class="tab-body" hidden>
+    <p class="muted">Post-quantum everywhere; classical only where no post-quantum option exists or as a recorded exception, each listed here.</p>
+    <p id="cryptosum"></p>
+    <table id="crypto"><thead><tr><th>Where</th><th>What</th><th>Uses</th><th>Status</th><th>Detail</th></tr></thead><tbody></tbody></table>
+  </section>
+</div>
+<script src="/edge.js"></script>
+</body>
+</html>

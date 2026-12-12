@@ -1,0 +1,290 @@
+"""The page and the API behind it: the overview, nodes, bundles, tokens, resources, plans, the audit log, settings and the crypto
+inventory. The nodes' own API (/api/v1/...) is app.py's. Who is asking is Authelia's answer, passed on by the reverse proxy
+(access.py); the controller has no sign-in of its own.
+
+**Default deny.** Every route is registered with what it needs (kept in app.extensions['sfedge_needs']):
+
+    public    anyone who reaches it: the page's files, the brand's images, the licences page
+    view, audit, change, settings   a permission of the role the user's Authelia groups map to (access.PERMISSIONS)
+    node      a node's signed request (app.py)
+
+A request to a route with nothing registered is refused, and so is every request, to any route, that carries identity headers from
+an address that is not the trusted proxy (tests/test_edge_access.py walks every route for every role and for spoofed headers).
+
+**CSRF.** The identity is Authelia's session cookie, which the browser sends with any request to the domain. A request that changes
+something is refused when the browser says it came from another site (Sec-Fetch-Site, else Origin), and it must be JSON, which a page
+on another site cannot send without the browser asking first, as the main controller does (server.same_origin_only).
+
+**Re-confirm.** Applying a plan needs a fresh second factor: a TOTP code or a security key's assertion, which the controller hands to
+Authelia's own second-factor API with the user's Authelia session (authelia.Elevation). Each one Authelia does not take is in the
+audit chain, and is counted: 5 a minute and 20 an hour per user, on top of Authelia's own regulation.
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from flask import abort, g, jsonify, request
+
+from storageforge_index import __version__
+
+from . import access, authelia, brand, inventory, plans, store, tls
+
+STATIC = Path(__file__).resolve().parent / 'static'
+RECONFIRM_LIMIT = '5 per minute; 20 per hour'
+SECURITY_HEADERS = {
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; "
+                               "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+    'Cross-Origin-Opener-Policy': 'same-origin', 'Cache-Control': 'no-store',
+}
+CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
+FILES = {'/': ('edge.html', 'text/html'), '/edge.js': ('edge.js', 'text/javascript'), '/edge.css': ('edge.css', 'text/css'),
+         '/licences': ('licences.html', 'text/html')}
+SIGN_OUT = '/authelia/logout'
+
+
+def install(app, ctl, limiter, trusted: access.Trusted) -> None:
+    needs: dict[str, str] = app.extensions.setdefault('sfedge_needs', {})
+
+    def route(rule: str, need: str, methods=('GET',)):
+        def wrap(view):
+            needs[view.__name__] = need
+            return app.route(rule, methods=list(methods), endpoint=view.__name__)(view)
+        return wrap
+
+    def conn():
+        if 'conn' not in g:
+            g.conn = store.connect(ctl.db_path)
+        return g.conn
+
+    @app.teardown_appcontext
+    def close(_exc):
+        c = g.pop('conn', None)
+        if c is not None:
+            c.close()
+
+    def body() -> dict:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            abort(400, description='send a JSON object')
+        return data
+
+    def actor() -> str:
+        return f'authelia:{g.user["username"]}'
+
+    def client() -> str:
+        return access.client_address(request.remote_addr, request.headers, trusted)
+
+    # ── every request ────────────────────────────────────────────────
+    def same_site() -> bool:
+        fetch, origin = request.headers.get('Sec-Fetch-Site'), request.headers.get('Origin')
+        if fetch:
+            return fetch in ('same-origin', 'none')
+        if not origin:
+            return True
+        o, h = urlsplit(origin), urlsplit(f'//{request.host}')
+        return o.scheme == 'https' and o.hostname == h.hostname and (o.port or 443) == (h.port or 443)
+
+    @app.before_request
+    def gate():
+        try:
+            g.user = access.identity(request.remote_addr, request.headers, trusted, access.mapping(conn()))
+        except access.AccessError as exc:
+            return jsonify(error=f'refused: {exc}'), 403
+        if request.endpoint is None:
+            return None                                   # Flask answers 404 or 405
+        need = needs.get(request.endpoint)
+        if need is None:
+            return jsonify(error='refused: nothing is allowed here unless a rule says so'), 403
+        if need in ('node', 'public'):
+            return None
+        if request.method in CHANGING:
+            if not same_site():
+                return jsonify(error='this request came from another site'), 403
+            if not request.is_json:
+                return jsonify(error='send JSON (Content-Type: application/json)'), 415
+        if not g.user:
+            return jsonify(error='sign in required', signin=True), 401
+        if not g.user['role']:
+            return jsonify(error='your account is in no group that is given a role here'), 403
+        if need not in g.user['permissions']:
+            return jsonify(error=f'your account ({g.user["role"]}) may not do this'), 403
+        return None
+
+    @app.after_request
+    def headers(resp):
+        for k, v in SECURITY_HEADERS.items():
+            resp.headers.setdefault(k, v)
+        resp.headers['Cache-Control'] = 'no-store'        # nothing here is cached, the page included
+        return resp
+
+    # ── the page ─────────────────────────────────────────────────────
+    def page_file():
+        name, mimetype = FILES[request.url_rule.rule]
+        return app.response_class((STATIC / name).read_bytes(), mimetype=mimetype)
+
+    for rule in FILES:
+        endpoint = 'page_' + (rule.strip('/').replace('.', '_') or 'index')
+        needs[endpoint] = 'public'
+        app.add_url_rule(rule, endpoint, page_file)
+
+    @route('/brand.json', 'public')
+    def brand_json():
+        return jsonify(brand.public(conn()))
+
+    @route('/brand/logo', 'public')
+    def brand_logo():
+        logo = brand.get(conn())['logo']
+        if not logo:
+            return jsonify(error='no logo is set'), 404
+        return app.response_class(logo, mimetype='image/png')
+
+    @route('/favicon.ico', 'public')
+    def brand_favicon():
+        fav = brand.get(conn())['favicon'] or brand.ico_of_png(brand.transparent_png(16))
+        return app.response_class(fav, mimetype='image/png' if fav.startswith(brand.PNG_MAGIC) else 'image/x-icon')
+
+    # ── who is asking ────────────────────────────────────────────────
+    @route('/api/whoami', 'view')
+    def api_whoami():
+        u = g.user
+        return jsonify(username=u['username'], name=u['name'], email=u['email'], groups=u['groups'], role=u['role'],
+                       permissions=u['permissions'], sign_out=SIGN_OUT)
+
+    # ── what the controller holds ────────────────────────────────────
+    def cert_info():
+        try:
+            return tls.info(ctl.tls_dir)
+        except (OSError, tls.TlsError):
+            return None
+
+    @route('/api/overview', 'view')
+    def api_overview():
+        c = conn()
+        nodes = ctl.nodes(c)
+        bundles = c.execute('SELECT node, serial, created_at, created_by, length(manifest) FROM edge_bundles ORDER BY created_at DESC, serial DESC LIMIT 20').fetchall()
+        ok, n, bad = ctl.verify_audit(c)
+        return jsonify(version=__version__, fingerprint=ctl.fingerprint, tls=cert_info(), nodes=nodes,
+                       last_pull=max((x['last_pull'] or 0 for x in nodes), default=0) or None,
+                       last_backup=json.loads(store.get_setting(c, 'last_backup') or '{}').get('at'),
+                       bundles=[{'node': r[0], 'serial': r[1], 'created_at': r[2], 'created_by': r[3], 'bytes': r[4]} for r in bundles],
+                       resources=c.execute('SELECT count(*) FROM edge_resources').fetchone()[0],
+                       plans_waiting=c.execute("SELECT count(*) FROM edge_plans WHERE state = 'planned'").fetchone()[0],
+                       audit={'ok': ok, 'entries': n, 'first_bad': bad})
+
+    @route('/api/tokens', 'view')
+    def api_tokens():
+        now = int(time.time())
+        rows = conn().execute('SELECT name, kind, replace_node, created_at, created_by, expires_at, used_at FROM edge_tokens '
+                              'ORDER BY created_at DESC LIMIT 200').fetchall()
+        return jsonify(tokens=[{'name': r[0], 'kind': r[1], 'replace': bool(r[2]), 'created_at': r[3], 'created_by': r[4], 'expires_at': r[5],
+                                'used_at': r[6], 'state': 'used' if r[6] else 'expired' if r[5] <= now else 'open'} for r in rows])
+
+    @route('/api/resources', 'view')
+    def api_resources():
+        rows = conn().execute('SELECT name FROM edge_resources ORDER BY name').fetchall()
+        return jsonify(resources=[{'name': r[0], **plans.current(conn(), f'resource:{r[0]}')} for r in rows])
+
+    @route('/api/crypto', 'view')
+    def api_crypto():
+        return jsonify(inventory.inventory(ctl, conn()))
+
+    @route('/api/settings', 'view')
+    def api_settings():
+        c = conn()
+        return jsonify(url=ctl.public_url(c), domain=store.get_setting(c, 'domain'), role_groups=access.mapping(c),
+                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT)
+
+    @route('/api/audit', 'audit')
+    def api_audit():
+        limit = min(max(request.args.get('limit', 100, type=int) or 100, 1), 500)
+        before = request.args.get('before', type=int)
+        rows = conn().execute('SELECT audit_id, ts_us, actor, action, subject, outcome, detail_json FROM edge_audit '
+                              + ('WHERE audit_id < ? ' if before else '') + 'ORDER BY audit_id DESC LIMIT ?',
+                              ((before, limit) if before else (limit,))).fetchall()
+        ok, n, bad = ctl.verify_audit(conn())
+        return jsonify(chain={'ok': ok, 'entries': n, 'first_bad': bad},
+                       entries=[{'id': r[0], 'ts': r[1] / 1e6, 'actor': r[2], 'action': r[3], 'subject': r[4], 'outcome': r[5],
+                                 'detail': json.loads(r[6])} for r in rows])
+
+    # ── plans ────────────────────────────────────────────────────────
+    @route('/api/plans', 'view')
+    def api_plans():
+        return jsonify(plans=plans.listing(conn()), kinds={k: plans.PERMISSION[k] for k in plans.KINDS})
+
+    @route('/api/plans/<int:plan_id>', 'view')
+    def api_plan(plan_id: int):
+        plan = plans.get(conn(), plan_id)
+        return (jsonify(plan), 200) if plan else (jsonify(error='no such plan'), 404)
+
+    @route('/api/plans', 'change', ('POST',))
+    def api_plan_new():
+        b = body()
+        return jsonify(plans.make(ctl, conn(), b.get('kind'), b.get('params') or {}, actor(), g.user['permissions']))
+
+    @route('/api/plans/<int:plan_id>/discard', 'change', ('POST',))
+    def api_plan_discard(plan_id: int):
+        return jsonify(plans.discard(ctl, conn(), plan_id, actor(), g.user['permissions']))
+
+    def elevation() -> authelia.Elevation:
+        return authelia.Elevation(public=ctl.public_url(conn()), send=app.config.get('EDGE_AUTHELIA_SEND'), cafile=ctl.tls_dir / tls.INTERNAL_CERT)
+
+    def handed_on(resp, el: authelia.Elevation):
+        """Authelia's new session cookie, to the browser: it gives the session a new id when a second factor is taken."""
+        for value in el.set_cookies:
+            resp.headers.add('Set-Cookie', value)
+        return resp
+
+    def not_taken(resp) -> bool:
+        return resp.status_code == 403 and (resp.get_json(silent=True) or {}).get('reconfirm_failed') is True
+
+    def per_user() -> str:
+        return f'user:{g.user["username"]}' if g.get('user') else f'addr:{client()}'
+
+    @route('/api/reconfirm/webauthn', 'change', ('POST',))
+    @limiter.limit(RECONFIRM_LIMIT, key_func=per_user, error_message='too many tries; try again later')
+    def api_reconfirm_webauthn():
+        """The security key challenge, Authelia's, for the apply that follows."""
+        el = elevation()
+        try:
+            return handed_on(jsonify(el.webauthn_options(request.cookies.get(authelia.COOKIE, ''), client())), el)
+        except authelia.AutheliaError as exc:
+            return handed_on(jsonify(error=str(exc)), el), 409
+
+    @route('/api/plans/<int:plan_id>/apply', 'change', ('POST',))
+    @limiter.limit(RECONFIRM_LIMIT, key_func=per_user, deduct_when=not_taken, error_message='too many failed confirmations; try again later')
+    def api_plan_apply(plan_id: int):
+        plan = plans.get(conn(), plan_id)
+        if not plan:
+            return jsonify(error='no such plan'), 404
+        if plans.PERMISSION[plan['kind']] not in g.user['permissions']:
+            return jsonify(error=f'your account may not apply {plan["kind"]}'), 403
+        if plan['state'] != 'planned':
+            return jsonify(error=f'that plan is {plan["state"]}: make a new one'), 409
+        b = body()
+        method, cookie, el = b.get('method'), request.cookies.get(authelia.COOKIE, ''), elevation()
+        if method == 'totp':
+            taken = el.totp(cookie, str(b.get('code') or ''), client())
+        elif method == 'webauthn':
+            taken = el.webauthn(cookie, b.get('credential'), client())
+        else:
+            return jsonify(error='confirm it is you: method totp with a code, or webauthn with a security key'), 400
+        how = f'authelia-{method}'
+        if not taken:
+            plans.deny(ctl, conn(), plan_id, actor(), how)
+            return handed_on(jsonify(error='the sign-in service did not take that: the plan was not applied', reconfirm_failed=True), el), 403
+        try:
+            return handed_on(jsonify(plans.apply(ctl, conn(), plan_id, actor(), g.user['permissions'], reconfirm=how)), el)
+        except plans.PlanError as exc:
+            return handed_on(jsonify(error=str(exc)), el), exc.status
+
+    @app.errorhandler(plans.PlanError)
+    def plan_error(exc):
+        return jsonify(error=str(exc)), exc.status
+
+
+def needs_of(app) -> dict:
+    return dict(app.extensions.get('sfedge_needs', {}))

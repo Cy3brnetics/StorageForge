@@ -1,0 +1,122 @@
+"""The edge controller's crypto inventory: every place it uses public-key crypto, and what each uses, in the main controller's form
+(storageforge_index/cryptoinventory.py: the same statuses, the same rule). By the owner's directive of 2026-12-03 StorageForge is
+post-quantum everywhere, and classical crypto is allowed only as a recorded exception or where no post-quantum option exists, each
+listed here with why. The page shows it (Crypto tab) and so does `storageforge-edge crypto`.
+
+ACCOUNTED, at the end, maps each file of the edge controller (and its image's scripts) that names a classical public-key primitive
+to the row that covers it. The guard (tests/test_edge_tls.py) scans them with the main controller's patterns and fails on a use no
+row accounts for.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from . import store, tls
+
+STATUSES = ('pq', 'hybrid', 'classical-exception', 'classical-no-pq', 'needs-action')
+
+
+def row(id: str, area: str, item: str, mechanism: str, status: str, detail: str = '', action: str = '') -> dict:
+    assert status in STATUSES, status
+    return {'id': id, 'area': area, 'item': item, 'mechanism': mechanism, 'status': status, 'detail': detail, 'action': action}
+
+
+def _day(ts) -> str:
+    return time.strftime('%Y-%m-%d', time.gmtime(int(ts))) if ts else ''
+
+
+def _json_setting(conn, key: str) -> dict:
+    try:
+        return json.loads(store.get_setting(conn, key) or '{}')
+    except ValueError:
+        return {}
+
+
+def inventory(ctl, conn) -> dict:
+    out = []
+    nodes = conn.execute('SELECT kind, count(*) FROM edge_nodes GROUP BY kind').fetchall()
+    out.append(row('signing-key', 'Signatures', 'The controller\'s signing key', 'Ed25519 + ML-DSA-87', 'hybrid',
+                   f'Signs every bundle, and the statement that names its TLS certificate. Fingerprint {ctl.fingerprint[:16]}…'))
+    out.append(row('node-keys', 'Signatures', 'Each node\'s signing key', 'Ed25519 + ML-DSA-87', 'hybrid',
+                   f'Made on the node, pinned at enrolment; every request a node sends is signed with it. '
+                   f'{", ".join(f"{n} {k}(s)" for k, n in nodes) or "No node"} enrolled.'))
+
+    check = _json_setting(conn, 'tls_check')
+    groups = ', '.join(tls.HYBRIDS)
+    if check.get('hybrid') is True:
+        out.append(row('tls-api', 'TLS', 'The web page and API (https)', f'{check.get("group")} (offered: {groups}, then classical)', 'hybrid',
+                       f'Checked {_day(check.get("at"))} at {check.get("address")}: {check.get("note") or ""}'.strip()))
+    elif check.get('hybrid') is False:
+        out.append(row('tls-api', 'TLS', 'The web page and API (https)', check.get('group') or 'classical', 'needs-action',
+                       f'Checked {_day(check.get("at"))}: {check.get("note") or ""}'.strip(),
+                       'Run the controller with an OpenSSL of 3.5 or later (the image has it), then storageforge-edge tls check'))
+    else:
+        out.append(row('tls-api', 'TLS', 'The web page and API (https)', f'{groups} first (OpenSSL 3.5 defaults)', 'needs-action',
+                       f'Not checked yet{": " + check["note"] if check.get("note") else ""}.',
+                       'storageforge-edge tls check (serve checks itself once it is up)'))
+    try:
+        cert = tls.info(ctl.tls_dir)
+        mech = f'{cert["algorithm"]} ({"self-signed" if cert["self_signed"] else "your certificate"})'
+        detail = (f'SHA-256 {cert["sha256_colons"][:23]}…, until {_day(cert["not_after"])}. No browser accepts a post-quantum '
+                  'certificate yet; the key exchange above is what protects recorded traffic. Nodes do not trust it alone: they pin it '
+                  'through a statement signed with the controller\'s hybrid key.')
+    except (OSError, tls.TlsError) as exc:
+        mech, detail = 'not there', f'{exc}'
+    out.append(row('tls-certificate', 'TLS', 'The web page\'s certificate', mech, 'classical-no-pq', detail))
+
+    out.append(row('tls-internal', 'TLS', 'Inside the stack: proxy to controller, proxy and controller to Authelia',
+                   f'TLS 1.3, {tls.HYBRIDS[0]} first; an internal ECDSA P-256 certificate', 'hybrid',
+                   'Every hop inside the compose network is TLS too, never plain HTTP: nginx offers the hybrid groups, the controller\'s '
+                   'and Authelia\'s (Go) servers take X25519MLKEM768. The internal certificate is trusted by name and by itself alone. '
+                   'Its signature is classical, as every certificate\'s is: the row above.'))
+    out.append(row('signin-passwords', 'Sign-in (Authelia)', 'Passwords', 'argon2id (m=64 MiB, t=3, p=4)', 'pq',
+                   'Hashes in the sign-in service\'s users file: not public-key crypto, so a quantum computer does not break them.'))
+    out.append(row('signin-totp', 'Sign-in (Authelia)', 'One-time codes (TOTP)', 'HMAC-SHA1, 6 digits, 30 s (RFC 6238)', 'pq',
+                   'A shared secret, symmetric: not public-key crypto. Kept encrypted in Authelia\'s database (AES-256-GCM, its storage key).'))
+    out.append(row('signin-webauthn', 'Sign-in (Authelia)', 'Security keys (FIDO2, WebAuthn)', 'ES256: ECDSA P-256 (as the key offers)',
+                   'classical-no-pq', 'FIDO2 tokens have no post-quantum algorithm yet. A key is a second factor after the password, never '
+                   'the only one, and the signature is checked live, so a later quantum attack on a recording gains nothing.'))
+    out.append(row('sessions-audit', 'Symmetric crypto', 'Sign-in sessions and the audit chain', 'random session ids; HMAC-SHA256, 256-bit keys',
+                   'pq', 'Authelia\'s session cookie is a random id held server-side; audit.key is 32 random bytes and never leaves the data folder.'))
+    out.append(row('wireguard-node-keys', 'WireGuard', 'Nodes\' WireGuard keys', 'X25519', 'needs-action',
+                   'Made on each node; only the public key leaves it. WireGuard has no post-quantum handshake.',
+                   'The sfedge network (phase 2) adds a preshared key to every exit and site pair, as sfnet does'))
+
+    last = _json_setting(conn, 'last_backup')
+    if not last:
+        out.append(row('backup', 'Backups', 'Backups (age)', 'none made yet', 'needs-action', '',
+                       'storageforge-edge backup --out FILE (a passphrase), or --recipient age1pq1… (from age-keygen -pq)'))
+    elif last.get('encryption') == 'passphrase':
+        out.append(row('backup', 'Backups', 'Backups (age)', 'age scrypt passphrase, ChaCha20-Poly1305', 'pq',
+                       f'Last made {_day(last.get("at"))} by {last.get("by")}: symmetric, 256-bit keys.'))
+    elif last.get('encryption') == 'age-pq':
+        out.append(row('backup', 'Backups', 'Backups (age)', 'age mlkem768x25519: ML-KEM-768 + X25519', 'hybrid',
+                       f'Last made {_day(last.get("at"))} by {last.get("by")}. Exception to ML-KEM-1024: age\'s post-quantum recipient is '
+                       'ML-KEM-768, the only one it has.'))
+    else:
+        out.append(row('backup', 'Backups', 'Backups (age)', 'age X25519 or an ssh key', 'classical-exception',
+                       f'Exception by {last.get("by")} on {_day(last.get("at"))}, until the next backup: a classical recipient, allowed with '
+                       '--allow-classical-recipient.', 'Make the next backup for an age1pq1… recipient (age-keygen -pq)'))
+    summary = {s.replace('-', '_'): sum(1 for r in out if r['status'] == s) for s in STATUSES}
+    return {'generated_at': int(time.time()), 'summary': summary, 'rows': out}
+
+
+# A file (from storageforge-indexer/) → {primitive: the id of the row that covers it, or a tuple of ids}. inventory.py itself is skipped.
+SCAN = (('storageforge_edge', ('.py', '.js', '.html', '.css')), ('docker/edge', ('.sh', '.conf')))
+SCAN_SKIP = ('storageforge_edge/inventory.py',)
+ACCOUNTED = {
+    'storageforge_edge/__init__.py': {'ed25519': 'signing-key'},
+    'storageforge_edge/keys.py': {'ed25519': ('signing-key', 'node-keys'), 'x25519': 'wireguard-node-keys'},
+    'storageforge_edge/bundles.py': {'ed25519': 'signing-key'},
+    'storageforge_edge/tls.py': {'x25519': 'tls-api', 'nist-curve': ('tls-api', 'tls-certificate'), 'ecdsa': 'tls-certificate',
+                                 'ed25519': 'signing-key', 'rsa': 'tls-certificate'},
+    'storageforge_edge/node.py': {'x25519': 'tls-api', 'nist-curve': 'tls-api'},
+    'storageforge_edge/backup.py': {'x25519': 'backup', 'ed25519': 'backup', 'rsa': 'backup', 'age': 'backup', 'webauthn': 'signin-webauthn'},
+    'storageforge_edge/authelia.py': {'webauthn': 'signin-webauthn', 'x25519': 'tls-internal'},
+    'storageforge_edge/plans.py': {'webauthn': 'signin-webauthn'},
+    'storageforge_edge/web.py': {'webauthn': 'signin-webauthn'},
+    'storageforge_edge/cli.py': {'age': 'backup', 'ed25519': 'signing-key', 'x25519': 'backup'},
+    'storageforge_edge/static/edge.js': {'webauthn': 'signin-webauthn', 'ed25519': 'signing-key'},
+    'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},
+}

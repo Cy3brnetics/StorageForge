@@ -111,6 +111,22 @@ MIGRATIONS: list[str] = [
         updated_by TEXT
     );
     """,
+    # 2: phase 1b: plans, the changes a person reviews and confirms again before they are applied. People are Authelia's, not ours.
+    """
+    CREATE TABLE edge_plans (
+        plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        params_json TEXT NOT NULL,               -- what was asked for: names, roles, modes; never a secret or a token
+        changes_json TEXT NOT NULL,              -- [{object, before, after}]: the diff a person reviews
+        summary TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'planned' CHECK (state IN ('planned', 'applied', 'discarded', 'stale', 'failed')),
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        decided_at INTEGER,
+        decided_by TEXT,
+        result_json TEXT
+    );
+    """,
 ]
 
 

@@ -1,10 +1,26 @@
-# SF Edge (alias SFProxy): the edge controller on its own (docs/superpowers/specs/2026-12-12-sf-edge-design.md).
-#   docker compose -f docker-compose.edge.yml up -d
+# SF Edge (alias SFProxy): the edge controller on its own (docs/edge-standalone.md; the design is
+# docs/superpowers/specs/2026-12-12-sf-edge-design.md). install.sh --edge sets it up; by hand:
+#   STORAGEFORGE_EDGE_DOMAIN=edge.example.net docker compose -f docker-compose.edge.yml up -d --build
+#   docker compose -f docker-compose.edge.yml exec edge storageforge-edge authelia user add NAME --role admin
 # It needs nothing else of StorageForge: beside the main controller, on a site or on an exit, it keeps its own database, signing
-# key and audit log in one volume. Make a node's token with
-#   docker compose -f docker-compose.edge.yml exec edge storageforge-edge token new --kind exit --name NAME
-# The API is published on this machine's loopback only. Nodes reach it over the sfedge network (a later release); until then,
-# publish it where nodes can reach it, on a trusted network: it has no TLS of its own yet.
+# key, certificates and audit log, and its own sign-in service.
+#
+#   proxy      nginx: the only published port, TLS (hybrid post-quantum key exchange first) on a self-signed certificate made at the
+#              first start (`storageforge-edge tls show` prints its SHA-256: compare it before you accept it in a browser). It asks
+#              Authelia about every request for the page and passes on who the user is; the nodes' signed API goes straight through.
+#   authelia   the sign-in (the owner's decision of 2026-12-12): its users file, a second factor (TOTP or a security key), deny by
+#              default. Pinned by digest, as the main catalog pins it.
+#   edge       the controller. It believes who the user is only from the proxy (STORAGEFORGE_EDGE_TRUSTED_PROXIES).
+# Every hop between them is TLS 1.3 too, on an internal certificate made at the first start that only they trust.
+#
+# Settings, in .env beside this file or the environment:
+#   STORAGEFORGE_EDGE_DOMAIN      the name browsers and nodes use (required: the sign-in cookie is for it), e.g. edge.example.net
+#   STORAGEFORGE_EDGE_BIND        the address it is published on: 127.0.0.1 (the default, this machine only) or one you choose,
+#                                 such as this machine's LAN address or 0.0.0.0, when browsers and nodes elsewhere have to reach it
+#   STORAGEFORGE_EDGE_PORT        the port (default 8470)
+#   STORAGEFORGE_EDGE_TLS_NAMES   other names and addresses the self-signed certificate is made for (space-separated)
+# It is never published on the internet by itself: put it behind an exit as one of its own resources for that.
+name: storageforge-edge
 services:
   edge:
     build:
@@ -16,18 +32,75 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    ports:
-      - "127.0.0.1:8470:8470"
+    environment:
+      STORAGEFORGE_EDGE_DOMAIN: ${STORAGEFORGE_EDGE_DOMAIN:?set STORAGEFORGE_EDGE_DOMAIN to the name browsers and nodes use}
+      STORAGEFORGE_EDGE_PORT: ${STORAGEFORGE_EDGE_PORT:-8470}
+      STORAGEFORGE_EDGE_TLS_NAMES: ${STORAGEFORGE_EDGE_TLS_NAMES:-}
+      STORAGEFORGE_EDGE_TLS_DIR: /tls
+      STORAGEFORGE_EDGE_AUTHELIA_DIR: /authelia
+      STORAGEFORGE_EDGE_INTERNAL: "1"
+      STORAGEFORGE_EDGE_TRUSTED_PROXIES: proxy 127.0.0.1 ::1
+      STORAGEFORGE_EDGE_CHECK_ADDRESS: proxy:8443
     volumes:
       - sf-edge-data:/var/lib/storageforge-edge
+      - sf-edge-tls:/tls
+      - sf-edge-authelia:/authelia
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     deploy:
       resources:
-        limits: { cpus: "0.5", memory: 256m, pids: 64 }
-    logging:
+        # 512 MiB: a passphrase backup's scrypt takes 256 MiB (age's own work factor), run in this container
+        limits: { cpus: "0.5", memory: 512m, pids: 64 }
+    logging: &logging
       driver: json-file
       options: { max-size: 5m, max-file: "3" }
 
+  authelia:
+    image: docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    restart: unless-stopped
+    user: "10003:10003"           # the volumes' owner, as the edge container; its entrypoint then runs authelia directly
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /config/secrets/jwt
+      AUTHELIA_SESSION_SECRET_FILE: /config/secrets/session
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /config/secrets/storage_key
+    volumes:
+      - sf-edge-authelia:/config
+      - sf-edge-tls:/tls:ro
+    depends_on:
+      edge: { condition: service_healthy }     # its first start writes the configuration this reads
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m, pids: 64 }
+    logging: *logging
+
+  proxy:
+    build:
+      context: .
+      target: edgeproxy
+    image: storageforge-edgeproxy:0.6.12
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${STORAGEFORGE_EDGE_BIND:-127.0.0.1}:${STORAGEFORGE_EDGE_PORT:-8470}:8443"
+    volumes:
+      - sf-edge-tls:/tls:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    depends_on:
+      edge: { condition: service_healthy }
+      authelia: { condition: service_started }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128m, pids: 64 }
+    logging: *logging
+
 volumes:
   sf-edge-data:
+  sf-edge-tls:
+  sf-edge-authelia:

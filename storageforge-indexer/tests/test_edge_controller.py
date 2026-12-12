@@ -149,8 +149,9 @@ class Tokens(unittest.TestCase):
         for needle in (secret, text):
             self.assertNotIn(needle, dump)
             self.assertNotIn(needle, audit_text)
-            for f in (self.e.root / 'ctl').iterdir():
-                self.assertNotIn(needle.encode(), f.read_bytes(), f.name)
+            for f in (self.e.root / 'ctl').rglob('*'):
+                if f.is_file():
+                    self.assertNotIn(needle.encode(), f.read_bytes(), f.name)
 
     def test_a_token_names_a_node_once_unless_it_replaces_it(self):
         self._enrol(self.e.token('exit1'))

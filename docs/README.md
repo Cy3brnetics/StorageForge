@@ -16,6 +16,7 @@ The code lives in [`storageforge-indexer/`](../storageforge-indexer). Its [READM
 | Page | What it covers |
 | :--- | :--- |
 | [Install and set up](install.md) | The full guide: what you need, settings, certificates, the first admin, a first host with read-only and deploy access, libvirt, the console, Tailscale, alerts, backups, remote nodes, without Docker, upgrading and removing |
+| [SF Edge on its own](edge-standalone.md) | The edge controller without StorageForge (`install.sh --edge`, on the `proxy` branch): what runs, the first admin in Authelia, roles, plans and the re-confirm, white-label, certificates, backup. Built, not lab-tested |
 | [Getting started](getting-started.md) | Install with Docker or pip, create an account, add a key, scan your first host, run the demo |
 | [Concepts](concepts.md) | How the parts fit together, and the rules every feature follows |
 

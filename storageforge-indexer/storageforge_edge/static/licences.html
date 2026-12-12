@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open-source licences</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/edge.css">
+</head>
+<body>
+<section class="tab-body">
+  <h1>Open-source licences</h1>
+  <p class="muted">This software is licensed under the Apache License, version 2.0. It is built on the open-source components below,
+    each under its own licence; the full texts are in the container images, under /usr/share/licenses and in each Python package's
+    metadata.</p>
+  <table>
+    <thead><tr><th>Component</th><th>What it does here</th><th>Licence</th></tr></thead>
+    <tbody>
+      <tr><td>Authelia</td><td>the sign-in portal, its second factors and its access rules</td><td>Apache-2.0</td></tr>
+      <tr><td>nginx</td><td>the reverse proxy in front of this page</td><td>BSD-2-Clause</td></tr>
+      <tr><td>OpenSSL</td><td>TLS, and the hybrid post-quantum key exchange</td><td>Apache-2.0</td></tr>
+      <tr><td>Python</td><td>the controller's language and its standard library</td><td>PSF-2.0</td></tr>
+      <tr><td>cryptography (pyca)</td><td>signatures, hashes, Argon2id, certificates</td><td>Apache-2.0 OR BSD-3-Clause</td></tr>
+      <tr><td>Flask, Werkzeug, Jinja, ItsDangerous, Click, MarkupSafe, Blinker</td><td>the web application</td><td>BSD-3-Clause</td></tr>
+      <tr><td>Flask-Limiter, limits</td><td>rate limits</td><td>MIT</td></tr>
+      <tr><td>PyYAML</td><td>the sign-in service's configuration and users file</td><td>MIT</td></tr>
+      <tr><td>age</td><td>encrypting backups to a recipient</td><td>BSD-3-Clause</td></tr>
+      <tr><td>Wolfi</td><td>the container images' base packages</td><td>each package's own, listed in the image</td></tr>
+    </tbody>
+  </table>
+  <p><a href="/">Back</a></p>
+</section>
+</body>
+</html>

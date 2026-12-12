@@ -19,13 +19,20 @@ class RoundTrip(unittest.TestCase):
         self.e = Edge()
         self.addCleanup(self.e.close)
 
-    def test_health_and_the_placeholder_page(self):
+    def test_health_and_the_edge_page(self):
         health = self.e.client.get('/api/v1/health').get_json()
         self.assertEqual((health['ok'], health['fingerprint']), (True, self.e.ctl.fingerprint))
+        self.assertEqual(health['tls_sha256'], self.e.ctl.tls_fingerprint)
         self.assertEqual(health['version'], storageforge_index.__version__, 'SF Edge has no version of its own')
         page = self.e.client.get('/')
-        self.assertIn(b'SF Edge', page.data)
+        self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers['Cache-Control'], 'no-store')
+        self.assertIn("script-src 'self'", page.headers['Content-Security-Policy'])
+        for asset in ('/edge.js', '/edge.css', '/favicon.ico', '/brand.json', '/licences'):
+            self.assertEqual(self.e.client.get(asset).status_code, 200, asset)
+        # nothing from another site: every script and stylesheet the page names is its own
+        import re
+        self.assertEqual([u for u in re.findall(rb'(?:src|href)="([^"]+)"', page.data) if not u.startswith(b'/')], [])
 
     def test_join_pins_both_ends_and_a_bundle_goes_round(self):
         node = self.e.join('exit1', 'exit')

@@ -5,7 +5,8 @@ nothing and knows no service manager. Where it writes (its state folder and the 
 and what checks and reloads the programs it configures (nginx -t, nginx -s reload, ...) comes from each bundle.
 
     <state>/           0700, $STORAGEFORGE_EDGE_NODE_STATE, /var/lib/storageforge-edge-node by default
-        node.json      its name, kind, the controller's address and pinned key, its root, the last serial applied, the last failure
+        node.json      its name, kind, the controller's address, pinned key and pinned TLS certificate (SHA-256), its root, the
+                       last serial applied, the last failure
         signing.key    its hybrid key (keys.py), 0600, made here and never sent anywhere
         wg.key         its WireGuard private key, 0600, made here; only the public key leaves the host
 
@@ -18,23 +19,28 @@ Applying a bundle: every file is written to a new staging folder, the bundle's c
 folder), and only when it passes is the folder moved into sets/ and current swapped to it. Then the reload command runs; if that
 fails, current is swapped back. A node that cannot apply a bundle keeps its old files and says why in its next report.
 
-The controller is reached through a transport, a callable (path, payload) -> (status, answer), so tests need no network.
+The controller is reached through a transport, a callable (path, payload) -> (status, answer), so tests need no network. The real
+one is HttpsTransport: TLS 1.3, hybrid groups first, and the controller's certificate pinned through a statement its hybrid key
+signs (tls.py), never trusted on its own.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
+import http.client
 import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
+import ssl
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from pathlib import Path
 
-from . import bundles, keys, tokens
+from . import bundles, keys, tls, tokens
 
 DEFAULT_STATE = '/var/lib/storageforge-edge-node'
 DEFAULT_ROOT = '/etc/storageforge-edge'
@@ -47,24 +53,101 @@ class NodeError(RuntimeError):
 
 
 # ── the transport ───────────────────────────────────────────────────
-def http_transport(base_url: str, timeout: float = 30):
-    """POSTs JSON to the controller and reads JSON back. Any status is returned, not raised: the caller says what it means."""
-    if not base_url.startswith(('http://', 'https://')):
-        raise NodeError(f'{base_url!r} is not an http:// or https:// address')
-    base = base_url.rstrip('/')
+class HttpsTransport:
+    """POSTs JSON to the controller over TLS and reads JSON back. Any status is returned, not raised: the caller says what it means.
 
-    def post(path: str, payload: dict) -> tuple[int, dict]:
-        req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method='POST',
-                                     headers={'Content-Type': 'application/json', 'User-Agent': 'storageforge-edge-node'})
+    The certificate is pinned, never taken on a CA's word (it is self-signed by default): by its SHA-256, learnt at join from the
+    statement the controller signs with its hybrid key (tls.check_statement), whose fingerprint the token carries. When the
+    certificate changes (renewed, or replaced by the operator's own), the new one is pinned only if the controller's pinned key
+    signed for it, and on_repin is told so the state file keeps it. Anything else is someone in between, and nothing is sent."""
+
+    def __init__(self, base_url: str, timeout: float = 30, pin: str | None = None, controller_public=None, on_repin=None):
+        u = urllib.parse.urlsplit(base_url)
+        if u.scheme != 'https' or not u.hostname:
+            raise NodeError(f'{base_url!r} is not an https:// address: the edge controller speaks TLS only')
+        self.host, self.port, self.base = u.hostname, u.port or 443, u.path.rstrip('/')
+        self.timeout, self.pin, self.controller_public, self.on_repin = timeout, pin, controller_public, on_repin
+        self._old_pin = pin
+
+    def _context(self) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE           # the pin below is the check, not a CA
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        setter = getattr(ctx, 'set_groups', None)
+        if callable(setter):
+            with contextlib.suppress(ssl.SSLError, ValueError):
+                setter(':'.join(tls.HYBRIDS) + ':X25519:secp384r1:secp256r1')
+        return ctx
+
+    def _exchange(self, method: str, path: str, payload) -> tuple[int, dict, str]:
+        """(status, answer, the SHA-256 of the certificate met). With a pin, nothing is sent unless the certificate is the pinned one."""
+        conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout, context=self._context())
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, json.loads(resp.read(16 * 1024 * 1024) or b'{}')
-        except urllib.error.HTTPError as exc:
+            conn.connect()
+            seen = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+            if self.pin and seen != self.pin:
+                return 0, {}, seen
+            data = json.dumps(payload).encode() if payload is not None else None
+            conn.request(method, self.base + path, body=data,
+                         headers={'Content-Type': 'application/json', 'User-Agent': 'storageforge-edge-node'} if data else
+                         {'User-Agent': 'storageforge-edge-node'})
+            resp = conn.getresponse()
+            raw = resp.read(16 * 1024 * 1024)
             try:
-                return exc.code, json.loads(exc.read(64 * 1024) or b'{}')
+                answer = json.loads(raw or b'{}')
             except ValueError:
-                return exc.code, {}
-    return post
+                answer = {}
+            return resp.status, answer if isinstance(answer, dict) else {}, seen
+        finally:
+            conn.close()
+
+    def establish(self, controller_fp: str) -> str:
+        """At join, before the token is sent: the certificate this connection meets is pinned when the controller the token names
+        signed for it. Returns the pin."""
+        self.pin = None
+        status, answer, seen = self._exchange('GET', '/api/v1/tls', None)
+        if status != 200:
+            raise NodeError(f'the controller answered {status} for its certificate statement: {answer.get("error", "")}')
+        try:
+            self.controller_public = tls.check_statement(answer, controller_fp, seen)
+        except tls.TlsError as exc:
+            raise NodeError(f'refused, nothing was sent: {exc}') from None
+        self.pin = seen
+        return seen
+
+    def _repin(self, seen: str) -> None:
+        if not self.controller_public:
+            raise NodeError('the controller\'s certificate is not the pinned one')
+        self.pin = None
+        status, answer, now_seen = self._exchange('GET', '/api/v1/tls', None)
+        try:
+            if status != 200 or now_seen != seen:
+                raise tls.TlsError('the controller gave no statement for its new certificate')
+            public = tls.check_statement(answer, keys.fingerprint(self.controller_public), seen)
+            if public != self.controller_public:
+                raise tls.TlsError('the statement is signed by another key')
+        except (tls.TlsError, keys.EdgeSignError) as exc:
+            self.pin = self._old_pin
+            raise NodeError(f'the controller\'s certificate changed and the pinned controller key did not sign for the new one '
+                            f'({exc}): nothing was sent') from None
+        self.pin = seen
+        if self.on_repin:
+            self.on_repin(seen)
+
+    def __call__(self, path: str, payload: dict) -> tuple[int, dict]:
+        status, answer, seen = self._exchange('POST', path, payload)
+        if status == 0:                                   # another certificate: pin it again only on the controller's signature
+            self._old_pin = self.pin
+            self._repin(seen)
+            status, answer, seen = self._exchange('POST', path, payload)
+            if status == 0:
+                raise NodeError('the controller\'s certificate changed again while it was being pinned: nothing was sent')
+        return status, answer
+
+
+def http_transport(base_url: str, timeout: float = 30, **kw) -> HttpsTransport:
+    return HttpsTransport(base_url, timeout, **kw)
 
 
 # ── running a command ───────────────────────────────────────────────
@@ -208,6 +291,14 @@ class Node:
     def save(self) -> None:
         _save(self.state_file, self.state)
 
+    def transport(self) -> HttpsTransport:
+        """The controller over TLS, its certificate pinned as join learnt it; a new one the controller signs for is kept."""
+        def repinned(sha256: str) -> None:
+            self.state['tls_sha256'] = sha256
+            self.save()
+        return HttpsTransport(self.state['controller_url'], pin=self.state.get('tls_sha256'),
+                              controller_public=self.state['controller_public'], on_repin=repinned)
+
     def signed(self, purpose: str, now: int | None = None, **extra) -> dict:
         req = {'purpose': purpose, 'node': self.name, 'ts': int(now if now is not None else time.time()),
                'nonce': secrets.token_hex(16), 'controller': self.state['controller_fingerprint'], **extra}
@@ -255,6 +346,7 @@ def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: st
         raise NodeError(f'{where} has joined already')
     key = keys.load(where / 'signing.key') if (where / 'signing.key').exists() else keys.generate(where / 'signing.key')
     wg_public = keys.wireguard_public(where / 'wg.key') if (where / 'wg.key').exists() else keys.generate_wireguard(where / 'wg.key')
+    pin = transport.establish(controller_fp) if hasattr(transport, 'establish') else None
     proof = {'purpose': 'enrol', 'wg_public': wg_public, 'sign_public': key.public, 'controller': controller_fp}
     status, answer = transport('/api/v1/enrol', {'token': secret, 'wg_public': wg_public, 'sign_public': key.public,
                                                  'proof': key.sign(keys.NS_ENROL, keys.canonical(proof))})
@@ -268,7 +360,7 @@ def join(path, transport, token_text: str, root=DEFAULT_ROOT, controller_url: st
         raise NodeError(f'the controller that answered is not the one that made the token: {exc}') from None
     _save(where / 'node.json', {'name': answer['node'], 'kind': answer['kind'], 'controller_url': controller_url,
                                 'controller_public': answer['controller_public'], 'controller_fingerprint': controller_fp,
-                                'root': str(Path(root).absolute()), 'last_applied': 0, 'last_failed': None})
+                                'root': str(Path(root).absolute()), 'last_applied': 0, 'last_failed': None, 'tls_sha256': pin})
     return Node(where)
 
 
@@ -293,7 +385,7 @@ def main(argv=None) -> int:
     p.add_argument('--state', help=f'its state folder (default $STORAGEFORGE_EDGE_NODE_STATE or {DEFAULT_STATE})')
     sub = p.add_subparsers(dest='cmd', required=True)
     j = sub.add_parser('join', help='enrol with an edge controller, once')
-    j.add_argument('url', help='the edge controller, http(s)://address:port')
+    j.add_argument('url', help='the edge controller, https://address:port')
     j.add_argument('token', nargs='?', default='-', help='the enrolment token; - or nothing reads it from standard input, out of the process list')
     j.add_argument('--root', default=os.environ.get('STORAGEFORGE_EDGE_NODE_ROOT') or DEFAULT_ROOT,
                    help=f'the folder bundles write in (default $STORAGEFORGE_EDGE_NODE_ROOT or {DEFAULT_ROOT})')
@@ -308,7 +400,7 @@ def main(argv=None) -> int:
             print(f'joined as {node.name} ({node.state["kind"]}); controller key {node.state["controller_fingerprint"][:16]}… pinned')
             return 0
         node = Node(args.state)
-        transport = http_transport(node.state['controller_url'])
+        transport = node.transport()
         if args.cmd == 'pull-once':
             result = node.pull_once(transport)
             print(json.dumps(result, indent=1))

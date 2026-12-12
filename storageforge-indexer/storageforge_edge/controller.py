@@ -4,6 +4,13 @@
         edge.db        the database (store.py)
         signing.key    the hybrid signing key (keys.py), 0600
         audit.key      32 random bytes, 0600: the audit log's HMAC key
+        tls.crt, tls.key, internal.crt, internal.key
+                       the certificates (tls.py), here unless $STORAGEFORGE_EDGE_TLS_DIR puts them elsewhere
+        authelia/      the sign-in service's configuration, users and secrets (authelia.py), unless $STORAGEFORGE_EDGE_AUTHELIA_DIR
+                       puts it elsewhere
+
+Settings made at init and kept in the database: domain and public_port (the address browsers and nodes use, which Authelia's
+cookie is for), role_groups (access.py) and the display name and images (brand.py).
 
 Nothing here reads the main controller's database, vault or settings, so the edge controller keeps working with it gone.
 
@@ -26,7 +33,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import audit, bundles, keys, store, tokens
+from . import access, audit, authelia, brand, bundles, keys, store, tls, tokens
 
 DEFAULT_DATA = '/var/lib/storageforge-edge'
 WINDOW = 300                       # seconds a signed request is good for, either side of now
@@ -63,10 +70,48 @@ class Controller:
             if store.version(conn) != len(store.MIGRATIONS):
                 store.migrate(conn)
 
+    @property
+    def tls_dir(self) -> Path:
+        return tls.tls_dir(self.path)
+
+    @property
+    def authelia_dir(self) -> Path:
+        return authelia.folder(self.path)
+
+    @property
+    def tls_fingerprint(self) -> str:
+        return tls.fingerprint_of(tls.load_cert(self.tls_dir / tls.CERT))
+
+    def public_url(self, conn) -> str:
+        domain, port = store.get_setting(conn, 'domain'), int(store.get_setting(conn, 'public_port') or 443)
+        return f'https://{domain}' + ('' if port == 443 else f':{port}') if domain else ''
+
+    def write_authelia(self, conn) -> dict | None:
+        """The sign-in service's configuration and portal images, from the settings. None when no domain is set (a controller used
+        from its CLI only has no sign-in service)."""
+        domain = store.get_setting(conn, 'domain')
+        if not domain:
+            return None
+        out = authelia.write(self.authelia_dir, domain, int(store.get_setting(conn, 'public_port') or 443), access.mapping(conn),
+                             brand.get(conn)['display_name'])
+        brand.write_portal_assets(conn, self.authelia_dir / 'assets')
+        return out
+
+    def after_brand(self, conn) -> None:
+        """After the display name or images change: the portal's images and its one-time codes' issuer follow (the portal shows
+        them once the authelia container restarts)."""
+        try:
+            self.write_authelia(conn)
+        except (OSError, authelia.AutheliaError):
+            pass                         # the page's own brand is changed; the portal keeps the old one until the next init
+
     @classmethod
-    def init(cls, path=None, actor: str = 'cli') -> tuple[Controller, bool]:
-        """Makes what is missing of a data folder: the folder, the keys, the database. (controller, made) where made says whether
-        this was the first init. A key that is there is kept, never replaced."""
+    def init(cls, path=None, actor: str = 'cli', tls_names=(), *, domain: str | None = None, port: int | None = None,
+             role_groups: dict | None = None, display_name: str | None = None, logo: bytes | None = None,
+             favicon: bytes | None = None) -> tuple[Controller, bool]:
+        """Makes what is missing of a data folder: the folder, the keys, the certificates, the database, and with a domain the
+        sign-in service's configuration. (controller, made) where made says whether this was the first init. A key or a certificate
+        that is there is kept, never replaced; the settings given are set, the others kept."""
         where = data_dir(path)
         where.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(where, 0o700)
@@ -75,6 +120,14 @@ class Controller:
             keys.generate(where / 'signing.key')
         if not (where / 'audit.key').exists():
             keys.write_private(where / 'audit.key', os.urandom(32))
+        tdir = tls.tls_dir(where)
+        new_cert = None
+        if domain:
+            tls_names = (*tls_names, domain)
+        if not (tdir / tls.CERT).exists() or not (tdir / tls.KEY).exists():
+            new_cert = tls.make_self_signed(tdir, tls.names_here(tls_names))
+        if not (tdir / tls.INTERNAL_CERT).exists() or not (tdir / tls.INTERNAL_KEY).exists():
+            tls.make_self_signed(tdir, list(tls.INTERNAL_NAMES), cert_name=tls.INTERNAL_CERT, key_name=tls.INTERNAL_KEY)
         conn = store.connect(where / 'edge.db')
         try:
             os.chmod(where / 'edge.db', 0o600)
@@ -84,9 +137,35 @@ class Controller:
         ctl = cls(where)
         with ctl.connect() as conn:
             store.set_setting(conn, 'controller_fingerprint', ctl.fingerprint)
-            if made:
-                store.set_setting(conn, 'created_at', str(int(time.time())))
-                ctl.audit(conn, actor, 'init', 'ok', detail={'fingerprint': ctl.fingerprint})
+            if not made and new_cert:
+                ctl.audit(conn, actor, 'tls-cert', 'ok', detail={'sha256': new_cert, 'self_signed': True})
+            changed = {}
+            with store.tx(conn):
+                if domain is not None:
+                    domain = domain.lower().rstrip('.')
+                    authelia.config(domain, port or 443, {})          # checks the name before it is kept
+                    if store.get_setting(conn, 'domain') != domain:
+                        store.set_setting(conn, 'domain', domain)
+                        changed['domain'] = domain
+                if port is not None:
+                    if not 1 <= int(port) <= 65535:
+                        raise ValueError('a port is 1 to 65535')
+                    if store.get_setting(conn, 'public_port') != str(int(port)):
+                        store.set_setting(conn, 'public_port', str(int(port)))
+                        changed['port'] = int(port)
+                if role_groups is not None and access.mapping(conn) != role_groups:
+                    store.set_setting(conn, 'role_groups', json.dumps(role_groups, sort_keys=True))
+                    changed['role_groups'] = role_groups
+                if display_name is not None or logo is not None or favicon is not None:
+                    brand.set_(conn, display_name, logo, favicon)
+                    changed['brand'] = sorted(k for k, v in (('display_name', display_name), ('logo', logo), ('favicon', favicon))
+                                              if v is not None)
+                if made:          # one entry for the first init, with the settings it was given
+                    store.set_setting(conn, 'created_at', str(int(time.time())))
+                    ctl.audit(conn, actor, 'init', 'ok', detail={'fingerprint': ctl.fingerprint, 'tls_sha256': new_cert, **changed})
+                elif changed:
+                    ctl.audit(conn, actor, 'settings', 'ok', detail=changed)
+            ctl.write_authelia(conn)
         return ctl, made
 
     def connect(self) -> _Conn:
