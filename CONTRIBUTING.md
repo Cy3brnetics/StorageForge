@@ -11,6 +11,19 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[postgres,test]"
 
 The suite is in three blocks, light, medium and heavy, of controlled tests, plus random tests that run in light with a few fixed examples and again in `deep` with many: see [tests/README.md](storageforge-indexer/tests/README.md). Without the install, every test that needs Flask errors with `ModuleNotFoundError`, so a bare `python3 -m unittest` says little. To run the suite on PostgreSQL as well, see [Operations](docs/operations.md#tests). CI runs each block on both databases, plus ruff and shellcheck, from `.forgejo/workflows/ci.yml`.
 
+## Branches
+
+Four branches are maintained, each pushed to both GitHub (`github`) and Forgejo (`origin`):
+
+| Branch | Holds | Kept in step by |
+| :--- | :--- | :--- |
+| `main` | The baseline: storage and the basics. Mostly stable | — |
+| `mcp` | `main` + the MCP server | merging `main` in |
+| `proxy` | `main` + SF Edge | merging `main` in |
+| `mcp-proxy` | `mcp` + `proxy` | merging `mcp` and `proxy` in |
+
+A fix to anything `main` has goes to `main`, then flows out by those merges, never the other way. Work on the MCP server goes to `mcp`, on SF Edge to `proxy`, and only what needs both to `mcp-proxy`. Merge rather than rebase a maintained branch: each is pushed, and others build on it.
+
 ## Rules every change follows
 
 [Concepts](docs/concepts.md) has the full list. The ones that catch people out:

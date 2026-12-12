@@ -170,6 +170,28 @@ class RouterOsStp(unittest.TestCase):
         r = routeros.resources({'cpu-load': 7, 'free-memory': 268435456, 'total-memory': 1073741824})
         self.assertEqual((r['cpu'], r['mem']), (7.0, 75.0))
 
+    def test_what_a_real_chr_says(self):
+        """Output of RouterOS 7.25.1 (the lab CHR, 2026-12-11), trimmed: the priority serializes as a float, a single row as an object, no
+        port as null, and the port monitor names neither the bridge nor a discarding status (forwarding says it)."""
+        bridges = routeros.parse_table('[{"name":"br-test","mac-address":"DE:11:22:A1:D9:FD","priority":32768.000000,"protocol-mode":"rstp","disabled":false}]')
+        status = routeros.parse_table('{"bridge-id":"0x8000.52:54:00:77:03:1E","root-bridge":true,"root-bridge-id":"0x8000.52:54:00:77:03:1E","root-path-cost":0,"root-port":"none"}')
+        printed = routeros.parse_table('[{"bridge":"br-test","interface":"sf-stp-probe","edge":"auto"}]')
+        monitor = routeros.parse_table('{"interface":"sf-stp-probe","role":"designated-port","status":"in-bridge","forwarding":true,"edge-port":true,'
+                                       '"designated-bridge-id":"0x8000.52:54:00:77:03:1E","port-id":128.062500}')
+        got = routeros.stp({'bridge': bridges, 'bridge_port': printed}, {'br-test': status[0]}, monitor)
+        self.assertEqual(got['bridges'][0]['priority'], '32768')
+        self.assertEqual(netmap._prio(got['bridges'][0]['priority']), 0x8000, 'the default priority is found however it is written')
+        self.assertTrue(got['bridges'][0]['root'])
+        self.assertIsNone(got['bridges'][0]['root_port'], 'a root bridge has no root port, though it says none')
+        self.assertEqual(got['bridges'][0]['root_cost'], '0')
+        self.assertEqual(got['ports'], [{'iface': 'sf-stp-probe', 'bridge': 'br-test', 'role': 'designated-port', 'status': 'in-bridge',
+                                         'designated_bridge': '0x8000.52:54:00:77:03:1E', 'edge': True}])
+        blocked = routeros.stp({'bridge': bridges, 'bridge_port': printed}, {}, [{'interface': 'sf-stp-probe', 'role': 'alternate-port', 'status': 'in-bridge', 'forwarding': False}])
+        self.assertEqual(blocked['ports'][0]['status'], 'discarding')
+        self.assertIsNone(routeros.parse_table('null'), 'a bridge with no ports: the print rows are used')
+        r = routeros.resources(routeros.parse_table('{"architecture-name":"x86_64","board-name":"CHR QEMU","cpu-load":0,"free-memory":47517696,"total-memory":268435456}')[0])
+        self.assertEqual((r['cpu'], r['mem'], r['arch']), (0.0, 82.3, 'x86_64'))
+
     def test_collect_reads_the_new_tables_and_survives_their_absence(self):
         asked = []
 

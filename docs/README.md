@@ -8,6 +8,8 @@ StorageForge maps, plans and changes the storage on a fleet of Linux machines fr
 
 The code lives in [`storageforge-indexer/`](../storageforge-indexer). Its [README](../storageforge-indexer/README.md) is the short version; these pages are the full one.
 
+**Branches.** These pages describe `main`, the baseline, which is mostly stable. Three more branches are maintained beside it: `mcp` (with the MCP server, whose page is on that branch), `proxy` (SF Edge, being designed) and `mcp-proxy` (both). The project README's [Where it stands](../README.md#where-it-stands) says what each holds and how far along it is.
+
 ## Start here
 
 | Page | What it covers |

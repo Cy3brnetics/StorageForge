@@ -296,16 +296,19 @@ def stp(t: dict, bridge_status: dict, port_status: list | None) -> dict:
         st = bridge_status.get(b['name']) or {}
         mode = _text(b.get('protocol-mode')) or 'rstp'
         bridges.append({'name': b['name'], 'mac': str(b.get('mac-address') or b.get('admin-mac') or '').lower() or None, 'mode': mode, 'priority': _text(b.get('priority')),
-                        'root': _yes(st.get('root-bridge')), 'root_id': _text(st.get('root-bridge-id')), 'root_port': _text(st.get('root-port')), 'root_cost': _text(st.get('root-path-cost')),
+                        'root': _yes(st.get('root-bridge')), 'root_id': _text(st.get('root-bridge-id')), 'root_port': _text(st.get('root-port')) if st.get('root-port') != 'none' else None, 'root_cost': _text(st.get('root-path-cost')),
                         'bridge_id': _text(st.get('bridge-id'))})
-    rows = port_status if port_status is not None else (t.get('bridge_port') or [])
+    printed = t.get('bridge_port') or []
+    of_bridge = {_text(p.get('interface')): _text(p.get('bridge')) for p in printed}     # the monitor names the port, not its bridge (CHR 7.25)
+    rows = port_status if port_status is not None else printed
     ports = []
     for p in rows:
         name = _text(p.get('interface') or p.get('name'))
         role = _text(p.get('role'))
         if not name or not role:
             continue
-        ports.append({'iface': name, 'bridge': _text(p.get('bridge')), 'role': role, 'status': _text(p.get('status')),
+        status = 'discarding' if p.get('forwarding') is False else _text(p.get('status'))   # the monitor's status is in-bridge either way
+        ports.append({'iface': name, 'bridge': _text(p.get('bridge')) or of_bridge.get(name), 'role': role, 'status': status,
                       'designated_bridge': _text(p.get('designated-bridge') or p.get('designated-bridge-id')), 'edge': _yes(p.get('edge-port') or p.get('actual-edge'))})
     return {'bridges': bridges, 'ports': ports}
 
