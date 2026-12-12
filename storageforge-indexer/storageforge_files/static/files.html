@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Files</title>
+<link rel="stylesheet" href="/files.css">
+<link rel="icon" href="/favicon.ico">
+<script type="module" src="/files.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the files</a>
+<header class="top">
+  <span id="brand" class="brand" hidden></span>
+  <form id="search" class="search" role="search">
+    <label for="q" class="vh">Search every host</label>
+    <input id="q" name="q" type="search" placeholder="Search every host (/)" autocomplete="off" spellcheck="false">
+    <label for="search-scope" class="vh">Where to search</label>
+    <select id="search-scope">
+      <option value="all">Every host</option>
+      <option value="host">This host</option>
+      <option value="here">This folder</option>
+    </select>
+    <button type="submit">Search</button>
+  </form>
+  <span id="who" class="who"></span>
+  <a id="signout" href="/authelia/logout">Sign out</a>
+</header>
+<div class="layout">
+  <nav class="side" aria-labelledby="hosts-title">
+    <h2 id="hosts-title">Hosts</h2>
+    <p id="index-state" class="note" hidden></p>
+    <ul id="hosts" class="hosts"></ul>
+  </nav>
+  <main id="main" tabindex="-1">
+    <nav aria-label="Where you are" class="crumbs-bar">
+      <ol id="crumbs" class="crumbs"></ol>
+    </nav>
+    <div class="toolbar">
+      <p id="status" class="status" role="status"></p>
+      <div class="views" role="group" aria-label="View">
+        <button type="button" id="view-list" aria-pressed="true">List</button>
+        <button type="button" id="view-grid" aria-pressed="false">Grid</button>
+        <button type="button" id="recheck">Check again</button>
+      </div>
+    </div>
+    <section id="folder" aria-label="Folder">
+      <table id="entries" class="entries">
+        <caption class="vh" id="entries-caption">Files</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Modified</th><th scope="col">State</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <ul id="grid" class="grid" hidden></ul>
+      <p id="empty" class="note" hidden></p>
+    </section>
+    <section id="results" aria-label="Search results" hidden>
+      <h2 id="results-title">Search results</h2>
+      <p id="results-note" class="note"></p>
+      <ul id="results-list" class="results"></ul>
+    </section>
+    <section id="viewer" class="viewer" aria-labelledby="viewer-title" hidden>
+      <div class="viewer-bar">
+        <h2 id="viewer-title"></h2>
+        <span id="viewer-info" class="note"></span>
+        <a id="viewer-download" href="#">Download</a>
+        <button type="button" id="viewer-close">Close</button>
+      </div>
+      <div id="viewer-body" class="viewer-body"></div>
+    </section>
+  </main>
+</div>
+<div id="live" class="vh" aria-live="polite"></div>
+</body>
+</html>

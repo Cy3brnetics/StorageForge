@@ -1,0 +1,88 @@
+# SF Files
+
+**Built, not lab-tested** (phase 1, 2026-12-12, on a branch from `proxy`). It has run only in unit tests here, against an index and
+hosts in memory, a real local scan read through the controller's routes, and its host helper in bash on this machine through a
+stand-in `ssh`. It has not reached a real host, and the container has not been built. The design, with every open question, is
+[docs/superpowers/specs/2026-12-12-sf-files-design.md](superpowers/specs/2026-12-12-sf-files-design.md).
+
+SF Files is one library of every file on every host StorageForge manages, in a container of its own with its own address and
+Authelia sign-in. Phase 1 is a **read-only explorer**:
+
+- **Browsing is the index first.** A folder appears at once from StorageForge's file index, read through the main controller.
+- **Then the folder in view is checked on its host.** That one folder (never below it) is listed live over SSH and compared with the
+  index: entries are marked *new since the scan*, *gone since the scan* (struck through) or *changed*, and the status line says when
+  the index last saw it. A host that does not answer leaves the index's view with *could not check*; a folder with more than 10 000
+  entries is checked up to there and marked as such.
+- **Search is StorageForge's** network-wide search, filtered by your access rules. SF Files never crawls.
+- **A file is opened from its host, one at a time**: text in the editor engine's read-only view (highlighting for shell, YAML, JSON,
+  TOML, INI, nginx, systemd, Dockerfile, compose, Python, JavaScript, Markdown, SQL and HCL; Ctrl+F finds, Ctrl+G goes to a line),
+  images, PDF, audio and video in the browser's own viewers (sandboxed), anything else as hex; and download.
+
+Nothing in phase 1 writes to a host or to the index. There is no terminal, by the owner's decision, and Office documents are only
+files (download and hex).
+
+## Running it
+
+```sh
+STORAGEFORGE_FILES_DOMAIN=files.example.net docker compose -f docker-compose.files.yml up -d --build
+docker compose -f docker-compose.files.yml exec files storageforge-files authelia user add alice --role admin
+```
+
+The proxy is published on `127.0.0.1:8480` unless `STORAGEFORGE_FILES_BIND` and `STORAGEFORGE_FILES_PORT` say otherwise. To reach it
+from elsewhere, publish it as an SF Edge resource.
+
+**Sign-in and roles.** Authelia's groups give the role: `files-viewers` (browse, search, view, download), `files-editors` (the same
+for now; writing comes later), `files-admins` (and the audit log, what verifies found, and the settings). Identity headers are believed
+only from `STORAGEFORGE_FILES_TRUSTED_PROXIES`; the same headers from anywhere else get the request refused.
+
+**Access rules: nothing until you allow it.** The first rule that matches decides; none matching is no.
+
+```sh
+storageforge-files rule add --action allow --who group:files-viewers --hosts nas --paths /srv/media --ops read
+storageforge-files rule add --action deny --who user:bob --hosts '*' --paths /srv/media/private --ops read --at 0
+storageforge-files rule list
+```
+
+Paths match by whole components (`/srv/media` never covers `/srv/media-old`). The folders above an allowed path show only the way
+down to it.
+
+**The index.** On the main controller, an admin makes a read token for this SF Files, scoped to the hosts and paths it may read
+(`POST /api/files-index/tokens {"name", "hosts", "paths", "days"}`, password confirmed, audited; the token is shown once). Then:
+
+```sh
+storageforge-files index set --url https://controller.lan:8443 --token-file token.txt --pin <the controller certificate's SHA-256>
+storageforge-files index test
+```
+
+The controller answers only within the token's scope (`/api/files-index/v1/hosts|listing|search|duplicates`), and SF Files filters
+again by each person's rules. With the controller down, browsing from the index and search are unavailable; checking a folder live
+and opening a file still work on any host that answers.
+
+**Hosts.** SF Files reaches a host over SSH as an account that can run only its helper, with a certificate from its own CA that lasts
+five minutes and names the person in its key id (which the host's sshd logs). The host key is pinned; the key exchange follows the
+post-quantum policy (`strict` by default).
+
+```sh
+storageforge-files host add nas --address 192.0.2.10 --host-key 'ssh-ed25519 AAAA...'
+storageforge-files host-script --root /srv --root /mnt/media > files-access.sh     # read it, then run it on nas as root
+```
+
+The script makes the `sf-files` account, its one `authorized_keys` line (this CA, for this account, only the helper), the helper at
+`/usr/local/libexec/storageforge-files-helper`, one sudoers line (checked with `visudo -cf`) and `/etc/storageforge-files/roots`.
+`--remove` writes the script that takes it all away. The helper serves only paths under its roots, never through a symlink, never
+`/proc`, `/sys`, `/dev`, `/run`, shadow and sudoers files, SSH keys or StorageForge's own folders, and it has no operation that writes.
+
+**The audit log.** Every read of a file's bytes (view or download) is one entry: who, host, path, size, offset and length, never
+content. `storageforge-files audit verify` checks the chain.
+
+## Accessibility
+
+The page follows [ACCESSIBILITY.md](../ACCESSIBILITY.md): a skip link, every control a button or link in reading order, the folder
+as a table, status words with signs (✓, !, ✕, +, ?) rather than colour alone, results and check outcomes announced in a polite live
+region, and the text and hex views as focusable read-only text boxes. `/` focuses search, Alt+Up or Backspace goes up a folder, Escape
+closes a file. It has not been tried with a screen reader.
+
+## What comes next
+
+The write path and the code editor, the other editors, the image editor, the FTP client, and the download manager with staging and
+virus scanning in the container, in that order: see the design's *Build order*.

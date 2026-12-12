@@ -29,7 +29,7 @@ def old_required_role(method, path):
 
 # Deliberately tighter than before: these handed runnable scripts, and a report token, to viewers.
 TIGHTENED = ('/install-script', '/cron', '/api/hostconfigs/bundle')
-NEW_ROUTES = ('/api/login/webauthn/', '/api/remote/nodes', '/api/jobs/state', '/dedupe', '/api/invites', '/api/roles', '/api/search/hosts', '/api/enroll', '/api/clamav', '/api/security', '/api/map/', '/api/devices', '/api/dsl/', '/api/fleet', '/api/netscan', '/api/traffic', '/api/hostlogs', '/api/scans/signing', '/api/planner/versions', '/api/console', '/api/enclave', '/api/routecode', '/api/keys/ssh-ca', '/api/keys/nebula', '/api/keys/rotation', '/api/version/check', '/api/agents', '/export/', '/api/workloads/captures', '/api/toolbox', '/api/cloudinit', '/api/crypto/', '/api/access-rules', '/api/sfnet/rules/', '/api/sfnet/traffic', '/api/settings/branding', '/api/branding', '/api/licences')
+NEW_ROUTES = ('/api/login/webauthn/', '/api/remote/nodes', '/api/jobs/state', '/dedupe', '/api/invites', '/api/roles', '/api/search/hosts', '/api/enroll', '/api/clamav', '/api/security', '/api/map/', '/api/devices', '/api/dsl/', '/api/fleet', '/api/netscan', '/api/traffic', '/api/hostlogs', '/api/scans/signing', '/api/planner/versions', '/api/console', '/api/enclave', '/api/routecode', '/api/keys/ssh-ca', '/api/keys/nebula', '/api/keys/rotation', '/api/version/check', '/api/agents', '/export/', '/api/workloads/captures', '/api/toolbox', '/api/cloudinit', '/api/crypto/', '/api/access-rules', '/api/sfnet/rules/', '/api/sfnet/traffic', '/api/settings/branding', '/api/branding', '/api/licences', '/api/files-index')
 
 
 class Base(unittest.TestCase):

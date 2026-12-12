@@ -102,7 +102,7 @@ RUN sed -i 's/=.*//' /etc/apk/world \
  && ./configure --prefix=/var/lib/nginx --sbin-path=/usr/bin/nginx --conf-path=/etc/nginx/nginx.conf \
                 --pid-path=/tmp/nginx.pid --lock-path=/tmp/nginx.lock --error-log-path=stderr --http-log-path=/dev/null \
                 --http-client-body-temp-path=/tmp/client_temp --http-proxy-temp-path=/tmp/proxy_temp \
-                --user=nginx --group=nginx --with-http_ssl_module --with-http_v2_module \
+                --user=nginx --group=nginx --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module \
                 --without-http_gzip_module --without-http_ssi_module --without-http_userid_module --without-http_access_module \
                 --without-http_auth_basic_module --without-http_mirror_module --without-http_autoindex_module \
                 --without-http_geo_module --without-http_map_module --without-http_split_clients_module \
@@ -303,6 +303,71 @@ RUN apk add --no-cache bash coreutils grep iproute2 wireguard-tools \
 COPY --from=build --chmod=0755 /out/storageforge-sfnet-link /usr/local/bin/storageforge-sfnet-link
 RUN ["/usr/bin/wg", "--version"]
 ENTRYPOINT ["/usr/local/bin/storageforge-sfnet-link", "run"]
+
+# ── files: SF Files, storageforge-files (docker-compose.files.yml; docs/files.md). One library of every file on every managed host:
+# it reads StorageForge's index through the main controller's read API and reaches a host for one folder or one file at a time, over
+# SSH with certificates of minutes from its own CA. The same Python and package as the runtime and the ssh client built above (no
+# Kerberos, PKCS#11 or security keys): no nmap, no enclave, no agent.
+FROM ${BASE_IMAGE} AS files
+ARG VERSION=0.6.12
+LABEL org.opencontainers.image.title="StorageForge SF Files" \
+      org.opencontainers.image.description="SF Files: browse, search and view the files on every host StorageForge manages" \
+      org.opencontainers.image.version="${VERSION}"
+RUN apk add --no-cache python-3.14 tini ca-certificates-bundle openssl so:libcrypto.so.4 so:libz.so.1 \
+ && echo 'sffiles:x:10004:' >> /etc/group \
+ && echo 'sffiles:x:10004:10004::/var/lib/storageforge-files:/sbin/nologin' >> /etc/passwd \
+ && echo 'sffiles:!::0:::::' >> /etc/shadow \
+ && install -d -o 10004 -g 10004 -m 0700 /var/lib/storageforge-files /tls /authelia \
+ && apk del --no-cache wolfi-base apk-tools \
+ && rm -rf /var/cache/apk /etc/apk/cache
+COPY --from=build /opt/venv /opt/venv
+COPY --from=openssh /out/ssh /usr/bin/ssh
+COPY --chmod=0755 docker/files/entrypoint.sh /usr/local/bin/storageforge-files-entrypoint
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    STORAGEFORGE_FILES_DATA=/var/lib/storageforge-files
+RUN ["/opt/venv/bin/storageforge-files", "--help"]
+RUN ["/usr/bin/ssh", "-V"]
+USER 10004:10004
+VOLUME ["/var/lib/storageforge-files"]
+EXPOSE 8480
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/opt/venv/bin/storageforge-files", "healthcheck", "--listen", "127.0.0.1:8480"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/storageforge-files-entrypoint"]
+
+# ── filesproxy: nginx in front of SF Files and its sign-in service (docker/files/nginx.conf), built as edgeproxy is
+FROM nginx AS filesproxy-check
+RUN apk add --no-cache openssl \
+ && echo 'nginx:x:101:' >> /etc/group \
+ && echo 'nginx:x:101:101::/nonexistent:/sbin/nologin' >> /etc/passwd
+COPY docker/files/nginx.conf /check/nginx.conf
+RUN install -d /tls \
+ && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=check \
+        -keyout /tls/tls.key -out /tls/tls.crt 2>/dev/null \
+ && cp /tls/tls.crt /tls/internal.crt \
+ && /out/usr/bin/nginx -e /dev/stderr -t -c /check/nginx.conf \
+ && install -d /ok && cp /check/nginx.conf /ok/
+
+FROM ${BASE_IMAGE} AS filesproxy
+RUN apk add --no-cache so:libssl.so.4 so:libcrypto.so.4 so:libpcre2-8.so.0 \
+ && echo 'sffiles:x:10004:' >> /etc/group \
+ && echo 'sffiles:x:10004:10004::/nonexistent:/sbin/nologin' >> /etc/passwd \
+ && echo 'sffiles:!::0:::::' >> /etc/shadow \
+ && install -d -m 0755 /etc/nginx /var/lib/nginx \
+ && install -d -o 10004 -g 10004 -m 0700 /tls \
+ && rm -rf /var/cache/apk /etc/apk/cache \
+ && cp /bin/busybox /tmp/busybox \
+ && apk del --no-cache wolfi-base apk-tools busybox \
+ && for l in /usr/bin/*; do if [ "$(/tmp/busybox readlink "$l")" = /bin/busybox ]; then /tmp/busybox rm "$l"; fi; done \
+ && /tmp/busybox rm /tmp/busybox
+COPY --from=nginx /out/ /
+RUN ["/usr/bin/nginx", "-V"]
+COPY --from=filesproxy-check /ok/nginx.conf /etc/nginx/nginx.conf
+COPY docker/files/errors/ /etc/nginx/_errors/
+EXPOSE 8443
+STOPSIGNAL SIGQUIT
+USER 10004:10004
+ENTRYPOINT ["/usr/bin/nginx", "-e", "/dev/stderr", "-g", "daemon off;"]
 
 # ── runtime (last, so a plain docker build makes this one) ─────────────────────
 FROM ${BASE_IMAGE} AS runtime
