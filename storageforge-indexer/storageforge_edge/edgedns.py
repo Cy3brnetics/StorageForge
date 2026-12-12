@@ -47,7 +47,7 @@ import re
 import secrets
 import time
 
-from . import dnsprimary, dnsproviders, dnsrecords as dr, edgedevices, edgenet, seal, store
+from . import dnsprimary, dnsproviders, dnsrecords as dr, edgedevices, edgenet, lanpush, seal, store
 
 KINDS = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'dnskey-add', 'dnskey-revoke')
 PERMISSION = {k: 'change' if k in ('records-set', 'zone-import', 'dns-sync') else 'settings' for k in KINDS}
@@ -247,7 +247,6 @@ def _lan(ctl, v, zone: str) -> tuple[dict | None, dict | None]:
     """(kept, shown) for a LAN push: {kind, url, options, secret sealed}."""
     if not v:
         return None, None
-    from . import lanpush
     try:
         kept = lanpush.check(v)
     except lanpush.LanError as exc:
@@ -768,7 +767,7 @@ def target(ctl, conn, d: dict):
             raise DnsError(str(exc), 409) from None
     p = dnsprimary.primary(ctl, SENDS.get('primary'))
     if p is None:
-        raise DnsError('the hidden primary is not set up on this controller (no dns folder): run storageforge-edge init in its container', 409)
+        raise DnsError('the hidden primary is not set up on this controller (no dns folder): run init on the controller\'s command line, and start its dns service', 409)
     return p
 
 
@@ -831,7 +830,6 @@ def push(ctl, conn, zone: str, now: int, force=()) -> dict:
             host.apply(zone, upsert=upsert, delete=delete)
         lan = None
         if d['kind'] == 'internal' and d.get('lan'):
-            from . import lanpush
             cfg = {k: v for k, v in d['lan'].items() if k != 'secret'}
             secret = open_secret(ctl, d['lan']['secret'], f'dns-lan:{zone}') if d['lan'].get('secret') else {}
             try:
@@ -1170,7 +1168,9 @@ def listing(conn) -> dict:
     return {'domains': out, 'keys': keys, 'providers': [{'kind': k, 'label': dnsproviders.LABELS[k], 'tested': dnsproviders.TESTED[k],
                                                          'options': list(dnsproviders.OPTIONS[k]), 'secrets': list(dnsproviders.SECRETS[k])}
                                                         for k in dnsproviders.KINDS],
-            'types': list(dr.TYPES), 'lan_kinds': list(LAN_KINDS)}
+            'types': list(dr.TYPES), 'lan_kinds': list(LAN_KINDS),
+            'lan': [{'kind': k, 'label': lanpush.LABELS[k], 'options': list(lanpush.OPTIONS[k]), 'secrets': list(lanpush.SECRETS[k])}
+                    for k in lanpush.KINDS]}
 
 
 def zone_detail(conn, zone: str) -> dict | None:

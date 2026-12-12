@@ -30,6 +30,7 @@
       <button data-tab="lists" class="tab">Rule lists</button>
       <button data-tab="devices" class="tab">Devices</button>
       <button data-tab="sites" class="tab">Sites</button>
+      <button data-tab="domains" class="tab">Domains <span id="dnsbadge" class="badge" hidden></span></button>
       <button data-tab="network" class="tab">Network</button>
       <button data-tab="setup" class="tab" data-need="change">Set up hosts</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
@@ -70,6 +71,7 @@
         <option value="private">remote devices only (private)</option><option value="both">both</option></select></label>
       <label class="field">Protocol <select name="protocol"><option>https</option><option>http</option><option>tcp</option><option>udp</option></select></label>
       <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
+      <label class="field">Internal domain (private only) <select name="zone"><option value="">none</option></select></label>
       <button class="btn pri">Plan it</button>
     </form>
     <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
@@ -272,6 +274,90 @@
       <button class="btn pri">Plan it</button>
     </form>
     <table id="targets"><thead><tr><th>Resource</th><th>Site</th><th>Target</th><th>Listens on</th><th>Exits</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-domains" class="tab-body" hidden>
+    <form id="domainform" class="card grid" data-need="settings">
+      <b>Add a domain</b>
+      <label class="field">Domain <input name="name" required placeholder="example.org"></label>
+      <label class="field">Kind <select name="kind"><option value="external">external: on the internet</option>
+        <option value="internal">internal: private networks only</option></select></label>
+      <label class="field" data-for="external">Where its DNS lives <select name="hosting">
+        <option value="exits">the exits are its nameservers</option><option value="provider">at a DNS provider, through its API</option>
+        <option value="manual">elsewhere, by hand (export a zone file)</option></select></label>
+      <label class="field" data-for="provider">Provider <select name="provider"></select></label>
+      <div id="provfields" class="stack" data-for="provider"></div>
+      <label class="field" data-for="exits">Exits that are its nameservers, in order (ns1, ns2…) <input name="exits" placeholder="exit1, exit2"></label>
+      <label class="field" data-for="exits">External secondary's host name (optional) <input name="sec_name" placeholder="ns.other-host.example"></label>
+      <label class="field" data-for="exits">External secondary's address <input name="sec_address" placeholder="198.51.100.53"></label>
+      <label class="check" data-for="exits"><input type="checkbox" name="dnssec"> sign it with DNSSEC (ECDSA P-256: classical, a recorded exception)</label>
+      <label class="check"><input type="checkbox" name="wildcard"> a wildcard certificate (*.domain, proved over DNS-01)</label>
+      <label class="field" data-for="internal">Push its records to the LAN's DNS server (optional) <select name="lan"><option value="">no: the controller answers it</option></select></label>
+      <div id="lanfields" class="stack" data-for="internal"></div>
+      <span class="row"><button class="btn pri">Plan it</button></span>
+    </form>
+    <p class="muted">Every domain keeps all of its records here, as plain records you can read, edit, import and export, wherever its
+      DNS lives. Records the controller makes for resources are labelled and can be pinned or overridden; yours always win. Changes are
+      plans: reviewed, confirmed with your second factor, then written where the DNS lives. If someone changes the records there, the
+      difference is shown and waits for you: it is never overwritten silently. An internal domain is answered on private networks only,
+      to remote devices by their exit and on the LAN by the controller (or the server it is pushed to).</p>
+    <table id="domains"><thead><tr><th>Domain</th><th>Kind</th><th>Where its DNS lives</th><th>Nameservers</th><th>Certificates</th><th>Resources</th><th>State</th><th></th></tr></thead><tbody></tbody></table>
+
+    <div id="zone" class="card" hidden>
+      <h2 id="zonetitle">Records</h2>
+      <dl id="zonefacts" class="facts"></dl>
+      <div id="zonedrift" class="card once" hidden>
+        <b>Changed where the DNS lives</b>
+        <p class="muted small">These records differ from what was last written there. Nothing is overwritten until you choose.</p>
+        <table id="driftrows"><thead><tr><th>Record</th><th>Here</th><th>There</th></tr></thead><tbody></tbody></table>
+        <span class="row" data-need="change"><button class="btn" type="button" id="driftover">Overwrite with what is kept here…</button>
+          <button class="btn" type="button" id="driftadopt">Adopt what is there…</button></span>
+      </div>
+      <ul id="zonefindings" class="findings"></ul>
+      <table id="records"><thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Values</th><th>Made by</th><th></th></tr></thead><tbody></tbody></table>
+      <form id="recordform" class="grid" data-need="change">
+        <b id="recordformtitle">Add or change a record</b>
+        <label class="field">Name <input name="name" required placeholder="www, @ or *.dev"></label>
+        <label class="field">Type <select name="type"></select></label>
+        <label class="field">TTL <input name="ttl" inputmode="numeric" placeholder="3600"></label>
+        <label class="field">Values, one per line <textarea name="values" rows="3" required placeholder="203.0.113.7"></textarea></label>
+        <span class="row"><button class="btn">Put it in the draft</button></span>
+      </form>
+      <ul id="recorddraft" class="findings"></ul>
+      <p class="row" data-need="change"><button id="recordplan" class="btn pri" type="button" disabled>Plan these records</button>
+        <button id="recorddrop" class="btn ghost" type="button">Drop the draft</button></p>
+      <details data-need="change">
+        <summary>Import records</summary>
+        <form id="importform" class="grid">
+          <label class="field">From <select name="source"><option value="zonefile">a zone file</option>
+            <option value="axfr">a zone transfer (AXFR) from a server</option><option value="provider">the provider, as it has them now</option></select></label>
+          <label class="field" data-from="zonefile">Zone file <textarea name="text" rows="6" placeholder="$ORIGIN example.org.&#10;www 3600 IN A 203.0.113.7"></textarea></label>
+          <label class="field" data-from="zonefile">or a file <input type="file" name="file" accept=".zone,.txt,.db,text/plain"></label>
+          <label class="field" data-from="axfr">Server's address <input name="server" placeholder="192.168.1.53"></label>
+          <label class="field" data-from="axfr">Port <input name="port" inputmode="numeric" placeholder="53"></label>
+          <label class="field" data-from="axfr">TSIG key name (if it asks) <input name="tsig_name"></label>
+          <label class="field" data-from="axfr">TSIG secret (base64) <input name="tsig_secret" type="password" autocomplete="off"></label>
+          <label class="check"><input type="checkbox" name="replace"> replace: records of yours not in the import are removed (shown in the plan)</label>
+          <span class="row"><button class="btn pri">Plan the import</button></span>
+        </form>
+      </details>
+      <p class="row"><a id="zoneexport" class="btn" download>Export the zone file</a>
+        <button id="zoneclose" type="button" class="btn ghost">Close</button></p>
+    </div>
+
+    <h2>API keys (PowerDNS-compatible)</h2>
+    <p class="muted">For a Proxmox VE cluster's SDN DNS plugin and for ACME clients (acme.sh's dns_pdns), which speak the PowerDNS API.
+      A key reaches only the zones, names and types it is given; its changes apply at once, without a plan, are audited and labelled with
+      the key's name. The API answers on private networks only, never the internet: <code id="pdnsurl"></code></p>
+    <form id="dnskeyform" class="card grid" data-need="settings">
+      <b>Add a key</b>
+      <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,39}" placeholder="pve-cluster"></label>
+      <label class="field">Domain <select name="zone"></select></label>
+      <label class="field">Names it may change <input name="names" placeholder="_acme-challenge.*, *.vm"></label>
+      <label class="field">Types <input name="types" placeholder="TXT"></label>
+      <span class="row"><button class="btn pri">Plan it</button></span>
+    </form>
+    <table id="dnskeys"><thead><tr><th>Key</th><th>May change</th><th>Made</th><th>Last used</th><th>Changes</th><th></th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-network" class="tab-body" hidden>

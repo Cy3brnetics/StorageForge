@@ -37,6 +37,7 @@ HEAVY = {
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
     'test_edge_wizard_browser.Wizard',      # the edge deploy wizard's five steps, to one saved plan
+    'test_edge_domains_browser.DomainsPage',  # the edge controller's Domains page: a domain, the zone editor, drift, a key, the export
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker

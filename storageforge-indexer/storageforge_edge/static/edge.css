@@ -141,3 +141,11 @@ h3 { font-size: var(--c-t4); margin: var(--c-s4) 0 var(--c-s2); }
 .scale i { display: inline-block; width: 14px; height: 10px; border: 1px solid var(--c-line-2); }
 .scale i.s0 { background: var(--c-panel-2); } .scale i.s1 { background: #1f3a66; } .scale i.s2 { background: #28508f; }
 .scale i.s3 { background: #3667b5; } .scale i.s4 { background: #4a85d8; } .scale i.s5 { background: #7fb0ff; }
+
+/* Domains: drift and findings in colour, a record's values one per line, the import folded away */
+span.bad, .findings .bad { color: var(--c-bad); }
+.stack { display: flex; flex-direction: column; gap: var(--c-s2); }
+#records td:nth-child(4) { white-space: pre-line; font-family: var(--c-mono); font-size: var(--c-t3); }
+#zone details { border-top: 1px solid var(--c-line); padding-top: var(--c-s2); }
+#zone summary { cursor: pointer; color: var(--c-muted); font-size: var(--c-t3); }
+textarea { font-family: var(--c-mono); }

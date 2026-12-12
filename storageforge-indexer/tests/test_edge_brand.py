@@ -45,6 +45,14 @@ class NoProductName(unittest.TestCase):
                                  ('target-add', {'resource': 'files', 'site': 'site1', 'address': '192.168.1.10', 'port': 443})):
                 plans.apply(e.ctl, conn, plans.make(e.ctl, conn, kind, params, 'authelia:alice', ('change',))['id'], 'authelia:alice', ('change',))
         b.post('/api/plans', {'kind': 'site-add', 'params': {'name': 'site2', 'allowed': '10.0.0.5:22'}})
+        # domains (edge-dns): one kept by hand, one internal, records, a key for the PowerDNS-compatible API, and plans waiting
+        with e.ctl.connect() as conn:
+            for kind, params, perm in (('domain-add', {'name': 'example.org', 'hosting': 'manual', 'wildcard': True}, 'settings'),
+                                       ('domain-add', {'name': 'home.example.org', 'kind': 'internal'}, 'settings'),
+                                       ('records-set', {'zone': 'example.org', 'set': [{'name': 'www', 'type': 'A', 'values': ['203.0.113.7']}]}, 'change'),
+                                       ('dnskey-add', {'name': 'pve', 'scopes': [{'zone': 'example.org', 'names': ['*.vm'], 'types': ['A']}]}, 'settings')):
+                plans.apply(e.ctl, conn, plans.make(e.ctl, conn, kind, params, 'authelia:alice', (perm,))['id'], 'authelia:alice', (perm,))
+        b.post('/api/plans', {'kind': 'domain-add', 'params': {'name': 'example.net', 'hosting': 'manual'}})
         # phase 5: an alert open (a node that never pulled), for the Monitoring page, and what it sends
         from storageforge_edge import monitor
         sent = []
@@ -56,7 +64,8 @@ class NoProductName(unittest.TestCase):
         self.assertEqual(hits(json.dumps(sent)), [], 'an alert names no product')
         for path in ('/', '/edge.js', '/edge.css', '/licences', '/brand.json', '/api/settings', '/api/whoami', '/nope', '/api/net',
                      '/api/crypto', '/api/plans', '/api/audit', '/api/overview', '/api/sites', '/api/resources', '/api/tokens',
-                     '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json'):
+                     '/api/monitor', '/api/monitor/files', '/api/visitors', '/api/alerts', '/worldmap.json', '/api/domains',
+                     '/api/domains/example.org', '/api/domains/example.org/export', '/api/domains/home.example.org'):
             resp = b.get(path)
             self.assertEqual(hits(resp.get_data(as_text=True)), [], path)
             self.assertEqual(hits(' '.join(f'{k}: {v}' for k, v in resp.headers.items())), [], path)
