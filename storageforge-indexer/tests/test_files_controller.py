@@ -48,7 +48,7 @@ class FilesIndex(_Scoped):
         self.assertEqual(sorted(r['write_back'] for r in rows), [False, True])
         self.assertNotIn('sha256', rows[0])
         self.assertNotIn(self.token, str(rows))
-        stored = self.conn.scalar("SELECT value_json FROM settings WHERE key = 'files_index.tokens'")
+        stored = str(self.conn.all('SELECT * FROM files_index_tokens'))
         self.assertNotIn(self.token, stored)
 
     def test_one_folder_from_the_index_within_the_scope(self):
