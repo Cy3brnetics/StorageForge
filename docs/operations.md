@@ -56,6 +56,7 @@ Everything is set with environment variables. In Docker, put them in `.env` next
 | `STORAGEFORGE_DISK_WARN_PCT`, `STORAGEFORGE_DISK_CRIT_PCT` | `90`, `95` | How full a filesystem is before it raises an alert |
 | `STORAGEFORGE_ACCESS_LOG` | `changes` | `all`, `changes` (writes, 429s and 5xx) or `off` |
 | `STORAGEFORGE_UPDATE_URL` | unset | The http(s) address of the git repository releases are tagged in. Set: the server reads its tags every six hours and says when a newer release is there. Unset: it asks nothing. See [Updates](#updates) |
+| `STORAGEFORGE_UPDATE_CHANNEL` | `main` | Which branch's releases this installation follows: `main`, `mcp`, `proxy` or `mcp-proxy`. The installer sets it to the branch it installed. See [Updates](#updates) |
 | `STORAGEFORGE_REPORT_CA_FILE` | `/run/sf-secrets/tls_cert` in compose | Certificate deployed jobs trust for an `https` report URL |
 
 ### Container and scripts
@@ -321,9 +322,18 @@ Migrations run on start (`storageforge-index migrate`). Most are quick. Schema 1
 
 ## Updates
 
-A release is a tag `vX.Y.Z` (or `vX.Y.Z.N` for a fix to a release) in the git repository StorageForge is published in. Two separate things watch for one.
+A release is a signed tag in the git repository StorageForge is published in. Each of the four maintained branches has its own series of release tags, its *channel*:
 
-**The server says when there is one.** Set `STORAGEFORGE_UPDATE_URL` to the repository's http(s) address, for example `https://github.com/Cy3brnetics/StorageForge.git` or a Forgejo on your LAN. The server then asks the repository for its tags a couple of minutes after it starts and every six hours, which is the request `git ls-remote` makes; it sends nothing about your installation. The version is shown beside the name at the top of the page, with the newer release when there is one, and a newer release is a notification until it is installed. `GET /api/version` returns the same. With the variable unset the server asks nothing and the header shows only the version. The address cannot hold a user name or password, so the repository must be readable without one.
+| Channel | Release tags |
+| :--- | :--- |
+| `main` | `vX.Y.Z`, and `vX.Y.Z.N` for a fix to a release |
+| `mcp` | `vX.Y.Z-mcp` (and `vX.Y.Z.N-mcp`) |
+| `proxy` | `vX.Y.Z-proxy` |
+| `mcp-proxy` | `vX.Y.Z-mcp-proxy` |
+
+`X.Y.Z` is the version in the code of that branch, so `v0.7.0` and `v0.7.0-mcp` are the same release of the core, the second with the MCP server on top. An installation follows one channel, `STORAGEFORGE_UPDATE_CHANNEL` (`main` when unset; [the installer](install.md#in-one-line) sets it to the branch it installed), and is offered only that channel's releases. Any other tag, such as `v0.7.0-rc1` or `nightly`, is never offered. Two separate things watch for a release.
+
+**The server says when there is one.** Set `STORAGEFORGE_UPDATE_URL` to the repository's http(s) address, for example `https://github.com/Cy3brnetics/StorageForge.git` or a Forgejo on your LAN. The server then asks the repository for its tags a couple of minutes after it starts and every six hours, which is the request `git ls-remote` makes; it sends nothing about your installation. Only the releases of the installation's channel count. The version is shown beside the name at the top of the page, with the newer release when there is one, and a newer release is a notification until it is installed. `GET /api/version` returns the same. With the variable unset the server asks nothing and the header shows only the version. The address cannot hold a user name or password, so the repository must be readable without one.
 
 The server never installs anything. Its container has a read-only root and no access to Docker, and an update that the web application could start would be a way to run code on the Docker host from a browser session.
 
@@ -334,17 +344,19 @@ docker/update/storageforge-update check     # says which release this is and whi
 docker/update/storageforge-update apply     # installs the newest one
 ```
 
-`apply` fetches the newest release tag from the clone's remote, checks it out, builds it and starts it. If the new release is not healthy within five minutes (`STORAGEFORGE_UPDATE_WAIT`, in seconds) it checks out the release before and starts that again; the old images are still on the host under their own version. It installs only release tags newer than the running version: never a branch, a tag with another name, or an older release. It stops without changing anything when files of the clone were edited by hand.
+`apply` fetches the newest release tag of the channel from the clone's remote, checks it out, builds it and starts it. If the new release is not healthy within five minutes (`STORAGEFORGE_UPDATE_WAIT`, in seconds) it checks out the release before and starts that again; the old images are still on the host under their own version. It installs only release tags of its channel newer than the running version: never a branch, a tag with another name, another channel's release, or an older release. It stops without changing anything when files of the clone were edited by hand.
 
-To run it every hour, copy `docker/update/storageforge-update.service` and `.timer` to `/etc/systemd/system`, set the folder and the account in the service, and `systemctl enable --now storageforge-update.timer`. Use `check` in place of `apply` in the service to be told and install by hand.
+The channel is `STORAGEFORGE_UPDATE_CHANNEL`; when that is unset, it is the branch the clone has checked out, or, when the clone is detached at a release (as it is after each `apply`), that release's channel. A clone where neither tells (a commit of its own, or release tags of two channels on one commit) installs nothing until the variable is set. To move an installation to another channel, set the variable to it: the next `apply` installs that channel's newest release, even one of the same version as the running one, and the installation follows it from then on.
+
+**Automatic updates in one step:** `install.sh --auto-update` (with `--branch` for another channel) writes the service and the timer for the folder it installed, the account that ran it and its channel, with the release key shipped in the repository, and enables the timer. By hand, copy `docker/update/storageforge-update.service` and `.timer` to `/etc/systemd/system`, set the folder, the account and the channel in the service, and `systemctl enable --now storageforge-update.timer`. Use `check` in place of `apply` in the service to be told and install by hand.
 
 Whoever can push a tag to that remote runs their code on your Docker host, so decide who that is:
 
-- **Sign releases.** Set `STORAGEFORGE_UPDATE_SIGNERS` to an allowed-signers file (the format of `ssh-keygen -Y verify`, one line per key: `name namespaces="git" ssh-ed25519 AAAA…`). A release is installed only if its tag is signed by one of those keys, and only if the signed tag names the release it is stored as: a signed old release pushed again under a newer name is refused, and so is a tag with no signature at all. **Without a signers file `apply` installs nothing** (since 0.5.10). `STORAGEFORGE_UPDATE_TRUST_REMOTE=1` installs from the remote unchecked, for the one run it is set for; the shipped timer unit sets the signers file and not this. `check` needs neither. The lock that keeps two runs apart is in the clone's `.git` folder.
+- **Sign releases.** Set `STORAGEFORGE_UPDATE_SIGNERS` to an allowed-signers file (the format of `ssh-keygen -Y verify`, one line per key: `name namespaces="git" ssh-ed25519 AAAA…`). [`docker/update/release_signers`](../storageforge-indexer/docker/update/release_signers) holds the owner's release key, which has signed every release since 0.5.4.1, and the installer's units point at it. A release is installed only if its tag is signed by one of those keys, and only if the signed tag names the release it is stored as: a signed old release pushed again under a newer name is refused, and so is another channel's signed release stored under this channel's name, and a tag with no signature at all. The tag signature is SSH (Ed25519) alone, since git has no post-quantum signature for a tag: it is a recorded classical exception in the [crypto inventory](security.md#crypto-inventory), until releases carry a hybrid signature that `apply` checks. **Without a signers file `apply` installs nothing** (since 0.5.10). `STORAGEFORGE_UPDATE_TRUST_REMOTE=1` installs from the remote unchecked, for the one run it is set for; the shipped timer unit sets the signers file and not this. `check` needs neither. The lock that keeps two runs apart is in the clone's `.git` folder.
 - **Read the upgrade notes.** An automatic install does not read the changelog. A release that asks for a step by hand says so under *Upgrade notes*; if you want to read first, run `check` on the timer.
 - **A migration cannot be taken back by this script.** Going back restarts the old release on the data as the new one left it. Releases that change the database's layout say so, and the nightly backup is what a real return starts from.
 
-**An installation a stack manager runs** (Dockhand, Portainer, Komodo) is updated by that manager, not by this script: two things managing one compose project undo each other. Point the stack at the repository's `main` branch, which moves only when a release is made, and turn on the manager's own sync or webhook. The server's notification works the same either way.
+**An installation a stack manager runs** (Dockhand, Portainer, Komodo) is updated by that manager, not by this script: two things managing one compose project undo each other. The branches move with every finished change, not only at a release, so point the stack at a release tag of your channel (`refs/tags/v0.7.0`, or `refs/tags/v0.7.0-mcp` and so on, where the manager takes a tag or a ref) and move it to the next tag when the notification says one is out, rather than following a branch with the manager's sync or webhook. Set `STORAGEFORGE_UPDATE_CHANNEL` in the stack's environment, so the server tells you about the right releases. Following a branch is for running what is being developed.
 
 ## Updating dependencies
 

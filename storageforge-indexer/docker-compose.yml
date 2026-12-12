@@ -53,6 +53,7 @@ services:
       STORAGEFORGE_PROXY_TLS_HEADERS: "${STORAGEFORGE_PROXY_TLS_HEADERS:-1}"   # it overwrites X-SF-TLS-Group and -Protocol: the TLS group is known
       STORAGEFORGE_SCAN_INTERVAL: ${STORAGEFORGE_SCAN_INTERVAL:-6h}
       STORAGEFORGE_UPDATE_URL: ${STORAGEFORGE_UPDATE_URL:-}              # the git repository releases are tagged in; unset: releases are not checked
+      STORAGEFORGE_UPDATE_CHANNEL: ${STORAGEFORGE_UPDATE_CHANNEL:-}      # whose releases: main, mcp, proxy or mcp-proxy (unset: main)
       STORAGEFORGE_SCAN_WORKERS: ${STORAGEFORGE_SCAN_WORKERS:-4}          # hosts scanned at once
       STORAGEFORGE_BACKUP_HOUR: ${STORAGEFORGE_BACKUP_HOUR:-3}            # nightly essentials backup + prune (local hour)
       STORAGEFORGE_BACKUP_KEEP: ${STORAGEFORGE_BACKUP_KEEP:-14}

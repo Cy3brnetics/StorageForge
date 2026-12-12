@@ -41,6 +41,13 @@ RELEASE_KEY_ACTION_CI = ('Make an ML-DSA-87 release key (python -m storageforge_
                          'to CI\'s secrets in both forges (STORAGEFORGE_RELEASE_MLDSA_KEY), then the line it prints to {where} beside the '
                          'ssh-ed25519 line, and sign again with both keys: until CI has the seed, the images it publishes carry Ed25519 '
                          'alone, which a server that pinned the line refuses')
+# The release tags of the four branches (vX.Y.Z, vX.Y.Z-mcp, -proxy, -mcp-proxy) are signed with git tag -s and the owner's SSH key, and
+# docker/update/storageforge-update checks them against docker/update/release_signers before it installs one.
+RELEASE_TAGS_EXCEPTION = ('Exception recorded on 2026-12-12 at the owner\'s direction, when release tags were made for all four branches; '
+                          'until the release key has its ML-DSA-87 half and storageforge-update checks a hybrid signature beside the tag. '
+                          'Why: git signs a tag with OpenPGP, X.509 or SSH, none of them post-quantum, and storageforge-update checks it '
+                          'on the Docker host with git and ssh-keygen alone, before any code of the release is trusted. The signed tag '
+                          'must also name the release it is stored as, so an old signed release pushed under a newer name is refused.')
 HYBRID_SSH_NOTE = 'every post-quantum SSH key exchange the controller allows is hybrid: X25519 or P-256 together with ML-KEM or NTRU Prime'
 PURE_PQ_TLS = ('MLKEM512', 'MLKEM768', 'MLKEM1024')
 SCAN_SIGNING_ACTION = ('If the host\'s openssl is older than 3.5, upgrade it; then run the read-only scan access setup again (Access → Set up '
@@ -253,6 +260,8 @@ def _signatures(conn) -> list[dict]:
                         f'the {enclave_vm.SIGNERS_ENV} file (enclave/image/allowed_signers)',
                         f'{enclave_vm.SIGNERS_ENV} is not set, or names no readable file: the enclave image\'s signature is not checked.',
                         RELEASE_KEY_ACTION_CI))
+    out.append(row('release-tags', 'Signatures', 'Release tags: what storageforge-update installs', 'SSH signature (Ed25519) on the git tag',
+                   'classical-exception', RELEASE_TAGS_EXCEPTION))
     out += _scan_signing(conn)
     ops = int(_scalar(conn, 'SELECT count(*) FROM toolbox_signers', default=0))
     out.append(row('toolbox-operator-signers', 'Signatures', 'Toolbox: operator-signed catalog entries', 'SSHSIG (an operator\'s SSH key)', 'classical-no-pq',

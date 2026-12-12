@@ -180,7 +180,7 @@ The one thing to keep in mind: once a host has deploy access, whoever controls S
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+It clones the repository, checks out the latest release, builds and starts the stack, waits until it is healthy and prints the next steps. It never installs Docker for you. Add `-s -- --branch mcp` (or `proxy`, `mcp-proxy`, `main`) after `sh` to run a branch, `--postgres` for PostgreSQL, `--localhost` to keep the web UI on this machine, `--auto-update` to install each new signed release of that branch from then on, and `--help` for the rest. Run it again to upgrade. To read it first: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **Or by hand, step by step:**
 
@@ -224,7 +224,7 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 ## Where it stands
 
 - **`main` is mostly stable** (the owner, 2026-12-12). It is the baseline: storage and the basics. Fixes land there first, and it is what to run if you follow a branch rather than a release. "Mostly" means what the [changelog](CHANGELOG.md) marks *built, not lab-tested* still hasn't met a real machine in the lab (see [How it is tested](#how-it-is-tested)).
-- Version 0.6.11 (2026-11-27) is the latest release; `main` has more since, listed under *Unreleased* in the [changelog](CHANGELOG.md). Releases are tagged `vX.Y.Z`, on `main` only: `mcp`, `proxy` and `mcp-proxy` ship as they are developed.
+- Version 0.6.11 (2026-11-27) is the latest release; `main` has more since, listed under *Unreleased* in the [changelog](CHANGELOG.md). Each branch has its own signed release tags: `vX.Y.Z` on `main`, and `vX.Y.Z-mcp`, `vX.Y.Z-proxy` and `vX.Y.Z-mcp-proxy` on the others, all of the same version, so an installation of any branch can update itself ([Updates](docs/operations.md#updates)).
 - Four branches are maintained, on GitHub and on the project's Forgejo:
 
   The four branches are described at the [top of this page](#storageforge).

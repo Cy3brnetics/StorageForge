@@ -5,8 +5,14 @@
 #   storageforge-update apply     install the newest one, and go back to this one if the new one does not become healthy
 #
 # It runs in the git clone the installation was started from (the folder with docker-compose.yml, or STORAGEFORGE_DIR). A
-# release is a tag vX.Y.Z or vX.Y.Z.N on the clone's remote. Nothing else is ever installed: not a branch, not a tag with
-# another name, not a release older than this one.
+# release is a tag on the clone's remote, in one of four channels, one for each maintained branch:
+#
+#   main vX.Y.Z (or vX.Y.Z.N)    mcp vX.Y.Z-mcp    proxy vX.Y.Z-proxy    mcp-proxy vX.Y.Z-mcp-proxy    (each with the same .N)
+#
+# It follows one channel: STORAGEFORGE_UPDATE_CHANNEL, or when that is unset the branch the clone has checked out, or the channel
+# of the release tag it is detached at. Nothing else is ever installed: not a branch, not a tag with another name, not another channel's release, not a
+# release older than this one. Setting STORAGEFORGE_UPDATE_CHANNEL to another channel than the one checked out is how an
+# installation moves to it, and then the new channel's newest release is installed even when its version is the same as this one.
 #
 # Whoever can push a tag to that remote would run their code on this host, so apply installs only a release whose tag is signed by
 # a key in STORAGEFORGE_UPDATE_SIGNERS (an allowed-signers file, ssh-keygen's format), and whose signed tag object names the
@@ -21,7 +27,9 @@ dir=${STORAGEFORGE_DIR:-$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)}
 remote=${STORAGEFORGE_UPDATE_REMOTE:-origin}
 wait_seconds=${STORAGEFORGE_UPDATE_WAIT:-300}
 compose=${STORAGEFORGE_COMPOSE:-docker compose}
-tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
+version_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}$'
+tag_re='^v[0-9]{1,5}(\.[0-9]{1,5}){2,3}(-(mcp|proxy|mcp-proxy))?$'
+channels='main mcp proxy mcp-proxy'
 
 say() { printf '%s\n' "storageforge-update: $*"; }
 die() { say "$*" >&2; exit 1; }
@@ -36,22 +44,53 @@ git rev-parse --git-dir >/dev/null 2>&1 || die "$dir is not a git clone: this in
 exec 9>"$(git rev-parse --absolute-git-dir)/storageforge-update.lock"
 flock -n 9 || die "another update is running"
 
-# A version as one string that compares in order: 0.5.4 is 0.5.4.0, and 0.5.10 comes after 0.5.4.1
-key() { local v=${1#v}; local IFS=.; set -- $v; printf '%05d%05d%05d%05d' "$1" "$2" "$3" "${4:-0}"; }
+# A version as one string that compares in order: 0.5.4 is 0.5.4.0, and 0.5.10 comes after 0.5.4.1. A channel's suffix is not read.
+key() { local v=${1#v}; v=${v%%-*}; local IFS=.; set -- $v; printf '%05d%05d%05d%05d' "$1" "$2" "$3" "${4:-0}"; }
+# The channel of a release tag: its suffix, or main when it has none
+channel_of() { case $1 in *-*) printf '%s' "${1#*-}" ;; *) printf main ;; esac; }
+# A release's name in a channel: v0.7.0 in main, v0.7.0-mcp in mcp
+named() { if [ "$2" = main ]; then printf '%s' "$1"; else printf '%s-%s' "$1" "$2"; fi; }
 
 this=$(sed -n "s/^__version__ = '\(.*\)'$/v\1/p" storageforge_index/__init__.py)
-[[ $this =~ $tag_re ]] || die "cannot read this installation's version from storageforge_index/__init__.py"
+[[ $this =~ $version_re ]] || die "cannot read this installation's version from storageforge_index/__init__.py"
+
+# Which channel is checked out: the branch (install.sh --branch), or the release tags at HEAD when it is detached (each release
+# apply installed), all of one channel; else none
+here=''
+branch=$(git symbolic-ref --quiet --short HEAD || true)
+if [ -n "$branch" ]; then
+  case " $channels " in *" $branch "*) here=$branch ;; esac
+else
+  for tag in $(git tag --points-at HEAD); do
+    [[ $tag =~ $tag_re ]] || continue
+    c=$(channel_of "$tag")
+    [ -z "$here" ] || [ "$here" = "$c" ] || die "HEAD carries release tags of two channels ($here and $c): set STORAGEFORGE_UPDATE_CHANNEL to the one to follow"
+    here=$c
+  done
+fi
+channel=${STORAGEFORGE_UPDATE_CHANNEL:-$here}
+[ -n "$channel" ] || die "cannot tell which channel this installation follows: HEAD is neither a release tag nor one of the branches $channels. Set STORAGEFORGE_UPDATE_CHANNEL (docs/operations.md, Updates)"
+case " $channels " in *" $channel "*) ;; *) die "STORAGEFORGE_UPDATE_CHANNEL is $channel: it must be one of $channels" ;; esac
+moving=0
+if [ -n "$here" ] && [ "$here" != "$channel" ]; then
+  moving=1
+  say "this clone has $here checked out; STORAGEFORGE_UPDATE_CHANNEL moves it to $channel"
+fi
+this_name=$(named "$this" "$channel")
 
 tags=$(git ls-remote --tags --refs "$remote") || die "the remote $remote could not be asked for its tags"
-newest=$this
+newest=''
 while read -r _ ref; do
   tag=${ref#refs/tags/}
   [[ $tag =~ $tag_re ]] || continue
-  if [ "$(key "$tag")" \> "$(key "$newest")" ]; then newest=$tag; fi
+  [ "$(channel_of "$tag")" = "$channel" ] || continue
+  if [ -z "$newest" ] || [ "$(key "$tag")" \> "$(key "$newest")" ]; then newest=$tag; fi
 done <<<"$tags"
 
-if [ "$newest" = "$this" ]; then
-  say "this is ${this#v}, the newest release on $remote"
+# Newer than this one; when moving to another channel, its release of this same version is taken too
+if [ -z "$newest" ] || [ "$(key "$newest")" \< "$(key "$this")" ] || { [ "$moving" = 0 ] && [ "$(key "$newest")" = "$(key "$this")" ]; }; then
+  if [ "$moving" = 1 ]; then say "$remote has no release of $channel as new as ${this#v} yet: nothing installed"
+  else say "this is ${this_name#v}, the newest release of $channel on $remote"; fi
   exit 0
 fi
 say "this is ${this#v}; ${newest#v} is released on $remote"

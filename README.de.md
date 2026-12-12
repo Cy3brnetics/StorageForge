@@ -184,7 +184,7 @@ Das Eine, das Sie im Kopf behalten sollten: Sobald ein Host Deploy-Zugang hat, k
 curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 ```
 
-Das Skript klont das Repository, checkt das neueste Release aus, baut und startet den Stack, wartet, bis er gesund ist, und zeigt die nächsten Schritte an. Docker installiert es nie für Sie. Hängen Sie `-s -- --branch mcp` (oder `proxy`, `mcp-proxy`, `main`) hinter `sh` an, um einen Branch zu betreiben, `--postgres` für PostgreSQL, `--localhost`, damit die Web-Oberfläche auf dieser Maschine bleibt, und `--help` für den Rest. Führen Sie es erneut aus, um zu aktualisieren. Um es vorher zu lesen: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
+Das Skript klont das Repository, checkt das neueste Release aus, baut und startet den Stack, wartet, bis er gesund ist, und zeigt die nächsten Schritte an. Docker installiert es nie für Sie. Hängen Sie `-s -- --branch mcp` (oder `proxy`, `mcp-proxy`, `main`) hinter `sh` an, um einen Branch zu betreiben, `--postgres` für PostgreSQL, `--localhost`, damit die Web-Oberfläche auf dieser Maschine bleibt, `--auto-update`, um von da an jedes neue signierte Release dieses Branches zu installieren, und `--help` für den Rest. Führen Sie es erneut aus, um zu aktualisieren. Um es vorher zu lesen: `curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh -o install.sh && less install.sh && sh install.sh`.
 
 **Oder von Hand, Schritt für Schritt:**
 
@@ -228,7 +228,7 @@ Um es auszuprobieren, ohne einen echten Host anzufassen, führt `examples/demo/d
 ## Aktueller Stand
 
 - **`main` ist weitgehend stabil** (der Eigentümer, 2026-12-12). Es ist die Basis: Speicher und das Grundlegende. Fehlerbehebungen landen dort zuerst, und es ist das, was Sie betreiben, wenn Sie einem Branch statt einem Release folgen. „Weitgehend“ heißt: Was das [Changelog](CHANGELOG.md) als *built, not lab-tested* markiert, ist im Labor noch keiner echten Maschine begegnet (siehe [Wie es getestet wird](#wie-es-getestet-wird)).
-- Version 0.6.11 (2026-11-27) ist das neueste Release; `main` enthält seitdem mehr, aufgeführt unter *Unreleased* im [Changelog](CHANGELOG.md). Releases werden als `vX.Y.Z` getaggt, nur auf `main`: `mcp`, `proxy` und `mcp-proxy` werden ausgeliefert, sobald sie entwickelt sind.
+- Version 0.6.11 (2026-11-27) ist das neueste Release; `main` enthält seitdem mehr, aufgeführt unter *Unreleased* im [Changelog](CHANGELOG.md). Jeder Branch hat eigene signierte Release-Tags: `vX.Y.Z` auf `main` und `vX.Y.Z-mcp`, `vX.Y.Z-proxy` und `vX.Y.Z-mcp-proxy` auf den anderen, alle mit derselben Version, sodass sich eine Installation jedes Branches selbst aktualisieren kann ([Updates](docs/operations.md#updates)).
 - Vier Branches werden gepflegt, auf GitHub und auf dem Forgejo des Projekts:
 
   Die vier Branches sind [oben auf dieser Seite](#storageforge) beschrieben.
