@@ -28,6 +28,8 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     never-ban-set     addresses and networks CrowdSec's decisions never ban on an exit (and no ban may touch)   admin
     alerts-set        the alerts' thresholds, webhook and email (monitor.py); the secrets are set on the host   admin
     login-set         an exit's sign-in portal: the domain its Authelia's portal is served on (edgelogin.py), or none   admin
+    deploy-kit        the wizard without a main controller (standalone.py): exits and sites, each given its compose file with a
+                      one-time token, and a Proxmox VE host's nftables lines, shown once when applied
 
 People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
 
@@ -65,7 +67,7 @@ from . import brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, 
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
-         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke')
+         'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit')
 PUBLISHES = ('device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set') else 'change') for k in KINDS}
@@ -185,6 +187,9 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
                 'favicon': brand.fingerprint_of(b['favicon'])}
     if what == 'device':
         return edgedevices.current(conn, name)
+    if what == 'net' and name == 'edge':
+        network = edgenet.load(conn)
+        return {'range': network['range'], 'port': network['port']} if network else None
     raise PlanError(f'no such kind of object: {what}')
 
 
@@ -405,6 +410,12 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             raise PlanError(f'no device {name}', 404)
         return ({'name': name}, [_change(conn, f'device:{name}', None)],
                 f'revoke device {name} of {before["owner"]}: exit {before["exit"]} drops it at the bundle this plan publishes')
+    if kind == 'deploy-kit':
+        from . import standalone
+        try:
+            return standalone.plan(conn, p, lambda obj, after: _change(conn, obj, after))
+        except standalone.KitError as exc:
+            raise PlanError(str(exc)) from None
     if kind in SITE_KINDS:
         try:
             return _plan_site(conn, kind, p)
@@ -716,6 +727,9 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
 def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     """The change itself, inside apply's transaction, each with its own audit entry. Returns what the plan's result keeps."""
     kind, p = plan['kind'], plan['params']
+    if kind == 'deploy-kit':
+        from . import standalone
+        return standalone.apply(ctl, conn, plan, actor, now, shown)
     if kind == 'token-new':
         shown['token'] = tokens.make(conn, p['name'], p['kind'], ctl.fingerprint, actor, now, replace=p['replace'])
         ctl.audit(conn, actor, 'token-new', 'ok', p['name'], {'kind': p['kind'], 'replace': p['replace'], 'plan': plan['id'],

@@ -23,10 +23,9 @@ import shlex
 from . import changes, steps_tunnels
 from .changes import F
 from .secretstore import SECRET_DIR, secret_ok
+from storageforge_edge.composefiles import EDGE_URL, IMAGE  # noqa: F401  (one source, shared with the edge controller's own wizard)
 
 PROJECT = 'sf-edge-site'
-EDGE_URL = re.compile(r'https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?|https://\[[0-9A-Fa-f:.]{2,45}\](:[0-9]{1,5})?')
-IMAGE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}')
 SITE_ARGS = ('secret', 'url', 'image', 'state')
 PURGE_ARGS = ('project',)
 

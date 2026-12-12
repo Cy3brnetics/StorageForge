@@ -7,6 +7,8 @@ app or touches its database. It is served over TLS only (tls.py; storageforge-ed
     POST /api/v1/bundle    a node fetches its newest bundle, by a signed request
     POST /api/v1/report    a node says how applying a bundle went, by a signed request
     POST /api/v1/logs      a node sends a batch of its log lines and its status, by a signed request (logship.py)
+    POST /api/v1/admin/adopt   a main controller redeems a one-time admin token and has its key pinned (admin.py)
+    POST /api/v1/admin     a main controller's signed request: status, a backup, or a plan of the few kinds a deploy needs (admin.py)
 
 A node proves itself by its signature on every request; no cookie is read for these routes, and the proxy in front strips the
 identity headers from them (a request that carries any from elsewhere is refused, as on every route: web.py).
@@ -19,7 +21,7 @@ from werkzeug.exceptions import HTTPException
 
 from storageforge_index import __version__
 
-from . import access, bundles, tls, web
+from . import access, admin, bundles, tls, web
 from .controller import Controller, Refused
 
 MAX_BODY = 1024 * 1024
@@ -47,6 +49,10 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None) ->
     @app.errorhandler(Refused)
     def refused(exc: Refused):
         return jsonify(error=exc.message, **getattr(exc, 'extra', {})), exc.status
+
+    @app.errorhandler(admin.AdminError)
+    def admin_refused(exc: admin.AdminError):
+        return jsonify(error=exc.message), exc.status
 
     @app.errorhandler(bundles.BundleError)
     def bad_bundle(exc):
@@ -96,6 +102,16 @@ def create_app(controller: Controller, trusted: access.Trusted | None = None) ->
     def logs():
         with controller.connect() as conn:
             return jsonify(controller.take_logs(conn, body()))
+
+    @node_route('/api/v1/admin/adopt', ('POST',))
+    def admin_adopt():
+        with controller.connect() as conn:
+            return jsonify(admin.adopt(controller, conn, body()))
+
+    @node_route('/api/v1/admin', ('POST',))
+    def admin_request():
+        with controller.connect() as conn:
+            return jsonify(admin.handle(controller, conn, body()))
 
     web.install(app, controller, limiter, trusted)
     return app

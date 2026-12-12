@@ -25,6 +25,16 @@
                                                               the page's plans, from the host (break-glass: applied as cli)
     storageforge-edge tls show | use --cert F --key F | renew [--tls-name N]... | check [--address HOST:PORT]
     storageforge-edge crypto [--json]                         the crypto inventory
+    storageforge-edge admin token NAME | trust NAME --key-file F|- | list [--json] | remove NAME
+                                                              main controllers that manage this one by signed requests (admin.py):
+                                                              a one-time token to adopt it, shown once, or a public key a deploy pins
+    storageforge-edge node-token NAME --kind exit|site [--allow ADDRESS:PORT[/udp]]...
+                                                              for a deploy on this controller's own host: the one-time token of a
+                                                              node that runs here too, on stdout only (nothing when it is enrolled);
+                                                              a site is added first, with its allow list
+    storageforge-edge kit --answers FILE [--apply]            the wizard without a main controller (standalone.py): a plan that,
+                                                              applied, gives each host its compose file with its token, and the
+                                                              nftables lines for a Proxmox VE host's forwards
     storageforge-edge backup --out FILE [--passphrase-file F | --recipient age1pq1...]
     storageforge-edge restore FILE [--passphrase-file F | --identity F] [--force]
     storageforge-edge serve [--listen 127.0.0.1:8470] [--internal]   the page and the API, over TLS (--internal: with the certificate
@@ -41,6 +51,8 @@ the process list shows.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import getpass
 import hashlib
 import http.client
@@ -53,7 +65,7 @@ import sys
 import threading
 import time
 
-from . import access, authelia, backup, brand, bundles, controller, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
+from . import access, admin, authelia, backup, brand, bundles, controller, edgelogin, edgenet, edgesites, edgevisitors, inventory, keys, monitor, plans, store, tls, tokens
 from .controller import Controller
 
 DEFAULT_LISTEN = '127.0.0.1:8470'
@@ -221,6 +233,80 @@ def _token(args, ctl: Controller) -> int:
         text = ctl.new_token(conn, args.name, args.kind, _actor(), replace=args.replace)
     print(f'One-time token for {args.kind} {args.name}, good for {tokens.HOURS} hours. It is shown only now:', file=sys.stderr)
     print(text)
+    return 0
+
+
+def _admin(args, ctl: Controller) -> int:
+    """Main controllers that manage this one (admin.py)."""
+    with ctl.connect() as conn:
+        if args.sub == 'token':
+            text = admin.new_token(ctl, conn, args.name, _actor())
+            print(f'One-time admin token for {args.name}, good for {admin.TOKEN_HOURS} hours. Give it to the main controller '
+                  '(Edge, Adopt an existing install) with this controller\'s address. It is shown only now:', file=sys.stderr)
+            print(text)
+            return 0
+        if args.sub == 'trust':
+            raw = sys.stdin.read() if args.key_file == '-' else open(args.key_file, encoding='ascii').read()
+            try:
+                public = json.loads(raw)
+            except ValueError:
+                try:
+                    public = json.loads(base64.b64decode(raw.strip(), validate=True))
+                except (ValueError, binascii.Error):
+                    raise ValueError('the key file holds a public key as JSON (or that JSON in base64)') from None
+            got = admin.trust(ctl, conn, args.name, public, _actor())
+            print(f'{args.name} {"is trusted" if got["changed"] else "was trusted already"}, key {got["fingerprint"]}')
+            return 0
+        if args.sub == 'remove':
+            print(f'{args.name} ' + ('is no longer trusted' if admin.remove(ctl, conn, args.name, _actor()) else 'was not trusted'))
+            return 0
+        rows = admin.listing(conn)
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    if not rows:
+        print('no main controller manages this one: admin token NAME makes a one-time token to adopt it')
+    for r in rows:
+        seen = time.strftime('%Y-%m-%d %H:%M', time.gmtime(r['last_seen'])) if r['last_seen'] else 'never'
+        print(f'{r["name"]:<20} {r["how"]:<9} key {r["fingerprint"][:16]}…  last request {seen}')
+    return 0
+
+
+def _node_token(args, ctl: Controller) -> int:
+    """A node that runs on this controller's own host, as a deploy puts it there: its token goes to stdout and nowhere else, which
+    the deploy writes into a file only root reads. Nothing is printed for a node that is enrolled already, so a rerun changes
+    nothing."""
+    with ctl.connect() as conn:
+        if conn.execute('SELECT 1 FROM edge_nodes WHERE name = ?', (args.name,)).fetchone():
+            return 0
+        site = conn.execute('SELECT state FROM edge_sites WHERE name = ?', (args.name,)).fetchone()
+        if args.kind == 'site' and not site:
+            done = plans.apply(ctl, conn, plans.make(ctl, conn, 'site-add', {'name': args.name, 'allowed': args.allow or []}, _actor(), ALL)['id'],
+                               _actor(), ALL, reconfirm='cli')
+            text = done['shown_once'].get('token')
+        else:
+            text = ctl.new_token(conn, args.name, args.kind, _actor())
+    if text:
+        sys.stdout.write(text + '\n')
+    return 0
+
+
+def _kit(args, ctl: Controller) -> int:
+    from . import standalone
+    answers = json.loads(open(args.answers, encoding='utf-8').read())
+    with ctl.connect() as conn:
+        made = plans.make(ctl, conn, 'deploy-kit', answers, _actor(), ALL)
+        _show_plan(made)
+        if not args.apply:
+            print(f'plan {made["id"]} made: storageforge-edge plan apply {made["id"]} gives each host its files', file=sys.stderr)
+            return 0
+        done = plans.apply(ctl, conn, made['id'], _actor(), ALL, reconfirm='cli')
+    for host, files in (done['shown_once'].get('kit') or {}).items():
+        print(f'# ── {host} ' + '─' * max(4, 60 - len(host)))
+        for name, text in files.items():
+            print(f'# {name}')
+            print(text)
+    print(standalone.SHOWN_ONCE, file=sys.stderr)
     return 0
 
 
@@ -647,6 +733,20 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument('--kind', required=True, choices=tokens.KINDS)
     new.add_argument('--name', required=True)
     new.add_argument('--replace', action='store_true', help='re-enrol a node that is enrolled already (its keys are pinned anew)')
+    adm = sub.add_parser('admin', help='main controllers that manage this one by signed requests').add_subparsers(dest='sub', required=True)
+    adm.add_parser('token', help='a one-time token a main controller adopts this one with, shown once').add_argument('name')
+    atr = adm.add_parser('trust', help='trust a main controller\'s public key (a deploy does this)')
+    atr.add_argument('name')
+    atr.add_argument('--key-file', required=True, help='its public key as JSON, or - for standard input')
+    adm.add_parser('list', help='who is trusted').add_argument('--json', action='store_true')
+    adm.add_parser('remove', help='trust one no longer').add_argument('name')
+    ntk = sub.add_parser('node-token', help='for a deploy on this host: the token of a node that runs here too, on stdout only')
+    ntk.add_argument('name')
+    ntk.add_argument('--kind', required=True, choices=tokens.KINDS)
+    ntk.add_argument('--allow', action='append', default=[], help='a site\'s allow list, when it is added now (repeat it)')
+    kit = sub.add_parser('kit', help='the wizard without a main controller: compose files with tokens, and a Proxmox host\'s nftables lines')
+    kit.add_argument('--answers', required=True, help='the answers, as JSON (docs/edge-standalone.md)')
+    kit.add_argument('--apply', action='store_true', help='apply the plan at once and print the files (shown once)')
     nodes = sub.add_parser('nodes', help='enrolled nodes').add_subparsers(dest='sub', required=True)
     nodes.add_parser('list', help='list them').add_argument('--json', action='store_true')
     bun = sub.add_parser('bundle', help='config bundles').add_subparsers(dest='sub', required=True)
@@ -749,10 +849,10 @@ def main(argv=None) -> int:
         if args.cmd == 'restore':
             return _restore(args)
         ctl = Controller(args.data)
-        return {'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
+        return {'admin': _admin, 'node-token': _node_token, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
                 'plan': _plan_cmd, 'net': _net, 'site': _site, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
-    except (FileNotFoundError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
+    except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
             backup.BackupError, plans.PlanError, monitor.MonitorError, ValueError) as exc:
         print(f'storageforge-edge: {exc}', file=sys.stderr)
         return 1

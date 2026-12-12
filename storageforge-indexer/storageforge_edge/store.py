@@ -276,6 +276,28 @@ MIGRATIONS: list[str] = [
     );
     ALTER TABLE edge_resources ADD COLUMN audience TEXT NOT NULL DEFAULT 'public';
     """,
+    # 8: phase 7, a main controller that manages this one (admin.py): trusted by its hybrid public key, pinned when a deploy hands it
+    # over or when it redeems a one-time admin token (kept only as its SHA-256, as an enrolment token is). Its nonces go in
+    # edge_nonces as admin:<name>.
+    """
+    CREATE TABLE edge_admins (
+        name TEXT PRIMARY KEY,
+        sign_public TEXT NOT NULL,               -- its hybrid public key, as JSON
+        fingerprint TEXT NOT NULL,
+        how TEXT NOT NULL DEFAULT 'deployed' CHECK (how IN ('deployed', 'adopted')),
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        last_seen INTEGER
+    );
+    CREATE TABLE edge_admin_tokens (
+        token_hash TEXT PRIMARY KEY,             -- SHA-256 of the secret; the secret itself is never kept
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_at INTEGER
+    );
+    """,
 ]
 
 

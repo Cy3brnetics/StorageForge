@@ -9,7 +9,7 @@ let me = null;
 let reviewing = null;
 let auditBefore = null;
 let brand = { display_name: '', logo: false };
-const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', network: 'Network', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
+const TITLES = { nodes: 'Nodes', tokens: 'Tokens', resources: 'Resources', monitor: 'Monitoring', visitors: 'Visitors', lists: 'Rule lists', devices: 'Devices', sites: 'Sites', network: 'Network', setup: 'Set up hosts', plans: 'Plans', audit: 'Audit log', settings: 'Settings', crypto: 'Crypto' };
 
 // ── talking to the controller ───────────────────────────────────────
 async function api(method, path, body) {
@@ -166,6 +166,8 @@ function review(p) {
   $('#showndownload').hidden = true;
   $('#showndownload').removeAttribute('href');
   $('#shownhelp').hidden = true;
+  $('#shownkit').hidden = true;
+  $('#shownkit').replaceChildren();
   if (p.state === 'planned') $('#applycode').focus();
 }
 
@@ -178,6 +180,7 @@ async function applyWith(confirmation) {
       $('#shown').hidden = false;
     }
     if (done.shown_once.device) showDevice(done.shown_once.device);
+    if (done.shown_once.kit) showKit(done.shown_once.kit);
     if (done.plan.kind === 'brand-change') await loadBrand();
     await loadPlans(false);
   } catch (err) {
@@ -527,6 +530,69 @@ loaders.network = async () => {
     p.gen ? String(p.gen) : '', when(p.made_at)]));
 };
 $('#netrenew').addEventListener('click', () => plan('net-renew', {}));
+
+// ── set up hosts by hand (deploy-kit): the same questions as the main controller's wizard, files instead of a plan of steps ──
+function kitField(label, name, placeholder, extra = {}) {
+  return el('label', { class: 'field' }, label, ' ', el('input', { name, placeholder, ...extra }));
+}
+function kitRow(box, kind) {
+  const rm = el('button', { type: 'button', class: 'btn sm danger' }, 'Remove');
+  const row = kind === 'exit'
+    ? el('fieldset', { class: 'card row wrap', 'data-kind': 'exit' }, el('legend', {}, 'Exit'),
+      kitField('Name', 'name', 'exit1', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }), kitField('Public address', 'address', '203.0.113.7'),
+      kitField('Standby of', 'standby_of', '(none)'), kitField('Devices\' port (udp)', 'devices_port', '(none)', { inputmode: 'numeric' }),
+      kitField('Proxmox VE: public interface', 'iface', 'vmbr0 (only for a guest)'), kitField('its public address', 'public', '203.0.113.7'),
+      kitField('the guest\'s address', 'guest', '10.10.10.20'), rm)
+    : el('fieldset', { class: 'card row wrap', 'data-kind': 'site' }, el('legend', {}, 'Site'),
+      kitField('Name', 'name', 'home', { required: 'required', pattern: '[a-z0-9][a-z0-9-]{0,62}' }),
+      kitField('Allows', 'allow', '192.168.1.10:443, 192.168.1.20:53/udp'), rm);
+  rm.addEventListener('click', () => row.remove());
+  box.append(row);
+  $('input', row).focus();
+}
+$('#kitaddexit').addEventListener('click', () => kitRow($('#kitexits'), 'exit'));
+$('#kitaddsite').addEventListener('click', () => kitRow($('#kitsites'), 'site'));
+function kitAnswers() {
+  const val = (row, n) => ($(`[name="${n}"]`, row).value || '').trim();
+  const exits = [...document.querySelectorAll('#kitexits fieldset')].map((r) => {
+    const e = { name: val(r, 'name'), address: val(r, 'address'), standby_of: val(r, 'standby_of'), devices_port: val(r, 'devices_port') };
+    if (val(r, 'iface') || val(r, 'guest')) e.proxmox = { iface: val(r, 'iface'), public: val(r, 'public'), guest: val(r, 'guest') };
+    return e;
+  });
+  const sites = [...document.querySelectorAll('#kitsites fieldset')].map((r) => ({ name: val(r, 'name'), allow: splitList(val(r, 'allow')) }));
+  return { url: $('#kitform [name="url"]').value.trim(), exits, sites };
+}
+$('#kitform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  say($('#kitmsg'), '');
+  plan('deploy-kit', kitAnswers());
+});
+loaders.setup = async () => {
+  const s = await api('GET', '/api/settings');
+  const url = $('#kitform [name="url"]');
+  if (!url.value && s.url) url.value = s.url;
+};
+
+// Each host's files, shown once: a block per host with a copy and a download per file.
+function showKit(kit) {
+  const box = $('#shownkit');
+  box.replaceChildren();
+  for (const [host, files] of Object.entries(kit)) {
+    const part = el('div', { class: 'card' }, el('h3', {}, host));
+    for (const [name, text] of Object.entries(files)) {
+      const copy = el('button', { type: 'button', class: 'btn sm' }, 'Copy');
+      copy.addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText(text));
+      const dl = el('a', { class: 'btn sm', href: `data:text/plain;charset=utf-8,${encodeURIComponent(text)}`, download: name }, 'Download');
+      part.append(el('p', { class: 'row' }, el('b', {}, name), copy, dl), el('pre', {}, text));
+    }
+    box.append(part);
+  }
+  $('#shownvalue').textContent = '';
+  say($('#shownhelp'), 'Copy each host\'s files to it and run setup.sh there as root. The tokens are good for 24 hours and shown only now.', true);
+  $('#shownhelp').className = 'muted small';
+  box.hidden = false;
+  $('#shown').hidden = false;
+}
 
 async function loadAudit(more = false) {
   const data = await api('GET', `/api/audit?limit=100${more && auditBefore ? `&before=${auditBefore}` : ''}`);
