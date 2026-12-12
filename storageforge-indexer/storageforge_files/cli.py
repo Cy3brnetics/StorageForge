@@ -30,6 +30,8 @@ import shlex
 import socket
 import ssl
 import sys
+import threading
+import time
 from pathlib import Path
 
 from storageforge_common import keyfiles, tls
@@ -120,7 +122,21 @@ def build(data: store.Data, index=None, transport_=None):
                 return store.host(c, name)
         transport_ = transport.SshTransport(lookup, sshcert.CA.load(data.ca_key_path))
     index = index if index is not None else index_from_settings(data)
-    return create_app(data, Library(data.connect, index, transport_))
+    from .scanner import Clamd
+    from .staging import Staging
+    staging = Staging(os.environ.get('STORAGEFORGE_FILES_STAGING') or data.folder / 'staging')
+    staging.sweep()
+
+    def sweep_hourly():
+        while True:
+            time.sleep(3600)
+            try:
+                staging.sweep()
+            except OSError:
+                pass
+    threading.Thread(target=sweep_hourly, daemon=True, name='staging-sweep').start()
+    scanner = Clamd(os.environ.get('STORAGEFORGE_FILES_CLAMD') or '/tmp/clamd/clamd.sock')
+    return create_app(data, Library(data.connect, index, transport_), staging=staging, scanner=scanner)
 
 
 def _serve(args) -> int:

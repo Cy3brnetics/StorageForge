@@ -16,6 +16,11 @@ path (library.py), deny by default.
     GET /api/download?host=&p=          the file as an attachment, streamed
     POST /api/write {host, p, sha256, content, managed_ok}   editors and admins: one file written through the guarded write path
                                         (content base64; sha256 the hash at load, null for a new file; refused on a conflict)
+    POST /api/upload?host=&p=&name=[&sha256=]   editors and admins: the request's body, staged here, scanned by the container's own
+                                        ClamAV, and copied to host:p/name through the guarded write path only when clean; otherwise
+                                        kept in quarantine (fail closed). Not JSON, so it needs the X-SF-Files-Upload header (CSRF).
+    GET /api/quarantine                 your quarantined uploads (an admin's: everyone's), with each verdict
+    POST /api/quarantine/<id>/dismiss   delete one of yours (an admin: anyone's); releasing one waits for the second factor
     GET /api/audit, /api/disagreements  admins: the audit log, and what verifies found
     GET /api/settings                   admins: the inventory, the rules, the index client's state
 
@@ -57,13 +62,15 @@ PAGE = {'/': ('files.html', 'text/html'), '/files.js': ('files.js', 'text/javasc
         '/editor/highlight.js': ('editor/highlight.js', 'text/javascript'), '/editor/hex.js': ('editor/hex.js', 'text/javascript')}
 CHANGING = ('POST', 'PUT', 'PATCH', 'DELETE')
 WRITE_MOST = 8 << 20            # bytes a write through the page carries (the editor's files); uploads stream (the upload route)
+RAW_BODY = {'api_upload'}        # routes whose body is a file, not JSON: they need UPLOAD_HEADER instead (a header no other site can send
+UPLOAD_HEADER = 'X-SF-Files-Upload'   # without the browser asking first)
 SIGN_OUT = '/authelia/logout'
 MAX_BYTES = viewers.TEXT_MAX
 RANGE = re.compile(r'bytes=(\d{0,15})-(\d{0,15})')
 DOWNLOAD_MOST = int(__import__('os').environ.get('STORAGEFORGE_FILES_DOWNLOAD_MOST') or 16 << 30)   # 16 GiB; the helper caps it again
 
 
-def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
+def create_app(data: store.Data, library: Library, trusted=None, staging=None, scanner=None) -> Flask:
     app = Flask('storageforge_files', static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024)
     trusted = trusted or authn.trusted()
@@ -106,7 +113,10 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         if request.method in CHANGING:
             if not same_site():
                 return jsonify(error='this request came from another site'), 403
-            if not request.is_json:
+            if request.endpoint in RAW_BODY:
+                if request.headers.get(UPLOAD_HEADER) != '1':
+                    return jsonify(error=f'an upload carries the {UPLOAD_HEADER}: 1 header'), 403
+            elif not request.is_json:
                 return jsonify(error='send JSON (Content-Type: application/json)'), 415
         if not g.user:
             return jsonify(error='sign in required', signin=True), 401
@@ -129,6 +139,8 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
     def body_limit():
         if request.endpoint == 'api_write':
             request.max_content_length = WRITE_MOST * 4 // 3 + 64 * 1024
+        elif request.endpoint == 'api_upload' and staging is not None:
+            request.max_content_length = staging.file_most
 
     @app.after_request
     def headers(resp):
@@ -354,6 +366,77 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         resp.headers['Content-Disposition'] = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
         resp.headers['Content-Security-Policy'] = "sandbox; default-src 'none'"
         return resp
+
+    # ── uploads: staged, scanned, then written (phase 2, the owner's answers 10 and 11) ──────
+    @route('/api/upload', 'edit', ('POST',))
+    def api_upload():
+        from . import staging as staging_mod
+        if staging is None or scanner is None:
+            raise Refused(503, 'uploads need the staging area and the scanner, which this SF Files has not got')
+        host, folder = host_arg(), path_arg()
+        try:
+            name = paths.unb64_name(request.args.get('name') or '')
+        except paths.PathError:
+            raise Refused(400, 'name: the new file\'s name, URL-safe base64') from None
+        path = paths.join(folder, name)
+        loaded = request.args.get('sha256') or None
+        if loaded is not None and not re.fullmatch(r'[0-9a-f]{64}', loaded):
+            raise Refused(400, 'sha256: the hash of the file it replaces, when it replaces one')
+        library.may_write(conn(), g.user, host, path)
+        if library.managed(g.user, host, path) and request.args.get('managed_ok') != '1':
+            raise Refused(409, 'StorageForge manages this file: a change here is drift. Upload again to replace it anyway.', managed=True)
+        about = {'host': host, 'path': paths.display(path), 'name': paths.display(name)}
+        try:
+            part = staging.receive(g.user['username'], request.stream, request.content_length)
+        except staging_mod.StagingError as exc:
+            store.audit(conn(), audit_key, actor(), 'file.upload', f'refused: {exc}', f'{host}:{about["path"]}', about)
+            raise Refused(exc.status, str(exc)) from None
+        verdict = scanner.scan(part['path'])
+        detail = about | {'size': part['size'], 'sha256': part['sha256'], 'verdict': verdict.state, 'why': verdict.why,
+                          'signatures': verdict.signatures}
+        if not verdict.clean:
+            qid = staging.quarantine_part(part, g.user['username'], verdict.wire(), about)
+            store.audit(conn(), audit_key, actor(), 'file.upload', f'quarantined: {verdict.state}', f'{host}:{about["path"]}',
+                        detail | {'quarantine': qid})
+            raise Refused(422, f'not copied to {host}: {verdict.why}' if verdict.state == 'flagged'
+                          else f'not copied to {host}: it could not be scanned ({verdict.why})', quarantined=qid, verdict=verdict.wire())
+        try:
+            with open(part['path'], 'rb') as f:
+                done = library.transport.write(host, path, f, part['size'], loaded, actor=g.user['username'])
+        except TransportError as exc:
+            store.audit(conn(), audit_key, actor(), 'file.upload', f'refused: {exc.kind}', f'{host}:{about["path"]}', detail)
+            if exc.kind == 'conflict':
+                raise Refused(409, str(exc), conflict=True) from None
+            raise
+        finally:
+            staging.drop(part['id'])
+        backup = paths.display(done['backup']) if done['backup'] else None
+        store.audit(conn(), audit_key, actor(), 'file.upload', 'ok', f'{host}:{about["path"]}', detail | {'backup': backup})
+        library.verifier.forget(host, folder)
+        return jsonify(host=host, **paths.wire(path), size=done['size'], sha256=done['sha256'], backup=backup, verdict=verdict.wire())
+
+    @route('/api/quarantine', 'edit')
+    def api_quarantine():
+        if staging is None:
+            return jsonify(quarantined=[])
+        mine = None if 'audit' in g.user['permissions'] else g.user['username']
+        return jsonify(quarantined=staging.quarantined(mine))
+
+    @route('/api/quarantine/<qid>/dismiss', 'edit', ('POST',))
+    def api_quarantine_dismiss(qid: str):
+        if staging is None:
+            raise Refused(404, 'nothing is in quarantine')
+        meta = next((m for m in staging.quarantined() if m.get('id') == qid), None)
+        if not meta or ('audit' not in g.user['permissions'] and meta.get('user') != g.user['username']):
+            raise Refused(404, 'no such file in quarantine')
+        staging.remove_quarantined(qid)
+        store.audit(conn(), audit_key, actor(), 'quarantine.dismiss', 'ok', qid, {'sha256': meta.get('sha256'), 'owner': meta.get('user')})
+        return jsonify(dismissed=qid)
+
+    @route('/api/quarantine/<qid>/release', 'settings', ('POST',))
+    def api_quarantine_release(qid: str):
+        authn.require_fresh_second_factor(g.user, 'releasing a quarantined file')
+        raise Refused(500, 'unreachable')
 
     # ── admins ───────────────────────────────────────────────────────
     @route('/api/audit', 'audit')

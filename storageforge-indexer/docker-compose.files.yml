@@ -45,12 +45,15 @@ services:
       - sf-files-data:/var/lib/storageforge-files
       - sf-files-tls:/tls
       - sf-files-authelia:/authelia
+      - sf-files-staging:/var/lib/storageforge-files-staging     # uploads while they are scanned, and the quarantine
+      - sf-files-clamav:/var/lib/storageforge-files-clamav       # the scanner's signatures, kept new by freshclam
     tmpfs:
-      # each SSH connection's key, certificate and known_hosts live here for the minutes it lasts
+      # each SSH connection's key, certificate and known_hosts live here for the minutes it lasts, and clamd's socket and config
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     deploy:
       resources:
-        limits: { cpus: "1.0", memory: 512m, pids: 128 }
+        # 2 GiB: clamd holds its signatures in memory (about 1.2 GiB), beside SF Files itself
+        limits: { cpus: "1.0", memory: 2g, pids: 128 }
     logging: &logging
       driver: json-file
       options: { max-size: 5m, max-file: "3" }
@@ -101,6 +104,8 @@ services:
     logging: *logging
 
 volumes:
+  sf-files-staging:
+  sf-files-clamav:
   sf-files-data:
   sf-files-tls:
   sf-files-authelia:

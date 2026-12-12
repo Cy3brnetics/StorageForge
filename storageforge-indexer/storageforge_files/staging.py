@@ -1,0 +1,157 @@
+"""Staging and quarantine in the SF Files container (the owner's answers 10 and 11; the design's *Staging and virus scanning*).
+
+A file from outside is received into <staging>/parts/<id>.part under a name of SF Files' own (never one a person chose), counted
+against the limits while it comes, hashed, and scanned (scanner.py). Clean: it is copied to its host through the guarded write path
+and deleted here. Flagged or unscannable: it moves to <staging>/quarantine/<id>/file with verdict.json beside it, and never reaches a
+host. Nothing in a part or the quarantine is ever served from here.
+
+Limits (the design's defaults, each an environment variable): one file at most FILE_MOST (20 GiB, STORAGEFORGE_FILES_UPLOAD_MOST),
+a person's staged files at most USER_MOST together (10 GiB), all staged files at most TOTAL_MOST (100 GiB), and never past FS_MOST
+(90 %) of the staging filesystem. A part no upload owns any more is removed after PART_KEEP (24 h), a quarantined file after
+QUARANTINE_KEEP (30 days), by sweep() at start and every hour.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+
+GiB = 1 << 30
+FILE_MOST = int(os.environ.get('STORAGEFORGE_FILES_UPLOAD_MOST') or 20 * GiB)
+USER_MOST = int(os.environ.get('STORAGEFORGE_FILES_STAGED_PER_USER') or 10 * GiB)
+TOTAL_MOST = int(os.environ.get('STORAGEFORGE_FILES_STAGED_MOST') or 100 * GiB)
+FS_MOST = 0.90
+PART_KEEP = 24 * 3600
+QUARANTINE_KEEP = 30 * 86400
+CHUNK = 1 << 20
+ID = re.compile(r'[0-9a-f]{24}')
+
+
+class StagingError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class Staging:
+    def __init__(self, folder, file_most: int = FILE_MOST, user_most: int = USER_MOST, total_most: int = TOTAL_MOST, fs_most: float = FS_MOST):
+        self.folder = Path(folder)
+        self.parts, self.quarantine = self.folder / 'parts', self.folder / 'quarantine'
+        for d in (self.folder, self.parts, self.quarantine):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.file_most, self.user_most, self.total_most, self.fs_most = file_most, user_most, total_most, fs_most
+        self._lock = threading.Lock()
+        self._owner: dict[str, tuple[str, int]] = {}            # part id → (user, bytes so far)
+
+    # ── receiving ───────────────────────────────────────────────────
+    def _room(self, user: str, more: int):
+        with self._lock:
+            mine = sum(n for u, n in self._owner.values() if u == user)
+            total = sum(n for _, n in self._owner.values())
+        if mine + more > self.user_most:
+            raise StagingError(507, f'you have {self.user_most} bytes staged at most at once')
+        if total + more > self.total_most:
+            raise StagingError(507, 'the staging area is full: try again later')
+        st = shutil.disk_usage(self.folder)
+        if (st.used + more) / st.total > self.fs_most:
+            raise StagingError(507, 'the staging disk is nearly full: try again later')
+
+    def receive(self, user: str, stream, length: int | None) -> dict:
+        """Read stream into a new part. {id, path, size, sha256}. StagingError when a limit is passed (the part is removed)."""
+        if length is not None and length > self.file_most:
+            raise StagingError(413, f'a file is at most {self.file_most} bytes here')
+        self._room(user, length or 0)
+        pid = secrets.token_hex(12)
+        path = self.parts / f'{pid}.part'
+        h, size = hashlib.sha256(), 0
+        with self._lock:
+            self._owner[pid] = (user, 0)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                while block := stream.read(CHUNK):
+                    size += len(block)
+                    if size > self.file_most:
+                        raise StagingError(413, f'a file is at most {self.file_most} bytes here')
+                    if length is None:
+                        self._room(user, len(block))
+                    with self._lock:
+                        self._owner[pid] = (user, size)
+                    h.update(block)
+                    f.write(block)
+                f.flush()
+                os.fsync(f.fileno())
+            if length is not None and size != length:
+                raise StagingError(400, 'the upload ended before its length')
+        except BaseException:
+            self.drop(pid)
+            raise
+        return {'id': pid, 'path': path, 'size': size, 'sha256': h.hexdigest()}
+
+    def drop(self, pid: str) -> None:
+        with self._lock:
+            self._owner.pop(pid, None)
+        (self.parts / f'{pid}.part').unlink(missing_ok=True)
+
+    # ── quarantine ──────────────────────────────────────────────────
+    def quarantine_part(self, part: dict, user: str, verdict: dict, about: dict) -> str:
+        qid = part['id']
+        where = self.quarantine / qid
+        where.mkdir(mode=0o700)
+        os.replace(part['path'], where / 'file')
+        meta = {'id': qid, 'user': user, 'at': int(time.time()), 'size': part['size'], 'sha256': part['sha256'], 'verdict': verdict, **about}
+        fd = os.open(where / 'verdict.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(meta, f, sort_keys=True)
+        with self._lock:
+            self._owner.pop(qid, None)
+        return qid
+
+    def quarantined(self, user: str | None = None) -> list[dict]:
+        """What is in quarantine, newest first; only user's when a user is given (an admin sees all)."""
+        out = []
+        for d in self.quarantine.iterdir():
+            try:
+                meta = json.loads((d / 'verdict.json').read_text())
+            except (OSError, ValueError):
+                continue
+            if user is None or meta.get('user') == user:
+                out.append(meta)
+        return sorted(out, key=lambda m: -m.get('at', 0))
+
+    def remove_quarantined(self, qid: str) -> dict | None:
+        if not ID.fullmatch(qid or ''):
+            return None
+        where = self.quarantine / qid
+        try:
+            meta = json.loads((where / 'verdict.json').read_text())
+        except (OSError, ValueError):
+            return None
+        shutil.rmtree(where, ignore_errors=True)
+        return meta
+
+    # ── cleanup ─────────────────────────────────────────────────────
+    def sweep(self, now: float | None = None) -> dict:
+        now = now or time.time()
+        gone = {'parts': 0, 'quarantine': 0}
+        with self._lock:
+            live = set(self._owner)
+        for p in self.parts.iterdir():
+            if p.name.removesuffix('.part') not in live and now - p.stat().st_mtime > PART_KEEP:
+                p.unlink(missing_ok=True)
+                gone['parts'] += 1
+        for q in self.quarantine.iterdir():
+            try:
+                at = json.loads((q / 'verdict.json').read_text()).get('at', 0)
+            except (OSError, ValueError):
+                at = q.stat().st_mtime
+            if now - at > QUARANTINE_KEEP:
+                shutil.rmtree(q, ignore_errors=True)
+                gone['quarantine'] += 1
+        return gone
