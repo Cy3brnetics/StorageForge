@@ -12,6 +12,10 @@ and per node, the alerts, and the notifier that sends them.
     egress-drop     a site connector dropped something one of its targets (or the connector itself) tried to send out
     rule-unmatched  an access rule has matched nothing for 30 days (accessrules.findings, from the rule hits)
     no-login-wide   an allow-no-login rule that lets requests past the sign-in on more than one path (accessrules.findings)
+    device-unseen   a remote device (edgedevices.py) has had no handshake with its exit for device_unseen_days (90), or none
+                    since it was added that long ago: a lost phone or an old laptop still trusted
+    device-egress   an exit dropped traffic a remote device tried to send anywhere but the exit's client address (to the internet,
+                    or to a network behind the exit): the device's own config says more than its .conf did
 
 An alert is sent when it opens, again each day it stays open, and once when it clears. The thresholds, the webhook and the email
 are settings an admin changes by a plan (alerts-set); the SMTP password and the webhook's token are files only the controller's
@@ -36,11 +40,12 @@ from pathlib import Path
 
 from storageforge_index import accessrules
 
-from . import brand, edgenet, edgeexits, edgevisitors, store
+from . import brand, edgedevices, edgenet, edgeexits, edgevisitors, store
 
-THRESHOLDS = {'cert_days': 14, 'silent_minutes': 10, 'handshake_seconds': 300, 'waf_spike_min': 50, 'waf_spike_factor': 5}
+THRESHOLDS = {'cert_days': 14, 'silent_minutes': 10, 'handshake_seconds': 300, 'waf_spike_min': 50, 'waf_spike_factor': 5,
+              'device_unseen_days': 90}
 LIMITS = {'cert_days': (1, 60), 'silent_minutes': (2, 1440), 'handshake_seconds': (180, 86400), 'waf_spike_min': (1, 1_000_000),
-          'waf_spike_factor': (1, 1000)}
+          'waf_spike_factor': (1, 1000), 'device_unseen_days': (1, 365)}
 RENOTIFY = 86400
 TICK = 60
 PRUNE_EVERY = 3600
@@ -296,6 +301,7 @@ def health(conn, now: int | None = None) -> list[dict]:
     rows = conn.execute('SELECT name, kind, wg_public, last_pull, applied_serial, bundle_serial, state, last_ship, status_json, last_report '
                         'FROM edge_nodes ORDER BY kind, name').fetchall()
     by_key = {r[2]: r[0] for r in rows}
+    devices = {(d['exit'], d['wg_public']): d['name'] for d in edgedevices.rows(conn)}
     out = []
     for name, kind, _wg, last_pull, applied, made, state, last_ship, raw, report in rows:
         st = _status(raw)
@@ -306,8 +312,12 @@ def health(conn, now: int | None = None) -> list[dict]:
                 shakes.append({'peer': by_key.get(h.get('peer'), '(not a node)'), 'at': h['at'] or None,
                                'age': (at - h['at']) if h['at'] and at else None})
         counters = st.get('counters') if isinstance(st.get('counters'), dict) else {}
+        dev = []
+        for h in (st.get('devices') or [])[:edgedevices.MAX_PEERS] if kind == 'exit' else []:
+            if isinstance(h, dict) and type(h.get('at')) is int and (name, h.get('peer')) in devices:
+                dev.append({'device': devices[(name, h['peer'])], 'at': h['at'] or None, 'age': (at - h['at']) if h['at'] and at else None})
         out.append({'name': name, 'kind': kind, 'state': state, 'last_pull': last_pull, 'applied': applied, 'made': made,
-                    'last_ship': last_ship, 'status_at': at, 'handshakes': shakes,
+                    'last_ship': last_ship, 'status_at': at, 'handshakes': shakes, 'devices': dev,
                     'certs': [c for c in st.get('certs') or [] if isinstance(c, dict)] if kind == 'exit' else [],
                     'counters': counters, 'dropped_in': (st.get('dropped_in') or [])[:10], 'dropped_out': (st.get('dropped_out') or [])[:10],
                     'bans_total': st.get('bans_total') or 0, 'geoip': st.get('geoip'),
@@ -348,6 +358,14 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                                   f'The certificate exit {n["name"]} serves for {c.get("domain")} ends on '
                                   f'{time.strftime("%Y-%m-%d", time.gmtime(end))}. The exit renews it 30 days ahead: this one was not renewed. '
                                   f'Check that the domain points at the exit and that port 80 reaches it.'))
+        if n['kind'] == 'exit':
+            eg = n['counters'].get('device_egress')
+            eg = eg.get('packets') if isinstance(eg, dict) else 0
+            if eg:
+                out.append(_alert('device-egress', n['name'], 'note', f'Exit {n["name"]} refused traffic from remote devices',
+                                  f'Exit {n["name"]} dropped {eg} packet(s) its remote devices sent somewhere other than its own client '
+                                  'address since its firewall was last loaded: a device whose tunnel was set to send more than its '
+                                  'configuration file said. It reaches nothing that way; the exit\'s log names the device\'s address.'))
         if n['kind'] == 'site':
             out_drops = (n['counters'].get('dropped_out') or {}).get('packets') if isinstance(n['counters'].get('dropped_out'), dict) else 0
             if out_drops:
@@ -370,6 +388,12 @@ def evaluate(conn, now: int | None = None) -> list[dict]:
                                   f'Exit {exit_} and site {site} have had no WireGuard handshake for over {th["handshake_seconds"]} seconds'
                                   + ('' if ages else ' (never, as far as their last reports say)')
                                   + ': the resources served through this pair are not reachable there.'))
+    for d in edgedevices.unseen(conn, th['device_unseen_days'], now):
+        seen = d['last_handshake']
+        out.append(_alert('device-unseen', d['name'], 'note', f'Device {d["name"]} not seen for {th["device_unseen_days"]} days',
+                          f'Device {d["name"]} of {d["owner"]} has had no handshake with exit {d["exit"]} '
+                          + (f'since {time.strftime("%Y-%m-%d", time.gmtime(seen))}' if seen else 'since it was added')
+                          + '. If it is lost or no longer used, revoke it (Devices): its key still reaches what its rules allow.'))
     hour = now - now % 3600
     for (name,) in conn.execute('SELECT name FROM edge_resources ORDER BY name').fetchall():
         last = conn.execute('SELECT coalesce(sum(waf_blocks), 0) FROM edge_traffic WHERE resource = ? AND hour >= ?', (name, now - 3600)).fetchone()[0]
@@ -437,7 +461,8 @@ def _title_of(kind: str, subject: str) -> str:
     return {'node-silent': f'{subject} is pulling again', 'cert-expiring': f'Certificate {subject} renewed',
             'tunnel-down': f'Tunnel {subject} is up', 'waf-spike': f'WAF blocks on {subject} are back to normal',
             'egress-drop': f'Site {subject}: no more refused traffic', 'rule-unmatched': f'Rule {subject} matched again or changed',
-            'no-login-wide': f'Rule {subject} changed'}.get(kind, f'{kind} {subject}')
+            'no-login-wide': f'Rule {subject} changed', 'device-unseen': f'Device {subject} was seen again or revoked',
+            'device-egress': f'Exit {subject}: its remote devices send only what they should again'}.get(kind, f'{kind} {subject}')
 
 
 def listing(conn, limit: int = 200) -> list[dict]:

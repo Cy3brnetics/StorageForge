@@ -30,7 +30,7 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import access, authelia, brand, compile_nginx, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, inventory, monitor, plans, store, tls
+from . import access, authelia, brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, inventory, monitor, plans, store, tls
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -205,6 +205,14 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         c = conn()
         return jsonify(lists=[{'name': k, **v, 'used_by': edgeexits.used_by(c, k)} for k, v in sorted(edgeexits.lists_full(c).items())])
 
+    @route('/api/devices', 'view')
+    def api_devices():
+        c = conn()
+        days = min(max(request.args.get('days', edgevisitors.KEEP_DAYS, type=int) or 1, 1), edgevisitors.KEEP_DAYS)
+        exits = [n for (n,) in c.execute("SELECT name FROM edge_nodes WHERE kind = 'exit' ORDER BY name").fetchall()]
+        return jsonify(**edgedevices.listing(c, days=days), exits=exits, unseen_days=monitor.thresholds(c)['device_unseen_days'],
+                       now=int(time.time()))
+
     @route('/api/sites', 'view')
     def api_sites():
         return jsonify(sites=edgesites.listing(conn()), targets=edgesites.targets(conn()))
@@ -244,8 +252,10 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         country = (request.args.get('country') or '').upper()[:2] or None
         days = min(max(request.args.get('days', edgevisitors.KEEP_DAYS, type=int) or 1, 1), edgevisitors.KEEP_DAYS)
         since = int(time.time()) - days * 86400
+        devices = edgedevices.by_address(c)
         return jsonify(countries=edgevisitors.countries(c, resource, since),
-                       addresses=edgevisitors.addresses(c, resource, country, since, limit=200),
+                       addresses=[{**a, **({'device': devices[a['address']]} if a['address'] in devices else {})}
+                                  for a in edgevisitors.addresses(c, resource, country, since, limit=200)],
                        resources=[r[0] for r in c.execute('SELECT name FROM edge_resources ORDER BY name').fetchall()],
                        bans=edgeexits.bans(c), never_ban=edgeexits.bans(c, edgeexits.NEVER_KEY), days=days, keep_days=edgevisitors.KEEP_DAYS)
 

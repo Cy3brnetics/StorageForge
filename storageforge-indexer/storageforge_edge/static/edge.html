@@ -28,6 +28,7 @@
       <button data-tab="monitor" class="tab">Monitoring <span id="alertbadge" class="badge" hidden></span></button>
       <button data-tab="visitors" class="tab">Visitors</button>
       <button data-tab="lists" class="tab">Rule lists</button>
+      <button data-tab="devices" class="tab">Devices</button>
       <button data-tab="sites" class="tab">Sites</button>
       <button data-tab="network" class="tab">Network</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
@@ -63,14 +64,17 @@
     <form id="resourceform" class="card row" data-need="change">
       <b>Add a resource</b>
       <label class="field">Name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="files"></label>
-      <label class="field">Domain <input name="domain" required placeholder="files.example.org"></label>
+      <label class="field">Domain <input name="domain" placeholder="files.example.org (none when private)"></label>
+      <label class="field">Who reaches it <select name="audience"><option value="public">the internet (public)</option>
+        <option value="private">remote devices only (private)</option><option value="both">both</option></select></label>
       <label class="field">Protocol <select name="protocol"><option>https</option><option>http</option><option>tcp</option><option>udp</option></select></label>
       <label class="field">Port (TCP or UDP only) <input name="port" inputmode="numeric" placeholder="2222"></label>
       <button class="btn pri">Plan it</button>
     </form>
     <p class="muted">Deny by default: a new resource has no rule that allows anyone, so it serves nobody until one is added. Its WAF
       blocks from the start; detect is for tuning, at most 14 days. Once it has an exit, every change here is published to that exit.
-      https means the target speaks HTTPS; visitors always reach the exit over HTTPS.</p>
+      https means the target speaks HTTPS; visitors always reach the exit over HTTPS. A private resource is never on the internet:
+      remote devices reach it as name.edge.internal (Devices).</p>
     <table id="resources"><thead><tr><th>Name</th><th>Domain</th><th>Protocol</th><th>Exit</th><th>WAF</th><th>Login</th><th>Access</th><th></th></tr></thead><tbody></tbody></table>
 
     <div id="ruleeditor" class="card" hidden>
@@ -98,6 +102,8 @@
         <label class="field">Hours <input name="hours" placeholder="08:00-18:00"></label>
         <label class="field">Signed-in users <input name="users" placeholder="alice"></label>
         <label class="field">Signed-in groups <input name="mgroups" placeholder="staff"></label>
+        <label class="field">Remote devices <input name="device" placeholder="alex-phone, group:family"></label>
+        <label class="field">Devices of people <input name="user" placeholder="alex"></label>
         <label class="field">Groups let through <input name="groups" placeholder="admins (allow these groups only)"></label>
         <label class="field">Note <input name="comment" maxlength="200"></label>
         <span class="row"><button class="btn">Put it in the draft</button> <button type="button" id="rulecancel" class="btn ghost">Cancel</button></span>
@@ -148,6 +154,7 @@
         <label class="field">No handshake for (seconds) <input name="handshake_seconds" type="number" min="180" max="86400"></label>
         <label class="field">WAF blocks an hour, at least <input name="waf_spike_min" type="number" min="1"></label>
         <label class="field">and times the day's average <input name="waf_spike_factor" type="number" min="1" max="1000"></label>
+        <label class="field">A device not seen for (days) <input name="device_unseen_days" type="number" min="1" max="365"></label>
         <button class="btn pri">Plan it</button>
       </form>
       <p id="alertsecrets" class="muted small"></p>
@@ -200,6 +207,45 @@
     <p class="muted">A rule names a list with @name in its From. Changing a list changes every rule that names it, on every exit, through
       one plan; an empty list matches nobody. A list some rule names cannot be removed.</p>
     <table id="lists"><thead><tr><th>List</th><th>Entries</th><th>Note</th><th>Used by</th><th>Changed</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-devices" class="tab-body" hidden>
+    <form id="deviceform" class="card grid" data-need="change">
+      <b>Add a device</b>
+      <label class="field">Device name <input name="name" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="alex-phone"></label>
+      <label class="field">Person (their sign-in name) <input name="owner" required placeholder="alex"></label>
+      <label class="field">Exit <select name="exit"></select></label>
+      <label class="field">Groups <input name="groups" placeholder="family, laptops"></label>
+      <label class="field">The device's public key <input name="public_key" maxlength="44" placeholder="44 characters, ending in ="></label>
+      <label class="check"><input type="checkbox" name="make"> make the key here instead (shown once in the file and a QR code, never kept)</label>
+      <span class="row"><button class="btn pri">Plan it</button></span>
+    </form>
+    <p class="muted">A phone, tablet or laptop reaches the private resources its rules allow, from anywhere, with the WireGuard app it
+      already has. It is known by its key, not by a sign-in, and reaches only the exit's proxy: never a network, never the internet
+      through the exit. Best: make a tunnel in the device's WireGuard app and paste its public key here, so its private key never
+      leaves it. Applying the plan shows the configuration once; revoking a device takes it off its exit at once.</p>
+    <dl id="devnet" class="facts"></dl>
+    <h2>Devices</h2>
+    <table id="devices"><thead><tr><th>Person</th><th>Device</th><th>Exit</th><th>Address</th><th>Key</th><th>Last handshake</th><th>Reached (14 days)</th><th></th></tr></thead><tbody></tbody></table>
+    <h2>Private resources</h2>
+    <table id="privres"><thead><tr><th>Resource</th><th>Name on devices</th><th>Protocol</th><th>Exits</th><th>Who reaches it</th></tr></thead><tbody></tbody></table>
+    <div class="card">
+      <h2>Keeping it always on</h2>
+      <p class="muted">The tunnel only carries the private resources and their names: everything else goes the device's usual way,
+        so it can stay on all the time.</p>
+      <dl class="facts">
+        <dt>iPhone and iPad</dt><dd>WireGuard app: open the tunnel, Edit, turn on On-Demand Activation for Cellular and Wi-Fi. It
+          comes back by itself after a restart or a network change.</dd>
+        <dt>Android</dt><dd>Settings, Network, VPN: the gear next to WireGuard, turn on Always-on VPN. Leave "Block connections without
+          VPN" off: the tunnel carries only the private resources.</dd>
+        <dt>Windows</dt><dd>WireGuard app: activate the tunnel once; it starts with Windows. For a machine many people use, install it
+          as a service: <code>wireguard /installtunnelservice C:\path\device.conf</code></dd>
+        <dt>macOS</dt><dd>WireGuard app: Edit the tunnel, turn on On-Demand for Ethernet and Wi-Fi, and in the app's menu, Launch at
+          login.</dd>
+        <dt>Linux</dt><dd>Copy the file to /etc/wireguard/, then <code>systemctl enable --now wg-quick@device</code> (the file's
+          name without .conf). With NetworkManager: <code>nmcli connection import type wireguard file device.conf</code>.</dd>
+      </dl>
+    </div>
   </section>
 
   <section id="tab-sites" class="tab-body" hidden>
@@ -256,7 +302,10 @@
       <div id="shown" class="card once" hidden>
         <b>Shown once.</b> Copy it now: it is not kept and cannot be shown again.
         <pre id="shownvalue"></pre>
-        <button class="btn sm" type="button" id="copyshown">Copy</button>
+        <p id="shownhelp" class="muted small" hidden></p>
+        <img id="shownqr" class="qr" alt="QR code of the configuration: scan it with the WireGuard app" hidden>
+        <span class="row"><button class="btn sm" type="button" id="copyshown">Copy</button>
+          <a id="showndownload" class="btn sm" hidden>Download</a></span>
       </div>
     </div>
     <table id="plans"><thead><tr><th>#</th><th>Plan</th><th>State</th><th>Made</th><th>By</th><th>Decided</th><th></th></tr></thead><tbody></tbody></table>

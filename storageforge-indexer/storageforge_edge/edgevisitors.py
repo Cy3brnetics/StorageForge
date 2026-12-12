@@ -10,6 +10,8 @@ lines themselves, and every count with an address in it for 14 days (owner's ans
     edge_waf        each rule the WAF matched: when, which resource, the client, the rule's id and message, whether it blocked
     edge_rule_hits  per access rule (by accessrules.rule_key, so a rule keeps its hits when others move): when it last matched and how
                     often. It names no address, so it is not pruned: "matched nothing for 30 days" needs more than 14 days
+    edge_device_hits per remote device, resource and day (edgedevices.py): requests, refusals and bytes, matched by the device's
+                    address on its exit's client network; 14 days, as the visitors
 
 A batch is counted inside the same transaction that takes its number (controller.take_logs), so a batch sent twice is counted once.
 """
@@ -87,6 +89,9 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
     traffic: dict[tuple, dict] = {}
     paths: dict[tuple, list] = {}
     hits: dict[tuple, list] = {}
+    device_hits: dict[tuple, dict] = {}
+    from . import edgedevices
+    devices = edgedevices.by_address(conn, node)
     counted = unknown = 0
     lines = batch.get('lines') or {}
 
@@ -133,6 +138,13 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
                 p = paths.setdefault((res, t - t % 86400, _text(str(line.get('path') or '').split('?', 1)[0], 200) or '/'), [0, 0])
                 p[0] += 1
                 p[1] += int(not denied and status >= 400)
+            if addr in devices:
+                d = device_hits.setdefault((devices[addr], res, t - t % 86400), {'requests': 0, 'denied': 0, 'in': 0, 'out': 0, 'last': t})
+                d['requests'] += 1
+                d['denied'] += int(denied or (kind == 'access' and status == 403))
+                d['in'] += _int(line.get('bytes_in'))
+                d['out'] += _int(line.get('bytes_out'))
+                d['last'] = max(d['last'], t)
             key = _text(line.get('rule_key'), 20)
             if key.startswith('r-'):
                 r = hits.setdefault((res, key), [t, 0])
@@ -166,6 +178,12 @@ def ingest(conn, node: str, batch: dict, now: int) -> dict:
         counted += 1
 
     _write(conn, vis, traffic, paths, hits, waf_rows)
+    for (device, res, day), d in device_hits.items():
+        conn.execute('INSERT INTO edge_device_hits (device, resource, day, requests, denied, bytes_in, bytes_out, last_at) '
+                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (device, resource, day) DO UPDATE SET '
+                     'requests = requests + excluded.requests, denied = denied + excluded.denied, bytes_in = bytes_in + excluded.bytes_in, '
+                     'bytes_out = bytes_out + excluded.bytes_out, last_at = max(last_at, excluded.last_at)',
+                     (device, res, day, d['requests'], d['denied'], d['in'], d['out'], d['last']))
     return {'counted': counted, 'unknown': unknown}
 
 
@@ -251,8 +269,8 @@ def prune(conn, now: int | None = None, days: int = KEEP_DAYS) -> dict:
     cut = now - days * 86400
     out = {}
     for table, where in (('edge_visitors', 'last_seen < ?'), ('edge_traffic', 'hour < ?'), ('edge_paths', 'day < ?'),
-                         ('edge_waf', 'at < ?'), ('edge_alerts', 'cleared_at IS NOT NULL AND cleared_at < ?')):
-        out[table] = conn.execute(f'DELETE FROM {table} WHERE {where}', (cut - (86400 if table == 'edge_paths' else 0),)).rowcount
+                         ('edge_waf', 'at < ?'), ('edge_device_hits', 'day < ?'), ('edge_alerts', 'cleared_at IS NOT NULL AND cleared_at < ?')):
+        out[table] = conn.execute(f'DELETE FROM {table} WHERE {where}', (cut - (86400 if table in ('edge_paths', 'edge_device_hits') else 0),)).rowcount
     return out
 
 

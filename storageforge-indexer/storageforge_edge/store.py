@@ -240,6 +240,42 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE edge_resources ADD COLUMN forward_identity INTEGER NOT NULL DEFAULT 0;
     """,
+    # 7: phase 6a, remote devices (edgedevices.py): a phone or laptop on an exit's client network, identified by its WireGuard key
+    # and belonging to a person (an Authelia username). Never a private key: a key made here is shown once and forgotten, and the
+    # preshared key is kept only sealed to the device's exit. Who reached what, per device, counted as visitors are (14 days).
+    # A resource's audience: public (the internet, as before), private (remote devices only, at <name>.edge.internal), or both.
+    """
+    CREATE TABLE edge_devices (
+        name TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,                     -- the Authelia username of the person it is for
+        exit TEXT NOT NULL,                      -- the exit it connects to: its home exit
+        address TEXT NOT NULL,                   -- its one address on that exit's client network
+        wg_public TEXT NOT NULL UNIQUE,
+        key_made_here INTEGER NOT NULL DEFAULT 0,    -- 1: "make it for me", a recorded exception (the key was shown once)
+        groups_json TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL DEFAULT 'active',
+        psk_json TEXT NOT NULL,                  -- the preshared key, sealed to the exit (seal.py); never in the clear
+        psk_seal TEXT NOT NULL,                  -- the fingerprint of the exit's seal key it was sealed to
+        last_handshake INTEGER,
+        rx_bytes INTEGER,
+        tx_bytes INTEGER,
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        UNIQUE (exit, address)
+    );
+    CREATE TABLE edge_device_hits (
+        device TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        day INTEGER NOT NULL,                    -- unix seconds at the start of the day, UTC
+        requests INTEGER NOT NULL DEFAULT 0,
+        denied INTEGER NOT NULL DEFAULT 0,
+        bytes_in INTEGER NOT NULL DEFAULT 0,
+        bytes_out INTEGER NOT NULL DEFAULT 0,
+        last_at INTEGER NOT NULL,
+        PRIMARY KEY (device, resource, day)
+    );
+    ALTER TABLE edge_resources ADD COLUMN audience TEXT NOT NULL DEFAULT 'public';
+    """,
 ]
 
 

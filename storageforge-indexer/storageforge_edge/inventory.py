@@ -92,6 +92,32 @@ def _exit_rows(conn) -> list[dict]:
     ]
 
 
+def _device_rows(conn) -> list[dict]:
+    """Remote devices (edgedevices.py): WireGuard's X25519 with a preshared key on every device; the preshared keys; and the keys
+    made here for "make it for me", each a recorded exception."""
+    total, made, bare = conn.execute("SELECT count(*), coalesce(sum(key_made_here), 0), "
+                                     "coalesce(sum(CASE WHEN psk_json = '' THEN 1 ELSE 0 END), 0) FROM edge_devices").fetchone()
+    out = [row('wireguard-device-keys', 'Remote devices', 'Each phone\'s or laptop\'s tunnel to its exit',
+               'X25519 + a preshared key per device', 'classical-exception' if not bare else 'needs-action',
+               f'WireGuard, as the apps on phones and laptops have it: its handshake is classical. Recorded exception: no WireGuard app '
+               f'has a post-quantum handshake, so every device also has its own preshared key (below). {total} device(s).',
+               'Revoke the devices without a preshared key and add them again' if bare else '')]
+    out.append(row('device-psk', 'Remote devices', 'Preshared keys, one per device', '256-bit symmetric, mixed into the handshake; '
+                   'sealed to the exit with X25519 + ML-KEM-1024', 'pq',
+                   'Made by the controller when the device is added and shown once in its configuration file; kept only sealed to its exit\'s '
+                   'seal key, never in the clear, never in the audit log.'))
+    if made:
+        out.append(row('device-key-made-here', 'Remote devices', '"Make it for me": a device key made by the controller', 'X25519',
+                       'classical-exception',
+                       f'Recorded exception: {made} device(s) had their private key made here, shown once in the configuration file and '
+                       'QR code, and never stored; only the public key is kept. Pasting the public key a device made itself keeps the private '
+                       'key on the device.', 'Prefer pasting the device\'s own public key'))
+    else:
+        out.append(row('device-key-made-here', 'Remote devices', '"Make it for me": a device key made by the controller', 'none made',
+                       'pq', 'Every device key was made on its device; only public keys reached the controller.'))
+    return out
+
+
 def _monitor_rows(conn) -> list[dict]:
     """Logs from the nodes, and alerts out of the controller (monitor.py)."""
     from . import monitor
@@ -161,6 +187,7 @@ def inventory(ctl, conn) -> dict:
                    'pq', 'Authelia\'s session cookie is a random id held server-side; audit.key is 32 random bytes and never leaves the data folder.'))
     out += _network_rows(conn)
     out += _exit_rows(conn)
+    out += _device_rows(conn)
     out += _monitor_rows(conn)
 
     last = _json_setting(conn, 'last_backup')
@@ -204,6 +231,7 @@ ACCOUNTED = {
     'storageforge_edge/compile_nginx.py': {'x25519': ('exit-tls', 'exit-to-target', 'exit-signin'), 'ecdh': 'exit-tls',
                                            'nist-curve': ('exit-tls', 'exit-to-target')},
     'storageforge_edge/edgelogin.py': {'x25519': 'signin-users'},
+    'storageforge_edge/edgedevices.py': {'x25519': ('wireguard-device-keys', 'device-key-made-here', 'device-psk')},
     'storageforge_edge/exit.py': {'ecdsa': 'exit-certificate', 'nist-curve': 'exit-certificate', 'webauthn': 'signin-webauthn'},
     'storageforge_edge/monitor.py': {'x25519': 'alerts-out'},
     'docker/edge/nginx.conf': {'x25519': ('tls-api', 'tls-internal'), 'ecdh': 'tls-api', 'nist-curve': ('tls-api', 'tls-internal')},

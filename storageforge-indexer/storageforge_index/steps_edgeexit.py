@@ -50,18 +50,22 @@ class DnatError(ValueError):
 
 
 # ── the exit's compose file ─────────────────────────────────────────
-def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit') -> str:
+def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit', devices_port: int | None = None) -> str:
     """The compose file edge-exit writes: docker/edge-exit/compose.yml with its settings filled in, its token and CrowdSec's key in
-    files only root reads (tests/test_edge_exit_steps.py holds the two to the same services, ports and limits)."""
+    files only root reads (tests/test_edge_exit_steps.py holds the two to the same services, ports and limits). devices_port: the
+    remote devices' UDP port, published too when the exit has devices."""
     if not steps_edge.EDGE_URL.fullmatch(url) or not steps_edge.IMAGE.fullmatch(image) or not 1024 <= int(wg_port) <= 65535 or int(wg_port) in NEVER:
         raise ValueError('the exit\'s settings are not valid')
+    if devices_port is not None and (not 1024 <= int(devices_port) <= 65535 or int(devices_port) in NEVER or int(devices_port) == int(wg_port)):
+        raise ValueError('the devices\' port is 1024 to 65535, and not the edge network\'s')
+    udp = [int(wg_port)] + ([int(devices_port)] if devices_port is not None else [])
     log = '    logging: {driver: json-file, options: {max-size: 5m, max-file: "3"}}'
     lines = [
         '# the edge exit, written by StorageForge (edge-exit step). It publishes 80 and 443 and the edge network\'s WireGuard port only',
         f'name: {PROJECT}', 'services:', '  exit:', f'    image: {image}', '    restart: unless-stopped', '    read_only: true', '    user: "0:0"',
         '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]', '    security_opt: ["no-new-privileges:true"]',
         '    sysctls: {net.ipv4.ip_unprivileged_port_start: "0", net.ipv4.conf.all.src_valid_mark: "1"}',
-        f'    ports: ["80:80/tcp", "443:443/tcp", "{int(wg_port)}:{int(wg_port)}/udp"]',
+        f'    ports: ["80:80/tcp", "443:443/tcp", {", ".join(f"{chr(34)}{u}:{u}/udp{chr(34)}" for u in udp)}]',
         '    environment:', f'      STORAGEFORGE_EDGE_URL: "{url}"', '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token',
         '      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key', '      TZ: "${TZ:-UTC}"',
         '    secrets: [edge-exit-token, crowdsec-bouncer-key]',
@@ -262,7 +266,9 @@ def _exit_args(conn, t) -> list[str]:
     if p.get('state') == 'absent':
         return ['']
     try:
-        text = exit_compose(str(p.get('url') or ''), str(p.get('image') or ''), int(p.get('wg_port') or 0))
+        dev = p.get('devices_port')
+        text = exit_compose(str(p.get('url') or ''), str(p.get('image') or ''), int(p.get('wg_port') or 0),
+                            devices_port=int(dev) if dev not in (None, '') else None)
     except (ValueError, TypeError):
         return ['']
     return [base64.b64encode(text.encode()).decode()]
@@ -285,6 +291,16 @@ def _check_exit(conn, c, h, p, say):
         port = 0
     if not 1024 <= port <= 65535 or port in NEVER:
         say('crit', 'the WireGuard port is the edge network\'s port (the edge controller\'s Network tab, or net show there), 1024 to 65535')
+    dev = p.get('devices_port')
+    if dev not in (None, ''):
+        try:
+            dev = int(dev)
+        except (TypeError, ValueError):
+            dev = 0
+        if not 1024 <= dev <= 65535 or dev in NEVER or dev == port:
+            say('crit', 'the remote devices\' port is the one the edge controller\'s Devices tab shows, 1024 to 65535, not the edge network\'s')
+        else:
+            say('warn', f'also publishes {dev}/udp, for remote devices: WireGuard answers only devices whose key the edge controller added')
     say('note', f'the enrolment token is read on {h["name"]} from {SECRET_DIR}/{p["secret"]}: before running, storageforge-index vault send-secret {p["secret"]} --host {h["name"]}. '
                 'It is put in a file only root reads and handed to the container as a secret, never on a command line. CrowdSec\'s bouncer key is made on the host')
     say('warn', f'publishes 80 and 443 (tcp) and {port or "the WireGuard port"}/udp of {h["name"]} to the internet. Every resource is deny by default: '
@@ -387,9 +403,10 @@ changes.register('edge-exit', {'group': 'Network', 'label': 'Run an edge exit (n
     F('url', 'text', 'Edge controller', required=True, placeholder='https://edge.example.net:8470'),
     F('image', 'image', 'Image', required=True, placeholder='storageforge-edgeexit:0.6.12'),
     F('wg_port', 'number', 'The edge network\'s WireGuard port', required=True, placeholder='53311'),
+    F('devices_port', 'number', 'Remote devices\' WireGuard port (only with devices)', placeholder='51821'),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present')],
     'help': 'Runs the exit as a compose service with CrowdSec beside it: it enrols with the one-time token the edge controller showed, pulls signed '
-            'bundles and serves the resources it is given, deny by default and behind a WAF. Publishes 80, 443 and the WireGuard port only. The token '
+            'bundles and serves the resources it is given, deny by default and behind a WAF. Publishes 80, 443 and the WireGuard port only (and the remote devices\' port, when given). The token '
             'reaches the host with vault send-secret. Removing it keeps its keys and certificates; edge-exit-purge removes them.'},
     EXIT_ARGS, lambda p: 'Stop the edge exit' if p['state'] == 'absent' else f'Run an edge exit for {p.get("url") or "an edge controller"}',
     _check_exit, _ansible('t_edge_exit', EXIT_ARGS, _exit_args), args_of=_exit_args)
@@ -417,7 +434,8 @@ changes.register('edge-dnat', {'group': 'Firewall', 'label': 'Forward to an edge
     F('wg_ports', 'ports', 'WireGuard port(s), udp', required=True, placeholder='53311'),
     ROLLBACK],
     'help': 'On a Proxmox VE host with one public address: forwards 80, 443 and the edge network\'s WireGuard port to the exit\'s guest, and nothing '
-            'else (22 and 8006 never). Needs a rollback timer.'},
+            'else (22 and 8006 never). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
+            'Needs a rollback timer.'},
     DNAT_ARGS, lambda p: _when(p['state'], f'Forward 80, 443 and WireGuard to the edge exit {p.get("exit") or ""}'.rstrip()),
     _check_dnat, _ansible_dnat, args_of=_dnat_args)
 changes.VALIDATE['edge-dnat'] = _validate_dnat

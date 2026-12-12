@@ -11,9 +11,11 @@ lab-tested: the `sfedge` network (2) and sites with the site connector's image a
 built on `proxy`, not lab-tested: it has run in containers on one machine (controller, site connector, target, exit and clients on a
 throwaway network, and Pebble for certificates), never across the internet. Phases 5 (logging, monitoring, alerts, the Visitors
 tab and map) and 6 (the sign-in through each exit's Authelia) are built on `proxy`, not lab-tested: they have run in the same
-containers on one machine, with a sign-in through the exit's portal. Phases 6a, 7 and 8 are not started. Where phase 1b departs
-from what is written below, answers 18 and 19 say why, and the sections they touch say so; where phases 2 to 6 do, "As built in
-phases 2 and 3", "As built in phase 4" and "As built in phases 5 and 6" say how.
+containers on one machine, with a sign-in through the exit's portal. Phase 6a (remote devices) is built on `proxy`, not
+lab-tested: a WireGuard client container has used a generated `.conf` against an exit in containers on one machine, never a real
+phone across the internet. Phases 7 and 8 are not started. Where phase 1b departs from what is written below, answers 18 and 19 say
+why, and the sections they touch say so; where phases 2 to 6a do, "As built in phases 2 and 3", "As built in phase 4", "As built in
+phases 5 and 6" and "As built in phase 6a" say how.
 
 ## Intent
 
@@ -477,6 +479,49 @@ Where logging, monitoring and the sign-in depart from the sections below ([docs/
 - **White-label**: the portal shows the display name and logo (Authelia's `asset_path`) and no product name; Authelia's own
   "Powered by Authelia" line may remain.
 
+### As built in phase 6a
+
+Where remote devices depart from "Remote devices" below ([docs/edge-devices.md](../../edge-devices.md) is the operator's page):
+
+- **The client network** (`edgedevices.py`, setting `sfclients`): one /20 for every exit, picked from sfnet's candidates and never
+  the edge network's (172.29.160.0/20 on a fresh controller), a /24 per exit with the exit at `.1` on `sfc-<8 hex>`, one UDP port
+  for all exits. Made when the first device is added. The exit reuses its edge-network WireGuard key on `sfc-*`. Devices are
+  IPv4 only.
+- **A device** is `edge_devices` (migration 7): name, owner (a sign-in name), home exit, address, public key, whether the key was made
+  here, groups, its preshared key sealed to the exit's seal key (X25519 + ML-KEM-1024) with that key's fingerprint, and its last
+  handshake and bytes. `device-add` and `device-revoke` are plans of the `change` permission that publish at once. A revoked device's
+  row is deleted (the audit keeps who, which key, which address) and its address is held back 14 days. There is no "disabled" state.
+- **Make it for me** answers once with the `.conf`, a QR code (the main controller's `qrsvg.py`, so no new dependency) and the file's
+  name; the private key is in that answer only. The crypto inventory gains `wireguard-device-keys` (classical exception, a preshared
+  key on each), `device-psk` (pq) and `device-key-made-here` (a classical exception once any key was made here).
+- **The `.conf`**: `AllowedIPs` is the exit's one client address (every private resource and the DNS are there), `DNS = <exit>,
+  edge.internal`, `PersistentKeepalive = 25`, and no comment or name that names a product.
+- **`user` is the device's owner, not a sign-in**: a device is a machine identity (the owner's instruction for 6a), so `user: [alex]`
+  matches any device of alex's, and a signed-in alex on the internet never matches it. `device` takes a device or `group:<name>`.
+  Both compile to nginx `geo` blocks of the exit's device addresses, and are refused on the storage network.
+- **Private HTTP** is served on `<client address>:80` and `:443` (`listen ADDR:PORT`, which nginx answers from its wildcard socket
+  by the address a connection came to), with `http/_clients.conf` refusing every other name there. Its certificate is the exit's
+  self-signed one: no public authority issues `edge.internal`, so port 80 inside the tunnel is the plain way in. `login` cannot work
+  there (the sign-in's cookie is for the public domain), so a rule that needs a sign-in answers 403 to a device.
+- **Private TCP and UDP** listen on the port's wildcard (nginx's stream module binds `ADDR:PORT` for real, and the address exists
+  only once `sfc-*` is up), guarded twice: the firewall opens the port on `sfc-*` only, and a `geo` on the client range closes any
+  connection from elsewhere.
+- **The firewall** (`compile_nginx.nft_ruleset`, `clients` in `firewall.json`): on `sfc-*`, tcp 53, 80, 443 and the private TCP ports
+  and udp 53 and the private UDP ports to the client address, and ping; everything else from a device is dropped (`dropped_devices`);
+  a `prerouting` chain at priority raw drops and logs whatever a device sends to any other address (`device_egress`), before routing,
+  so not even the exit's other addresses are reached; the exit opens nothing towards `sfc-*`; a packet from the client range on
+  another interface is dropped as spoofed.
+- **The DNS** is a small resolver in the exit's own Python (`clientdns.py`), not unbound or dnsmasq: A records for its private names,
+  NXDOMAIN for the rest of `edge.internal`, and every other question passed to the exit's resolver and back, because the WireGuard
+  apps send all DNS to the tunnel's server. Only the client range is answered. Nothing is cached or logged.
+- **The home exit's peering** to sites of resources served by other exits is not built: a device reaches the private resources its
+  home exit (or standby) serves.
+- **Monitoring**: each exit's status carries `devices` (handshake and bytes per key, from `wg show`); `device-unseen` (threshold
+  `device_unseen_days`, 90) and `device-egress` are alerts; `edge_device_hits` keeps requests, refusals and bytes per device,
+  resource and day for 14 days; the Visitors tab shows a device's name with its address.
+- **Steps**: `edge-exit` takes an optional devices' port and publishes it; `edge-dnat` already forwards up to 8 UDP ports, and its
+  help says to add the devices' one. Never 22 or 8006.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -815,6 +860,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    the exit's DNS for them, `device` and `user` rule matches; WireGuard only (answer 15). Tests: a device's traffic cannot reach
    `sfe-*`, `sfnet` or a site LAN in nft's check mode; a private resource is not served on the public address; a revoked device's
    peer is gone from the next bundle; a device's traffic to the internet through the exit is dropped; no private key is stored for a device made with *make it for me*.
+   **Built, not lab-tested** (2026-12-12): nft's check and a real load in namespaces of the tests' own, with a device's packets to
+   the internet dropped and counted; a WireGuard client container with a generated `.conf` resolving and reaching a private resource
+   through exit, site and target, dropped when it routes more into the tunnel, and cut off once revoked. See "As built in phase 6a".
 7. The deploy wizard and the main controller's connection to the edge controller: placement, exits, sites, enrolment, the Edge page
    inside its UI, and the nightly copy of the edge controller's backup. Tests: a host that is not a candidate cannot be picked as an
    exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
