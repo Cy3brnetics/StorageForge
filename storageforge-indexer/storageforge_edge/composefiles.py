@@ -4,6 +4,8 @@ main controller) write the same thing.
 
     exit_compose     the exit and CrowdSec in its network namespace, as the edge-exit step writes it (docker/edge-exit/compose.yml
                      with its settings filled in)
+    controller_compose  the edge controller, the sign-in service and the proxy, as the edge-controller step writes it
+                     (docker-compose.edge.yml with images instead of builds)
     site_compose     the site connector, as the edge-site step writes it (docker/edge-site/compose.yml)
     dnat_ruleset     table ip storageforge_edge_dnat for a Proxmox VE host with one public address: 80, 443 and the WireGuard port(s)
                      to the exit's guest, and nothing else; 22 and 8006 never
@@ -83,10 +85,11 @@ def parse_udp_ports(text) -> list[int]:
     return sorted(set(out))
 
 
-def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '') -> str:
+def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', api_port: int | None = None) -> str:
     """table ip storageforge_edge_dnat: what reaches iface (for public, when given) on tcp 80 and 443 and on the WireGuard ports
     (udp) is sent to the exit, and nothing else. 22 and 8006 are refused whatever is asked: the host's own ssh and web interface
-    stay the host's."""
+    stay the host's. api_port: the edge controller's own port (tcp), only when the controller runs in the exit's guest, so sites
+    can enrol with it and pull from it."""
     if not IFACE.fullmatch(iface or ''):
         raise DnatError('the public interface is a name such as vmbr0')
     try:
@@ -102,15 +105,21 @@ def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '') -> 
         except ValueError:
             raise DnatError('the public address is this host\'s IPv4 address, or empty for every address on the interface') from None
     udp = parse_udp_ports(udp_ports)
-    for p in [*TCP_PORTS, *udp]:
+    tcp = list(TCP_PORTS)
+    if api_port not in (None, ''):
+        if not re.fullmatch(r'[0-9]{1,5}', str(api_port)) or not 1024 <= int(api_port) <= 65535:
+            raise DnatError('the edge controller\'s port is 1024 to 65535')
+        tcp.append(int(api_port))
+    for p in [*tcp, *udp]:
         if p in NEVER:
             raise DnatError(f'port {p} is never forwarded to an exit: it is the host\'s own ' + ('ssh' if p == 22 else 'web interface'))
     match = f'iifname "{iface}"' + (f' ip daddr {pub}' if pub else '')
     L = [f'# the edge exit\'s forwards: written by StorageForge (edge-dnat step). 80, 443 and the WireGuard port(s), nothing else.',
          f'table ip {DNAT_TABLE} {{', '\tcounter forwarded { comment "sent to the exit" }',
          '\tchain prerouting {', '\t\ttype nat hook prerouting priority dstnat; policy accept;']
-    for p in TCP_PORTS:
-        L.append(f'\t\t{match} tcp dport {p} counter name "forwarded" dnat to {ex}:{p}')
+    for p in tcp:
+        L.append(f'\t\t{match} tcp dport {p} counter name "forwarded" dnat to {ex}:{p}'
+                 + (' comment "the edge controller\'s API"' if p not in TCP_PORTS else ''))
     for p in udp:
         L.append(f'\t\t{match} udp dport {p} counter name "forwarded" dnat to {ex}:{p} comment "the edge network\'s WireGuard"')
     L += ['\t}', '}']
@@ -137,3 +146,44 @@ def site_compose(url: str, image: str, token_file: str = '/etc/storageforge-edge
         '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}',
         '    logging: {driver: json-file, options: {max-size: 5m, max-file: "3"}}',
         'secrets:', '  edge-site-token:', f'    file: {token_file}', 'volumes:', '  state:', '  root:']) + '\n'
+
+
+# ── the edge controller's compose file ──────────────────────────────
+AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54'
+CONTROLLER_PROJECT = 'sf-edge'
+DOMAIN = re.compile(r'(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+
+
+def controller_compose(domain: str, bind: str, port: int, image: str, proxy_image: str, tls_names: str = '') -> str:
+    """docker-compose.edge.yml as the edge-controller step writes it: the same three services, limits and volumes, with images a
+    registry serves instead of builds (tests/test_edge_deploy.py holds the two to the same services, ports and volumes)."""
+    try:
+        ipaddress.ip_address(bind)
+    except ValueError:
+        raise ValueError('the address it is published on is an IP address, such as 127.0.0.1 or this host\'s LAN address') from None
+    if not DOMAIN.fullmatch(domain or '') or not IMAGE.fullmatch(image or '') or not IMAGE.fullmatch(proxy_image or '') \
+            or not 1024 <= int(port) <= 65535 or int(port) in NEVER or not re.fullmatch(r'[A-Za-z0-9.:\[\] -]{0,500}', tls_names or ''):
+        raise ValueError('the edge controller\'s settings are not valid')
+    pub = f'[{bind}]' if ':' in bind else bind
+    log = '    logging: {driver: json-file, options: {max-size: 5m, max-file: "3"}}'
+    hard = ['    restart: unless-stopped', '    cap_drop: [ALL]', '    security_opt: ["no-new-privileges:true"]']
+    lines = [
+        '# the edge controller, written by StorageForge (edge-controller step): its page and API on one port only',
+        f'name: {CONTROLLER_PROJECT}', 'services:', '  edge:', f'    image: {image}', *hard, '    read_only: true', '    environment:',
+        f'      STORAGEFORGE_EDGE_DOMAIN: "{domain}"', f'      STORAGEFORGE_EDGE_PORT: "{int(port)}"', f'      STORAGEFORGE_EDGE_TLS_NAMES: "{tls_names}"',
+        '      STORAGEFORGE_EDGE_TLS_DIR: /tls', '      STORAGEFORGE_EDGE_AUTHELIA_DIR: /authelia', '      STORAGEFORGE_EDGE_INTERNAL: "1"',
+        '      STORAGEFORGE_EDGE_TRUSTED_PROXIES: proxy 127.0.0.1 ::1', '      STORAGEFORGE_EDGE_CHECK_ADDRESS: proxy:8443',
+        '    volumes: ["data:/var/lib/storageforge-edge", "tls:/tls", "authelia:/authelia"]',
+        '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]',
+        '    deploy: {resources: {limits: {cpus: "0.5", memory: 512m, pids: 64}}}', log,
+        '  authelia:', f'    image: {AUTHELIA_IMAGE}', *hard, '    user: "10003:10003"', '    environment:',
+        '      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /config/secrets/jwt',
+        '      AUTHELIA_SESSION_SECRET_FILE: /config/secrets/session', '      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /config/secrets/storage_key',
+        '    volumes: ["authelia:/config", "tls:/tls:ro"]', '    depends_on: {edge: {condition: service_healthy}}',
+        '    deploy: {resources: {limits: {cpus: "0.5", memory: 256m, pids: 64}}}', log,
+        '  proxy:', f'    image: {proxy_image}', *hard, '    read_only: true', f'    ports: ["{pub}:{int(port)}:8443"]',
+        '    volumes: ["tls:/tls:ro"]', '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]',
+        '    depends_on: {edge: {condition: service_healthy}, authelia: {condition: service_started}}',
+        '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}', log,
+        'volumes:', '  data:', '  tls:', '  authelia:']
+    return '\n'.join(lines) + '\n'

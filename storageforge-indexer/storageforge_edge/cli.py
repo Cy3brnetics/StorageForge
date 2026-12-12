@@ -29,6 +29,7 @@
                                                               main controllers that manage this one by signed requests (admin.py):
                                                               a one-time token to adopt it, shown once, or a public key a deploy pins
     storageforge-edge node-token NAME --kind exit|site [--allow ADDRESS:PORT[/udp]]...
+    storageforge-edge ident                                  for a deploy: fingerprint, certificate SHA-256 and the edge network's port
                                                               for a deploy on this controller's own host: the one-time token of a
                                                               node that runs here too, on stdout only (nothing when it is enrolled);
                                                               a site is added first, with its allow list
@@ -288,6 +289,19 @@ def _node_token(args, ctl: Controller) -> int:
             text = ctl.new_token(conn, args.name, args.kind, _actor())
     if text:
         sys.stdout.write(text + '\n')
+    return 0
+
+
+def _ident(args, ctl: Controller) -> int:
+    """One line a deploy reads back: this controller's key fingerprint, its certificate's SHA-256 and the edge network's port (none
+    before the network is made). Nothing secret."""
+    with ctl.connect() as conn:
+        network = edgenet.load(conn)
+    try:
+        sha = ctl.tls_fingerprint
+    except (OSError, tls.TlsError):
+        sha = ''
+    print(f'EDGE-IDENT fingerprint={ctl.fingerprint} tls={sha} port={network["port"] if network else ""}')
     return 0
 
 
@@ -744,6 +758,7 @@ def build_parser() -> argparse.ArgumentParser:
     ntk.add_argument('name')
     ntk.add_argument('--kind', required=True, choices=tokens.KINDS)
     ntk.add_argument('--allow', action='append', default=[], help='a site\'s allow list, when it is added now (repeat it)')
+    sub.add_parser('ident', help='for a deploy: the key fingerprint, the certificate\'s SHA-256 and the edge network\'s port, on one line')
     kit = sub.add_parser('kit', help='the wizard without a main controller: compose files with tokens, and a Proxmox host\'s nftables lines')
     kit.add_argument('--answers', required=True, help='the answers, as JSON (docs/edge-standalone.md)')
     kit.add_argument('--apply', action='store_true', help='apply the plan at once and print the files (shown once)')
@@ -849,7 +864,7 @@ def main(argv=None) -> int:
         if args.cmd == 'restore':
             return _restore(args)
         ctl = Controller(args.data)
-        return {'admin': _admin, 'node-token': _node_token, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
+        return {'admin': _admin, 'node-token': _node_token, 'ident': _ident, 'kit': _kit, 'authelia': _authelia, 'brand': _brand, 'token': _token, 'nodes': _nodes, 'bundle': _bundle, 'audit': _audit,
                 'plan': _plan_cmd, 'net': _net, 'site': _site, 'monitor': _monitor, 'alerts': _alerts, 'login': _login,
                 'tls': _tls, 'crypto': _crypto, 'backup': _backup, 'serve': _serve, 'healthcheck': _healthcheck}[args.cmd](args, ctl)
     except (FileNotFoundError, admin.AdminError, tokens.TokenError, bundles.BundleError, keys.EdgeSignError, authelia.AutheliaError, brand.BrandError, tls.TlsError,
