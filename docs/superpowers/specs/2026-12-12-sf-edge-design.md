@@ -77,6 +77,8 @@ What Pangolin is made of, and what SF Edge puts in each place:
    main; all exit nodes and site connectors should run as Docker containers". The `proxy`, `mcp` and `mcp-proxy` branches roll
    forward with no version tags; releases are tagged on `main` only. Every exit, like every site connector and the edge controller,
    runs as Docker containers: nothing is installed on an exit host but Docker (section *The exit*).
+17. **Logs** (later the same day): "audit bodies off, 14 days retention, DB-IP is fine". Request and response bodies are never
+   captured; logs and visitor counts are kept 14 days; the GeoIP databases are DB-IP Lite only.
 
 ## Goals
 
@@ -527,8 +529,8 @@ StorageForge network (`sfnet`, the storage and management network), and SF Edge 
   bytes in and out, upstream time, TLS protocol and group (the `pqtls.py` names), ModSecurity transaction id, and whether the WAF
   blocked it or would have. Neither `Authorization`, `Cookie` nor the query string is logged; the query string is kept only when a rule
   matched it, in the audit log.
-- ModSecurity audit log, JSON, `RelevantOnly`, parts `A H Z`: who, when, which rules matched, and the matched fragment. No request or
-  response bodies by default (open question 1). ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
+- ModSecurity audit log, JSON, `RelevantOnly`, parts `A H Z`: who, when, which rules matched, and the matched fragment. Never request or
+  response bodies (owner's answer 17), not even for tuning. ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
 - CrowdSec reads both logs and bans through the nftables bouncer. Its bans are reconciled with the host quarantine by the existing
   feed (`tbfeeds.py`), so a never-quarantine address is not dropped.
 
@@ -546,10 +548,9 @@ the resource's domain, the country and the network (ASN) it comes from:
 - The lookup happens **on the exit**, in nginx, with the GeoIP2 module in the exit's container and
   `.mmdb` country and ASN databases. Country code and ASN go into each JSON access-log line, so the logs are whole without the
   controller (rule 16), and a resource can allow or deny countries in nginx (`geoip2` map, per resource, off by default).
-- The databases are **DB-IP Lite** (country and ASN, CC BY 4.0, monthly, no account) by default, fetched by the node's daily run inside
-  the exit's container over HTTPS into a volume, and swapped in only when the new file opens (`mmdblookup`). Where the owner has a
-  MaxMind licence key in the vault, `geoipupdate` and GeoLite2 can be used instead
-  (open question 3). The page credits DB-IP, as its licence asks.
+- The databases are **DB-IP Lite** (country and ASN, CC BY 4.0, monthly, no account) fetched by the node's daily run inside
+  the exit's container over HTTPS into a volume, and swapped in only when the new file opens (`mmdblookup`). DB-IP Lite is the only source (owner's answer
+  17). The page credits DB-IP, as its licence asks.
 - On the controller, the access-log lines are counted into `edge_visitors` (below): per address and resource, the first and last time
   seen, requests, WAF matches, blocks, bytes, country and ASN. Counts, not the lines themselves.
 - The Edge page gets a **Visitors** tab: a world map shaded by requests per country (an inline SVG of Natural Earth's public-domain
@@ -557,10 +558,10 @@ the resource's domain, the country and the network (ASN) it comes from:
   which domain, blocks, first and last seen, and whether CrowdSec has banned it; filters by domain, country and time; and per country,
   which domains it reached. An address links to its CrowdSec decisions and to *ban*, *never ban* (the quarantine's never-quarantine
   list) and *block this country on this resource*, each of which is a change plan.
-- Visitor rows are kept for the same retention as the logs (open question 2), then deleted. Addresses are personal data in most
+- Visitor rows are kept for the same retention as the logs, 14 days (owner's answer 17), then deleted. Addresses are personal data in most
   jurisdictions; `docs/edge.md` says what is kept and for how long.
 
-**Into StorageForge.** The logs stay on their hosts, rotated there (14 days by default), and keep being written with the controller gone.
+**Into StorageForge.** The logs stay on their hosts, rotated there (14 days, owner's answer 17), and keep being written with the controller gone.
 StorageForge reads them as it reads other host logs (`hostlogs.py`, the agent's log plugin where an agent runs), with new log rules
 (`logrules.py`). An **Edge** page under Infrastructure, beside the StorageForge network page, shows per resource: state; DNS; certificate
 expiry; the exit-to-site handshake age; requests, WAF matches and blocks over 24 hours and 7 days; the top source addresses; CrowdSec
@@ -653,15 +654,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 
 ## Open questions for the owner
 
-1. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
-   request and response body capture for a limited time, for tuning?
-2. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
-3. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
-   (more accurate, needs a free MaxMind account and its licence key in the vault)?
-4. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
+1. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
-
-5. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
+2. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
 
 ## Post-1.0
 
