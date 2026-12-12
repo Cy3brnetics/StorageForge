@@ -48,15 +48,20 @@ What Pangolin is made of, and what SF Edge puts in each place:
 9. **A standalone edge controller** (later the same day): "the proxy controller should be able to run as a standalone container
    separate from the SF stack, so it can run on its own and not lose the management interface if SF goes down, so the management can
    tag along with either the exit node, a site or the main SF controller". SF Edge's management is its own container with its own
-   web UI, API, database and accounts (section *The edge controller*). The main controller manages it through its API when both are
-   there, and is never needed for it.
+   web UI, API, database and accounts (section *The edge controller*). Once deployed, it never needs the main controller to run.
+10. **An add-on that StorageForge installs** (later the same day): "the proxy is an add on on top of SF so SF will install the proxy and
+   will ask the user how it wants to deploy the network, what parts go on what connected boxes". SF Edge is not installed on its own:
+   the main controller installs it through a deploy wizard that asks which connected hosts take which part (section *Deploying it:
+   the wizard*). Answer 9 still holds at run time: once deployed, the edge controller and its nodes keep working with the main
+   controller down.
 
 ## Goals
 
-- **The edge controller runs on its own** (owner's answer 9). One container, `storageforge-edge`, with its own web UI, API, database,
-  accounts and signing key. It can be started alone with one command and no StorageForge stack at all, and placed on an exit, on a
-  site, or beside the main controller. If the main controller is down, the Edge management stays up; if the edge controller is down,
-  every resource keeps serving (rule 16), and only changes wait.
+- **An add-on that StorageForge deploys** (owner's answer 10). The main controller installs SF Edge through a wizard that asks which
+  connected hosts take which part: the edge controller, the exits, their standbys and the sites. Every answer becomes one plan.
+- **The edge controller keeps running on its own** (owner's answer 9). One container, `storageforge-edge`, with its own web UI, API,
+  database, accounts and signing key, placed on an exit, on a site, or beside the main controller. If the main controller is down,
+  the Edge management stays up; if the edge controller is down, every resource keeps serving (rule 16), and only changes wait.
 - **A second StorageForge network, `sfedge`**, separate from `sfnet` in range, port, interface name and keys. The owner's rule of
   2026-11-16 (roadmap: *the StorageForge network carries only StorageForge-managed connections*) holds: public traffic never goes over
   `sfnet`, and nothing of StorageForge's management goes over `sfedge`.
@@ -140,9 +145,11 @@ outside, it is published as one of its own resources, behind Authelia and an acc
 **How it changes exits and sites without the main controller.** The main controller changes hosts through SSH and its signed runner.
 The edge controller has neither. Instead each exit and site runs a small node component that enrols once and then **pulls**:
 
-- **Enrolment.** The edge controller gives a one-time token (valid 24 hours, shown once). On an exit, `storageforge-edge-node join
-  <controller> <token>` installs the node service; on a site, the site container takes the token in its environment. The node makes
-  its WireGuard key and its own signing key in place, and the controller pins both.
+- **Enrolment.** The deploy plan asks the edge controller for a one-time token per node (valid 24 hours, never shown in the plan or
+  the audit) and hands it to the node on the signed runner's standard input. On an exit the plan installs the node service; on a site
+  the site container takes the token. The node makes its WireGuard key and its own signing key in place, and the edge controller pins
+  both. Enrolling a node by hand (`storageforge-edge-node join <controller> <token>`) is there for recovery, when the main controller
+  is gone.
 - **Config as signed bundles.** Every change is a plan in the edge controller with the same review, re-entered password and audit as
   in the main controller. Applying it makes one bundle per node (nginx files, `targets.conf`, firewall rules, certificate requests),
   signed with the edge controller's hybrid key, numbered so a replayed or older bundle is refused.
@@ -151,16 +158,14 @@ The edge controller has neither. Instead each exit and site runs a small node co
   firewall goes through `storageforge-fwrules` with its rollback timer, confirmed only by the node's next successful pull. A node that
   cannot apply keeps the old config and says why at its next pull.
 - **Exits keep stock programs.** The node on an exit is a small root service (a systemd unit) that writes config for the distribution's
-  nginx, ModSecurity, CRS, certbot and CrowdSec and reloads them. It installs those packages itself at enrolment when the edge
-  controller runs alone, or the main controller installs them through the Toolbox when it is there. Either way they are the
-  distribution's packages, as before.
+  nginx, ModSecurity, CRS, certbot and CrowdSec and reloads them. The main controller installs those packages through the Toolbox when
+  it deploys the exit; the node never installs software. They are the distribution's packages, as before.
 
-**With the main controller.** When both run, the main controller treats the edge controller as a platform connection, like Proxmox VE
+**With the main controller.** After the deploy, the main controller treats the edge controller as a platform connection, like Proxmox VE
 or Pangolin (`api-connections`): a token that can only do what its role allows, a pinned certificate, read-back of what it holds.
 Through it the main controller:
 
-- deploys the edge controller and nodes onto managed hosts with plans (a Toolbox entry `storageforge-edge` and the `edge-site` step),
-  and enrols them for the operator;
+- deploys the edge controller and nodes onto managed hosts with the wizard's plan, and adds or moves parts later the same way;
 - shows the Edge page inside its own UI, every change going to the edge controller's API, audited on both sides;
 - feeds exposure, the crypto inventory, security findings and alerts from what the edge controller reports;
 - keeps a nightly copy of the edge controller's backup, so a lost edge controller can be rebuilt from the main one.
@@ -173,8 +178,26 @@ file (age, with a passphrase or a recipient key), the same way the main controll
 host, then pointing the nodes at the new address with one signed bundle from the old controller (or a re-enrolment when the old one is
 gone), is how the management moves between a site, an exit and the main controller's host.
 
-**Standalone install.** The one-line installer takes `--edge`: it installs only the edge controller, with no StorageForge stack.
-`docker compose -f docker-compose.edge.yml up -d` does the same by hand.
+### Deploying it: the wizard (owner's answer 10)
+
+SF Edge is switched on from the main controller (Edge → **Set up SF Edge…**), on the `proxy` and `mcp-proxy` branches. The wizard reads
+what the main controller already knows about every connected host (its addresses and what exposure rates them, its distribution, free
+ports, container runtime, whether it is a remote node behind NAT) and asks, one step at a time:
+
+1. **Where the edge controller goes:** beside the main controller (the default), on a site host, or on an exit. Each choice says what
+   it means: beside the main controller, both are lost together with that machine; on an exit, the management survives the loss of
+   every site; on a site, it stays inside the network it serves.
+2. **Which hosts are exits.** Only candidates can be picked (a public address, 80/tcp, 443/tcp and the edge's WireGuard port free, a
+   supported distribution); the others are listed greyed with the reason. Optionally a standby for each.
+3. **Which hosts are sites**, and on each, which local addresses and ports may be published (the site's allow list). Hosts with no
+   container runtime are offered the Toolbox's Docker or Podman install first.
+4. **The first resource**, optional: a domain, an exit, a target, and an access rule, since with none it serves nobody.
+5. **Review:** one plan with every step in order, the edge controller's container, the Toolbox packages on each exit, the site
+   containers, the `sfedge` keys, the enrolment of each node, and the firewall changes each one makes, checked against the index like
+   any plan. Nothing is installed before this plan is applied.
+
+Adding a host later, moving the edge controller, or removing SF Edge runs the same wizard from where things stand. Removing it takes
+every node's config, container and firewall table away and keeps the edge controller's last backup in the main controller.
 
 ### The network: `sfedge`
 
@@ -436,7 +459,8 @@ and `edge_audit` (hash-chained).
 | `Dockerfile` target `edgesite`, `docker/edge-site/` | the site connector |
 | `docs/edge.md` | the operator's page |
 | `storageforge_edge/` | the edge controller: its app, database, accounts, audit, plans, bundles, enrolment, backup |
-| `Dockerfile` target `edge`, `docker-compose.edge.yml` | the edge controller's image and its standalone stack |
+| `Dockerfile` target `edge`, `docker-compose.edge.yml` | the edge controller's image and the compose file the deploy puts on its host |
+| `static/edgewizard.js`, `edgedeploy.py` | the main controller's deploy wizard and the plan it makes |
 | `storageforge-edge-node` | the node service on exits, and the pull loop in the site container |
 | `edgeconnection.py` | the main controller's platform connection to an edge controller |
 
@@ -450,9 +474,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 0. On `main`: `accessrules.py`, its tables, default deny on `sf0` through `storageforge-fwrules` with the rollback timer, the
    Traffic tab. Tests: first match and default deny over a table of packets in nft's check mode; the rules StorageForge needs for
    itself are always generated; a change to `sf0` rules without a rollback timer is refused. Then `main` is merged into `proxy`.
-1. The edge controller on its own: the `edge` image, `docker-compose.edge.yml`, its database, accounts, audit and an empty Edge page;
-   enrolment tokens; signed bundles and the node's pull loop. Tests: it starts with no StorageForge stack and no main-controller
-   database; a bundle with a bad signature, an older number or for another node is refused; a node keeps its old config when a
+1. The edge controller: the `edge` image, `docker-compose.edge.yml`, its database, accounts, audit and an empty Edge page;
+   enrolment tokens; signed bundles and the node's pull loop. Tests: once started, it runs with the main controller stopped and
+   never reads the main controller's database; a bundle with a bad signature, an older number or for another node is refused; a node keeps its old config when a
    bundle fails `nginx -t`.
 2. `sfedge` network: `sfnetwork.py` generalised, `edgenet.py` in the edge controller's own schema, interface naming, CLI. Tests: separate range and port
    from `sfnet`; a site trusts only its exits' `/32`; an exit trusts only its resources' sites.
@@ -463,8 +487,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 5. Logging, monitoring, alerts, the Edge page; GeoIP on the exit (module, databases, timer), `edge_visitors`, the Visitors tab and map.
    Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
 6. Login: Authelia via `auth_request`, its portal published as a resource on the same exit.
-7. The main controller's connection to the edge controller: deploy, enrol, the Edge page inside its UI, and the nightly copy of the
-   edge controller's backup.
+7. The deploy wizard and the main controller's connection to the edge controller: placement, exits, sites, enrolment, the Edge page
+   inside its UI, and the nightly copy of the edge controller's backup. Tests: a host that is not a candidate cannot be picked as an
+   exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
 8. Exposure, security findings, crypto inventory, `docs/edge.md`, and a lab tier: an exit VM with a public-like address, a site VM,
    a target, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
    main controller stopped (the Edge UI keeps working), then the edge controller stopped too (everything keeps serving).
@@ -483,9 +508,8 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 7. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
 
-8. **Where the edge controller lives by default.** Beside the main controller when the installer finds one, otherwise standalone on
-   the host it is installed on? And may the edge controller install the exit packages itself when it runs alone (it needs root on the
-   exit through its node service), or should a standalone exit be prepared by hand?
+8. **The wizard's default placement for the edge controller.** Beside the main controller (this spec), or should it suggest an exit,
+   so the management survives the loss of the main controller's machine?
 9. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
 
 ## Post-1.0
