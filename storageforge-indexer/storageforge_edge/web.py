@@ -30,7 +30,7 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import access, authelia, brand, edgenet, edgesites, inventory, plans, store, tls
+from . import access, authelia, brand, compile_nginx, edgeexits, edgenet, edgesites, inventory, plans, store, tls
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -189,6 +189,22 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         return jsonify(resources=[{'name': r[0], **plans.current(conn(), f'resource:{r[0]}'), **plans.current(conn(), f'route:{r[0]}'),
                                    'targets': edgesites.targets(conn(), resource=r[0])} for r in rows])
 
+    @route('/api/rules/<name>', 'view')
+    def api_rules(name: str):
+        c = conn()
+        res = edgeexits.resource_row(c, name)
+        if not res:
+            return jsonify(error='no such resource'), 404
+        rules = edgeexits.rules_of(c, name)
+        return jsonify(resource=name, kind=edgeexits.kind_of(c, name), login=res['login'], rules=rules,
+                       text=[edgeexits.rule_text(r) for r in rules], access=compile_nginx.access_summary(rules),
+                       findings=edgeexits.findings(c, name), lists=sorted(edgeexits.lists_of(c)))
+
+    @route('/api/lists', 'view')
+    def api_lists():
+        c = conn()
+        return jsonify(lists=[{'name': k, **v, 'used_by': edgeexits.used_by(c, k)} for k, v in sorted(edgeexits.lists_full(c).items())])
+
     @route('/api/sites', 'view')
     def api_sites():
         return jsonify(sites=edgesites.listing(conn()), targets=edgesites.targets(conn()))
@@ -205,7 +221,7 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
     def api_settings():
         c = conn()
         return jsonify(url=ctl.public_url(c), domain=store.get_setting(c, 'domain'), role_groups=access.mapping(c),
-                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT)
+                       brand=brand.public(c), tls=cert_info(), sign_out=SIGN_OUT, acme=edgeexits.acme(c))
 
     @route('/api/audit', 'audit')
     def api_audit():

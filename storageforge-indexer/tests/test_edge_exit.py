@@ -128,6 +128,29 @@ class ExitPlans(SiteCase):
         self.e.join('exit3', 'exit')
         self.assertFalse([f for f in (self.files_of('exit3') or {'files': []})['files'] if f['path'].startswith('exit/')])
 
+    def test_the_page_reads_rules_lists_and_acme_and_plans_them_through_the_api(self):
+        from test_edge_brand import hits
+        b = self.e.browser('alice', 'admin')
+        made = b.post('/api/plans', {'kind': 'list-set', 'params': {'name': 'office', 'entries': ['192.0.2.0/24'], 'comment': 'the office'}})
+        self.assertEqual(made.status_code, 200, made.get_data(as_text=True))
+        self.plan('list-set', name='office', entries=['192.0.2.0/24'])
+        made = b.post('/api/plans', {'kind': 'rules-set', 'params': {'resource': 'files', 'rules': [
+            {'action': 'allow', 'match': {'source': ['@office']}}, {'action': 'allow', 'match': {'source': ['any'], 'path_exact': '/health'}}]}})
+        self.assertEqual(made.status_code, 200, made.get_data(as_text=True))
+        self.assertIn('public to everyone', made.get_json()['changes'][0]['after']['access'])
+        self.plan('rules-set', resource='files', rules=[{'action': 'allow', 'match': {'source': ['@office']}}])
+        got = b.get('/api/rules/files').get_json()
+        self.assertEqual((got['kind'], got['rules'], got['lists']), ('http', [{'action': 'allow', 'match': {'source': ['@office']}}], ['office']))
+        self.assertEqual(got['access'], '1 rule, then deny')
+        self.assertEqual(b.get('/api/rules/nope').status_code, 404)
+        self.assertEqual(b.get('/api/lists').get_json()['lists'][0]['used_by'], ['files'])
+        self.assertIn('acme', b.get('/api/settings').get_json())
+        for path in ('/api/rules/files', '/api/lists', '/api/resources', '/api/settings', '/api/crypto'):
+            self.assertEqual(hits(b.get(path).get_data(as_text=True)), [], path)
+        viewer = self.e.browser('vic', 'viewer')
+        self.assertEqual(viewer.get('/api/rules/files').status_code, 200)
+        self.assertEqual(viewer.post('/api/plans', {'kind': 'rules-set', 'params': {'resource': 'files', 'rules': []}}).status_code, 403)
+
     def test_removing_a_resource_takes_its_rules(self):
         self.plan('rules-set', resource='files', rules=[{'action': 'allow', 'match': {'source': ['any']}}])
         self.plan('resource-remove', name='files')

@@ -36,8 +36,8 @@ services:
     user: "0:0"            # root, with the capabilities below and no others
     cap_drop: [ALL]
     # NET_ADMIN: its WireGuard interface and its own nftables table, in this container's network namespace only.
-    # SETUID, SETGID: nginx's workers drop to nobody.
-    cap_add: [NET_ADMIN, SETUID, SETGID]
+    # SETUID, SETGID: nginx's workers drop to nobody. CHOWN: their temporary folders are made theirs (on its own tmpfs).
+    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]
     security_opt:
       - no-new-privileges:true
     sysctls:

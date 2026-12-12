@@ -60,7 +60,7 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
     lines = [
         '# the edge exit, written by StorageForge (edge-exit step). It publishes 80 and 443 and the edge network\'s WireGuard port only',
         f'name: {PROJECT}', 'services:', '  exit:', f'    image: {image}', '    restart: unless-stopped', '    read_only: true', '    user: "0:0"',
-        '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID]', '    security_opt: ["no-new-privileges:true"]',
+        '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]', '    security_opt: ["no-new-privileges:true"]',
         '    sysctls: {net.ipv4.ip_unprivileged_port_start: "0", net.ipv4.conf.all.src_valid_mark: "1"}',
         f'    ports: ["80:80/tcp", "443:443/tcp", "{int(wg_port)}:{int(wg_port)}/udp"]',
         '    environment:', f'      STORAGEFORGE_EDGE_URL: "{url}"', '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token',
