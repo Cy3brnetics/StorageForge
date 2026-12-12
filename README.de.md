@@ -1,0 +1,200 @@
+[English](README.md) | **Deutsch** | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md)
+
+> **Hinweis:** Dies ist eine Übersetzung des [englischen Originals](README.md) auf dem Stand von Commit `8fee5da7`; Einleitung, Lizenz und „Aktueller Stand“ auf dem Stand von Commit `2405b95`. Bei Abweichungen oder Unklarheiten gilt das englische Original.
+
+<!-- sf-translation-header-end -->
+
+# StorageForge
+
+**Die selbst gehostete Control Plane für Homelabs und kleine Unternehmen.** Sehen, planen und ändern Sie Ihre Linux-Server von einer zentralen Stelle aus: ihren Speicher, ihr Netzwerk, ihre Backups und Workloads – mit einem Controller, der auf Ihrer eigenen Hardware läuft.
+
+StorageForge verbindet sich per SSH mit Ihren Maschinen, führt einen Index dessen, was jede enthält, und macht aus jeder Änderung einen Plan, den Sie lesen, bevor er läuft: Freigaben, Pools, Backups, Firewall-Regeln, WireGuard-Netze, Container und VMs. Auf einem Host muss nichts installiert werden, um ihn zu scannen. Was StorageForge einrichtet, gehört dem Host: Es läuft weiter, wenn der Controller abgeschaltet ist, und funktioniert auch dann noch, wenn der Controller endgültig verschwunden ist.
+
+![Topologie-Ansicht](docs/images/topology.jpg)
+
+## Für wen es gedacht ist
+
+- **Homelabs, die über einen einzelnen Rechner hinausgewachsen sind:** ein NAS, ein Hypervisor, einige Container, ein oder zwei VPS und eine Einrichtung, die in der Shell-History und im Gedächtnis einer einzelnen Person lebt.
+- **Kleine Unternehmen, in denen ein oder zwei Personen die IT machen,** die wissen müssen, welche Daten es nur in einer Kopie gibt, wer was erreichen kann und was sich geändert hat – ohne Enterprise-Suite und ohne Cloud-Abonnement.
+
+## Ihre Infrastruktur bleibt Ihre
+
+- **Selbst gehostet, ohne Konto.** StorageForge läuft als Docker-Compose-Stack auf einer Maschine, die Ihnen gehört, und es gibt keinen StorageForge-Clouddienst, bei dem Sie sich anmelden müssten. Sein Index Ihrer Hosts bleibt in seiner eigenen Datenbank auf dieser Maschine, und von sich aus kontaktiert es nichts außerhalb Ihres Netzes: Die Release-Prüfung und jeder Alarmkanal sind aus, bis Sie sie einrichten.
+- **Gewöhnliche Werkzeuge, gewöhnliche Ergebnisse.** Eine Freigabe, die es anlegt, ist eine NFS- oder Samba-Freigabe, ein Zeitplan ist ein systemd-Timer, eine Firewall-Regel ist eine nftables-Regel, ein Backup ist ein restic-, Borg- oder Kopia-Repository. Wenn Sie StorageForge nicht mehr nutzen, gibt es nichts, wovon Sie wegmigrieren müssten.
+- **Open Source unter der [Apache License 2.0](LICENSE).** Lesen, prüfen, ändern und betreiben Sie es. Alles, was dieses README beschreibt, steckt im Open-Source-Code.
+- **Post-Quanten-Schlüsselaustausch auf den Kanälen, die es selbst kontrolliert:** hybrides X25519 mit ML-KEM-1024, und Signaturen gepaart mit ML-DSA-87. Wo ein Protokoll eines Drittanbieters noch keine Post-Quanten-Option hat, führt das Krypto-Inventar es als Ausnahme auf, statt es zu verbergen. Siehe [Sicherheit](docs/security.md).
+- **Datenschutz ist einfacher, wenn die Daten das Haus nie verlassen.** Index und Logs im eigenen Haus zu behalten hilft Ihnen, Pflichten wie die DSGVO zu erfüllen, aber kein Werkzeug macht Sie allein dadurch konform, und StorageForge behauptet das auch nicht.
+
+## Was es ist und was nicht
+
+StorageForge bringt keinen eigenen Storage-Stack mit. Es meldet sich per SSH an und steuert die Werkzeuge, die Ihre Maschinen ohnehin haben: `rsync`, `zfs`, `btrfs`, LVM, mdadm, NFS, Samba, systemd, `nft` und den Rest. Eine Freigabe, die es anlegt, ist eine gewöhnliche NFS- oder Samba-Freigabe, ein Zeitplan ist ein gewöhnlicher systemd-Timer und eine Kopie ein gewöhnliches `rsync` oder ein Snapshot-Send. Was es hinzufügt, ist die Automatisierung: Es weiß, was auf jedem Host liegt, prüft einen Plan dagegen, bevor irgendetwas läuft, und schreibt das Skript für Sie – Sie müssen sich weder die Befehle noch deren Reihenfolge merken.
+
+Es übernimmt außerdem, was bereits vorhanden ist, sodass sich alles an einer Stelle bearbeiten lässt:
+
+- **Festplatten-Layouts:** Ein gescannter Host öffnet sich im Planer als Entwurf, der aus dem Vorhandenen aufgebaut ist – mit seinen Festplatten, Pools, Subvolumes, LVM, mdadm und Mounts.
+- **NFS- und Samba-Freigaben**, die der Scan gefunden hat, lassen sich bearbeiten. Beim Anwenden wird die alte Zeile in `/etc/exports` oder `smb.conf` nach einer Sicherung auskommentiert, und ab dann stellt die eigene Datei von StorageForge die Freigabe bereit.
+- **rsnapshot- und snapper-Jobs** lassen sich importieren. Sie behalten ihre eigene Konfiguration und ihre Timer, und StorageForge kann sie ausführen, pausieren, aus ihnen wiederherstellen und ihre Aufbewahrung ändern.
+- **Container und VMs** lassen sich als Compose-Datei, Quadlet-Unit, libvirt-XML oder Incus-YAML erfassen; spätere Messungen werden mit dieser Erfassung verglichen.
+- **Docker-Engine-Einstellungen:** Die Schlüssel, die Sie ändern, werden in die vorhandene `daemon.json` des Hosts eingefügt, und die alte Datei bleibt erhalten.
+
+Es birgt also dieselben Risiken, wie diese Befehle selbst auszuführen, und verlangt dieselbe Sorgfalt. Jedes Skript zeigt, was es tun würde, bevor es irgendetwas tut – lesen Sie das, bevor Sie anwenden. Halten Sie Backups bereit und einen Zugang zu jeder Maschine, der nicht über SSH läuft, wie Sie es ohnehin tun würden. Betreiben Sie es in Ihrem LAN hinter seinem TLS-Proxy, nicht im Internet.
+
+Es steht unter der [Apache License, Version 2.0](LICENSE), ohne jede Gewährleistung, und niemand, der daran geschrieben hat, haftet für das, was es auf Ihren Rechnern oder mit Ihren Daten anrichtet (Abschnitte 7 und 8 der Lizenz). Releases bis einschließlich 0.6.11 wurden unter der WTFPL, Version 2, veröffentlicht und bleiben unter ihr verfügbar. Ein guter Teil des Codes entstand mit KI-Unterstützung, und einige Funktionen haben das Labor noch nicht durchlaufen (siehe [Wie es getestet wird](#wie-es-getestet-wird)).
+
+## Warum eine Control Plane
+
+Speicher und Netzwerke auf einer Handvoll Maschinen leben meist in der Shell-History, auf einer alten Wiki-Seite und im Gedächtnis einer einzelnen Person. Die wichtigen Fragen lassen sich von dort aus kaum beantworten: Welche Daten gibt es nur in einer Kopie, welche Container nutzen diesen Ordner, passt diese Kopie noch, wer kann diese Freigabe erreichen, und was passiert, wenn diese Festplatte fehlt, während der Job läuft?
+
+Monitoring-Werkzeuge zeigen, wie voll eine Festplatte ist. Backup-Werkzeuge kopieren, worauf man sie ansetzt. Konfigurationswerkzeuge setzen um, was man beschreibt, wissen aber nicht, was auf der Festplatte liegt. StorageForge verbindet das: Es führt ein durchsuchbares Verzeichnis dessen, was jeder Host enthält, und prüft jeden Plan dagegen, bevor irgendetwas läuft.
+
+StorageForge wird aktiv und offen entwickelt. Es ist jung: Lesen Sie [Aktueller Stand](#aktueller-stand), bevor Sie ihm Daten anvertrauen, die Sie nicht verlieren dürfen.
+
+## Was es kann
+
+- **Findet Dateien auf jedem Host.** Suche nach Name, Größe, Alter, Host oder Ordner in der Web-Oberfläche oder per CLI; dazu sehen Sie, was sich zwischen Scans geändert hat, doppelte Ordner und selten genutzte („kalte“) Daten.
+- **Kartiert den Speicher.** Festplatten, Pools, Datasets, Mounts, Links, Freigaben und die Kopien dazwischen – als bearbeitbare Topologie und als Graph, jeweils mit dem 3-2-1-Schutzstatus. Es liest Layouts von btrfs, ZFS, LVM, mdadm und LUKS.
+- **Entwirft Hosts.** Der Planer deckt Geräte, Mounts, Links, RAID-Kapazität und Schutz ab und exportiert Bash-, Ansible-, systemd- und Blueprint-Dateien.
+- **Plant Änderungen.** Ordner-, btrfs-, ZFS- und LVM-Aufgaben, Mounts und Laufwerke, in fester Reihenfolge – wie ein Playbook für Speicher.
+- **Verschiebt und schützt Daten.** Kopien, Umstellungen (Cutover), Spiegel, rsnapshot, Git-Spiegel und Snapshot-Sends. Vorhandene rsnapshot- und snapper-Jobs lassen sich importieren.
+- **Rollt Freigaben aus**, für den Server und jeden Client: NFS und SMB sowie SFTP, S3, WebDAV, rclone serve, iSCSI, NVMe over TCP, NBD, virtiofs und GlusterFS. Außerdem bindet es jedes rclone-Remote auf einem Host ein, auf Wunsch mit rclone crypt. Siehe [Netzwerkdateisysteme](docs/network-filesystems.md).
+- **Baut Storage-Aufgaben aus Bausteinen**, mit Schutzbedingungen wie „require mounted“, und führt sie von Hand oder per Timer aus.
+- **Zeigt das Docker-, Podman- und Git-Inventar:** welche Container einen Ordner nutzen, welche Repositories ungepushte Arbeit haben oder nur in einer Kopie existieren.
+- **Zeigt jeden Container und jede VM** auf der [Workloads-Seite](docs/workloads-page.md) als einen Baum aus Hosts, Laufzeitumgebungen und Workloads. Aktionen und der Assistent für neue Workloads münden in geprüfte Änderungspläne, und Gäste auf Proxmox VE werden mit `qm` und `pct` angelegt. Die Engine-Einstellungen einer Docker-Laufzeit lassen sich auf dieselbe Weise bearbeiten.
+- **Kartiert Netzwerk und Infrastruktur:** Netze, Firewalls, lauschende Dienste und wer was erreichen kann, [Netzwerkgeräte](docs/network-devices.md), die über eine einheitliche Sprache geändert werden – mit Rollback auf dem Gerät selbst –, und [Plattformanbindungen](docs/api-connections.md) für Proxmox VE, TrueNAS und andere.
+- **Installiert Werkzeuge und baut Hosts neu auf:** ein signierter [Toolbox](docs/toolbox.md)-Katalog mit Werkzeugen wie WireGuard sowie das [Klonen oder Migrieren eines Hosts](docs/host-migration.md) zwischen Maschinen und VMs.
+- **Hilft, Ransomware zu erkennen und ihren Schaden zu begrenzen, und überwacht die Sicherheit:** Köderdateien, Aufbewahrungssperren, eine hostseitige Notbremse, Logs und ein optionaler [Agent](docs/agent.md). Siehe [Ransomware-Abwehr](docs/ransomware-defense.md).
+- **Löst Alarme aus** bei fehlgeschlagenen Jobs, Drift, Festplatten- und Pool-Zustand sowie einer defekten `/etc/fstab` und schickt sie an Ihre Alarmkanäle (ntfy, Gotify, Webhook, SMS).
+- **Schreibt Berichte:** Architekturberichte in Markdown und `.canvas`-Exporte für Obsidian.
+
+[Was StorageForge kann](docs/capabilities.md) listet alles als einen Baum auf.
+
+## Wie es funktioniert
+
+1. **Scannen.** Ein gebundener Vault-Schlüssel verbindet sich per SSH und führt gewöhnliche, nur lesende Befehle aus: `find`, `findmnt`, `lsblk`, `df`, `ip`, `ss`, `journalctl`, `zpool`, `git`, `docker` und die Abfragen des Paketmanagers. Außerdem liest es Dateien wie `/etc/fstab`, die Samba-Konfiguration und die `authorized_keys` jedes Kontos. Ein Scan installiert nichts; das Einzige, was er hinterlässt, ist ein kurzlebiger temporärer Ordner in `/tmp`, den er wieder entfernt.
+2. **Ansehen.** Topologie, Suche und die Inventar-Panels antworten aus dem Index, ohne sich mit einem Host zu verbinden.
+3. **Entwerfen.** Markieren Sie Tiers, Schutz, Exporte und Links. Ihre Absichten überstehen erneute Scans.
+4. **Planen.** Stellen Sie Änderungen, Verschiebungen, Freigaben oder eine Aufgabe zusammen. Jede davon wird schon beim Bearbeiten gegen den Index geprüft.
+5. **Ausführen.** Laden Sie das Skript herunter und führen Sie es selbst aus, oder rollen Sie es über den Runner auf dem Host aus, der nur von StorageForge signierte Skripte ausführt. Ohne Optionen gestartet, meldet ein Skript nur `ok`, `missing` oder `conflict`. Es ändert erst dann etwas, wenn Sie sein Modus-Flag übergeben (`--apply`, oder `--run`, `--install` bzw. `--cutover` bei Verschiebungen und Aufgaben).
+6. **Erneut scannen.** Der nächste Scan zeigt das Ergebnis und meldet Drift, wenn etwas Ausgerolltes von Hand geändert wurde.
+
+Die Regeln, denen jede Funktion folgt, stehen unter [Konzepte](docs/de/concepts.md#die-regeln).
+
+## Was es auf Ihren Hosts hinterlässt
+
+Alles, was StorageForge auf einem Host einrichtet, funktioniert auch ohne StorageForge. Generierte Skripte und Units bringen ihre eigenen Hilfsfunktionen mit und rufen nichts auf dem Controller auf, das sie zum Laufen brauchen.
+
+- **Zeitpläne, Storage-Aufgaben und Jobs** (Kopien, Spiegel, rsnapshot, Git-Spiegel, Snapshot-Sends samt deren Prüfungen und Rotationen) laufen über systemd-Timer auf dem Host, oder per cron, wo es kein systemd gibt. Der Controller startet sie nie. Ein Lauf meldet sich beim Controller zurück, wenn er kann; wenn nicht, sagt das Skript das, hält den Eintrag für den nächsten Scan auf dem Host fest und macht weiter.
+- **Freigaben, Mounts, Firewall-Regeln, private Netze, Tunnel und der Köder-Wächter gegen Ransomware** sind gewöhnliche Dienste und Konfiguration und kommen nach einem Neustart von selbst wieder.
+- **Installierte Skripte lassen sich lesen und von Hand ausführen.** Ohne Flags berichten sie nur, sodass Sie sehen, was eines tun würde, ohne dass sonst etwas laufen muss.
+
+Manches braucht dagegen den Controller oder etwas, das Sie selbst aufbewahren:
+
+- Neue Deployments und Änderungen, Scans, Alarme und die Web-Ansichten.
+- **Schlüssel für LUKS und rclone crypt liegen im Vault des Controllers.** Bewahren Sie von jedem eine Offline-Kopie auf: Ohne sie kann ein Host einen verschlüsselten Pool nach einem Neustart nicht wieder öffnen, wenn der Controller weg ist.
+- SSH-CA-Hostzertifikate (90 Tage) und Nebula-Zertifikate (standardmäßig zwei Jahre) werden vom Controller erneuert.
+- In einem privaten Netz, in dem der Controller selbst der Hub ist, erreichen sich die Hosts über ihn nicht mehr, sobald er weg ist.
+- Aufbewahrungssperren werden über den Controller aufgehoben. Ohne ihn muss root auf dem Host sie von Hand aufheben.
+
+Das Entfernen des Deploy-Zugangs (`storageforge-index deploy setup-script --remove`, als root ausgeführt) nimmt StorageForge sein Konto, den Runner und die sudo-Regel weg und lässt Daten, Freigaben und Timer stehen. Ein Job oder Snapshot-Send, der sich von einem anderen Host aus auf diesem Host anmeldet, nutzt genau dieses Konto – verlegen oder entfernen Sie solche Jobs also vorher. Jede Art von Komponente, die StorageForge installiert (Zeitpläne, Aufgaben, Jobs, der Köder-Wächter, der Agent, der Scan-Zugang), hat ihre eigene Deinstallation.
+
+## Was es auf einem Host öffnen kann und was nicht
+
+StorageForge öffnet nie von sich aus einen Port und lockert nie selbstständig eine Firewall. Jede Öffnung geht auf etwas zurück, das ein Mensch entworfen und angewendet hat, und der Plan sagt vor dem Ausführen, was er öffnen wird. Die einzigen Firewall-Änderungen, die es ohne Anwenden durch eine Person vornimmt, sind Sperren: die Ransomware-Notbremse, sobald Sie sie scharf geschaltet haben.
+
+- **Scannen** öffnet keinen Port, ändert keine Firewall-Regel und fügt nichts hinzu. Es sieht nur, was das Scan-Konto lesen darf.
+- **Lesender Scan-Zugang** (optional, einmalig als root eingerichtet) fügt keine sudoers-Regel hinzu. Er legt eine Gruppe an, Kopien von `find` und `sha256sum`, die jede Datei lesen und nichts schreiben können, einen Schlüssel, mit dem der Host seine Scan-Ergebnisse signiert, und einen stündlichen root-Job, der SMART- und btrfs-Zustand erfasst.
+- **Deploy-Zugang** (optional) öffnet keinen Port und fasst weder die Firewall noch `sshd_config` an. Er legt ein Systemkonto ohne Passwort an, dessen SSH-Schlüssel nur den Runner starten kann, sowie eine sudoers-Datei, mit der dieses Konto zwei Dinge als root ausführen darf: den Runner und den festen Satz an Aktionen, mit denen sich Jobs gegenseitig bedienen. Der Runner prüft auf dem Host, dass jedes Skript von genau diesem Controller, für genau diesen Host, innerhalb der letzten zehn Minuten signiert wurde und noch nie gelaufen ist. Ein gestohlener Deploy-Schlüssel allein führt nichts aus.
+- **Das sudo-Passwort**, das Sie zum Einrichten eines Zugangs eingeben, geht an genau diese eine SSH-Sitzung und wird nie gespeichert, protokolliert oder ins Audit-Log geschrieben. Es wird nur an einen Host gesendet, dessen Schlüssel ein Mensch verglichen und bestätigt hat. Sie können das Einrichtungsskript stattdessen auch selbst als root ausführen.
+- **Was beim Anwenden Ports öffnet:** Freigaben, Toolbox-Werkzeuge, private Netze und Tunnel. Beim Anwenden einer Freigabe wird auch ihr Port in der Host-Firewall geöffnet: mit ufw nur für die Clients, die Sie angeben, mit firewalld oder ohne angegebene Adressen dagegen für jede Quelle. S3, WebDAV und rclone serve lauschen auf allen Interfaces, ebenso Toolbox-Werkzeuge, deren Aufgabe es ist, dem Netz Dienste bereitzustellen (WireGuard, OpenVPN, Samba, NFS, Caddy, Traefik und einige andere). Die meisten anderen Werkzeuge lauschen auf Loopback. Ein Tunnel kann einen Dienst veröffentlichen, ohne einen Port zu öffnen – eine Auswertung der Firewall zeigt ihn dann nicht.
+- **Firewall- und SSH-Regeln** ändern sich nur durch einen Planschritt. Eine Allow-Regel ohne Quelle bedeutet „von überall“. Auf Routern und anderen Netzwerkgeräten setzt jede Änderung zuerst einen Rollback-Timer auf dem Gerät selbst, der die Änderung rückgängig macht, falls sie nicht bestätigt wird – selbst wenn StorageForge nicht mehr da ist. Auf Linux-Hosts ist dieser Timer optional.
+- **Der Agent** ist auf jedem Host aus, bis ihn jemand einschaltet. Er lauscht nie: Er baut selbst die Verbindung zum Controller auf und setzt eine Firewall-Regel, die ihn darauf beschränkt, nur den Controller zu erreichen. Über diese Verbindung kann der Controller nur Plugins schicken, die Sie freigegeben haben, niemals Befehle.
+- **Der Controller** veröffentlicht einen einzigen Port, 8443, nur HTTPS, auf allen Interfaces, sofern Sie nicht `STORAGEFORGE_HTTPS_BIND=127.0.0.1` setzen. Ohne Anmeldung erreicht man nur die Anmelde- und Einladungsseiten, einen Health-Check und Endpunkte für Berichte, die jeweils ein eigenes Token verlangen. Remote-Knoten (Port 2222), der Agent-Empfänger (7843) und netconsole sind separate Erweiterungen, die aus sind, bis Sie sie starten.
+
+Das Eine, das Sie im Kopf behalten sollten: Sobald ein Host Deploy-Zugang hat, kann jeder, der StorageForge kontrolliert und die Berechtigung `hosts.command` besitzt, dort eigene Befehle als root ausführen. Das ist nicht mehr als der root-Zugang per SSH, den Sie ihm gegeben haben, macht den Controller aber schützenswert. Der übrige Schutz:
+
+- **SSH-Schlüssel sind im Ruhezustand verschlüsselt.** Ein mit Argon2id aus dem Vault-Secret abgeleiteter Schlüssel umhüllt für jeden SSH-Schlüssel einen eigenen AES-256-GCM-Schlüssel. Ein Schlüssel wird nur dann in gesperrten Speicher entschlüsselt, wenn eine Aufgabe ihn braucht, an einen ssh-agent übergeben, der nur für diese Aufgabe existiert, und danach gelöscht. Mit der optionalen [Schlüssel-Enklave](docs/secrets.md), einer kleinen VM ohne Netzwerk und ohne Festplatte, bleiben Vault-Schlüssel und SSH-Schlüssel innerhalb der VM, und Signaturen werden dort erzeugt. RSA-Schlüssel und importierte Schlüssel durchlaufen den Controller einmal, beim Import.
+- **Backups enthalten nie das Vault-Secret.** Bewahren Sie es an einem anderen Ort auf. Schalten Sie das [zweite Schloss](docs/security.md) ein, dann öffnet das Secret allein gar nichts.
+- **Plan-Secrets** (Auth-Keys, Passwörter, Tokens) bleiben im Vault, bis ein Plan angewendet wird. Sie gelangen über die Standardeingabe des signierten Laufs auf den Host und landen im Arbeitsspeicher unter `/run/storageforge/secrets`. Sie tauchen nie in einem Plan, einem Skript, einem Export, in der Ausgabe eines Laufs oder im Audit-Log auf.
+- **Jede Aktion prüft eine Berechtigung.** Rollen sind Mengen von Berechtigungen, vier davon sind eingebaut. Das Ausführen von Befehlen auf Hosts und andere sensible Aktionen fragen nach fünf Minuten erneut nach Ihrem Passwort. Ein FIDO2-Schlüssel kann Sie anmelden und Notfallaktionen bestätigen. Sitzungen dauern standardmäßig 30 Minuten, und fehlgeschlagene Anmeldungen werden ratenbegrenzt. Rollen gelten für die Web-Oberfläche und die API. Die CLI auf dem Server hat vollen Zugriff.
+- **Host-Schlüssel:** StorageForge führt eine eigene `known_hosts` und ignoriert `~/.ssh/config`. Es speichert den Schlüssel eines Hosts beim ersten Scan; ein geänderter Schlüssel schlägt danach fehl. Bevor es ein Passwort sendet oder die Konsole öffnet, muss ein Mensch den Fingerabdruck bestätigen.
+- **Das Audit-Log ist nur erweiterbar (append-only) und per Hash verkettet,** und `storageforge-index audit verify` prüft es. Ohne die Enklave werden Einträge, die am Ende des Logs abgeschnitten wurden, nicht erkannt. Mit ihr schon.
+
+[Sicherheit](docs/security.md) beschreibt das vollständige Bild.
+
+## Wie es getestet wird
+
+- **Unit-Test-Suite:** rund 4.710 Tests in drei Blöcken. *Light* ist reines Python plus die API. *Medium* führt die generierten Bash-Skripte gegen Platzhalter-Werkzeuge aus, testet den Scheduler, nft und iptables im Prüfmodus sowie die echte Rust-Enklave und den Agent. *Heavy* nutzt Chromium über Playwright, ein echtes sshd, Docker, die Kernel-Firewall und WireGuard. Property-Tests laufen in jedem Light-Durchlauf und noch einmal mit 2.000 Beispielen und frischem Seed in einem *Deep*-Durchlauf.
+- **Beide Datenbanken, bei jedem Release:** Jedes Release ab 0.6.4 durchläuft Light, Medium und Heavy auf SQLite und auf PostgreSQL 16. Jeder PostgreSQL-Durchlauf spielt alle Migrationen auf eine frische Datenbank ein. Das Upgrade einer bestehenden 0.5.x-PostgreSQL-Datenbank ist nicht getestet.
+- **CI** (GitHub und Forgejo) führt jeden Block auf beiden Datenbanken aus, dazu ruff und shellcheck, zizmor über die Workflows, eine Prüfung, dass der Browser-Planer und `capacity.py` übereinstimmen, die Rust-Tests der Agent- und Wire-Crates und baut das Image der Schlüssel-Enklave zweimal, um zu prüfen, dass es reproduzierbar ist. Der Image-Scan-Job (Trivy und Grype) ist rot wegen bekannter Probleme im Kernel der Enklave und im Basis-Image, über die noch entschieden werden muss.
+- **Jede Funktion ist ihren Tests zugeordnet:** `tests/feature_map.py` listet jede Funktion mit ihren Unit-Tests und Laborprüfungen, und ein Test schlägt fehl, wenn eine Funktion, eine Route oder ein Befehl keine hat.
+- **Das [KVM-Labor](docs/kvm-lab.md)** scannt, rollt aus, sendet zwischen Hosts und macht gezielt Dinge kaputt – auf Wegwerf-VMs mit Debian, Ubuntu, Fedora, openSUSE, Arch, Rocky Linux, AlmaLinux und Alpine, mit btrfs, ZFS, LVM, mdadm, LUKS und XFS, dazu Proxmox VE, TrueNAS, XCP-ng, RouterOS, OpenWrt und OPNsense. Es arbeitet überwiegend über die API; eine Prüfung lädt jede Seite der Web-Oberfläche. Der letzte vollständige Durchlauf am 2026-11-17 für 0.5.3 bestand 589 Prüfungen, keine schlug fehl, 2 wurden übersprungen.
+- **Noch nicht im Labor getestet:** Kein 0.6.x-Release hat das Labor durchlaufen. Das meiste, was 0.6.0 hinzugefügt hat, ist nur gebaut und per Unit-Tests geprüft, darunter die Workloads-Seite, die Plattformanbindungen, die Toolbox, der Agent, die SSH-CA, die Schritte für private Netze und ein Großteil der Arbeit an Sicherheit, Netzwerk und Migration. Das [Changelog](CHANGELOG.md) sagt, was davon betroffen ist. Alpine lässt sich scannen, Deployments werden aber abgelehnt, weil es dort weder bash noch systemd gibt.
+- **Was noch kein Test prüft:** Ein Test prüft, dass Skripte das gemeinsame Kit vollständig mitbringen, und die Job-, Send- und Scheduler-Tests führen die echten Host-Programme ohne Controller aus. Noch kein Test kappt den Controller mitten in einem Lauf oder prüft jedes generierte Skript darauf, dass es eigenständig ist.
+
+## Installation
+
+**Sie brauchen** eine Linux-Maschine mit Docker und Compose v2, die Ihre Hosts per SSH erreicht, sowie Hosts mit einem SSH-Server. Auf einem Host muss nichts installiert werden, um ihn zu scannen. [Installation und Einrichtung](docs/de/install.md) ist die vollständige Anleitung: Einstellungen, Zertifikate, erster Admin, Lese- und Deploy-Zugang, die optionalen Teile, Upgrade und Entfernen.
+
+**1. Starten.**
+
+```bash
+git clone https://github.com/Cy3brnetics/StorageForge.git
+cd StorageForge/storageforge-indexer
+git checkout v0.6.11
+docker compose up -d --build
+```
+
+`v0.6.11` ist das neueste Release. Checken Sie stattdessen `main` aus für das, was seitdem hinzugekommen ist, oder `mcp`, `proxy` bzw. `mcp-proxy` für diese Funktionen (siehe [Aktueller Stand](#aktueller-stand)).
+
+**2. Das Vault-Secret an einem anderen Ort aufbewahren.** Ohne es lassen sich die SSH-Schlüssel im Vault nicht lesen, und Backups enthalten es nie.
+
+```bash
+docker compose exec storageforge cat /run/sf-secrets/vault_secret
+```
+
+**3. Den ersten Admin anlegen, dann anmelden.**
+
+```bash
+docker compose exec storageforge storageforge-index user add admin
+```
+
+Öffnen Sie `https://<this machine>:8443` (`<this machine>` steht für den Namen oder die Adresse dieser Maschine). Das Zertifikat ist selbstsigniert: Vergleichen Sie seinen Fingerabdruck mit `docker compose logs init-secrets`, bevor Sie es akzeptieren.
+
+**4. Einen Host scannen.** Legen Sie auf dem Host ein Konto `scan` ohne Passwort an. Erzeugen Sie dann einen Schlüssel im Vault und legen Sie dessen öffentlichen Teil dort in `~scan/.ssh/authorized_keys` ab, oder nutzen Sie **Keys → Install on a host**. Danach:
+
+```bash
+docker compose exec storageforge storageforge-index vault generate --name fleet
+docker compose exec storageforge storageforge-index vault bind --key fleet --host 10.0.20.0/24 --user scan
+docker compose exec storageforge storageforge-index scan --host 10.0.20.5
+```
+
+**5. Optional** geben Sie dem Host lesenden Scan-Zugang (**Access**), damit Scans jede Datei sehen. **Wenn StorageForge Dinge ändern soll,** richten Sie den Deploy-Zugang ein (**Deploy → Set up…**). Beides fragt einmalig nach einem sudo-Passwort, nur für diese eine Sitzung.
+
+Um es auszuprobieren, ohne einen echten Host anzufassen, führt `examples/demo/demo.sh` den gesamten Ablauf gegen ein Wegwerf-SSH-Ziel aus. Ohne Docker siehe [Installation und Einrichtung → Ohne Docker](docs/de/install.md#5-ohne-docker).
+
+## Aktueller Stand
+
+- **`main` ist weitgehend stabil** (der Eigentümer, 2026-12-12). Es ist die Basis: Speicher und das Grundlegende. Fehlerbehebungen landen dort zuerst, und es ist das, was Sie betreiben, wenn Sie einem Branch statt einem Release folgen. „Weitgehend“ heißt: Was das [Changelog](CHANGELOG.md) als *built, not lab-tested* markiert, ist im Labor noch keiner echten Maschine begegnet (siehe [Wie es getestet wird](#wie-es-getestet-wird)).
+- Version 0.6.11 (2026-11-27) ist das neueste Release; `main` enthält seitdem mehr, aufgeführt unter *Unreleased* im [Changelog](CHANGELOG.md). Releases werden als `vX.Y.Z` getaggt.
+- Vier Branches werden gepflegt, auf GitHub und auf dem Forgejo des Projekts:
+
+  | Branch | Was er ist | Stand |
+  | :--- | :--- | :--- |
+  | `main` | Die Basis: Speicher und das Grundlegende | Weitgehend stabil |
+  | `mcp` | `main` plus der [MCP-Server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): KI-Assistenten und andere MCP-Clients lesen den Index, fordern Scans an und erhalten Planskripte, die nur berichten, und ändern nichts auf einem Host | Gebaut und per Unit-Tests geprüft, nicht im Labor getestet |
+  | `proxy` | `main` plus SF Edge: Dienste in lokalen Netzen über einen Exit-Knoten veröffentlichen, der aus Ihren Hosts gewählt wird, über ein eigenes StorageForge-Netz, hinter einer WAF aus Standardpaketen der Distribution (nginx, ModSecurity mit dem OWASP Core Rule Set, CrowdSec), mit Authelia für Anmeldungen und einer Karte, wer sich von wo verbindet | In Planung: [die Spezifikation](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
+  | `mcp-proxy` | Beides zusammen | Folgt `mcp` und `proxy` |
+
+  `main` wird in die anderen drei gemergt, während es sich weiterentwickelt, und `mcp-proxy` übernimmt `mcp` und `proxy`, während diese sich weiterentwickeln. Eine Funktion wandert erst nach `main`, wenn der Eigentümer es sagt.
+- Es ist für ein LAN hinter seinem TLS-Proxy gedacht. Veröffentlichen Sie es nicht im Internet. Der einzige Port, der dorthin zeigen darf, ist der optionale [Tunnel für Remote-Knoten](docs/remote-nodes.md).
+- Ab 0.6.2 folgt die Entwicklung der [Roadmap für 0.7.0](roadmap-0.7.0.md): Das Backend wird konsolidiert, sodass jede Aufgabe an genau einer Stelle erledigt wird, mit Fehlerbehebungen nebenbei. Was noch kein echtes Gerät und keinen echten Dienst gesehen hat, steht im [Changelog](CHANGELOG.md), in [roadmap.md](roadmap.md) und in [progress.md](progress.md).
+
+## Wegweiser
+
+| Wo | Was |
+| :--- | :--- |
+| [docs/](docs/de/README.md) | Die gesamte Dokumentation, beginnend mit [Installation und Einrichtung](docs/de/install.md), [Erste Schritte](docs/de/getting-started.md), [Konzepte](docs/de/concepts.md) und [Was StorageForge kann](docs/capabilities.md) |
+| [storageforge-indexer/](storageforge-indexer/README.md) | Der Code |
+| [CHANGELOG.md](CHANGELOG.md) | Was sich geändert hat |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Mitarbeiten |
+| `notebook/` | Audit-Ergebnisse und die Roadmap, als Obsidian-Vault |

@@ -1,3 +1,4 @@
+**English** | [Deutsch](de/concepts.md) | [Français](fr/concepts.md) | [Español](es/concepts.md) | [Italiano](it/concepts.md)
 # Concepts
 
 ## The pieces

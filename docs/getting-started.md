@@ -1,3 +1,4 @@
+**English** | [Deutsch](de/getting-started.md) | [Français](fr/getting-started.md) | [Español](es/getting-started.md) | [Italiano](it/getting-started.md)
 # Getting started
 
 StorageForge runs as one container (the app) behind an nginx container (TLS). It can also run straight from Python for development. This page is the short path; [Install and set up](install.md) is the full guide, step by step, with how to check each one worked.
