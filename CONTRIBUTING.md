@@ -42,6 +42,15 @@ git commit -s        # adds "Signed-off-by: Your Name <you@example.com>"
 `Co-Authored-By:` (or `Assisted-by:`) trailer naming the tool. Do the same. You remain responsible for every line: read it, test it, and
 don't submit code an assistant reproduced from somewhere else under a licence that doesn't fit Apache 2.0.
 
+## Making a release
+
+1. Set the version in `storageforge_index/__init__.py`, `pyproject.toml`, the Dockerfile's `ARG VERSION` and every compose file's image tag (`test_bughunt_rest_a` checks they agree), and turn the changelog's *Unreleased* heading into `## X.Y.Z — YYYY-MM-DD`.
+2. Tag and push the tag to both forges: `git tag -s vX.Y.Z -m "StorageForge X.Y.Z"`, then `git push github vX.Y.Z` and `git push origin vX.Y.Z`.
+3. On GitHub, [the release workflow](.github/workflows/release.yml) makes a **draft** release: the changelog section as its notes, a source tarball and its `SHA256SUMS`. It fails if the tag isn't the version in the code, or the changelog has no section for it (`python tools/release_notes.py X.Y.Z` shows what it will use).
+4. Sign what needs signing offline with `release/sign.sh` (the enclave image, the agent, the Toolbox catalog), add the signatures with `gh release upload vX.Y.Z FILE...`, read the draft, and press **Publish**.
+
+Forgejo has no release workflow yet: make its release by hand from the same notes.
+
 ## Rules every change follows
 
 [Concepts](docs/concepts.md) has the full list. The ones that catch people out:
