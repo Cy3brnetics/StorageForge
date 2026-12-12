@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Tier 30 of the lab: the edge (SF Edge, spec docs/superpowers/specs/2026-12-12-sf-edge-design.md, phase 8) on real hardware.
+
+NOT RUN. This file was written on 2026-12-12 where neither the KVM lab nor the hardware below can be reached, so no check below has
+ever passed or failed: it is not lab-tested. A first run will most likely have to correct it. A check that cannot be made shows as
+skip with the reason, never as passed.
+
+Unlike the other tiers, most of it cannot run on the lab's VMs: an exit needs a public address, a domain that points at it and a
+certificate authority that can reach it. So it runs against hardware the operator names in $SFLAB_STATE/edge-hardware.json, with
+the lab's controller (sf-ctl) as the main controller. Without that file every check is a skip that says so. The file:
+
+    {"pve":      {"ssh": "root@pve.example.net", "public": "<the Proxmox VE host's one public IPv4>", "iface": "vmbr0",
+                  "bridge": "vmbr0", "storage": "local-lvm", "guest_ip": "10.10.10.50/24", "gateway": "10.10.10.1"},
+     "site":     {"ssh": "admin@site.lan", "target_port": 18330},
+     "domains":  {"controller": "edge.example.net", "resource": "files.example.net"},
+     "acme_email": "someone@example.net",
+     "phone":    true}
+
+The operator's own set-up, as the owner runs it: a Proxmox VE host on the internet with one public IPv4 (the exit is a new Debian 13
+LXC guest on it, behind its forwards), a site in the homelab, and a phone with the WireGuard app. Before the tier: both domains
+point at the Proxmox host's public address; the Proxmox host and the site host are hosts of sf-ctl (scanned, a key bound for scan
+and deploy, as `lab.sh` does for its own VMs), and the machine running the lab reaches both over SSH as the file says, with sudo.
+Certificates come from Let's Encrypt's staging directory only, so a run spends none of the real rate limits.
+
+    edge-hardware       the file is there and names every part; both hosts are hosts of sf-ctl
+    edge-candidates     the wizard's candidates: the Proxmox host offered for a new guest, a lab VM with no public address greyed
+                        with "no public IPv4", the site host a site
+    edge-new-guest      the wizard's first stage: a plan with only a pve-ct step; applied, a running Debian 13 container on the Proxmox
+                        host, which the tier then gives the lab's keys and sf-ctl scans
+    edge-plan           the wizard's answers (controller on the exit, the exit behind the Proxmox host, the site with one allowed
+                        target, a first resource open to everyone) saved as one plan, and nothing installed before it is applied: no
+                        container on the guest or the site, no forward table on the Proxmox host
+    edge-deploy         the plan applied: the main controller's connection pinned and signed, every node pulling, the status green
+    edge-no-token       no one-time token (sfe1.) in the plan, its script, the runs' output, the audit log or the container's log
+    edge-forwards       the Proxmox host's table forwards 80, 443, the edge network's port and the controller's API to the guest,
+                        and nothing on 22 or 8006
+    edge-acme-staging   the ACME directory set to Let's Encrypt staging on the edge page's plan; the follow-up plan's edge-cert
+                        and edge-route pass, and the certificate the resource's domain serves from the internet is issued by
+                        "(STAGING)"
+    edge-serve          a marker served by the target on the site host is fetched through the resource's domain from the machine
+                        running the lab (the internet), and the exit's log names the rule that let it through
+    edge-default-deny   the exit's address asked for a name it does not serve is refused
+    edge-exposure       the main controller's exposure view lists the resource as public to anyone, and its notification center
+                        has the "public to everyone" finding
+    edge-inventory      the crypto inventory's edge-admin-link row is hybrid, and the edge's own rows are there
+    edge-backup         an edge-backup plan copies the edge controller's encrypted backup to the main controller, mode 600
+    edge-phone          a device added on the edge page with "Make it for me", its QR code scanned by the operator's phone: a
+                        handshake within 15 minutes and bytes both ways (the tier waits and prints what to do)
+    edge-exit-taken     from inside the exit's container: the site host's SSH and any LAN address are not reached, only the
+                        allowed target through the site connector
+    edge-main-down      sf-ctl's StorageForge stopped: the resource keeps serving and the edge controller's page answers
+    edge-ctl-down       the edge controller stopped too: the resource keeps serving; both started again
+    edge-remove         the wizard's remove: no edge container on the guest or the site, no forward table on the Proxmox host, the
+                        connection forgotten and the last backup still on the main controller
+
+What this tier does not cover: a standby exit, adoption of a standalone install (test_edge_admin.py and test_edge_connection.py
+cover it with an edge controller on loopback), the edge controller in the homelab with exits on the internet (an open item of the
+spec) and a VM made by pve-vm.
+"""
+import json
+import re
+import shlex
+import ssl
+import subprocess
+import time
+import urllib.request
+
+import demo
+
+import tiers as t  # noqa: F401  (for the path set-up, as the other tier files do)
+
+STAGING = 'https://acme-staging-v02.api.letsencrypt.org/directory'
+MARKER = 'edge-lab-marker-7f3c'
+GUEST = 'sf-edge-exit'
+CHECKS = ('edge-hardware', 'edge-candidates', 'edge-new-guest', 'edge-plan', 'edge-deploy', 'edge-no-token', 'edge-forwards',
+          'edge-acme-staging', 'edge-serve', 'edge-default-deny', 'edge-exposure', 'edge-inventory', 'edge-backup', 'edge-phone',
+          'edge-exit-taken', 'edge-main-down', 'edge-ctl-down', 'edge-remove')
+EDGE_CLI = 'docker compose -p sf-edge exec -T edge storageforge-edge'
+EXIT_EXEC = 'docker compose -p sf-edge-exit exec -T exit'
+
+
+def want(ok, text):
+    if not ok:
+        raise AssertionError(text)
+
+
+def hw(target, command, check=True, stdin=None, timeout=600):
+    """A command as root on a host of the operator's, over the lab machine's own ssh (BatchMode: no password prompt)."""
+    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', target, f'sudo -n sh -c {shlex.quote(command)}'],
+                       input=stdin, capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode:
+        raise AssertionError(f'{target}: {command[:120]}: exit {p.returncode}: {p.stderr[-400:]}')
+    return p.stdout
+
+
+def fetch(url):
+    """(status, body) of a GET from this machine, as a visitor on the internet. A staging certificate is trusted by nobody, so it is
+    not verified here: edge-acme-staging reads its issuer."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(url, context=ctx, timeout=20) as r:
+            return r.status, r.read(65536).decode(errors='replace')
+    except urllib.error.HTTPError as exc:
+        return exc.code, ''
+
+
+def issuer_of(domain):
+    out = subprocess.run(f'openssl s_client -connect {shlex.quote(domain)}:443 -servername {shlex.quote(domain)} </dev/null 2>/dev/null '
+                         '| openssl x509 -noout -issuer', shell=True, capture_output=True, text=True, timeout=60).stdout
+    return out.strip()
+
+
+def load():
+    path = demo.STATE / 'edge-hardware.json'
+    if not path.exists():
+        return None, f'no {path}: this tier runs on the operator\'s own hardware (see tiers_edge.py)'
+    hwf = json.loads(path.read_text())
+    missing = [k for k in ('pve', 'site', 'domains', 'acme_email') if not hwf.get(k)]
+    return (None, f'edge-hardware.json lacks {", ".join(missing)}') if missing else (hwf, '')
+
+
+def tier30(r):
+    hwf, why = load()
+    if not hwf:
+        for check in CHECKS:
+            r.add(check, '-', None, why)
+        return
+    api = demo.sign_in()
+    pve, site, dom = hwf['pve'], hwf['site'], hwf['domains']
+    pve_ip, site_host = pve['ssh'].split('@')[-1], site['ssh'].split('@')[-1]
+    state = {}
+
+    def host_named(address):
+        for h in api.get('/api/hosts')['indexed']:
+            if address in (h['ip'], h['hostname']):
+                return h['hostname']
+        return None
+
+    def hardware():
+        state['pve'], state['site'] = host_named(pve_ip), host_named(site_host)
+        want(state['pve'] and state['site'], f'sf-ctl does not know both hosts (Proxmox VE: {state["pve"]}, site: {state["site"]}): scan them first')
+        return f'Proxmox VE host {state["pve"]}, site {state["site"]}'
+    r.check('edge-hardware', pve_ip, hardware)
+    if not state.get('pve'):
+        for check in CHECKS[1:]:
+            r.add(check, '-', None, 'edge-hardware did not pass')
+        return
+
+    def candidates():
+        c = api.get('/api/edge/candidates')
+        want(state['pve'] in [p['host'] for p in c['proxmox']], f'the Proxmox VE host is not offered for a guest: {c["proxmox"]}')
+        lab = [h for h in c['exits'] if h['host'] not in (state['pve'], state['site']) and not h['ok']]
+        want(any('no public IPv4' in ' '.join(h['why']) for h in lab), 'no lab VM is greyed with "no public IPv4"')
+        site_ = next((s for s in c['sites'] if s['host'] == state['site']), {})
+        want(site_.get('ok'), f'the site host cannot be a site: {site_}')
+        return f'{len(lab)} hosts greyed as exits, each with its reason'
+    r.check('edge-candidates', state['pve'], candidates)
+
+    def new_guest():
+        keys = {k['name']: k['public_key'] for k in api.get('/api/keys')['keys']}
+        answers = {'placement': 'exit', 'controller': {'host': state['pve'], 'domain': dom['controller']},
+                   'exits': [{'via': {'pve': state['pve'], 'new': {'kind': 'lxc', 'hostname': GUEST, 'ip': pve['guest_ip'], 'gateway': pve['gateway'],
+                                                                     'storage': pve.get('storage') or 'local-lvm', 'bridge': pve.get('bridge') or 'vmbr0',
+                                                                     'ssh_key': keys['lab-admin']}}}], 'sites': []}
+        made = api.post('/api/edge/plan', {'answers': answers})
+        want(made['stage'] == 'guests' and made['tasks'] == 1, f'the first stage is not one pve-ct step: {made}')
+        demo.deploy(api, 'changes', made['plan_id'], 'edge: new guest')
+        listing = hw(pve['ssh'], 'pct list')
+        want(re.search(rf'\brunning\b.*\b{GUEST}\b', listing), f'no running container {GUEST}: {listing}')
+        state['guest_ip'] = pve['guest_ip'].split('/')[0]
+        vmid = re.search(rf'^(\d+)\s+running.*\b{GUEST}\b', listing, re.M)[1]
+        for user, key in (('scan', keys['lab-scan']), ('sfadmin', keys['lab-admin'])):
+            hw(pve['ssh'], f'pct exec {vmid} -- sh -c "id {user} || useradd -m {user}; mkdir -p ~{user}/.ssh; cat >~{user}/.ssh/authorized_keys; '
+                           f'chown -R {user} ~{user}/.ssh; chmod 700 ~{user}/.ssh"', stdin=key + '\n')
+        hw(pve['ssh'], f'pct exec {vmid} -- sh -c "echo \'sfadmin ALL=(ALL) NOPASSWD:ALL\' >/etc/sudoers.d/sfadmin"')
+        demo.cli('vault', 'bind', '--key', 'lab-scan', '--host', state['guest_ip'], '--user', 'scan', '--actions', 'scan,checksum')
+        demo.scan(api, [state['guest_ip']])
+        state['guest'] = host_named(state['guest_ip'])
+        want(state['guest'], 'the new guest was not scanned')
+        return f'container {vmid} on {state["pve"]}, scanned as {state["guest"]} (privileged, for Docker)'
+    r.check('edge-new-guest', state['pve'], new_guest)
+    if not state.get('guest'):
+        for check in CHECKS[3:]:
+            r.add(check, '-', None, 'edge-new-guest did not pass')
+        return
+
+    port = int(site.get('target_port') or 18330)
+    target_ip = site_host if re.fullmatch(r'[\d.]+', site_host) else hw(site['ssh'], 'hostname -I').split()[0]
+
+    def plan():
+        answers = {'placement': 'exit', 'controller': {'host': state['guest'], 'domain': dom['controller']},
+                   'exits': [{'host': state['guest'], 'via': {'pve': state['pve'], 'public': pve['public'], 'guest': state['guest_ip'],
+                                                              'iface': pve.get('iface') or 'vmbr0'}}],
+                   'sites': [{'host': state['site'], 'allow': [f'{target_ip}:{port}']}],
+                   'resource': {'name': 'labfiles', 'domain': dom['resource'], 'site': None, 'address': target_ip, 'port': port, 'rule': 'public'}}
+        answers['resource']['site'] = re.sub(r'[^a-z0-9-]+', '-', state['site'].split('.')[0].lower()).strip('-')   # edgedeploy.node_name
+        made = api.post('/api/edge/plan', {'answers': answers})
+        want(made['stage'] == 'deploy' and made['followup_id'], f'not a deploy plan with its follow-up: {made}')
+        state.update(plan=made['plan_id'], followup=made['followup_id'])
+        want('sf-edge' not in hw(pve['ssh'], f'pct exec $(pct list | awk \'/{GUEST}/{{print $1}}\') -- docker ps -a --format "{{{{.Names}}}}" 2>/dev/null; true', check=False),
+             'an edge container is on the guest before the plan is applied')
+        want('sf-edge' not in hw(site['ssh'], 'docker ps -a --format "{{.Names}}" 2>/dev/null; true', check=False), 'an edge container is on the site before apply')
+        want('storageforge_edge_dnat' not in hw(pve['ssh'], 'nft list tables'), 'the forward table is there before apply')
+        return f'plan {made["plan_id"]} with {made["tasks"]} steps, follow-up {made["followup_id"]}; nothing installed'
+    r.check('edge-plan', state['guest'], plan)
+    if not state.get('plan'):
+        for check in CHECKS[4:]:
+            r.add(check, '-', None, 'edge-plan did not pass')
+        return
+
+    def deploy():
+        hw(site['ssh'], f'mkdir -p /tmp/edgelab && echo {MARKER} >/tmp/edgelab/index.html && cd /tmp/edgelab && '
+                        f'(nohup python3 -m http.server {port} --bind {target_ip} >/dev/null 2>&1 &)')
+        state['runs'] = demo.deploy(api, 'changes', state['plan'], 'edge: set up')
+        api.post('/api/edge/refresh', {})
+        edge = demo.wait('the edge status', lambda: (lambda e: e if e['status'].get('ok') else None)(api.get('/api/edge')), timeout=300)
+        nodes = edge['nodes']
+        want(len(nodes) == 2 and all(n.get('last_pull') for n in nodes), f'not every node pulls: {nodes}')
+        want(edge['connection']['tls_sha256'], 'the certificate is not pinned')
+        return f'{len(nodes)} nodes pulling; certificate {edge["connection"]["tls_sha256"][:23]}… pinned'
+    r.check('edge-deploy', state['guest'], deploy)
+
+    def no_token():
+        texts = [api.text(f'/api/changes/{state["plan"]}/script'), json.dumps(api.get(f'/api/changes/{state["plan"]}')),
+                 json.dumps(state.get('runs')), json.dumps(api.get('/api/audit?limit=500')),
+                 demo.ssh('sf-ctl', f'{demo.COMPOSE} logs --no-color storageforge 2>&1 | tail -5000')]
+        want(not [x for x in texts if 'sfe1.' in x], 'a one-time token is in a plan, script, run, audit entry or log')
+        return 'no sfe1. token anywhere'
+    r.check('edge-no-token', state['guest'], no_token)
+
+    def forwards():
+        table = hw(pve['ssh'], 'nft list table ip storageforge_edge_dnat')
+        for p in ('80', '443', '8470'):
+            want(re.search(rf'dport {p}\b', table), f'no forward of tcp {p}: {table}')
+        want(not re.search(r'dport (22|8006)\b', table), 'a forward of 22 or 8006')
+        return 'tcp 80, 443 and the API, and the WireGuard port, to the guest; not 22 or 8006'
+    r.check('edge-forwards', state['pve'], forwards)
+
+    def acme():
+        hw(f'sfadmin@{state["guest_ip"]}', f'{EDGE_CLI} plan new acme-set --set email={shlex.quote(hwf["acme_email"])} --set directory={STAGING} --apply')
+        demo.deploy(api, 'changes', state['followup'], 'edge: check the first resource')
+        issuer = demo.wait('the staging certificate', lambda: (lambda i: i if 'STAGING' in i else None)(issuer_of(dom['resource'])), timeout=600)
+        return issuer
+    r.check('edge-acme-staging', state['guest'], acme)
+
+    def serve():
+        status, body = fetch(f'https://{dom["resource"]}/')
+        want(status == 200 and MARKER in body, f'the marker was not served through the edge: {status} {body[:200]}')
+        log = hw(f'sfadmin@{state["guest_ip"]}', f'{EXIT_EXEC} sh -c "tail -50 /var/log/edge/access.log"', check=False)
+        want('labfiles' in log, 'the exit\'s log does not name the resource')
+        return 'the marker came back from the internet, through the exit, the tunnel and the site'
+    r.check('edge-serve', state['guest'], serve)
+
+    def default_deny():
+        out = subprocess.run(['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code}', '--resolve', f'other.invalid:443:{pve["public"]}',
+                              'https://other.invalid/'], capture_output=True, text=True, timeout=30).stdout
+        want(out in ('000', '403', '421', '444'), f'a name the exit does not serve answered {out}')
+        return f'a name it does not serve: {out}'
+    r.check('edge-default-deny', state['guest'], default_deny)
+
+    def exposure():
+        items = api.get('/api/exposure').get('edge') or []
+        want(any(i.get('domain') == dom['resource'] and i.get('level') == 'any' for i in items), f'the resource is not public in the view: {items}')
+        alerts = json.dumps(api.get('/api/notifications'))
+        want('edge-public' in alerts, 'no "public to everyone" finding in the notification center')
+        return 'public to anyone in the exposure view, with its finding'
+    r.check('edge-exposure', state['guest'], exposure)
+
+    def inventory():
+        rows = api.get('/api/crypto/inventory')['rows']
+        link = next((x for x in rows if x['id'] == 'edge-admin-link'), None)
+        want(link and link['status'] == 'hybrid', f'the link to the edge controller is not hybrid: {link}')
+        want([x for x in rows if x['id'].startswith('edge:')], 'none of the edge\'s own rows')
+        return f'edge-admin-link {link["status"]}, {len([x for x in rows if x["id"].startswith("edge:")])} rows from the edge'
+    r.check('edge-inventory', state['guest'], inventory)
+
+    def backup():
+        pid = api.post('/api/changes', {'name': 'lab edge backup', 'tasks': [{'type': 'edge-backup', 'host': 'edge:controller', 'params': {}}]})['id']
+        demo.deploy(api, 'changes', pid, 'edge backup')
+        got = api.get('/api/edge')['backups']
+        want(got, 'no backup on the main controller')
+        mode = demo.ssh('sf-ctl', f'{demo.COMPOSE} exec -T storageforge sh -c "stat -c %a /app/backups/edge/* | sort -u"').split()
+        want(mode == ['600'], f'the backup files are not mode 600: {mode}')
+        return f'{len(got)} backups, mode 600'
+    r.check('edge-backup', state['guest'], backup)
+
+    def phone():
+        demo.say(f'  edge-phone: on https://{dom["controller"]}:8470, Devices, add "lab-phone" with "Make it for me" on the exit, scan its QR '
+                 'code with the WireGuard app, switch the tunnel on and open http://labfiles.edge.internal/ once. Waiting 15 minutes.')
+
+        def seen():
+            out = hw(f'sfadmin@{state["guest_ip"]}', f'{EDGE_CLI.replace("storageforge-edge", "python3")} -c "import sqlite3,os; '
+                     f'c=sqlite3.connect(os.environ.get(\'STORAGEFORGE_EDGE_DATA\',\'/data\')+\'/edge.db\'); '
+                     f'print(c.execute(\'select last_handshake, rx_bytes, tx_bytes from edge_devices where name=?\', (\'lab-phone\',)).fetchone())"', check=False)
+            m = re.search(r'\((\d+), (\d+), (\d+)\)', out)
+            return m if m and int(m[2]) and int(m[3]) else None
+        m = demo.wait('the phone\'s handshake', seen, timeout=900)
+        return f'handshake at {m[1]}, {m[2]} bytes in, {m[3]} out'
+    r.check('edge-phone', 'phone', phone) if hwf.get('phone') else r.add('edge-phone', '-', None, 'no phone in edge-hardware.json')
+
+    def taken():
+        probe = ('python3 -c "import socket,sys; s=socket.socket(); s.settimeout(4); '
+                 'sys.exit(0 if s.connect_ex((sys.argv[1], int(sys.argv[2]))) == 0 else 1)"')
+        reached = subprocess.run(['ssh', '-o', 'BatchMode=yes', f'sfadmin@{state["guest_ip"]}',
+                                  f'sudo -n {EXIT_EXEC} {probe} {target_ip} 22'], capture_output=True, timeout=60).returncode == 0
+        want(not reached, 'the exit reached the site host\'s SSH on its LAN address')
+        reached = subprocess.run(['ssh', '-o', 'BatchMode=yes', f'sfadmin@{state["guest_ip"]}',
+                                  f'sudo -n {EXIT_EXEC} {probe} {target_ip} {port}'], capture_output=True, timeout=60).returncode == 0
+        want(not reached, 'the exit reached the target on its LAN address, around the site connector')
+        return 'from inside the exit, neither the site host\'s SSH nor the target\'s LAN address answers'
+    r.check('edge-exit-taken', state['guest'], taken)
+
+    def main_down():
+        demo.ssh('sf-ctl', f'{demo.COMPOSE} stop storageforge')
+        try:
+            status, body = fetch(f'https://{dom["resource"]}/')
+            want(status == 200 and MARKER in body, 'the resource stopped serving with the main controller')
+            status, _ = fetch(f'https://{dom["controller"]}:8470/')
+            want(status in (200, 302), f'the edge controller\'s page answers {status}')
+        finally:
+            demo.ssh('sf-ctl', f'{demo.COMPOSE} start storageforge')
+        return 'the resource and the edge page kept answering'
+    r.check('edge-main-down', 'sf-ctl', main_down)
+
+    def ctl_down():
+        demo.ssh('sf-ctl', f'{demo.COMPOSE} stop storageforge')
+        hw(f'sfadmin@{state["guest_ip"]}', 'docker compose -p sf-edge stop')
+        try:
+            time.sleep(60)
+            status, body = fetch(f'https://{dom["resource"]}/')
+            want(status == 200 and MARKER in body, 'the resource stopped serving with both controllers down')
+        finally:
+            hw(f'sfadmin@{state["guest_ip"]}', 'docker compose -p sf-edge start')
+            demo.ssh('sf-ctl', f'{demo.COMPOSE} start storageforge')
+        return 'served for a minute with both controllers stopped'
+    r.check('edge-ctl-down', state['guest'], ctl_down)
+
+    def remove():
+        made = api.post('/api/edge/plan', {'remove': True})
+        demo.deploy(api, 'changes', made['plan_id'], 'edge: remove', destructive=True)
+        want('sf-edge' not in hw(f'sfadmin@{state["guest_ip"]}', 'docker ps -a --format "{{.Names}}"'), 'an edge container is left on the guest')
+        want('sf-edge' not in hw(site['ssh'], 'docker ps -a --format "{{.Names}}"'), 'an edge container is left on the site')
+        want('storageforge_edge_dnat' not in hw(pve['ssh'], 'nft list tables'), 'the forward table is left')
+        edge = api.get('/api/edge')
+        want(not edge.get('connection') and edge.get('backups'), f'the connection is not forgotten, or the backup is gone: {edge.get("connection")}')
+        hw(site['ssh'], f'pkill -f "http.server {port}"; rm -rf /tmp/edgelab', check=False)
+        return 'nothing of the edge left on the hosts; the last backup kept'
+    r.check('edge-remove', state['guest'], remove)
