@@ -1,4 +1,4 @@
-# A GitHub release for each version tag. Pushing `vX.Y.Z` (or `vX.Y.Z.N`) makes a *draft* release: its notes are that version's
+# A GitHub release for each version tag on main (the other branches ship as they are developed, with no version tags). Pushing `vX.Y.Z` (or `vX.Y.Z.N`) makes a *draft* release: its notes are that version's
 # section of CHANGELOG.md, and it carries the source as a tarball with its SHA-256. Nothing is public until the owner reads the
 # draft on GitHub and presses Publish. Signatures made offline with release/sign.sh are added to the draft with
 # `gh release upload vX.Y.Z FILE...` before publishing. Forgejo has no copy of this workflow yet: its releases are made by hand.
@@ -19,6 +19,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0    # the whole history, to check the tag is on main
+
+      - name: The tag is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # releases are tagged on main only; mcp, proxy and mcp-proxy ship as they are developed, with no version tags
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "$TAG is not on main: releases are tagged on main only"; exit 1
+          fi
 
       - name: The tag matches the version
         env:
