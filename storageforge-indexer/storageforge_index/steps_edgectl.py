@@ -257,7 +257,7 @@ def _ctl_args(conn, t) -> list[str]:
     image, proxy, link = _images(conn)
     try:
         text = controller_compose(p['domain'], p['bind'], int(p['port']), image, proxy, p.get('tls_names') or '', link,
-                                  mgmt_public=bool(p.get('public_ok')))
+                                  mgmt_public=bool(p.get('public_ok')), dns_bind=p.get('dns_bind') or '127.0.0.1')
         nets = guard_nets(p)
         guard = ui_guard_ruleset(int(p['port']), nets) if nets else ''
     except (KeyError, ValueError, TypeError):
@@ -646,6 +646,8 @@ changes.register('edge-controller', {'group': 'Network', 'label': 'Run the edge 
     F('wg_port', 'number', 'The edge network\'s WireGuard port (made when there is none)', placeholder='53311'),
     F('nodes', 'text', 'Nodes on this host too (name:exit or name:site)', placeholder='exit1:exit'),
     F('state', 'choice', 'Run or remove', options=['present', 'absent'], default='present'),
+    F('dns_bind', 'ipv4', 'Where the LAN asks it for internal names (port 53: 127.0.0.1, or the host\'s LAN address; never public)',
+      default='127.0.0.1', placeholder='192.168.1.20', added=True),
     F('public_ok', 'bool', 'Its page may be on the internet (a warning stays while it is)', default=False, added=True),
     F('guard', 'text', 'On a host that runs an exit too: the networks its port stays open to (CIDR, space-separated)', placeholder='192.168.1.0/24',
       added=True),

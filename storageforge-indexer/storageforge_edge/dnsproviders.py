@@ -66,8 +66,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def https_send(method: str, url: str, headers: dict, body: bytes | None, cafile: str | None = None) -> tuple[int, bytes]:
+def https_send(method: str, url: str, headers: dict, body: bytes | None, cafile: str | None = None, pinned: bool = False) -> tuple[int, bytes]:
+    """pinned: the server's certificate is cafile itself (the controller's internal one), so its name is not checked."""
     ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    if pinned and cafile:
+        ctx.check_hostname = False
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=ctx))
     req = urllib.request.Request(url, data=body, method=method, headers={'User-Agent': 'dns-client', **headers})
@@ -99,7 +102,7 @@ class Provider:
     def call(self, method: str, url: str, headers: dict, payload=None, ok=(200, 201, 202, 204)):
         body = json.dumps(payload).encode() if payload is not None else None
         hdrs = {'Accept': 'application/json', **({'Content-Type': 'application/json'} if body is not None else {}), **headers}
-        send = self._send or (lambda m, u, h, b: https_send(m, u, h, b, self.options.get('cafile')))
+        send = self._send or (lambda m, u, h, b: https_send(m, u, h, b, self.options.get('cafile'), self.options.get('pinned') == '1'))
         status, raw = send(method, url, hdrs, body)
         if status not in ok:
             msg = ''

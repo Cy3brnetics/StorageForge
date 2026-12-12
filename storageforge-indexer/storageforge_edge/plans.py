@@ -33,6 +33,10 @@ second factor was not taken, refused when the plan is stale or out of date) and 
     deploy-kit        the wizard without a main controller (standalone.py): exits and sites, each given its compose file with a
                       one-time token, and a Proxmox VE host's nftables lines, shown once when applied
 
+    domain-add, domain-change, domain-remove, records-set, zone-import, dns-sync, dnskey-add, dnskey-revoke
+                      a domain, its records, its drift and the DNS API's scoped keys (edgedns.py); after each, the managed
+                      records are written again and every hosted domain pushed (edgedns.settle)
+
 People are not planned here: they are Authelia's (its users file; `storageforge-edge authelia user add` on the host).
 
 A plan holds what was asked (params) and the diff (changes: [{object, before, after}]), never a token: a token is made when the plan
@@ -65,16 +69,16 @@ import base64
 
 from storageforge_index import accessrules
 
-from . import brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, monitor, store, tokens
+from . import brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, monitor, store, tokens
 
 KINDS = ('token-new', 'node-remove', 'resource-add', 'resource-change', 'resource-remove', 'brand-change', 'exit-endpoint', 'net-renew',
          'site-add', 'site-allow', 'site-retire', 'target-add', 'target-remove', 'resource-exit', 'rules-set', 'list-set', 'list-remove',
          'acme-set', 'ban-set', 'never-ban-set', 'alerts-set', 'login-set', 'device-add', 'device-revoke', 'deploy-kit',
-         'admin-page-set')
-PUBLISHES = ('admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
+         'admin-page-set', *edgedns.KINDS)
+PUBLISHES = ('domain-add', 'domain-change', 'domain-remove', 'records-set', 'zone-import', 'dns-sync', 'admin-page-set', 'token-new', 'site-add', 'deploy-kit', 'device-add', 'device-revoke', 'node-remove', 'resource-change', 'resource-remove', 'exit-endpoint', 'net-renew', 'site-retire', 'target-add', 'target-remove',
              'resource-exit', 'rules-set', 'list-set', 'list-remove', 'acme-set', 'brand-change', 'ban-set', 'never-ban-set', 'login-set')
 PERMISSION = {k: ('settings' if k in ('brand-change', 'acme-set', 'never-ban-set', 'alerts-set', 'login-set', 'admin-page-set') else 'change')
-              for k in KINDS}
+              for k in KINDS} | edgedns.PERMISSION
 GOOD_FOR = 24 * 3600
 PROTOCOLS = ('http', 'https', 'tcp', 'udp')
 WAF_MODES = ('block', 'detect')
@@ -98,6 +102,8 @@ class PlanError(ValueError):
 # ── the state an object is in, as a plan shows it ──────────────────
 def current(conn: sqlite3.Connection, obj: str) -> dict | None:
     what, _, name = obj.partition(':')
+    if what in ('domain', 'record', 'dnskey', 'drift', 'checks'):
+        return edgedns.current(conn, obj)
     if what == 'node':
         row = conn.execute('SELECT kind, enrolled_at FROM edge_nodes WHERE name = ?', (name,)).fetchone()
         return {'kind': row[0], 'enrolled': time.strftime('%Y-%m-%d %H:%M', time.gmtime(row[1])) + ' UTC'} if row else None
@@ -121,6 +127,8 @@ def current(conn: sqlite3.Connection, obj: str) -> dict | None:
             out['port'] = row[10]
         if row[2] == 'detect' and row[3]:
             out['detect until'] = time.strftime('%Y-%m-%d', time.gmtime(row[3]))
+        for n in edgedns.private_names(conn, name):
+            out['internal name'] = f'{n} (remote devices, and the internal domain\'s DNS)'
         if http and row[11]:
             out['identity to targets'] = 'Remote-User, Remote-Groups, Remote-Name and Remote-Email, from the sign-in'
         return out
@@ -251,6 +259,16 @@ def _way_in(conn, kind: str, p: dict) -> dict:
     return {'kept': kept, 'shown': shown}
 
 
+def _internal_zone(conn, zone, audience: str) -> str:
+    """An internal domain a private resource takes a name in, beside <name>.edge.internal."""
+    d = edgedns.domain(conn, str(zone).lower().rstrip('.'))
+    if not d or d['kind'] != 'internal':
+        raise PlanError(f'{str(zone)[:80]} is not an internal domain here (Domains)')
+    if audience not in ('private', 'both'):
+        raise PlanError('a name in an internal domain is for a resource remote devices reach (audience private or both)')
+    return d['name']
+
+
 def _change(conn, obj: str, after) -> dict:
     return {'object': obj, 'before': current(conn, obj), 'after': after}
 
@@ -319,6 +337,9 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
         if audience != 'public':
             kept['audience'] = audience
             after['audience'] = _audience_text(audience, name)
+        if p.get('zone'):
+            kept['zone'] = _internal_zone(conn, p['zone'], audience)
+            after['internal name'] = f'{name}.{kept["zone"]} (remote devices, and the internal domain\'s DNS)'
         if http:
             after['rate limit'], after['paranoia'] = compile_nginx.DEFAULT_RATE, 1
             if p.get('port') is not None:
@@ -411,6 +432,12 @@ def _plan(conn, kind: str, p: dict, now: int) -> tuple[dict, list[dict], str]:
             after.pop('audience', None)
             if p['audience'] != 'public':
                 after['audience'] = _audience_text(p['audience'], name)
+        if 'zone' in p:
+            aud = p.get('audience') or ('private' if 'private:' in str(before.get('audience', '')) else ('both' if before.get('audience') else 'public'))
+            kept['zone'] = _internal_zone(conn, p['zone'], aud) if p['zone'] else None
+            after.pop('internal name', None)
+            if kept['zone']:
+                after['internal name'] = f'{name}.{kept["zone"]} (remote devices, and the internal domain\'s DNS)'
         if after == before:
             raise PlanError('that changes nothing')
         return kept, [_change(conn, f'resource:{name}', after)], f'change resource {name}'
@@ -731,7 +758,13 @@ def make(ctl, conn: sqlite3.Connection, kind, params, actor: str, permissions, n
     if not isinstance(params, dict):
         raise PlanError('params is an object')
     with store.tx(conn):
-        kept, changes, summary = _plan(conn, kind, params, now)
+        if kind in edgedns.KINDS:
+            try:
+                kept, changes, summary = edgedns.plan(ctl, conn, kind, params, now)
+            except edgedns.DnsError as exc:
+                raise PlanError(str(exc), exc.status) from None
+        else:
+            kept, changes, summary = _plan(conn, kind, params, now)
         cur = conn.execute('INSERT INTO edge_plans (kind, params_json, changes_json, summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
                            (kind, json.dumps(kept, sort_keys=True), json.dumps(changes, sort_keys=True), summary, now, actor))
         ctl.audit(conn, actor, 'plan-new', 'ok', f'plan:{cur.lastrowid}', {'kind': kind, 'objects': [c['object'] for c in changes]})
@@ -796,19 +829,22 @@ def apply(ctl, conn: sqlite3.Connection, plan_id: int, actor: str, permissions, 
                          (now, actor, json.dumps(result, sort_keys=True), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'ok', f'plan:{plan_id}', {'kind': plan['kind'], 'reconfirm': reconfirm, **result})
     except (brand.BrandError, tokens.TokenError, edgenet.NetError, edgesites.SiteError, edgeexits.ExitConfError, edgedevices.DeviceError,
-            sqlite3.IntegrityError) as exc:
+            edgedns.DnsError, sqlite3.IntegrityError) as exc:
         with store.tx(conn):
             conn.execute("UPDATE edge_plans SET state = 'failed', decided_at = ?, decided_by = ?, result_json = ? WHERE plan_id = ?",
                          (now, actor, json.dumps({'why': str(exc)[:300]}), plan_id))
             ctl.audit(conn, actor, 'plan-apply', 'failed', f'plan:{plan_id}', {'kind': plan['kind'], 'why': str(exc)[:300]})
         raise PlanError(f'the plan could not be applied: {exc}', 409) from None
-    published = ctl.publish(conn, actor, quiet=True) if plan['kind'] in PUBLISHES else None
-    return {'plan': get(conn, plan_id), 'shown_once': shown, 'published': published}
+    dns = edgedns.settle(ctl, conn, now) if plan['kind'] in PUBLISHES or plan['kind'] in edgedns.KINDS else None
+    published = ctl.publish(conn, actor, quiet=True) if plan['kind'] in PUBLISHES or (dns or {}).get('republish') else None
+    return {'plan': get(conn, plan_id), 'shown_once': shown, 'published': published, **({'dns': dns['zones']} if dns and dns['zones'] else {})}
 
 
 def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
     """The change itself, inside apply's transaction, each with its own audit entry. Returns what the plan's result keeps."""
     kind, p = plan['kind'], plan['params']
+    if kind in edgedns.KINDS:
+        return edgedns.do(ctl, conn, plan, actor, now, shown)
     if kind == 'deploy-kit':
         from . import standalone
         return standalone.apply(ctl, conn, plan, actor, now, shown)
@@ -834,8 +870,8 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
         waf = 'block' if p['protocol'] in ('http', 'https') else 'none'
         audience = p.get('audience') or 'public'
         conn.execute("INSERT INTO edge_resources (name, domain, protocol, waf_mode, login, state, created_at, created_by, public_port, balance, "
-                     "audience) VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin', ?)",
-                     (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port'), audience))
+                     "audience, zone) VALUES (?, ?, ?, ?, 'none', 'new', ?, ?, ?, 'round_robin', ?, ?)",
+                     (p['name'], p['domain'], p['protocol'], waf, now, actor, p.get('port'), audience, p.get('zone')))
         ctl.audit(conn, actor, 'resource-add', 'ok', p['name'], {'domain': p['domain'], 'protocol': p['protocol'], 'waf': waf, 'plan': plan['id'],
                                                                  **({'audience': audience} if audience != 'public' else {})})
         return {}
@@ -845,7 +881,7 @@ def _do(ctl, conn, plan: dict, actor: str, now: int, shown: dict) -> dict:
             sets += ['waf_mode = ?', 'detect_until = ?']
             args += [p['waf_mode'], now + p['detect_days'] * 86400 if p['waf_mode'] == 'detect' else None]
         for k, col in (('login', 'login'), ('balance', 'balance'), ('rate_limit', 'rate_limit'), ('paranoia', 'paranoia'),
-                       ('forward_identity', 'forward_identity'), ('audience', 'audience')):
+                       ('forward_identity', 'forward_identity'), ('audience', 'audience'), ('zone', 'zone')):
             if k in p:
                 sets.append(f'{col} = ?')
                 args.append(int(p[k]) if k == 'forward_identity' else p[k])

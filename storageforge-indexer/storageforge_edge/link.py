@@ -13,6 +13,11 @@ the edge network"):
       address too, for the exits that pass it on (sfedge/link.json) and no one else, and passes each connection on, as bytes, to the
       controller's sign-in proxy beside it (STORAGEFORGE_EDGE_LINK_PAGE_UPSTREAM, default proxy:8443): the sign-in service and its
       second factor stay in front, and TLS is the controller's own
+    - with a hidden primary beside it (dnsprimary.py, STORAGEFORGE_EDGE_LINK_DNS=1: the dns service runs in this namespace), it lets
+      the exits that are nameservers (sfedge/link.json's dns) reach the primary's DNS port (5300) on the edge interface, for their
+      zone transfers, and lets the primary NOTIFY them there; and it puts TLS 1.3 (hybrid groups first, the certificate the controller
+      made for it in /link) in front of the primary's API (127.0.0.1:8081) at 8082, for the controller beside it: never on the edge
+      interface
 
 It joins with a token the controller writes for it on a volume only the two share (bootstrap.link_token), at the controller's
 nodes' listener on the compose network (STORAGEFORGE_EDGE_URL), and pulls its bundles there: its net.json and controller.json. Its
@@ -49,6 +54,10 @@ DEFAULT_TOKEN_FILE = '/link/token'
 DEFAULT_PAGE_UPSTREAM = 'proxy:8443'
 LINK_FILE = 'sfedge/link.json'
 PAGE_PORT = 8443                     # edgedevices.ADMIN_PORT
+DNS_PORT = 5300                      # dnsprimary.DNS_PORT
+DNS_API, DNS_API_TLS = 8081, 8082    # dnsprimary.API_PORT, API_TLS_PORT
+LINK_DIR = '/link'                   # the volume the controller shares with it: dnsprimary's dns-api.crt and .key
+GROUPS = 'X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:X25519:secp384r1:secp256r1'
 LOG_RATE = '6/minute'
 
 
@@ -71,9 +80,28 @@ def page_upstream() -> tuple[str, int]:
     return upstream('STORAGEFORGE_EDGE_LINK_PAGE_UPSTREAM', DEFAULT_PAGE_UPSTREAM)
 
 
-def link_text(exits) -> str:
-    """sfedge/link.json: the edge network addresses of the exits that pass the controller's page on (none: the page is not offered)."""
-    return json.dumps({'version': 1, 'page': {'port': PAGE_PORT, 'from': sorted(set(exits))} if exits else None}, indent=1, sort_keys=True) + '\n'
+def link_text(exits, dns=()) -> str:
+    """sfedge/link.json: the edge network addresses of the exits that pass the controller's page on (none: the page is not offered),
+    and of the exits that are nameservers, which transfer zones from the hidden primary (none: no dns)."""
+    return json.dumps({'version': 1, 'page': {'port': PAGE_PORT, 'from': sorted(set(exits))} if exits else None,
+                       'dns': {'port': DNS_PORT, 'from': sorted(set(dns))} if dns else None}, indent=1, sort_keys=True) + '\n'
+
+
+def dns_on() -> bool:
+    return os.environ.get('STORAGEFORGE_EDGE_LINK_DNS') == '1'
+
+
+def parse_dns(text: str | None) -> dict | None:
+    """{'port', 'from'} of link.json's dns, or None."""
+    try:
+        cfg = json.loads(text or '')
+        dns = cfg.get('dns') if isinstance(cfg, dict) and cfg.get('version') == 1 else None
+        if not isinstance(dns, dict) or dns.get('port') != DNS_PORT or not isinstance(dns.get('from'), list) or not dns['from'] \
+                or len(dns['from']) > edgenet.MAX_PEERS:
+            return None
+        return {'port': DNS_PORT, 'from': sorted({str(ipaddress.ip_address(a)) for a in dns['from']})}
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def parse_link(text: str | None) -> dict | None:
@@ -125,26 +153,30 @@ def read_set(folder) -> dict:
     if ctl[0] != cfg['address']:
         raise LinkError(f'controller.json puts the controller at {ctl[0]}, and the link is {cfg["address"]}')
     try:
-        page = parse_link((folder / LINK_FILE).read_text())
+        text = (folder / LINK_FILE).read_text()
     except OSError:
-        page = None
+        text = None
+    page, dns = parse_link(text), parse_dns(text)
     peers = []
     for p in cfg['peers']:
         if p['endpoint']:
             addr, port = edgenet.parse_endpoint(p['endpoint'])
             peers.append((p['name'], addr, port))
     return {'node': cfg['node'], 'iface': cfg['iface'], 'address': cfg['address'], 'port': cfg['port'], 'peers': peers, 'api': ctl,
-            'page': page}
+            'page': page, 'dns': dns}
 
 
 def _fam(addr: str) -> str:
     return 'ip6' if ':' in addr else 'ip'
 
 
-def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=(), page_up: tuple[str, int] | None = None) -> str:
+def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=(), page_up: tuple[str, int] | None = None, dns: bool = False) -> str:
     """The link's table: deny by default in, out and through. s None: before it has a set (only the controller beside it and DNS).
-    page_up: the controller's sign-in proxy, when the set offers its page to the exits that pass it on."""
+    page_up: the controller's sign-in proxy, when the set offers its page to the exits that pass it on. dns: the hidden primary runs
+    in this namespace: its DNS port from the nameserver exits (and from the controller's own networks, never the edge interface's
+    others), NOTIFY to them, and its API's TLS port from the controller's networks."""
     page = (s or {}).get('page') if page_up else None
+    zones = (s or {}).get('dns') if dns else None
     L = ['# written by the controller\'s link: deny by default, both ways', f'table inet {TABLE}', f'delete table inet {TABLE}',
          f'table inet {TABLE} {{',
          '\tcounter dropped_in { comment "in: nothing allowed it" }', '\tcounter dropped_out { comment "out: nothing allowed it" }',
@@ -163,6 +195,18 @@ def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=(), page_up: tupl
                 if src and _fam(a) == fam:
                     L.append(f'\t\tiifname "{s["iface"]}" {fam} saddr {{ {", ".join(src)} }} {fam} daddr {a} tcp dport {page["port"]} counter accept '
                              'comment "the exits that pass the controller\'s page on from remote devices"')
+        if zones:
+            for fam in ('ip', 'ip6'):
+                src = [x for x in zones['from'] if _fam(x) == fam]
+                if src and _fam(a) == fam:
+                    for proto in ('udp', 'tcp'):
+                        L.append(f'\t\tiifname "{s["iface"]}" {fam} saddr {{ {", ".join(src)} }} {fam} daddr {a} {proto} dport {DNS_PORT} counter accept '
+                                 'comment "the nameserver exits: zone transfers from the hidden primary"')
+    if dns:
+        edge_if = f'iifname != "{s["iface"]}" ' if s else ''
+        for proto in ('udp', 'tcp'):
+            L.append(f'\t\t{edge_if}{proto} dport {DNS_PORT} counter accept comment "the hidden primary: internal domains for the controller\'s own networks"')
+        L.append(f'\t\t{edge_if}tcp dport {DNS_API_TLS} counter accept comment "the hidden primary\'s API, over TLS, for the controller beside it"')
     L += [f'\t\tlimit rate {LOG_RATE} log prefix "edge-link drop in: " level warn', *drops.update_lines('in'),
           '\t\tcounter name "dropped_in" drop', '\t}',
           '\tchain output {', '\t\ttype filter hook output priority filter; policy drop;',
@@ -170,6 +214,9 @@ def nft_ruleset(s: dict | None, up: tuple[str, int], resolvers=(), page_up: tupl
     if s:
         for name, addr, port in sorted(s['peers']):
             L.append(f'\t\t{_fam(addr)} daddr {addr} udp dport {port} udp sport {s["port"]} counter accept comment "WireGuard to exit {name}"')
+    if zones:
+        for addr in zones['from']:
+            L.append(f'\t\toifname "{s["iface"]}" {_fam(addr)} daddr {addr} udp dport {DNS_PORT} counter accept comment "NOTIFY to a nameserver exit"')
     ua, up_port = up
     not_edge = f'oifname != "{s["iface"]}" ' if s else ''
     L.append(f'\t\t{not_edge}{_fam(ua)} daddr {ua} tcp dport {int(up_port)} counter accept comment "the controller beside it"')
@@ -208,6 +255,11 @@ def nginx_conf(s: dict | None, up: tuple[str, int], run_dir: str, user: str | No
             pa = f'[{page_up[0]}]' if ':' in page_up[0] else page_up[0]
             L += ['    server {', f'        listen {me}:{s["page"]["port"]};', f'        proxy_pass {pa}:{page_up[1]};', '        proxy_connect_timeout 5s;',
                   '        proxy_timeout 1h;', '    }']
+    if dns_on():
+        # the hidden primary's API for the controller beside it: TLS 1.3 with the internal certificate, hybrid groups first
+        L += ['    server {', f'        listen {DNS_API_TLS} ssl;', f'        ssl_certificate {LINK_DIR}/dns-api.crt;', f'        ssl_certificate_key {LINK_DIR}/dns-api.key;',
+              '        ssl_protocols TLSv1.3;', f'        ssl_conf_command Groups {GROUPS};', f'        proxy_pass 127.0.0.1:{DNS_API};',
+              '        proxy_connect_timeout 5s;', '        proxy_timeout 1m;', '    }']
     L.append('}')
     return '\n'.join(L) + '\n'
 
@@ -235,7 +287,7 @@ def render(folder, up_addr: str | None = None, listen: str | None = None, page_a
     up = (up_addr or resolve(host), port)
     page_up = ((page_addr, page_upstream()[1]) if page_addr else _page_up()) if s and s.get('page') else None
     user = os.environ.get('STORAGEFORGE_EDGE_SITE_NGINX_USER') or None
-    return s, nft_ruleset(s, up, site.resolvers(), page_up), nginx_conf(s, up, str(site.run_dir()), user, listen, page_up)
+    return s, nft_ruleset(s, up, site.resolvers(), page_up, dns_on()), nginx_conf(s, up, str(site.run_dir()), user, listen, page_up)
 
 
 def check(folder) -> tuple[bool, str]:

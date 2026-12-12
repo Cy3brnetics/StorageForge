@@ -413,13 +413,16 @@ class NeverForwarded(unittest.TestCase):
         def ports(text):
             return [str(p) for s in yaml.safe_load(text)['services'].values() for p in s.get('ports') or []]
         for text in (composefiles.exit_compose('', 'r/exit:1', 53311, devices_port=51821), composefiles.site_compose('', 'r/site:1'),
+                     composefiles.exit_compose('', 'r/exit:1', 53311, dns=True),
                      (ROOT / 'docker/edge-exit/compose.yml').read_text().replace('${STORAGEFORGE_EDGE_WG_PORT:?set STORAGEFORGE_EDGE_WG_PORT to the edge network\'s port}', '53311'),
                      (ROOT / 'docker/edge-site/compose.yml').read_text()):
             for p in ports(text):
                 self.assertNotRegex(p, r'(^|:)(22|8006|8470|8471)(/|:|$)', p)
         ctl = yaml.safe_load(composefiles.controller_compose('edge.example.net', '127.0.0.1', 8470, 'r/e:1', 'r/p:1', '', 'r/s:1'))
-        self.assertEqual([p for s in ctl['services'].values() for p in s.get('ports') or []], ['127.0.0.1:8470:8443'],
-                         'only the page, on the address it is bound to; the nodes\' listener and the link publish nothing')
+        self.assertEqual([p for s in ctl['services'].values() for p in s.get('ports') or []],
+                         ['127.0.0.1:8470:8443', '127.0.0.1:53:5300/udp', '127.0.0.1:53:5300/tcp'],
+                         'only the page, on the address it is bound to, and the LAN\'s nameserver (53, the hidden primary); the nodes\' '
+                         'listener and the primary\'s API (8081, 8082 behind the link) publish nothing')
         for e in (composefiles.exit_compose('https://edge.example.net:8470', 'r/exit:1', 53311), composefiles.exit_compose('', 'r/exit:1', 53311)):
             self.assertEqual(yaml.safe_load(e)['services']['exit']['sysctls']['net.ipv4.ip_forward'], '1')
 

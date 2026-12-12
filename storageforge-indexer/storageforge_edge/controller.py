@@ -122,6 +122,10 @@ class Controller:
             keys.generate(where / 'signing.key')
         if not (where / 'audit.key').exists():
             keys.write_private(where / 'audit.key', os.urandom(32))
+        if not (where / 'dns.seal').exists():
+            seal.generate(where / 'dns.seal')            # what DNS hosts' tokens are sealed to (edgedns.py)
+        from . import dnsprimary
+        dnsprimary.write_config(where)                    # the hidden primary's configuration, when there is a dns folder
         tdir = tls.tls_dir(where)
         new_cert = None
         if domain:
@@ -293,7 +297,7 @@ class Controller:
         if not isinstance(envelope, dict) or set(envelope) != {'request', 'signature'} or not isinstance(envelope['request'], dict):
             raise Refused(400, 'a signed request has exactly request and signature')
         req = envelope['request']
-        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({purpose} if purpose in ('report', 'logs') else set())
+        allowed = {'purpose', 'node', 'ts', 'nonce', 'controller'} | ({purpose} if purpose in ('report', 'logs', 'acme-dns') else set())
         if set(req) != allowed or req['purpose'] != purpose:
             raise Refused(400, f'a {purpose} request has exactly {", ".join(sorted(allowed))}')
         if not isinstance(req['node'], str) or type(req['ts']) is not int or not isinstance(req['nonce'], str) \

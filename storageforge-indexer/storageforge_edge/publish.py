@@ -48,6 +48,16 @@ def staff(ctl, conn) -> set[str]:
     return {u['username'] for u in users if not u['disabled'] and access.role_of(u['groups'] or [], m)}
 
 
+def dns_exits(conn, network: dict | None) -> list[str]:
+    """The edge network addresses of the exits that are nameservers of a domain (edgedns.py): they transfer zones from the hidden
+    primary beside the link."""
+    from . import edgedns
+    if not network:
+        return []
+    names = {x for d in edgedns.domains(conn) if d['hosting'] == 'exits' for x in d['exits']}
+    return sorted({m['address'] for m in network['members'] if m.get('kind') == 'exit' and m['state'] == 'active' and m['host'] in names})
+
+
 def page_exits(conn, network: dict | None) -> list[str]:
     """The edge network addresses of the exits that pass the controller's page on from remote devices."""
     if not network:
@@ -83,7 +93,7 @@ def desired(ctl, conn, now: int | None = None) -> dict:
         if kind == 'controller':
             check, reload = list(link.CHECK), list(link.RELOAD)
             if cfg is not None:
-                files[link.LINK_FILE] = (0o644, link.link_text(page_exits(conn, network)))
+                files[link.LINK_FILE] = (0o644, link.link_text(page_exits(conn, network), dns_exits(conn, network)))
         if kind == 'site':
             conf = edgesites.site_files(conn, network, lk, name)
             if conf is not None or edgesites.TARGETS_FILE in files:

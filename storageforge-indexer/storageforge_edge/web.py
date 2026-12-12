@@ -5,6 +5,7 @@ and the crypto inventory. The nodes' own API (/api/v1/...) is app.py's. Who is a
 **Default deny.** Every route is registered with what it needs (kept in app.extensions['sfedge_needs']):
 
     public    anyone who reaches it: the page's files, the brand's images, the licences page
+    key       a scoped DNS API key, from a private network only (pdnsapi.py: the PowerDNS-compatible API)
     view, audit, change, settings   a permission of the role the user's Authelia groups map to (access.PERMISSIONS)
     node      a node's signed request (app.py)
 
@@ -30,7 +31,7 @@ from flask import abort, g, jsonify, request
 
 from storageforge_index import __version__
 
-from . import access, authelia, brand, compile_nginx, edgedevices, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, inventory, monitor, plans, store, tls
+from . import access, authelia, brand, compile_nginx, edgedevices, edgedns, edgeexits, edgelogin, edgenet, edgesites, edgevisitors, inventory, monitor, plans, store, tls
 
 STATIC = Path(__file__).resolve().parent / 'static'
 RECONFIRM_LIMIT = '5 per minute; 20 per hour'
@@ -99,8 +100,8 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         need = needs.get(request.endpoint)
         if need is None:
             return jsonify(error='refused: nothing is allowed here unless a rule says so'), 403
-        if need in ('node', 'public'):
-            return None
+        if need in ('node', 'public', 'key'):
+            return None                                   # a node's signature, or a DNS API key (pdnsapi.py), is checked by the route
         if request.method in CHANGING:
             if not same_site():
                 return jsonify(error='this request came from another site'), 403
@@ -277,6 +278,25 @@ def install(app, ctl, limiter, trusted: access.Trusted) -> None:
         return jsonify(chain={'ok': ok, 'entries': n, 'first_bad': bad},
                        entries=[{'id': r[0], 'ts': r[1] / 1e6, 'actor': r[2], 'action': r[3], 'subject': r[4], 'outcome': r[5],
                                  'detail': json.loads(r[6])} for r in rows])
+
+    # ── domains and their records (edgedns.py) ────────────────────────
+    @route('/api/domains', 'view')
+    def api_domains():
+        return jsonify(edgedns.listing(conn()))
+
+    @route('/api/domains/<zone>', 'view')
+    def api_domain(zone: str):
+        d = edgedns.zone_detail(conn(), zone.lower().rstrip('.'))
+        return (jsonify(d), 200) if d else (jsonify(error='no such domain'), 404)
+
+    @route('/api/domains/<zone>/export', 'view')
+    def api_domain_export(zone: str):
+        text = edgedns.export(conn(), zone.lower().rstrip('.'))
+        if text is None:
+            return jsonify(error='no such domain'), 404
+        resp = app.response_class(text, mimetype='text/plain')
+        resp.headers['Content-Disposition'] = f'attachment; filename="{zone.lower().rstrip(".")}.zone"'
+        return resp
 
     # ── plans ────────────────────────────────────────────────────────
     @route('/api/plans', 'view')

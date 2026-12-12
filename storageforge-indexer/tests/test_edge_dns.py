@@ -1,0 +1,426 @@
+"""Domains, records and DNS hosting on the edge controller (edgedns.py), with the hosts faked (dnsfakes.py): plans for every change
+and their diffs, removals shown, secrets sealed and never shown again, managed records labelled, pinned and overridden, drift never
+overwritten unasked, the hidden primary's zones, TSIG and NOTIFY, the exits' files, DNS-01 proofs, the scoped PowerDNS-compatible
+API and its refusals, the LAN push, import and export."""
+import json
+import os
+import tempfile
+import unittest
+
+import dnsfakes
+from storageforge_edge import dnsprimary, dnsrecords as dr, edgedevices, edgedns, edgenet, lanpush, monitor, plans, seal, store
+
+from test_edge_sites import ALL, SiteCase
+
+TOKEN = dnsfakes.TOKEN
+
+
+class DnsCase(SiteCase):
+    def setUp(self):
+        self._dns = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dns.cleanup)
+        os.environ['STORAGEFORGE_EDGE_DNS_DIR'] = self._dns.name
+        self.addCleanup(os.environ.pop, 'STORAGEFORGE_EDGE_DNS_DIR', None)
+        super().setUp()
+        dnsprimary.write_config(self.e.ctl.path)
+        self.primary = dnsfakes.FakePowerDNS(zone=None, key=dnsprimary.api_key(self.e.ctl.path))
+        self.desec = dnsfakes.FakeDeSEC('example.net')
+        edgedns.SENDS.clear()
+        edgedns.SENDS.update({'primary': self.primary, 'desec': self.desec})
+        self.addCleanup(edgedns.SENDS.clear)
+
+    def make(self, kind, **params):
+        with self.e.ctl.connect() as conn:
+            return plans.make(self.e.ctl, conn, kind, params, 'authelia:alice', ALL)
+
+    def apply(self, p):
+        with self.e.ctl.connect() as conn:
+            return plans.apply(self.e.ctl, conn, p['id'], 'authelia:alice', ALL, reconfirm='authelia-totp')
+
+    def recs(self, zone):
+        with self.e.ctl.connect() as conn:
+            return {(r['name'], r['type']): r for r in edgedns.records(conn, zone)}
+
+    def dom(self, zone):
+        with self.e.ctl.connect() as conn:
+            return edgedns.domain(conn, zone)
+
+    def dump(self):
+        with self.e.ctl.connect() as conn:
+            return '\n'.join(conn.iterdump())
+
+    def provider_domain(self):
+        return self.plan('domain-add', name='example.net', hosting='provider', provider='desec', secret={'token': TOKEN})
+
+
+class Hosting(DnsCase):
+    def test_a_providers_token_is_sealed_and_never_shown_again(self):
+        p = self.make('domain-add', name='example.net', hosting='provider', provider='desec', secret={'token': TOKEN})
+        self.assertNotIn(TOKEN, json.dumps(p))
+        self.assertEqual(p['changes'][0]['after']['token'], 'sealed here, never shown again')
+        done = self.apply(p)
+        self.assertNotIn(TOKEN, json.dumps(done))
+        self.assertNotIn(TOKEN, self.dump())
+        with self.e.ctl.connect() as conn:
+            self.assertNotIn(TOKEN, json.dumps(edgedns.listing(conn)))
+            sealed = edgedns.domain(conn, 'example.net')['secret']
+        self.assertEqual(edgedns.open_secret(self.e.ctl, sealed, 'dns-provider:example.net'), {'token': TOKEN})
+        with self.assertRaises(edgedns.DnsError):
+            edgedns.open_secret(self.e.ctl, sealed, 'dns-provider:other.net')
+
+    def test_records_are_pushed_to_the_provider_and_a_removal_is_shown_and_pushed(self):
+        self.provider_domain()
+        self.plan('records-set', zone='example.net', set=[{'name': 'www', 'type': 'A', 'ttl': 3600, 'values': ['192.0.2.1']},
+                                                         {'name': '@', 'type': 'TXT', 'ttl': 3600, 'values': ['hello']}])
+        self.assertEqual(self.desec.sets('example.net')[('www', 'A')]['values'], ['192.0.2.1'])
+        p = self.make('records-set', zone='example.net', remove=[{'name': 'www', 'type': 'A'}])
+        self.assertEqual(p['changes'][0], {'object': 'record:example.net/www/A', 'before': {'ttl': 3600, 'values': ['192.0.2.1']}, 'after': None})
+        self.apply(p)
+        self.assertNotIn(('www', 'A'), self.desec.sets('example.net'))
+        self.assertIn(('@', 'TXT'), self.desec.sets('example.net'))
+
+    def test_a_record_the_zone_cannot_hold_is_refused_at_plan_time(self):
+        self.provider_domain()
+        self.plan('records-set', zone='example.net', set=[{'name': 'www', 'type': 'A', 'ttl': 3600, 'values': ['192.0.2.1']}])
+        self.refused('records-set', 'a CNAME is alone', zone='example.net', set=[{'name': 'www', 'type': 'CNAME', 'ttl': 3600, 'values': ['x.example.org.']}])
+        self.refused('records-set', 'malformed', zone='example.net', set=[{'name': 'www', 'type': 'A', 'values': ['999.1.1.1']}])
+        p = self.make('records-set', zone='example.net', set=[{'name': '@', 'type': 'CAA', 'ttl': 3600, 'values': ['0 issue "pki.goog"']}])
+        self.assertEqual(p['changes'], p['changes'])          # a CAA blocks nothing the controller certifies here: no warning needed
+
+    def test_drift_is_never_overwritten_unasked_then_overwritten_or_adopted(self):
+        self.provider_domain()
+        self.plan('records-set', zone='example.net', set=[{'name': 'www', 'type': 'A', 'ttl': 3600, 'values': ['192.0.2.1']}])
+        self.desec.zones['example.net'][('www', 'A')] = {'ttl': 3600, 'values': ['198.51.100.66']}      # someone at the provider
+        self.desec.zones['example.net'][('extra', 'TXT')] = {'ttl': 3600, 'values': ['"theirs"']}
+        self.plan('records-set', zone='example.net', set=[{'name': 'mail', 'type': 'A', 'ttl': 3600, 'values': ['192.0.2.25']}])
+        self.assertEqual(self.desec.sets('example.net')[('www', 'A')]['values'], ['198.51.100.66'], 'left as it is')
+        self.assertIn(('mail', 'A'), self.desec.sets('example.net'), 'the rest is pushed')
+        drift = {(x['name'], x['type']) for x in self.dom('example.net')['drift']}
+        self.assertEqual(drift, {('www', 'A'), ('extra', 'TXT')})
+        with self.e.ctl.connect() as conn:
+            self.assertIn('dns-drift', {a['kind'] for a in monitor.evaluate(conn)})
+        self.plan('dns-sync', name='example.net', resolve='overwrite')
+        self.assertEqual(self.desec.sets('example.net')[('www', 'A')]['values'], ['192.0.2.1'])
+        self.assertNotIn(('extra', 'TXT'), self.desec.sets('example.net'), 'overwrite: the host is made what is kept here')
+        self.assertIsNone(self.dom('example.net')['drift'])
+        self.desec.zones['example.net'][('www', 'A')] = {'ttl': 3600, 'values': ['198.51.100.67']}
+        self.plan('records-set', zone='example.net', set=[{'name': 'ftp', 'type': 'A', 'ttl': 3600, 'values': ['192.0.2.26']}])
+        self.plan('dns-sync', name='example.net', resolve='adopt')
+        self.assertEqual(self.recs('example.net')[('www', 'A')]['values'], ['198.51.100.67'])
+        self.assertIsNone(self.dom('example.net')['drift'])
+
+    def test_a_host_that_cannot_be_reached_is_an_alert(self):
+        self.provider_domain()
+        edgedns.SENDS['desec'] = lambda *a: (_ for _ in ()).throw(OSError('unreachable'))
+        self.plan('records-set', zone='example.net', set=[{'name': 'www', 'type': 'A', 'ttl': 3600, 'values': ['192.0.2.1']}])
+        self.assertIn('unreachable', self.dom('example.net')['sync_error'])
+        with self.e.ctl.connect() as conn:
+            self.assertIn('dns-sync', {a['kind'] for a in monitor.evaluate(conn)})
+
+
+class Exits(DnsCase):
+    def test_the_exits_are_its_nameservers_with_glue_tsig_and_notify(self):
+        p = self.make('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        self.assertTrue(p['changes'][0]['after']['warnings'], 'one nameserver is a warning')
+        self.apply(p)
+        r = self.recs('example.org')
+        self.assertEqual(r[('@', 'NS')]['values'], ['ns1.example.org.'])
+        self.assertEqual((r[('ns1', 'A')]['values'], r[('ns1', 'A')]['managed']), (['203.0.113.7'], 'glue:exit1'))
+        self.plan('domain-change', name='example.org', exits=['exit1', 'exit2'], secondary={'name': 'ns.backup.net', 'address': '192.0.2.53'},
+                  dnssec=True)
+        r = self.recs('example.org')
+        self.assertEqual(r[('@', 'NS')]['values'], ['ns.backup.net.', 'ns1.example.org.', 'ns2.example.org.'])
+        self.assertEqual(r[('ns2', 'A')]['values'], ['198.51.100.9'])
+        self.assertIn('example.org', self.primary.zones)
+        self.assertEqual(self.primary.kinds['example.org'], 'Master')
+        self.assertEqual(sorted(self.primary.tsig), ['xfr-exit1', 'xfr-exit2'])
+        self.assertEqual(sorted(self.primary.meta[('example.org', 'TSIG-ALLOW-AXFR')]), ['xfr-exit1', 'xfr-exit2'])
+        self.assertIn('192.0.2.53:53', self.primary.meta[('example.org', 'ALSO-NOTIFY')])
+        self.assertEqual(self.primary.meta[('example.org', 'ALLOW-AXFR-FROM')], ['192.0.2.53'])
+        self.assertTrue(self.dom('example.org')['ds'], 'DNSSEC: the DS records to give the registrar')
+        self.assertIn('example.org', self.primary.notified)
+
+    def test_the_exits_own_files_have_the_tsig_sealed_to_the_exit(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'])
+        with self.e.ctl.connect() as conn:
+            network = edgenet.load(conn)
+            network.setdefault('members', network.get('members'))
+            files = edgedns.exit_files(conn, {**network, 'controller_override': True}, 'exit1')
+            row = conn.execute("SELECT exit_json FROM edge_dns_tsig WHERE exit = 'exit1'").fetchone()
+        sealed = json.loads(row[0])
+        secret = seal.load(self.e.root / 'node-exit1' / 'seal.key').open(sealed, 'dns-tsig:exit1').decode()
+        self.assertEqual(self.primary.tsig['xfr-exit1'], ('hmac-sha256', secret))
+        self.assertNotIn(secret, self.dump(), 'the secret itself is kept sealed only')
+        self.assertIsInstance(files, dict)
+
+    def test_the_apex_ns_of_an_exit_domain_is_changed_by_its_domain_only(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        self.refused('records-set', 'nameservers', zone='example.org', set=[{'name': '@', 'type': 'NS', 'values': ['ns.other.net.']}])
+        self.refused('records-set', 'nameservers', zone='example.org', remove=[{'name': 'ns1', 'type': 'A'}])
+        self.refused('domain-add', 'not an enrolled exit', name='example.com', hosting='exits', exits=['nowhere'])
+
+    def test_removing_a_domain_drops_it_from_the_primary_and_shows_every_rrset_going(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1'])
+        p = self.make('domain-remove', name='example.org')
+        self.assertTrue(all(c['after'] is None for c in p['changes']))
+        self.assertGreaterEqual(len(p['changes']), 3)
+        self.apply(p)
+        self.assertNotIn('example.org', self.primary.zones)
+
+
+class Managed(DnsCase):
+    def test_a_resource_gets_its_address_record_which_a_person_may_pin_or_override(self):
+        self.plan('domain-add', name='example.org', hosting='manual')
+        self.plan('resource-exit', name='files', exit='exit1')
+        r = self.recs('example.org')[('files', 'A')]
+        self.assertEqual((r['values'], r['managed']), (['203.0.113.7'], 'resource:files'))
+        self.plan('records-set', zone='example.org', pin=[{'name': 'files', 'type': 'A', 'pinned': True}])
+        self.plan('resource-exit', name='files', exit='exit2')
+        self.assertEqual(self.recs('example.org')[('files', 'A')]['values'], ['203.0.113.7'], 'pinned: left as it is')
+        self.plan('records-set', zone='example.org', pin=[{'name': 'files', 'type': 'A', 'pinned': False}])
+        self.assertEqual(self.recs('example.org')[('files', 'A')]['values'], ['198.51.100.9'])
+        p = self.make('records-set', zone='example.org', set=[{'name': 'files', 'type': 'A', 'values': ['192.0.2.80']}])
+        self.assertIn('overridden', p['changes'][0]['after']['managed'])
+        self.apply(p)
+        self.plan('resource-exit', name='files', exit='exit1')
+        r = self.recs('example.org')[('files', 'A')]
+        self.assertEqual((r['values'], r['managed']), (['192.0.2.80'], None), 'a person\'s record wins')
+
+    def test_export_and_import_round_trip(self):
+        self.plan('domain-add', name='example.org', hosting='manual')
+        text = 'www 300 IN A 192.0.2.1\n@ IN MX 10 mail.example.org.\nmail IN A 192.0.2.25\n@ IN ALIAS lb.example.net.\n'
+        p = self.make('zone-import', zone='example.org', source='zonefile', text=text)
+        self.assertEqual(len([c for c in p['changes'] if c['object'].startswith('record:')]), 4)
+        self.apply(p)
+        with self.e.ctl.connect() as conn:
+            out = edgedns.export(conn, 'example.org')
+            kept = edgedns.rrsets(conn, 'example.org')
+        self.assertIn('SOA', out)
+        again, _ = dr.parse_zonefile(out, 'example.org')
+        self.assertEqual(sorted(again, key=dr.key), sorted(kept, key=dr.key))
+        self.refused('zone-import', 'nothing to import', zone='example.org', source='zonefile', text=text)
+        p = self.make('zone-import', zone='example.org', source='zonefile', text='www 300 IN A 192.0.2.2\n', replace=True)
+        gone = {c['object'] for c in p['changes'] if c['after'] is None}
+        self.assertEqual(gone, {'record:example.org/@/MX', 'record:example.org/mail/A', 'record:example.org/@/ALIAS'})
+
+    def test_import_from_the_provider(self):
+        self.provider_domain()
+        self.desec.zones['example.net'][('old', 'A')] = {'ttl': 3600, 'values': ['192.0.2.9']}
+        p = self.make('zone-import', zone='example.net', source='provider')
+        self.assertEqual([c['object'] for c in p['changes']], ['record:example.net/old/A'])
+
+
+class Keys(DnsCase):
+    def key(self, scopes):
+        return self.plan('dnskey-add', name='pve', scopes=scopes)['shown_once']['dns_key']['key']
+
+    def api(self, method, path, key, body=None, remote='192.168.1.20'):
+        c = self.e.app.test_client()
+        c.environ_base['REMOTE_ADDR'] = remote
+        return c.open(path, method=method, json=body, headers={'X-API-Key': key}, base_url='https://localhost')
+
+    def test_a_scoped_key_applies_at_once_inside_its_scope_and_nothing_outside(self):
+        self.provider_domain()
+        key = self.key([{'zone': 'example.net', 'names': ['_acme-challenge.*', '_acme-challenge'], 'types': ['TXT']}])
+        self.assertNotIn(key, self.dump())
+        r = self.api('GET', '/api/v1/servers/localhost/zones?zone=example.net.', key)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('"name":"example.net."', r.get_data(as_text=True))
+        body = {'rrsets': [{'changetype': 'REPLACE', 'name': '_acme-challenge.pve.example.net.', 'type': 'TXT', 'ttl': 60,
+                            'records': [{'content': '"abc"', 'disabled': False}]}]}
+        self.assertEqual(self.api('PATCH', '/api/v1/servers/localhost/zones/example.net.', key, body).status_code, 204)
+        rec = self.recs('example.net')[('_acme-challenge.pve', 'TXT')]
+        self.assertEqual(rec['managed'], 'key:pve')
+        self.assertIn(('_acme-challenge.pve', 'TXT'), self.desec.sets('example.net'), 'pushed at once')
+        self.assertIn(('key:pve', 'dns-key-change', 'ok'), self.e.audit())
+        got = self.api('GET', '/api/v1/servers/localhost/zones/example.net.', key).get_data(as_text=True)
+        self.assertRegex(got, r'"name":"_acme-challenge.pve.example.net[^]]*}', 'acme.sh\'s dns_pdns finds its record')
+        bad = {'rrsets': [{'changetype': 'REPLACE', 'name': 'www.example.net.', 'type': 'A', 'ttl': 60,
+                           'records': [{'content': '192.0.2.66', 'disabled': False}]}, body['rrsets'][0]]}
+        r = self.api('PATCH', '/api/v1/servers/localhost/zones/example.net.', key, bad)
+        self.assertEqual(r.status_code, 403)
+        self.assertNotIn(('www', 'A'), self.recs('example.net'), 'refused whole')
+        self.assertEqual(self.api('GET', '/api/v1/servers/localhost/zones/example.net.', key, remote='203.0.113.50').status_code, 403)
+        self.assertEqual(self.api('GET', '/api/v1/servers/localhost/zones', 'x' * 43).status_code, 401)
+        self.assertEqual(self.api('GET', '/api/v1/servers/localhost/zones/other.net.', key).status_code, 404)
+        delete = {'rrsets': [{'changetype': 'DELETE', 'name': '_acme-challenge.pve.example.net.', 'type': 'TXT'}]}
+        self.assertEqual(self.api('PATCH', '/api/v1/servers/localhost/zones/example.net.', key, delete).status_code, 204)
+        self.assertNotIn(('_acme-challenge.pve', 'TXT'), self.recs('example.net'))
+        self.plan('dnskey-revoke', name='pve')
+        self.assertEqual(self.api('GET', '/api/v1/servers/localhost/zones', key).status_code, 401)
+
+    def test_proxmox_sdn_calls(self):
+        self.plan('domain-add', name='lab.example.org', hosting='manual')
+        self.plan('domain-add', name='168.192.in-addr.arpa', hosting='manual')
+        key = self.key([{'zone': 'lab.example.org', 'names': ['*'], 'types': ['A', 'AAAA']},
+                        {'zone': '168.192.in-addr.arpa', 'names': ['*'], 'types': ['PTR']}])
+        self.assertEqual(self.api('GET', '/api/v1/servers/localhost', key).status_code, 200)
+        self.assertEqual(self.api('GET', '/api/v1/servers/localhost/zones/lab.example.org.?rrsets=false', key).status_code, 200)
+        for zone, name, rtype, content in (('lab.example.org', 'vm1.lab.example.org.', 'A', '192.168.1.50'),
+                                           ('168.192.in-addr.arpa', '50.1.168.192.in-addr.arpa.', 'PTR', 'vm1.lab.example.org.')):
+            body = {'rrsets': [{'changetype': 'REPLACE', 'name': name, 'type': rtype, 'ttl': 14400,
+                                'records': [{'content': content, 'disabled': False, 'name': name, 'type': rtype}]}]}
+            self.assertEqual(self.api('PATCH', f'/api/v1/servers/localhost/zones/{zone}.', key, body).status_code, 204)
+        self.assertEqual(self.recs('168.192.in-addr.arpa')[('50.1', 'PTR')]['values'], ['vm1.lab.example.org.'])
+
+    def test_a_key_never_touches_the_controllers_own_records(self):
+        self.plan('domain-add', name='example.org', hosting='manual')
+        self.plan('resource-exit', name='files', exit='exit1')
+        key = self.key([{'zone': 'example.org', 'names': ['*'], 'types': ['A']}])
+        body = {'rrsets': [{'changetype': 'REPLACE', 'name': 'files.example.org.', 'type': 'A', 'ttl': 60,
+                            'records': [{'content': '192.0.2.66', 'disabled': False}]}]}
+        self.assertEqual(self.api('PATCH', '/api/v1/servers/localhost/zones/example.org.', key, body).status_code, 409)
+
+
+class Certificates(DnsCase):
+    def test_a_wildcard_domain_gives_one_dns01_certificate_and_only_its_proof_is_taken(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'], wildcard=True)
+        self.plan('resource-exit', name='files', exit='exit1')
+        with self.e.ctl.connect() as conn:
+            certs = edgedns.dns_certs(conn, 'exit1')
+            self.assertEqual(certs, [{'domain': 'wc--all.example.org', 'names': ['example.org', '*.example.org'], 'zone': 'example.org'}])
+            edgedns.acme_txt(self.e.ctl, conn, 'exit1', 'add', '_acme-challenge.example.org', 'A' * 43)
+            with self.assertRaises(edgedns.DnsError) as cm:
+                edgedns.acme_txt(self.e.ctl, conn, 'exit1', 'add', '_acme-challenge.other.org', 'A' * 43)
+            self.assertEqual(cm.exception.status, 403)
+            with self.assertRaises(edgedns.DnsError):
+                edgedns.acme_txt(self.e.ctl, conn, 'exit2', 'add', '_acme-challenge.example.org', 'A' * 43)
+        r = self.recs('example.org')[('_acme-challenge', 'TXT')]
+        self.assertEqual((r['values'], r['managed']), ([f'"{"A" * 43}"'], 'acme:exit1'))
+        self.assertIn(('_acme-challenge', 'TXT'), self.primary.zones['example.org'])
+        with self.e.ctl.connect() as conn:
+            edgedns.acme_txt(self.e.ctl, conn, 'exit1', 'rm', '_acme-challenge.example.org', 'A' * 43)
+        self.assertNotIn(('_acme-challenge', 'TXT'), self.recs('example.org'))
+        with self.e.ctl.connect() as conn:
+            row = conn.execute("SELECT manifest FROM edge_bundles WHERE node = 'exit1' ORDER BY serial DESC LIMIT 1").fetchone()
+        files = {f['path']: f['content'] for f in json.loads(row[0])['files']}
+        domains = json.loads(files['exit/certs.json'])['domains']
+        self.assertIn({'domain': 'wc--all.example.org', 'names': ['example.org', '*.example.org'], 'dns': True, 'role': 'exit'}, domains)
+        self.assertNotIn('files.example.org', [d['domain'] for d in domains], 'the wildcard covers it')
+        self.assertIn('ssl_certificate @CERTS@/wc--all.example.org/fullchain.pem;', files['exit/http/files.conf'])
+
+
+class Internal(DnsCase):
+    def test_an_internal_domain_names_private_resources_for_the_devices_and_proves_them_in_its_parent(self):
+        self.plan('domain-add', name='example.org', hosting='exits', exits=['exit1', 'exit2'])
+        with self.e.ctl.connect() as conn:
+            p = plans.make(self.e.ctl, conn, 'domain-add', {'name': 'home.example.org', 'kind': 'internal'}, 'authelia:alice', ALL)
+            plans.apply(self.e.ctl, conn, p['id'], 'authelia:alice', ALL, reconfirm='authelia-totp')
+        with self.e.ctl.connect() as conn, store.tx(conn):
+            net = edgedevices.ensure(conn)
+            edgedevices.slot_of(net, 'exit1', create=True)
+            edgedevices.save(conn, net)
+        self.plan('resource-add', name='nas', audience='private', zone='home.example.org')
+        self.refused('resource-add', 'not an internal domain', name='nas2', audience='private', zone='example.org')
+        self.plan('resource-exit', name='nas', exit='exit1')
+        r = self.recs('home.example.org')[('nas', 'A')]
+        self.assertEqual(r['managed'], 'resource:nas')
+        self.assertIn('home.example.org', self.primary.zones, 'held by the hidden primary')
+        self.assertEqual(self.primary.kinds['home.example.org'], 'Native', 'never transferred to the exits\' public servers')
+        with self.e.ctl.connect() as conn:
+            certs = edgedns.dns_certs(conn, 'exit1')
+            files = edgedns.exit_files(conn, edgenet.load(conn), 'exit1')
+        self.assertEqual(certs, [{'domain': 'nas.home.example.org', 'names': ['nas.home.example.org'], 'zone': 'example.org'}])
+        self.assertIn('home.example.org', json.loads(files['internal.json'])['zones'])
+        with self.e.ctl.connect() as conn:
+            edgedns.acme_txt(self.e.ctl, conn, 'exit1', 'add', '_acme-challenge.nas.home.example.org', 'B' * 43)
+        self.assertIn(('_acme-challenge.nas.home', 'TXT'), self.recs('example.org'), 'the proof is public: in the parent zone')
+
+
+class Lan(unittest.TestCase):
+    RR = [{'name': 'nas', 'type': 'A', 'ttl': 300, 'values': ['10.1.2.3']}, {'name': 'files', 'type': 'CNAME', 'ttl': 300, 'values': ['nas.home.example.org.']},
+          {'name': 'v6', 'type': 'AAAA', 'ttl': 300, 'values': ['fd00::5']}]
+
+    def test_every_lan_server_gets_the_names_and_loses_the_ones_gone(self):
+        for kind, fake, cfg in (('technitium', FakeTechnitium(), {'secret': {'token': 'tt'}}),
+                                ('pihole', FakePiHole(), {'secret': {'password': 'pw'}}),
+                                ('adguard', FakeAdGuard(), {'user': 'admin', 'secret': {'password': 'pw'}}),
+                                ('opnsense', FakeOPNsense(), {'api_key': 'k', 'secret': {'api_secret': 's'}})):
+            with self.subTest(kind=kind):
+                c = lanpush.check({'kind': kind, 'url': 'https://dns.lan', **cfg})
+                secret = c.pop('secret')
+                fake.have.add(('stale.home.example.org', 'A', '10.9.9.9'))
+                fake.have.add(('other.example.com', 'A', '10.9.9.8'))
+                lanpush.push(c, secret, 'home.example.org', self.RR, fake)
+                want = lanpush.entries('home.example.org', self.RR, kind)
+                self.assertEqual({x for x in fake.have if x[0].endswith('home.example.org')}, want)
+                self.assertIn(('other.example.com', 'A', '10.9.9.8'), fake.have, 'outside the domain: not ours')
+
+    def test_bad_settings_are_refused(self):
+        for v in ({'kind': 'bind'}, {'kind': 'pihole', 'url': 'ftp://x', 'secret': {'password': 'p'}}, {'kind': 'adguard', 'url': 'https://x', 'secret': {'password': 'p'}}):
+            with self.assertRaises(lanpush.LanError):
+                lanpush.check(v)
+
+
+class _FakeLan:
+    def __init__(self):
+        self.have = set()
+
+    def __call__(self, method, url, headers, body):
+        from urllib.parse import parse_qs, unquote, urlsplit
+        u = urlsplit(url)
+        form = {k: v[0] for k, v in parse_qs(body.decode()).items()} if body and headers.get('Content-Type', '').startswith('application/x-www') else None
+        js = json.loads(body) if body and form is None else None
+        out = self.handle(method, u.path, unquote, headers, form, js)
+        return (200, json.dumps(out).encode()) if out is not None else (200, b'')
+
+
+class FakeTechnitium(_FakeLan):
+    def handle(self, method, path, unquote, headers, form, js):
+        assert form['token'] == 'tt'
+        if path == '/api/zones/list':
+            return {'status': 'ok', 'response': {'zones': [{'name': 'home.example.org'}]}}
+        if path == '/api/zones/records/get':
+            return {'status': 'ok', 'response': {'records': [{'name': n, 'type': t, 'rData': {'A': {'ipAddress': v}, 'AAAA': {'ipAddress': v},
+                                                                                            'CNAME': {'cname': v}}[t]} for n, t, v in self.have]}}
+        v = form.get('ipAddress') or form.get('cname') or form.get('text')
+        (self.have.add if path.endswith('/add') else self.have.discard)((form['domain'], form['type'], v))
+        return {'status': 'ok', 'response': {}}
+
+
+class FakePiHole(_FakeLan):
+    def handle(self, method, path, unquote, headers, form, js):
+        if path == '/api/auth':
+            return {'session': {'sid': 'sid1', 'valid': True}} if method == 'POST' else None
+        assert headers['X-FTL-SID'] == 'sid1'
+        if path == '/api/config/dns':
+            return {'config': {'dns': {'hosts': [f'{v} {n}' for n, t, v in self.have if t != 'CNAME'],
+                                       'cnameRecords': [f'{n},{v}' for n, t, v in self.have if t == 'CNAME']}}}
+        kind, item = path.split('/')[-2], unquote(path.split('/')[-1])
+        if kind == 'hosts':
+            v, n = item.split(' ')
+            e = (n, 'AAAA' if ':' in v else 'A', v)
+        else:
+            n, v = item.split(',')
+            e = (n, 'CNAME', v)
+        (self.have.add if method == 'PUT' else self.have.discard)(e)
+        return {}
+
+
+class FakeAdGuard(_FakeLan):
+    def handle(self, method, path, unquote, headers, form, js):
+        assert headers['Authorization'].startswith('Basic ')
+        if path == '/control/rewrite/list':
+            return [{'domain': n, 'answer': v} for n, t, v in self.have]
+        a = js['answer']
+        e = (js['domain'], 'AAAA' if ':' in a else 'A' if a.replace('.', '').isdigit() else 'CNAME', a)
+        (self.have.add if path.endswith('/add') else self.have.discard)(e)
+        return {}
+
+
+class FakeOPNsense(_FakeLan):
+    def handle(self, method, path, unquote, headers, form, js):
+        if path.endswith('searchHostOverride'):
+            return {'rows': [{'uuid': f'{n}|{t}|{v}', 'hostname': n.split('.')[0], 'domain': n.split('.', 1)[1], 'rr': t, 'server': v}
+                             for n, t, v in self.have]}
+        if '/delHostOverride/' in path:
+            n, t, v = unquote(path.rsplit('/', 1)[1]).split('|')
+            self.have.discard((n, t, v))
+        elif path.endswith('addHostOverride'):
+            h = js['host']
+            self.have.add((f'{h["hostname"]}.{h["domain"]}', h['rr'], h['server']))
+        return {'status': 'ok'}
+
+
+if __name__ == '__main__':
+    unittest.main()

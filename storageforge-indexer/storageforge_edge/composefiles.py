@@ -8,7 +8,8 @@ main controller) write the same thing.
                      the edge-controller step writes it (docker-compose.edge.yml with images instead of builds)
     site_compose     the site connector, as the edge-site step writes it (docker/edge-site/compose.yml)
     dnat_ruleset     table ip storageforge_edge_dnat for a Proxmox VE host with one public address: 80, 443 and the WireGuard port(s)
-                     to the exit's guest, and nothing else; a management port (NEVER) never
+                     to the exit's guest, and 53 (udp and tcp) when the exit is a nameserver, and nothing else; a management port
+                     (NEVER) never
     ui_guard_ruleset table inet storageforge_edge_ui for an exit's host that runs the edge controller too: the page's published port
                      is refused to everything but the network of the address it is published on (and the edge network and the
                      remote devices' ranges, which the deploy adds), before Docker's forwarding sees it
@@ -19,6 +20,7 @@ through the controller's link (storageforge_edge/link.py), which calls out to th
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 
 CROWDSEC_IMAGE = 'docker.io/crowdsecurity/crowdsec:v1.8.3@sha256:37c8e8120838a18e1e27e1cd175764018143121972f3934ae801129fcc3c3c42'
@@ -42,11 +44,16 @@ class DnatError(ValueError):
 
 
 # ── the exit's compose file ─────────────────────────────────────────
-def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit', devices_port: int | None = None) -> str:
+DNS_PORT = 5300                      # the exit's nameserver inside its container (exitdns.py); published as 53
+
+
+def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storageforge-edge-exit', devices_port: int | None = None,
+                 dns: bool = False) -> str:
     """The compose file edge-exit writes: docker/edge-exit/compose.yml with its settings filled in, its token and CrowdSec's key in
     files only root reads (tests/test_edge_exit_steps.py holds the two to the same services, ports and limits). devices_port: the
     remote devices' UDP port, published too when the exit has devices. url: the controller's URL, only for a token that enrols there
-    (sfe1); empty when the token enrols over the edge network. It forwards (ip_forward) for the sites it relays to the controller
+    (sfe1); empty when the token enrols over the edge network. dns: the exit is a nameserver of a domain (edgedns.py): 53, udp and
+    tcp, is published to its nameserver's port inside. It forwards (ip_forward) for the sites it relays to the controller
     only: its firewall's forward chain drops everything else."""
     if (url and not EDGE_URL.fullmatch(url)) or not IMAGE.fullmatch(image) or not 1024 <= int(wg_port) <= 65535 or int(wg_port) in NEVER:
         raise ValueError('the exit\'s settings are not valid')
@@ -60,7 +67,8 @@ def exit_compose(url: str, image: str, wg_port: int, folder: str = '/etc/storage
         '    cap_drop: [ALL]', '    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]', '    security_opt: ["no-new-privileges:true"]',
         '    sysctls: {net.ipv4.ip_unprivileged_port_start: "0", net.ipv4.conf.all.src_valid_mark: "1", net.ipv4.ip_forward: "1", '
         'net.ipv4.conf.all.send_redirects: "0"}',
-        f'    ports: ["80:80/tcp", "443:443/tcp", {", ".join(f"{chr(34)}{u}:{u}/udp{chr(34)}" for u in udp)}]',
+        f'    ports: ["80:80/tcp", "443:443/tcp", {", ".join(f"{chr(34)}{u}:{u}/udp{chr(34)}" for u in udp)}'
+        + (f', "53:{DNS_PORT}/udp", "53:{DNS_PORT}/tcp"' if dns else '') + ']',
         '    environment:', *([f'      STORAGEFORGE_EDGE_URL: "{url}"'] if url else []), '      STORAGEFORGE_EDGE_TOKEN_FILE: /run/secrets/edge-exit-token',
         '      STORAGEFORGE_EDGE_EXIT_CROWDSEC_KEY_FILE: /run/secrets/crowdsec-bouncer-key', '      TZ: "${TZ:-UTC}"',
         '    secrets: [edge-exit-token, crowdsec-bouncer-key]',
@@ -99,9 +107,9 @@ def parse_udp_ports(text) -> list[int]:
     return sorted(set(out))
 
 
-def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '') -> str:
+def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '', dns: bool = False) -> str:
     """table ip storageforge_edge_dnat: what reaches iface (for public, when given) on tcp 80 and 443 and on the WireGuard ports
-    (udp) is sent to the exit, and nothing else. A management port (NEVER: 22, 8006, 8470, 8471) is refused whatever is asked: the
+    (udp), and on 53 udp and tcp when the exit is a nameserver (dns), is sent to the exit, and nothing else. A management port (NEVER: 22, 8006, 8470, 8471) is refused whatever is asked: the
     host's own ssh and web interface stay the host's, and the edge controller's API is reached over the edge network only, even when
     the controller runs in the exit's guest."""
     if not IFACE.fullmatch(iface or ''):
@@ -120,17 +128,22 @@ def dnat_ruleset(iface: str, exit_address: str, udp_ports, public: str = '') -> 
             raise DnatError('the public address is this host\'s IPv4 address, or empty for every address on the interface') from None
     udp = parse_udp_ports(udp_ports)
     tcp = list(TCP_PORTS)
+    if dns and 53 in udp:
+        raise DnatError('53 is the nameserver\'s, not a WireGuard port')
     for p in [*tcp, *udp]:
         if p in NEVER:
             raise DnatError(f'port {p} is never forwarded to an exit: it is {NEVER_WHY[p]}')
     match = f'iifname "{iface}"' + (f' ip daddr {pub}' if pub else '')
-    L = [f'# the edge exit\'s forwards: written by StorageForge (edge-dnat step). 80, 443 and the WireGuard port(s), nothing else.',
+    L = [f'# the edge exit\'s forwards: written by StorageForge (edge-dnat step). 80, 443, the WireGuard port(s)' + (' and DNS' if dns else '') + ', nothing else.',
          f'table ip {DNAT_TABLE} {{', '\tcounter forwarded { comment "sent to the exit" }',
          '\tchain prerouting {', '\t\ttype nat hook prerouting priority dstnat; policy accept;']
     for p in tcp:
         L.append(f'\t\t{match} tcp dport {p} counter name "forwarded" dnat to {ex}:{p}')
     for p in udp:
         L.append(f'\t\t{match} udp dport {p} counter name "forwarded" dnat to {ex}:{p} comment "the edge network\'s WireGuard"')
+    if dns:
+        for proto in ('udp', 'tcp'):
+            L.append(f'\t\t{match} {proto} dport 53 counter name "forwarded" dnat to {ex}:53 comment "the exit\'s nameserver"')
     L += ['\t}', '}']
     text = '\n'.join(L) + '\n'
     for p in NEVER:                                      # the writer's own last word
@@ -212,26 +225,38 @@ def site_compose(url: str, image: str, token_file: str = '/etc/storageforge-edge
 # ── the edge controller's compose file ──────────────────────────────
 AUTHELIA_IMAGE = 'docker.io/authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54'
 CONTROLLER_PROJECT = 'sf-edge'
+DNS_IMAGE = 'docker.io/powerdns/pdns-auth-50:5.0.10@sha256:cdfeac364469d41adc908e20c605a544e97ed9bf1401735705671fc9456a29c7'
+# the hidden primary's start: its database made once from the image's own schema, then the server in the foreground
+DNS_COMMAND = ('test -s /dns/db/pdns.sqlite3 || sqlite3 /dns/db/pdns.sqlite3 < /usr/local/share/doc/pdns/schema.sqlite3.sql; '
+               'exec /usr/local/sbin/pdns_server --config-dir=/dns/conf --guardian=no --daemon=no --disable-syslog --write-pid=no '
+               '--socket-dir=/tmp')
+PRIVATE_NETS = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
 DOMAIN = re.compile(r'(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
 
 
 def controller_compose(domain: str, bind: str, port: int, image: str, proxy_image: str, tls_names: str = '', link_image: str = '',
-                       mgmt_public: bool = False) -> str:
+                       mgmt_public: bool = False, dns_bind: str = '127.0.0.1') -> str:
     """docker-compose.edge.yml as the edge-controller step writes it: the same four services, limits and volumes, with images a
     registry serves instead of builds (tests/test_edge_deploy.py holds the two to the same services, ports and volumes). link_image:
     the site connector's image, which the controller's link runs from (link.py); without one, no link, and nodes enrol and pull at
     the controller's URL as before. The page is published on bind:port only; the link passes it on from remote devices too
     (edgedevices.ADMIN). mgmt_public: the operator chose to publish the page on the internet (the plan's public_ok), which the
-    controller then reports as a standing finding (monitor.py, mgmt-public)."""
+    controller then reports as a standing finding (monitor.py, mgmt-public). With the link comes the hidden primary (dnsprimary.py,
+    docs/edge-dns.md): PowerDNS in the link's network namespace, its port 53 published on dns_bind only, a private address (the LAN
+    asks it for internal names), never the internet."""
     try:
         ipaddress.ip_address(bind)
+        dns_ip = ipaddress.ip_address(dns_bind)
     except ValueError:
         raise ValueError('the address it is published on is an IP address, such as 127.0.0.1 or this host\'s LAN address') from None
+    if not (dns_ip.is_loopback or any(dns_ip in ipaddress.ip_network(n) for n in PRIVATE_NETS)):
+        raise ValueError('the nameserver for the LAN is published on a private address only, never the internet')
     if not DOMAIN.fullmatch(domain or '') or not IMAGE.fullmatch(image or '') or not IMAGE.fullmatch(proxy_image or '') \
             or (link_image and not IMAGE.fullmatch(link_image)) or not 1024 <= int(port) <= 65535 or int(port) in (22, 8006, 8471) \
             or not re.fullmatch(r'[A-Za-z0-9.:\[\] -]{0,500}', tls_names or ''):
         raise ValueError('the edge controller\'s settings are not valid')
     pub = f'[{bind}]' if ':' in bind else bind
+    dns_pub = f'[{dns_bind}]' if ':' in dns_bind else dns_bind
     log = '    logging: {driver: json-file, options: {max-size: 5m, max-file: "3"}}'
     hard = ['    restart: unless-stopped', '    cap_drop: [ALL]', '    security_opt: ["no-new-privileges:true"]']
     lines = [
@@ -241,8 +266,9 @@ def controller_compose(domain: str, bind: str, port: int, image: str, proxy_imag
         '      STORAGEFORGE_EDGE_TLS_DIR: /tls', '      STORAGEFORGE_EDGE_AUTHELIA_DIR: /authelia', '      STORAGEFORGE_EDGE_INTERNAL: "1"',
         '      STORAGEFORGE_EDGE_TRUSTED_PROXIES: proxy 127.0.0.1 ::1', '      STORAGEFORGE_EDGE_CHECK_ADDRESS: proxy:8443',
         f'      STORAGEFORGE_EDGE_PUBLISHED: "{pub}:{int(port)}"', f'      STORAGEFORGE_EDGE_MGMT_PUBLIC: "{"1" if mgmt_public else ""}"',
-        *(['      STORAGEFORGE_EDGE_NODES_LISTEN: "0.0.0.0:8471"', '      STORAGEFORGE_EDGE_LINK_TOKEN_FILE: /link/token'] if link_image else []),
-        '    volumes: ["data:/var/lib/storageforge-edge", "tls:/tls", "authelia:/authelia"' + (', "link:/link"]' if link_image else ']'),
+        *(['      STORAGEFORGE_EDGE_NODES_LISTEN: "0.0.0.0:8471"', '      STORAGEFORGE_EDGE_LINK_TOKEN_FILE: /link/token',
+           '      STORAGEFORGE_EDGE_DNS_DIR: /dns'] if link_image else []),
+        '    volumes: ["data:/var/lib/storageforge-edge", "tls:/tls", "authelia:/authelia"' + (', "link:/link", "dns:/dns"]' if link_image else ']'),
         '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]',
         '    deploy: {resources: {limits: {cpus: "0.5", memory: 512m, pids: 64}}}', log,
         '  authelia:', f'    image: {AUTHELIA_IMAGE}', *hard, '    user: "10003:10003"', '    environment:',
@@ -261,10 +287,16 @@ def controller_compose(domain: str, bind: str, port: int, image: str, proxy_imag
             '    sysctls: {net.ipv4.conf.all.src_valid_mark: "1"}', '    environment:',
             '      STORAGEFORGE_EDGE_URL: "https://edge:8471"', '      STORAGEFORGE_EDGE_LINK_UPSTREAM: "edge:8471"',
             '      STORAGEFORGE_EDGE_LINK_PAGE_UPSTREAM: "proxy:8443"',
-            '      STORAGEFORGE_EDGE_TOKEN_FILE: /link/token',
+            '      STORAGEFORGE_EDGE_TOKEN_FILE: /link/token', '      STORAGEFORGE_EDGE_LINK_DNS: "1"',
+            f'    ports: ["{dns_pub}:53:5300/udp", "{dns_pub}:53:5300/tcp"]',
             '    volumes: ["link:/link:ro", "link-state:/var/lib/storageforge-edge-site", "link-root:/etc/storageforge-edge"]',
             '    tmpfs: ["/run/storageforge-edge-site:rw,noexec,nosuid,nodev,size=4m,mode=0700", "/tmp:rw,noexec,nosuid,nodev,size=4m"]',
             '    depends_on: {edge: {condition: service_healthy}}',
-            '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}', log]
-    lines += ['volumes:', '  data:', '  tls:', '  authelia:', *(['  link:', '  link-state:', '  link-root:'] if link_image else [])]
+            '    deploy: {resources: {limits: {cpus: "0.5", memory: 128m, pids: 64}}}', log,
+            '  dns:', f'    image: {DNS_IMAGE}', *hard, '    read_only: true', '    network_mode: service:link', '    user: "10003:10003"',
+            '    entrypoint: ["/usr/bin/tini", "--", "/bin/sh", "-c"]', f'    command: [{json.dumps(DNS_COMMAND)}]',
+            '    volumes: ["dns:/dns"]', '    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=4m"]',
+            '    depends_on: {edge: {condition: service_healthy}, link: {condition: service_started}}',
+            '    deploy: {resources: {limits: {cpus: "0.5", memory: 256m, pids: 64}}}', log]
+    lines += ['volumes:', '  data:', '  tls:', '  authelia:', *(['  link:', '  link-state:', '  link-root:', '  dns:'] if link_image else [])]
     return '\n'.join(lines) + '\n'

@@ -18,7 +18,7 @@ from unittest import mock
 import dbfactory
 import yaml
 from edgefake import Edge
-from storageforge_edge import admin, composefiles
+from storageforge_edge import admin, composefiles, dnsprimary
 from storageforge_index import changes, edgeconnection as ec, edgedeploy as ed, secretstore, steps_edgectl, steps_tunnels, vault
 
 SECRET = 's' * 48
@@ -263,9 +263,20 @@ class ControllerCompose(unittest.TestCase):
         for key in ('command', 'cap_add', 'group_add', 'user', 'depends_on'):
             self.assertEqual(mine['services']['link'].get(key), ref['services']['link'].get(key), key)
         self.assertEqual(mine['services']['link']['environment'], ref['services']['link']['environment'])
-        # the link publishes nothing, and nothing publishes the API to nodes: only the page's port, on the bind address
-        self.assertNotIn('ports', mine['services']['link'])
-        self.assertNotIn('ports', ref['services']['link'])
+        # the link publishes only the LAN's nameserver (the hidden primary, 53), on a private address; nothing publishes the API
+        # to nodes: only the page's port, on the bind address
+        self.assertEqual(mine['services']['link']['ports'], ['127.0.0.1:53:5300/udp', '127.0.0.1:53:5300/tcp'])
+        self.assertEqual(ref['services']['link']['ports'], ['${STORAGEFORGE_EDGE_DNS_BIND:-127.0.0.1}:53:5300/udp', '${STORAGEFORGE_EDGE_DNS_BIND:-127.0.0.1}:53:5300/tcp'])
+        for key in ('image', 'network_mode', 'user', 'entrypoint', 'command', 'depends_on', 'read_only'):
+            self.assertEqual(mine['services']['dns'].get(key), ref['services']['dns'].get(key), key)
+        self.assertNotIn('ports', mine['services']['dns'])
+        self.assertEqual(composefiles.DNS_IMAGE, dnsprimary.IMAGE)
+        for bad_dns in ('203.0.113.9', '8.8.8.8', '0.0.0.0'):
+            with self.assertRaises(ValueError):
+                composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1', '', 'r/site:1', dns_bind=bad_dns)
+        lan = yaml.safe_load(composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1', '', 'r/site:1',
+                                                             dns_bind='192.168.1.5'))
+        self.assertEqual(lan['services']['link']['ports'], ['192.168.1.5:53:5300/udp', '192.168.1.5:53:5300/tcp'])
         old = yaml.safe_load(composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1'))
         self.assertNotIn('link', old['services'], 'without the link\'s image, no link: nodes use the URL as before')
         self.assertEqual(mine['services']['authelia']['image'], ref['services']['authelia']['image'])

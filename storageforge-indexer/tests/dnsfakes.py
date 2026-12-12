@@ -20,7 +20,7 @@ def _j(status, obj=None):
 
 class Fake:
     def __init__(self, zone='example.com'):
-        self.zones = {zone: {}}               # zone -> {(name, type): {'ttl', 'values'}}; name relative, '@' the apex
+        self.zones = {zone: {}} if zone else {}   # zone -> {(name, type): {'ttl', 'values'}}; name relative, '@' the apex
         self.calls = []
 
     def __call__(self, method, url, headers, body):
@@ -36,7 +36,7 @@ class FakePowerDNS(Fake):
     def __init__(self, zone='example.com', key=TOKEN):
         super().__init__(zone)
         self.key, self.meta, self.tsig, self.notified, self.crypto = key, {}, {}, [], {}
-        self.kinds = {zone: 'Native'}
+        self.kinds = {zone: 'Native'} if zone else {}
 
     def _fq(self, zone, name):
         return (zone + '.') if name == '@' else f'{name}.{zone}.'

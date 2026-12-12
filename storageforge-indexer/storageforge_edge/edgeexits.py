@@ -201,6 +201,10 @@ def model(conn, network: dict | None, links_: set, name: str, exit_: str) -> dic
         targets.append({'address': m['address'], 'port': t['listen_port'], 'weight': t['weight'] or 1, 'backup': t['backup'],
                         'site': t['site'], 'target': edgesites.target_text(t['address'], t['port'], t['proto'])})
     res['targets'] = targets
+    from . import edgedns
+    if res['protocol'] in cn.HTTP_PROTOCOLS and res['audience'] != 'private':
+        res['cert'] = edgedns.cert_folder(conn, res['domain']) or res['domain']
+    res['private_names'] = edgedns.private_certs(conn, name) if res['audience'] != 'public' else []
     return res
 
 
@@ -234,7 +238,7 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                     cn.authelia_access_control([res], lists)       # a sign-in rule Authelia could not tell apart: refused here
                 files[f'http/{rname}.conf'] = cn.http_conf(res, lists, now, client)
                 files[f'modsec/{rname}.conf'] = cn.modsec_conf(res, now)
-                if public:
+                if public and res.get('cert', res['domain']) == res['domain']:      # a wildcard's is in dns_certs below
                     domains.append({'domain': res['domain'], 'role': 'exit' if res['exit'] == name else 'standby'})
                 if res['audience'] != 'public' and client:
                     domains.append({'domain': cn.private_name(rname), 'role': 'private', 'private': True})
@@ -280,6 +284,16 @@ def exit_files(conn, network: dict | None, links_: set, name: str, now: int | No
                                          # and its page, passed on from the remote devices of its staff (stream/_admin.conf)
                                          'controller_page': [ctl['address'], edgedevices.ADMIN_PORT] if ctl and clients and admin else None,
                                          'relay': edgenet.relayed(network, links_, name)}, sort_keys=True)
+    from . import edgedns
+    # certificates proved over DNS-01: a domain's wildcard, and names in internal domains (the controller writes the TXT)
+    domains += [{'domain': c['domain'], 'names': c['names'], 'dns': True, 'role': 'exit'} for c in edgedns.dns_certs(conn, name, network)]
+    have = {d['domain'] for d in domains}
+    for m in models:                     # a name in an internal domain with no external one above: self-signed, as edge.internal's
+        for _n, cert in m.get('private_names') or []:
+            if cert not in have:
+                domains.append({'domain': cert, 'role': 'private', 'private': True})
+                have.add(cert)
+    files.update(edgedns.exit_files(conn, network, name))
     files['certs.json'] = json.dumps({**acme(conn), 'domains': domains}, sort_keys=True)
     files['authelia/access_control.yml'] = cn.authelia_yaml(cn.authelia_access_control(signed, lists))
     files['exit.json'] = json.dumps({'exit': name, 'endpoint': me.get('endpoint'), 'resources': served, 'skipped': skipped,

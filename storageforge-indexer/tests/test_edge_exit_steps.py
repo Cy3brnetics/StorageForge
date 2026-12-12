@@ -34,6 +34,23 @@ class Dnat(unittest.TestCase):
         self.assertIn('iifname "vmbr0" ip daddr 203.0.113.7 tcp dport 443 counter name "forwarded" dnat to 10.10.10.20:443', text)
         self.assertNotIn('ip daddr', se.dnat_ruleset('vmbr0', '10.10.10.20', '53311'), 'no public address: every address on the interface')
 
+    def test_53_only_when_the_exit_is_a_nameserver_and_never_a_management_port(self):
+        text = se.dnat_ruleset('vmbr0', '10.10.10.20', '53311', dns=True)
+        self.assertEqual(sorted(int(p) for p in re.findall(r'dport ([0-9]+)', text)), [53, 53, 80, 443, 53311])
+        self.assertIn('udp dport 53 counter name "forwarded" dnat to 10.10.10.20:53', text)
+        self.assertIn('tcp dport 53 counter name "forwarded" dnat to 10.10.10.20:53', text)
+        for never in (22, 8006, 8470, 8471):
+            self.assertNotRegex(text, rf'dport {never}\b|:{never}\b')
+        with self.assertRaises(se.DnatError):
+            se.dnat_ruleset('vmbr0', '10.10.10.20', '53', dns=True)
+        p = {'state': 'present', 'iface': 'vmbr0', 'exit': '10.10.10.20', 'wg_ports': '53311', 'rollback': '10', 'dns': 'yes'}
+        changes.VALIDATE['edge-dnat'](p, 'step 1')
+        self.assertIn('53 (udp and tcp', se._dnat_args(None, {'params': p})[2])
+        self.assertNotRegex(se.dnat_of({**p, 'dns': 'no'}), r'dport 53\b')
+        for never in ('22', '8006', '8470', '8471'):
+            with self.assertRaisesRegex(se.DnatError, 'never forwarded'):
+                se.dnat_ruleset('vmbr0', '10.10.10.20', f'53311,{never}', dns=True)
+
     def test_22_and_8006_are_never_forwarded(self):
         for ports in ('22', '8006', '53311,8006', [22, 53311]):
             with self.assertRaisesRegex(se.DnatError, 'never forwarded'):
