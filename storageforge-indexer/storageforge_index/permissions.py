@@ -212,6 +212,12 @@ _RULES = tuple((methods, re.compile(pattern), perm) for methods, pattern, perm i
     (('POST',), r'/api/sfnet/psk', 'security.manage'),          # new preshared keys at the next plan
     (('POST',), r'/api/sfnet/plan', 'plans.edit'),
     (('POST',), r'/api/sfnet/directory/plan', 'plans.edit'),     # saves a plan that gives each member the signed directory; runs nothing
+    # the edge controller (routes_edge.py): what it reports and the wizard's candidates read the index; adopting one, accepting its
+    # certificate and asking which certificate an address presents are security.manage; the wizard's plan runs nothing
+    (READ, r'/api/edge(/candidates)?', 'hosts.view'),
+    (('POST',), r'/api/edge/plan', 'plans.edit'),
+    (('POST',), r'/api/edge/refresh', 'scans.run'),                   # asks the edge controller now: an operator's, as a scan is
+    (('POST',), r'/api/edge/(adopt|certificate|offered)', 'security.manage'),
     (READ, r'/api/infra/settings', 'hosts.view'),
     (('POST',), r'/api/infra/settings', 'security.manage'),
 

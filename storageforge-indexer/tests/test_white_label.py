@@ -27,6 +27,8 @@ JOIN = r'[-_./@!:\w]'
 WORD = re.compile(rf'(?<!{JOIN})storageforge(?!{JOIN})', re.I)
 # A capitalised StorageForge is the name as prose, even next to punctuation ("StorageForge's", "StorageForge.").
 PROSE = re.compile(r'StorageForge(?![-_/@!\w]|\.[a-z])')
+# The edge's names (SF Edge, alias SFProxy) are product names too, as words of their own: sfedge-like identifiers stay.
+EDGE = re.compile(rf'(?<!{JOIN})sf[ -]?(?:edge|proxy)(?!{JOIN})', re.I)
 
 # (file, the exact text around it, why it stays). Each must still be found, so a stale entry fails too.
 EXCEPTIONS = (
@@ -94,7 +96,7 @@ def findings():
         raw = p.read_text(encoding='utf-8')
         code = strip_comments(raw, kind_of(p))
         for lineno, line in enumerate(code.splitlines(), 1):
-            for rx in (WORD, PROSE):
+            for rx in (WORD, PROSE, EDGE):
                 for m in rx.finditer(line):
                     hit = [e for e in EXCEPTIONS if e[0] == p.name and e[1] in line]
                     if hit:
@@ -132,6 +134,10 @@ class StaticHasNoProductName(unittest.TestCase):
             self.assertIsNone(PROSE.search(ident), ident)
         for prose in ('About StorageForge', 'StorageForge.', 'StorageForge\'s file', 'Search · StorageForge', 'StorageForge: down'):
             self.assertTrue(WORD.search(prose) or PROSE.search(prose), prose)
+        for prose in ('for SF Edge only', 'SF-Edge', 'the SFProxy page', 'sf edge'):
+            self.assertTrue(EDGE.search(prose), prose)
+        for ident in ('sfedge0', 'storageforge-edgeexit', '/api/edge', 'sf-edge-site', 'edge.connection'):
+            self.assertIsNone(EDGE.search(ident), ident)
 
     def test_the_favicon_is_a_plain_shape(self):
         svg = (STATIC / 'favicon.svg').read_text(encoding='utf-8')

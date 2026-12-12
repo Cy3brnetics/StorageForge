@@ -82,6 +82,6 @@ in the crypto inventory once a channel is set.
 
 ## What is not done yet
 
-The main StorageForge controller's view of all this (its Edge page through the connection to the edge controller) is phase 7.
-Nothing here has run in the lab: it has been tested in containers on one machine (an exit, a site connector, a target and the
+The main StorageForge controller shows a summary of all this (nodes, findings in its notification center, exposure): see
+[SF Edge](edge.md#the-edge-view-in-storageforge). The details stay on the edge controller's own tabs. Nothing here has run in the lab: it has been tested in containers on one machine (an exit, a site connector, a target and the
 controller on a throwaway Docker network) and unit-tested.

@@ -200,6 +200,8 @@ FRESH_PASSWORD = {
     ('POST', '/api/security/compliance/init'),
     ('POST', '/api/security/incident/brake'),
     ('POST', '/api/security/incident/clean-room'),
+    ('POST', '/api/edge/adopt'),                 # pins an edge controller and trusts this controller's key there
+    ('POST', '/api/edge/certificate'),           # accepts the edge controller's new certificate
 }
 # No fresh password: plans that only sit in the database, reads over SSH or signed read-only probes, or the sign-in routes themselves.
 NO_FRESH_PASSWORD = {
@@ -209,6 +211,9 @@ NO_FRESH_PASSWORD = {
     ('POST', '/api/desktop/render'),              # a profile in, the text of a configuration out
     ('POST', '/api/os-install/plan'),             # saves plans and runs nothing
     ('POST', '/api/sfnet/plan'),                  # saves a plan and runs nothing
+    ('POST', '/api/edge/plan'),                   # likewise: the edge deploy wizard's plan
+    ('POST', '/api/edge/refresh'),                # one signed read of the edge controller's status
+    ('POST', '/api/edge/offered'),                # the certificate an address presents, with nothing sent but the handshake
     ('POST', '/api/sfnet/directory/plan'),        # likewise
     ('POST', '/api/sfnet/rules/plan'),            # likewise: the default deny on each member, loaded when the plan is deployed
     ('POST', '/api/access-rules/evaluate'),             # a what-if against the rules: reads only
@@ -387,6 +392,7 @@ AUDITED_ELSEWHERE = {
 }
 NOT_AUDITED = {
     'api_dsl_compile': 'reads only: text in, text out',
+    'api_edge_offered': 'reads only: the certificate an address presents, nothing sent but the handshake',
     'api_netmap_layout': 'moving a card on the network map: saved as it is dragged, a row each time would bury the log',
     'api_desktop_render': 'reads only: a profile in, the text of a configuration out',
     'api_dsl_whatif': 'reads only: rules against a copy of the facts',

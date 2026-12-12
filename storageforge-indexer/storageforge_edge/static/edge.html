@@ -31,6 +31,7 @@
       <button data-tab="devices" class="tab">Devices</button>
       <button data-tab="sites" class="tab">Sites</button>
       <button data-tab="network" class="tab">Network</button>
+      <button data-tab="setup" class="tab" data-need="change">Set up hosts</button>
       <button data-tab="plans" class="tab">Plans <span id="planbadge" class="badge" hidden></span></button>
       <button data-tab="audit" class="tab" data-need="audit">Audit log</button>
       <button data-tab="settings" class="tab">Settings</button>
@@ -287,6 +288,25 @@
     <table id="netpairs"><thead><tr><th>Ends</th><th>Preshared key</th><th>Generation</th><th>Made</th></tr></thead><tbody></tbody></table>
   </section>
 
+  <section id="tab-setup" class="tab-body" hidden>
+    <p class="muted">Exits and sites for hosts this controller does not reach by itself. For each host you get its files: a compose file
+      with that node's one-time token, and for an exit in a guest behind a Proxmox VE host's one public address, the nftables lines that
+      forward to it. Nothing is made until the plan is applied; the files are shown once, then.</p>
+    <form id="kitform" class="stack">
+      <label class="field">Address the hosts reach this controller at <input name="url" required placeholder="https://edge.example.net:8470"></label>
+      <h2>Exits</h2>
+      <p class="muted small">An exit needs a public address, ports 80 and 443 and the edge network's port free, and Docker.</p>
+      <div id="kitexits" class="stack"></div>
+      <button class="btn sm" type="button" id="kitaddexit">Add an exit</button>
+      <h2>Sites</h2>
+      <p class="muted small">A site needs Docker. Its allow list is what resources may be pointed at there, as address:port or address:port/udp.</p>
+      <div id="kitsites" class="stack"></div>
+      <button class="btn sm" type="button" id="kitaddsite">Add a site</button>
+      <p><button class="btn pri" id="kitplan">Plan it</button></p>
+      <p id="kitmsg" class="muted small" role="status"></p>
+    </form>
+  </section>
+
   <section id="tab-plans" class="tab-body" hidden>
     <div id="review" class="card" hidden>
       <h2>Review: <span id="reviewtitle"></span></h2>
@@ -306,6 +326,7 @@
         <img id="shownqr" class="qr" alt="QR code of the configuration: scan it with the WireGuard app" hidden>
         <span class="row"><button class="btn sm" type="button" id="copyshown">Copy</button>
           <a id="showndownload" class="btn sm" hidden>Download</a></span>
+        <div id="shownkit" class="stack" hidden></div>
       </div>
     </div>
     <table id="plans"><thead><tr><th>#</th><th>Plan</th><th>State</th><th>Made</th><th>By</th><th>Decided</th><th></th></tr></thead><tbody></tbody></table>

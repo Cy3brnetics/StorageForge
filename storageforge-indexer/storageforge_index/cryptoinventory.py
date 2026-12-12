@@ -157,6 +157,8 @@ def _channels(conn) -> list[dict]:
                    'Noise proves who is speaking with the static X25519 key. The HFS extension adds ML-KEM-1024 to the secrecy of every session, '
                    'not to the proof of who sent it, and Noise has no standard post-quantum static key yet. A recorded session stays sealed; '
                    'pretending to be an agent or the enclave would take a quantum computer at the moment of the handshake.'))
+    from . import edgeconnection       # the link to the edge controller, and the edge's own rows as it last reported them (none when there is no edge)
+    out += edgeconnection.inventory_rows(conn)
     return out
 
 

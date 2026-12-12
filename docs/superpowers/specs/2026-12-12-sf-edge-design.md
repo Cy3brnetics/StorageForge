@@ -4,7 +4,7 @@ Date: 2026-12-12. A new feature, asked for by the owner on 2026-12-12, developed
 server) until the owner merges it into `main`. It ships as it is developed, with no version of its own: version tags are for `main` only (owner's answer 16). Line numbers and
 file names are from HEAD `dc9163b`. The worktree has the uncommitted host-users work (migration 097); the edge controller's tables are in its own database (owner's answer 9), so only `access_rules` takes a migration on `main`.
 
-**Status (2026-12-12).** Phase 1 is built on `proxy`, not lab-tested: the edge controller (1a: its database, tokens, signed
+**Status (2026-12-12): every phase built, not lab-tested.** Phase 1 is built on `proxy`, not lab-tested: the edge controller (1a: its database, tokens, signed
 bundles and the node's pull loop; 1b: TLS for its page and API, sign-in through Authelia, the page with its plans and re-confirm,
 white-label, backup and restore with age, `install.sh --edge`, and its crypto inventory). Phases 2 and 3 are built on `proxy`, not
 lab-tested: the `sfedge` network (2) and sites with the site connector's image and the `edge-site` step (3). Phase 4, the exit, is
@@ -13,9 +13,14 @@ throwaway network, and Pebble for certificates), never across the internet. Phas
 tab and map) and 6 (the sign-in through each exit's Authelia) are built on `proxy`, not lab-tested: they have run in the same
 containers on one machine, with a sign-in through the exit's portal. Phase 6a (remote devices) is built on `proxy`, not
 lab-tested: a WireGuard client container has used a generated `.conf` against an exit in containers on one machine, never a real
-phone across the internet. Phases 7 and 8 are not started. Where phase 1b departs from what is written below, answers 18 and 19 say
-why, and the sections they touch say so; where phases 2 to 6a do, "As built in phases 2 and 3", "As built in phase 4", "As built in
-phases 5 and 6" and "As built in phase 6a" say how.
+phone across the internet. Phases 7 (the deploy wizard, the main controller's connection, adoption and the standalone set-up kit)
+and 8 (exposure, findings, the crypto inventory, `docs/edge.md` and lab tier 30) are built on `proxy`, not lab-tested: the main
+controller's side has run against an edge controller on loopback, the wizard in Chromium, and the `edge-controller` step's script
+against a stand-in Docker. **Every phase is built; none is lab-tested.** Lab tier 30 (`tests/lab/tiers_edge.py`) is written for the
+owner's hardware and has not run. Where phase 1b departs from what is written below, answers 18 and 19 say
+why, and the sections they touch say so; where phases 2 to 8 do, "As built in phases 2 and 3", "As built in phase 4", "As built in
+phases 5 and 6", "As built in phase 6a" and "As built in phases 7 and 8" say how. "Deviations and open items", at the end, lists all of
+them in one place.
 
 ## Intent
 
@@ -522,6 +527,66 @@ Where remote devices depart from "Remote devices" below ([docs/edge-devices.md](
 - **Steps**: `edge-exit` takes an optional devices' port and publishes it; `edge-dnat` already forwards up to 8 UDP ports, and its
   help says to add the devices' one. Never 22 or 8006.
 
+### As built in phases 7 and 8
+
+Where the wizard, the connection and what the main controller shows depart from the sections above ([docs/edge.md](../../edge.md) is
+the operator's page):
+
+- **The connection is a signed admin client, not a platform token** (`storageforge_edge/admin.py`, `storageforge_index/edgeconnection.py`).
+  The main controller has a hybrid signing key (ML-DSA-87 with Ed25519, both must verify) whose seeds are in its vault under
+  `edge-admin-key`, released only to the `edge:controller` platform; the edge controller trusts its public key by name (`main`), set by
+  the deploy (`admin trust main --key-file -`) or by adoption (a one-time `sfa1.` token, 24 hours, spent on that key with a signed
+  proof). Every request is a signed envelope with a nonce and the time (the nodes' format, a window of 300 seconds), over TLS with the
+  certificate pinned by SHA-256 before anything is sent. No bearer token exists. A changed certificate stops every request and raises
+  `security-edge-cert` (critical, cannot be muted) until a security manager accepts the new one with their password.
+- **Plans an admin client asks for skip the edge's re-confirm** (`reconfirm='admin-client'`): the re-confirm is a fresh second factor
+  through Authelia (answer 18), which a machine cannot give. The main controller's own plan review, password and audit stand in for it,
+  and the edge audits each as `admin:main`.
+- **The main controller shows status, not the Edge page.** Its Edge view (Infrastructure → Edge) shows the nodes, resources, findings
+  and backups the edge controller last reported, and deploys; resources, rules and devices are changed on the edge controller's own
+  page. Showing that page inside the main UI with every change through its API is not built.
+- **The wizard** (`edgedeploy.py`, `static/edgewizard.js`) is the five steps of "Deploying it: the wizard". Its answers become one
+  ordinary plan (`Edge: set up`): `runtime-install` where Docker is missing, `edge-controller` (the compose file of
+  `docker-compose.edge.yml` with images instead of builds, project `sf-edge`, `steps_edgectl.py`), the controller's own local nodes'
+  tokens made on its host (`node-token`, written to the host's secret folder, never sent), `edge-enrol` in the controller for every
+  other node (the token from the controller straight into the vault, released only to that host's `edge-exit` or `edge-site` step),
+  each node's step, `edge-dnat` on a Proxmox VE host, and `edge-configure` (the exits' endpoints and the first resource, its target
+  and rule). `edge-cert` and `edge-route` are a second plan (`Edge: check the first resource`), since a host's script runs once and the
+  certificate needs the resource first. Steps in the controller (`changes.CONTROLLER`) run in the main controller, not on a host.
+- **A new Proxmox VE guest is a plan of its own** (`Edge: new guest`, `pve-ct` or `pve-vm` with Debian 13), applied before the wizard
+  runs again with the guest scanned. An LXC guest is made privileged, since Docker in an unprivileged container needs nesting the
+  `pve-ct` step does not set; a VM avoids that.
+- **On an exit, the controller is published on the exit's address** (`0.0.0.0:8470` by default, the wizard's "Published on"), and
+  `edge-dnat` forwards its port when it shares a guest behind a Proxmox VE host (`api_port`). This departs from "It never publishes its
+  management on the internet by itself": nodes enrol and pull at the controller's URL (as built since phase 2, not over `sfedge`),
+  so they must reach it before the edge network exists. The page is behind Authelia with a second factor and the nodes' API takes
+  only signed requests; binding it to another address is the operator's choice in the wizard.
+- **Moving the edge controller is by backup, restore and adoption**, not a signed bundle pointing nodes at a new address: the wizard
+  refuses another host for a deployed controller and says how ([docs/edge-standalone.md](../../edge-standalone.md#moving-the-edge-controller)).
+  Nodes find the new host by the same domain name. An adopted install's container is left to whoever installed it: the wizard adds
+  and removes its nodes only.
+- **Remove** is a plan: one last `edge-backup`, each node's container absent and purged (purge needs destructive steps), the
+  forwards absent, the controller absent (volumes kept), and `edge-forget`. The backups stay in the main controller's backup folder.
+- **The nightly backup** is pulled by the main controller's nightly run: the edge makes an age file with the passphrase the main
+  controller keeps in its vault (`edge-backup-passphrase`, sent in the signed request: age's scrypt format is symmetric, so post-quantum
+  as it is), checked against the size and SHA-256 the edge states, kept mode 600 under `backups/edge/`, the last 14.
+- **Findings** go to the notification center as an `edge` source: `edge-public` (open to everyone with no sign-in),
+  `edge-no-login-paths` (allow-no-login on more than one path), the edge's own alerts mapped (`edge-rule-unmatched` for 30 days,
+  `edge-cert` near expiry, `edge-device-unseen`, `edge-tunnel-down`, and the rest), `edge-node-silent` (no pull for an hour, from the
+  main controller's reading too), `edge-unreachable`, `edge-backup` and `security-edge-cert`.
+- **Exposure**: `/api/exposure` and the map's exposure list the resources published through the edge with their level (`any`,
+  `any-login`, `vpn` for devices only, `blocked`). Rating the exit host's own ports through the forward is left to the scan, which
+  reads the forward like any listener.
+- **Crypto inventory**: `edge-admin-link` (hybrid; `classical-no-pq` when the edge's proxy negotiated no ML-KEM group) and every row of
+  the edge's own inventory as `edge:<id>`.
+- **The standalone set-up kit** (`standalone.py`, the edge page's **Set up hosts** tab, `storageforge-edge kit`) gives files per host
+  instead of a plan: `setup.sh` and `compose.yml` with the node's one-time token, and `nftables.nft` for a Proxmox VE host. The first
+  resource is not in it: an exit must enrol before a resource can be given one.
+- **White-label**: the new UI names no product; `test_white_label` now also scans for "SF Edge" and "SFProxy" in every page,
+  script and string table.
+- **The lab tier** is tier 30, the only one on the operator's own hardware (`$SFLAB_STATE/edge-hardware.json`), with Let's Encrypt's
+  staging directory; every check is a skip without that file.
+
 ### The exit
 
 **An exit is a set of containers** (owner's answer 16), from a compose file the edge controller writes and the plan, or the operator,
@@ -868,9 +933,80 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
    Then installing without StorageForge (`install.sh --edge`, the edge controller's own wizard, the compose files it gives for exits and sites) and adopting such an install. Tests: an install made without StorageForge is adopted with no node re-enrolled and no
    resource interrupted.
+   **Built, not lab-tested** (2026-12-12): the main controller's side against an edge controller on loopback (adoption, the pinned
+   and signed requests, the backup pull, findings), the wizard's five steps in Chromium to one saved plan, the plans for several
+   answers (a Proxmox VE exit in a guest, a new Debian 13 LXC, greyed candidates with their reasons, removal), and the
+   `edge-controller` step's script against a stand-in Docker. See "As built in phases 7 and 8".
 8. Exposure, security findings, crypto inventory, `docs/edge.md`, and a lab tier: an exit VM with a public-like address, a site VM,
    a target, an exit as a guest behind a Proxmox host's one address, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
    main controller stopped (the Edge UI keeps working), then the edge controller stopped too (everything keeps serving).
+   **Built, not lab-tested** (2026-12-12): exposure, findings and inventory rows unit-tested; `docs/edge.md`; lab tier 30 written for
+   the owner's hardware (a Proxmox VE exit with one public address, a site, a phone, Let's Encrypt staging), not run. CRS's regression
+   payloads are not in it yet.
+
+## Deviations and open items
+
+Every place the code departs from this spec, from the "As built" sections and answers 18 and 19, and everything left open, in one list.
+
+**Deviations**
+
+1. Accounts are Authelia's (answer 18): no local accounts or FIDO2 on the edge controller; the re-confirm is a fresh second factor
+   checked by Authelia. The UI is white-label (answer 19).
+2. Backups: a recipient must be `age1pq1…` (ML-KEM-768 with X25519, age's only post-quantum recipient), a recorded exception to
+   ML-KEM-1024; a passphrase uses age's scrypt format.
+3. `edgenet.py` uses `sfnet.py`'s arithmetic, not `sfnetwork.py`, which reads the main controller's database.
+4. Preshared keys are sealed to each end's hybrid seal key and forgotten, not sent through a vault the edge does not have.
+5. `peers.conf` and `targets.conf` are files of a signed bundle, not files a plan writes.
+6. The site connector also lets out the controller's API and DNS, and has `SETUID` and `SETGID`; its key is made in its own volume at
+   enrolment.
+7. Nodes enrol and pull at the controller's URL, not over `sfedge`.
+8. Sites have allow lists of `address:port/protocol`; each target gets a port of its own on the site's edge address.
+9. The exit is Wolfi with the ModSecurity-nginx connector and the GeoIP2 module built in as static modules from checked tarballs (no
+   Debian exception); certificates use acme.sh, not certbot; CrowdSec is the upstream image pinned by digest (a supply-chain
+   exception) and the bouncer is the exit's own code.
+10. The exit's container has `CHOWN`, `SETUID` and `SETGID` besides `NET_ADMIN`.
+11. Access rules compile to nginx `geo`/`geoip2`/`map` blocks; a deny can close the connection (444); an unknown country or ASN fails
+    closed.
+12. The WAF's audit log is written by the exit from ModSecurity's HTTPS audit log type, dropping matched values and query strings.
+13. Logs are shipped by the node over its signed requests, not by a log shipper; the query string is never shipped or kept, not even
+    in the audit log; drops are read from nftables set counters, not the kernel log; the controller keeps counts, not lines.
+14. The tunnel-down alert's default is 300 seconds, not 180.
+15. Authelia runs inside the exit's container (a binary copied from the pinned upstream image), not as a container of its own; each
+    exit keeps its own second-factor database.
+16. A sign-in rule that also matches on what Authelia cannot see is refused (`signin-blind`) rather than applied wrongly.
+17. Remote devices: one /20 client network for every exit, IPv4 only; `user` is the device's owner, not a sign-in; private HTTP uses
+    the exit's self-signed certificate; the DNS is the exit's own small resolver; a revoked device's row is deleted, with no
+    "disabled" state.
+18. The main controller connects as a signed hybrid admin client, with no bearer token; plans it asks for skip the edge's
+    Authelia re-confirm.
+19. The main controller shows the edge's status, findings and backups, not the Edge page; changes are made on the edge's own page.
+20. On an exit, the controller is published on the exit's address (`0.0.0.0:8470` by default) and `edge-dnat` can forward its port:
+    contrary to "never publishes its management on the internet by itself" (see 7).
+21. Moving the controller is backup, restore and adoption by the same domain name, not a signed bundle; the wizard refuses another host.
+22. A new Proxmox VE guest is a plan of its own before the wizard runs again; an LXC guest is privileged for Docker.
+23. `edge-cert` and `edge-route` are a second plan after the first.
+24. The standalone kit leaves the first resource out.
+25. Edge alert levels are mapped to the main controller's (the edge's note becomes info).
+
+**Open items**
+
+1. Open question 1 (does "block by default" cover the WAF, so a new resource's WAF blocks from the start) is still the owner's.
+2. **The edge controller in the homelab with exits on the internet**: exits must reach the controller's URL to enrol and pull, and the
+   spec's way (over `sfedge`, through the site's tunnel) is not built, so this placement needs a forward to the controller today. It
+   is the owner's own layout (Proxmox VE exit with one address, admin panel at home).
+3. Hairpin: an edge controller and an exit in the same guest behind a Proxmox VE host, reached at the public address from inside the
+   guest or the LAN, depends on the host's NAT reflection, which `edge-dnat` does not add.
+4. The images must be pullable from a registry (`storageforge-edge/edgeproxy:<version>` by default, or the `edge.images` setting);
+   no registry is published yet.
+5. Podman Quadlet for the site connector and the exit (Docker only).
+6. The home exit's peering to sites of resources on other exits, for devices.
+7. DNS failover to the standby exit (post-1.0), and the standby's certificates are retried every six hours.
+8. The host-quarantine reconciliation through `tbfeeds.py` (set for phase 7 in "As built in phases 5 and 6") is not built.
+9. Sign-in rules for the first resource are not offered by the wizard; they are set on the edge page.
+10. CRS's own regression payloads against `detect` and `block` are not in the lab tier.
+11. `pve-firewall` for the guest through the Proxmox API connection is not wired; the operator opens the ports if it filters.
+12. Nothing is lab-tested. Lab tier 30 is written for real hardware and has not run; see its docstring for what it covers and leaves
+    out (a standby exit, adoption, the controller in the homelab, a VM made by `pve-vm`).
 
 ## Open questions for the owner
 

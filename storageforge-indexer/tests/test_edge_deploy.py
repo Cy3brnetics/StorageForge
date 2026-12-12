@@ -1,0 +1,394 @@
+"""The edge deploy wizard's plan (the SF Edge design, phase 7): candidates from the index with why the others are greyed; the answers as
+one ordinary change plan in the order the deploy needs (the edge controller's host, the tokens into the vault, the other nodes' hosts,
+the forwards, the exits' addresses and first resource), a Proxmox VE exit in an existing guest or in a new one first, removal from
+where things stand; the edge-controller step's script against a stand-in docker; and the steps run in the controller against a real
+edge controller in this process. Nothing here runs install.sh, docker, SSH or a firewall on this machine."""
+import base64
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import dbfactory
+import yaml
+from edgefake import Edge
+from storageforge_edge import admin, composefiles
+from storageforge_index import changes, edgeconnection as ec, edgedeploy as ed, secretstore, steps_edgectl, steps_tunnels, vault
+
+SECRET = 's' * 48
+ROOT = Path(__file__).resolve().parent.parent
+PUBLIC, PVE_PUBLIC = '81.169.145.7', '85.214.1.9'     # global addresses: the documentation ranges are not
+
+
+def nic(name, *ips, kind='ethernet'):
+    return {'name': name, 'kind': kind, 'state': 'up', 'addresses': [{'ip': ip, 'prefix': 24} for ip in ips]}
+
+
+def lsn(proto, port, addr='*'):
+    return {'proto': proto, 'addr': addr, 'port': port, 'scope': 'any' if addr in ('*', '0.0.0.0') else 'address'}
+
+
+HOSTS = {
+    # name: (os, interfaces, listeners, docker, proxmox)
+    'exit1': ('Debian GNU/Linux 13 (trixie)', [nic('eth0', PUBLIC)], [lsn('tcp', 22)], True, False),
+    'exit2': ('Ubuntu 24.04.1 LTS', [nic('eth0', '81.169.145.8')], [], False, False),
+    'nas': ('Debian GNU/Linux 13 (trixie)', [nic('eth0', '192.168.1.10')], [lsn('tcp', 443)], False, False),
+    'web': ('Debian GNU/Linux 13 (trixie)', [nic('eth0', '81.169.145.9')], [lsn('tcp', 443)], True, False),
+    'old': ('Alpine Linux v3.20', [nic('eth0', '81.169.145.10')], [], True, False),
+    'pve': ('Debian GNU/Linux 13 (trixie)', [nic('vmbr0', PVE_PUBLIC, kind='bridge'), nic('vmbr1', '10.10.10.1', kind='bridge')], [lsn('tcp', 8006)], False, True),
+    'guest1': ('Debian GNU/Linux 13 (trixie)', [nic('eth0', '10.10.10.20')], [], True, False),
+}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.db = dbfactory.make(self, self.tmp / 'index.db')
+        self.conn = self.db.connect()
+        self.addCleanup(self.conn.close)
+        self.db.migrate(self.conn)
+        env = mock.patch.dict(os.environ, {'STORAGEFORGE_VAULT_SECRET': SECRET, 'STORAGEFORGE_BACKUP_DIR': str(self.tmp / 'backups')})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ('STORAGEFORGE_ENCLAVE', 'STORAGEFORGE_VAULT_SECRET_FILE'):
+            os.environ.pop(name, None)
+        vault.Vault(self.db, self.conn, SECRET.encode()).init()
+        for name, (osn, ifaces, listeners, _, _) in HOSTS.items():
+            self.conn.execute('INSERT INTO hosts (hostname, ssh_host, inventory_json) VALUES (:n, :n, :i)',
+                              {'n': name, 'i': json.dumps({'os': osn, 'packages': 'apt 3.0\n'})})
+            hid = self.conn.scalar('SELECT host_id FROM hosts WHERE hostname = :n', {'n': name})
+            self.conn.execute('INSERT INTO host_network (host_id, data_json, updated_at) VALUES (:h, :d, 1)',
+                              {'h': hid, 'd': json.dumps({'interfaces': ifaces, 'listeners': listeners, 'unreadable': [], 'routes': [], 'neighbours': [],
+                                                          'dns': {'nameservers': [], 'search': []}})})
+        facts = mock.patch('storageforge_index.toolbox.host_facts',
+                           lambda conn, h: {'pm': 'apt', 'docker': HOSTS.get(h, (0, 0, 0, False))[3], 'podman': False, 'platform': None, 'scanned': True})
+        pve = mock.patch('storageforge_index.pvenode.is_proxmox_host', lambda conn, h, m=None: HOSTS.get(h, (0, 0, 0, 0, False))[4])
+        for p in (facts, pve):
+            p.start()
+            self.addCleanup(p.stop)
+        self.port = 53311
+        ec.alerts.set_setting(self.conn, ed.DEPLOY_KEY, {'wg_port': self.port}, 'test')
+
+    def answers(self, **over):
+        a = {'placement': 'exit', 'controller': {'host': 'exit1', 'domain': 'edge.example.net', 'port': 8470, 'bind': '0.0.0.0'},
+             'exits': [{'host': 'exit1'}, {'host': 'exit2', 'standby_of': 'exit1'}], 'sites': [{'host': 'nas', 'allow': ['192.168.1.10:443']}],
+             'resource': {'name': 'files', 'domain': 'files.example.org', 'site': 'nas', 'address': '192.168.1.10', 'port': 443, 'rule': 'public'}}
+        a.update(over)
+        return a
+
+
+class Candidates(Base):
+    def test_only_candidates_are_selectable_and_the_others_say_why(self):
+        c = ed.candidates(self.conn)
+        by = {x['host']: x for x in c['exits']}
+        self.assertTrue(by['exit1']['ok'])
+        self.assertTrue(by['exit2']['ok'])
+        self.assertTrue(by['exit2']['needs_docker'])
+        self.assertIn('no public IPv4 address on it', by['nas']['why'])
+        self.assertIn('tcp/443 is in use', ' '.join(by['web']['why']))
+        self.assertIn('not a supported distribution', ' '.join(by['old']['why']))
+        self.assertEqual(c['wg_port'], self.port)
+        self.assertEqual([p['host'] for p in c['proxmox']], ['pve'])
+        self.assertIn('exit', c['placements'])
+        self.assertTrue({s['host']: s for s in c['sites']}['nas']['ok'])
+
+    def test_the_wireguard_port_in_use_greys_an_exit(self):
+        why = ed._exit_reasons({**ed.facts(self.conn, 'exit1', 22), 'busy': {'udp/53311': 'wg-quick'}}, 53311)
+        self.assertIn('udp/53311 is in use (wg-quick)', why)
+
+
+class Plan(Base):
+    def test_the_answers_as_one_plan_in_the_order_the_deploy_needs(self):
+        made = ed.plan_tasks(self.conn, self.answers())
+        seq = [(t['type'], t['host']) for t in made['tasks']]
+        self.assertEqual(seq, [('edge-controller', 'exit1'), ('edge-exit', 'exit1'),
+                               ('edge-enrol', 'edge:controller'), ('edge-enrol', 'edge:controller'),
+                               ('runtime-install', 'exit2'), ('edge-exit', 'exit2'), ('runtime-install', 'nas'), ('edge-site', 'nas'),
+                               ('edge-configure', 'edge:controller')])
+        ctl = made['tasks'][0]['params']
+        self.assertEqual((ctl['nodes'], ctl['url'], ctl['wg_port']), ('exit1:exit', 'https://edge.example.net:8470', str(self.port)))
+        enrol = {t['params']['node']: t['params'] for t in made['tasks'] if t['type'] == 'edge-enrol'}
+        self.assertEqual(enrol['nas']['allow'], '192.168.1.10:443/tcp')
+        self.assertEqual(enrol['exit2']['target'], 'exit2')
+        conf = made['tasks'][-1]['params']
+        self.assertEqual((conf['resource'], conf['exit'], conf['standby'], conf['rule']), ('files', 'exit1', 'exit2', 'public'))
+        self.assertIn(f'exit1={PUBLIC}', conf['endpoints'])
+        self.assertEqual([(t['type'], t['host']) for t in made['followup']],
+                         [('edge-cert', 'exit1'), ('edge-route', 'exit1'), ('edge-cert', 'exit2'), ('edge-route', 'exit2')])
+
+    def test_it_saves_as_ordinary_plans_and_its_secrets_are_the_vaults_but_one_made_on_the_host(self):
+        ec.ensure_key(self.db, self.conn)
+        got = ed.stage(self.conn, self.answers(), 'gabe')
+        plan = changes.get_plan(self.conn, got['plan_id'])
+        self.assertEqual(plan['name'], 'Edge: set up')
+        self.assertIsNotNone(got['followup_id'])
+        wants = secretstore.plan_secrets(self.conn, plan)
+        self.assertNotIn('exit1', wants, 'the token of the exit on the controller\'s host is made there')
+        self.assertEqual([w[0] for w in wants['nas']], ['edge-token-nas'])
+        self.assertEqual([w[0] for w in wants['exit2']], ['edge-token-exit2'])
+        chk = changes.check(self.conn, plan)
+        edge_crit = [(t['title'], i['text']) for t in chk['tasks'] for i in t['items']
+                     if i['level'] == 'crit' and any(w in t['title'].lower() for w in ('edge', 'enrol'))]
+        self.assertEqual(edge_crit, [])
+        text = changes.script(self.conn, plan)
+        self.assertIn('t_edge_controller', text)
+        self.assertIn('runs in the', text)          # the controller steps are named in the script, not run by it
+
+    def test_a_proxmox_exit_in_a_guest_gets_its_forwards_and_the_controllers_port_when_it_runs_there(self):
+        a = self.answers(controller={'host': 'guest1', 'domain': 'edge.example.net', 'port': 8470, 'bind': '0.0.0.0'},
+                         exits=[{'host': 'guest1', 'via': {'pve': 'pve', 'iface': 'vmbr0'}}], sites=[{'host': 'nas', 'allow': ['192.168.1.10:443']}],
+                         resource=None)
+        made = ed.plan_tasks(self.conn, a)
+        dnat = next(t for t in made['tasks'] if t['type'] == 'edge-dnat')
+        self.assertEqual(dnat['host'], 'pve')
+        p = dnat['params']
+        self.assertEqual((p['public'], p['exit'], p['wg_ports'], p['api_port'], p['rollback']), (PVE_PUBLIC, '10.10.10.20', str(self.port), '8470', '10'))
+        rules = composefiles.dnat_ruleset(p['iface'], p['exit'], p['wg_ports'], p['public'], p['api_port'])
+        self.assertIn('tcp dport 8470', rules)
+        self.assertNotRegex(rules, r'dport (22|8006)\b')
+        conf = made['tasks'][-1]['params']
+        self.assertEqual(conf['endpoints'], f'guest1={PVE_PUBLIC}')
+
+    def test_a_new_debian_guest_comes_first_and_alone(self):
+        a = self.answers(exits=[{'via': {'pve': 'pve', 'new': {'kind': 'lxc', 'hostname': 'exit9', 'ip': '10.10.10.30/24', 'gateway': '10.10.10.1'}}}],
+                         sites=[], resource=None)
+        made = ed.plan_tasks(self.conn, a)
+        self.assertEqual(made['stage'], 'guests')
+        self.assertEqual([(t['type'], t['host']) for t in made['tasks']], [('pve-ct', 'pve')])
+        self.assertIn('debian-13', made['tasks'][0]['params']['template'])
+        vm = ed.plan_tasks(self.conn, self.answers(exits=[{'via': {'pve': 'pve', 'new': {'kind': 'vm', 'hostname': 'exit9'}}}], sites=[], resource=None))
+        self.assertEqual((vm['tasks'][0]['type'], vm['tasks'][0]['params']['image']), ('pve-vm', 'debian13'))
+        changes.normalize({'name': 'x', 'tasks': made['tasks'] + vm['tasks']})
+
+    def test_answers_that_cannot_be_planned_say_why(self):
+        for bad, why in (({'exits': [{'host': 'nas'}]}, 'no public IPv4'),
+                         ({'exits': [{'host': 'web'}]}, 'tcp/443 is in use'),
+                         ({'controller': {'host': 'exit1', 'domain': 'not a name'}}, 'domain'),
+                         ({'resource': {'name': 'files', 'domain': 'files.example.org', 'site': 'nas', 'address': '192.168.1.11', 'port': 443}}, 'allow list'),
+                         ({'exits': [{'host': 'exit1', 'standby_of': 'nowhere'}]}, 'standby'),
+                         ({'controller': {'host': 'ghost', 'domain': 'edge.example.net'}}, 'not a scanned host')):
+            with self.assertRaises(ed.DeployError, msg=bad) as cm:
+                ed.plan_tasks(self.conn, self.answers(**bad))
+            self.assertIn(why, str(cm.exception))
+
+    def test_removal_takes_every_part_away_after_a_backup_and_keeps_it(self):
+        ec.ensure_key(self.db, self.conn)
+        a = self.answers(exits=[{'host': 'exit1'}, {'host': 'guest1', 'via': {'pve': 'pve', 'iface': 'vmbr0'}}], resource=None)
+        ed.stage(self.conn, a, 'gabe')
+        ec.pin_deployed(self.conn, 'https://edge.example.net:8470', 'a' * 64, 'b' * 64, 'system', host='exit1')
+        tasks = ed.removal_tasks(self.conn)
+        seq = [(t['type'], t['host'], t['params'].get('state')) for t in tasks]
+        self.assertEqual(seq[0][0], 'edge-backup')
+        self.assertEqual(seq[-1][0], 'edge-forget')
+        self.assertIn(('edge-exit', 'guest1', 'absent'), seq)
+        self.assertIn(('edge-site', 'nas', 'absent'), seq)
+        self.assertIn(('edge-dnat', 'pve', 'absent'), seq)
+        self.assertIn(('edge-controller', 'exit1', 'absent'), seq)
+        self.assertIn('edge-exit-purge', [t['type'] for t in tasks])
+        got = ed.stage(self.conn, None, 'gabe', remove=True)
+        self.assertEqual(changes.get_plan(self.conn, got['plan_id'])['name'], 'Edge: remove')
+
+    def test_moving_the_controller_is_refused_with_the_way(self):
+        ec.pin_deployed(self.conn, 'https://edge.example.net:8470', 'a' * 64, 'b' * 64, 'system', host='exit1')
+        with self.assertRaises(ed.DeployError) as cm:
+            ed.plan_tasks(self.conn, self.answers(controller={'host': 'exit2', 'domain': 'edge.example.net'}))
+        self.assertIn('restore its backup', str(cm.exception))
+
+
+    def test_an_adopted_install_gets_nodes_and_its_own_container_is_left_alone(self):
+        row = {'url': 'https://edge.home.example:8470', 'controller': 'a' * 64, 'tls_sha256': 'b' * 64, 'how': 'adopted', 'client': 'main',
+               'host': None, 'pinned_at': 1, 'pinned_by': 'gabe', 'nodes_hosts': {}, 'cert_offered': None}
+        ec._save(self.conn, row, 'gabe')
+        made = ed.plan_tasks(self.conn, self.answers(controller={'host': 'exit1'}))
+        types = [(t['type'], t['host']) for t in made['tasks']]
+        self.assertNotIn('edge-controller', [t for t, _ in types])
+        self.assertEqual([t['params']['node'] for t in made['tasks'] if t['type'] == 'edge-enrol'], ['exit1', 'exit2', 'nas'])
+        self.assertEqual({t['params']['url'] for t in made['tasks'] if t['type'] in ('edge-exit', 'edge-site')}, {'https://edge.home.example:8470'})
+        self.assertIn('installed by hand and adopted', ' '.join(made['notes']))
+        ed.stage(self.conn, self.answers(controller={}), 'gabe')
+        self.assertNotIn('edge-controller', [t['type'] for t in ed.removal_tasks(self.conn)])
+
+
+class ControllerCompose(unittest.TestCase):
+    def test_the_step_writes_what_docker_compose_edge_yml_runs(self):
+        ref = yaml.safe_load((ROOT / 'docker-compose.edge.yml').read_text())
+        mine = yaml.safe_load(composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1'))
+        self.assertEqual(set(mine['services']), set(ref['services']))
+        self.assertEqual(mine['services']['authelia']['image'], ref['services']['authelia']['image'])
+        for name, svc in ref['services'].items():
+            self.assertEqual(mine['services'][name]['deploy'], svc['deploy'], name)
+            self.assertEqual(mine['services'][name].get('cap_drop'), svc.get('cap_drop'), name)
+        self.assertEqual(mine['services']['proxy']['ports'], ['0.0.0.0:8470:8443'])
+        self.assertEqual(set(mine['services']['edge']['environment']) - {'STORAGEFORGE_EDGE_DOMAIN', 'STORAGEFORGE_EDGE_PORT', 'STORAGEFORGE_EDGE_TLS_NAMES'},
+                         set(ref['services']['edge']['environment']) - {'STORAGEFORGE_EDGE_DOMAIN', 'STORAGEFORGE_EDGE_PORT', 'STORAGEFORGE_EDGE_TLS_NAMES'})
+        for bad in (('not a name!', '0.0.0.0', 8470), ('edge.example.net', 'nowhere', 8470), ('edge.example.net', '0.0.0.0', 22)):
+            with self.assertRaises(ValueError):
+                composefiles.controller_compose(*bad, 'r/edge:1', 'r/proxy:1')
+
+
+@unittest.skipUnless(shutil.which('bash'), 'needs bash')
+class ControllerScript(unittest.TestCase):
+    """t_edge_controller against a stand-in docker in a temporary folder: the compose file, the trust, the network, the local node's
+    token in a file only root reads, and the line the controller pins from."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for name in ('bin', 'secrets', 'ctl', 'fake', 'sys'):
+            (self.d / name).mkdir()
+        for tool in ('cat', 'chmod', 'mkdir', 'mv', 'rm', 'tr', 'grep', 'sleep', 'env', 'base64', 'printf', 'seq', 'touch'):
+            src = shutil.which(tool)
+            if src:
+                (self.d / 'sys' / tool).symlink_to(src)
+        fake = self.d / 'fake'
+        (self.d / 'bin' / 'docker').write_text(f'''#!/bin/bash
+echo "docker $*" >>{fake}/calls
+case "$1 $2" in
+  "compose version") exit 0 ;;
+  "ps -q") exit 0 ;;
+  compose*) case " $* " in
+      *" up "*) touch {fake}/running ;;
+      *" down "*) rm -f {fake}/running ;;
+      *" healthcheck "*) [ -e {fake}/running ] ;;
+      *" admin trust "*) cat >{fake}/trusted; echo "main is trusted, key abcd" ;;
+      *" ident "*) [ -e {fake}/net ] && p=53311 || p=; echo "EDGE-IDENT fingerprint={'a' * 64} tls={'b' * 64} port=$p" ;;
+      *" net create "*) touch {fake}/net ;;
+      *" node-token "*) [ -e {fake}/enrolled ] || echo "sfe1.TOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOK.{'a' * 64}" ;;
+      *" exec "*) exit 0 ;;
+    esac ;;
+esac
+''')
+        (self.d / 'bin' / 'docker').chmod(0o755)
+
+    def run_step(self, apply, *args):
+        from test_tunnel_exposure import HARNESS
+        call = 't_edge_controller ' + ' '.join(f"'{a}'" for a in args)
+        env = {'PATH': f'{self.d}/bin:{self.d}/sys', 'SF_SECRET_DIR': str(self.d / 'secrets'), 'SF_EDGE_DIR': str(self.d / 'ctl'),
+               'SF_EDGE_WAIT': '0', 'HOME': str(self.d)}
+        script = HARNESS + f'APPLY={int(apply)}\n' + steps_tunnels.BASH + steps_edgectl.BASH + '\n' + call + '\nexit $((PROBLEMS > 0))\n'
+        got = subprocess.run([shutil.which('bash'), '-c', script], capture_output=True, text=True, timeout=60, env=env)
+        return got.returncode, got.stdout + got.stderr
+
+    def args(self, state='present'):
+        compose = composefiles.controller_compose('edge.example.net', '0.0.0.0', 8470, 'r/edge:1', 'r/proxy:1')
+        key = base64.b64encode(b'{"ed":"x","pq":"y"}').decode()
+        return ('edge.example.net', '0.0.0.0', '8470', 'https://edge.example.net:8470', '53311', 'exit1:exit', state,
+                base64.b64encode(compose.encode()).decode(), key)
+
+    def test_it_runs_trusts_makes_the_network_and_the_local_token_and_says_what_to_pin(self):
+        code, out = self.run_step(False, *self.args())
+        self.assertIn('would: run the edge controller', out)
+        self.assertFalse((self.d / 'fake' / 'running').exists())
+        code, out = self.run_step(True, *self.args())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(stat.S_IMODE((self.d / 'ctl' / 'compose.yml').stat().st_mode), 0o600)
+        self.assertEqual((self.d / 'fake' / 'trusted').read_text(), '{"ed":"x","pq":"y"}')
+        tok = self.d / 'secrets' / 'edge-token-exit1'
+        self.assertEqual(stat.S_IMODE(tok.stat().st_mode), 0o600)
+        self.assertTrue(tok.read_text().startswith('sfe1.'))
+        self.assertNotIn('sfe1.', out)
+        self.assertIn('net create --port 53311', (self.d / 'fake' / 'calls').read_text())
+        m = steps_edgectl.PIN.search(out)
+        self.assertEqual((m[1], m[2], m[4]), ('https://edge.example.net:8470', 'a' * 64, '53311'))
+        (self.d / 'fake' / 'enrolled').touch()
+        code, out = self.run_step(True, *self.args())
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.d / 'fake' / 'calls').read_text().count(' up '), 1, 'a rerun with it running changes nothing')
+        self.assertIn('exit exit1 is enrolled already', out)
+
+    def test_absent_stops_it_and_keeps_the_volumes(self):
+        self.run_step(True, *self.args())
+        code, out = self.run_step(True, *self.args('absent'))
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.d / 'ctl' / 'compose.yml').exists())
+        self.assertNotIn('volume rm', (self.d / 'fake' / 'calls').read_text())
+
+    def test_the_pin_line_is_taken_by_the_controller(self):
+        out = f'ok: x\nEDGE-CONTROLLER-PIN url=https://edge.example.net:8470 EDGE-IDENT fingerprint={"a" * 64} tls={"b" * 64} port=53311\n'
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        db = dbfactory.make(self, tmp / 'x.db')
+        c = db.connect()
+        self.addCleanup(c.close)
+        db.migrate(c)
+        steps_edgectl._on_ctl_output(db, 'exit1', [], out)
+        row = ec.get(c)
+        self.assertEqual((row['how'], row['host'], row['controller'], row['network_port']), ('deployed', 'exit1', 'a' * 64, 53311))
+
+
+class InTheController(Base):
+    """edge-enrol and edge-configure against a real edge controller in this process."""
+
+    def setUp(self):
+        super().setUp()
+        self.e = Edge()
+        self.addCleanup(self.e.close)
+        from test_edge_connection import through
+        p = mock.patch.object(ec, 'SEND', through(self.e))
+        p.start()
+        self.addCleanup(p.stop)
+        public = ec.ensure_key(self.db, self.conn)
+        with self.e.ctl.connect() as c:
+            admin.trust(self.e.ctl, c, 'main', public, 'cli')
+        ec.pin_deployed(self.conn, 'https://edge.example.net:8470', self.e.ctl.fingerprint, self.e.ctl.tls_fingerprint, 'system', host='exit1')
+
+    def step(self, kind, params, mode='apply'):
+        out = []
+        rc = changes.CONTROLLER[kind](self.db, self.conn, {'id': 1, 'name': 'Edge: set up'}, {'id': 1, 'type': kind, 'host': 'edge:controller', 'params': params},
+                                      mode, 'gabe', out)
+        return rc, ''.join(out)
+
+    def test_a_token_goes_into_the_vault_for_its_host_only(self):
+        rc, out = self.step('edge-enrol', {'node': 'nas', 'kind': 'site', 'allow': '192.168.1.10:443', 'secret': 'edge-token-nas', 'target': 'nas'}, 'report')
+        self.assertIn('would: ask', out)
+        rc, out = self.step('edge-enrol', {'node': 'nas', 'kind': 'site', 'allow': '192.168.1.10:443', 'secret': 'edge-token-nas', 'target': 'nas'})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('sfe1.', out)
+        with vault.Vault(self.db, self.conn).unlock() as v:
+            self.assertTrue(v.credential('edge-token-nas', host='nas', step='edge-site')['password'].startswith('sfe1.'))
+            with self.assertRaises(vault.VaultError):
+                v.credential('edge-token-nas', host='exit2', step='edge-site')
+        rc, out = self.step('edge-enrol', {'node': 'exit2', 'kind': 'exit', 'allow': '', 'secret': 'edge-token-exit2', 'target': 'exit2'})
+        self.assertEqual(rc, 0, out)
+        self.e.join('exit2')
+        rc, out = self.step('edge-enrol', {'node': 'exit2', 'kind': 'exit', 'allow': '', 'secret': 'edge-token-exit2', 'target': 'exit2'})
+        self.assertIn('enrolled already', out)
+        self.assertIn(('admin:main', 'plan-apply', 'ok'), self.e.audit())
+
+    def test_the_exits_address_and_the_first_resource(self):
+        self.step('edge-enrol', {'node': 'nas', 'kind': 'site', 'allow': '192.168.1.10:443', 'secret': 'edge-token-nas', 'target': 'nas'})
+        self.e.join('exit1')
+        params = {'endpoints': f'exit1={PUBLIC}', 'resource': 'files', 'domain': 'files.example.org', 'protocol': 'https', 'exit': 'exit1', 'standby': '',
+                  'site': 'nas', 'address': '192.168.1.10', 'port': '443', 'rule': 'public', 'sources': '', 'wait': '1'}
+        rc, out = self.step('edge-configure', params)
+        self.assertEqual(rc, 0, out)
+        res = {r['name']: r for r in ec.refresh(self.db, self.conn)['resources']}
+        self.assertEqual((res['files']['exit'], res['files']['public']), ('exit1', True))
+        rc, out = self.step('edge-configure', params)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('(already)', out)
+
+    def test_exits_that_do_not_join_stop_the_plan(self):
+        rc, out = self.step('edge-configure', {'endpoints': f'exit1={PUBLIC}', 'resource': '', 'wait': '0'})
+        self.assertEqual(rc, 1)
+        self.assertIn('did not join', out)
+
+    def test_a_backup_before_a_removal_and_then_it_is_forgotten(self):
+        rc, out = self.step('edge-backup', {})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(list((self.tmp / 'backups' / 'edge').glob('edge-*.age'))), 1)
+        rc, out = self.step('edge-forget', {})
+        self.assertEqual(rc, 0, out)
+        self.assertIsNone(ec.get(self.conn))
+        self.assertEqual(len(list((self.tmp / 'backups' / 'edge').glob('edge-*.age'))), 1, 'the backups stay')
+
+
+if __name__ == '__main__':
+    unittest.main()

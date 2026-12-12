@@ -132,7 +132,9 @@ def register(web, ctx):
         reports = [exposure.host_report(netfacts.reading(conn(), n), inframeasure.reading(conn(), n), workloads.containers_of(conn(), n), n, forwards) for n in names]
         for r in reports:
             r['items'] = [i for i in r['items'] if i['level'] not in ('loopback', 'blocked') and exposure.in_scope(i['level'], scope)]
-        return jsonify(scope=scope, hosts=reports)
+        from . import edgeconnection          # what the edge publishes is on the internet: in the all and any scopes
+        edge = [i for i in edgeconnection.exposure_items(conn()) if i['level'] != 'blocked' and (scope in ('all', 'any') or i['level'] == 'vpn' and scope == 'vpn')]
+        return jsonify(scope=scope, hosts=reports, edge=edge)
 
     @web.get('/api/map/reach')
     @login_required
@@ -440,7 +442,9 @@ def register(web, ctx):
     def api_exposure():
         names = [security.known_host(conn(), request.args['host'])] if request.args.get('host') else [r[0] for r in conn().all('SELECT hostname FROM hosts ORDER BY hostname')]
         forwards = netdevice.forwards(conn())
-        return jsonify(hosts=[exposure.host_report(netfacts.reading(conn(), n), inframeasure.reading(conn(), n), workloads.containers_of(conn(), n), n, forwards) for n in names])
+        from . import edgeconnection
+        return jsonify(hosts=[exposure.host_report(netfacts.reading(conn(), n), inframeasure.reading(conn(), n), workloads.containers_of(conn(), n), n, forwards) for n in names],
+                       edge=edgeconnection.exposure_items(conn()))
 
     @web.post('/api/infra/measure')
     @login_required

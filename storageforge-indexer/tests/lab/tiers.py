@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiers 1, 3, 4, 5, 6 and 7 of the KVM lab tests, and the report over all tiers. Tier 0 is test_tier0.py, tier 2 is gauntlet.py, tiers 9 to 11 are tiers_platform.py, tier 13 is tiers_features.py, tier 14 is tiers_hostlogs.py, tier 17 is tiers_netlang.py, tier 16 is tiers_sends.py, tier 18 is tiers_kvm.py, tier 19 is tiers_enclave.py.
+"""Tiers 1, 3, 4, 5, 6 and 7 of the KVM lab tests, and the report over all tiers. Tier 0 is test_tier0.py, tier 2 is gauntlet.py, tiers 9 to 11 are tiers_platform.py, tier 13 is tiers_features.py, tier 14 is tiers_hostlogs.py, tier 17 is tiers_netlang.py, tier 16 is tiers_sends.py, tier 18 is tiers_kvm.py, tier 19 is tiers_enclave.py, tier 30 is tiers_edge.py.
 They change the VMs, so run them through examples/lab/lab.sh test --all, which resets the lab around each tier.
 
     tiers.py run <0|1|3|4|5|6|7|9|10|11|13|14|16>   tier 0 as a result file, or one tier against StorageForge on sf-ctl, through its API
@@ -1293,7 +1293,7 @@ def tier0(r):
 
 
 # ── report ──────────────────────────────────────────────────────────
-TIERS = {0: 'Smoke', 1: 'Scan', 2: 'Deploy', 3: 'Cross-host', 4: 'Failure', 5: 'Btrfs', 6: 'Sync engine', 7: 'Remote nodes', 8: 'Appliances', 9: 'Security', 10: 'Infrastructure', 11: 'Changes', 12: 'Network appliances', 13: 'Features', 14: 'Host logs', 16: 'Sends', 17: 'Network language on firewalld and ufw', 18: 'libvirt: snapshots, VM changes, networks, pools and copies', 19: 'Key enclave', 20: 'The StorageForge network', 21: 'The SSH CA, and exposure through tunnels', 22: 'Joining and leaving private networks', 23: 'A second system beside the first, and a desktop on it', 24: 'The agent: accounts, runtimes and enrollment', 25: 'The change engine: runtimes, a changed plan, and the secret store', 26: 'Pools and networks from plans', 27: 'API connections to the Proxmox products', 28: 'Workloads, reverse proxies and identity providers', 29: 'The Toolbox engine: signatures, three entries and the peer manager'}
+TIERS = {0: 'Smoke', 1: 'Scan', 2: 'Deploy', 3: 'Cross-host', 4: 'Failure', 5: 'Btrfs', 6: 'Sync engine', 7: 'Remote nodes', 8: 'Appliances', 9: 'Security', 10: 'Infrastructure', 11: 'Changes', 12: 'Network appliances', 13: 'Features', 14: 'Host logs', 16: 'Sends', 17: 'Network language on firewalld and ufw', 18: 'libvirt: snapshots, VM changes, networks, pools and copies', 19: 'Key enclave', 20: 'The StorageForge network', 21: 'The SSH CA, and exposure through tunnels', 22: 'Joining and leaving private networks', 23: 'A second system beside the first, and a desktop on it', 24: 'The agent: accounts, runtimes and enrollment', 25: 'The change engine: runtimes, a changed plan, and the secret store', 26: 'Pools and networks from plans', 27: 'API connections to the Proxmox products', 28: 'Workloads, reverse proxies and identity providers', 29: 'The Toolbox engine: signatures, three entries and the peer manager', 30: 'The edge, on the operator\'s own hardware'}
 CELL = {'pass': 'pass', 'FAIL': '**FAIL**', 'skip': 'skip', 'known': 'known', 'fixed?': 'fixed?'}
 
 
@@ -1394,6 +1394,9 @@ def main():
         elif tier == 29:
             import tiers_toolbox
             tiers_toolbox.tier29(r)
+        elif tier == 30:
+            import tiers_edge
+            tiers_edge.tier30(r)
         elif tier == 16:
             import tiers_sends
             tiers_sends.tier16(r)

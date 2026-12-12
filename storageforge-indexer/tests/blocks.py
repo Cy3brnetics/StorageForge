@@ -36,6 +36,7 @@ HEAVY = {
     'test_browser_toolbox.BrowserToolbox',
     'test_browser_smoke.MapAtScale',
     'test_browser_vms.BrowserVms',
+    'test_edge_wizard_browser.Wizard',      # the edge deploy wizard's five steps, to one saved plan
     # a real sshd, Docker, or the kernel's firewall
     'test_feature_routes.RealSshServer',
     'test_agent.RealDocker',         # the agent's real image, built, pushed to a registry started for the test, and run by the real Docker
@@ -323,6 +324,8 @@ MEDIUM = {
     'test_edge_devices.Firewall',           # the client network's firewall through nft, and a device's packets dropped, in namespaces of the test's own
     'test_edge_exit_steps.ExitStep',        # the edge-exit, edge-route and edge-cert steps' bash, against a stand-in docker
     'test_edge_exit_steps.DnatOnAHost',     # the edge-dnat step and storageforge-fwrules through the kernel's nft, in a namespace of the test's own
+    'test_edge_deploy.ControllerScript',    # the edge-controller step's bash, against a stand-in docker
+    'test_edge_connection.Pinning',         # the pinned client against a real TLS server on loopback
 }
 
 BLOCKS = ('light', 'medium', 'heavy')
