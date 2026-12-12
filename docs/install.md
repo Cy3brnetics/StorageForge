@@ -1,3 +1,4 @@
+**English** | [Deutsch](de/install.md) | [Français](fr/install.md) | [Español](es/install.md) | [Italiano](it/install.md)
 # Install and set up
 
 This guide takes a fresh machine to a working StorageForge, then brings hosts in step by step. It covers:

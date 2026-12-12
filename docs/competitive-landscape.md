@@ -14,26 +14,28 @@ A comprehensive survey of software, architectures, and tools that overlap with, 
 4. **Declarative Planning & Dry-Run Execution:** Generates idempotent, report-first Bash/Ansible/systemd scripts with three-stage destructive safety locks and soft-delete trash mechanics.
 5. **Host Rebuild & Disaster Recovery:** Preserves host storage configurations (fstab, crypttab, mdadm, shares, accounts) across 30 versions to regenerate a complete `reinstall.sh` rebuild script.
 
-While no single open-source product today replicates this entire pipeline, dozens of tools address parts of it.
+While no single open-source product today replicates this entire pipeline, dozens of tools address parts of it. Section 1 places it in the long-standing sysadmin practices it builds on: fleet inventory, plan-before-change, and agentless SSH management.
 
 ---
 
-## 1. The Historical Government Precedent: EPICSHELTER
+## 1. Design Lineage: Inventory, Plan-Before-Change & Agentless Management
 
-| System | Origin | Core Focus | Architecture |
+| Practice | Public Examples | Core Idea | What StorageForge Takes From It |
 | :--- | :--- | :--- | :--- |
-| **EPICSHELTER** | NSA (Edward Snowden, Yokota Air Base, Japan) | Disaster recovery, fleet-wide file diffing, and bandwidth-optimized automated sync | Central master syncing distributed overseas intelligence field stations |
+| **Fleet inventory** | [Ansible facts](https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_vars_facts.html), [osquery](https://osquery.io/) | Collect a structured, queryable picture of every host's disks, mounts, packages and processes | Scans that record storage topology and file metadata per host, kept in one central index |
+| **Plan before apply** | [`terraform plan`](https://developer.hashicorp.com/terraform/cli/commands/plan), `ansible-playbook --check` | Show exactly what a change will do before anything is touched | Change plans with dry runs and report-first scripts before a destructive step runs |
+| **Agentless SSH** | Ansible, Cockpit's SSH bridge | Manage hosts with tools already on them, over a protocol already in use | Discovery and deployment over SSH with standard utilities, no daemon installed by default |
 
-### What EPICSHELTER Was
-Described by Edward Snowden in his 2019 memoir *Permanent Record* (and later referenced as the NSA's *Storage Modernization Program*), **EPICSHELTER** was an internal automated disaster recovery and backup system built for the National Security Agency.
+### Where the Problem Comes From
+Any administrator with more than a handful of Linux hosts eventually faces the same three questions: *what storage exists, and where?*, *what will this change actually do?*, and *if this host dies, can I rebuild it?* The sysadmin community has answered each one separately for years.
 
-At the time, overseas stations and field offices (such as Yokota in Japan or regional collection posts across the Pacific and Middle East) stored vast quantities of operational reports, intercepts, and intelligence on local file servers. If a physical site was destroyed, abandoned, or suffered hardware failure, that data risked being permanently lost because overseas sites lacked reliable multi-terabit pipes back to Fort Meade.
+Configuration management tools gather **facts** about each machine (Ansible's `setup` module, Puppet's Facter), and osquery exposes the operating system as SQL tables (`mounts`, `block_devices`, `file`). Infrastructure-as-code made **plan-then-apply** the norm: `terraform plan` prints the difference between the desired and current state, and a saved plan is what gets applied. Ansible showed that **agentless** management over plain SSH scales to real fleets without a daemon on every node.
 
 ### Architectural Parallels to StorageForge
-* **Continuous Scanning & State Diffing:** EPICSHELTER continuously walked local filesystem structures across remote facilities and indexed file metadata.
-* **Differential Synchronization:** Instead of naive periodic bulk copies, the system compared local file inventories against what NSA headquarters already stored, queuing up *only* missing files for transmission across constrained network pipes.
-* **Global Visibility Over Distributed Storage:** Building EPICSHELTER required mapping what data existed across all agency nodes—providing a unified, bird's-eye view of distributed storage silos.
-* **Disaster Recovery as Primary Objective:** The goal was not merely live synchronization, but ensuring that any field station or server could be reconstituted from scratch if lost.
+* **Inventory as the Starting Point:** Like Ansible facts or osquery, StorageForge begins by reading each host's state (`lsblk`, `findmnt`, `zpool`, `btrfs`, `docker`) into a central store, and keeps scan-to-scan diffs of what changed.
+* **Plan Before Change:** Like `terraform plan` or `--check` mode, changes are staged as plans and dry-run first; an apply that names a dry run is refused if the plan changed since.
+* **Agentless by Default:** Like Ansible, it talks to hosts over SSH with tools they already have. An optional agent exists for live readings, switched on one host at a time (see [The agent](agent.md)).
+* **Where It Differs:** Those tools are general-purpose and leave the storage model to the user. StorageForge is built around storage specifically: file indexing, 3-2-1 backup coverage, container-to-data correlation, and a host rebuild script (`reinstall.sh`) generated from saved configuration versions.
 
 ---
 
@@ -298,7 +300,7 @@ Tools handling specific components of StorageForge's telemetry and inventory cap
 | Software / Project | Agentless SSH? | File & Metadata Index | Storage Topology (ZFS/Btrfs/LVM) | 3-2-1 Backup Health | Dry-Run Change Scripts | Host DR / Rebuild Script | Container Mount Inventory |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **StorageForge** | **Yes** | **Yes** | **Yes** | **Yes** | **Yes** | **Yes** | **Yes** |
-| **EPICSHELTER (NSA)** | Proprietary | Yes | Unknown | Yes | No (Automated) | Yes | N/A |
+| **osquery** | No (Agent daemon) | Partial (`file` table) | Partial (`block_devices`, `mounts`) | No | No (Read-only) | No | Yes (Docker tables) |
 | **TrueNAS (SCALE/CORE)** | No (Appliance) | No (Local search) | Yes (ZFS only) | Partial (Replication) | No (UI apply) | Config file | Yes (Apps) |
 | **Proxmox VE** | Yes (SSH/API) | No | Yes (ZFS/LVM/Ceph) | Partial (PBS links) | No | Config archive | Yes (VM/LXC) |
 | **Diskover** | No (FUSE/NFS/Agent) | Yes | No | No | No | No | No |
@@ -320,6 +322,6 @@ StorageForge addresses a clear void in modern systems engineering:
 * Enterprise platforms like **Komprise** or **Starfish** index files at scale, but ignore underlying Linux block devices and cost tens of thousands of dollars.
 * Tools like **Cockpit** and **Houston UI** provide great storage GUIs, but are confined to single machines and lack file search or pre-flight script generation.
 * Disaster recovery tools like **ReaR** and backup orchestrators like **Bacula** recover files or partitions, but don't give administrators a live, editable architectural canvas or container correlation.
-* Leaked historical systems like **EPICSHELTER** pioneered the marriage of distributed metadata scanning, differential sync, and automated disaster recovery, but remained classified government defense software.
+* Inventory and infrastructure-as-code tools like **osquery**, **Ansible** and **Terraform** established fleet-wide facts, plan-before-apply and agentless SSH management, but leave storage topology, file indexing and backup coverage to the user.
 
 StorageForge unifies these concepts into an open, agentless tool for Linux administrators and homelabbers.
