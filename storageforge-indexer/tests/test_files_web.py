@@ -54,6 +54,13 @@ class OneFile(unittest.TestCase):
         self.assertEqual(self.f.transport.calls[-1][4:], (4, 4))
         self.assertEqual(self.b.get(self.url('inline', b'/srv/video.webm'), headers={'Range': 'bytes=5000-'}).status_code, 416)
 
+    def test_every_inline_read_is_audited_a_range_too(self):
+        r = self.b.get(self.url('inline', b'/srv/pic.png'), headers={'Range': 'bytes=1-'})
+        self.assertEqual((r.status_code, len(r.data)), (206, len(PNG) - 1))
+        views = [e for e in self.f.audit() if e['action'] == 'file.view']
+        self.assertEqual(len(views), 1)
+        self.assertEqual((views[0]['detail']['offset'], views[0]['detail']['length']), (1, len(PNG) - 1))
+
     def test_download_is_an_attachment_named_safely_and_audited(self):
         r = self.b.get(self.url('download', ODD))
         self.assertEqual((r.status_code, r.data), (200, b'odd'))
