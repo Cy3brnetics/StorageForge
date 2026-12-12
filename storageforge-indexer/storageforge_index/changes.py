@@ -52,6 +52,7 @@ PREPARE: list = []     # (conn, body) -> body, before a plan is checked or saved
 # script (steps_xo.py: a VM made through Xen Orchestra's API). Its task's host names the platform connection (api:NAME). The plan's script
 # and playbook carry no line for it, and its deploy runs it as an item of its own (deploy.run_in_controller), in plan order
 CONTROLLER: dict = {}
+MAKES_SECRET: dict = {}  # step type -> (task) -> [secret names]: what a step writes into the host's secrets folder itself (edge-controller: the token of a node on its own host), which the vault then does not deliver for later steps on that host
 SECRETS_OF: dict = {}  # step type -> (conn, task) -> [(vault secret, how)]: the secrets a step needs beyond its secret fields (a cloud-init template's password, how 'pwhash', or file, how 'file'), for secretstore.plan_secrets
 
 
@@ -2319,6 +2320,7 @@ from . import steps_tunnels  # noqa: E402,F401  (a Cloudflare Tunnel and a Pango
 from . import steps_overlay  # noqa: E402,F401  (joining and leaving NetBird, ZeroTier, Nebula and OpenZiti, after steps_tunnels, whose helpers it uses)
 from . import steps_edge  # noqa: E402,F401  (the edge site connector as a compose service, after steps_tunnels, whose helpers it uses)
 from . import steps_edgeexit  # noqa: E402,F401  (the edge exit, its resources' checks and certificates, and its forwards on a Proxmox VE host)
+from . import steps_edgectl  # noqa: E402,F401  (the edge controller itself, and the deploy's steps run in this controller: CONTROLLER)
 from . import steps_kvm  # noqa: E402,F401  (libvirt: snapshots, VM changes, networks, pools, copies)
 from . import steps_netconsole  # noqa: E402,F401  (kernel messages over UDP to the controller)
 from . import steps_sfnetrules  # noqa: E402,F401  (sfnet-rules: default deny on the StorageForge network, after steps_infra, whose firewall tool it uses)

@@ -4,7 +4,7 @@
    dockerview.js; uses the shared helpers. */
 
 const INF = { view: 'workloads', wlRuntime: '', wlState: '', wlFind: '', vmTab: 'all', fwFind: '', off: new Set() };
-const INF_VIEWS = [['workloads', 'Workloads'], ['containers', 'Containers'], ['exposure', 'Exposure'], ['network', 'Network'], ['firewall', 'Firewall'], ['sfnet', 'Storage network'], ['toolbox', 'Toolbox']];
+const INF_VIEWS = [['workloads', 'Workloads'], ['containers', 'Containers'], ['exposure', 'Exposure'], ['network', 'Network'], ['firewall', 'Firewall'], ['sfnet', 'Storage network'], ['edge', 'Edge'], ['toolbox', 'Toolbox']];
 const INF_LEVEL = { any: 'Any address', lan: 'Private networks', vpn: 'VPN only', blocked: 'Blocked', loopback: 'This machine only', unknown: 'Unknown' };
 const INF_CLASS = { any: 'st-failed', lan: 'st-warn', vpn: 'muted', blocked: 'muted', loopback: 'muted', unknown: 'st-warn' };
 
@@ -50,6 +50,7 @@ async function loadInfra() {
       network: infNetwork,
       firewall: infFirewall,
       sfnet: sfnView,
+      edge: edgeView,
       toolbox: infToolbox,
     })[INF.view](content);
   } catch (err) { content.replaceChildren(text('p', err.message, 'st-failed')); }
@@ -397,9 +398,18 @@ async function infVmCopy(host, w) {
 
 async function infExposure(content) {
   const qs = S.host ? `?host=${encodeURIComponent(S.host)}` : '';
-  const { hosts } = await getJSON('/api/exposure' + qs);
+  const { hosts, edge } = await getJSON('/api/exposure' + qs);
   const out = document.createElement('div');
   const kids = [out];
+  if ((edge || []).length && !S.host) {      // published through the edge's exits: on the internet with no port open in the homelab
+    const EDGE_LEVEL = { any: 'Everyone, no sign-in', 'any-login': 'Everyone, after a sign-in', vpn: 'Remote devices only', blocked: 'Nobody yet (no rule)' };
+    kids.push(el('b', {}, 'Published through the edge'));
+    kids.push(text('p', 'Resources the edge controller publishes on its exits. What decides who gets in is each resource\'s access rules there; the WAF runs in front of every HTTP one.', 'muted small'));
+    kids.push(infTable(['Who can reach it', 'Domain', 'Exit', 'Without a sign-in', 'WAF'], edge.map((i) => [
+      text('span', EDGE_LEVEL[i.level] || i.level, i.level === 'any' ? 'st-failed' : i.level === 'any-login' ? 'st-warn' : 'muted'),
+      i.domain || i.name, [i.exit, i.exit_host ? `(${i.exit_host})` : '', i.standby ? `standby ${i.standby}` : ''].filter(Boolean).join(' '),
+      (i.allow_no_login || []).join(', ') || 'none', i.waf || '']))) ;
+  }
   for (const h of hosts) {
     const head = document.createElement('div'); head.className = 'row';
     head.append(el('b', { class: 'mono' }, h.host), text('span', h.firewall_read ? `${(h.backends || []).join(', ') || 'no firewall'} · read ${infWhen(h.measured_at)}` : 'firewall rules not read', 'muted small'), infMeasure(h.host, out));

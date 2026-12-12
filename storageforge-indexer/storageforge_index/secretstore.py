@@ -330,7 +330,10 @@ def plan_secrets(conn, plan: dict) -> dict[str, list[tuple[str, str, str]]]:
     from . import changes
     from .moves import find_host, hosts
     hs, out = hosts(conn), {}
-    for t in changes.normalize(plan)['tasks']:
+    tasks = changes.normalize(plan)['tasks']
+    made = {((find_host(hs, t['host']) or {}).get('name') or t['host'], name)        # written on the host by a step of this plan itself
+            for t in tasks if t['type'] in changes.MAKES_SECRET for name in changes.MAKES_SECRET[t['type']](t)}
+    for t in tasks:
         spec = changes.TYPES.get(t['type']) or {}
         if t['params'].get('state') == 'absent':
             continue
@@ -341,6 +344,8 @@ def plan_secrets(conn, plan: dict) -> dict[str, list[tuple[str, str, str]]]:
             if not NAME.fullmatch(name):
                 continue
             h = find_host(hs, t['host'])
+            if (h['name'] if h else t['host'], name) in made:
+                continue
             want = (name, t['type'], how)
             got = out.setdefault(h['name'] if h else t['host'], [])
             if want not in got:

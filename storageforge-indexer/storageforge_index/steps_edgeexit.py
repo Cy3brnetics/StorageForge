@@ -236,7 +236,8 @@ def _check_cert(conn, c, h, p, say):
 
 
 def dnat_of(p: dict) -> str:
-    return dnat_ruleset(str(p.get('iface') or ''), str(p.get('exit') or ''), p.get('wg_ports') or '', str(p.get('public') or ''))
+    return dnat_ruleset(str(p.get('iface') or ''), str(p.get('exit') or ''), p.get('wg_ports') or '', str(p.get('public') or ''),
+                        p.get('api_port') or None)
 
 
 def _dnat_what(p: dict) -> str:
@@ -244,7 +245,8 @@ def _dnat_what(p: dict) -> str:
         udp = parse_udp_ports(p.get('wg_ports') or '')
     except DnatError:
         udp = []
-    return f'tcp 80 and 443 and udp {", ".join(map(str, udp)) or "?"} on {p.get("iface")} to {p.get("exit")}'
+    api = f' and {p["api_port"]} (the edge controller)' if p.get('api_port') else ''
+    return f'tcp 80 and 443{api} and udp {", ".join(map(str, udp)) or "?"} on {p.get("iface")} to {p.get("exit")}'
 
 
 def _dnat_args(conn, t) -> list[str]:
@@ -336,6 +338,7 @@ changes.register('edge-dnat', {'group': 'Firewall', 'label': 'Forward to an edge
     F('public', 'ipv4', 'Public address (empty: every address on it)', placeholder='203.0.113.7'),
     F('exit', 'ipv4', 'The exit guest\'s address', required=True, placeholder='10.10.10.20'),
     F('wg_ports', 'ports', 'WireGuard port(s), udp', required=True, placeholder='53311'),
+    F('api_port', 'number', 'The edge controller\'s port, tcp (only when it runs in the guest)', placeholder='8470', added=True),
     ROLLBACK],
     'help': 'On a Proxmox VE host with one public address: forwards 80, 443 and the edge network\'s WireGuard port to the exit\'s guest, and nothing '
             'else (22 and 8006 never). With remote devices, add their port to the WireGuard ports (the edge controller\'s Devices tab). '
