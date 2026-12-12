@@ -152,7 +152,7 @@ def reconcile_bouncer(db, conn: Conn, body: dict, actor: str) -> dict:
                 'host': host,
                 'type': 'ips-decision',
                 'params': {'tool': tool, 'ip': ip, 'state': 'banned', 'jail': jail if tool == 'fail2ban' else '', 'duration': '4h', 'reason': 'from StorageForge quarantine'},
-                'note': 'Push StorageForge quarantine to IPS bouncer',
+                'note': 'Push the controller\'s quarantine to IPS bouncer',
             }
             for ip in view['unsynced_quarantine']
         ]

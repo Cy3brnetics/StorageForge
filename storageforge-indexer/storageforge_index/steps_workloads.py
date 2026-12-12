@@ -619,7 +619,7 @@ def _labels_check(p, say, reserved=()):
         say('crit', f'labels are key=value, separated by commas ({", ".join(bad[:3])} is not)')
     for k in labels:
         if k.startswith('storageforge.'):
-            say('crit', f'{k}: storageforge.* labels are set by StorageForge itself')
+            say('crit', f'{k}: storageforge.* labels are set by the controller itself')
         if k in reserved:
             say('crit', f'user.{k} is read by cloud-init on the instance: it is not a label')
     if labels:
@@ -719,7 +719,7 @@ def check_lxc(conn, c, h, p, say):
     if r and 'lxc-ls' not in (r.get('tools') or []):
         say('note', f'the last reading of {h["name"]} saw no LXC: a runtime-install step (lxc) before this one installs it')
     if any(i.get('name') == p['name'] for i in r.get('lxc') or []):
-        say('warn', f'a container named {p["name"]} is already on {h["name"]}: the script leaves one StorageForge did not make alone')
+        say('warn', f'a container named {p["name"]} is already on {h["name"]}: the script leaves one the controller did not make alone')
     if p.get('network') == 'bridge' and not p.get('bridge'):
         say('crit', 'name the bridge')
     if not (p.get('distro') and p.get('release')):
@@ -747,7 +747,7 @@ def check_incus(conn, c, h, p, say):
     if r and 'incus' not in (r.get('tools') or []):
         say('note', f'the last reading of {h["name"]} saw no Incus: a runtime-install step (incus) before this one installs it')
     if any(i.get('name') == p['name'] for i in r.get('incus') or []):
-        say('warn', f'an instance named {p["name"]} is already on {h["name"]}: the script leaves one StorageForge did not make alone')
+        say('warn', f'an instance named {p["name"]} is already on {h["name"]}: the script leaves one the controller did not make alone')
     ports, bad = incus_ports(p.get('publish'))
     if bad:
         say('crit', f'a published port is [address:]host-port:instance-port[/tcp|udp] ({", ".join(bad[:3])} is not)')
@@ -873,7 +873,7 @@ changes.register('lxc', {'group': 'Workloads', 'label': 'Run an LXC container', 
     F('release', 'word', 'Release', required=True, placeholder='trixie'), F('arch', 'choice', 'Architecture', options=['amd64', 'arm64'], default='amd64'),
     F('network', 'choice', 'Network', options=['', 'bridge', 'host'], default=''), F('bridge', 'iface', 'The bridge (bridged only)', placeholder='br0'),
     F('autostart', 'bool', 'Start with the host'), LABELS, F('ports', 'ports', 'Ports it serves (host network only)', placeholder='8080,8443'), ALLOW],
-    'help': 'From the LXC download template, always unprivileged. Behind lxcbr0 unless bridged or on the host network. A container StorageForge did not make is left alone.'},
+    'help': 'From the LXC download template, always unprivileged. Behind lxcbr0 unless bridged or on the host network. A container the controller did not make is left alone.'},
     LXC_ARGS, lambda p: f'LXC container {p["name"]} ({p["distro"]} {p["release"]})', check_lxc, ansible_of('t_lxc', LXC_ARGS))
 
 changes.register('incus', {'group': 'Workloads', 'label': 'Run an Incus instance', 'fields': [
@@ -912,7 +912,7 @@ def check_managed_remove(conn, c, h, p, say):
                              if (ct.get('labels') or {}).get('storageforge.managed') != 'true'
                              or (ct.get('labels') or {}).get('storageforge.stack') != name]
                 if not members or unmanaged:
-                    say('crit', f'stack {name} on {h["name"]} is not managed by StorageForge (missing storageforge.managed=true and storageforge.stack={name} labels)')
+                    say('crit', f'stack {name} on {h["name"]} is not managed by the controller (missing storageforge.managed=true and storageforge.stack={name} labels)')
         say('warn', 'removing the stack deletes its container writable layers and keeps its volumes, networks and compose files')
 
 

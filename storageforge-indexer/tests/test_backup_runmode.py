@@ -96,7 +96,7 @@ class Deploy(Deployed):
         self.assertEqual(items[0]['args'], [])
         self.assertNotIn('data', items[0])
         self.assertIn('released at each run', text)
-        self.assertIn('backups stop while StorageForge is down', text)
+        self.assertIn('backups stop while the controller is down', text)
         self.assertIn('s dry run to see what it would delete', text)
         self.assertNotIn('bk_key_in RESTIC-PHOTOS', text)
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True, capture_output=True).returncode, 0)
@@ -218,7 +218,7 @@ class Check(Deployed):
                          'a key kept on the host is released once, at deploy, by a person')
 
     def test_the_warning_says_backups_stop_while_storageforge_is_down(self):
-        self.assertTrue([t for t in self.said(run_step(), 'warn') if 'backups stop while StorageForge is down' in t])
+        self.assertTrue([t for t in self.said(run_step(), 'warn') if 'backups stop while the controller is down' in t])
 
 
 class Tick(Deployed):

@@ -385,7 +385,7 @@ def _host_overlays(conn: Conn, h: dict) -> dict[str, str]:
 def server_address_for(conn: Conn, srv: dict, ch: dict | None) -> tuple[str, str | None, str | None]:
     """The IP/host `ch` should use to reach `srv`, plus ('storageforge', client_sf0_ip) when routed over sfnet.
     When either host is a remote node (127.77.x.y tunnel) or the client is reached via an overlay (e.g. Tailscale 100.64.0.0/10)
-    while the server is on a LAN IP, bulk share traffic always uses a dedicated StorageForge network (sf0) tunnel rather than
+    while the server is on a LAN IP, bulk share traffic always uses a dedicated storage network (sf0) tunnel rather than
     Tailscale/other third-party overlays. Returns ('', None, None) if both hosts are not yet on sfnet so deploy_items() sets it up."""
     from . import overlays, remotes, sfnet, sfnetwork
     srv_tunnel = remotes.is_tunnel(srv.get('ssh_host'))
@@ -495,7 +495,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                     if 'insecure' in words:
                         say(i, 'note', f'insecure for {r["clients"]}: any local user there can connect, from any port')
                     if any(x.startswith('sec=krb5') for x in words):
-                        say(i, 'note', f'{r["clients"]} needs Kerberos set up on the server and client: StorageForge does not do that')
+                        say(i, 'note', f'{r["clients"]} needs Kerberos set up on the server and client: the controller does not do that')
                 nfs_rules(e)
             except ValueError as exc:
                 say(i, 'crit', str(exc))
@@ -558,7 +558,7 @@ def check_exports(conn: Conn, hs: dict, srv: dict, exports: list[dict], only: in
                 if e['proto'] == 'GLUSTER' and addr != srv['ssh_host']:
                     say(i, 'warn', f'GlusterFS volfiles advertise brick address {srv["ssh_host"]}: {ch["name"]} also needs a route to {srv["ssh_host"]} (e.g. a {overlays.label(ov_net)} subnet route) to reach the bricks')
             elif not addr:
-                say(i, 'note', f'{ch["name"]} will use a dedicated StorageForge network (sf0) tunnel to {srv["name"]}: deploying this share will automatically set up sf0 between them')
+                say(i, 'note', f'{ch["name"]} will use a dedicated storage network (sf0) tunnel to {srv["name"]}: deploying this share will automatically set up sf0 between them')
             need = 'NFS client' if e['proto'] == 'NFS' else 'SMB client' if e['proto'] == 'SMB' else drv.needs_client if drv else ''
             if need:
                 say(i, *package_check(conn, ch, need))
@@ -712,7 +712,7 @@ def validate(conn: Conn, host: str, body: dict, index: int | None = None, was: d
     items = check_exports(conn, hs, srv, exports, only=pos)
     if takeover and was:
         items.append({'export': pos, 'level': 'note', 'text': f'deploying moves this share out of the host\'s own '
-                      f'{"smb.conf" if proto(was) == "SMB" else "exports"} (its lines are commented out, after a backup) into StorageForge\'s file'})
+                      f'{"smb.conf" if proto(was) == "SMB" else "exports"} (its lines are commented out, after a backup) into the controller\'s own file'})
     else:
         took = {share_key(x['takeover']) for x in exports if x.get('takeover')}
         for x in raw:
@@ -998,7 +998,7 @@ def deploy_items(db, conn: Conn, host: str, mode: str, actor: str) -> list[dict]
             sf_work = lambda c_work, out_work, _h=sf_hosts: sfnetwork.bootstrap_hosts(db, c_work, _h, actor, out_work)
         else:
             def sf_work(c_work, out_work, _h=sf_hosts):
-                out_work.append(f'== StorageForge network (sf0) setup for {", ".join(_h)} ==\n')
+                out_work.append(f'== Storage network (sf0) setup for {", ".join(_h)} ==\n')
                 out_work.append(f'  missing   no direct path between {srv} and {", ".join(need_sfnet)}: apply will automatically create/join sfnet and configure sf0 peers\n')
                 return 0
         items.append({'host': f'sfnet:{srv}', 'work': sf_work, 'kind': 'shares', 'ref': srv, 'mode': mode, 'phase': -2})

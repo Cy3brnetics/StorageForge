@@ -269,7 +269,7 @@ def to_csv(rows: list[dict]) -> str:
 
 
 def to_text(rows: list[dict], f: dict) -> str:
-    head = [f'StorageForge log, written {iso(dt.datetime.now(dt.timezone.utc).timestamp())}', f'{len(rows)} entries, newest first']
+    head = [f'Log, written {iso(dt.datetime.now(dt.timezone.utc).timestamp())}', f'{len(rows)} entries, newest first']
     if f.get('host'):
         head.append(f'host: {f["host"]}')
     out = ['\n'.join(head), '']

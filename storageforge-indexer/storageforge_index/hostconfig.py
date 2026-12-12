@@ -422,12 +422,12 @@ def _add(tar: tarfile.TarFile, path: str, data: bytes, mtime: int, mode: int = 0
     tar.addfile(info, io.BytesIO(data))
 
 
-README = """Rebuild record of {host}, captured {when} by StorageForge.
+README = """Rebuild record of {host}, captured {when}.
 
 reinstall.sh   Reports what is missing; with --apply it mounts every drive and subvolume, and restores fstab lines,
                accounts, shares and symlinks. It never formats or partitions anything. Everything it needs is inside it.
 config.json    The whole record.
-design.json    The saved StorageForge design, if there is one. Import it with: storageforge-index graph import --blueprint
+design.json    The saved design, if there is one. Import it with: storageforge-index graph import --blueprint
 etc/           The config files as they were, with passwords removed.
 
 Run after reinstalling the operating system:

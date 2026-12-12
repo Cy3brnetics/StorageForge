@@ -47,7 +47,7 @@ GUIDE = {
     'role': 'StorageForge read (read on pool, host, vm, sr, backup-job, backup-log)',
     'why_role': ('RBAC is deny by default: a user that is not an administrator sees nothing it was not given. The read action on these six '
                  'resources lists them and changes nothing. The built-in Read only template reads the whole infrastructure and every XO object, '
-                 'users and groups too, which is more than StorageForge needs, so a role of its own is the narrower choice.'),
+                 'users and groups too, which is more than the controller needs, so a role of its own is the narrower choice.'),
     'scope': 'A selector on each privilege narrows it to some objects: "$pool: POOL-UUID" for one pool. Without one it covers every object of that kind. RBAC is part of the Essential+, Pro and Enterprise bundles on XOA, and of every installation from the sources.',
     'read': {f: {'what': v['what'], 'privs': [f'{v["resource"]}:read'], 'paths': ['all, or a $pool selector']} for f, v in READ.items()},
     'actions': {
@@ -87,7 +87,7 @@ def steps(user: str, token: str, scope, expire: int) -> list[dict]:
     return [
         {'where': 'the Xen Orchestra web interface, as an administrator: Settings, Users', 'say': f'Make a user {user} whose permission is user, not admin, with a long random password nobody keeps. It only makes its token.',
          'run': []},
-        {'where': 'any shell that reaches Xen Orchestra (curl asks the administrator password: it is not on the command line)', 'say': 'Make a role for StorageForge. The answer is its id: put it in place of ROLE_ID below, and the administrator user in place of ADMIN.',
+        {'where': 'any shell that reaches Xen Orchestra (curl asks the administrator password: it is not on the command line)', 'say': 'Make a role for the controller. The answer is its id: put it in place of ROLE_ID below, and the administrator user in place of ADMIN.',
          'run': [f'curl -sS -u ADMIN -H {_q("Content-Type: application/json")} -d {_q(json.dumps({"name": "StorageForge read"}))} {xo}/rest/v0/acl-roles']},
         {'where': 'the same shell', 'say': 'Give the role read on pools, hosts, VMs, storage repositories, backup jobs and their logs' + (', each narrowed to the pools you named' if pools else '') + ', and nothing else.',
          'run': priv},
@@ -95,7 +95,7 @@ def steps(user: str, token: str, scope, expire: int) -> list[dict]:
          'run': [f'curl -sS -u ADMIN -X PUT {xo}/rest/v0/acl-roles/ROLE_ID/users/USER_ID']},
         {'where': 'the same shell, as the new user (curl asks its password)', 'say': 'Make the token as that user. Its "id" is the token: copy it for the next screen. It expires by itself, at the longest after maxTokenValidity (half a year unless the configuration says otherwise).',
          'run': [f'curl -sS -u {_q(user)} -X POST {xo}/rest/v0/users/me/authentication_tokens']},
-        {'where': 'the same shell', 'say': 'Check: only read actions on those six resources. StorageForge reads the same back after you enter the token.',
+        {'where': 'the same shell', 'say': 'Check: only read actions on those six resources. The controller reads the same back after you enter the token.',
          'run': [f'curl -sS -u {_q(user)} {_q(xo + "/rest/v0/users/me/acl-privileges?fields=resource,action,effect,selector")}']},
     ]
 
@@ -106,7 +106,7 @@ def action_steps(action: str, spec: dict, user: str) -> list[dict]:
     run = [f'curl -sS -u ADMIN -H {_q("Content-Type: application/json")} -d '
            f'{_q(json.dumps({"resource": p.split(":", 1)[0], "action": p.split(":", 1)[1], "effect": "allow", "selector": selector, "roleId": "ROLE_ID"}))} https://XO/rest/v0/acl-privileges'
            for p in spec['privs']]
-    return [{'where': 'a shell that reaches Xen Orchestra, as an administrator', 'say': f'To {spec["title"]}: add {", ".join(spec["privs"])} to the StorageForge role, narrowed by a selector (here {spec.get("selector_say", "the VMs tagged storageforge")}). Never the Administrator template.',
+    return [{'where': 'a shell that reaches Xen Orchestra, as an administrator', 'say': f'To {spec["title"]}: add {", ".join(spec["privs"])} to the "StorageForge read" role, narrowed by a selector (here {spec.get("selector_say", "the VMs tagged storageforge")}). Never the Administrator template.',
              'run': run}]
 
 
@@ -246,7 +246,7 @@ def judge(me: dict, privileges: list[dict], actions: list[str] | None = None, to
     for f, need in READ.items():
         on = [p.get('selector') or 'all' for p in allow if p['resource'] == need['resource'] and p['action'] in ('read', '*')]
         features[f] = {'ok': admin or bool(on), 'what': need['what'], 'on': ['everything (administrator)'] if admin else on,
-                       'add': f'read on {need["resource"]} in the StorageForge role'}
+                       'add': f'read on {need["resource"]} in the "StorageForge read" role'}
     wanted = {p for a in actions or [] for p in (GUIDE['actions'].get(a) or {}).get('privs', [])}
     over, extra = [], []
     if admin:

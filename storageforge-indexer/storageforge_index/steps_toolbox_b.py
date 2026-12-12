@@ -180,7 +180,7 @@ def _check_decision(conn, c, h, p, say):
             return
         say('warn', f'{net} cannot reach {h["name"]} while the ban holds')
     else:
-        say('note', f'{p.get("tool")} lets {net} in again; a ban in another tool or in the StorageForge quarantine still holds')
+        say('note', f'{p.get("tool")} lets {net} in again; a ban in another tool or in the controller\'s quarantine still holds')
 
 
 def _scanner_words(conn, t) -> list[str]:
@@ -234,8 +234,8 @@ changes.register('caddy-route', {'group': 'Toolbox', 'label': 'Caddy route to a 
 changes.register('ips-decision', {'group': 'Toolbox', 'label': 'Ban or lift a ban (CrowdSec, fail2ban)', 'fields': [
     F('tool', 'choice', 'In', options=['crowdsec', 'fail2ban'], required=True), F('ip', 'cidr', 'Address or network', required=True, placeholder='203.0.113.7'),
     F('state', 'choice', 'Ban or lift', options=['banned', 'lifted'], required=True), F('jail', 'name', 'fail2ban jail', placeholder='sshd'),
-    F('duration', 'word', 'CrowdSec ban for', placeholder='4h'), F('reason', 'text', 'Reason', placeholder='from StorageForge')],
-    'help': 'A decision of CrowdSec or a ban in one fail2ban jail. The StorageForge quarantine is apart from both: lifting one leaves the others.'},
+    F('duration', 'word', 'CrowdSec ban for', placeholder='4h'), F('reason', 'text', 'Reason', placeholder='from the controller')],
+    'help': 'A decision of CrowdSec or a ban in one fail2ban jail. The controller\'s quarantine is apart from both: lifting one leaves the others.'},
     DECISION_ARGS, lambda p: f'{p["tool"]}: {"ban" if p.get("state") == "banned" else "lift the ban on"} {p["ip"]}', _check_decision,
     _ansible('t_ips_decision', DECISION_ARGS))
 

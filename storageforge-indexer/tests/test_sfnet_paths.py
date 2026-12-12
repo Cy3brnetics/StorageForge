@@ -171,7 +171,7 @@ class Route(Base):
         self.assertEqual([r['route'] for r in console.routes(self.conn, 'nas')], ['lan'], 'no network on record: an interface called sf0 is not offered')
         self.up()
         self.assertEqual([(r['route'], r['label'], r['address'], r['port']) for r in console.routes(self.conn, 'nas')],
-                         [('storageforge', 'the StorageForge network', '10.203.0.1', 22), ('lan', 'LAN', '10.42.0.10', 22)], 'first, so it is what a console uses')
+                         [('storageforge', 'the storage network', '10.203.0.1', 22), ('lan', 'LAN', '10.42.0.10', 22)], 'first, so it is what a console uses')
         self.assertEqual([(r['route'], r['address'], r['port']) for r in console.routes(self.conn, 'pi')], [('storageforge', '10.203.0.2', 2222), ('lan', '10.42.0.20', 2222)],
                          'its address on record, never the bridge\'s')
         self.host_says('nas', 99, {1: '10.203.0.3/32'})
@@ -180,7 +180,7 @@ class Route(Base):
     def test_the_map_names_the_interface_as_the_storageforge_network(self):
         wg = [{'name': 'sf0', 'public_key': key(2), 'listen_port': 51903, 'peers': []}, {'name': 'wg0', 'public_key': key(5), 'listen_port': 51820, 'peers': []}]
         nodes, _ = infragraph.build('nas', None, {'access': {'wireguard': wg}}, [], [], {}, set())
-        self.assertEqual({n['label']: n['props']['network'] for n in nodes.values() if n['kind'] == 'VPNNetwork'}, {'sf0': 'the StorageForge network', 'wg0': 'WireGuard'})
+        self.assertEqual({n['label']: n['props']['network'] for n in nodes.values() if n['kind'] == 'VPNNetwork'}, {'sf0': 'the storage network', 'wg0': 'WireGuard'})
 
 
 @unittest.skipUnless(os.path.exists(SSHD) and shutil.which('ssh-keygen'), 'needs sshd and ssh-keygen')

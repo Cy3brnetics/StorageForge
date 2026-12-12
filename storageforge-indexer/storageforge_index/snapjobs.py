@@ -97,7 +97,7 @@ def fit(job: dict) -> list[dict]:
             out.append({'level': 'note', 'text': 'source and snapshots share one btrfs volume: snapper would be instant and smaller, but rsnapshot is safe to keep.'})
     if tool == 'snapper':
         if fs and fs != 'btrfs':
-            out.append({'level': 'note', 'text': f'snapper on {fs} only works on thin LVM volumes. StorageForge can run it but cannot check that.'})
+            out.append({'level': 'note', 'text': f'snapper on {fs} only works on thin LVM volumes. The controller can run it but cannot check that.'})
         if job.get('readable') and job.get('timeline') and not job.get('timer_on'):
             out.append({'level': 'warn', 'text': 'TIMELINE_CREATE is on but snapper-timeline.timer is not enabled: no snapshots are being taken.'})
         if job.get('readable') and job.get('cleanup') and not job.get('cleanup_on'):

@@ -100,11 +100,11 @@ def login_problems(conn: Conn) -> dict:
     for x in vault_logins(conn):
         if x['groups']:
             now[f'key-account-root:{x["host"]}:{x["user"]}'] = (
-                'key-account-root', x['host'], f'StorageForge logs in to {x["host"]} as {x["user"]}, who is root in effect',
+                'key-account-root', x['host'], f'The controller logs in to {x["host"]} as {x["user"]}, who is root in effect',
                 f'{x["user"]} is in {", ".join(x["groups"])}. Scans need none of these: use an account outside them for the scan key', 'warn')
         if x['restricted'] is False:
             now[f'key-unrestricted:{x["host"]}:{x["user"]}'] = (
-                'key-unrestricted', x['host'], f'A StorageForge key in {x["user"]}@{x["host"]} has no restrictions',
+                'key-unrestricted', x['host'], f'A key of the controller in {x["user"]}@{x["host"]} has no restrictions',
                 'Its authorized_keys line has no restrict option, so it allows port and agent forwarding. Put restrict,pty (and from= with the '
                 "controller's address) in front of the key on that line, or install it again from Keys, which writes it that way", 'warn')
     return now

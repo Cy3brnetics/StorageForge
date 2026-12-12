@@ -149,7 +149,7 @@ def problems(conn: Conn) -> dict:
         title = apiguide.GUIDES.get(kind, {}).get('title', kind)
         if r.get('verdict') == 'over':
             privs = sorted({o['priv'] for o in r.get('over') or []})
-            out[f'security-api-token:{name}'] = ('security-api-token', host or name, f'The {title} token of {name} can do more than StorageForge needs',
+            out[f'security-api-token:{name}'] = ('security-api-token', host or name, f'The {title} token of {name} can do more than the controller needs',
                                                 f'It holds {", ".join(privs[:12])}{" and more" if len(privs) > 12 else ""}. Narrow it to {apiguide.GUIDES[kind]["role"]} '
                                                 'as the guide in Keys, Platform connections shows, or replace it. This leaves when a read-back finds it narrowed.',
                                                 'crit' if r.get('admin') else 'warn')

@@ -92,7 +92,7 @@ def describe(group, protocol) -> dict:
     if name is None and proto is None:
         return dict(UNKNOWN, text='not known (the proxy did not say)')
     what = {'post-quantum': f'{name} (post-quantum)', 'classical': f'{name} (classical: no post-quantum key exchange)'}.get(
-        kind, f'{name} (not a group StorageForge knows)' if name else 'an unnamed group')
+        kind, f'{name} (not a group the controller knows)' if name else 'an unnamed group')
     return {'group': name, 'protocol': proto, 'kind': kind, 'text': f'{proto or "TLS"}, {what}'}
 
 

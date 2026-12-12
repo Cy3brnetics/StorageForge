@@ -92,7 +92,7 @@ GUIDES = {
             'remotes': {'privs': ['Resource.Audit'], 'paths': ['/', '/resource'], 'what': 'the remotes it may see, and their nodes, guests, storage and datastores'},
         },
         'actions': {},
-        'no_actions': 'No action is offered: PDM has no built-in role narrower than Administrator that may manage or migrate guests, and StorageForge never recommends Administrator.',
+        'no_actions': 'No action is offered: PDM has no built-in role narrower than Administrator that may manage or migrate guests, and the controller never recommends Administrator.',
         'admin': ['Access.Modify', 'System.Modify', 'Sys.Console', 'Sys.PowerManagement', 'Realm.Allocate'],
         'never': ['root@pam or a token of root@pam (refused here)', 'the Administrator role, on any path', 'the Auditor role on / when only some remotes should be seen'],
         'reach': 'PDM holds its own token to every remote it manages, so a PDM token reaches as far as PDM does. Connecting each Proxmox VE and Backup Server directly, each with its own narrower token, is the tighter choice.',
@@ -146,14 +146,14 @@ def steps(kind: str, user: str = 'storageforge', token: str = 'storageforge', sc
         acl_user = [f'pveum acl modify {p} -user {uid} -role PVEAuditor' for p in paths]
         acl_token = [f'pveum acl modify {p} -token {_q(tid)} -role PVEAuditor' for p in paths]
         return [
-            {'where': 'a shell on any node of the cluster, as root', 'say': f'Make a user for StorageForge in the Proxmox VE realm. It gets no password, so it cannot sign in to the web interface; only its token is used.',
+            {'where': 'a shell on any node of the cluster, as root', 'say': f'Make a user for the controller in the Proxmox VE realm. It gets no password, so it cannot sign in to the web interface; only its token is used.',
              'run': [f'pveum user add {uid} -comment {_q("StorageForge: reads through the API")}']},
             {'where': 'the same shell', 'say': 'Give the user PVEAuditor (read only). A token with privilege separation can never have a permission its user does not have, so the user needs it too.',
              'run': acl_user},
             {'where': 'the same shell', 'say': f'Make the token with privilege separation on (-privsep 1) and an expiry date ({when}, a year from now). The secret is shown once: copy it for the next screen.',
              'run': [f'pveum user token add {uid} {token} -privsep 1 -expire {expire}']},
             {'where': 'the same shell', 'say': 'Give the token itself PVEAuditor on the same paths: a separated token starts with no permissions.', 'run': acl_token},
-            {'where': 'the same shell', 'say': 'Check what the token can do. Only .Audit privileges should be listed. StorageForge reads the same back after you enter the token.',
+            {'where': 'the same shell', 'say': 'Check what the token can do. Only .Audit privileges should be listed. The controller reads the same back after you enter the token.',
              'run': [f'pveum user token permissions {uid} {token}']},
         ]
     if kind == 'pbs':
@@ -161,9 +161,9 @@ def steps(kind: str, user: str = 'storageforge', token: str = 'storageforge', sc
         tid = f'{uid}!{token}'
         stores = _names(scope, 'datastores') or ['<datastore>']
         return [
-            {'where': 'a shell on the Backup Server, as root', 'say': 'Make a user for StorageForge in the Proxmox Backup authentication server realm, with no password.',
+            {'where': 'a shell on the Backup Server, as root', 'say': 'Make a user for the controller in the Proxmox Backup authentication server realm, with no password.',
              'run': [f'proxmox-backup-manager user create {uid} --comment {_q("StorageForge: reads through the API")}']},
-            {'where': 'the same shell', 'say': 'Give the user DatastoreAudit on each datastore StorageForge should see: it lists content but cannot read the data. An API token can never do more than its user.',
+            {'where': 'the same shell', 'say': 'Give the user DatastoreAudit on each datastore the controller should see: it lists content but cannot read the data. An API token can never do more than its user.',
              'run': [f'proxmox-backup-manager acl update /datastore/{s} DatastoreAudit --auth-id {uid}' for s in stores]},
             {'where': 'the same shell', 'say': f'Make the token, with an expiry date ({when}, a year from now). The value is shown once: copy it for the next screen.',
              'run': [f'proxmox-backup-manager user generate-token {uid} {token} --expire {expire}']},
@@ -176,11 +176,11 @@ def steps(kind: str, user: str = 'storageforge', token: str = 'storageforge', sc
     tid = f'{uid}!{token}'
     remotes = _names(scope, 'remotes') or ['<remote>']
     return [
-        {'where': 'a shell on the Datacenter Manager, as root (the client asks for the root@pam password)', 'say': 'Make a user for StorageForge in the Proxmox Datacenter Manager realm, with no password.',
+        {'where': 'a shell on the Datacenter Manager, as root (the client asks for the root@pam password)', 'say': 'Make a user for the controller in the Proxmox Datacenter Manager realm, with no password.',
          'run': [f'proxmox-datacenter-manager-client user create {uid} --comment {_q("StorageForge: reads through the API")}']},
         {'where': 'the Datacenter Manager web interface, Configuration, Access Control', 'say': f'Make an API token for {uid} named {token}, with an expiry date ({when}). The documentation gives no command for this; the web interface makes it. The secret is shown once: copy it for the next screen.',
          'run': []},
-        {'where': 'the shell again', 'say': 'Give the user the Auditor role on each remote StorageForge should see, not on /.',
+        {'where': 'the shell again', 'say': 'Give the user the Auditor role on each remote the controller should see, not on /.',
          'run': [f'proxmox-datacenter-manager-client acl update /resource/{r} Auditor --auth-id {uid}' for r in remotes]},
         {'where': 'the same shell', 'say': 'Give the token the same: a new token has no permissions, and never more than its user.',
          'run': [f'proxmox-datacenter-manager-client acl update /resource/{r} Auditor --auth-id {_q(tid)}' for r in remotes]},

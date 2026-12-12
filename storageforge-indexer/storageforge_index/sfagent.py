@@ -596,7 +596,7 @@ PLUGIN_NOTES = {
              'on the host and undo the masks over SSH\'s keys, and whoever takes over the agent while it runs has what root has. '
              'Switch it on only where that is worth it.',
     'scan': 'The read-only scans, carried in the plugin, for a host with no SSH scan access. Reads the host\'s root read-only, with '
-            'SSH\'s and StorageForge\'s secrets masked.',
+            'SSH\'s and the controller\'s secrets masked.',
     'sentinel': 'The sentinel\'s events through the agent. Reads the journal as the systemd-journal group.',
 }
 ROOT_IN_EFFECT = ('files', 'disks-nvme')

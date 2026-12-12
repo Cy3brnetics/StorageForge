@@ -573,7 +573,7 @@ def package_check(conn: Conn, h: dict, what: str) -> tuple[str, str]:
     if cmd in have:
         return 'ok', f'{what} is installed on {h["name"]}'
     if manager not in packages:
-        return 'crit', (f'{what} is not installed on {h["name"]}, and it has no package manager StorageForge knows '
+        return 'crit', (f'{what} is not installed on {h["name"]}, and it has no package manager the controller knows '
                         f'(apt, dnf, yum, zypper, pacman): install it by hand and rescan')
     epel = ' (from EPEL, which it enables if it has to)' if what == 'rsnapshot' and manager in ('dnf', 'yum') else ''
     return 'note', f'{what} is not installed on {h["name"]}: the deploy installs {packages[manager]} with {manager}{epel}'

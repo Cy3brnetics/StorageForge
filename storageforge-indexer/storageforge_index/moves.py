@@ -212,7 +212,7 @@ def _backup(step: dict, o: dict, i: int):
     same = host_slug(step['src']['host']) == host_slug(step['dst']['host'])
     if kind == 'local' and not same:
         raise ValueError(f'step {i}: a repository of this host is a folder on {step["src"]["host"]}: for a folder on '
-                         f'{step["dst"]["host"]}, make it a repository on another StorageForge host')
+                         f'{step["dst"]["host"]}, make it a repository on another managed host')
     if kind == 'host' and same:
         raise ValueError(f'step {i}: the repository host is the host backed up: make it a repository of this host')
     # the job's id and the host names its snapshots carry come at deploy, from the index (jobs.specs): stand-ins here
@@ -235,7 +235,7 @@ def _backup(step: dict, o: dict, i: int):
     if j['key_mode'] == 'run' and so['schedule'] not in SCHEDULES:
         from .scheduler import next_run, validate_cron
         if not validate_cron(so['schedule']):
-            raise ValueError(f'step {i}: a key released at each run is started by StorageForge, which reads hourly, daily, weekly, '
+            raise ValueError(f'step {i}: a key released at each run is started by the controller, which reads hourly, daily, weekly, '
                              'monthly or a five-field cron expression such as "30 2 * * *", not a systemd calendar time')
         try:
             next_run(so['schedule'])
@@ -524,7 +524,7 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = T
             if (said := pqpolicy.plan_item(conn, h0['name'], role)):
                 say(*said)
         if not same_host and not o.get('routes') and (sh['ssh_host'] or '').startswith('127.77.'):
-            say('crit', f'{sh["name"]} is a remote node, reachable only from StorageForge through its tunnel, so {dh["name"]} '
+            say('crit', f'{sh["name"]} is a remote node, reachable only from the controller through its tunnel, so {dh["name"]} '
                         'cannot pull from it: add a route, such as a mesh address')
         if o.get('routes') and same_host:
             say('note', 'source and destination are the same host: the routes are not used')
@@ -713,9 +713,9 @@ def check(conn: Conn, plan: dict, compare_limit: int = 300_000, others: bool = T
 
 
 TOOL_LABEL = {'restic': 'restic', 'borg': 'Borg', 'kopia': 'Kopia'}
-RUN_KEY_WARNING = ('Released at each run: the repository key never stays on {host}. StorageForge starts every backup of this job itself, so '
-                   'backups stop while StorageForge is down or its vault is locked, and start again when it is back. Keep a copy of the key '
-                   'somewhere else: without it nobody can read these backups, StorageForge included.')
+RUN_KEY_WARNING = ('Released at each run: the repository key never stays on {host}. The controller starts every backup of this job itself, so '
+                   'backups stop while the controller is down or its vault is locked, and start again when it is back. Keep a copy of the key '
+                   'somewhere else: without it nobody can read these backups, the controller included.')
 
 
 def backup_form() -> dict:
@@ -747,7 +747,7 @@ def _say_tool(conn: Conn, h: dict, tool: str, o: dict, say, holds: str = '') -> 
     label, fix = TOOL_LABEL[tool], {'toolbox': tool, 'host': h['name']}
     read, line = tool_version(conn, h['name'], tool)
     if not read:
-        say('warn', f'StorageForge has no reading of the programs on {h["name"]}{holds}, so it cannot tell whether {label} is installed: take an '
+        say('warn', f'The controller has no reading of the programs on {h["name"]}{holds}, so it cannot tell whether {label} is installed: take an '
                     f'infrastructure reading of {h["name"]}, or install {label} from the Toolbox', fix)
         return None
     if not line:
@@ -803,7 +803,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                 else 'mounts inside the source are included: ' + ', '.join(nested[:5]))
     if kind == 'backend':
         say('note', 'an object lock or bucket versioning on the backend protects the repository from a host that was taken over; '
-                    'StorageForge does not set it')
+                    'the controller does not set it')
         if o['backend'] == 'rclone':        # restic and Kopia start rclone on the runner for an rclone remote
             say(*package_check(conn, sh, 'rclone'))
     else:
@@ -820,7 +820,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                     say(*said)
                 from .jobs import pinned_key
                 if not pinned_key(rh):
-                    say('crit', f'StorageForge holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that host and no other')
+                    say('crit', f'the controller holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that host and no other')
                 if tool == 'borg':
                     line = _say_tool(conn, rh, 'borg', o, say, ', which holds the repository')
                     mine, theirs = (backuptools.parse_version('borg', x or '') for x in (runner_line, line))
@@ -832,7 +832,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                     if o['append_only'] and not backuptools.keeps_all(o):     # the retention job runs restic there
                         _say_tool(conn, rh, tool, o, say, ', which runs the retention')
                 if not o.get('routes') and (rh['ssh_host'] or '').startswith('127.77.'):
-                    say('crit', f'{rh["name"]} is a remote node, reachable only from StorageForge through its tunnel, so {sh["name"]} '
+                    say('crit', f'{rh["name"]} is a remote node, reachable only from the controller through its tunnel, so {sh["name"]} '
                                 'cannot reach it: add a route, such as a mesh address')
             dm = mount_of(rh, repo)
             planned = max((t for t in _planned_mounts(conn, rh['name']) if _under(repo, t)), key=len, default=None)
@@ -857,7 +857,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                     + (f'retention runs on {retain_host}, which holds the repository key too' if retain_host else 'and this step keeps every snapshot'))
     wanted = ([('the repository key', o['key_secret'])] if o['key_secret'] else []) + [(f'the credential {c["env"]}', c['secret']) for c in o['credentials']]
     if o.get('key_file'):
-        say('note', f'the repository key stays in {o["key_file"]}, {sh["name"]}\'s own password file: StorageForge never reads it, and the '
+        say('note', f'the repository key stays in {o["key_file"]}, {sh["name"]}\'s own password file: the controller never reads it, and the '
                     'deploy checks that it is there and that only root can read it')
     if o.get('takeover'):
         from . import backtakeover
@@ -899,7 +899,7 @@ def _check_backup(conn: Conn, hs: dict, plan: dict, s: dict, i: int) -> dict:
                         'hour across every secret, shared with every deploy, so a schedule this often uses that up sooner')
         say('note', 'scheduled runs act as the person who deploys this plan, recorded as schedule:<name>; when that person can no '
                     'longer deploy (account removed, disabled or without deploy.apply), the job stops with an alert rather than run as '
-                    'nobody. StorageForge reads the schedule in UTC')
+                    'nobody. The controller reads the schedule in UTC')
     if tool == 'borg':
         place = backup_place(s)
         if any(t is not s and t['method'] == 'backup' and t['options']['tool'] == 'borg' and backup_place(t) == place for t in plan['steps']):

@@ -657,7 +657,7 @@ class InternalKind(test_secretstore.Db):
     def test_the_refusal_names_each_place_a_key_is_made_and_the_device_path_makes_one(self):
         c = self.client()
         said = c.post('/api/keys/secrets', json={'name': 'gw-psk', 'kind': secretstore.WG_PSK, 'hosts': 'gw'}).get_json()['error']
-        for where in ('Toolbox, WireGuard, Add a peer', 'WinBox, New WireGuard Peer', 'StorageForge network pair'):
+        for where in ('Toolbox, WireGuard, Add a peer', 'WinBox, New WireGuard Peer', 'storage network pair'):
             self.assertIn(where, said)
         # and the WinBox path it points to does make one, for a scanned host as for a device
         self.conn.execute("INSERT INTO hosts (hostname) VALUES ('gw')")

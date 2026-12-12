@@ -278,7 +278,7 @@ def apply(db, conn, actor: str, new_vault_secret: bytes | None = None, only: set
                     f'Take it out by hand (its fingerprint is {k["fingerprint"]}), or bind it to those accounts and run this again'] if k['elsewhere'] else []
             if k['managed'] and not k['hosts']:
                 results.append({'key': k['key'], 'hosts': [], 'ok': None, 'managed': k['managed'],
-                                'steps': [f'StorageForge depends on it ({k["managed"]}): left alone, and not to be deleted. '
+                                'steps': [f'The controller depends on it ({k["managed"]}): left alone, and not to be deleted. '
                                           f'To replace it, see "{k["managed"]}" under what to do by hand'] + left})
                 continue
             if not k['hosts']:

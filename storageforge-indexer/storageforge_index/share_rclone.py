@@ -277,7 +277,7 @@ class RcloneServe(Driver):
         if s['crypt']:
             if not s['crypt_secret']:
                 say('crit', 'encryption needs a vault secret with its passwords: password = …, and password2 = … for the salt')
-            say('warn', 'without the crypt secret nobody can read the files again, StorageForge included: keep a copy offline, beside the vault backups')
+            say('warn', 'without the crypt secret nobody can read the files again, the controller included: keep a copy offline, beside the vault backups')
             say('note', 'clients get the files decrypted, and the cache folder holds them decrypted too')
         if not s['access_secret']:
             say('crit', 'name the vault secret with the login clients use' + (' (htpasswd lines)' if s['serve_as'] in ('webdav', 'http') else ' (user:password)'))

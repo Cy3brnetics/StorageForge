@@ -1188,7 +1188,7 @@ def clean_target(conn: Conn, host: str, raw) -> str:
     for raw_vip in vip_list(conn) + _controller_ips(conn, host):
         vip = ipaddress.ip_network(raw_vip, strict=False)
         if vip.version == net.version and vip.overlaps(net):
-            raise ValueError(f'{net} covers {vip}, which is on the exempt list or is how StorageForge reaches this host')
+            raise ValueError(f'{net} covers {vip}, which is on the exempt list or is how the controller reaches this host')
     return str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
 
 
@@ -1271,7 +1271,7 @@ def airgap(db, conn: Conn, body: dict, actor: str) -> dict:
     output += confirm.get('output') or ''
     if 'AIRGAP on' not in (confirm.get('output') or ''):
         return {'ok': False, 'mode': 'apply', 'host': host, 'airgap': False, 'status': confirm['status'], 'output': output,
-                'error': 'StorageForge could not reach the host through the airgap: it lifts itself within 10 minutes'}
+                'error': 'The controller could not reach the host through the airgap: it lifts itself within 10 minutes'}
     measured = measure(db, conn, host, actor)['ok']
     return {'ok': True, 'mode': 'apply', 'host': host, 'airgap': True, 'status': 'ok', 'output': output, 'measured': measured}
 
@@ -1505,7 +1505,7 @@ def run_tool(db, conn: Conn, body: dict, actor: str) -> dict:
 CHECKS = {
     'sysctl': 'Kernel hardening settings',
     'umask': 'Default umask for logins',
-    'auditd': 'auditd running, with StorageForge rules loaded',
+    'auditd': 'auditd running, with the controller\'s rules loaded',
     'mac': 'SELinux enforcing, or AppArmor on',
     'booleans': 'Storage SELinux booleans are tight',
     'aide': 'AIDE baseline exists, and its last check found no changes',
@@ -1560,7 +1560,7 @@ def _check(conn: Conn, host: str, m: dict, check: str, std: dict) -> tuple[str, 
         a = m.get('auditd') or {}
         if a.get('active') is None:
             return 'fail', 'auditd is not installed'
-        return ('pass', f'{a.get("storageforge_rules")} rules') if a['active'] and a.get('storageforge_rules') else ('fail', 'not running' if not a['active'] else 'no StorageForge rules loaded')
+        return ('pass', f'{a.get("storageforge_rules")} rules') if a['active'] and a.get('storageforge_rules') else ('fail', 'not running' if not a['active'] else 'none of the controller\'s rules loaded')
     if check == 'mac':
         if m.get('selinux'):
             return ('pass', 'SELinux enforcing') if m['selinux'] == 'Enforcing' else ('fail', f'SELinux is {m["selinux"]}')
@@ -1659,7 +1659,7 @@ def ssh_pq_kex(conn: Conn, host: str) -> tuple[str, str]:
 def compliance_standards(conn: Conn | None = None) -> dict:
     out = {'standards': [{'id': k, 'name': v['name'], 'target_lynis': v['target_lynis'], 'min_worm_days': v['min_worm_days'],
                           'checks': [{'id': c, 'label': CHECKS[c], 'control': ref} for c, ref in v['controls'].items()]} for k, v in STANDARDS.items()],
-           'note': 'Readings mapped to controls they help with. Not an audit, a certification or an attestation. The Lynis and retention targets are StorageForge\'s suggestions: no standard sets those numbers, and a custom profile can change them.'}
+           'note': 'Readings mapped to controls they help with. Not an audit, a certification or an attestation. The Lynis and retention targets are suggestions of this server: no standard sets those numbers, and a custom profile can change them.'}
     if conn is not None:
         sp = _secplus()
         out['presets'] = [{'id': f'preset:{k}', 'name': v['label'], 'base': v['base'], 'overrides': v['overrides']} for k, v in sp.PROFILE_PRESETS.items()]

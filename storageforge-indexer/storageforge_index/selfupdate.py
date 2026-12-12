@@ -121,7 +121,7 @@ def problems() -> dict:
     installation that cannot see releases looks exactly like one that is up to date."""
     s = status()
     if s['update_available']:
-        return {'update-available': ('update-available', 'storageforge', f'StorageForge {s["latest"]} is released',
+        return {'update-available': ('update-available', 'storageforge', f'Version {s["latest"]} is released',
                                      f'This is {s["version"]}. Read the changelog for what it fixes; docs/operations.md "Updates" has how it is installed', 'warn')}
     with _lock:
         failing_since = _state.get('failed_at') if _state['error'] else None

@@ -433,7 +433,7 @@ class WhatIf(Base):
         step = {'type': 'fw-rule', 'params': {'action': 'deny', 'proto': 'tcp', 'port': '22'}}
         got = self.run_it(step)
         self.assertTrue(got['blocked'], got['conflicts'])
-        self.assertIn('how StorageForge reaches it', got['conflicts'][0]['text'])
+        self.assertIn('how the controller reaches it', got['conflicts'][0]['text'])
         got = self.run_it({'type': 'fw-rule', 'params': {'action': 'deny', 'proto': 'tcp', 'port': '22', 'rollback': '10'}})
         self.assertFalse(got['blocked'])
         self.assertEqual(got['conflicts'][0]['level'], 'warn')
@@ -447,7 +447,7 @@ class WhatIf(Base):
         self.facts(ufw_fw())
         got = self.run_it({'type': 'net-bridge', 'params': {'name': 'br1', 'ports': 'eth0'}})
         self.assertTrue(got['blocked'], got['conflicts'])
-        self.assertIn('how StorageForge reaches', got['conflicts'][0]['text'])
+        self.assertIn('how the controller reaches', got['conflicts'][0]['text'])
         got = self.run_it({'type': 'net-bridge', 'params': {'name': 'br1', 'ports': 'eth0', 'rollback': '5'}})
         self.assertFalse(got['blocked'], got['conflicts'])
         self.assertFalse(self.run_it({'type': 'net-bridge', 'params': {'name': 'br1', 'ports': 'eth9'}})['blocked'])

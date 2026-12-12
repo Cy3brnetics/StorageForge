@@ -220,7 +220,7 @@ class WireGuard(Adapter):
         port = iface.get('listen_port') or 51820
         endpoint = f'{host}:{port}' if host else f'<host>:{port}'
         lines = [
-            '# Peer configuration template (fill PrivateKey on the peer device; never stored on StorageForge)',
+            '# Peer configuration template (fill PrivateKey on the peer device; never stored on the controller)',
             '[Interface]',
             f'Address = {addr}',
             'PrivateKey = <replace-on-peer-device>',

@@ -45,7 +45,7 @@ SPELLING_MAX = 300    # the longest spelling an earlier build could have stored:
 REMEDY = ('Upgrade OpenSSH on it (9.0+ offers sntrup761x25519, 9.9+ mlkem768x25519), or grant an exception for it (by its address, '
           'for a host not scanned yet). On RHEL 9 the ssh-pq-kex step can enable sntrup761: grant a temporary exception first so the '
           'step can reach it, and remove it once the step has run.')
-CONTROLLER_REMEDY = 'needs OpenSSH 9.0 or later (the StorageForge image has 10.6p1)'
+CONTROLLER_REMEDY = 'needs OpenSSH 9.0 or later (the container image has 10.6p1)'
 
 # the probe: RFC 4253 lets a server send lines before its identification, each at most 255 bytes with the CR LF
 PROBE_TIMEOUT = 5.0
@@ -140,7 +140,7 @@ def start_warning(conn) -> str | None:
         return (f'this controller could not run `ssh -Q kex` ({why}): under the strict SSH key exchange policy no SSH connection is made '
                 'until it can, and it is asked again in a few seconds')
     return ("this controller's OpenSSH offers no post-quantum key exchange, so the strict SSH key exchange policy refuses every SSH "
-            f'connection, to every host: StorageForge {CONTROLLER_REMEDY}; 8.5 at the least, for sntrup761x25519. See docs/install.md')
+            f'connection, to every host: the controller {CONTROLLER_REMEDY}; 8.5 at the least, for sntrup761x25519. See docs/install.md')
 
 
 def _no_local(have) -> None:
@@ -168,7 +168,7 @@ def kex_list(mode: str, local=None, extra: tuple = ()) -> list[str]:
         return pq
     out = pq + [k for k in (*CLASSICAL_KEX, *extra) if k in have and k not in pq]
     if not out:
-        raise NoPQKex("this controller's OpenSSH offers none of the key exchange algorithms StorageForge allows")
+        raise NoPQKex("this controller's OpenSSH offers none of the key exchange algorithms the controller allows")
     return out
 
 
@@ -304,7 +304,7 @@ def known_subject(conn, subject_type: str, subject: str) -> str:
     else:
         name = conn.scalar('SELECT name FROM network_devices WHERE name = :n', {'n': s})
     if not name:
-        hint = (': a host StorageForge has not scanned yet takes an exception for its address (type address) until its first scan'
+        hint = (': a host the controller has not scanned yet takes an exception for its address (type address) until its first scan'
                 if subject_type == 'host' else '')
         raise ValueError(f'{s[:80]!r} is not a known {subject_type}{hint}')
     return name
@@ -332,7 +332,7 @@ def grant(conn, subject_type: str, subject: str, reason, actor: str, days=None, 
         mine = [x for x in subjects_of(conn, name) if x[0] != 'address']
         if any(t in hide for t, _ in mine):
             kinds = sorted({t for t, _ in mine})
-            raise ValueError(f'{name[:80]} is where {" and ".join("a " + t for t in kinds)} StorageForge knows is reached: an account '
+            raise ValueError(f'{name[:80]} is where {" and ".join("a " + t for t in kinds)} the controller knows is reached: an account '
                              f'with {" and ".join(k + "s.view" for k in kinds)} can grant the exception to it by name')
         if mine:
             raise ValueError(f'{name[:80]} is where {", ".join(_label(t, n) for t, n in mine)} is reached: grant the exception to '
@@ -462,7 +462,7 @@ def beside_note(address: str, labels, unseen: bool = False) -> str | None:
     hosts = [x.split(' ', 1)[1] for x in labels or [] if x.startswith('host ')]
     text = (f'{" and ".join(who)} {"is" if one else "are"} reached at {address} too: at {"its" if one else "their"} port, and in scripts '
             f'that run on hosts (which cannot see a port), {"its own exception decides" if one else "their own exceptions decide"}, or the '
-            'policy where there is none. This exception decides StorageForge\'s own ssh to every other port, such as a new host\'s key '
+            'policy where there is none. This exception decides the controller\'s own ssh to every other port, such as a new host\'s key '
             'install and first scan.')
     if hosts:
         text += (f' At the next scan of {" or ".join("host " + h for h in hosts)} it becomes that host\'s exception (or is dropped, if '

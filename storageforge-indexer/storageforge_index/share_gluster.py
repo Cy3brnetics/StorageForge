@@ -231,14 +231,14 @@ class Gluster(Driver):
         for h in [srv, *found]:
             m = mount_of(h, e['path'])
             if m and m['target'] == '/':
-                say('warn', f'{e["path"]} is on the system disk of {h["name"]}: Gluster refuses a brick there unless forced, and StorageForge '
+                say('warn', f'{e["path"]} is on the system disk of {h["name"]}: Gluster refuses a brick there unless forced, and the controller '
                             f'only forces it when that is the one complaint. A data disk is safer')
         bricks = 1 + len(found) + sum(1 for p in self.peers(e) if not find_host(hs, p))
         if rep != 'none' and int(rep) != bricks:
             say('crit', f'replica {rep} needs {rep} bricks and this has {bricks} ({srv["name"]} and {bricks - 1} peer(s)): change the peers or the replica')
         elif rep == '2':
             say('warn', 'two copies can disagree about a file when the hosts lose sight of each other (split-brain), and Gluster cannot tell which '
-                        'is right. Replica 3 is safe; so is replica 2 with an arbiter, which StorageForge does not set up')
+                        'is right. Replica 3 is safe; so is replica 2 with an arbiter, which the controller does not set up')
         elif rep == 'none' and bricks > 1:
             say('warn', f'no replication across {bricks} bricks: files are spread over the hosts, and losing one loses the files on it')
         elif rep == 'none':
@@ -266,7 +266,7 @@ class Gluster(Driver):
 netshares.register(Gluster(
     key='GLUSTER', label='GlusterFS',
     help='A replicated or spread volume over bricks on this server and its peers, mounted by clients with the GlusterFS client; '
-         'StorageForge makes the volume but never deletes or reshapes one.',
+         'the controller makes the volume but never deletes or reshapes one.',
     clients_label='Clients that may mount it', clients_help='Addresses, subnets or wildcards (10.0.0.0/24, 10.0.0.*), space separated. The bricks are let in too.',
     fields=[Field('peers', 'hosts', 'Peers', 'Other scanned hosts that hold a brick at this same path, space separated.', placeholder='nas2 nas3'),
             Field('replica', 'choice', 'Replicas', 'none spreads files over the bricks. 2 or 3 keeps that many copies and needs exactly that many bricks '

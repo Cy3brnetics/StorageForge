@@ -423,7 +423,7 @@ def _check(conn, c, h, p, say):
         nets = {x['name']: x for x in r.get('libvirt_networks') or []}
         net = p['network'] or DEFAULTS['network']
         if net == ISOLATED:
-            say('note', 'on the isolated network: only the libvirt host reaches it. To scan it, StorageForge must run on that host')
+            say('note', 'on the isolated network: only the libvirt host reaches it. To scan it, the controller must run on that host')
         elif net not in nets:
             say('crit', f'there is no libvirt network {net} on {h["name"]}')
         elif nets[net].get('mode') == 'isolated':
@@ -439,7 +439,7 @@ def _check(conn, c, h, p, say):
     else:
         name = conn.scalar('SELECT name FROM ssh_keys WHERE public_key = :k OR public_key LIKE :p', {'k': p['ssh_key'], 'p': ' '.join(p['ssh_key'].split()[:2]) + '%'})
         say('ok' if name else 'note', f'the key is vault key {name}: bind it to {p["user"] or DEFAULTS["user"]}@<address> to scan the VM' if name
-            else 'the key is not in the vault: StorageForge can scan the VM only once you add one of its keys')
+            else 'the key is not in the vault: the controller can scan the VM only once you add one of its keys')
     if (p['sudo'] or DEFAULTS['sudo']) == 'nopasswd':
         say('note', 'the login account gets sudo without a password, as cloud images give it: its SSH key is root on the VM')
     if int(p['ram_mb'] or DEFAULTS['ram_mb']) < 1024:

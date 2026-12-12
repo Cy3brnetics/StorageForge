@@ -187,7 +187,7 @@ class RestoreTestOfAJob(bj.Base):
         self.conn.execute("""INSERT INTO jobs (job_id, name, method, runner_host, source_host, spec_json, paused, deployed_at)
                              VALUES ('x-bk-1', 'borgmatic main', 'backup', 'nas01', 'nas01', :s, 0, 1)""",
                           {'s': json.dumps({'imported': True, 'tool': 'borg'})})
-        self.assertIn('StorageForge did not deploy', self.says(rt(job='x-bk-1', tool='borg'))['crit'])
+        self.assertIn('the controller did not deploy', self.says(rt(job='x-bk-1', tool='borg'))['crit'])
 
     def test_kopia_restore_tests_name_a_folder_repository_or_a_job(self):
         self.assertEqual(self.says(rt(tool='kopia', repo='/srv/backup/kopia', secret='restic-photos'))['crit'], '')

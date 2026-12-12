@@ -90,7 +90,7 @@ def register(web, ctx):
         g = mapexport.redact(map_graph()) if redacted else map_graph()
         mime, ext, render = mapexport.FORMATS[fmt]
         core.audit(conn(), actor(), 'map.export', 'ok', request.args.get('host') or None, {'format': fmt, 'redacted': redacted})
-        return Response(render(g), mimetype=mime, headers={'Content-Disposition': f'attachment; filename="storageforge-map.{ext}"'})
+        return Response(render(g), mimetype=mime, headers={'Content-Disposition': f'attachment; filename="network-map.{ext}"'})
 
     @web.get('/api/map/formats')
     @login_required
