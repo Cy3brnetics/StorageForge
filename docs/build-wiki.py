@@ -17,7 +17,7 @@ DOCS = ROOT / 'docs'
 DEFAULT_REMOTE = 'ssh://git@10.42.0.3:2222/Gabe/StorageForge.wiki.git'
 DEFAULT_REPO = 'http://10.42.0.3:3000/Gabe/StorageForge'
 TOKEN = re.compile(r'(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)|(?P<before>!?\[[^\]]*\]\()(?P<url>[^)\s]+)(?P<after>\))')
-PREFIX = {'features': 'Feature'}
+PREFIX = {'features': 'Feature', 'de': 'de', 'fr': 'fr', 'es': 'es', 'it': 'it'}
 
 
 def file_url(repo_url, kind, rel):

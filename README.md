@@ -1,3 +1,4 @@
+**English** | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md)
 # StorageForge
 
 **The self-hosted control plane for homelabs and small businesses.** See, plan and change your Linux servers from one place: their storage, network, backups and workloads, from a controller that runs on your own hardware.
