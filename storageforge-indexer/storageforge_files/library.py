@@ -112,12 +112,15 @@ class Library:
         rules, vis = self._visible(conn, user, host, path)
         listing, state, why = self._index_listing(user, host, path)
         entries, hidden = self._filter(rules, user, host, path, self._index_rows(listing), vis)
-        return {'host': host, **paths.wire(path), 'access': vis, 'crumbs': crumbs(path),
-                'index': {'state': state, 'why': why, 'scanned_at': (listing or {}).get('scanned_at'),
-                          'more': (listing or {}).get('more') or 0, 'exists': (listing or {}).get('exists')},
-                'entries': entries, 'hidden': hidden, 'reachable': store.host(conn, host) is not None}
+        return way_only(vis, {'host': host, **paths.wire(path), 'access': vis, 'crumbs': crumbs(path),
+                              'index': {'state': state, 'why': why, 'scanned_at': (listing or {}).get('scanned_at'),
+                                        'more': (listing or {}).get('more') or 0, 'exists': (listing or {}).get('exists')},
+                              'entries': entries, 'hidden': hidden, 'reachable': store.host(conn, host) is not None})
 
     def verify(self, conn, user: dict, host: str, path: bytes, gen: int | None = None, fresh: bool = False) -> dict:
+        return way_only(self._visible(conn, user, host, path)[1], self._verify(conn, user, host, path, gen, fresh))
+
+    def _verify(self, conn, user, host, path, gen, fresh):
         rules, vis = self._visible(conn, user, host, path)
         listing, istate, iwhy = self._index_listing(user, host, path)
         result = {'host': host, **paths.wire(path), 'access': vis, 'gen': gen,
@@ -178,6 +181,11 @@ class Library:
         hosts = [h for h in may if not asked or h.lower() in {a.lower() for a in asked}]
         if not hosts:
             return {'results': [], 'hidden': 0, 'index': 'ok'}
+        narrowed = narrow_under(q.get('under'), rules_mod.read_prefixes(rules, user, hosts))
+        if narrowed is False:
+            return {'results': [], 'hidden': 0, 'index': 'ok'}
+        if narrowed:
+            q['under'] = narrowed
         idx = self._index_for(user)
         if idx is None:
             raise Refused(503, 'search is StorageForge\'s, and SF Files has no index client', index='unavailable')
@@ -208,6 +216,37 @@ class Library:
             raise Refused(403, 'no rule lets you read this')
         if store.host(conn, host) is None:
             raise Refused(404, f'{host} is not in SF Files\' inventory, so its files cannot be opened (storageforge-files host add)')
+
+
+def way_only(vis: str, answer: dict) -> dict:
+    """A folder the person may only pass through says what leads down and nothing else: no count of what is hidden, no totals."""
+    if vis != 'way':
+        return answer
+    out = {k: v for k, v in answer.items() if k not in ('hidden', 'counts', 'cap')}
+    if isinstance(out.get('index'), dict):
+        out['index'] = {k: v for k, v in out['index'].items() if k != 'more'}
+    return out
+
+
+def narrow_under(under, prefixes: set[bytes]):
+    """The `under` a search asks the index with: the one place the person may read, when there is one and the asked `under` is
+    above it; the asked one when it is inside it; False when they do not meet. None (leave it) when there are several places."""
+    if len(prefixes) != 1:
+        return None
+    (only,) = prefixes
+    if only == b'/':
+        return None
+    asked = None
+    if under:
+        try:
+            asked = paths.check(paths.of_index(under))
+        except paths.PathError:
+            raise Refused(400, 'under is an absolute path') from None
+    if asked is None or paths.under(only, asked):
+        return paths.to_index(only)
+    if paths.under(asked, only):
+        return paths.to_index(asked)
+    return False
 
 
 def crumbs(path: bytes) -> list[dict]:
