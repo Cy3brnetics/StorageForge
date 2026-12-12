@@ -23,7 +23,6 @@ import time
 
 from .db import Conn, epoch
 
-SETTING = 'files_index.tokens'
 PREFIX = 'sffi_'
 MAX_TOKENS = 50
 MAX_DAYS = 3650
@@ -32,14 +31,13 @@ HOST_PATTERN = re.compile(r'[A-Za-z0-9*?._\[\]-]{1,253}')
 LIMIT = 10_000
 
 
-def _tokens(conn: Conn) -> list[dict]:
-    from .alerts import get_setting
-    return list(get_setting(conn, SETTING) or [])
+COLUMNS = 'id, name, sha256, hosts_json, paths_json, write_back, created_at, created_by, expires_at, revoked_at, used_at'
 
 
-def _save(conn: Conn, rows: list[dict], actor: str) -> None:
-    from .alerts import set_setting
-    set_setting(conn, SETTING, rows, actor)
+def _row(r) -> dict:
+    import json
+    return {'id': r[0], 'name': r[1], 'sha256': r[2], 'hosts': json.loads(r[3]), 'paths': json.loads(r[4]), 'write_back': bool(r[5]),
+            'created_at': r[6], 'created_by': r[7], 'expires_at': r[8], 'revoked': r[9], 'used_at': r[10]}
 
 
 def _clean_path(p) -> str:
@@ -49,6 +47,7 @@ def _clean_path(p) -> str:
 
 
 def issue(conn: Conn, name, hosts, paths, days, actor: str, write_back: bool = False) -> tuple[str, dict]:
+    import json
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise ValueError('a token has a name: letters, digits, spaces, dots, dashes')
     hosts = [hosts] if isinstance(hosts, str) else hosts
@@ -61,17 +60,19 @@ def issue(conn: Conn, name, hosts, paths, days, actor: str, write_back: bool = F
     days = 365 if days in (None, '') else days
     if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= MAX_DAYS:
         raise ValueError(f'days: 1 to {MAX_DAYS}')
-    rows = [r for r in _tokens(conn) if not r.get('revoked')]
-    if len(rows) >= MAX_TOKENS:
+    now = int(time.time())
+    live = conn.all('SELECT name FROM files_index_tokens WHERE revoked_at IS NULL AND expires_at > :n', {'n': now})
+    if len(live) >= MAX_TOKENS:
         raise ValueError(f'at most {MAX_TOKENS} live tokens')
-    if any(r['name'] == name for r in rows):
+    if any(n == name for (n,) in live):
         raise ValueError('a live token has that name: revoke it first')
     token = PREFIX + secrets.token_urlsafe(32)
-    now = int(time.time())
     row = {'id': secrets.token_hex(8), 'name': name, 'sha256': hashlib.sha256(token.encode()).hexdigest(), 'hosts': hosts, 'paths': paths,
            'created_at': now, 'created_by': actor, 'expires_at': now + days * 86400, 'revoked': None, 'used_at': None,
            'write_back': write_back is True}
-    _save(conn, _tokens(conn) + [row], actor)
+    conn.execute(f"""INSERT INTO files_index_tokens ({COLUMNS}) VALUES (:id, :name, :sha, :hosts, :paths, :wb, :at, :by, :until, NULL, NULL)""",
+                 {'id': row['id'], 'name': name, 'sha': row['sha256'], 'hosts': json.dumps(hosts), 'paths': json.dumps(paths),
+                  'wb': int(row['write_back']), 'at': now, 'by': actor, 'until': row['expires_at']})
     return token, public(row)
 
 
@@ -80,42 +81,39 @@ def public(row: dict) -> dict:
 
 
 def listing_tokens(conn: Conn) -> list[dict]:
-    return [public(r) for r in _tokens(conn)]
+    return [public(_row(r)) for r in conn.all(f'SELECT {COLUMNS} FROM files_index_tokens ORDER BY created_at, id')]
 
 
 def revoke(conn: Conn, token_id: str, actor: str) -> dict | None:
-    rows = _tokens(conn)
-    for r in rows:
-        if r['id'] == token_id and not r.get('revoked'):
-            r['revoked'] = int(time.time())
-            _save(conn, rows, actor)
-            return public(r)
-    return None
+    if not isinstance(token_id, str) or not re.fullmatch(r'[0-9a-f]{16}', token_id):
+        return None
+    changed = conn.execute('UPDATE files_index_tokens SET revoked_at = :t WHERE id = :i AND revoked_at IS NULL',
+                           {'t': int(time.time()), 'i': token_id})
+    if not getattr(changed, 'rowcount', 1):
+        return None
+    rows = conn.all(f'SELECT {COLUMNS} FROM files_index_tokens WHERE id = :i', {'i': token_id})
+    return public(_row(rows[0])) if rows and rows[0][9] else None
 
 
 def check(conn: Conn, token: str) -> dict | None:
     if not isinstance(token, str) or not token.startswith(PREFIX) or len(token) > 200:
         return None
     digest = hashlib.sha256(token.encode()).hexdigest()
-    now = int(time.time())
-    for r in _tokens(conn):
-        if hmac.compare_digest(r['sha256'], digest):
-            if r.get('revoked') or r['expires_at'] <= now:
-                return None
-            return r
-    return None
+    rows = conn.all(f'SELECT {COLUMNS} FROM files_index_tokens WHERE sha256 = :s', {'s': digest})
+    if not rows or not hmac.compare_digest(rows[0][2], digest):
+        return None
+    r = _row(rows[0])
+    if r['revoked'] or r['expires_at'] <= int(time.time()):
+        return None
+    return r
 
 
 def touch(conn: Conn, row: dict) -> None:
-    """When a token was last used, at most once a minute."""
+    """When a token was last used, at most once a minute. One row's used_at only: it never touches revoked_at."""
     now = int(time.time())
     if now - (row.get('used_at') or 0) < 60:
         return
-    rows = _tokens(conn)
-    for r in rows:
-        if r['id'] == row['id']:
-            r['used_at'] = now
-    _save(conn, rows, f'files-index:{row["name"]}')
+    conn.execute('UPDATE files_index_tokens SET used_at = :t WHERE id = :i', {'t': now, 'i': row['id']})
 
 
 # ── the scope ───────────────────────────────────────────────────────
