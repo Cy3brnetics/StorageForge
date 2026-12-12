@@ -307,6 +307,36 @@ sfnet_del() { # stamp: take the table away, keeping it for sfnet-back
 sfnet_same() { [[ -r $DIR/sfnet.nft ]] && cmp -s "$1" "$DIR/sfnet.nft" && nft list table inet "$SFNET" >/dev/null 2>&1; }
 sfnet_has() { [[ -r $DIR/sfnet.nft ]] || nft list table inet "$SFNET" >/dev/null 2>&1; }
 
+# ── SF Edge: the forwards to an exit on a Proxmox VE host with one public address (steps_edgeexit.py) ──
+# The same shape as sfnet: one table (ip storageforge_edge_dnat) written whole by the controller, the one it replaces kept under the
+# plan's stamp for edgednat-back, which the rollback timer runs. The table never forwards 22 or 8006: refused here too.
+EDGEDNAT=storageforge_edge_dnat
+edgednat_load() { # file [check]
+  local c=(-f -); [[ ${2:-} == check ]] && c=(-c -f -)
+  { echo "table ip $EDGEDNAT {}"; echo "delete table ip $EDGEDNAT"; cat "$1"; } | nft "${c[@]}"
+}
+edgednat_set() { # file stamp
+  [[ -r $1 ]] || { echo "no such file: $1" >&2; return 1; }
+  if grep -Eq 'dport (22|8006)([^0-9]|$)|:(22|8006)([^0-9]|$)' "$1"; then echo "port 22 and 8006 are never forwarded to an exit" >&2; return 1; fi
+  mkdir -p "$DIR"
+  edgednat_load "$1" check || { echo "nft refused the forwards: nothing changed" >&2; return 1; }
+  if [[ -r $DIR/edgednat.nft ]]; then cp -f "$DIR/edgednat.nft" "$DIR/edgednat.nft.before-$2"; else : >"$DIR/edgednat.nft.before-$2"; fi
+  cp -f "$1" "$DIR/edgednat.nft.new" && mv -f "$DIR/edgednat.nft.new" "$DIR/edgednat.nft"
+  edgednat_load "$DIR/edgednat.nft"
+}
+edgednat_back() { # stamp
+  local f=$DIR/edgednat.nft.before-$1
+  [[ -e $f ]] || { echo "nothing kept under $1" >&2; return 1; }
+  if [[ -s $f ]]; then mv -f "$f" "$DIR/edgednat.nft"; edgednat_load "$DIR/edgednat.nft"
+  else rm -f "$f" "$DIR/edgednat.nft"; nft delete table ip "$EDGEDNAT" 2>/dev/null || true; fi
+}
+edgednat_del() { # stamp
+  [[ -r $DIR/edgednat.nft ]] && mv -f "$DIR/edgednat.nft" "$DIR/edgednat.nft.before-$1"
+  nft delete table ip "$EDGEDNAT" 2>/dev/null || true
+}
+edgednat_same() { [[ -r $DIR/edgednat.nft ]] && cmp -s "$1" "$DIR/edgednat.nft" && nft list table ip "$EDGEDNAT" >/dev/null 2>&1; }
+edgednat_has() { [[ -r $DIR/edgednat.nft ]] || nft list table ip "$EDGEDNAT" >/dev/null 2>&1; }
+
 # ── the rollback timer ──────────────────────────────────────────────
 arm() { # minutes: undoes what is in the journal, unless `confirm` stops it first
   # a timer a failed run left behind still counts: the marker lets the plan confirm it once this run succeeds
@@ -335,7 +365,9 @@ case $cmd in
     # NAT rules, address lists and drops by address list (steps_network.py) come back from their own files too
     if [[ -x /usr/local/sbin/storageforge-netrules ]]; then /usr/local/sbin/storageforge-netrules load; fi
     # and the default deny of the StorageForge network, which the interface comes up into
-    if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi ;;
+    if [[ -r $DIR/sfnet.nft ]]; then sfnet_load "$DIR/sfnet.nft"; fi
+    # and the forwards to an edge exit
+    if [[ -r $DIR/edgednat.nft ]]; then edgednat_load "$DIR/edgednat.nft"; fi ;;
   fence-has) [[ -r $DIR/fences/$1 ]] && [[ $(cat "$DIR/fences/$1") == "$1 $2 $3 $4" ]] && nft list table inet "$SHARES" >/dev/null 2>&1 ;;
   fence-set) mkdir -p "$DIR/fences"; printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >"$DIR/fences/$1"; write_fences ;;
   fence-del) rm -f "$DIR/fences/$1"; drop_fences_if_empty || write_fences ;;
@@ -345,11 +377,17 @@ case $cmd in
   sfnet-set) sfnet_set "$@" ;;
   sfnet-back) sfnet_back "$@" ;;
   sfnet-del) sfnet_del "$@" ;;
+  edgednat-has) edgednat_has ;;
+  edgednat-same) edgednat_same "$@" ;;
+  edgednat-check) edgednat_load "$1" check ;;
+  edgednat-set) edgednat_set "$@" ;;
+  edgednat-back) edgednat_back "$@" ;;
+  edgednat-del) edgednat_del "$@" ;;
   arm) arm "$@" ;;
   note) note "$@" ;;
   confirm) confirm ;;
   revert) revert ;;
-  *) echo "usage: storageforge-fwrules backend|has|ensure|remove|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|arm|note|confirm|revert" >&2; exit 2 ;;
+  *) echo "usage: storageforge-fwrules backend|has|ensure|remove|fence-has|fence-set|fence-del|sfnet-has|sfnet-same|sfnet-check|sfnet-set|sfnet-back|sfnet-del|edgednat-has|edgednat-same|edgednat-check|edgednat-set|edgednat-back|edgednat-del|arm|note|confirm|revert" >&2; exit 2 ;;
 esac
 """
 
