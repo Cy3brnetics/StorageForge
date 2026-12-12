@@ -1,4 +1,4 @@
-# SF Edge: publish local services through an exit node, behind a WAF
+# SF Edge (alias SFProxy): publish local services through an exit node, behind a WAF
 
 Date: 2026-12-12. A new feature, asked for by the owner on 2026-12-12, developed on the `proxy` branch (and `mcp-proxy` with the MCP
 server) until the owner merges it into `main`. Not yet placed in a version (open question 1). Line numbers and
@@ -61,8 +61,11 @@ What Pangolin is made of, and what SF Edge puts in each place:
 12. **Two ways to install, one preferred** (later the same day): "SFProxy can install and run without SF, but SF can install and
    manage it, and is the preferred method". This refines answer 10. Installed and managed from StorageForge is the recommended path,
    and the docs lead with it. SF Edge can also be installed and run with no StorageForge at all (section *Installing it without
-   StorageForge*), and a StorageForge controller can take over such an install later. (The owner called it *SFProxy* here: the name
-   is open question 2.)
+   StorageForge*), and a StorageForge controller can take over such an install later.
+
+13. **Name** (later the same day): "SFProxy will just be an alias for the edge system, since both fit". The feature is **SF Edge**, and
+   **SFProxy** is an accepted second name for it, in docs, the UI's search and the CLI (`storageforge-index proxy …` is an alias of
+   `storageforge-index edge …`). Internal names stay as they are: network `sfedge`, steps `edge-*`, image `storageforge-edge`.
 
 ## Goals
 
@@ -308,7 +311,7 @@ step and shows in the Toolbox like everything else:
 | Authelia | container, existing entry | existing: `authelia` |
 
 v1 supports exits on Debian 12 and 13 and Ubuntu 24.04 and later. Fedora, RHEL and Arch have no packaged nginx ModSecurity connector,
-so they are not candidates, with that as the reason (open question 3). PQ TLS needs OpenSSL 3.5, which Debian 13 has; an exit on Debian
+so they are not candidates, with that as the reason (open question 2). PQ TLS needs OpenSSL 3.5, which Debian 13 has; an exit on Debian
 12 or Ubuntu 24.04 serves classical TLS only, and the crypto inventory lists it as an exception per exit.
 
 The new edge steps on the exit. The exit's node applies them from a signed bundle (section *The edge controller*), not the main
@@ -437,7 +440,7 @@ StorageForge network (`sfnet`, the storage and management network), and SF Edge 
   blocked it or would have. Neither `Authorization`, `Cookie` nor the query string is logged; the query string is kept only when a rule
   matched it, in the audit log.
 - ModSecurity audit log, JSON, `RelevantOnly`, parts `A H Z`: who, when, which rules matched, and the matched fragment. No request or
-  response bodies by default (open question 4). ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
+  response bodies by default (open question 3). ModSecurity v3 cannot mask headers, which is why part `B` (request headers) is left out.
 - CrowdSec reads both logs and bans through the nftables bouncer. Its bans are reconciled with the host quarantine by the existing
   feed (`tbfeeds.py`), so a never-quarantine address is not dropped.
 
@@ -458,7 +461,7 @@ the resource's domain, the country and the network (ASN) it comes from:
 - The databases are **DB-IP Lite** (country and ASN, CC BY 4.0, monthly, no account) by default, fetched by a systemd timer on the
   exit over HTTPS into `/var/lib/storageforge-edge/geoip/` and swapped in only when the new file opens (`mmdblookup` from the packaged
   `mmdb-bin`). Where the owner has a MaxMind licence key in the vault, the packaged `geoipupdate` and GeoLite2 can be used instead
-  (open question 6). The page credits DB-IP, as its licence asks.
+  (open question 5). The page credits DB-IP, as its licence asks.
 - On the controller, the access-log lines are counted into `edge_visitors` (below): per address and resource, the first and last time
   seen, requests, WAF matches, blocks, bytes, country and ASN. Counts, not the lines themselves.
 - The Edge page gets a **Visitors** tab: a world map shaded by requests per country (an inline SVG of Natural Earth's public-domain
@@ -466,7 +469,7 @@ the resource's domain, the country and the network (ASN) it comes from:
   which domain, blocks, first and last seen, and whether CrowdSec has banned it; filters by domain, country and time; and per country,
   which domains it reached. An address links to its CrowdSec decisions and to *ban*, *never ban* (the quarantine's never-quarantine
   list) and *block this country on this resource*, each of which is a change plan.
-- Visitor rows are kept for the same retention as the logs (open question 5), then deleted. Addresses are personal data in most
+- Visitor rows are kept for the same retention as the logs (open question 4), then deleted. Addresses are personal data in most
   jurisdictions; `docs/edge.md` says what is kept and for how long.
 
 **Into StorageForge.** The logs stay on their hosts, rotated there (14 days by default), and keep being written with the controller gone.
@@ -558,18 +561,17 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 ## Open questions for the owner
 
 1. **Version.** The feature freeze is at 0.8.0, and 0.7.0's list is cleanup. Is SF Edge 0.7.x, or its own version before 0.8.0?
-2. **Name.** "SF Edge", with network `sfedge` and steps `edge-*`, or "SFProxy", which the owner used in answer 12? A rename is one search and replace while there is no code.
-3. **Exit distributions.** Debian and Ubuntu only in v1, or also Fedora, RHEL and Arch with Apache + `mod_security2` + CRS (packaged
+2. **Exit distributions.** Debian and Ubuntu only in v1, or also Fedora, RHEL and Arch with Apache + `mod_security2` + CRS (packaged
    there) as a second WAF backend? Same rules, twice the config to keep.
-4. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
+3. **Bodies in the audit log.** Off by default (a body can hold passwords and personal data). Should a resource be able to turn on
    request and response body capture for a limited time, for tuning?
-5. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
-6. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
+4. **Log retention** on the exit: 14 days by default, or another number? The logs and the visitor counts hold visitors' addresses.
+5. **GeoIP source.** DB-IP Lite by default (no account, attribution required). Do you also want MaxMind GeoLite2 through `geoipupdate`
    (more accurate, needs a free MaxMind account and its licence key in the vault)?
-7. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
+6. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
 
-8. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
+7. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
 
 ## Post-1.0
 
