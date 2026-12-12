@@ -246,8 +246,7 @@ def create_app(data: store.Data, library: Library, trusted=None) -> Flask:
         start, end = rng if rng else (0, e.size - 1)
         length = max(0, end - start + 1)
         size, chunks = library.transport.read(host, path, start, length, actor=g.user['username'])
-        if start == 0:
-            audit_read('file.view', host, path, size, start, length)
+        audit_read('file.view', host, path, size, start, length)       # every range: a read from byte 1 on is the file too
         resp = Response(stream_with_context(chunks), status=206 if rng else 200, mimetype=viewers.INLINE[kind], direct_passthrough=True)
         resp.headers['Content-Length'] = str(length)
         resp.headers['Accept-Ranges'] = 'bytes'
