@@ -25,11 +25,11 @@ CGNAT = ipaddress.ip_network('100.64.0.0/10')       # Tailscale, Headscale and N
 MAX_PEERS, MAX_TEXT, MAX_LIST, MAX_INPUT = 2000, 255, 64, 4 * 1024 * 1024
 
 # what a network is called, in the console, on the map and in a plan
-LABELS = {'storageforge': 'the StorageForge network', 'tailscale': 'Tailscale', 'netbird': 'NetBird', 'zerotier': 'ZeroTier', 'nebula': 'Nebula',
+LABELS = {'storageforge': 'the StorageForge network', 'storageforge-edge': 'the StorageForge edge network', 'tailscale': 'Tailscale', 'netbird': 'NetBird', 'zerotier': 'ZeroTier', 'nebula': 'Nebula',
           'netmaker': 'Netmaker', 'wireguard': 'WireGuard', 'openvpn': 'OpenVPN', 'ipsec': 'IPsec', 'openziti': 'OpenZiti', 'overlay': 'a private network'}
 
 # an interface's name says whose it is. In order: the first that matches. `sf0` is StorageForge's own (section 2.1)
-INTERFACES = (('storageforge', re.compile(r'sf(?:\d+|-[0-9a-f]{6,12})')), ('tailscale', re.compile(r'tailscale\d*|ts\d+')), ('netbird', re.compile(r'wt\d+|netbird\d*')),
+INTERFACES = (('storageforge-edge', re.compile(r'sfe-[0-9a-f]{8}')), ('storageforge', re.compile(r'sf(?:\d+|-[0-9a-f]{6,12})')), ('tailscale', re.compile(r'tailscale\d*|ts\d+')), ('netbird', re.compile(r'wt\d+|netbird\d*')),
               ('zerotier', re.compile(r'zt[0-9a-z]{6,13}')), ('nebula', re.compile(r'nebula\d*')), ('netmaker', re.compile(r'nm-[\w-]+|netmaker\d*')),
               ('openziti', re.compile(r'ziti\d*')), ('wireguard', re.compile(r'wg[\w-]*')), ('openvpn', re.compile(r'(tun|tap)\d+|ovpn[\w-]*')),
               ('ipsec', re.compile(r'(ipsec|vti|xfrm)\d*')))
