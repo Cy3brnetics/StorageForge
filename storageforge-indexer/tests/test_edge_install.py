@@ -1,0 +1,121 @@
+"""install.sh --edge: its options checked before anything is cloned, and install_edge run against a stand-in for Docker: the
+settings it writes, the URL, the certificate's fingerprint and the first-admin steps it prints."""
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+SCRIPT = REPO / 'install.sh'
+
+FAKE_DOCKER = r'''#!/bin/sh
+# a stand-in for docker: records what it was asked, answers what install_edge reads
+echo "$*" >> "$LOG"
+case "$*" in
+  *"exec -T edge storageforge-edge tls show"*) echo 'SHA-256  AB:CD:EF'; echo 'key      ECDSA secp256r1' ;;
+  *"authelia user list --json"*) [ -n "$USERS" ] && echo "$USERS" || echo '[]' ;;
+esac
+exit 0
+'''
+
+
+def functions() -> str:
+    """install.sh's helpers and install_edge, without its last line (main "$@")."""
+    text = SCRIPT.read_text()
+    return text[:text.rindex('main "$@"')]
+
+
+class Options(unittest.TestCase):
+    def setUp(self):
+        # a HOME of its own and a PATH with no git or docker: an option that slipped through could clone or build nothing
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.bin = Path(self._tmp.name) / 'bin'
+        self.bin.mkdir()
+        for tool in ('uname', 'id', 'cat'):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+
+    def run_install(self, *args):
+        env = {'PATH': str(self.bin), 'HOME': self._tmp.name}
+        return subprocess.run([shutil.which('sh'), str(SCRIPT), *args], capture_output=True, text=True, timeout=30, env=env)
+
+    def test_wrong_combinations_stop_before_anything_happens(self):
+        for args, why in ((('--edge', '--postgres'), 'SQLite'), (('--bind', '0.0.0.0'), '--bind is for --edge'),
+                          (('--edge', '--bind', 'lan'), 'IP address'), (('--edge', '--domain', '192.0.2.1'), 'not an address'),
+                          (('--edge', '--domain', 'edge'), 'dot'), (('--domain', 'edge.example.net'), '--domain is for --edge'),
+                          (('--edge', '--domain', 'a b'), None)):
+            out = self.run_install(*args)
+            self.assertNotEqual(out.returncode, 0, args)
+            if why:
+                self.assertIn(why, out.stderr, args)
+        self.assertIn('--domain NAME', self.run_install('--help').stdout)
+        self.assertIn('git is missing', self.run_install('--edge', '--domain', 'edge.example.net').stderr, 'the options pass')
+
+    @unittest.skipUnless(shutil.which('shellcheck'), 'shellcheck is not installed')
+    def test_shellcheck_has_nothing_to_say(self):
+        out = subprocess.run(['shellcheck', str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout)
+
+
+class InstallEdge(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.app = self.root / 'repo' / 'storageforge-indexer'
+        self.app.mkdir(parents=True)
+        (self.app / 'docker-compose.edge.yml').write_text('services: {}\n')
+        docker = self.root / 'docker'
+        docker.write_text(FAKE_DOCKER)
+        docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
+        self.docker, self.log = docker, self.root / 'docker.log'
+
+    def install(self, users='', **settings):
+        script = functions() + '\n'.join(f'{k}={v!r}'.replace("'", "'") for k, v in {
+            'dir': str(self.root / 'repo'), 'target': 'proxy', 'start': '1', 'localhost': '0', 'bind': '', 'port': '', 'domain': '',
+            'DOCKER': str(self.docker), **settings}.items()) + '\ninstall_edge\n'
+        env = {**os.environ, 'LOG': str(self.log), 'USERS': users}
+        return subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=env, timeout=60)
+
+    def env(self) -> dict:
+        return dict(line.split('=', 1) for line in (self.app / '.env').read_text().splitlines())
+
+    def test_it_writes_the_settings_starts_the_stack_and_says_how_to_make_the_first_admin(self):
+        out = self.install(domain='edge.example.net', bind='192.0.2.10', port='9443')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        env = self.env()
+        self.assertEqual((env['STORAGEFORGE_EDGE_DOMAIN'], env['STORAGEFORGE_EDGE_BIND'], env['STORAGEFORGE_EDGE_PORT']),
+                         ('edge.example.net', '192.0.2.10', '9443'))
+        self.assertIn('192.0.2.10', env['STORAGEFORGE_EDGE_TLS_NAMES'])
+        self.assertEqual(stat.S_IMODE((self.app / '.env').stat().st_mode), 0o600)
+        self.assertIn('https://edge.example.net:9443/', out.stdout)
+        self.assertIn('AB:CD:EF', out.stdout)
+        self.assertIn('authelia user add NAME --role admin', out.stdout)
+        self.assertIn('authelia codes', out.stdout)
+        self.assertIn('built, not lab-tested', out.stdout)
+        calls = self.log.read_text()
+        self.assertIn('compose -f docker-compose.edge.yml up -d --build', calls)
+        self.assertIn('exec -T edge storageforge-edge healthcheck', calls)
+
+    def test_a_rerun_keeps_the_settings_and_knows_there_is_a_user(self):
+        self.assertEqual(self.install(domain='edge.example.net').returncode, 0)
+        out = self.install(users='[{"username": "alice"}]')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.env()['STORAGEFORGE_EDGE_DOMAIN'], 'edge.example.net')
+        self.assertEqual(len(re.findall('^STORAGEFORGE_EDGE_DOMAIN=', (self.app / '.env').read_text(), re.M)), 1)
+        self.assertIn('There is a user already', out.stdout)
+        self.assertIn('this machine only', out.stdout, 'loopback by default')
+
+    def test_no_start_starts_nothing(self):
+        out = self.install(domain='edge.example.net', start='0')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('up -d --build', out.stdout)
+        self.assertFalse(self.log.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

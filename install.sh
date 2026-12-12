@@ -3,11 +3,16 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --branch mcp
+#   curl -fsSL https://raw.githubusercontent.com/Cy3brnetics/StorageForge/main/install.sh | sh -s -- --edge
 #
 # It clones the repository, checks out the latest release (or the branch you name), builds the images and starts the stack
 # with Docker Compose, waits until the app is healthy, then prints what to do next. Run it again to upgrade: it fetches,
 # checks out the newest release or the branch head, and rebuilds. It installs nothing outside the folder it clones into and
 # Docker's own volumes, and it never installs Docker for you.
+#
+# --edge installs SF Edge's controller alone (docker-compose.edge.yml), without the rest of StorageForge: its page and API over
+# TLS behind a reverse proxy, and Authelia for the sign-in. Installing SF Edge from StorageForge is the preferred way; this is the
+# way without it (docs/edge-standalone.md). It runs the proxy branch unless you name another.
 #
 # Licensed under the Apache License, version 2.0. Read it before you run it: curl -fsSL <url> -o install.sh && less install.sh
 set -eu
@@ -25,6 +30,12 @@ Usage: install.sh [options]
   --localhost      publish the web UI on 127.0.0.1 only, for a reverse proxy in front
   --port PORT      publish the web UI on this port (default 8443)
   --no-start       clone and configure, but do not build or start
+  --edge           install only SF Edge's controller (alias SFProxy), not the StorageForge stack; it runs the proxy branch
+                   unless --branch or --ref says otherwise
+  --domain NAME    with --edge: the name browsers and nodes reach it by (default this machine's full name, when it has a dot);
+                   the sign-in cookie is for it, so it has to be a name, not an address
+  --bind ADDR      with --edge: publish its page and API on this address (default 127.0.0.1, this machine only; use the
+                   LAN address or 0.0.0.0 for browsers and nodes elsewhere). --port sets its port (default 8470)
   -h, --help       show this help
 
 Run it again at any time to upgrade to the newest release, or the newest commit of the branch.
@@ -36,7 +47,7 @@ warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 main() {
-    dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1
+    dir=''; branch=''; ref=''; postgres=0; localhost=0; port=''; start=1; edge=0; bind=''; domain=''
     while [ $# -gt 0 ]; do
         case $1 in
             --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir=$2; shift 2 ;;
@@ -46,6 +57,9 @@ main() {
             --localhost) localhost=1; shift ;;
             --port) [ $# -ge 2 ] || die "--port needs a value"; port=$2; shift 2 ;;
             --no-start) start=0; shift ;;
+            --edge) edge=1; shift ;;
+            --bind) [ $# -ge 2 ] || die "--bind needs a value"; bind=$2; shift 2 ;;
+            --domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown option: $1" ;;
         esac
@@ -53,6 +67,18 @@ main() {
     [ -n "$branch" ] && [ -n "$ref" ] && die "give --branch or --ref, not both"
     case $branch in ''|main|mcp|proxy|mcp-proxy) ;; *) die "unknown branch '$branch': main, mcp, proxy or mcp-proxy" ;; esac
     case $port in ''|*[!0-9]*) [ -z "$port" ] || die "--port takes a number" ;; esac
+    if [ "$edge" -eq 1 ]; then
+        [ "$postgres" -eq 0 ] || die "--postgres is for the StorageForge stack: SF Edge keeps its own SQLite database"
+        [ "$localhost" -eq 0 ] || [ -z "$bind" ] || die "give --localhost or --bind, not both"
+        case $bind in ''|*[!0-9a-fA-F.:]*) [ -z "$bind" ] || die "--bind takes an IP address (such as 192.0.2.10, 0.0.0.0 or 127.0.0.1)" ;; esac
+        case $domain in ''|*[!a-zA-Z0-9.-]*|*.|.*) [ -z "$domain" ] || die "--domain takes a name such as edge.example.net" ;;
+                        *.*) ;; *) die "--domain takes a name with a dot in it, such as edge.example.net" ;; esac
+        case ${domain##*.} in [a-zA-Z]*|'') ;; *) die "--domain takes a name, not an address: such as edge.example.net" ;; esac
+        [ -n "$branch" ] || [ -n "$ref" ] || branch=proxy
+    else
+        [ -z "$bind" ] || die "--bind is for --edge; the StorageForge stack takes --localhost"
+        [ -z "$domain" ] || die "--domain is for --edge"
+    fi
 
     [ "$(uname -s)" = Linux ] || die "StorageForge runs on Linux. This is $(uname -s)."
     if [ -z "$dir" ]; then
@@ -94,6 +120,11 @@ main() {
         git -C "$dir" checkout --quiet "$target"
     fi
     say "Using $target ($(git -C "$dir" rev-parse --short HEAD))"
+
+    if [ "$edge" -eq 1 ]; then
+        install_edge
+        exit 0
+    fi
 
     # ── settings ─────────────────────────────────────────────────────────────────────────────────────────────────────────
     app=$dir/storageforge-indexer
@@ -156,6 +187,107 @@ StorageForge $target is running in $app
 
 Next: scan your first host (docs/install.md, section 3). To upgrade later, run this installer again.
 StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8). Keep it on your LAN, not on the internet.
+EOF
+}
+
+# ── SF Edge's controller alone (--edge) ──────────────────────────────────────────────────────────────────────────────────
+install_edge() {
+    app=$dir/storageforge-indexer
+    [ -f "$app/docker-compose.edge.yml" ] || die "$target has no SF Edge (docker-compose.edge.yml): use --branch proxy"
+    env=$app/.env
+    [ -f "$env" ] || : > "$env"
+    chmod 600 "$env"
+    set_env() {    # set_env KEY VALUE: add or replace one line of .env
+        if grep -q "^$1=" "$env"; then
+            tmp=$(mktemp) && grep -v "^$1=" "$env" > "$tmp" && cat "$tmp" > "$env" && rm -f "$tmp"
+        fi
+        printf '%s=%s\n' "$1" "$2" >> "$env"
+    }
+    [ "$localhost" -eq 1 ] && bind=127.0.0.1
+    [ -n "$bind" ] && set_env STORAGEFORGE_EDGE_BIND "$bind"
+    [ -n "$port" ] && set_env STORAGEFORGE_EDGE_PORT "$port"
+    [ -n "$domain" ] && set_env STORAGEFORGE_EDGE_DOMAIN "$domain"
+    bind=$(grep '^STORAGEFORGE_EDGE_BIND=' "$env" | tail -n 1 | cut -d= -f2)
+    port=$(grep '^STORAGEFORGE_EDGE_PORT=' "$env" | tail -n 1 | cut -d= -f2)
+    domain=$(grep '^STORAGEFORGE_EDGE_DOMAIN=' "$env" | tail -n 1 | cut -d= -f2)
+    if [ -z "$domain" ]; then
+        domain=$(hostname -f 2>/dev/null || true)
+        case $domain in *.*) set_env STORAGEFORGE_EDGE_DOMAIN "$domain" ;;
+            *) die "give --domain NAME: the name browsers and nodes reach SF Edge by (the sign-in cookie is for it)" ;; esac
+    fi
+    bind=${bind:-127.0.0.1}; port=${port:-8470}
+    lan=$(hostname -I 2>/dev/null | awk '{print $1}')
+    case $bind in
+        127.0.0.1|::1) addr=127.0.0.1 ;;
+        0.0.0.0|::) addr=${lan:-127.0.0.1} ;;
+        *) addr=$bind ;;
+    esac
+    # other names the self-signed certificate is made for (the domain always is), read at the first start only
+    if ! grep -q '^STORAGEFORGE_EDGE_TLS_NAMES=' "$env"; then
+        names=$(hostname 2>/dev/null || true)
+        for n in "$lan" "$addr"; do
+            case " $names " in *" $n "*) ;; *) [ -z "$n" ] || names="$names $n" ;; esac
+        done
+        set_env STORAGEFORGE_EDGE_TLS_NAMES "$(echo "$names" | sed 's/^ *//')"
+    fi
+    url="https://$domain:$port/"
+
+    compose="$DOCKER compose -f docker-compose.edge.yml"
+    sudo_prefix=''; [ "$DOCKER" = docker ] || sudo_prefix='sudo '
+
+    if [ "$start" -eq 0 ]; then
+        say "Ready in $app. Start it with: cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml up -d --build"
+        return 0
+    fi
+
+    say "Building and starting SF Edge's controller (the first build takes a few minutes)"
+    cd "$app"
+    $compose up -d --build
+
+    say "Waiting for it to be healthy"
+    i=0
+    until $compose exec -T edge storageforge-edge healthcheck >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -le 60 ] || die "it did not become healthy within 5 minutes. See: cd $app && docker compose -f docker-compose.edge.yml logs"
+        sleep 5
+    done
+
+    fingerprint=$($compose exec -T edge storageforge-edge tls show | sed -n 's/^SHA-256 *//p' | tr -d '\r')
+    exec_edge="cd $app && ${sudo_prefix}docker compose -f docker-compose.edge.yml exec edge storageforge-edge"
+    if [ -n "$($compose exec -T edge storageforge-edge authelia user list --json 2>/dev/null | tr -d '[:space:][]')" ]; then
+        admin="2. There is a user already: sign in with that account."
+    else
+        admin="2. Make the first admin, a user of the sign-in service (Authelia), in the edge-admins group. It asks for the password:
+
+     $exec_edge authelia user add NAME --role admin
+
+   Until that user exists the sign-in service restarts over and over; it comes up by itself after it.
+   Then sign in and register a second factor (an authenticator app or a security key): every page asks for one. The
+   one-time code the portal asks for at registration is written on this machine, not mailed:
+
+     $exec_edge authelia codes"
+    fi
+    reach=''
+    [ "$addr" = 127.0.0.1 ] && reach="
+   It is published on this machine only. For browsers and nodes elsewhere, run this installer again with
+   --edge --bind <this machine's LAN address>."
+
+    cat <<EOF
+
+SF Edge's controller ($target) is running in $app, published on $addr:$port
+
+1. Open $url$reach
+   $domain has to lead to $addr: a DNS record, or a line in the hosts file of each machine that opens it.
+   The certificate is self-signed. Before you accept it, compare its SHA-256 fingerprint with:
+
+     $fingerprint
+
+$admin
+
+3. Once you have signed in, make a backup and keep it off this machine (docs/edge-standalone.md, "Backup"). Then enrol exits
+   and sites with one-time tokens (the Tokens tab). To upgrade later, run this installer again with --edge.
+
+SF Edge is built, not lab-tested yet. StorageForge comes with no warranty (Apache License 2.0, sections 7 and 8).
 EOF
 }
 
