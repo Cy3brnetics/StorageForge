@@ -34,7 +34,7 @@ import re
 import time
 
 from .db import Conn
-from . import logbook, names
+from . import features, logbook, names
 
 LEVELS = ('emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug')
 LINES_IMPORTANT, LINES_ROUTINE = 2000, 5000
@@ -240,7 +240,9 @@ def _allowance(conn: Conn, host: str, now: float) -> float:
 
 def store(conn: Conn, host: str, parsed: dict, now: float | None = None, via: str | None = None, counts: dict | None = None) -> int:
     """Saves one scan's lines, or one push of the agent's (via='agent'). Returns how many were new; `counts` gets 'hits', how many of
-    them a log rule matched."""
+    them a log rule matched. Host logs turned off in Admin → Features store nothing, from any way in (scan, agent, netconsole, pstore)."""
+    if not features.on(conn, 'hostlogs'):
+        return 0
     now = time.time() if now is None else now
     lines, state, cut = parsed['lines'], parsed['state'], parsed['cut']
     new = over = 0
@@ -324,7 +326,7 @@ def pushing(conn: Conn, host: str, now: float | None = None) -> bool:
 
 def collect(conn: Conn, t, host: str, log=lambda _: None) -> dict | None:
     """One scan's log pickup. A failure here is said and recorded; it never costs the scan its files."""
-    if not enabled():
+    if not enabled() or not features.on(conn, 'hostlogs'):       # off by the environment, or in Admin → Features
         return None
     now = time.time()
     if pushing(conn, host, now):

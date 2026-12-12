@@ -1189,6 +1189,37 @@ def cmd_site(args) -> int:
         conn.close()
 
 
+def cmd_features(args) -> int:
+    """The feature switches of Admin → Features (features.py): list them, or set which are on. Audited, as the web UI's are."""
+    from . import features
+    db, conn = open_db(args)
+    try:
+        if args.features_cmd in ('set', 'on', 'off'):
+            from .vault import actor_name
+            try:
+                if args.features_cmd == 'set':
+                    wanted = features.off_from_names(args.names)
+                else:
+                    names = set(features.off_from_names(','.join(args.names)) ^ set(features.SWITCHABLE))     # the names given, checked
+                    now = features.off(conn)
+                    wanted = now - names if args.features_cmd == 'on' else now | names
+                got = features.save(conn, wanted, actor_name())
+            except ValueError as exc:
+                _audit(db, conn, None, 'settings.features', 'denied', why=str(exc))
+                raise SystemExit(f'error: {exc}') from None
+            _audit(db, conn, None, 'settings.features', off=got['off'], turned_off=got['turned_off'], turned_on=got['turned_on'])
+        st = features.state(conn)
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            for f in st['features']:
+                notes = [f'needs {", ".join(f["needs"])}'] if f['needs'] else []
+                print('\t'.join((f['name'], 'on' if f['on'] else 'off', '; '.join(notes + f['blockers']))).rstrip())
+        return 0
+    finally:
+        conn.close()
+
+
 def cmd_reset(args) -> int:
     from . import backup, reset
     if not args.yes:
@@ -3206,6 +3237,19 @@ def build_parser() -> argparse.ArgumentParser:
     sts.add_parser('archive', help='write the archive reset makes, changing nothing (stop the server first)').add_argument(
         '--archive', help='folder outside the data and backup folders (default $STORAGEFORGE_ARCHIVE_DIR)')
     st.set_defaults(fn=cmd_site, site_cmd='show')
+
+    fe = sub.add_parser('features', help='the parts of the web UI that are on or off for everyone (Admin → Features)')
+    fe.add_argument('--json', action='store_true')
+    fes = fe.add_subparsers(dest='features_cmd')
+    fes.add_parser('list', help='each feature, on or off, and what it needs (the default)').add_argument('--json', action='store_true')
+    x = fes.add_parser('set', help='turn on exactly these, and off the rest')
+    x.add_argument('names', help='names separated by commas, or all, or none')
+    x.add_argument('--json', action='store_true')
+    for name, text in (('on', 'turn these on'), ('off', 'turn these off: hidden, refused and not run, their data kept')):
+        x = fes.add_parser(name, help=text)
+        x.add_argument('names', nargs='+')
+        x.add_argument('--json', action='store_true')
+    fe.set_defaults(fn=cmd_features, features_cmd='list')
 
     rt = sub.add_parser('reset', help='archive this site and start a new one: new database, vault and vault secret (stop the server first)')
     rt.add_argument('--site-name', required=True, help='the new site, usually the client')
