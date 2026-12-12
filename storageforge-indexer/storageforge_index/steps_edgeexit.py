@@ -415,9 +415,9 @@ changes.register('edge-cert', {'group': 'Network', 'label': 'Get an edge resourc
 changes.register('edge-dnat', {'group': 'Firewall', 'label': 'Forward to an edge exit on a Proxmox VE host (not lab-tested)', 'fields': [
     F('state', 'choice', 'Forward or take off', options=['present', 'absent'], default='present'),
     F('iface', 'name', 'Public interface', required=True, placeholder='vmbr0'),
-    F('public', 'text', 'Public address (empty: every address on it)', placeholder='203.0.113.7'),
-    F('exit', 'text', 'The exit guest\'s address', required=True, placeholder='10.10.10.20'),
-    F('wg_ports', 'text', 'WireGuard port(s), udp', required=True, placeholder='53311'),
+    F('public', 'ipv4', 'Public address (empty: every address on it)', placeholder='203.0.113.7'),
+    F('exit', 'ipv4', 'The exit guest\'s address', required=True, placeholder='10.10.10.20'),
+    F('wg_ports', 'ports', 'WireGuard port(s), udp', required=True, placeholder='53311'),
     ROLLBACK],
     'help': 'On a Proxmox VE host with one public address: forwards 80, 443 and the edge network\'s WireGuard port to the exit\'s guest, and nothing '
             'else (22 and 8006 never). Needs a rollback timer.'},
