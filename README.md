@@ -7,7 +7,7 @@
 | :--- | :--- | :--- |
 | [`main`](https://github.com/Cy3brnetics/StorageForge/tree/main) | The baseline: storage, network, backups, workloads and security. Everything below builds on it. | Mostly stable |
 | [`mcp`](https://github.com/Cy3brnetics/StorageForge/tree/mcp) | Adds an [MCP server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): AI assistants and other MCP clients can read the index, ask for scans and get report-only plan scripts. They can't change anything on a host. | Built and unit-tested |
-| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Adds SF Edge: publish services from your local networks through an exit node you pick from your own hosts, with access rules that deny by default, Authelia logins, request filtering, and a map of who connects from where. | Design only, [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md); no code yet |
+| [`proxy`](https://github.com/Cy3brnetics/StorageForge/tree/proxy) | Adds SF Edge (also called SFProxy): publish services from your local networks through an exit node you pick from your own hosts, with access rules that deny by default, Authelia logins, request filtering, and a map of who connects from where. | Design only, [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md); no code yet |
 | [`mcp-proxy`](https://github.com/Cy3brnetics/StorageForge/tree/mcp-proxy) | Both: the MCP server and SF Edge. | Follows `mcp` and `proxy` |
 
 Not sure? Use `main`, or the latest release. The [installer](#install) takes `--branch mcp`, `proxy` or `mcp-proxy`.
