@@ -191,7 +191,7 @@ class BrowserPolish(unittest.TestCase):
         root = lambda: {k: v for k, v in page.evaluate('({...document.documentElement.dataset})').items() if k != 'routeReady'}      # the router's marker is not a preference
         self.assertEqual(root(), {'theme': 'dark', 'density': 'compact', 'motion': 'reduce'})
         self.assertEqual(page.evaluate("getComputedStyle(document.body).fontSize"), '13px')
-        self.assertLess(page.evaluate("parseFloat(getComputedStyle(document.querySelector('.brand b')).transitionDuration)"), 0.001)   # nothing animates a person who asked for none
+        self.assertLess(page.evaluate("parseFloat(getComputedStyle(document.querySelector('dialog.sf-prefs')).transitionDuration)"), 0.001)   # nothing animates a person who asked for none
         kept = page.evaluate("JSON.parse(localStorage.getItem('sf.prefs.admin'))")
         self.assertEqual(kept, {'user': 'admin', 'value': {'theme': 'dark', 'density': 'compact', 'motion': 'reduce'}})
         page.keyboard.press('Escape')

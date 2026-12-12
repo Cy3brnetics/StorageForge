@@ -17,7 +17,7 @@ Every place this write is gated:
                       the VM and the sha256 of the cloud config: never its text, and never the token
 
 A secret is refused (CT-04): Xen Orchestra keeps the cloud config on a config-drive disk that anyone who may read or export the VM reads.
-The VM made this way depends on nothing of StorageForge: its cloud-init is on its own config drive, and nothing on it calls back.
+The VM made this way depends on nothing of the controller: its cloud-init is on its own config drive, and nothing on it calls back.
 """
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def description(mark: str) -> str:
 
 
 def readonly_text(name: str) -> str:
-    return (f'This connection only reads. To make VMs here, allow "create VMs" on Connections > {name}, and give the StorageForge role '
+    return (f'This connection only reads. To make VMs here, allow "create VMs" on Connections > {name}, and give the controller\'s role '
             'vm:create narrowed to a pool (the guide shows the commands)')
 
 
@@ -113,7 +113,7 @@ def check_xo(conn, c, h, p, say):
             say('warn', f'pool {pools[p["pool"]].get("name") or p["pool"]} already has a VM named {p["name"]}: Xen Orchestra accepts two of one name, '
                         'so this makes a second one unless it is the one this step made (found by its description)')
     say('note', f'runs in the controller, not on a host: one request to Xen Orchestra through {row["name"]}, recorded in the audit log. '
-                'The VM keeps its cloud-init on its own config drive and depends on nothing of StorageForge')
+                'The VM keeps its cloud-init on its own config drive and depends on nothing of the controller')
     login = p['user'] or 'admin'
     if not p['ssh_key']:
         say('warn', f'no SSH key for {login}: nobody can log in to the new VM')
@@ -227,12 +227,12 @@ def makers(conn) -> list[dict]:
 
 
 def ansible_of(t):
-    raise ValueError('a Xen Orchestra VM is made by StorageForge itself, through the API: not in a playbook')
+    raise ValueError('a Xen Orchestra VM is made by the controller itself, through the API: not in a playbook')
 
 
 changes.register(KIND, {'group': 'Workloads', 'label': 'Make a VM on Xen Orchestra', 'fields': FIELDS,
                         'help': 'From a VM template, through a Xen Orchestra platform connection whose action list allows creating VMs. '
-                                'StorageForge makes it itself, with one request to the API: nothing runs on a host. The VM keeps its cloud-init '
+                                'The controller makes it itself, with one request to the API: nothing runs on a host. The VM keeps its cloud-init '
                                 'on its own config drive. A template that names a vault secret is refused, since anyone who may read the VM reads that drive.'},
                  (), title, check_xo, ansible_of)
 changes.CONTROLLER[KIND] = run

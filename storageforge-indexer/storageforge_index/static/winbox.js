@@ -407,7 +407,7 @@ function wbActionDrawer(data) {
       const hold = el('input', { type: 'checkbox' });
       const st = el('p', { class: 'small muted' });
       out.append(el('pre', {}, rep.native || '(empty)'));
-      if (rep.cuts_off?.cuts) out.append(el('p', { class: 'bad' }, `WARNING: blocks StorageForge SSH (${rep.cuts_off.rule}). Rollback timer will revert it.`));
+      if (rep.cuts_off?.cuts) out.append(el('p', { class: 'bad' }, `WARNING: blocks the controller's SSH (${rep.cuts_off.rule}). Rollback timer will revert it.`));
       out.append(...(rep.unsupported || []).map((u) => el('p', { class: 'bad small' }, `${u.statement}: ${u.why}`)));
       out.append(...(rep.notes || []).map((n) => el('p', { class: 'muted small' }, n)));
       if (rep.can_apply && can('devices.apply')) {
@@ -854,7 +854,7 @@ async function wbStageWgPeer(v, m) {
   const box = el('div', { class: 'stack' },
     el('p', {}, 'Put this line in the [Peer] section of the peer device\'s configuration:'),
     el('pre', { class: 'mono' }, got.line),
-    el('p', { class: 'muted small' }, `StorageForge keeps it in the vault as ${got.name}, puts it on ${m?.name || 'this machine'} only when the change is applied, and does not show it again.`));
+    el('p', { class: 'muted small' }, `The controller keeps it in the vault as ${got.name}, puts it on ${m?.name || 'this machine'} only when the change is applied, and does not show it again.`));
   got = null;
   const id = `wb-psk-${Date.now()}`;
   let dlg;

@@ -444,7 +444,7 @@ def say_legacy(g: dict) -> tuple[str, str]:
                    'OpenSSH\'s default, which falls back to classical key exchange with a server that offers nothing else, and no exception '
                    'stands behind that. Deploy each again, then acknowledge what is left once you have checked the host.'
                    + (' A move plan: if its script was run there with --install, run its new script with --install there, which replaces '
-                      'the units StorageForge wrote; one deployed as jobs installed no units of its own (its job plan is listed apart), so '
+                      'the units the controller wrote; one deployed as jobs installed no units of its own (its job plan is listed apart), so '
                       'acknowledge it.' if moved else '')
                    + (' A change plan: its marker clears once a change plan applied on this host writes each restore test it names '
                       'again, or runs it with Run it again set to none. '

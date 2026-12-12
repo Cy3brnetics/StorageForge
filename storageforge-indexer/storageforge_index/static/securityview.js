@@ -175,7 +175,7 @@ async function secOverview(bannerTask = null) {
     const c = p.clock_suspect;
     kids.unshift(secCard('This machine\'s clock looks wrong',
       text('p', `${c.agree} of ${c.measured} hosts differ from it by the same ${c.seconds} s, which unrelated clocks do not do. It looks ${c.direction}, so the hosts are probably fine. Timelocks have stopped, and past 10 minutes hosts refuse signed runs.`, 'st-failed'),
-      text('p', 'Fix time sync on the machine StorageForge runs on, and in its container if it has its own clock. Then measure the hosts again and clear this.', 'muted small'),
+      text('p', 'Fix time sync on the machine the controller runs on, and in its container if it has its own clock. Then measure the hosts again and clear this.', 'muted small'),
       secCan('security.emergency') ? button('Fixed and measured: clear the hosts', async () => { if (await secPost('/api/security/worm/clock/clear', { controller: true }, out)) secRender(); }, 'btn sm') : ''));
   }
   if (p.controller_clock) {
@@ -389,12 +389,12 @@ async function secFirewall() {
       host ? el('div', { class: 'stack' }, el('div', { class: 'sec-form' }, secField('Address', ip), secField('Minutes (0: until lifted)', minutes), secField('Or a tier', tier), secField('Why', reason)),
         secActions('/api/security/firewall/quarantine', () => ({ host, ip_address: ip.value.trim(), minutes: minutes.value.trim(), ...(tier.value ? { tier: tier.value } : {}), reason: reason.value.trim() }), out, { apply: 'Drop it', after: () => secRender() })) : text('p', 'Pick a host to add an address.', 'muted')),
     bouncerCard,
-    host ? secCard(`Firewall on ${host}`, el('div', { class: 'stat-row' }, secStat('Found', d.measured_at ? (d.firewalls.join(', ') || 'none') : NOT_MEASURED), secStat('Quarantine table', d.measured_at ? (d.fence_present ? 'present' : 'not yet') : NOT_MEASURED), secStat('Airgap', d.measured_at ? (d.airgap ? 'ENGAGED' : 'off') : NOT_MEASURED, d.airgap ? 'st-failed' : ''), secStat('StorageForge reaches it from', d.controller.join(', ') || 'unknown')),
+    host ? secCard(`Firewall on ${host}`, el('div', { class: 'stat-row' }, secStat('Found', d.measured_at ? (d.firewalls.join(', ') || 'none') : NOT_MEASURED), secStat('Quarantine table', d.measured_at ? (d.fence_present ? 'present' : 'not yet') : NOT_MEASURED), secStat('Airgap', d.measured_at ? (d.airgap ? 'ENGAGED' : 'off') : NOT_MEASURED, d.airgap ? 'st-failed' : ''), secStat('The controller reaches it from', d.controller.join(', ') || 'unknown')),
       text('p', 'The quarantine is its own nftables table, ahead of firewalld or ufw, so it works beside either and neither can undo it.', 'muted small'),
-      secCan('security.emergency') ? el('div', { class: 'stack' }, text('h4', 'Emergency airgap'), text('p', 'Cuts everything except StorageForge, open connections included. It undoes itself in 10 minutes unless StorageForge can still reach the host through it, so it cannot lock you out for good.', 'muted small'),
+      secCan('security.emergency') ? el('div', { class: 'stack' }, text('h4', 'Emergency airgap'), text('p', 'Cuts everything except the controller, open connections included. It undoes itself in 10 minutes unless the controller can still reach the host through it, so it cannot lock you out for good.', 'muted small'),
         d.airgap ? button('Lift the airgap', async () => { if (await secPost('/api/security/firewall/airgap', { host, enabled: false, mode: 'apply' }, out)) secRender(); }, 'btn sm')
-          : secActions('/api/security/firewall/airgap', () => ({ host, enabled: true }), out, { apply: 'Airgap this host', danger: `Cut ${host} off from everything but StorageForge? Every client loses its shares.`, need: 'security.emergency', after: () => secRender() })) : '') : '',
-    secCan('security.emergency') ? secCard('Never cut these off', text('p', 'Hypervisors, domain controllers, replication peers. Neither a person nor an armed sentinel can quarantine them. StorageForge itself is always exempt. Hosts get this list with their next deploy.', 'muted small'), vips, button('Save', async () => { if (await secPost('/api/security/firewall/vip', { vips: vips.value.split('\n').map((s) => s.trim()).filter(Boolean) }, out)) secRender(); }, 'btn sm')) : '',
+          : secActions('/api/security/firewall/airgap', () => ({ host, enabled: true }), out, { apply: 'Airgap this host', danger: `Cut ${host} off from everything but the controller? Every client loses its shares.`, need: 'security.emergency', after: () => secRender() })) : '') : '',
+    secCan('security.emergency') ? secCard('Never cut these off', text('p', 'Hypervisors, domain controllers, replication peers. Neither a person nor an armed sentinel can quarantine them. The controller itself is always exempt. Hosts get this list with their next deploy.', 'muted small'), vips, button('Save', async () => { if (await secPost('/api/security/firewall/vip', { vips: vips.value.split('\n').map((s) => s.trim()).filter(Boolean) }, out)) secRender(); }, 'btn sm')) : '',
     out);
 }
 

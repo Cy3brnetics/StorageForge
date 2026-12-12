@@ -38,7 +38,7 @@ function caHostRow(h, manage) {
     const form = await formDialog({ title: `Trust the SSH CA on ${h.host}?`, confirm: 'Stage trust',
       body: `Saves a change plan with the ssh-ca-trust step for ${h.host}; nothing runs until it is applied from Changes. Keys in authorized_keys go on working.`,
       fields: [
-        { name: 'users', label: 'Accounts a certificate may log in as (comma-separated, blank = the ones StorageForge logs in as)', placeholder: 'root,backup', validate: accounts },
+        { name: 'users', label: 'Accounts a certificate may log in as (comma-separated, blank = the ones the controller logs in as)', placeholder: 'root,backup', validate: accounts },
         { name: 'rollback', label: 'Roll back after minutes unless confirmed (1-120, blank = none)', value: '10', inputmode: 'numeric', validate: minutes },
       ] });
     if (form === null) return;
@@ -124,7 +124,7 @@ async function loadSshCa({ issued = null } = {}) {
       }, 'btn ghost sm'),
       ...kh,
       text('h4', 'Hosts'),
-      text('p', `Console and Scans: StorageForge logs in with a certificate made for that one login (${Math.round(d.seconds.console / 60)} minutes for a console, ${Math.round(d.seconds.scan / 60)} for a scan). The host has to trust the CA first: Stage trust writes the plan step. A host that does not trust it yet is still reached with the key, as before.`, 'muted'),
+      text('p', `Console and Scans: the controller logs in with a certificate made for that one login (${Math.round(d.seconds.console / 60)} minutes for a console, ${Math.round(d.seconds.scan / 60)} for a scan). The host has to trust the CA first: Stage trust writes the plan step. A host that does not trust it yet is still reached with the key, as before.`, 'muted'),
       hosts, manage && d.hosts.length ? caUserCertForm(d.hosts, issued) : '', text('h4', 'Certificates'), certs, krl,
       await nebulaCaSection(manage));
   } catch (err) { box.replaceChildren(text('p', err.message, 'muted')); }

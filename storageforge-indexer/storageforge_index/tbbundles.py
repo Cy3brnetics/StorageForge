@@ -83,7 +83,7 @@ BUILTIN_BUNDLES = (
     {
         'id': 'backup-recovery',
         'name': 'Backup and recovery',
-        'summary': 'Encrypted restic and Borg backups paired with StorageForge restore verification.',
+        'summary': 'Encrypted restic and Borg backups paired with restore verification.',
         'entries': ['restic', 'borg'],
     },
 )
@@ -408,7 +408,7 @@ def stage_bundle_remove(conn: Conn, host: str, bundle_id: str, actor: str, with_
             tasks.append({'host': host, 'type': 'tool-data-remove', 'params': {'tool': tid, 'confirm': tid},
                           'note': f'moved {tid} data to host trash'})
     if not tasks:
-        raise toolbox.CatalogError(f'no StorageForge-managed tools from bundle {bdef["name"]} are installed on {host}')
+        raise toolbox.CatalogError(f'none of the tools of bundle {bdef["name"]} that the controller installs is on {host}')
     plan_title = toolbox._plan_name(conn, f'Toolbox bundle remove: {bdef["name"]} from {host}')
     plan_id = changes.save_plan(conn, {'name': plan_title, 'tasks': tasks}, actor)
     now = int(time.time())

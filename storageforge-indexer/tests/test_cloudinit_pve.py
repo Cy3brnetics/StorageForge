@@ -310,7 +310,7 @@ class Check(Base):
         self.assertIn(('ok', 'user-data and network-config of web-base v1 go to local:snippets/sf-106-app-01-user.yaml and sf-106-app-01-net.yaml, '
                              'set as cicustom'), got)
         self.assertIn(('note', 'the login account comes from this step (admin); web-base adds 1 more'), got)
-        self.assertTrue(any(lv == 'note' and 'a snippet stays on nas when the VM is removed outside StorageForge' in t for lv, t in got), got)
+        self.assertTrue(any(lv == 'note' and 'a snippet stays on nas when the VM is removed outside this server' in t for lv, t in got), got)
 
     def test_snippet_storage_must_hold_snippets(self):
         self.node()

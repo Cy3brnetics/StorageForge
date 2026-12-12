@@ -65,7 +65,7 @@ def receiver_of(hs: dict, there: str) -> dict | None:
 def enrol_steps(name: str, known: bool) -> str:
     """The exact steps, for the check and for a refused deploy."""
     q = shlex.quote(name)
-    first = '' if known else f'1. Scan it, so StorageForge knows it: bind a scan key (Keys tab), then Scan, or storageforge-index scan --host {q}. '
+    first = '' if known else f'1. Scan it, so the controller knows it: bind a scan key (Keys tab), then Scan, or storageforge-index scan --host {q}. '
     n = 1 if known else 2
     return (f'{name} is not enrolled, and a send reaches only an enrolled host: there is no unsigned way. To enrol it: {first}'
             f'{n}. Deploy tab, Set up… on {name}, with a sudo password. Or run storageforge-index deploy setup-script as root on it, then press I ran it: test. '
@@ -86,7 +86,7 @@ def check(conn, hs: dict, sender: dict | None, there: str, tool: str, root: str,
         return [*out, ('crit', enrol_steps(other['name'], True))]
     address = other['ssh_host'] or ''
     if address.startswith('127.'):
-        out.append(('crit', f'{other["name"]} is at {address}, which only StorageForge can reach: another host cannot send to it. A remote node needs an address the sender can reach'))
+        out.append(('crit', f'{other["name"]} is at {address}, which only the controller can reach: another host cannot send to it. A remote node needs an address the sender can reach'))
     elif not ADDRESS_RE.fullmatch(address.strip('[]')):
         out.append(('crit', f'{other["name"]} has no address another host can use: scan it by a name or an address'))
     if name and not NAME_RE.fullmatch(name):

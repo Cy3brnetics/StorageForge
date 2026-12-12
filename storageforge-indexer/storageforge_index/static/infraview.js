@@ -4,7 +4,7 @@
    dockerview.js; uses the shared helpers. */
 
 const INF = { view: 'workloads', wlRuntime: '', wlState: '', wlFind: '', vmTab: 'all', fwFind: '', off: new Set() };
-const INF_VIEWS = [['workloads', 'Workloads'], ['containers', 'Containers'], ['exposure', 'Exposure'], ['network', 'Network'], ['firewall', 'Firewall'], ['sfnet', 'StorageForge network'], ['toolbox', 'Toolbox']];
+const INF_VIEWS = [['workloads', 'Workloads'], ['containers', 'Containers'], ['exposure', 'Exposure'], ['network', 'Network'], ['firewall', 'Firewall'], ['sfnet', 'Storage network'], ['toolbox', 'Toolbox']];
 const INF_LEVEL = { any: 'Any address', lan: 'Private networks', vpn: 'VPN only', blocked: 'Blocked', loopback: 'This machine only', unknown: 'Unknown' };
 const INF_CLASS = { any: 'st-failed', lan: 'st-warn', vpn: 'muted', blocked: 'muted', loopback: 'muted', unknown: 'st-warn' };
 

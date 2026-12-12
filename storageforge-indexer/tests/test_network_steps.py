@@ -374,7 +374,7 @@ class Checks(Db):
 
     def test_a_bond_over_the_ssh_interface_needs_a_timer(self):
         got = self.said('net-bond', name='bond0', ports='eth0,eth1', address='10.0.0.2/24')
-        self.assertIn(('crit', 'eth0 carries the address StorageForge reaches this host on: stage a rollback timer'), got)
+        self.assertIn(('crit', 'eth0 carries the address the controller reaches this host on: stage a rollback timer'), got)
         got = self.said('net-bond', name='bond0', ports='eth0,eth1', address='10.0.7.2/24', rollback='10')
         self.assertFalse([t for lv, t in got if lv == 'crit'], got)
         self.assertIn(('crit', 'br0 exists and is not a bond'), self.said('net-bond', name='br0', ports='eth1'))
@@ -382,7 +382,7 @@ class Checks(Db):
 
     def test_addresses(self):
         self.assertIn(('ok', 'eth1 does not have 10.0.5.2/24: nothing to do'), self.said('net-address', iface='eth1', address='10.0.5.2/24', state='absent'))
-        self.assertIn(('crit', 'StorageForge reaches nas on 10.0.0.2: stage a rollback timer'), self.said('net-address', iface='eth0', address='10.0.0.2/24', state='absent'))
+        self.assertIn(('crit', 'The controller reaches nas on 10.0.0.2: stage a rollback timer'), self.said('net-address', iface='eth0', address='10.0.0.2/24', state='absent'))
         self.assertIn(('crit', '10.0.5.2 is not an address with its prefix, such as 10.0.5.2/24'), self.said('net-address', iface='eth1', address='10.0.5.2'))
         got = self.said('net-address', iface='eth0', address='10.0.5.2/24')
         self.assertIn(('note', 'eth0 is set up in /etc/netplan/50-cloud-init.yaml (netplan); the step writes a file of its own beside it'), got)
@@ -394,7 +394,7 @@ class Checks(Db):
 
     def test_dhcp(self):
         got = self.said('net-dhcp', iface='eth0', state='off')
-        self.assertIn(('crit', 'eth0 carries the address StorageForge reaches this host on: stage a rollback timer'), got)
+        self.assertIn(('crit', 'eth0 carries the address the controller reaches this host on: stage a rollback timer'), got)
         self.assertIn(('warn', 'eth1 has no other address at the last scan: with DHCP off it has none'), self.said('net-dhcp', iface='eth1', state='off'))
 
     def test_what_if_draws_the_bond_and_blocks_one_over_the_ssh_interface(self):

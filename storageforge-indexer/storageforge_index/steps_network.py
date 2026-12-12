@@ -694,9 +694,9 @@ def _check_net_address(conn, c, h, p, say):
             say('ok', f'{p["iface"]} does not have {p["address"]}: nothing to do')
             return
         if str(a.ip) == h.get('ssh_host'):
-            say('crit' if not p['rollback'] else 'warn', f'StorageForge reaches {h["name"]} on {a.ip}' + (': the rollback timer puts it back if the path is lost' if p['rollback'] else ': stage a rollback timer'))
+            say('crit' if not p['rollback'] else 'warn', f'The controller reaches {h["name"]} on {a.ip}' + (': the rollback timer puts it back if the path is lost' if p['rollback'] else ': stage a rollback timer'))
         if mine and p['address'] in mine.get('addresses', []):
-            say('warn', f'{mine.get("source")} sets {p["address"]}: the script takes off only an address a step of StorageForge set, and says so for this one')
+            say('warn', f'{mine.get("source")} sets {p["address"]}: the script takes off only an address a step of the controller set, and says so for this one')
         return
     if live:
         say('ok', f'{p["iface"]} has {p["address"]} already' + ('' if mine and p['address'] in mine.get('addresses', []) else ': the script checks it is kept across a reboot'))
@@ -730,9 +730,9 @@ def _check_net_route(conn, c, h, p, say):
     ctrl = _controller_ips(conn, h)
     hit = [x for x in ctrl if _ip(x) and _ip(x).version == dst.version and _ip(x) in dst.network]
     if hit and not p['rollback']:
-        say('crit', f'StorageForge comes in from {", ".join(hit)}, inside {p["dst"]}: stage a rollback timer, or a wrong gateway cuts the host off')
+        say('crit', f'The controller comes in from {", ".join(hit)}, inside {p["dst"]}: stage a rollback timer, or a wrong gateway cuts the host off')
     elif hit:
-        say('warn', f'StorageForge comes in from {", ".join(hit)}, inside {p["dst"]}: the rollback timer puts the routes back if the path is lost')
+        say('warn', f'The controller comes in from {", ".join(hit)}, inside {p["dst"]}: the rollback timer puts the routes back if the path is lost')
 
 
 def _check_net_dhcp(conn, c, h, p, say):
@@ -821,7 +821,7 @@ _reg('net-bond', {'group': 'Network', 'label': 'Create a bond', 'fields': [
     F('name', 'iface', 'Bond', required=True, placeholder='bond0'), F('ports', 'word', 'Interfaces to put in it', required=True, placeholder='eth1,eth2'),
     F('mode', 'choice', 'Mode', options=BOND_MODES, default='active-backup'), F('address', 'cidr', 'Address', placeholder='10.0.5.2/24'),
     F('dhcp', 'bool', 'Address by DHCP'), ROLLBACK],
-    'help': 'With netplan, NetworkManager, systemd-networkd or ifupdown, whichever the host uses. Moving the interface StorageForge comes in on needs a rollback timer.'},
+    'help': 'With netplan, NetworkManager, systemd-networkd or ifupdown, whichever the host uses. Moving the interface the controller comes in on needs a rollback timer.'},
     ('name', 'ports', 'mode', 'address', 'dhcp', 'rollback'), lambda p: f'Create bond {p["name"]} ({p["mode"]}) over {p["ports"]}', _check_net_bond)
 
 _reg('net-address', {'group': 'Network', 'label': 'Add or remove an address', 'fields': [
@@ -833,7 +833,7 @@ _reg('net-address', {'group': 'Network', 'label': 'Add or remove an address', 'f
 _reg('net-route', {'group': 'Network', 'label': 'Add or remove a route', 'fields': [
     F('dst', 'cidr', 'To network (0.0.0.0/0 for the default route)', required=True, placeholder='10.9.0.0/16'), F('via', 'cidr', 'Via gateway', required=True, placeholder='10.0.5.1'),
     F('iface', 'iface', 'On interface (the one that reaches the gateway if empty)'), F('metric', 'number', 'Metric'), STATE, ROLLBACK],
-    'help': 'A route that covers where StorageForge comes in from needs a rollback timer: a wrong gateway would cut the host off.'},
+    'help': 'A route that covers where the controller comes in from needs a rollback timer: a wrong gateway would cut the host off.'},
     ('dst', 'via', 'iface', 'metric', 'state', 'rollback'),
     lambda p: f'{"Remove the route" if p["state"] == "absent" else "Route"} {p["dst"]} via {p["via"]}' + (f' on {p["iface"]}' if p['iface'] else ''), _check_net_route)
 
@@ -903,25 +903,25 @@ def _check_fw_nat(conn, c, h, p, say):
     if p['chain'] == 'dstnat' and not (p['dport'] or p['source'] or p['dst_addr'] or p['src_list'] or p['dst_list'] or p['iface']):
         say('warn', f'this sends everything that reaches the host to {p["to_addr"]}, SSH too: give it a port, an address or an interface')
     if not p.get('rollback'):
-        say('note', 'a NAT rule on the path StorageForge comes in on can cut it off: consider a rollback timer')
+        say('note', 'a NAT rule on the path the controller comes in on can cut it off: consider a rollback timer')
 
 
 def _check_fw_list(conn, c, h, p, say):
     if p.get('iface'):
         _check_iface(conn, h, p['iface'], say)
     if not p.get('rollback'):
-        say('note', 'if an address StorageForge comes from is on the list, this cuts it off: consider a rollback timer')
+        say('note', 'if an address the controller comes from is on the list, this cuts it off: consider a rollback timer')
 
 
 def _check_fw_set(conn, c, h, p, say):
     if not p.get('rollback'):
-        say('note', 'an entry on a list that a drop uses can cut StorageForge off: consider a rollback timer')
+        say('note', 'an entry on a list that a drop uses can cut the controller off: consider a rollback timer')
 
 
 _reg('net-dhcp', {'group': 'Network', 'label': 'DHCP on an interface', 'fields': [
     F('iface', 'iface', 'Interface', required=True), F('family', 'choice', 'For', options=['ipv4', 'ipv6', 'both'], default='ipv4'),
     F('state', 'choice', 'On or off', options=['on', 'off'], default='on'), ROLLBACK],
-    'help': 'The address can change, so the interface StorageForge comes in on needs a rollback timer. With systemd-networkd, on for one family sets DHCP= to that family only.'},
+    'help': 'The address can change, so the interface the controller comes in on needs a rollback timer. With systemd-networkd, on for one family sets DHCP= to that family only.'},
     ('iface', 'family', 'state', 'rollback'), lambda p: f'DHCP {p["state"]} for {p["family"]} on {p["iface"]}', _check_net_dhcp)
 
 NAT_ARGS = ('chain', 'action', 'proto', 'dport', 'to_addr', 'to_port', 'iface', 'source', 'dst_addr', 'src_list', 'dst_list', 'state', 'rollback')

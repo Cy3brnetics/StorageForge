@@ -27,7 +27,7 @@ const CI_SLOT = {
 };
 const CI_FILES = ['user-data', 'meta-data', 'network-config', 'vendor-data'];
 const CI_EXTRA_HELP = 'Further cloud-config keys, for what the fields above do not cover. Refused here: the keys a field above owns (users, packages, write_files, '
-  + 'runcmd and the rest: put them in their field, so the preview and the comparison of versions show them), keys that replace StorageForge\'s login or its '
+  + 'runcmd and the rest: put them in their field, so the preview and the comparison of versions show them), keys that replace the controller\'s login or its '
   + 'key (disable_root, ssh_pwauth, chpasswd), keys that call out or back (phone_home, reporting), passwords and tokens, where cloud-init reads from '
   + '(datasource), and configuration management that pulls from a server (ansible, puppet, chef, salt_minion). The server\'s check is the one that counts.';
 
@@ -135,7 +135,7 @@ function ciPreview(o) {
       b.setAttribute('aria-selected', String(P.tab === n));
       b.setAttribute('aria-pressed', String(P.tab === n));
       b.dataset.file = n;
-      if (unused) { b.disabled = true; b.title = 'not used: StorageForge leaves vendor-data empty, and merges its own additions into user-data'; }
+      if (unused) { b.disabled = true; b.title = 'not used: the controller leaves vendor-data empty, and merges its own additions into user-data'; }
       return b;
     }));
     if (P.err) pre.textContent = '';
@@ -341,7 +341,7 @@ function ciEditor(box, opts) {
     input('Note (optional)', () => B.note, set(B, 'note'), { maxLength: 200, placeholder: 'web servers in the DMZ' }),
     input('Host name', () => B.hostname, (v) => { B.hostname = v.trim(); }, { class: 'mono', placeholder: '{name} or {name}.{domain}' }),
     sec('Users', () => (B.users.length ? B.users.map((u) => u.name || '?').join(', ') : 'none beyond the login account'), (redraw) => [
-      text('p', 'The login account StorageForge uses comes from each VM step and is always added first.', 'muted small'),
+      text('p', 'The login account the controller uses comes from each VM step and is always added first.', 'muted small'),
       el('datalist', { id: `ci-vk-${E.uid}` }, ...(CI.keys || []).map((k) => new Option(k, k))),
       ...B.users.map((u, i) => userCard(u, i, redraw)),
       button('+ User', () => { B.users.push({ name: '', gecos: '', shell: '', groups: [], sudo: 'none', ssh_keys: [], password_secret: '' }); changed(); redraw(); }, 'btn ghost sm')]),

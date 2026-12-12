@@ -48,8 +48,8 @@ GUIDE = {
     'role': 'Read-only user (Business Edition); a standard user with only the chosen environments (Community Edition)',
     'why_role': ('An access token has exactly the rights of the user who made it, so the user is the boundary. Business Edition has a Read-only '
                  'user role per environment. Community Edition has no read-only role: a standard user given an environment can change what runs '
-                 'there, so StorageForge reads it and the read-back raises a finding that says so.'),
-    'scope': 'Give the user only the environments StorageForge should see (Environments, Manage access, or a team). Never the administrator token.',
+                 'there, so the controller reads it and the read-back raises a finding that says so.'),
+    'scope': 'Give the user only the environments the controller should see (Environments, Manage access, or a team). Never the administrator token.',
     'read': {f: {'what': v['what'], 'privs': ['Read-only user'], 'paths': ['the environments the user is given']} for f, v in READ.items()},
     'actions': {
         'redeploy': {'title': 'redeploy or update a stack', 'privs': ['Operator'], 'on': 'the one environment', 'role': 'Operator on that environment'},

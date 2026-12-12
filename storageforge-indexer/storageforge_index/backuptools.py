@@ -35,9 +35,9 @@ BACKENDS = {'restic': ('s3', 'b2', 'azure', 'gs', 'swift', 'rest', 'rclone'),
             'borg': (),
             'kopia': ('s3', 'b2', 'azure', 'gcs', 'webdav', 'rclone')}
 BORG_BACKEND = ('Borg reaches a folder or another host over SSH only: use restic or Kopia for S3, B2 or a REST server, '
-                'or a StorageForge host as the repository')
+                'or another managed host as the repository')
 KOPIA_APPEND_ONLY = 'Kopia cannot keep an append-only repository here: rclone serve sftp has no append-only mode. Use restic or Borg for that'
-APPEND_ONLY_KIND = 'append-only needs a repository on another StorageForge host, whose server refuses deletes'
+APPEND_ONLY_KIND = 'append-only needs a repository on another managed host, whose server refuses deletes'
 
 # the environment names a backend may set from the vault. Nothing else: no step sets LD_PRELOAD, PATH or BORG_RSH this way
 CREDENTIALS = {
@@ -162,7 +162,7 @@ def version_refusal(tool: str, text: str | None, backend: str | None = None, kin
     if tool == 'kopia':
         pin = kopia_pin()
         if shown != pin:
-            return f'Kopia {shown} is not the version StorageForge proves ({pin}): install it from the Toolbox'
+            return f'Kopia {shown} is not the version the controller proves ({pin}): install it from the Toolbox'
         return None
     low, below = FLOORS[tool]
     if low and v < low:

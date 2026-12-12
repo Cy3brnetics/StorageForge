@@ -1,5 +1,5 @@
-# Terraform for the workloads of StorageForge change plan "golden", generated DATE.
-#   terraform init && terraform plan        # read it first; StorageForge itself applies through its signed runner, not this
+# Terraform for the workloads of change plan "golden", generated DATE.
+#   terraform init && terraform plan        # read it first; the controller itself applies through its signed runner, not this
 # One provider block per kind: each points at the host its steps are on (docker over ssh://, an incus remote, qemu+ssh:// for libvirt).
 
 terraform {

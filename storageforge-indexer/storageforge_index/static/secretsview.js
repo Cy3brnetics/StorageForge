@@ -12,7 +12,7 @@ function vsecShowOnce(name, value, what) {
   const hide = () => { box.replaceChildren(); box.hidden = true; };
   box.hidden = false;
   box.replaceChildren(
-    text('p', `${what} ${name}. It is shown this once: copy it now. StorageForge will not show it again, here or anywhere.`),
+    text('p', `${what} ${name}. It is shown this once: copy it now. It will not be shown again, here or anywhere.`),
     code,
     button('Copy', async (ev) => {
       try { await navigator.clipboard.writeText(value); ev.target.textContent = 'Copied'; }
@@ -56,7 +56,7 @@ function vsecRow(s, manage, apply) {
   }), 'btn ghost sm'));
   if (manage && apply) li.append(button('Send to host…', () => vsecDo(async () => {
     const form = await formDialog({ title: `Send ${s.name} to a host?`, confirm: 'Send',
-      body: `Writes it to /run/storageforge/secrets/${s.name} on the host (mode 600, in memory: gone at reboot), for a script you run there yourself. A plan applied from StorageForge brings it by itself.\n\nA signed run with the host's deploy key, so the host must be set up for deploys. Its policy must allow that host and step.`,
+      body: `Writes it to /run/storageforge/secrets/${s.name} on the host (mode 600, in memory: gone at reboot), for a script you run there yourself. A plan applied from this server brings it by itself.\n\nA signed run with the host's deploy key, so the host must be set up for deploys. Its policy must allow that host and step.`,
       fields: [
         { name: 'host', label: 'Host', required: true, placeholder: 'nas-01', value: s.policy && s.policy.hosts.length === 1 ? s.policy.hosts[0] : '' },
         { name: 'step', label: 'The step that will read it there (blank = send-secret)', placeholder: 'secret-file',

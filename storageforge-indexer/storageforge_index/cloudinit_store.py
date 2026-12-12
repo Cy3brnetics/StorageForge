@@ -692,7 +692,7 @@ def say_step(conn, p: dict, target: str, say, login: str | None = None, host: st
         if key not in cloudinit_keys.KEYS:
             near = difflib.get_close_matches(key, sorted(cloudinit_keys.KEYS), n=1)
             say('warn', f'cloud-init would ignore {key} in the user-data of {tv}' + (f' (did you mean {near[0]}?)' if near else '') +
-                ': a newer cloud-init than the list StorageForge holds may know it')
+                ': a newer cloud-init than the list the controller holds may know it')
     if not _say_secrets(conn, filled, r, tv, name, host or 'the host', step or target, say):
         return None
     if login is not None:

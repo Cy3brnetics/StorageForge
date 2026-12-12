@@ -211,7 +211,7 @@ def _check_trust(conn, c, h, p, say):
     if p['state'] == 'absent':
         got = sshcerts.host_setting(conn, h['name'])
         if got['console'] or got['scan']:
-            say('warn', f'StorageForge logs in to {h["name"]} with certificates ({", ".join(k for k in sshcerts.PURPOSES if got[k])}): after this only its key in authorized_keys gets in')
+            say('warn', f'The controller logs in to {h["name"]} with certificates ({", ".join(k for k in sshcerts.PURPOSES if got[k])}): after this only its key in authorized_keys gets in')
         say('note', 'removes the CA, the principals and the revocation list. authorized_keys is not touched')
         return
     if not sshcerts.ca_public(conn):

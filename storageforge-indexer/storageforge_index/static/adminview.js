@@ -346,7 +346,7 @@ async function loadBackups() {
     renderAdminKpis();
     if (b.external) {
       // PostgreSQL with no pg_dump on the controller: nothing here can run, so no buttons and no copy target to save
-      box.replaceChildren(text('p', 'This database is PostgreSQL and pg_dump is not installed on the controller, so StorageForge cannot back it up. Install the PostgreSQL client (the image built with EXTRAS=postgres has it), or back it up with pg_dump elsewhere, and keep the vault secret safe.', 'st-failed'));
+      box.replaceChildren(text('p', 'This database is PostgreSQL and pg_dump is not installed on the controller, so it cannot back it up. Install the PostgreSQL client (the image built with EXTRAS=postgres has it), or back it up with pg_dump elsewhere, and keep the vault secret safe.', 'st-failed'));
       return;
     }
     const pg = b.dialect === 'postgres';
@@ -527,7 +527,7 @@ async function loadMaintenance() {
     cards.push(el('div', { class: 'card stack' },
       text('h3', 'Controller release & health'),
       el('div', { class: 'row wrap' },
-        text('b', `StorageForge ${v.version}`),
+        text('b', `Version ${v.version}`),
         v.update_available ? text('span', `Release ${v.latest} is available`, 'st-warn') : text('span', v.checking ? 'Up to date' : 'Release check not configured (STORAGEFORGE_UPDATE_URL)', 'muted small')),
       v.source ? text('p', `Source: ${v.source}${v.checked_at ? ` · checked ${fmtTime(v.checked_at)}` : ''}${v.error ? ` · ${v.error}` : ''}`, 'muted small') : '',
       el('div', { class: 'row wrap' },
@@ -675,7 +675,7 @@ async function loadMaintenance() {
       text('h3', 'Operational logbook & export'),
       text('p', 'Combined timeline of audit events, deployments, scans, scheduled runs and task runs on this controller.', 'muted small'),
       el('div', { class: 'row wrap' }, qIn, button('Filter', refreshLogs, 'btn sm'),
-        ...['csv', 'json', 'text'].map((fmt) => button(`Export ${fmt.toUpperCase()}`, () => download(`/api/log/export?format=${fmt}`, `storageforge-log.${fmt === 'text' ? 'txt' : fmt}`), 'btn ghost sm'))),
+        ...['csv', 'json', 'text'].map((fmt) => button(`Export ${fmt.toUpperCase()}`, () => download(`/api/log/export?format=${fmt}`, `audit-log.${fmt === 'text' ? 'txt' : fmt}`), 'btn ghost sm'))),
       outBox, list));
     refreshLogs();
   }

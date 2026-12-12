@@ -47,7 +47,7 @@ def check_range(text) -> str:
     if net.prefixlen < MIN_PREFIX:
         raise ScanRefused(f'{net} is too wide: /{MIN_PREFIX} at most')
     if not net.is_private:
-        raise ScanRefused(f'{net} is not a private network: StorageForge won\'t scan the internet')
+        raise ScanRefused(f'{net} is not a private network: this server won\'t scan the internet')
     return str(net)
 
 

@@ -26,7 +26,7 @@ NEVER = [  # (pattern, why): the machine's own, not what it does
     (r'(cloud-|ds-identify|pollinate|jeos-|combustion|ignition|afterburn)', 'first-boot setup belongs to the target'),
     (r'(NetworkManager|networking(\.|$)|wicked|networkd-dispatcher|dhcpcd|connman|iwd|wpa_supplicant|netplan)', 'the target keeps its own network setup'),
     (r'(qemu-guest-agent|spice-vdagent|open-vm-tools|vmtoolsd|vgauth|lxd-agent|hv-|hyperv|waagent|google-|amazon-ssm|xe-)', 'guest tools belong to the target'),
-    (r'(sf-job-|sf-task-|storageforge)', 'a StorageForge deploy writes it again'),
+    (r'(sf-job-|sf-task-|storageforge)', 'a deploy from the controller writes it again'),
     (r'(ufw|firewalld|nftables|iptables|ip6tables|netfilter-persistent|shorewall|ferm)(\.|$)',
      'a firewall without its rules could shut out SSH: the firewall comes across with its rules, through the network plans'),
     (r'(grub-|secureboot-|finalrd|shim-|ua-|ubuntu-advantage|ubuntu-pro|rhsmcertd|insights-client|SuSEConnect)', 'boot and subscriptions belong to the target'),
@@ -172,7 +172,7 @@ changes.register('services', {'group': 'Software', 'label': 'Start the services 
     F('from_host', 'host', 'The services of', required=True, placeholder='web-01'),
     F('timers', 'bool', 'Timers, backups and mail too (a migration, not a test copy)')],
     'help': 'Enables and starts here what that host enables, from its last scan. Never disables or unmasks anything, and lists a unit '
-            'that is not installed here. The base system, network setup, guest tools and StorageForge jobs are always left out.'},
+            'that is not installed here. The base system, network setup, guest tools and the controller\'s own jobs are always left out.'},
     ('from_host', 'timers'), lambda p: f'Services of {p["from_host"]}', _check, _ansible, args_of=_args)
 changes.EXTRA_BASH.append(BASH)
 

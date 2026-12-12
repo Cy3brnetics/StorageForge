@@ -24,7 +24,7 @@
     ]);
     const items = commands.commands.filter((c) => families.includes(c.path[0]));
     const select = node('select', { 'aria-label': 'Operation' }, ...items.map((c, i) => opt(c.path.join(' › '), i)));
-    const host = node('select', { required: true, 'aria-label': 'Execution host' }, opt('Choose a host with StorageForge installed', ''),
+    const host = node('select', { required: true, 'aria-label': 'Execution host' }, opt('Choose a host with the CLI installed', ''),
       ...hosts.indexed.map((h) => opt(h.hostname, h.hostname)));
     const account = node('input', { placeholder: 'Monitoring-only host account (if required)', 'aria-label': 'SSH account' });
     const fields = node('div', { class: 'stack' });

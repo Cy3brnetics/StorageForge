@@ -413,7 +413,7 @@ def _check_save(conn: Conn, body: dict, s: dict):
     schedule from an older version can still be read, hashed and uninstalled."""
     _no_destructive(body)
     if s['task_type'] == 'scan':
-        raise ValueError('StorageForge scans hosts from the server: set the host\'s own scan interval instead')
+        raise ValueError('The controller scans hosts itself: set the host\'s own scan interval instead')
     raw = (body.get('config') or body.get('config_json') or {})
     unsafe = sorted(k for k in (raw.get('env') or {}) if UNSAFE_ENV.fullmatch(str(k)))
     if unsafe:
@@ -824,7 +824,7 @@ def verify_run(conn: Conn, schedule: dict, report: dict) -> dict:
 
     h_rows = conn.all('SELECT host_id, hostname FROM hosts WHERE lower(hostname) = lower(:h)', {'h': schedule['host']})
     if not h_rows:
-        checks.append({'name': 'host_indexed', 'status': 'warn', 'message': f'host {schedule["host"]} is not in the StorageForge index'})
+        checks.append({'name': 'host_indexed', 'status': 'warn', 'message': f'host {schedule["host"]} is not in the index'})
         return result(False, 'The host reported this; it has no index to check against')
     hid, hname = h_rows[0][0], h_rows[0][1]
     done = report.get('finished_at') or report.get('started_at') or 0

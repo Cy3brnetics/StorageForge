@@ -19,9 +19,9 @@ function bytesToB64(bytes) {
 function status(text, kind = '') { const el = $c('cons-status'); el.textContent = text; el.dataset.kind = kind; }
 
 async function load() {
-  if (!CON.host) { status('Open a console from a host in StorageForge.', 'err'); $c('cons-connect').disabled = true; return; }
+  if (!CON.host) { status('Open a console from a host in the app.', 'err'); $c('cons-connect').disabled = true; return; }
   $c('cons-title').textContent = `Console: ${CON.host}`;
-  document.title = `${CON.host} · Console · StorageForge`;
+  document.title = sfDocTitle(CON.host, 'Console');
   try {
     CON.info = await getJSON(`/api/console/hosts/${encodeURIComponent(CON.host)}`);
   } catch (e) { status(e.message, 'err'); $c('cons-connect').disabled = true; return; }
@@ -29,14 +29,14 @@ async function load() {
   const opts = CON.info.routes.map((r) => ({ value: `ssh:${r.route}`, label: `SSH over ${r.label || r.route} (${r.address})` }));
   if (CON.info.serial) opts.push({ value: 'serial:', label: `Serial console${CON.info.serial.via === 'local' ? ' (on this machine)' : ` (through ${CON.info.serial.host})`}` });
   sel.replaceChildren(...opts.map((o) => sfNode('option', { value: o.value }, o.label)));
-  if (!opts.length) { status(`${CON.host} has no address from its scans, and is no VM StorageForge knows.`, 'err'); $c('cons-connect').disabled = true; }
+  if (!opts.length) { status(`${CON.host} has no address from its scans, and is no VM this server knows.`, 'err'); $c('cons-connect').disabled = true; }
   $c('cons-route-help').textContent = 'SSH uses the key bound to this host for "console" in the vault, and only a host key a scan confirmed. '
     + 'The serial console works when the network or SSH of a VM does not. Your password is asked for each session.';
   $c('cons-rec').hidden = !CON.info.recording;
   if (CON.info.monitoring_only) {
     // a monitoring-only host (agentconsole.py): SSH is turned on for this session alone, as an account the host's admin listed
     $c('cons-user-label').hidden = false;
-    $c('cons-route-help').textContent = `${CON.host} is monitoring only: StorageForge has no SSH login there. For this session SSH is turned on through `
+    $c('cons-route-help').textContent = `${CON.host} is monitoring only: the controller has no SSH login there. For this session SSH is turned on through `
       + 'storageforge-agentctl with a key made for it, as an account the host\'s admin listed in /etc/storageforge-agent/console_users, and turned off again when it ends. '
       + 'The agent itself has no part in it. Your password is asked for each session.';
   }

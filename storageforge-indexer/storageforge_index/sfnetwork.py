@@ -43,13 +43,13 @@ NAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A
 # The networks kept with these helpers, each under a setting of its own, and the words a person reads for it. 'sfnet' is the storage
 # and management network; 'sfedge' is SF Edge's (docs/superpowers/specs/2026-12-12-sf-edge-design.md), whose own copy is the edge
 # controller's (storageforge_edge/edgenet.py). The main controller keeps one under 'sfedge' only as it is read back from there.
-NETWORKS = {'sfnet': 'the StorageForge network', 'sfedge': 'the StorageForge edge network'}
+NETWORKS = {'sfnet': 'the storage network', 'sfedge': 'the edge network'}
 IFACE_OF = {'sfnet': sfnet.IFACE_RE, 'sfedge': re.compile(r'sfe-[0-9a-f]{8}')}
 
 
 def _named(key: str) -> str:
     if key not in NETWORKS:
-        raise ValueError(f'{key!r} is not a network StorageForge keeps')
+        raise ValueError(f'{key!r} is not a network this controller keeps')
     return NETWORKS[key]
 
 
@@ -279,7 +279,7 @@ def join_controller(conn: Conn, actor: str, endpoint: str | None = None, hub: bo
     """The controller as a member of its own, through its link. endpoint: where hosts call it (in Docker, the Docker host's
     address, with the UDP port published); without one the controller calls the hosts and keeps the paths open."""
     if not sfcontroller.configured():
-        raise sfnet.NetworkError('this controller was not started with a link for the StorageForge network: see docs/infrastructure-map.md')
+        raise sfnet.NetworkError('this controller was not started with a link for the storage network: see docs/infrastructure-map.md')
     where = _normalize_endpoint(endpoint)
     if where and not _callable(where):
         raise sfnet.NetworkError('where to call it is a host name, IPv4 or IPv6 address, without a port')
@@ -420,7 +420,7 @@ def plan(conn: Conn, actor: str, open_vault=None) -> dict:
     todo = tasks(conn)
     if not todo:
         return {'plan_id': None, 'tasks': 0}
-    name = f'StorageForge network {now_text(seconds=True)}'
+    name = f'Storage network {now_text(seconds=True)}'
     return {'plan_id': changes.save_plan(conn, {'name': name, 'tasks': todo}, actor), 'tasks': len(todo), 'name': name}
 
 
@@ -532,18 +532,18 @@ def problems(conn: Conn) -> dict:
         said = None
     if said and (said['error'] or said['old']):
         # the controller's own end: its pairs and its connections over the network wait on the link, whose word is otherwise only on the page
-        out['sfnet-link'] = ('sfnet-link', sfcontroller.NAME, 'The controller\'s link on the StorageForge network is from an earlier release' if said['old']
-                             else 'The controller\'s link on the StorageForge network reports a problem',
+        out['sfnet-link'] = ('sfnet-link', sfcontroller.NAME, 'The controller\'s link on the storage network is from an earlier release' if said['old']
+                             else 'The controller\'s link on the storage network reports a problem',
                              (f'It reports: {said["error"]}. ' if said['error'] else '') + (sfcontroller.OLD_LINK[0].upper() + sfcontroller.OLD_LINK[1:] if said['old'] else
                              'Until it is put right the controller\'s own peers are not what the network plan says. The link\'s log says more '
                              '(docker compose -f docker-compose.yml -f docker-compose.sfnet.yml logs sfnet in Docker, journalctl -u storageforge-sfnet-link on a host), and the controller\'s section '
                              'of the network page shows what it has; once it is put right, apply the controller again'), 'warn')
     for m in members:
         if m.get('key_changed'):
-            out[f'sfnet-key:{m["host"]}'] = ('sfnet-key', m['host'], f'{m["host"]} has a different key on the StorageForge network',
+            out[f'sfnet-key:{m["host"]}'] = ('sfnet-key', m['host'], f'{m["host"]} has a different key on the storage network',
                                            'Nobody planned a rotation: either the interface was made again by hand, or this is another machine. Its peers still hold the key on record', 'crit')
         elif m.get('key_unasked'):
-            out[f'sfnet-key:{m["host"]}'] = ('sfnet-key', m['host'], f'{m["host"]} has a second key waiting on the StorageForge network that nobody asked for',
+            out[f'sfnet-key:{m["host"]}'] = ('sfnet-key', m['host'], f'{m["host"]} has a second key waiting on the storage network that nobody asked for',
                                            'A rotation was started on the host and not from here. The key is not taken, and the next plan removes it', 'warn')
         elif m.get('unknown'):
             out[f'sfnet-peer:{m["host"]}'] = ('sfnet-peer', m['host'], f'{m["host"]} has a peer on {sfnet.iface_of(network)} that nobody asked for',
@@ -555,14 +555,14 @@ def problems(conn: Conn) -> dict:
     waiting = [p for p in bare if p.get('pending')]
     bare = [p for p in bare if not p.get('pending')]
     if bare:
-        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(bare)} pair(s) on the StorageForge network without a preshared key'
+        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(bare)} pair(s) on the storage network without a preshared key'
                             + (f', {len(waiting)} not yet confirmed' if waiting else ''),
                             'Their WireGuard handshake is X25519 alone, which a quantum computer could break on traffic recorded today. '
                             'Save and run the network plan (and apply the controller), which gives each pair its key', 'warn')
     elif waiting:
         # both ends show a key, and no apply has said wg took the current one: so every pair reads after the upgrade to the release
         # that records it, until the plan runs again on every member
-        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(waiting)} pair(s) on the StorageForge network with a preshared key not yet confirmed',
+        out['sfnet-psk'] = ('sfnet-psk', 'storageforge', f'{len(waiting)} pair(s) on the storage network with a preshared key not yet confirmed',
                             'Each end shows a preshared key, but no apply has said wg took the pair\'s current one, so it may be an old key. '
                             'Save the network plan, deploy it to every member, and apply the controller', 'warn')
     return out
@@ -730,11 +730,11 @@ class _opened:
     def __enter__(self):
         from .vault import VaultError
         if self.open_vault is None:
-            raise sfnet.NetworkError('the peers of the StorageForge network need preshared keys, which are made and kept in the vault: unlock it')
+            raise sfnet.NetworkError('the peers of the storage network need preshared keys, which are made and kept in the vault: unlock it')
         try:
             self.v = self.open_vault()
         except VaultError as exc:
-            raise sfnet.NetworkError(f'the peers of the StorageForge network need preshared keys, which are made and kept in the vault: {exc}') from None
+            raise sfnet.NetworkError(f'the peers of the storage network need preshared keys, which are made and kept in the vault: {exc}') from None
         return self.v.__enter__()
 
     def __exit__(self, *exc):
@@ -1096,7 +1096,7 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
     names = sorted({security.known_host(conn, h) for h in host_names})
     addrs = ensure_members(conn, names, actor)
     ifname = sfnet.iface_of(_network(conn))
-    out.append(f'== StorageForge network ({ifname}) setup for {", ".join(names)} ==\n')
+    out.append(f'== Storage network ({ifname}) setup for {", ".join(names)} ==\n')
     for h, ip in sorted(addrs.items()):
         out.append(f'  ok        {h} assigned {ip} on {ifname}\n')
     want = set(names)
@@ -1173,5 +1173,5 @@ def bootstrap_hosts(db, conn: Conn, host_names: list[str], actor: str, out: list
     rc, _ = run_pass(f'{ifname} peers (NAT punch)', parallel=True)
     if rc != 0:
         return 1
-    out.append(f'  ok        StorageForge network ({ifname}) ready\n')
+    out.append(f'  ok        Storage network ({ifname}) ready\n')
     return 0

@@ -81,7 +81,7 @@ class HostKind(HostBase):
             self.specs(step('restic', 'host'))
         self.assertIn('no pinned SSH host key of backup01', str(cm.exception))
         got = moves.check(self.conn, moves.normalize({'name': 'p', 'steps': [step('restic', 'host')]}))
-        self.assertIn(('crit', 'StorageForge holds no pinned SSH host key of backup01: scan it, so the job reaches that host and no other'),
+        self.assertIn(('crit', 'the controller holds no pinned SSH host key of backup01: scan it, so the job reaches that host and no other'),
                       [(it['level'], it['text']) for it in got['steps'][0]['items']])
 
     def test_the_serve_conf_names_one_server_and_is_written_to_be_read_line_by_line(self):

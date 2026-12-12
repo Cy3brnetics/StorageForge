@@ -236,7 +236,7 @@ class Virtiofs(Driver):
             say('crit', f'{e["path"]} is on a network or virtual mount: virtiofs shares a local folder of the KVM host')
         say('note', f'{srv["name"]} needs libvirt (the script checks for virsh), virtiofsd, and the VMs named in the mounts defined on it')
         say('note', 'the device goes into each VM\'s persistent definition only. A running VM gets it at its next full power cycle (shut it down, '
-                    'then start it; a reboot is not enough), and StorageForge never restarts a VM')
+                    'then start it; a reboot is not enough), and the controller never restarts a VM')
         if not e['mounts']:
             say('warn', 'no VM mounts this share: add the VMs that should get it')
 

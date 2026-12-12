@@ -258,8 +258,8 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
         providers.append(('xenorchestra', 'vatesfr/xenorchestra', '~> 0.30'))
     tool = 'OpenTofu' if target == 'opentofu' else 'Terraform'
     cmd = 'tofu' if target == 'opentofu' else 'terraform'
-    out = [f'# {tool} for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
-           f'#   {cmd} init && {cmd} plan        # read it first; StorageForge itself applies through its signed runner, not this\n'
+    out = [f'# {tool} for the workloads of change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
+           f'#   {cmd} init && {cmd} plan        # read it first; the controller itself applies through its signed runner, not this\n'
            '# One provider block per kind: each points at the host its steps are on (docker over ssh://, an incus remote, qemu+ssh:// for libvirt).']
     if providers:
         out.append(_block('terraform', [('block', 'required_providers', [('attr', n, {'source': s, 'version': v}) for n, s, v in providers])]))
@@ -294,7 +294,7 @@ def terraform(plan: dict, target: str = 'terraform', conn=None) -> str:
             if i.get('runtime') == 'podman':
                 out.append(f'# podman stack {i["name"]} on {i["host"]} (in {i["dir"]}): Podman compose has no Terraform provider here; use the Bash or Puppet export')
             else:
-                out.append(f'# stack {i["name"]}: each compose service as a container. The compose file itself is what StorageForge deploys, in {i["dir"]}')
+                out.append(f'# stack {i["name"]}: each compose service as a container. The compose file itself is what the controller deploys, in {i["dir"]}')
                 if i['allow_from']:
                     out.append(f'# only {i["allow_from"]} may reach what it publishes: that rule is written by storageforge-fwrules, not here')
                 for s in i['services']:
@@ -532,7 +532,7 @@ def _xo_vm(rid: str, i: dict, conn=None, hashed=None) -> list[str]:
     out.append(_block(f'data "xenorchestra_sr" "{rid}"', [('comment', 'replace with the target storage repository name_label on this pool'), ('attr', 'name_label', p.get('sr') or 'Local storage')] + pool_attr))
     said = [
         ('comment', f'pool {pool or "(default)"} on {i["host"]}: template, network and SR UUIDs come from the xenorchestra data sources above'),
-        ('comment', 'CPU count and memory_max are inherited from the template in StorageForge (set them explicitly if your provider version requires it)'),
+        ('comment', 'CPU count and memory_max are inherited from the template on the controller (set them explicitly if your provider version requires it)'),
     ]
     attrs = [
         ('attr', 'name_label', i['name']),
@@ -810,9 +810,9 @@ def puppet(plan: dict, conn=None) -> str:
             keys.append(cloudinit.export_key(conn) if conn is not None else b'')
         return cloudinit.export_randhash(keys[0], plan.get('id'), step_id, user)
 
-    out = [f'# Puppet manifest for the workloads of StorageForge change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
+    out = [f'# Puppet manifest for the workloads of change plan "{changes.one_line(plan["name"])}", generated {now_text()}.\n'
            '# Needs the puppetlabs-docker module for Docker containers and stacks. Podman uses Quadlet units; Incus, LXC, libvirt and Proxmox use exec with an unless guard.\n'
-           '#   puppet apply --noop this.pp        # read it first; StorageForge itself applies through its signed runner, not this']
+           '#   puppet apply --noop this.pp        # read it first; the controller itself applies through its signed runner, not this']
     hosts = sorted({i['host'] for i in items if i['kind'] != 'skipped'})
     orphan_skipped = [i for i in items if i['kind'] == 'skipped' and i.get('host') not in hosts]
     if orphan_skipped:

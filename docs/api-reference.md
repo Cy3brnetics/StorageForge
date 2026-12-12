@@ -56,6 +56,10 @@ curl -b jar 'https://sf.lan:8443/api/search?q=*.cr2&limit=20'
 | POST 🔑 | `/api/routecode` | `{}` | this session's route key again and the server's time, `{"route_key", "now"}`, and from then on the session sends route codes (below) |
 | GET | `/api/version` | | this version, the newest release in `STORAGEFORGE_UPDATE_URL`'s repository, `update_available`, when it was checked, and why a check failed |
 | POST | `/api/version/check` | `{}` | run a release check now (`settings.manage`, rate limited) and return the updated version status |
+| GET | `/api/branding` | | no session needed: the display name and logo and favicon URLs (`name`, `logo`, `favicon`, `logo_type`, `favicon_type`; each null when not set) ([white label](web-ui.md#your-own-name-and-logo)) |
+| GET | `/branding/logo`, `/branding/favicon` | | no session needed: the image, with a CSP that runs nothing; 404 when not set |
+| PUT | `/api/settings/branding` | `{"name"?, "logo"?, "favicon"?}`: an image is `{"type": "image/svg+xml"\|"image/png", "data": base64}`, null removes it, a field left out is kept | `settings.manage`, audited; up to 1 MiB of body |
+| GET | `/api/licences` | | the Apache licence and the third-party notices as text, without the product name (the About dialog) |
 | GET | `/api/me` | | user, session length, when it ends; `tls`: the key exchange of this connection as the proxy saw it (`group`, `protocol`, `kind`: `post-quantum`, `classical` or `unknown`, `text`) |
 | PUT 🔑 | `/api/me` | `{"session_minutes"}` | 30–480 |
 
@@ -246,6 +250,9 @@ Each plan type has the same shape: list, create, one, check, script.
 | POST | `/api/shares/validate` | `{"host", "export", "index"?}`: check one share before saving |
 | POST | `/api/shares` | `{"host", "export", "index"?}`: add, or replace share `index` |
 | DELETE | `/api/shares?host=&index=` | remove a designed share |
+| GET | `/api/shares/old?host=` | the shares in the host's own config: whether each can be removed (and why not), the lines that would go, whether a removal is queued |
+| POST | `/api/shares/old` | `{"host", "shares": [{"protocol", "name", "path", "clients"?}]}`: queue their removal from the host's own config in its design, all or none |
+| DELETE | `/api/shares/old?host=&protocol=&name=&path=` | keep that share after all: its queued removal leaves the design |
 | GET, POST | `/api/tasks` | list (with block types, templates, schedules, where installed); create from `{"name", "host", "schedule", "blocks", "on_fail"}` |
 | GET, PUT, DELETE | `/api/tasks/<id>` | DELETE answers 409 while installed |
 | POST | `/api/tasks/check`, `/api/tasks/script` | for a task body, saved or not |

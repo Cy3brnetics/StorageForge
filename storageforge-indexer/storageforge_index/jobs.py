@@ -283,7 +283,7 @@ def _backup_spec(plan: dict, s: dict, c: dict, h: dict, paused: set, hs: dict | 
             raise ValueError(f'step {s["id"]}: {s["dst"]["host"]} has not been scanned')
         hostkey = pinned_key(rh, 'storageforge-repo')
         if not hostkey:
-            raise ValueError(f'step {s["id"]}: StorageForge holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that '
+            raise ValueError(f'step {s["id"]}: the controller holds no pinned SSH host key of {rh["name"]}: scan it, so the job reaches that '
                              'host and no other')
     try:
         bk = backuptools.validate({
@@ -1033,7 +1033,7 @@ def _own_key_section(s: dict, conf: str, apply: bool) -> str:
     return ''.join(out)
 
 
-RUN_WORDS = ('backups stop while StorageForge is down or its vault is locked, and start again when it is back')
+RUN_WORDS = ('backups stop while the controller is down or its vault is locked, and start again when it is back')
 
 
 def _run_section(s: dict, where: str, apply: bool) -> str:
@@ -1045,7 +1045,7 @@ def _run_section(s: dict, where: str, apply: bool) -> str:
     base = f'/etc/storageforge/jobs/{jid}'
     left = [f'{base}.repokey', f'{base}.env', f'{base}.gcs.json', f'{base}.rclone.conf', f'{base}.kopia']
     why = 'the key of this job is released at each run and never kept here'
-    out = [f'info {q("the repository key " + bk["key_secret"] + " is released at each run and never kept on this host: StorageForge starts each run and check of this job (no timer here), so " + RUN_WORDS)}\n']
+    out = [f'info {q("the repository key " + bk["key_secret"] + " is released at each run and never kept on this host: the controller starts each run and check of this job (no timer here), so " + RUN_WORDS)}\n']
     if apply:
         out.append(f'for f in {" ".join(q(f) for f in left)}; do [[ -e $f ]] || continue\n'
                    f'  rm -rf -- "$f" && doing "removed $f: {why}" || conflict "could not remove $f"\ndone\n')

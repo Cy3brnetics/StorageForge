@@ -21,7 +21,7 @@ function deployAccessForm(host, remove, refresh, close) {
   const title = remove ? `Remove deploy access from ${host}` : `Set up deploy access on ${host}`;
   const intro = remove
     ? 'Removes the storageforge-deploy user, its sudoers rule and the runner. Jobs installed on this host keep running on their timers, but a job or snapshot send that logs in to this host from another one uses that user and stops: move or remove those first. Needs root once: password is never stored.'
-    : 'Creates the storageforge-deploy user, whose SSH key can only start a runner that checks StorageForge\'s signature, and installs that runner. Needs root once: password is never stored. Leave admin user empty to use scan user\'s sudo.';
+    : 'Creates the storageforge-deploy user, whose SSH key can only start a runner that checks the controller\'s signature, and installs that runner. Needs root once: password is never stored. Leave admin user empty to use scan user\'s sudo.';
 
   const submitBtn = el('button', { type: 'submit', class: remove ? 'btn danger sm' : 'btn pri sm' }, remove ? 'Remove access' : 'Set up');
   const rowInputs = el('div', { class: 'row wrap' }, pw, admin, submitBtn);

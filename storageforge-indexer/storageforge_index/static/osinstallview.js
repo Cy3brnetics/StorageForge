@@ -132,7 +132,7 @@ function os2Render() {
     imageInfo.textContent = i ? `${i.url}\nchecked on the host against ${i.checksums}` : 'Checked on the host against the checksum you give.';
   };
   image.addEventListener('change', showImage);
-  const keypick = os2Select('os2-keypick', [['', 'A key pasted below'], ...d.keys.map((k) => [k.name, `${k.name} (kept in StorageForge)`])]);
+  const keypick = os2Select('os2-keypick', [['', 'A key pasted below'], ...d.keys.map((k) => [k.name, `${k.name} (kept in the vault)`])]);
   const key = os2Input('os2-key', { placeholder: 'ssh-ed25519 AAAA… you@laptop' });
   keypick.addEventListener('change', () => { const k = d.keys.find((x) => x.name === keypick.value); if (k) key.value = k.public_key; });
   key.addEventListener('input', () => { keypick.value = ''; });
@@ -166,7 +166,7 @@ function os2Render() {
     os2Field('Disk', os2Select('os2-disk', []), 'It goes into the largest stretch of unpartitioned space, or onto a blank disk. Nothing is shrunk, and the partitions and the bootloader of the running system are not written to.'),
     os2Field('Type the disk again to confirm', os2Input('os2-confirm', { placeholder: '/dev/…' })),
     os2Field('Size of its root, GiB', os2Input('os2-size', { inputmode: 'numeric', placeholder: 'empty: all the free space' })),
-    os2Field('Login account', os2Input('os2-user', { placeholder: 'admin' }), 'StorageForge reaches the new system at the same address. Give it the account that scans and plans log in with, or bind another afterwards.'),
+    os2Field('Login account', os2Input('os2-user', { placeholder: 'admin' }), 'The controller reaches the new system at the same address. Give it the account that scans and plans log in with, or bind another afterwards.'),
     os2Field('SSH key for that account', keypick), os2Field('Its public key', key),
     os2Field('sudo for that account', choice('os2-sudo', 'sudo')),
     os2Field('SSH host keys', choice('os2-hostkeys', 'host_keys')),

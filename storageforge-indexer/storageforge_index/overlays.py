@@ -25,7 +25,7 @@ CGNAT = ipaddress.ip_network('100.64.0.0/10')       # Tailscale, Headscale and N
 MAX_PEERS, MAX_TEXT, MAX_LIST, MAX_INPUT = 2000, 255, 64, 4 * 1024 * 1024
 
 # what a network is called, in the console, on the map and in a plan
-LABELS = {'storageforge': 'the StorageForge network', 'storageforge-edge': 'the StorageForge edge network', 'tailscale': 'Tailscale', 'netbird': 'NetBird', 'zerotier': 'ZeroTier', 'nebula': 'Nebula',
+LABELS = {'storageforge': 'the storage network', 'storageforge-edge': 'the edge network', 'tailscale': 'Tailscale', 'netbird': 'NetBird', 'zerotier': 'ZeroTier', 'nebula': 'Nebula',
           'netmaker': 'Netmaker', 'wireguard': 'WireGuard', 'openvpn': 'OpenVPN', 'ipsec': 'IPsec', 'openziti': 'OpenZiti', 'overlay': 'a private network'}
 
 # an interface's name says whose it is. In order: the first that matches. `sf0` is StorageForge's own (section 2.1)

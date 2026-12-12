@@ -611,7 +611,7 @@ def problems(conn: Conn, now: float | None = None) -> dict:
             out[f'clamav-failed:{host}'] = ('clamav-failed', host, f'ClamAV scan failed on {host}', f'exit code {run["exit_code"]}, {run["scanned"]} files scanned', 'crit')
         last = (run or {}).get('finished_at') or d['at']
         if now - last > 2 * jobs.period(d['detail'].get('schedule')) + 86400:
-            out[f'clamav-stale:{host}'] = ('clamav-stale', host, f'No recent ClamAV result from {host}', 'the scan has not reported in twice its schedule; a StorageForge scan of the host reads it', 'warn')
+            out[f'clamav-stale:{host}'] = ('clamav-stale', host, f'No recent ClamAV result from {host}', 'the scan has not reported in twice its schedule; a scan of the host from here reads it', 'warn')
         if run and run['signatures_at'] and now - run['signatures_at'] > SIGNATURES_OLD:
             out[f'clamav-signatures:{host}'] = ('clamav-signatures', host, f'ClamAV signatures are old on {host}', f'as of {run["version"]}', 'warn')
     return out

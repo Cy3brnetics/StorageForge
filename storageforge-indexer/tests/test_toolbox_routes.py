@@ -148,7 +148,7 @@ class Routes(Base):
         self.assertEqual(c.post('/api/toolbox/bundles/remove', json={'host': 'box', 'bundle_id': 'mine'}).status_code, 400)
         self.assertEqual(c.post('/api/toolbox/profiles/host/box/stage', json={}).status_code, 400)
         self.assertEqual(len(self.audited('toolbox.stage')), 1)
-        self.assertEqual(self.audited('toolbox.bundle.remove'), [{'bundle': 'mine', 'why': 'no StorageForge-managed tools from bundle Mine are installed on box'}])
+        self.assertEqual(self.audited('toolbox.bundle.remove'), [{'bundle': 'mine', 'why': 'none of the tools of bundle Mine that the controller installs is on box'}])
         self.assertEqual(self.audited('toolbox.profile.stage'), [{'role': 'edge', 'why': 'all tools in role edge are excluded on box'}])
 
     def test_actions_and_overrides(self):

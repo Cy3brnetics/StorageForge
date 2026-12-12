@@ -225,7 +225,7 @@ netshares.register(S3(
     fields=[Field('port', 'int', 'Port', 'The TCP port the S3 endpoint listens on.', options=(1024, 65535), default=DEFAULT_PORT),
             Field('secret', 'secret', 'Vault secret with the access keys', 'Lines access_key_id = … and secret_access_key = …', required=True, placeholder='nas-s3-keys'),
             Field('tls', 'bool', 'Serve over HTTPS', 'Needs the certificate and key files below. Without it the keys cross the network in the clear.', default=False),
-            Field('cert_file', 'path', 'TLS certificate file on the server', 'Such as the self-signed StorageForge certificate.', placeholder='/etc/storageforge/tls/cert.pem'),
+            Field('cert_file', 'path', 'TLS certificate file on the server', 'Such as the controller\'s self-signed certificate.', placeholder='/etc/storageforge/tls/cert.pem'),
             Field('key_file', 'path', 'TLS key file on the server', '', placeholder='/etc/storageforge/tls/key.pem')],
     mount_fields=[Field('secret', 'secret', 'Vault secret with its copy of the access keys', 'Lines access_key_id = … and secret_access_key = …', required=True, placeholder='pc-s3-keys'),
                   Field('crypt', 'bool', 'Encrypt on the client (rclone crypt)', 'Data is encrypted before it reaches the server. Lose the secret and the data is gone.', default=False),
