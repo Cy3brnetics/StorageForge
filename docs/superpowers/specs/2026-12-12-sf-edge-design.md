@@ -54,6 +54,10 @@ What Pangolin is made of, and what SF Edge puts in each place:
    the main controller installs it through a deploy wizard that asks which connected hosts take which part (section *Deploying it:
    the wizard*). Answer 9 still holds at run time: once deployed, the edge controller and its nodes keep working with the main
    controller down.
+11. **Default placement and the owner's own deployment** (later the same day): the wizard suggests an exit for the edge controller
+   by default. The owner's own setup, which v1 has to cover: **the exit is a guest on a Proxmox VE host with a single public IPv4
+   address**, and **the edge controller (the admin panel) lives in the homelab**, on a site (section *An exit behind its hypervisor's
+   one public address*).
 
 ## Goals
 
@@ -67,7 +71,9 @@ What Pangolin is made of, and what SF Edge puts in each place:
   `sfnet`, and nothing of StorageForge's management goes over `sfedge`.
 - **Any managed host can be an exit**, chosen per resource from a list of candidates the controller works out: hosts with an address
   the exposure engine (`exposure.py`) rates `any`, ports 80/tcp, 443/tcp and the edge's WireGuard port free, and a supported
-  distribution. A host that is not a candidate is listed with the reason.
+  distribution. A host that is not a candidate is listed with the reason. **A guest whose hypervisor holds the public address** is a
+  candidate too: a VM or container on a Proxmox VE host with one public IPv4 address, reached through port forwards the plan puts on
+  that host (owner's answer 11).
 - **Any managed host with a container runtime can be a site**, including a remote node behind the SSH tunnel: the site connector only
   dials out.
 - **A resource** is: a domain, an exit (and optionally a standby exit), one or more targets (each a site and an `address:port` on
@@ -184,11 +190,13 @@ SF Edge is switched on from the main controller (Edge → **Set up SF Edge…**)
 what the main controller already knows about every connected host (its addresses and what exposure rates them, its distribution, free
 ports, container runtime, whether it is a remote node behind NAT) and asks, one step at a time:
 
-1. **Where the edge controller goes:** beside the main controller (the default), on a site host, or on an exit. Each choice says what
+1. **Where the edge controller goes:** on an exit (the default, owner's answer 11), on a site host, or beside the main controller. Each choice says what
    it means: beside the main controller, both are lost together with that machine; on an exit, the management survives the loss of
    every site; on a site, it stays inside the network it serves.
 2. **Which hosts are exits.** Only candidates can be picked (a public address, 80/tcp, 443/tcp and the edge's WireGuard port free, a
-   supported distribution); the others are listed greyed with the reason. Optionally a standby for each.
+   supported distribution); the others are listed greyed with the reason. Optionally a standby for each. A Proxmox VE host with one
+   public address is offered two ways in: pick an existing guest on it, or have the plan make one (a Debian 13 LXC container or VM,
+   through the existing `qm` and `pct` steps). Either way the wizard shows the port forwards it will add on the Proxmox host.
 3. **Which hosts are sites**, and on each, which local addresses and ports may be published (the site's allow list). Hosts with no
    container runtime are offered the Toolbox's Docker or Podman install first.
 4. **The first resource**, optional: a domain, an exit, a target, and an access rule, since with none it serves nobody.
@@ -198,6 +206,26 @@ ports, container runtime, whether it is a remote node behind NAT) and asks, one 
 
 Adding a host later, moving the edge controller, or removing SF Edge runs the same wizard from where things stand. Removing it takes
 every node's config, container and firewall table away and keeps the edge controller's last backup in the main controller.
+
+### An exit behind its hypervisor's one public address (owner's answer 11)
+
+The owner's exit is a guest on a Proxmox VE host that has a single public IPv4 address; the guest has a private address on a bridge
+of that host. The main controller already knows both: the Proxmox host as a scanned host and a platform connection, the guest as a
+workload on it. v1 covers this layout as a first-class case:
+
+- **Port forwards on the Proxmox host.** The plan adds DNAT from the host's public address to the guest for 80/tcp, 443/tcp and the
+  edge's WireGuard UDP port, and nothing else, in a table of its own (`storageforge_edge_dnat`) written by `storageforge-fwrules` with
+  its rollback timer, so a mistake cannot cut the Proxmox host off. The check refuses when one of those ports is already in use on
+  the host itself, and it never touches 8006 (the Proxmox web UI) or 22.
+- **The guest's firewall** is the exit's firewall as above. The Proxmox firewall for the guest (`pve-firewall`), when it is on, gets
+  the same three ports through the Proxmox API connection.
+- **Exposure is read through the forward.** `exposure.py` rates the guest `any` for exactly the forwarded ports, and the path is
+  drawn on the infrastructure map: internet → Proxmox host's public address → guest.
+- **Certificates.** HTTP-01 works unchanged: the domain points at the Proxmox host's public address, and 80/tcp is forwarded.
+- **The edge controller in the homelab.** With the edge controller on a site, the exit's node pulls its bundles from the edge
+  controller's `sfedge` address, through the WireGuard tunnel the site keeps open to the exit; the site container's nftables allow the
+  exit's `/32` to reach that one API port as well as its resources' ports. Nothing in the homelab is opened to the internet for it.
+  If the homelab is offline, the exit keeps serving what it has and keeps its last config; changes wait until the homelab is back.
 
 ### The network: `sfedge`
 
@@ -484,6 +512,9 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 4. Exit: catalog entries, `edge-exit`, `edge-cert`, `edge-route`, access rules compiled to nginx, several targets and `upstream`,
    the standby exit. Tests: generated nginx passes `nginx -t` in a container; a failed
    check restores the previous file; refused when DNS does not point at the exit.
+   An exit that is a guest on a Proxmox VE host with one public address (answer 11): the DNAT table on the host, with its rollback
+   timer, and the guest made by `pct` or `qm` when asked. Tests: only 80, 443 and the WireGuard port are forwarded; 8006 and 22 are
+   refused; exposure rates the guest `any` for exactly those ports.
 5. Logging, monitoring, alerts, the Edge page; GeoIP on the exit (module, databases, timer), `edge_visitors`, the Visitors tab and map.
    Tests: a log line with a country and ASN is counted once; rows past the retention are deleted; a ban from the table is a plan.
 6. Login: Authelia via `auth_request`, its portal published as a resource on the same exit.
@@ -491,7 +522,7 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
    inside its UI, and the nightly copy of the edge controller's backup. Tests: a host that is not a candidate cannot be picked as an
    exit; the wizard's plan installs nothing before it is applied; no enrolment token appears in a plan, a script or the audit log.
 8. Exposure, security findings, crypto inventory, `docs/edge.md`, and a lab tier: an exit VM with a public-like address, a site VM,
-   a target, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
+   a target, an exit as a guest behind a Proxmox host's one address, CRS's own regression payloads against `detect` and `block`, the exit taken over (it must not reach the LAN), and the
    main controller stopped (the Edge UI keeps working), then the edge controller stopped too (everything keeps serving).
 
 ## Open questions for the owner
@@ -508,9 +539,7 @@ Each phase is its own commits, with unit tests on both databases, and each is *b
 7. **"Block by default" and the WAF.** This spec reads it as covering the WAF too: a new resource's WAF blocks from the start, and
    `detect` is a time-limited tuning mode. Or did you mean access only, with new resources' WAF starting in `detect` as first written?
 
-8. **The wizard's default placement for the edge controller.** Beside the main controller (this spec), or should it suggest an exit,
-   so the management survives the loss of the main controller's machine?
-9. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
+8. **Edge controller logins.** Its own accounts (this spec), or also Authelia in front of its UI from day one?
 
 ## Post-1.0
 
