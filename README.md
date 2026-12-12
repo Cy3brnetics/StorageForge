@@ -125,6 +125,8 @@ git checkout v0.6.11
 docker compose up -d --build
 ```
 
+`v0.6.11` is the latest release. Check out `main` instead for what has been added since, or `mcp`, `proxy` or `mcp-proxy` for those features (see [Where it stands](#where-it-stands)).
+
 **2. Keep the vault secret somewhere else.** Without it, the vault's SSH keys can't be read, and backups never hold it.
 
 ```bash
@@ -153,7 +155,18 @@ To try it without touching a real host, `examples/demo/demo.sh` runs the whole f
 
 ## Where it stands
 
-- Version 0.6.11 (2026-11-27). Releases are tagged `vX.Y.Z`; see the [changelog](CHANGELOG.md).
+- **`main` is mostly stable** (the owner, 2026-12-12). It is the baseline: storage and the basics. Fixes land there first, and it is what to run if you follow a branch rather than a release. "Mostly" means what the [changelog](CHANGELOG.md) marks *built, not lab-tested* still hasn't met a real machine in the lab (see [How it is tested](#how-it-is-tested)).
+- Version 0.6.11 (2026-11-27) is the latest release; `main` has more since, listed under *Unreleased* in the [changelog](CHANGELOG.md). Releases are tagged `vX.Y.Z`.
+- Four branches are maintained, on GitHub and on the project's Forgejo:
+
+  | Branch | What it is | State |
+  | :--- | :--- | :--- |
+  | `main` | The baseline: storage and the basics | Mostly stable |
+  | `mcp` | `main` plus the [MCP server](https://github.com/Cy3brnetics/StorageForge/blob/mcp/docs/mcp.md): AI assistants and other MCP clients read the index, ask for scans and get report-only plan scripts, and change nothing on a host | Built and unit-tested, not lab-tested |
+  | `proxy` | `main` plus SF Edge: publish services on local networks through an exit node chosen from your hosts, over a StorageForge network of its own, behind a WAF made of stock distribution packages (nginx, ModSecurity with the OWASP Core Rule Set, CrowdSec), with Authelia for logins and a map of who connects from where | Being designed: [the spec](https://github.com/Cy3brnetics/StorageForge/blob/proxy/docs/superpowers/specs/2026-12-12-sf-edge-design.md) |
+  | `mcp-proxy` | Both of the above | Follows `mcp` and `proxy` |
+
+  `main` is merged into the other three as it moves, and `mcp-proxy` takes `mcp` and `proxy` as they move. A feature graduates into `main` only when the owner says so.
 - It is meant for a LAN behind its TLS proxy. Don't publish it on the internet. The one port that may face it is the optional [tunnel for remote nodes](docs/remote-nodes.md).
 - 0.6.2 onwards follow the [0.7.0 roadmap](roadmap-0.7.0.md): the backend is being consolidated so each job is done in one place, with fixes along the way. What has not met a real device or service is listed in the [changelog](CHANGELOG.md), [roadmap.md](roadmap.md) and [progress.md](progress.md).
 
