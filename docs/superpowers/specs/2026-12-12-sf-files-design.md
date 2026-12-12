@@ -1,79 +1,108 @@
-# SF Files: browse, view, edit and move files on every host StorageForge manages
+# SF Files: one library of every file on every host StorageForge manages
 
-Date: 2026-12-12. A new add-on, asked for by the owner on 2026-12-12, developed on a branch of its own from `proxy` (open question 6)
-until the owner says where it lives. It ships as it is developed, with no version of its own, like SF Edge (edge answer 16). File
-names are from `proxy` at `4f69c4a`.
+Date: 2026-12-12. A new add-on, asked for by the owner on 2026-12-12, developed on a branch of its own from `proxy` (open question
+13) until the owner says where it lives. It ships as it is developed, with no version of its own, like SF Edge (edge answer 16).
+File names are from `proxy` at `4f69c4a`.
 
-**Status (2026-12-12).** This design, with its open questions. Phase 1 (read-only browsing and viewing) is built, not lab-tested:
-see *Build order*. Every default below marked **proposal** waits for the owner.
+**Revision (2026-12-12, second pass).** The first pass of this design (`6eee605f`) made SF Files a live file browser that lists
+folders over SSH and never uses the index. The owner's answers 6 to 8 say otherwise: SF Files browses **StorageForge's index**,
+which is what makes it fast and network-wide, then checks **the one folder in view** against its host, and touches a host for a
+file only when someone opens, edits or downloads it. This revision changes the browsing model, adds the library (Spacedrive is the
+model, answer 5), the image editor, the decisions on the terminal and on office documents (answers 5 and 9), and keeps what still
+holds of the first pass: the container, Authelia, the rules, the narrow door to the hosts, paths as bytes, our own editors, the
+guarded write path, the FTP client and the download manager.
+
+**Status (2026-12-12).** This design, with its open questions. Phase 1 (the read-only, index-first explorer) is being built on
+this branch: see *Build order*. Every default below marked **proposal** waits for the owner.
 
 ## Intent
 
-The owner's request of 2026-12-12: "Build the file browser / FTP client / file editor." A web page where a person signs in once and
-then reaches the files on every host StorageForge manages: browse them, view and download them, edit text and other files, upload,
-and move files between those hosts and servers outside through FTP, FTPS and SFTP.
-
-StorageForge already shows files, but only **from the index** (rule 2: views answer from the index, and never open an SSH
-connection): `fsbrowse.js` and `/api/fs/browse` list what the last scan saw. SF Files is the other half: it reads and writes the
-hosts themselves, live. That is why it is a container of its own, apart from the controller, with its own sign-in and its own
-audit, and why it reaches each host through one narrow door made for it.
+A web page where a person signs in once (Authelia) and sees **one library of every file on every host StorageForge manages**,
+browsed from StorageForge's index so it is fast and covers the whole network, checked live against the host for the folder in view,
+with our own editors for every kind of file, an FTP client, and a download manager. It is closer to Spacedrive than to a web FTP
+client, and it has no terminal.
 
 ### The owner's answers (2026-12-12)
 
-1. **What it is** (2026-12-12): "Build the file browser / FTP client / file editor."
-2. **Where it runs and who it serves** (later the same day): "separate container and address in the proxy, separate from SF; will
-   use Authelia for login like everything else; but instead of managing files it accesses files across the entire SF-managed
-   network." So: a container of its own (`storageforge-files`), not part of the controller; its own address, published through
-   SF Edge; sign-in through Authelia exactly as the edge controller does it (edge answer 18); white-label as the edge controller is
-   (edge answer 19); and what it serves is the files on the hosts, not StorageForge's own management of them (plans, designs and
-   shares stay the controller's).
-3. **Editors and a download manager** (later the same day): "but it also has built in editors for all file types - and a file
-   download manager". Sections *Viewers and editors* and *The download manager*.
-4. **Its own editors** (later the same day): "make new editors the ones i have tried in the past kinda suck unless its vscode or
-   the OG cloud9 you cant do any worse". SF Files writes its own editors, in plain JavaScript served by the container, to the bar
-   of VS Code and the original Cloud9; it does not vendor CodeMirror, Monaco, Ace or the like. Section *The editor engine*.
+In the order they came, verbatim, with what each decides.
+
+1. "build the file browser / ftp client / file editor"
+   The three things it is.
+2. "separate container and address in the proxy separate from SF - will use Autheilia for log in like everything else but
+   instead of manage files it accesses files across the entire sf managed network"
+   A container of its own (`storageforge-files`), not part of the controller; its own address, published through SF Edge; sign-in
+   through Authelia exactly as the edge controller does it (edge answer 18); white-label as the edge controller is (edge answer 19).
+   It serves the files on the hosts; plans, designs and shares stay the controller's.
+3. "but it also has built in editors for all file types - and a file download manager"
+   Sections *Viewers and editors* and *The download manager*.
+4. "make new editors the ones i have tried in the past kinda suck unless its vscode or the OG cloud9 you cant do any worse"
+   Our own editors, to the bar of VS Code and the original Cloud9; no CodeMirror, Monaco, Ace or other editor library.
+   Section *The editor engine*.
+5. "photopea for photo to - dosnt have to be full photoshop but close - no terminal this is just gonna be closer to spacedrive"
+   An image editor of Photopea's class, our own (section *The image editor*); **no terminal, ever** (decided, out of scope); and
+   Spacedrive is the model for the whole (section *The library*).
+6. "search is handled by SF obvously so its fast and network wide"
+   Search is always StorageForge's own network-wide search, through the main controller. SF Files never crawls.
+7. "and the "ftp" browser is really browseing the database until a user edits a file then it opens the one file"
+   Browsing is the index. A host is reached for one file, when it is opened, edited or downloaded.
+8. "use the database to make it fast then index the one folder the user is looking at over ssh or sftp to check the database is
+   acureate"
+   A folder renders from the index at once, then that one folder (not recursively) is listed live on its host and the view is
+   corrected in place. Section *Browsing: index first, then the folder in view*.
+9. "ignore office files - markdown is fine and other open doc standards"
+   No editing of Office formats (docx, xlsx, pptx) and no Collabora or OnlyOffice beside it: an Office file is a file (download,
+   hex view, its size and dates). Document editing is Markdown with a live preview, and the other open text document formats in the
+   same engine: AsciiDoc, reStructuredText, Org, HTML (as source, preview sandboxed), plain text, and CSV/TSV in a grid. Whether
+   OpenDocument (`.odt`, `.ods`) counts as an "open doc standard" here and gets more than download is open question 9.
+10. "they get ran thru SF and new file uploads get scanned for viruses before copying to the final host"
+   Downloads (from URLs and the FTP client) and new uploads are fetched or received on the StorageForge side, staged there,
+   virus-scanned, and only clean files are copied to the target host; anything flagged or unscannable is quarantined and never
+   copied. This replaces the first pass's "downloads run on the target host". Section *Staging and virus scanning*.
 
 ## Goals
 
-- **One page for every managed host's files.** A host picker over the inventory, a folder browser, a viewer for each kind of file,
-  download, and in later phases edit, upload, delete, rename, and transfers to and from outside servers.
+- **One library, every host** (answers 2, 5). One sidebar of every managed host (and later FTP and SFTP locations), paths written
+  `host:/path`, the same views over all of them. Section *The library*.
+- **Fast and network-wide because it is the index** (answers 6 to 8). Folder views and search come from StorageForge's file index
+  through the main controller; nothing is crawled by SF Files.
+- **Accurate where someone is looking** (answer 8). The folder in view is listed live, alone, and the difference from the index is
+  shown in place, with when the index last saw it.
+- **A host touched for one file at a time** (answer 7): open, edit, download, and (later) save, upload, copy and move.
 - **Its own container, its own address** (answer 2). `storageforge-files`, the Dockerfile's `files` target, with its compose file
-  `docker-compose.files.yml`. It runs beside the main controller, on a site, or anywhere that reaches the hosts, and it keeps
-  working when the main controller is down (as edge answer 9 asks of the edge controller): it holds what it needs to reach the
-  hosts (open question 1).
-- **Authelia for sign-in, nothing local** (answer 2, as edge answer 18). No passwords, no security keys of its own. The identity
-  headers are believed only from its trusted proxy; the same headers from anywhere else get the request refused. Roles come from
-  Authelia groups through a mapping, `files-admins`, `files-editors` and `files-viewers` by default; no mapped group, no access.
-- **Deny by default** at every layer: a role, then the access rules (user or group, host, path, operation), then the host's own
-  roots. A request no rule allows is refused, and a new install allows nothing until an admin adds a rule.
-- **White-label** (as edge answer 19). The page, its error pages and the sign-in portal show the operator's name and logo, or none.
-- **Post-quantum where it exists** (the directive of 2026-12-03). Every SSH connection takes the policy `pqpolicy` decides (strict:
-  ML-KEM or sntrup761 hybrids only). TLS 1.3 with hybrid groups first on every hop, as the edge controller's stack.
-- **Everything audited, by person.** Every read of a file's content, every download and, later, every change is one entry in a
-  hash-chained audit log keyed by the Authelia username, and the host's sshd logs the same name (the certificate's key id).
-- **What it puts on a host outlives it (rule 16).** The host side is an account, a key line, a small helper and a sudoers line.
-  With SF Files gone they do nothing, and a `files-access` step with state `absent` removes them.
+  `docker-compose.files.yml` mirroring the edge's.
+- **Authelia for sign-in, nothing local** (answer 2, as edge answer 18). Identity headers believed only from its trusted proxy;
+  roles from groups (`files-admins`, `files-editors`, `files-viewers` by default); no mapped group, no access.
+- **Deny by default** at every layer: the role, the access rules (user or group, host, path, operation), the controller token's
+  scope, and the host's own roots.
+- **Our own editors and image editor** (answers 3 to 5), with no editor library, to the bar the owner set.
+- **White-label** (as edge answer 19), **post-quantum where it exists** (the directive of 2026-12-03), **everything audited by
+  person**, and **what it puts on a host outlives it** (rule 16).
 
 ## Non-goals
 
-- Managing storage. Pools, shares, mounts, designs and plans stay the controller's. SF Files never writes a plan or a design.
-- Answering from the index. That is `fsbrowse.js`; SF Files is live by design, and does not feed the index (the next scan does).
-- A file sync client, a WebDAV or SMB server, or a public share-link service. Files reach the browser of a signed-in person only.
-- Office suites. See *Viewers and editors* and open question 7.
-- Anything on a host beyond the `files-access` step's account, key line, helper and sudoers line.
+- **A terminal** (answer 5). Not now, not later: the controller's console stays the one way to a shell.
+- **Office documents** (answer 9). No Office editing, no document server.
+- **Its own crawler or search index.** Search and folder contents come from StorageForge (answer 6). SF Files keeps only small
+  caches (open question 6) and its verify results.
+- **Managing storage.** Pools, shares, mounts, designs and plans stay the controller's. SF Files never writes a plan or a design.
+- **Peer-to-peer.** Spacedrive syncs libraries between devices peer to peer; SF Files has one library (the controller's index) and
+  reaches hosts over StorageForge's own SSH and the StorageForge network (`sfnet`), never a P2P protocol of its own.
+- A sync client, a WebDAV or SMB server, or a public share-link service. Files reach the browser of a signed-in person only.
 
 ## Anti-goals (would make it a failure even if it works)
 
-- **A path that escapes.** `..`, a symlink, a bind mount or a race that takes a read or a write outside the roots a host allows.
-- **A value that runs as code.** A path, a name or a file's content that reaches a shell, on the host or in the container, as
+- **A path that escapes**: `..`, a symlink, a bind mount or a race that takes a read or a write outside the roots a host allows.
+- **A value that runs as code**: a path, a name or a file's content that reaches a shell, on the host or in the container, as
   anything but data.
-- **A key that outlives its use.** SF Files' login on a host is a certificate that lasts minutes, for one account, with a forced
+- **A view that shows what a rule hides**: an index answer, a search hit, a duplicate or a thumbnail of a path the person's rules do
+  not allow.
+- **A key that outlives its use**: SF Files' login on a host is a certificate that lasts minutes, for one account, with a forced
   command; never a standing key that opens a shell.
 - **A file's content in a log, an audit row or an error page.** The audit names the host, path, size and digest; never content.
-- **A host file served as a page of this origin.** HTML, SVG or script from a host is never rendered as part of the page: inline
-  views are sandboxed and typed by their bytes, everything else is an attachment.
-- **A way around Authelia.** No local account, no token that stands in for a person, no route that takes identity headers from a
+- **A host file served as a page of this origin**: HTML, SVG or script from a host never runs as part of the page.
+- **A way around Authelia**: no local account, no token that stands in for a person, no route that takes identity headers from a
   peer that is not the proxy.
+- **A crawl**: a verify that walks a tree, a prefetch that fans out, or anything else that turns browsing into a scan.
 
 ## Architecture
 
@@ -82,37 +111,45 @@ audit, and why it reaches each host through one narrow door made for it.
                        │ Remote-User, Remote-Groups (overwritten)
                        ▼
                     files (storageforge-files): page, API, rules, audit, its own SQLite, its own SSH CA key
-                       │ ssh, post-quantum kex, pinned host key, a certificate of minutes for sf-files
-                       ▼
-     host:  sf-files account ── authorized_keys: cert-authority, principals, forced command ──► sudo storageforge-files-helper
-                                                                                                (roots, deny list, no symlinks)
+                       │                                              │
+                       │ https, scoped read token                    │ ssh, post-quantum kex, pinned host key,
+                       ▼                                              ▼ a certificate of minutes for sf-files
+       main controller: /api/files-index/v1/*            host: sf-files ── forced command ──► storageforge-files-helper
+       (hosts, folder listing, search, duplicates,                  (one folder, one stat, one file; roots, deny list,
+        read only, limited to the token's scope)                     no symlinks followed)
 ```
 
+Two ways out of the container, for two different things:
+
+| | The main controller's index | The host itself |
+| :--- | :--- | :--- |
+| What for | browsing, search, duplicates, sizes, the library's views | verifying the folder in view; opening, downloading (later saving, copying) one file |
+| How | HTTPS to the controller with a read token scoped to SF Files (section *The index client*) | SSH over sfnet with a short-lived certificate to the `sf-files` account, which can only run the helper (section *Reaching the hosts*) |
+| When the other side is down | no browsing from the index and no search (open question 6: a cached copy); verifying and opening still work | the index view stays, marked "could not check"; the file cannot be opened |
+
 **Published through SF Edge** (answer 2). The compose file publishes the proxy on an address the operator chooses (loopback by
-default). To reach it from elsewhere it becomes a resource of SF Edge, with its own domain, behind the exit's WAF and an access rule,
-like any other service (edge phase 4 is built; the resource's login `authelia` is edge phase 6). The proxy in front of SF Files does
-its own forward-auth either way, so SF Files never depends on the exit to keep it closed.
+default). To reach it from elsewhere it becomes a resource of SF Edge, with its own domain, behind the exit's WAF and an access
+rule. The proxy in front of SF Files does its own forward-auth either way.
 
 ### The container: `storageforge-files`
 
 A new Python package in this repository, `storageforge_files`, with the CLI `storageforge-files` and its own SQLite database. It
 imports the edge controller's pieces that are already general and does not copy them: the trusted-proxy check and identity headers
-(`storageforge_edge.access`), the Authelia configuration and users file (`storageforge_edge.authelia`), white-label
+(`storageforge_edge.access`, given SF Files' roles), the Authelia configuration (`storageforge_edge.authelia`), white-label checks
 (`storageforge_edge.brand`), TLS and its server (`storageforge_edge.tls`), private-file helpers (`storageforge_edge.keys`) and the
-hash-chained audit (`storageforge_edge.audit`). From the main controller it imports the SSH transport (`remote.Transport`), the
-post-quantum key exchange policy (`pqpolicy`) and the SSH certificate builder (`sshca`). It never opens the main controller's
-database or vault (as the edge controller does not, edge answer 9).
+hash-chained audit (`storageforge_edge.audit`, given its table). Where an edge module hard-codes an edge name (the audit table, the
+roles, the trusted-proxy variable, the session cookie), it gains a parameter whose default is the edge's, so the edge is unchanged.
+From the main controller it imports the SSH transport (`remote.Transport`), the post-quantum key exchange policy (`pqpolicy`) and
+the SSH certificate builder (`sshca`). It never opens the main controller's database or vault; it reads the index only through
+the controller's read API.
 
 **The stack** (`docker-compose.files.yml`) mirrors `docker-compose.edge.yml`: `files` (read-only root, `cap_drop: ALL`,
-`no-new-privileges`, CPU, memory and PID limits, a tmpfs `/tmp`), `authelia` (pinned by digest, the same image as the edge's), and
-`proxy` (nginx, the only published port, TLS 1.3 with hybrid groups first, the neutral error pages). Every hop inside is TLS 1.3 on
-an internal certificate only they trust.
+`no-new-privileges`, CPU, memory and PID limits, a tmpfs `/tmp`), `authelia` (pinned by digest, the edge's image), and `proxy`
+(nginx, the only published port, TLS 1.3 with hybrid groups first, neutral error pages). Every hop inside is TLS 1.3 on an internal
+certificate only they trust.
 
-**Its own Authelia, by proposal** (open question 8). The simpler correct choice is the edge's pattern again: an Authelia beside it,
-configured by `storageforge-files init` through the same `authelia.write()`, `default_policy: deny`, `two_factor` for the files
-domain and the mapped groups. A shared Authelia for every StorageForge service (one sign-in across them) needs a cookie domain
-over all of them and a configuration the edge controller and SF Files both write; it is better made once, for both, when edge
-phase 6 publishes Authelia's portal through an exit.
+**Its own Authelia, by proposal** (open question 12), as the edge controller has, configured by `storageforge-files init`; a shared
+one for every StorageForge service once edge phase 6 publishes the portal.
 
 ### Who is asking: identity and roles
 
@@ -120,14 +157,14 @@ Exactly the edge controller's model (edge answer 18), with SF Files' own roles:
 
 | Role | Default group | May |
 | :--- | :--- | :--- |
-| `viewer` | `files-viewers` | browse, view and download where a rule allows `read` |
-| `editor` | `files-editors` | as viewer, and (later phases) edit, upload, rename and delete where a rule allows `write` or `delete` |
+| `viewer` | `files-viewers` | browse, search, view and download where a rule allows `read` |
+| `editor` | `files-editors` | as viewer, and (later phases) edit, upload, rename, copy, move and delete where a rule allows `write`, `delete` or `transfer` |
 | `admin` | `files-admins` | as editor, and the audit log, the settings, the hosts and the rules |
 
 The proxy overwrites `Remote-User`, `Remote-Groups`, `Remote-Name` and `Remote-Email` with Authelia's answer. SF Files believes them
 only from `STORAGEFORGE_FILES_TRUSTED_PROXIES` (loopback by default; the compose file names its proxy). Any of them from anywhere
-else gets the request refused, whatever route it is for. A user in no mapped group gets nothing. Every route is registered with
-what it needs, and a route registered with nothing is refused (as in the edge's `web.py`).
+else gets the request refused, whatever route it is for. Every route is registered with what it needs, and a route registered
+with nothing is refused (as the edge's `web.py`).
 
 ### Access rules (deny by default)
 
@@ -140,31 +177,150 @@ An ordered list; the first rule that matches decides; none matching is a refusal
 - `who`: `user:NAME` or `group:NAME`, Authelia's names; `*` is everyone with a role.
 - `hosts`: inventory names or shell-style patterns (`*` for every host).
 - `paths`: absolute path prefixes, matched by whole components (`/srv/media` covers `/srv/media/a`, never `/srv/media-old`).
-- `ops`: `read` (list, stat, view, download), and later `write` (edit, upload, make a folder, rename within a folder), `delete`
-  and `transfer` (FTP and the download manager).
+- `ops`: `read` (browse, search, list, stat, view, download), and later `write`, `delete` and `transfer`.
 - `action`: `allow` or `deny`.
 
-The role is checked first (a viewer is never given `write` by a rule), the rules second, and the host's roots third, on the host,
-by the helper. Rules are edited by admins: in phase 1 from the CLI (`storageforge-files rule add|list|remove`), and shown on the
-page; a page editor with the edge's plan, review and re-confirm comes with the write phase.
+The role is checked first (a viewer is never given `write` by a rule), the rules second, and the host's roots third, on the host.
+**The rules apply to the index too**: a folder listing, a search hit, a duplicate group, a recent file or a thumbnail is shown only
+for paths the person may `read`. A folder that is not itself readable but holds readable folders below is shown as a way down
+(its name only), so a person allowed `/srv/media` can walk to it from `/`. Rules are edited by admins: in phase 1 from the CLI
+(`storageforge-files rule add|list|remove`) and shown on the page; a page editor with the edge's review and re-confirm comes with
+the write phase.
 
-### Reaching the hosts (open question 1)
+## The library (answer 5: Spacedrive is the model)
+
+What the page is, in Spacedrive's terms, with StorageForge's index as the library:
+
+- **One sidebar of every location.** Every managed host SF Files knows, from its inventory, with whether the controller's index has
+  it and when it was last scanned; later the saved FTP and SFTP servers as locations of their own. A path is shown and pasted as
+  `host:/path`.
+- **Views.** A list (name, size, modified, type, the index's scan time), a grid of tiles, and a media view (images and video large,
+  thumbnails first); the choice is kept per person in the browser. Breadcrumbs, back and forward, type-ahead.
+- **Search** is StorageForge's (answer 6): the controller's `/api/search` engine, network-wide or within the current host or folder,
+  with its filters (name glob, size, type, extension, age), filtered by the person's rules. Results open in the same views.
+- **Recent and favourites.** Files the person opened and folders they starred, per person, in SF Files' database (later phase).
+- **Tags** (later phase): a tag is a name and a colour on `host:/path`, per library, in SF Files' database; a file moved outside SF
+  Files loses its tag until a matching name and size is found by the next scan (by proposal; the index has no file identity that
+  survives a move, which is open question 10).
+- **Saved views and smart folders** (later phase): a saved search (the controller's query with its filters) or a saved set of
+  locations, shown in the sidebar and run again when opened.
+- **Duplicates across hosts.** The controller already finds them: whole folders by name and structure (`folders.duplicate_folders`)
+  and files by checksum (`/api/dupes`). A duplicates view over both, filtered by rules, with "open both" and (later) "keep one" as a
+  transfer job.
+- **Thumbnails** (later phase; where they are made is open question 7). Proposal: made in the container from the one file, on
+  first view, cached in SF Files' data volume with a size limit, keyed by host, path, size and mtime, never made by a crawl.
+- **Copy and move between hosts** (later phase): a transfer job, on the same queue as the download manager (section *Jobs*), run
+  on the hosts with the bytes going host to host over SSH, never through the browser.
+
+## Browsing: index first, then the folder in view (answers 7 and 8)
+
+**1. The index answers at once.** Opening `host:/path` asks the controller for that folder from its index (the same data as the
+controller's `fsmap.listing`): folders with their sizes, files with size, mtime and symlink target, the mount the folder lives on,
+and when that mount was last scanned. The view renders immediately from it.
+
+**2. Then that one folder is checked on its host.** SF Files asks the host's helper to list **that folder alone, not recursively**:
+for each entry its name (bytes), type, size, mtime and symlink target, no more than the cap. It is diffed against the index's
+listing by name, and the view is updated in place:
+
+| State | Meaning | Shown as |
+| :--- | :--- | :--- |
+| `same` | in both, same type, size and mtime (mtime to the second) | as it was |
+| `new` | on the host, not in the index | added, marked *new since the scan* |
+| `gone` | in the index, not on the host | kept, struck through, marked *gone since the scan* |
+| `changed` | in both, but the type, size or mtime differ | the host's values, marked *changed*, the index's in its tooltip |
+| `unchecked` | the listing was truncated before this entry, or the index's list was cut (the controller returns 300 files a folder) | as the index has it, marked *not checked* |
+
+and the folder itself gets one of:
+
+| Folder state | When |
+| :--- | :--- |
+| `checking` | the verify is queued or running |
+| `verified` | the host answered in full; the counts of new, gone and changed beside the index's scan time |
+| `truncated` | the host's listing hit the cap: entries past it are `unchecked`, and the view says how many it read |
+| `unreachable` | the host did not answer (down, refused, a key exchange the policy does not allow, a host key that does not match): the index's view stays, badged *could not check*, with the reason |
+| `denied` | the folder is outside the host's roots, or the helper refused it: the index's view stays, badged *not checked: outside what this host serves* |
+| `index-unavailable` | the controller did not answer: the live listing alone is shown, marked *live only* |
+
+**The rules of the loop.**
+
+- **Only the folder in view.** No recursion, ever. **No live prefetch** of the folders inside it, because every live listing is an
+  SSH connection to a host and a fan-out of them is a crawl by another name. What is prefetched is cheap: the **index's** listing of
+  the folders inside (from the controller, when the pointer rests on one, 150 ms), so opening one renders at once; its live check
+  starts only when it is opened.
+- **Debounced and cancelled.** A verify starts 300 ms after the person stops on a folder; navigating away cancels a queued verify,
+  and a running one's result is dropped when it comes back (the page asks with a generation number, and the server cancels the
+  host request when the browser's connection closes).
+- **Reused for a while.** A folder verified in the last 30 s is shown with that result, not listed again, unless the person asks
+  (*Check again*).
+- **Limits.** Per host: at most 2 listings at once and 30 a minute. Per person: 60 a minute. Over a limit, the verify waits (shown
+  as `checking`) or is skipped as `unreachable: busy` after 10 s; nothing queues without bound.
+- **A cap per listing:** 10 000 entries (proposal), then `truncated`. A listing is also cut at 8 MiB of output and 15 s.
+- **Paths are bytes.** Names that are not UTF-8 are compared as bytes and shown with `\xNN` for each invalid byte (section *Paths*).
+- **Symlinks are reported, not followed**: their target is shown, and opening one is a new request checked like any other.
+
+**What a verify does with the index (open question 5).** **Proposal: phase 1 corrects nothing in StorageForge's index.** The view
+is corrected for the person looking; the difference is recorded in SF Files' database (`files_disagreements`: host, folder, counts,
+up to 50 example names, when, who looked), as the controller records the agent's disagreements with a scan (`agentfiles.after_scan`).
+A later phase posts it back to the controller as a **folder hint**: the controller records it as a disagreement and may queue a
+scan of that folder's subtree (`--path`, which deletes only within it, rule 3). Writing a live listing straight into the index from
+SF Files is not proposed: the index's rows come from a scan's walk with its guardrails, and SF Files' read token stays read-only.
+
+**Search never verifies.** A search hit is shown as the index has it, with the scan time; opening its folder verifies that folder.
+
+**Opening a file reaches the host for that file only**: a `stat` (to show what is there now, and refuse if it is no longer a regular
+file or moved outside the roots), then one read, size-capped and streamed, typed by its bytes.
+
+### When the main controller is down
+
+Browsing from the index and search are **unavailable**: the page says so in place of the folder view and the search box. The
+sidebar's hosts come from SF Files' own inventory, so a person can still open `host:/path` and **verify it live** (shown as
+`index-unavailable`, live only), and **open, view and download a file**, on any host that is reachable. **Open question 6:** keep a
+cached copy of the folders people opened (proposal: no cache in phase 1; if wanted, the last answer per folder, for at most 24 h,
+shown as *from a cached copy of the index, at TIME*), or a full copy of the index (rejected: a second index to keep right).
+
+### The index client: how SF Files reads the controller's index (security checkpoint)
+
+The main controller's API is behind its own sign-in (Flask-Login sessions); there is no service token for reading the index. SF Files
+needs one, and it is the most sensitive grant in this design: an index lists every file name on every host.
+
+**Proposal, built in phase 1:**
+
+- **A new read-only route family on the controller, `/api/files-index/v1/*`**, in its own module (`routes_filesindex.py`):
+  `hosts`, `listing?host=&path=`, `search?...` (the controller's search with its query fields), and `duplicates?...`
+  (`folders.duplicate_folders`). Nothing else: no file content, no scans, no plans, no keys, no audit.
+- **A token per SF Files instance**, made by a controller admin (`settings.manage`, with a fresh password, audited), shown once,
+  kept as its SHA-256. A token carries its **scope**: the hosts (names or patterns) and path prefixes it may read; everything outside
+  is filtered out on the controller before it answers, so a stolen SF Files token reads at most what that SF Files serves. Tokens
+  expire (proposal: 365 days) and can be revoked.
+- **The person is filtered in SF Files.** SF Files' own rules decide what each person may read (it is the authority for its
+  people, as Authelia is for who they are). Before it asks, it narrows the question to what the person may read (hosts and the
+  `under` of a search); after the answer, it drops anything the person's rules do not allow. A search asks for more than the page
+  shows (up to 4 times the limit, at most 500) so filtering does not leave a short page silently; when it still does, the page says
+  *some results are hidden by your access rules*.
+- **Transport:** HTTPS to the controller, its certificate pinned by SHA-256 (`STORAGEFORGE_FILES_INDEX_PIN`) or a CA file; the token
+  in `Authorization: Bearer`, read from a 0600 file in the data volume, never logged. Requests have a 10 s timeout. Every request
+  carries `X-SF-Files-User` with the Authelia username, so the controller's log says on whose behalf it read (it does not trust it).
+- **Rate limits on the controller**: the route family shares the controller's expensive-route slots for search, and 600 requests a
+  minute per token.
+
+The alternative, the controller trusting SF Files' identity headers and applying its own per-user rules, needs every Authelia
+person to exist on the controller with matching rights; rejected for now (open question 4 asks the owner).
+
+## Reaching the hosts (open question 1)
 
 **Proposed default: SSH over the StorageForge network, with certificates from SF Files' own SSH CA key, to a dedicated account the
 `files-access` step makes.** Each connection:
 
-1. SF Files makes a fresh Ed25519 key in memory and a user certificate for it with `sshca.issue`, signed by its CA key: principal
-   `sf-files`, valid 5 minutes (backdated 60 s), key id `sf-files:<authelia user>:<serial>`, no extensions (no pty, no forwarding),
-   and a `force-command` of the helper.
-2. It connects with `remote.Transport`: the key exchange `pqpolicy` allows (strict by default, an exception per host from the
-   inventory), the host key pinned from the inventory (`StrictHostKeyChecking=yes`, a known_hosts file of that host's keys alone,
-   `-F /dev/null`), `BatchMode`.
+1. SF Files makes a fresh Ed25519 key and a user certificate for it with `sshca.issue`, signed by its CA key: principal `sf-files`,
+   valid 5 minutes (backdated 60 s), key id `sf-files:<authelia user>:<serial>`, no extensions (no pty, no forwarding), and a
+   `force-command` of the helper.
+2. It connects with `remote.Transport`: the key exchange `pqpolicy` allows for the mode its inventory records for the host (strict
+   by default), the host key pinned from the inventory (`StrictHostKeyChecking=yes`, a known_hosts file of that host's keys alone,
+   `-F /dev/null`), `BatchMode`, the host's sfnet address when it has one.
 3. On the host, `~sf-files/.ssh/authorized_keys` holds one line: `cert-authority,principals="sf-files",restrict,command="sudo -n
-   /usr/local/libexec/storageforge-files-helper"` and the CA's public key. The CA is trusted **for that account only**, so a
-   certificate from it can never log in as anyone else (sshd's global `TrustedUserCAKeys` would trust it for every account whose name
-   is a principal).
-4. The request goes on the helper's standard input (one line: an operation word and base64 path), never on a command line, so no
-   value is ever parsed by a shell.
+   /usr/local/libexec/storageforge-files-helper"` and the CA's public key. The CA is trusted **for that account only**.
+4. The request goes on the helper's standard input (one line: an operation word and base64 arguments), never on a command line, so
+   no value is ever parsed by a shell.
 
 | | SF Files' own CA key (proposed) | The main controller's SSH CA | Calling the main controller's API |
 | :--- | :--- | :--- | :--- |
@@ -174,263 +330,319 @@ page; a page editor with the edge's plan, review and re-confirm comes with the w
 | Revocation | remove the line (`files-access` absent), or a new CA key and the step again | the controller's KRL | revoke the token |
 | Who the host logs | the Authelia user, in the key id | the same | the controller's scan account |
 
-The recommendation is SF Files' own CA key: it keeps the add-on independent of the controller at run time (edge answer 9's
-reasoning), and its reach is narrower by construction (one account, one forced command) than the controller's CA, which is trusted
-for consoles. The cost is a second CA, listed in the crypto inventory and in `docs/files.md`. Calling the main controller's API was
-rejected: every file read would go through the controller, and its outage would stop SF Files.
+**SSH or SFTP** (answer 8 says either). Proposal: the helper over SSH in phase 1, because a forced command cannot also be an SFTP
+subsystem, and the helper is what enforces the roots, the deny list and no-symlinks on the host (an SFTP server would need a chroot
+per root, and `sftp`'s batch `ls` output is neither byte-exact for odd names nor parseable safely). SFTP comes with the FTP client
+(phase 5), for **outside** servers; a managed host reachable only by SFTP is open question 1's last part.
 
 ### Which identity on the host (open question 2)
 
 **Proposed default: the dedicated account `sf-files`, no password, no shell login, and one sudoers line that lets it run the helper
 as root and nothing else.** The helper reads (later writes) as root but only under the host's **roots** (one absolute path a line in
-`/etc/storageforge-files/roots`, written by the step; a host with none serves nothing), never through a symlink (each path is
-resolved with `realpath -e` and must equal itself; an opened file is checked again through `/proc/self/fd`), never under `/proc`,
-`/sys`, `/dev` or `/run`, and never a file on its deny list: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d/*`,
-SSH host keys, any `.ssh/` folder, and the StorageForge data, vault and key folders. Reads are capped by the controller and again
-by the helper.
-
-The other two ways, and why not by default:
-
-- **root over SSH.** Simplest, and nothing narrows it: one stolen certificate is root on every host.
-- **One host account per Authelia user** (the certificate's principal the user's own account; the helper not needed for reads).
-  The host's own permissions then decide, which is the most honest model, but every person needs an account on every host, kept in
-  step with Authelia, and most homelab files belong to service accounts anyway. A possible later mode, per host.
+`/etc/storageforge-files/roots`; a host with none serves nothing), never through a symlink, never under `/proc`, `/sys`, `/dev` or
+`/run`, and never a file on its deny list: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d/*`, SSH host keys, any
+`.ssh/` folder, and the StorageForge data, vault and key folders. Reads are capped by the container and again by the helper.
+Alternatives (root over SSH; one host account per Authelia user) as in the first pass, not by default.
 
 ### Paths
 
-A path is bytes, not text: a name on a Linux host can be any bytes but `/` and NUL, and need not be UTF-8. SF Files keeps a path as
-bytes end to end: in the API as URL-safe base64 (`p`) with a display form beside it (`name`, invalid bytes shown as `\xNN`); on the
-wire to the helper as base64 again. A path is refused, not repaired, when it is relative, holds NUL, a `.` or `..` component, or is
-longer than 4096 bytes; `//` is folded. Prefix checks compare whole components. Symlinks are listed with their target and never
-followed: the page offers the target as a path to open, which is checked again like any other.
+A path is bytes, not text: a name on a Linux host can be any bytes but `/` and NUL. SF Files keeps a path as bytes end to end: in
+its API as URL-safe base64 (`p`) with a display form beside it (`name`, invalid bytes as `\xNN`); to the helper as base64 again. The
+controller's index stores names as text (what `find -printf` gave, decoded with surrogate escapes); SF Files converts with
+`os.fsencode` semantics so the two compare byte for byte. A path is refused, not repaired, when it is relative, holds NUL, a `.` or
+`..` component, or is longer than 4096 bytes; `//` is folded. Prefix checks compare whole components.
 
-### Viewers and editors (answer 3)
+## Viewers and editors (answers 3, 4, 9)
 
-A **registry**, keyed by the type detected from the file's **first bytes** (magic numbers), with the name's extension used only to
-narrow what the bytes allow (a `.png` that does not start with the PNG signature is not an image; a text file named `.json` is JSON
-only if it parses). Each entry says how the file is shown, how big it may be, and later which editor writes it:
+A **registry**, keyed by the type detected from the file's **first bytes**, with the name's extension used only to narrow what the
+bytes allow. Each entry says how the file is shown, how big it may be, and later which editor writes it:
 
-| Type | View (phase 1, built) | Edit (later, ours) |
+| Type | View (phase 1) | Edit (later, ours) |
 | :--- | :--- | :--- |
-| Text, code, config | the editor engine, read-only: virtualised lines, line numbers, highlighting for the languages it has a grammar for; up to 8 MiB at once, larger ones in pages | the editor engine |
-| Markdown | as text, highlighted | the editor with a rendered preview, rendered by our own converter (no raw HTML passes) |
-| JSON, YAML, TOML, INI | as text, highlighted | the editor, validated on the server before save (`json`, PyYAML already a dependency, `tomllib`, `configparser`), the error shown at its line |
+| Text, code, config | the editor engine, read-only: virtualised lines, line numbers, highlighting; up to 8 MiB | the editor engine |
+| Markdown, AsciiDoc, reStructuredText, Org | as text, highlighted | the editor with a live preview, rendered by our own converters (no raw HTML passes) |
+| HTML | as text (never rendered as this origin) | the editor; preview in a sandboxed frame with no script |
+| JSON, YAML, TOML, INI | as text, highlighted | the editor, validated on the server before save, the error shown at its line |
 | CSV, TSV | as text | a grid of our own, on the same undo model |
-| PNG, JPEG, GIF, WebP, BMP, ICO | the image, typed by its signature | rotate, crop, resize on a `<canvas>` |
+| PNG, JPEG, GIF, WebP, BMP, ICO, AVIF | the image, typed by its signature | the image editor |
 | SVG | as text (it can hold script: never rendered inline) | the editor |
 | PDF | the browser's own viewer, in a sandboxed frame | none |
-| Audio, video | the browser's own player, with HTTP range requests | none |
-| Archives (zip, tar, gzip, xz, zstd, 7z) | hex | list contents; extract to a folder through a confirm like a plan's (the helper runs `tar` or `unzip` on the host) |
-| Office (docx, xlsx, odt, …) | hex, and download | **open question 7** |
-| Anything else | hex, 64 KiB pages | our hex editor |
+| Audio, video | the browser's own player | none |
+| Archives | hex | list contents; extract through a confirm (later) |
+| Office (docx, xlsx, pptx) | hex, and download (answer 9) | none (answer 9) |
+| OpenDocument (odt, ods) | hex, and download | open question 9 |
+| Anything else | hex | our hex editor |
 
-**Every editor saves through one guarded write path** (later phases; open question 3): the file's SHA-256 taken when it was loaded
-is sent back with the save, and the helper refuses the write when the file changed since; a copy of the old file is kept first;
-the write is a temporary file in the same folder and one rename, keeping owner, group and mode; the audit records who, which
-host and path, both digests and sizes; and a file StorageForge manages is warned about or refused (below).
+**No CDN, nothing from outside, no editor library** (answer 4). Everything the page uses is ours and served from the container.
 
-**No CDN, nothing from outside, no editor library** (answer 4). Everything the page uses is ours and served from the container. Should
-a small piece that is not an editor ever be worth taking from elsewhere, it is raised as a question first, and only then vendored,
-pinned by version and hash, Apache-2.0 compatible, and listed in `THIRD_PARTY_NOTICES.md` and on the page's *Open-source licences*
-page. Phase 1 uses none.
-
-**Serving host bytes safely.** Inline views (images, PDF, audio, video) are served from one route that types the response by the
-detected type only (never by the name), with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox;
-default-src 'none'`, so a file cannot run script as this origin. Anything not on that short list is sent only as an attachment.
-Range requests map to the helper's offset and length, so a video seeks without reading the whole file.
+**Serving host bytes safely.** Inline views (images, PDF, audio, video) come from one route that types the response by the
+detected type only, with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. Anything not
+on that short list is sent only as an attachment.
 
 ### The editor engine (answer 4)
 
-Written from scratch in plain JavaScript (ES modules, no build step, no dependency), served by the container, to the bar the owner
-set: VS Code and the original Cloud9. The read-only text viewer of phase 1 is its first slice (the buffer, the virtualised view and
-the highlighter), so nothing built now is thrown away.
+Written from scratch in plain JavaScript (ES modules, no build step, no dependency), to the bar the owner set: VS Code and the
+original Cloud9. The read-only text viewer of phase 1 is its first slice (the buffer, the virtualised view and the highlighter).
 
-**The buffer.** A piece table: the original file (read-only, as loaded) and an append-only add buffer, with a balanced tree of pieces
-that also keeps each piece's line-break count, so offset-to-line and line-to-offset are O(log n). Large files are loaded in pages of
-the original, fetched as they come into view; an edit never copies the file. Snapshots are cheap (the tree is persistent), which
-undo, the diff view and the save's "what you are about to write" all use. Line endings (LF, CRLF, CR, mixed), the encoding (UTF-8
-with or without a BOM, UTF-16 with a BOM, Latin-1 as the fallback where bytes are not UTF-8) and the indentation (tabs or N spaces,
-from the first lines that tell) are detected at load and kept on save unless the person changes them; a file that is not text in any
-of them opens in the hex editor instead.
+- **The buffer: a piece table** (the original, read-only, and an append-only add buffer) over a balanced tree of pieces that keeps
+  each piece's line-break count, so offset-to-line and line-to-offset are O(log n); the tree is persistent, so snapshots are cheap
+  (undo, the diff view, the save's preview). Large files load in pages as they come into view; an edit never copies the file. A rope
+  was considered; the piece table is VS Code's choice and keeps the original bytes untouched, which the save's diff needs.
+- **Preserved as found:** line endings (LF, CRLF, CR, mixed), the encoding (UTF-8 with or without BOM, UTF-16 with BOM, Latin-1
+  fallback), indentation (tabs or N spaces, detected), and a final newline or its absence.
+- **The view:** only the lines in view (and a margin) are in the DOM; very long lines are cut with a marker; a gutter with line
+  numbers, fold markers and change marks; a **minimap** on a `<canvas>` from the tokens; the current line, the matching bracket and
+  the word under the cursor marked.
+- **Input and accessibility, as VS Code does it:** a hidden `<textarea>` holds the current line and the selection, so screen readers
+  read it and **IME composition** (`compositionstart`/`update`/`end`) works, shown in place; an `aria-live` region speaks actions
+  that have no text. Every action has a key and a command palette entry.
+- **Editing:** **multiple cursors** (Alt+click, Ctrl+D, Ctrl+Shift+L) and **column selection** (Shift+Alt+drag,
+  Ctrl+Shift+Alt+arrows); **grouped undo/redo** (a typing run, a paste, a multi-cursor change, a replace-all are each one step, with
+  the cursors restored); **find and replace** with case, whole word, **regular expressions** (on a worker with a time limit) and
+  in-selection; **go to line**; **bracket matching** and auto-closing pairs; **auto-indent**; comment toggling; move and copy lines;
+  **folding** by indentation and by grammar blocks.
+- **Highlighting: our own incremental tokenizer.** Each line is tokenised from the state the previous line ended in; an edit
+  re-tokenises from that line until a line ends in the same state as before. A grammar is a small table of states and regular
+  expressions. The languages: shell, YAML, JSON, TOML, INI, nginx, systemd units, Dockerfile, compose (YAML with its keys), Python,
+  JavaScript, Markdown, SQL and HCL; then AsciiDoc, reStructuredText, Org and HTML (answer 9).
+- **The workspace (Cloud9's shape):** a file tree across every host the person may read, tabs, panes split side by side or above
+  and below, a tab remembering its host, path and load hash; **split and diff view** (two panes or inline), which is also what a save
+  shows before it writes and how a conflict is resolved; **VS Code's default keybindings**, changeable and kept in the browser; a
+  **command palette** (Ctrl+Shift+P) and quick open (Ctrl+P) over the index (StorageForge's search, answer 6).
+- **The other editors are ours too** and live in the same workspace, tabs and panes, with the same undo model and the same guarded
+  save: the CSV/TSV grid, the hex editor (the fallback for anything not text), Markdown and the other document formats with
+  preview, structured config with validation before save, and the image editor.
 
-**The view.** Only the lines in view (and a margin) are in the DOM; scrolling reuses them. Long lines are cut into chunks; very
-long lines (minified files) are shown up to a limit with a marker. A gutter with line numbers, fold markers and change marks; a
-minimap drawn on a `<canvas>` from the highlighter's tokens; the current line, the matching bracket and every occurrence of the word
-under the cursor marked.
+**Tests.** The buffer by properties (random edit sequences against a plain string; line counts and offsets; undo to every snapshot;
+CRLF and surrogate pairs at piece boundaries), run in Node where it is installed; the tokenizer by a corpus per grammar and by
+re-tokenising after random edits against tokenising from scratch; input, IME, selection, multi-cursor and the screen reader's
+textarea in Chromium through Playwright (the heavy block).
 
-**Input and accessibility, as VS Code does it.** Typing goes into a hidden `<textarea>` that holds the current line and the selection,
-so screen readers read it and IME composition (`compositionstart`/`update`/`end`) works, with the composition shown in place. An
-`aria-live` region says what changed for actions that have no text (fold, go to line, find results). Every action has a key
-(below) and a command palette entry.
+### The image editor (answer 5)
 
-**Editing.** Multiple cursors (Alt+click, Ctrl+D for the next match, Ctrl+Shift+L for all) and column selection (Shift+Alt+drag,
-Ctrl+Shift+Alt+arrows); undo and redo grouped by edit (typing, a paste, a multi-cursor change, a replace-all are each one step, with
-the cursors restored); find and replace with case, whole word, regular expressions (JavaScript's, with a time limit per search on a
-worker) and in-selection; go to line; bracket matching and auto-closing pairs; auto-indent from the language's rules;
-comment and uncomment; move and copy lines; code folding by indentation and by the grammar's blocks.
+**Photopea itself cannot be used.** It is proprietary and served from photopea.com: it cannot be bundled, licensed into an
+Apache-2.0 project, or used offline, and sending a host's images to a third-party site breaks the anti-goals. SF Files gets **its own
+editor of Photopea's class**, in plain JavaScript, in the same workspace:
 
-**Highlighting.** An incremental tokenizer: each line is tokenised from the state the previous line ended in, and an edit re-tokenises
-from that line until a line ends in the same state as before, so typing in a 100 000-line file costs a few lines. A grammar is a
-small table of states and regular expressions per language (ours, in the TextMate spirit, not TextMate grammars). The first
-languages are the ones a homelab is made of: shell, YAML, JSON, TOML, INI, nginx, systemd units, Dockerfile, compose (YAML with its
-keys), Python, JavaScript, Markdown, SQL and HCL. A language is picked from the name, the first line (`#!`, `---`) and the content.
+- **Layers:** raster, text and adjustment layers; opacity, the usual blend modes (normal, multiply, screen, overlay, darken,
+  lighten, colour dodge and burn, soft and hard light, difference, exclusion, hue, saturation, colour, luminosity), groups, layer
+  masks, visibility and lock.
+- **Selections:** rectangle, ellipse, lasso and polygonal lasso, **magic wand** (tolerance, contiguous), select by colour range;
+  add, subtract, intersect; feather; invert; a selection as a mask.
+- **Transforms:** move, scale, rotate, flip, skew, **perspective** and free distort; crop, canvas resize, image resize (bilinear
+  and Lanczos).
+- **Tools:** brush (size, hardness, opacity, flow), eraser, fill, gradient (linear, radial), **clone stamp** and **healing brush**,
+  eyedropper, text.
+- **Adjustment layers:** levels, curves, hue/saturation, brightness/contrast, colour balance, exposure; non-destructive.
+- **Filters:** Gaussian blur, sharpen and unsharp mask, noise, median, emboss, pixelate.
+- **History panel**, every step a snapshot of the changed tiles, on the editor engine's undo model.
+- **Rendering:** WebGL2 for compositing and filters, tiled for big images, with a Canvas2D fallback; large images in tiles so
+  memory stays bounded.
+- **Files:** open PNG, JPEG, GIF, WebP, BMP, AVIF (as the browser decodes); export PNG, JPEG, WebP and **AVIF where the browser can
+  encode it**; **EXIF** shown, kept or stripped on export (GPS stripped by default, proposal); its **own layered format** (a zip of
+  PNG tiles and a JSON document, versioned), saved beside the image.
+- **PSD import** is open question 8: reading PSD's layers, masks, blend modes and text (as raster) is about 3 to 5 weeks of work for
+  a useful subset; adjustment layers and smart objects more. **RAW** formats are out of v1.
 
-**The workspace (Cloud9's shape).** A file tree across every host the person may read, tabs, and panes split side by side or above
-and below; a tab remembers its host, path and the hash it was loaded with. A **diff view** (two panes, or inline) shows the file on
-disk against the buffer, and is what a save shows before it writes; it is also how a conflict (the file changed on the host) is
-resolved. A **keybinding map** with VS Code's defaults, which a person can change and keep in the browser. A **command palette**
-(Ctrl+Shift+P) and quick open (Ctrl+P) over the hosts' files the person has opened or browsed.
+### The guarded write path (later phases; open question 3)
 
-**The other editors are ours too** and live in the same workspace, tabs and panes, with the same undo model (a snapshot per step)
-and the same guarded save: the image editor, the CSV grid, the hex editor, the Markdown preview, and structured config with
-validation.
+Every editor saves through one path:
 
-**An integrated terminal** is Cloud9's, and is **open question 10**: it is a shell on a host, which is a security boundary of its own
-(the controller already has a console with a fresh password and audit; SF Files' account can run only its helper).
-
-**Tests.** The buffer by properties with Hypothesis (already in the `test` extra): random edit sequences against a plain string,
-line counts and offsets, undo to every snapshot, CRLF and surrogate pairs at piece boundaries; its JavaScript run in Node where Node
-is installed (the tests skip otherwise). The tokenizer by a corpus of files per grammar, each with its expected tokens, and by
-re-tokenising after random edits against tokenising from scratch. Input, IME composition, selection, multi-cursor and the screen
-reader's textarea in Chromium through Playwright (the heavy block).
-
-### Edits and destructive operations (open question 3, later phases)
-
-- **Conflict check:** the SHA-256 at load is a precondition of the save, checked by the helper on the host in the same run as the
-  write, so a change made in between is never overwritten silently.
-- **A backup copy:** the old file goes to the host's one trash (concepts rule 9: `.storageforge-trash/<date>/<the whole path>`), so
-  nothing SF Files replaces or deletes is gone. Proposal: kept as long as the host's trash keeps anything.
+- **Conflict check:** the file's SHA-256 at load is a precondition of the save, checked by the helper on the host in the same run as
+  the write, so a change made in between is never overwritten silently; a mismatch opens the diff view.
+- **A backup copy** to the host's one trash (concepts rule 9: `.storageforge-trash/<date>/<the whole path>`).
+- **An atomic write:** a temporary file in the same folder and one rename, keeping owner, group and mode.
 - **The audit:** who (Authelia user), host, path, operation, old and new digest and size, outcome. Never content.
-- **Files StorageForge manages:** the controller knows what it put on a host (`agentfiles.py`, deployed scripts, `smb.conf`,
-  `/etc/exports`, fstab, units and timers it wrote, the trees `/etc/storageforge*` and `/var/lib/storageforge*`); a hand edit to one is
-  drift. Proposal: SF Files refuses to write those paths (a deny list the inventory carries from the controller), and warns on
-  files under a share's or a job's path. An admin cannot override it from the page.
-- **A fresh second factor before a destructive operation** (delete, overwrite without a matching hash, extract over files): the
-  edge's re-confirm, a TOTP code or a security key handed to Authelia's second-factor API (`authelia.Elevation`). Proposal: yes for
-  delete and for overwriting a file another person changed; no for an ordinary save.
+- **Files StorageForge manages** (`agentfiles.managed_paths`, deployed scripts, `smb.conf`, `/etc/exports`, fstab, units it wrote,
+  `/etc/storageforge*`, `/var/lib/storageforge*`): a warning that the edit is drift and the next deploy may put it back; proposal:
+  refused for StorageForge's own trees, warned for the rest.
+- **A fresh second factor** for delete and for overwriting a file someone else changed: the edge's re-confirm through Authelia's
+  second-factor API. Proposal: yes for delete and for a forced overwrite; no for an ordinary save.
 
-### The FTP client (open question 4, later phase)
+## The FTP client (later phase; open question 11)
 
-- **Protocols:** SFTP (OpenSSH's `sftp`, the PQ policy applied as to every ssh), FTPS with explicit TLS (`AUTH TLS`), and plain FTP
-  only for an address an admin marks as allowed, since it sends the password in the clear.
-- **Outside credentials:** kept in SF Files' own database, encrypted with a key in its data volume (as the edge keeps its secrets),
-  per server and owned by the person who added them or shared with a group; never sent back to the browser once saved.
-- **Where the bytes go:** proposal: a transfer between an outside server and a managed host runs **on the host** (its `curl`, which
-  speaks FTP, FTPS and SFTP, or `sftp`), so the data does not hairpin through the container, with the credentials handed on standard
-  input and never on a command line; the container streams only to and from a browser. The alternative, streaming through the
-  container, is simpler to monitor but doubles the traffic and puts SF Files' bandwidth in every transfer.
+- **Protocols:** SFTP (OpenSSH's `sftp`, the PQ policy applied), FTPS with explicit TLS, and plain FTP only for an address an admin
+  marks as allowed.
+- **Outside servers are locations** in the library's sidebar, browsed live (they have no index), one folder at a time, with the same
+  caps and limits as a verify.
+- **Outside credentials:** in SF Files' own database, encrypted with a key in its data volume, per server, owned by the person who
+  added them or shared with a group; never sent back to the browser once saved.
+- **Transfers** from an outside server to a managed host are jobs (section *Jobs*) that run through SF Files' staging and scanner
+  (answer 10); from a managed host to an outside server, the helper streams the file to SF Files, which sends it on (no scan).
 
-### The download manager (answer 3, later phase)
+## The download manager (answer 3, later phase)
 
-A queue of downloads, owned per person, shown with progress and history:
+A queue of downloads, per person, with progress and history:
 
-- **From a URL** (HTTP, HTTPS) or **an outside server** (FTP, FTPS, SFTP through the FTP client's saved servers) to a chosen managed
-  host and folder; and **from a managed host to the browser** (a plain download, resumable through range requests).
-- **Pause and resume** (HTTP `Range`, FTP `REST`), **retries** with backoff (5 tries, 30 s doubling to 15 min, proposal), a
-  **bandwidth limit** per download and overall, a **parallelism limit** (3 at once per person, 8 overall, proposal), and an optional
-  **SHA-256** given by the person, checked before the file is moved into place.
-- **Where it runs:** proposal: on the target host, with `curl` started by the helper (`--limit-rate`, `-C -` to resume, `--proto
-  =https,http,ftp,ftps,sftp`, `--max-redirs 5`), writing to a temporary name in the target folder and renamed only when complete
-  and checked. The data never passes through the container. The container keeps the queue, starts and polls each run, and
-  records it in the audit.
-- **SSRF:** a download may not reach an internal or metadata address unless an admin allows that destination: loopback,
-  link-local (`169.254.0.0/16`, `fe80::/10`, which holds cloud metadata), RFC 1918, CGNAT, ULA, multicast, and the host's own
-  addresses. Because the fetch runs on the host, the check runs there too: the container resolves the name and checks every address,
-  then hands `curl` that exact address with `--resolve host:port:address`, so DNS cannot change the answer between the check and the
-  connection; redirects are followed by the container, not `curl` (`--max-redirs 0`), so each new location is checked the same way.
-- **Ownership and audit:** a person sees and controls their own downloads; an admin sees all. Each start, pause, resume, failure and
-  completion is an audit entry with the URL's scheme and host (never its query string or credentials), the target, size and digest.
+- **Sources and targets:** from a URL (HTTP, HTTPS) or an outside server (FTP, FTPS, SFTP through the FTP client's saved servers)
+  to a chosen managed host and folder; and from a managed host to the browser (a plain download, resumable through ranges).
+- **Pause and resume** (HTTP `Range`, FTP `REST`), **retries** with backoff (5 tries, 30 s doubling to 15 min, proposal),
+  **bandwidth limits** per download and overall, **parallel limits** (3 at once per person, 8 overall, proposal), an optional
+  **SHA-256** checked before the file is moved into place, **progress and history**, **per person** (an admin sees all), and
+  **audited** (scheme and host of the URL, never its query string or credentials; target, size, digest).
+- **Where a download runs: through StorageForge** (answer 10, decided). The SF Files stack fetches it into its staging volume,
+  scans it, and copies only a clean file to the target host through the helper (a temporary name in the target folder, renamed
+  when complete and its SHA-256 checked on the host). Section *Staging and virus scanning*.
+- **SSRF guard:** a download may not reach an internal or metadata address unless an admin allows that destination: loopback,
+  link-local (`169.254.0.0/16`, `fe80::/10`), RFC 1918, CGNAT, ULA, multicast, the stack's own networks and every managed host's
+  addresses. The fetcher resolves the name, checks every address, and connects to that exact address (so DNS cannot change between
+  the check and the connection); redirects are followed one at a time, each new location checked the same way. Because the fetch
+  runs in the SF Files stack, its own egress can also be limited (the compose file's network, as `docker/egress-firewall.sh` does
+  for the main stack).
 
-### The host step: `files-access`
+### Staging and virus scanning (answer 10)
 
-A main-controller plan step (`steps_files.py`), so it goes through the controller's plans, checks, signed deploy and audit, and the
-deploy wizard (open question 5) puts it in its plan. It looks before it acts and reports with no flags (rule 7):
+**What is scanned.** Everything **entering the managed network from outside**: a download from a URL, a file fetched from an
+outside FTP, FTPS or SFTP server, and a file uploaded from a browser. **Saves from the editors** (an existing file, through the guarded
+write path): proposal, scanned when the content is not text (images, archives, anything the hex editor saved), not for text edits;
+an admin setting can scan every save. **Cross-host copy and move between managed hosts**: proposal, not scanned (the bytes never left
+the managed network, and the hosts' own deployed ClamAV covers them), with an admin setting to scan them too.
 
-- `present`: the system account `sf-files` (no password, shell `/bin/sh` for the forced command, home
-  `/var/lib/storageforge-files`); its `authorized_keys` with the one `cert-authority` line; the helper at
-  `/usr/local/libexec/storageforge-files-helper` (root, 0755); `/etc/sudoers.d/storageforge-files` (checked with `visudo -cf` before
-  it is moved into place); `/etc/storageforge-files/roots`. A rerun with the same CA and roots changes nothing.
+**Where staging happens: the SF Files stack (recommended), not the main controller.** A new service in `docker-compose.files.yml`,
+`scanner`: ClamAV's `clamd` and `freshclam`, reached only by the `files` container over a socket on an internal network, with no
+published port. The `files` container receives or fetches into a **staging volume**, streams each file to `clamd` (`INSTREAM`), and
+acts on the verdict. Why here:
+
+| | In the SF Files stack (recommended) | On the main controller |
+| :--- | :--- | :--- |
+| Controller down | uploads and downloads keep working (answer 2's separation; SF Files already opens files without it) | every upload and download stops |
+| Traffic | the bytes go outside → SF Files → host | outside → controller → host, or SF Files → controller → host (a hop more) |
+| What exists | a new `scanner` service (ClamAV's image or a Wolfi build, pinned; a supply-chain item for the crypto and notices inventories) | the controller has no scanner of its own either: `clamav.py` deploys ClamAV to hosts, it does not scan on the controller |
+| Quarantine | the staging volume's own quarantine folder | the controller's |
+
+The main controller still **knows about it**: each verdict on a flagged file is reported to the controller's ClamAV detections
+(`clamav.open_detection` and the notification center, through a later write route of the read API's family) so admins see one list;
+if the controller is down, the report is queued and sent later. Where staging happens is still asked as open question 11 to confirm.
+
+**The flow.** Fetch or receive into `staging/<job>/<file>.part` (never under a name the person chose) → size and quota checks →
+SHA-256 (and the person's expected SHA-256, when given) → `clamd` scan → **clean**: copied to the target host through the helper,
+checked there by SHA-256, then deleted from staging; **flagged or unscannable**: moved to `quarantine/<id>`, never copied.
+
+**Fails closed.** A file is quarantined as *unscannable*, never copied, when: `clamd` is down or does not answer in time; the
+signatures are older than 7 days (as `clamav.SIGNATURES_OLD`); the file is an encrypted archive or document (`AlertEncrypted`,
+`Heuristics.Encrypted.*`); it is over ClamAV's scan limits (`MaxFileSize`, `MaxScanSize`, `MaxRecursion`, `MaxFiles`: `AlertExceedsMax`);
+or the scan errs. The signatures' age and version are shown on the page and on each job.
+
+**Quarantine.** Modelled on the 0.6.8 quarantine (shares, archives and quarantine: a root-only folder, nothing ever deleted by it,
+restore on request): each quarantined file is shown to the person whose job it was and to admins, with the verdict (signature
+name, or why it was unscannable), size, SHA-256, source (URL's scheme and host, or the uploader) and target. An admin may **release**
+one (after a fresh second factor; copied to its target as a clean file would be, audited with who and why) or **delete** it; a
+person may only see and dismiss their own. Kept 30 days, then deleted (proposal), audited.
+
+**Staging space.** Limits by proposal: one file at most 20 GiB; 10 GiB staged per person at once; 100 GiB for the whole staging
+volume (and never past 90% of its filesystem); a job over a limit waits or fails with the reason. Cleanup: a clean file is deleted
+as soon as its copy is checked on the host; a failed or cancelled job's parts after 24 h; a sweep at start and every hour removes
+what no job owns.
+
+### Jobs: one queue for downloads and transfers
+
+Cross-host copy and move (the library), FTP transfers and downloads are **jobs** on one queue, with the same states (queued,
+running, paused, done, failed, cancelled), the same limits, the same progress view and the same audit. A copy between managed hosts
+runs on the source host, streaming over SSH to the target's helper (or `rsync` over SSH where both have it), never through the
+browser and not scanned by default (it never left the managed network); a move is a copy, a check of size and SHA-256, then the
+source to the trash. A job whose source is outside (a URL, an outside server, a browser upload) always goes through staging and
+the scanner first.
+
+## The host step: `files-access`
+
+A main-controller plan step (`steps_files.py`, phase 7 with the wizard), so it goes through the controller's plans, checks, signed
+deploy and audit. It looks before it acts and reports with no flags (rule 7):
+
+- `present`: the system account `sf-files` (no password, shell `/bin/sh` for the forced command); its `authorized_keys` with the one
+  `cert-authority` line; the helper at `/usr/local/libexec/storageforge-files-helper` (root, 0755);
+  `/etc/sudoers.d/storageforge-files` (checked with `visudo -cf`); `/etc/storageforge-files/roots`. A rerun changes nothing.
 - `absent`: all of it removed, the account last.
 
-The helper is whole by itself (rule 16 and release rule 2): bash and coreutils/findutils, nothing of StorageForge's. In phase 1 it
-has three operations, `list`, `stat` and `read`; it has no operation that writes.
+The helper is whole by itself (rule 16): bash and coreutils/findutils, nothing of StorageForge's. In phase 1 it has three operations,
+`list` (one folder, not recursive, capped), `stat` and `read` (offset and length, capped); it has no operation that writes. Until the
+step exists, `storageforge-files host-script` prints the same setup as a script to read and run by hand.
 
-### Installing it (open question 5)
+## Installing it (open question 13)
 
-- **From the main controller (preferred, as edge answers 10 and 12):** a wizard picks where the container runs and which hosts get
-  `files-access` with which roots, and makes one plan. It hands SF Files its inventory: for each host its name, SSH address and port
-  (its `sfnet` address when it has one), the pinned host keys from the controller's `hostkeys`, and its key-exchange mode and
-  exception from `pqpolicy`, as a JSON document signed with the controller's key, which `storageforge-files inventory import` checks.
-  Proposal: refreshed by the same wizard when hosts change, never pulled at run time.
-- **Standalone:** `docker compose -f docker-compose.files.yml up -d`, then `storageforge-files host add NAME --address A --host-key
-  'ssh-ed25519 …' --root /srv` per host, and the host step's script, downloaded from the controller or written by
-  `storageforge-files host-script`, run there by hand. Built in phase 1: `host add|list|remove` and `inventory import` of an
-  unsigned document (the signature comes with the wizard).
+- **From the main controller (preferred, phase 7):** a wizard picks where the container runs and which hosts get `files-access`
+  with which roots, makes the read token, and hands SF Files its inventory (each host's name, SSH address and port, sfnet address,
+  pinned host keys, key-exchange mode) as a document signed with the controller's key.
+- **Standalone (phase 1):** `docker compose -f docker-compose.files.yml up -d`, then `storageforge-files host add NAME --address A
+  --host-key 'ssh-ed25519 …'` per host (or `inventory import` of an unsigned document), `storageforge-files index set --url URL
+  --token-file F --pin SHA256`, and the helper's script on each host.
 
-### Data
+## Data
 
 Its own SQLite database (`/var/lib/storageforge-files/files.db`), migrations counted in `PRAGMA user_version`:
 
 ```
-files_settings(key PK, value)                                   -- role mapping, brand, the domain
-files_hosts(name PK, address, port, user, host_keys_json, kex_mode, kex_until, roots_json, added_at, added_by, updated_at, updated_by)
-files_rules(position PK, rule_json, updated_at, updated_by)     -- ordered; no row matching means deny
-files_audit(...)                                               -- hash-chained, append-only, as edge_audit
+files_settings(key PK, value)                                    -- role mapping, brand, the domain, the index client's settings
+files_hosts(name PK, address, port, user, host_keys_json, kex_mode, via, added_at, added_by, updated_at, updated_by)
+files_rules(position PK, rule_json, updated_at, updated_by)      -- ordered; no row matching means deny
+files_disagreements(id PK, host, path_b64, at, actor, new, gone, changed, examples_json)   -- what a verify found (open question 5)
+files_audit(...)                                                 -- hash-chained, append-only, as edge_audit
 ```
 
-Every table is in `storageforge_files.backup.TABLES`, which a test checks against the schema. The CA key and the audit key are files
-in the data volume, 0600. A backup command (age, as the edge's) comes with the write phase.
+Later phases add recent files, favourites, tags, saved views, the job queue, outside servers and the quarantine list. The CA key,
+the audit key and the index token are files in the data volume, 0600. Staged and quarantined files live in a volume of their own
+(`sf-files-staging`), never in the database.
 
 ## Build order
 
 Each phase is its own commits with unit tests, and each is *built, not lab-tested* until the lab tier runs.
 
-1. **Read-only** (built, not lab-tested, 2026-12-12): the package, CLI, image target, compose file, the trusted-proxy identity and
-   group-to-role mapping, the rules, the database and audit, the transport interface with its SSH implementation and a fake, the
-   helper's `list`, `stat` and `read`, the `files-access` step, the page (host picker, folder browser, the viewer registry with text,
-   image, PDF, audio/video and hex, download with ranges), `docs/files.md`. The text viewer is the editor engine's first slice: the
-   piece table read-only, the virtualised view and the highlighter with its first grammars.
-2. **Writes:** the guarded write path (hash check, trash copy, audit, managed-file refusal), make folder, rename, upload, delete
-   with re-confirm; rules edited on the page.
-3. **The editor engine** (answer 4): the piece table with editing, undo, multiple cursors, find and replace, folding, the grammars,
-   minimap, palette, keybindings, split and diff views, the workspace with tree, tabs and panes; saving through phase 2's path. Tests
-   as in *The editor engine*.
-4. **The other editors:** structured config with validation, Markdown with preview, the CSV grid, image edits, archive listing and
-   extract, the hex editor.
-5. **The FTP client:** saved servers, browse, transfers to and from managed hosts.
-6. **The download manager:** the queue, runs on hosts, SSRF checks, resume, limits, checksums.
-7. **The wizard and the signed inventory** from the main controller; publishing through an exit as an SF Edge resource.
-8. **Lab tier:** a host with roots and a deny list, a symlink race, a non-UTF-8 tree, a large file, the main controller stopped.
+1. **The explorer, read-only, index-first** (this branch): the package, CLI, image target, compose file, identity and roles, the
+   rules (applied to index answers too), the database and audit, the **index client** with the controller's read route family and
+   its scoped token, the **host transport** (SSH with the helper) and fakes for both, the **verify loop and diff**, the page (all-hosts
+   sidebar, index-first folder view with the live overlay, StorageForge's search, read-only viewers: text through the editor engine's
+   first slice, image, PDF, audio/video, hex; download). `docs/files.md`.
+2. **The write path and the code editor:** the guarded write (hash, trash, atomic rename, audit, managed-file warning, re-confirm),
+   make folder, rename, delete; **upload, with staging, the `scanner` service and quarantine** (answer 10: an upload is scanned
+   before it reaches a host, so the scanner comes with the first write that brings bytes from outside); the editor engine's editing, undo, cursors, find/replace, folding, minimap, palette,
+   keybindings, split and diff; the workspace with tree, tabs and panes.
+3. **The other editors:** document formats with preview, structured config, CSV/TSV grid, hex editor.
+4. **The image editor.**
+5. **The FTP client:** outside servers as locations.
+6. **Jobs:** the download manager and cross-host copy/move on one queue, with staging, the `scanner` service and quarantine
+   (answer 10).
+7. **The library's later views** (tags, saved views, recent and favourites, duplicates view, thumbnails), the controller's wizard,
+   the signed inventory and the `files-access` step; publishing through an exit.
+8. **Lab tier:** hosts with roots and a deny list, a symlink race, a non-UTF-8 tree, a 10 000-entry folder, the controller stopped,
+   a host stopped.
 
-Writes come before the editors because every editor saves through them, and before the FTP client and the download manager because
-both write to hosts through the same path; that path is the one that needs the owner's answers first (question 3).
+The explorer is first because every later phase opens files from it. The write path comes with the code editor because the editor
+is useless without saving, and every other editor, the FTP client and jobs write through it. The image editor is after the simpler
+editors because it reuses their undo, tabs and save. Jobs come last of the features because they need the write path, the FTP
+client's servers and the SSRF guard.
 
 ## Open questions for the owner
 
 1. **How it reaches hosts.** Proposal: SSH with short-lived certificates from SF Files' own CA key, trusted on each host for the
-   `sf-files` account only (`cert-authority` in its `authorized_keys`), so it works with the main controller down. Alternatives:
-   the main controller's SSH CA (stops when the controller is down), or the controller's API (every read through the controller).
-2. **Which identity on a host.** Proposal: the `sf-files` account, which may run only the helper, as root, under the host's roots,
-   never through symlinks, with a fixed deny list (shadow, sudoers, SSH keys, StorageForge's own folders). Alternatives: root over SSH;
-   one host account per Authelia user. And the rules: proposal as in *Access rules* (first match, deny by default, by user or group,
-   host, path prefix and operation). Which roots should a new host get by default: none (proposal), or `/srv`, `/mnt`, `/home`?
-3. **Edits.** Proposals: hash at load, checked on the host at save; the old file to the host's trash; audit by Authelia user with both
-   digests; writes to files StorageForge manages refused; a fresh second factor for delete and for overwriting someone else's change,
-   not for an ordinary save. How long should copies in the trash be kept?
-4. **FTP client.** Proposals: SFTP and FTPS, plain FTP only for addresses an admin allows; credentials in SF Files' own database,
-   encrypted; transfers run on the managed host, not through the container.
-5. **Install path.** Proposal: from the main controller's wizard (preferred), with a signed inventory document of hosts, pinned host
-   keys and key-exchange exceptions; standalone with `host add` and the step's script run by hand.
-6. **Which branch.** Proposal: `proxy`, since its address comes through SF Edge and it imports `storageforge_edge`. It would also
-   work on `main` if the edge's shared modules (access, Authelia, brand, TLS, audit) moved there; that is a larger change.
-7. ~~**Editor libraries.**~~ Answered on 2026-12-12: our own editors, no editor library (answer 4). Still open: **office
-   documents.** Faithful editing of docx, xlsx and odt needs a document server, Collabora Online (MPL-2.0) or OnlyOffice Docs
-   (AGPL-3.0), each a container of its own with a gigabyte or more of memory, and writing our own is beyond the editor engine.
-   Proposal: view as hex and download only, and revisit if you want one of them as an optional companion container.
-8. **One Authelia or one each.** Proposal: SF Files runs its own beside it, as the edge controller does, for now; a shared one for
-   every StorageForge service (single sign-on across them) once edge phase 6 publishes the portal.
-9. **The download manager.** Proposals: downloads run on the target host with `curl`; internal and metadata addresses refused
-   unless an admin allows them, checked by the container and pinned with `--resolve`; 5 retries with backoff; 3 at once per person,
-   8 overall. Should a download from a managed host to a browser count against the same limits?
-10. **An integrated terminal** (Cloud9 has one). It would be a shell on a host from SF Files, a security boundary of its own beside the
-   controller's console. Proposal: not in SF Files; the controller's console stays the one way to a shell.
+   `sf-files` account only, the helper as a forced command; SFTP only for outside servers. Alternatives: the controller's SSH CA, or
+   the controller's API. Should a managed host reachable only by SFTP (no helper) be browsable, with weaker guarantees?
+2. **Which identity on a host.** Proposal: the `sf-files` account, running only the helper as root, under the host's roots, never
+   through symlinks, with a fixed deny list. Which roots should a new host get by default: none (proposal), or `/srv`, `/mnt`, `/home`?
+3. **Edits.** Proposals: hash at load, checked on the host at save; the old file to the host's trash; audit with both digests;
+   StorageForge's own trees refused, other managed files warned; a fresh second factor for delete and forced overwrite only. How long
+   should copies in the trash be kept?
+4. **How SF Files authenticates to the controller's index (security checkpoint).** Proposal: a read-only route family with a token
+   per SF Files instance, scoped to hosts and path prefixes on the controller, each person filtered by SF Files' rules. Alternative:
+   the controller trusts SF Files' identity and applies its own per-user rights.
+5. **Does a verify correct StorageForge's index?** Proposal: not in phase 1 (recorded in SF Files only); later, a folder hint to the
+   controller that records a disagreement and may queue a scan of that subtree. Never a direct write.
+6. **An index cache when the controller is down.** Proposal: none in phase 1; if wanted, the last answer per opened folder, 24 h.
+7. **Where thumbnails are made.** Proposal: in the container, from the one file, on first view, cached with a size limit.
+   Alternative: on the host by the helper (needs image tools there).
+8. **PSD import.** About 3 to 5 weeks for layers, masks, blend modes and text as raster. Wanted in v1?
+9. **OpenDocument.** Does "other open doc standards" (answer 9) include `.odt`/`.ods`? Proposal: download and hex only, like Office;
+   a text-only preview of `.odt` is about a week.
+10. **Tags across moves.** The index has no file identity that survives a move outside SF Files. Proposal: re-attach by name and
+    size after the next scan; or tags only follow moves made in SF Files.
+11. **FTP, downloads and scanning.** Decided (answer 10): downloads, outside transfers and uploads go through StorageForge, are
+    scanned, and only clean files reach a host. Still to confirm: **staging and the scanner in the SF Files stack** (recommended, so
+    it works with the controller down) rather than on the main controller; the scanner's image (ClamAV's official image pinned by
+    digest, or a Wolfi build); scanning editor saves of non-text files (proposal: yes, configurable) and not host-to-host copies
+    (proposal: no, configurable); staging limits (20 GiB a file, 10 GiB a person, 100 GiB in all) and quarantine kept 30 days.
+    And: SFTP and FTPS, plain FTP only where an admin allows; credentials encrypted in SF Files' database; SSRF guard as above;
+    5 retries; 3 at once per person, 8 overall.
+12. **One Authelia or one each.** Proposal: SF Files runs its own beside it, as the edge controller does, for now.
+13. **Install path and branch.** Proposal: the controller's wizard with a signed inventory (phase 7), standalone now; developed on a
+    branch from `proxy`, since its address comes through SF Edge and it imports `storageforge_edge`.
+14. **A fresh second factor on destructive operations** (delete, forced overwrite, extract over files). Proposal as in question 3.
+
+Decided and no longer open: editor libraries (answer 4: our own), a terminal (answer 5: never), office documents (answer 9: none).
