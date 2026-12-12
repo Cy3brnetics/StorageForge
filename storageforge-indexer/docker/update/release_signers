@@ -1,0 +1,10 @@
+# The keys that sign StorageForge's release tags, for STORAGEFORGE_UPDATE_SIGNERS: storageforge-update apply installs a release only
+# when its tag is signed by a key here (git verify-tag, ssh-keygen's allowed-signers format). install.sh --auto-update points the
+# service at this file. docs/operations.md, "Updates".
+#
+# The owner's release key, the Ed25519 key that has signed every release tag since v0.5.4.1 (git cat-file tag v0.6.5).
+# Its fingerprint: SHA256:6rka8DFsnAEdykKvcULfylow8ZpFUq1a3gMQq73XyiA
+#
+# Tag signatures are SSH, Ed25519 alone: git has no post-quantum signature for a tag. That is a recorded classical exception
+# (the crypto inventory's release-tags row, docs/security.md).
+release@storageforge namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEtkOMsxzzD/p+n16nRvkiYMhYwKHupPCyV0TYSB1KIW
